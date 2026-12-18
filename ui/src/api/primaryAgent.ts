@@ -1,7 +1,8 @@
 import type { PrimaryAgentPreference, UpdatePrimaryAgent } from "@paperclipai/shared";
 import { api } from "./client";
 
-export interface PeoplePrimaryAgent { userId: string; userName: string | null; agentId: string }
+/** conversationIssueId: the owner's one conversation with the agent when the viewer may read it (read only for them), else null. */
+export interface PeoplePrimaryAgent { userId: string; userName: string | null; agentId: string; conversationIssueId: string | null }
 
 export const primaryAgentApi = {
   listOthers: (companyId: string) => api.get<PeoplePrimaryAgent[]>(`/companies/${companyId}/primary-agents`),

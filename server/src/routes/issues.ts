@@ -115,6 +115,8 @@ import { deferredWakeJoinsFirstTurn, firstTurnTakesAllQueuedComments, runAccepts
 import { reconstructNativeWorkspace, unreconciledNativeExportPredicate } from "../services/native-runtime/native-workspace-reconstruction.js";
 import { reconstructWorkspaceSchema } from "@paperclipai/shared";
 import { hasQueuedInteractionResponse } from "../services/queued-interaction-response.js";
+import { chatPinnedMessageBeaconHandler, type ChatPinnedMessageBeaconRouteOptions } from "./chat-pinned-message-beacon.js";
+import { chatDeliveryForSend, chatManualSteeringAllowed, readAgentChatDelivery } from "../services/agent-chat-delivery.js";
 import { deliverConversationComments, heldConversationComments, isConversation, isConversationReset } from "../services/agent-conversations.js";
 import { assertOnboardingFirstTaskDependenciesAllowed } from "../services/onboarding-first-task-admission.js";
 import { resolveChatTaskAssignment } from "../services/chat-task-assignment.js";
@@ -344,6 +346,7 @@ import { emitAgentTaskRunById, telemetryAdapterType } from "../services/agent-ta
 import {
   createAutomaticGoalCommentSteering,
   createQueuedCommentQueue,
+  reconsiderQueuedCommentSteering,
   requireQueuedCommentMutationTarget,
   wakeDispatchesBefore,
   wakeDispatchOrder,
@@ -463,6 +466,7 @@ import {
   type ParentPlacement,
 } from "../services/issue-hierarchy.js";
 import { isCloudManagedInstance } from "../services/cloud-instance.js";
+import { authorizeAgentInboxRead, recordAgentInboxRead } from "./agent-inbox-read.fork.js";
 import {
   authorizationDeniedDetails,
   authorizationService,
@@ -509,7 +513,7 @@ import {
   resolveCoreTrustPreset,
   type TrustPresetResolution,
 } from "../services/trust-preset-resolver.js";
-import { isTaskWithinLowTrustBoundary } from "../services/low-trust-runtime-containment.js";
+import { assertAgentTaskInAssigneeTrustBoundary } from "../services/assignee-trust-boundary.js";
 import { externalObjectService } from "../services/external-objects.js";
 import { getExternalChannelBindingSummary } from "../services/chat-channel-binding.js";
 import { deliverAgentUnblockNotification } from "../services/routable-blocked.js";
@@ -3907,13 +3911,26 @@ function logIssueListRequest(input: {
   });
 }
 
-async function recordAgentChildTaskRead(db: Db, req: Request, issue: { id: string; companyId: string; parentId: string | null; status: string; updatedAt: Date; lastStatusDecisionId?: string | null; statusVersion?: number | null }) {
-  if (req.actor.type !== "agent" || !req.actor.agentId || !req.actor.runId || issue.status !== "done") return;
-  await recordCompletedHandoffRead(db, { companyId: issue.companyId, agentId: req.actor.agentId, runId: req.actor.runId, task: issue })
+async function recordAgentChildTaskRead(
+  db: Db,
+  req: Request,
+  issue: {
+    id: string;
+    companyId: string;
+    parentId: string | null;
+    status: string;
+    updatedAt?: Date | null;
+    lastStatusDecisionId?: string | null;
+    statusVersion?: number | null;
+  },
+) {
+  if (req.actor.type !== "agent" || !req.actor.agentId || !req.actor.runId || issue.status !== "done" || !(issue.updatedAt instanceof Date)) return;
+  const task = { ...issue, updatedAt: issue.updatedAt };
+  await recordCompletedHandoffRead(db, { companyId: task.companyId, agentId: req.actor.agentId, runId: req.actor.runId, task })
     .catch(error => logger.warn({ err: error, runId: req.actor.runId }, "could not record the completed handoff a run read"));
-  if (!issue.parentId) return;
-  await recordChildTaskRead(db, { companyId: issue.companyId, agentId: req.actor.agentId, runId: req.actor.runId,
-    parentIssueId: issue.parentId, children: [issue] })
+  if (!task.parentId) return;
+  await recordChildTaskRead(db, { companyId: task.companyId, agentId: req.actor.agentId, runId: req.actor.runId,
+    parentIssueId: task.parentId, children: [task] })
     .catch(error => logger.warn({ err: error, runId: req.actor.runId }, "could not record the child task a run read"));
 }
 
@@ -3952,6 +3969,7 @@ export function issueRoutes(
       options: Parameters<ReturnType<typeof heartbeatService>["wakeup"]>[1],
     ) => ReturnType<ReturnType<typeof heartbeatService>["wakeup"]>;
     issueListDiagnostics?: IssueListDiagnostics;
+    pinnedMessageBeacon?: ChatPinnedMessageBeaconRouteOptions;
     declineToolActionRequest?: (input: {
       companyId: string;
       issueId?: string;
@@ -5655,42 +5673,6 @@ export function issueRoutes(
     // Under a deployment model policy, the agent names both choices for a native Pi assignee (none inherited).
     assertAgentTaskModelPolicy(assignee, overrides, point);
     if (overrides != null) assertAgentPiTaskLevel(assignee, overrides);
-  }
-
-  /** A low-trust assignee's run starts only for a task inside its trust boundary or one a person directed to it;
-   * any other run is refused at start (`low_trust_boundary_mismatch`). Refuse an agent's create or assignment of
-   * such a task here, before a task, a wake or a failed run exists. Board requests keep stock behavior: a person's
-   * own assignment lets the run start. The refusal names only boundary projects the caller may read. */
-  async function assertAgentTaskInAssigneeTrustBoundary(req: Request, companyId: string,
-    assigneeAgentId: string | null | undefined,
-    task: { id?: string | null; projectId: string | null; parentId: string | null; executionPolicy?: unknown },
-    point: "created" | "assigned" = "created") {
-    if (req.actor.type !== "agent" || !assigneeAgentId) return;
-    const trust = await resolveAgentTrustForIssue({ agentId: assigneeAgentId }, companyId,
-      { companyId, projectId: task.projectId, executionPolicy: task.executionPolicy });
-    if (trust?.kind !== "low_trust_review") return;
-    if (await isTaskWithinLowTrustBoundary(db, trust.boundary, { companyId, ...task })) return;
-    const [assignee, boundaryProjects] = await Promise.all([
-      agentsSvc.getById(assigneeAgentId),
-      Promise.all((trust.boundary.projectIds ?? []).map((id) => projectsSvc.getById(id))),
-    ]);
-    const readableProjects: Array<{ id: string; name: string }> = [];
-    for (const project of boundaryProjects) {
-      if (project?.companyId === companyId && (await canActorReadProject(req, project))) readableProjects.push(project);
-    }
-    const where = readableProjects.length > 0
-      ? `project ${readableProjects.slice(0, 5).map((project) => `"${project.name}"`).join(" or ")}`
-      : "the tasks its trust boundary allows";
-    throw unprocessable(
-      `${assignee?.name ?? "This agent"} may work only in ${where}, and this task is outside that boundary, so ` +
-        `its run would be refused at start unless a person directs the task to it. The task was not ${point}. ` +
-        "If this is a review, it starts from the pull request on GitHub; do not create a review task by hand.",
-      {
-        code: "low_trust_assignee_outside_boundary",
-        assigneeAgentId,
-        allowedProjectIds: readableProjects.map((project) => project.id),
-      },
-    );
   }
 
   async function assertCanReuseCreatedIssue(req: Request, issue: typeof issueRows.$inferSelect, tx: Db) {
@@ -8561,13 +8543,19 @@ export function issueRoutes(
     }
   }
 
+  const narrowReadContextGetPatterns: readonly RegExp[] = [
+    /^\/issues\/[^/]+\/(?:comments|work-products|attachments|interactions|feedback-votes|feedback-traces|runner-goal)\/?$/,
+    /^\/issues\/[^/]+\/(?:watchdog|external-objects|external-object-summary|approvals|accepted-plan-decompositions)\/?$/,
+    /^\/issues\/[^/]+\/comments\/[^/]+\/?$/,
+    /^\/issues\/[^/]+\/documents(?:\/[^/]+(?:\/(?:annotations|revisions(?:\/[^/]+)?))?)?\/?$/,
+  ];
+
   async function resolveIssueRouteId(req: Request, rawId: string): Promise<string> {
     const identifier = normalizeIssueReferenceIdentifier(rawId);
     if (identifier) {
       if (
         (
-          (req.method === "GET"
-            && /^\/issues\/[^/]+\/(?:comments|work-products|attachments|interactions|feedback-votes|feedback-traces|runner-goal)\/?$/.test(req.path))
+          (req.method === "GET" && narrowReadContextGetPatterns.some((pattern) => pattern.test(req.path)))
           || (req.method === "POST" && /^\/issues\/[^/]+\/read\/?$/.test(req.path))
         )
         && typeof svc.getReadAccessContextById === "function"
@@ -8834,6 +8822,11 @@ export function issueRoutes(
       next(err);
     }
   });
+
+  router.post(
+    "/companies/:companyId/issues/:issueId/pinned-message-beacon",
+    chatPinnedMessageBeaconHandler(db, opts.pinnedMessageBeacon),
+  );
 
   // Common malformed path when companyId is empty in "/api/companies/{companyId}/issues".
   router.get("/issues", (_req, res) => {
@@ -9863,46 +9856,9 @@ export function issueRoutes(
     }
     const companyId = req.actor.companyId;
     const targetUserId = String(req.params.userId ?? "").trim();
-    const reader = getActorInfo(req);
-    // A refused read is on the record too: whose inbox, which agent, why. Never any contents.
-    const recordDenial = (reason: string) => logActivity(db, {
-      companyId,
-      actorType: "agent",
-      actorId: reader.actorId,
-      agentId: reader.agentId,
-      runId: reader.runId,
-      agentApiKeyId: reader.agentApiKeyId,
-      action: "inbox.read_by_agent_denied",
-      entityType: "user",
-      entityId: targetUserId.slice(0, 200) || "unknown",
-      details: { reason },
-    });
-    const refuse = async (reason: string, message: string, details?: ReturnType<typeof authorizationDeniedDetails>): Promise<never> => {
-      await recordDenial(reason);
-      throw forbidden(message, details);
-    };
-    if (isTaskBridgeKeyActor(req) || isSkillTestScopedActor(req)) {
-      await refuse("key_scope", "This key cannot read inboxes");
-    }
-    // An agent acting for a person who is suspended or gone is refused by the company-access check, which the
-    // snapshot handler would otherwise run outside this route's refusals: run it here so that refusal is on the
-    // record too (one row, then the same 403 the check raises).
-    try {
-      assertCompanyAccess(req, companyId);
-    } catch (error) {
-      if (error instanceof HttpError && error.status === 403) {
-        const code = (error.details as { code?: unknown } | null | undefined)?.code;
-        await recordDenial(typeof code === "string" ? code.toLowerCase() : "company_access");
-      }
-      throw error;
-    }
-    const decision = await access.decide({
-      actor: req.actor,
-      action: "inbox:read",
-      resource: { type: "company", companyId },
-      scope: { userId: targetUserId },
-    });
-    if (!decision.allowed) await refuse(decision.reason, decision.explanation, authorizationDeniedDetails(decision));
+    // The one authority for an agent's read of a person's inbox view, shared with GET /agents/me/inbox/mine?userId=
+    // (agent-inbox-read.fork.ts): the key scope, company access and the inbox:read grant, each refusal logged.
+    await authorizeAgentInboxRead(db, access, req, companyId, targetUserId);
     const membership = await access.getMembership(companyId, "user", targetUserId);
     // The person's own read applies their admin rights. On a cloud-managed instance that elevation comes
     // from the request's stack role, which is not stored for the person, so the delegated view carries
@@ -9921,18 +9877,7 @@ export function issueRoutes(
       userId: targetUserId,
       actor: viewer,
       // Whose inbox, read by which agent in which run: no item contents, only how many items.
-      onRead: (body) => logActivity(db, {
-        companyId,
-        actorType: "agent",
-        actorId: reader.actorId,
-        agentId: reader.agentId,
-        runId: reader.runId,
-        agentApiKeyId: reader.agentApiKeyId,
-        action: "inbox.read_by_agent",
-        entityType: "user",
-        entityId: targetUserId,
-        details: { itemCount: body.issues.length },
-      }).then(() => undefined),
+      onRead: (body) => recordAgentInboxRead(db, req, companyId, targetUserId, body.issues.length),
     });
   });
 
@@ -11401,18 +11346,9 @@ export function issueRoutes(
   });
 
   router.get("/issues/:id/watchdog", async (req, res) => {
-    const id = req.params.id as string;
-    const issue = await getAccessibleResource(
-      req,
-      res,
-      getIssueById(req, id),
-      "Issue not found",
-    );
-    if (!issue) return;
-    if (!(await assertIssueReadAllowed(req, res, issue))) return;
-    res.json(
-      await taskWatchdogsSvc.getActiveForIssue(issue.companyId, issue.id),
-    );
+    const issue = await getAccessibleResource(req, res, getIssueReadAccessContext(req, req.params.id as string), "Issue not found");
+    if (!issue || !(await assertIssueReadAllowed(req, res, issue))) return;
+    res.json(await taskWatchdogsSvc.getActiveForIssue(issue.companyId, issue.id));
   });
 
   router.put(
@@ -12633,31 +12569,15 @@ export function issueRoutes(
   });
 
   router.get("/issues/:id/external-objects", async (req, res) => {
-    const id = req.params.id as string;
-    const issue = await getAccessibleResource(
-      req,
-      res,
-      getIssueById(req, id),
-      "Issue not found",
-    );
-    if (!issue) return;
-    if (!(await assertIssueReadAllowed(req, res, issue))) return;
-    const objects = await externalObjectsSvc.listForIssue(issue.id);
-    res.json(objects);
+    const issue = await getAccessibleResource(req, res, getIssueReadAccessContext(req, req.params.id as string), "Issue not found");
+    if (!issue || !(await assertIssueReadAllowed(req, res, issue))) return;
+    res.json(await externalObjectsSvc.listForIssue(issue.id));
   });
 
   router.get("/issues/:id/external-object-summary", async (req, res) => {
-    const id = req.params.id as string;
-    const issue = await getAccessibleResource(
-      req,
-      res,
-      getIssueById(req, id),
-      "Issue not found",
-    );
-    if (!issue) return;
-    if (!(await assertIssueReadAllowed(req, res, issue))) return;
-    const summary = await externalObjectsSvc.getIssueSummary(issue.id);
-    res.json(summary);
+    const issue = await getAccessibleResource(req, res, getIssueReadAccessContext(req, req.params.id as string), "Issue not found");
+    if (!issue || !(await assertIssueReadAllowed(req, res, issue))) return;
+    res.json(await externalObjectsSvc.getIssueSummary(issue.id));
   });
 
   router.post(
@@ -12726,15 +12646,8 @@ export function issueRoutes(
   });
 
   router.get("/issues/:id/documents", async (req, res) => {
-    const id = req.params.id as string;
-    const issue = await getAccessibleResource(
-      req,
-      res,
-      getIssueById(req, id),
-      "Issue not found",
-    );
-    if (!issue) return;
-    if (!(await assertIssueReadAllowed(req, res, issue))) return;
+    const issue = await getAccessibleResource(req, res, getIssueReadAccessContext(req, req.params.id as string), "Issue not found");
+    if (!issue || !(await assertIssueReadAllowed(req, res, issue))) return;
     const docs = await documentsSvc.listIssueDocuments(issue.id, {
       companyId: issue.companyId,
       includeSystem: req.query.includeSystem === "true",
@@ -12744,88 +12657,46 @@ export function issueRoutes(
   });
 
   router.get("/issues/:id/documents/:key", async (req, res) => {
-    const id = req.params.id as string;
-    const issue = await getAccessibleResource(
-      req,
-      res,
-      getIssueById(req, id),
-      "Issue not found",
-    );
-    if (!issue) return;
-    if (!(await assertIssueReadAllowed(req, res, issue))) return;
-    const keyParsed = issueDocumentKeySchema.safeParse(
-      String(req.params.key ?? "")
-        .trim()
-        .toLowerCase(),
-    );
+    const issue = await getAccessibleResource(req, res, getIssueReadAccessContext(req, req.params.id as string), "Issue not found");
+    if (!issue || !(await assertIssueReadAllowed(req, res, issue))) return;
+    const keyParsed = issueDocumentKeySchema.safeParse(String(req.params.key ?? "").trim().toLowerCase());
     if (!keyParsed.success) {
-      res.status(400).json({
-        error: "Invalid document key",
-        details: keyParsed.error.issues,
-      });
+      res.status(400).json({ error: "Invalid document key", details: keyParsed.error.issues });
       return;
     }
-    const doc = await documentsSvc.getIssueDocumentByKey(
-      issue.id,
-      keyParsed.data,
-    );
+    const doc = await documentsSvc.getIssueDocumentByKey(issue.id, keyParsed.data);
     if (!doc) {
       res.status(404).json({ error: "Document not found" });
       return;
     }
-    await recordAgentChildTaskRead(db, req, issue);
     if (!shouldIncludeDocumentAnnotations(req)) {
+      await recordAgentChildTaskRead(db, req, issue);
       res.json(doc);
       return;
     }
-    const annotations =
-      await documentAnnotationsSvc.listThreadsForIssueDocument(
-        issue.id,
-        keyParsed.data,
-        {
-          status: "open",
-          includeComments: shouldIncludeDocumentAnnotationComments(req),
-          viewer: annotationReactionViewer(req),
-        },
-      );
+    const annotations = await documentAnnotationsSvc.listThreadsForIssueDocument(issue.id, keyParsed.data, {
+      status: "open",
+      includeComments: shouldIncludeDocumentAnnotationComments(req),
+      viewer: annotationReactionViewer(req),
+    });
+    await recordAgentChildTaskRead(db, req, issue);
     res.json({ ...doc, annotations });
   });
 
   router.get("/issues/:id/documents/:key/annotations", async (req, res) => {
-    const id = req.params.id as string;
-    const issue = await getAccessibleResource(
-      req,
-      res,
-      getIssueById(req, id),
-      "Issue not found",
-    );
-    if (!issue) return;
-    if (!(await assertIssueReadAllowed(req, res, issue))) return;
-    const keyParsed = issueDocumentKeySchema.safeParse(
-      String(req.params.key ?? "")
-        .trim()
-        .toLowerCase(),
-    );
+    const issue = await getAccessibleResource(req, res, getIssueReadAccessContext(req, req.params.id as string), "Issue not found");
+    if (!issue || !(await assertIssueReadAllowed(req, res, issue))) return;
+    const keyParsed = issueDocumentKeySchema.safeParse(String(req.params.key ?? "").trim().toLowerCase());
     if (!keyParsed.success) {
-      res.status(400).json({
-        error: "Invalid document key",
-        details: keyParsed.error.issues,
-      });
+      res.status(400).json({ error: "Invalid document key", details: keyParsed.error.issues });
       return;
     }
-    const status =
-      req.query.status === "resolved" || req.query.status === "all"
-        ? req.query.status
-        : "open";
-    const threads = await documentAnnotationsSvc.listThreadsForIssueDocument(
-      issue.id,
-      keyParsed.data,
-      {
-        status,
-        includeComments: parseBooleanQuery(req.query.includeComments),
-        viewer: annotationReactionViewer(req),
-      },
-    );
+    const status = req.query.status === "resolved" || req.query.status === "all" ? req.query.status : "open";
+    const threads = await documentAnnotationsSvc.listThreadsForIssueDocument(issue.id, keyParsed.data, {
+      status,
+      includeComments: parseBooleanQuery(req.query.includeComments),
+      viewer: annotationReactionViewer(req),
+    });
     res.json(threads);
   });
 
@@ -13500,9 +13371,8 @@ export function issueRoutes(
   });
 
   router.get("/issues/:id/documents/:key/revisions/:revisionId", async (req, res) => {
-    const issue = await getAccessibleResource(req, res, getIssueById(req, req.params.id as string), "Issue not found");
-    if (!issue) return;
-    if (!(await assertIssueReadAllowed(req, res, issue))) return;
+    const issue = await getAccessibleResource(req, res, getIssueReadAccessContext(req, req.params.id as string), "Issue not found");
+    if (!issue || !(await assertIssueReadAllowed(req, res, issue))) return;
     const key = issueDocumentKeySchema.safeParse(String(req.params.key ?? "").trim().toLowerCase());
     const revisionId = z.string().uuid().safeParse(req.params.revisionId);
     if (!key.success || !revisionId.success) throw badRequest("Invalid document revision reference");
@@ -13512,32 +13382,14 @@ export function issueRoutes(
   });
 
   router.get("/issues/:id/documents/:key/revisions", async (req, res) => {
-    const id = req.params.id as string;
-    const issue = await getAccessibleResource(
-      req,
-      res,
-      getIssueById(req, id),
-      "Issue not found",
-    );
-    if (!issue) return;
-    if (!(await assertIssueReadAllowed(req, res, issue))) return;
-    const keyParsed = issueDocumentKeySchema.safeParse(
-      String(req.params.key ?? "")
-        .trim()
-        .toLowerCase(),
-    );
+    const issue = await getAccessibleResource(req, res, getIssueReadAccessContext(req, req.params.id as string), "Issue not found");
+    if (!issue || !(await assertIssueReadAllowed(req, res, issue))) return;
+    const keyParsed = issueDocumentKeySchema.safeParse(String(req.params.key ?? "").trim().toLowerCase());
     if (!keyParsed.success) {
-      res.status(400).json({
-        error: "Invalid document key",
-        details: keyParsed.error.issues,
-      });
+      res.status(400).json({ error: "Invalid document key", details: keyParsed.error.issues });
       return;
     }
-    const revisions = await documentsSvc.listIssueDocumentRevisions(
-      issue.id,
-      keyParsed.data,
-    );
-    res.json(revisions);
+    res.json(await documentsSvc.listIssueDocumentRevisions(issue.id, keyParsed.data));
   });
 
   router.post(
@@ -14600,21 +14452,11 @@ export function issueRoutes(
   );
 
   router.get("/issues/:id/approvals", async (req, res) => {
-    const id = req.params.id as string;
-    const issue = await getAccessibleResource(
-      req,
-      res,
-      getIssueById(req, id),
-      "Issue not found",
-    );
+    const issue = await getAccessibleResource(req, res, getIssueReadAccessContext(req, req.params.id as string), "Issue not found");
     if (!issue) return;
-    if (
-      await assertLowTrustControlPlaneDenied(req, res, issue.companyId, issue)
-    )
-      return;
+    if (await assertLowTrustControlPlaneDenied(req, res, issue.companyId, issue)) return;
     if (!(await assertIssueReadAllowed(req, res, issue))) return;
-    const approvals = await issueApprovalsSvc.listApprovalsForIssue(id);
-    res.json(approvals);
+    res.json(await issueApprovalsSvc.listApprovalsForIssue(issue.id));
   });
 
   router.post(
@@ -15003,7 +14845,7 @@ export function issueRoutes(
       // task as before, a new task is refused there before any insert, and the named channel below is created only
       // after the service replays (smarty-dev#22761).
       const piLevelRefusalForNewIssue = await assertAgentTaskPiLevel(req, companyId, createBody.assigneeAgentId, createBody.assigneeAdapterOverrides)
-        .then(() => assertAgentTaskInAssigneeTrustBoundary(req, companyId, createBody.assigneeAgentId, {
+        .then(() => assertAgentTaskInAssigneeTrustBoundary(db, req.actor, companyId, createBody.assigneeAgentId, {
           projectId: createAssignmentScope.projectId,
           parentId: createAssignmentScope.parentIssueId,
           executionPolicy: createBody.executionPolicy,
@@ -15473,7 +15315,7 @@ export function issueRoutes(
         await assertCanAssignTasks(req, parent.companyId, childAssignmentScope);
       }
       await assertAgentTaskPiLevel(req, parent.companyId, createBody.assigneeAgentId, createBody.assigneeAdapterOverrides);
-      await assertAgentTaskInAssigneeTrustBoundary(req, parent.companyId, createBody.assigneeAgentId, {
+      await assertAgentTaskInAssigneeTrustBoundary(db, req.actor, parent.companyId, createBody.assigneeAgentId, {
         projectId: childAssignmentScope.projectId,
         parentId: childAssignmentScope.parentIssueId ?? parent.id,
         executionPolicy: createBody.executionPolicy,
@@ -15668,18 +15510,9 @@ export function issueRoutes(
   );
 
   router.get("/issues/:id/accepted-plan-decompositions", async (req, res) => {
-    const sourceIssueId = req.params.id as string;
-    const sourceIssue = await getAccessibleResource(
-      req,
-      res,
-      getIssueById(req, sourceIssueId),
-      "Issue not found",
-    );
-    if (!sourceIssue) return;
-    const decompositions = await svc.listAcceptedPlanDecompositions(
-      sourceIssue.id,
-    );
-    res.json(decompositions);
+    const sourceIssue = await getAccessibleResource(req, res, getIssueReadAccessContext(req, req.params.id as string), "Issue not found");
+    if (!sourceIssue || !(await assertIssueReadAllowed(req, res, sourceIssue))) return;
+    res.json(await svc.listAcceptedPlanDecompositions(sourceIssue.id));
   });
 
   router.post(
@@ -15752,7 +15585,7 @@ export function issueRoutes(
           });
         }
         piLevelRefusalForNewClaim ??= await assertAgentTaskPiLevel(req, sourceIssue.companyId, childBody.assigneeAgentId, childBody.assigneeAdapterOverrides)
-          .then(() => assertAgentTaskInAssigneeTrustBoundary(req, sourceIssue.companyId, childBody.assigneeAgentId, {
+          .then(() => assertAgentTaskInAssigneeTrustBoundary(db, req.actor, sourceIssue.companyId, childBody.assigneeAgentId, {
             projectId: childBody.projectId ?? sourceIssue.projectId ?? null,
             parentId: placedChildParentId,
             executionPolicy: childBody.executionPolicy,
@@ -17669,7 +17502,7 @@ export function issueRoutes(
             assigneeUserId: nextAssigneeUserId,
           });
         }
-        await assertAgentTaskInAssigneeTrustBoundary(req, existing.companyId, nextAssigneeAgentId, {
+        await assertAgentTaskInAssigneeTrustBoundary(db, req.actor, existing.companyId, nextAssigneeAgentId, {
           id: existing.id,
           projectId: (updateFields.projectId === undefined
             ? existing.projectId
@@ -20270,6 +20103,8 @@ export function issueRoutes(
       // The outbox owns delivery; there is no queue to edit, send or discard.
       queue = { ...snapshot, entries: snapshot.entries.map(entry => ({ ...entry, canEdit: false, canDiscard: false })) };
     }
+    // Ours: whether a text-only Send with Steer chosen now would be steered, so the page offers Steer only then.
+    if (issue.conversationAgentId) queue = { ...queue, sendWouldSteer: await queuedCommentQueue.sendWouldSteer(db, issue) };
     const redactedQueue = queue.entries.length === 0 && !queue.executionWait
       ? queue
       : await runRedactions.redactForIssue(issue.companyId, issue.id, queue);
@@ -20437,7 +20272,10 @@ export function issueRoutes(
         "Issue not found",
       );
       if (!issue) return;
-      if (issue.conversationAgentId && process.env.PAPERCLIP_AGENT_CHAT_STEERING === "false") throw conflict("Conversation messages are processed in order at turn boundaries");
+      // The chat agent's own delivery default allows a person's Steer; with none, the instance setting decides (agent-chat-delivery.ts).
+      if (issue.conversationAgentId && !chatManualSteeringAllowed({ inChat: true, agent: (await db.select({ adapterType: agents.adapterType,
+        runtimeConfig: agents.runtimeConfig }).from(agents).where(and(eq(agents.id, issue.conversationAgentId), eq(agents.companyId, issue.companyId))).limit(1))[0] }))
+        throw conflict("Conversation messages are processed in order at turn boundaries");
       const decision = await decideIssueAccess(req, issue, "issue:comment");
       if (!decision.allowed) throw forbidden(decision.explanation, authorizationDeniedDetails(decision));
       // Seam 0251: a run a person is stopping takes no new steer (the 0233 mark is set before its interrupt).
@@ -21974,25 +21812,16 @@ export function issueRoutes(
   );
 
   router.get("/issues/:id/comments/:commentId", async (req, res) => {
-    const id = req.params.id as string;
     const commentId = req.params.commentId as string;
-    const issue = await getAccessibleResource(
-      req,
-      res,
-      getIssueById(req, id),
-      "Issue not found",
-    );
-    if (!issue) return;
-    if (!(await assertIssueReadAllowed(req, res, issue))) return;
+    const issue = await getAccessibleResource(req, res, getIssueReadAccessContext(req, req.params.id as string), "Issue not found");
+    if (!issue || !(await assertIssueReadAllowed(req, res, issue))) return;
     const comment = await svc.getComment(commentId);
-    if (!comment || comment.issueId !== id) {
+    if (!comment || comment.issueId !== issue.id) {
       res.status(404).json({ error: "Comment not found" });
       return;
     }
     const [marked] = await withAntigravitySwarmMarkers(db, issue.companyId, issue.id, [comment]);
-    res.json(
-      await runRedactions.redactForIssue(issue.companyId, issue.id, marked),
-    );
+    res.json(await runRedactions.redactForIssue(issue.companyId, issue.id, marked));
   });
 
   router.delete("/issues/:id/comments/:commentId", async (req, res) => {
@@ -22466,6 +22295,7 @@ export function issueRoutes(
           const [lockedSelection] = await tx.select({
             assigneeAdapterOverrides: issueRows.assigneeAdapterOverrides,
             executionWorkspaceSettings: issueRows.executionWorkspaceSettings,
+            executionRunId: issueRows.executionRunId,
           }).from(issueRows).where(and(
             eq(issueRows.id, issue.id), eq(issueRows.companyId, issue.companyId),
           )).for("update");
@@ -22496,9 +22326,17 @@ export function issueRoutes(
               send: true,
             });
           }
-          const chatDeliveryIntent = !existing && req.body.chatDelivery ? {
-            ...req.body.chatDelivery, revision: randomUUID(), state: "pending" as const,
-            ...(req.body.chatDelivery.mode === "interrupt" ? { submission: { status: "unresolved" as const } } : {}),
+          // The person's choice for this message wins; with none, the agent's own default applies while a reply runs.
+          const agentChatDelivery = !existing && !req.body.chatDelivery ? readAgentChatDelivery(sendState?.agent?.runtimeConfig) : null;
+          const [liveRun] = agentChatDelivery && agentChatDelivery !== "steer" && lockedSelection?.executionRunId
+            ? await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+              eq(heartbeatRuns.id, lockedSelection.executionRunId), eq(heartbeatRuns.companyId, issue.companyId),
+              eq(heartbeatRuns.agentId, issue.conversationAgentId!), eq(heartbeatRuns.status, "running"))) : [];
+          const delivery = existing ? undefined : chatDeliveryForSend({
+            requested: req.body.chatDelivery, agentDefault: agentChatDelivery, liveRunId: liveRun?.id ?? null });
+          const chatDeliveryIntent = delivery ? {
+            ...delivery, revision: randomUUID(), state: "pending" as const,
+            ...(delivery.mode === "interrupt" ? { submission: { status: "unresolved" as const } } : {}),
           } : undefined;
           const resubmittedCommentIds = req.body.resubmittedCommentIds;
           const saved = await svc.addComment(issue.id, req.body.body, { userId }, {
@@ -22537,16 +22375,30 @@ export function issueRoutes(
         // A paused chat returns an accepted receipt only; the message stays owed in the outbox.
         if (!sendHold && intent?.submission?.status !== "stale_run" && intent?.submission?.status !== "handled") {
           let deliveryRefused = false;
+          // Carry a person's explicit Steer on this message's wake even under a Queue default.
+          const steerRunId = req.body.chatDelivery?.mode === "steer" ? req.body.chatDelivery.runId
+            ?? (await db.select({ runId: issueRows.executionRunId }).from(issueRows).where(and(eq(issueRows.id, issue.id),
+              eq(issueRows.companyId, issue.companyId))))[0]?.runId ?? null : null;
           // Both post-commit steps run at once (upstream); a refusal is reported, any other failure still fails the request.
           const chatPostCommitResults = await Promise.allSettled([
             issueReferencesSvc.syncComment(comment.id),
-            deliverConversationComments(db, issue, heartbeat.wakeup),
+            deliverConversationComments(db, issue, heartbeat.wakeup,
+              steerRunId ? { explicitSteer: { commentId: comment.id, runId: steerRunId } } : {}),
           ]);
           for (const result of chatPostCommitResults) {
             if (result.status === "rejected") {
               reportRefusal(result.reason, "delivery");
               deliveryRefused = true;
             }
+          }
+          // A chat comment's wake skips the post-admission steering attempt (heartbeat/queue.ts, the
+          // 'conversation-comment:' key), and a long turn raises no run event that retries it. Try once here, after
+          // the commit and outside every lock: a message saved while the run works is steered into its live turn
+          // now, not at the next turn event (steer by default in chat). The worker's own
+          // fences still decide, and a run with no active turn leaves the message queued for the tool-boundary retry.
+          if (!deliveryRefused && issue.conversationAgentId) {
+            void reconsiderQueuedCommentSteering(db, { companyId: issue.companyId, issueId: issue.id,
+              agentId: issue.conversationAgentId }).catch(() => undefined);
           }
           if (intent?.mode === "interrupt" && intent.submission?.status === "unresolved" && intent.state === "pending") {
             const input = { issue, actor, fromSavedIntent: true as const, deliveryRefused,

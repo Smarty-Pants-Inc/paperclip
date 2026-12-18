@@ -37,6 +37,7 @@ import { DELIVERY_QUEUES, notifyDeliveryWork } from "../delivery-work-notificati
 import { readBoundAcceptedInteractionId } from "../stopped-accepted-confirmation.js";
 import { skillAccessService } from "../skill-access.js";
 import { SKILL_LIBRARY_SCHEMAS, SKILL_LIBRARY_TOOL_DEFINITIONS, SkillLibraryReadCache, executeSkillLibraryTool } from "./native-skill-library-tools.js";
+import { SKILL_FILE_PAGE } from "./skill-file-pages.fork.js";
 import { emitSkillUsed } from "../skill-telemetry.js";
 import { withExternalExecutionAdmission, type ExternalAdmissionTransaction } from "../../modules/external-agents/index.js";
 import { apiResultMayHaveWorkspace, callTaskWorkspaceTool, pendingTaskRepositoryContinuation, withWorkspacePageHref } from "../task-workspace-tools.js";
@@ -65,6 +66,7 @@ import { sendAgentChatMessage } from "../agent-chat-messages.js";
 import { formatAssignedToolGatewayError, type createAssignedMcpTools } from "./assigned-mcp-tools.js";
 import { CLAUDE_RUNNER_TOOL_RESULT_MAX_BYTES, captureRunnerToolResult, fitRunnerToolResultPage, READ_TOOL_RESULT, READ_TOOL_RESULT_DEFINITION, readToolResultSchema, RUNNER_TOOL_RESULT_MAX_BYTES } from "./runner-tool-results.js";
 import { assertAssignableAgent } from "../agent-assignability.js";
+import { assertAgentTaskInAssigneeTrustBoundary } from "../assignee-trust-boundary.js";
 import { approvalReadSqlCondition, canActorReadApproval, authorizationService, issueReadSqlCondition, type AuthorizationActor } from "../authorization.js";
 import { resolveCoreTrustPreset } from "../trust-preset-resolver.js";
 import { normalizeIssueExecutionPolicy, redactIssueMonitorExternalRef } from "../issue-execution-policy.js";
@@ -924,7 +926,7 @@ export class PaperclipRunnerToolAuthority {
       if (!this.definitions().some(definition => definition.name === call.tool)) throw forbidden("Tool is not available to this run");
       const assignedSkillKeys = new Set(this.binding.runtimeContext?.skills.map(skill => skill.key) ?? []);
       return executeSkillLibraryTool({ db: this.db, companyId: this.binding.companyId, tool: call.tool, arguments: call.arguments, cache: this.#skillLibraryCache,
-        assignedSkillKeys,
+        assignedSkillKeys, page: SKILL_FILE_PAGE,
         authorize: async () => { const current = await this.#boundContext({ tool: call.tool }); return this.#privacyActor(current.run); } });
     }
     if (RUNNER_BRIDGE_SCHEMAS.has(call.tool)) {
@@ -978,7 +980,7 @@ export class PaperclipRunnerToolAuthority {
           });
           return runtimeContext.skills.map(skill => ({ key: skill.key, name: skill.runtimeName, versionId: skill.versionId, digest: skill.bundle.digest }));
         }
-        const readResult = await settleRunnerBridgeRead(() => readAssignedSkill(runtimeContext, input));
+        const readResult = await settleRunnerBridgeRead(() => readAssignedSkill(runtimeContext, input, SKILL_FILE_PAGE));
         const requestedOffset = typeof (input as Record<string, unknown>)?.offset === "number" ? (input as Record<string, unknown>).offset : 0;
         if (requestedOffset === 0 && readResult && typeof readResult === "object" && !("outcome" in readResult && (readResult as { outcome?: unknown }).outcome === "failed")) {
           const readKey = typeof (readResult as { skill?: unknown }).skill === "string" ? (readResult as { skill: string }).skill : null;
@@ -3168,6 +3170,8 @@ export class PaperclipRunnerToolAuthority {
           },
         };
       }
+      await assertAgentTaskInAssigneeTrustBoundary(tx, this.#privacyActor(context.run), this.binding.companyId, assigneeAgentId,
+        { projectId, parentId: placedParentId, executionPolicy: createExecutionPolicy });
       // A native Pi assignee's model and level for this task (input model and reasoningLevel), checked against a
       // pinned model policy after the idempotent replay and before the first write; the gateway check ran before
       // this transaction.
@@ -3400,13 +3404,17 @@ export class PaperclipRunnerToolAuthority {
       if (externalChat) throw new Error("paperclip_runner_reassignment_conversation_locked");
       return target;
     };
-    const validate = (target: typeof issues.$inferSelect) => {
+    const validate = async (tx: Db, run: typeof heartbeatRuns.$inferSelect, target: typeof issues.$inferSelect) => {
       if (target.conversationAgentId) throw new Error("paperclip_runner_reassignment_conversation_locked");
       if (["done", "cancelled", "in_review"].includes(target.status) || record(target.executionState).status === "pending") {
         throw new Error("paperclip_runner_reassignment_state_denied");
       }
       if (target.assigneeUserId !== expectedUser || target.assigneeAgentId !== expectedOwner || target.statusVersion !== expectedVersion) {
         throw new Error("paperclip_runner_reassignment_conflict: refresh search_tasks before deciding again");
+      }
+      if (target.assigneeAgentId !== assigneeAgentId) {
+        await assertAgentTaskInAssigneeTrustBoundary(tx, this.#privacyActor(run), this.binding.companyId, assigneeAgentId,
+          { id: target.id, projectId: target.projectId, parentId: target.parentId, executionPolicy: target.executionPolicy }, "assigned");
       }
     };
     const assertReassignmentComment = async (tx: Db, target: typeof issues.$inferSelect) => {
@@ -3426,7 +3434,7 @@ export class PaperclipRunnerToolAuthority {
       if (context.issue.workMode !== "standard") throw new Error("paperclip_runner_tool_mode_denied");
       const target = await authorize(tx as unknown as Db, context.run);
       if (await priorReceipt(tx as unknown as Db)) return null;
-      validate(target);
+      await validate(tx as unknown as Db, context.run, target);
       if (assigneeAgentId && target.assigneeAgentId !== assigneeAgentId) {
         await assertTaskReassignmentStorageCompatible(tx as unknown as Db, {
           companyId: this.binding.companyId,
@@ -3495,7 +3503,7 @@ export class PaperclipRunnerToolAuthority {
       const target = await authorize(tx, context.run);
       const prior = await priorReceipt(tx);
       if (prior) return prior;
-      validate(target);
+      await validate(tx, context.run, target);
       if (assigneeAgentId && target.assigneeAgentId !== assigneeAgentId) {
         await assertTaskReassignmentStorageCompatible(tx, {
           companyId: this.binding.companyId,
