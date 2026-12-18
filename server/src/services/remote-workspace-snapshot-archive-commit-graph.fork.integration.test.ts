@@ -86,18 +86,17 @@ describe.skipIf(process.platform === "win32")("the workspace save and a damaged 
     expect(checked).toBe("refused");
   }, 60_000);
 
-  // The same class: the multi-pack-index is an optional cache over the packs, and git's fsck verifies it too (exit bit 32).
-  it("saves a repository whose multi-pack-index is damaged, and the finish's check passes it; git itself refuses it (32)", async () => {
+  // Check the cache directly: not every Git version verifies it during fsck --connectivity-only.
+  it("saves a repository whose multi-pack-index is damaged, and the finish's check passes it", async () => {
     const { cwd, git } = await repository({ packed: true });
     await git(["multi-pack-index", "write"]);
+    await git(["multi-pack-index", "verify"]);
     const file = path.join(cwd, ".git", "objects", "pack", "multi-pack-index");
     await fs.chmod(file, 0o644);
     const bytes = await fs.readFile(file);
     for (let index = Math.min(40, bytes.length - 1); index < Math.min(bytes.length, 80); index++) bytes[index] = bytes[index]! ^ 0xff;
     await fs.writeFile(file, bytes);
-    const control = await execute("git", ["-C", cwd, "-c", "core.commitGraph=false", "fsck", "--connectivity-only", "--no-dangling"], { env: gitEnv })
-      .then(() => 0, (error: { code?: number }) => error.code);
-    expect(control).toBe(32);
+    await expect(git(["multi-pack-index", "verify"])).rejects.toThrow();
     await expect(saveFrom(cwd, "capture")).resolves.toMatchObject({ schema: "paperclip.remote-workspace-archive.v1" });
     await expect(saveFrom(cwd, "check")).resolves.toBeDefined();
   }, 60_000);
