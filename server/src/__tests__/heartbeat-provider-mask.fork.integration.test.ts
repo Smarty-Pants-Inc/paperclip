@@ -1,0 +1,89 @@
+import { randomUUID } from "node:crypto";
+import { chmod, mkdir, mkdtemp, readdir, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { agents, authUsers, heartbeatRuns, issueComments, issues } from "@paperclipai/db";
+import { eq, sql } from "drizzle-orm";
+import { expect, it } from "vitest";
+import { heartbeatService } from "../services/heartbeat.js";
+import { providerInputRedactor } from "../services/provider-input-redaction.js";
+import { createRunOutputSecretStore, createRunSecretRedactionRegistry } from "../services/run-secret-redaction.js";
+import { secretService } from "../services/secrets.js";
+import { describeEmbeddedPostgres, seedCompanyWithBoardAccess, useEmbeddedPostgres } from "./helpers/route-test-harness.js";
+
+describeEmbeddedPostgres("follow-up preparation on a long task", () => {
+  const ctx = useEmbeddedPostgres("paperclip-follow-up-mask-");
+
+  it("reads unchanged registries once and masks the wake like a fresh read after environment registration", async () => {
+    const db = ctx.db;
+    const { companyId, userId } = await seedCompanyWithBoardAccess(db, "Follow-up");
+    const agentId = randomUUID(), issueId = randomUUID(), commentId = randomUUID();
+    const historical = "violet-sparrow-forest", output = "indigo-orchid", environment = "saffron-valley";
+    const body = `Review ${historical}, ${output} and ${environment} again.`;
+    const oldHome = process.env.PAPERCLIP_HOME;
+    const home = await mkdtemp(join(tmpdir(), "follow-up-mask-"));
+    const workspace = join(home, "workspace");
+    await mkdir(workspace);
+    process.env.PAPERCLIP_HOME = home;
+    let selections = 0, historyReads = 0, reached = false;
+    const debug = db.$client.options.debug;
+    const worker = heartbeatService(db, { beforeNativeRuntimeSelection: async () => {
+      reached = true;
+      await db.update(agents).set({ status: "paused" }).where(eq(agents.id, agentId));
+      throw new Error("Stop the fixture before provider dispatch");
+    } });
+    try {
+      await db.insert(authUsers).values({ id: userId, name: "Reader", email: `${userId}@example.invalid`,
+        createdAt: new Date(), updatedAt: new Date() });
+      const binding = await secretService(db).create(companyId, { name: "fixture", key: "FIXTURE_VALUE",
+        provider: "local_encrypted", value: environment });
+      const env = { FIXTURE_VALUE: { type: "secret_ref", secretId: binding.id, version: "latest" } };
+      await db.insert(agents).values({ id: agentId, companyId, name: "Assistant", status: "idle", adapterType: "paperclip_runner",
+        adapterConfig: { provider: "codex", model: "gpt-6.1-sol", homeMode: "preconfigured", cwd: workspace, env } });
+      await secretService(db).syncEnvBindingsForTarget(companyId, { targetType: "agent", targetId: agentId }, env);
+      await db.insert(issues).values({ id: issueId, companyId, title: "Follow up", status: "todo",
+        assigneeAgentId: agentId, responsibleUserId: userId });
+      await db.insert(issueComments).values({ id: commentId, issueId, companyId, authorType: "user", authorUserId: userId, body });
+      const linkedRuns = 261;
+      const [prior] = await db.insert(heartbeatRuns).values({ companyId, agentId, status: "succeeded", finishedAt: new Date(),
+        contextSnapshot: { paperclipIssue: { id: issueId } } }).returning();
+      await createRunSecretRedactionRegistry(db).register(companyId, prior!.id, historical);
+      await createRunOutputSecretStore(db).registerAll(companyId, prior!.id, [output]);
+      // Incompressible fixture text forces PostgreSQL to fetch out-of-line contexts, as on a long task.
+      await db.execute(sql`insert into heartbeat_runs (company_id, agent_id, status, context_snapshot, finished_at)
+        select company_id, agent_id, 'succeeded', context_snapshot || jsonb_build_object('taskId', ${issueId}::text,
+          'notes', (select string_agg(md5(n::text), '') from generate_series(1, 2048) n)), now()
+        from heartbeat_runs cross join generate_series(1, ${linkedRuns - 1}) where id = ${prior!.id}`);
+      db.$client.options.debug = (_connection, query, params) => {
+        if (query.includes('from "heartbeat_runs"') && query.includes("'paperclipIssue'") && query.includes("'taskId'") &&
+            query.includes('"native_issue_id"')) selections++;
+        if (query.includes("paperclipOutputSecretRedactions") && params.includes(prior!.id)) historyReads++;
+      };
+      const start = performance.now();
+      const run = await worker.wakeup(agentId, { source: "on_demand", triggerDetail: "manual", reason: "issue_commented",
+        requestedByActorType: "user", requestedByActorId: userId, payload: { issueId, commentId },
+        contextSnapshot: { issueId, source: "issue.comment", wakeCommentId: commentId, wakeCommentIds: [commentId] } });
+      await worker.drainActiveRunExecutions();
+      db.$client.options.debug = debug;
+      console.info("follow-up preparation", { linkedRuns, selections, historyReads, elapsedMs: Math.round(performance.now() - start) });
+      const [saved] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, run!.id));
+      expect(reached, saved?.errorCode ?? "not prepared").toBe(true);
+      const fresh = await providerInputRedactor(db, { companyId, issueId, runId: run!.id });
+      expect(fresh.values).toEqual(expect.arrayContaining([historical, output, environment]));
+      expect((saved!.contextSnapshot?.paperclipWakeComment as { body: string }).body).toBe(fresh(body));
+      expect(historyReads).toBe(1);
+    } finally {
+      db.$client.options.debug = debug;
+      await worker.drainActiveRunExecutions();
+      if (oldHome === undefined) delete process.env.PAPERCLIP_HOME;
+      else process.env.PAPERCLIP_HOME = oldHome;
+      // Native preparation seals instruction bundles in this fixture's private home.
+      async function unseal(dir: string) {
+        await chmod(dir, 0o700);
+        for (const entry of await readdir(dir, { withFileTypes: true })) if (entry.isDirectory()) await unseal(join(dir, entry.name));
+      }
+      await unseal(home);
+      await rm(home, { recursive: true, force: true });
+    }
+  }, 90_000);
+});
