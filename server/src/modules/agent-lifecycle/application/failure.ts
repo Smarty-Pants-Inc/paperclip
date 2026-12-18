@@ -61,11 +61,15 @@ const configurationFailures = new Set([
   "harness_command_unavailable", "harness_cwd_invalid", "harness_probe_unexpected_output",
 ]);
 
+// Keep the entire 1, 2, 4, 8, 10 minute recovery window before requiring action.
+export const MAX_UNAVAILABLE_PASSES = 6;
+
 export function lifecycleVerificationNeedsRetry(context: LifecycleFailure, error: unknown): boolean {
   const code = lifecycleFailureCode(error) ?? "";
   return ["verifying", "resuming"].includes(context.phase ?? "") && context.stage === "host"
     && (readAiConnectionConfigurationFailure(error) !== null || context.phase === "verifying"
-      && (configurationFailures.has(code) || (code === "harness_test_failed" && (context.verificationFailures ?? 0) >= 3)));
+      && (configurationFailures.has(code) || (code === "harness_test_failed" && (context.verificationFailures ?? 0) >= 3)
+        || (context.unavailablePasses ?? 0) >= MAX_UNAVAILABLE_PASSES));
 }
 
 export function lifecycleFailureCode(error: unknown): string | undefined {
@@ -97,7 +101,12 @@ export function lifecycleFailureMessage(context: LifecycleFailure, error: unknow
     : ["save_plugins", "complete_host", "complete_plugin", "transition"].includes(context.stage)
       ? `${phase}: saving progress` : phase;
   const code = lifecycleFailureCode(error);
-  const reason = code && Object.hasOwn(connectionReasons, code) ? connectionReasons[code as keyof typeof connectionReasons]
+  const exhausted = (context.unavailablePasses ?? 0) >= MAX_UNAVAILABLE_PASSES;
+  const reason = exhausted
+    ? code === "test_environment_unavailable" ? "The test environment is still unavailable."
+      : code === "harness_probe_timed_out" ? "The execution test repeatedly timed out."
+      : "Paperclip repeatedly could not complete the execution test."
+    : code && Object.hasOwn(connectionReasons, code) ? connectionReasons[code as keyof typeof connectionReasons]
     : code && Object.hasOwn(reasons, code) ? reasons[code as keyof typeof reasons]
     : "Paperclip could not complete this step. It will retry automatically. If this continues, contact your instance administrator.";
   return `${step} failed. ${reason}${lifecycleVerificationNeedsRetry(context, error)

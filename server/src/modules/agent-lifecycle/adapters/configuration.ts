@@ -8,7 +8,7 @@ import { agents, type Db } from "@paperclipai/db";
 import { agentHasActivePrimaryOwner } from "../../../lib/primary-owner.js";
 import { agentRecordQueries, adapterConfigWithoutInstructions, AGENT_CONFIGURATION_FIELDS, jsonEqual, type AgentConfigurationPatch, type UpdateAgentOptions } from "../../../lib/agent-records.js";
 import type { ActivityPublication } from "../../../types/activity-publication.js";
-import { AgentLifecycleConflict, canConfigureAgentConnection } from "../domain/policy.js";
+import { AgentLifecycleConflict, canConfigureAgentConnection, resetVerification } from "../domain/policy.js";
 import type { LifecycleEffects } from "./effects.js";
 
 export async function detachDeletedSecretFromAgentConfig(
@@ -82,8 +82,7 @@ export async function updateAgentConfiguration(tx: Db, effects: LifecycleEffects
       responsibleUserId: options?.responsibleUserId ?? options?.recordRevision?.createdByUserId ?? current.lifecycleOperation?.responsibleUserId,
       id: randomUUID(), hostComplete: false,
       completedPluginIds: [], attempts: 0, leaseOwner: undefined, leaseUntil: undefined, leaseHolder: undefined,
-      retryAt: undefined, retryRequired: undefined, verificationFailures: undefined, failureReason: undefined,
-      waitingForSignal: undefined, recheckRequested: undefined,
+      ...resetVerification,
       // With no new hold, completed pause work resumes automatically, then verifies the new environment.
       ...(pauseForEnvironment ? { resumeState: "verifying" as const,
         pauseCause: { holds: current.lifecycleHolds, companyPauseReason: null } } : {}) },

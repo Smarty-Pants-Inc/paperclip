@@ -451,6 +451,8 @@ export function agentRecordQueries(db: Db) {
     const detail = normalizeAgentRow(hydrated, chainRows);
     const operation = row.lifecycleOperation;
     if (row.lifecycleState !== "verifying" || row.pauseReason || !row.lifecycleError || !operation?.retryAt
+      // Older workers recorded only environment outages and did not persist the code.
+      || ("failureCode" in operation && operation.failureCode !== "test_environment_unavailable")
       || !("unavailablePasses" in operation) || typeof operation.unavailablePasses !== "number" || operation.unavailablePasses <= 0) {
       return detail;
     }
