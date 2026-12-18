@@ -7,7 +7,7 @@ import type { createDeliveryWorkCoordinator } from "./delivery-work-coordinator.
 import { registerDeadlineWork } from "./deadline-work.js";
 import { DELIVERY_QUEUES } from "./delivery-work-notifications.js";
 import { recordProcessWorkClaim, releaseProcessWorkClaim } from "./process-work-claims.js";
-import { reconcilePluginJobClaims } from "./plugin-job-claims.js";
+import { readSplitJobClaims, reconcilePluginJobClaims, settleStoppedSplitJob } from "./plugin-job-claims.js";
 import { crossProcessWorkEnabled } from "./cross-process-work.js";
 import { parseCron, nextCronTick, validateCron } from "./cron.js";
 import { trackIdleWork } from "./task-admission.js";
@@ -368,6 +368,7 @@ export function createPluginJobScheduler(options: PluginJobSchedulerOptions): Pl
       inArray(pluginJobRuns.status, ["pending", "queued", "running"]),
     ));
 
+    const splitClaims = await readSplitJobClaims(db, staleRows.map(run => run.id));
     let failoverRecheckAt: number | null = null;
     const stillLiveJobIds = new Set<string>();
     let abortedRecovery = false;
@@ -380,17 +381,20 @@ export function createPluginJobScheduler(options: PluginJobSchedulerOptions): Pl
         stillLiveJobIds.add(run.jobId);
         continue;
       }
-      const ownerBootId = extractPluginJobOwnerBootId(run.logs);
+      const claim = splitClaims.get(run.id);
+      const ownerBootId = claim?.bootId ?? extractPluginJobOwnerBootId(run.logs);
       const touchedAt = run.startedAt && run.startedAt > run.createdAt
         ? run.startedAt
         : run.createdAt;
       const ageMs = Number(run.ageMs);
       let ownerDead = false;
       let recheckAt: number | null = null;
-      if (ownerBootId && ownerBootId !== localBootId) {
+      if (ownerBootId && (claim || ownerBootId !== localBootId)) {
         let proof: Awaited<ReturnType<typeof proveControllerInstance>> | "error";
         try {
-          proof = await proveControllerInstance(db, ownerBootId, touchedAt);
+          // A previous split owner has no log tag. Standalone cannot fence it using
+          // its own lease clock or infer death from the age of the job.
+          proof = await proveControllerInstance(db, ownerBootId, touchedAt, { readOnly: !!claim });
         } catch (err) {
           log.warn(
             { err, jobId: run.jobId, runId: run.id, ownerBootId },
@@ -400,7 +404,7 @@ export function createPluginJobScheduler(options: PluginJobSchedulerOptions): Pl
         }
         if (proof === "stopped" || proof === "fenced") {
           ownerDead = true;
-        } else if (proof === null || proof === "expired") {
+        } else if (!claim && (proof === null || proof === "expired")) {
           // An unrecorded or unfenced ("expired") owner is not proven dead
           // (for example when leases are disabled or a peer could not fence it).
           // Wait for the full execution + settlement window before reaping.
@@ -437,6 +441,13 @@ export function createPluginJobScheduler(options: PluginJobSchedulerOptions): Pl
           }
           if (activeJobs.has(current.jobId) || pendingSettlements.has(current.jobId)) {
             return "local_active" as const;
+          }
+          // A claim may have appeared, changed hands or settled since discovery.
+          const locked = (await readSplitJobClaims(tx, [current.id], true)).get(current.id);
+          if (locked?.id !== claim?.id || locked?.bootId !== claim?.bootId) return "lock_contended" as const;
+          if (locked) {
+            return await settleStoppedSplitJob(tx as unknown as Db, current, locked.id)
+              ? "recovered" as const : "lock_contended" as const;
           }
           await pluginJobStore(tx).completeRun(current.id, {
             status: "failed",
@@ -512,7 +523,7 @@ export function createPluginJobScheduler(options: PluginJobSchedulerOptions): Pl
       // This process's own clock only places its next wake.
       const wakeAt = (at: number) => at + hostNow - now.getTime();
       const dispatches: Promise<unknown>[] = [];
-      // Claim-owned runs are reconciled above, never by the boot-tag scanner.
+      // Only standalone scans for stranded work, including claims left by a mode change.
       next = crossProcessJobs
         ? (watchingClaims ? hostNow + tickIntervalMs : null)
         : await recoverStrandedRuns(blocked, signal);

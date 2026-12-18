@@ -111,6 +111,12 @@ in-flight work can be marked interrupted while it still runs. Drain in-flight
 work before upgrading from a release without claim ownership, or switching
 cross-process work on or off.
 
+If a scheduled plugin job still has a claim after cross-process work is
+switched off, the standalone scheduler waits for proof that the claiming
+controller stopped or was fenced. A timeout alone is not proof. After a
+confirmed stop or fence, it marks the run interrupted and skips the spent
+occurrence: the plugin may already have performed its work.
+
 With cross-process work enabled, the API can send Stop, queued-comment steer,
 answers, and approvals to the controller that owns the native run. Stop and
 steer report success only after the owner records its acknowledgement. If the

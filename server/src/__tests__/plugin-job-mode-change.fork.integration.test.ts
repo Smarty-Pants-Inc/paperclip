@@ -16,6 +16,7 @@ import { createDeliveryWorkCoordinator } from "../services/delivery-work-coordin
 import { createPluginJobScheduler } from "../services/plugin-job-scheduler.js";
 import { pluginJobStore } from "../services/plugin-job-store.js";
 import { createPluginWorkerManager } from "../services/plugin-worker-manager.js";
+import { recordProcessWorkClaim, releaseProcessWorkClaim } from "../services/process-work-claims.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 
 const support = await getEmbeddedPostgresTestSupport();
@@ -147,6 +148,25 @@ const manifest: PaperclipPluginManifestV1 = {
     expect(await runs()).toMatchObject([{ id: held.id, status: "failed", error: expect.stringContaining("Effects may have occurred") }]);
     expect(await claims(held.id)).toEqual([]);
     expect((await next())!.getTime()).toBeGreaterThan(Date.now());
+    expect(await readFile(effects, "utf8")).toBe(`${held.id}\n`);
+  }, 30_000);
+
+  it("does not overwrite a replacement taking the stopped boot's claim during recovery", async () => {
+    const held = await owner();
+    await held.stop();
+    const replacement = randomUUID();
+    const work = { pluginJobRunId: held.id };
+    await db.transaction(async tx => {
+      const connection = tx as unknown as typeof db;
+      expect(await releaseProcessWorkClaim(connection, work, held.claim.id)).toBe(true);
+      // The scanner still sees the stopped owner's claim. It must yield rather
+      // than wait for this transaction while holding the run row we need.
+      await reconcile();
+      await recordProcessWorkClaim(connection, work, replacement);
+    });
+    await reconcile();
+    expect(await claims(held.id)).toMatchObject([{ id: replacement, pid: process.pid }]);
+    expect(await runs()).toMatchObject([{ id: held.id, status: "running" }]);
     expect(await readFile(effects, "utf8")).toBe(`${held.id}\n`);
   }, 30_000);
 
