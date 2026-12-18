@@ -144,9 +144,8 @@ export async function deliveredQueuedCommentIds(tx: Pick<Db, "select">, input: {
                     and position('## Current request and continuation context' in coalesce(submitted.payload #>> '{prpEvent,payload,text}', '')) > 0)))
           or jsonb_path_exists(delivered_run.context_snapshot, '$.paperclipWake.messages[*] ? (@.id == $id)',
             jsonb_build_object('id', ${issueComments.id}::text)))))
-    or ${firstTurnDeliveredSql(companyId, issueId, input.agentId)}
+    or ${deliveredDuringTurnSql(companyId, issueId, input.agentId)}
     or ${steeredInputDeliveredSql(companyId, issueId, input.agentId)}
-    or ${historyReadDeliveredSql(companyId, issueId, input.agentId)}
     or ${replacedSwarmRequestSql(companyId)})`,
   ));
   return new Set(rows.map(row => row.id));
@@ -316,6 +315,11 @@ function arrivedAfterSql(companyId: string | SQLWrapper, startedAt: SQLWrapper) 
       -- The current revision itself is newer than the start: only a text change writes it (a save that keeps
       -- the text leaves the revision as it was).
       and ${issueComments.updatedAt} > ${startedAt}))`;
+}
+
+/** Current revision received without a steer: accepted opening input, or a history read backed by a citation. */
+export function deliveredDuringTurnSql(companyId: string, issueId: string, agentId: string) {
+  return sql`(${firstTurnDeliveredSql(companyId, issueId, agentId)} or ${historyReadDeliveredSql(companyId, issueId, agentId)})`;
 }
 
 /** The run's accepted result cited the comment as evidence. Only a person's comment that arrived while the

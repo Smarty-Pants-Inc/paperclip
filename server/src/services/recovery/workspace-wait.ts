@@ -34,7 +34,7 @@ export async function readWorkspaceWait(db: Db,
     || (holder.status === "cancelled" && (holder.errorCode === "operator_interrupted"
       || ["user", "board"].includes(String(holder.resultJson?.cancelledByActorType))));
   const owed = !stopped && (holder.parked || Boolean(holder.startedAt && await hasUnansweredInputSinceStart(db,
-    { companyId: issue.companyId, issueId: issue.id }, holder.startedAt,
+    { companyId: issue.companyId, issueId: issue.id, agentId: holder.agentId }, holder.startedAt,
     { ...holder.resultJson, queuedSteeringAcknowledgements: holder.acknowledgements })));
   return { holder, stopped, owed };
 }

@@ -7,6 +7,7 @@ import {
   statusDecisions,
   type Db,
 } from "@paperclipai/db";
+import { deliveredDuringTurnSql } from "../queued-comment-delivery.js";
 import { NATIVE_RESPONSE_WAKE_WAITING_REASON } from "./status-arbiter.js";
 
 const NATIVE_CONVERSATION_TURN_FINISHED_REASON = "conversation_turn_finished";
@@ -72,7 +73,7 @@ export async function hasCommittedNativeResponseWakeWait(
   return !await hasUnansweredInputSinceStart(db, binding, wait.runStartedAt, wait.runResult);
 }
 
-export async function hasUnansweredInputSinceStart(db: Db, binding: Pick<Binding, "companyId" | "issueId">,
+export async function hasUnansweredInputSinceStart(db: Db, binding: Pick<Binding, "companyId" | "issueId" | "agentId">,
   startedAt: Date, runResult: unknown): Promise<boolean> {
   // Seam 0240: a message this run already received (a steer it acknowledged) is not a newer, unanswered one.
   const received = Object.keys(((runResult as Record<string, unknown> | null)?.queuedSteeringAcknowledgements ?? {}) as object)
@@ -91,6 +92,7 @@ export async function hasUnansweredInputSinceStart(db: Db, binding: Pick<Binding
         isNull(issueComments.deletedAt),
         sql`${issueComments.createdAt} > ${startedAt.toISOString()}::timestamptz`,
         received.length ? notInArray(issueComments.id, received) : undefined,
+        sql`not ${deliveredDuringTurnSql(binding.companyId, binding.issueId, binding.agentId)}`,
       ),
     )
     .limit(1);
