@@ -141,8 +141,8 @@ GitHub Actions owns every managed pnpm lockfile:
   and opens one `chore/refresh-lockfile` pull request for all of them. See
   `doc/RELEASE-AUTOMATION-SETUP.md` for when the bot merges it.
 - On `fix-line`, `.github/workflows/refresh-lockfile-fix-line-ongoing.yml` does the
-  same resolution when a `package.json` or `pnpm-workspace.yaml` changes, or on a
-  manual run of `fix-line`. It holds no bot key and never merges. It opens a draft
+  same resolution when a `package.json`, `pnpm-workspace.yaml`, a file under
+  `patches/` or `.npmrc` changes, or on a manual run of `fix-line`. It holds no bot key and never merges. It opens a draft
   `chore/refresh-lockfile` pull request into `fix-line`, authored by
   `github-actions[bot]`, that changes lock content only. It never force-pushes:
   an open `fix-line` refresh pull request gets one new commit that merges
