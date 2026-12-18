@@ -13,6 +13,7 @@ import {
 import { createHeartbeatRunState } from "../heartbeat/run-state.js";
 import { applyRunnerGoalPrpEvent } from "../runner-goals.js";
 import { finalizeNativeRun } from "./native-run-finalizer.js";
+import { findNativeSessionResumeRun } from "./native-session-resume.js";
 import { PaperclipControlPlanePort } from "./paperclip-control-plane-port.js";
 
 describe("fresh native comment turn after a previous goal source", () => {
@@ -96,16 +97,23 @@ describe("fresh native comment turn after a previous goal source", () => {
       const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
       expect(run!.status).toBe("succeeded");
       if (status === "blocked") {
+        const [issue] = await db.select().from(issues).where(eq(issues.id, issueId));
+        expect(issue).toMatchObject({ status: "blocked", checkoutRunId: null });
         const [decision] = await db.select().from(statusDecisions).where(eq(statusDecisions.runId, runId));
         expect(decision).toMatchObject({ fromStatus: "blocked", toStatus: "blocked", reasonCode: "durable_dependency_blocker_bound" });
       }
       expect(run!.runnerProfileJson?.nativeTaskSessionPublication).toMatchObject({ outcome: "published" });
-      expect(await session()).toMatchObject({ goalSourceId: `${runner}:${runId}`, goalSourceCursor: 2, goalRevision: 0,
+      const pointer = await session();
+      expect(pointer).toMatchObject({ goalSourceId: `${runner}:${runId}`, goalSourceCursor: 2, goalRevision: 0,
         goalJson: null, goalDesiredState: null, lastRunId: runId, lastError: null, sessionParamsJson: { sessionId } });
       expect(await offered()).toBe("next-provider-session");
+      await expect(findNativeSessionResumeRun(db, { companyId, agentId: identity.agentId, issueId,
+        normalizedSessionId: String(pointer?.sessionParamsJson?.sessionId), beforeCreatedAt: new Date(),
+      })).resolves.toMatchObject({ id: runId });
     });
 
-  it.each(["stale runner", "reassigned", "finished", "unlocked", "prior running", "saved goal", "goal update", "done"])(
+  it.each(["stale runner", "reassigned", "finished", "unlocked", "prior running", "saved goal", "goal update",
+    "awaiting provider", "capability change", "done"])(
     "does not advance the source for %s", async kind => {
       const { companyId, issueId, identity, priorRunId, project, session } = await seed(kind === "done" ? "done" : "blocked");
       const run = eq(heartbeatRuns.id, identity.runId);
@@ -122,6 +130,8 @@ describe("fresh native comment turn after a previous goal source", () => {
         .where(eq(agentTaskSessions.taskKey, issueId));
       const before = await session();
       if (kind === "goal update") await project("session.goal.updated", 1, { goal: { objective: "New", status: "active" } });
+      else if (kind === "awaiting provider") await project("turn.completed", 2, { status: "completed", awaitingProviderTurn: true });
+      else if (kind === "capability change") await project("turn.completed", 2, { sessionGoals: { supported: true } });
       else await project("turn.completed", 2, { status: "completed" });
       expect(await session()).toEqual(before);
     });
