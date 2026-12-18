@@ -145,14 +145,14 @@ describeEmbeddedPostgres("connector access after a project move", () => {
     if (scope === "quota") {
       const [common, specific] = await db.insert(toolPolicies).values([
         { companyId, name: "Common limit", policyType: "rate_limit", selectors: { toolName },
-          config: { limit: 2, windowSeconds: 3600, keyBy: ["agent"] } },
+          config: { limit: 3, windowSeconds: 3600, keyBy: ["agent"] } },
         { companyId, name: "Connector limit", policyType: "rate_limit", selectors: { connectionId: connection.id, projectId: b!.id },
           config: { limit: 1, windowSeconds: 3600 } },
       ]).returning();
       // A real registry with no worker: stop after authorization and before external execution.
       await expect(call()).rejects.toThrow(/no worker manager/i);
       const charges = await db.select().from(toolRateLimitCounters).where(eq(toolRateLimitCounters.companyId, companyId));
-      expect.soft(charges.map(row => [row.policyId, row.remaining]).sort()).toEqual([[common!.id, 1], [specific!.id, 0]].sort());
+      expect.soft(charges.map(row => [row.policyId, row.remaining]).sort()).toEqual([[common!.id, 2], [specific!.id, 0]].sort());
       const charged = (await db.select().from(toolInvocations).where(eq(toolInvocations.companyId, companyId)))
         .find(row => row.policyDecision === "allow");
       expect.soft(charged?.policyExplanation?.consumedRateAdmissions).toHaveLength(2);

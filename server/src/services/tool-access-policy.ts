@@ -444,6 +444,11 @@ function sha256(value: unknown): string {
 const EMPTY_OBJECT_SHA256 = sha256({});
 
 type ConsumedRateAdmission = { policyId: string; versionHash: string; bucketKey?: string };
+
+function hasRateReceipt(receipts: unknown, policyId: string, versionHash: string, bucketKey: string) {
+  return Array.isArray(receipts) && receipts.some(item => isRecord(item) && item.policyId === policyId
+    && item.versionHash === versionHash && item.bucketKey === bucketKey);
+}
 function ratePolicyVersionHash(policy: typeof toolPolicies.$inferSelect): string {
   return sha256({ ...policy, createdAt: policy.createdAt.toISOString(), updatedAt: policy.updatedAt.toISOString() });
 }
@@ -2654,8 +2659,10 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
     const receiptId = options.admittedInvocationId ?? dispatched;
     const replayKey = options.recheckDispatchedRequest && input.request.sideEffecting
       ? scopedInvocationKey(input, ctx, ctx.argumentsHash).idempotencyKey : null;
+    // Both views of a legacy action share the invocation recorded under its public name, without connector IDs.
+    const nameScope = options.legacyNameDecision ? { ...ctx, applicationId: null, connectionId: null, catalogEntryId: null } : null;
     const admittedRates = receiptId
-      ? await admittedRateLimitAdmissions(ctx, { id: receiptId }, input.consumeRateLimit ? undefined : options.admittedPreviewHash, !!dispatched)
+      ? await admittedRateLimitAdmissions(nameScope ?? ctx, { id: receiptId }, input.consumeRateLimit ? undefined : options.admittedPreviewHash, !!dispatched)
       : replayKey ? await admittedRateLimitAdmissions(ctx, { key: replayKey }, undefined, true) : [];
     if (options.admittedInvocationId && input.consumeRateLimit === true && admittedRates === null) {
       return decision("deny", "deny_policy_block", "Tool invocation no longer matches this admission.", [], []);
@@ -2830,7 +2837,8 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
           return decision("deny", "deny_policy_block", policy.description ?? "Tool access is blocked by policy.", effectiveProfileIds, [policy.id], { redactionPlan: redaction.redactionPlan, policyExplanation });
         }
         if (policy.policyType === "rate_limit") {
-          if (!rateLimitRule(policy)) {
+          const rule = rateLimitRule(policy);
+          if (!rule) {
             return decision(
               "deny",
               "deny_policy_block",
@@ -2841,17 +2849,17 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
             );
           }
           const versionHash = ratePolicyVersionHash(policy);
-          // A legacy call is one operation seen through two selectors. Keep the original name-side
-          // bucket for a rule that already charged it; spend only additional connector rules here.
-          const nameRates = options.legacyNameDecision?.policyExplanation?.consumedRateAdmissions;
-          if (Array.isArray(nameRates) && nameRates.some(item => isRecord(item)
-            && item.policyId === policy.id && item.versionHash === versionHash)) continue;
-          const bucketKey = `${policy.id}:${rateBucket(rateLimitRule(policy)!, ctx)}`;
-          if (admittedRates?.some(admission => admission.policyId === policy.id && admission.versionHash === versionHash
-            && admission.bucketKey === bucketKey)) continue;
+          // Retain the original bucket for overlapping name rules. Different issuer/target buckets still pay separately.
+          if (nameScope) {
+            const nameKey = `${policy.id}:${rateBucket(rule, nameScope)}`;
+            const first = options.legacyNameDecision?.policyExplanation;
+            if ([first?.consumedRateAdmissions, first?.delegatedCallerConsumedRateAdmissions, admittedRates]
+              .some(receipts => hasRateReceipt(receipts, policy.id, versionHash, nameKey))) continue;
+          }
+          const bucketKey = `${policy.id}:${rateBucket(rule, ctx)}`;
+          if (hasRateReceipt(admittedRates, policy.id, versionHash, bucketKey)) continue;
           const shared = options.sharedRateDecision?.policyExplanation?.consumedRateAdmissions;
-          if (input.consumeRateLimit === true && Array.isArray(shared) && shared.some(item => isRecord(item)
-            && item.policyId === policy.id && item.versionHash === versionHash && item.bucketKey === bucketKey)) {
+          if (input.consumeRateLimit === true && hasRateReceipt(shared, policy.id, versionHash, bucketKey)) {
             consumedRateAdmissions.push({ policyId: policy.id, versionHash, bucketKey });
             continue;
           }
