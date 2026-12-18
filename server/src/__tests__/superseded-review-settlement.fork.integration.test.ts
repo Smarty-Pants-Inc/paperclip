@@ -316,4 +316,30 @@ describe.skipIf(!support.supported)("a superseded review's settlement, through t
       .toEqual({ evidence: settled.evidence, ownerType: settled.ownerType, updatedAt: settled.updatedAt.toISOString(),
         recovering: false, runMarked: true });
   }, 90_000);
+
+  // The replacement is gone by the settlement (its wake was refused or ended): lifting the block would leave the task with
+  // nothing to run it, since the stopped review is never continued by itself. The block stays, naming the message route, and
+  // the settlement says a message continues the task.
+  it("with no replacement waiting, the block stays with the message route, and nothing runs by itself", async () => {
+    const f = await seed("superseded_review", { retired: true });
+    await sweep();
+    const queued = await runsAndCheckouts(f);
+    const after = await task(f);
+    const settled = await hold(f);
+    expect({ settled: settled.evidence.supersededReviewSettlement !== undefined, task: after.status, route: after.unblockDescriptor,
+      started: queued.length, says: settled.nextAction })
+      .toEqual({ settled: true, task: "blocked", route: { owner: "board", action: expect.stringMatching(/send a message/i) }, started: 0,
+        says: expect.stringContaining("a message continues it") });
+  }, 90_000);
+
+  // Control: with the replacement waiting (the live shape), the block is lifted and only the replacement runs.
+  it("with the replacement waiting, the block is lifted and only the replacement runs", async () => {
+    const f = await seed("superseded_review", { retired: true });
+    await replacementWaiting(f);
+    await sweep();
+    const queued = await runsAndCheckouts(f);
+    expect({ settled: (await hold(f)).evidence.supersededReviewSettlement !== undefined, route: (await task(f)).unblockDescriptor,
+      started: queued.map(run => run.contextSnapshot?.wakeReason) })
+      .toEqual({ settled: true, route: null, started: ["issue_assigned"] });
+  }, 90_000);
 });

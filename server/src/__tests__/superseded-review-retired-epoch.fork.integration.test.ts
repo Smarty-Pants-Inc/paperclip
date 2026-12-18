@@ -130,6 +130,16 @@ describe.skipIf(!support.supported)("a server-superseded review's workspace hold
   const recover = (f: Awaited<ReturnType<typeof seed>>) => recoverRetainedWorkspace({ db,
     environmentRuntime: environmentRuntimeService(db, { drivers: [] }), companyId: f.companyId, issueId: f.issueId, runId: f.runId, actionId: f.actionId });
 
+  // The replacement review the server's Stop queued, saved behind the hold (its execution wait names it): the live shape, since
+  // the server supersedes a review only for a newer one.
+  const replacementWaiting = async (f: Awaited<ReturnType<typeof seed>>) => {
+    const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId));
+    await db.insert(agentWakeupRequests).values({ companyId: f.companyId, agentId: run!.agentId, source: "assignment",
+      triggerDetail: "system", reason: "issue_execution_deferred", status: "deferred_issue_execution", requestedByActorType: "system",
+      payload: { issueId: f.issueId, executionWait: { reason: "execution_recovery", recoveryActionId: f.actionId },
+        _paperclipWakeContext: { issueId: f.issueId, wakeReason: "issue_assigned" } } });
+  };
+
   // The runs that start by themselves after the settle: the wake passes and the assigned-work sweep, as the scheduler runs them.
   const runsAfter = async (f: Awaited<ReturnType<typeof seed>>) => {
     closeProcessRunAdmission();
@@ -151,8 +161,9 @@ describe.skipIf(!support.supported)("a server-superseded review's workspace hold
   };
   const inbox = (f: Awaited<ReturnType<typeof seed>>) => inboxItemsAbout(db, { companyId: f.companyId, issueId: f.issueId, userId: PERSON });
 
-  it("settles by the system before any attempt: no board hold or block, nothing in the Inbox, nothing runs by itself", async () => {
+  it("settles by the system before any attempt: no board hold or block, nothing in the Inbox, and only the replacement runs", async () => {
     const f = await seed("superseded_review", { retired: true });
+    await replacementWaiting(f);
     await recover(f);
     const [hold] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, f.actionId));
     expect({ status: hold!.status, outcome: hold!.outcome, note: hold!.resolutionNote, delivery: hold!.evidence.continuationDelivery,
@@ -160,6 +171,17 @@ describe.skipIf(!support.supported)("a server-superseded review's workspace hold
       .toEqual({ status: "resolved", outcome: "cancelled", note: "superseded_review_nothing_to_recover", delivery: "not_requested", attempts: 0 });
     expect(await boardFacing(f)).toEqual({ holdOwner: "system", taskStatus: "todo", route: null });
     expect(await inbox(f), "nothing in the person's Inbox").toEqual([]);
+    expect((await runsAfter(f)).map(row => row.contextSnapshot?.wakeReason), "only the replacement runs").toEqual(["issue_assigned"]);
+  }, 60_000);
+
+  // The replacement is gone by the settlement (its wake was refused or ended). Lifting the block would leave the task with
+  // nothing to run it (the stopped review is never continued by itself): the block stays, naming the message route.
+  it("with no replacement waiting, the block stays with the message route, and nothing runs by itself", async () => {
+    const f = await seed("superseded_review", { retired: true });
+    await recover(f);
+    const [task] = await db.select().from(issues).where(eq(issues.id, f.issueId));
+    expect({ status: task!.status, route: task!.unblockDescriptor }, "a named wait, not a task with nothing to run it")
+      .toEqual({ status: "blocked", route: { owner: "board", action: expect.stringMatching(/send a message/i) } });
     expect(await runsAfter(f), "nothing runs by itself").toEqual([]);
   }, 60_000);
 
@@ -182,6 +204,7 @@ describe.skipIf(!support.supported)("a server-superseded review's workspace hold
   // The same settlement, read again by later recovery passes: it stays the system's, with no attempt and no board block.
   it("a settled superseded review stays settled across later recovery passes", async () => {
     const f = await seed("superseded_review", { retired: true });
+    await replacementWaiting(f);
     await recover(f);
     await recover(f);
     await recover(f);
@@ -196,6 +219,7 @@ describe.skipIf(!support.supported)("a server-superseded review's workspace hold
   // A first review's workspace has its 'initial' seed save; that is not the review saving its work.
   it("a superseded review whose only save is its workspace's initial seed still settles with nothing to recover", async () => {
     const f = await seed("superseded_review", { retired: true, savedByRun: "initial" });
+    await replacementWaiting(f);
     await recover(f);
     const [hold] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, f.actionId));
     expect({ status: hold!.status, outcome: hold!.outcome, note: hold!.resolutionNote })
@@ -230,6 +254,7 @@ describe.skipIf(!support.supported)("a server-superseded review's workspace hold
 
   it("never-OK: a Pi Stop still settling defers the settlement: nothing changes until the press settles", async () => {
     const f = await seed("superseded_review", { retired: true, personStop: "pending" });
+    await replacementWaiting(f);
     const [before] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, f.actionId));
     await recover(f);
     const [during] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, f.actionId));
