@@ -1,5 +1,6 @@
 import { and, eq, inArray, isNull, or, sql } from "drizzle-orm";
-import { heartbeatRuns, issueComments, issues, nativeRunFinalizations, type Db } from "@paperclipai/db";
+import { heartbeatRuns, issueAttachments, issueComments, issues, nativeRunFinalizations, type Db } from "@paperclipai/db";
+import { providerInputRedactor } from "./provider-input-redaction.js";
 import { readFirstTurnQueuedInputReceipt } from "./native-runtime/first-turn-queued-input.js";
 import { currentControllerBootId } from "./controller-process-identity.js";
 import { reconcileSteeredIdentity, storedSteeringAcknowledgement, type RunIdentityContext } from "./run-identity.js";
@@ -199,6 +200,27 @@ export async function steeredOpeningNote(executor: Pick<Db, "select">, input: {
   return `\n\n[Paperclip note, not from the person: this turn was opened by ${many ? `${earlier.length} earlier messages` : "an earlier message"} you have not replied to yet. Answer ${many ? "them" : "it"} too, in the same reply, together with the message above.]`;
 }
 
+/** Steering is text only. Keep the wake for the normal file handoff, or if either registry cannot be read. */
+async function steerableCopy(executor: Pick<Db, "select">, input: {
+  companyId: string; runId: string; messageId: string; message: string;
+}): Promise<string> {
+  try {
+    const [file] = await executor.select({ id: issueAttachments.id }).from(issueAttachments).where(and(
+      eq(issueAttachments.companyId, input.companyId), eq(issueAttachments.issueCommentId, input.messageId),
+    )).limit(1);
+    if (file) {
+      throw new NativeSessionSteeringError("steering_unsupported", "A message with files is sent with the next turn, not into this one.");
+    }
+    // Use the caller's transaction for every read, including the issue and live run registries.
+    const mask = await providerInputRedactor(executor as Db, { companyId: input.companyId, runId: input.runId });
+    return mask(input.message);
+  } catch (error) {
+    if (error instanceof NativeSessionSteeringError) throw error;
+    throw new NativeSessionSteeringError("steering_temporarily_unavailable",
+      "Your message stays queued for this turn's next chance or the next turn.");
+  }
+}
+
 export async function deliverSteeredMessage(db: Db, input: {
   executor?: Pick<Db, "select">;
   companyId: string;
@@ -217,8 +239,9 @@ export async function deliverSteeredMessage(db: Db, input: {
   if (existing) return existing;
 
   // Only the delivered copy changes. The stored comment, digests and receipts keep the person's words.
+  const copy = await steerableCopy(input.executor ?? db, input);
   const note = await steeredOpeningNote(input.executor ?? db, input).catch(() => null);
-  const message = note ? input.message + note : input.message;
+  const message = note ? copy + note : copy;
 
   const onAcknowledged = input.onAcknowledged ?? (input.identity ? () => reconcileSteeredIdentity(db, input.identity!) : undefined);
   try {

@@ -15,6 +15,7 @@ import { createQueuedCommentIssueLockWriter, reorderChatDispatchGroup } from "./
 import { isChatDispatchRevision } from "./adapters/chat-dispatch-group.js";
 import { closeConversationResetHold, createBoardQueuedCommentSteering, lockBoardQueuedComments, readBoardQueuedComments } from "./adapters/queued-comment-board-postgres.js";
 import { logger } from "../../middleware/logger.js";
+import { releaseUncoveredSteeredWakes } from "../../services/steered-wake-release.js";
 import type { QueuedCommentQueuePostgresAdapterDeps } from "./adapters/queued-comment-postgres.js";
 import { createFreshIssueRunAdmission } from "./application/fresh-issue-run.js";
 import { createWakeRecoveryAdmission } from "./application/recovery-admission.js";
@@ -116,6 +117,7 @@ export function createWakeQueue(db: Db, deps: WakeQueueDeps) {
   });
   const withIssueAdmission = createPostgresIssueWakeAdmission(db);
   const preflight = createIssueWakePreflight(createIssueWakePreflightReader(db));
+  const releaseIssue = createReleaseIssueExecution({ issueLock, recovery: deps.recovery });
 
   return {
     async preflightIssueWake(input: Parameters<typeof preflight>[0]) {
@@ -125,7 +127,12 @@ export function createWakeQueue(db: Db, deps: WakeQueueDeps) {
       }
       return outcome;
     },
-    releaseIssueExecution: createReleaseIssueExecution({ issueLock, recovery: deps.recovery }),
+    releaseIssueExecution: async (input: Parameters<ReturnType<typeof createReleaseIssueExecution>>[0]) => {
+      // A run that ends owes its acknowledged steered messages a reply: any that no reply covers get their cancelled wake back before the drain promotes the next one.
+      try { await releaseUncoveredSteeredWakes(db, { companyId: input.companyId, runId: input.runId, now: input.now }); }
+      catch (error) { logger.warn({ error, runId: input.runId }, "could not release uncovered steered wakes"); }
+      return releaseIssue(input);
+    },
     async admitIssueWake(
       { companyId, issueId, durableChatRequest }: IssueAdmissionTarget,
       // Specialized heartbeat gates and continuation writes still use this locked transaction.
