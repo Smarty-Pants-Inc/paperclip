@@ -646,7 +646,7 @@ export function assetRoutes(db: Db, storage: StorageService) {
     }
 
     await streamStoredContent(res,
-      signal => storage.getObject(asset.companyId, asset.objectKey, { range, signal }),
+      () => storage.getObject(asset.companyId, asset.objectKey, range ? { range } : undefined),
       object => applyAssetContentHeaders(res, asset, {
         responseContentType: asset.contentType || object.contentType || "application/octet-stream",
         contentLength: range ? range.end - range.start + 1 : asset.byteSize || object.contentLength || 0,

@@ -42,7 +42,7 @@ async function storage(root: string): Promise<StorageProvider> {
 describe("leaving a download must release the shared object store", () => {
   let database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
   let root: string, server: http.Server, url: string, asset: string, attachment: string, png: Buffer;
-  let onOpen: ((signal?: AbortSignal) => Promise<void>) | undefined;
+  let onOpen: (() => Promise<void>) | undefined;
   let onBody: ((stream: Readable) => void) | undefined;
   beforeAll(async () => {
     database = await startEmbeddedPostgresTestDatabase("content-leave-");
@@ -53,7 +53,7 @@ describe("leaving a download must release the shared object store", () => {
     root = await mkdtemp(join(tmpdir(), "content-leave-"));
     const real = await storage(root);
     const service = createStorageService({ ...real, async getObject(input) {
-      if (onOpen) await onOpen(input.signal);
+      if (onOpen) await onOpen();
       const result = await real.getObject(input);
       onBody?.(result.stream);
       return result;
@@ -81,25 +81,26 @@ describe("leaving a download must release the shared object store", () => {
     if (root) await rm(root, { recursive: true, force: true });
   });
 
-  it.each(["asset", "attachment range"])("cancels an opening %s when the response has already closed", async kind => {
+  it.each(["asset", "attachment range"])("destroys a late %s without reading it when the response has already closed", async kind => {
     const closed = Promise.withResolvers<void>();
-    const opening = Promise.withResolvers<AbortSignal | undefined>();
+    const opening = Promise.withResolvers<void>();
     server.once("request", (_req, res) => res.once("close", closed.resolve));
     const lateBody = Promise.withResolvers<Readable>();
     onBody = lateBody.resolve;
-    onOpen = async signal => { opening.resolve(signal); await closed.promise; };
+    onOpen = async () => { opening.resolve(); await closed.promise; };
     const client = http.get(url + (kind === "asset" ? `${asset}?size=64` : attachment), {
       headers: kind === "asset" ? {} : { Range: "bytes=0-262143" },
     });
     client.on("error", () => {});
+    let body: Readable | undefined;
     try {
-      const signal = await opening.promise;
+      await opening.promise;
       client.destroy();
       await closed.promise;
-      // On the broken path this read still opens. Free it before the pool test.
-      if (!signal?.aborted) (await lateBody.promise).destroy();
-      expect(signal?.aborted).toBe(true);
-    } finally { onOpen = undefined; onBody = undefined; client.destroy(); }
+      body = await lateBody.promise;
+      await vi.waitFor(() => expect(body?.destroyed).toBe(true), { timeout: 3000 });
+      expect(body.readableDidRead).toBe(false);
+    } finally { onOpen = undefined; onBody = undefined; client.destroy(); body?.destroy(); }
   });
 
   it("destroys an attachment body when the client resets after its first bytes", async () => {
@@ -130,6 +131,25 @@ describe("leaving a download must release the shared object store", () => {
         expect(response.body.code).toBe("storage_unavailable");
       }
     } finally { onBody = undefined; }
+  });
+
+  it("reads just the requested 4097 bytes of a large asset", async () => {
+    const outbound = channel("http.client.request.start");
+    const ranges: unknown[] = [];
+    const observe = (message: unknown) => {
+      const req = (message as { request: http.ClientRequest }).request;
+      if (endpoint && req.method === "GET" && req.getHeader("host") === new URL(endpoint).host) {
+        ranges.push(req.getHeader("range"));
+      }
+    };
+    outbound.subscribe(observe);
+    try {
+      const slice = await request(url).get(asset).set("Range", "bytes=8192-12288").expect(206);
+      expect(slice.headers["content-range"]).toBe(`bytes 8192-12288/${png.length}`);
+      expect(slice.headers["content-length"]).toBe("4097");
+      expect(Buffer.from(slice.body).equals(png.subarray(8192, 12289))).toBe(true);
+      if (endpoint) expect(ranges).toEqual(["bytes=8192-12288"]);
+    } finally { outbound.unsubscribe(observe); }
   });
 
   it("still serves full and ranged originals and a real thumbnail", async () => {

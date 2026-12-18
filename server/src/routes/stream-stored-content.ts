@@ -6,7 +6,7 @@ import type { GetObjectResult } from "../storage/types.js";
  * `close` can mean its input is complete, not that the client has left. */
 export async function streamStoredContent(
   res: Response,
-  open: (signal: AbortSignal) => Promise<GetObjectResult>,
+  open: () => Promise<GetObjectResult>,
   setHeaders: (object: GetObjectResult) => void,
 ) {
   if (res.destroyed || res.writableEnded) return;
@@ -20,10 +20,11 @@ export async function streamStoredContent(
   };
   res.once("close", onClose);
   try {
-    const object = await open(signal);
+    const object = await open();
     body = object.stream;
     if (signal.aborted || res.destroyed || res.writableEnded) {
-      // The late stream may still emit its AbortError after we let go.
+      // The client left during open. Finally destroys the unread body;
+      // a late source error has no response left to report it to.
       body.once("error", () => {});
       return;
     }

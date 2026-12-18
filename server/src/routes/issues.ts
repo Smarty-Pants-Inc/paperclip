@@ -23907,10 +23907,13 @@ export function issueRoutes(
       return;
     }
 
-    await streamStoredContent(res, signal => storage.getObject(attachment.companyId, attachment.objectKey, {
-      signal,
-      range: range.kind === "range" ? { start: range.start, end: range.end } : undefined,
-    }), object => {
+    await streamStoredContent(res, () => storage.getObject(
+      attachment.companyId,
+      attachment.objectKey,
+      range.kind === "range"
+        ? { range: { start: range.start, end: range.end } }
+        : undefined,
+    ), object => {
       const responseContentType = resolveAttachmentResponseContentType({
         storedContentType: attachment.contentType,
         objectContentType: object.contentType,
