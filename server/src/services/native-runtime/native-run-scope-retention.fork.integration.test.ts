@@ -44,3 +44,25 @@ describe("what a finished run keeps alive", () => {
     }
   }, 60_000);
 });
+
+describe("handles that outlive the run that creates them", () => {
+  it("keeps nothing of the run's scope alive for a timer created outside it", async () => {
+    const { outsideRunScope } = await import("../outside-run-scope.js");
+    let held: WeakRef<object> | undefined;
+    let timer: NodeJS.Timeout | undefined;
+    await nativeRunnerRegistrationTrace.run(((): { runId: string; trace: never } => {
+      const scope = { journal: new Array(50_000).fill("committed event") };
+      held = new WeakRef(scope);
+      return { runId: "run", trace: scope as never };
+    })(), async () => {
+      timer = outsideRunScope(() => setTimeout(() => undefined, 600_000));
+      timer.unref();
+    });
+    try {
+      await collect();
+      expect(held!.deref()).toBeUndefined();
+    } finally {
+      clearTimeout(timer);
+    }
+  }, 60_000);
+});
