@@ -98,7 +98,7 @@ describe.skipIf(!support.supported)("runtime selection authorizes a changed stan
     return run!;
   }
 
-  async function select(f: Awaited<ReturnType<typeof fixture>>, run: { nativeSessionId: string | null }, taskResumeSessionId: string, replayed: boolean) {
+  async function select(f: Awaited<ReturnType<typeof fixture>>, run: { nativeSessionId: string | null }, taskResumeSessionId: string | null, replayed: boolean) {
     const [next] = await db.insert(heartbeatRuns).values({ companyId: f.agent.companyId, agentId: f.agent.id, issueId: f.issue.id, scopeKind: "issue",
       status: "running", nativeSessionId: run.nativeSessionId, createdAt: new Date(Date.now() + 10_000) }).returning();
     f.input.run = next!;
@@ -140,5 +140,18 @@ describe.skipIf(!support.supported)("runtime selection authorizes a changed stan
     if (!selected.selected || !selected.nativeExecution) throw new Error("Expected selection");
     expect(selected.allowPiConnectionGuidanceChange).toBeUndefined();
     expect(selected.nativeExecution.session.normalizedSessionId).not.toBe(sessionId); // the guidance differs and nothing authorizes it
+  });
+
+  // Session preparation names no session to resume when the saved session belongs to another AI credential identity (the managed account
+  // changed): the guidance change then has nothing to carry, whatever the saved session's text.
+  it("never authorizes it, and never resumes the saved session, when preparation names no session to resume (another AI credential identity)", async () => {
+    const f = await fixture();
+    const sessionId = randomUUID();
+    await savedRun(f, sessionId, G1, new Date(Date.now() - 60_000));
+    const selected = await select(f, { nativeSessionId: null }, null, true);
+    if (!selected.selected || !selected.nativeExecution) throw new Error("Expected selection");
+    expect(selected.allowPiConnectionGuidanceChange).toBeUndefined();
+    expect(selected.nativeExecution.session.normalizedSessionId).not.toBe(sessionId);
+    expect(JSON.stringify(f.input.task.context)).not.toContain("Use the gamma checklist.");
   });
 });
