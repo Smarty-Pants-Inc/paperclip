@@ -22,6 +22,7 @@ import { githubRecoveryReceipts } from "./chat-channels/github/recovery-receipts
 import { readTaskRetryIntent } from "./task-retry.js";
 import { isContextCompactionRun } from "./context-compaction.js";
 import { readByEarlierTurnCommentIds } from "./queued-comment-delivery.js";
+import { FIRST_TURN_QUEUED_INPUT_KEY, readFirstTurnQueuedInputReceipt } from "./native-runtime/first-turn-queued-input.js";
 import type { NativeContinuationReadState } from "./native-runtime/native-turn-budget.js";
 import { continuationResultIdentityKeys } from "./execution-continuation-identity.js";
 export { continuationResultIdentityKeys } from "./execution-continuation-identity.js";
@@ -594,6 +595,9 @@ export async function buildExecutionContinuation(input: {
   // A session control run proved by an event or its coverage delivered nothing: the walk-back below finds the last task
   // run instead. Under the read-state witness its carried-forward revisions (above) are what it delivered.
   let readEnvelope = sameGeneration && accepted && (taskOpening || readStateWitness) ? priorEnvelope : null;
+  // The run whose accepted turn delivered `readEnvelope`, with its context (its first-turn receipt).
+  let readRun: { id: string; context: unknown } | null = readEnvelope && taskOpening && input.previousContextRunId
+    ? { id: input.previousContextRunId, context: previousRun?.context } : null;
   let foundByReceipt = false;
   if (!readEnvelope && previousRun && input.nativeSessionId && input.nativeProviderSessionId
     && (!savingSessionId || savingSessionId === input.nativeSessionId)) {
@@ -607,6 +611,7 @@ export async function buildExecutionContinuation(input: {
     // later replacement, else the provider sealed into its cut coverage.
     // Never look beyond the predecessor.
     const [lastAccepted] = await db.select({ id: heartbeatRuns.id, envelope: sql<Record<string, unknown>>`${heartbeatRuns.contextSnapshot}->'executionContinuation'`,
+      firstTurnQueuedInput: sql<unknown>`${heartbeatRuns.contextSnapshot}->'firstTurnQueuedInput'`,
       profile: heartbeatRuns.runnerProfileJson,
       eventOrCoverage: sql<boolean>`coalesce((select generation.payload->'prpEvent'->'payload'->>'providerSessionId'
           from ${heartbeatRunEvents} generation
@@ -645,6 +650,7 @@ export async function buildExecutionContinuation(input: {
             then ${heartbeatRuns.contextSnapshot}->'nativeContinuationReadState'->>'providerSessionId' end) = ${input.nativeProviderSessionId}`,
       )).orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1);
     readEnvelope = lastAccepted ? object(lastAccepted.envelope) : null;
+    readRun = lastAccepted ? { id: lastAccepted.id, context: { [FIRST_TURN_QUEUED_INPUT_KEY]: lastAccepted.firstTurnQueuedInput } } : null;
     // The run found delivered what its own receipt proves, as on the direct path: under its read state always, under an
     // event or its coverage when it recorded one.
     const foundProfile = object(lastAccepted?.profile);
@@ -665,6 +671,14 @@ export async function buildExecutionContinuation(input: {
     }
   }
   const readMessages = readEnvelope && Array.isArray(readEnvelope.messages) ? readEnvelope.messages.map(object) : null;
+  // Messages that arrived while that run was starting joined its first turn, appended after the opening it carried
+  // (first-turn-queued-input.ts): its accepted turn delivered them at the revision its receipt sealed. A later edit
+  // is still owed. Same evidence as firstTurnDeliveredSql (queued-comment-delivery.ts).
+  const firstTurnReceipt = readRun ? readFirstTurnQueuedInputReceipt({ id: readRun.id, contextSnapshot: readRun.context }) : null;
+  const firstTurnSealedAt = firstTurnReceipt ? Date.parse(firstTurnReceipt.claimedAt) : Number.NaN;
+  const joinedFirstTurn = (message: ExecutionContinuationEnvelope["messages"][number]) => !!firstTurnReceipt
+    && Number.isFinite(firstTurnSealedAt) && firstTurnReceipt.commentIds.includes(message.id)
+    && Date.parse(message.updatedAt) <= firstTurnSealedAt;
   const deliveredById = new Map(readMessages?.map(prior => [prior.id, prior]) ?? []);
   const readCoverage = object(readEnvelope?.coverage);
   const readOmitted = readEnvelope === priorEnvelope ? omitted
@@ -672,6 +686,7 @@ export async function buildExecutionContinuation(input: {
       && Array.isArray(readCoverage.omitted) ? readCoverage.omitted.map(object) : [];
   const acceptedSnapshotRevision = (message: ExecutionContinuationEnvelope["messages"][number]) => {
     if (!readMessages) return false;
+    if (joinedFirstTurn(message)) return true;
     if ((receiptWitness && readEnvelope === priorEnvelope) || foundByReceipt) return provenWhole.get(message.id) === message.updatedAt;
     const prior = deliveredById.get(message.id);
     return readOmitted.some(prior => prior.id === message.id && prior.updatedAt === message.updatedAt)
