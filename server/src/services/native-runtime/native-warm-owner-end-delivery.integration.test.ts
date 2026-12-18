@@ -264,6 +264,26 @@ suite("a run whose wait on a warm owner ends at the bound", () => {
     await expectSavedSource(f);
   }, 90_000);
 
+  it.each(["another provider", "another generation"])("re-arms rather than dropping an opening from %s", async reason => {
+    const f = await waiterWithMessages("refusal", { otherRunHoldsLock: true });
+    if (reason === "another provider") {
+      await db.update(agents).set({ adapterConfig: { provider: "codex" } }).where(and(eq(agents.companyId, companyId), eq(agents.id, agentId)));
+    } else {
+      await db.update(issues).set({ conversationSessionGeneration: 1 }).where(and(eq(issues.companyId, companyId), eq(issues.id, f.issueId)));
+    }
+    const before = Date.now();
+    try {
+      await recoverPerRun(f.heartbeat);
+      expect((await dumpState(f)).run.status).toBe("running");
+      const [co] = await db.select().from(nativeRunFinalizations).where(and(eq(nativeRunFinalizations.companyId, companyId),
+        eq(nativeRunFinalizations.runId, f.runId)));
+      expect(co.nextAttemptAt!.getTime()).toBeGreaterThanOrEqual(before + 25_000);
+      expect((await waitingInput(f.issueId)).some(wake => wake.payload?.preDispatchInputOnly)).toBe(false);
+    } finally {
+      await db.update(agents).set({ adapterConfig: { provider: "pi_rpc" } }).where(and(eq(agents.companyId, companyId), eq(agents.id, agentId)));
+    }
+  });
+
   it("keeps the reusable warm sandbox under stop-only cleanup if its plugin is unavailable", async () => {
     const f = await waiterWithMessages("refusal");
     const provider = "test-unavailable", pluginId = randomUUID(), providerLeaseId = randomUUID();
