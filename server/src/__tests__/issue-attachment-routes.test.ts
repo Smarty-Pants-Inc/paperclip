@@ -708,7 +708,7 @@ describe("issue attachment routes", () => {
     expect(storage.getObject).toHaveBeenCalledWith(
       "company-1",
       "issues/issue-1/clip.mp4",
-      { range: { start: 1, end: 3 } },
+      { range: { start: 1, end: 3 }, signal: expect.any(AbortSignal) },
     );
   });
 
