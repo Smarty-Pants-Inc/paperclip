@@ -804,7 +804,8 @@ export async function workspaceArchive(input: {
         .sort((a, b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0);
       // Reuse exact normalized files, not ancestry, object names, or the source's remote-tracking refs.
       // Keep the directory entries in the archive. The verified base bodies are appended in this order on restore.
-      const objects = all.filter(entry => entry.type === "file" && entry.path.includes("/.git/objects/"));
+      const objectRoot = /^(?:(.+)\/)?\.git\/objects\//;
+      const objects = all.filter(entry => entry.type === "file" && objectRoot.test(entry.path));
       const objectBytes = objects.reduce((sum, entry) => sum + entry.size!, 0);
       let gitObjects: GitObjectTiming = { outcome: "renewed", reason: "initial", referencedBytes: 0, carriedBytes: objectBytes };
       const omitted = new Map<string, GitObjectFile>();
@@ -813,7 +814,7 @@ export async function workspaceArchive(input: {
         let referenced = 0, carried = 0, baseBytes = 0;
         for (const file of plan.files) baseBytes += file.size;
         for (const entry of objects) {
-          const directory = entry.path.slice(0, entry.path.indexOf("/.git/objects/"));
+          const directory = objectRoot.exec(entry.path)![1] ?? "";
           if (!reusable.has(directory)) continue;
           const prior = base.get(entry.path);
           if (prior && prior.size === entry.size && !originals.has(entry.path)

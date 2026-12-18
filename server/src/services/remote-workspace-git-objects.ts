@@ -12,7 +12,7 @@ import { getWorkspaceSnapshot, loadWorkspaceSnapshotArchive, openWorkspaceSnapsh
 
 // One hop, within the same workspace. The store's authenticated manifest, never a ref in the sandbox,
 // tells us which bytes are available. Only immutable Git object paths can be borrowed, never a working file.
-const objectPath = /^(.+)\/\.git\/objects\/(?:[a-f0-9]{2}\/[a-f0-9]{38}(?:[a-f0-9]{24})?|pack\/pack-[a-f0-9]{40}(?:[a-f0-9]{24})?\.(?:pack|idx|rev|bitmap|promisor))$/;
+const objectPath = /^(?:(.+)\/)?\.git\/objects\/(?:[a-f0-9]{2}\/[a-f0-9]{38}(?:[a-f0-9]{24})?|pack\/pack-[a-f0-9]{40}(?:[a-f0-9]{24})?\.(?:pack|idx|rev|bitmap|promisor))$/;
 const invalid = () => new Error("remote_workspace_snapshot_git_base_invalid");
 type Snapshot = typeof snapshots.$inferSelect;
 type Scope = { companyId: string; workspaceId: string; snapshotId: string };
@@ -76,7 +76,7 @@ export async function planWorkspaceGitObjects(db: Db, storage: StorageService, s
     const roots = new Set(repositories.map(repo => repo.relativePath));
     const plan = { snapshotId: base.id, manifestDigest: ref.manifestDigest, repositories,
       parentBytes: base.id === snapshot.parentSnapshotId ? plaintextBytes : undefined,
-      files: [...files.values()].map(row => row.file).filter(file => roots.has(objectPath.exec(file.path)![1]!)) };
+      files: [...files.values()].map(row => row.file).filter(file => roots.has(objectPath.exec(file.path)![1] ?? "")) };
     if (!plan.files.length) return { reason: "unsupported" };
     return { plan };
   } catch { return { reason: "unavailable" }; }

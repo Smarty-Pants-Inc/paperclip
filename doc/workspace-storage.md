@@ -517,8 +517,10 @@ A changed save can borrow unchanged Git object files from **one full snapshot
 of the same company and workspace**. This is not a fetch from the Git remote.
 Capture still normalizes and verifies Git locally. For a registered, writable
 network checkout it compares the normalized object path, byte length and
-SHA-256 against the verified full snapshot. The PCWS1 container's v2 manifest
-lists borrowed bodies under `gitObjectBase` and carries the rest, including the
+SHA-256 against the verified full snapshot. This includes the root checkout
+when its origin matches the Git source's `repoUrl`, as well as named repositories.
+The PCWS1 container's v2 manifest lists borrowed bodies under `gitObjectBase`
+and carries the rest, including the
 working tree, index, refs, new objects and local commits. Staged changes,
 linked worktrees, in-progress operations, shallow repositories and submodules
 keep their normal full Git storage. Existing self-contained v1 saves still read

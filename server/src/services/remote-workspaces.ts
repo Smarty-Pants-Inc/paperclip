@@ -980,6 +980,10 @@ export async function saveRemoteWorkspace(input: {
     const repositories = [...new Map([...registered, ...(expected.source.repositories ?? []), ...(input.repositories ?? [])]
       .map(repo => [repo.id, repo])).values()].filter(repo => !repo.readOnly && bloblessCloneSource(repo.repoUrl))
       .map(({ relativePath, repoUrl }) => ({ relativePath, originDigest: createHash("sha256").update(repoUrl).digest("hex") }));
+    // The archive walk names the workspace root "". Only a Git source registers it, never a discovered .git.
+    if (expected.source.kind === "git" && bloblessCloneSource(expected.source.repoUrl)) {
+      repositories.push({ relativePath: "", originDigest: createHash("sha256").update(expected.source.repoUrl).digest("hex") });
+    }
     const { plan, reason } = await planWorkspaceGitObjects(input.db, storage, snapshot, existingUpload || seed ? [] : repositories);
     const reusable = readSaveWork(operation.metadata)?.unknown === false && reason !== "age" && reason !== "unavailable";
     const findUnchanged = async (receipt: { manifestDigest: string; sha256: string; byteSize: number }) => {
