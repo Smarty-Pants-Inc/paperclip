@@ -19,7 +19,8 @@ import { buildNativeCompletionContract } from "./completion-contracts.js";
 import { buildNativeExecutionInput } from "./native-execution-input.js";
 import { loadNativeRunnerCheckpoint, restoreNativeRunnerCheckpoint } from "./native-runner-checkpoint.js";
 import { closeWarmNativeSessionsForEnvironment, executePaperclipNativeSession, handOverIdleWarmNativeSessions,
-  idleWarmNativeSessionOwners, readNativeSessionIdleWork, scopedRunnerdStateRoot } from "./native-session-executor.js";
+  idleWarmNativeSessionOwners, readNativeSessionIdleWork, scopedRunnerdStateRoot, verifyNativeHarnessBackupStreamed } from "./native-session-executor.js";
+import { verifyNativeHarnessBackupStampAsync } from "./native-harness-backup-stamp.js";
 import { nativeToolContractFingerprintForTarget } from "./native-session-resume.js";
 import { sha256DirectoryTreeStreamed, sha256FileStreamed } from "./off-loop-file-work.js";
 import { prepareNativeHeartbeatRun } from "./prepare-native-run.js";
@@ -56,7 +57,7 @@ async function ingress(root: string, port: number) {
   execFileSync("openssl", ["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", key, "-out", cert,
     "-days", "1", "-subj", "/CN=localhost", "-addext", "subjectAltName=IP:127.0.0.1,DNS:localhost"], { stdio: "ignore" });
   const probe = createServer();
-  await new Promise<void>(resolve => probe.listen(port, "127.0.0.1", resolve));
+  await new Promise<void>((resolve, reject) => probe.once("error", reject).listen(port, "127.0.0.1", resolve));
   const address = probe.address();
   if (!address || typeof address === "string") throw new Error("No runner port");
   const tunnel = await createRunnerTestTlsTunnel({ key, cert, port: address.port });
@@ -71,7 +72,7 @@ async function ingress(root: string, port: number) {
   } };
 }
 
-function sandbox(runnerPort: number, copied: (from: string, to: string) => Promise<void>): CommandManagedRuntimeRunner {
+function sandbox(runnerPort: number, refuseChecksum: boolean, copied: (target: string) => Promise<void>): CommandManagedRuntimeRunner {
   const sync: NonNullable<CommandManagedRuntimeRunner["syncOut"]> = async operations => {
     const results = [];
     for (const { operationId, files } of operations) {
@@ -81,7 +82,7 @@ function sandbox(runnerPort: number, copied: (from: string, to: string) => Promi
         await cp(file.sourcePath, file.targetPath, { recursive: file.kind === "directory", verbatimSymlinks: true });
         if (file.mode) await chmod(file.targetPath, file.mode);
         if (file.kind === "file") bytesTransferred += (await stat(file.targetPath)).size;
-        if (file.kind === "directory" && operationId.startsWith("runner-checkpoint-dir-")) await copied(file.sourcePath, file.targetPath);
+        if (file.kind === "directory" && operationId.startsWith("runner-checkpoint-dir-")) await copied(file.targetPath);
       }
       results.push({ operationId, filesTransferred: files.length, bytesTransferred });
     }
@@ -89,6 +90,7 @@ function sandbox(runnerPort: number, copied: (from: string, to: string) => Promi
   };
   return { syncIn: sync, syncOut: sync, async execute({ command, args = [], cwd, env, stdin, timeoutMs }) {
     const startedAt = new Date().toISOString();
+    if (refuseChecksum && args[2] === "paperclip-handover-checksum") throw new Error("checksum command unavailable");
     // Each sandbox has its own ingress port. Give this local one an unused loopback port.
     if (args[2] === "paperclip-runner-launch") args = args.map((value, i) => args[i - 1] === "--listen-port" ? String(runnerPort) : value);
     const child = spawn(command, args, { cwd, env: { ...process.env, ...env }, stdio: ["pipe", "pipe", "pipe"] });
@@ -109,7 +111,8 @@ function sandbox(runnerPort: number, copied: (from: string, to: string) => Promi
 
 describeEmbeddedPostgres("warm Pi capture during hand-over", () => {
   const environment = nativeRestartFixture();
-  realProcessIt.each(["overlap", "changed journal", "changed history", "changed mode", "changed link", "new owner", "after"])("hands over the exact suspended tree: %s", async scenario => {
+  realProcessIt.each(["overlap", "changed journal", "changed history", "changed mode", "changed link", "new empty directory",
+    "checksum unavailable", "new owner", "after"])("hands over the exact suspended tree: %s", async scenario => {
     const { companyId, agentId, runtimeRoot } = environment.current;
     const { db, runId, issueId, native, preparedProfile } = await environment.seedRun(randomUUID());
     const workspace = join(runtimeRoot, runId), remoteCwd = join(workspace, "box");
@@ -147,7 +150,7 @@ describeEmbeddedPostgres("warm Pi capture during hand-over", () => {
     const captures: string[] = [], failures: string[] = [];
     let release!: () => void, staged: string | undefined;
     const proceed = new Promise<void>(resolve => { release = resolve; });
-    const runner = sandbox(tunnel.runnerPort, async (_source, target) => {
+    const runner = sandbox(tunnel.runnerPort, scenario === "checksum unavailable", async target => {
       const warm = target.includes("/warm/.pending-");
       captures.push(warm ? "warm" : "suspended");
       if (warm) { staged = target; await proceed; }
@@ -218,6 +221,7 @@ describeEmbeddedPostgres("warm Pi capture during hand-over", () => {
           await writeFile(path, JSON.stringify({ ...journal, reconnectCount: journal.reconnectCount + 1 }));
         }
         if (scenario === "changed history") await writeFile(join(remoteState, history), '{"turn":2}\n');
+        if (scenario === "new empty directory") await mkdir(join(remoteState, dirname(history), "another"));
         if (scenario === "changed mode") {
           const file = join(remoteState, history);
           await chmod(file, ((await stat(file)).mode & 0o777) ^ 0o100);
@@ -243,7 +247,14 @@ describeEmbeddedPostgres("warm Pi capture during hand-over", () => {
         expect(plane.semanticToolResultsSettled()).toBe(true);
         expect(plane.store.state.commands.filter(command => command.type === "runner.suspend").map(command => command.status)).toEqual(["completed"]);
       } finally { await plane.stop(); }
-      const saved = join(root, "failover-backups", "current", "runner");
+      const backups = join(root, "failover-backups");
+      const saved = join(backups, "current", "runner");
+      expect(await readdir(backups)).toEqual(["current"]);
+      const verified = await verifyNativeHarnessBackupStreamed({ db, root, execution, runnerInstanceId: native.runnerInstanceId });
+      expect(verified?.root).toEqual(join(backups, "current"));
+      const [lease] = await db.select().from(environmentLeases).where(eq(environmentLeases.id, leaseId));
+      expect(await verifyNativeHarnessBackupStampAsync(lease?.metadata?.nativeHarnessBackup, providerLeaseId,
+        new AbortController().signal, verified!.root)).toBe(true);
       for (const name of ["runner-state.json", "codex-provider-state.json", history]) {
         expect(await readFile(join(saved, name), "utf8")).toEqual(await readFile(join(remoteState, name), "utf8"));
       }
