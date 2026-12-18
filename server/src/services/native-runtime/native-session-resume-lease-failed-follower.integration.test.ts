@@ -53,7 +53,7 @@ describe("resuming a native session past a later run that failed only on a contr
   // lease) before any provider work. It still staged a checkpoint: a copy of the source's terminal and a cursor of
   // its own, and its dispatch was handed off. It ran nothing in the session, so a person's next message resumes the
   // last run that did, in the same session. Any provider work, a person's Stop, or another failure still stops it.
-  it.each(["turn.started", "semantic_tool.result", "runtime_request.created"])("resumes past a controller-only failure until the follower has a %s", async eventType => {
+  it.each(["turn.started", "semantic_tool.result", "runtime_request.created", "retirement Retry Stop"])("resumes past a controller-only failure until the follower has a %s", async eventType => {
     const database = await startEmbeddedPostgresTestDatabase("paperclip-native-lease-failed-follower-");
     const db = createDb(database.connectionString);
     try {
@@ -116,8 +116,13 @@ describe("resuming a native session past a later run that failed only on a contr
         expect((await findNativeSessionResumeRun(db, selection))?.id).toBe(previousRunId);
         if (eventType === "semantic_tool.result") expect(await nativeSessionUntouchedByRun(db, failed)).toBe(true);
       }
-      await db.insert(heartbeatRunEvents).values({ companyId, agentId, runId: leaseRunId, seq: 10, eventType,
-        sourceEventId: eventType === "turn.started" ? null : randomUUID() });
+      if (eventType === "retirement Retry Stop") {
+        await db.update(heartbeatRuns).set({ resultJson: { retirementRetryStop: { requestedAt: at(4).toISOString(), userId: "board" } } })
+          .where(eq(heartbeatRuns.id, leaseRunId));
+      } else {
+        await db.insert(heartbeatRunEvents).values({ companyId, agentId, runId: leaseRunId, seq: 10, eventType,
+          sourceEventId: eventType === "turn.started" ? null : randomUUID() });
+      }
       expect((await findNativeSessionResumeRun(db, selection))?.id).toBe(leaseRunId);
     } finally {
       await database.cleanup();

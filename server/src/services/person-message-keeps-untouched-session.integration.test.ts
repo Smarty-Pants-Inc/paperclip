@@ -142,11 +142,13 @@ describe("a person's message after a controller-only failure keeps the task's se
     expect(wake.sessionIdBefore).toBeNull();
   });
 
-  it.each(["work started", "session after", "controller journal", "owned checkpoint", "backup upload", "external chat"])(
+  it.each(["work started", "session after", "controller journal", "owned checkpoint", "backup upload", "external chat", "retirement Retry Stop"])(
     "starts fresh without events when the source has %s", async evidence => {
       const f = await seed(retirement);
       const { companyId, issueId, sourceRunId: runId, sessionId } = f;
       if (evidence === "external chat") await connect(f);
+      if (evidence === "retirement Retry Stop") await db.update(heartbeatRuns).set({ resultJson: {
+        retirementRetryStop: { requestedAt: new Date(Date.now() - 90_000).toISOString(), userId: "board" } } }).where(eq(heartbeatRuns.id, runId));
       if (evidence === "work started") await db.update(heartbeatRuns).set({ resultJson: { executionRecovery: { providerWorkStarted: true } } })
         .where(eq(heartbeatRuns.id, runId));
       if (evidence === "session after") await db.update(heartbeatRuns).set({ sessionIdAfter: sessionId }).where(eq(heartbeatRuns.id, runId));
@@ -162,11 +164,13 @@ describe("a person's message after a controller-only failure keeps the task's se
     });
 
   for (const order of ["saved_input", "recorded"] as const) {
-    it.each(["untouched", "session.resumed", "external chat", "late binding", "late Stop", "late session.resumed"])(
+    it.each(["untouched", "session.resumed", "external chat", "retirement Retry Stop", "late binding", "late Stop", "late session.resumed"])(
       `${order}: the person's message checks the source and chat binding (%s)`, async evidence => {
         const f = await seed({ ...retirement, providerEvent: evidence === "session.resumed" ? evidence : undefined });
         const { companyId, agentId, issueId, sourceRunId: runId, commentId } = f;
-        await db.update(heartbeatRuns).set({ processPid: null, issueId, nativePhase: "terminal_failure" })
+        await db.update(heartbeatRuns).set({ processPid: null, issueId, nativePhase: "terminal_failure",
+          ...(evidence === "retirement Retry Stop" ? { resultJson: {
+            retirementRetryStop: { requestedAt: new Date(Date.now() - 90_000).toISOString(), userId: "board" } } } : {}) })
           .where(eq(heartbeatRuns.id, runId));
         await db.update(issueRecoveryActions).set({ status: "active", outcome: null, ownerType: "system", returnOwnerAgentId: agentId,
           cause: retirement.coordinatorCode, evidence: { runId, originalFailureCode: retirement.coordinatorCode } })
