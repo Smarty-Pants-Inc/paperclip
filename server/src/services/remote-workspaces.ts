@@ -15,6 +15,7 @@ import {
   companies, environmentLeases, executionWorkspaces, executionWorkspaceSnapshots, heartbeatRuns, issues, projectWorkspaces, workspaceOperations, type Db,
 } from "@paperclipai/db";
 import { adoptableRemoteWorkspaceBase, REMOTE_WORKSPACE_BASE_KEY, remoteWorkspaceBaseAdoptionEnabled } from "./remote-workspace-base.js";
+import { resolveRunOwnGitHubGrant } from "./remote-workspace-base-grant.js";
 import {
   adapterSupportsRemoteManagedEnvironments, readRemoteWorkspaceAuthority, remoteWorkspaceRunReferenceSchema, remoteWorkspaceSourceSchema,
   type RemoteWorkspaceAuthority, type RemoteWorkspaceRunReference, type RemoteWorkspaceSource,
@@ -782,19 +783,21 @@ async function adoptRemoteWorkspaceBase(input: { db: Db; workspace: Workspace; r
   // version must be its own capture to be named (heartbeat/workspace-base-preparation.ts, whose mark this is).
   if (run.context?.workspaceBasePreparation === true) return null;
   // The base's files include its repositories' checked-out trees, which may be private. Adoption hands them only to a run
-  // whose OWN grant (its managed GitHub identity) the repository host authorizes now, for every repository of the source:
-  // the grant is resolved for this run, and the host then lists the repository's refs with it, from this sandbox. A run
-  // with no grant of its own (a company secret, a server token, or no credential at all) never adopts: nothing is read with
-  // any other access, and preparation takes its ordinary path. Outside the transaction.
+  // whose OWN available grant (remote-workspace-base-grant.ts) the repository host authorizes now, for every repository of
+  // the source: the host lists each repository's refs with that grant, from this sandbox. A run with no available grant of
+  // its own (an unavailable or absent managed identity, a company secret, a server token, no credential) never adopts and
+  // nothing is asked of the host; preparation takes its ordinary path. Outside the transaction.
   const repositoryUrls = [...(input.source.kind === "git" ? [input.source.repoUrl] : []),
     ...(input.source.repositories ?? []).map(repository => repository.repoUrl)];
-  if (repositoryUrls.length) {
-    const resolveGitAuth = await createRemoteWorkspaceGitAuth(input.db, companyId, input.runId);
-    for (const repoUrl of repositoryUrls) {
-      const own = await resolveGitAuth(repoUrl).catch(() => null);
-      if (own?.source !== "managed_connection") return null;
-      if (!await verifyRemoteRepositoryAccess({ target: input.target, repoUrl, resolveGitAuth: async () => own })) return null;
-    }
+  // Every repository's grant is resolved first: one without leaves the repository host unasked for all of them.
+  const grants: Array<{ repoUrl: string; grant: NonNullable<Awaited<ReturnType<typeof resolveRunOwnGitHubGrant>>> }> = [];
+  for (const repoUrl of repositoryUrls) {
+    const grant = await resolveRunOwnGitHubGrant(input.db, { companyId, runId: input.runId, repoUrl });
+    if (!grant) return null;
+    grants.push({ repoUrl, grant });
+  }
+  for (const { repoUrl, grant } of grants) {
+    if (!await verifyRemoteRepositoryAccess({ target: input.target, repoUrl, resolveGitAuth: async () => grant })) return null;
   }
   return input.db.transaction(async tx => {
     const issueId = await lockWorkspaceRunParents(tx, companyId, input.runId);
