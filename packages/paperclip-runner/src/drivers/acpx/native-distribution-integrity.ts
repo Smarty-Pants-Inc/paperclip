@@ -754,7 +754,10 @@ async function sourceUnchanged(storeRoot: string, closure: string, source: strin
 }
 
 /** Small private per-launch directory: bootstrap, module guard, Copilot shim, cache and handoff manifest. */
-async function createNativeLaunch(input: NativeAcpxDistributionInput, entries: NativeAcpxDistributionEntry[], distributionRoot: string): Promise<NativeAcpxDistributionSnapshot> {
+export async function createNativeLaunch(
+  input: Pick<NativeAcpxDistributionInput, "executable" | "fixedArguments" | "entrypoint" | "copilotDistributionDirectory" | "isolatedCacheEnvironmentName">,
+  entries: NativeAcpxDistributionEntry[], distributionRoot: string,
+): Promise<NativeAcpxDistributionSnapshot> {
   const privateRoot = await realpath(await mkdtemp(join(tmpdir(), "paperclip-acpx-native-")));
   const launchRoot = join(privateRoot, "launch");
   const cacheRoot = join(privateRoot, "state");

@@ -30,6 +30,7 @@ import { createWakeRecoveryDeferral } from "../application/recovery-deferral.js"
 import { nativeManualAdmissionHoldsExecution } from "../../../services/native-runtime/native-runner-ownership.js";
 import { hasActiveAcceptedNativeSuccessResult } from "../../../services/native-runtime/native-workspace-finalization-state.js";
 import { and, asc, eq, inArray, isNotNull, isNull, ne, notInArray, or, sql, type SQL } from "drizzle-orm";
+import { alias } from "drizzle-orm/pg-core";
 import { readReleaseRun, type ReleaseRun } from "./release-run-read.js";
 import { isGovernancePauseStop } from "../../../services/governance-pause-stop.js";
 import { agentRunSupersededByFreshContinuation } from "../../../agent-run-cancellation.js";
@@ -45,6 +46,8 @@ import {
   chatActions,
   chatDeliveries,
   chatEndpoints,
+  documentAnnotationCommentReactions,
+  documentAnnotationComments,
   heartbeatRuns,
   issueComments,
   issueRecoveryActions,
@@ -82,7 +85,7 @@ import {
   queuedCommentIdsFromWakePayload,
   withQueuedCommentIdsInWakePayload,
 } from "../../../lib/queued-comment-context.js";
-import { CHAT_CONVERSATION_ID_KEY, extractWakeCommentIds, readWakeChatConversationId } from "../../run-dispatch/index.js";
+import { CHAT_CONVERSATION_ID_KEY, PROVIDER_LIMIT_WAIT_RETRY_REASON, extractWakeCommentIds, readWakeChatConversationId } from "../../run-dispatch/index.js";
 import { deferredWakeHoldsNoOtherConversation, otherConversationCommentIds, splitOtherConversationMessages } from "./chat-conversation-batch.js";
 import { hasInteractionContinuationWakeContext } from "../domain/context.js";
 import { decidePreDrain, type PreDrainFacts } from "../domain/policy.js";
@@ -527,7 +530,42 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
       return hasConsumedInteractionResponse(tx, input);
     },
 
-    async owedInteractionAnswer({ companyId, issueId, payload }) {
+    async owedInteractionAnswer({ companyId, issueId, wakeId, actorId, payload }) {
+      if (payload.mutation === "annotation_reaction") {
+        // The finishing run may be an earlier message promoted ahead of the
+        // question. Verify the saved holder and its original quota wait, not
+        // the finishing run's retry chain.
+        const context = parseObject(payload[DEFERRED_WAKE_CONTEXT_KEY]);
+        const { annotationCommentId, annotationThreadId, quotaQuestionHolderRunId } = payload;
+        if (typeof quotaQuestionHolderRunId !== "string" || !isUuidLike(quotaQuestionHolderRunId) || !actorId ||
+            payload.issueId !== issueId || payload.annotationReaction !== "question" ||
+            typeof annotationCommentId !== "string" || !isUuidLike(annotationCommentId) ||
+            typeof annotationThreadId !== "string" || !isUuidLike(annotationThreadId) ||
+            context.issueId !== issueId || context.annotationReactionUserId !== actorId || context.annotationReaction !== "question" ||
+            context.annotationCommentId !== annotationCommentId || context.annotationThreadId !== annotationThreadId) return null;
+        const reaction = documentAnnotationCommentReactions;
+        const comment = documentAnnotationComments;
+        const wake = agentWakeupRequests;
+        const holder = alias(heartbeatRuns, "quota_question_holder");
+        const [pending] = await tx.select({ id: wake.id }).from(wake)
+          .innerJoin(reaction, and(eq(reaction.companyId, companyId), eq(reaction.commentId, annotationCommentId),
+            eq(reaction.actorType, "user"), eq(reaction.actorId, actorId), eq(reaction.reaction, "question"), isNull(reaction.removedAt),
+            sql`${wake.idempotencyKey} = 'annotation-question-reaction:' || ${reaction.id}::text`))
+          .innerJoin(comment, and(eq(comment.id, reaction.commentId), eq(comment.companyId, companyId),
+            eq(comment.issueId, issueId), eq(comment.threadId, annotationThreadId)))
+          .innerJoin(issues, and(eq(issues.id, issueId), eq(issues.companyId, companyId), eq(issues.assigneeAgentId, run.agentId),
+            sql`${wake.requestedAt} <= ${issues.completedAt}`))
+          .innerJoin(holder, and(eq(holder.id, quotaQuestionHolderRunId), eq(holder.companyId, companyId),
+            eq(holder.agentId, run.agentId), eq(holder.issueId, issueId), eq(holder.scheduledRetryReason, PROVIDER_LIMIT_WAIT_RETRY_REASON),
+            sql`${wake.payload}->>'quotaQuestionHolderRunId' = ${holder.id}::text`))
+          .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.id, holder.retryOfRunId), eq(heartbeatRuns.companyId, companyId),
+            eq(heartbeatRuns.agentId, run.agentId), eq(heartbeatRuns.issueId, issueId), eq(heartbeatRuns.errorCode, "provider_limit_wait"),
+            sql`${heartbeatRuns.resultJson}#>>'{providerLimitWait,episodeRunId}' is not null`))
+          .where(and(eq(wake.id, wakeId), eq(wake.companyId, companyId), eq(wake.agentId, run.agentId),
+            eq(wake.status, DEFERRED_WAKE_STATUS), isNull(wake.runId), eq(wake.requestedByActorType, "user"),
+            eq(wake.requestedByActorId, actorId))).for("update", { of: wake });
+        return pending ? "question" : null;
+      }
       const response = await readQueuedInteractionResponse(tx as unknown as Db, companyId, issueId, payload);
       if (!response || response.toolActionOutcome || !response.comment.authorUserId) return null;
       const [task] = await tx.select({ completedAt: issues.completedAt }).from(issues)
@@ -680,6 +718,12 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
       await notifyChatRunMilestones(tx, { companyId: input.companyId, issueId: input.issue.id });
       await bindSavedInputContinuation(tx, { companyId: input.companyId, issueId: input.issue.id, agentId: input.deferredAgent.id,
         wakeId: input.wakeId, context: input.contextSnapshot });
+      // The promoted question is a new turn, not another retry. Keep the
+      // author boundary from its saved quota receipt without inheriting the
+      // holder's retry chain or trusting a flag in the incoming context.
+      const holderId = input.payload.quotaQuestionHolderRunId;
+      const quotaQuestion = input.payload.mutation === "annotation_reaction" &&
+        input.contextSnapshot.annotationReaction === "question" && typeof holderId === "string" && isUuidLike(holderId);
       const newRun = await tx
         .insert(heartbeatRuns)
         .values({
@@ -693,6 +737,15 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
             ? readNonEmptyString(input.contextSnapshot.retryOfRunId)
             : null,
           contextSnapshot: input.contextSnapshot,
+          ...(quotaQuestion ? { resultJson: sql`(select '{"quotaInputHeld":true}'::jsonb
+            from ${agentWakeupRequests} w join ${heartbeatRuns} h on h.id = ${holderId}
+            join ${heartbeatRuns} prior on prior.id = h.retry_of_run_id
+            where w.id = ${input.wakeId} and w.company_id = ${input.companyId} and w.agent_id = ${input.deferredAgent.id}
+              and w.idempotency_key like 'annotation-question-reaction:%' and w.payload->>'quotaQuestionHolderRunId' = h.id::text
+              and h.company_id = w.company_id and h.agent_id = w.agent_id and h.issue_id = ${input.issue.id}
+              and h.scheduled_retry_reason = ${PROVIDER_LIMIT_WAIT_RETRY_REASON}
+              and prior.company_id = h.company_id and prior.agent_id = h.agent_id and prior.issue_id = h.issue_id
+              and prior.result_json#>>'{providerLimitWait,episodeRunId}' is not null)` } : {}),
           responsibleUserId: input.responsibleUserId,
           sessionIdBefore: input.sessionBefore,
           continuationAttempt: readContinuationAttempt(input.contextSnapshot.livenessContinuationAttempt),
