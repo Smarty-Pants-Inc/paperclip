@@ -1743,22 +1743,21 @@ export function recoveryService(
       ) {
         return true;
       }
-      const pendingApproval = await reader
-        .select({ id: approvals.id })
-        .from(issueApprovals)
-        .innerJoin(approvals, eq(approvals.id, issueApprovals.approvalId))
-        .where(
-          and(
-            eq(issueApprovals.companyId, issue.companyId),
-            eq(issueApprovals.issueId, issue.id),
-            eq(approvals.companyId, issue.companyId),
-            inArray(approvals.status, ["pending", "revision_requested"]),
-          ),
-        )
-        .limit(1)
-        .then((rows) => rows[0] ?? null);
-      if (pendingApproval) return true;
     }
+    // The participant may own the current review stage, but cannot act on
+    // a separate approval linked to the task. Recheck it at admission too.
+    const [pendingApproval] = await reader
+      .select({ id: approvals.id })
+      .from(issueApprovals)
+      .innerJoin(approvals, eq(approvals.id, issueApprovals.approvalId))
+      .where(and(
+        eq(issueApprovals.companyId, issue.companyId),
+        eq(issueApprovals.issueId, issue.id),
+        eq(approvals.companyId, issue.companyId),
+        inArray(approvals.status, ["pending", "revision_requested"]),
+      ))
+      .limit(1);
+    if (pendingApproval) return true;
 
     return reader
       .select({ id: issueRelations.issueId })
