@@ -537,10 +537,20 @@ export async function readBoardQueuedComments(input: {
   queueState?: IssueQueueState | null;
   steeringDisposition?: IssueQueuedCommentQueue["steeringDisposition"];
 }): Promise<IssueQueuedCommentQueue> {
-  const queueState =
+  // The active run, read at most once: given, or resolved lazily (upstream) when a queue needs it.
+  let lazyActiveRun: Promise<ActiveIssueRunSnapshot | null> | undefined;
+  const readActiveRun = () => input.activeRun !== undefined ? Promise.resolve(input.activeRun)
+    : (lazyActiveRun ??= input.resolveActiveRun ? input.resolveActiveRun() : Promise.resolve(null));
+  let queueState =
     input.queueState === undefined
       ? await findQueuedCommentWake(input.executor, input.issue, firstTurnClaimedCommentIds(input.activeRun))
       : input.queueState;
+  // Ours: the wake search skips the messages the active run's first turn already took. Read lazily, that run is
+  // known only once a wake is found (no wake without those claims means none with them); search again with them.
+  if (input.queueState === undefined && input.activeRun === undefined && input.resolveActiveRun && queueState) {
+    const claimed = firstTurnClaimedCommentIds(await readActiveRun());
+    if (claimed.size > 0) queueState = await findQueuedCommentWake(input.executor, input.issue, claimed);
+  }
   const wake = queueState?.wake ?? null;
   // Read an interaction receipt once per snapshot.
   const response = wake && queuedInteractionId(wake.payload)
@@ -552,11 +562,7 @@ export async function readBoardQueuedComments(input: {
   // parallel with loading queued comments so empty/queued reads skip it completely.
   const activeRunPromise =
     queueState?.state === "deferred"
-      ? input.activeRun !== undefined
-        ? Promise.resolve(input.activeRun)
-        : input.resolveActiveRun
-          ? input.resolveActiveRun()
-          : Promise.resolve(null)
+      ? readActiveRun()
       : Promise.resolve(input.activeRun ?? null);
   const [activeRun, rawComments] = await Promise.all([
     activeRunPromise,
