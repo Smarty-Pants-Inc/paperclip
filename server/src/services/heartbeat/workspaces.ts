@@ -2122,7 +2122,11 @@ const SESSION_CONFIG_CATEGORIES_KEY = "__paperclipConfigCategories";
 const SESSION_CONFIG_CATEGORY_FINGERPRINTS_KEY =
   "__paperclipConfigCategoryFingerprints";
 
+/** Carried categories a Compact now run could not tell the conversation about (it sends no text): owed to the next task turn. */
+const SESSION_NOTICE_OWED_KEY = "__paperclipNoticeOwed";
+
 const PAPERCLIP_SESSION_METADATA_KEYS = new Set([
+  SESSION_NOTICE_OWED_KEY,
   SESSION_AI_CREDENTIAL_IDENTITY_KEY,
   SESSION_CONFIGURED_MODEL_KEY,
   SESSION_CONFIG_FINGERPRINT_KEY,
@@ -2170,7 +2174,13 @@ export type EffectiveRunSessionConfigMetadata = {
   categories: EffectiveRunSessionConfigCategory[];
   categoryFingerprints: Record<EffectiveRunSessionConfigCategory, string>;
   fingerprints: EffectiveRunConfigFingerprints;
+  /**
+   * Fork (pi_rpc): the carried categories a Compact now run kept but could not deliver. Never part of any fingerprint; saved with the row,
+   * and read back by the next run, which then tells the conversation (see attachPaperclipSessionMetadataToSessionParams).
+   */
+  noticeOwed?: ReadonlyArray<SessionNoticeOwedCategory>;
 };
+export type SessionNoticeOwedCategory = "instructions" | "connectionInstructions";
 
 type TaskSessionConfigFreshnessDecision = {
   reset: boolean;
@@ -2502,26 +2512,16 @@ export function readConfigFingerprintFromSessionParams(
 }
 
 /**
- * Fork (pi_rpc): a Compact now run keeps a carried change owed. Its maintenance turn sends no text, so it cannot tell the conversation what
- * changed (an instructions edit, new skill versions, a moved notice), yet the run saves its row. The metadata it saves is then the row's
- * own, so the next task turn still finds the change and delivers it. False, and nothing touched, when the saved row is not complete
- * enough to be kept as it was (another fingerprint version, or a category it does not hold).
+ * Fork (pi_rpc): the carried categories an earlier Compact now run owed to this conversation. Its maintenance turn sends no text, so it
+ * could not tell the conversation what changed, yet it saved the row (and its native checkpoint) under the current configuration. The row
+ * therefore says so explicitly, and the next task turn tells the conversation, whichever way the configuration has moved since.
  */
-export function holdSavedSessionConfigMetadata(
-  metadata: EffectiveRunSessionConfigMetadata,
-  saved: ReturnType<typeof readConfigFingerprintFromSessionParams>,
-): boolean {
-  if (!saved || saved.version !== metadata.version) return false;
-  const held = {} as Record<EffectiveRunSessionConfigCategory, string>;
-  for (const category of EFFECTIVE_RUN_SESSION_CONFIG_CATEGORIES) {
-    const value = saved.categoryFingerprints[category];
-    if (!value) return false;
-    held[category] = value;
-  }
-  metadata.fingerprint = saved.fingerprint;
-  metadata.categories = [...saved.categories];
-  metadata.categoryFingerprints = held;
-  return true;
+export function readSessionNoticeOwed(
+  sessionParams: Record<string, unknown> | null | undefined,
+): SessionNoticeOwedCategory[] {
+  const raw = sessionParams?.[SESSION_NOTICE_OWED_KEY];
+  if (!Array.isArray(raw)) return [];
+  return raw.filter((value): value is SessionNoticeOwedCategory => value === "instructions" || value === "connectionInstructions");
 }
 
 function describeEffectiveRunConfigCategories(
@@ -3273,6 +3273,9 @@ export function attachPaperclipSessionMetadataToSessionParams(
     next[SESSION_CONFIG_CATEGORIES_KEY] = configMetadata.categories;
     next[SESSION_CONFIG_CATEGORY_FINGERPRINTS_KEY] =
       configMetadata.categoryFingerprints;
+    // Every save states what is owed: a run that is not a compaction clears it, whatever the earlier params held.
+    delete next[SESSION_NOTICE_OWED_KEY];
+    if (configMetadata.noticeOwed?.length) next[SESSION_NOTICE_OWED_KEY] = [...configMetadata.noticeOwed];
   }
   return next;
 }
