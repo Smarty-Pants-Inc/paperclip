@@ -86,6 +86,7 @@ import {
   openChildBlockerCondition,
   probeBlockedRootsFastPath,
 } from "./issue-blocker-attention-probe.js";
+import { wakeAfterLastBlockerRemoval } from "./last-blocker-removal.fork.js";
 import { parseTaskSearch, taskSearchCtes, taskSearchScore } from "./task-search.js";
 import { resolveActorSourceTrustForIssue } from "./source-trust.js";
 import {
@@ -13759,6 +13760,9 @@ export function issueService(db: Db) {
             },
             tx,
           );
+          if (receiptExisting.status === "blocked" && blockedByIssueIds.length === 0) {
+            await wakeAfterLastBlockerRemoval(tx, updated, (previousRelationSummaries.get(id)?.blockedBy ?? []).map(row => row.id));
+          }
         }
         const enteredBlocked = updated.status === "blocked" && receiptExisting.status !== "blocked";
         emitTaskStatusTransitionAfterCommit({
