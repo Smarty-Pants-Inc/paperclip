@@ -40,6 +40,8 @@ import { notifyNativeCommandOwnerAttached } from "./native-command-delivery.js";
 import { hasPendingNativeRunStop, readClaimedNativeStopRecovery } from "./native-cancellation-request.js";
 import { publishNativeHarnessBackup } from "./native-harness-backup-publication.js";
 import { SANDBOX_ALLOCATION_HOLDER_STATUSES } from "../sandbox-stop-and-retain.js";
+import { retiredReusableLeasePredecessors } from "../environment-lease-handoff.js";
+import { PROVIDER_WORK_EVENT_TYPES } from "./stopped-follower.js";
 import { restartRecoveryMeasurementFor, speedBudgetAdapter } from "./native-speed-budgets.js";
 import { getStartupRecoveryState } from "../../startup-recovery-state.js";
 import { assertNativeHarnessBackupOwner, durableNativeHarnessStorage, NATIVE_HARNESS_DOWNLOAD_IDLE_TIMEOUT_MS, NATIVE_HARNESS_UPLOAD_IDLE_TIMEOUT_MS,
@@ -8150,6 +8152,7 @@ type UnsentAttachReceipt = {
   leaseId: string; providerLeaseId: string; leasePolicy: string; predecessorRunId: string; providerSessionId: string;
   backupRoot: string; manifestSha256: string; scopeDigest: string; history: { bytes: number; sha256: string };
   publication: { runId: string; manifestSha256: string } | null;
+  followUpPublication?: { publicationId: string; handoffId: string; markerSha256: string };
 };
 /** The receipt with B's one pending attachment: its command id and the digest of its payload. */
 type UnsentAttachProof = UnsentAttachReceipt & { attach: { commandId: string; payloadSha256: string } };
@@ -8226,16 +8229,13 @@ async function readUnsentAttachReceipt(db: Pick<Db, "select">, input: {
     || !providerSessionId) return null;
   // Reattachment resumes the exact allocation, whether its lease is ephemeral or
   // reusable. At launch the transaction keeps that lease bound until dispatch.
-  const [lease] = await db.select({ providerLeaseId: environmentLeases.providerLeaseId, leasePolicy: environmentLeases.leasePolicy,
-    provider: environmentLeases.provider, issueId: environmentLeases.issueId, cleanupStatus: environmentLeases.cleanupStatus,
-    agentId: sql<string | null>`${environmentLeases.metadata}->>'agentId'` })
-    .from(environmentLeases).where(and(
+  const [lease] = await db.select().from(environmentLeases).where(and(
       eq(environmentLeases.id, claim.leaseId), eq(environmentLeases.companyId, binding.companyId),
       eq(environmentLeases.heartbeatRunId, binding.runId), eq(environmentLeases.status, "active"),
       isNull(environmentLeases.releasedAt))).for("share").limit(1);
   if (!lease || lease.providerLeaseId !== claim.providerLeaseId) return null;
   if (lease.leasePolicy === "reuse_by_environment") {
-    if (!lease.provider || lease.issueId !== binding.issueId || lease.agentId !== binding.agentId || lease.cleanupStatus !== null) return null;
+    if (!lease.provider || lease.issueId !== binding.issueId || lease.metadata?.agentId !== binding.agentId || lease.cleanupStatus !== null) return null;
     // A completed handoff leaves A's lease expired. Another holder or an outstanding
     // cleanup is not a handoff, even if B's own row still says active.
     const [other] = await db.select({ id: environmentLeases.id }).from(environmentLeases).where(and(
@@ -8269,11 +8269,14 @@ async function readUnsentAttachReceipt(db: Pick<Db, "select">, input: {
   // The exit names the incarnation the retirement remembered. When B's launch never reached the box none was
   // remembered, and the successor proved the exit of the process its identity marker names: that marker must be the
   // one restored with this backup (host preparation then requires the box's copy to match the backup byte for byte).
+  let markerSha256: string | undefined;
   let exited = retirement.incarnation ? { nonce: retirement.incarnation.nonce, pid: retirement.incarnation.pid } : null;
   if (!exited) {
     const markerPath = resolve(backup.root, "runner", "runner-process.identity");
     if (!existsSync(markerPath)) return null;
-    const marker = readBoundedNativeFile(markerPath, 4096, "runner_process_identity_invalid").toString("utf8");
+    const markerBytes = readBoundedNativeFile(markerPath, 4096, "runner_process_identity_invalid");
+    markerSha256 = createHash("sha256").update(markerBytes).digest("hex");
+    const marker = markerBytes.toString("utf8");
     const nonce = marker.split("\n")[0] ?? "";
     const named = /^[a-zA-Z0-9_-]+$/.test(nonce)
       ? parseRemoteRunnerProcessIdentity(marker, { nonce, runnerInstanceId: identity.runnerInstanceId }) : null;
@@ -8284,11 +8287,34 @@ async function readUnsentAttachReceipt(db: Pick<Db, "select">, input: {
     providerSessionId, signal: new AbortController().signal });
   const scopeDigest = createHash("sha256").update(nativeSessionScopeKey(execution)).digest("hex");
   const manifestSha256 = nativeHarnessBackupManifestSha256(readFileSync(resolve(backup.root, "manifest.json")));
-  const current = await db.select({ runId: nativeHarnessBackups.runId, manifestSha256: nativeHarnessBackups.manifestSha256 })
+  const current = await db.select({ id: nativeHarnessBackups.id, issueId: nativeHarnessBackups.issueId,
+    runId: nativeHarnessBackups.runId, manifestSha256: nativeHarnessBackups.manifestSha256 })
     .from(nativeHarnessBackups).where(and(eq(nativeHarnessBackups.companyId, binding.companyId),
       eq(nativeHarnessBackups.scopeDigest, scopeDigest), eq(nativeHarnessBackups.status, "current"))).limit(2);
-  if (current.length > 1 || (current.length === 1 && (current[0]!.runId !== prior.id || current[0]!.manifestSha256 !== manifestSha256))
-    || (current.length === 0 && durableNativeHarnessStorage() !== null)) return null;
+  const published = current[0];
+  if (current.length > 1 || (published && published.manifestSha256 !== manifestSha256)
+    || (!published && durableNativeHarnessStorage() !== null)) return null;
+  let followUpPublication: UnsentAttachReceipt["followUpPublication"];
+  if (published && published.runId !== prior.id) {
+    // B can publish A's suspended save while taking over the same box. This is not
+    // authority to resume B's own state or any other publisher's conversation.
+    if (published.runId !== run.id || published.issueId !== binding.issueId
+      || lease.leasePolicy !== "reuse_by_environment" || !lease.provider
+      || backup.manifest.sourceProviderLeaseId !== claim.providerLeaseId
+      || !markerSha256 || record(owner.runnerRetirement).incarnation !== null || exit.observed !== "not_running"
+      || record(run.resultJson?.executionRecovery).providerWorkStarted === true) return null;
+    const [started] = await db.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(
+      eq(heartbeatRunEvents.companyId, binding.companyId), eq(heartbeatRunEvents.runId, run.id),
+      inArray(heartbeatRunEvents.eventType, [PROCESS_IDENTITY_RECORDED, ...PROVIDER_WORK_EVENT_TYPES]))).limit(1);
+    if (started) return null;
+    const previous = await db.select().from(environmentLeases).where(and(
+      eq(environmentLeases.companyId, binding.companyId), eq(environmentLeases.provider, lease.provider),
+      eq(environmentLeases.providerLeaseId, claim.providerLeaseId), ne(environmentLeases.id, lease.id))).for("share");
+    const predecessor = retiredReusableLeasePredecessors(lease, previous)?.[0];
+    const handoffId = record(lease.metadata?.reusableLeasePredecessor).handoffId;
+    if (predecessor?.heartbeatRunId !== prior.id || predecessor.issueId !== binding.issueId || typeof handoffId !== "string") return null;
+    followUpPublication = { publicationId: published.id, handoffId, markerSha256 };
+  }
   return {
     identity: { runId: identity.runId, runnerInstanceId: identity.runnerInstanceId, normalizedSessionId: identity.normalizedSessionId,
       environmentLeaseId: identity.environmentLeaseId },
@@ -8296,7 +8322,8 @@ async function readUnsentAttachReceipt(db: Pick<Db, "select">, input: {
       retirementCommandId: retirement.commandId },
     leaseId: claim.leaseId, providerLeaseId: claim.providerLeaseId, leasePolicy: lease.leasePolicy, predecessorRunId: prior.id, providerSessionId,
     backupRoot: backup.root, manifestSha256, scopeDigest, history: { bytes: history.bytes, sha256: history.sha256 },
-    publication: current[0] ? { runId: current[0].runId, manifestSha256: current[0].manifestSha256 } : null,
+    publication: published ? { runId: published.runId, manifestSha256: published.manifestSha256 } : null,
+    ...(followUpPublication ? { followUpPublication } : {}),
   };
 }
 
@@ -8360,7 +8387,8 @@ async function provesUnsentAttachAfterRetiredRunnerExit(input: {
     const receipt = pending ? await readUnsentAttachReceipt(db, { execution, root, identity, claim: { leaseOwner: claim.leaseOwner,
       controllerGeneration: claim.controllerGeneration, retirementCommandId: input.retiredRunner.commandId,
       leaseId: target.leaseId, providerLeaseId: acquisition.providerLeaseId } }) : null;
-    return receipt && pending ? { ...receipt, attach: pending } : null;
+    if (!receipt || !pending || (receipt.followUpPublication && !unsentAttachLiveJournalHolds(control, identity, pending))) return null;
+    return { ...receipt, attach: pending };
   } catch {
     return null;
   }
@@ -8598,6 +8626,19 @@ async function migrateRunnerdStateRoot(input: {
       const unsentAttach = input.convertedRetiredRunner ? await provesUnsentAttachAfterRetiredRunnerExit({ ...input,
         retiredRunner: input.convertedRetiredRunner, root: scoped, identity }) : null;
       if (unsentAttach) {
+        if (unsentAttach.followUpPublication) {
+          // Audit the grant once, not the read-only revalidation at launch. No
+          // journal, token, command payload, lease credential or file path is logged.
+          const { companyId, issueId, agentId, runId } = input.execution.binding;
+          const { publicationId, handoffId } = unsentAttach.followUpPublication;
+          const activity = await persistActivity(input.db, { companyId, issueId, agentId, runId,
+            actorType: "system", actorId: "native-restart-recovery", action: "native.retired_attach_publication_verified",
+            entityType: "heartbeat_run", entityId: runId, details: { publicationId, handoffId,
+              predecessorRunId: unsentAttach.predecessorRunId, leaseId: unsentAttach.leaseId,
+              controllerBootId: unsentAttach.owner.bootId, controllerGeneration: unsentAttach.owner.controllerGeneration,
+              retirementCommandId: unsentAttach.owner.retirementCommandId, manifestSha256: unsentAttach.manifestSha256 } });
+          publishActivity(activity.publication);
+        }
         input.onUnsentAttachProven?.(unsentAttach);
         await input.onLog?.("stderr", "[paperclip-runner] follow-up resumes its unsent attachment to the settled predecessor's session\n")
           .catch(() => undefined);
@@ -20916,7 +20957,7 @@ const REMOTE_RUNNER_STALE_STATE_FENCE_SCRIPT =
   `node -e "${REMOTE_RUNNER_STALE_LINEAGE_STOP_SCRIPT}" "$1" "$state_dir" $stale_pids 2>>"$fence_log" || exit 75; fi; fi; `;
 
 /** The box a follow-up's unsent attachment needs, as digests and fixed names only (see ownRotationArchiveOfPredecessor). */
-type RetiredAttachCut = { archiveKey: string; archive: string; providerFile: string; provider: string; sessionHash: string; history: string };
+type RetiredAttachCut = { archiveKey: string; archive: string; providerFile: string; provider: string; sessionHash: string; history: string; markerSha256?: string };
 type RetiredAttachLaunchFence = <T>(start: (cut: RetiredAttachCut) => Promise<T>) => Promise<T>;
 
 async function retiredAttachSha256(path: string) {
@@ -20968,7 +21009,8 @@ export async function retiredAttachDirectoryMatches(input: {
 // Run by the detached child after the stale-state fence, just before it starts the Runner: no live Runner state, the
 // one rotation archive with the predecessor's state, and the provider state and Pi history the receipt names.
 function retiredAttachCheck(cut: RetiredAttachCut): string {
-  if (![cut.archive, cut.provider, cut.sessionHash, cut.history].every(value => /^[0-9a-f]{64}$/.test(value))
+  if (![cut.archive, cut.provider, cut.sessionHash, cut.history, ...(cut.markerSha256 === undefined ? [] : [cut.markerSha256])]
+      .every(value => /^[0-9a-f]{64}$/.test(value))
     || !/^[0-9a-f]{24}$/.test(cut.archiveKey) || !/^[a-z][a-z-]*\.json$/.test(cut.providerFile)) {
     throw new Error("runner_retired_attachment_cut_invalid");
   }
@@ -20978,7 +21020,8 @@ function retiredAttachCheck(cut: RetiredAttachCut): string {
   return `test -n "$state_dir" && test ! -L "$state_dir" && test ! -L "$state_dir/pi-sessions" && test ! -L "$state_dir/${dir}" || exit 74; ` +
     'if test -e "$state_dir/runner-state.json" || test -L "$state_dir/runner-state.json"; then exit 74; fi; ' +
     `e="$state_dir/../authority-epochs"; test -d "$e" && test ! -L "$e" && test ! -L "$state_dir/${epoch}" && test "$(ls -A -- "$e" | wc -l)" -eq 1 || exit 74; ` +
-    check(`${epoch}/runner-state.json`, cut.archive) + check(cut.providerFile, cut.provider) + check(`${dir}/session.jsonl`, cut.history);
+    check(`${epoch}/runner-state.json`, cut.archive) + check(cut.providerFile, cut.provider) + check(`${dir}/session.jsonl`, cut.history) +
+    (cut.markerSha256 ? check("runner-process.identity", cut.markerSha256) : "");
 }
 
 const remoteRunnerChildLaunchScript = (cut?: IdleTurnCut | RetiredAttachCut) =>
@@ -24442,6 +24485,7 @@ async function createRunnerdBackendWithinSessionClaim(
       const providerFile = runnerProviderStateFilename(input.execution);
       const sessionHash = createHash("sha256").update(receipt.identity.normalizedSessionId).digest("hex");
       const cut: RetiredAttachCut = { archiveKey, providerFile, sessionHash, history: receipt.history.sha256,
+        markerSha256: receipt.followUpPublication?.markerSha256,
         archive: await retiredAttachSha256(resolve(receipt.backupRoot, "runner", "runner-state.json")),
         provider: await retiredAttachSha256(resolve(receipt.backupRoot, "runner", providerFile)) };
       const epochs = posix.join(remoteSessionRoot, "authority-epochs");

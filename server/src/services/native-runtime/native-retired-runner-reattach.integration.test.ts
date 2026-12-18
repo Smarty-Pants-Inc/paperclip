@@ -382,6 +382,11 @@ describe.skipIf(!support.supported)("reattach of a proven-exited retired Runner 
         const state = live.store.state as unknown as Record<string, unknown>;
         const tickets = Object.values((state.tickets ?? {}) as Record<string, { usedAt?: unknown }>);
         const localFile = JSON.parse(readFileSync(join(root, "control-plane", "control-plane-state.json"), "utf8"));
+        if (attach && c.publisher === "B" && c.backupOwner === "A") {
+          expect(holds({ ...state, ackedSourceSeq: 1 }, identity, attach)).toBe(false);
+          expect(holds({ ...state, tickets: { used: { usedAt: at(0).toISOString() } } }, identity, attach)).toBe(false);
+          expect(holds({ ...state, commands: [] }, identity, attach)).toBe(false);
+        }
         dispatch = attach ? { live: holds(state, identity, attach), localFile: holds(localFile, identity, attach),
           connected: holds({ ...state, connectionCount: 1 }, identity, attach),
           unusedTickets: tickets.filter(ticket => ticket.usedAt == null).length } : null;
@@ -486,6 +491,16 @@ describe.skipIf(!support.supported)("reattach of a proven-exited retired Runner 
       const o = await runCase(`p${conflict}`, { backupOwner: "A", stopProven: true, personStop: false,
         reusable: "handoff", noIncarnation: conflict !== "incarnation", publisher: conflict === "third" ? "third" : "B",
         publicationConflict: conflict === "third" || conflict === "incarnation" ? undefined : conflict });
+      expect(o.claimKind).toBe("reattach_remote_runner");
+      expect(o.passedMigration).toBe(false);
+      expect(o.error).toBe("runner_state_identity_mismatch: authority_indeterminate");
+    }, 120_000);
+
+  it.each(["stopMark", "markerConflict", "providerWork", "newerRun", "replacedBox", "otherHolder"] as const)(
+    "a matching publication by B cannot bypass %s", async fault => {
+      const o = await runCase(`x${fault}`, { backupOwner: "A", stopProven: true, personStop: false,
+        reusable: "handoff", noIncarnation: true, publisher: "B",
+        ...(fault === "otherHolder" ? { leaseChange: fault } : { breaks: fault }) });
       expect(o.claimKind).toBe("reattach_remote_runner");
       expect(o.passedMigration).toBe(false);
       expect(o.error).toBe("runner_state_identity_mismatch: authority_indeterminate");
