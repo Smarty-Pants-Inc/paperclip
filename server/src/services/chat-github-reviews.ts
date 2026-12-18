@@ -1739,7 +1739,8 @@ export function githubChatReviewService(
     // The newest conversation comments: GitHub lists them oldest first, so read the last page of ten (and the one
     // before it when the last is short).
     const commentCount = Number.isInteger(pull.comments) ? Number(pull.comments) : 0;
-    const lastPage = Math.min(100, Math.max(1, Math.ceil(commentCount / GITHUB_REVIEW_OPENING_COMMENTS)));
+    // No page cap: a pull request with more than 1,000 comments still gets its newest ones.
+    const lastPage = Math.max(1, Math.ceil(commentCount / GITHUB_REVIEW_OPENING_COMMENTS));
     const commentPage = (page: number) => api.request<Array<Record<string, unknown>>>(
       `/issues/${source.number}/comments?per_page=${GITHUB_REVIEW_OPENING_COMMENTS}&page=${page}`);
     const [files, last] = await Promise.all([

@@ -175,6 +175,37 @@ describeEmbeddedPostgres("chat channels: a GitHub review's first prompt carries 
       expect(f.requests.every((request) => request.method === "GET")).toBe(true);
     });
 
+    it("carries the newest comments past the thousandth, a cut rename's old path, and compares whole repository names", async () => {
+      const owner = "o".repeat(39);
+      const longName = (suffix: string) => `${owner}/${"r".repeat(90)}${suffix}`;
+      const oldPath = `legacy/${"old/".repeat(80)}name.ts`;
+      const f = await reviewRun({
+        pull: {
+          comments: 1_012,
+          // Two repositories whose names are the same for their first 130 characters.
+          head: { sha: HEAD, ref: "contrib", repo: { id: 2, full_name: longName("-head-fork") } },
+          base: { sha: BASE, ref: "master", repo: { id: 3, full_name: longName("-base-main") } },
+        },
+        files: [{ ...fileJson(0, "src/new-name.ts"), status: "renamed", previous_filename: oldPath }],
+        comments: Array.from({ length: 1_012 }, (_, index) => commentJson(index + 1)),
+      });
+      const opening = await prepareGitHubReviewOpening(db, f.session, { fetchImpl: f.providerFetch, now: () => READ_AT });
+      const { data } = openingJson(firstPrompt(opening));
+      // The tool's own last page of comments ends with the same ten.
+      const toolComments = await f.service.execute(f.session, "read_pull_request", { section: "comments", page: 11 }) as { items: Pr[] };
+      expect(toolComments.items).toHaveLength(12);
+      expect(data.comments.rows.map((row: Pr) => row.id)).toEqual(toolComments.items.slice(-10).map((comment) => comment.id));
+      expect(data.comments.rows.at(-1)).toMatchObject({ id: 9000 + 1_012 });
+      expect(data.comments).toMatchObject({ total: 1_012, complete: false });
+      expect(data.files.rows).toEqual([{
+        path: "src/new-name.ts", previousPath: Array.from(oldPath).slice(0, 300).join(""), previousPathCut: true,
+        status: "renamed", additions: 1, deletions: 0,
+      }]);
+      expect(data.pullRequest.headInBaseRepository).toBe(false);
+      expect(data.pullRequest.head.repository).toBe(longName("-head-fork"));
+      expect(data.pullRequest.base.repository).toBe(longName("-base-main"));
+    });
+
     it("is left out where read_pull_request would not read the head, and the run is untouched", async () => {
       const f = await reviewRun({ pull: { head: { sha: "f".repeat(40), ref: "feature", repo: { id: 97531, full_name: "paperclipai/paperclip" } } } });
       // The request was for head e…e; GitHub's head is now f…f.
