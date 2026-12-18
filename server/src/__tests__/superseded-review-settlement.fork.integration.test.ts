@@ -455,6 +455,69 @@ describe.skipIf(!support.supported)("a superseded review's settlement, through t
     expect(continued.map(row => row.contextSnapshot?.wakeReason), "the person's message starts its run").toContain("issue_commented");
   }, 90_000);
 
+  // #2621: the person's message runs as work of its own, never as a continuation of the stopped review, so it is the veto's
+  // owner's own later message that lifts the later veto (a `supersededReview` receipt naming the comment). Anyone else's
+  // message leaves the block, its description and the waiting replacement as they are.
+  it.each(["owner", "another person"] as const)("never-OK: only the veto's owner's own message lifts a later veto (%s)", async who => {
+    const f = await seed("superseded_review", { retired: true });
+    await replacementWaiting(f);
+    await sweep();
+    const described = { owner: { userId: PERSON }, action: "Hold the newer review until I check the reviewer" };
+    await db.update(issues).set({ status: "blocked", unblockDescriptor: described, blockedTransitionAt: new Date(), updatedAt: new Date() })
+      .where(eq(issues.id, f.issueId));
+    const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId));
+    const author = who === "owner" ? PERSON : "someone-else", messageId = randomUUID();
+    await db.insert(issueComments).values({ id: messageId, companyId: f.companyId, issueId: f.issueId, authorType: "user",
+      authorUserId: author, body: "Go ahead with the newer review.", createdAt: new Date() });
+    closeProcessRunAdmission();
+    try {
+      await heartbeatService(db).wakeup(run!.agentId, { source: "on_demand", triggerDetail: "manual", reason: "issue_commented",
+        payload: { issueId: f.issueId, commentId: messageId }, requestedByActorType: "user", requestedByActorId: author,
+        contextSnapshot: { issueId: f.issueId, taskId: f.issueId, source: "issue.comment", wakeReason: "issue_commented",
+          commentId: messageId, wakeCommentId: messageId, wakeCommentIds: [messageId] } });
+    } finally { resetProcessRunAdmissionForTests(); }
+    const started = await runsAndCheckouts(f);
+    await sweep();
+    const [held] = await db.select().from(issueRecoveryActions).where(and(eq(issueRecoveryActions.companyId, f.companyId),
+      eq(issueRecoveryActions.sourceIssueId, f.issueId)));
+    const receipt = (held!.evidence as Record<string, unknown>).supersededReview as Record<string, unknown> | undefined;
+    /** The runs that carry a comment, and the comment's saved wake. */
+    const delivery = async (commentId: string) => {
+      const runs = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, f.companyId),
+        sql`${heartbeatRuns.contextSnapshot}->'wakeCommentIds' ? ${commentId}`));
+      const [wake] = await db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, f.companyId),
+        sql`${agentWakeupRequests.payload}->>'commentId' = ${commentId}`));
+      return { runs: runs.map(row => row.id), wake: { status: wake?.status, runId: wake?.runId ?? null } };
+    };
+    if (who === "owner") {
+      expect(started.map(row => row.contextSnapshot?.wakeReason)).toContain("issue_commented");
+      expect(receipt).toMatchObject({ sourceRunId: f.runId, followingCommentId: messageId });
+      // A run of its own: never a continuation of the stopped review.
+      expect(started.every(row => row.retryOfRunId !== f.runId && !JSON.stringify(row.contextSnapshot).includes(f.runId))).toBe(true);
+      // Delivered exactly once: one run carries the comment, its saved wake names that run, and more passes add none.
+      const once = await delivery(messageId);
+      await runsAndCheckouts(f);
+      await sweep();
+      expect(await delivery(messageId)).toEqual(once);
+      expect(once.runs).toHaveLength(1);
+      expect(once.wake.runId).toBe(once.runs[0]);
+    } else {
+      const after = await task(f);
+      expect({ started: started.length, receipt, task: after.status, descriptor: after.unblockDescriptor })
+        .toEqual({ started: 0, receipt: undefined, task: "blocked", descriptor: described });
+      // Never dropped: the message waits as the task's deferred execution wake, behind the hold.
+      expect(await delivery(messageId)).toEqual({ runs: [], wake: { status: "deferred_issue_execution", runId: null } });
+      // Once the veto's owner unblocks the task, the waiting message is delivered, once.
+      await db.update(issues).set({ status: "todo", unblockDescriptor: null, updatedAt: new Date() }).where(eq(issues.id, f.issueId));
+      await runsAndCheckouts(f);
+      await sweep();
+      await runsAndCheckouts(f);
+      const delivered = await delivery(messageId);
+      expect(delivered.runs).toHaveLength(1);
+      expect(delivered.wake.runId).toBe(delivered.runs[0]);
+    }
+  }, 90_000);
+
   // With no replacement, the settled review is the task's outcome, not a failure to retry: Retry names the stopped review as
   // its source run, so it would run that review again. The task's view offers no Retry, and a Retry request is refused; a
   // person's message still continues the task.

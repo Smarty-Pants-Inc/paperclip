@@ -57,9 +57,13 @@ export async function settleSupersededReviewHold(tx: Db, input: {
   // settlement took, the review's own saved work, owed recovery work (with the worker's own pending predicates), a
   // person's input waiting (a mixed chat receipt included), and uncertain or pending external effects.
   // A hold the retained-hold fallback already settled under a person's veto keeps its fence (replay still blocked) until
-  // that person acts: their own later direction lifts it, and nothing else does.
-  const vetoFence = evidence.supersededReviewSettlement !== undefined && evidence.supersededReview === undefined
-    && automatic.replay === "blocked";
+  // that person acts: their own later direction lifts it, and nothing else does. So does one it settled for a waiting
+  // replacement when the task was blocked again after that settlement (supersededReviewReplacementVetoSql fences it).
+  const settlement = evidence.supersededReviewSettlement as Record<string, unknown> | undefined;
+  const laterVeto = settlement?.replacement === "waiting" && issue.status === "blocked" && typeof settlement.recordedAt === "string"
+    && (issue.blockedTransitionAt ?? issue.updatedAt).getTime() >= Date.parse(settlement.recordedAt);
+  const vetoFence = settlement !== undefined && evidence.supersededReview === undefined
+    && (automatic.replay === "blocked" || laterVeto);
   const verdict = vetoFence ? { kind: "settle" as const, personVeto: true }
     : await supersededReviewSettleVerdict(tx, { hold, run: source, issue, stage: "following_run" });
   if (verdict.kind !== "settle") return false;
