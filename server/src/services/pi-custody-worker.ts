@@ -6,7 +6,7 @@ import { logger } from "../middleware/logger.js";
 import { notifyEnvironmentCleanup } from "./environment-cleanup-notifications.js";
 import { appendHeartbeatRunEvent } from "./heartbeat-run-events.js";
 import { notifyQueuedRunDispatch } from "./run-dispatch-notifications.js";
-import { lockPiBox, piBoxFacts, settlePiResumeFailure, type CustodyDebt } from "./pi-custody-debts.js";
+import { isBoatBox, lockPiBox, piBoxFacts, settlePiResumeFailure, type CustodyDebt } from "./pi-custody-debts.js";
 import { prepareHistoricalSandboxStopVerification, prepareUnconfirmedSourceSandboxStop } from "./sandbox-stop-and-retain.js";
 
 type Fields = Record<string, unknown>;
@@ -62,6 +62,8 @@ const held = (reason: string): Outcome => ({ patch: { reason, submitted: false }
 
 async function askHistory(row: CustodyDebt): Promise<Outcome> {
   const { runs, runIds, acquiredAt, stopOperationId, dispatchedAt, pin, submitted, unknown, unquiesced_at_stop } = row.evidence;
+  if (!isBoatBox(row)) return held("custody_provider_unsupported");
+  if (row.evidence.stopFailure && !stopOperationId) return held("custody_stop_failed");
   if (row.evidence.manual) return held(row.evidence.unquiesced_at_stop ? "custody_workspace_frozen_copy_required" : "custody_owner_changed");
   if (row.evidence.reservation) return held("custody_resume_unconfirmed");
   if (!stopOperationId || !dispatchedAt) return held("custody_missing_stop");
@@ -106,8 +108,8 @@ async function processDebt(db: Db, row: CustodyDebt, inspect?: Inspect) {
     evidence: sql`${piCustodyDebts.evidence} || ${JSON.stringify({ attempt })}::jsonb` })
     .where(and(eq(piCustodyDebts.epoch, row.epoch), eq(piCustodyDebts.status, "open"), lte(piCustodyDebts.dueAt, new Date()))).returning();
   if (!claimed) return;
-  const provisional = claimed.evidence.provisional === true;
-  if (!provisional && typeof claimed.evidence.reservation === "string") {
+  const provisional = isBoatBox(claimed) && claimed.evidence.provisional === true;
+  if (isBoatBox(claimed) && !provisional && typeof claimed.evidence.reservation === "string") {
     await settlePiResumeFailure(db, claimed.leaseId, { epoch: claimed.epoch, token: claimed.evidence.reservation, requireLive: false }, false);
     return;
   }
@@ -156,7 +158,7 @@ async function processDebt(db: Db, row: CustodyDebt, inspect?: Inspect) {
       evidence: { ...evidence, ...next.patch, ...(overdue ? { paged: true } : {}) } }).where(eq(piCustodyDebts.epoch, claimed.epoch));
     if (next.covered && lease) {
       const unreferenced = ((next.patch.sessions ?? []) as Fields[]).filter(s => s.unreferenced).length;
-      if (lease.heartbeatRunId && (evidence.unquiesced_at_stop || unreferenced)) {
+      if (lease.heartbeatRunId && (evidence.unquiesced_at_stop || unreferenced || evidence.stopFailure)) {
         const message = ["snapshot-covered", ...(evidence.unquiesced_at_stop ? ["possible gap after the snapshot point, size unknown"] : []),
           ...(unreferenced ? [`unreferenced child streams saved: ${unreferenced}`] : [])].join("; ");
         const [run] = await tx.update(heartbeatRuns).set({ resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb)

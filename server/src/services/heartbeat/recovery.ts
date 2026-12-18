@@ -1,4 +1,4 @@
-import { checkPiCustody, piCustodyBlocksCleanupSql } from "../pi-custody-debts.js";
+import { checkPiCustody, piCustodyBlocksCleanupSql, recordFailedPiStop } from "../pi-custody-debts.js";
 import { sweepPiCustody } from "../pi-custody-worker.js";
 import { settleOwnableKind } from "../recovery/ownership-invariant-report.js";
 import { HEARTBEAT_RUN_TERMINAL_STATUSES } from "./terminal-status.js";
@@ -2196,6 +2196,7 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
         }
       } catch (error) {
         providerStopFailure = readEnvironmentStopFailure(error);
+        if (hasStopOnlyCleanup(lease)) await recordFailedPiStop(db, row, claimed);
         // The recorded-data teardown throws on failure, so revert the lease to
         // pending_cleanup for a later sweep. The claimed attempt still counts
         // for backoff, so requests stay bounded. The `destroyRunLease`

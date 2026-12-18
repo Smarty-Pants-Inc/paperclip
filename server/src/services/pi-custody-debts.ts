@@ -1,7 +1,8 @@
 import { randomUUID } from "node:crypto";
 import { and, asc, desc, eq, sql } from "drizzle-orm";
-import { environmentLeases, heartbeatRunEvents, heartbeatRuns, piCustodyDebts, type Db } from "@paperclipai/db";
+import { companies, environmentLeases, heartbeatRunEvents, heartbeatRuns, piCustodyDebts, type Db } from "@paperclipai/db";
 import { HttpError } from "../errors.js";
+import { logActivity, publishActivity, type ActivityPublication } from "./activity-log.js";
 import { notifyEnvironmentCleanup } from "./environment-cleanup-notifications.js";
 import { notifyQueuedRunDispatch } from "./run-dispatch-notifications.js";
 
@@ -162,6 +163,27 @@ export async function holdPiCustody(tx: Db, lease: CustodyLease, options: {
   return !provisional;
 }
 
+/** A failed save is not a stop. Preserve the retry intent and name the failure without copying provider text. */
+export async function recordFailedPiStop(db: Db, selected: Identity, attempt: string) {
+  if (!isBoatBox(selected)) return;
+  await db.transaction(async transaction => {
+    const tx = transaction as unknown as Db;
+    const [lease] = await tx.select().from(environmentLeases).where(and(eq(environmentLeases.id, selected.id),
+      eq(environmentLeases.companyId, selected.companyId), eq(environmentLeases.provider, selected.provider!),
+      eq(environmentLeases.providerLeaseId, selected.providerLeaseId!), eq(environmentLeases.status, "pending_cleanup"),
+      sql`${environmentLeases.metadata}->>'pendingCleanupAttemptId' = ${attempt}`)).for("update");
+    if (!lease || lease.heartbeatRunId !== selected.heartbeatRunId || !await holdPiCustody(tx, lease)) return;
+    const [failed] = await tx.update(piCustodyDebts).set({ updatedAt: new Date(),
+      evidence: sql`${piCustodyDebts.evidence} || '{"stopFailure":true,"reason":"custody_stop_failed"}'::jsonb` })
+      .where(and(eq(piCustodyDebts.companyId, lease.companyId), eq(piCustodyDebts.leaseId, lease.id),
+        eq(piCustodyDebts.status, "open"), sql`not (${piCustodyDebts.evidence} ? 'stopOperationId')`))
+      .returning({ epoch: piCustodyDebts.epoch });
+    if (failed && lease.heartbeatRunId) await tx.update(heartbeatRuns).set({ resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb)
+      || '{"piCustody":{"status":"pi_custody_pending","message":"The sandbox stop failed. Its files are still held; waiting for a confirmed save."}}'::jsonb` })
+      .where(and(eq(heartbeatRuns.companyId, lease.companyId), eq(heartbeatRuns.id, lease.heartbeatRunId)));
+  });
+}
+
 /** Never use the caller's stale lease metadata for classification or to open a debt. */
 export async function checkPiCustody(db: Db, selected: Identity, options: Parameters<typeof holdPiCustody>[2] = {}) {
   if (!isBoatBox(selected)) return false;
@@ -197,8 +219,8 @@ export async function piWaitStillOpen(db: Db, companyId: string, epoch: unknown)
   return !row || row.status === "open" || row.reserved;
 }
 
-/** Never park a person against an absent or already-cleared epoch. After an ownership race, bind the hold
- * to the current DB resource, not a lease id from a stale RPC. An explicit waiver never permits an old VM to run. */
+/** A parked wake names the epoch which blocked it. If that epoch just cleared, the queue will admit the wake
+ * on its next claim. Only an actual unresolved workspace hold needs a second, independent decision. */
 export async function waitForPiCustody(db: Db, box: Resource): Promise<never> {
   const debt = await db.transaction(async tx => {
     const [lease] = await tx.select().from(environmentLeases).where(and(eq(environmentLeases.companyId, box.companyId),
@@ -209,6 +231,8 @@ export async function waitForPiCustody(db: Db, box: Resource): Promise<never> {
     if (open) return open;
     if (!lease) throw new PiHandoffChanged(box);
     const unclean = debts.some(d => d.evidence.unquiesced_at_stop);
+    if (!unclean && debts[0]) return debts[0];
+    if (unclean && debts[0]?.status === "waived") throw new HttpError(409, "A waived disk is not a safe machine to resume.");
     const facts = await piBoxFacts(tx as unknown as Db, lease);
     const [created] = await tx.insert(piCustodyDebts).values({ companyId: lease.companyId, provider: lease.provider!,
       providerLeaseId: lease.providerLeaseId!, leaseId: lease.id, evidence: { ...facts, manual: true,
@@ -217,7 +241,7 @@ export async function waitForPiCustody(db: Db, box: Resource): Promise<never> {
     return created!;
   });
   throw new PiCustodyPending(debt.epoch, debt.evidence.unquiesced_at_stop
-    ? "Workspace kept after an unclean stop; recovery needs a frozen copy (28122). An administrator can waive retention, not resume this machine."
+    ? "Workspace kept after an unclean stop; recovery needs a frozen copy. An administrator can waive retention, not resume this machine."
     : undefined);
 }
 
@@ -232,7 +256,7 @@ export async function reservePiResume(db: Db, lease: Identity) {
   return debt ? { token: reserve, epoch: debt.epoch, requireLive: debt.evidence.provisional === true } : undefined;
 }
 
-export type PiResume = NonNullable<Awaited<ReturnType<typeof reservePiResume>>>;
+export type PiResume = { token: string; epoch: string; requireLive: boolean };
 
 /** A rejected live-only call never starts the disk. Keep the exact generation and wake the worker. No caller
  * metadata can create or complete a reservation. Silence on the wire is not evidence of a safe cold start. */
@@ -320,20 +344,30 @@ export async function assertPiCommandOwner(db: Db, selected: Identity) {
     sql`not ${piCustodyHeldSql()}`,
     sql`(${environmentLeases.status} in ('active', 'retained') or ${environmentLeases.metadata} ?| array['nativeWorkspaceExportResume', 'sandboxStopAndRetain'])`,
     sql`coalesce(${environmentLeases.metadata}#>>'{remoteExecutionTermination,state}', '') <> 'stopped'`));
-  if (!owner) return waitForPiCustody(db, selected);
+  // A late command from an old session is not a person's request for a handoff. Never mutate the successor.
+  if (!owner) throw new HttpError(409, "The command no longer owns a live sandbox lease.");
 }
 
 /** The route checks instance administration. A waiver names one epoch, not a lease or future generations. */
 export async function waivePiCustody(db: Db, epoch: string, actorId: string, approval: string) {
   if (!uuid(epoch) || !actorId || !/^[A-Za-z0-9._:-]{1,128}$/.test(approval)) return false;
-  return db.transaction(async transaction => {
+  const publications: ActivityPublication[] = [];
+  const changed = await db.transaction(async transaction => {
     const tx = transaction as unknown as Db;
     const now = new Date();
     const [row] = await tx.update(piCustodyDebts).set({ status: "waived", dueAt: null, updatedAt: now,
       evidence: sql`(${piCustodyDebts.evidence} - 'reservation') || ${JSON.stringify({ waiver: { actorId, approval, at: now.toISOString() } })}::jsonb` })
       .where(and(eq(piCustodyDebts.epoch, epoch), eq(piCustodyDebts.status, "open"))).returning();
     if (!row) return false;
+    // The debt (including the administrator's decision) outlives its company; the activity log has a company FK.
+    const [company] = await tx.select({ id: companies.id }).from(companies).where(eq(companies.id, row.companyId)).for("key share");
+    if (company) await logActivity(tx, { companyId: row.companyId, actorType: "user", actorId,
+      action: "environment_custody.waived", entityType: "environment_custody", entityId: epoch,
+      details: { leaseId: row.leaseId, approval } }, publications);
     await notifyEnvironmentCleanup(tx, { companyId: row.companyId, leaseId: row.leaseId });
+    await notifyQueuedRunDispatch(tx, { companyId: row.companyId });
     return true;
   });
+  for (const publication of publications) publishActivity(publication);
+  return changed;
 }
