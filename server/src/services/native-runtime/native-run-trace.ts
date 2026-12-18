@@ -720,7 +720,11 @@ export function createNativeRunTrace(input: {
 
   const finish = async (outcome: NativeRunSpanOutcome): Promise<void> => {
     if (ended) return;
-    try { input.onFinish?.(); } catch { /* Diagnostics cannot change runner control flow. */ }
+    // Called once, and then let go: the callback shares its creator's function context, and a long-lived handle started in the run's async
+    // scope (a timer, a socket) keeps that scope, so the trace in it, for as long as the handle lives.
+    const onFinish = input.onFinish;
+    input = { ...input, onFinish: undefined };
+    try { onFinish?.(); } catch { /* Diagnostics cannot change runner control flow. */ }
     // Settled diagnostics can defer more (a budget breach after a deferred
     // measurement), so drain until none remain. Judge restart recovery after
     // the first drain, so a deferred provider span is counted, then drain its
