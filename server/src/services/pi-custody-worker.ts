@@ -16,6 +16,16 @@ const sha = (v: unknown): v is string => typeof v === "string" && /^[a-f0-9]{64}
 const uuid = (v: unknown): v is string => typeof v === "string" && /^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(v);
 const size = (n: unknown): n is number => typeof n === "number" && Number.isSafeInteger(n) && n >= 0;
 const minute = 60_000;
+const day = 24 * 60 * minute;
+const retryPolicy = { activeBudget: day, initial: 5 * minute, maximum: 60 * minute, slow: day, escalation: 7 * day };
+// Never forward arbitrary remote text to the log, even when it happens to look like a code.
+const historyReasons = new Set([
+  "custody_beyond_eof", "custody_prefix_conflict", "custody_pin_changed", "custody_snapshot_unbound", "custody_stop_unconfirmed",
+  "custody_archive_conflict", "custody_receipt_mismatch", "custody_no_archive_evidence", "custody_unbound_stream",
+  "custody_stream_missing", "custody_parent_missing", "custody_layout_conflict", "custody_directory_unavailable",
+  "custody_named_child_missing", "custody_inventory_bound", "custody_file_bound", "custody_box_bound", "custody_child_ambiguous",
+  "boat_access_denied", "boat_read_failed", "boat_reply_invalid", "boat_unreachable", "import_proof_mismatch", "import_store_failed",
+]);
 const invalid = (): never => { throw new Error("custody_evidence_invalid"); };
 const bindings = (row: CustodyDebt) => ({ companyId: row.companyId, box: row.providerLeaseId, leaseId: row.leaseId, generation: row.epoch });
 const jobId = (row: CustodyDebt) => createHash("sha256").update(JSON.stringify(Object.values(bindings(row)))).digest("hex");
@@ -27,6 +37,10 @@ function pinOf(row: CustodyDebt, value: unknown) {
       !size(generation) || typeof requestedAt !== "string" || typeof completedAt !== "string" || typeof stoppedAt !== "string" ||
       !(Date.parse(String(row.evidence.acquiredAt)) <= Date.parse(requestedAt) && Date.parse(requestedAt) <= Date.parse(completedAt)
         && Date.parse(completedAt) <= Date.parse(stoppedAt))) return invalid();
+  // A provider-linked save can still belong to an older turn. Reject it before the worker echoes a pin for file access.
+  const runs = row.evidence.runs;
+  if (!Array.isArray(runs) || runs.some(run => run.lastTurnAt != null &&
+      !(Date.parse(run.lastTurnAt) <= Date.parse(completedAt)))) return invalid();
   return { sandboxId, snapshotId, generation, completedAt, stoppedAt, stopOperationId, requestedAt };
 }
 
@@ -89,7 +103,7 @@ async function askHistory(row: CustodyDebt): Promise<Outcome> {
   if (res.status !== 200) { await res.body?.cancel(); return held("custody_poll_failed"); }
   const result = object(await res.json());
   if (result.debtId !== debtId || Object.entries(scope).some(([k, v]) => result[k] !== v) || !isDeepStrictEqual(runIds, result.runIds)) return invalid();
-  if (result.state === "held") return held(typeof result.reason === "string" && /^[a-z0-9_]{2,64}$/.test(result.reason) ? result.reason : "custody_held");
+  if (result.state === "held") return held(typeof result.reason === "string" && historyReasons.has(result.reason) ? result.reason : "custody_held");
   if (result.state === "queued") return { patch: { submitted: true, reason: "custody_queued" } };
   const observed = pinOf(row, result.pin);
   if (pin && !isDeepStrictEqual(pin, observed)) return invalid();
@@ -149,22 +163,36 @@ async function processDebt(db: Db, row: CustodyDebt, inspect?: Inspect) {
     const { attempt: _done, ...evidence } = claimed.evidence;
     if (provisional) { delete evidence.provisional; delete evidence.reservation; }
     const now = new Date(), age = now.getTime() - current.createdAt.getTime();
-    const overdue = age >= 7 * 24 * 60 * minute;
-    if (!next.covered && (overdue || next.waitMs) && (next.patch.reason !== evidence.reason || overdue && !evidence.paged)) {
-      logger.warn({ epoch: current.epoch, reason: next.patch.reason, overdue }, "Pi custody remains open; do not retire the sandbox");
+    const needsPerson = !next.covered && age >= retryPolicy.activeBudget;
+    const escalated = needsPerson && age >= retryPolicy.escalation;
+    const failures = next.waitMs ? (size(evidence.failures) ? evidence.failures : 0) + 1 : 0;
+    const delay = failures ? Math.min(retryPolicy.maximum, retryPolicy.initial * 2 ** Math.min(5, failures - 1)) : next.waitMs ?? 30_000;
+    const untilPage = (escalated ? Infinity : needsPerson ? retryPolicy.escalation : retryPolicy.activeBudget) - age;
+    const wait = Math.min(untilPage, needsPerson ? retryPolicy.slow : delay);
+    if (needsPerson && (!evidence.needsPerson || escalated && !evidence.escalated)) {
+      const message = escalated ? "Pi custody has been open for seven days. Keep the sandbox and escalate recovery."
+        : "Pi custody needs a person. Keep the sandbox and check its saved history before release.";
+      logger.error({ epoch: current.epoch, reason: next.patch.reason, escalated }, message);
+      if (lease?.heartbeatRunId) {
+        const [run] = await tx.select({ agentId: heartbeatRuns.agentId }).from(heartbeatRuns).where(and(
+          eq(heartbeatRuns.companyId, lease.companyId), eq(heartbeatRuns.id, lease.heartbeatRunId)));
+        if (run) await appendHeartbeatRunEvent(tx, { companyId: lease.companyId, agentId: run.agentId, runId: lease.heartbeatRunId,
+          eventType: "lifecycle", level: "warn", stream: "system", message });
+      }
+    } else if (!next.covered && failures && next.patch.reason !== evidence.reason) {
+      logger.warn({ epoch: current.epoch, reason: next.patch.reason }, "Pi custody remains open; do not retire the sandbox");
     }
     await tx.update(piCustodyDebts).set({ status: next.covered ? "covered" : "open", updatedAt: now,
-      dueAt: next.covered ? null : new Date(now.getTime() + (next.waitMs ?? 30_000)),
-      evidence: { ...evidence, ...next.patch, ...(overdue ? { paged: true } : {}) } }).where(eq(piCustodyDebts.epoch, claimed.epoch));
+      dueAt: next.covered ? null : new Date(now.getTime() + wait),
+      evidence: { ...evidence, ...next.patch, failures, needsPerson, ...(needsPerson ? { paged: true, escalated } : {}) } })
+      .where(eq(piCustodyDebts.epoch, claimed.epoch));
     if (next.covered && lease) {
       const unreferenced = ((next.patch.sessions ?? []) as Fields[]).filter(s => s.unreferenced).length;
       if (lease.heartbeatRunId && (evidence.unquiesced_at_stop || unreferenced || evidence.stopFailure)) {
         const message = ["snapshot-covered", ...(evidence.unquiesced_at_stop ? ["possible gap after the snapshot point, size unknown"] : []),
           ...(unreferenced ? [`unreferenced child streams saved: ${unreferenced}`] : [])].join("; ");
-        const [run] = await tx.update(heartbeatRuns).set({ resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb)
-          || ${JSON.stringify({ piCustody: { status: "snapshot-covered", unquiesced_at_stop: !!evidence.unquiesced_at_stop, unreferenced, message } })}::jsonb` })
-          .where(and(eq(heartbeatRuns.companyId, lease.companyId), eq(heartbeatRuns.id, lease.heartbeatRunId)))
-          .returning({ agentId: heartbeatRuns.agentId });
+        const [run] = await tx.select({ agentId: heartbeatRuns.agentId }).from(heartbeatRuns)
+          .where(and(eq(heartbeatRuns.companyId, lease.companyId), eq(heartbeatRuns.id, lease.heartbeatRunId)));
         if (run) await appendHeartbeatRunEvent(tx, { companyId: lease.companyId, agentId: run.agentId, runId: lease.heartbeatRunId,
           eventType: "lifecycle", level: "warn", stream: "system", message });
       }

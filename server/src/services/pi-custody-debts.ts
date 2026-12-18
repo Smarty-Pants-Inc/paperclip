@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { and, asc, desc, eq, sql } from "drizzle-orm";
 import { companies, environmentLeases, heartbeatRunEvents, heartbeatRuns, piCustodyDebts, type Db } from "@paperclipai/db";
 import { HttpError } from "../errors.js";
+import { appendHeartbeatRunEvent } from "./heartbeat-run-events.js";
 import { logActivity, publishActivity, type ActivityPublication } from "./activity-log.js";
 import { notifyEnvironmentCleanup } from "./environment-cleanup-notifications.js";
 import { notifyQueuedRunDispatch } from "./run-dispatch-notifications.js";
@@ -178,9 +179,12 @@ export async function recordFailedPiStop(db: Db, selected: Identity, attempt: st
       .where(and(eq(piCustodyDebts.companyId, lease.companyId), eq(piCustodyDebts.leaseId, lease.id),
         eq(piCustodyDebts.status, "open"), sql`not (${piCustodyDebts.evidence} ? 'stopOperationId')`))
       .returning({ epoch: piCustodyDebts.epoch });
-    if (failed && lease.heartbeatRunId) await tx.update(heartbeatRuns).set({ resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb)
-      || '{"piCustody":{"status":"pi_custody_pending","message":"The sandbox stop failed. Its files are still held; waiting for a confirmed save."}}'::jsonb` })
-      .where(and(eq(heartbeatRuns.companyId, lease.companyId), eq(heartbeatRuns.id, lease.heartbeatRunId)));
+    if (failed && lease.heartbeatRunId) {
+      const [run] = await tx.select({ agentId: heartbeatRuns.agentId }).from(heartbeatRuns)
+        .where(and(eq(heartbeatRuns.companyId, lease.companyId), eq(heartbeatRuns.id, lease.heartbeatRunId)));
+      if (run) await appendHeartbeatRunEvent(tx, { companyId: lease.companyId, runId: lease.heartbeatRunId, agentId: run.agentId,
+        eventType: "lifecycle", level: "warn", stream: "system", message: "The sandbox stop failed. Its files are still held; waiting for a confirmed save." });
+    }
   });
 }
 
@@ -349,15 +353,15 @@ export async function assertPiCommandOwner(db: Db, selected: Identity) {
 }
 
 /** The route checks instance administration. A waiver names one epoch, not a lease or future generations. */
-export async function waivePiCustody(db: Db, epoch: string, actorId: string, approval: string) {
-  if (!uuid(epoch) || !actorId || !/^[A-Za-z0-9._:-]{1,128}$/.test(approval)) return false;
+export async function waivePiCustody(db: Db, epoch: string, actorId: string, approval: string, companyId: string) {
+  if (!uuid(companyId) || !uuid(epoch) || !actorId || !/^[A-Za-z0-9._:-]{1,128}$/.test(approval)) return false;
   const publications: ActivityPublication[] = [];
   const changed = await db.transaction(async transaction => {
     const tx = transaction as unknown as Db;
     const now = new Date();
     const [row] = await tx.update(piCustodyDebts).set({ status: "waived", dueAt: null, updatedAt: now,
       evidence: sql`(${piCustodyDebts.evidence} - 'reservation') || ${JSON.stringify({ waiver: { actorId, approval, at: now.toISOString() } })}::jsonb` })
-      .where(and(eq(piCustodyDebts.epoch, epoch), eq(piCustodyDebts.status, "open"))).returning();
+      .where(and(eq(piCustodyDebts.companyId, companyId), eq(piCustodyDebts.epoch, epoch), eq(piCustodyDebts.status, "open"))).returning();
     if (!row) return false;
     // The debt (including the administrator's decision) outlives its company; the activity log has a company FK.
     const [company] = await tx.select({ id: companies.id }).from(companies).where(eq(companies.id, row.companyId)).for("key share");

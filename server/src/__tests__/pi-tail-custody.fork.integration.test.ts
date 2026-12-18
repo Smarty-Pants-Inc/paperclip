@@ -186,6 +186,8 @@ describe.skipIf(!support.supported)("a stopped box keeps the only copy of Pi his
     "never-OK: only current scoped pin evidence can advance a debt: %s", async scenario => {
       const f = await stoppedBox("older"), { companyId, runId, agentId, box, leaseId, runIds } = f;
       const turn = f.finishedAt.getTime() - 1000;
+      // The recorded admission owns sequence 1, as in the append service.
+      await db.update(heartbeatRuns).set({ nextEventSeq: 2 }).where(eq(heartbeatRuns.id, runId));
       await db.insert(heartbeatRunEvents).values({ companyId, agentId, runId, seq: 1, eventType: "turn.started",
         sourceEventId: `${runId}:turn`, createdAt: new Date(turn) });
       await f.settle();
@@ -220,6 +222,9 @@ describe.skipIf(!support.supported)("a stopped box keeps the only copy of Pi his
         if (scenario === "exhausted") {
           expect(debt.evidence).toMatchObject({ needsPerson: true, paged: true, reason: "custody_beyond_eof" });
           expect(debt.dueAt!.getTime() - Date.now()).toBeGreaterThan(3600_000);
+          const [page] = await db.select().from(heartbeatRunEvents).where(and(eq(heartbeatRunEvents.runId, runId),
+            eq(heartbeatRunEvents.eventType, "lifecycle")));
+          expect(page?.message).toContain("needs a person");
         }
       } finally {
         if (oldUrl === undefined) delete process.env.PAPERCLIP_PI_CUSTODY_URL; else process.env.PAPERCLIP_PI_CUSTODY_URL = oldUrl;

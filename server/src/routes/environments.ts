@@ -1276,9 +1276,11 @@ export function environmentRoutes(
 
   router.post("/environment-custody/:epoch/waive", async (req, res) => {
     assertInstanceAdmin(req);
-    const actor = getActorInfo(req), approval = parseObject(req.body).approval;
+    const actor = getActorInfo(req), { approval, companyId } = parseObject(req.body);
+    if (typeof companyId !== "string") throw unprocessable("A company is required");
+    assertEnvironmentCompanyAccess(req, companyId);
     if (typeof approval !== "string" || !/^[A-Za-z0-9._:-]{1,128}$/.test(approval)) throw unprocessable("An approval reference is required");
-    if (!await waivePiCustody(db, req.params.epoch as string, actor.actorId, approval)) throw conflict("No open custody debt for this generation");
+    if (!await waivePiCustody(db, req.params.epoch as string, actor.actorId, approval, companyId)) throw conflict("No open custody debt for this generation");
     res.json({ status: "waived" });
   });
 
