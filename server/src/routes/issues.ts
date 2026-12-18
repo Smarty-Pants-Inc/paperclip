@@ -424,7 +424,7 @@ import {
   isCloudTrialWorkGateExecutableStatus,
   isCloudTrialWorkGateExemptOriginKind,
 } from "../services/cloud-trial-inference.js";
-import { shouldWakeAssigneeForIssueComment } from "../services/issue-comment-wakeup.js";
+import { shouldWakeAssigneeForIssueComment, withClosedTaskNoteReceipt } from "../services/issue-comment-wakeup.js";
 import { agentTaskWorkspaceHoldRefusesStart } from "../services/remote-workspace-writer-hold.js";
 import { createSecretProposalsService } from "../services/secret-proposals.js";
 import {
@@ -23202,7 +23202,7 @@ export function issueRoutes(
       const swarmWakeContext = swarmRequested ? { antigravitySwarmCommentId: comment.id } : {};
 
       // Merge all wakeups from this comment into one enqueue per agent to avoid duplicate runs.
-      void (async () => {
+      const unwokenStatus = (async () => {
         type WakeupRequest = NonNullable<
           Parameters<typeof heartbeat.wakeup>[1]
         >;
@@ -23545,6 +23545,7 @@ export function issueRoutes(
               ),
             );
         }
+        return !selfComment && !goalCommentSteered && !wakeups.size ? wakeIssueSnapshot.status : null;
       })();
 
 
@@ -23559,7 +23560,8 @@ export function issueRoutes(
       }
       // The swarm marker comes from the request record committed with the comment.
       const [response] = await swarmMarkersPromise;
-      res.status(201).json(response);
+      const peerNote = actor.actorType === "agent" && isClosed && !reopened && !isConversation(issue);
+      res.status(201).json(peerNote ? withClosedTaskNoteReceipt(response, await unwokenStatus) : response);
     },
   );
 
