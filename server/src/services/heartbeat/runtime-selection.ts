@@ -1,4 +1,5 @@
 import { isNativeSessionId, warnNativeCheckpointNotAccepted } from "../native-runtime/native-session-resume.js";
+import { interruptionNoticeForTurn } from "../native-runtime/interruption-notice.js";
 import { createFreshSessionSelection } from "./fresh-session-selection.js";
 import { assertPaperclipRunnerBinaryConfiguration } from "../native-runtime/native-codex-runner.js";
 import { resolveAntigravitySwarmRun } from "../antigravity-swarm.js";
@@ -914,6 +915,8 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
               turnContext: context.paperclipTurnContext,
               githubInstructionSkillKeys: runScopedMentionedSkillKeys,
               resumedSession,
+              // Ours: a kept session whose cut turn had already received the person's message gets the fixed notice instead (interruption-notice.ts).
+              interruptionNotice: interruptionNoticeForTurn(context, { resumedSession, previousRunId: previousNativeRun?.id }),
               previousTurn: (() => {
                 if (!previousNativeRun || nativeReviewRequest) return null;
                 try {
