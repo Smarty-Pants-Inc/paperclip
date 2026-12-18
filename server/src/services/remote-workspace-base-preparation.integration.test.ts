@@ -4,7 +4,7 @@ import path from "node:path";
 import { and, eq, inArray, like, or, sql } from "drizzle-orm";
 import { describe, expect, it, vi } from "vitest";
 import { agents, authUsers, companies, companyMemberships, environments, executionWorkspaces, executionWorkspaceSnapshots,
-  heartbeatRunEvents, heartbeatRuns, issueComments, issues } from "@paperclipai/db";
+  heartbeatRunEvents, heartbeatRuns, issueComments, issueRecoveryActions, issues } from "@paperclipai/db";
 import { buildSshEnvLabFixtureConfig } from "@paperclipai/adapter-utils/ssh";
 import { readRemoteWorkspaceAuthority } from "@paperclipai/shared";
 import { createLocalDiskStorageProvider } from "../storage/local-disk-provider.js";
@@ -294,4 +294,86 @@ emit({type:'turn.completed',usage:{input_tokens:1,output_tokens:1}});
       && (self.body as { id?: string }).id !== prepRunId, boundToPreparation: bound.length })
       .toEqual({ prep: 202, prepQueued: "queued", self: 202, ownRun: true, boundToPreparation: 1 });
   }, 90_000);
+
+  const owner = (f: { userId: string }) => ({ type: "board", source: "local_implicit", userId: f.userId });
+  const code = (res: { body: unknown }) => (res.body as { details?: { code?: string } }).details?.code ?? null;
+
+  it("RED: a base preparation naming another company's task learns nothing of it: busy and idle answer alike, never 409", async () => {
+    const f = await setup("11");
+    const other = await setup("12");
+    const idleIssueId = randomUUID();
+    await fixture.db.insert(issues).values({ id: idleIssueId, companyId: other.companyId, title: "Idle elsewhere", status: "todo",
+      assigneeAgentId: other.agentId, responsibleUserId: other.userId, issueNumber: 2 });
+    await fixture.db.insert(heartbeatRuns).values({ companyId: other.companyId, agentId: other.agentId, status: "running",
+      invocationSource: "on_demand", contextSnapshot: { issueId: other.issueId } });
+    const busy = await wake(owner(f), f.agentId, other.issueId);
+    const idle = await wake(owner(f), f.agentId, idleIssueId);
+    expect({ busy: [busy.status, code(busy)], same: busy.status === idle.status && code(busy) === code(idle) })
+      .toEqual({ busy: [idle.status, code(idle)], same: true });
+    expect(busy.status).not.toBe(409);
+  }, 90_000);
+
+  it("RED: a base preparation on a task the system owes a continuation is refused (409), so it never takes that delivery", async () => {
+    const f = await setup("13");
+    const sourceRunId = randomUUID();
+    await fixture.db.insert(heartbeatRuns).values({ id: sourceRunId, companyId: f.companyId, agentId: f.agentId, status: "failed",
+      invocationSource: "on_demand", contextSnapshot: { issueId: f.issueId }, finishedAt: new Date() });
+    // A person's Retry recorded a fresh continuation, resolved and not yet delivered: no wake or run is open for it.
+    await fixture.db.insert(issueRecoveryActions).values({ companyId: f.companyId, sourceIssueId: f.issueId, kind: "active_run_watchdog",
+      cause: "native_continuation_requires_reconciliation", fingerprint: `fresh:${sourceRunId}`, status: "resolved", outcome: "restored",
+      ownerType: "system", nextAction: "Continuing", resolvedAt: new Date(),
+      evidence: { runId: sourceRunId, continuationDelivery: "pending", executionReconciliation: { runId: sourceRunId } } });
+    const res = await wake(owner(f), f.agentId, f.issueId);
+    const runs = await fixture.db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(eq(heartbeatRuns.agentId, f.agentId));
+    expect({ status: res.status, code: code(res), runs: runs.length }).toEqual({ status: 409, code: "workspace_base_preparation_task_busy", runs: 1 });
+  }, 90_000);
+
+  it("RED: a base preparation asked for together with a person's comment is refused (422): the comment is never counted delivered", async () => {
+    const f = await setup("14");
+    const [comment] = await fixture.db.insert(issueComments).values({ companyId: f.companyId, issueId: f.issueId, body: "Please check the build",
+      authorType: "user", authorUserId: f.userId }).returning();
+    const res = await request(routeApp(fixture.db, owner(f) as never, agentRoutes)).post(`/api/agents/${f.agentId}/wakeup`)
+      .send({ source: "on_demand", triggerDetail: "manual", reason: "manual", payload: { issueId: f.issueId, commentId: comment!.id },
+        workspaceBasePreparation: true });
+    const runId = (res.body as { id?: string }).id;
+    if (runId) await settled(runId);
+    const wakes = await fixture.db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(eq(agentWakeupRequests.agentId, f.agentId));
+    expect({ status: res.status, code: code(res), wakes: wakes.length }).toEqual({ status: 422, code: "workspace_base_preparation_mixed_input", wakes: 0 });
+  }, 90_000);
+
+  it("RED: a base preparation on a parked (blocked) task leaves it blocked: no checkout, and no work follows", async () => {
+    const f = await setup("15");
+    await fixture.db.update(issues).set({ status: "blocked" }).where(eq(issues.id, f.issueId));
+    const res = await wake(owner(f), f.agentId, f.issueId);
+    const run = (res.body as { id?: string }).id ? await settled((res.body as { id: string }).id) : null;
+    const [task] = await fixture.db.select({ status: issues.status, checkoutRunId: issues.checkoutRunId }).from(issues).where(eq(issues.id, f.issueId));
+    expect({ prepared: Boolean(run?.resultJson?.workspaceBasePreparation), status: task!.status, checkout: task!.checkoutRunId })
+      .toEqual({ prepared: true, status: "blocked", checkout: null });
+  }, 90_000);
+
+  it("RED: a system successor that copied a base preparation's context never runs a turn, and is not retried", async () => {
+    const f = await setup("16");
+    const heartbeat = heartbeatService(fixture.db);
+    try {
+      const res = await wake(owner(f), f.agentId, f.issueId);
+      const prep = await settled((res.body as { id: string }).id);
+      // The successor an automatic retry makes: a system wake and a queued run that copy the preparation's context.
+      const successorId = randomUUID(), wakeId = randomUUID();
+      await fixture.db.insert(agentWakeupRequests).values({ id: wakeId, companyId: f.companyId, agentId: f.agentId, source: "automation",
+        triggerDetail: "system", reason: "transient_failure_retry", status: "queued", runId: successorId,
+        payload: { issueId: f.issueId, retryOfRunId: prep.id } });
+      await fixture.db.insert(heartbeatRuns).values({ id: successorId, companyId: f.companyId, agentId: f.agentId, status: "queued",
+        invocationSource: "automation", triggerDetail: "system", wakeupRequestId: wakeId, retryOfRunId: prep.id, scheduledRetryAttempt: 1,
+        scheduledRetryReason: "transient_failure", contextSnapshot: { ...(prep.contextSnapshot as Record<string, unknown>),
+          wakeReason: "transient_failure_retry", retryOfRunId: prep.id } });
+      await heartbeat.resumeQueuedRuns();
+      const successor = await settled(successorId);
+      await heartbeat.drainActiveRunExecutions();
+      const retries = await fixture.db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, successorId));
+      expect({ turn: Boolean(successor.runtimeModeResolvedAt), status: successor.status, retries: retries.length })
+        .toEqual({ turn: false, status: "failed", retries: 0 });
+    } finally {
+      await heartbeat.drainActiveRunExecutions();
+    }
+  }, 120_000);
 });

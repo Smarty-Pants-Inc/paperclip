@@ -19,6 +19,10 @@ import type { StorageService } from "../storage/types.js";
 import { prepareRemoteWorkspace, reserveRemoteWorkspace, saveRemoteWorkspace } from "./remote-workspaces.js";
 import { remoteWorkspaceSnapshotRetentionService } from "./remote-workspace-snapshot-retention.js";
 import { retiredRecoveryAttachments } from "./remote-workspace-recovery-attachments.js";
+import { clearRemoteWorkspaceLocationForReleasedLease } from "./remote-workspace-snapshot-retention.js";
+import { proveRemoteWorkspaceUnchanged } from "./remote-workspace-unchanged-proof.js";
+import { FAILED_BEFORE_PROVIDER_TURN_KEY, FAILED_BEFORE_PROVIDER_TURN_SCHEMA, NATIVE_FAILED_BEFORE_PROVIDER_TURN_CODE,
+  STARTUP_REFUSED_SESSION_CAUSE } from "./native-runtime/failed-before-provider-turn.js";
 import { projectService } from "./projects.js";
 import type { AuthorizationActor } from "./authorization.js";
 import { recoveryPostgresSupport, startRecoveryPostgres } from "../__tests__/helpers/recovery-postgres.js";
@@ -94,12 +98,14 @@ suite("a new task's workspace and its project workspace's base, with real Postgr
 
   /** A task's run, prepared the way the run orchestrator prepares it, from a project workspace with its commands. */
   async function task(name: string, options: { projectWorkspaceId?: string; provision?: string; runtimeProvision?: string;
-    agentId?: string; environmentId?: string; privateTask?: boolean; failFirstRestore?: boolean; source?: RemoteWorkspaceSource } = {}) {
+    agentId?: string; environmentId?: string; privateTask?: boolean; failFirstRestore?: boolean; source?: RemoteWorkspaceSource; basePreparation?: boolean } = {}) {
     const run = randomUUID(), issue = randomUUID(), leaseId = randomUUID(), projectWorkspaceId = options.projectWorkspaceId ?? ids.source;
-    const provision = options.provision ?? PROVISION, agentId = options.agentId ?? ids.agent;
+    const provision = options.provision === undefined ? PROVISION : options.provision || null, agentId = options.agentId ?? ids.agent;
     await db.insert(issues).values({ id: issue, companyId: ids.company, title: name, status: "in_progress", assigneeAgentId: agentId,
       ...(options.privateTask ? { visibility: "private" } : {}) });
-    await db.insert(heartbeatRuns).values({ id: run, companyId: ids.company, agentId, nativeIssueId: issue, runtimeMode: "native", status: "running" });
+    await db.insert(heartbeatRuns).values({ id: run, companyId: ids.company, agentId, nativeIssueId: issue, runtimeMode: "native", status: "running",
+      // A base preparation's run carries the mark its admission sets (heartbeat/workspace-base-preparation.ts).
+      ...(options.basePreparation ? { contextSnapshot: { issueId: issue, workspaceBasePreparation: true } } : {}) });
     await db.insert(environmentLeases).values({ id: leaseId, companyId: ids.company, environmentId: options.environmentId ?? ids.environment, heartbeatRunId: run,
       issueId: issue, provider: "daytona", providerLeaseId: `allocation-${leaseId}`, status: "active" });
     const reserved = await reserveRemoteWorkspace({ db, storage, companyId: ids.company, issueId: issue, runId: run, agentId,
@@ -286,6 +292,76 @@ suite("a new task's workspace and its project workspace's base, with real Postgr
     const retired = await retiredRecoveryAttachments(db, workspace, next);
     expect([...retired].map(id => id === operationId ? "shown" : id)).toEqual(expected);
   }, 60_000);
+
+  /** The run's sandbox is released as by default: destroyed, with its provider's receipt, which clears the workspace's location. */
+  async function destroy(prepared: Awaited<ReturnType<typeof task>>) {
+    const [lease] = await db.update(environmentLeases).set({ status: "expired", releasedAt: new Date(), cleanupStatus: "success", metadata: { remoteExecutionTermination: {
+      schema: "paperclip.remote-termination.v1", companyId: ids.company, runId: prepared.run, leaseId: prepared.lease.id, provider: "daytona",
+      providerLeaseId: prepared.lease.providerLeaseId, state: "destroyed", confirmedAt: new Date().toISOString() } } })
+      .where(eq(environmentLeases.id, prepared.lease.id)).returning();
+    await db.transaction(tx => clearRemoteWorkspaceLocationForReleasedLease({ db: tx, lease: lease as EnvironmentLease }));
+    const [workspace] = await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, prepared.workspaceId));
+    return readRemoteWorkspaceAuthority(workspace!.metadata)!.location;
+  }
+
+  it.each([["named before", true], ["named after", false]] as const)(
+    "RED: a base whose sandbox was destroyed on release (as by default), %s the release, is adopted in its environment", async (_name, before) => {
+      const prepared = await task("base");
+      await end(prepared);
+      if (before) expect(await mark(prepared.first.id)).toBe("accepted");
+      expect(await destroy(prepared), "the release cleared the location").toBeNull();
+      if (!before) expect(await mark(prepared.first.id)).toBe("accepted");
+      const next = await task("next");
+      expect({ captures: next.captures, adopted: next.first.metadata?.adoptedFrom ?? null }).toEqual({ captures: 0, adopted: prepared.first.id });
+    }, 120_000);
+
+  it("RED: a base preparation that refreshes the base does not start from the old base: it prepares and captures its own", async () => {
+    const made = await base();
+    const refresh = await task("refresh", { basePreparation: true });
+    expect({ captures: refresh.captures, adopted: refresh.first.metadata?.adoptedFrom ?? null, generation: refresh.first.generation,
+      sameObject: refresh.first.objectKey === made.first.objectKey }).toEqual({ captures: 1, adopted: null, generation: 1, sameObject: false });
+  }, 120_000);
+
+  it("RED: a base whose save left out one of its source's repositories is not adopted, so that repository is acquired", async () => {
+    const work = path.join(root, "aux-work"), bare = path.join(root, "aux.git");
+    await fs.mkdir(work);
+    const env = { ...process.env, GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@example.invalid", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@example.invalid" };
+    await exec("git", ["init", "-q", "-b", "main"], { cwd: work }); await fs.writeFile(path.join(work, "aux.txt"), "auxiliary\n");
+    await exec("git", ["add", "."], { cwd: work, env }); await exec("git", ["commit", "-q", "-m", "first"], { cwd: work, env });
+    await exec("git", ["clone", "-q", "--bare", work, bare]);
+    const source: RemoteWorkspaceSource = { kind: "empty", repositories: [{ id: "aux", relativePath: ".paperclip-repositories/aux", repoUrl: bare, ref: null }] };
+    // The base's provision command pruned the auxiliary checkout, so its save's receipt names no repository.
+    const made = await task("base", { source, provision: `${PROVISION} && rm -rf .paperclip-repositories/aux` });
+    await end(made);
+    const [baseWorkspace] = await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, made.workspaceId));
+    expect((baseWorkspace!.metadata?.remoteWorkspaceSnapshotRepositories as { repositories?: unknown[] } | undefined)?.repositories).toEqual([]);
+    const marked = await mark(made.first.id);
+    const outcome = await task("next", { source, provision: `${PROVISION} && rm -rf .paperclip-repositories/aux` })
+      .then(next => ({ prepared: true, adopted: next.first.metadata?.adoptedFrom ?? null }), (error: Error) => ({ prepared: false, error: error.message }));
+    expect({ marked, outcome }).toEqual({ marked: 422, outcome: { prepared: true, adopted: null } });
+  }, 120_000);
+
+  it("RED: a project workspace's pointer that is no version id is ignored, and a new project workspace names no base", async () => {
+    await db.update(projectWorkspaces).set({ metadata: { remoteWorkspaceBaseSnapshotId: "" } }).where(eq(projectWorkspaces.id, ids.source));
+    const outcome = await task("next").then(next => ({ prepared: true, captures: next.captures }), (error: Error) => ({ prepared: false, error: error.message }));
+    const created = await projectService(db).createWorkspace(ids.project, { name: "Created", repoUrl: "https://example.invalid/created.git",
+      metadata: { remoteWorkspaceBaseSnapshotId: "placeholder", kept: true } });
+    expect({ outcome, created: created?.metadata ?? null }).toEqual({ outcome: { prepared: true, captures: 1 }, created: { kept: true } });
+  }, 120_000);
+
+  it("RED: an adopted workspace whose provider refused its session before any turn is proven unchanged, so Retry is offered", async () => {
+    await base({ provision: "" });
+    const next = await task("next", { provision: "" });
+    expect(next.first.metadata?.adoptedFrom).toBeDefined();
+    await db.update(heartbeatRuns).set({ status: "failed", finishedAt: new Date(), runnerProfileJson: sql`coalesce(${heartbeatRuns.runnerProfileJson}, '{}'::jsonb)
+      || ${JSON.stringify({ [FAILED_BEFORE_PROVIDER_TURN_KEY]: { schema: FAILED_BEFORE_PROVIDER_TURN_SCHEMA, cause: NATIVE_FAILED_BEFORE_PROVIDER_TURN_CODE,
+        technicalCause: STARTUP_REFUSED_SESSION_CAUSE, proof: { source: "runner_ledger", noProviderTurn: true, provenAt: new Date().toISOString() } } })}::jsonb` })
+      .where(eq(heartbeatRuns.id, next.run));
+    const [workspace] = await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, next.workspaceId));
+    const proof = await proveRemoteWorkspaceUnchanged(db, { workspace: workspace!, authority: readRemoteWorkspaceAuthority(workspace!.metadata)!,
+      callerOwnsWriter: true, isSavedRepository: () => true });
+    expect(proof.proven ? "proven" : proof.reason).toBe("proven");
+  }, 120_000);
 
   it("RED: the update path refuses a base that is not a version of a workspace prepared from that project workspace", async () => {
     const other = await task("other", { projectWorkspaceId: ids.other });
