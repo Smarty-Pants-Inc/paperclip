@@ -151,6 +151,36 @@ const manifest: PaperclipPluginManifestV1 = {
     expect(await readFile(effects, "utf8")).toBe(`${held.id}\n`);
   }, 30_000);
 
+  it("does not replay a DB-due tick when the split owner's wall clock was behind it", async () => {
+    const [job] = await db.update(pluginJobs).set({ nextRunAt: sql`clock_timestamp()` })
+      .where(eq(pluginJobs.id, jobId)).returning();
+    const tick = job!.nextRunAt!;
+    const held = await owner();
+    await held.stop();
+    const [run] = await db.update(pluginJobRuns).set({ startedAt: new Date(tick.getTime() - 200) })
+      .where(eq(pluginJobRuns.id, held.id)).returning();
+    expect(run!.startedAt!.getTime()).toBeLessThan(tick.getTime());
+    expect(run!.createdAt.getTime()).toBeGreaterThanOrEqual(tick.getTime());
+    await Promise.all([reconcile(), reconcile()]);
+    await reconcile();
+    expect(await readFile(effects, "utf8")).toBe(`${held.id}\n`);
+    expect(await runs()).toMatchObject([{ id: held.id, status: "failed" }]);
+    expect(await claims(held.id)).toEqual([]);
+    expect((await next())!.getTime()).toBeGreaterThan(tick.getTime());
+  }, 30_000);
+
+  it("preserves a replacement schedule even when the old owner's clock was ahead", async () => {
+    const held = await owner();
+    await held.stop();
+    const replacement = new Date(Date.now() + 60 * 60_000);
+    await db.update(pluginJobs).set({ schedule: "0 12 * * *", nextRunAt: replacement }).where(eq(pluginJobs.id, jobId));
+    await db.update(pluginJobRuns).set({ startedAt: new Date(replacement.getTime() + 200) }).where(eq(pluginJobRuns.id, held.id));
+    await reconcile();
+    expect(await next()).toEqual(replacement);
+    expect(await runs()).toMatchObject([{ id: held.id, status: "failed" }]);
+    expect(await readFile(effects, "utf8")).toBe(`${held.id}\n`);
+  }, 30_000);
+
   it("does not overwrite a replacement taking the stopped boot's claim during recovery", async () => {
     const held = await owner();
     await held.stop();
