@@ -5,6 +5,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { and, eq, inArray } from "drizzle-orm";
 import { activityLog, agentApiKeys, approvals, issueAccessGrants, agentWakeupRequests, agents, authUsers, budgetIncidents, budgetPolicies, channels, companies, companyMemberships, decisions, heartbeatRunEvents, heartbeatRuns, issueApprovals, issueComments, issueThreadInteractions, instanceUserRoles, issueWorkProducts, issues, principalPermissionGrants, scheduledBoardPosts, projects, routineRevisions, routineRuns, routines, userCompanyPreferences } from "@paperclipai/db";
 import { authorizationService } from "../services/authorization.js";
+import { boardAuthService } from "../services/board-auth.js";
 import { createLocalAgentJwt } from "../agent-auth-jwt.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
 import { buildHostServices } from "../services/plugin-host-services.js";
@@ -49,13 +50,13 @@ describe.skipIf(!support.supported)("another person's primary agent is read-only
     else process.env.PAPERCLIP_AGENT_JWT_SECRET = originalSecret;
   });
 
-  async function person(role: "owner" | "member" | "admin") {
+  async function person(role: "owner" | "member" | "admin", signIn = true) {
     const id = `${role}-${randomUUID()}`;
     await server.db.insert(authUsers).values({ id, name: `${role} person`, email: `${id}@fixture.invalid`, emailVerified: true, createdAt: new Date(), updatedAt: new Date() });
     await server.db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: id, status: "active", membershipRole: "member" });
     await server.db.insert(principalPermissionGrants).values(MEMBER_GRANTS.map(permissionKey => ({ companyId, principalType: "user", principalId: id, permissionKey })));
     if (role === "admin") await server.db.insert(instanceUserRoles).values({ userId: id, role: "instance_admin" });
-    cookies.set(id, await server.humanSession(id));
+    if (signIn) cookies.set(id, await server.humanSession(id));
     return id;
   }
   async function agent(createdByUserId: string) {
@@ -991,6 +992,107 @@ describe.skipIf(!support.supported)("another person's primary agent is read-only
     expect.soft(await server.db.select({ id: activityLog.id }).from(activityLog)
       .where(and(eq(activityLog.entityId, closedId), eq(activityLog.action, "schedule.failed"))), "no failure").toHaveLength(0);
     expect(await createdBy(openId), "control: an open channel still receives it").toBe(1);
+  });
+
+  it("(3v) never combines an issue's earlier readability with its later channel when listing schedules", async () => {
+    const suffix = randomUUID().slice(0, 8);
+    const outside = `outside-${suffix}`, inside = `inside-${suffix}`;
+    const posted = await call(owner, "POST", `/companies/${companyId}/channels/posts`, { channel: outside, title: "Moving issue" });
+    expect(posted.status).toBe(201);
+    const { id: issueId } = await posted.json() as { id: string };
+    const path = `/companies/${companyId}/schedules`;
+    const made = await call(owner, "POST", path, { target: issueId, message: "For the original channel", in: "1h" });
+    expect(made.status).toBe(201);
+    const { id } = await made.json() as { id: string };
+    const listed = async (channel: string) => {
+      const response = await fetch(`${server.apiUrl}/api${path}`, { headers: { Cookie: cookies.get(member)!, Origin: server.apiUrl,
+        "X-Paperclip-Actor-Scopes": JSON.stringify({ channels: [channel] }) } });
+      expect(response.status).toBe(200);
+      return (await response.json() as { items: Array<{ id: string }> }).items.map(item => item.id);
+    };
+    expect(await listed(outside), "initially readable in its original channel").toContain(id);
+    expect(await listed(inside), "initially outside scope").not.toContain(id);
+
+    // Hold the first issue read's actual result until the owner commits both changes in one PATCH.
+    // No query or result is replaced: the list must exclude this schedule on either side of the move.
+    const client = server.db.$client as unknown as {
+      unsafe(query: string, params: unknown[], ...rest: unknown[]): { values(): Promise<unknown> };
+    };
+    const unsafe = client.unsafe;
+    let moved = false;
+    client.unsafe = (query, params, ...rest) => {
+      const pending = unsafe.call(client, query, params, ...rest);
+      if (query.includes('from "issues"') && query.includes('"channel_id"') && params?.includes(issueId)) {
+        client.unsafe = unsafe;
+        const values = pending.values.bind(pending);
+        pending.values = async () => {
+          const result = await values();
+          const patch = await call(owner, "PATCH", `/issues/${issueId}`, { visibility: "private", channel: inside });
+          moved = patch.status === 200;
+          return result;
+        };
+      }
+      return pending;
+    };
+    try {
+      const during = await listed(inside);
+      expect(moved, "the PATCH committed during the list").toBe(true);
+      expect.soft(during, "never readable in the allowed channel").not.toContain(id);
+    } finally {
+      client.unsafe = unsafe;
+    }
+    const [target] = await server.db.select({ channel: channels.path, visibility: issues.visibility }).from(issues)
+      .innerJoin(channels, eq(channels.id, issues.channelId)).where(eq(issues.id, issueId));
+    expect(target).toEqual({ channel: inside, visibility: "private" });
+    expect(await listed(inside), "now in scope but private").not.toContain(id);
+  });
+
+  it("(3w) a human author can stop a masked series by id within scope, even if the chat later reopens", async () => {
+    const shared = await agent(owner);
+    const chatId = await chatWith(owner, shared);
+    const path = `/companies/${companyId}/schedules`;
+    const message = "Stop this reminder";
+    const schedule = async () => {
+      const made = await call(member, "POST", path, { target: chatId, message, every: "1h" });
+      expect(made.status).toBe(201);
+      return (await made.json() as { id: string }).id;
+    };
+    const id = await schedule(), second = await schedule();
+    const wakes: string[] = [];
+    const tick = async () => {
+      await server.db.update(scheduledBoardPosts).set({ nextRunAt: new Date(Date.now() - 5_000) }).where(inArray(scheduledBoardPosts.id, [id, second]));
+      await createScheduledBoardPostsWorker(server.db, { onWakeAssignee: async wake => { wakes.push(wake.scheduleId); } }).runDueScheduledPosts();
+    };
+    await server.db.insert(userCompanyPreferences).values({ companyId, userId: owner, primaryAgentId: shared, primaryAgentInitialized: true })
+      .onConflictDoUpdate({ target: [userCompanyPreferences.companyId, userCompanyPreferences.userId], set: { primaryAgentId: shared } });
+    expect(await status(owner, "PATCH", `/issues/${chatId}`, { visibility: "private" })).toBe(200);
+    await tick();
+    const list = await call(member, "GET", path);
+    const items = (await list.json() as { items: Array<{ id: string; target: string; status: string }> }).items;
+    expect(items.find(item => item.id === id)).toMatchObject({ target: "(no longer visible)", status: "scheduled" });
+    expect(await status(member, "GET", `${path}?target=${chatId}`), "no access by target").toBe(404);
+    const cancelByKey = async (userId: string, scheduleId: string, scopes?: { channels: string[] }) => {
+      const { token } = await boardAuthService(server.db).createNamedBoardApiKey({ userId, companyId, name: "Reminders", scopes });
+      return fetch(`${server.apiUrl}/api${path}/${scheduleId}`, { method: "DELETE", headers: { Authorization: `Bearer ${token}` } });
+    };
+    expect((await cancelByKey(await person("member", false), id)).status, "another member").toBe(404);
+    expect((await cancelByKey(member, id, { channels: ["general"] })).status, "author outside scope").toBe(404);
+    for (const stopped of [await call(member, "DELETE", `${path}/${id}`), await cancelByKey(member, second)]) {
+      expect.soft(stopped.status, "author cancels by schedule id").toBe(200);
+      expect.soft(await stopped.json()).toEqual({ cancelled: true });
+    }
+    const cancellations = await server.db.select({ details: activityLog.details }).from(activityLog)
+      .where(and(inArray(activityLog.entityId, [id, second]), eq(activityLog.action, "schedule.cancelled")));
+    expect.soft(cancellations.map(entry => entry.details), "no target in cancellation activity").toEqual([{}, {}]);
+    await mainAgent(owner);
+    expect(await status(owner, "PATCH", `/issues/${chatId}`, { visibility: "open" })).toBe(200);
+    await tick();
+    const after = await server.db.select().from(scheduledBoardPosts).where(inArray(scheduledBoardPosts.id, [id, second]));
+    expect.soft(after.map(row => row.status)).toEqual(["cancelled", "cancelled"]);
+    expect.soft(wakes).not.toContain(id);
+    expect.soft(wakes).not.toContain(second);
+    expect.soft(await server.db.select({ id: issueComments.id }).from(issueComments)
+      .where(and(eq(issueComments.issueId, chatId), eq(issueComments.body, message)))).toHaveLength(0);
   });
 
   it("(2c) holds for an agent acting for another person, also in responsible-user shadow mode", async () => {

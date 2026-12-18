@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { emitChatStartedIfFirstOwnerTurn } from "./product-telemetry.js";
-import { and, asc, desc, eq, inArray, isNull, ne, sql } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNull, ne, sql, type SQL } from "drizzle-orm";
 import { z } from "zod";
 import type { Db } from "@paperclipai/db";
 import { credentialSafeTaskTitle } from "./task-title-secrets.js";
@@ -1267,6 +1267,21 @@ export async function createSchedule(
   return serializeScheduleRow(row.row, row.cursor);
 }
 
+// A single PATCH can change privacy and channel together. Never apply an earlier read decision to a later channel.
+function scheduleIssueFields(readCondition: SQL<boolean>) {
+  return {
+    id: issues.id,
+    channelId: issues.channelId,
+    readable: sql<boolean>`case when ${readCondition} then true else false end`,
+  };
+}
+
+// The masked receipt and cancellation by id are for the same human author, never an agent acting for them.
+function isHumanScheduleAuthor(row: typeof scheduledBoardPosts.$inferSelect, actor: AuthorizationActor) {
+  return actor.type === "board" && (actor.source === "session" || actor.source === "board_key")
+    && !row.authorAgentId && row.authorUserId !== null && actor.userId === row.authorUserId;
+}
+
 export async function listSchedules(
   db: Db,
   companyId: string,
@@ -1323,25 +1338,10 @@ export async function listSchedules(
       rows.map((r) => r.issueId).filter((id): id is string => Boolean(id)),
     ),
   );
-  const readableIssueRows =
-    issueIds.length > 0
-      ? await db
-          .select({ id: issues.id, channelId: issues.channelId })
-          .from(issues)
-          .where(
-            and(
-              eq(issues.companyId, companyId),
-              inArray(issues.id, issueIds),
-              readCondition,
-            ),
-          )
-      : [];
-  const readableIssueMap = new Map(readableIssueRows.map((i) => [i.id, i]));
-  // Every target's channel, readable or not: the actor's channel scope is checked whatever they can read.
   const targetIssueRows =
     issueIds.length > 0
       ? await db
-          .select({ id: issues.id, channelId: issues.channelId })
+          .select(scheduleIssueFields(readCondition))
           .from(issues)
           .where(and(eq(issues.companyId, companyId), inArray(issues.id, issueIds)))
       : [];
@@ -1399,13 +1399,10 @@ export async function listSchedules(
       } else if (!allowsUnchanneledScope(actor)) {
         continue;
       }
-      if (!readableIssueMap.has(row.issueId)) {
-        // Its human author still sees their own schedule, so a post that can no longer reach its target is not lost
-        // silently; the target, which they can no longer read, is not shown. Only a signed-in person or their board
-        // key (never an agent, whose person may be one the company's default inferred) is that author; a schedule an
-        // agent made is left out of the list, as it always was.
-        const ownSchedule = !row.authorAgentId && row.authorUserId !== null && !actor.agentId && actor.userId === row.authorUserId;
-        if (ownSchedule) visible.push({ ...serializeScheduleRow(row, undefined, failureReasons.get(row.id)), target: UNREADABLE_SCHEDULE_TARGET });
+      if (!targetIssue.readable) {
+        if (isHumanScheduleAuthor(row, effectiveAuthActor)) {
+          visible.push({ ...serializeScheduleRow(row, undefined, failureReasons.get(row.id)), target: UNREADABLE_SCHEDULE_TARGET });
+        }
         continue;
       }
     }
@@ -1448,53 +1445,38 @@ export async function cancelSchedule(
       }
       await assertChannelAccess(tx, ch, actor);
     }
+    let masked = false;
+    let cancelledByOther = false;
     if (row.issueId) {
-      const readCondition = await issueReadSqlCondition(
-        tx as unknown as Db,
-        effectiveAuthActor,
-      );
-      const [readableIssue] = await tx
-        .select({ id: issues.id, channelId: issues.channelId })
+      const readCondition = await issueReadSqlCondition(tx, effectiveAuthActor);
+      const [target] = await tx
+        .select({
+          ...scheduleIssueFields(readCondition),
+          companyId: issues.companyId,
+          conversationAgentId: issues.conversationAgentId,
+          conversationUserId: issues.conversationUserId,
+        })
         .from(issues)
-        .where(
-          and(
-            eq(issues.id, row.issueId),
-            eq(issues.companyId, companyId),
-            readCondition,
-          ),
-        )
-        .limit(1);
-      if (!readableIssue) {
+        .where(and(eq(issues.id, row.issueId), eq(issues.companyId, companyId)));
+      // The author can stop their own series without being able to read the issue. Channel scope still applies.
+      if (!target || (!target.readable && !isHumanScheduleAuthor(row, effectiveAuthActor))) {
         throw notFound("Schedule not found");
       }
-      if (readableIssue.channelId) {
-        const [ch] = await tx
-          .select()
-          .from(channels)
-          .where(eq(channels.id, readableIssue.channelId))
-          .limit(1);
-        if (!ch) {
+      masked = !target.readable;
+      if (target.channelId) {
+        const [ch] = await tx.select().from(channels).where(eq(channels.id, target.channelId));
+        if (!ch || !isChannelAllowedByScopes(actor, ch.path) || !(await canAccessChannel(tx, ch, actor))) {
           throw notFound("Schedule not found");
         }
-        await assertChannelAccess(tx, ch, actor);
       } else if (!allowsUnchanneledScope(actor)) {
         throw notFound("Schedule not found");
       }
-    }
 
-    // A post into a person's chat with their primary agent is cancelled only by its author, that person or an
-    // instance admin; a cancel by anyone but the author tells the author who cancelled it.
-    let cancelledByOther = false;
-    if (row.issueId) {
       const isAuthor = row.authorAgentId
         ? actor.agentId === row.authorAgentId
         : row.authorUserId !== null && !actor.agentId && actor.userId === row.authorUserId;
-      const [conversation] = await tx
-        .select({ companyId: issues.companyId, conversationAgentId: issues.conversationAgentId, conversationUserId: issues.conversationUserId })
-        .from(issues)
-        .where(and(eq(issues.id, row.issueId), eq(issues.companyId, companyId)));
-      if (conversation?.conversationAgentId && !isAuthor) {
-        const denial = await authorizationService(tx as unknown as Db).decidePrimaryConversationWrite(effectiveAuthActor, conversation);
+      if (target.conversationAgentId && !isAuthor) {
+        const denial = await authorizationService(tx as unknown as Db).decidePrimaryConversationWrite(effectiveAuthActor, target);
         if (denial) throw forbidden(denial.explanation, authorizationDeniedDetails(denial));
         // Only a cancel that stops a scheduled post explains it to its author; re-cancelling a finished one does not.
         cancelledByOther = row.status === "scheduled";
@@ -1524,7 +1506,7 @@ export async function cancelSchedule(
       entityType: "scheduled_board_post",
       entityId: row.id,
       details: {
-        target: row.target,
+        ...(masked ? {} : { target: row.target }),
         // A reason code only: company activity names no one and no conversation.
         ...(cancelledByOther ? { reason: SCHEDULE_CANCELLED_BY_OTHER } : {}),
       },
