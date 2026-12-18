@@ -375,7 +375,8 @@ async function controllerLeaseFailureDisposition(db: Db, input: NativeSessionRes
     processPid: heartbeatRuns.processPid, processGroupId: heartbeatRuns.processGroupId,
     processStartedAt: heartbeatRuns.processStartedAt, profile: heartbeatRuns.runnerProfileJson,
     sessionWork: nativeSessionWorkRecorded(),
-    personStop: sql<boolean | null>`${heartbeatRuns.resultJson}->>'cancelledByActorType' = 'user' or
+    personStop: sql<boolean | null>`${heartbeatRuns.resultJson}->>'retirementRetryStop' is not null or
+      ${heartbeatRuns.resultJson}->>'cancelledByActorType' = 'user' or
       (${heartbeatRuns.resultJson}#>>'{cancellation,source}' = 'operator' and ${heartbeatRuns.resultJson}#>>'{cancellation,initiator,type}' = 'user')`,
     phase: nativeRunFinalizations.phase, failureCode: nativeRunFinalizations.failureCode,
     resultId: nativeRunFinalizations.resultId, leaseOwner: nativeRunFinalizations.leaseOwner,

@@ -194,7 +194,8 @@ export async function nativeSessionUntouchedByRun(tx: Pick<Db, "select">,
       and chat.issue_id = coalesce(${heartbeatRuns.nativeIssueId}, ${heartbeatRuns.issueId}))`,
   )).limit(1);
   if (!source || recordedUserStop(source)
-      || hasRecordedUserStopRequest(source) || source.resultJson?.personStop || source.resultJson?.personStopHeld) return false;
+      || hasRecordedUserStopRequest(source) || source.resultJson?.personStop || source.resultJson?.personStopHeld
+      || source.resultJson?.retirementRetryStop != null) return false;
   return controllerFailure || readPredecessorRetirementFallback(source.resultJson)?.cause === NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE;
 }
 
