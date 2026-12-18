@@ -1632,6 +1632,9 @@ export function resumeAuthorizationsFor(selection: {
   };
 }
 
+/** What the heartbeat's handoff must carry whole: its caller proves it by type (`satisfies`), so a dropped spread is a compile error. */
+export type ResumeAuthorizations = ReturnType<typeof resumeAuthorizationsFor>;
+
 /**
  * The note that carries an edited instruction entry into a kept Pi conversation.
  * The conversation holds the instructions it began with, so its next turn names
