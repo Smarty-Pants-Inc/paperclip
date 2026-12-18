@@ -369,6 +369,7 @@ import { RepeatedToolFailureGuard, ToolCallLoopError, toolCallLoopContinuationKe
 import { lockSourceRecoveryCoordinators } from "./native-source-recovery-ownership.js";
 import { inspectPriorRemoteSandboxLeases, nativeRunNeverOpened, nativeRunStartNeverReachedRunner } from "./native-never-opened-run.js";
 import { nativeToolTelemetryOperation, PaperclipRunnerToolAuthority } from "./paperclip-runner-tool-authority.js";
+import { traceSearchReady } from "./trace-search-tool.js";
 import {
   dispatchToolCallback, recoverToolCallback, toolCallbackRunningInThisProcess, type SemanticInputAdmission,
 } from "../../vendor/paperclip-runner/index.js";
@@ -22266,6 +22267,8 @@ async function createRunnerdBackendWithinSessionClaim(
   const remoteWorkspaceBindings = !pluginTask && remoteTarget && remoteCommandRunner
     ? createRemoteWorkspaceBindings(remoteTarget.remoteCwd, remoteCommandRunner)
     : undefined;
+  // The tool catalog is fixed when the session starts, so trace search loads first when it is enabled.
+  await traceSearchReady();
   const authority = new PaperclipRunnerToolAuthority(input.db, {
     // Hiring follows the saved configuration, not a pool's runtime override.
     hireProvider: nativeRunnerHireProvider(savedCaller?.config),
