@@ -441,18 +441,28 @@ function formatAssigneeName(details: ActivityDetails, options: ActivityFormatOpt
   return null;
 }
 
+/** " (reason: …; a board member unblocks it)" for a status row that names who unblocks the task. */
+function formatUnblockReason(reason: unknown, unblockOwner: string): string {
+  const owner = unblockOwner === "board" ? "a board member" : humanizeValue(unblockOwner);
+  const because = typeof reason === "string" && reason ? `reason: ${humanizeValue(reason)}; ` : "";
+  return ` (${because}${owner} unblocks it)`;
+}
+
 function formatIssueUpdatedAction(details: ActivityDetails, options: ActivityFormatOptions = {}): string | null {
   if (!details) return null;
   const previous = asRecord(details._previous) ?? {};
   const parts: string[] = [];
 
   if (details.status !== undefined) {
-    const from = previous.status;
+    // The executor's block row (the only issue.updated row with an unblock owner) also says why, and who unblocks it.
+    const unblockOwner = typeof details.unblockOwner === "string" ? details.unblockOwner : null;
+    const from = previous.status ?? (unblockOwner ? details.previousStatus : undefined);
     const to = humanizeValue(details.status === "in_review" && details.externalConversationState === "waiting" ? "idle" : details.status);
+    const why = unblockOwner ? formatUnblockReason(details.reason, unblockOwner) : "";
     parts.push(
       from
-        ? `changed the status from ${humanizeValue(from)} to ${to}`
-        : `changed the status to ${to}`,
+        ? `changed the status from ${humanizeValue(from)} to ${to}${why}`
+        : `changed the status to ${to}${why}`,
     );
   }
   if (details.priority !== undefined) {
