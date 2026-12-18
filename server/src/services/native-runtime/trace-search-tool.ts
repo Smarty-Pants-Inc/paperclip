@@ -10,6 +10,7 @@ import { redactCurrentUserValue } from "../../log-redaction.js";
 import { redactEventPayload } from "../../redaction.js";
 import { logger } from "../../middleware/logger.js";
 import { productWouldRedact } from "./trace-search-redaction.js";
+import { encodedValueForms, holdsEncodedValue, type EncodedForms } from "./trace-search-encoded-forms.js";
 
 type TraceSearch = typeof TraceSearchPackage;
 
@@ -177,9 +178,13 @@ async function redactHitTexts(db: Db, companyId: string, hits: Array<{ runId: st
  * memoizes its forms, and they are not kept. A failed or unreadable read
  * throws, and the call fails closed with no hits.
  */
-async function companyScreenValues(db: Db, companyId: string): Promise<string[]> {
-  return (await companyRegisteredSecretValues(db, companyId)).filter(value => secretOutputForms([value]).length > 0);
+async function companyScreenValues(db: Db, companyId: string): Promise<ScreenValues> {
+  const values = (await companyRegisteredSecretValues(db, companyId)).filter(value => secretOutputForms([value]).length > 0);
+  return { values, encoded: encodedValueForms(values) };
 }
+
+/** The company's registered values, and their base64 and percent-encoded forms (withheld for, never masked in place). */
+type ScreenValues = { values: string[]; encoded: EncodedForms };
 
 /**
  * Whether a hit's stored fields hold a value registered in the company. The
@@ -190,10 +195,14 @@ async function companyScreenValues(db: Db, companyId: string): Promise<string[]>
  * string, so without this a body that begins inside a value (a value split
  * across two pieces) would not be found.
  */
-function holdsRegisteredValue(hit: { text: string; role: string | null; ts: string | null }, values: string[]) {
-  if (!values.length) return false;
+function holdsRegisteredValue(hit: { text: string; role: string | null; ts: string | null }, screen: ScreenValues | null) {
+  if (!screen?.values.length) return false;
+  const { values, encoded } = screen;
   const body = hit.text.startsWith("[seq ") && hit.text.includes("\n") ? hit.text.slice(hit.text.indexOf("\n") + 1) : null;
-  return [hit.text, body, hit.role, hit.ts].some(field => typeof field === "string" && redactRegisteredSecretValues(field, values) !== field);
+  // The product's masking knows a value as it is, trimmed, per line and JSON-escaped; the encoded forms (base64 at any
+  // alignment, percent-encoded) are found by trace-search-encoded-forms.ts. Either withholds the hit.
+  return [hit.text, body, hit.role, hit.ts].some(field => typeof field === "string"
+    && (redactRegisteredSecretValues(field, values) !== field || holdsEncodedValue(field, encoded)));
 }
 
 /**
@@ -224,7 +233,7 @@ export async function callSearchTraces(db: Db, binding: { companyId: string; run
     const denied = new Set<string>();
     const seen = new Set<string>();
     let withheld = 0, packageWithheld = 0, returned = 0, pages = 0;
-    let registered: string[] | null = null;
+    let registered: ScreenValues | null = null;
     let next: Awaited<ReturnType<TraceSearch["searchTracesPage"]>>["next"] = null;
     const results: Array<{ text: string; link: string | null; run_id: string | null; agent: string; role: string | null; ts: string | null; entry_id: string }> = [];
     do {
@@ -265,7 +274,7 @@ export async function callSearchTraces(db: Db, binding: { companyId: string; run
         if (results.length >= args.limit) return;
         // A hit whose stored text the product's own redaction would change is withheld whole too.
         // So is a hit whose stored fields hold a secret value registered for any run of the company.
-        if (productWouldRedact(hit.text) || holdsRegisteredValue(hit, registered ?? []) || !search.hitIsShowable(final)) { withheld++; return; }
+        if (productWouldRedact(hit.text) || holdsRegisteredValue(hit, registered) || !search.hitIsShowable(final)) { withheld++; return; }
         results.push({ text: final.text, link: final.link, run_id: hit.run_id, agent: final.agent,
           role: hit.role, ts: hit.ts, entry_id: hit.key });
       });
