@@ -6485,11 +6485,6 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     let recovered = 0;
     let deferred = 0;
 
-    // A child report carries a summary that a removal cannot deliver. Let the
-    // report own the turn when both are in this batch, preserving report order.
-    if (candidates.length > 1 && candidates.some(({ candidate }) => candidate.reason === "issue_children_completed")) {
-      candidates.sort((a, b) => Number(isLastBlockerRemoval(a.candidate)) - Number(isLastBlockerRemoval(b.candidate)));
-    }
     for (const { candidate, nativeReviewRepair } of candidates) {
       const payload = parseObject(candidate.payload);
       const wakeContext = parseObject(payload._paperclipWakeContext);
