@@ -3201,6 +3201,29 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
     return { invocation, replayed: false, actionRequest };
   }
 
+  // A one-shot approval can follow its run across a move. A durable permission
+  // (and every approval counted towards it) needs the same project on both sides.
+  async function reviewedInvocations(companyId: string, ids: string[]) {
+    const rows = await db.select({
+      invocation: toolInvocations,
+      issueId: issues.id,
+      projectId: issues.projectId,
+      runId: heartbeatRuns.id,
+      runIssueId: boundRunIssueIdSql(),
+      admitted: runAdmittedProjectIdSql(),
+      unscoped: runAdmittedNoProjectSql(),
+    }).from(toolInvocations)
+      .leftJoin(issues, and(eq(issues.id, toolInvocations.issueId), eq(issues.companyId, companyId)))
+      .leftJoin(heartbeatRuns, and(eq(heartbeatRuns.id, toolInvocations.runId), eq(heartbeatRuns.companyId, companyId)))
+      .where(and(eq(toolInvocations.companyId, companyId), inArray(toolInvocations.id, ids)));
+    return rows.map(({ invocation, issueId, projectId, runId, runIssueId, admitted, unscoped }) => ({
+      invocation, projectId,
+      sameScope: invocation.issueId === issueId && invocation.runId === runId
+        && (!runIssueId || runIssueId === issueId)
+        && (admitted === null && !unscoped || admitted === projectId),
+    }));
+  }
+
   async function matchingApprovedActionRequestCount(input: {
     companyId: string;
     invocation: typeof toolInvocations.$inferSelect;
@@ -3213,27 +3236,17 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
       .where(and(eq(toolActionRequests.companyId, input.companyId), inArray(toolActionRequests.status, ["approved", "executed"])));
     if (rows.length === 0) return 0;
     const invocationIds = rows.map((row) => row.invocationId);
-    const invocations = await db
-      .select()
-      .from(toolInvocations)
-      .where(and(eq(toolInvocations.companyId, input.companyId), inArray(toolInvocations.id, invocationIds)));
-    const byId = new Map(invocations.map((row) => [row.id, row]));
-    const issueIds = [...new Set(invocations.map((row) => row.issueId).filter((id): id is string => Boolean(id)))];
-    const issueRows = issueIds.length > 0
-      ? await db
-        .select({ id: issues.id, projectId: issues.projectId })
-        .from(issues)
-        .where(and(eq(issues.companyId, input.companyId), inArray(issues.id, issueIds)))
-      : [];
-    const issueProjectById = new Map(issueRows.map((row) => [row.id, row.projectId]));
+    const invocations = await reviewedInvocations(input.companyId, invocationIds);
+    const byId = new Map(invocations.map((row) => [row.invocation.id, row]));
     const allowedHashes = new Set([
       ...(input.filters.allowedHashes ?? []),
       ...(input.filters.exactHash ? [input.filters.exactHash] : []),
       ...(input.invocation.argumentsHash ? [input.invocation.argumentsHash] : []),
     ]);
     return rows.filter((row) => {
-      const invocation = byId.get(row.invocationId);
-      if (!invocation) return false;
+      const reviewed = byId.get(row.invocationId);
+      if (!reviewed?.sameScope) return false;
+      const { invocation, projectId } = reviewed;
       if (invocation.toolName !== input.invocation.toolName) return false;
       if (invocation.applicationId !== input.invocation.applicationId) return false;
       if (invocation.connectionId !== input.invocation.connectionId) return false;
@@ -3247,7 +3260,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
         agentId: invocation.agentId,
         heartbeatRunId: invocation.runId,
         issueId: invocation.issueId,
-        projectId: invocation.issueId ? issueProjectById.get(invocation.issueId) ?? null : null,
+        projectId,
         routineId: null,
         gatewayId: null,
         connectionTransport: null,
@@ -3393,12 +3406,10 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
     if (actionRequest.status !== "approved" && actionRequest.status !== "executed") {
       throw unprocessable("Trust rules can only be created from approved or executed action requests");
     }
-    const [invocation] = await db
-      .select()
-      .from(toolInvocations)
-      .where(and(eq(toolInvocations.id, actionRequest.invocationId), eq(toolInvocations.companyId, input.companyId)))
-      .limit(1);
-    if (!invocation) throw notFound("Tool invocation not found");
+    const [reviewed] = await reviewedInvocations(input.companyId, [actionRequest.invocationId]);
+    if (!reviewed) throw notFound("Tool invocation not found");
+    if (!reviewed.sameScope) throw unprocessable("Cannot remember a permission across a project change. Approve once instead.");
+    const { invocation, projectId: issueProjectId } = reviewed;
     if (invocation.policyDecision !== "require_approval") {
       throw unprocessable("Trust rules must be promoted from approval-required tool actions");
     }
@@ -3406,20 +3417,10 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
       throw unprocessable("Trust rule promotion requires a reviewed tool catalog version on the source action request");
     }
 
-    const [issue] = invocation.issueId
-      ? await db
-        .select({ projectId: issues.projectId })
-        .from(issues)
-        .where(and(eq(issues.id, invocation.issueId), eq(issues.companyId, input.companyId)))
-        .limit(1)
-      : [null];
-    const reviewedSelectors = reviewedTrustRuleSelectorValues({
-      invocation,
-      issueProjectId: issue?.projectId ?? null,
-    });
+    const reviewedSelectors = reviewedTrustRuleSelectorValues({ invocation, issueProjectId });
     const selectors = trustRuleSelectors({
       invocation,
-      issueProjectId: issue?.projectId ?? null,
+      issueProjectId,
       selectors: input.body.selectors,
       scope: input.body.scope,
     });
