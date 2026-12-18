@@ -6,6 +6,7 @@ import { heartbeatRuns, issues, principalPermissionGrants, projects, toolActionR
 import { browserUseRuns, browserUseSessions, connectionGrants, toolApplications, toolConnections } from "@paperclipai/db";
 import { pluginManifestV1Schema } from "@paperclipai/shared";
 import { secretService } from "../services/secrets.js";
+import { findSatisfiedConnection } from "../services/satisfied-connection-intents.js";
 import { createPluginToolDispatcher } from "../services/plugin-tool-dispatcher.js";
 import { toolAccessService } from "../services/tool-access.js";
 import { initializeRunIdentity } from "../services/run-identity.js";
@@ -18,6 +19,28 @@ import { createRemoteMcpToolFixture, createRunFixture, createTestToolGatewayServ
 
 describeEmbeddedPostgres("connector access after a project move", () => {
   const h = useEmbeddedPostgres("project-connector-reviews-");
+  it("recognizes an already satisfied connection request after placement but still detects a new block", async () => {
+    const db = h.db;
+    const { company, agent, issue, run } = await createRunFixture(db);
+    const companyId = company.id;
+    const [b] = await db.insert(projects).values({ companyId, name: "Next" }).returning();
+    await db.update(heartbeatRuns).set({ contextSnapshot: { issueId: issue.id, admittedProjectId: null } }).where(eq(heartbeatRuns.id, run.id));
+    const { connection, catalogEntry } = await createRemoteMcpToolFixture(db, companyId);
+    await toolAccessService(db).finishGalleryAppConnection(companyId, connection.id, {
+      enabledCatalogEntryIds: [catalogEntry.id], askFirstCatalogEntryIds: [], access: { agentIds: [agent.id] },
+    });
+    const intent = { id: randomUUID(), companyId, issueId: issue.id, kind: "connection_intent" as const, status: "pending" as const,
+      sourceRunId: run.id, addresseeUserId: "local-board", payload: { version: 1, serviceSlug: `connection:${connection.id}`,
+        serviceName: connection.name, requestingAgentId: agent.id, requestingAgentName: agent.name, phase: "requested" } };
+    const ready = async (task: typeof issue) => (await findSatisfiedConnection(db, task, intent))?.id === connection.id;
+    expect(await ready(issue)).toBe(true);
+    const [placed] = await db.update(issues).set({ projectId: b!.id }).where(eq(issues.id, issue.id)).returning();
+    expect(await ready(placed!)).toBe(true);
+    await db.insert(toolPolicies).values({ companyId, name: "Disable in destination", policyType: "block",
+      selectors: { connectionId: connection.id, projectId: b!.id } });
+    expect(await ready(placed!)).toBe(false);
+  });
+
   it.each(["browser_start", "browser_continue"])("keeps %s authorized after placement and attributes the hold to the live project", async name => {
     const db = h.db;
     const { company, agent, issue, run } = await createRunFixture(db);
