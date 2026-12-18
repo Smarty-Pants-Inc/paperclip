@@ -19,6 +19,8 @@ import { createPluginWorkerManager } from "../services/plugin-worker-manager.js"
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 
 const support = await getEmbeddedPostgresTestSupport();
+// The SDK in a source checkout imports workspace TypeScript, even from its built entrypoint.
+const execArgv = ["--import", new URL("../../node_modules/tsx/dist/loader.mjs", import.meta.url).href];
 const schedule = "0 0 1 1 *";
 const manifest: PaperclipPluginManifestV1 = {
   id: "test.job-mode", apiVersion: 1, version: "1.0.0", displayName: "Job mode change", description: "Job mode change",
@@ -49,7 +51,7 @@ const manifest: PaperclipPluginManifestV1 = {
         ctx.jobs.register("record", job => appendFile(${JSON.stringify(effects)}, job.runId + "\\n"));
       } }), import.meta.url);
     `);
-    await workerManager.startWorker(pluginId, { entrypointPath, manifest, config: {}, apiVersion: 1, autoRestart: false,
+    await workerManager.startWorker(pluginId, { entrypointPath, execArgv, manifest, config: {}, apiVersion: 1, autoRestart: false,
       instanceInfo: { instanceId: "test", hostVersion: "1.0.0" }, hostHandlers: {} });
     await db.insert(plugins).values({ id: pluginId, pluginKey: manifest.id, packageName: manifest.id,
       version: manifest.version, manifestJson: manifest, status: "ready" });
@@ -91,7 +93,7 @@ const manifest: PaperclipPluginManifestV1 = {
   async function owner() {
     await provisionProcessWorkClaims(db);
     const child = fork(join(import.meta.dirname, "helpers/plugin-job-owner.ts"), [jobId, pluginId, effects], {
-      execArgv: ["--import", import.meta.resolve("tsx")], env: { ...process.env, JOB_TEST_DATABASE_URL: database.connectionString,
+      execArgv, env: { ...process.env, JOB_TEST_DATABASE_URL: database.connectionString,
         PAPERCLIP_CROSS_PROCESS_WORK: "true", PAPERCLIP_SERVER_ROLE: "controller" },
     });
     const exit = once(child, "exit");
