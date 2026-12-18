@@ -15,6 +15,8 @@
 import type { TaskChatMcpStartupFailure } from "./TaskChatRunHealthBanner";
 import type { RunWorkMark } from "@/api/activity";
 import type { NativeRunReasoningSource } from "@/components/transcript/useNativeRunReasoning";
+import type { TaskChatRecordActivityItem } from "./record-activity-items";
+export type { TaskChatRecordActivityItem };
 import type {
   Issue,
   TaskBrowser,
@@ -779,6 +781,7 @@ export type TaskChatItem =
   | TaskChatTaskCreatedItem
   | TaskChatProjectCreatedItem
   | TaskChatSkillCreatedItem
+  | TaskChatRecordActivityItem
   | TaskChatMessageItem
   | TaskChatThinkingItem
   | TaskChatToolItem

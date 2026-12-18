@@ -79,6 +79,13 @@ import { documentService } from "./documents.js";
 import { emitArtifactCreatedAfterCommit, emitTaskCreatedAfterCommit, emitTaskStatusTransitionAfterCommit, emitChatStartedIfFirstOwnerTurn } from "./product-telemetry.js";
 import { resolveResponsibleUserIdForAssignmentUpdate } from "./issue-responsible-user.js";
 import { hasUnfinishedBlockers } from "./issue-dependency-wakeups.js";
+import {
+  activeBlockerRunStatusCondition,
+  blockerAttentionActiveWakeStatusCondition,
+  explicitBlockerCandidateCondition,
+  openChildBlockerCondition,
+  probeBlockedRootsFastPath,
+} from "./issue-blocker-attention-probe.js";
 import { parseTaskSearch, taskSearchCtes, taskSearchScore } from "./task-search.js";
 import { resolveActorSourceTrustForIssue } from "./source-trust.js";
 import {
@@ -1488,6 +1495,7 @@ export async function resolveChatOriginPublicationBindings(
       contextSource !== "issue.interaction.accept" &&
       contextSource !== "issue.interaction.reject" &&
       contextSource !== "issue.interaction.verdicts" &&
+      contextSource !== "issue.interaction.decision" &&
       contextSource !== "issue.interaction.cancel" &&
       contextSource !== "issue.interaction.withdraw" &&
       contextSource !== "external_chat.interaction.resolve"
@@ -1538,11 +1546,16 @@ export async function resolveChatOriginPublicationBindings(
       (interaction.status === "accepted" || interaction.status === "rejected");
     const isCancelledSupportedInteraction =
       interaction.status === "cancelled" &&
-      ["ask_user_questions", "request_confirmation", "request_checkbox_confirmation", "request_item_verdicts", "suggest_tasks"].includes(interaction.kind);
+      ["ask_user_questions", "request_confirmation", "request_checkbox_confirmation", "request_item_verdicts", "request_decision_view", "suggest_tasks"].includes(interaction.kind);
+    const isDecisionViewResponse =
+      interaction.kind === "request_decision_view" &&
+      interaction.status === "answered" &&
+      contextSource === "issue.interaction.decision";
     const isItemVerdictResponse = interaction.kind === "request_item_verdicts" &&
       (interaction.status === "answered" || interaction.status === "pending") &&
       contextSource === "issue.interaction.verdicts";
     if (
+      !isDecisionViewResponse &&
       !isItemVerdictResponse &&
       !isAnsweredQuestion &&
       !isResolvedConfirmation &&
@@ -4098,9 +4111,6 @@ const ACTIVE_RUN_STATUSES = ["queued", "running"];
 const BLOCKER_ATTENTION_ACTIVE_RUN_STATUSES = ["queued", "running"];
 // Literal SQL subset of the `agent_wakeup_requests` active-wake partial index
 // predicate so PostgreSQL can prove index eligibility under generic prepared plans.
-function blockerAttentionActiveWakeStatusCondition() {
-  return sql`${agentWakeupRequests.status} IN ('queued', 'deferred_issue_execution')`;
-}
 const BLOCKER_ATTENTION_PENDING_INTERACTION_STATUSES = ["pending"];
 const BLOCKER_ATTENTION_PENDING_APPROVAL_STATUSES = [
   "pending",
@@ -4780,8 +4790,35 @@ async function readIssueBlockerAttentionBatch(
   const admittedRoots = roots.slice(0, BLOCKER_ATTENTION_MAX_NODES);
   for (const root of admittedRoots) nodesById.set(root.id, { ...root });
 
+  let graphRoots = admittedRoots;
+  if (!options?.preloaded && admittedRoots.length > 0) {
+    const probeById = await probeBlockedRootsFastPath(dbOrTx, companyId, admittedRoots);
+    const remainingGraphRoots: IssueBlockerAttentionInputNode[] = [];
+    for (const root of admittedRoots) {
+      const probe = probeById.get(root.id);
+      if (probe && !probe.has_blocker_edge) {
+        attentionMap.set(
+          root.id,
+          probe.has_active_work
+            ? createIssueBlockerAttention({ state: "covered", blockingTreeLive: true })
+            : createIssueBlockerAttention({
+                state: "needs_attention",
+                reason: "attention_required",
+                terminalBlockerIssueId: root.id,
+              }),
+        );
+        continue;
+      }
+      remainingGraphRoots.push(root);
+    }
+    graphRoots = remainingGraphRoots;
+    if (graphRoots.length === 0 && deferredRootIds.size === 0) {
+      return result();
+    }
+  }
+
   type Traversal = { rootId: string; nodes: Set<string>; expanded: Set<string>; frontier: string[]; truncated: boolean };
-  const traversals = new Map<string, Traversal>(admittedRoots.map(root => [root.id, {
+  const traversals = new Map<string, Traversal>(graphRoots.map(root => [root.id, {
     rootId: root.id, nodes: new Set([root.id]), expanded: new Set<string>(), frontier: [root.id], truncated: false,
   }]));
   const expanded = new Set<string>();
@@ -4841,7 +4878,7 @@ async function readIssueBlockerAttentionBatch(
             sql`${issueRelations.type} = 'blocks'`,
             inArray(issueRelations.relatedIssueId, chunk),
             eq(issues.companyId, companyId),
-            sql`(${issues.status} <> 'done' or ${issues.executionWorkspaceId} is not null)`,
+            explicitBlockerCandidateCondition(),
           ),
         )
         .orderBy(
@@ -4891,8 +4928,7 @@ async function readIssueBlockerAttentionBatch(
           and(
             eq(issues.companyId, companyId),
             inArray(issues.parentId, chunk),
-            isNull(issues.hiddenAt),
-            sql`${issues.status} not in ('done', 'cancelled')`,
+            openChildBlockerCondition(),
           ),
         )
         .limit(literalPositiveIntLimit(rowLimit));
@@ -5004,7 +5040,9 @@ async function readIssueBlockerAttentionBatch(
     if (traversal.frontier.length > 0) traversal.truncated = true;
   }
 
-  const evidenceNodes = new Map([...nodesById, ...observedNodes]);
+  const evidenceNodes = new Map<string, IssueBlockerAttentionNode>();
+  for (const root of graphRoots) evidenceNodes.set(root.id, nodesById.get(root.id) ?? root);
+  for (const [id, node] of observedNodes) evidenceNodes.set(id, node);
   const nodeIds = [...evidenceNodes.keys()];
   const activeIssueIds = new Set<string>();
   const agentIds = new Set<string>();
@@ -5069,7 +5107,7 @@ async function readIssueBlockerAttentionBatch(
                 .where(
                   and(
                     eq(heartbeatRuns.companyId, companyId),
-                    sql`${heartbeatRuns.status} in ('queued', 'running')`,
+                    activeBlockerRunStatusCondition(),
                     inArray(heartbeatRuns.id, chunk),
                   ),
                 )),
@@ -5112,7 +5150,7 @@ async function readIssueBlockerAttentionBatch(
                     blockerAttentionActiveWakeStatusCondition(),
                     or(
                       sql`${agentWakeupRequests.runId} is null`,
-                      sql`${heartbeatRuns.status} in ('queued', 'running')`,
+                      activeBlockerRunStatusCondition(),
                     ),
                     inArray(
                       sql<string>`${agentWakeupRequests.payload} ->> 'issueId'`,
@@ -5628,6 +5666,7 @@ async function readIssueBlockerAttentionBatch(
   };
 
   for (const root of roots) {
+    if (attentionMap.has(root.id)) continue;
     const traversal = traversals.get(root.id)!;
     const topLevelEdges = (edgesByIssueId.get(root.id) ?? []).filter((edge) => {
       const blocker = nodesById.get(edge.blockerIssueId);
@@ -7868,6 +7907,7 @@ export function issueService(db: Db) {
         responsibleUserId: issues.responsibleUserId,
         executionWorkspaceId: issues.executionWorkspaceId,
         conversationAgentId: issues.conversationAgentId,
+        conversationUserId: issues.conversationUserId,
       })
       .from(issues)
       .where(eq(issues.id, id))
@@ -7890,6 +7930,7 @@ export function issueService(db: Db) {
         responsibleUserId: issues.responsibleUserId,
         executionWorkspaceId: issues.executionWorkspaceId,
         conversationAgentId: issues.conversationAgentId,
+        conversationUserId: issues.conversationUserId,
       })
       .from(issues)
       .where(eq(issues.identifier, identifier.toUpperCase()))
@@ -12409,7 +12450,7 @@ export function issueService(db: Db) {
             projectRow?.executionWorkspacePolicy,
           );
           const defaultProjectWorkspaceId = await resolveConfiguredProjectDefaultWorkspaceId(tx, {
-            companyId, projectId, policy,
+            companyId, projectId,
           });
           const defaultExecutionWorkspaceSettings =
             defaultIssueExecutionWorkspaceSettingsForProject(
