@@ -39,6 +39,7 @@ import { bindRunAttemptOwner, captureRunAttemptScope, runAttemptOwner, RunAttemp
 import { notifyNativeCommandOwnerAttached } from "./native-command-delivery.js";
 import { hasPendingNativeRunStop, readClaimedNativeStopRecovery } from "./native-cancellation-request.js";
 import { publishNativeHarnessBackup } from "./native-harness-backup-publication.js";
+import { SANDBOX_ALLOCATION_HOLDER_STATUSES } from "../sandbox-stop-and-retain.js";
 import { restartRecoveryMeasurementFor, speedBudgetAdapter } from "./native-speed-budgets.js";
 import { getStartupRecoveryState } from "../../startup-recovery-state.js";
 import { assertNativeHarnessBackupOwner, durableNativeHarnessStorage, NATIVE_HARNESS_DOWNLOAD_IDLE_TIMEOUT_MS, NATIVE_HARNESS_UPLOAD_IDLE_TIMEOUT_MS,
@@ -8146,7 +8147,7 @@ async function readAndSavePluginRunnerCheckpoint(
 type UnsentAttachReceipt = {
   identity: { runId: string; runnerInstanceId: string; normalizedSessionId: string; environmentLeaseId: string };
   owner: { bootId: string; controllerGeneration: number; leaseOwner: string; retirementCommandId: string };
-  leaseId: string; providerLeaseId: string; predecessorRunId: string; providerSessionId: string;
+  leaseId: string; providerLeaseId: string; leasePolicy: string; predecessorRunId: string; providerSessionId: string;
   backupRoot: string; manifestSha256: string; scopeDigest: string; history: { bytes: number; sha256: string };
   publication: { runId: string; manifestSha256: string } | null;
 };
@@ -8190,7 +8191,7 @@ const NATIVE_RUN_STOP_RESULT_KEYS = ["personStop", "personStopHeld", "cancellati
 
 /**
  * Reads, fresh, everything the unsent-attachment proof needs outside B's journal: the claim's ownership, the exact
- * retirement with a process exit of its incarnation, no Stop, B's own resumed ephemeral lease, no provider work, A as
+ * retirement with a process exit of its incarnation, no Stop, B's own resumed lease, no provider work, A as
  * the settled predecessor with nothing newer, and the verified backup holding A's suspended record and Pi history.
  * Returns null if any of it does not hold.
  */
@@ -8223,13 +8224,26 @@ async function readUnsentAttachReceipt(db: Pick<Db, "select">, input: {
   const providerSessionId = checkpointSessionId(run.runnerProfileJson);
   if (typeof predecessorRunId !== "string" || predecessorRunId === binding.runId || typeof providerSessionId !== "string"
     || !providerSessionId) return null;
-  // B's own lease, ephemeral and the box the acquisition resumed.
-  const [lease] = await db.select({ providerLeaseId: environmentLeases.providerLeaseId, leasePolicy: environmentLeases.leasePolicy })
+  // Reattachment resumes the exact allocation, whether its lease is ephemeral or
+  // reusable. At launch the transaction keeps that lease bound until dispatch.
+  const [lease] = await db.select({ providerLeaseId: environmentLeases.providerLeaseId, leasePolicy: environmentLeases.leasePolicy,
+    provider: environmentLeases.provider, issueId: environmentLeases.issueId, cleanupStatus: environmentLeases.cleanupStatus,
+    agentId: sql<string | null>`${environmentLeases.metadata}->>'agentId'` })
     .from(environmentLeases).where(and(
       eq(environmentLeases.id, claim.leaseId), eq(environmentLeases.companyId, binding.companyId),
       eq(environmentLeases.heartbeatRunId, binding.runId), eq(environmentLeases.status, "active"),
-      isNull(environmentLeases.releasedAt))).limit(1);
-  if (!lease || lease.leasePolicy !== "ephemeral" || lease.providerLeaseId !== claim.providerLeaseId) return null;
+      isNull(environmentLeases.releasedAt))).for("share").limit(1);
+  if (!lease || lease.providerLeaseId !== claim.providerLeaseId) return null;
+  if (lease.leasePolicy === "reuse_by_environment") {
+    if (!lease.provider || lease.issueId !== binding.issueId || lease.agentId !== binding.agentId || lease.cleanupStatus !== null) return null;
+    // A completed handoff leaves A's lease expired. Another holder or an outstanding
+    // cleanup is not a handoff, even if B's own row still says active.
+    const [other] = await db.select({ id: environmentLeases.id }).from(environmentLeases).where(and(
+      eq(environmentLeases.companyId, binding.companyId), ne(environmentLeases.id, claim.leaseId),
+      eq(environmentLeases.provider, lease.provider), eq(environmentLeases.providerLeaseId, claim.providerLeaseId),
+      inArray(environmentLeases.status, [...SANDBOX_ALLOCATION_HOLDER_STATUSES]))).limit(1);
+    if (other) return null;
+  } else if (lease.leasePolicy !== "ephemeral") return null;
   const [work] = await db.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(
     eq(heartbeatRunEvents.companyId, binding.companyId), eq(heartbeatRunEvents.runId, binding.runId),
     or(inArray(heartbeatRunEvents.eventType, [...NATIVE_PROVIDER_DURABLE_EVENT_TYPES]), isNotNull(heartbeatRunEvents.sourceEventId)))).limit(1);
@@ -8280,7 +8294,7 @@ async function readUnsentAttachReceipt(db: Pick<Db, "select">, input: {
       environmentLeaseId: identity.environmentLeaseId },
     owner: { bootId: owner.controllerBootId, controllerGeneration: owner.controllerGeneration, leaseOwner: claim.leaseOwner,
       retirementCommandId: retirement.commandId },
-    leaseId: claim.leaseId, providerLeaseId: claim.providerLeaseId, predecessorRunId: prior.id, providerSessionId,
+    leaseId: claim.leaseId, providerLeaseId: claim.providerLeaseId, leasePolicy: lease.leasePolicy, predecessorRunId: prior.id, providerSessionId,
     backupRoot: backup.root, manifestSha256, scopeDigest, history: { bytes: history.bytes, sha256: history.sha256 },
     publication: current[0] ? { runId: current[0].runId, manifestSha256: current[0].manifestSha256 } : null,
   };
