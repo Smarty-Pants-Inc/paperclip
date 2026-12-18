@@ -38,6 +38,11 @@ const SENSITIVE_KEYS = new Set<string>([
   // the durable half: the path list in http-log-redaction.ts only ever covers
   // shapes someone has already seen leak.
   "credentialvalues",
+  // Company import and team install bodies carry `secretValues`: secret values keyed by the bundle's own input
+  // names (`OPENAI_API_KEY`, ...), which no leaf name in this set matches. Redact the envelope by name, as above.
+  "secretvalues",
+  // A join request's webhook authorization header value.
+  "webhookauthheader",
   // A company's instructions prefix is Board-owned policy text. A rejected save (an oversized paste, a validation
   // error) must not copy the draft into a failure log line.
   "instructionsprefix",
@@ -124,6 +129,17 @@ const SENSITIVE_KEYS = new Set<string>([
   "erroruri",
 ]);
 
+// Maps whose keys are caller-chosen names that help diagnose a failure, and whose values may be plain-string secrets:
+// an environment's `envVars`, an adapter config's `env`, an adapter's `defaultEnv` (a binding may be a plain string,
+// not only `{ type: "plain", value }`), and a join request's `responsesWebhookHeaders`. Keep the names (a
+// credential-shaped name is still redacted) and redact every string value.
+const VALUE_REDACTED_MAP_KEYS = new Set<string>([
+  "env",
+  "envvars",
+  "defaultenv",
+  "responseswebhookheaders",
+]);
+
 const MAX_DEPTH = 6;
 const REDACTED = "[REDACTED]";
 const URLISH_KEYS = new Set<string>([
@@ -179,6 +195,16 @@ function createRedactedKeyAllocator(existingKeys: ReadonlySet<string>): () => st
   };
 }
 
+/** Every string, number and boolean below a value-redacted map's key is a value, at any depth (an array, a nested object): only keys stay. */
+function redactEveryString(value: unknown, depth: number): unknown {
+  if (typeof value === "string" || typeof value === "number" || typeof value === "boolean") return REDACTED;
+  if (value === null || typeof value !== "object") return value;
+  if (depth > MAX_DEPTH) return undefined;
+  if (Array.isArray(value)) return value.map((entry) => redactEveryString(entry, depth + 1));
+  return Object.fromEntries(Object.entries(value as Record<string, unknown>)
+    .map(([name, entry]) => [name, redactEveryString(entry, depth + 1)]));
+}
+
 export function redactSensitive(value: unknown, depth = 0): unknown {
   if (depth > MAX_DEPTH) return undefined;
   if (value === null || typeof value !== "object") return value;
@@ -203,6 +229,10 @@ export function redactSensitive(value: unknown, depth = 0): unknown {
     }
     if (typeof entry === "string" && isUrlishKey(key)) {
       out[key] = stripSecretBearingUrlParts(entry);
+      continue;
+    }
+    if (VALUE_REDACTED_MAP_KEYS.has(key.toLowerCase()) && entry !== null && (typeof entry === "object" || typeof entry === "string")) {
+      out[key] = redactSensitive(redactEveryString(entry, depth + 1), depth + 1);
       continue;
     }
     out[key] = redactSensitive(entry, depth + 1);

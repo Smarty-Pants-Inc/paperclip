@@ -29,7 +29,7 @@ test("plain Node loads the source materializer without a TypeScript import resol
 test("distribution lock closes exact wrapper, SDK and upstream Pi graph with integrity", async () => {
   const pkg = JSON.parse(await readFile(new URL("./pi-distribution/package.json", import.meta.url), "utf8"));
   const lockBytes = await readFile(new URL("./pi-distribution/package-lock.json", import.meta.url));
-  assert.equal(createHash("sha256").update(lockBytes).digest("hex"), "54a0050f7fbaac9b94221e7315c4775c7da3033d1c7a2f49c38aeb8e1aa5549b");
+  assert.equal(createHash("sha256").update(lockBytes).digest("hex"), "df3c4ce1cee5525a56fd5f2a02d01c1883f6cd96e0cb3381b5088aa21a1086a7");
   const lock = JSON.parse(lockBytes.toString("utf8"));
   assert.deepEqual(lock.packages[""].dependencies, pkg.dependencies);
   // Pi now declares the reviewed release directly. No override is authorized.
@@ -45,7 +45,7 @@ test("distribution lock closes exact wrapper, SDK and upstream Pi graph with int
   assert.equal(PI_DISTRIBUTION_PINS.nodeBundledUndici, "7.29.1");
   const nonPi = Object.entries(pkg.dependencies).filter(([name]) => !name.startsWith("@earendil-works/"));
   assert.deepEqual(Object.fromEntries(nonPi), { "@agentclientprotocol/sdk": "0.26.0", "pi-acp": "0.0.33", zod: "3.25.76" });
-  assert.equal(PI_DISTRIBUTION_PINS.runtime, "1.10.0-snapshot.50c8fb1c0bd2");
+  assert.equal(PI_DISTRIBUTION_PINS.runtime, "1.10.0-snapshot.3949068b1b48");
   // The source stage includes three packages outside the coding agent's graph.
   const source = JSON.parse(await readFile(new URL("./pi-distribution/source.json", import.meta.url), "utf8"));
   const inputs = new Map(source.packages.map(entry => [entry.name, entry]));

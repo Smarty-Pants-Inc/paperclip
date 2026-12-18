@@ -6,6 +6,7 @@ import { startMcpRevocationIndexSync } from "./services/public-mcp/revocation-in
 import { startMcpIngressHandoffExpiry } from "./services/public-mcp/ingress-handoff-expiry.js";
 import { runnerAttachmentDownloadRoutes } from "./services/native-runtime/runner-attachment-download.js";
 import { nativeRunMcpRoutes } from "./routes/native-run-mcp.js";
+import { primaryConversationWriteGate } from "./routes/primary-agent-gates.js";
 import { connectionEventWakeRoutes } from "./routes/connection-event-wake.js";
 import { registerGitHubReviewProjectionWork } from "./services/chat-channels/github/review-projection-work.js";
 import { finishServiceShutdown } from "./shutdown.js";
@@ -87,6 +88,7 @@ import { httpLogger, errorHandler } from "./middleware/index.js";
 import { skillAccessRequestContext } from "./services/skill-access.js";
 import { actorMiddleware } from "./middleware/auth.js";
 import { boardMutationGuard } from "./middleware/board-mutation-guard.js";
+import { requestAttribution } from "./lib/request-attribution.js";
 import {
   privateHostnameGuard,
   resolvePrivateHostnameAllowSet,
@@ -110,6 +112,7 @@ import { runnerCallOutcomeMiddleware } from "./middleware/runner-call-outcome.js
 import { cloudRoutes } from "./routes/cloud.js";
 import { cloudInferenceInternalProxyRoutes, cloudInferenceRoutes } from "./routes/cloud-inference.js";
 import { onboardingTelemetryRoutes } from "./routes/onboarding-telemetry.js";
+import { chatPinnedMessageBeaconRoutes } from "./routes/chat-pinned-message-beacon.js";
 import {
   createCloudTrialInferenceController,
   setDefaultCloudTrialInferenceController,
@@ -740,6 +743,9 @@ export async function createApp(
   // REPLACES whatever actor the request otherwise resolved to, and only on
   // the one endpoint it authorizes (see the middleware for the contract).
   app.use(cloudControlMiddleware());
+  // What the actor is (a signed-in person, an instance admin) for the writers deep in a service: a primary agent
+  // is made only on a signed-in person's hire, and only an instance admin renames one.
+  app.use(requestAttribution());
   app.use(authorizationReadScope);
   app.use(runnerCallOutcomeMiddleware(db));
   app.use(connectionEventWakeRoutes(db));
@@ -828,11 +834,14 @@ export async function createApp(
   const agentAvatars = agentAvatarRoutes();
   api.use(agentAvatars.router);
   api.use(boardMutationGuard());
+  // Before every router that serves an /issues/:id path: a person's conversation with their primary agent.
+  api.use(primaryConversationWriteGate(db));
   api.use("/health", health);
   api.use(openApiRoutes());
   api.use("/cloud", cloudRoutes());
   api.use(cloudInferenceRoutes(db, cloudTrialInferenceController));
   api.use(onboardingTelemetryRoutes());
+  api.use(chatPinnedMessageBeaconRoutes(db));
   const headlessHeartbeat = heartbeatService(db, { pluginWorkerManager: workerManager });
   api.use(headlessIdentityRoutes(db, { deploymentMode: opts.deploymentMode }));
   api.use(headlessChannelsSchemasRoutes(db, {

@@ -559,6 +559,8 @@ function chooseHeartbeatRunResponse(input: {
   interactionOwnsResponse?: boolean;
   preferFinalResponseOverExistingComment?: boolean;
   nativeConversationFinalResponse?: boolean;
+  /** A person's chat reads the model's final prose as the reply even when the run owns a pending card or ends yielded with its turn unfinished (the card stays the action). */
+  chatProseBesideCard?: boolean;
   /** A native run: its completed final answer is saved even after an earlier, different explicit comment. */
   nativeFinalAnswer?: boolean;
   /** The run's own comments, latest first. With `nativeFinalAnswer`, any of them that already holds the final
@@ -751,7 +753,10 @@ function chooseHeartbeatRunResponse(input: {
 
   const existingText = readCommentText(input.existingComment?.body);
   if (input.nativeConversationFinalResponse) {
-    if (input.interactionOwnsResponse || (hasYieldedSemanticResult(resultJson) && !input.conversationTurnFinished)) return {
+    // With chatProseBesideCard the model's final prose is the reply, even beside a pending card or a yielded unfinished turn; a run with no such prose (a card-only answer) leaves the
+    // card to present it. Without the flag, and for a task, the upstream rule holds.
+    const finalProse = input.chatProseBesideCard === true && explicitProviderFinal && !!finalAgentText && !isStructuredSemanticResultText(finalAgentText);
+    if (!finalProse && (input.interactionOwnsResponse || (hasYieldedSemanticResult(resultJson) && !input.conversationTurnFinished))) return {
       text: null,
       decision: decision("none", { commentAction: "none", reasonCodes: ["interaction_owns_conversation_response"] }),
     };

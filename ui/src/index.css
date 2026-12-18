@@ -2066,7 +2066,8 @@ html:has(.paperclip-app-shell[data-keyboard-open="true"] [data-classic-task-shel
   min-height: calc(var(--task-chat-answer-footer-height) - var(--task-chat-status-space, 0px));
 }
 
-/* Approved status line: one 32px row immediately above the composer. */
+/* Approved status line: one 32px row, the reply's live state, at the top of the composer stack (above the queued
+   strip, which stays fused to the composer). Its inset matches the strip's (mx-3), so the two share edges. */
 .task-chat-status-line {
   display: flex;
   align-items: center;
@@ -2074,24 +2075,28 @@ html:has(.paperclip-app-shell[data-keyboard-open="true"] [data-classic-task-shel
   height: var(--task-chat-status-height, calc(var(--spacing) * 8));
   min-height: var(--task-chat-status-height, calc(var(--spacing) * 8));
   min-width: 0;
-  padding-inline: calc(var(--spacing) * 4);
-  font-size: var(--text-sm);
-  line-height: var(--text-sm--line-height);
-  color: var(--foreground);
+  padding-inline: calc(var(--spacing) * 3);
+  /* One ink, weight and size for the words and the clock: a quiet line, a step under the thread's text. */
+  --task-chat-status-ink: var(--foreground);
+  font-size: 0.8125rem;
+  line-height: 1.25rem;
+  font-weight: 400;
+  color: var(--task-chat-status-ink);
 }
-.task-chat-status-label { font-weight: 500; white-space: nowrap; }
+.dark .task-chat-status-line { --task-chat-status-ink: var(--muted-foreground); }
+.task-chat-status-label { font-weight: inherit; white-space: nowrap; }
+.task-chat-status-clock { color: inherit; font-weight: inherit; font-size: inherit; }
 .task-chat-status-shimmer {
-  --status-shimmer-highlight: oklch(0.5 0 0);
-  background: linear-gradient(90deg, var(--foreground) 0%, var(--foreground) 38%, var(--status-shimmer-highlight) 50%, var(--foreground) 62%, var(--foreground) 100%);
+  --status-shimmer-highlight: oklch(0.38 0 0);
+  background: linear-gradient(90deg, var(--task-chat-status-ink) 0%, var(--task-chat-status-ink) 38%, var(--status-shimmer-highlight) 50%, var(--task-chat-status-ink) 62%, var(--task-chat-status-ink) 100%);
   background-size: 200% 100%;
   background-clip: text;
   -webkit-background-clip: text;
   -webkit-text-fill-color: transparent;
   animation: shimmer-text-slide var(--motion-conversation-tool-shimmer) linear infinite;
 }
-@media (max-width: 767px) {
-  .task-chat-status-line { padding-inline: calc(var(--spacing) * 3); }
-}
+/* Light words are near-black, so their band is a darker grey there; dark mode keeps its band. */
+.dark .task-chat-status-shimmer { --status-shimmer-highlight: oklch(0.5 0 0); }
 @media (prefers-reduced-motion: reduce) {
   .task-chat-status-shimmer { animation: none; background: none; -webkit-text-fill-color: currentColor; }
 }

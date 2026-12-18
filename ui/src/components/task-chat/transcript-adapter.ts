@@ -986,6 +986,15 @@ export function transcriptToTaskChatItems(
   let messageIndex = -1;
   let messageChannel: "progress" | "final" | "unknown" | undefined;
   let messageItemId: string | undefined;
+  // How many messages this provider item has already drawn: its n-th message keeps one id for as long as the
+  // run is drawn, whichever source (native events or the run log) supplied the entries.
+  const messagesOfItem = new Map<string, number>();
+
+  const nthMessageOfItem = (itemId: string) => {
+    const n = messagesOfItem.get(itemId) ?? 0;
+    messagesOfItem.set(itemId, n + 1);
+    return n;
+  };
 
   const finishThinking = () => {
     if (thinkingIndex >= 0) {
@@ -1095,7 +1104,10 @@ export function transcriptToTaskChatItems(
           finishThinking();
           const atMs = Date.parse(entry.completedAt ?? entry.ts);
           items.push({
-            id: `${runId}:msg:${entry.itemId ?? "anonymous"}:${entry.eventSeq ?? i}`,
+            // Only the native events carry an event sequence, and the run's drawn source can change while it
+            // runs: an id built from it (or from the entry's position) would change under the reader.
+            id: entry.itemId ? `${runId}:msg:${entry.itemId}:${nthMessageOfItem(entry.itemId)}`
+              : `${runId}:msg:anonymous:${entry.eventSeq ?? i}`,
             kind: "message",
             author: "agent",
             authorName: agentName,

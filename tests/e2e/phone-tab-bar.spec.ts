@@ -25,8 +25,8 @@ async function geometry(page: Page, safe = 34) {
   expect(Math.abs(box.x - (viewport.width - expectedWidth) / 2)).toBeLessThanOrEqual(1);
   expect(Math.abs(viewport.height - box.y - box.height - Math.max(8, safe))).toBeLessThanOrEqual(1);
   const items = nav(page).locator("a, button");
-  await expect(items).toHaveCount(4);
-  expect(await items.evaluateAll(nodes => nodes.map(node => node.getAttribute("aria-label") ?? node.textContent))).toEqual(["Chat", "Tasks", "Inbox, 104 items need attention", "New task"]);
+  await expect(items).toHaveCount(3);
+  expect(await items.evaluateAll(nodes => nodes.map(node => node.getAttribute("aria-label") ?? node.textContent))).toEqual(["Tasks", "Inbox, 104 items need attention", "New task"]);
   for (const item of await items.all()) {
     const target = (await item.boundingBox())!;
     expect(target.height).toBeGreaterThanOrEqual(44);
@@ -145,8 +145,9 @@ for (const viewport of [{ width: 375, height: 812 }, { width: 393, height: 852 }
         await nav(page).getByRole("link", { name: /^Inbox/ }).tap();
         await expect(page).toHaveURL(/\/decisions$/);
         await geometry(page);
-        await nav(page).getByRole("link", { name: "Chat", exact: true }).tap();
-        await expect(page).toHaveURL(/\/chats(?:\/[^/]+)?$/);
+        await expect(nav(page).getByRole("link", { name: "Chat", exact: true })).toHaveCount(0);
+        await nav(page).getByRole("link", { name: "Tasks", exact: true }).tap();
+        await expect(page).toHaveURL(/\/issues$/);
         await geometry(page);
         await page.goto(`${prefix}/issues/${tasks[0].identifier}`);
         // Wait for the cold task page, not just the previous shell frame.

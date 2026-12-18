@@ -11,11 +11,12 @@ import { billingReconciliationService } from "../services/billing-reconciliation
 import { adjustCostSchema, importBillingInvoiceSchema, repairAccountingSchema, retryAccountingSchema } from "@paperclipai/shared";
 import { Router } from "express";
 import { z } from "zod";
-import { budgetPolicies, type Db } from "@paperclipai/db";
+import { budgetIncidents, budgetPolicies, type Db } from "@paperclipai/db";
 import { and, eq } from "drizzle-orm";
 import {
   createCostEventSchema,
   createFinanceEventSchema,
+  isUuidLike,
   normalizeIssueIdentifier,
   resolveBudgetIncidentSchema,
   updateBudgetSchema,
@@ -33,6 +34,7 @@ import {
   accessService,
 } from "../services/index.js";
 import { assertBoard, assertCompanyAccess, getAccessibleResource, getActorInfo } from "./authz.js";
+import { assertMayControlPrimaryAgent } from "./primary-agent-gates.js";
 import { fetchCompanyQuotaWindows } from "../services/quota-windows.js";
 import { attentionHandledDetails, attentionHandledFor } from "../services/attention-receipts.js";
 import { badRequest, forbidden } from "../errors.js";
@@ -362,6 +364,8 @@ export function costRoutes(
       assertBoard(req);
       const companyId = req.params.companyId as string;
       assertCompanyAccess(req, companyId);
+      // An agent's budget can hard-stop it: another person's primary agent's is theirs to set.
+      if (req.body.scopeType === "agent") await assertMayControlPrimaryAgent(db, req, { companyId, agentId: req.body.scopeId });
       const summary = await budgets.upsertPolicy(companyId, req.body, req.actor.userId ?? "board");
       res.json(summary);
     },
@@ -375,6 +379,10 @@ export function costRoutes(
       const companyId = req.params.companyId as string;
       const incidentId = req.params.incidentId as string;
       assertCompanyAccess(req, companyId);
+      // Keeping another person's primary agent stopped, or raising its limit and resuming it, is theirs to decide.
+      const [scope] = isUuidLike(incidentId) ? await db.select({ scopeType: budgetIncidents.scopeType, scopeId: budgetIncidents.scopeId })
+        .from(budgetIncidents).where(and(eq(budgetIncidents.id, incidentId), eq(budgetIncidents.companyId, companyId))) : [];
+      if (scope?.scopeType === "agent") await assertMayControlPrimaryAgent(db, req, { companyId, agentId: scope.scopeId });
       const actorUserId = req.actor.userId ?? "board";
       // A hard stop is the budget owner's card. When someone else raises or
       // keeps the limit, read that before the incident closes, so the owner
@@ -427,6 +435,8 @@ export function costRoutes(
     // budget, never above its own: 0 (no limit) only when it has none itself.
     const manager = await isHiringManagerOf(db, req.actor, agent) ? getActorInfo(req) : null;
     if (!manager) assertBoard(req);
+    // A tiny budget hard-stops the agent: another person's primary agent's budget is theirs to set.
+    await assertMayControlPrimaryAgent(db, req, { companyId: agent.companyId, agentId: agent.id });
     if (manager) {
       // A person's interaction settings (canConfigureOtherAgents) still bind a manager.
       await assertAgentInteraction(db, { companyId: agent.companyId, actorAgentId: manager.agentId, operation: "configure", targetAgentId: agent.id });
