@@ -50,6 +50,23 @@ export type ListExternalReviewWaitsOptions = {
   activeEndpoints?: readonly ExternalWaitActiveEndpointRow[];
 };
 
+export async function listActiveChatEndpoints(
+  db: Db,
+  companyId: string,
+): Promise<ExternalWaitActiveEndpointRow[]> {
+  return await db
+    .select({
+      id: chatEndpoints.id,
+      assignedAgentId: chatEndpoints.assignedAgentId,
+    })
+    .from(chatEndpoints)
+    .where(and(
+      eq(chatEndpoints.companyId, companyId),
+      // Verifying endpoints still require authorization for the current setup test.
+      sql`${chatEndpoints.status} in ('active', 'verifying')`,
+    ));
+}
+
 export async function listExternalReviewWaits(
   db: Db,
   companyId: string,
@@ -64,64 +81,31 @@ export async function listExternalReviewWaits(
   ) => (traceSubPhase ? traceSubPhase(subPhase, work) : work(() => undefined));
 
   const candidates = await runSubPhase("external_waits.candidates", async (setAttrs) => {
-    // Materialize usable chat endpoints for this company once so companies
-    // without them short-circuit immediately and issues assigned to non-chat
-    // agents never probe conversations, status decisions, or runs. A
-    // `verifying` endpoint (setup test) is usable here as it is for the
-    // finalizer: the authorization read below still accepts it only for
-    // deliveries of the current setup test.
-    const activeEndpointRows = options?.activeEndpoints ?? await db
-      .select({
-        id: chatEndpoints.id,
-        assignedAgentId: chatEndpoints.assignedAgentId,
-      })
-      .from(chatEndpoints)
-      .where(and(
-        eq(chatEndpoints.companyId, companyId),
-        sql`${chatEndpoints.status} in ('active', 'verifying')`,
-      ));
+    const activeEndpointRows = options?.activeEndpoints ?? await listActiveChatEndpoints(db, companyId);
     if (activeEndpointRows.length === 0) {
       setAttrs({ "attention.read.review_liveness.row_count": 0 });
       return [];
     }
 
-    const activeEndpoints = db.$with("external_wait_active_endpoints").as(
-      db
-        .select({
-          id: chatEndpoints.id,
-          assignedAgentId: chatEndpoints.assignedAgentId,
-        })
-        .from(chatEndpoints)
-        .where(and(
-          eq(chatEndpoints.companyId, companyId),
-          sql`${chatEndpoints.status} in ('active', 'verifying')`,
-        )),
-    );
+    const endpointIds = activeEndpointRows.map((row) => row.id);
+    const endpointAgentIds = activeEndpointRows.map((row) => row.assignedAgentId);
+    const uniqueAgentIds = [...new Set(endpointAgentIds)];
 
-    const activeEndpointAgents = db.$with("external_wait_active_agents").as(
-      db
-        .selectDistinct({
-          assignedAgentId: activeEndpoints.assignedAgentId,
-        })
-        .from(activeEndpoints),
-    );
-
-    // One matching active/waiting conversation per issue via LATERAL LIMIT 1:
-    // eliminates duplicate rows (and thus DISTINCT ON + Sort + Unique) and
-    // prevents full-table conversation scans under both custom and generic plans.
     const matchedConversation = db
       .select({
         state: chatConversations.state,
       })
       .from(chatConversations)
-      .innerJoin(activeEndpoints, and(
-        eq(activeEndpoints.id, chatConversations.endpointId),
-        eq(activeEndpoints.assignedAgentId, issues.assigneeAgentId),
-      ))
       .where(and(
         eq(chatConversations.companyId, companyId),
         eq(chatConversations.issueId, issues.id),
         sql`${chatConversations.state} in ('active', 'waiting')`,
+        sql`exists (
+          select 1
+          from unnest(${sql.param(endpointIds)}::uuid[], ${sql.param(endpointAgentIds)}::uuid[]) as ep(id, assigned_agent_id)
+          where ep.id = ${chatConversations.endpointId}
+            and ep.assigned_agent_id = ${issues.assigneeAgentId}
+        )`,
       ))
       .limit(1)
       .as("matched_conversation");
@@ -174,7 +158,6 @@ export async function listExternalReviewWaits(
       .as("matched_run");
 
     const rows = await db
-      .with(activeEndpoints, activeEndpointAgents)
       .select({
         id: statusDecisions.id,
         companyId: issues.companyId,
@@ -189,7 +172,6 @@ export async function listExternalReviewWaits(
         activeIdentityContextId: matchedRun.activeIdentityContextId,
       })
       .from(issues)
-      .innerJoin(activeEndpointAgents, eq(activeEndpointAgents.assignedAgentId, issues.assigneeAgentId))
       .innerJoin(statusDecisions, and(
         eq(statusDecisions.id, issues.lastStatusDecisionId),
         eq(statusDecisions.companyId, issues.companyId),
@@ -206,6 +188,7 @@ export async function listExternalReviewWaits(
         sql`${issues.status} = 'in_review'`,
         isNotNull(issues.lastStatusDecisionId),
         isNotNull(issues.assigneeAgentId),
+        sql`${issues.assigneeAgentId} = any(${sql.param(uniqueAgentIds)}::uuid[])`,
       ));
     setAttrs({ "attention.read.review_liveness.row_count": rows.length });
     return rows;

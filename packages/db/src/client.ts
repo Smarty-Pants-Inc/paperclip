@@ -1045,10 +1045,11 @@ const MIGRATIONS_WITH_TOP_LEVEL_STATEMENTS = new Set([
   "0558_flat_night_thrasher.sql",
   "0559_panoramic_gambit.sql",
   "0560_wild_whistler.sql",
-  "0563_useful_justice.sql",
-  "0564_repair_fork_run_indexes.sql",
-  "0573_github_review_return_indexes.sql",
-  "0576_run_compaction_index.sql",
+  "0561_funny_guardsmen.sql",
+  "0564_useful_justice.sql",
+  "0565_repair_fork_run_indexes.sql",
+  "0574_github_review_return_indexes.sql",
+  "0577_run_compaction_index.sql",
 ]);
 
 async function applyPendingMigrationsManually(

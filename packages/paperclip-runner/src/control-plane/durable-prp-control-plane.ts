@@ -89,6 +89,13 @@ const retirementCommandReserve = 64;
 const maxJournalCommands = maxCommands + retirementCommandReserve;
 const maxCommandsAtAttach = 32;
 const maxEventsPerAck = 64;
+export type InitialCatalogIdentity = Pick<DurableRecoveryIdentity, "runId" | "runnerInstanceId" | "normalizedSessionId">;
+export const initialCatalogRejections = new WeakMap<Error, InitialCatalogIdentity & {
+  catalogDigest: string;
+  commandId: string;
+  requiredReduction: number;
+}>();
+
 class CommandJournalLimitError extends Error {
   constructor(readonly code: "command_payload_too_large" | "command_journal_full") {
     super(`Durable PRP command journal bound exceeded: ${code}.`);
@@ -1442,10 +1449,17 @@ function controllerDigest(value: unknown): string {
   return createHash("sha256").update(controllerJson(value)).digest("hex");
 }
 
+export function runAttachToolCatalogByteLimit(reservedBytes = 0): number {
+  return maxCommandBytes - RUN_ATTACH_ENVELOPE_BYTES - Math.max(0, reservedBytes);
+}
+
+export function runAttachToolCatalogBytes(authorizedTools: Record<string, unknown>): number {
+  return Buffer.byteLength(controllerJson(authorizedTools), "utf8");
+}
+
 export function runAttachToolCatalogFits(authorizedTools: Record<string, unknown>, reservedBytes = 0): boolean {
   try {
-    return Buffer.byteLength(controllerJson(authorizedTools), "utf8") + RUN_ATTACH_ENVELOPE_BYTES + Math.max(0, reservedBytes)
-      <= maxCommandBytes;
+    return runAttachToolCatalogBytes(authorizedTools) <= runAttachToolCatalogByteLimit(reservedBytes);
   } catch {
     return false;
   }
@@ -4663,11 +4677,18 @@ export class DurablePrpControlPlane {
       result: null,
     };
     const commandJson = JSON.stringify(command);
-    if (Buffer.byteLength(commandJson) > maxCommandBytes)
-      throw new CommandJournalLimitError("command_payload_too_large");
-    // The checkpoint record of a command is its JSON: the text just built is that record while its fields stay as they are. Only a plane
-    // that persists checkpoints keeps it: it is dropped when a persisted checkpoint holds it, and a plane with none (a local runner target,
-    // whose journal is its state file) would hold it for as long as the command.
+    const commandBytes = Buffer.byteLength(commandJson);
+    if (commandBytes > maxCommandBytes) {
+      const error = new CommandJournalLimitError("command_payload_too_large");
+      const catalog = command.payload.authorizedTools;
+      if (controllerSeq === 1 && type === "run.prepare" && isRecord(catalog) && typeof catalog.catalogDigest === "string") {
+        const { runId, runnerInstanceId, normalizedSessionId } = this.#identity;
+        initialCatalogRejections.set(error, { runId, runnerInstanceId, normalizedSessionId,
+          commandId: command.commandId, catalogDigest: catalog.catalogDigest, requiredReduction: commandBytes - maxCommandBytes });
+      }
+      throw error;
+    }
+    // Only a checkpointing plane keeps the accepted command's serialized record.
     if (this.#persistCheckpoint !== null) this.#checkpointRecords.seed("command:", controllerSeq, command, commandJson);
     const journalLength = this.#store.state.commands.length;
     const isTerminalToolResult =

@@ -6293,6 +6293,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                         pinnedInputIds={pinnedInputIds}
                         inputHeardPoints={inputHeardPoints}
                         runOutputRuns={placementItemRuns}
+                        transcriptKind={conversationMode ? "agent" : "task"}
+                        entryFocusBlocked={Boolean(composerTakeover || composerPause || props.onboardingWelcomeAnimation)}
                         attachments={attachments}
                         header={pinnedThreadHeader ?? threadHeaderRest}
                         stickyHeader={Boolean(pinnedThreadHeader)}
