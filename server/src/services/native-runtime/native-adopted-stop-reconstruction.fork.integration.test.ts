@@ -8,7 +8,8 @@ import { describeEmbeddedPostgres, nativeRestartFixture, remotePreparedWorkspace
 import { markExecutionReconciliation, validateExecutionReconciliation } from "../execution-recovery-resolution.js";
 import { remoteTerminationReceipt } from "../remote-execution-termination.js";
 import { settleStopOnlyCleanup } from "../sandbox-stop-and-retain.js";
-import { adoptSystemRecovery } from "../system-recovery.js";
+import { adoptSystemRecovery, loadSystemRecovery, updateSystemRecovery } from "../system-recovery.js";
+import { failSystemRecovery, reserveSystemRecoveryAttempt, SystemRecoveryFailure } from "../system-recovery-state.js";
 import { adoptHistoricalWorkspaceRecoveries } from "../workspace-recovery-backfill.js";
 import { preserveNativeFailedWorkspace } from "./native-failed-workspace-recovery.js";
 import { reconstructNativeWorkspace, validateReconstructedWorkspaceDispatch } from "./native-workspace-reconstruction.js";
@@ -16,7 +17,8 @@ import { reconstructNativeWorkspace, validateReconstructedWorkspaceDispatch } fr
 describeEmbeddedPostgres("reconstruction after an intervening Stop's file hold changes hands", () => {
   const fixture = nativeRestartFixture();
 
-  async function repair(adoption: "none" | "one" | "pass") {
+  const orders = ["none", "one", "pass", "complete", "exhausted"] as const;
+  async function repair(adoption: typeof orders[number]) {
     const { db, runId, issueId } = await fixture.seedRun(randomUUID());
     const { companyId, agentId } = fixture.current;
     const actorId = randomUUID(), actionId = randomUUID(), resultId = randomUUID(), assetId = randomUUID();
@@ -56,10 +58,21 @@ describeEmbeddedPostgres("reconstruction after an intervening Stop's file hold c
     const readHold = async () => (await db.select().from(issueRecoveryActions).where(and(eq(issueRecoveryActions.sourceIssueId, issueId),
       eq(issueRecoveryActions.fingerprint, `native-workspace:${laterId}`))))[0];
     const written = await readHold();
+    const binding = { companyId, issueId, actionId: written.id, runId: laterId };
     if (adoption === "pass") await adoptHistoricalWorkspaceRecoveries(db);
-    if (adoption === "one") await adoptSystemRecovery(db, { companyId, issueId, actionId: written.id, runId: laterId });
+    else if (adoption !== "none") await adoptSystemRecovery(db, binding);
+    if (adoption === "complete" || adoption === "exhausted") {
+      const scheduled = (await loadSystemRecovery(db, binding))!;
+      const running = reserveSystemRecoveryAttempt(scheduled)!;
+      expect(await updateSystemRecovery(db, binding, scheduled, running)).toBe(true);
+      const next = adoption === "complete"
+        ? { ...running, revision: running.revision + 1, phase: "reconcile_effects" as const, state: adoption, preservationOperationIds: [randomUUID()] }
+        : failSystemRecovery(running, new SystemRecoveryFailure("source_unavailable", "use_alternative_strategy"));
+      expect(await updateSystemRecovery(db, binding, running, next)).toBe(true);
+      expect((await loadSystemRecovery(db, binding))?.state).toBe(adoption);
+    }
     const hold = await readHold();
-    expect(hold).toMatchObject({ ownerType: adoption === "none" ? "board" : "system", outcome: "blocked" });
+    expect(hold).toMatchObject({ ownerType: adoption === "none" || adoption === "exhausted" ? "board" : "system", outcome: "blocked" });
     const decision = { runId: laterId, providerStopped: true as const, actionOutcome: "not_performed" as const,
       outcomeEvidence: "The operator stopped this run before any external effects.",
       workspaceRepairEvidence: "The stopped allocation was inspected and the original baseline is unchanged." };
@@ -73,7 +86,7 @@ describeEmbeddedPostgres("reconstruction after an intervening Stop's file hold c
     return { db, companyId, agentId, issueId, actorId, request, laterId, repaired, stopped };
   }
 
-  it.each(["none", "one", "pass"] as const)("pins the board repair and rechecks its digest at dispatch: adoption=%s", async adoption => {
+  it.each(orders)("pins the board repair and rechecks its digest at dispatch: adoption=%s", async adoption => {
     const f = await repair(adoption);
     const { db, companyId, issueId, agentId, request: { actionId, runId } } = f;
     await reconstructNativeWorkspace(f);
