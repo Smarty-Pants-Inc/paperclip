@@ -80,11 +80,27 @@ export type InspectIdlePlugins = (hold: { ownerId: string; expiresAt: number }) 
 // evidence that a restarted process has no persisted work to recover.
 const workCheck = (reason: string, query: string | SQLWrapper) => ({ reason, query: typeof query === "string" ? sql.raw(query) : query });
 
+// A sleep sweep can itself append this history after commit. Match the entire document against the
+// owner's identity, including the older saved shape without a generation. Never ignore other work.
+const warmOwnerReceiptOnly = `EXISTS (
+  SELECT 1 FROM (VALUES (coalesce(f.failure_detail #>> '{warmSessionClosed,at}',
+    f.failure_detail #>> '{warmSessionEnded,at}'))) AS receipt(stamp)
+  WHERE f.controller_boot_id ~ '^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$'
+    AND f.controller_generation > 0
+    AND stamp ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}T([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9][.][0-9]{3}Z$'
+    AND jsonb_path_exists(to_jsonb(left(stamp, 10)), 'strict $.datetime()', '{}'::jsonb, true)
+    AND f.failure_detail IN (
+      jsonb_build_object('warmSessionClosed', jsonb_build_object('controllerBootId', f.controller_boot_id, 'at', stamp)),
+      jsonb_build_object('warmSessionClosed', jsonb_build_object('controllerBootId', f.controller_boot_id,
+        'controllerGeneration', f.controller_generation, 'at', stamp)),
+      jsonb_build_object('warmSessionEnded', jsonb_build_object('controllerBootId', f.controller_boot_id,
+        'controllerGeneration', f.controller_generation, 'at', stamp, 'disposition', 'ended_not_saved'))))`;
+
 export const NATIVE_RUN_FINALIZATION_WORK_QUERY = `SELECT 1 FROM native_run_finalizations f WHERE (
     f.phase = 'committed' AND f.lease_owner IS NULL AND f.lease_expires_at IS NULL
     AND f.next_attempt_at IS NULL AND f.control_deadline_at IS NULL
     AND f.recovery_state IS NULL AND f.recovery_request_id IS NULL
-    AND f.failure_code IS NULL AND f.failure_detail IS NULL
+    AND f.failure_code IS NULL AND (f.failure_detail IS NULL OR ${warmOwnerReceiptOnly})
     AND EXISTS (
       SELECT 1 FROM heartbeat_runs r
       JOIN native_run_results result_row ON result_row.id = f.result_id
