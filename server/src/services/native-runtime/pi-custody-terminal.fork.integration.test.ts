@@ -1,4 +1,6 @@
 import { randomUUID } from "node:crypto";
+import { mkdir, writeFile } from "node:fs/promises";
+import { join } from "node:path";
 import { eq } from "drizzle-orm";
 import { expect, it } from "vitest";
 import { completionContracts, environmentLeases, environments, heartbeatRuns, nativeRunFinalizations, piCustodyDebts } from "@paperclipai/db";
@@ -6,14 +8,15 @@ import type { NativeExecutionInputV1 } from "@paperclipai/paperclip-runner";
 import { completingBackend } from "../../__tests__/helpers/completing-native-backend.js";
 import { describeEmbeddedPostgres, nativeRestartFixture } from "../../__tests__/helpers/native-restart.js";
 import { NativeProviderTerminalFailure } from "../../vendor/paperclip-runner/index.js";
-import { executePaperclipNativeSession } from "./native-session-executor.js";
+import { executePaperclipNativeSession, scopedRunnerdStateRoot } from "./native-session-executor.js";
 import { piCustodyBlocksCleanupSql } from "../pi-custody-debts.js";
 
 // Real executor and Runner event consumption, including onSession(null) in the failed turn's finally. Only the
 // provider boundary is controlled. The cancellation callback reads the committed stop intent from another connection.
 describeEmbeddedPostgres("Pi supervision lost before a result", () => {
   const environment = nativeRestartFixture();
-  it.each(["unconfirmed", "runner exit"])("contains only the permanent owner after quarantine: %s", async cause => {
+  it.each(["unconfirmed", "runner exit", "warm successor", "rebound box"])("contains only the permanent owner after quarantine: %s", async cause => {
+    const warm = cause === "warm successor" || cause === "rebound box";
     const { db, runId, issueId, native, preparedProfile } = await environment.seedRun(`pi-stop-${randomUUID()}`);
     const { companyId, agentId, runtimeRoot } = environment.current;
     const leaseId = randomUUID(), providerLeaseId = `bx_${leaseId.slice(0, 8)}`, environmentId = randomUUID();
@@ -23,7 +26,7 @@ describeEmbeddedPostgres("Pi supervision lost before a result", () => {
       provider: { kind: "pi_rpc", model: "test/model" }, task: { identifier: "SUPERVISION", title: "Continue", description: null,
         prompt: "Continue this task.", workMode: "standard" }, workspace: { cwd: runtimeRoot, repoUrl: null, repoRef: null, branchName: null },
       session: { normalizedSessionId: native.normalizedSessionId, driverKind: "pi_rpc", protocolVersion: 1,
-        lifecyclePolicy: { mode: "per_turn", idleTimeoutMs: null } },
+        lifecyclePolicy: warm ? { mode: "warm", idleTimeoutMs: 60_000 } : { mode: "per_turn", idleTimeoutMs: null } },
       completionContract: { id: contract!.id, sha256: contract!.canonicalSha256, schemaVersion: "paperclip.completion-contract.v1",
         contract: { ...contract!.contractJson, revision: String(contract!.revision) } } as NativeExecutionInputV1["completionContract"],
       interactionResponses: [], credentialBindings: [],
@@ -34,6 +37,24 @@ describeEmbeddedPostgres("Pi supervision lost before a result", () => {
       metadata: { agentId, pluginId: randomUUID(), sandboxProviderPlugin: true } });
     await db.update(heartbeatRuns).set({ driverKind: "pi_rpc", runnerProfileJson: { ...preparedProfile, nativeExecutionInput: execution } })
       .where(eq(heartbeatRuns.id, runId));
+    if (warm) {
+      const priorId = randomUUID();
+      await db.insert(heartbeatRuns).values({ id: priorId, companyId, agentId, issueId, status: "succeeded", runtimeMode: "native",
+        driverKind: "pi_rpc", nativeIssueId: issueId, nativeSessionId: native.normalizedSessionId, finishedAt: new Date() });
+      await db.insert(environmentLeases).values({ companyId, issueId, environmentId, heartbeatRunId: priorId, provider: "boat",
+        providerLeaseId, status: "expired", leasePolicy: "reuse_by_environment", releasedAt: new Date(), acquiredAt: new Date(Date.now() - 120_000) });
+      // The second turn's authority uses the original workspace. Its current DB lease is a different identity.
+      const identity = { ...execution.binding, runnerInstanceId: native.runnerInstanceId, normalizedSessionId: native.normalizedSessionId,
+        environmentLeaseId: execution.binding.executionWorkspaceId, turnId: native.turnId, itemId: `item-${runId}` };
+      const root = join(scopedRunnerdStateRoot(execution), "control-plane");
+      await mkdir(root, { recursive: true, mode: 0o700 });
+      await writeFile(join(root, "control-plane-state.json"), JSON.stringify({ schema: "paperclip.runner.durable.control-plane-state.v1",
+        identity, commands: [{ status: "completed" }], committedEvents: [] }));
+      const runner = join(scopedRunnerdStateRoot(execution), "runner");
+      await mkdir(runner, { recursive: true, mode: 0o700 });
+      await writeFile(join(runner, "runner-state.json"), JSON.stringify({ schema: "paperclip.runner.durable.state.v1",
+        ...identity, lifecycle: "suspended", nextSourceSeq: 2, ackedSourceSeq: 1, outbox: [] }));
+    }
     const backend = completingBackend(db)(execution), open = backend.openSession.bind(backend);
     const order: string[] = [];
     const stop = async () => (await db.select({ status: environmentLeases.status, blocked: piCustodyBlocksCleanupSql() })
@@ -44,7 +65,8 @@ describeEmbeddedPostgres("Pi supervision lost before a result", () => {
         for await (const event of events(...args)) {
           yield event;
           if (event.eventType === "turn.started") {
-            const code = cause === "unconfirmed" ? "runner_process_termination_unconfirmed" : "native_runner_process_exited";
+            if (cause === "rebound box") await db.update(environmentLeases).set({ providerLeaseId: "bx_other" }).where(eq(environmentLeases.id, leaseId));
+            const code = cause === "runner exit" ? "native_runner_process_exited" : "runner_process_termination_unconfirmed";
             throw new NativeProviderTerminalFailure("notification_transport_failed", false, `Notification transport failed closed: ${code}: supervisor lost`);
           }
         }
@@ -57,13 +79,13 @@ describeEmbeddedPostgres("Pi supervision lost before a result", () => {
       session.close = async () => { order.push("close"); };
       return session;
     };
-    const failure = await executePaperclipNativeSession({ db, execution, runnerInstanceId: native.runnerInstanceId, backend,
+    const failure = await executePaperclipNativeSession({ db, execution, runnerInstanceId: native.runnerInstanceId, backend, useRunnerd: warm,
       runnerExecutionTarget: { kind: "remote", transport: "sandbox", remoteCwd: runtimeRoot, environmentId, leaseId,
-        providerKey: "boat", sandboxLeaseAcquisition: { outcome: "created", providerLeaseId } } as never }).catch(error => error);
-    expect(failure).toBeInstanceOf(NativeProviderTerminalFailure);
+        providerKey: "boat", reusableLeaseConfigured: warm, sandboxLeaseAcquisition: { outcome: warm ? "resumed" : "created", providerLeaseId } } as never }).catch(error => error);
+    if (!(failure instanceof NativeProviderTerminalFailure)) throw failure;
     const [coordinator] = await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, runId));
     const [debt] = await db.select().from(piCustodyDebts).where(eq(piCustodyDebts.leaseId, leaseId));
-    if (cause === "unconfirmed") {
+    if (cause === "unconfirmed" || cause === "warm successor") {
       expect(coordinator?.phase).toBe("terminal_failure");
       expect(debt).toMatchObject({ status: "open", evidence: { unquiesced_at_stop: true } });
       expect(order).toEqual(["failure-cleanup", "close", "drain-before-stop"]);
