@@ -180,6 +180,81 @@ if (!support.supported) console.warn(`Primary agent admin-set tests unavailable:
     expect(await primaryOf(c, "person-k")).toBeNull();
   });
 
+  /** Holds the agent's row lock; `startWriter` runs while it is held and must block on it; `meanwhile` runs inside the holder, then it commits. */
+  async function whileAgentLocked<T>(agentId: string, startWriter: () => Promise<T>, meanwhile: (tx: Parameters<Parameters<typeof db.transaction>[0]>[0]) => Promise<void>): Promise<T> {
+    let release!: () => void; const hold = new Promise<void>(resolve => { release = resolve; });
+    let locked!: (pid: number) => void; const gotLock = new Promise<number>(resolve => { locked = resolve; });
+    const holding = db.transaction(async tx => {
+      await tx.select().from(agents).where(eq(agents.id, agentId)).for("update");
+      locked(Number((await tx.execute(sql`select pg_backend_pid() as pid`) as unknown as Array<{ pid: number }>)[0]!.pid));
+      await hold;
+      await meanwhile(tx);
+    });
+    const holderPid = await gotLock;
+    const writing = startWriter().then(response => response);
+    await expect.poll(async () => {
+      const rows = await db.execute(sql`select count(*)::int as n from pg_stat_activity where ${holderPid} = any(pg_blocking_pids(pid))`);
+      return Number((rows as unknown as Array<{ n: number }>)[0]?.n ?? 0);
+    }, { timeout: 20_000 }).toBeGreaterThan(0);
+    release(); await holding;
+    return writing;
+  }
+  const owners = async (companyId: string, agentId: string) => (await db.select().from(userCompanyPreferences)
+    .where(and(eq(userCompanyPreferences.companyId, companyId), eq(userCompanyPreferences.primaryAgentId, agentId)))).map(row => row.userId);
+  const selfPick = (identity: Express.Request["actor"], companyId: string, primaryAgentId: string) =>
+    request(app(identity)).put(`/api/companies/${companyId}/primary-agent/me`).send({ primaryAgentId });
+
+  it("keeps one owner when an admin assignment commits while the creator's own pick waits on the agent lock", async () => {
+    const c = await company(["person-k", "person-l"]);
+    await person("person-k", "Person K"); await person("person-l", "Person L"); await person("root-r", "Person Root");
+    const made = await agentOf(c, "Made by K", { createdByUserId: "person-k" });
+    const result = await whileAgentLocked(made.id, () => selfPick(actor(c, "person-k"), c, made.id), async tx => {
+      await tx.insert(userCompanyPreferences).values({ companyId: c, userId: "person-l", primaryAgentId: made.id, primaryAgentInitialized: true });
+    });
+    expect(result.status, JSON.stringify(result.body)).toBe(403);
+    expect(await owners(c, made.id)).toEqual(["person-l"]);
+  });
+
+  it("keeps one owner when the creator's own pick commits while an admin assignment waits on the agent lock", async () => {
+    const c = await company(["person-k", "person-l"]);
+    await person("person-k", "Person K"); await person("person-l", "Person L"); await person("root-r", "Person Root");
+    const made = await agentOf(c, "Made by K", { createdByUserId: "person-k" });
+    const result = await whileAgentLocked(made.id, () => put(admin(c), c, "person-l", made.id), async tx => {
+      await tx.insert(userCompanyPreferences).values({ companyId: c, userId: "person-k", primaryAgentId: made.id, primaryAgentInitialized: true });
+    });
+    expect(result.status, JSON.stringify(result.body)).toBe(409);
+    expect(await owners(c, made.id)).toEqual(["person-k"]);
+  });
+
+  it("counts a suspended member's main agent as owned: it is refused for another person, and one owner remains", async () => {
+    const c = await company(["person-k", "person-l"]);
+    await person("person-k", "Person K"); await person("person-l", "Person L"); await person("root-r", "Person Root");
+    const theirs = await agentOf(c, "K's main", { createdByUserId: "person-k" });
+    await db.insert(userCompanyPreferences).values({ companyId: c, userId: "person-k", primaryAgentId: theirs.id, primaryAgentInitialized: true });
+    await db.update(companyMemberships).set({ status: "suspended" })
+      .where(and(eq(companyMemberships.companyId, c), eq(companyMemberships.principalId, "person-k")));
+    const refused = await put(admin(c), c, "person-l", theirs.id);
+    expect(refused.status, JSON.stringify(refused.body)).toBe(409);
+    expect(await owners(c, theirs.id)).toEqual(["person-k"]);
+    expect(await primaryOf(c, "person-l")).toBeNull();
+    // An archived member's agent is free again.
+    await db.update(companyMemberships).set({ status: "archived" })
+      .where(and(eq(companyMemberships.companyId, c), eq(companyMemberships.principalId, "person-k")));
+    expect((await put(admin(c), c, "person-l", theirs.id)).status).toBe(200);
+  });
+
+  it("refuses the creator's own pick of an agent a suspended member holds as their main agent", async () => {
+    const c = await company(["person-k", "person-l"]);
+    await person("person-k", "Person K"); await person("person-l", "Person L");
+    const made = await agentOf(c, "Made by L", { createdByUserId: "person-l" });
+    await db.insert(userCompanyPreferences).values({ companyId: c, userId: "person-k", primaryAgentId: made.id, primaryAgentInitialized: true });
+    await db.update(companyMemberships).set({ status: "suspended" })
+      .where(and(eq(companyMemberships.companyId, c), eq(companyMemberships.principalId, "person-k")));
+    const refused = await selfPick(actor(c, "person-l"), c, made.id);
+    expect(refused.status, JSON.stringify(refused.body)).toBe(403);
+    expect(await owners(c, made.id)).toEqual(["person-k"]);
+  });
+
   it("keeps the person's own choice rule: /me still refuses an agent the person did not create", async () => {
     const c = await company(["person-k"]);
     await person("person-k", "Person K");

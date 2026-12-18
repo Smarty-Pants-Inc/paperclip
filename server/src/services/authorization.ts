@@ -3333,6 +3333,7 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
     decidePrincipalGrant,
     decidePrimaryAgentControl,
     decidePrimaryAgentChoice,
+    exemptFromPrimaryAgentRule,
     decidePrimaryAgentAssignment,
     decidePrimaryConversationWrite,
   };

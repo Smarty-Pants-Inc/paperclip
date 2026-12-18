@@ -26,14 +26,14 @@ async function addColleague(companyId: string) {
 test("an instance admin makes an agent a named person's main agent from the agent's page", async ({ page, request }) => {
   const f = await setup(request, { agentCount: 2 });
   try {
-    await addColleague(f.company.id);
+    const colleague = await addColleague(f.company.id);
     const target = f.agents[1];
     await page.goto(`/${f.company.issuePrefix}/agents/${target.id}`);
     const open = page.getByRole("button", { name: "Make this someone's main agent" });
     await expect(open).toBeVisible({ timeout: 45_000 });
     await open.click();
     const dialog = page.getByRole("dialog");
-    await dialog.getByLabel("Person").selectOption({ label: "Person Colleague" });
+    await dialog.getByLabel("Person").selectOption({ value: colleague });
     await dialog.getByRole("button", { name: "Make main agent" }).click();
     await expect(dialog).toBeHidden({ timeout: 20_000 });
     const nav = page.getByRole("navigation", { name: "Workspace navigation" });
@@ -46,11 +46,12 @@ test("the server's refusal is shown in the dialog: an agent that is already anot
   const f = await setup(request, { agentCount: 2 });
   try {
     const first = await addColleague(f.company.id);
+    let second = "";
     const config = JSON.parse(fs.readFileSync(process.env.PAPERCLIP_E2E_SERVER_CONFIG!, "utf8"));
     const postgres = createRequire(path.resolve("packages/db/package.json"))("postgres");
     const sql = postgres(config.database.connectionString, { max: 1 });
     try {
-      const second = `second-${f.company.id.slice(0, 8)}`;
+      second = `second-${f.company.id.slice(0, 8)}`;
       await sql`insert into "user" (id, name, email, email_verified, created_at, updated_at)
         values (${second}, 'Person Second', ${`${second}@example.test`}, true, now(), now())`;
       await sql`insert into company_memberships (company_id, principal_type, principal_id, status, membership_role)
@@ -61,8 +62,40 @@ test("the server's refusal is shown in the dialog: an agent that is already anot
     await page.goto(`/${f.company.issuePrefix}/agents/${f.agents[1].id}`);
     await page.getByRole("button", { name: "Make this someone's main agent" }).click({ timeout: 45_000 });
     const dialog = page.getByRole("dialog");
-    await dialog.getByLabel("Person").selectOption({ label: "Person Second" });
+    await dialog.getByLabel("Person").selectOption({ value: second });
     await dialog.getByRole("button", { name: "Make main agent" }).click();
     await expect(dialog.getByRole("alert")).toContainText("already another person's primary agent", { timeout: 20_000 });
+  } finally { await f.restore(); }
+});
+
+test("two people with the same name are told apart by their email in the list, and the one chosen gets the agent", async ({ page, request }) => {
+  const f = await setup(request, { agentCount: 2 });
+  try {
+    const config = JSON.parse(fs.readFileSync(process.env.PAPERCLIP_E2E_SERVER_CONFIG!, "utf8"));
+    const postgres = createRequire(path.resolve("packages/db/package.json"))("postgres");
+    const sql = postgres(config.database.connectionString, { max: 1 });
+    const ids = [`twin-a-${f.company.id.slice(0, 8)}`, `twin-b-${f.company.id.slice(0, 8)}`];
+    try {
+      for (const id of ids) {
+        await sql`insert into "user" (id, name, email, email_verified, created_at, updated_at)
+          values (${id}, 'Person Twin', ${`${id}@example.test`}, true, now(), now())`;
+        await sql`insert into company_memberships (company_id, principal_type, principal_id, status, membership_role)
+          values (${f.company.id}, 'user', ${id}, 'active', 'owner')`;
+      }
+    } finally { await sql.end(); }
+    await page.goto(`/${f.company.issuePrefix}/agents/${f.agents[1].id}`);
+    await page.getByRole("button", { name: "Make this someone's main agent" }).click({ timeout: 45_000 });
+    const dialog = page.getByRole("dialog");
+    const options = await dialog.getByLabel("Person").locator("option").allTextContents();
+    expect(options).toContain(`Person Twin (${ids[0]}@example.test)`);
+    expect(options).toContain(`Person Twin (${ids[1]}@example.test)`);
+    expect(new Set(options).size).toBe(options.length);
+    await dialog.getByLabel("Person").selectOption({ label: `Person Twin (${ids[1]}@example.test)` });
+    await dialog.getByRole("button", { name: "Make main agent" }).click();
+    await expect(dialog).toBeHidden({ timeout: 20_000 });
+    const mine = await request.get(`/api/companies/${f.company.id}/primary-agents`);
+    const rows = (await mine.json()) as Array<{ userId: string; agentId: string }>;
+    expect(rows.find(row => row.agentId === f.agents[1].id)?.userId).toBe(ids[1]);
+    expect(rows.some(row => row.userId === ids[0])).toBe(false);
   } finally { await f.restore(); }
 });

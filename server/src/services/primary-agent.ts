@@ -1,7 +1,7 @@
 import { and, eq } from "drizzle-orm";
 import { agentMemberships, agents, companyMemberships, userCompanyPreferences, type Db } from "@paperclipai/db";
 import type { PrimaryAgentPreference } from "@paperclipai/shared";
-import { conflict, notFound, unprocessable } from "../errors.js";
+import { conflict, forbidden, notFound, unprocessable } from "../errors.js";
 import { persistActivity, publishActivity } from "./activity-log.js";
 import { agentHasActivePrimaryOwner } from "../lib/primary-owner.js";
 import { resourceMembershipService } from "./resource-memberships.js";
@@ -65,7 +65,8 @@ export function primaryAgentService(db: Db) {
         if (agent.status === "terminated" || agent.status === "pending_approval" || agent.lifecycleHolds.includes("setup")) {
           throw unprocessable("Choose an active, approved agent that is not still being set up.");
         }
-        if (await agentHasActivePrimaryOwner(txDb, companyId, agentId, userId)) {
+        // A suspended member is restored with their preference, so they count as an owner too.
+        if (await agentHasActivePrimaryOwner(txDb, companyId, agentId, userId, { includeSuspended: true })) {
           throw conflict("That agent is already another person's primary agent. One agent belongs to one person.");
         }
         await tx.insert(userCompanyPreferences).values({ companyId, userId }).onConflictDoNothing();
@@ -99,8 +100,12 @@ export function primaryAgentService(db: Db) {
       publishActivity(result.publication);
       return result.preference;
     },
-    /** `whileCurrent`: set only while the person's primary agent is still this one (the value a caller decided on). */
-    async set(companyId: string, userId: string, agentId: string, actor: Express.Request["actor"], options: { whileCurrent?: string | null } = {}) {
+    /**
+     * `whileCurrent`: set only while the person's primary agent is still this one (the value a caller decided on).
+     * `exclusive`: refuse an agent another person (active or suspended) holds as their primary, checked under the agent's row lock
+     * so a racing assignment cannot leave the agent two owners.
+     */
+    async set(companyId: string, userId: string, agentId: string, actor: Express.Request["actor"], options: { whileCurrent?: string | null; exclusive?: boolean } = {}) {
       const result = await db.transaction(async tx => {
         const txDb = tx as unknown as Db;
         // Same lock order as leave/termination: agent, then preference. A racing
@@ -110,6 +115,9 @@ export function primaryAgentService(db: Db) {
         if (!agent) throw notFound("Agent not found");
         if (agent.status === "terminated" || agent.status === "pending_approval" || agent.lifecycleHolds.includes("setup")) {
           throw unprocessable("Choose an active, approved agent as your primary.");
+        }
+        if (options.exclusive && await agentHasActivePrimaryOwner(txDb, companyId, agentId, userId, { includeSuspended: true })) {
+          throw forbidden("That is another person's primary agent. Choose an agent of your own as your primary.");
         }
         await resourceMembershipService(txDb).updateAgent({ companyId, userId, agentId, state: "joined", actor });
         // Serialize personal changes even when they target different agents.

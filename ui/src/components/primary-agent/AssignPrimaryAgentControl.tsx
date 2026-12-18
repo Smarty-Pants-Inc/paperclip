@@ -19,6 +19,13 @@ const LABEL = "Make this someone's main agent";
  * For instance admins only: make this agent a named person's main agent. A person can choose only an agent they
  * created, and only while they have none; after that an admin sets it. The server decides and says why when it refuses.
  */
+/** Two people can share a display name: the option also carries what is unique, their email, or their id without one. */
+function personLabel(entry: { principalId: string; user: { name: string | null; email: string | null } | null }) {
+  const name = entry.user?.name?.trim();
+  const unique = entry.user?.email?.trim() || entry.principalId;
+  return name && name !== unique ? `${name} (${unique})` : unique;
+}
+
 export function AssignPrimaryAgentControl({ agent }: { agent: Agent }) {
   const [open, setOpen] = useState(false);
   const [userId, setUserId] = useState("");
@@ -69,7 +76,7 @@ export function AssignPrimaryAgentControl({ agent }: { agent: Agent }) {
               <NativeSelect value={userId} onChange={(event) => { setUserId(event.target.value); setError(null); }} aria-label="Person">
                 <option value="">Choose a person</option>
                 {directory.users.filter(entry => entry.user).map(entry => (
-                  <option key={entry.principalId} value={entry.principalId}>{entry.user?.name ?? entry.user?.email ?? entry.principalId}</option>
+                  <option key={entry.principalId} value={entry.principalId}>{personLabel(entry)}</option>
                 ))}
               </NativeSelect>
             </label>

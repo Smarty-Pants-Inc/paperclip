@@ -115,7 +115,9 @@ export function primaryAgentRoutes(db: Db) {
     const refusal = await authorization.decidePrimaryAgentChoice({ actor: req.actor, agent, currentPrimaryAgentId: current });
     if (refusal) throw forbidden(refusal.explanation, authorizationDeniedDetails(refusal));
     // The choice was decided on `current`: a racing change in between is refused, not overwritten.
-    res.json(await svc.set(companyId, req.actor.userId!, agentId, req.actor, { whileCurrent: current }));
+    // Everyone but an instance admin may not become a second owner: checked again under the agent's lock.
+    const exclusive = !(await authorization.exemptFromPrimaryAgentRule(req.actor));
+    res.json(await svc.set(companyId, req.actor.userId!, agentId, req.actor, { whileCurrent: current, exclusive }));
   });
   // An instance admin sets ANOTHER named person's primary agent. The route is not under /me: nobody else may use it.
   router.put("/companies/:companyId/primary-agents/:userId", validate(updatePrimaryAgentSchema), async (req, res) => {
