@@ -50,7 +50,8 @@ describe("the stale-run gate's cancel of a task's last queued retry (fork)", () 
   type WorkspaceSave = "scheduled" | "exhausted" | "exhausted-refused" | "exhausted-other-refusal" | "exhausted-overdue"
     | "exhausted-new-generation" | "exhausted-late-receipt";
   async function heldTask(options: { superseded?: boolean; ownerType?: "board" | "user"; retryOfSource?: boolean;
-    continuationOfSource?: boolean; personTookHold?: boolean; waitingInput?: boolean; workspaceSave?: WorkspaceSave; otherQueuedRun?: boolean } = {}) {
+    continuationOfSource?: boolean; personTookHold?: boolean; waitingInput?: boolean; uncertainWrite?: boolean;
+    orphanCheck?: boolean; workspaceSave?: WorkspaceSave; otherQueuedRun?: boolean } = {}) {
     const issueId = randomUUID(), sourceRunId = randomUUID(), followingId = randomUUID();
     await db.insert(issues).values({ id: issueId, companyId, title: "Review pull request", status: "todo", assigneeAgentId: agentId });
     await db.insert(heartbeatRuns).values({ id: sourceRunId, companyId, agentId: options.superseded ? agentId : previousAgentId,
@@ -103,9 +104,15 @@ describe("the stale-run gate's cancel of a task's last queued retry (fork)", () 
             workspaceRecovery: { schema: LEGACY_WORKSPACE_RECOVERY_SCHEMA.replace("workspace-restore-recovery", "workspace-recovery"),
               runId: sourceRunId, status: "blocked", stage: "verifying_stop", attempt: 1, requestIds: [] }, systemRecovery,
             ...(check ? { retainedSourceFallbackCheck: check } : {}),
+            // An exact-recovery recheck left by an earlier gate cancel; nothing can act on it for a superseded review.
+            ...(options.orphanCheck ? { freshContinuationCheck: { kind: "exact_recovery_pending", reason: "saved_work_recovery_running",
+              checks: 2, firstPendingAt: checkedAt, nextCheckAt: checkedAt + 60_000 } } : {}),
             automaticRecovery: { policy: (settled!.evidence.automaticRecovery as { policy: string }).policy,
               runId: sourceRunId, replay: "blocked", actionOutcome: "unknown", recordedAt: new Date().toISOString() } } });
       }
+      // A GitHub write of the stopped review whose outcome is unknown (dispatched, never completed).
+      if (options.uncertainWrite) await db.update(heartbeatRuns).set({ resultJson: { apiToolReceipts: {
+        "github.submit_review": { state: "dispatched" } } } }).where(eq(heartbeatRuns.id, sourceRunId));
       // A person's comment saved behind the task while it was held.
       if (options.waitingInput) await db.insert(agentWakeupRequests).values({ companyId, agentId, source: "on_demand",
         triggerDetail: "manual", reason: "issue_commented", status: "deferred_issue_execution", requestedByActorType: "user",
@@ -217,8 +224,16 @@ describe("the stale-run gate's cancel of a task's last queued retry (fork)", () 
       const { issueId, sourceRunId, followingId } = await heldTask({ superseded: true, workspaceSave: "exhausted-refused", waitingInput: true });
       const [workspace] = await db.select().from(issueRecoveryActions).where(and(eq(issueRecoveryActions.sourceIssueId, issueId),
         eq(issueRecoveryActions.fingerprint, `native-workspace:${sourceRunId}`)));
-      const workerHas = async () => (await retainedWorkspaceCandidates(db, undefined, false, true))
-        .some(row => row.action.id === workspace!.id);
+      // The worker's own obligation selection, paged as the worker pages it (five rows per page, by action id).
+      const workerHas = async () => {
+        for (let cursor: string | undefined, page = 0; page < 100; page += 1) {
+          const rows = await retainedWorkspaceCandidates(db, cursor, false, true);
+          if (rows.some(row => row.action.id === workspace!.id)) return true;
+          if (rows.length === 0) return false;
+          cursor = rows.at(-1)!.action.id;
+        }
+        return false;
+      };
       // The recovery worker selects the hold for the waiting input (its obligation), before and after the gate.
       expect(await workerHas()).toBe(true);
       expect(await gate(followingId)).toMatchObject({ outcome: "cancelled", errorCode: "execution_reconciliation_required" });
@@ -235,6 +250,26 @@ describe("the stale-run gate's cancel of a task's last queued retry (fork)", () 
         or(eq(heartbeatRuns.retryOfRunId, sourceRunId), sql`${heartbeatRuns.contextSnapshot}::text like ${`%${sourceRunId}%`}`)));
       expect(carryOn).toEqual([]);
     }, 120_000);
+
+  it("keeps the fence of a superseded review's write whose outcome is unknown", async () => {
+    const { issueId, sourceRunId, followingId } = await heldTask({ superseded: true, workspaceSave: "exhausted-refused", uncertainWrite: true });
+    expect(await gate(followingId)).toMatchObject({ outcome: "cancelled", errorCode: "execution_reconciliation_required" });
+    const holds = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, issueId));
+    const workspace = holds.find(hold => hold.fingerprint === `native-workspace:${sourceRunId}`);
+    expect(workspace!.evidence).toMatchObject({ automaticRecovery: { replay: "blocked" } });
+    expect(await getExecutionBlocker(db, companyId, issueId)).not.toBeNull();
+  }, 120_000);
+
+  it("retires an orphaned exact-recovery recheck with the superseded review's hold, without replay", async () => {
+    const { issueId, sourceRunId, followingId } = await heldTask({ superseded: true, workspaceSave: "exhausted-refused", orphanCheck: true });
+    expect(await gate(followingId)).toMatchObject({ outcome: "not_stale" });
+    const [workspace] = await db.select().from(issueRecoveryActions).where(and(eq(issueRecoveryActions.sourceIssueId, issueId),
+      eq(issueRecoveryActions.fingerprint, `native-workspace:${sourceRunId}`)));
+    expect(workspace!.evidence.freshContinuationCheck).toBeUndefined();
+    expect(workspace!.evidence).toMatchObject({ automaticRecovery: { replay: "superseded" },
+      supersededReview: { followingRunId: followingId, retiredCheck: { kind: "exact_recovery_pending" } } });
+    expect(workspace!.evidence.freshContinuation).toBeUndefined();
+  }, 120_000);
 
   it("never settles a superseded review's hold that a person took", async () => {
     const { followingId, holdId } = await heldTask({ superseded: true, personTookHold: true });

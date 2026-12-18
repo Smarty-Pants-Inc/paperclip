@@ -1,6 +1,7 @@
-import { and, eq, or, sql } from "drizzle-orm";
+import { and, eq, inArray, or, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
-import { agentWakeupRequests, heartbeatRuns, issueRecoveryActions } from "@paperclipai/db";
+import { agentWakeupRequests, heartbeatRuns, issueRecoveryActions, nativeRunFinalizations, statusDecisionEffects } from "@paperclipai/db";
+import { uncertainExternalAction } from "./workspace-recovery-fallback.js";
 import { EXECUTION_RECONCILIATION_CAUSES } from "@paperclipai/shared";
 import { persistActivity } from "./activity-log.js";
 import { capturePolicyRearmPendingCondition, retainedSourceFallbackPendingCondition, stopProofRearmPendingCondition }
@@ -15,13 +16,17 @@ import { canAdoptNativeSourceRetention, isCapturePolicyRearmable, isExhaustedSto
  * `workspace_authority_changed` for its current generation with no next check (due or overdue still owes): a newer
  * writer owns the workspace and is never touched, so nothing acts on that save again. Native source retention
  * adoption, a capture-policy re-arm and a stop-proof re-arm owe it too. So do a restore or export obligation with no
- * saved-work recovery yet, a pending continuation and a fresh-continuation recheck. The caller adds, under the hold's
- * row lock, the recovery worker's own pending predicates and a person's input waiting behind the task.
+ * saved-work recovery yet, a pending continuation and, except for a superseded review's source, a fresh-continuation
+ * recheck. The caller adds, under the hold's row lock, the recovery worker's own pending predicates, a person's input
+ * waiting behind the task, and the source run's pending or uncertain external effects.
  */
-export function holdOwesRecoveryWork(evidence: Record<string, unknown>): boolean {
+export function holdOwesRecoveryWork(evidence: Record<string, unknown>, options: { supersededSource?: boolean } = {}): boolean {
   const object = (value: unknown) => value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
-  if (evidence.freshContinuation !== undefined || evidence.continuationDelivery === "pending"
-    || ["exact_recovery_pending", "backoff"].includes(String(object(evidence.freshContinuationCheck).kind))) return true;
+  if (evidence.freshContinuation !== undefined || evidence.continuationDelivery === "pending") return true;
+  // A fresh-continuation recheck can never act on a superseded review (continueFreshInTransaction refuses that source),
+  // so for one it is orphaned, not owed: the settlement retires it.
+  if (!options.supersededSource
+    && ["exact_recovery_pending", "backoff"].includes(String(object(evidence.freshContinuationCheck).kind))) return true;
   if (evidence.systemRecovery === undefined) return evidence.workspaceRestoreFailure !== undefined
     || evidence.workspaceRestoreRecovery !== undefined || evidence.workspaceRecovery !== undefined;
   const save = readSystemRecovery(evidence);
@@ -79,7 +84,7 @@ export async function settleSupersededReviewHold(tx: Db, input: {
   if (evidence.runId !== sourceRunId || !automatic || automatic.replay !== "blocked" || automatic.actionOutcome !== "unknown"
     || typeof automatic.policy !== "string" || !automatic.policy.startsWith("preserve_without_replay_") || automatic.runId !== sourceRunId
     || evidence.explicitUserContinuation || evidence.executionReconciliation || evidence.ownerGoneAttestation
-    || holdOwesRecoveryWork(evidence)) return false;
+    || holdOwesRecoveryWork(evidence, { supersededSource: true })) return false;
   // The recovery worker's own discovery predicates, read under the hold's row lock: a fallback check still pending
   // (any next check, a changed generation, or lease evidence after the last check) or a re-arm still pending.
   const [pending] = await tx.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions).where(and(
@@ -92,10 +97,28 @@ export async function settleSupersededReviewHold(tx: Db, input: {
     eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.status, "deferred_issue_execution"),
     eq(agentWakeupRequests.requestedByActorType, "user"), sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`)).limit(1);
   if (waitingInput) return false;
+  // Pending or uncertain external effects of the stopped run keep their reconciliation fence. The fallback refuses
+  // workspace_authority_changed before it reaches these checks, so they are made here: a status decision effect
+  // still pending or failed, or a write (API receipt or non-read tool call) whose outcome is unknown.
+  const [sourceRun] = await tx.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId),
+    eq(heartbeatRuns.id, sourceRunId)));
+  if (!sourceRun || await uncertainExternalAction(tx, sourceRun)) return false;
+  const [coordinator] = await tx.select({ decisionId: nativeRunFinalizations.decisionId }).from(nativeRunFinalizations)
+    .where(and(eq(nativeRunFinalizations.companyId, companyId), eq(nativeRunFinalizations.runId, sourceRunId)));
+  if (coordinator?.decisionId) {
+    const [effect] = await tx.select({ id: statusDecisionEffects.id }).from(statusDecisionEffects).where(and(
+      eq(statusDecisionEffects.companyId, companyId), eq(statusDecisionEffects.issueId, issueId),
+      eq(statusDecisionEffects.decisionId, coordinator.decisionId), inArray(statusDecisionEffects.deliveryState, ["pending", "failed"])))
+      .limit(1);
+    if (effect) return false;
+  }
   const supersededReview = { sourceRunId, followingRunId, settledAt: now.toISOString() };
   await tx.update(issueRecoveryActions).set({
-    evidence: sql`${issueRecoveryActions.evidence} || ${JSON.stringify({
-      automaticRecovery: { ...automatic, replay: SUPERSEDED_REVIEW_REPLAY }, supersededReview })}::jsonb`,
+    // An orphaned fresh-continuation recheck is retired with the hold, without replay; the receipt keeps it.
+    evidence: sql`(${issueRecoveryActions.evidence} - 'freshContinuationCheck') || ${JSON.stringify({
+      automaticRecovery: { ...automatic, replay: SUPERSEDED_REVIEW_REPLAY },
+      supersededReview: { ...supersededReview, ...(evidence.freshContinuationCheck ? { retiredCheck: evidence.freshContinuationCheck } : {}) },
+    })}::jsonb`,
     updatedAt: now,
   }).where(and(eq(issueRecoveryActions.companyId, companyId), eq(issueRecoveryActions.id, recoveryActionId)));
   await persistActivity(tx, {
