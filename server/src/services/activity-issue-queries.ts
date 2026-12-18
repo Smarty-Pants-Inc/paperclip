@@ -167,10 +167,8 @@ function buildMatchedRunsUnionSql(input: {
           on ag2.id = hr2.agent_id and ag2.company_id = hr2.company_id
         where hr2.company_id = ${companyId}::uuid
           and hr2.issue_id = ${issueIdUuidExpr}
-          and (
-            not (${isConversationExpr})
-            or coalesce(hr2.native_issue_id::text, hr2.issue_id::text) = ${issueIdTextExpr}
-          )
+          -- Only this task's own runs, before the limit (a run's own task is its native task when it has one).
+          and coalesce(hr2.native_issue_id::text, hr2.issue_id::text) = ${issueIdTextExpr}
         order by hr2.created_at desc, hr2.id desc
         limit ${limitLiteral}
       ),
@@ -229,14 +227,25 @@ function buildMatchedRunsUnionSql(input: {
           inner join ${agents} ag2
             on ag2.id = hr2.agent_id and ag2.company_id = hr2.company_id
           where hr2.issue_id is distinct from ${issueIdUuidExpr}
+            -- A run whose own task is another task is not this task's run, even when it wrote this task's
+            -- activity (a parent's run that created this child). An older run with no own task still counts,
+            -- except on a chat, whose runs must always be its own. Applied before the limit.
             and (
-              not (${isConversationExpr})
-              or coalesce(
+              coalesce(
                 hr2.native_issue_id::text,
                 hr2.issue_id::text,
                 hr2.context_snapshot ->> 'issueId',
                 hr2.context_snapshot ->> 'taskId'
               ) = ${issueIdTextExpr}
+              or (
+                coalesce(
+                  hr2.native_issue_id::text,
+                  hr2.issue_id::text,
+                  hr2.context_snapshot ->> 'issueId',
+                  hr2.context_snapshot ->> 'taskId'
+                ) is null
+                and not (${isConversationExpr})
+              )
             )
           order by hr2.created_at desc, hr2.id desc
           limit ${limitLiteral}

@@ -52,7 +52,7 @@ import { prepareAntigravityCredentialRecovery } from "./native-runtime/antigravi
 import { logger } from "../middleware/logger.js";
 import { logActivity } from "./activity-log.js";
 import { secretService } from "./secrets.js";
-import { probeAiConnectionUsage } from "./ai-connection-usage.js";
+import { accountUsageSupported, probeAiConnectionUsage, usageMetadata } from "./ai-connection-usage.js";
 import { probeAiAccountIdentity } from "./ai-account-identity.js";
 import { emitModelConnectedAfterCommit } from "./product-telemetry.js";
 
@@ -160,7 +160,7 @@ export function aiConnectionService(db: Db) {
           ...(metadata.data.provider === "google" && metadata.data.method === "subscription" && !metadata.data.routing
             ? { usePaidCredits: metadata.data.usePaidCredits !== false }
             : {}),
-          usageProbeSupported: supportsAiConnectionUsage(metadata.data.provider, metadata.data.method, metadata.data.agyOsUser),
+          usageProbeSupported: accountUsageSupported(metadata.data, companyId),
           name: connection.name,
           accountLabel: grant.providerTenant?.name,
           ...(needsReconnect ? { unavailableReason: "Reconnect with a separate sign-in to protect your existing terminal login." } : {}),
@@ -251,7 +251,7 @@ export function aiConnectionService(db: Db) {
   /** On-demand account observation for either runner; never probes ambient CLI auth. */
   async function probeUsage(companyId: string, userId: string, connectionId: string, grantId?: string): Promise<AiConnectionUsage> {
     const { row, metadata } = await readableAccount(companyId, userId, connectionId, grantId);
-    const identity = { connectionId: row.connection.id, grantId: row.grant.id, provider: metadata.provider, method: metadata.method };
+    const identity = { connectionId: row.connection.id, grantId: row.grant.id, ...usageMetadata(metadata) };
     const empty = { ...identity, checkedAt: new Date().toISOString(), source: null, planType: null, limits: [], overage: null };
     if (row.grant.status !== "active" || !row.connection.enabled || row.connection.status !== "active" ||
       row.connection.healthStatus !== "ok" || aiSubscriptionNeedsIsolatedLogin(row.connection.config)) {
