@@ -69,12 +69,13 @@ describeEmbeddedPostgres("agent card disclosure", () => {
   it("never rebinds a masked answer to record or deduplicate its read receipt", async () => {
     const f = await task();
     const card = await writtenAnswer(f);
-    const read = () => recordInteractionResponseRead(ctx.db, { companyId: f.companyId, runId: f.runId, agentId: f.agentId,
-      issue: { id: f.issueId, companyId: f.companyId, assigneeAgentId: f.agentId }, interactions: [card] });
-    const receipts = () => ctx.db.select({ payload: heartbeatRunEvents.payload }).from(heartbeatRunEvents).where(and(
-      eq(heartbeatRunEvents.runId, f.runId), eq(heartbeatRunEvents.eventType, INTERACTION_RESPONSE_READ_EVENT)));
     const [revision] = await ctx.db.select({ digest: resultRevisionSql(sql`${issueThreadInteractions.result}`) })
       .from(issueThreadInteractions).where(eq(issueThreadInteractions.id, card.id));
+    const listed = { ...card, resultSha256: revision!.digest };
+    const read = () => recordInteractionResponseRead(ctx.db, { companyId: f.companyId, runId: f.runId, agentId: f.agentId,
+      issue: { id: f.issueId, companyId: f.companyId, assigneeAgentId: f.agentId }, interactions: [listed] });
+    const receipts = () => ctx.db.select({ payload: heartbeatRunEvents.payload }).from(heartbeatRunEvents).where(and(
+      eq(heartbeatRunEvents.runId, f.runId), eq(heartbeatRunEvents.eventType, INTERACTION_RESPONSE_READ_EVENT)));
     // Observe the real driver's binds after setup; retain only counts, not the values.
     const previous = ctx.db.$client.options.debug;
     let bound = 0, queries = 0;
@@ -84,6 +85,7 @@ describeEmbeddedPostgres("agent card disclosure", () => {
     };
     try {
       const res = await request(f.app).get(`/api/issues/${f.issueId}/interactions`).expect(200);
+      expect(res.body[0]).not.toHaveProperty("resultSha256");
       expect(res.body[0].result.answers[0].otherText).toContain("Cedar");
       expect(JSON.stringify(res.body).includes(f.marker)).toBe(false);
       await expect.poll(async () => (await receipts()).length, { timeout: 10_000 }).toBe(1);

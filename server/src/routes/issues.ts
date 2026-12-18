@@ -4,6 +4,7 @@ import {
   resolvePluginAvailabilityRecipient,
   savePluginAvailabilityNotification,
 } from "../services/plugin-availability-subscriptions.js";
+import { boundedErrorFields } from "../lib/bounded-log.js";
 import { providerInputRedactor } from "../services/provider-input-redaction.js";
 import { agentVisibleInteractions, agentVisibleQueue } from "../services/withheld-answers.js";
 import { assertAgentInteraction } from "../services/agent-interaction-policy.js";
@@ -20476,8 +20477,10 @@ export function issueRoutes(
     );
     if (!issue) return;
     if (!(await assertIssueReadAllowed(req, res, issue))) return;
+    const resultRevisions = req.actor.type === "agent" && req.actor.agentId && req.actor.runId
+      ? new Map<string, string>() : undefined;
     const stored =
-      await issueThreadInteractionService(db).listForIssue(issue.id, issue);
+      await issueThreadInteractionService(db).listForIssue(issue.id, issue, resultRevisions);
     // Ours: projected once. A run's read receipts name only the cards it is given, each in its stored revision (the
     // consumption check compares that): a card left out stays owed, so a later run withholds it and tells the person.
     const visible = await interactionsVisibleToActor(req, issue, stored);
@@ -20485,6 +20488,11 @@ export function issueRoutes(
     const interactions = stored.filter(interaction => returned.has(interaction.id));
     if (req.actor.type === "agent" && req.actor.agentId && req.actor.runId) {
       const { agentId, runId } = req.actor;
+      // Keep only revision evidence for finish. No answer text, and no later lookup that could credit an unseen edit.
+      const receipts = interactions.flatMap(({ id, status, resolvedAt }) => {
+        const resultSha256 = resultRevisions?.get(id);
+        return resultSha256 ? [{ id, status, resolvedAt, resultSha256 }] : [];
+      });
       // A close without finish must not retire an answer the response never delivered.
       // Receipt failures leave the answer owed, never fail an already-sent response.
       res.once("finish", () => {
@@ -20493,15 +20501,15 @@ export function issueRoutes(
           agentId,
           runId,
           issue,
-          interactions,
+          interactions: receipts,
         }).catch(error => logger.warn(
-          { err: error, runId },
+          { ...boundedErrorFields(error), runId },
           "could not record the interaction responses a run read",
         ));
       });
       await recordDeclinedInteractionRead(db, { companyId: issue.companyId, agentId: req.actor.agentId, runId: req.actor.runId,
         issue, interactions: interactions as Parameters<typeof recordDeclinedInteractionRead>[1]["interactions"] })
-        .catch(error => logger.warn({ err: error, runId: req.actor.runId }, "could not record the declined actions a run read"));
+        .catch(error => logger.warn({ ...boundedErrorFields(error), runId: req.actor.runId }, "could not record the declined actions a run read"));
     }
     // The access check reads only the narrow access-context row (upstream); the resume-review
     // projection needs the full row (review policy, creator, conversation owner), so read it
