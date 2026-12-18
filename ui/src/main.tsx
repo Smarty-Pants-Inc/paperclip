@@ -22,6 +22,7 @@ import { DialogProvider } from "./context/DialogContext";
 import { TaskCancellationProvider } from "./context/TaskCancellationContext";
 import { EditorAutocompleteProvider } from "./context/EditorAutocompleteContext";
 import { applyLiveEventFreeQueryDefaults } from "./lib/live-reconcile";
+import { applyRootShellQueryDefaults } from "./lib/root-shell-query-defaults";
 import { PrimaryAgentProvider } from "./context/PrimaryAgentProvider";
 import { ToastProvider, useToastActions, type ToastInput } from "./context/ToastContext";
 import { ThemeProvider } from "./context/ThemeContext";
@@ -47,6 +48,7 @@ import {
   installLocalOperatorWebSocket,
   startLocalOperatorReadCookieRefresh,
 } from "./lib/local-operator";
+import { browserBuildCommit } from "./lib/build-commit";
 import "@mdxeditor/editor/style.css";
 import "./index.css";
 
@@ -103,11 +105,13 @@ const queryClient = createAppQueryClient(
 );
 // Instance and personal preference reads have no live events; see live-reconcile.ts.
 applyLiveEventFreeQueryDefaults(queryClient);
+// Root-shell reads stay fresh across route transitions while remaining live-reconciled.
+applyRootShellQueryDefaults(queryClient);
 // Outages pause queries and replayable mutations instead of failing them, and
 // live queries refresh once when the server answers again.
 bindConnectivity(queryClient, connectivity);
 startPersistedQueryCache(queryClient, {
-  buildId: typeof __PAPERCLIP_BUILD_COMMIT__ === "string" ? __PAPERCLIP_BUILD_COMMIT__ : null,
+  buildId: browserBuildCommit(),
 });
 // Drafts, staged files and saved pages are cleared when the server reports
 // another account, or none, than the one that saved them.

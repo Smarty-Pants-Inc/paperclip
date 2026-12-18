@@ -1267,7 +1267,7 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
     status: string,
     patch?: Partial<typeof heartbeatRuns.$inferInsert>,
     failureReport?: RunFailureReportOptions,
-    options?: { setupFailure?: true; writeCondition?: SQL; deferLiveStatusBroadcast?: true },
+    options?: { setupFailure?: true; writeCondition?: SQL; deferLiveStatusBroadcast?: true; onlyWhileNativeLeaseLapsed?: true },
     terminalStderrExcerpt?: string,
   ) {
     return setRunStatusFromLive(runId, status, ["running"], patch, failureReport, undefined,
@@ -2504,6 +2504,12 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
     publishRunEvent(run, prepared, receipt);
   }
 
+  /** Publishes an event whose row a caller's own transaction committed (it wrote the row with its change). */
+  async function publishCommittedRunEvent(run: HeartbeatRun, event: RunEvent, receipt: AppendHeartbeatRunEventResult) {
+    const currentUserRedactionOptions = await getCurrentUserRedactionOptions();
+    publishRunEvent(run, prepareRunEvent(run, event, new Date(), currentUserRedactionOptions), receipt);
+  }
+
   // Deferred diagnostics (non-milestone spans) arrive here; awaited events stay on the single path.
   async function appendRunEventBatch(run: HeartbeatRun, events: readonly RunEvent[]) {
     if (events.length === 0) return;
@@ -3452,6 +3458,7 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
   return {
     appendRunEvent,
     appendRunEventBatch,
+    publishCommittedRunEvent,
     escalatePlanApprovalResumeFailureNeedsAttention,
     recordPlanApprovalResumeFailureRetry,
     setRunStatusIfRunning,

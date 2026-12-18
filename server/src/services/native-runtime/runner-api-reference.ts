@@ -198,7 +198,6 @@ export const runnerApiReference: Record<string, { section: string; description?:
           "kind": "ask_user_questions",
           "idempotencyKey": "questions:{issueId}:responsibility-text:v1",
           "title": "Hire responsibility",
-          "resolverPolicy": "human_only",
           "continuationPolicy": "wake_assignee",
           "payload": {
             "version": 1,
@@ -221,7 +220,6 @@ export const runnerApiReference: Record<string, { section: string; description?:
           "kind": "ask_user_questions",
           "idempotencyKey": "questions:{issueId}:responsibility:v1",
           "title": "Hire responsibility",
-          "resolverPolicy": "human_only",
           "continuationPolicy": "wake_assignee",
           "payload": {
             "version": 1,
@@ -1189,5 +1187,9 @@ export const runnerApiReference: Record<string, { section: string; description?:
   "GET /api/issues/{}/records": {
     "section": "Record Databases",
     "description": "List readable records linked to a task (accepts task UUID or identifier like `PAP-142`)"
+  },
+  "GET /api/agents/me/inboxes/{}": {
+    "section": "Common Mistakes",
+    "description": "Fork: read-only Mine inbox snapshot of any active member (needs the `inbox:read` permission)"
   }
 };
