@@ -102,7 +102,7 @@ export function gitHubRepositoryHint(value: string, allowOwner = false): string 
   return (allowOwner ? /^[a-z0-9][a-z0-9-]*(?:\/[a-z0-9_.-]+)?$/i : /^[a-z0-9][a-z0-9-]*\/[a-z0-9_.-]+$/i).test(path) ? path.toLowerCase() : undefined;
 }
 
-function isSupportedGitHubRemoteUrl(remoteUrl: string): boolean {
+export function isSupportedGitHubRemoteUrl(remoteUrl: string): boolean {
   if (isGitHubHttpsRemoteUrl(remoteUrl)) return true;
   if (/^git@(?:www\.)?github\.com:[^\s]+$/i.test(remoteUrl)) return true;
   try {
@@ -471,16 +471,9 @@ export async function resolveManagedGitHubIdentitySelection(
     const saved = (connection.config.methodConfig as Record<string, unknown> | undefined)?.repositories;
     return typeof saved === "string" ? saved.split(/[,\n]/).map(entry => entry.trim().toLowerCase()).filter(Boolean) : [];
   };
-  const grants = installedGrants.filter(grant => connectionsById.has(grant.connectionId)).filter(grant => {
-    const connection = connectionsById.get(grant.connectionId)!;
-    // Ours: a GitHub App grant is only ever used through its installation and its private key. One that is not active
-    // (revoked, expired, awaiting reauthorization: its secret references stay) is never selected: it is left out here,
-    // before any installation is looked up or any key read. (A saved list does not bound what an installation of all
-    // repositories serves, so only a caller that asks for it (activeListedOnly) also leaves out unlisted grants.)
-    if (isGitHubAppConnection(connection) && grant.status !== "active") return false;
-    if (!context.activeListedOnly) return true;
-    return grant.status === "active" && isGitHubAppConnection(connection) && !!listedFor && savedRepositories(connection).includes(listedFor);
-  });
+  // Every grant takes part in the identity choice below (a dedicated identity's precedence never depends on whether it is
+  // usable); one that is not usable is refused at the end, never passed over for another identity.
+  const grants = installedGrants.filter(grant => connectionsById.has(grant.connectionId));
   const disabledDedicated = installedGrants.some(grant => grant.kind === "agent" && grant.subjectAgentId === context.agentId && !connectionsById.has(grant.connectionId));
   const ownDedicated = context.agentId
     ? grants.filter((grant) => grant.kind === "agent" && grant.subjectAgentId === context.agentId)
@@ -510,7 +503,10 @@ export async function resolveManagedGitHubIdentitySelection(
     : [];
   const appSharedGrants = grants.filter(grant => {
     const connection = connectionsById.get(grant.connectionId);
-    return grant.kind === "organization" && connection?.credentialPolicy === "shared" && isGitHubAppConnection(connection);
+    // Ours: a shared App grant that is not active (revoked, expired: its secret references stay) is never a candidate, so
+    // its installation is never looked up and its key never read. Shared Apps are a pool of equals (no precedence).
+    return grant.kind === "organization" && grant.status === "active" && connection?.credentialPolicy === "shared"
+      && isGitHubAppConnection(connection);
   });
   const audience = appSharedGrants.length ? await db.select().from(connectionGrantMembers).where(and(
     eq(connectionGrantMembers.companyId, companyId), inArray(connectionGrantMembers.grantId, appSharedGrants.map(grant => grant.id)),
@@ -644,6 +640,11 @@ export async function resolveManagedGitHubIdentitySelection(
     return { configured: true, identitySource, error: "The managed GitHub connection is unavailable" };
   }
   if (grant.status !== "active") return { configured: true, identitySource, error: "The managed GitHub identity must be reconnected" };
+  // Ours: a caller that needs an App grant whose saved list names the repository (a workspace base's) is refused when the
+  // identity chosen for this run is any other: it never falls through to another identity.
+  if (context.activeListedOnly && (!isGitHubAppConnection(connection) || !listedFor || !savedRepositories(connection).includes(listedFor))) {
+    return { configured: true, identitySource, error: "The managed GitHub identity does not cover this repository" };
+  }
   return { configured: true, identitySource, grant, connection };
 }
 

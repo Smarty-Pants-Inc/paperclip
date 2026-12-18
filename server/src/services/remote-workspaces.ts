@@ -15,7 +15,7 @@ import {
   companies, environmentLeases, executionWorkspaces, executionWorkspaceSnapshots, heartbeatRuns, issues, projectWorkspaces, workspaceOperations, type Db,
 } from "@paperclipai/db";
 import { adoptableRemoteWorkspaceBase, REMOTE_WORKSPACE_BASE_KEY, remoteWorkspaceBaseAdoptionEnabled } from "./remote-workspace-base.js";
-import { resolveRunOwnGitHubGrants, runOwnGitHubGrantsCover } from "./remote-workspace-base-grant.js";
+import { acquireRunOwnGitHubGrants, resolveRunOwnGitHubGrants, runOwnGitHubGrantsCover } from "./remote-workspace-base-grant.js";
 import { recoveryRunAncestry } from "./recovery-run-ancestry.js";
 import {
   adapterSupportsRemoteManagedEnvironments, readRemoteWorkspaceAuthority, remoteWorkspaceRunReferenceSchema, remoteWorkspaceSourceSchema,
@@ -27,7 +27,7 @@ import { getStorageService, type StorageService } from "../storage/index.js";
 import { loadConfig } from "../config.js";
 import { conflict, forbidden, HttpError, unprocessable } from "../errors.js";
 import { logger } from "../middleware/logger.js";
-import { createGitRemoteAuthProvider } from "./git-credentials.js";
+import { createGitRemoteAuthProvider, isSupportedGitHubRemoteUrl, type GitRemoteAuthProvider } from "./git-credentials.js";
 import { notifyCancelledWorkspacePreservation } from "./cancelled-workspace-preservation-notifications.js";
 import { assertExecutionWorkspaceRecordAccess, assertTaskWorkspaceExecutionAccess } from "./task-workspace-access.js";
 import { readRemoteWorkspaceWriterHold, releaseSupersededRemoteWorkspaceWriter, REMOTE_WORKSPACE_WRITER_PENDING_MESSAGE, type RemoteWorkspaceWriter } from "./remote-workspace-writer-hold.js";
@@ -271,6 +271,12 @@ export async function reserveRemoteWorkspace(input: {
     if (existing && !authority) throw conflict("Import this existing workspace before enabling remote storage.", { code: "remote_workspace_migration_required" });
     if (existing && authority) {
       if (isRetiredExecutionWorkspaceStatus(existing.status)) throw conflict("Workspace ownership changed.", { code: "remote_workspace_retired" });
+      // Ours: a base preparation (heartbeat/workspace-base-preparation.ts) names only its own workspace's first version;
+      // one that would reuse a saved workspace is refused here, before anything is restored or acquired.
+      if (object(run.contextSnapshot).workspaceBasePreparation === true && authority.snapshotId) {
+        throw conflict("A workspace base is prepared in a new workspace. Ask for it on a task whose workspace has no saved version.",
+          { code: "workspace_base_preparation_reused" });
+      }
       if (existing.sourceIssueId !== input.issueId) {
         const actor = { type: "agent", source: "agent_jwt", companyId: input.companyId,
           agentId: input.agentId, runId: input.runId,
@@ -489,21 +495,32 @@ export async function prepareRemoteWorkspace(input: {
   // anything is restored or a warm root is used, this run must hold its own grant for every one of those repositories and
   // of the workspace's source, as adoption required of the run that adopted it; otherwise the preparation is refused and
   // every version is kept as it is. Then the provision command runs again, and only its success settles the record.
-  // A base preparation (the board's preparation-only run: heartbeat/workspace-base-preparation.ts) takes its repositories
-  // with ordinary clone credentials, and its version is only ever adopted by a run whose own grant covers every one of
-  // them. Before anything is acquired, its own grant must cover every GitHub repository of the source, decided from
-  // records alone; otherwise it is refused and nothing is read or asked of any host.
+  // A base preparation (the board's preparation-only run: heartbeat/workspace-base-preparation.ts) clones its
+  // repositories, and its version is only ever adopted by a run whose own grant covers every one of them. Before anything
+  // is acquired, its own grant must cover every GitHub repository of the source (any spelling the clone credential
+  // serves), decided from records alone; a GitHub-like address it cannot classify is refused. Its clones then take
+  // credentials only from those checked grants: never a company secret, a server token or another App.
+  let checkedGitAuth: GitRemoteAuthProvider | null = null;
   if (!initial.snapshotId) {
     const [preparing] = await input.db.select({ context: heartbeatRuns.contextSnapshot }).from(heartbeatRuns)
       .where(and(eq(heartbeatRuns.companyId, input.workspace.companyId), eq(heartbeatRuns.id, input.runId)));
-    const effective = input.source ?? initial.source;
-    const gitHubUrls = sourceRepositoryUrls(effective).filter(url => {
-      try { const parsed = new URL(url); return parsed.protocol === "https:" && parsed.hostname.toLowerCase() === "github.com"; } catch { return false; }
-    });
-    if (preparing?.context?.workspaceBasePreparation === true && gitHubUrls.length
-      && !await runOwnGitHubGrantsCover(input.db, { companyId: input.workspace.companyId, runId: input.runId, repoUrls: gitHubUrls })) {
-      throw conflict("A project's base is prepared only with a GitHub identity of the preparing agent that covers every one of its "
-        + "repositories (a GitHub App whose saved repositories name them).", { code: "remote_workspace_base_grant_required" });
+    if (preparing?.context?.workspaceBasePreparation === true) {
+      const refused = () => conflict("A project's base is prepared only with a GitHub identity of the preparing agent that covers "
+        + "every one of its repositories (a GitHub App whose saved repositories name them).", { code: "remote_workspace_base_grant_required" });
+      const urls = sourceRepositoryUrls(input.source ?? initial.source);
+      if (urls.some(url => !isSupportedGitHubRemoteUrl(url) && /github/i.test(url))) throw refused();
+      const gitHubUrls = urls.filter(url => isSupportedGitHubRemoteUrl(url));
+      const checked = gitHubUrls.length
+        ? await runOwnGitHubGrantsCover(input.db, { companyId: input.workspace.companyId, runId: input.runId, repoUrls: gitHubUrls }) : [];
+      if (!checked) throw refused();
+      checkedGitAuth = async remoteUrl => {
+        if (!isSupportedGitHubRemoteUrl(remoteUrl)) return null;
+        const entry = checked.find(candidate => candidate.repoUrl === remoteUrl);
+        const acquired = entry ? await acquireRunOwnGitHubGrants(input.db, { companyId: input.workspace.companyId, runId: input.runId,
+          checked: [entry] }) : null;
+        if (!acquired?.[0]) throw refused();
+        return acquired[0].grant;
+      };
     }
   }
   // The same holds for every recovered copy this workspace holds of another workspace's files while that workspace's
@@ -595,7 +612,7 @@ export async function prepareRemoteWorkspace(input: {
           preparationIdentity,
           reportCreated: initialWorkspaceSeedEnabled() && target.transport === "sandbox" && migration === null
             && initial.source.kind === "empty" && !initial.source.repositories?.length,
-          resolveGitAuth: await createRemoteWorkspaceGitAuth(input.db, input.workspace.companyId, input.runId) })) === true;
+          resolveGitAuth: checkedGitAuth ?? await createRemoteWorkspaceGitAuth(input.db, input.workspace.companyId, input.runId) })) === true;
       } catch (error) {
         if (error instanceof RemoteWorkspaceOperationTimeoutError && error.operation === "prepare"
           && !initial.dirty && !initial.location) {
@@ -614,7 +631,7 @@ export async function prepareRemoteWorkspace(input: {
   const sourceRepositories = (input.source ?? initial.source).repositories ?? [];
   if (sourceRepositories.length) {
     await measureRunPhase("workspace.remote.repositories", async () => {
-      const resolveGitAuth = await createRemoteWorkspaceGitAuth(input.db, input.workspace.companyId, input.runId);
+      const resolveGitAuth = checkedGitAuth ?? await createRemoteWorkspaceGitAuth(input.db, input.workspace.companyId, input.runId);
       for (const repository of sourceRepositories) {
         await input.assertOwned?.();
         // Only repositories already owned by the saved authority may rely on the
@@ -866,26 +883,6 @@ export async function unsettledBaseRepositories(db: Db, workspace: Pick<Workspac
     if (!Array.isArray(recorded) || recorded.some(id => typeof id !== "string")) return null;
     (recorded as string[]).forEach(id => sources.add(id));
   }
-  // The durable receipts of where recovered work may have come from, kept outside the workspace's metadata: the runs that
-  // wrote this workspace (each run's own reference) and the source runs its creation named, with every predecessor their
-  // recovery follows (a Retry's, a continuation's). Each such run that saved in another workspace names that workspace, so
-  // a copy whose own records were replaced or dropped is still found.
-  const sourceRuns = workspace.metadata?.remoteWorkspaceRecoverySourceRunIds;
-  if (sourceRuns !== undefined && (!Array.isArray(sourceRuns) || sourceRuns.some(id => typeof id !== "string"))) return null;
-  if (typeof workspace.sourceIssueId === "string") {
-    const writers = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, workspace.companyId),
-      sql`coalesce(${heartbeatRuns.nativeIssueId}::text, ${heartbeatRuns.issueId}::text, ${heartbeatRuns.contextSnapshot}->>'issueId') = ${workspace.sourceIssueId}`,
-      sql`${heartbeatRuns.runnerProfileJson}#>>'{remoteWorkspace,workspaceId}' = ${workspace.id}`));
-    const named = [...new Set([...((sourceRuns as string[] | undefined) ?? []), ...writers.map(run => run.id)])];
-    const ancestry: Array<{ id: string }> = named.length ? await recoveryRunAncestry({ db, companyId: workspace.companyId,
-      issueId: workspace.sourceIssueId, sourceRunIds: named }) : [];
-    const runs = ancestry.length ? await db.select({ profile: heartbeatRuns.runnerProfileJson }).from(heartbeatRuns).where(and(
-      eq(heartbeatRuns.companyId, workspace.companyId), inArray(heartbeatRuns.id, ancestry.map(row => row.id)))) : [];
-    for (const run of runs) {
-      const reference = remoteWorkspaceRunReferenceSchema.safeParse(run.profile?.remoteWorkspace);
-      if (reference.success && reference.data.workspaceId !== workspace.id) sources.add(reference.data.workspaceId);
-    }
-  } else if (Array.isArray(sourceRuns) && sourceRuns.length) return null;
   const copies = workspace.metadata?.remoteWorkspaceRecoveredFiles;
   for (const item of Array.isArray(copies) ? copies : []) {
     const provenance = (item as { provenance?: unknown } | null)?.provenance;
@@ -909,6 +906,44 @@ export async function unsettledBaseRepositories(db: Db, workspace: Pick<Workspac
     inherited.forEach(url => repositories.add(url));
   }
   return [...repositories];
+}
+
+/**
+ * The workspaces this one's recovered work may have come from, by the durable receipts kept outside its metadata: the runs
+ * that wrote it (each run's own reference) and the source runs its creation named, with every predecessor their recovery
+ * follows (a Retry's, a continuation's), each naming the workspace it saved in.
+ */
+async function recoverySourceWorkspacesFromReceipts(db: Db, workspace: Pick<Workspace, "id" | "companyId" | "metadata" | "sourceIssueId">) {
+  const sources = new Set<string>();
+  const sourceRuns = workspace.metadata?.remoteWorkspaceRecoverySourceRunIds;
+  const named = Array.isArray(sourceRuns) ? sourceRuns.filter((id): id is string => typeof id === "string") : [];
+  if (typeof workspace.sourceIssueId !== "string") return sources;
+  const writers = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, workspace.companyId),
+    sql`coalesce(${heartbeatRuns.nativeIssueId}::text, ${heartbeatRuns.issueId}::text, ${heartbeatRuns.contextSnapshot}->>'issueId') = ${workspace.sourceIssueId}`,
+    sql`${heartbeatRuns.runnerProfileJson}#>>'{remoteWorkspace,workspaceId}' = ${workspace.id}`));
+  const runIds = [...new Set([...named, ...writers.map(run => run.id)])];
+  const ancestry: Array<{ id: string }> = runIds.length ? await recoveryRunAncestry({ db, companyId: workspace.companyId,
+    issueId: workspace.sourceIssueId, sourceRunIds: runIds }) : [];
+  const runs = ancestry.length ? await db.select({ profile: heartbeatRuns.runnerProfileJson }).from(heartbeatRuns).where(and(
+    eq(heartbeatRuns.companyId, workspace.companyId), inArray(heartbeatRuns.id, ancestry.map(row => row.id)))) : [];
+  for (const run of runs) {
+    const reference = remoteWorkspaceRunReferenceSchema.safeParse(run.profile?.remoteWorkspace);
+    if (reference.success && reference.data.workspaceId !== workspace.id) sources.add(reference.data.workspaceId);
+  }
+  return sources;
+}
+
+/**
+ * Before a writer's work is saved (and the writer released), the workspace's recorded copy sources are completed from
+ * the durable receipts, so a record dropped or never written is rebuilt before any later run is prepared from this save.
+ * Preparation then reads only the workspace's own record.
+ */
+async function rebuildRecoverySourceWorkspaces(db: Db, workspace: Pick<Workspace, "id" | "companyId" | "metadata" | "sourceIssueId">) {
+  const recorded = workspace.metadata?.[REMOTE_WORKSPACE_RECOVERY_SOURCE_WORKSPACES_KEY];
+  const known = new Set(Array.isArray(recorded) ? recorded.filter((id): id is string => typeof id === "string") : []);
+  for (const id of await recoverySourceWorkspacesFromReceipts(db, workspace)) {
+    if (!known.has(id)) await recordRecoverySourceWorkspace(db, workspace, id);
+  }
 }
 
 /**
@@ -1149,6 +1184,8 @@ export async function saveRemoteWorkspace(input: {
 }) {
   const saveStarted = performance.now();
   const target = requireRemoteWorkspaceTarget(input.target), boundary = input.boundary ?? "final";
+  // A save after the workspace's first: its writer may have taken recovered copies; their sources are kept with it.
+  if (boundary !== "initial") await rebuildRecoverySourceWorkspaces(input.db, input.workspace);
   const expected = readRemoteWorkspaceAuthority(input.workspace.metadata);
   if (!expected?.location || expected.location.providerLeaseId !== input.lease.providerLeaseId || expected.location.leaseId !== input.lease.id) throw new Error("remote_workspace_save_binding_mismatch");
   await input.assertOwned();
