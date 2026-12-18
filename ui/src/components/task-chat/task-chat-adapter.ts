@@ -7,7 +7,7 @@
  * the baseline live thread renders the author-typed message history + optimistic
  * echo, which is the core legibility win.
  */
-import type { Agent } from "@paperclipai/shared";
+import type { AvatarAgent } from "../AgentAvatar";
 import type { IssueChatComment } from "@/lib/issue-chat-messages";
 import { resolveCommentAttribution } from "@/lib/comment-attribution";
 import { isUnrecoveredFilesNotice } from "./adjacent-errors";
@@ -19,7 +19,7 @@ import type { TaskChatAuthorKind, TaskChatItem, TaskChatMessageItem } from "./ta
 const LEGACY_RECOVERY_MARKER_WINDOW_MS = 15 * 60_000;
 
 export interface TaskChatAdapterContext {
-  agentMap?: Map<string, Agent>;
+  agentMap?: ReadonlyMap<string, AvatarAgent & { icon?: string | null }>;
   userLabelMap?: ReadonlyMap<string, string> | null;
   userProfileMap?: ReadonlyMap<string, CompanyUserProfile> | null;
   currentUserId?: string | null;

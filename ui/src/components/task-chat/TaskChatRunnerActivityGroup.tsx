@@ -12,6 +12,7 @@ import {
 } from "lucide-react";
 import { useReducedMotion } from "motion/react";
 import { TaskChatMessageBody } from "./TaskChatBubble";
+import { MarkdownWordStreaming } from "../MarkdownWordStreaming";
 import { cn } from "@/lib/utils";
 import { ToolDisplayContext, useTaskChatExpansion } from "./expansion-state";
 import type { TaskChatActivityPhaseItem, TaskChatAutoReview } from "./task-chat-model";
@@ -751,7 +752,9 @@ function FoldedActivityGroup({
     >
       {item.interstitial ? (
         <TaskChatPlacedAnswer itemId={item.interstitial.id} atMs={taskChatAuthoredAt(item.interstitial)}>
-          <TaskChatMessageBody item={item.interstitial} testId="task-chat-phase-interstitial" />
+          <MarkdownWordStreaming.Provider value={Boolean(item.interstitial.streaming)}>
+            <TaskChatMessageBody item={item.interstitial} testId="task-chat-phase-interstitial" />
+          </MarkdownWordStreaming.Provider>
         </TaskChatPlacedAnswer>
       ) : null}
       <TaskChatAnswerSlot atMs={item.items.map(taskChatAuthoredAt).find(time => time !== undefined) ?? -Infinity} />

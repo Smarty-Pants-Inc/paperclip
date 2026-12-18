@@ -1,5 +1,5 @@
 import { settleOwnableKind } from "../recovery/ownership-invariant-report.js";
-import { HEARTBEAT_RUN_TERMINAL_STATUSES } from "./run-terminal-statuses.js";
+import { HEARTBEAT_RUN_TERMINAL_STATUSES } from "./terminal-status.js";
 import { isRunHandedOffForShutdown, markRunHandedOffForShutdown } from "./shutdown-handoff.js";
 import { ORPHANED_RUN_LEASE_FAILURE_REASON } from "../environment-run-lease-settlement.js";
 import { ENVIRONMENT_LEASE_CONTROLLER_KEY } from "../environment-lease-controller.js";
@@ -189,6 +189,7 @@ export interface HeartbeatRecoveryDependencies extends Pick<HeartbeatRetryDepend
   timerClaimWasFirstHeartbeat: HeartbeatRetries["timerClaimWasFirstHeartbeat"];
   executeRun: (runId: string, options?: {
     nativeLeaseOwner?: string;
+    nativeResumeClaim?: { leaseOwner: string; attempt: number };
     nativeRestartRecovery?: NativeRestartRecoveryClaim;
     portablePreparationLeaseId?: string;
     onNativeExecutionLeaseAcquired?: () => Promise<void>;
@@ -2581,6 +2582,7 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
             dispatch: (claim) => {
               const execution = executeRun(claim.runId, {
                 nativeLeaseOwner: claim.leaseOwner,
+                nativeResumeClaim: { leaseOwner: claim.leaseOwner, attempt: claim.attempt },
               }).catch((error) => {
                 logger.error(
                   { err: error, runId: claim.runId },

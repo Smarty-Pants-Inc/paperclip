@@ -14,11 +14,33 @@ import { queryKeys } from "@/lib/queryKeys";
 // (see `initialHistoryPending` in IssueDetail). The page and navigation prefetch
 // both build them here, so a prefetch fills exactly the keys the page reads.
 
+const MAX_OMITTED_RECENT_RUNS = 4;
+
 export interface RecentIssueRunWindow {
   runs: RunForIssue[];
+  /**
+   * Bounded list of full `RunForIssue` records returned by `/runs?view=recent`
+   * or `chat-bootstrap` that are omitted from `runs` for the disclosure UI.
+   * Stored without duplicating `runs` so TanStack Query structural sharing
+   * preserves them without bloating persisted query storage.
+   */
+  omittedRecentRuns?: RunForIssue[];
   hasEarlierRuns: boolean;
   earlierRun?: Pick<RunForIssue, "runId" | "status" | "resultJson"> | null;
   earlierNativeFailedRunId?: string;
+}
+
+/**
+ * Every full `RunForIssue` already returned by `/runs?view=recent` or
+ * `chat-bootstrap` for `window`, including runs omitted from `window.runs`
+ * for the disclosure UI. Callers that only need run metadata for observed
+ * comments can read from here without firing `/runs?runIds=...`.
+ */
+export function knownRecentIssueRuns(window: RecentIssueRunWindow | undefined): readonly RunForIssue[] {
+  if (!window) return [];
+  return window.omittedRecentRuns?.length
+    ? [...window.runs, ...window.omittedRecentRuns]
+    : window.runs;
 }
 
 export function recentIssueActivityQueryKey(issueRef: string) {
@@ -54,6 +76,21 @@ export function rereadRunHistory(client: QueryClient, ref: string) {
   // More messages open: nobody watches the recent window, but the thread still falls back to its rows.
   void client.refetchQueries({ queryKey: recent, exact: true, type: "inactive" });
   return Promise.all([client.invalidateQueries({ queryKey: queryKeys.issues.runs(ref) }), ...afterFirstReads]);
+}
+
+/**
+ * The five per-task chat-history reads that `chat-bootstrap` seeds alongside
+ * core issue and recent comments. Shared across bootstrap freshness, cold-chat
+ * gating, and navigation prefetch so they never drift.
+ */
+export function chatHistoryReadKeys(issueRef: string) {
+  return [
+    recentIssueActivityQueryKey(issueRef),
+    recentIssueRunWindowQueryKey(issueRef),
+    queryKeys.issues.interactions(issueRef),
+    queryKeys.issues.attachments(issueRef),
+    queryKeys.issues.liveRuns(issueRef),
+  ] as const;
 }
 
 /** Base key of the batched input facts for the comments in the chat window. */
@@ -97,14 +134,29 @@ export function prefetchIssueCommentInputFacts(queryClient: QueryClient, issueRe
 }
 
 /** Recent activity, merged with events already observed while the task is open. */
-export async function fetchRecentIssueActivity(queryClient: QueryClient, issueRef: string) {
+export async function fetchRecentIssueActivity(
+  queryClient: QueryClient,
+  issueRef: string,
+  options?: { signal?: AbortSignal },
+) {
   const key = recentIssueActivityQueryKey(issueRef);
   // Restored (saved) events are replaced by the first read, never merged.
   const cached = isRestoredSavedRead(queryClient, key) ? undefined : queryClient.getQueryData<ActivityEvent[]>(key);
+  const requestOptions = options?.signal ? { signal: options.signal } : undefined;
   // A cold open may already have this in a loading bootstrap; a refresh asks the server.
   const recent = cached
-    ? await activityApi.recentForIssue(issueRef)
-    : await readFromIssueChatBootstrap(queryClient, recentIssueActivityQueryKey(issueRef), issueRef, (item) => item.recentActivity, () => activityApi.recentForIssue(issueRef));
+    ? await (requestOptions ? activityApi.recentForIssue(issueRef, requestOptions) : activityApi.recentForIssue(issueRef))
+    : await readFromIssueChatBootstrap(
+        queryClient,
+        recentIssueActivityQueryKey(issueRef),
+        issueRef,
+        (item) => item.recentActivity,
+        (readOptions) =>
+          requestOptions && readOptions
+            ? activityApi.recentForIssue(issueRef, readOptions)
+            : activityApi.recentForIssue(issueRef),
+        requestOptions,
+      );
   // Read the cache again after the await: a live row added meanwhile is newer than this read.
   const previous = cached ? queryClient.getQueryData<ActivityEvent[]>(key) ?? cached : [];
   return [...new Map([...previous, ...recent].map((event) => [event.id, event])).values()];
@@ -114,29 +166,53 @@ export async function fetchRecentIssueActivity(queryClient: QueryClient, issueRe
 export async function fetchRecentIssueRunWindow(
   queryClient: QueryClient,
   issueRef: string,
-  options: { conversationMode?: boolean } = {},
+  options: { conversationMode?: boolean; signal?: AbortSignal } = {},
 ): Promise<RecentIssueRunWindow> {
   const key = recentIssueRunWindowQueryKey(issueRef);
   // A restored (saved) window is replaced by the first read, never merged.
   const previousWindow = isRestoredSavedRead(queryClient, key) ? undefined : queryClient.getQueryData<RecentIssueRunWindow>(key);
+  const requestOptions = options.signal ? { signal: options.signal } : undefined;
   let recent = previousWindow
-    ? await activityApi.recentRunsForIssue(issueRef)
-    : await readFromIssueChatBootstrap(queryClient, key, issueRef, (item) => item.recentRuns, () => activityApi.recentRunsForIssue(issueRef));
+    ? await (requestOptions ? activityApi.recentRunsForIssue(issueRef, requestOptions) : activityApi.recentRunsForIssue(issueRef))
+    : await readFromIssueChatBootstrap(
+        queryClient,
+        key,
+        issueRef,
+        (item) => item.recentRuns,
+        (readOptions) =>
+          requestOptions && readOptions
+            ? activityApi.recentRunsForIssue(issueRef, readOptions)
+            : activityApi.recentRunsForIssue(issueRef),
+        requestOptions,
+      );
   let previous = previousWindow?.runs ?? [];
+  let previousOmitted = previousWindow?.omittedRecentRuns ?? [];
+  const previousKnown = [...previous, ...previousOmitted];
   let reconciledFullHistory = false;
-  if (previous.some((run) =>
+  if (previousKnown.some((run) =>
     (run.status === "running" || run.status === "queued") && !recent.some((next) => next.runId === run.runId),
   )) {
     // After a reconnect, several turns may have completed beyond the small
-    // window. Reconcile watched runs once against authoritative summaries.
+    // window. Reconcile watched runs (including bounded omitted recent runs)
+    // once against authoritative summaries.
+    const reconciledIds = [...new Set([...previousKnown.map(run => run.runId), ...recent.map(run => run.runId)])];
     recent = options.conversationMode
-      ? await activityApi.runsByIdsForIssue(issueRef, [...new Set([...previous.map(run => run.runId), ...recent.map(run => run.runId)])])
-      : await activityApi.runsForIssue(issueRef);
+      ? await (requestOptions
+          ? activityApi.runsByIdsForIssue(issueRef, reconciledIds, requestOptions)
+          : activityApi.runsByIdsForIssue(issueRef, reconciledIds))
+      : await (requestOptions ? activityApi.runsForIssue(issueRef, requestOptions) : activityApi.runsForIssue(issueRef));
     reconciledFullHistory = true;
     const existingRunIds = new Set(recent.map((run) => run.runId));
     previous = previous.filter((run) => existingRunIds.has(run.runId));
+    previousOmitted = previousOmitted.filter((run) => existingRunIds.has(run.runId));
   }
-  return buildRecentIssueRunWindow(recent, previous, reconciledFullHistory ? false : previousWindow?.hasEarlierRuns === true, reconciledFullHistory ? null : previousWindow?.earlierRun);
+  return buildRecentIssueRunWindow(
+    recent,
+    previous,
+    reconciledFullHistory ? false : previousWindow?.hasEarlierRuns === true,
+    reconciledFullHistory ? null : previousWindow?.earlierRun,
+    previousOmitted,
+  );
 }
 
 /**
@@ -148,14 +224,25 @@ export function buildRecentIssueRunWindow(
   previous: RunForIssue[] = [],
   previouslyHadEarlierRuns = false,
   previousEarlierRun?: RecentIssueRunWindow["earlierRun"],
+  previousOmitted: readonly RunForIssue[] = [],
 ): RecentIssueRunWindow {
   // The second row refreshes a just-finished predecessor. Start with only
   // the latest run, then keep every run observed while this task is open.
   const visible = new Set([...previous.map((run) => run.runId), ...recent.slice(0, 1).map((run) => run.runId)]);
   const omitted = recent.find((run) => !visible.has(run.runId));
   const retained = recent.length >= 2 && previouslyHadEarlierRuns;
+  const runs = [...new Map([...previous, ...recent].filter((run) => visible.has(run.runId)).map((run) => [run.runId, run])).values()];
+  const omittedById = new Map<string, RunForIssue>();
+  for (const run of recent) {
+    if (!visible.has(run.runId) && !omittedById.has(run.runId)) omittedById.set(run.runId, run);
+  }
+  for (const run of previousOmitted) {
+    if (!visible.has(run.runId) && !omittedById.has(run.runId)) omittedById.set(run.runId, run);
+  }
+  const omittedRecentRuns = [...omittedById.values()].slice(0, MAX_OMITTED_RECENT_RUNS);
   const window: RecentIssueRunWindow = {
-    runs: [...new Map([...previous, ...recent].filter((run) => visible.has(run.runId)).map((run) => [run.runId, run])).values()],
+    runs,
+    ...(omittedRecentRuns.length > 0 ? { omittedRecentRuns } : {}),
     // A first run is already visible. The disclosure needs evidence of an
     // omitted run, and must retain that evidence as later turns arrive.
     hasEarlierRuns: !!omitted || retained,
@@ -188,12 +275,12 @@ export function prefetchIssueChatHistory(
   const reads: Promise<unknown>[] = [
     queryClient.prefetchQuery({
       queryKey: recentIssueActivityQueryKey(issueRef),
-      queryFn: () => fetchRecentIssueActivity(queryClient, issueRef),
+      queryFn: ({ signal }) => fetchRecentIssueActivity(queryClient, issueRef, { signal }),
       staleTime,
     }),
     queryClient.prefetchQuery({
       queryKey: recentIssueRunWindowQueryKey(issueRef),
-      queryFn: () => fetchRecentIssueRunWindow(queryClient, issueRef, { conversationMode }),
+      queryFn: ({ signal }) => fetchRecentIssueRunWindow(queryClient, issueRef, { conversationMode, signal }),
       staleTime,
     }),
     queryClient.prefetchQuery({
@@ -208,13 +295,14 @@ export function prefetchIssueChatHistory(
     }),
     queryClient.prefetchQuery({
       queryKey: queryKeys.issues.liveRuns(issueRef),
-      queryFn: () =>
+      queryFn: ({ signal }) =>
         readFromIssueChatBootstrap(
           queryClient,
           queryKeys.issues.liveRuns(issueRef),
           issueRef,
           (item) => item.liveRuns,
-          () => heartbeatsApi.liveRunsForIssue(issueRef),
+          (readOptions) => heartbeatsApi.liveRunsForIssue(issueRef, readOptions),
+          { signal },
         ),
       staleTime: liveStateStaleTime,
     }),
@@ -223,13 +311,14 @@ export function prefetchIssueChatHistory(
   if (options.issue && (options.issue.executionRunId || options.issue.status === "in_progress")) {
     reads.push(queryClient.prefetchQuery({
       queryKey: queryKeys.issues.activeRun(issueRef),
-      queryFn: () =>
+      queryFn: ({ signal }) =>
         readFromIssueChatBootstrap(
           queryClient,
           queryKeys.issues.activeRun(issueRef),
           issueRef,
           (item) => item.activeRun,
-          () => heartbeatsApi.activeRunForIssue(issueRef),
+          (readOptions) => heartbeatsApi.activeRunForIssue(issueRef, readOptions),
+          { signal },
         ),
       staleTime: liveStateStaleTime,
     }));

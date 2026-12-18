@@ -1,4 +1,5 @@
 import { fastResponseHistoryBody } from "@paperclipai/shared";
+import { recordPersonScopedRead } from "../managed-ai-session-personal-use.js";
 import { readTaskQuestionContext } from "../issue-question-context.js";
 import { isConversation } from "../agent-conversations.js";
 import {
@@ -91,6 +92,7 @@ export class PaperclipRunnerSemanticAuthority {
   readonly #binding: PaperclipRunnerSemanticBinding;
   readonly #dispatcher: PaperclipSemanticDispatcher;
   #fullContextSnapshot: { snapshot: NativeTaskContextSnapshot; scopeIssueIds: string[] } | null = null;
+  #personScopedReadRecorded = false;
 
   constructor(db: Db, binding: PaperclipRunnerSemanticBinding) {
     this.#db = db;
@@ -125,6 +127,12 @@ export class PaperclipRunnerSemanticAuthority {
     return {
       operationId,
       execute: async (invocation) => {
+        // Ours: every read here is answered as the run's responsible person, so the run is marked before it reads
+        // (managed-ai-session-personal-use.ts); once per authority.
+        if (!this.#personScopedReadRecorded) {
+          await recordPersonScopedRead(this.#db, { companyId: this.#binding.companyId, runId: this.#binding.runId, source: operationId });
+          this.#personScopedReadRecorded = true;
+        }
         const input = invocation.input;
         const cached = operationId === "get_task_context" && input.view === "full" && Number(input.offset) > 0 &&
           input.contextDigest === this.#fullContextSnapshot?.snapshot.contextDigest ? this.#fullContextSnapshot : null;
