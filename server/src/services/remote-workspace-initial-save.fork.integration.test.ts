@@ -8,20 +8,30 @@ import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import { eq } from "drizzle-orm";
-import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/command-managed-runtime";
 import type { AdapterExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
-import { agents, companies, createDb, environmentLeases, environments, executionWorkspaceSnapshots,
-  executionWorkspaces, heartbeatRuns, issues, workspaceOperations } from "@paperclipai/db";
-import type { EnvironmentLease } from "@paperclipai/shared";
+import { agents, closeCheckpointDb, companies, createDb, environmentLeases, environments, executionWorkspaceSnapshots,
+  executionWorkspaces, heartbeatRuns, issueComments, issues, nativeRunFinalizations, workspaceOperations } from "@paperclipai/db";
+import type { Environment, EnvironmentLease } from "@paperclipai/shared";
+import { DurablePrpControlPlane } from "../vendor/paperclip-runner/index.js";
 import { startEmbeddedPostgresTestDatabase } from "../__tests__/helpers/embedded-postgres.js";
 import { createLocalDiskStorageProvider } from "../storage/local-disk-provider.js";
 import { createStorageService } from "../storage/service.js";
 import { managedProjectCheckoutName } from "./managed-project-checkout-name.js";
-import { nativeWorkspaceExportPendingForLease } from "./native-runtime/native-workspace-finalization-state.js";
+import { environmentRuntimeService } from "./environment-runtime.js";
+import { loadNativeRunnerCheckpoint, registerNativeRunnerCheckpoint } from "./native-runtime/native-runner-checkpoint.js";
+import { nativeWorkspaceExportPendingForLease, nativeWorkspaceExportPendingForResource } from "./native-runtime/native-workspace-finalization-state.js";
+import { abandonUnverifiedRemoteWorkspaceEpoch } from "./remote-workspace-epoch-abandonment.js";
+import { reusableSandboxReplacementPlan } from "./reusable-sandbox-resume-replacement.js";
 import { prepareRemoteWorkspace, readRemoteWorkspaceAuthority, reserveRemoteWorkspace, saveRemoteWorkspace } from "./remote-workspaces.js";
 
 const exec = promisify(execFile);
+function gate() {
+  let resolve!: () => void;
+  const promise = new Promise<void>(open => { resolve = open; });
+  return { promise, resolve };
+}
 const git = async (cwd: string, ...args: string[]) => (await exec("git", args, { cwd, env: {
   PATH: process.env.PATH, HOME: cwd, GIT_TERMINAL_PROMPT: "0", GIT_AUTHOR_NAME: "Fixture", GIT_COMMITTER_NAME: "Fixture",
   GIT_AUTHOR_EMAIL: "fixture@example.invalid", GIT_COMMITTER_EMAIL: "fixture@example.invalid",
@@ -95,14 +105,17 @@ describe("first save of a new repository workspace", () => {
     db = createDb(database.connectionString);
     vi.stubEnv("DATABASE_URL", database.connectionString);
     vi.stubEnv("PAPERCLIP_SECRETS_MASTER_KEY", randomBytes(32).toString("hex"));
-    source = await origins(directory);
   }, 120_000);
-  afterAll(async () => {
+  beforeEach(async () => { source = await origins(await fs.mkdtemp(path.join(directory, "origins-"))); });
+  afterEach(async () => {
     if (source?.daemon.exitCode === null && source.daemon.signalCode === null) {
       const stopped = once(source.daemon, "exit");
       source.daemon.kill();
       await stopped;
     }
+  });
+  afterAll(async () => {
+    if (db) await closeCheckpointDb(db, 1);
     await db?.$client.end();
     await database?.cleanup();
     vi.unstubAllEnvs();
@@ -112,8 +125,8 @@ describe("first save of a new repository workspace", () => {
   async function fresh(network: boolean) {
     const companyId = randomUUID(), agentId = randomUUID(), issueId = randomUUID(), environmentId = randomUUID(), runId = randomUUID();
     const store = createStorageService(createLocalDiskStorageProvider(path.join(directory, companyId)));
-    const uploading = Promise.withResolvers<void>();
-    const release = Promise.withResolvers<void>();
+    const uploading = gate();
+    const release = gate();
     const storage = { ...store, provider: "s3" as const, putFile: async (file: Parameters<typeof store.putFile>[0]) => {
       uploading.resolve();
       await release.promise;
@@ -138,9 +151,116 @@ describe("first save of a new repository workspace", () => {
       projectId: null, projectWorkspaceId: null, existingWorkspaceId: null,
       source: { kind: "git", repoUrl: urls[0]!, ref: "main", repositories } });
     const read = async () => (await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, workspace.id)))[0]!;
-    const input = { db, storage, runId, target, workspace, lease };
-    return { input, read, uploading, release, repositories };
+    const input = { db, storage, runId, target, workspace, lease, deferInitialSave: true };
+    return { input, read, uploading, release, repositories, companyId, issueId, agentId, environmentId };
   }
+
+  it("writes and reads the native control checkpoint while the workspace's first put is outstanding", async () => {
+    const { input, companyId, issueId, read, uploading, release } = await fresh(true);
+    const { runId } = input;
+    const bootId = randomUUID();
+    await db.insert(nativeRunFinalizations).values({ companyId, issueId, runId, phase: "observed", attempt: 0,
+      controllerBootId: bootId, controllerPid: process.pid, controllerProcessStartedAt: new Date(),
+      controllerGeneration: 1, leaseOwner: randomUUID(), leaseExpiresAt: new Date(Date.now() + 120_000) });
+    const core = new DurablePrpControlPlane({ stateDirectory: path.join(directory, runId, "control-plane"),
+      expectedRunnerVersion: "0.3.0", expectedRunnerDigest: `sha256:${"a".repeat(64)}`,
+      identity: { runId, runnerInstanceId: randomUUID(), environmentLeaseId: input.lease.id,
+        normalizedSessionId: randomUUID(), turnId: randomUUID(), itemId: randomUUID() } });
+    let admitted = false;
+    const preparing = prepareRemoteWorkspace(input).then(() => { admitted = true; });
+    try {
+      await Promise.race([uploading.promise, preparing.then(() => uploading.promise)]);
+      core.queueCommand("session.snapshot", {});
+      const binding = { companyId, issueId, runId };
+      await registerNativeRunnerCheckpoint({ db, binding, bootId, authority: core });
+      await core.flushCheckpoint();
+      expect((await loadNativeRunnerCheckpoint(db, binding))?.runId).toBe(runId);
+      expect(readRemoteWorkspaceAuthority((await read()).metadata)?.snapshotId).toBeNull();
+      expect(admitted).toBe(true);
+    } finally {
+      release.resolve();
+      await preparing;
+      await core.stop();
+      await saveRemoteWorkspace({ ...input, workspace: await read(), assertOwned: async () => {} });
+    }
+  }, 120_000);
+
+  it("keeps the exact box out of release, destroy, reuse and replacement until the first upload is verified", async () => {
+    const { input, companyId, environmentId, read, uploading, release } = await fresh(true);
+    const runtime = environmentRuntimeService(db);
+    const [environment] = await db.select().from(environments).where(eq(environments.id, environmentId));
+    const preparing = prepareRemoteWorkspace(input);
+    const next = randomUUID();
+    try {
+      await Promise.race([uploading.promise, preparing.then(() => uploading.promise)]);
+      expect(await nativeWorkspaceExportPendingForResource(db, input.lease, next)).toBe(true);
+      expect(await runtime.releaseRunLeases(input.runId, "released")).toEqual([]);
+      expect(await runtime.destroyRunLease({ environment: environment as Environment, lease: input.lease })).toBeNull();
+      expect(await reusableSandboxReplacementPlan({ db, companyId, lease: { ...input.lease, status: "retained",
+        executionWorkspaceId: input.workspace.id }, heartbeatRunId: input.runId, executionWorkspaceId: input.workspace.id,
+        adapterType: "paperclip_runner", cause: new Error("cannot resume"), providerCannotStart: true })).toBeNull();
+      expect((await read()).metadata).toHaveProperty("remoteWorkspaceInitialRecipe");
+    } finally {
+      release.resolve();
+      await preparing;
+      await saveRemoteWorkspace({ ...input, workspace: await read(), assertOwned: async () => {} });
+    }
+    expect(await nativeWorkspaceExportPendingForLease(db, input.lease)).toBe(false);
+    expect(await nativeWorkspaceExportPendingForResource(db, input.lease, next)).toBe(false);
+  }, 120_000);
+
+  it.each([true, false])("recovers the exact source after loss or refuses visibly (old objects available: %s)", async available => {
+    const { input, companyId, issueId, agentId, environmentId, repositories, read, uploading, release } = await fresh(true);
+    const provisionCommand = "printf provisioned > prepared.txt";
+    const before = await Promise.all(source.paths.map(repo => git(repo, "rev-parse", "HEAD")));
+    const preparing = prepareRemoteWorkspace({ ...input, provisionCommand });
+    // The old upload may complete after the epoch has changed. It must not be published over the replacement.
+    try {
+      await Promise.race([uploading.promise, preparing.then(() => uploading.promise)]);
+      const authority = readRemoteWorkspaceAuthority((await read()).metadata)!;
+      expect(authority.snapshotId).toBeNull();
+      await db.update(heartbeatRuns).set({ status: "failed", finishedAt: new Date() }).where(eq(heartbeatRuns.id, input.runId));
+      await db.transaction(tx => abandonUnverifiedRemoteWorkspaceEpoch(tx, { companyId, workspaceId: input.workspace.id,
+        runId: input.runId, epoch: authority.epoch, snapshotId: null, location: authority.location! }));
+    } finally {
+      release.resolve();
+      await preparing.catch(error => { expect(error.message).toBe("remote_workspace_publication_fenced"); });
+      expect(readRemoteWorkspaceAuthority((await read()).metadata)?.snapshotId).toBeNull();
+    }
+    for (const repo of source.paths) {
+      if (!available) {
+        // Fresh unrelated history at the same URL. The listener remains live and can still clone main.
+        await fs.rename(repo, `${repo}-old`);
+        await fs.mkdir(repo);
+        await git(repo, "init", "--initial-branch=main");
+      }
+      await fs.writeFile(path.join(repo, "note"), randomUUID());
+      await git(repo, "add", "note");
+      await git(repo, "commit", "-m", "new head");
+    }
+    const runId = randomUUID();
+    await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, nativeIssueId: issueId, runtimeMode: "native", status: "running" });
+    const [row] = await db.insert(environmentLeases).values({ companyId, environmentId, heartbeatRunId: runId, issueId,
+      provider: "boat", providerLeaseId: `test-${runId}`, status: "active" }).returning();
+    const lease = row! as EnvironmentLease;
+    const target = sandbox(await fs.mkdtemp(path.join(directory, "replacement-")), lease);
+    const workspace = await reserveRemoteWorkspace({ db, storage: input.storage, companyId, issueId, agentId, environmentId, runId,
+      projectId: null, projectWorkspaceId: null, existingWorkspaceId: input.workspace.id,
+      source: readRemoteWorkspaceAuthority(input.workspace.metadata)!.source });
+    const restore = prepareRemoteWorkspace({ db, storage: input.storage, workspace, runId, lease, target, provisionCommand });
+    if (available) {
+      const { remoteRoot } = await restore;
+      const checkouts = [remoteRoot, ...repositories.map(repo => path.join(remoteRoot, repo.relativePath))];
+      expect.soft(await Promise.all(checkouts.map(repo => git(repo, "rev-parse", "HEAD")))).toEqual(before);
+      expect(await fs.readFile(path.join(remoteRoot, "prepared.txt"), "utf8")).toBe("provisioned");
+    } else {
+      const refusal = await restore.then(() => "unexpectedly published another source", (error: Error) => error.message);
+      expect.soft(refusal).toMatch(/remote_workspace_initial_source_unavailable/);
+      expect.soft(readRemoteWorkspaceAuthority((await read()).metadata)?.snapshotId).toBeNull();
+    }
+    const notes = await db.select().from(issueComments).where(eq(issueComments.issueId, issueId));
+    expect(notes.filter(note => note.authorType === "system" && note.body.includes("edits were not saved"))).toHaveLength(1);
+  }, 120_000);
 
   it.each([true, false])("hands off before upload only with reproducible network sources (network: %s)", async network => {
     const { input, read, uploading, release, repositories } = await fresh(network);
