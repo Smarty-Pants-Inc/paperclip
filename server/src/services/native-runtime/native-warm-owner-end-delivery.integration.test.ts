@@ -356,18 +356,25 @@ suite("a run whose wait on a warm owner ends at the bound", () => {
     return c;
   }
 
-  async function boardBlock(issueId: string) {
-    await issueService(db).update(issueId, { status: "blocked", actorUserId: userId });
+  async function boardBlock(issueId: string, action?: string) {
+    await issueService(db).update(issueId, { status: "blocked", actorUserId: userId,
+      ...(action ? { unblockDescriptor: { owner: "board" as const, action } } : {}) });
     expect(await db.select({ status: issues.status, execution: issues.executionRunId, checkout: issues.checkoutRunId })
       .from(issues).where(taskRow(issueId))).toEqual([{ status: "blocked", execution: null, checkout: null }]);
   }
 
   it.each([false, true])("a direct comment cannot overtake the board block between timeout and release (cleared pointers: %s)", async cleared => {
     const f = await prepareWaiter("refusal");
+    const action = "Wait for the board to approve the change";
     if (cleared) {
       await db.update(issues).set({ status: "in_progress", checkoutRunId: f.runId }).where(taskRow(f.issueId));
-      await boardBlock(f.issueId);
+      await boardBlock(f.issueId, action);
     }
+    const block = async () => (await db.select({ status: issues.status, version: issues.statusVersion,
+      descriptor: issues.unblockDescriptor, transition: issues.blockedTransitionAt, decision: issues.lastStatusDecisionId })
+      .from(issues).where(taskRow(f.issueId)))[0]!;
+    const before = await block();
+    if (cleared) expect(before).toMatchObject({ descriptor: { owner: "board", action }, decision: null });
     await slot();
     let settle: Promise<void> | undefined;
     let laterId: string | undefined;
@@ -393,10 +400,34 @@ suite("a run whose wait on a warm owner ends at the bound", () => {
     const [source] = await db.select().from(heartbeatRuns).where(runRow(f.runId));
     await f.heartbeat.resumeRemoteStopComments(source);
     expect(await nextRuns(f.issueId, f.runId)).toHaveLength(0);
-    await db.update(issues).set({ status: "in_progress", updatedAt: new Date() }).where(taskRow(f.issueId));
+    // A recent board block is not the failure's block. Run disposition while
+    // the reply is still deferred, before anyone reopens the task.
+    const [hold] = await db.select().from(issueRecoveryActions).where(taskHold(f.issueId));
+    expect(hold.evidence).not.toHaveProperty("nativeFailureBlock");
+    await settleContinuation(f.heartbeat);
+    expect(await block()).toEqual(before);
+    expect(await nextRuns(f.issueId, f.runId)).toHaveLength(0);
+    await issueService(db).update(f.issueId, { status: "in_progress", actorUserId: userId });
     await promoteDeferredWorkIntentsAfterCommit(db, { companyId, issueId: f.issueId, trigger: "lock_released" });
     await f.heartbeat.resumeDeferredExecutionReceipts({ companyId });
     expect(await nextRuns(f.issueId, f.runId)).toMatchObject([{ status: "queued", contextSnapshot: { wakeCommentId: laterId } }]);
+  }, 30_000);
+
+  it("releases the block the timeout itself wrote when its exact version is still current", async () => {
+    const f = await prepareWaiter("refusal");
+    await db.update(issues).set({ status: "in_progress" }).where(taskRow(f.issueId));
+    const [dependency] = await db.insert(issues).values({ companyId, title: "Prerequisite", status: "todo" }).returning();
+    await db.insert(issueRelations).values({ companyId, issueId: dependency.id, relatedIssueId: f.issueId, type: "blocks" });
+    await slot();
+    await recoverPerRun(f.heartbeat);
+    const [hold] = await db.select().from(issueRecoveryActions).where(taskHold(f.issueId));
+    const [blocked] = await db.select().from(issues).where(taskRow(f.issueId));
+    expect(blocked.status).toBe("blocked");
+    expect(hold.evidence.nativeFailureBlock).toEqual({ runId: f.runId, statusVersion: blocked.statusVersion });
+    await confirmStop(f.runId);
+    await db.update(issues).set({ status: "done" }).where(taskRow(dependency.id));
+    await settleContinuation(f.heartbeat);
+    expect((await dumpState(f)).issue.status).toBe("todo");
   }, 30_000);
 
   it.each(["before", "after"])("a workspace retry waits for reopen on a board block %s claim", async when => {
