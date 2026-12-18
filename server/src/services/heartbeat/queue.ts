@@ -1721,7 +1721,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       };
       // Admission can precede an operator re-block. Keep this reply queued, not cancelled.
       if (owner && issueId && waiterTaskUnavailable(owner, run.agentId, run.id)
-        && await referencesRefusedWaiter(tx, run.companyId, issueId, context.previousRunId)) {
+        && await referencesRefusedWaiter(tx, run.companyId, issueId, run.agentId, run)) {
         return declined("refused_waiter_task_unavailable");
       }
       if (ownsIssue && ["native_safe_replacement", "native_provider_overloaded"].includes(run.scheduledRetryReason ?? "") &&
@@ -5123,10 +5123,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           const continuationHold = () => executionBlocker ?? {
             recoveryActionId: null, cause: "native_continuation_requires_reconciliation" as const, nextAction: continuationWait.message,
           };
-          // Before the hold exists the task still names the waiter. Save a direct
-          // comment here too; neither the timeout nor cleanup unblocks a task.
+          // A block may already have cleared both pointers before the hold exists.
+          // The saved opening still names the waiter. Defer, never drop, the reply.
           if (waiterBlocked && wakeCommentId && opts.requestedByActorType === "user"
-            && await referencesRefusedWaiter(tx, issue.companyId, issue.id, executionBlocker?.runId,
+            && await referencesRefusedWaiter(tx, issue.companyId, issue.id, agentId, null, executionBlocker?.runId,
               issue.executionRunId, issue.checkoutRunId)) {
             return executionWaitRequestId ? { kind: "deferred" as const } : deferBlockedExecution(continuationHold());
           }

@@ -179,7 +179,7 @@ export async function prepareConversationTurn(
     // already-admitted native attempt is not a queued start and keeps its owner.
     if (issue && run.runtimeMode === "legacy" && !run.runtimeModeResolvedAt
       && waiterTaskUnavailable(issue, run.agentId, run.id)
-      && await referencesRefusedWaiter(tx, run.companyId, issueId, context.previousRunId)) {
+      && await referencesRefusedWaiter(tx, run.companyId, issueId, run.agentId, run)) {
       return { context, reset: false, conversation: isConversation(issue), deferWaiterReply: true };
     }
     const takeParked = async (from: Record<string, unknown>) => (await import("./native-runtime/native-predispatch-input.js"))
