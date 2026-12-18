@@ -528,7 +528,8 @@ export function browserUseService(
       const access = await toolAccessPolicyService(tx).decide({
         companyId: binding.companyId, actor: { actorType: (invocation?.actorType ?? "agent") as "agent" | "user" | "system" | "plugin",
           actorId: invocation?.actorId ?? binding.agentId!, agentId: binding.agentId },
-        runContext: { heartbeatRunId: binding.runId, issueId: issue.id, projectId: issue.projectId, gatewayId: binding.gatewayId ?? invocation?.gatewayId },
+        // Derive authority from the run. Budget locks, holds and charges still follow the live project.
+        runContext: { heartbeatRunId: binding.runId, issueId: issue.id, gatewayId: binding.gatewayId ?? invocation?.gatewayId },
         request: { applicationId: entry.applicationId, connectionId: grant.connectionId, catalogEntryId: entry.id,
           toolName: invocation?.toolName ?? entry.name, upstreamToolName: name, riskLevel: entry.riskLevel,
           applicationKey: invocation?.applicationKey, providerType: invocation?.providerType ?? "rest_api", arguments: value, sideEffecting: true },
