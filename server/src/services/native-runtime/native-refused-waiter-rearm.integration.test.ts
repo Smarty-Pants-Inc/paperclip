@@ -4,6 +4,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { agents, authUsers, companies, companyMemberships, createDb, environments, heartbeatRuns, issues, nativeRunFinalizations } from "@paperclipai/db";
 import { createIsolatedTestHome } from "../../__tests__/helpers/isolated-test-home.js";
 import { startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
+import { appendHeartbeatRunEvent } from "../heartbeat-run-events.js";
 import { claimNativeSessionResumptions } from "./native-finalization-reconciler.js";
 import { NATIVE_ADOPTED_RUNNER_AUTHENTICATION_TIMEOUT, NATIVE_OWNERSHIP_UNVERIFIED_ERROR_CODE } from "./native-runner-ownership.js";
 import { WARM_OWNER_HANDOVER_TIMEOUT_MS } from "./native-controller-recovery.js";
@@ -65,9 +66,7 @@ describe("a waiter for a warm owner whose resume claim is refused", () => {
 
   it.each([
     { waited: "2 min", waitedMs: 2 * 60_000, refusal: "the task is blocked", status: "blocked", executionRunIsWaiter: true },
-    { waited: "past 10 min", waitedMs: WARM_OWNER_HANDOVER_TIMEOUT_MS + 60_000, refusal: "the task is blocked", status: "blocked", executionRunIsWaiter: true },
     { waited: "2 min", waitedMs: 2 * 60_000, refusal: "another run holds the execution lock", status: "in_progress", executionRunIsWaiter: false },
-    { waited: "past 10 min", waitedMs: WARM_OWNER_HANDOVER_TIMEOUT_MS + 60_000, refusal: "another run holds the execution lock", status: "in_progress", executionRunIsWaiter: false },
   ])("is looked at again 30 seconds after a refusal, not dropped ($refusal, waited $waited), and is left as it is", async refusal => {
     const seeded = await waiter({ status: refusal.status, waitedMs: refusal.waitedMs, executionRunIsWaiter: refusal.executionRunIsWaiter });
     const otherRunId = randomUUID();
@@ -87,6 +86,32 @@ describe("a waiter for a warm owner whose resume claim is refused", () => {
     expect(issue.executionRunId).toBe(refusal.executionRunIsWaiter ? seeded.runId : otherRunId);
     expect(run.runnerProfileJson?.sessionCheckpoint).toEqual(checkpoint);
   }, 30_000);
+
+  it("rechecks a refusal in the last 30 seconds at the bound, not a full interval later", async () => {
+    const f = await waiter({ status: "blocked", waitedMs: WARM_OWNER_HANDOVER_TIMEOUT_MS - 15_000 });
+    const { coordinator } = await read(f.runId, f.issueId);
+    const wait = coordinator.failureDetail?.waitingForOwner as { since: string };
+    expect(await recheck(f.runId)).toEqual([]);
+    const after = await read(f.runId, f.issueId);
+    expect(after.coordinator.nextAttemptAt?.getTime()).toBe(Date.parse(wait.since) + WARM_OWNER_HANDOVER_TIMEOUT_MS);
+    expect(after.run.status).toBe("running");
+  });
+
+  it.each(["Stop", "provider turn"])("does not time out a waiter with a later %s", async (event) => {
+    const f = await waiter({ status: "blocked", waitedMs: WARM_OWNER_HANDOVER_TIMEOUT_MS + 60_000 });
+    if (event === "Stop") {
+      await db.update(heartbeatRuns).set({ resultJson: { nativeCancellation: { scope: "issue", dispatchState: "pending" } } })
+        .where(eq(heartbeatRuns.id, f.runId));
+    } else {
+      await appendHeartbeatRunEvent(db, { companyId: f.companyId, agentId: f.agentId, runId: f.runId,
+        eventType: "turn.started", stream: "system", level: "info", message: "Provider turn started" });
+    }
+    expect(await recheck(f.runId)).toEqual([]);
+    const after = await read(f.runId, f.issueId);
+    expect(after.run.status).toBe("running");
+    expect(after.issue.executionRunId).toBe(f.runId);
+    expect(after.coordinator.phase).toBe("retryable_failure");
+  });
 
   it("resumes the same session at the next re-check once the task is open again", async () => {
     const seeded = await waiter({ status: "blocked", waitedMs: 2 * 60_000 });
