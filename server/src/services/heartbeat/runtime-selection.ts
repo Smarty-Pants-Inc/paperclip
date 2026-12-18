@@ -115,7 +115,8 @@ type IssueRef = Parameters<typeof ensureNativeCompletionContract>[0]["issue"] & 
  * priority, work mode). Versioned: a digest of another version never matches. Without a recorded brief the digest
  * matches nothing (fail closed).
  */
-export function nativeAssignmentDigest(input: { brief: unknown; sections: string; wakeIssue?: unknown; wakeDecisions?: unknown }) {
+export function nativeAssignmentDigest(input: { brief: unknown; sections: string; wakeIssue?: unknown; wakeDecisions?: unknown;
+  wakeOutcomes?: unknown }) {
   const brief = readNonEmptyString(input.brief);
   if (!brief) return `unproven:${randomUUID()}`;
   const issue = parseObject(input.wakeIssue);
@@ -127,10 +128,16 @@ export function nativeAssignmentDigest(input: { brief: unknown; sections: string
     const decision = parseObject(entry);
     return { id: decision.id ?? null, status: decision.status ?? null, resolvedAt: decision.resolvedAt ?? null, result: decision.result ?? null };
   }).sort((left, right) => String(left.id).localeCompare(String(right.id)));
+  // Every other card's outcome the full framing renders (the wake's interaction outcomes): an item verdict, a
+  // cancelled or expired card, a child's review. One that changed between two turns may wake no one either.
+  const outcomes = (Array.isArray(input.wakeOutcomes) ? input.wakeOutcomes : []).map((entry) => {
+    const outcome = parseObject(entry);
+    return { id: outcome.id ?? null, kind: outcome.kind ?? null, status: outcome.status ?? null, result: outcome.result ?? null };
+  }).sort((left, right) => String(left.id).localeCompare(String(right.id)));
   return "v3:" + createHash("sha256").update(JSON.stringify({ brief, sections: input.sections, issue: {
     title: field("title"), description: field("description"), descriptionTruncated: field("descriptionTruncated"),
     status: field("status"), priority: field("priority"), workMode: field("workMode"),
-  }, ...(decisions.length ? { decisions } : {}) })).digest("hex");
+  }, ...(decisions.length ? { decisions } : {}), ...(outcomes.length ? { outcomes } : {}) })).digest("hex");
 }
 
 /**
@@ -1051,7 +1058,8 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
             const assignment = [taskMarkdownText, ownSections].filter(Boolean).join("\n\n");
             const assignmentDigest = nativeAssignmentDigest({ brief: nativeReviewRequest ? null : context.paperclipTaskBriefSha256,
               sections: ownSections, wakeIssue: parseObject(maskForProvider(context.paperclipWake)).issue,
-              wakeDecisions: parseObject(parseObject(maskForProvider(context.paperclipWake)).executionContinuation).humanResponses });
+              wakeDecisions: parseObject(parseObject(maskForProvider(context.paperclipWake)).executionContinuation).humanResponses,
+              wakeOutcomes: parseObject(parseObject(maskForProvider(context.paperclipWake)).executionContinuation).interactionOutcomes });
             const built = buildNativeExecutionInput({
               onDeliveredContinuationMessages: (prompt, delivered, bootstrap) => deliveredContinuationByPrompt.set(prompt, { delivered, bootstrap }),
               onOpeningHumanResponses: (prompt, responses) => openingResponsesByPrompt.set(prompt, responses),

@@ -44,6 +44,9 @@ export type FirstTurnQueuedInputReceipt = {
   commentIds: string[];
   /** Card answers are typed receipts, not editable issue comments. Optional for v1 readers. */
   interactionIds?: string[];
+  /** The sealed comments the turn carried whole (not cut at the per-message or total limit). Absent on older receipts:
+   * none counts as carried whole. */
+  wholeCommentIds?: string[];
   claimedAt: string;
 };
 
@@ -74,6 +77,7 @@ export function readFirstTurnQueuedInputReceipt(run: { id: string; contextSnapsh
     wakeupRequestIds: stringIds(receipt.wakeupRequestIds),
     commentIds: stringIds(receipt.commentIds),
     interactionIds: stringIds(receipt.interactionIds),
+    ...(Array.isArray(receipt.wholeCommentIds) ? { wholeCommentIds: stringIds(receipt.wholeCommentIds) } : {}),
     claimedAt,
   };
 }
@@ -188,6 +192,16 @@ function ownsFirstTurnIssue(issue: { executionRunId: string | null; assigneeAgen
   return Boolean(issue && issue.executionRunId === run.id && issue.assigneeAgentId === run.agentId &&
     (!issue.conversationAgentId || (issue.conversationAgentId === run.agentId && issue.conversationState === "active" &&
       record(run.contextSnapshot).conversationSessionGeneration === issue.conversationSessionGeneration)));
+}
+
+/** The messages the rendered first-turn input carries whole: each within its own limit and the total that remains. */
+export function firstTurnWholeMessageIds(messages: readonly Pick<QueuedMessage, "id" | "body">[]): string[] {
+  let remaining = MAX_TOTAL_CHARS;
+  return messages.flatMap(message => {
+    const limit = Math.max(0, Math.min(MAX_COMMENT_CHARS, remaining));
+    remaining -= Math.min(message.body.length, limit);
+    return message.body.length > limit ? [] : [message.id];
+  });
 }
 
 export function renderFirstTurnQueuedInput(messages: readonly QueuedMessage[]): string | null {
@@ -329,6 +343,7 @@ export async function claimFirstTurnQueuedInput(
       wakeupRequestIds: joining.filter(wake => queuedCommentIdsFromWakePayload(wake.payload)
         .some(id => selected.some(message => message.id === id))).map(wake => wake.id),
       commentIds: [...new Set([...opening, ...selected.map(message => message.id)])],
+      wholeCommentIds: firstTurnWholeMessageIds(selected),
       claimedAt: new Date().toISOString(),
     };
     await tx.update(heartbeatRuns).set({

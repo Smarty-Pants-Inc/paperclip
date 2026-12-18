@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { desc, eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { agents, assets, cases, companies, createDb, documentAnnotationThreads, documentRevisions, documents, heartbeatRunEvents, heartbeatRuns, issueAttachments, issueComments, issueDocuments, issues, issueThreadInteractions } from "@paperclipai/db";
+import { agentWakeupRequests, agents, assets, cases, companies, createDb, documentAnnotationThreads, documentRevisions, documents, heartbeatRunEvents, heartbeatRuns, issueAttachments, issueComments, issueDocuments, issues, issueThreadInteractions } from "@paperclipai/db";
 import { caseFactsFingerprint, type CaseExecutionContext } from "../case-context.js";
 import { buildExecutionContinuation } from "../execution-continuation.js";
 import { startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
@@ -11,6 +11,7 @@ import { prepareHeartbeatTaskContext } from "../heartbeat/task-context.js";
 import { nativeAssignmentDigest, nativeAssignmentDigestToRecord, nativeRunSubmittedTurn, previousNativeTurn } from "../heartbeat/runtime-selection.js";
 import { buildNativeExecutionInput } from "./native-execution-input.js";
 import { findNativeSessionResumeRun } from "./native-session-resume.js";
+import { claimFirstTurnQueuedInput } from "./first-turn-queued-input.js";
 import { nativeRuntimeContextFixture } from "./runtime-context.test-fixture.js";
 
 // A KEPT native session already holds the task's history. Its next turn opens with only what the session lacks (the
@@ -183,13 +184,16 @@ describe("the opening of a kept native session's next turn", () => {
   // What a run delivered is what its submitted opening carried WHOLE (its receipt), not everything its snapshot held:
   // a comment the bootstrap history clipped is still owed.
   async function keptSessionRuns(issue: Awaited<ReturnType<typeof task>>, posts: Array<{ body: string; atMinute: number }[]>,
-    controlTurns: Record<number, Record<string, unknown>> = {}, options: { sessionEvents?: boolean; warmAttach?: boolean; resumedTurns?: number[] } = {}) {
+    controlTurns: Record<number, Record<string, unknown>> = {},
+    options: { sessionEvents?: boolean; warmAttach?: boolean; resumedTurns?: number[]; firstTurnJoins?: Record<number, string[]>;
+      editJoinedAfterSeal?: Record<number, number> } = {}) {
     const sessionId = randomUUID(), providerSessionId = randomUUID();
     const start = Date.now() - 6 * 60 * 60_000;
     let previousRunId: string | null = null;
     const deltas: string[][] = [];
     const postedIds: string[][] = [];
     const compactOpenings: boolean[] = [];
+    const joinedIds: string[][] = [];
     for (let turn = 0; turn < posts.length; turn += 1) {
       const ids: string[] = [];
       for (const { body, atMinute } of posts[turn]!) {
@@ -224,12 +228,37 @@ describe("the opening of a kept native session's next turn", () => {
         runtimeContext: nativeRuntimeContextFixture(),
         onDeliveredContinuationMessages: (_prompt, delivered, bootstrap) => { receipt = { delivered, bootstrap }; } });
       compactOpenings.push(typeof built.continuationPrompt === "string");
-      await db.insert(heartbeatRuns).values({ id: turnRunId, companyId, agentId, status: "succeeded", runtimeMode: "native",
-        nativeIssueId: issue.id, issueId: issue.id, nativeSessionId: sessionId, invocationSource: "automation", createdAt,
-        startedAt: createdAt, finishedAt: new Date(createdAt.getTime() + 30_000),
-        contextSnapshot: { ...context, executionContinuation: envelope, nativeContinuationReadState: readState },
+      // Messages posted while the run was starting join its first turn: the running run seals them with the product's
+      // own claim (first-turn-queued-input.ts) and sends them appended to its opening, outside the continuation it carried.
+      const joins = options.firstTurnJoins?.[turn] ?? [];
+      const joined: string[] = [];
+      const runRow = { id: turnRunId, companyId, agentId, runtimeMode: "native", nativeIssueId: issue.id, issueId: issue.id,
+        nativeSessionId: sessionId, invocationSource: "automation", createdAt, startedAt: createdAt, responsibleUserId: owner,
         runnerProfileJson: { sessionCheckpoint: { sessionId: providerSessionId, providerSessionId }, nativeExecutionInput: built,
-          nativeDeliveredContinuationMessages: receipt.delivered, nativeBootstrapDeliveredContinuationMessages: receipt.bootstrap } });
+          nativeDeliveredContinuationMessages: receipt.delivered, nativeBootstrapDeliveredContinuationMessages: receipt.bootstrap } };
+      if (joins.length) {
+        await db.insert(heartbeatRuns).values({ ...runRow, status: "running",
+          contextSnapshot: { ...context, executionContinuation: envelope, nativeContinuationReadState: readState } });
+        await db.update(issues).set({ executionRunId: turnRunId }).where(eq(issues.id, issue.id));
+        for (const [index, body] of joins.entries()) {
+          const at = new Date(createdAt.getTime() + 1_000 + index);
+          joined.push((await db.insert(issueComments).values({ companyId, issueId: issue.id, authorType: "user", authorUserId: owner,
+            body, createdAt: at, updatedAt: at }).returning())[0]!.id);
+        }
+        await db.insert(agentWakeupRequests).values({ companyId, agentId, source: "automation", triggerDetail: "system",
+          reason: "issue_execution_deferred", status: "deferred_issue_execution", requestedByActorType: "user", requestedByActorId: owner,
+          payload: { issueId: issue.id, commentId: joined.at(-1), _paperclipWakeContext: { issueId: issue.id, taskId: issue.id,
+            wakeReason: "issue_commented", source: "issue.comment", wakeCommentId: joined.at(-1), wakeCommentIds: joined } } });
+        expect(await claimFirstTurnQueuedInput(db, { companyId, runId: turnRunId, issueId: issue.id, agentId })).toEqual(expect.any(String));
+        const [sealed] = await db.select({ contextSnapshot: heartbeatRuns.contextSnapshot }).from(heartbeatRuns).where(eq(heartbeatRuns.id, turnRunId));
+        await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date(createdAt.getTime() + 30_000),
+          contextSnapshot: sealed!.contextSnapshot }).where(eq(heartbeatRuns.id, turnRunId));
+        await db.update(issues).set({ executionRunId: null }).where(eq(issues.id, issue.id));
+      } else {
+        await db.insert(heartbeatRuns).values({ ...runRow, status: "succeeded", finishedAt: new Date(createdAt.getTime() + 30_000),
+          contextSnapshot: { ...context, executionContinuation: envelope, nativeContinuationReadState: readState } });
+      }
+      joinedIds.push(joined);
       // Codex records the provider session each run started or resumed (session.started, then session.resumed); Pi none.
       await db.insert(heartbeatRunEvents).values([
         ...(options.sessionEvents || options.resumedTurns?.includes(turn) ? [{ eventType: previousRunId ? "session.resumed" : "session.started",
@@ -239,9 +268,13 @@ describe("the opening of a kept native session's next turn", () => {
           payload: { prpEvent: { payload: { runId: turnRunId, sameSession: true } } } }] : []),
         { eventType: "turn.started" }, { eventType: "turn.accepted" },
       ].map((event, index) => ({ companyId, agentId, runId: turnRunId, seq: index + 1, ...event })));
+      // A person edits a joined message after the run sealed it: the session has only its earlier text.
+      const edited = options.editJoinedAfterSeal?.[turn];
+      if (edited !== undefined) await db.update(issueComments).set({ body: "Edited after the seal",
+        updatedAt: new Date(Date.now() + 1_000) }).where(eq(issueComments.id, joined[edited]!));
       previousRunId = turnRunId;
     }
-    return { deltas, postedIds, compactOpenings };
+    return { deltas, postedIds, compactOpenings, joinedIds };
   }
 
   it("keeps each run's delta to the comments posted since the run before it", async () => {
@@ -311,7 +344,7 @@ describe("the opening of a kept native session's next turn", () => {
   async function monitorAfter(issue: Awaited<ReturnType<typeof task>>,
     runs: Array<{ assignment: string; brief?: string; control?: boolean; noDigest?: boolean; unsubmitted?: boolean; startedOnly?: boolean }>, current: string,
     issueEdit: Partial<{ status: string; priority: string }> = {}, currentBrief = current,
-    between: { rejection?: string } = {}) {
+    between: { rejection?: string; itemRejection?: string } = {}) {
     // The brief's digest as task-context records it (paperclipTaskBriefSha256): the assignment without the wake's comments.
     const briefSha = (brief: string) => createHash("sha256").update(brief).digest("hex");
     const sessionId = randomUUID(), providerSessionId = randomUUID();
@@ -349,6 +382,13 @@ describe("the opening of a kept native session's next turn", () => {
     if (between.rejection) await db.insert(issueThreadInteractions).values({ companyId, issueId: issue.id, kind: "request_confirmation",
       status: "rejected", continuationPolicy: "none", payload: { version: 1, prompt: "Publish the report now?" } as never,
       result: { version: 1, outcome: "rejected", reason: between.rejection } as never, resolvedByUserId: owner, resolvedAt: new Date() });
+    // A person's completed item verdicts with no continuation: an item rejected with its reason. It wakes no one either.
+    if (between.itemRejection) await db.insert(issueThreadInteractions).values({ companyId, issueId: issue.id, kind: "request_item_verdicts",
+      status: "answered", continuationPolicy: "none",
+      payload: { version: 1, prompt: "Review the release items", items: [{ id: "notes", label: "Release notes" }], verdicts: ["approve", "reject"] } as never,
+      result: { version: 1, outcome: "resolved", complete: true,
+        items: [{ id: "notes", verdict: "reject", reason: between.itemRejection, resolvedByUserId: owner }] } as never,
+      resolvedByUserId: owner, resolvedAt: new Date() });
     const runId = randomUUID();
     const previousRun = await findNativeSessionResumeRun(db, { companyId, agentId, issueId: issue.id, normalizedSessionId: sessionId,
       currentRunId: runId, beforeCreatedAt: new Date() });
@@ -356,7 +396,7 @@ describe("the opening of a kept native session's next turn", () => {
     // The server's envelope for the wake (its decisions read from the task's rows); nothing new in the thread since the
     // previous run, so its delta is empty (these runs saved no snapshot of their own to measure it against).
     const resumeDelta = { baseRunId: previousRun!.id, messages: [] };
-    const envelope = between.rejection
+    const envelope = between.rejection || between.itemRejection
       ? { ...await buildExecutionContinuation({ db, companyId, issueId: issue.id, agentId, context: monitorContext,
         previousContextRunId: previousRun!.id, nativeSessionId: sessionId, nativeProviderSessionId: providerSessionId, runId,
         summary: null, exposeLowTrustRaw: false }), resumeDelta }
@@ -364,10 +404,10 @@ describe("the opening of a kept native session's next turn", () => {
     // On this line the wake input takes the continuation run preparation stored in the run's context snapshot.
     const wake = await buildPaperclipWakePayload({ db, companyId, agentId, runId,
       contextSnapshot: { ...monitorContext, executionContinuation: envelope } });
-    const wakeContinuation = (wake as { executionContinuation?: { humanResponses?: unknown } }).executionContinuation;
+    const wakeContinuation = (wake as { executionContinuation?: { humanResponses?: unknown; interactionOutcomes?: unknown } }).executionContinuation;
     const previousTurn = previousNativeTurn(previousRun!, { issueId: issue.id, currentExternalChat: false,
       assignmentDigest: nativeAssignmentDigest({ brief: briefSha(currentBrief), sections: "", wakeIssue: (wake as { issue?: unknown }).issue,
-        wakeDecisions: wakeContinuation?.humanResponses } as Parameters<typeof nativeAssignmentDigest>[0]),
+        wakeDecisions: wakeContinuation?.humanResponses, wakeOutcomes: wakeContinuation?.interactionOutcomes } as Parameters<typeof nativeAssignmentDigest>[0]),
       previousSubmitted: await nativeRunSubmittedTurn(db, previousRun!) });
     return inputFor(runId, current, { resumedSession: true, previousTurn, wakePayload: wake });
   }
@@ -567,6 +607,17 @@ describe("the opening of a kept native session's next turn", () => {
     expect(input.continuationPrompt ?? null, "the full framing").toBeNull();
   }, 60_000);
 
+  // A person's completed item verdicts between two turns (an item rejected, no continuation) wake no one and are not
+  // a verified human response: only the full framing renders the card's outcome, so the next monitor wake takes it.
+  it("keeps the full framing for a monitor wake after a person rejected an item between the turns", async () => {
+    const issue = await task();
+    const unchanged = assignment(issue);
+    const input = await monitorAfter(issue, [{ assignment: unchanged }], unchanged, {}, unchanged,
+      { itemRejection: "The notes still name the old version" });
+    expect(input.continuationPrompt ?? null, "the full framing").toBeNull();
+    expect(JSON.stringify(input)).toContain("The notes still name the old version");
+  }, 60_000);
+
   // A compact turn is model-facing: an agent comment's internal run id is hidden from it, as the full framing hides it.
   it("hides an agent comment's run id from a monitor wake's compact turn", async () => {
     const issue = await task();
@@ -613,6 +664,49 @@ describe("the opening of a kept native session's next turn", () => {
     expect(deltas[2]).not.toContain(postB);
     expect(deltas[2]).toContain(postedIds[2]![0]);
     expect(deltas[2]).toContain(postedIds[3]![0]);
+  }, 60_000);
+
+  // A burst of nine messages in under a second: the first four reach the run's compact continuation, and the burst's
+  // later messages arrive while it starts and join its first turn, appended after that continuation
+  // (first-turn-queued-input.ts). The session received all nine in that turn, so the next turn carries none again.
+  it("does not send again the messages that joined a run's first turn while it was starting", async () => {
+    const issue = await task();
+    const { deltas, postedIds, joinedIds, compactOpenings } = await keptSessionRuns(issue, [
+      [{ body: "First instruction", atMinute: 0 }],
+      [1, 2, 3, 4].map(n => ({ body: `Burst message ${n}`, atMinute: 10 })),
+      [{ body: "Later post", atMinute: 20 }],
+    ], {}, { firstTurnJoins: { 1: [5, 6, 7, 8, 9].map(n => `Burst message ${n}`) } });
+    expect(compactOpenings).toEqual([false, true, true]);
+    for (const posted of postedIds[1]!) expect(deltas[0]).toContain(posted);
+    expect(deltas[1]).toEqual([postedIds[2]![0]]);
+    expect(joinedIds[1]).toHaveLength(5);
+  }, 60_000);
+
+  // The first turn cuts a long joined message at its limit; the session never received the rest, so it is carried again.
+  it("carries again a joined message the first turn cut at its limit", async () => {
+    const issue = await task();
+    const { deltas, joinedIds } = await keptSessionRuns(issue, [
+      [{ body: "First instruction", atMinute: 0 }],
+      [{ body: "Burst message 1", atMinute: 10 }],
+      [{ body: "Later post", atMinute: 20 }],
+    ], {}, { firstTurnJoins: { 1: [`Long joined message ${"z".repeat(20_000)} TAIL`, "Short joined message"] } });
+    const [long, short] = joinedIds[1]!;
+    expect(deltas[1]).toContain(long);
+    expect(deltas[1]).not.toContain(short);
+  }, 60_000);
+
+  // A joined message edited after the run sealed it is a newer revision the session never received: it is carried again.
+  it("carries again a joined message edited after its first turn sealed it", async () => {
+    const issue = await task();
+    const { deltas, postedIds, joinedIds } = await keptSessionRuns(issue, [
+      [{ body: "First instruction", atMinute: 0 }],
+      [{ body: "Burst message 1", atMinute: 10 }],
+      [{ body: "Later post", atMinute: 20 }],
+    ], {}, { firstTurnJoins: { 1: ["Burst message 2", "Burst message 3"] }, editJoinedAfterSeal: { 1: 0 } });
+    const [edited, untouched] = joinedIds[1]!;
+    expect(deltas[1]).toContain(edited);
+    expect(deltas[1]).not.toContain(untouched);
+    expect(deltas[1]).toContain(postedIds[2]![0]);
   }, 60_000);
 
   // A task with a Plan: a person's comment wake carries a plan review context. With no open thread, no annotation change
