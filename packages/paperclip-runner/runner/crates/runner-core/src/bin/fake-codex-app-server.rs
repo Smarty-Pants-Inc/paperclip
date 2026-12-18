@@ -185,6 +185,71 @@ fn save_state_with_write(
     saved
 }
 
+/// The turn's user message and the model's final answer, appended to the Pi session file as Pi appends them (version-3
+/// message entries linked by parentId): the user entry hangs off the last entry that has an id (the header's id is the
+/// session's, not an entry's), the assistant entry off the user entry.
+fn append_pi_session_final_reply(path: &Path, prompt: &str, text: &str) -> io::Result<()> {
+    let existing = fs::read_to_string(path).unwrap_or_default();
+    let parent_id = existing
+        .lines()
+        .rev()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|entry| entry.get("type").and_then(Value::as_str) != Some("session"))
+        .find_map(|entry| entry.get("id").and_then(Value::as_str).map(str::to_owned));
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_millis() as i64);
+    let (days, ms_of_day) = (now_ms.div_euclid(86_400_000), now_ms.rem_euclid(86_400_000));
+    // Civil date from days since 1970-01-01 (proleptic Gregorian).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let day_of_era = z.rem_euclid(146_097);
+    let year_of_era =
+        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_index = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * month_index + 2) / 5 + 1;
+    let month = if month_index < 10 {
+        month_index + 3
+    } else {
+        month_index - 9
+    };
+    let year = year_of_era + era * 400 + i64::from(month <= 2);
+    let timestamp = format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}.{:03}Z",
+        ms_of_day / 3_600_000,
+        ms_of_day / 60_000 % 60,
+        ms_of_day / 1_000 % 60,
+        ms_of_day % 1_000
+    );
+    let user_id = format!("fake{:04x}", existing.lines().count());
+    let user = json!({
+        "type": "message",
+        "id": user_id,
+        "parentId": parent_id,
+        "timestamp": timestamp,
+        "message": {"role": "user", "content": prompt, "timestamp": now_ms}
+    });
+    let entry = json!({
+        "type": "message",
+        "id": format!("fake{:04x}", existing.lines().count() + 1),
+        "parentId": user_id,
+        "timestamp": timestamp,
+        "message": {
+            "role": "assistant",
+            "content": [{"type": "text", "text": text}],
+            "api": "fake", "provider": "fake", "model": "fake",
+            "usage": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "totalTokens": 0,
+                "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "total": 0}},
+            "stopReason": "stop",
+            "timestamp": now_ms
+        }
+    });
+    let mut file = OpenOptions::new().create(true).append(true).open(path)?;
+    writeln!(file, "{user}")?;
+    writeln!(file, "{entry}")
+}
+
 fn log_call(path: Option<&Path>, method: &str) -> io::Result<()> {
     let Some(path) = path else { return Ok(()) };
     let mut file = OpenOptions::new().create(true).append(true).open(path)?;
@@ -776,6 +841,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             Ok(serde_json::from_str(&fs::read_to_string(path)?)?)
         })
         .transpose()?;
+    // A Pi proxy's session file, and the final assistant reply Pi writes there as the turn's result is filed: the reply
+    // is on disk before the result is visible, and the Runner never sees it (only the file has it).
+    let pi_session_file = argument(&args, "--pi-session-file").map(PathBuf::from);
+    let pi_session_final_reply = argument(&args, "--pi-session-final-reply");
     let replay_completed_tool_call = args
         .iter()
         .any(|value| value == "--replay-completed-tool-call");
@@ -839,6 +908,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     // Bash tool) and outlives the provider's process group.
     let escaped_tool_pid_file = argument(&args, "--spawn-escaped-tool-job");
     let hold_turn = args.iter().any(|value| value == "--hold-turn") || linger_after_turn_start;
+    // Fork flag, default OFF: a provider that is not held ends its turn once a proxy result is filed (Pi's turn ends after its final reply). Without it the turn stays open, as the
+    // flag --proxy-run-result-file alone has always left it.
+    let finish_turn_after_proxy_result = args
+        .iter()
+        .any(|value| value == "--finish-turn-after-proxy-result");
     let held_output_count = argument(&args, "--held-output-count")
         .map(|value| value.parse::<usize>())
         .transpose()?
@@ -1391,7 +1465,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 {
                     return Err("thread/start omitted the durable completion contract".into());
                 }
-                state.thread_id = "codex-thread-1".to_owned();
+                // --thread-id names the thread a thread/start opens (Pi's own session ids are UUIDs); the default is unchanged.
+                state.thread_id =
+                    argument(&args, "--thread-id").unwrap_or_else(|| "codex-thread-1".to_owned());
                 state.active_turn_id = None;
                 if agent_created_goal {
                     state.goal = Some(json!({
@@ -1823,6 +1899,15 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                             .stderr(std::process::Stdio::null())
                             .spawn()?;
                     }
+                }
+                // Fork (pi_rpc): --turn-input-log appends each turn/start's input (one JSON line per turn) so a case can read what a turn received.
+                if let Some(path) = argument(&args, "--turn-input-log") {
+                    let input = message
+                        .pointer("/params/input")
+                        .cloned()
+                        .unwrap_or(Value::Null);
+                    let mut file = OpenOptions::new().create(true).append(true).open(path)?;
+                    writeln!(file, "{input}")?;
                 }
                 turn_start_count += 1;
                 if durable_turn_ids {
@@ -2325,11 +2410,27 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                         }))?;
                     }
                 } else if let Some(result) = proxy_run_result.as_ref() {
+                    if let (Some(path), Some(text)) = (
+                        pi_session_file.as_deref(),
+                        pi_session_final_reply.as_deref(),
+                    ) {
+                        let prompt = message
+                            .pointer("/params/input/0/text")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default();
+                        append_pi_session_final_reply(path, prompt, text)?;
+                        log_call(call_log.as_deref(), "pi-session-final-reply:written")?;
+                    }
                     send(json!({
                         "method": "paperclip/runResult",
                         "params": { "threadId": state.thread_id, "turnId": provider_turn_id, "result": result }
                     }))?;
                     log_call(call_log.as_deref(), "proxy-run-result:sent")?;
+                    // With --finish-turn-after-proxy-result, a provider that is not held ends its turn once the result is filed (Pi's turn ends after its final reply);
+                    // a held one (--linger-after-turn-start, or its first process with --linger-first-process-only) keeps it open.
+                    if finish_turn_after_proxy_result && !hold_turn {
+                        finish_turn(&state_path, &mut state, "completed")?;
+                    }
                 } else if let Some(result) =
                     terminal_result.as_ref().filter(|_| tool_burst_count == 0)
                 {

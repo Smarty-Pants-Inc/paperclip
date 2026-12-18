@@ -25,6 +25,7 @@ import { sha256DirectoryTree } from "../../services/native-runtime/native-sessio
  * - The Pi proxy keeps a version-3 Pi session file where Pi keeps it (PAPERCLIP_PI_RUNTIME_DIR/pi-sessions/<sha256 of the
  *   normalized session>/session.jsonl): it writes the header once and appends one line per proxy start, as Pi appends
  *   to a version-3 file on resume. The conversation itself is the fake app server's (its --call-log and --state-file).
+ *   With finalAssistantReply the proxy also appends the model's final answer there, as Pi's assistant entry, as it files a result.
  * - The Runner listens where the executor tells it, except the port: the box's ingress maps the fixed provider port to a
  *   free local one, as a provider's ingress maps it into the sandbox.
  * - cut() kills every process of the box at once and stops the box: every command fails until restore(). It removes
@@ -37,8 +38,8 @@ const repoRoot = resolve(import.meta.dirname, "../../../..");
 const runnerTarget = join(repoRoot, "packages/paperclip-runner/runner/target/debug");
 export const LOCAL_BOX_RUNNERD = process.env.PAPERCLIP_LOCAL_BOX_RUNNERD ?? join(runnerTarget, "paperclip-runnerd");
 export const LOCAL_BOX_FAKE_PROVIDER = join(runnerTarget, "fake-codex-app-server");
-/** The Pi session the box keeps is the provider's own thread: its header id is the thread id the fake reports. */
-export const LOCAL_BOX_PI_SESSION_ID = "codex-thread-1";
+/** The Pi session the box keeps is the provider's own thread: its header id is the thread id the fake reports (a Pi session id: a lowercase UUID). */
+export const LOCAL_BOX_PI_SESSION_ID = "019a1b2c-3d4e-7f50-8a9b-0c1d2e3f4a5b";
 /** Why a local box cannot run here, or null. A suite skips on it with the reason stated. */
 export const localSandboxPiBoxUnavailable: string | null = process.platform !== "linux" ? "local sandbox box needs Linux /proc"
   : !existsSync(LOCAL_BOX_RUNNERD) ? `runnerd binary missing at ${LOCAL_BOX_RUNNERD} (cargo build --locked in packages/paperclip-runner/runner)`
@@ -79,6 +80,9 @@ export async function createLocalSandboxPiBox(input: {
   remoteCwd?: string;
   /** Extra fake app server flags, e.g. --linger-after-turn-start. */
   providerFlags?: string[];
+  /** The model's final answer, written into the Pi session file as an assistant entry just before a result is filed
+   * (with --proxy-run-result-file): the file has it whenever the filed result is visible, and the Runner never sees it. */
+  finalAssistantReply?: string;
 }) {
   const unavailable = localSandboxPiBoxUnavailable;
   if (unavailable) throw new Error(unavailable);
@@ -102,7 +106,7 @@ export async function createLocalSandboxPiBox(input: {
   await writeFile(join(pack, "pi-runtime", "README"), "The fake app server stands in for Pi.\n", { mode: 0o600 });
   const providerState = join(root, "fake-provider-state.json");
   // A Pi proxy reports its session as the thread itself (--account-session-is-thread), the id its session file's header names.
-  const providerArgs = ["--state-file", providerState, "--call-log", callLog, "--record-process-start",
+  const providerArgs = ["--state-file", providerState, "--call-log", callLog, "--record-process-start", "--thread-id", LOCAL_BOX_PI_SESSION_ID,
     "--durable-turn-ids", "--account-session-is-thread", ...(input.providerFlags ?? []).filter(flag => flag !== "--account-session-is-thread")];
   await writeFile(join(pack, "dist", "cli", "pi-rpc-command.sh"), [
     "#!/bin/sh",
@@ -111,8 +115,10 @@ export async function createLocalSandboxPiBox(input: {
     'mkdir -p "$session_dir"',
     'session_file="$session_dir/session.jsonl"',
     `[ -s "$session_file" ] || printf '%s\\n' ${quote(JSON.stringify({ type: "session", version: 3, id: LOCAL_BOX_PI_SESSION_ID, cwd: remoteCwd }))} > "$session_file"`,
-    `printf '%s\\n' ${quote(JSON.stringify({ type: "custom", customType: "local-box-proxy-start" }))} >> "$session_file"`,
-    `exec ${[LOCAL_BOX_FAKE_PROVIDER, ...providerArgs].map(quote).join(" ")}`,
+    // A Pi entry like any other: an id (one per proxy start), and no parent.
+    `printf '{"type":"custom","customType":"local-box-proxy-start","id":"start%s","parentId":null}\\n' "$$" >> "$session_file"`,
+    `exec ${[LOCAL_BOX_FAKE_PROVIDER, ...providerArgs].map(quote).join(" ")}${input.finalAssistantReply === undefined ? ""
+      : ` --pi-session-file "$session_file" --pi-session-final-reply ${quote(input.finalAssistantReply)}`}`,
     "",
   ].join("\n"), { mode: 0o700 });
   const runnerSourceRevision = (() => {
@@ -132,6 +138,15 @@ export async function createLocalSandboxPiBox(input: {
   const certificate = await localIngressCertificate();
   let listenPort: number | null = null;
   const sockets = new Set<Socket>();
+  // What a provider's ingress proxy can do to the WebSocket upgrade it forwards (switched on by setIngressFault, for connections after it): ask for another path
+  // than the Runner listens on, add a query string, or add a sec-websocket-extensions header. The Runner's listener refuses each with 400.
+  let ingressFault: "other_path" | "query" | "extensions" | null = null;
+  const faultedRequestHead = (head: string): string => {
+    if (ingressFault === "other_path") return head.replace(/^GET \S+/, `GET /api/runner/v1/connect/${randomUUID()}`);
+    if (ingressFault === "query") return head.replace(/^GET (\S+)/, "GET $1?probe=1");
+    if (ingressFault === "extensions") return head.replace("\r\n\r\n", "\r\nSec-WebSocket-Extensions: permessage-deflate\r\n\r\n");
+    return head;
+  };
   const ingress = tls.createServer({ key: certificate.key, cert: certificate.cert }, socket => {
     if (listenPort === null) { socket.destroy(); return; }
     const upstream = createConnection({ host: "127.0.0.1", port: listenPort });
@@ -140,7 +155,15 @@ export async function createLocalSandboxPiBox(input: {
       connection.on("close", () => sockets.delete(connection));
       connection.on("error", () => { socket.destroy(); upstream.destroy(); });
     }
-    socket.pipe(upstream).pipe(socket);
+    upstream.pipe(socket);
+    if (ingressFault === null) { socket.pipe(upstream); return; }
+    // The first bytes are the upgrade request: rewrite its head, forward the rest untouched.
+    socket.once("data", (chunk: Buffer) => {
+      const text = chunk.toString("latin1"), end = text.indexOf("\r\n\r\n");
+      if (end < 0) upstream.write(chunk);
+      else { upstream.write(Buffer.from(faultedRequestHead(text.slice(0, end + 4)), "latin1")); upstream.write(chunk.subarray(end + 4)); }
+      socket.pipe(upstream);
+    });
   });
   await new Promise<void>(done => ingress.listen(0, "127.0.0.1", done));
   const ingressAddress = ingress.address();
@@ -279,6 +302,8 @@ export async function createLocalSandboxPiBox(input: {
     },
     /** The box runs again (a new lease of the same box). */
     restore() { stopped = false; },
+    /** From now on the box's ingress forwards each new upgrade request altered as a faulty provider proxy would (null: as sent). */
+    setIngressFault(fault: "other_path" | "query" | "extensions" | null) { ingressFault = fault; },
     get stopped() { return stopped; },
     async close() {
       stopped = true;

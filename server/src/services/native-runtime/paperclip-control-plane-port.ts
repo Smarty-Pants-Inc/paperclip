@@ -910,7 +910,11 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
       && row.acceptedResult === false && row.finalizedResult === false;
   }
 
-  async completeRun(value: NativeRunResult | CompleteControlPlaneRunInput, options?: { signal: AbortSignal }): Promise<void> {
+  /**
+   * `inResultTransaction` (ours): work that must commit or fail WITH the accepted result, in the same transaction, after the result and its finalization row are written (it never runs for a
+   * replay of a result that was already accepted: the first call's transaction held it).
+   */
+  async completeRun(value: NativeRunResult | CompleteControlPlaneRunInput, options?: { signal: AbortSignal; inResultTransaction?: (tx: Db) => Promise<void> }): Promise<void> {
     this.#assertActive(options);
     if (this.#streamingEventsPending > 0) await this.#flushStreamingEvents();
     if (this.#deferredEventObservers.size > 0 || this.#deferredObserverFailure) await this.#settleDeferredObservers(options);
@@ -949,9 +953,10 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
       const fenceOwner = recovery?.owner ?? localOwner;
       const owner = fenceOwner ? await lockNativeRunnerCheckpointOwner(tx, fenceOwner) : null;
       // Result insertion checks the task FK. Keep its parent lock before run.
+      // (ours) A caller whose in-transaction work writes to the task (a comment) takes the stronger lock HERE, in the coordinator -> task -> run order, instead of upgrading it later under the run lock.
       await tx.select({ id: issues.id }).from(issues)
         .where(and(eq(issues.id, this.#binding.issueId), eq(issues.companyId, this.#binding.companyId)))
-        .for("key share");
+        .for(options?.inResultTransaction ? "update" : "key share");
       const run = await tx.select().from(heartbeatRuns)
         .where(eq(heartbeatRuns.id, this.#binding.runId)).for("update").limit(1)
         .then((rows) => rows[0] ?? null);
@@ -1060,6 +1065,7 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
         },
         updatedAt: new Date(),
       }).where(eq(heartbeatRuns.id, this.#binding.runId));
+      await options?.inResultTransaction?.(tx as unknown as Db);
       this.#assertActive(options);
       return true;
     });

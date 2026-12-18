@@ -499,7 +499,7 @@ suite("the lost-box settle of a cut turn, from the rows to the box", () => {
     } catch (error) {
       try {
         const st = JSON.parse(await readFile(join(box.runtime, "sessions", hash(normalizedSessionId), "runner", "runner-state.json"), "utf8"));
-        process.stdout.write(`CASE3_STATE lifecycle=${st.lifecycle} runId=${st.runId === ownerId ? "owner" : st.runId} warmTransition=${JSON.stringify(st.warmTransition)} pendingTerminalDelivery=${JSON.stringify(st.pendingTerminalDelivery)} pendingProviderCleanup=${JSON.stringify(st.pendingProviderCleanup)} outbox=${JSON.stringify((st.outbox ?? []).map((item: { eventType: string }) => item.eventType))}\n`);
+        process.stdout.write(`CASE3_STATE lifecycle=${st.lifecycle} runId=${st.runId === ownerId ? "owner" : st.runId} warmTransition=${JSON.stringify(st.warmTransition)} pendingTerminalDelivery=${JSON.stringify(st.pendingTerminalDelivery)} pendingProviderCleanup=${JSON.stringify(st.pendingProviderCleanup)} outbox=${JSON.stringify((st.outbox ?? []).map((item: { eventType: string }) => item.eventType))} processedCommands=${JSON.stringify(Object.fromEntries(Object.entries(st.processedCommands ?? {}).map(([id, c]) => [id.slice(0, 40), (c as { status?: string }).status])))}\n`);
       } catch (readError) { process.stdout.write(`CASE3_STATE unreadable: ${(readError as Error).message}\n`); }
       try { process.stdout.write(`CASE3_CALLLOG ${(await box.callLog()).join(" | ")}\n`); } catch { /* box closed */ }
       process.stdout.write(`CASE3_FAILED ${(error as Error).message}\nlogs=${logs.join("").split("=== SETTLE ===").pop()!.slice(-2500)}\nstack=${((error as Error).stack ?? "").split("\n").slice(0, 6).join(" | ")}\nsent=${box.sent.map(entry => entry.label).join(",")}\n`);

@@ -72,13 +72,17 @@ function piExecution(run: string, cwd: string): NativeExecutionInputV1 {
 }
 const runIdentity = (run: string) => ({ runId: `${run}-run`, sessionId: "cut-turn-session", companyId: "cut-turn-company", issueId: "cut-turn-issue", agentId: "cut-turn-agent" });
 
-async function cutPiTurn(options: { pendingToolCall?: boolean; heldResult?: boolean; completionContract?: boolean; providerCommand?: boolean; driver?: boolean; ownerClosesAfterCut?: boolean } = {}) {
+async function cutPiTurn(options: { pendingToolCall?: boolean; heldResult?: boolean; finalReply?: string; completionContract?: boolean; providerCommand?: boolean; driver?: boolean; ownerClosesAfterCut?: boolean } = {}) {
   const root = await mkdtemp(join(tmpdir(), "runnerd-pi-cut-turn-"));
   const callsPath = join(root, "calls.log");
   const proxy = join(root, "pi-proxy");
+  const piSessionFile = join(root, "pi-session.jsonl");
+  if (options.finalReply) await writeFile(piSessionFile, `${JSON.stringify({ type: "session", version: 3, id: "codex-thread-1", cwd: root })}\n`);
   const providerArgs = [fakeCodex, ...fakeCodexArgs(root, "--call-log", callsPath, "--record-process-start",
     "--durable-turn-ids", "--linger-after-turn-start", ...(options.pendingToolCall ? ["--emit-tool-call"] : []),
     ...(options.heldResult ? ["--proxy-run-result-file", join(root, "report.json")] : []),
+    // The Pi session file where Pi keeps it: its final assistant reply is written as the result is filed.
+    ...(options.heldResult && options.finalReply ? ["--pi-session-file", piSessionFile, "--pi-session-final-reply", options.finalReply] : []),
     ...(options.providerCommand ? ["--start-provider-command-on-first-turn", join(root, "provider-command.log")] : []),
     // Pi reports its session as the thread itself; the driver's recovery checks the checkpoint against that.
     ...(options.driver ? ["--account-session-is-thread"] : []))];
@@ -115,6 +119,8 @@ async function cutPiTurn(options: { pendingToolCall?: boolean; heldResult?: bool
     },
   };
   const closable: Bundle[] = [];
+  // The cut run's own controller: never closed during the case (a close would journal a stop and a suspend), closed at teardown.
+  const cutControllers: Bundle[] = [];
   const open = (run: string, label: string, extra: Partial<CapabilityRunnerdCodexTransportOptions> = {}) => {
     const bundle = createCapabilityRunnerdCodexTransport({
       onAccountingEvent: async (event: PrpEvent) => { (accounting[`${label}:run`] ??= []).push(event.eventType); },
@@ -126,12 +132,15 @@ async function cutPiTurn(options: { pendingToolCall?: boolean; heldResult?: bool
       ...(options.heldResult || options.completionContract ? { resumeCompletionContract: COMPLETION_CONTRACT } : {}),
       prpIdentity: identity(run), ...external, ...extra,
     });
-    if (label !== "cut") closable.push(bundle);
+    (label === "cut" ? cutControllers : closable).push(bundle);
     return bundle;
   };
   const cleanup = async () => {
-    await Promise.allSettled(closable.map(bundle => withTimeout(bundle.transport.close(), 5_000)));
+    // Every controller that wrote this root is closed, and its close is awaited, before the root is removed: a close left running (or a controller never closed) can still write
+    // its journal into the directory while it is being removed, which fails the removal (ENOTEMPTY) at random. A close that does not finish leaves the root in place and says so.
+    const closed = await Promise.all([...closable, ...cutControllers].map(bundle => withTimeout(bundle.transport.close().then(() => "closed" as const, () => "closed" as const), 30_000)));
     loseTheBox(root);
+    if (closed.includes("timeout")) throw new Error(`a controller did not finish closing; ${root} is left in place`);
     await rm(root, { recursive: true, force: true });
   };
   try {
@@ -194,7 +203,7 @@ async function cutPiTurn(options: { pendingToolCall?: boolean; heldResult?: bool
     // The provider process that comes back knows no active turn.
     const fakeState = join(root, "fake-codex-state.json");
     await writeFile(fakeState, JSON.stringify({ ...await readJson(fakeState), activeTurnId: null }));
-    return { root, thread, checkpoint, paths, readJson, callLog, calls, accounting, open, cleanup, cutJournal, cutProvider };
+    return { root, thread, checkpoint, paths, piSessionFile, readJson, callLog, calls, accounting, open, cleanup, cutJournal, cutProvider };
   } catch (error) {
     await cleanup();
     throw error;
@@ -367,6 +376,209 @@ it("a settle refuses a cut turn that had already filed its result: the owner's r
     await cut.cleanup();
   }
 }, 120_000);
+
+const FINAL_REPLY = "The output is ready: the long command finished.";
+
+/** A value's shape: every key, and at each leaf its type ("null" for null). */
+const keyTree = (value: unknown): unknown => Array.isArray(value) ? value.map(keyTree)
+  : value && typeof value === "object" ? Object.fromEntries(Object.entries(value).map(([key, entry]) => [key, keyTree(entry)]))
+  : value === null ? "null" : typeof value;
+
+/** Every event of the tail, as the Runner emits it: the frame around the event, and the event's own payload. */
+const FRAME_TREE = { environmentLeaseId: "string", itemId: "string", kind: "string", normalizedSessionId: "string", protocol: "string",
+  runId: "string", runnerInstanceId: "string", turnId: "string", version: "number",
+  payload: { emittedAt: "string", eventType: "string", generation: "number", itemId: "string", normalizedSessionId: "string", priority: "number",
+    runId: "string", schema: "string", schemaVersion: "number", sourceEventId: "string", sourceInstanceId: "string", sourceKind: "string",
+    sourceSeq: "number", turnId: "string", payload: "(the event's body: HELD_RESULT_TAIL)" } };
+const startupOwnership = (phase: "intent" | "spawned") => ({ code: "string", startup: {
+  attemptedProcessGeneration: "number", authenticatedThreadId: "null", ...(phase === "intent" ? { beforeSpawn: "boolean" } : {}),
+  command: { commandId: "string", commandType: "string", controllerSeq: "number" }, configurationFingerprint: "string",
+  directChildExitObserved: "boolean", exitCode: "null", failedStage: "null", launchId: "string",
+  origin: { itemId: "string", normalizedSessionId: "string", runId: "string", runnerInstanceId: "string", turnId: "string" },
+  phase: "string", processGroupId: phase === "intent" ? "null" : "number", processId: phase === "intent" ? "null" : "number",
+  processTreeRetired: "boolean", requestedThreadId: "string", schema: "string", signal: "null", trigger: "string" } });
+/** What a relaunched Runner emits for a cut turn that had already filed its result: no turn.failed, no new result, no
+ * fallback; the filed result is the cut run's (run.result.proposed in its journal) and the Runner finishes the run on it. */
+const HELD_RESULT_TAIL: Array<[string, unknown]> = [
+  ["runner.reconciled", { outcome: "string" }],
+  ["harness.diagnostic", startupOwnership("intent")],
+  ["harness.diagnostic", startupOwnership("spawned")],
+  ["session.resumed", { processId: "number", provider: "string", providerAccountSessionId: "string", providerSessionId: "string" }],
+  ["session.reconciled", { activeProviderTurnId: "null", previousProviderTurnId: "string", provider: "string", providerSessionId: "string" }],
+  ["run.terminal", { provider: "string", reportedWorkDisposition: "string", runTerminalState: "string", schema: "string", turnTerminalState: "string" }],
+];
+const TERMINAL_BODY = { provider: "pi_rpc", reportedWorkDisposition: "done", runTerminalState: "succeeded", schema: "paperclip.prp.terminal.v1", turnTerminalState: "completed" };
+
+it("a held-result cut leaves the filed result in the Runner's provider state and the final assistant reply in the Pi session file", async () => {
+  const cut = await cutPiTurn({ heldResult: true, finalReply: FINAL_REPLY });
+  try {
+    const entries = (await readFile(cut.piSessionFile, "utf8")).trim().split("\n").map(line => JSON.parse(line) as Record<string, unknown>);
+    expect(entries[0]).toMatchObject({ type: "session", version: 3, id: "codex-thread-1" });
+    // The turn's own prompt, then the reply hanging off it, as Pi links them.
+    expect(entries.at(-2)).toMatchObject({ type: "message", parentId: null, message: { role: "user", content: "Run the long command." } });
+    expect(entries.at(-1)).toMatchObject({ type: "message", parentId: entries.at(-2)!.id,
+      message: { role: "assistant", content: [{ type: "text", text: FINAL_REPLY }], stopReason: "stop" } });
+    // The reply is on disk before the result is filed, so it is there whenever the filed result is visible.
+    const calls = await cut.callLog();
+    expect(calls).toContain("pi-session-final-reply:written");
+    expect(calls.indexOf("pi-session-final-reply:written")).toBeLessThan(calls.indexOf("proxy-run-result:sent"));
+    // The Runner's provider state holds the filed result (fingerprint and disposition); its turn is still open, and the
+    // Runner never saw the reply: only the Pi session file has it.
+    expect(cut.cutProvider).toMatchObject({ lifecycle: "turn_active", activeProviderResultDisposition: "done",
+      activeProviderResultFingerprint: expect.stringMatching(/^sha256:[0-9a-f]{64}$/) });
+    expect(cut.cutProvider.lastAgentMessage ?? null).toBeNull();
+    // The filed result itself (its body) is in the cut run's journal.
+    const journal = await cut.readJson<{ committedEvents?: Array<{ eventType: string; envelope?: { payload?: { payload?: Record<string, unknown> } } }> }>(cut.paths.journal);
+    expect(journal.committedEvents?.find(event => event.eventType === "run.result.proposed")?.envelope?.payload?.payload)
+      .toMatchObject({ schema: "paperclip.run_result.v1", reportedWorkDisposition: "done", summary: "Done." });
+  } finally {
+    await cut.cleanup();
+  }
+}, 120_000);
+
+it("the cut run's own Runner, relaunched on a held-result cut, finishes the run on the filed result: the tail, in order, with its key trees", async () => {
+  const cut = await cutPiTurn({ heldResult: true, finalReply: FINAL_REPLY });
+  try {
+    type Entry = { sourceSeq: number; eventType: string; envelope: { payload: { payload: unknown } } };
+    const before = (await cut.readJson<{ committedEvents: Entry[] }>(cut.paths.journal)).committedEvents;
+    expect(before.map(event => event.eventType).at(-1)).toBe("run.result.proposed");
+    const owner = cut.open("cut", "owner");
+    await owner.transport.request("thread/read", { threadId: cut.thread.id });
+    await owner.transport.close();
+    const journal = await cut.readJson<{ committedEvents: Entry[] }>(cut.paths.journal);
+    const tail = journal.committedEvents.slice(before.length);
+    // In order, no gap: the Runner's next source sequence numbers.
+    expect(tail.map(event => event.eventType)).toEqual(HELD_RESULT_TAIL.map(([type]) => type));
+    expect(tail.map(event => event.sourceSeq)).toEqual(tail.map((_, index) => before.at(-1)!.sourceSeq + 1 + index));
+    expect(tail.map(event => keyTree(event.envelope.payload.payload))).toEqual(HELD_RESULT_TAIL.map(([, tree]) => tree));
+    for (const event of tail) expect(keyTree({ ...event.envelope, payload: { ...event.envelope.payload, payload: "(the event's body: HELD_RESULT_TAIL)" } })).toEqual(
+      { ...FRAME_TREE, payload: { ...FRAME_TREE.payload, payload: "string" } });
+    expect(tail.at(-1)!.envelope.payload.payload).toEqual(TERMINAL_BODY);
+    expect(tail[0]!.envelope.payload.payload).toEqual({ outcome: "same_durable_session_resumed" });
+    expect(tail.slice(1, 3).map(event => (event.envelope.payload.payload as { code: string; startup: { phase: string; trigger: string } })))
+      .toEqual([expect.objectContaining({ code: "provider_startup_ownership", startup: expect.objectContaining({ phase: "intent", trigger: "restore" }) }),
+        expect.objectContaining({ code: "provider_startup_ownership", startup: expect.objectContaining({ phase: "spawned", trigger: "restore" }) })]);
+    expect(tail[4]!.envelope.payload.payload).toMatchObject({ activeProviderTurnId: null, previousProviderTurnId: String(cut.cutProvider.activeProviderTurnId) });
+    // No second provider turn, no tool call: the filed result stands, and the Runner ends suspended with nothing owed.
+    expect(await cut.calls("turn/start")).toBe(1);
+    const box = await cut.readJson<{ lifecycle?: string; outbox?: unknown[]; pendingTerminalDelivery?: unknown }>(cut.paths.runnerState);
+    expect(box).toMatchObject({ lifecycle: "suspended", outbox: [], pendingTerminalDelivery: null });
+    // The Pi session file is untouched by the relaunch: its last line is still the final reply.
+    expect(JSON.parse((await readFile(cut.piSessionFile, "utf8")).trim().split("\n").at(-1)!)).toMatchObject({ message: { role: "assistant" } });
+  } finally {
+    await cut.cleanup();
+  }
+}, 120_000);
+
+it("a settle-only relaunch of a held-result cut is handed the tail up to the Runner's run.terminal, which waits, whole, in the Runner's outbox", async () => {
+  const cut = await cutPiTurn({ heldResult: true, finalReply: FINAL_REPLY });
+  try {
+    const received: Array<{ type: string; envelope: Record<string, unknown> }> = [];
+    const settle = openSettle(cut, async (event, envelope) => { received.push({ type: event.eventType, envelope }); });
+    await settle.transport.request("thread/read", { threadId: cut.thread.id }).catch(() => undefined);
+    await expect(settle.transport.close()).rejects.toThrow("runner did not durably suspend before checkpoint");
+    await vi.waitFor(() => expect(liveProcesses(cut.root)).toBe(0), { timeout: 20_000 });
+    // Everything before the terminal is handed over, in the Runner's order, each with its whole frame.
+    expect(received.map(entry => entry.type)).toEqual(HELD_RESULT_TAIL.slice(0, -1).map(([type]) => type));
+    expect(received.map(entry => keyTree((entry.envelope.payload as { payload: unknown }).payload))).toEqual(HELD_RESULT_TAIL.slice(0, -1).map(([, tree]) => tree));
+    // The terminal is the Runner's own, not yet delivered: whole in its outbox, with the Runner suspended around it.
+    const box = await cut.readJson<{ lifecycle?: string; outbox?: Array<{ eventType: string; sourceSeq: number; envelope?: { payload?: { payload?: unknown } } }>; pendingTerminalDelivery?: { commandType?: string } }>(cut.paths.runnerState);
+    expect(box.lifecycle).toBe("suspended");
+    expect(box.outbox?.map(item => item.eventType)).toEqual(["run.terminal"]);
+    expect(box.outbox?.[0]?.sourceSeq).toBe(received.length + (cut.cutJournal.committedEvents?.length ?? 0) + 1);
+    expect(box.outbox?.[0]?.envelope?.payload?.payload).toEqual(TERMINAL_BODY);
+    expect(box.pendingTerminalDelivery?.commandType).toBe("runner.suspend");
+    expect(cut.accounting["settle:run"] ?? []).toEqual([]);
+    expect(cut.accounting["settle:recovery"] ?? []).toEqual([]);
+  } finally {
+    await cut.cleanup();
+  }
+}, 120_000);
+
+/** A settle-only relaunch of a held-result cut that holds the filed result: the Runner's run.terminal is admitted. */
+const HELD = { lostBoxHeldResult: { proposalDisposition: "done" } };
+
+it("a settle that holds the filed result admits the Runner's run.terminal: its drain and suspension complete and the box reads settled", async () => {
+  const cut = await cutPiTurn({ heldResult: true, finalReply: FINAL_REPLY });
+  try {
+    const before = (await cut.readJson<Journal>(cut.paths.journal)).committedEvents!.length;
+    const received: PrpEvent[] = [];
+    const envelopes: Record<string, unknown>[] = [];
+    const settle = openSettle(cut, async (event, envelope) => { received.push(event); envelopes.push(envelope); }, HELD);
+    await settle.transport.request("thread/read", { threadId: cut.thread.id });
+    await settle.transport.close();
+    // The whole tail is handed to the lost-box receiver, the terminal last, each with the frame it arrived in; no accounting route.
+    expect(received.map(event => event.eventType)).toEqual(HELD_RESULT_TAIL.map(([type]) => type));
+    expect(received.at(-1)!.payload).toEqual(TERMINAL_BODY);
+    const { turnId, itemId, ...frameIdentity } = identity("cut");
+    expect(envelopes).toEqual(received.map(event => expect.objectContaining({ kind: "event", ...frameIdentity, turnId, itemId, payload: event })));
+    expect(cut.accounting["settle:run"] ?? []).toEqual([]);
+    expect(cut.accounting["settle:recovery"] ?? []).toEqual([]);
+    // Committed in the cut run's journal, and the Runner suspended with nothing owed: the box reads settled.
+    const journal = await cut.readJson<Journal>(cut.paths.journal);
+    expect(journal.committedEvents?.slice(before).map(event => event.eventType)).toEqual(HELD_RESULT_TAIL.map(([type]) => type));
+    expect(journal.commands?.at(-1)).toMatchObject({ type: "runner.suspend", status: "completed" });
+    expect(await cut.readJson(cut.paths.runnerState)).toMatchObject({ lifecycle: "suspended", outbox: [], pendingTerminalDelivery: null });
+    expect(await cut.calls("turn/start")).toBe(1);
+  } finally {
+    await cut.cleanup();
+  }
+}, 120_000);
+
+it("a settle that holds a result for a cut that never filed one refuses the lost turn's closure and claims no suspension", async () => {
+  const cut = await cutPiTurn({ completionContract: true });
+  try {
+    const received: string[] = [];
+    const settle = openSettle(cut, async event => { received.push(event.eventType); }, HELD);
+    await settle.transport.request("thread/read", { threadId: cut.thread.id }).catch(() => undefined);
+    await expect(settle.transport.close()).rejects.toThrow("runner did not durably suspend before checkpoint");
+    // The Runner closes the vanished turn with its own fallback (no filed result exists): refused, kept whole in its outbox.
+    expect(received).not.toContain("run.result.proposed");
+    expect(received).not.toContain("turn.failed");
+    expect(received).not.toContain("run.terminal");
+    await expectBoxNotSettled(cut, "run.result.proposed");
+    expect(cut.accounting["settle:run"] ?? []).toEqual([]);
+    expect(cut.accounting["settle:recovery"] ?? []).toEqual([]);
+  } finally {
+    await cut.cleanup();
+  }
+}, 120_000);
+
+it("a held-result settle, then the next run attaches and suspends without a turn, then a third run resumes the same thread and runs its one turn", async () => {
+  const cut = await cutPiTurn({ heldResult: true, finalReply: FINAL_REPLY });
+  try {
+    const settle = openSettle(cut, async () => undefined, HELD);
+    await settle.transport.request("thread/read", { threadId: cut.thread.id });
+    await settle.transport.close();
+    expect(await cut.readJson(cut.paths.runnerState)).toMatchObject({ lifecycle: "suspended", outbox: [], pendingTerminalDelivery: null });
+    // The next run (H) rotates the authority and attaches to the SAME thread; it runs no turn and suspends.
+    const next = openNext(cut);
+    expect((await next.transport.request("thread/read", { threadId: cut.thread.id })).thread).toMatchObject({ id: cut.thread.id });
+    expect((await cut.readJson<Journal>(cut.paths.journal)).identity?.runId).toBe("next-run");
+    await next.transport.close();
+    expect(await cut.readJson(cut.paths.runnerState)).toMatchObject({ lifecycle: "suspended", outbox: [], runId: "next-run" });
+    expect(await cut.calls("turn/start")).toBe(1);
+    // A third run attaches to the kept session and runs its one turn: the conversation is the cut run's thread, never restarted.
+    const third = cut.open("third", "third");
+    expect((await third.transport.request("thread/read", { threadId: cut.thread.id })).thread).toMatchObject({ id: cut.thread.id });
+    expect((await cut.readJson<Journal>(cut.paths.journal)).identity?.runId).toBe("third-run");
+    await third.transport.request("turn/start", { input: [{ type: "text", text: "What was the output?" }] });
+    expect(await cut.calls("turn/start")).toBe(2);
+    expect(await cut.calls("thread/start")).toBe(1);
+    const journal = await cut.readJson<{ committedEvents?: Array<{ eventType: string; envelope?: { runId?: string } }> }>(cut.paths.journal);
+    expect(journal.committedEvents?.map(event => event.eventType)).toEqual(expect.arrayContaining(["turn.accepted", "turn.started"]));
+    // The third run's journal holds its own events only; H's accounting holds its attachment and none of the owner's closure.
+    expect(new Set(journal.committedEvents?.map(event => event.envelope?.runId))).toEqual(new Set(["third-run"]));
+    expect(cut.accounting["next:run"]).toContain("run.attached");
+    expect(cut.accounting["third:run"]).toContain("run.attached");
+    for (const label of ["next:run", "next:recovery"]) {
+      expect((cut.accounting[label] ?? []).filter(type => ["run.result.proposed", "turn.failed", "turn.completed", "run.terminal", "session.reconciled"].includes(type)), label).toEqual([]);
+    }
+    await third.transport.close();
+  } finally {
+    await cut.cleanup();
+  }
+}, 180_000);
 
 it("a settle-only Runner runs no business turn under the cut run: the successor's authority admits only maintenance", async () => {
   const cut = await cutPiTurn();
@@ -656,6 +868,69 @@ it("sets aside the owner's closure only for the vanished turn, in the Runner's e
   expect(lostBoxEventDisposition(event(5, "run.terminal", failed), owner, tail([...head, proposed, turnFailed, committed(4, "run.terminal", failed)]))).toBe("refuse");
 });
 
+it("admits a held result's run.terminal only on the Runner's exact held-result tail, once, and only for a settle that holds the result", () => {
+  const owner = "cut-run";
+  const held = { proposalDisposition: "done" };
+  const tail = (journal: Array<ReturnType<typeof committed>>, heldResult: { proposalDisposition: string } | null = held) =>
+    ({ vanishedTurnId: "provider-turn-1", journal, ...(heldResult ? { heldResult } : {}) });
+  const filed = { schema: "paperclip.run_result.v1", reportedWorkDisposition: "done", summary: "Done." };
+  const startup = { code: "provider_startup_ownership" };
+  const reconciled = { previousProviderTurnId: "provider-turn-1", activeProviderTurnId: null };
+  const body = { provider: "pi_rpc", reportedWorkDisposition: "done", runTerminalState: "succeeded", schema: "paperclip.prp.terminal.v1", turnTerminalState: "completed" };
+  // The cut run's journal, then the Runner's held-result tail (a replay of any of it is the same event again).
+  const sequence = (...entries: Array<[string, Record<string, unknown>?]>) => entries.map(([type, payload], index) => committed(index + 1, type, payload));
+  const tailEntries: Array<[string, Record<string, unknown>?]> = [["runner.reconciled", { outcome: "same_durable_session_resumed" }],
+    ["harness.diagnostic", startup], ["harness.diagnostic", startup], ["session.resumed"], ["session.reconciled", reconciled]];
+  const journal = sequence(["turn.started"], ["run.result.proposed", filed], ...tailEntries);
+  const terminal = (payload: Record<string, unknown> = body, sourceSeq = journal.length + 1) => event(sourceSeq, "run.terminal", payload);
+  expect(lostBoxEventDisposition(terminal(), owner, tail(journal))).toBe("lost_box");
+  // Today's behavior without the option: the terminal of a filed result is never set aside.
+  expect(lostBoxEventDisposition(terminal(), owner, tail(journal, null))).toBe("refuse");
+  // A replay of the admitted terminal is admitted again; a second, different terminal is not.
+  const settled = [...journal, committed(journal.length + 1, "run.terminal", body)];
+  expect(lostBoxEventDisposition(terminal(body, journal.length + 1), owner, tail(settled))).toBe("lost_box");
+  expect(lostBoxEventDisposition({ ...terminal(body, journal.length + 2), sourceEventId: "another" }, owner, tail(settled))).toBe("refuse");
+  // The body is exactly the finished run: this proposal's disposition, succeeded, the turn completed, Pi's, the terminal schema.
+  for (const changed of [{ reportedWorkDisposition: "needs_review" }, { runTerminalState: "failed" }, { runTerminalState: "cancelled" },
+    { turnTerminalState: "failed" }, { provider: "codex" }, { schema: "paperclip.prp.other.v1" }, { summary: "Done." }, { schema: undefined },
+    { provider: undefined }]) {
+    expect(lostBoxEventDisposition(terminal({ ...body, ...changed }), owner, tail(journal))).toBe("refuse");
+  }
+  expect(lostBoxEventDisposition(terminal(), owner, tail(journal, { proposalDisposition: "needs_review" }))).toBe("refuse");
+  // The journal is exactly: the owner's own filed proposal, then the five-event tail, nothing between or after.
+  const variant = (entries: Array<[string, Record<string, unknown>?]>) => sequence(["turn.started"], ["run.result.proposed", filed], ...entries);
+  const refused: Array<[string, Array<ReturnType<typeof committed>>]> = [
+    ["a different event after the tail", [...journal, committed(journal.length + 1, "harness.diagnostic", startup)]],
+    ["a tail missing its first diagnostic", variant([tailEntries[0]!, tailEntries[2]!, tailEntries[3]!, tailEntries[4]!])],
+    ["a tail with a third diagnostic", variant([tailEntries[0]!, tailEntries[1]!, tailEntries[1]!, tailEntries[2]!, tailEntries[3]!, tailEntries[4]!])],
+    ["a tail out of order", variant([tailEntries[0]!, tailEntries[3]!, tailEntries[1]!, tailEntries[2]!, tailEntries[4]!])],
+    ["a tail without the reconciliation of the run", variant(tailEntries.slice(1))],
+    ["diagnostics of another kind", variant([tailEntries[0]!, ["harness.diagnostic", { code: "other" }], tailEntries[2]!, tailEntries[3]!, tailEntries[4]!])],
+    ["a reconciliation of another turn", variant([...tailEntries.slice(0, 4), ["session.reconciled", { ...reconciled, previousProviderTurnId: "provider-turn-0" }]])],
+    ["a reconciliation with a turn still active", variant([...tailEntries.slice(0, 4), ["session.reconciled", { ...reconciled, activeProviderTurnId: "provider-turn-1" }]])],
+    ["the vanished turn's failure inside the tail", variant([...tailEntries.slice(0, 4), ["turn.failed", { providerTurnId: "provider-turn-1", status: "failed" }], tailEntries[4]!])],
+    ["no proposal before the tail", sequence(["turn.started"], ["harness.diagnostic"], ...tailEntries)],
+    ["the Runner's fallback proposal instead of the filed one", sequence(["turn.started"], ["run.result.proposed", { runnerFallback: true, reportedWorkDisposition: "needs_review", completionClaim: { objectiveSatisfied: false } }], ...tailEntries)],
+    ["a proposal of another disposition", sequence(["turn.started"], ["run.result.proposed", { ...filed, reportedWorkDisposition: "blocked" }], ...tailEntries)],
+    ["an earlier terminal of the run", [committed(0, "run.terminal", body), ...journal]],
+  ];
+  for (const [, entries] of refused) expect(lostBoxEventDisposition(terminal(body, entries.length + 1), owner, tail(entries))).toBe("refuse");
+  // With the option the other shape (a lost turn's closure) is refused: no failure of the turn, no fallback proposal, no new proposal.
+  const fallback = { runnerFallback: true, reportedWorkDisposition: "needs_review", completionClaim: { objectiveSatisfied: false } };
+  const early = sequence(["turn.started"], ["run.result.proposed", filed], ["runner.reconciled"], ["session.reconciled", reconciled]);
+  expect(lostBoxEventDisposition(event(5, "turn.failed", { providerTurnId: "provider-turn-1", status: "failed" }), owner, tail(early))).toBe("refuse");
+  expect(lostBoxEventDisposition(event(5, "run.result.proposed", fallback), owner, tail(early))).toBe("refuse");
+  expect(lostBoxEventDisposition(event(5, "run.result.proposed", filed), owner, tail(early))).toBe("refuse");
+  for (const eventType of ["turn.completed", "auth.credentials.updated", "usage.reported"]) {
+    expect(lostBoxEventDisposition(event(5, eventType), owner, tail(early))).toBe("refuse");
+  }
+  // The rest of the tail is handed over as before, and another run's events take the ordinary routes.
+  for (const eventType of ["runner.reconciled", "harness.diagnostic", "session.resumed", "session.reconciled"]) {
+    expect(lostBoxEventDisposition(event(5, eventType), owner, tail(early))).toBe("lost_box");
+  }
+  expect(lostBoxEventDisposition({ runId: "next-run", eventType: "run.terminal", payload: body }, owner, tail(journal))).toBe("ordinary");
+});
+
 it("a settle naming another turn as the vanished one sets nothing aside past the closure it cannot bind, and claims no suspension", async () => {
   const cut = await cutPiTurn({ completionContract: true });
   try {
@@ -702,9 +977,16 @@ it("diverts a run's events from accounting only for the lost-box owner's own Pi 
     // The vanished turn is named, or no closure can be bound to it.
     { ...valid, lostBoxVanishedTurnId: undefined },
     { ...valid, lostBoxVanishedTurnId: " " },
+    // A held result is a settle's option, and names the filed proposal's disposition.
+    { ...valid, lostBoxHeldResult: { proposalDisposition: "" } },
+    { ...valid, lostBoxHeldResult: { proposalDisposition: " " } },
+    { ...valid, lostBoxHeldResult: {} as { proposalDisposition: string } },
+    { ...valid, recoveryPurpose: undefined, lostBoxHeldResult: { proposalDisposition: "done" } },
+    { recoveryPurpose: undefined, lostBoxHeldResult: { proposalDisposition: "done" } },
   ]) {
     expect(() => createCapabilityRunnerdCodexTransport({ ...base, ...options })).toThrow("native_runner_lost_box_settle_options_invalid");
   }
+  expect(() => createCapabilityRunnerdCodexTransport({ ...base, ...valid, lostBoxHeldResult: { proposalDisposition: "done" } })).not.toThrow();
 });
 
 it("keeps a restored copy of a retired authority's journal when a resumed rotation sets it aside (never deletes it)", async () => {

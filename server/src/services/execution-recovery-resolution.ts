@@ -1,5 +1,6 @@
 import { settleOperatorContainedNativeOwner } from "./native-runtime/native-failed-run-owner-release.js";
 import { keptDeliveryIsOnlyBy } from "./native-runtime/kept-session-authors.js";
+import { INTERRUPTION_NOTICE_KEY, interruptionNoticeFor } from "./native-runtime/interruption-notice.js";
 import { notifyRoutineExecutionStatus } from "./routine-execution-status-notifications.js";
 import { notifyNativeStatusReassessment } from "./native-status-reassessment-notifications.js";
 import { notifyUnsafeWorkspaceExportRecovery } from "./unsafe-workspace-export-notifications.js";
@@ -633,6 +634,9 @@ export async function deliverReconciledExecutions(
               return (await import("./native-runtime/hold-release-keeps-session.js")).restoreKeepsSession(db, { companyId: action.companyId, issueId: task.id,
                 agentId: ownerAgentId, sourceRunId: decision.runId, restoredByPerson: undefined, ...(deliveredAuthors ? { deliveredAuthors } : {}) });
             })(action.returnOwnerAgentId));
+        // Ours: a kept session whose cut turn had already received the person's message gets a fixed notice instead of that message again
+        // (interruption-notice.ts). The message stays this run's own input: its reply answers it, and no reply leaves it owed.
+        const interruption = keepsSession && retried ? await interruptionNoticeFor(db, { run: retried, owedCommentIds: inputIds }) : null;
         const slot = await reserveAutomaticRunCreation(db, action.companyId, { issueId: task.id, sourceRunId: decision.runId });
         if (slot.heldUntil) { await deferRefusedContinuation(action); continue; }
         const run = await wake(action.returnOwnerAgentId, {
@@ -650,6 +654,7 @@ export async function deliverReconciledExecutions(
             previousRunId: decision.runId,
             retryOfRunId: decision.runId,
             ...(keepsSession ? { [KEPT_SESSION_CONTINUATION_KEY]: true } : { forceFreshSession: true }),
+            ...(interruption ? { [INTERRUPTION_NOTICE_KEY]: interruption } : {}),
             wakeReason: "issue_recovery_action_restored",
             source: "execution.reconciled",
             ...((action.evidence.freshContinuation as { isolation?: unknown } | undefined)?.isolation === "fresh_isolated_workspace"

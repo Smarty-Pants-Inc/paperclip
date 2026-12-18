@@ -322,6 +322,7 @@ import {
   nativeRunResults,
 } from "@paperclipai/db";
 import { PaperclipControlPlanePort } from "./paperclip-control-plane-port.js";
+import { continuationPromptIsInterruptionNotice, proveInterruptionNoticeInKeptSession } from "./interruption-notice-proof.js";
 import { advanceLostBoxClaim, claimLostBoxCustody, isKeptContinuationCandidate, lostBoxOwnerAdmission, lostBoxOwnerAdmitted, lostBoxSettleIncomplete, readLostBoxClaim, recordLostBoxSettleFailure } from "./lost-box-owner.js";
 import { advanceLostBoxAttempt, captureLostBoxCustody, createLostBoxEventSink, lostBoxPiSessionStillHasPrefix, recordLostBoxEmptyDisposition, type LostBoxCustodyCapture } from "./lost-box-custody-capture.js";
 import { LOST_BOX_CUSTODY_ENTRY } from "./lost-box-custody.js";
@@ -329,6 +330,8 @@ import { configuredLostBoxCustodyProvider, publishLostBoxCustodyObjects } from "
 import { lostBoxCustodyCryptoFromConfig } from "./lost-box-custody-crypto.js";
 import { dispatchLostBoxSettle } from "./lost-box-dispatch.js";
 import { persistLostBoxPreimages, readPersistedLostBoxPreimages } from "./lost-box-preimages.js";
+import { proveHeldResult, type HeldResultProof } from "./lost-box-held-result.js";
+import { heldProposalHoldsOwnerValue, maskHeldReply, heldResultAnswersOwnerInputs, checkRecoveredCompletion, completeRecoveredHeldResult, continuationStoreBinding, recoveredTerminalFromEventsLog } from "./lost-box-recovered-result.js";
 import { assertNativeRetainedSandboxBinding, deferNativeControllerRecovery, NativeControllerRecoveryWaitingError, readNativeControllerRecovery, resolveNativeControllerRecovery } from "./native-controller-recovery.js";
 import { importStoppedFollowerRecovery } from "./stopped-follower-recovery.js";
 import { dispatchVerifiedIdleTurn, hasWorkSinceIdleSave, idleTurnCheck, type IdleTurnCut, type IdleTurnLaunchFence, type SavedPiTurn } from "./native-idle-turn-launch.js";
@@ -9085,7 +9088,12 @@ const LOST_BOX_OUTBOX_EVENT_TYPES: ReadonlySet<string> = new Set(["runner.reconc
  * queued event or request of any kind, no Paperclip tool call pending, no active goal, and NO HELD RESULT (a Pi turn that filed its result while turn_active restores as a completed
  * turn: that is not a cut, it is a finished run, and it is refused). The pending Paperclip tool call and the held result are refused, never settled around.
  */
-export function lostBoxWorkDebt(runner: Record<string, unknown>, provider: Record<string, unknown>): string | null {
+export function lostBoxHoldsResult(provider: Record<string, unknown>): boolean {
+  return provider.activeProviderResultFingerprint != null || provider.completedTurnAuthoritative === true;
+}
+
+/** `allowHeldResult`: a held result is not a debt when the caller will deliver it (the filed reply, proven and kept, is handed over and no turn runs again); every other debt still refuses. */
+export function lostBoxWorkDebt(runner: Record<string, unknown>, provider: Record<string, unknown>, options: { allowHeldResult?: boolean } = {}): string | null {
   if (runner.schema !== RUNNERD_STATE_SCHEMA) return "runner_schema";
   if (!["ready", "recoverable_failure"].includes(String(runner.lifecycle))) return "runner_lifecycle";
   if (!Number.isSafeInteger(runner.nextSourceSeq) || !Number.isSafeInteger(runner.ackedSourceSeq)
@@ -9104,7 +9112,7 @@ export function lostBoxWorkDebt(runner: Record<string, unknown>, provider: Recor
   const toolBridge = record(provider.toolBridge).pending;
   if (Array.isArray(toolBridge) ? toolBridge.length > 0 : Object.keys(record(toolBridge)).length > 0) return "tool_call_pending";
   if (record(provider.goal).status === "active") return "active_goal";
-  if (provider.activeProviderResultFingerprint != null || provider.completedTurnAuthoritative === true) return "result_held";
+  if (lostBoxHoldsResult(provider) && options.allowHeldResult !== true) return "result_held";
   return null;
 }
 
@@ -14120,6 +14128,8 @@ async function executePaperclipNativeSessionAttempt(
       );
   };
   let nativeSessionExecuteStartedAtMs = Date.now();
+  // Set when this run completed a held result of the stopped box's run without a turn; recorded in its result record.
+  let lostBoxRecoveredFrom: { recoveredFromRunId: string; custodyDirectory: string; proposalSha256: string; replySha256: string } | undefined;
   let sessionStartedAtMs: number | null = null;
   let sessionStartupMode: "bootstrap" | "resume" | null = null;
   let turnSubmittedAtMs: number | null = null;
@@ -14901,6 +14911,8 @@ async function executePaperclipNativeSessionAttempt(
     let remoteWarmRecoveryPending = remoteWarmRecovery !== undefined;
     let exitedIdlePredecessorRelaunched = false;
     let lostBoxCustody: LostBoxCustodyCapture | undefined;
+    // A held result proven on the kept original (see the lost-box branch of the warm-recovery proof): this run then completes it without a turn.
+    let lostBoxHeld: { proof: Extract<HeldResultProof, { ok: true }>; ownerRunId: string; eventsFile: string } | undefined;
     let retainedPiTurn: SavedPiTurn | undefined;
     const beginRetainedRunAttachment = (session: NativeSession) => () => {
       session.beginRunAttachment?.({ identity: { runId: input.execution.binding.runId, sessionId: session.identity().sessionId,
@@ -14951,6 +14963,8 @@ async function executePaperclipNativeSessionAttempt(
           exitedIdlePredecessorRelaunched = true;
         },
         onLostBoxCustody: capture => { lostBoxCustody = capture; },
+        onLostBoxHeldResult: proof => { lostBoxHeld = { proof, ownerRunId: recovery.identity.runId,
+          eventsFile: resolve(scopedRunnerdStateRoot(input.execution), LOST_BOX_CUSTODY_ENTRY, `events-${recovery.identity.runId}.jsonl`) }; },
       }))(remoteWarmRecovery) : undefined,
       trace,
       toolTrace,
@@ -15170,7 +15184,95 @@ async function executePaperclipNativeSessionAttempt(
     }
     if (!existingWarmSession) assertNoStopBeforeProviderSession(input.execution.binding.runId);
     nativeSessionExecuteStartedAtMs = Date.now();
-    native = await trace.measure(
+    // The first-turn admission: Stop and dispatch share issue -> run ownership. This reservation commit is the boundary after which Stop interrupts the run; a Stop that already returned the prompt, held it
+    // or began its startup cancellation refuses here. A held-result continuation runs no turn, but it asks the SAME question before it completes anything.
+    const reserveFirstTurnAdmission = async (verify?: (tx: Db) => Promise<string | null>, refusal?: { reason?: string }) => {
+      const reserved = await input.db.transaction(async tx => {
+        const binding = input.execution.binding;
+        await tx.select({ id: issues.id }).from(issues).where(and(
+          eq(issues.id, binding.issueId), eq(issues.companyId, binding.companyId))).for("update");
+        const [run] = await tx.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.id, binding.runId),
+          eq(heartbeatRuns.companyId, binding.companyId), eq(heartbeatRuns.agentId, binding.agentId))).for("update");
+        const person = record(run?.resultJson?.personStop), held = record(run?.resultJson?.personStopHeld);
+        if (run && (run.resultJson?.personStopHeld || (run.resultJson?.personStop && !run.resultJson?.firstTurnDispatchCommitted))) {
+          await settleStartupStop(tx as unknown as Db, run, {
+            pressedAt: String(person.requestedAt ?? held.pressedAt),
+            userId: typeof person.userId === "string" ? person.userId : typeof held.userId === "string" ? held.userId : null,
+          });
+          return null;
+        }
+        // A caller's own condition, asked under the task and run locks this transaction holds (the held path: its inputs are the cut run's, at the same revisions).
+        const reason = verify ? await verify(tx as unknown as Db) : null;
+        if (reason) { if (refusal) refusal.reason = reason; return null; }
+        const [reserved] = await tx.update(heartbeatRuns).set({
+          resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || '{"firstTurnDispatchCommitted":true}'::jsonb`,
+        }).where(and(
+          eq(heartbeatRuns.id, binding.runId), eq(heartbeatRuns.companyId, binding.companyId),
+          eq(heartbeatRuns.agentId, binding.agentId), eq(heartbeatRuns.status, "running"),
+          sql`${heartbeatRuns.resultJson}->'startupCancellation' is null`,
+          sql`${heartbeatRuns.resultJson}->'personStopHeld' is null`,
+          sql`(${heartbeatRuns.resultJson}->'personStop' is null or ${heartbeatRuns.resultJson}->'firstTurnDispatchCommitted' = 'true'::jsonb)`,
+          sql`not (coalesce(${heartbeatRuns.resultJson}#>>'{nativeCancellation,scope}', '') = 'run'
+            and coalesce(${heartbeatRuns.resultJson}#>>'{nativeCancellation,dispatchState}', '') in ('pending', 'acknowledged'))`,
+        )).returning({ id: heartbeatRuns.id });
+        return reserved && { ...reserved, parkedOpening: run ? parkedInputOpeningIds(run).length > 0 : false };
+      }).then(reserved => (input.afterFirstTurnAdmitted?.(Boolean(reserved)), reserved), // outside the run-row lock
+        error => { input.afterFirstTurnAdmitted?.(false); throw error; });
+      return reserved;
+    };
+    // A held result (the cut turn had filed its result): the settle ran, the filed proposal and reply were proven on the kept original, the Runner's own recovered terminal was kept. This run
+    // attaches to the settled session, suspends it WITHOUT a turn, completes that proposal under its own completion contract, and posts the filed reply once. Any refusal before the
+    // attach (no recovered terminal, no binding, a contract that does not fit) falls back to the ordinary path below; nothing is half done.
+    const heldNative = lostBoxHeld && exitedIdlePredecessorRelaunched && runnerdBackend && persistedWarmSession ? await (async () => {
+      const held = lostBoxHeld!;
+      const refuseHeld = async (reason: string) => {
+        await input.onLog?.("stderr", `[paperclip-runner] The filed result of the stopped box's run was not delivered, the ordinary recovery runs: ${reason}\n`);
+        return null;
+      };
+      const terminal = recoveredTerminalFromEventsLog(held.eventsFile, held.ownerRunId);
+      if (!terminal) return refuseHeld("recovered_terminal_missing");
+      const binding = await continuationStoreBinding(input.db, { companyId: input.execution.binding.companyId, issueId: input.execution.binding.issueId, runId: input.execution.binding.runId,
+        agentId: input.execution.binding.agentId, normalizedSessionId: nativeSessionKey(input.execution), runnerSourceInstanceId: effectiveRunnerInstanceId });
+      if (!binding) return refuseHeld("continuation_binding_unavailable");
+      const mismatch = checkRecoveredCompletion(binding, held.proof.proposal, terminal);
+      if (mismatch) return refuseHeld(mismatch);
+      // The reply is masked with the values of BOTH runs (a value registered on the cut run travels by its id only) before anything is attached; a registry that cannot be read withholds it.
+      let replyText: string;
+      try {
+        replyText = await maskHeldReply(input.db, { companyId: input.execution.binding.companyId, runIds: [held.ownerRunId, input.execution.binding.runId], text: held.proof.reply.text, redactRunText: redactOutputText });
+      } catch (error) { return refuseHeld(`reply_mask_unavailable: ${error instanceof Error ? error.message : "unknown"}`.slice(0, 160)); }
+      // The filed result itself (summary, evidence) is masked by the continuation's own values only when it is accepted: a value only the cut run registered would be stored in clear, so it refuses.
+      try {
+        if (await heldProposalHoldsOwnerValue(input.db, { companyId: input.execution.binding.companyId, ownerRunId: held.ownerRunId, proposal: held.proof.proposal })) return refuseHeld("result_holds_a_registered_value");
+      } catch (error) { return refuseHeld(`result_mask_unavailable: ${error instanceof Error ? error.message : "unknown"}`.slice(0, 160)); }
+      if (!lostBoxCustody) return refuseHeld("custody_unavailable");
+      // The first-turn admission, with the held result's own condition asked UNDER its locks (task, then run): the filed reply answers the cut run's inputs, in order, at their revisions, with the
+      // person's answers, and a Stop that already returned this run's prompt, held it or began its startup cancellation refuses too. Any refusal runs the ordinary recovery, which meets the same
+      // Stop and delivers every owed message.
+      const admission: { reason?: string } = {};
+      if (!await reserveFirstTurnAdmission(tx => heldResultAnswersOwnerInputs(tx, { companyId: input.execution.binding.companyId, ownerRunId: held.ownerRunId, runId: input.execution.binding.runId }), admission)) {
+        return refuseHeld(admission.reason ?? "run_stop_in_progress");
+      }
+      const signal = executionContext?.signal ?? new AbortController().signal;
+      const attached = await runnerdBackend!.recoverSession!(persistedWarmSession!, { signal });
+      if (!attached.recovered || !attached.session) throw new Error("runner_state_identity_mismatch: lost_box_held_result_attach_unproven");
+      // This run's own resume record, written by the product the way any run's end writes it: its saved session (no turn open: the thread the kept session holds) and, for a remote Runner, its controller recovery
+      // metadata (the port builds it from the same snapshot). The next run of this session resumes from it; without it the next run finds no snapshot of this run.
+      await controlPlane.openRun({ identity: attached.session.identity(), backendKind: "runner", sourceInstanceId: effectiveRunnerInstanceId });
+      await controlPlane.checkpointSession(await attached.session.snapshot(), { signal });
+      await attached.session.close({ reason: "the filed result of the stopped box's run was delivered; this run runs no turn" });
+      // Accepted through THIS run's own control plane (its owner fence and finalization row), with the provenance and the masked reply committed in the same transaction: all or nothing.
+      const completed = await completeRecoveredHeldResult(input.db, { controlPlane: controlPlane as never, binding, ownerRunId: held.ownerRunId, custodyDirectory: basename(lostBoxCustody.directory),
+        proposal: held.proof.proposal, proposalSha256: held.proof.proposalSha256, terminal, replySha256: held.proof.reply.sha256,
+        replyText, signal });
+      if (!completed.ok) throw new Error(`lost_box_held_result_not_completed: ${completed.reason}`);
+      lostBoxRecoveredFrom = { recoveredFromRunId: held.ownerRunId, custodyDirectory: basename(lostBoxCustody.directory), proposalSha256: held.proof.proposalSha256, replySha256: held.proof.reply.sha256 };
+      const [counts] = await input.db.select({ count: sql<number>`count(*)::int`, highest: sql<number>`coalesce(max(${heartbeatRunEvents.sourceSeq}), 0)::int` }).from(heartbeatRunEvents)
+        .where(and(eq(heartbeatRunEvents.companyId, input.execution.binding.companyId), eq(heartbeatRunEvents.runId, input.execution.binding.runId)));
+      return { result: held.proof.proposal as never, terminal, turnId: null, normalizedSessionId: nativeSessionKey(input.execution), providerSessionId: lostBoxCustody.piHeaderId,
+        driverKind: input.execution.session.driverKind, driverVersion: "lost-box-recovered-result", nativeEventCount: counts?.count ?? 0, highestContiguousSourceSeq: counts?.highest ?? 0, usage: null } as Awaited<ReturnType<typeof executeNativeSession>>;
+    })() : null;
+    native = heldNative ?? await trace.measure(
       "native.session.execute",
       async () => {
         runnerSessionStartupScope = trace.start("runner.session.startup", {
@@ -15203,34 +15305,7 @@ async function executePaperclipNativeSessionAttempt(
               // durable input before runtime startTurn; revoking only the fence
               // afterwards would strand that receipt. No provider I/O under locks.
               // Commit settlement before throwing so returned input survives.
-              const admitted = await input.db.transaction(async tx => {
-                const binding = input.execution.binding;
-                await tx.select({ id: issues.id }).from(issues).where(and(
-                  eq(issues.id, binding.issueId), eq(issues.companyId, binding.companyId))).for("update");
-                const [run] = await tx.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.id, binding.runId),
-                  eq(heartbeatRuns.companyId, binding.companyId), eq(heartbeatRuns.agentId, binding.agentId))).for("update");
-                const person = record(run?.resultJson?.personStop), held = record(run?.resultJson?.personStopHeld);
-                if (run && (run.resultJson?.personStopHeld || (run.resultJson?.personStop && !run.resultJson?.firstTurnDispatchCommitted))) {
-                  await settleStartupStop(tx as unknown as Db, run, {
-                    pressedAt: String(person.requestedAt ?? held.pressedAt),
-                    userId: typeof person.userId === "string" ? person.userId : typeof held.userId === "string" ? held.userId : null,
-                  });
-                  return null;
-                }
-                const [reserved] = await tx.update(heartbeatRuns).set({
-                  resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || '{"firstTurnDispatchCommitted":true}'::jsonb`,
-                }).where(and(
-                  eq(heartbeatRuns.id, binding.runId), eq(heartbeatRuns.companyId, binding.companyId),
-                  eq(heartbeatRuns.agentId, binding.agentId), eq(heartbeatRuns.status, "running"),
-                  sql`${heartbeatRuns.resultJson}->'startupCancellation' is null`,
-                  sql`${heartbeatRuns.resultJson}->'personStopHeld' is null`,
-                  sql`(${heartbeatRuns.resultJson}->'personStop' is null or ${heartbeatRuns.resultJson}->'firstTurnDispatchCommitted' = 'true'::jsonb)`,
-                  sql`not (coalesce(${heartbeatRuns.resultJson}#>>'{nativeCancellation,scope}', '') = 'run'
-                    and coalesce(${heartbeatRuns.resultJson}#>>'{nativeCancellation,dispatchState}', '') in ('pending', 'acknowledged'))`,
-                )).returning({ id: heartbeatRuns.id });
-                return reserved && { ...reserved, parkedOpening: run ? parkedInputOpeningIds(run).length > 0 : false };
-              }).then(reserved => (input.afterFirstTurnAdmitted?.(Boolean(reserved)), reserved), // outside the run-row lock
-                error => { input.afterFirstTurnAdmitted?.(false); throw error; });
+              const admitted = await reserveFirstTurnAdmission();
               if (!admitted) throw new NativeCancellationPendingRecoveryError();
               if (isAntigravitySwarmExecution(input.execution)) return null;
               return claimFirstTurnQueuedInput(input.db, input.execution.binding).catch((error) => {
@@ -15266,9 +15341,19 @@ async function executePaperclipNativeSessionAttempt(
             },
             // Resolve the actual state source before Runner parses/copies the
             // input. A recovered provider ID alone does not prove turn coverage.
-            input: runnerExecution.provider.kind === "pi_rpc" && "continuationPrompt" in runnerExecution && runnerExecution.continuationPrompt
-              ? await runnerdBackend?.prepareRetryInput?.(runnerExecution, existingWarmSession?.identity()) ?? runnerExecution
-              : runnerExecution,
+            input: await (async () => {
+              const prepared = runnerExecution.provider.kind === "pi_rpc" && "continuationPrompt" in runnerExecution && runnerExecution.continuationPrompt
+                ? await runnerdBackend?.prepareRetryInput?.(runnerExecution, existingWarmSession?.identity()) ?? runnerExecution
+                : runnerExecution;
+              // Ours: the interruption notice says the person's message is above in the kept session. After a lost-box settle the kept original of that session is on hand: the notice
+              // stands only if each message it names is a user entry there; otherwise the ordinary continuation prompt (every message in it) goes (interruption-notice-proof.ts).
+              if (!lostBoxCustody || prepared.provider.kind !== "pi_rpc" || !("continuationPrompt" in prepared) || !continuationPromptIsInterruptionNotice(prepared.continuationPrompt)) return prepared;
+              const proof = await proveInterruptionNoticeInKeptSession(input.db, { companyId: input.execution.binding.companyId, runId: input.execution.binding.runId,
+                custodyDirectory: lostBoxCustody.directory, providerSessionId: lostBoxCustody.piHeaderId });
+              if (proof.ok) return prepared;
+              await input.onLog?.("stderr", `[paperclip-runner] The interruption notice was not sent, the person's message goes in full: ${proof.reason}\n`);
+              return { ...prepared, continuationPrompt: null } as typeof prepared;
+            })(),
             startup: executionContext && (!usesPluginTask || executionContext.pluginSupported) ? executionContext : undefined,
             remoteCleanupScope: remoteCleanupLease ? remoteLeaseCleanupScope(remoteCleanupLease) : undefined,
             retainedRunnerReattachment: input.restartRecovery?.kind === "reattach_remote_runner"
@@ -17140,6 +17225,7 @@ async function executePaperclipNativeSessionAttempt(
       ...(acceptedOutcome ? { providerFailureAfterAcceptedResult: {
         provider: acceptedOutcome.providerFailure.provider, category: acceptedOutcome.providerFailure.category } } : {}),
       ...(native.goalRolloverRequired ? { goalRolloverRequired: true } : {}),
+      ...(lostBoxRecoveredFrom ? { lostBoxRecoveredFrom } : {}),
       planSynchronizations,
     },
     summary: redactNativeResultText(native.result.summary),
@@ -19712,11 +19798,15 @@ export async function createRunnerdBackend(input: {
     /** The adopted warm Runner proved gone but idle and settled: it is relaunched only to be suspended and saved. */
     onExitedIdlePredecessor?: (saved?: SavedPiTurn) => void;
     /** The custody copy of a lost-box owner was taken (and published) before the relaunch that settles it. */
-    onLostBoxCustody?: (capture: LostBoxCustodyCapture) => void };
+    onLostBoxCustody?: (capture: LostBoxCustodyCapture) => void;
+    /** The held result proven on the kept original, before the relaunch that settles the owner. */
+    onLostBoxHeldResult?: (proof: Extract<HeldResultProof, { ok: true }>) => void };
   /** This backend only settles a product-stopped box's owner: a suspend-only relaunch under the owner's identity whose events never reach accounting (the transport diverts them). */
   lostBoxSettle?: { ownerRunId: string; eventsFile: string;
     /** The provider turn the owner's cut left open, read from the box before the relaunch: the settle sets aside the owner's closure only for it. */
-    vanishedTurnId?: string };
+    vanishedTurnId?: string;
+    /** Set only after a held result (the cut turn had filed its result) was proven on the kept original: the settle then admits the Runner's own recovered terminal. */
+    heldResult?: { proposalDisposition: string } };
   /** The answering backend after a lost-box settle: the owner's run and the provider turn its cut left open. Its transport fails closed on any
    * event of that run, naming that turn, or ending a turn or the run before this run's own first turn (never charged or filed as this run's). */
   lostBoxPredecessor?: { runId: string; providerTurnId: string | null };
@@ -20240,6 +20330,7 @@ async function createRunnerdBackendWithinSessionClaim(
   let lostBoxVanishedTurnId: string | undefined;
   const lostBoxEventHandler = input.lostBoxSettle && input.remoteWarmRecovery ? createLostBoxEventSink({ ownerRunId: input.lostBoxSettle.ownerRunId, file: input.lostBoxSettle.eventsFile,
     vanishedTurnId: () => lostBoxVanishedTurnId,
+    heldResult: () => input.lostBoxSettle?.heldResult,
     onRecorded: (event, count) => logger.warn({ ownerRunId: event.runId, eventType: event.eventType, count }, "an event of a product-stopped box's owner was kept in its custody log, not delivered"),
     beforeRecord: async event => {
       if (!isNativeUsageAccountingEvent(event) && !isNativeUsageDeliveryEvent(event)) return;
@@ -20461,7 +20552,8 @@ async function createRunnerdBackendWithinSessionClaim(
         ...reattachTransportOptions,
         ...(input.recoveryPurpose === "stop_cleanup" ? { recoveryPurpose: "stop_cleanup" as const } : {}),
         ...(input.lostBoxSettle ? { recoveryPurpose: "settle_only" as const, lostBoxOwnerRunId: input.lostBoxSettle.ownerRunId, onLostBoxEvent: lostBoxEventHandler,
-          lostBoxVanishedTurnId: input.lostBoxSettle.vanishedTurnId } : {}),
+          lostBoxVanishedTurnId: input.lostBoxSettle.vanishedTurnId,
+          ...(input.lostBoxSettle.heldResult ? { lostBoxHeldResult: input.lostBoxSettle.heldResult } : {}) } : {}),
         ...(input.lostBoxPredecessor ? { lostBoxPredecessor: input.lostBoxPredecessor } : {}),
         measureOperation: measureRunnerOperationForRun,
         recordTimingReceipt: process.env.OTEL_EXPORTER_OTLP_ENDPOINT?.trim() ? recordRunnerTimingReceipt : undefined,
@@ -22804,7 +22896,9 @@ async function createRunnerdBackendWithinSessionClaim(
         try { provider = record(JSON.parse(state.providerBytes ?? "null")); } catch { /* refused below */ }
         if (!state.complete || provider.lifecycle !== "turn_active") return await refuse("lost_box_state_unsettled");
         // The debt check comes BEFORE the copy, the reap and the relaunch: a cut that still owes work is not settled around.
-        const debt = lostBoxWorkDebt(record(JSON.parse(state.runnerBytes ?? "null")), provider);
+        // A held result (the cut turn filed its result) is let through here and proven on the kept original below; anything else owed refuses first.
+        const heldResult = lostBoxHoldsResult(provider);
+        const debt = lostBoxWorkDebt(record(JSON.parse(state.runnerBytes ?? "null")), provider, { allowHeldResult: heldResult });
         if (debt !== null) return await refuse(`lost_box_work_debt_${debt}`);
         // One id for both sides: the sink judges the owner's closure against it and the settle transport sets the closure aside only for it.
         lostBoxVanishedTurnId = String(provider.activeProviderTurnId);
@@ -22851,6 +22945,16 @@ async function createRunnerdBackendWithinSessionClaim(
         // Added metadata only on the owner's ended lease row: where the original is kept. No existing field is overwritten.
         if (!await advanceLostBoxClaim(input.db, { ...claimInput, from: "claimed", to: "copied",
           extra: { directory: basename(capture.directory), objectStore: objectStore !== null, capturedAt: new Date().toISOString() } })) return await refuse("lost_box_custody_claim_lost");
+        // A held result: proven on the kept original BEFORE anything is relaunched (the same proposal in the kept journal and the database, the reply in the kept Pi file). Anything less
+        // refuses here, with the original kept, and the ordinary recovery runs: never a guess.
+        if (heldResult) {
+          const proof = await proveHeldResult(input.db, { companyId: input.execution.binding.companyId, ownerRunId: identity.runId, custodyDirectory: capture.directory,
+            expectedProviderSessionId: capture.piHeaderId });
+          if (!proof.ok) return await refuse(`lost_box_held_result_${proof.reason}`);
+          if (!input.lostBoxSettle) return await refuse("lost_box_held_result_without_a_settle_backend");
+          input.lostBoxSettle.heldResult = { proposalDisposition: String(proof.proposal.reportedWorkDisposition ?? "") };
+          recovery.onLostBoxHeldResult?.(proof);
+        }
         lostBoxCutDigest = capture.cutDigest;
         // The exited-idle machinery's own proof, for a result-less owner: the dispatch fence holds this run's claim through the Runner spawn and re-reads the exact cut; the child
         // checks the four cut digests on the box before it starts the Runner (idleTurnFence); verifySuspension proves the suspended box and that the kept Pi bytes are still its prefix;
@@ -23086,7 +23190,8 @@ async function createRunnerdBackendWithinSessionClaim(
       const bundle = createRunnerdCodexTransport({
         ...(input.recoveryPurpose === "stop_cleanup" ? { recoveryPurpose: "stop_cleanup" as const } : {}),
         ...(input.lostBoxSettle ? { recoveryPurpose: "settle_only" as const, lostBoxOwnerRunId: input.lostBoxSettle.ownerRunId, onLostBoxEvent: lostBoxEventHandler,
-          authorityRunId: input.execution.binding.runId, lostBoxVanishedTurnId: input.lostBoxSettle.vanishedTurnId } : {}),
+          authorityRunId: input.execution.binding.runId, lostBoxVanishedTurnId: input.lostBoxSettle.vanishedTurnId,
+          ...(input.lostBoxSettle.heldResult ? { lostBoxHeldResult: input.lostBoxSettle.heldResult } : {}) } : {}),
         ...(input.lostBoxPredecessor ? { lostBoxPredecessor: input.lostBoxPredecessor } : {}),
         measureOperation: measureRunnerOperationForRun,
         recordTimingReceipt: process.env.OTEL_EXPORTER_OTLP_ENDPOINT?.trim() ? recordRunnerTimingReceipt : undefined,

@@ -1,4 +1,7 @@
 // test-budget:allow-standalone-db: fork-only real-Postgres cases kept out of the upstream warm-recovery suite so upstream syncs merge cleanly
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
@@ -8,6 +11,7 @@ import { nativeRuntimeContextFixture } from "./runtime-context.test-fixture.js";
 import { currentNativeControllerIdentity } from "./native-restart-recovery.js";
 import { inspectRemoteWarmSessionRecovery, isCutRemoteWarmControlState } from "./remote-warm-session-recovery.js";
 import { dispatchLostBoxSettle } from "./lost-box-dispatch.js";
+import { canonicalJson, heldProposalFromJournal, provenHeldProposal, proveHeldResult } from "./lost-box-held-result.js";
 import { abandonLostBoxSettle, advanceLostBoxClaim, claimLostBoxCustody, isKeptContinuationCandidate, lostBoxOwnerAdmission, lostBoxSettleIncomplete, readLostBoxClaim, recordLostBoxSettleFailure } from "./lost-box-owner.js";
 import { remoteTerminationReceipt } from "../remote-execution-termination.js";
 
@@ -186,6 +190,68 @@ describe("the journal of a run cut mid-turn", () => {
   ])("refuses %s", (_name, control) => {
     expect(isCutRemoteWarmControlState(control as never, identity)).toBe(false);
   });
+});
+
+describe("the result a cut run had already filed, proven twice", () => {
+  const proposal = { schema: "paperclip.run_result.v1", reportedWorkDisposition: "done", summary: "Done.", runnerFallback: undefined,
+    completionClaim: { contractRevision: "1", objectiveSatisfied: true, criteria: [{ criterionId: "output", status: "satisfied", evidenceRefs: [] }], remainingWork: [] },
+    evidence: [], verification: [], attentionRequests: [], artifacts: [] };
+  const journalWith = (ownerId: string, bodies: unknown[]) => ({ identity: {}, commands: [], committedEvents: [{ eventType: "session.opened", envelope: {} },
+    ...bodies.map(body => ({ eventType: "run.result.proposed", envelope: { kind: "event", payload: { runId: ownerId, eventType: "run.result.proposed", payload: body } } }))] });
+  const insertProposal = async (w: Awaited<ReturnType<typeof world>>, body: unknown, seq: number) => {
+    await db.insert(heartbeatRunEvents).values({ companyId: w.companyId, runId: w.ownerId, agentId: w.agentId, seq, eventType: "run.result.proposed", stream: "system", level: "info",
+      payload: { prpEvent: { eventType: "run.result.proposed", runId: w.ownerId, payload: body } } as never, sourceInstanceId: "runner-1", sourceEventId: `src-${seq}`, sourceSeq: seq });
+  };
+  it("compares canonically: key order does not matter", () => {
+    expect(canonicalJson({ b: 1, a: { d: [2, { y: 1, x: 2 }], c: null } })).toBe(canonicalJson({ a: { c: null, d: [2, { x: 2, y: 1 }] }, b: 1 }));
+  });
+  it("is the one proposal in the kept journal AND in the run's events, the same bytes", async () => {
+    const w = await world();
+    await insertProposal(w, { ...proposal }, 5);
+    const proven = await provenHeldProposal(db as never, { companyId: w.companyId, runId: w.ownerId, custodyJournal: journalWith(w.ownerId, [{ ...proposal }]) });
+    expect(proven).toMatchObject({ ok: true, proposal: { summary: "Done." } });
+  }, 60_000);
+  it.each([
+    ["none in the kept journal", (id: string) => journalWith(id, []), "held_proposal_not_in_journal", true],
+    ["two in the kept journal", (id: string) => journalWith(id, [{ a: 1 }, { a: 2 }]), "held_proposal_not_unique_in_journal", true],
+    ["one that differs from the database's", (id: string) => journalWith(id, [{ ...proposal, summary: "Other." }]), "held_proposal_differs_between_custody_and_database", true],
+    ["none in the database", (id: string) => journalWith(id, [{ ...proposal }]), "held_proposal_not_in_run_events", false],
+  ] as Array<[string, (id: string) => unknown, string, boolean]>)("refuses %s", async (_name, journal, reason, inDatabase) => {
+    const w = await world();
+    if (inDatabase) await insertProposal(w, { ...proposal }, 5);
+    expect(await provenHeldProposal(db as never, { companyId: w.companyId, runId: w.ownerId, custodyJournal: journal(w.ownerId) })).toEqual({ ok: false, reason });
+  }, 60_000);
+  it("proves the proposal and the reply together from a kept original, and refuses when either is missing", async () => {
+    const w = await world();
+    await insertProposal(w, { ...proposal }, 5);
+    const dir = mkdtempSync(join(tmpdir(), "held-result-"));
+    try {
+      const pi = (replyText: string | null) => `${[{ type: "session", version: 3, id: "provider-thread-1", timestamp: "t", cwd: "/w" },
+        { type: "message", id: "u1", parentId: null, timestamp: "t", message: { role: "user", content: "Run sleep, then reply TAG", timestamp: 1 } },
+        ...(replyText === null ? [] : [{ type: "message", id: "a1", parentId: "u1", timestamp: "t", message: { role: "assistant", content: [{ type: "text", text: replyText }], stopReason: "stop", timestamp: 2 } }])]
+        .map(entry => JSON.stringify(entry)).join("\n")}\n`;
+      writeFileSync(join(dir, "control-plane-state.json"), JSON.stringify(journalWith(w.ownerId, [{ ...proposal }])));
+      writeFileSync(join(dir, "pi-session.jsonl"), pi("TAG-B"));
+      const input = { companyId: w.companyId, ownerRunId: w.ownerId, custodyDirectory: dir, expectedProviderSessionId: "provider-thread-1" };
+      expect(await proveHeldResult(db as never, input)).toMatchObject({ ok: true, proposal: { summary: "Done." }, reply: { text: "TAG-B", entryId: "a1" } });
+      writeFileSync(join(dir, "pi-session.jsonl"), pi(null));
+      expect(await proveHeldResult(db as never, input)).toEqual({ ok: false, reason: "held_reply_pi_session_last_message_is_not_an_assistant_reply" });
+      writeFileSync(join(dir, "pi-session.jsonl"), pi("TAG-B"));
+      expect(await proveHeldResult(db as never, { ...input, expectedProviderSessionId: "other" })).toEqual({ ok: false, reason: "held_reply_pi_session_not_the_owners" });
+      writeFileSync(join(dir, "control-plane-state.json"), JSON.stringify(journalWith(w.ownerId, [])));
+      expect(await proveHeldResult(db as never, input)).toEqual({ ok: false, reason: "held_proposal_not_in_journal" });
+      rmSync(join(dir, "pi-session.jsonl"));
+      expect(await proveHeldResult(db as never, input)).toEqual({ ok: false, reason: "held_result_custody_unreadable" });
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  }, 60_000);
+  it("refuses two proposals in the database, and one of another run in the journal", async () => {
+    const w = await world();
+    await insertProposal(w, { ...proposal }, 5);
+    await insertProposal(w, { ...proposal, summary: "again" }, 6);
+    expect(await provenHeldProposal(db as never, { companyId: w.companyId, runId: w.ownerId, custodyJournal: journalWith(w.ownerId, [{ ...proposal }]) }))
+      .toEqual({ ok: false, reason: "held_proposal_not_unique_in_run_events" });
+    expect(heldProposalFromJournal(journalWith("another-run", [{ ...proposal }]), w.ownerId)).toEqual({ ok: false, reason: "held_proposal_not_in_journal" });
+  }, 60_000);
 });
 
 describe("the admission names the gate that refused", () => {
