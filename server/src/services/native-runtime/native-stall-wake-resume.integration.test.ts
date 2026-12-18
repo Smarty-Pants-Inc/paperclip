@@ -5,6 +5,8 @@ import { agentWakeupRequests, agents, authUsers, companies, companyMemberships, 
   nativeRunFinalizations, statusDecisions } from "@paperclipai/db";
 import { createIsolatedTestHome } from "../../__tests__/helpers/isolated-test-home.js";
 import { startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
+import { createPostgresRunDispatchAdapter } from "../../modules/run-dispatch/adapters/postgres.js";
+import { reserveRunBudget } from "../budget-reservations.js";
 import { heartbeatService } from "../heartbeat.js";
 import { issueService } from "../issues.js";
 import { claimNativeSessionResumptions } from "./native-finalization-reconciler.js";
@@ -133,13 +135,14 @@ describe("a stall wake's run that waits for a warm owner", () => {
     expect((await coordinator(runId)).phase).toBe("retryable_failure");
   });
 
-  it.each(["before claim", "after claim", "parked after claim", "child finished"] as const)("checks the parent's decision before dispatch when the stalled child stops blocking it: %s", async when => {
+  it.each(["before claim", "after claim", "parked after claim", "dependency kept", "child finished"] as const)("checks the parent's decision before dispatch: %s", async when => {
     const { issueId, stalledId, runId } = await waiter({ status: "blocked", wake: "stall" });
     await db.update(issues).set({ parentId: issueId }).where(eq(issues.id, stalledId));
     const blockedTransitionAt = new Date(Date.now() - 60_000), blockedOwnerNotifiedAt = new Date();
     await db.update(issues).set({ blockedTransitionAt, blockedOwnerNotifiedAt }).where(eq(issues.id, issueId));
     const unblockDescriptor = { owner: "board" as const, action: "Wait for a separate decision." };
-    const boardEdit = () => issueService(db).update(issueId, { actorUserId: "test-board", blockedByIssueIds: [],
+    const boardEdit = () => issueService(db).update(issueId, { actorUserId: "test-board",
+      ...(when === "dependency kept" ? {} : { blockedByIssueIds: [] }),
       ...(when === "parked after claim" ? { status: "backlog" } : { unblockDescriptor }) });
     if (when === "before claim") await boardEdit();
     const attempts: string[] = [];
@@ -158,7 +161,7 @@ describe("a stall wake's run that waits for a warm owner", () => {
       await heartbeat.drainActiveRunExecutions();
     }
     const [parent] = await db.select().from(issues).where(eq(issues.id, issueId));
-    expect((await issueService(db).getDependencyReadiness(issueId)).unresolvedBlockerIssueIds).toEqual([]);
+    expect((await issueService(db).getDependencyReadiness(issueId)).unresolvedBlockerIssueIds).toEqual(when === "dependency kept" ? [stalledId] : []);
     expect(parent).toMatchObject({ startedAt: null, checkoutRunId: null, ...(when === "parked after claim"
       ? { status: "backlog" } : { status: "blocked", unblockDescriptor: when === "child finished" ? null : unblockDescriptor,
         blockedTransitionAt, blockedOwnerNotifiedAt }) });
@@ -180,6 +183,48 @@ describe("a stall wake's run that waits for a warm owner", () => {
         .where(eq(issueRecoveryActions.sourceIssueId, issueId))).toEqual([]);
     }
   }, 30_000);
+
+  it.each([true, false])("checks the still-open dependency under the provider dispatch lock (board edited: %s)", async edited => {
+    const { companyId, issueId, runId } = await waiter({ status: "blocked", wake: "stall" });
+    const [claim] = await recheck(runId);
+    const reservation = await reserveRunBudget(db, companyId, runId, null, {}, claim.leaseOwner);
+    if (edited) await issueService(db).update(issueId, { actorUserId: "test-board",
+      unblockDescriptor: { owner: "board", action: "Hold for the board." } });
+    let dispatched = false;
+    const gate = await createPostgresRunDispatchAdapter(db).dispatchResolvedInteractionIfCurrent({ companyId, runId,
+      reservationId: reservation.id, recoveryLeaseOwner: claim.leaseOwner, expectedStatus: "running", now: new Date(),
+      enforceContinuationOwnership: false, dispatch: async () => { dispatched = true; } });
+    expect(dispatched).toBe(!edited);
+    expect(gate.dispatched).toBe(!edited);
+    if (edited) {
+      const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+      expect(run).toMatchObject({ status: "cancelled", errorCode: "stall_resume_superseded" });
+      expect(run.usageJson?.budgetDispatch).not.toHaveProperty("handedOffAt");
+    }
+  });
+
+  it("keeps Done after the ready waiter's own todo checkout advances the issue version once", async () => {
+    const { companyId, agentId, issueId, runId, nativeSessionId, runnerInstanceId, contract, row } =
+      await waiter({ status: "todo", wake: "stall", blockerDone: true, stallOpen: false });
+    const [claim] = await recheck(runId);
+    const checkedOut = await issueService(db).checkout(issueId, agentId, ["todo"], runId);
+    expect(checkedOut).toMatchObject({ status: "in_progress", checkoutRunId: runId, statusVersion: 1 });
+    const store = new NativeRunCoordinatorStore(db, { companyId, agentId, issueId, runId, normalizedSessionId: nativeSessionId,
+      runnerSourceInstanceId: runnerInstanceId, completionContractId: row.id, completionContractSha256: row.canonicalSha256,
+      completionContractRevision: contract.revision, completionContractCriterionIds: contract.criteria.map(c => c.id) });
+    const ref = `task:${issueId}`;
+    await store.completeRun({ result: { schema: "paperclip.run_result.v1", reportedWorkDisposition: "done", summary: "Review complete.",
+      completionClaim: { contractRevision: contract.revision, objectiveSatisfied: true,
+        criteria: contract.criteria.map(c => ({ criterionId: c.id, status: "satisfied" as const, evidenceRefs: [ref] })), remainingWork: [] },
+      evidence: [{ ref }], verification: [{ commandOrCheck: "review", status: "passed", detail: "Checked", artifactRef: ref }],
+      attentionRequests: [], artifacts: [] },
+      terminal: { schema: "paperclip.prp.terminal.v1", runTerminalState: "succeeded", turnTerminalState: "completed", reportedWorkDisposition: "done" } });
+    await db.update(nativeRunFinalizations).set({ leaseOwner: null, leaseExpiresAt: null })
+      .where(and(eq(nativeRunFinalizations.runId, runId), eq(nativeRunFinalizations.leaseOwner, claim.leaseOwner)));
+    expect((await finalizeNativeRun({ db, runId, workspaceFinalizeStatus: "succeeded", projectRunStatus: true }))?.phase).toBe("committed");
+    const [after] = await db.select().from(issues).where(eq(issues.id, issueId));
+    expect(after.status).toBe("done");
+  });
 
   it.each(["unchanged", "new action", "new action without dependency"] as const)("settles the resumed agent's blocker against the decision at claim: %s", async edit => {
     const edited = edit !== "unchanged";
