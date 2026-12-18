@@ -34,7 +34,7 @@ describe("a person's message after a controller-only failure keeps the task's se
     // The state the comment route leaves: the person's comment moved the task blocked -> todo.
     await db.insert(issues).values({ id: issueId, companyId, title: "Deploy", status: "todo", assigneeAgentId: agentId });
     await db.insert(heartbeatRuns).values({ id: sourceRunId, companyId, agentId, nativeIssueId: issueId, runtimeMode: "native",
-      driverKind: "pi_rpc", nativeSessionId: sessionId, status: "failed", errorCode: input.errorCode, processPid: 999999999,
+      driverKind: "pi_rpc", nativeSessionId: sessionId, status: "failed", errorCode: input.errorCode, ...(input.error ? { error: input.error } : {}), processPid: 999999999,
       contextSnapshot: { issueId }, finishedAt: new Date("2026-09-11T10:00:00Z"),
       resultJson: {
         ...(input.fallbackRecord ? { predecessorRetirementFallback: { version: 1, providerWorkStarted: false,
@@ -106,6 +106,41 @@ describe("a person's message after a controller-only failure keeps the task's se
     expect(wake.contextSnapshot).not.toHaveProperty("forceFreshSession");
     expect(wake.sessionIdBefore).toBe(f.sessionId);
     await expectDeliveredOnce(f, wake);
+  }, 60_000);
+
+  // The live row (SMA-5321's stopped run): the run took the generic adapter_failed code; only its error text names the
+  // unproven retirement; its coordinator ended on native_continuation_requires_reconciliation; no fallback record, no
+  // provider-work event.
+  const LIVE_ERROR = "The previous run's session on this sandbox could not be retired (Boat command result_unconfirmed, evidence=unknown (possibly ran).)";
+
+  it("resumes the saved session for the live row: generic adapter_failed whose error text names the unproven retirement", async () => {
+    const f = await seed({ errorCode: "adapter_failed", error: LIVE_ERROR, coordinatorCode: "native_continuation_requires_reconciliation" });
+    const wake = await personMessageWake(f);
+    expect(wake.contextSnapshot).toMatchObject({ previousRunId: f.sourceRunId, explicitUserContinuation: { commentId: f.commentId } });
+    expect(wake.contextSnapshot).not.toHaveProperty("forceFreshSession");
+    expect(wake.sessionIdBefore).toBe(f.sessionId);
+    await expectDeliveredOnce(f, wake);
+  }, 60_000);
+
+  it("starts fresh for the live row when the run did start a provider turn", async () => {
+    const f = await seed({ errorCode: "adapter_failed", error: LIVE_ERROR, coordinatorCode: "native_continuation_requires_reconciliation", providerEvent: "turn.accepted" });
+    const wake = await personMessageWake(f);
+    expect(wake.contextSnapshot).toMatchObject({ forceFreshSession: true });
+    expect(wake.sessionIdBefore).toBeNull();
+  }, 60_000);
+
+  it("starts fresh for the live row after a person's Stop", async () => {
+    const f = await seed({ errorCode: "adapter_failed", error: LIVE_ERROR, coordinatorCode: "native_continuation_requires_reconciliation", personStop: true });
+    const wake = await personMessageWake(f);
+    expect(wake.contextSnapshot).toMatchObject({ forceFreshSession: true });
+    expect(wake.sessionIdBefore).toBeNull();
+  }, 60_000);
+
+  it("starts fresh for a generic adapter failure with another error text", async () => {
+    const f = await seed({ errorCode: "adapter_failed", error: "Sandbox provider rejected the request (quota)", coordinatorCode: "native_continuation_requires_reconciliation" });
+    const wake = await personMessageWake(f);
+    expect(wake.contextSnapshot).toMatchObject({ forceFreshSession: true });
+    expect(wake.sessionIdBefore).toBeNull();
   }, 60_000);
 
   it("starts fresh for a generic adapter failure that names no retirement", async () => {

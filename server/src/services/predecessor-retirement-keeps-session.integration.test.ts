@@ -44,6 +44,13 @@ describe("a run that failed because the previous Runner's retirement was unprove
     expect(await nativeSessionUntouchedByRun(db, run)).toBe(false);
   }, 30_000);
 
+  it("counts the live row: the generic adapter_failed code with the retirement's own error text", () => {
+    const error = "The previous run's session on this sandbox could not be retired (Boat command result_unconfirmed, evidence=unknown (possibly ran).)";
+    expect(failedOnlyOnControllerLease({ errorCode: "adapter_failed", error })).toBe(true);
+    expect(failedOnlyOnControllerLease({ errorCode: "adapter_failed", error: "Sandbox provider rejected the request (quota)" })).toBe(false);
+    expect(failedOnlyOnControllerLease({ errorCode: "adapter_failed", error: null })).toBe(false);
+  });
+
   it("still does not count an unrelated failure code as controller-only", async () => {
     const run = await failedRun("native_provider_failed", false);
     expect(failedOnlyOnControllerLease(run)).toBe(false);
