@@ -1,4 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
+import { failedOnUnprovenPredecessorRetirement } from "./native-runtime/unproven-predecessor-retirement.js";
+import { sandboxRunnerHoldersGone } from "./native-runtime/sandbox-runner-port-holders.js";
 import { createReadStream } from "node:fs";
 import { mkdtemp, readdir, rm } from "node:fs/promises";
 import os from "node:os";
@@ -186,6 +188,25 @@ function unreadable(reason: string): Quarantine {
   return { state: "unreadable", reason: /^[a-z][a-z0-9_]{0,47}$/.test(reason) ? reason : "operation_failed" };
 }
 
+/** Every Runner recorded on the source allocation is proven gone. A destroyed sandbox has none; anything that cannot be
+ * read or verified answers false. */
+async function earlierRunnersGone(db: Db, input: Source & { environmentRuntime: EnvironmentRuntimeService },
+  source: Extract<Awaited<ReturnType<typeof inspectFallback>>, { kind: "eligible" }>): Promise<boolean> {
+  const { reference } = source;
+  const [lease] = await db.select().from(environmentLeases).where(and(eq(environmentLeases.companyId, input.companyId),
+    eq(environmentLeases.id, reference.leaseId), eq(environmentLeases.heartbeatRunId, input.runId)));
+  if (!lease?.environmentId || lease.providerLeaseId !== reference.providerLeaseId) return false;
+  if (hasRemoteTerminationReceipt(lease) && object(lease.metadata?.remoteExecutionTermination).state === "destroyed") return true;
+  try {
+    const [environment] = await db.select().from(environments).where(eq(environments.id, lease.environmentId));
+    if (!environment) return false;
+    const target = await resolveEnvironmentExecutionTarget({ db, companyId: input.companyId, adapterType: "paperclip_runner",
+      environment, leaseId: lease.id, leaseMetadata: lease.metadata, lease: lease as EnvironmentLease, environmentRuntime: input.environmentRuntime });
+    if (target?.kind !== "remote" || target.transport !== "sandbox" || !target.runner) return false;
+    return await sandboxRunnerHoldersGone({ runner: target.runner, runtimeRoot: path.posix.join(reference.remoteCwd, ".paperclip-runtime", "paperclip-runner") });
+  } catch { return false; }
+}
+
 /** Reads the retained root without writing to the sandbox and attaches it to
  * the task as an unverified archive. Never applied, never a recovery receipt.
  * A root that cannot be read is recorded as such. Storage and database
@@ -314,6 +335,10 @@ export async function continueFromLastSavedWorkspace(input: Source & {
     eq(environmentLeases.id, initial.reference.leaseId), eq(environmentLeases.heartbeatRunId, input.runId)));
   if (sourceLease && !hasRemoteTerminationReceipt(sourceLease) && !hasRecoveredCleanupStopReceipt(sourceLease)
     && await sandboxHeldByAnotherLease(db, sourceLease)) return { kind: "ineligible", reason: "allocation_in_use" };
+  // A run that failed on an unproven predecessor retirement may have an earlier Runner still writing in this sandbox: it
+  // is neither read into an archive nor stopped, and its epoch is not abandoned, until no earlier Runner is left.
+  if (await failedOnUnprovenPredecessorRetirement(db, initial.run) && !await earlierRunnersGone(db, input, initial))
+    return { kind: "ineligible", reason: "predecessor_runner_unproven" };
   // Read before stopping: a stopped sandbox cannot be read without resuming it.
   const quarantine = await quarantineRetainedRoot(db, input, initial);
   const stop = await confirmSourceAllocationStopped(db, input, initial.reference.leaseId);
