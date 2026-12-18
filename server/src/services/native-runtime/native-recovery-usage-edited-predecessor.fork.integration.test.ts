@@ -87,7 +87,9 @@ describeEmbeddedPostgres("recovery usage of a predecessor whose instructions wer
     const identity = { runId: priorRunId, runnerInstanceId, environmentLeaseId: randomUUID(), normalizedSessionId: sessionId, turnId: "turn", itemId: "item" };
     const recovery = (allow: boolean | undefined, over: { execution?: typeof current; sourceIdentity?: Record<string, unknown> } = {}) =>
       createNativeRecoveryUsageDelivery({ db, execution: over.execution ?? current, sourceIdentity: over.sourceIdentity ?? identity,
-        matchesExecution: previous => matchesRemoteWarmExecution(previous, over.execution ?? current, undefined, undefined, allow) });
+        matchesExecution: previous => matchesRemoteWarmExecution(previous, over.execution ?? current, {
+          codeModeEnabled: false, allowPiInstructionChange: allow,
+        }) });
     return { priorRunId, runId, source, identity, recovery, report, done };
   }
   const charges = (runId: string) => db.select().from(costEvents).where(eq(costEvents.heartbeatRunId, runId));

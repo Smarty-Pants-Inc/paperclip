@@ -3,7 +3,7 @@
 // instructions. Both together must keep it too: the session reads the new skill lease and the new instructions at its next
 // turn. Anything else that differs (a skill added, an adapter setting changed) still resets it.
 import { createHash, randomUUID } from "node:crypto";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { eq } from "drizzle-orm";
@@ -17,6 +17,7 @@ import { matchesRemoteWarmExecution, piPackPredecessorMatches } from "../service
 import { readAgentInstructionsUpdateNotice } from "../services/heartbeat/runtime-selection.js";
 import { buildNativeExecutionInput } from "../services/native-runtime/native-execution-input.js";
 import { nativeRuntimeContextFixture } from "../services/native-runtime/runtime-context.test-fixture.js";
+import { removeNativeHarnessBackup } from "../services/native-runtime/native-harness-backup-cleanup.js";
 import { canonicalNativeRuntimeContextDigest } from "../vendor/paperclip-runner/index.js";
 import { createRemoteMcpToolFixture } from "./helpers/tool-gateway-service-harness.js";
 import { companySkillService } from "../services/company-skills.js";
@@ -56,7 +57,8 @@ describePostgres("a saved Pi task session, a skill version bump and an instructi
     await db?.$client.end({ timeout: 0 });
     await temporary?.cleanup();
     if (oldHome === undefined) delete process.env.PAPERCLIP_HOME; else process.env.PAPERCLIP_HOME = oldHome;
-    if (home) await rm(home, { recursive: true, force: true });
+    // The disposable fixture contains immutable skill bundles; make only its own directories writable for removal.
+    if (home) await removeNativeHarnessBackup(home);
   });
 
   const piConfig = { provider: "pi_rpc", model: "paperclip/gpt-6.1-sol" };
@@ -531,10 +533,17 @@ describePostgres("a saved Pi task session, a skill version bump and an instructi
     const previousOf = (pair: ReturnType<typeof nativePair>) =>
       (pair.source.runnerProfileJson as { nativeExecutionInput: Parameters<typeof matchesRemoteWarmExecution>[0] }).nativeExecutionInput;
     const warm = (pair: ReturnType<typeof nativePair>, notice: typeof omissions | undefined, instructions: boolean | undefined) =>
-      matchesRemoteWarmExecution(previousOf(pair), pair.current, undefined, notice, instructions);
+      matchesRemoteWarmExecution(previousOf(pair), pair.current, {
+        codeModeEnabled: false, allowPiConnectionNotice: notice, allowPiInstructionChange: instructions,
+      });
     const edit = nativePair({ connection: standingBlock, skill: "v1", instructions: "one" }, { connection: standingBlock, skill: "v1", instructions: "two" });
     expect(warm(edit, undefined, true)).toBe(true);
     expect(warm(edit, undefined, undefined)).toBe(false);
+    // An instructions edit cannot also replace the recorded tool contract.
+    expect(matchesRemoteWarmExecution(previousOf(edit), edit.current, {
+      codeModeEnabled: true, allowPiInstructionChange: true,
+      recordedPreviousToolContractFingerprint: nativeToolContractFingerprintForTarget("local", "pi_rpc"),
+    })).toBe(false);
     const skillEdit = nativePair({ connection: standingBlock, skill: "v1", instructions: "one" }, { connection: standingBlock, skill: "v2", instructions: "two" });
     expect(warm(skillEdit, undefined, true)).toBe(true);
     expect(warm(skillEdit, undefined, undefined)).toBe(false);
@@ -552,7 +561,9 @@ describePostgres("a saved Pi task session, a skill version bump and an instructi
     const modelPair = nativePair({ connection: standingBlock, skill: "v1", instructions: "one" }, { connection: standingBlock, skill: "v1", instructions: "two" });
     modelPair.current.provider = { kind: "pi_rpc", model: "fixture/other-model" } as typeof modelPair.current.provider;
     const predecessor = previousOf(modelPair);
-    expect(piPackPredecessorMatches(predecessor, modelPair.current, predecessor.binding.runId, undefined, undefined, true)).toBe(true);
-    expect(piPackPredecessorMatches(predecessor, modelPair.current, predecessor.binding.runId, undefined, undefined, undefined)).toBe(false);
+    expect(piPackPredecessorMatches(predecessor, modelPair.current, predecessor.binding.runId, undefined, undefined, false, true)).toBe(true);
+    // Enabling Code Mode alone must never confer the selection's instructions authorization.
+    expect(piPackPredecessorMatches(predecessor, modelPair.current, predecessor.binding.runId, undefined, undefined, true)).toBe(false);
+    expect(piPackPredecessorMatches(predecessor, modelPair.current, predecessor.binding.runId)).toBe(false);
   });
 });

@@ -5,12 +5,14 @@ import type { createDeliveryWorkCoordinator } from "./delivery-work-coordinator.
 import { registerIdleLocalWorkProbe } from "./idle-local-work.js";
 import { getRunLogStore } from "./run-log-store.js";
 import { createConnectionContentDeletion } from "./tool-access/connections/content-deletion.js";
+import { connectionContentDeletionDisabled } from "./tool-access/connections/content-deletion-policy.js";
 
 export function registerToolConnectionContentDeletionWork(
   db: Db,
   coordinator: ReturnType<typeof createDeliveryWorkCoordinator>,
   canRun: () => boolean,
 ) {
+  if (connectionContentDeletionDisabled()) return null;
   const deletions = createConnectionContentDeletion(db, { runLogStore: getRunLogStore });
   let deadline: number | null | undefined;
   const unregister = registerIdleLocalWorkProbe(() => {

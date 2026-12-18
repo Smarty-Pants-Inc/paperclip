@@ -1,5 +1,6 @@
 import { markServerEnvironment, setRemoteCommandEnvironmentReporter } from "@paperclipai/adapter-utils/remote-command-environment";
 import { installManagedSandboxFloor } from "./services/managed-sandbox-host-floor.js";
+import { finishServerReplacements } from "@paperclipai/adapter-utils/server-git-replace";
 import { tailscaleNetworks } from "./services/connectors/tailscale/network.js";
 import { agentSetupProgressService } from "./services/agent-setup-progress.js";
 import type { IdleDeadlineOwners } from "./services/idle-deadline-types.js";
@@ -1075,6 +1076,7 @@ async function startServerWithDatabaseTeardown(
   // provider-limit Retry workers read it.
   const budgetResumeDelivery: BudgetResumeDelivery = {};
   await installManagedSandboxFloor(db as any);
+  await finishServerReplacements().catch((err) => { logger.warn({ err }, "could not complete the replacement of a Git repository"); });
   const app = await createApp(db as any, {
     idleDeadlineOwners,
     budgetResumeDelivery,
@@ -1599,8 +1601,10 @@ async function startServerWithDatabaseTeardown(
   server.on("close", providerTraceRetentionWork.stop);
   const toolConnectionContentDeletionWork = registerToolConnectionContentDeletionWork(db, deliveryWork,
     () => !heartbeatSchedulerStopped && !isWarmStandby());
-  trackHeartbeatSchedulerWork(toolConnectionContentDeletionWork.ready);
-  server.on("close", toolConnectionContentDeletionWork.stop);
+  if (toolConnectionContentDeletionWork) {
+    trackHeartbeatSchedulerWork(toolConnectionContentDeletionWork.ready);
+    server.on("close", toolConnectionContentDeletionWork.stop);
+  }
   const googlePendingRevocationWork = registerGooglePendingRevocationWork(db, deliveryWork,
     () => !heartbeatSchedulerStopped && !isWarmStandby());
   trackHeartbeatSchedulerWork(googlePendingRevocationWork.ready);
@@ -2520,7 +2524,9 @@ async function startServerWithDatabaseTeardown(
       await runEvidenceMigrationWork?.stop();
     });
     await preDrain.stops.run("provider_trace_retention_stop", () => providerTraceRetentionWork.stop());
-    await preDrain.stops.run("tool_connection_content_deletion_stop", () => toolConnectionContentDeletionWork.stop());
+    if (toolConnectionContentDeletionWork) {
+      await preDrain.stops.run("tool_connection_content_deletion_stop", toolConnectionContentDeletionWork.stop);
+    }
     await preDrain.stops.run("google_pending_revocation_stop", () => googlePendingRevocationWork.stop());
     await preDrain.stops.run("google_technical_information_stop", () => googleTechnicalInformationWork.stop());
     await preDrain.stops.run("skill_version_retention_dispose", async () => {

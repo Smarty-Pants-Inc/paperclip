@@ -103,7 +103,7 @@ describeEmbeddedPostgres("warm recovery of a predecessor whose instructions were
       sandboxLeaseAcquisition: { outcome: "resumed", providerLeaseId } } as never;
     const inspect = (allowPiInstructionChange: boolean | undefined) => inspectRemoteWarmSessionRecovery({
       db, identity, target, execution: current,
-      matchesExecution: previous => matchesRemoteWarmExecution(previous, current, undefined, undefined, allowPiInstructionChange),
+      matchesExecution: previous => matchesRemoteWarmExecution(previous, current, { codeModeEnabled: false, allowPiInstructionChange }),
       canReuseProcess: previous => "runtimeContext" in previous && previous.runtimeContext.aggregateDigest === current.runtimeContext.aggregateDigest,
       readControlState: () => ({ identity, commands: [], committedEvents: [{ eventType: "run.terminal", envelope: identity }] }),
       loadCheckpoint: () => ({ identity: { runId: priorRunId, companyId, issueId, agentId: options.predecessorAgent ?? agentId, sessionId },
