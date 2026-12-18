@@ -6,6 +6,8 @@ import { agents, companies, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, environ
 import { JsonRpcCallError } from "@paperclipai/plugin-sdk";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { environmentRuntimeService } from "../services/environment-runtime.js";
+import { resolveEnvironmentExecutionTarget } from "../services/environment-execution-target.js";
+import { readRemoteRunnerState } from "../services/native-runtime/native-session-executor.js";
 import { environmentService } from "../services/environments.js";
 import { assertPiCommandOwner, checkPiCustody, pendingPiEpoch, reservePiResume, waitForPiCustody } from "../services/pi-custody-debts.js";
 import { sweepPiCustody } from "../services/pi-custody-worker.js";
@@ -44,7 +46,7 @@ describe.skipIf(!support.supported)("Pi custody across real lease acquisition", 
     await db.insert(heartbeatRuns).values([runId, successor].map(id => ({ id, companyId, issueId, agentId, status: "running",
       runtimeMode: "native", driverKind: "pi_rpc", nativeSessionId: randomUUID() })));
     const environment = (await environmentService(db).getById(environmentId))!;
-    const calls: string[] = [], resume: unknown[] = [];
+    const calls: string[] = [], resume: unknown[] = [], reads: string[] = [];
     const debt = async () => (await db.select().from(piCustodyDebts).where(and(eq(piCustodyDebts.companyId, companyId),
       eq(piCustodyDebts.providerLeaseId, box))))[0];
     const loaded = pluginIdleManifestGeneration(declaration(scenario !== "old worker" && scenario !== "old declaration") as never);
@@ -53,8 +55,12 @@ describe.skipIf(!support.supported)("Pi custody across real lease acquisition", 
     const runtime = environmentRuntimeService(db, { pluginWorkerManager: {
       isRunning: () => true, getWorker: () => ({ supportedMethods: ["environmentResumeLease", "environmentReleaseLease", "environmentStopLease", "environmentDestroyLease"] }),
       loadedManifestGeneration: () => loaded,
-      call: async (_id: string, method: string, params: { requireLive?: boolean }) => {
+      call: async (_id: string, method: string, params: { requireLive?: boolean; lease?: { metadata?: { reusableLeasePredecessor?: { successorRunId: string } } } }) => {
         calls.push(method);
+        if (method === "environmentExecute") {
+          reads.push(params.lease?.metadata?.reusableLeasePredecessor?.successorRunId ?? runId);
+          return { stdout: Buffer.from('{"lifecycle":"suspended"}').toString("base64"), stderr: "", exitCode: 0, timedOut: false };
+        }
         if (method === "environmentAcquireLease") return { providerLeaseId: box, metadata: { remoteCwd: "/home/user/paperclip-workspace" } };
         if (method !== "environmentResumeLease") throw new Error(`unexpected method ${method}`);
         resume.push({ requireLive: params.requireLive, held: (await debt())?.status });
@@ -90,8 +96,40 @@ describe.skipIf(!support.supported)("Pi custody across real lease acquisition", 
     if (replacement) await db.update(environmentLeases).set({ metadata: { ...lease.metadata,
       replaceBeforeReuse: { schema: "paperclip.replace-before-reuse.v1", runId, predecessorRunId: runId, recordedAt: new Date().toISOString() } } })
       .where(eq(environmentLeases.id, lease.id));
-    return { calls, resume, debt, next: () => acquire(successor), lease, successor, box, companyId };
+    return { calls, resume, reads, runtime, environment, acquire, agentId, issueId, runId, debt,
+      next: () => acquire(successor), lease, successor, box, companyId };
   }
+
+  it.each(["pi_rpc", "codex_app_server"])("never-OK: only the retained Runner reader can follow two verified warm handoffs (%s)", async driverKind => {
+    const f = await retained("running"), { companyId, agentId, issueId, environment, lease } = f;
+    const nativeSessionId = randomUUID(), runnerInstanceId = randomUUID(), third = randomUUID();
+    await db.update(heartbeatRuns).set({ nativeSessionId, runnerInstanceId, driverKind, nativeIssueId: issueId,
+      runnerProfileJson: { nativeExecutionInput: { provider: { kind: driverKind === "pi_rpc" ? "pi_rpc" : "codex" } } } })
+      .where(eq(heartbeatRuns.companyId, companyId));
+    const target = await resolveEnvironmentExecutionTarget({ db, companyId, adapterType: "paperclip_runner", environment,
+      lease, leaseMetadata: lease.metadata, leaseId: lease.id, environmentRuntime: f.runtime });
+    if (target?.kind !== "remote" || target.transport !== "sandbox" || !target.runner) throw new Error("expected sandbox runner");
+    const read = { runner: target.runner, stateDirectory: "/home/user/paperclip-workspace/state", retainedOwner: { leaseId: lease.id, runnerInstanceId } };
+    await expect(readRemoteRunnerState(read)).resolves.toMatchObject({ lifecycle: "suspended" });
+    const second = await f.next();
+    await expect(readRemoteRunnerState(read)).resolves.toMatchObject({ lifecycle: "suspended" });
+    await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, f.successor));
+    await environmentService(db).releaseLease(second.lease.id, "retained", { cleanupStatus: "success" });
+    await db.insert(heartbeatRuns).values({ id: third, companyId, agentId, issueId, nativeIssueId: issueId, status: "running",
+      runtimeMode: "native", driverKind, nativeSessionId, runnerInstanceId });
+    const current = await f.acquire(third);
+    await environmentService(db).releaseLease(current.lease.id, "retained", { cleanupStatus: "success" });
+    await expect(readRemoteRunnerState(read)).resolves.toMatchObject({ lifecycle: "suspended" });
+    // Even a verbatim copy of a lifecycle command is an ordinary stale call without the trusted reader.
+    await expect(target.runner.execute({ command: "sh", args: ["-c", "test -f '/home/user/paperclip-workspace/state/runner-state.json' && base64 < '/home/user/paperclip-workspace/state/runner-state.json'"], bypassSession: true })).rejects.toMatchObject({ status: 409 });
+    await expect(target.runner.execute({ command: "sh", args: ["-c", "echo stale"] })).rejects.toMatchObject({ status: 409 });
+    await db.update(heartbeatRuns).set({ nativeSessionId: randomUUID() }).where(eq(heartbeatRuns.id, third));
+    await expect(readRemoteRunnerState(read)).rejects.toMatchObject({ status: 409 });
+    await db.update(heartbeatRuns).set({ nativeSessionId }).where(eq(heartbeatRuns.id, third));
+    await db.insert(piCustodyDebts).values({ companyId, provider: "boat", providerLeaseId: f.box, leaseId: current.lease.id });
+    await expect(readRemoteRunnerState(read)).rejects.toMatchObject({ status: 409 });
+    expect(f.reads).toEqual([f.runId, f.successor, third]);
+  });
 
   it("never-OK: a stale command cannot fence the new owner after a successful live handoff", async () => {
     const f = await retained("running"), current = await f.next();
