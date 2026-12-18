@@ -8,6 +8,8 @@ import { documentAnnotationService } from "../document-annotations.js";
 import { documentService } from "../documents.js";
 import { issueService } from "../issues.js";
 import { buildPlanReviewContext } from "../plan-review-context.js";
+import { createRunSecretRedactionRegistry } from "../run-secret-redaction.js";
+import { REDACTED_EVENT_VALUE } from "../../redaction.js";
 import { buildNativeModelEnvelope } from "../../vendor/paperclip-runner/index.js";
 import { buildPaperclipWakePayload, createHeartbeatRunPreparation } from "../heartbeat/run-preparation.js";
 import { prepareHeartbeatTaskContext } from "../heartbeat/task-context.js";
@@ -442,8 +444,8 @@ describe("the opening of a kept native session's next turn", () => {
     expect(input.continuationPrompt, "the compact continuation").toEqual(expect.any(String));
   }, 60_000);
 
-  // Two comment wakes on one native session. The planning snapshot is read after the brief, as in runtime selection.
-  async function planSession(workMode: "standard" | "planning" = "standard") {
+  // Comment and monitor wakes on one native session. Pin planning input after the brief, as in runtime selection.
+  async function keptTaskSession(workMode: "standard" | "planning" = "standard") {
     const issue = await task(workMode);
     const sessionId = randomUUID(), providerSessionId = randomUUID();
     const preparation = createHeartbeatRunPreparation(db);
@@ -461,10 +463,12 @@ describe("the opening of a kept native session's next turn", () => {
       }, actor);
     };
     let lastRunId: string | null = null;
-    async function turn(body: string, beforePin?: () => Promise<unknown>) {
-      const [comment] = await db.insert(issueComments).values({ companyId, issueId: issue.id, authorType: "user", authorUserId: owner, body }).returning();
+    async function turn(body?: string, beforePin?: () => Promise<unknown>) {
+      const [comment] = body ? await db.insert(issueComments).values({ companyId, issueId: issue.id, authorType: "user", authorUserId: owner, body }).returning() : [];
       const id = randomUUID();
-      const context: Record<string, unknown> = { issueId: issue.id, wakeReason: "issue_commented", wakeCommentIds: [comment!.id] };
+      const context: Record<string, unknown> = comment
+        ? { issueId: issue.id, wakeReason: "issue_commented", wakeCommentIds: [comment.id] }
+        : { issueId: issue.id, wakeReason: "issue_monitor_due", source: "issue.monitor" };
       const [run] = await db.insert(heartbeatRuns).values({ id, companyId, agentId, status: "running", runtimeMode: "native",
         nativeIssueId: issue.id, issueId: issue.id, nativeSessionId: sessionId, invocationSource: "automation", contextSnapshot: context }).returning();
       const issueContext = await preparation.getIssueExecutionContext(companyId, issue.id);
@@ -485,7 +489,7 @@ describe("the opening of a kept native session's next turn", () => {
       const markdown = plan?.body ?? "";
       const receipt: Record<string, Record<string, string>> = {};
       const input = buildNativeExecutionInput({ companyId, runId: id, agentId, issue, normalizedSessionId: sessionId,
-        taskPrompt: String(context.paperclipTaskMarkdownAssignment), wakePayload: wake, resumedSession: !!lastRunId, previousTurn,
+        taskPrompt: String(context.paperclipTaskMarkdownAssignment), wakePayload: context.paperclipWake, resumedSession: !!lastRunId, previousTurn,
         onDeliveredContinuationMessages: (_prompt, delivered, bootstrap) => {
           receipt.nativeDeliveredContinuationMessages = delivered;
           receipt.nativeBootstrapDeliveredContinuationMessages = bootstrap;
@@ -507,15 +511,65 @@ describe("the opening of a kept native session's next turn", () => {
         { companyId, agentId, runId: id, seq: 2, eventType: "turn.accepted" },
       ]);
       lastRunId = id;
-      return { input, wake, previousTurn };
+      return { input, wake, previousTurn, digest, context };
     }
-    return { turn, writePlan, openThread,
+    return { issue, turn, writePlan, openThread,
       addNotes: () => docs.upsertIssueDocument({ issueId: issue.id, key: "notes", format: "markdown", body: "The east span is closed." }),
       resolve: (id: string) => annotations.updateThread(issue.id, "plan", id, { status: "resolved" }, actor) };
   }
 
+  it("updates and clears other live tasks on compact turns without repeating a long assignment", async () => {
+    const session = await keptTaskSession();
+    const other = await task();
+    const hold = async () => {
+      const id = randomUUID();
+      await db.insert(heartbeatRuns).values({ id, companyId, agentId, issueId: other.id, nativeIssueId: other.id,
+        status: "running", runtimeMode: "native", invocationSource: "automation" });
+      await db.update(issues).set({ executionRunId: id }).where(eq(issues.id, other.id));
+      return id;
+    };
+    await db.insert(issueComments).values(Array.from({ length: 80 }, (_, i) => ({ companyId, issueId: session.issue.id,
+      authorType: "user" as const, authorUserId: owner, body: `Earlier post ${i}: ${"x".repeat(320)}` })));
+    const opening = await session.turn();
+    expect(opening.input.task.prompt).toContain("Earlier post 0:");
+    const first = await hold();
+    const busy = await session.turn();
+    expect(busy.input.task.prompt).toContain(first); // Full bootstrap remains available on a refused resume.
+    expect(busy.context.paperclipPromptSectionsBeyondTask).toContain("tasksHeldByOtherRuns");
+    expect(busy.input.continuationPrompt, "a new sibling run must not invalidate the brief").toEqual(expect.any(String));
+    expect(JSON.parse(busy.input.continuationPrompt!).tasksHeldByOtherRuns.advisory).toContain(first);
+    expect(busy.digest).toBe(opening.digest);
+
+    // Replace just the holder. Its task identifier is a synthetic registered value: the compact advisory must be masked too.
+    await createRunSecretRedactionRegistry(db).register(companyId, busy.input.binding.runId, other.id);
+    const second = await hold();
+    const changed = await session.turn(`Short request ${"z".repeat(5_000)} END_OF_REQUEST`);
+    expect(changed.wake?.fallbackFetchNeeded).toBe(true);
+    expect(changed.digest).toBe(opening.digest);
+    const envelope = buildNativeModelEnvelope(changed.input, { resumedSession: true });
+    if (!("events" in envelope)) throw new Error("Expected a compact turn after the other run changed");
+    const events = JSON.parse(envelope.events);
+    expect(events.messages).toMatchObject([{ body: expect.stringContaining("END_OF_REQUEST") }]);
+    expect(events.tasksHeldByOtherRuns.advisory).toContain(second);
+    expect(events.tasksHeldByOtherRuns.advisory).toContain(REDACTED_EVENT_VALUE);
+    expect(envelope.events).not.toContain(other.id);
+    expect(envelope.events).not.toContain(first);
+    expect(envelope.events).not.toContain("Earlier post 0:");
+
+    await db.update(issues).set({ executionRunId: null }).where(eq(issues.id, other.id));
+    const cleared = await session.turn();
+    expect(cleared.digest).toBe(opening.digest);
+    expect(JSON.parse(cleared.input.continuationPrompt!).tasksHeldByOtherRuns).toEqual({ state: "cleared" });
+    expect(cleared.input.continuationPrompt).not.toContain(second);
+
+    await session.writePlan("Revised assignment: do not publish.");
+    const edited = await session.turn();
+    expect(edited.input.continuationPrompt ?? null).toBeNull();
+    expect(edited.input.task.prompt).toContain("Revised assignment: do not publish.");
+  }, 60_000);
+
   it("keeps a comment compact with an unchanged Plan and another document without feedback", async () => {
-    const session = await planSession();
+    const session = await keptTaskSession();
     await session.writePlan();
     await session.addNotes();
     await session.turn("Read the Plan.");
@@ -526,7 +580,7 @@ describe("the opening of a kept native session's next turn", () => {
   }, 60_000);
 
   it("keeps the full framing when a person edits the Plan between comment wakes", async () => {
-    const session = await planSession();
+    const session = await keptTaskSession();
     const { document } = await session.writePlan();
     await session.turn("Read the Plan.");
     await session.writePlan("Draft only, do not publish.", document.latestRevisionId);
@@ -536,7 +590,7 @@ describe("the opening of a kept native session's next turn", () => {
   }, 60_000);
 
   it("shows an open Plan thread in full, then reports zero after resolution without a revision", async () => {
-    const session = await planSession();
+    const session = await keptTaskSession();
     const thread = await session.openThread();
     await session.turn("Read the Plan.");
     const open = await session.turn("Review my annotation.");
@@ -552,7 +606,7 @@ describe("the opening of a kept native session's next turn", () => {
   }, 60_000);
 
   it.each([false, true])("shows a Plan pinned after brief preparation on a planning turn (existing Plan: %s)", async existing => {
-    const session = await planSession("planning");
+    const session = await keptTaskSession("planning");
     const prior = existing ? (await session.writePlan()).document : null;
     await session.turn("Prepare the proposal.");
     const markdown = "Draft only, do not publish.";
