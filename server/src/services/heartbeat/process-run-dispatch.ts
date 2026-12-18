@@ -2,6 +2,8 @@ import { and, count, eq, isNotNull, isNull, ne, or, sql } from "drizzle-orm";
 import { agentTaskSessions, controllerInstances, heartbeatRuns, nativeRunFinalizations, type Db } from "@paperclipai/db";
 import { PAPERCLIP_RUNNER_IDLE_TIMEOUT_MAX_MS } from "@paperclipai/adapter-utils";
 import { publishDatabaseWorkSettled } from "@paperclipai/db/work-signals";
+import { isUuidLike } from "@paperclipai/shared";
+import { readWorkspaceBusyWait } from "../../modules/run-dispatch/index.js";
 import { currentControllerBootId } from "../controller-process-identity.js";
 import { crossProcessWorkEnabled } from "../cross-process-work.js";
 import { processMayOwnRuns } from "../server-process-role.js";
@@ -109,18 +111,29 @@ function createProcessRunDispatch(db: Db) {
         shouldResetTaskSessionForWake(run.contextSnapshot)) return false;
       const taskKey = deriveTaskKey(run.contextSnapshot, null);
       if (!taskKey) return false;
+      // A parked retry can take the issue lock before the holder publishes, leaving lastRunId one turn
+      // behind. Prefer the overlapping holder for placement only, never for choosing a session to resume.
+      const holder = readWorkspaceBusyWait(run.scheduledRetryReason, run.contextSnapshot)?.holderRunId.trim();
+      const priorId = holder && isUuidLike(holder) && run.issueId === taskKey
+        ? sql<string>`coalesce((select h.id from heartbeat_runs h
+            where h.id = ${holder} and h.company_id = ${run.companyId} and h.agent_id = ${run.agentId}
+              and h.native_issue_id = ${run.issueId} and h.runtime_mode = 'native'
+              and h.native_session_id::text = ${agentTaskSessions.sessionParamsJson}->>'sessionId'
+              and h.finished_at >= ${run.createdAt.toISOString()}::timestamptz), ${agentTaskSessions.lastRunId})`
+        : agentTaskSessions.lastRunId;
       const [prior] = await db.select({ finishedAt: heartbeatRuns.finishedAt, owner: controllerInstances.bootId,
         dispatchUntil: controllerInstances.dispatchLeaseExpiresAt,
         idleMs: sql<unknown>`${heartbeatRuns.runnerProfileJson} #> '{nativeExecutionInput,session,lifecyclePolicy,idleTimeoutMs}'` })
         .from(agentTaskSessions)
-        .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.id, agentTaskSessions.lastRunId),
+        .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.id, priorId),
           eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.agentId, run.agentId)))
         .innerJoin(nativeRunFinalizations, and(eq(nativeRunFinalizations.runId, heartbeatRuns.id),
           eq(nativeRunFinalizations.companyId, run.companyId)))
         .innerJoin(controllerInstances, eq(controllerInstances.bootId, nativeRunFinalizations.controllerBootId))
         .where(and(eq(agentTaskSessions.companyId, run.companyId), eq(agentTaskSessions.agentId, run.agentId),
           eq(agentTaskSessions.adapterType, adapterType), eq(agentTaskSessions.taskKey, taskKey),
-          ne(heartbeatRuns.id, run.id), eq(heartbeatRuns.runtimeMode, "native"), isNotNull(heartbeatRuns.finishedAt),
+          ne(agentTaskSessions.lastRunId, run.id), ne(heartbeatRuns.id, run.id),
+          eq(heartbeatRuns.runtimeMode, "native"), isNotNull(heartbeatRuns.finishedAt),
           sql`${heartbeatRuns.nativeSessionId}::text = ${agentTaskSessions.sessionParamsJson}->>'sessionId'`,
           sql`${heartbeatRuns.runnerProfileJson} #>> '{nativeExecutionInput,session,lifecyclePolicy,mode}' = 'warm'`,
           sql`${nativeRunFinalizations.failureDetail} #>> '{warmSessionClosed,controllerBootId}' is distinct from ${controllerInstances.bootId}`,
