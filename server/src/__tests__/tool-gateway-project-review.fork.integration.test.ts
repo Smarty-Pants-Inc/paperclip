@@ -126,6 +126,10 @@ describeEmbeddedPostgres("connector access after a project move", () => {
     expect(await db.select().from(toolActionRequests).where(eq(toolActionRequests.companyId, companyId))).toHaveLength(0);
     await setEnabled(true);
     expect((await tools())[0]?.description).toContain("Requires human approval");
+    // A rule scoped to both the connection and the legacy name is visible only to the second decision.
+    await db.insert(toolPolicies).values({ companyId, name: "Block this connector action", policyType: "block",
+      selectors: { connectionId: connection.id, toolName } });
+    expect(await tools()).toHaveLength(0);
   });
 });
 
