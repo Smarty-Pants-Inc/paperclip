@@ -13,6 +13,7 @@ import { readRemoteRunnerState } from "../services/native-runtime/native-session
 import { environmentService } from "../services/environments.js";
 import { assertPiCommandOwner, checkPiCustody, pendingPiEpoch, reservePiResume, waitForPiCustody, waivePiCustody } from "../services/pi-custody-debts.js";
 import { sweepPiCustody } from "../services/pi-custody-worker.js";
+import { stopWarmSandboxesPastWindow } from "../services/warm-sandbox-expiry.js";
 import { pluginIdleManifestGeneration } from "../services/plugin-idle-catalog.js";
 import type { PluginWorkerManager } from "../services/plugin-worker-manager.js";
 
@@ -73,8 +74,8 @@ describe.skipIf(!support.supported)("Pi custody across real lease acquisition", 
         if (method === "environmentStopLease") {
           stoppedBoxes.push(params.providerLeaseId!);
           stopDebts.push((await debt())?.epoch);
-          if (scenario === "stop refused") throw new Error("Boat refused the stop");
-          return { providerLeaseId: box, state: "stopped", stopOperationId: `stop_${runId}`, dispatchedAt: new Date().toISOString() };
+          if (scenario === "stop refused" && params.providerLeaseId === box) throw new Error("Boat refused the stop");
+          return { providerLeaseId: params.providerLeaseId, state: "stopped", stopOperationId: `stop_${params.providerLeaseId}`, dispatchedAt: new Date().toISOString() };
         }
         if (method === "environmentDestroyLease") return { providerLeaseId: box, state: "destroyed" };
         if (method !== "environmentResumeLease") throw new Error(`unexpected method ${method}`);
@@ -156,7 +157,39 @@ describe.skipIf(!support.supported)("Pi custody across real lease acquisition", 
     expect(f.calls.filter(c => c === "environmentDestroyLease")).toHaveLength(scenario === "done" ? 1 : 0);
   });
 
-  it.each(["first read", "independent successor"])("never-OK: inherited stop fences only its own box (%s)", async scenario => {
+  it.each(["terminal", "reopened", "handed off"])("never-OK: a warm reservation is not a handoff until committed (%s)", async scenario => {
+    const f = await retained("running"), { companyId, issueId, lease, runId, box } = f;
+    const reservation = await reservePiResume(db, lease);
+    expect(reservation?.requireLive).toBe(true);
+    await db.update(issues).set({ status: "done" }).where(eq(issues.id, issueId));
+    await f.runtime.destroyReusableSandboxLeases({ companyId, issueId, failureReason: "issue_done" });
+    expect((await f.debt())?.evidence.terminalDestroy).toMatchObject({ issueId, runId });
+    await db.update(piCustodyDebts).set({ dueAt: new Date() }).where(eq(piCustodyDebts.epoch, reservation!.epoch));
+    await sweepPiCustody(db, async () => ({ state: "active", providerLeaseId: box }));
+    expect((await f.debt())?.evidence.consumed).toBe(true);
+    let current = lease;
+    if (scenario === "handed off") current = (await f.next()).lease;
+    await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, f.successor));
+    if (scenario === "handed off") await environmentService(db).releaseLease(current.id, "retained", { cleanupStatus: "success" });
+    if (scenario === "reopened") await db.update(issues).set({ status: "in_progress" }).where(eq(issues.id, issueId));
+    await db.update(environmentLeases).set({ lastUsedAt: new Date(Date.now() - 48 * 3600_000) }).where(eq(environmentLeases.id, current.id));
+    await stopWarmSandboxesPastWindow(db);
+    const recover = async () => {
+      await runOwnershipReconciliationPass(db, { state: createOwnershipReportState(), record: true });
+      await heartbeatService(db, { environmentRuntime: f.runtime }).sweepPendingCleanupLeases({ backoffMs: 0 });
+    };
+    await recover();
+    const [fresh] = await db.select().from(piCustodyDebts).where(and(eq(piCustodyDebts.companyId, companyId), eq(piCustodyDebts.status, "open")));
+    expect(fresh?.leaseId).toBe(current.id);
+    expect(fresh!.epoch).not.toBe(reservation!.epoch);
+    expect(f.stoppedBoxes).toEqual([box]);
+    expect(f.calls).not.toContain("environmentDestroyLease");
+    await db.update(piCustodyDebts).set({ status: "covered", dueAt: null }).where(eq(piCustodyDebts.epoch, fresh!.epoch));
+    await recover(); await recover();
+    expect(f.calls.filter(c => c === "environmentDestroyLease")).toHaveLength(scenario === "terminal" ? 1 : 0);
+  });
+
+  it.each(["first read", "independent successor", "released successor", "uncleared successor"])("never-OK: inherited stop fences only its own box (%s)", async scenario => {
     const f = await retained("stop refused"), { companyId, issueId, agentId, runId, box, environment, lease } = f;
     // A pre-upgrade row has a stop-only intent but no debt. Do not manufacture this state by deleting custody.
     const requestId = randomUUID();
@@ -183,14 +216,28 @@ describe.skipIf(!support.supported)("Pi custody across real lease acquisition", 
     await assertPiCommandOwner(db, live);
     expect(await f.next()).toMatchObject({ lease: { id: live.id, providerLeaseId: other, heartbeatRunId: f.successor } });
     await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, f.successor));
-    await environmentService(db).releaseLease(live.id, "retained", { cleanupStatus: "success" });
+    const released = scenario !== "independent successor";
+    if (released) {
+      await f.runtime.releaseRunLeases(f.successor, "released", undefined, "stop_and_retain");
+      expect((await environmentService(db).getLeaseById(live.id))?.status).toBe("released");
+      if (scenario === "released successor") await db.update(piCustodyDebts).set({ status: "covered", dueAt: null })
+        .where(and(eq(piCustodyDebts.leaseId, live.id), eq(piCustodyDebts.status, "open")));
+    } else await environmentService(db).releaseLease(live.id, "retained", { cleanupStatus: "success" });
     const followup = randomUUID();
     await db.insert(heartbeatRuns).values({ id: followup, companyId, issueId, agentId, status: "running", runtimeMode: "native",
       driverKind: "pi_rpc", nativeSessionId: randomUUID() });
-    expect(await f.acquire(followup)).toMatchObject({ lease: { providerLeaseId: other, heartbeatRunId: followup } });
+    if (scenario === "uncleared successor") {
+      const [own] = await db.select().from(piCustodyDebts).where(and(eq(piCustodyDebts.leaseId, live.id), eq(piCustodyDebts.status, "open")));
+      expect(await f.acquire(followup).catch(pendingPiEpoch)).toBe(own!.epoch);
+      expect(f.resume).toHaveLength(1);
+    } else {
+      expect(await f.acquire(followup)).toMatchObject({ lease: { providerLeaseId: other, heartbeatRunId: followup } });
+      expect(f.resume.at(-1)).toMatchObject({ requireLive: released ? undefined : true });
+    }
     expect(f.calls.filter(c => c === "environmentAcquireLease")).toHaveLength(1);
     expect(f.calls).not.toContain("environmentDestroyLease");
-    expect(f.stoppedBoxes).not.toContain(other);
+    expect(f.stoppedBoxes).toEqual(released ? [box, other] : [box]);
+    expect((await f.debt())?.status).toBe("open");
   });
 
   it.each(["stop refused", "stop succeeded"])("never-OK: a direct %s has a committed custody fence before the provider sees it", async scenario => {
@@ -201,7 +248,7 @@ describe.skipIf(!support.supported)("Pi custody across real lease acquisition", 
     expect({ stopDebts: f.stopDebts, status: debt?.status, epoch: outcome, acquisitions: f.calls.filter(c => c === "environmentAcquireLease").length })
       .toEqual({ stopDebts: [expect.any(String)], status: "open", epoch: f.stopDebts[0], acquisitions: 1 });
     expect(f.stopDebts[0]).toBe(debt!.epoch);
-    expect(debt!.evidence.stopOperationId).toBe(scenario === "stop refused" ? undefined : `stop_${f.runId}`);
+    expect(debt!.evidence.stopOperationId).toBe(scenario === "stop refused" ? undefined : `stop_${f.box}`);
     expect(f.calls).not.toContain("environmentDestroyLease");
   });
 
