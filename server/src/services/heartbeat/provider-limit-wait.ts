@@ -4,7 +4,9 @@ import type { Db } from "@paperclipai/db";
 import { agents, heartbeatRuns } from "@paperclipai/db";
 import { logger } from "../../middleware/logger.js";
 import { AI_CONNECTION_POOL_WAIT_RETRY_REASON, PROVIDER_LIMIT_WAIT_RETRY_REASON } from "../../modules/run-dispatch/index.js";
-import { aiRuntimeConnectionBindingSchema } from "@paperclipai/shared";
+import { aiRuntimeConnectionBindingSchema, isAntigravityAgent, readProviderFailure, type AiConnectionUsage } from "@paperclipai/shared";
+import { parseProviderQuotaClockReset } from "../provider-quota-reset.js";
+import { PROVIDER_LIMIT_DEFAULT_COOLDOWN_MS } from "../system-recovery-state.js";
 import {
   agentHasProviderLimitEvidence, agentProviderLimitCooldown, runProviderLimitCredential, runProviderQuotaScope, type ProviderLimitCredential,
 } from "../native-runtime/native-startup-retry.js";
@@ -52,6 +54,31 @@ export interface ProviderLimitWaitDependencies {
 /** How an SSH environment signs the harness in; null when no SSH environment applies. */
 export type SshAuthentication = "host" | "managed" | null;
 
+/** Disabled windows and missing counters are not proof of exhaustion. A separate
+ * third-party model bucket says nothing about this Gemini task. */
+export function geminiQuotaWait(usage: AiConnectionUsage, now: Date) {
+  if (usage.status !== "ok" || usage.source !== "agy_usage" || usage.provider !== "google" || usage.method !== "subscription") return null;
+  const empty = usage.limits.filter(limit => ["gemini-5h", "gemini-weekly"].includes(limit.id) && limit.limitReached === true
+    && (!limit.resetsAt || Date.parse(limit.resetsAt) > now.getTime()));
+  if (!empty.length) return null;
+  const reset = empty.every(limit => limit.resetsAt) ? Math.max(...empty.map(limit => Date.parse(limit.resetsAt!))) : null;
+  return { category: "quota_exhausted", grantId: usage.grantId, sourceRunId: null, resetReported: reset !== null,
+    resetAt: new Date(reset ?? now.getTime() + PROVIDER_LIMIT_DEFAULT_COOLDOWN_MS) };
+}
+
+async function probeGeminiQuota(db: Db, agent: Agent, run: HeartbeatRun) {
+  const parsed = aiRuntimeConnectionBindingSchema.safeParse(agent.runtimeConfig?.aiConnection);
+  if (!parsed.success || parsed.data.mode === "router" || parsed.data.provider !== "google" || !run.responsibleUserId) return null;
+  const service = aiConnectionService(db);
+  const config = parseObject(agent.adapterConfig);
+  const { grant, attribution } = await service.select({ companyId: run.companyId, agentId: agent.id,
+    userId: run.responsibleUserId, adapterType: agent.adapterType, model: config.model,
+    runnerProvider: config.provider, acpxAgent: config.acpxAgent, binding: parsed.data });
+  if (attribution.method !== "subscription") return null;
+  const usage = await service.probeUsage(run.companyId, run.responsibleUserId, attribution.connectionId, grant.id);
+  return geminiQuotaWait(usage, new Date());
+}
+
 /** Holds new work while the agent's provider account is out of allowance. */
 export function createProviderLimitWait(db: Db, deps: ProviderLimitWaitDependencies) {
   const {
@@ -81,22 +108,26 @@ export function createProviderLimitWait(db: Db, deps: ProviderLimitWaitDependenc
     const now = new Date();
     // The limit belongs to the credential it was reported on. A run that would
     // use another account, or whose limited account was revoked, is not held.
-    // Most agents have no live limit, so resolving the account waits for one.
+    // A direct Gemini task can also discover an empty account before its first refusal.
+    const issueId = run.issueId ?? run.nativeIssueId ?? run.contextSnapshot?.issueId;
+    const geminiTask = isAntigravityAgent(agent) && typeof issueId === "string";
     let quotaScope: string | null = null;
     const cooldown = await agentHasProviderLimitEvidence(db, {
       companyId: run.companyId, agentId: run.agentId, runId: run.id, now,
     }).then(async limited => {
-      if (!limited) return null;
+      if (!limited && !geminiTask) return null;
       quotaScope = deps.providerQuotaScope ? await deps.providerQuotaScope(agent, run) : runProviderQuotaScope(run.contextSnapshot, run.runnerProfileJson);
       const ssh = options.sshAuthentication !== undefined ? options.sshAuthentication
         : deps.sshAuthentication ? await deps.sshAuthentication(agent, run) : null;
       // Dispatch checks again once the environment, and so the account, is known.
       if (ssh === "undecided") return null;
-      return agentProviderLimitCooldown(db, {
+      const known = limited ? await agentProviderLimitCooldown(db, {
         companyId: run.companyId, agentId: run.agentId, runId: run.id, now,
         credential: await agentProviderLimitCredential(db, agent, run.responsibleUserId, ssh),
         quotaScope,
-      });
+      }) : null;
+      if (known || !geminiTask || quotaScope || ssh === "host" || (ssh !== "managed" && agent.adapterConfig?.homeMode === "preconfigured")) return known;
+      return probeGeminiQuota(db, agent, run);
     }).catch((err: unknown) => {
       // Missing evidence must not stop work; the provider still reports its own limit.
       logger.warn({ err, runId: run.id }, "provider limit evidence unavailable before dispatch");
@@ -104,7 +135,23 @@ export function createProviderLimitWait(db: Db, deps: ProviderLimitWaitDependenc
     });
     if (!cooldown) return false;
     const resetAt = cooldown.resetAt.toISOString();
-    const message = quotaScope !== null
+    // The native wait caps its deadline at one day. Never present that cap as
+    // Google's weekly reset, or mistake a former provider's cooldown for Gemini.
+    let googleQuota: { resetAt: Date | null } | null = null;
+    if (geminiTask && !quotaScope && cooldown.category === "quota_exhausted") {
+      if (cooldown.sourceRunId) {
+        const [source] = await db.select({ failure: sql<unknown>`${heartbeatRuns.resultJson}->'providerFailure'`,
+          finishedAt: heartbeatRuns.finishedAt }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, run.companyId),
+          eq(heartbeatRuns.agentId, agent.id), eq(heartbeatRuns.id, cooldown.sourceRunId)));
+        const failure = readProviderFailure(source?.failure);
+        if (failure?.provider === "antigravity" && failure.category === "quota_exhausted") {
+          googleQuota = { resetAt: failure.retryAt ? new Date(failure.retryAt) : parseProviderQuotaClockReset(failure.message, source.finishedAt ?? now) };
+        }
+      } else {
+        googleQuota = { resetAt: cooldown.resetReported ? cooldown.resetAt : null };
+      }
+    }
+    const message = googleQuota ? "Antigravity quota exhausted before dispatch. See the task for the next step." : quotaScope !== null
       // A limit on a separate quota (such as Google's Antigravity CLI for swarms) holds only that kind of work.
       ? `${quotaScopeLabel(quotaScope)} are out of quota for now. Paperclip will try again after ${resetAt}; other work on this agent continues.`
       : cooldown.resetReported
@@ -132,6 +179,15 @@ export function createProviderLimitWait(db: Db, deps: ProviderLimitWaitDependenc
     // retry or release its task lock; diagnostics never decide that.
     let scheduled = false;
     try {
+      if (googleQuota && typeof issueId === "string") {
+        const { continueAfterQuota } = await import("../quota-fallback.js");
+        const handoff = await continueAfterQuota(db, { companyId: run.companyId, issueId, agentId: agent.id, runId: run.id,
+          resetAt: googleQuota.resetAt });
+        if (handoff?.requestId) {
+          await setWakeupStatus(run.wakeupRequestId, "cancelled", { finishedAt: now, error: "Quota exhausted; reassigned before dispatch." });
+          return true;
+        }
+      }
       // Scheduling is idempotent per source run, so one more attempt is safe.
       for (let attempt = 1; attempt <= 2 && !scheduled; attempt += 1) {
         try {

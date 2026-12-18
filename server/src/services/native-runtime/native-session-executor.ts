@@ -153,7 +153,7 @@ import { prepareGrokRunnerCredentials } from "./grok-runner-credentials.js";
 import { AntigravityConnectionConfigurationError, antigravityConnectionRefusal } from "./antigravity-connection-policy.js";
 import { antigravityCandidateTarget, antigravityForcesSameSessionRecovery, antigravityReleasePending, antigravityUsesRunScopedState, assertAntigravityExecutionAdmissible } from "./antigravity-release.js";
 import { ANTIGRAVITY_SWARM_UNAVAILABLE } from "../antigravity-swarm-refusal.js";
-import { bindAntigravityTransportRetirement, prepareAntigravityRunnerCredentials } from "./antigravity-runner-credentials.js";
+import { antigravityAccountDigest, bindAntigravityTransportRetirement, prepareAntigravityRunnerCredentials } from "./antigravity-runner-credentials.js";
 
 import { inferOpenAiCompatibleBiller, type AdapterUsageCheckpoint } from "@paperclipai/adapter-utils";
 import { createAgentIdentityRedactor, protectedCheckpointExemptions } from "../agent-identity-redaction.js";
@@ -14699,12 +14699,18 @@ async function executePaperclipNativeSessionAttempt(
           providerPackAdmissionSource = providerPackAdmission.source;
           controllerGeneration = nextControllerGeneration;
           claimedStopCleanup = stopRecovery;
+          const quotaAttribution = input.execution.provider.kind === "acpx" && input.execution.provider.agent === "antigravity"
+            && input.managedAiAccountEmail && !boundRun.runnerProfileJson?.quotaAttribution
+            ? await import("../quota-fallback.js").then(({ readQuotaAttribution }) => readQuotaAttribution(
+              tx as unknown as Db, input.execution.binding, antigravityAccountDigest(input.managedAiAccountEmail!),
+            )) : null;
           await tx
             .update(heartbeatRuns)
             .set({
               nativePhase: "observed",
               nativePhaseUpdatedAt: leaseNow,
               runnerProfileJson: sql`coalesce(${heartbeatRuns.runnerProfileJson}, '{}'::jsonb) || ${JSON.stringify({ ...providerPackAdmission.patch,
+                ...(quotaAttribution ? { quotaAttribution } : {}),
                 ...(claimedStartupContext ? { nativeStartupContext: { schema: "paperclip.native-startup-context.v1",
                   companyId: input.execution.binding.companyId, agentId: input.execution.binding.agentId, runId: input.execution.binding.runId,
                   contextId: claimedStartupContext.id, deadlineAtMs: claimedStartupContext.deadlineAtMs, leaseId: target?.kind === "remote" ? target.leaseId : null,
@@ -18084,8 +18090,11 @@ async function executePaperclipNativeSessionAttempt(
           return;
         }
         // The hold's reset deadline belongs to the provider-limit owner.
-        if (providerLimit?.plan.automatic) await notifyDeliveryWork(tx, DELIVERY_QUEUES.providerLimitResume,
-          JSON.stringify({ companyId: input.execution.binding.companyId }));
+        if (providerLimit?.plan.automatic || (sourceFailureCode === "native_provider_usage_limit" &&
+            input.execution.provider.kind === "acpx" && input.execution.provider.agent === "antigravity")) {
+          await notifyDeliveryWork(tx, DELIVERY_QUEUES.providerLimitResume,
+            JSON.stringify({ companyId: input.execution.binding.companyId }));
+        }
         await issueRecoveryActionService(
           tx as unknown as Db,
         ).upsertSourceScoped({

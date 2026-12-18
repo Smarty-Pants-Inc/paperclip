@@ -464,6 +464,13 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
       const profile: Record<string, unknown> = {
           ...record(run.runnerProfileJson),
           sessionCheckpoint: structuredClone(snapshot) as unknown as Record<string, unknown>,
+          // The ACP driver publishes its identity only after verifying the session's
+          // effective model. This is a selection, not a response-origin Pi report.
+          ...(run.runnerProfileJson?.quotaAttribution && snapshot.providerIdentity?.kind === "acpx"
+            && snapshot.providerIdentity.effectiveModel ? { quotaAttribution: {
+              ...record(run.runnerProfileJson.quotaAttribution),
+              model: { name: snapshot.providerIdentity.effectiveModel, source: "selected (ACP, verified)" },
+            } } : {}),
           ...(recovery ? { nativeControllerRecovery: createNativeControllerRecovery(snapshot, recovery.compatibility,
             header ? { runId: this.#binding.runId, runnerInstanceId: header.runnerInstanceId,
               normalizedSessionId: header.normalizedSessionId } : null) } : {}),

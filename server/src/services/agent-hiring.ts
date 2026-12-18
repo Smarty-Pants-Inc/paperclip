@@ -72,6 +72,10 @@ export async function prepareAgentHire(db: Db, companyId: string, input: CreateA
   const taskDriver = !providerApiDraft && !providerApi && adapterType === "paperclip_runner" && !["openai_dot", "grok_bot", "muse"].includes(String(adapterConfig.provider))
     ? await resolveAgentRunnerTaskDriverForCompany(db, companyId, data.defaultEnvironmentId) : undefined;
   const runtimeConfig = normalizeRuntimeConfigForNewAgent(data.runtimeConfig, taskDriver?.defaultMaxConcurrentRuns);
+  if (runtimeConfig.quotaFallbackAgentId != null) {
+    const { quotaFallbackAgent } = await import("./quota-fallback.js");
+    await quotaFallbackAgent(db, companyId, runtimeConfig.quotaFallbackAgentId);
+  }
   if (taskDriver?.warmTaskVersion === 1) {
     adapterConfig.lifecycleMode = "warm";
   }

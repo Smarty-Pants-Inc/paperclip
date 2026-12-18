@@ -18,6 +18,7 @@ import { parseProviderQuotaClockReset } from "../provider-quota-reset.js";
 import { registerScopedDeadlineWork } from "../scoped-deadline-work.js";
 import { PROVIDER_LIMIT_DEFAULT_COOLDOWN_MS } from "../system-recovery-state.js";
 import { requestTaskRetry } from "../task-retry.js";
+import { runProviderQuotaScope } from "./native-startup-retry.js";
 
 /** The chat service's Retry callback, which a connected conversation's Retry needs. */
 export type PrepareChatRetry = NonNullable<Parameters<typeof requestTaskRetry>[0]["prepareChatRetry"]>;
@@ -86,6 +87,14 @@ export async function readNativeUsageLimitReset(
   /** The current failure, before the run's own result records it. */
   startup?: StartupProviderLimit,
 ): Promise<ProviderLimitReset | null> {
+  const evidence = await readUsageLimitEvidence(db, run, startup);
+  return evidence && limitReset(evidence);
+}
+
+/** Keep proof of refusal separate from a reset: Google can report one without the other. */
+async function readUsageLimitEvidence(db: Pick<Db, "select">,
+  run: { id: string; companyId: string; resultJson?: unknown; finishedAt?: Date | null; updatedAt?: Date },
+  startup?: StartupProviderLimit) {
   const [lastTurn] = await db.select({ eventType: heartbeatRunEvents.eventType, payload: heartbeatRunEvents.payload,
     createdAt: heartbeatRunEvents.createdAt })
     .from(heartbeatRunEvents).where(and(
@@ -107,6 +116,10 @@ export async function readNativeUsageLimitReset(
     observedAt = settledAt;
   }
   if (!failure || !LIMIT_CATEGORIES.includes(failure.category)) return null;
+  return { failure, observedAt };
+}
+
+function limitReset({ failure, observedAt }: { failure: ProviderFailure; observedAt: Date }): ProviderLimitReset | null {
   const typed = failure.retryAt ? new Date(failure.retryAt) : null;
   const reported = typed && Number.isFinite(typed.getTime()) ? typed : parseProviderQuotaClockReset(failure.message, observedAt);
   // An exhausted allowance without a reset still needs a person; a rate limit passes by itself.
@@ -223,7 +236,17 @@ export async function requestProviderLimitResumeRetry(db: Db, input: {
   if (run && ["queued", "running"].includes(run.status)) return { requested: false, waitUntil: new Date(now.getTime() + 60_000) };
   if (!run || run.runtimeMode !== "native" || run.status !== "failed" || run.errorCode !== NATIVE_PROVIDER_USAGE_LIMIT)
     return done("source_run_mismatch");
-  const reset = await readNativeUsageLimitReset(db, run, holdStartupLimit(action.evidence));
+  const evidence = await readUsageLimitEvidence(db, run, holdStartupLimit(action.evidence));
+  const reset = evidence && limitReset(evidence);
+  if (evidence?.failure.provider === "antigravity" && evidence.failure.category === "quota_exhausted" &&
+      (!reset || reset.resetAt > now) && !runProviderQuotaScope(run.contextSnapshot, run.runnerProfileJson)) {
+    const { continueAfterQuota } = await import("../quota-fallback.js");
+    const handoff = await continueAfterQuota(db, { companyId: run.companyId, issueId: action.sourceIssueId,
+      runId: run.id, agentId: run.agentId, actionId: action.id, resetAt: reset?.resetAt ?? null });
+    if (handoff?.pending) return { requested: false, waitUntil: new Date(now.getTime() + 60_000) };
+    // This is an assignment receipt, not a task Retry. Its owner was notified in the transaction.
+    if (handoff?.requestId) return { requested: false, reason: "reassigned" };
+  }
   if (!reset) return done("reset_unknown");
   if (!reset.withinAutomaticWait) {
     // Too far out to wait by itself: the hold names the reset and leaves the
