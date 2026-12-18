@@ -137,6 +137,18 @@ describeAttentionEmbeddedPostgres("a blocked task's own coverage", () => {
     await expectDependencyCard(companyId, issueId, dependencyId);
   });
 
+  it("does not count a deferred wake without a live run as the bare root's own work", async () => {
+    const { companyId, workerId } = await seedCompany();
+    const issueId = await h.insertIssue({ companyId, identifier: "PBW-1", title: "Saved input", status: "blocked", assigneeAgentId: workerId });
+    const [wake] = await h.db.insert(agentWakeupRequests).values({ companyId, agentId: workerId, source: "automation",
+      status: "deferred_issue_execution", reason: "issue_commented", payload: { issueId } }).returning();
+    expect.soft((await coverage(companyId, issueId))?.state).toBe("needs_attention");
+    expect.soft((await cards(companyId)).map(item => item.sourceKind)).toEqual(["blocker_attention"]);
+    await h.db.update(agentWakeupRequests).set({ status: "queued" }).where(eq(agentWakeupRequests.id, wake.id));
+    expect((await coverage(companyId, issueId))?.state).toBe("covered");
+    expect(await cards(companyId)).toEqual([]);
+  });
+
   it.each(["active", "escalated", "none"])("routes an assigned channel task with a stranded hold: %s", async (status) => {
     const { companyId, workerId } = await seedCompany();
     const userId = "decision-owner";
@@ -163,6 +175,10 @@ describeAttentionEmbeddedPostgres("a blocked task's own coverage", () => {
     app.use("/api", issueRoutes(h.db, storage), attentionRoutes(h.db));
     app.use(errorHandler);
     const detail = await request(app).get(`/api/issues/${issueId}`).expect(200);
+    const summary = async () => (await request(app).get(`/api/companies/${companyId}/issues/summaries`).query({ ids: issueId }).expect(200)).body[0];
+    const row = await summary();
+    expect(row).not.toHaveProperty("hasOpenRecovery");
+    expect.soft(row.blockerAttention.state).toBe(status === "none" ? "needs_attention" : "covered");
     const feed = async (view: string) => (await request(app)
       .get(`/api/companies/${companyId}/attention?view=${view}&all=true`).expect(200)).body.items;
     if (status === "none") {
@@ -173,6 +189,9 @@ describeAttentionEmbeddedPostgres("a blocked task's own coverage", () => {
       expect.soft(detail.body.blockerAttention).toMatchObject({ state: "covered", terminalBlockerIssueId: null });
       expect.soft(await feed("mine")).toEqual([]);
       expect(await feed("company")).toMatchObject([{ sourceKind: "recovery_action", relatedIssue: { id: issueId } }]);
+      await h.db.update(issueRecoveryActions).set({ status: "resolved", outcome: "blocked", resolvedAt: new Date() })
+        .where(eq(issueRecoveryActions.sourceIssueId, issueId));
+      expect((await summary()).blockerAttention.state).toBe("needs_attention");
     }
   });
 
