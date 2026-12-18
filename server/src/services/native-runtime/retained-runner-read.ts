@@ -26,12 +26,13 @@ export async function currentRunnerReadLease(db: Db, selected: Pick<Lease, "id" 
     eq(heartbeatRuns.companyId, environmentLeases.companyId))).where(and(eq(environmentLeases.companyId, selected.companyId),
     eq(environmentLeases.provider, selected.provider), eq(environmentLeases.providerLeaseId, selected.providerLeaseId)));
   const source = rows.find(r => r.lease.id === selected.id);
-  if (source?.lease.status !== "expired") return null; // ordinary ownership check still runs
+  const deny = (): never => { throw conflict("The retained Runner no longer owns this sandbox."); };
+  if (!source || source.unclean || source.lease.heartbeatRunId !== selected.heartbeatRunId) return deny();
+  if (source.lease.status !== "expired") return source.lease; // ordinary ownership check still runs
   const live = rows.filter(r => r.lease.status === "active" || r.lease.status === "retained");
   const current = live[0];
-  const deny = (): never => { throw conflict("The retained Runner no longer owns this sandbox."); };
-  if (!current || live.length !== 1 || current.unclean || !source.sessionId || !source.runIssue ||
-      source.lease.heartbeatRunId !== selected.heartbeatRunId || current.lease.metadata?.pendingCleanupInFlight === true) return deny();
+  if (!current || live.length !== 1 || !source.sessionId || !source.runIssue ||
+      current.lease.metadata?.pendingCleanupInFlight === true) return deny();
   const chain = retiredReusableLeasePredecessors(current.lease, rows.filter(r => r !== current).map(r => r.lease));
   const index = chain?.findIndex(lease => lease.id === selected.id) ?? -1;
   if (!chain || index < 0) return deny();

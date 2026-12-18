@@ -1902,6 +1902,7 @@ function createSandboxEnvironmentDriver(
         environment: input.environment,
         lease,
         failureReason: "lease_fingerprint_mismatch",
+        beforeAllocation: true,
       });
     }
   }
@@ -2559,6 +2560,7 @@ function createSandboxEnvironmentDriver(
               environment: input.environment,
               lease: reusableLease,
               failureReason: replacementReason ?? "resume_failed",
+              beforeAllocation: true,
             });
           }
         }
@@ -3379,7 +3381,11 @@ function createSandboxEnvironmentDriver(
         // A retained Runner keeps its original callbacks across handoffs. Resolve only its two trusted reads
         // before choosing the plugin/config; the current owner and all custody fences are still checked below.
         const current = await currentRunnerReadLease(db, input.lease, input);
-        if (current) input = { ...input, lease: toEnvironmentLeaseSnapshot(current) };
+        if (current) {
+          // Boat's runLeaseRenewal permits a command to wake an archived machine. These callbacks only read.
+          const { runLeaseRenewal: _notGranted, ...metadata } = current.metadata ?? {};
+          input = { ...input, lease: { ...toEnvironmentLeaseSnapshot(current), metadata } };
+        }
         // Read the active run-parent context once. The host mints the plugin
         // RPC `traceparent` from this same context, so a provider `session.setup`
         // span parents to the run trace only when this context is present.
@@ -3843,9 +3849,13 @@ function createSandboxEnvironmentDriver(
     environment: Environment;
     lease: EnvironmentLease;
     failureReason: string;
+    beforeAllocation?: boolean;
   }): Promise<EnvironmentLease | null> {
     if (reusableSandboxKeptAfterReplacement(input.lease)) return null;
-    if (await checkPiCustody(db, input.lease)) return null;
+    if (await checkPiCustody(db, input.lease)) {
+      if (input.beforeAllocation) return waitForPiCustody(db, input.lease);
+      return null;
+    }
     if (await legacyShutdownWorkspaceResourceProtected(db, input.lease)) return null;
     if (await abandonedWorkspaceFilesHeldOnLease(db, input.lease)) {
       await parkAbandonedWorkspaceFilesLease(db, input.lease, ["released", "retained", "failed", "pending_cleanup"]);
