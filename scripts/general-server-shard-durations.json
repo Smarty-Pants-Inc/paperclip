@@ -2161,6 +2161,7 @@
     "server/src/services/native-runtime/native-warm-checkpoint-ownership.integration.test.ts": 51009,
     "server/src/services/native-runtime/native-warm-direct-attach.test.ts": 12713,
     "server/src/services/native-runtime/native-warm-graceful-drain-resume.fork.integration.test.ts": 14818,
+    "server/src/services/native-runtime/native-warm-owner-handover.fork.integration.test.ts": 30000,
     "server/src/services/native-runtime/native-warm-pi-custody.fork.test.ts": 10049,
     "server/src/services/native-runtime/native-warm-remote-lease-reuse.fork-provider-state-sync.test.ts": 8471,
     "server/src/services/native-runtime/native-warm-remote-lease-reuse.test.ts": 225,
