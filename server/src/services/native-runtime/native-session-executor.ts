@@ -924,6 +924,8 @@ const WARM_CLOSE_FAILURE_DETAIL_MAX = 2_000;
 const WARM_NATIVE_SESSION_CLOSE_CONCURRENCY = 4;
 export const WARM_IDLE_CLOSE_RETRY_MS = 5_000;
 export const WARM_IDLE_CLOSE_MAX_RETRIES = 3;
+/** The delay between failed idle-close attempts of one warm owner. A test can shorten it. */
+export const warmIdleCloseRetryTiming = { retryMs: WARM_IDLE_CLOSE_RETRY_MS };
 
 /** The server's own backup-path failure codes. No other failure text is logged by the close paths below. */
 const WARM_CLOSE_FAILURE_CODES = new Set([
@@ -1692,7 +1694,7 @@ async function stopRetainedRunnerOfFinishedOwner(entry: WarmNativeSession, error
 function armWarmIdleCloseRetry(sessionId: string, entry: WarmNativeSession): void {
   if (warmNativeSessions.get(sessionId) !== entry || entry.released || (entry.idleCloseRetries ?? 0) >= WARM_IDLE_CLOSE_MAX_RETRIES) return;
   entry.idleCloseRetries = (entry.idleCloseRetries ?? 0) + 1;
-  armWarmNativeSessionIdleTimer(sessionId, entry, WARM_IDLE_CLOSE_RETRY_MS, "close_retry");
+  armWarmNativeSessionIdleTimer(sessionId, entry, warmIdleCloseRetryTiming.retryMs, "close_retry");
 }
 
 /** Detach released owners and checkpoint unreleased owners before a controller
