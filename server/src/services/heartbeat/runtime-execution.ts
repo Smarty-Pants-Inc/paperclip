@@ -335,6 +335,26 @@ export async function dispatchWithAdmissionTiming<T>(
   return measureRunPhase("execution.dispatch_admission", () => admit(providerDispatch));
 }
 
+export function createReassignmentStop(
+  db: Db, { getRun, cancelRunInternal }: Pick<HeartbeatRuntimeExecutionInput["services"], "getRun" | "cancelRunInternal">,
+): NonNullable<NativeSessionInput["stopTaskForReassignment"]> {
+  return async target => {
+    await settleLiveRunnerGoalBeforeInterrupt(db, target);
+    if (!target.runId) return;
+    const prior = await getRun(target.runId);
+    if (!prior || prior.companyId !== target.companyId || prior.agentId !== target.agentId) {
+      throw conflict("Reassignment run binding changed");
+    }
+    const stopped = await cancelRunInternal(target.runId, "Cancelled for task reassignment", {
+      errorCode: "issue_reassigned", suppressImmediateRecovery: true,
+      resultJson: { reassignmentStopConfirmed: true },
+    });
+    if (stopped && ["running", "queued", "scheduled_retry"].includes(stopped.status)) {
+      throw conflict("The previous run did not stop; reassignment was not applied");
+    }
+  };
+}
+
 export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExecutionInput): Promise<HeartbeatRuntimeExecutionResult> {
   const { run, agent, options } = input;
   const { issueRef, issueContext, context, issueId, taskKey, executionContinuation } = input.task;
@@ -356,7 +376,7 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
     return dispatchWithAdmissionTiming(run.id, dispatchResolvedInteractionContinuationWithAtomicGate, dispatch);
   };
   const { identityRedactor, appendIdentityRedactedLog, onLog, onAdapterEvent, onAdapterEventBatch, onAdapterMeta } = input.output;
-  const { executionWorkspacesSvc, instanceSettings, envOrchestrator, upsertTaskSession, getRun, cancelRunInternal, enqueueWakeup, persistRunProcessMetadata, recordCurrentHeartbeatRunRuntimeProgress, dispatchPendingNativeStatusWakeups } = input.services;
+  const { executionWorkspacesSvc, instanceSettings, envOrchestrator, upsertTaskSession, getRun, enqueueWakeup, persistRunProcessMetadata, recordCurrentHeartbeatRunRuntimeProgress, dispatchPendingNativeStatusWakeups } = input.services;
   const localAgentJwtScope =
     issueRef?.workMode === "skill_test"
       ? { kind: "skill_test" as const, issueId: issueRef.id }
@@ -943,21 +963,7 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
                 null,
               runnerRemoteProviderPackPath:
                 providerPackPathForEnvironment(executionTarget?.environmentId, runtimeEnv) ?? null,
-              stopTaskForReassignment: async (target) => {
-                await settleLiveRunnerGoalBeforeInterrupt(db, target);
-                if (!target.runId) return;
-                const prior = await getRun(target.runId);
-                if (!prior || prior.companyId !== target.companyId || prior.agentId !== target.agentId) {
-                  throw conflict("Reassignment run binding changed");
-                }
-                const stopped = await cancelRunInternal(target.runId, "Cancelled for task reassignment", {
-                  errorCode: "issue_reassigned", suppressImmediateRecovery: true,
-                  resultJson: { reassignmentStopConfirmed: true },
-                });
-                if (stopped && ["running", "queued", "scheduled_retry"].includes(stopped.status)) {
-                  throw conflict("The previous run did not stop; reassignment was not applied");
-                }
-              },
+              stopTaskForReassignment: createReassignmentStop(db, input.services),
               enqueueWakeup,
               syncIssueExternalObjects: externalObjectService(db, {
                 pluginWorkerManager: options.pluginWorkerManager,
