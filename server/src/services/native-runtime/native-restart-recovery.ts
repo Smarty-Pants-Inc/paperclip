@@ -2673,7 +2673,12 @@ async function boundAwaitingEvidence(db: Db, candidate: { runId: string; company
         return waiting;
       }
       const lapsedFor = decidedAt.getTime() - Math.max(since, leaseExpiresAt);
-      if (lapsedFor < NATIVE_NAMESPACE_UNVERIFIED_WAIT_MS && decidedAt.getTime() - since < NATIVE_RESTART_EVIDENCE_HARD_CAP_MS) return waiting;
+      // The run's own lease can lapse while its controller still renews its instance lease: a draining controller
+      // detaches a run for its drain to suspend. That controller is still renewing, so only the hard cap ends the wait;
+      // once the instance stops or is fenced, the takeover proof lets the next pass take the run over.
+      const holderRenewing = disposition.reason === "controller_lease_held" || disposition.reason === "controller_lease_grace";
+      if ((holderRenewing || lapsedFor < NATIVE_NAMESPACE_UNVERIFIED_WAIT_MS)
+        && decidedAt.getTime() - since < NATIVE_RESTART_EVIDENCE_HARD_CAP_MS) return waiting;
       const reason = `restart_evidence_timeout:${disposition.reason}`.slice(0, 120);
       const controller = await currentNativeControllerIdentity();
       const endedRun = await endNamespaceUnverifiedRun(tx as unknown as Db, db, row, decidedAt, reason, historyEntry({ now: decidedAt, restartKind, controller,
