@@ -2019,11 +2019,11 @@ export function createToolGatewayService(
         });
         const access = await decideWithLegacyPluginRules(replayId ? { ...input, consumeRateLimit: false } : input,
           replayId ? { dispatchedInvocationId: replayId } : {}, policy, database);
+        const opener = input.runContext?.sessionOpenedByUserId;
+        if (opener) access.policyExplanation = { ...access.policyExplanation, sessionOpenedByUserId: opener };
         if (!access.allowed && (replayId || INVALID_CONTEXT_DENIAL_CODES.has(access.reasonCode))) {
           throw new RejectedLegacyAdmission(access);
         }
-        const opener = input.runContext?.sessionOpenedByUserId;
-        if (opener) access.policyExplanation = { ...access.policyExplanation, sessionOpenedByUserId: opener };
         const reserved = await recordToolInvocation(input, access, { replayId }, policy, database);
         return { access, previousReceipt: null, replayId, reserved };
       }).catch(error => {
