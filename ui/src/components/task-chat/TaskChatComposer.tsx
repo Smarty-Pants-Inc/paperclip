@@ -192,6 +192,7 @@ interface TaskChatComposerProps {
   onWorkModeChange?: (mode: IssueWorkMode) => Promise<void> | void;
   disabled?: boolean;
   disabledReason?: string | null;
+  resendHeld?: boolean; // keep a waiting send, but send nothing by itself
   placeholder?: string;
   /** Preferred upload path: attaches the file to the task (mirrors legacy). */
   onAttachImage?: (file: File) => Promise<IssueAttachment | void>;
@@ -404,6 +405,7 @@ export function TaskChatComposer({
   onWorkModeChange,
   disabled = false,
   disabledReason,
+  resendHeld = false,
   placeholder,
   onAttachImage,
   onImageUpload,
@@ -1578,6 +1580,7 @@ export function TaskChatComposer({
     sourceId: `task-chat-composer:${resendSourceId}`,
     active: !retainedSendConfirmed && Boolean(replayableRequest(uncertainSubmission, draftOwner)) && !submitting,
     resend: resendUncertainSubmission,
+    auto: !resendHeld,
   });
 
   /** Stop resending; the text stays in the editor to edit or send again. */

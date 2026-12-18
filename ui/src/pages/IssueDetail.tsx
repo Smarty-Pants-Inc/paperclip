@@ -91,7 +91,6 @@ import {
   useMutation,
   useQueryClient,
   type InfiniteData,
-  type QueryClient,
 } from "@tanstack/react-query";
 import {
   usePublishSharedQueryData,
@@ -398,7 +397,6 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
-import { Textarea } from "@/components/ui/textarea";
 import { formatIssueActivityAction } from "@/lib/activity-format";
 import { copyTextToClipboard } from "../lib/clipboard";
 import { buildIssuePropertiesPanelKey } from "../lib/issue-properties-panel-key";
@@ -483,7 +481,6 @@ import { agentQueueWaitOf, isWaitingToStart } from "@/lib/agent-queue-wait";
 import { taskStatusIconProps } from "@/lib/task-status-presentation";
 import { openSafeUrl } from "@/lib/safe-url";
 
-const CONNECTED_ACTIVE_RUN_REFETCH_MS = 15_000;
 
 const LazyIssuesList = lazy(() =>
   import("../components/IssuesList").then((m) => ({ default: m.IssuesList })),
@@ -1434,7 +1431,6 @@ type IssueDetailChatTabProps = {
   chatViewer: AgentChatViewer;
   onboardingAnalyticsUserId?: string;
   composerPause?: TaskComposerPause | null;
-  /** The pause state is not known yet: hold the composer, not the conversation. */
   composerPausePending?: boolean;
   composerAvailability?: { available: boolean; reason?: string };
   composerDisabledReason: string | null;
@@ -3270,8 +3266,9 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
             suggestedAssigneeValue={suggestedAssigneeValue}
             mentions={mentions}
             composerPause={composerPause}
-            showComposer={!composerPausePending && !conversationReadOnlyNotice && (!composerAvailability || composerAvailability.available === true)}
-            composerDisabledReason={conversationReadOnlyNotice ?? composerAvailability?.reason ?? composerDisabledReason}
+            composerInactive={composerPausePending}
+            showComposer={!conversationReadOnlyNotice && (!composerAvailability || composerAvailability.available === true)}
+            composerDisabledReason={conversationReadOnlyNotice ?? composerAvailability?.reason ?? composerDisabledReason ?? (composerPausePending ? "Checking whether this task is paused…" : null)}
             composerHint={composerHint}
             onVote={onVote}
             onAdd={onAdd}
@@ -4621,8 +4618,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
   const { data: treeControlState, error: treeControlStateError } = useQuery({
     queryKey: ["issues", "tree-control-state", issueId ?? "pending"],
     queryFn: () => issuesApi.getTreeControlState(issueId!),
-    // Not deferred to post-paint: the composer waits for the pause state
-    // (composerPausePending below), so this read starts with the page.
+    // Not deferred to post-paint: the composer stays inert until this answers.
     enabled: !!issueId,
   });
   const { data: activeRootPauseHolds = [] } = useQuery({
@@ -10075,9 +10071,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
                   chatViewer={chatViewer}
                   onboardingAnalyticsUserId={conversation && session?.browserAnalytics && issue.originKind === "onboarding_chat"
                     && issue.conversationUserId === session.session.userId ? session.session.userId : undefined}
-                  // Whether the task is paused decides between the composer and "Task is paused."; the
-                  // composer waits for that answer (or its error) instead of drawing first. Only the
-                  // composer waits: a preloaded conversation still draws on its first frame.
+                  // Until the pause read answers (composer or "Task is paused.") the dock is drawn at once but inert.
                   composerPausePending={!!issueId && treeControlState === undefined && !treeControlStateError}
                   composerPause={activePauseHold ? {
                     scope: activePauseHold.isRoot && childIssues.length === 0 ? "leaf" : "subtree",
