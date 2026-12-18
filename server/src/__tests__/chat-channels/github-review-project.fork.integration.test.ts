@@ -41,10 +41,14 @@ describeEmbeddedPostgres("staged bot replies after a project move", () => {
       String(action!.payload.invocationId));
     await expect(read()).resolves.toMatchObject({ status: "processed" });
     await expect(post(parameters)).resolves.toMatchObject({ status: "completed" });
+    await expect(post({ ...parameters, body: "Not the same request" })).rejects.toMatchObject({ reasonCode: "rate_limited" });
     await expect(post({ body: "Second comment", idempotencyKey: "second" })).rejects.toMatchObject({ reasonCode: "rate_limited" });
     expect(f.responseWrites).toHaveLength(1);
     const counters = await db.select().from(toolRateLimitCounters).where(eq(toolRateLimitCounters.policyId, limit!.id));
     expect(counters.map(row => row.remaining)).toEqual([0]);
+    // A receipt cannot exempt a revised rate rule, or a later block.
+    await db.update(toolPolicies).set({ priority: 10 }).where(eq(toolPolicies.id, limit!.id));
+    await expect(read()).rejects.toMatchObject({ status: 403 });
     await db.insert(toolPolicies).values({ companyId, name: "Stop writes", policyType: "block", selectors: { connectionId, projectId: b!.id } });
     await expect(read()).rejects.toMatchObject({ status: 403 });
   });

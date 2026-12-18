@@ -213,6 +213,10 @@ type EffectiveProfileState = {
 export type ToolAccessDecisionOptions = {
   cache?: ToolAccessDecisionCache;
   admittedInvocationId?: string;
+  /** Read-only checks of work already handed to an outbox or provider, including after its gateway call settled. */
+  dispatchedInvocationId?: string;
+  /** A durable, idempotent publication can also return through its original gateway request. */
+  recheckDispatchedRequest?: boolean;
   admittedPreviewHash?: string;
   sharedRateDecision?: ToolAccessDecision;
   requireConnectorProfile?: boolean;
@@ -561,6 +565,12 @@ function sideEffectIdempotencyKey(ctx: ToolAccessContext, argumentsHash: string,
     toolName: ctx.toolName,
     argumentsHash,
   })}`;
+}
+
+function scopedInvocationKey(input: ToolAccessDecisionInput, ctx: ToolAccessContext, argumentsHash: string) {
+  const opener = input.runContext?.sessionOpenedByUserId;
+  const key = input.request.idempotencyKey ?? (input.request.sideEffecting ? sideEffectIdempotencyKey(ctx, argumentsHash) : null);
+  return { unscopedIdempotencyKey: key, idempotencyKey: key && opener ? `${key}:opened_by:${sha256(opener)}` : key };
 }
 
 function auditOutcome(accessDecision: ToolAccessDecision): "pending" | "success" | "denied" | "timeout" {
@@ -2501,7 +2511,9 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
     });
   }
 
-  async function admittedRateLimitAdmissions(ctx: ToolAccessContext, invocationId: string, previewHash?: string): Promise<ConsumedRateAdmission[] | null> {
+  async function admittedRateLimitAdmissions(ctx: ToolAccessContext, ref: { id: string } | { key: string }, previewHash?: string,
+    dispatched = false): Promise<ConsumedRateAdmission[] | null> {
+    if ("id" in ref && !CANONICAL_UUID_RE.test(ref.id)) return null;
     const [invocation] = await db.select({
       actorType: toolInvocations.actorType, actorId: toolInvocations.actorId, agentId: toolInvocations.agentId,
       runId: toolInvocations.runId, issueId: toolInvocations.issueId, gatewayId: toolInvocations.gatewayId,
@@ -2511,7 +2523,8 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
       upstreamToolName: toolInvocations.upstreamToolName, argumentsHash: toolInvocations.argumentsHash,
       status: toolInvocations.status, policyDecision: toolInvocations.policyDecision, approvalState: toolInvocations.approvalState,
       policyExplanation: toolInvocations.policyExplanation,
-    }).from(toolInvocations).where(and(eq(toolInvocations.companyId, ctx.companyId), eq(toolInvocations.id, invocationId)));
+    }).from(toolInvocations).where(and(eq(toolInvocations.companyId, ctx.companyId),
+      "id" in ref ? eq(toolInvocations.id, ref.id) : eq(toolInvocations.idempotencyKey, ref.key)));
     // A parked request already spent its slot before asking for review. Reusing
     // that admission only skips the same rate rule; current policy and the
     // gateway's approval/claim owners still decide whether it may execute.
@@ -2520,8 +2533,9 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
     const isDelegatedCaller = invocation?.actorType === "agent" && invocation.actorId === ctx.agentId
       && (delegated?.agentId === ctx.agentId || gatewayIssuer === ctx.agentId) && invocation.agentId !== ctx.agentId;
     const authorized = invocation && (
-      (invocation.status === "executing" && (invocation.policyDecision === "allow" || (invocation.policyDecision === "require_approval" && invocation.approvalState === "approved")))
-      || (invocation.status === "awaiting_approval" && invocation.policyDecision === "require_approval" && ["pending", "approved"].includes(invocation.approvalState))
+      ((invocation.status === "executing" || (dispatched && ["succeeded", "failed", "timed_out", "completed"].includes(invocation.status)))
+        && (invocation.policyDecision === "allow" || (invocation.policyDecision === "require_approval" && invocation.approvalState === "approved")))
+      || (!dispatched && invocation.status === "awaiting_approval" && invocation.policyDecision === "require_approval" && ["pending", "approved"].includes(invocation.approvalState))
     )
       && invocation.actorType === ctx.actorType && invocation.actorId === ctx.actorId && (invocation.agentId === ctx.agentId || isDelegatedCaller)
       && invocation.runId === ctx.heartbeatRunId && invocation.issueId === ctx.issueId && invocation.gatewayId === ctx.gatewayId
@@ -2625,13 +2639,18 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
     options: ToolAccessDecisionOptions,
     consumedRateAdmissions: ConsumedRateAdmission[],
   ): Promise<ToolAccessDecision> {
-    const cache = input.consumeRateLimit === true || options.admittedInvocationId ? undefined : options.cache;
+    const cache = input.consumeRateLimit === true || options.admittedInvocationId || options.dispatchedInvocationId ? undefined : options.cache;
     const cacheState = getDecisionCacheState(cache);
     const loaded = await loadContext(input, cache, cacheState);
     if (!loaded.ok) return loaded.decision;
     const { ctx, redaction } = loaded;
-    const admittedRates = options.admittedInvocationId
-      ? await admittedRateLimitAdmissions(ctx, options.admittedInvocationId, input.consumeRateLimit === true ? undefined : options.admittedPreviewHash) : [];
+    const dispatched = !input.consumeRateLimit ? options.dispatchedInvocationId : undefined;
+    const receiptId = options.admittedInvocationId ?? dispatched;
+    const replayKey = options.recheckDispatchedRequest && input.request.sideEffecting
+      ? scopedInvocationKey(input, ctx, ctx.argumentsHash).idempotencyKey : null;
+    const admittedRates = receiptId
+      ? await admittedRateLimitAdmissions(ctx, { id: receiptId }, input.consumeRateLimit ? undefined : options.admittedPreviewHash, !!dispatched)
+      : replayKey ? await admittedRateLimitAdmissions(ctx, { key: replayKey }, undefined, true) : [];
     if (options.admittedInvocationId && input.consumeRateLimit === true && admittedRates === null) {
       return decision("deny", "deny_policy_block", "Tool invocation no longer matches this admission.", [], []);
     }
@@ -2816,9 +2835,10 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
             );
           }
           const versionHash = ratePolicyVersionHash(policy);
-          if (admittedRates?.some(admission => admission.policyId === policy.id && admission.versionHash === versionHash)) continue;
-          const shared = options.sharedRateDecision?.policyExplanation?.consumedRateAdmissions;
           const bucketKey = `${policy.id}:${rateBucket(rateLimitRule(policy)!, ctx)}`;
+          if (admittedRates?.some(admission => admission.policyId === policy.id && admission.versionHash === versionHash
+            && admission.bucketKey === bucketKey)) continue;
+          const shared = options.sharedRateDecision?.policyExplanation?.consumedRateAdmissions;
           if (input.consumeRateLimit === true && Array.isArray(shared) && shared.some(item => isRecord(item)
             && item.policyId === policy.id && item.versionHash === versionHash && item.bucketKey === bucketKey)) {
             consumedRateAdmissions.push({ policyId: policy.id, versionHash, bucketKey });
@@ -3055,11 +3075,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
       : null;
     const argumentsHash = input.request.sideEffecting ? requestIdentityHash! : ctx.argumentsHash;
     const sessionOpener = input.runContext?.sessionOpenedByUserId ?? null;
-    const unscopedIdempotencyKey = input.request.idempotencyKey
-      ?? (input.request.sideEffecting ? sideEffectIdempotencyKey(ctx, requestIdentityHash!) : null);
-    const idempotencyKey = unscopedIdempotencyKey && sessionOpener
-      ? `${unscopedIdempotencyKey}:opened_by:${sha256(sessionOpener)}`
-      : unscopedIdempotencyKey;
+    const { unscopedIdempotencyKey, idempotencyKey } = scopedInvocationKey(input, ctx, argumentsHash);
     if (idempotencyKey) {
       const [existing] = await db.select().from(toolInvocations).where(and(
         eq(toolInvocations.companyId, input.companyId),

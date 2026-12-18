@@ -1579,7 +1579,7 @@ export function githubChatReviewService(
         sideEffecting: true,
       },
       consumeRateLimit: false,
-    });
+    }, { dispatchedInvocationId: typeof action.payload.invocationId === "string" ? action.payload.invocationId : undefined });
     if (decision.allowed) return;
     if (
       decision.decision === "require_approval" &&

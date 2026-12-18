@@ -144,6 +144,8 @@ import {
   agents,
   agentWakeupRequests,
   approvals,
+  browserUseRuns,
+  browserUseSessions,
   companies,
   companyMemberships,
   companySecrets,
@@ -13266,16 +13268,28 @@ export function createToolGatewayService(
 
     async browserUseSessionAuthorized(binding: { companyId: string; agentId: string; runId: string; issueId: string; connectionId: string; grantId: string; invocationId: string }) {
       const [connection] = await db.select().from(toolConnections).where(and(eq(toolConnections.companyId, binding.companyId), eq(toolConnections.id, binding.connectionId)));
-      const [invocation] = await db.select().from(toolInvocations).where(and(eq(toolInvocations.companyId, binding.companyId), eq(toolInvocations.id, binding.invocationId)));
-      if (!connection || !invocation || !connection.enabled || connection.status !== "active") return false;
-      // A monitor has no caller-supplied project. Policy reloads the run and its current task restrictions.
+      // Monitoring has no copy of the private task arguments. Only the browser work bound to this exact
+      // invocation and grant can supply its stored identity. A later status call can adopt the monitor.
+      const [invocation] = await db.select({ runId: toolInvocations.runId, gatewayId: toolInvocations.gatewayId,
+        toolName: toolInvocations.toolName, argumentsHash: toolInvocations.argumentsHash }).from(toolInvocations)
+        .innerJoin(browserUseRuns, eq(browserUseRuns.invocationId, toolInvocations.id))
+        .innerJoin(browserUseSessions, eq(browserUseSessions.id, browserUseRuns.sessionId))
+        .where(and(eq(toolInvocations.companyId, binding.companyId), eq(toolInvocations.id, binding.invocationId),
+          eq(toolInvocations.issueId, binding.issueId), eq(toolInvocations.agentId, binding.agentId),
+          eq(toolInvocations.connectionId, binding.connectionId), eq(browserUseRuns.companyId, binding.companyId),
+          eq(browserUseRuns.heartbeatRunId, binding.runId), eq(browserUseSessions.companyId, binding.companyId),
+          eq(browserUseSessions.issueId, binding.issueId), eq(browserUseSessions.agentId, binding.agentId),
+          eq(browserUseSessions.connectionId, binding.connectionId), eq(browserUseSessions.grantId, binding.grantId)));
+      if (!connection || !invocation?.runId || !connection.enabled || connection.status !== "active") return false;
       const session: ToolGatewaySession = { ...binding, id: randomUUID(), token: "", projectId: null, createdAt: new Date(), expiresAt: new Date(Date.now() + 60000) };
       try {
         const grant = await resolveConnectionGrant(session, connection, false);
         if (grant.id !== binding.grantId) return false;
         const tool = (await connectedMcpToolsForConnection(binding.companyId, binding.connectionId)).find(t => t.name === invocation.toolName);
         if (!tool) return false;
-        const decision = await policyService.decide(policyInputForTool({ session, tool, consumeRateLimit: false }));
+        const decision = await policyService.decide(policyInputForTool({
+          session: { ...session, runId: invocation.runId, gatewayId: invocation.gatewayId }, tool, consumeRateLimit: false,
+        }), { dispatchedInvocationId: binding.invocationId, admittedPreviewHash: invocation.argumentsHash ?? undefined });
         return decision.allowed || decision.decision === "require_approval";
       } catch { return false; }
     },
@@ -14668,7 +14682,8 @@ export function createToolGatewayService(
         if (replay?.matched) {
           let replayResult: unknown = replay.result;
           if (tool.providerType === "paperclip_github_chat" && (GITHUB_DURABLE_PUBLICATION_TOOLS as readonly string[]).includes(tool.upstreamToolName ?? "")) {
-            const access = await policyService.decide(policyInputForTool({ session, tool, parameters: effectiveParameters, consumeRateLimit: false }));
+            const access = await policyService.decide(policyInputForTool({ session, tool, parameters: effectiveParameters,
+              consumeRateLimit: false }), { dispatchedInvocationId: replay.invocationId });
             if (!access.allowed && access.decision !== "require_approval")
               throw new ToolGatewayHttpError(policyErrorStatus(access), access.explanation, access.reasonCode);
             const receipt = await githubChatReviewService(db).readPublicationReceipt(session, tool.upstreamToolName ?? "", effectiveParameters, replay.invocationId);
@@ -15079,7 +15094,10 @@ export function createToolGatewayService(
           idempotencyKey: input.idempotencyKey,
           consumeRateLimit: true,
         });
-        let accessDecision = await policyService.decide(decisionInput);
+        let accessDecision = await policyService.decide(decisionInput, {
+          recheckDispatchedRequest: tool.providerType === "paperclip_github_chat"
+            && (GITHUB_DURABLE_PUBLICATION_TOOLS as readonly string[]).includes(tool.upstreamToolName ?? ""),
+        });
         if (session.createdByUserId) {
           accessDecision = { ...accessDecision, policyExplanation: { ...accessDecision.policyExplanation, sessionOpenedByUserId: session.createdByUserId } };
         }
