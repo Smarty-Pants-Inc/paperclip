@@ -164,6 +164,43 @@ describePostgres("a run keeps its admitted project through heartbeat preparation
     expect(decision).toMatchObject({ status: 403, reasonCode: "deny_policy_block" });
   }, 60_000);
 
+  it("ends a held native turn on rotation of its admitted project's binding after a move", async () => {
+    const f = await seed(), other = await seed();
+    const secrets = secretService(db);
+    const key = "HELD_PROJECT_BINDING";
+    const secret = await secrets.create(f.companyId, { name: key, key, provider: "local_encrypted", value: randomUUID() });
+    const env = { [key]: { type: "secret_ref" as const, secretId: secret.id, version: "latest" as const } };
+    await db.update(projects).set({ env }).where(eq(projects.id, f.p1));
+    await secrets.syncEnvBindingsForTarget(f.companyId, { targetType: "project", targetId: f.p1 }, env);
+    await f.moveTask();
+    const kinds = ["admitted", "legacy", "live", "workspace", "other", "preparing", "none"] as const;
+    async function consumer(kind: typeof kinds[number]) {
+      const owner = kind === "other" ? other : f;
+      const { companyId, agentId } = owner;
+      const projectId = kind === "live" ? f.p1 : owner.p2;
+      const issueId = kind === "admitted" ? f.issueId : randomUUID();
+      if (issueId !== f.issueId) await db.insert(issues).values({ id: issueId, companyId, projectId, title: kind, assigneeAgentId: agentId });
+      const handoff = new Date().toISOString();
+      const [run] = await db.insert(heartbeatRuns).values({ companyId, agentId, issueId, nativeIssueId: issueId,
+        runtimeMode: "native", status: "running", contextSnapshot: { issueId,
+          ...(kind === "legacy" ? { projectId: f.p1 } : { projectId: kind === "none" ? f.p1 : projectId,
+            admittedProjectId: ["none", "workspace", "live"].includes(kind) ? null : f.p1 }),
+          ...(kind === "workspace" ? { paperclipWorkspace: { projectId: f.p1 } } : {}) },
+        usageJson: { budgetDispatch: { admittedAt: handoff, ...(kind === "preparing" ? {} : { handedOffAt: handoff }) } },
+      }).returning();
+      return run!.id;
+    }
+    const ids: string[] = [];
+    for (const kind of kinds) ids.push(await consumer(kind));
+    await secrets.rotate(secret.id, { value: randomUUID() });
+    const closed = await Promise.all(ids.map(async id => {
+      const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, id));
+      expect(run!.status).toBe("running");
+      return run!.resultJson?.heldNativeConfigurationEnd === true;
+    }));
+    expect(kinds.filter((_, i) => closed[i])).toEqual(["admitted", "legacy", "live", "workspace"]);
+  });
+
   it("isolates warm connection instructions by admission even when project environments are identical", async () => {
     const f = await seed();
     const { companyId, agentId, issueId } = f;
