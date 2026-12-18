@@ -53,8 +53,12 @@ function sessionsOf(row: CustodyDebt, value: unknown) {
       conflict, reservations, unreferenced } = object(raw);
     if (!uuid(sessionId) || ids.has(sessionId) || !runs.some(r => r.agentId === agentId) || !size(end) || !size(bytes) ||
         !bytes || bytes < end || !sha(throughSha256) || !sha(sha256) || conflict || end > 0 && !token(archiveVersionId) ||
-        bytes === end && throughSha256 !== sha256 || !Array.isArray(reservations)) return invalid();
+        !Array.isArray(reservations)) return invalid();
     ids.add(sessionId);
+    // For a given session, a prefix has exactly one digest, including cuts shorter than the final snapshot.
+    const prefixes = new Map([[0, createHash("sha256").digest("hex")], [bytes, sha256]]);
+    if (prefixes.has(end) && prefixes.get(end) !== throughSha256) return invalid();
+    prefixes.set(end, throughSha256);
     const imported = bytes > end || unreferenced === true;
     if (imported && (!token(receiptVersionId) || !token(payloadVersionId))) return invalid();
     return { sessionId, agentId, bytes, end, throughSha256, sha256, ...(end ? { archiveVersionId } : {}),
@@ -62,7 +66,9 @@ function sessionsOf(row: CustodyDebt, value: unknown) {
       reservations: reservations.map(item => {
         const cut = object(item);
         if (!runs.some(r => r.runId === cut.runId && r.agentId === agentId) || !size(cut.part) || !cut.part ||
-          !size(cut.end) || cut.end > bytes || !sha(cut.throughSha256) || cut.end === bytes && cut.throughSha256 !== sha256) return invalid();
+          !size(cut.end) || cut.end > bytes || !sha(cut.throughSha256) ||
+          prefixes.has(cut.end) && prefixes.get(cut.end) !== cut.throughSha256) return invalid();
+        prefixes.set(cut.end, cut.throughSha256);
         return { runId: cut.runId, part: cut.part, end: cut.end, throughSha256: cut.throughSha256 };
       }) };
   });
