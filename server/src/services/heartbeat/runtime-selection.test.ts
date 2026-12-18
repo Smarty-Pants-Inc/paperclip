@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { nativeToolContractFingerprintForTarget } from "../native-runtime/native-session-resume.js";
 import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { execFile as execFileCallback } from "node:child_process";
 import { promisify } from "node:util";
@@ -717,6 +718,15 @@ describe.skipIf(!support.supported)("heartbeat runtime selection boundary", () =
     expect(await db.select().from(completionContracts)).toHaveLength(1);
     expect(selected.getNativeFreshSessionHandoff).toBe(input.session.getFreshSessionHandoff);
     expect(input.onNativeOwnershipHeld).not.toHaveBeenCalled();
+  });
+
+  it("records the tool-contract fingerprint the run starts under, whatever contract a kept session was saved under", async () => {
+    const { input, run } = await fixture();
+    const selected = await selectHeartbeatRuntime(db, input);
+    if (!selected.selected || !selected.nativeExecution) throw new Error("Expected native selection");
+    // Computed from today's contract and this run's target and provider, never copied from a saved checkpoint: a later resume compares like with like.
+    expect((await read(run.id)).runnerProfileJson?.nativeToolContractFingerprint)
+      .toBe(nativeToolContractFingerprintForTarget("local", selected.nativeExecution.provider.kind));
   });
 
   it("persists the Copilot task model without accepting task provider or permission changes", async () => {

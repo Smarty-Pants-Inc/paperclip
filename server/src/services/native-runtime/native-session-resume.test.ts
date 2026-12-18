@@ -246,6 +246,56 @@ function previousRun(overrides: Record<string, unknown> = {}) {
   };
 }
 
+// Pi lists Paperclip's tools again at every launch (the proxy's MCP bridge is built from the Runner's authorized set of the run being started,
+// resume included), its saved session holds no tool definitions, and a new run attaching to a kept session replaces the Runner's tool catalog.
+// So a kept Pi session survives a change of Paperclip's tool contract; a provider that keeps its tool declarations in the thread does not.
+describe("a change of the tool contract and a kept session", () => {
+  const oldContract = "sha256:" + "d".repeat(64);
+  function piExecutionFixture(runId: string) {
+    const base = execution(runId);
+    return buildNativeExecutionInput({
+      companyId, runId, issue: { id: issueId, identifier: "DOT-2", title: "Test", description: null, workMode: "standard" },
+      taskPrompt: "Only the current turn", agentId,
+      workspace: { id: runId, cwd: "/workspace", repoUrl: null, repoRef: null, branchName: null },
+      normalizedSessionId, provider: "pi_rpc", model: "fixture/model",
+      completionContract: base.completionContract, runtimeContext: nativeRuntimeContextFixture(),
+    });
+  }
+  const piPreviousRun = (fingerprint: string) => {
+    const base = previousRun({ nativeToolContractFingerprint: fingerprint, nativeExecutionInput: piExecutionFixture(previousRunId) });
+    return { ...base, runnerProfileJson: { ...base.runnerProfileJson, sessionCheckpoint: { ...base.runnerProfileJson.sessionCheckpoint, driverKind: "pi_rpc" } } };
+  };
+
+  it.each(["local", "remote"] as const)("keeps a pi_rpc session saved under an older contract (%s)", target => {
+    const current = piExecutionFixture(currentRunId);
+    expect(nativeToolContractFingerprintForTarget(target, "pi_rpc")).not.toBe(oldContract);
+    const kept = rebindNativeSessionCheckpoint({ previousRun: piPreviousRun(oldContract), currentExecution: current, executionTargetKind: target });
+    expect(kept).toMatchObject({ sessionId: "provider-thread-123", identity: { runId: currentRunId } });
+    // The same session under today's contract is kept as before.
+    expect(rebindNativeSessionCheckpoint({ previousRun: piPreviousRun(nativeToolContractFingerprintForTarget(target, "pi_rpc")), currentExecution: current, executionTargetKind: target }))
+      .toMatchObject({ sessionId: "provider-thread-123" });
+  });
+
+  it("continues the kept pi_rpc session with the resume delta, not a rebuilt full context", () => {
+    const calls: boolean[] = [];
+    const result = buildNativeExecutionWithCheckpoint({
+      previousRun: piPreviousRun(oldContract), normalizedSessionId, executionTargetKind: "remote",
+      buildExecution: options => { calls.push(options.resumedSession); return { ...piExecutionFixture(currentRunId), session: { ...piExecutionFixture(currentRunId).session, normalizedSessionId: options.normalizedSessionId } }; },
+    });
+    expect(calls).toEqual([true]);
+    expect(result.checkpoint).toMatchObject({ sessionId: "provider-thread-123" });
+  });
+
+  it.each(["local", "remote"] as const)("still refuses a codex session saved under an older contract (%s)", target => {
+    expect(rebindNativeSessionCheckpoint({ previousRun: previousRun({ nativeToolContractFingerprint: oldContract }), currentExecution: execution(currentRunId), executionTargetKind: target })).toBeNull();
+  });
+
+  it("does not let an older contract carry a codex session into a pi_rpc run, or the reverse", () => {
+    expect(rebindNativeSessionCheckpoint({ previousRun: previousRun({ nativeToolContractFingerprint: oldContract }), currentExecution: piExecutionFixture(currentRunId) })).toBeNull();
+    expect(rebindNativeSessionCheckpoint({ previousRun: piPreviousRun(oldContract), currentExecution: execution(currentRunId) })).toBeNull();
+  });
+});
+
 describe("capability-gated connection tool refresh", () => {
   it("retains the exact provider session for an MCP-only change when the harness supports it", () => {
     const current = execution(currentRunId);

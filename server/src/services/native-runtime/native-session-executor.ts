@@ -9292,7 +9292,7 @@ export function matchesRemoteWarmExecution(
 /** The retained pack's hash must name a real selection of this exact predecessor.
  * Its local binding does not name a writer run; do not search older runs or
  * manufacture provider variants to explain a digest mismatch. */
-async function recordedPiPredecessorProviderDigest(input: {
+export async function recordedPiPredecessorProviderDigest(input: {
   db: Db;
   execution: NativeExecutionInput;
   identity: RunnerdDurableIdentity;
@@ -9312,7 +9312,6 @@ async function recordedPiPredecessorProviderDigest(input: {
       const [prior] = await input.db.select({
         status: heartbeatRuns.status, finishedAt: heartbeatRuns.finishedAt,
         execution: sql<unknown>`${heartbeatRuns.runnerProfileJson}->'nativeExecutionInput'`,
-        toolContract: sql<unknown>`${heartbeatRuns.runnerProfileJson}->'nativeToolContractFingerprint'`,
         ownerPhase: nativeRunFinalizations.phase, ownerResult: nativeRunFinalizations.resultId,
         ownerLease: nativeRunFinalizations.leaseOwner,
       }).from(heartbeatRuns).innerJoin(nativeRunFinalizations, and(
@@ -9325,8 +9324,9 @@ async function recordedPiPredecessorProviderDigest(input: {
         eq(heartbeatRuns.runnerInstanceId, identity.runnerInstanceId), eq(heartbeatRuns.runtimeMode, "native"),
       )).limit(1);
       if (!prior || !TERMINAL_HEARTBEAT_RUN_STATUSES.has(prior.status) || !prior.finishedAt ||
-          prior.ownerPhase !== "committed" || !prior.ownerResult || prior.ownerLease ||
-          prior.toolContract !== nativeToolContractFingerprintForTarget("remote", "pi_rpc")) return undefined;
+          prior.ownerPhase !== "committed" || !prior.ownerResult || prior.ownerLease) return undefined;
+      // No tool-contract comparison: a kept Pi session survives a change of Paperclip's tool contract (piToleratesToolContractChange).
+      // The predecessor must still be a Pi run, checked below.
       previous = parseNativeExecutionInput(prior.execution);
     }
     if (previous.binding.runId !== identity.runId || previous.binding.issueId !== binding.issueId ||
