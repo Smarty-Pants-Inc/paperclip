@@ -355,6 +355,57 @@ suite("a run whose wait on a warm owner ends at the bound", () => {
     return c;
   }
 
+  it("a direct comment cannot overtake the board block between timeout and release", async () => {
+    const f = await prepareWaiter("refusal");
+    await slot();
+    let settle: Promise<void> | undefined;
+    try {
+      // Pause the ordinary post-commit wake settlement, not the timeout transaction.
+      await peer.transaction(async tx => {
+        await tx.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
+          eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.runId, f.runId))).for("no key update");
+        settle = recoverPerRun(f.heartbeat);
+        await vi.waitFor(async () => expect((await dumpState(f)).run.status).toBe("failed"), { timeout: 10_000 });
+        expect((await dumpState(f)).holds).toHaveLength(0);
+        const c = await sendLaterMessage(f);
+        expect(await nextRuns(f.issueId, f.runId)).toHaveLength(0);
+        expect((await waitingInput(f.issueId)).flatMap(w => queuedCommentIdsFromWakePayload(w.payload)).sort()).toEqual([f.a.id, c.id].sort());
+      });
+    } finally {
+      await settle;
+    }
+    expect((await dumpState(f)).issue).toEqual({ status: "blocked", executionRunId: null });
+    expect(await nextRuns(f.issueId, f.runId)).toHaveLength(0);
+  }, 30_000);
+
+  it("a queued reply waits through a second board block, then becomes claimable on reopen", async () => {
+    const f = await prepareWaiter("refusal");
+    await recoverPerRun(f.heartbeat);
+    await settleContinuation(f.heartbeat);
+    await confirmStop(f.runId);
+    const occupied = await slot();
+    await db.update(issues).set({ status: "in_progress", updatedAt: new Date() }).where(taskRow(f.issueId));
+    await sendLaterMessage(f);
+    const [reply] = await nextRuns(f.issueId, f.runId);
+    expect(reply.status).toBe("queued");
+    await db.update(issues).set({ status: "blocked", updatedAt: new Date() }).where(taskRow(f.issueId));
+    await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(runRow(occupied.id));
+    const starts: string[] = [];
+    const worker = heartbeatService(db, { beforeRunAttempt: async id => {
+      starts.push(id);
+      await f.heartbeat.cancelRun(id, "Stop at observed executor entry");
+    } });
+    await worker.resumeQueuedRunsForAgent(companyId, agentId);
+    await worker.drainActiveRunExecutions();
+    expect(starts).toEqual([]);
+    expect((await dumpState(f)).issue).toEqual({ status: "blocked", executionRunId: null });
+    expect((await nextRuns(f.issueId, f.runId))[0]).toMatchObject({ id: reply.id, status: "queued" });
+    await db.update(issues).set({ status: "in_progress", updatedAt: new Date() }).where(taskRow(f.issueId));
+    await worker.resumeQueuedRunsForAgent(companyId, agentId);
+    await worker.drainActiveRunExecutions();
+    expect(starts).toEqual([reply.id]);
+  }, 30_000);
+
   it("cleanup reoffers the saved comment when the board has already reopened the task", async () => {
     const f = await waiterWithMessages("refusal");
     await recoverPerRun(f.heartbeat);
@@ -507,12 +558,14 @@ suite("a run whose wait on a warm owner ends at the bound", () => {
     expect(responses.map(answer => answer.interactionId)).toEqual([interactionId]);
   }, 30_000);
 
-  it.each(["another provider", "another generation"])("re-arms rather than dropping an opening from %s", async reason => {
+  it.each(["another provider", "another generation", "a non-chat task"])("re-arms rather than dropping an opening from %s", async reason => {
     const f = await waiterWithMessages("refusal", { otherRunHoldsLock: true });
     if (reason === "another provider") {
       await db.update(agents).set({ adapterConfig: { provider: "codex" } }).where(and(eq(agents.companyId, companyId), eq(agents.id, agentId)));
+    } else if (reason === "a non-chat task") {
+      await db.update(issues).set({ conversationUserId: null, conversationAgentId: null, conversationState: null }).where(taskRow(f.issueId));
     } else {
-      await db.update(issues).set({ conversationSessionGeneration: 1 }).where(and(eq(issues.companyId, companyId), eq(issues.id, f.issueId)));
+      await db.update(issues).set({ conversationSessionGeneration: 1 }).where(taskRow(f.issueId));
     }
     const before = Date.now();
     try {
