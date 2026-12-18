@@ -18,26 +18,37 @@ export function isRunHandedOffForShutdown(runId: string): boolean {
 }
 
 /**
- * A live run's server calls admitted during the drain and still being answered. Handing the run over waits for them
- * (bounded) before it releases the run's lease, so the next controller never takes the run while this one is still
- * serving one of its calls.
+ * Include calls already in flight at the signal. A disconnected caller may leave work behind in the handler;
+ * if the hand-over cannot wait for that work, revoke its database authority before releasing the run.
  */
-const admittedRunCalls = new Map<string, number>();
+const admittedRunCalls = new Map<string, Set<AbortController>>();
 const admittedRunCallWaiters = new Set<() => void>();
 export const ADMITTED_RUN_CALL_HANDOFF_BOUND_MS = 30_000;
 
-/** Count an admitted call of the run; the returned function ends it (once). */
-export function beginAdmittedRunCall(runId: string): () => void {
-  admittedRunCalls.set(runId, (admittedRunCalls.get(runId) ?? 0) + 1);
-  let ended = false;
-  return () => {
-    if (ended) return;
-    ended = true;
-    const left = (admittedRunCalls.get(runId) ?? 1) - 1;
-    if (left > 0) admittedRunCalls.set(runId, left);
-    else admittedRunCalls.delete(runId);
+export function beginAdmittedRunCall(runId: string) {
+  const calls = admittedRunCalls.get(runId) ?? new Set<AbortController>();
+  const controller = new AbortController();
+  calls.add(controller);
+  admittedRunCalls.set(runId, calls);
+  let pending = 1; // response close; ingress and handler promises take their own references
+  const start = () => {
+    if (pending++ !== 0 || controller.signal.aborted) return;
+    // A callback (e.g. a body parser) can dispatch the next layer after the socket has gone away.
+    if (isRunHandedOffForShutdown(runId)) controller.abort(new Error("native_run_handed_off"));
+    else {
+      const active = admittedRunCalls.get(runId) ?? calls;
+      active.add(controller);
+      admittedRunCalls.set(runId, active);
+    }
+  };
+  const finish = () => {
+    if (--pending !== 0) return;
+    const active = admittedRunCalls.get(runId);
+    active?.delete(controller);
+    if (active?.size === 0) admittedRunCalls.delete(runId);
     for (const waiter of [...admittedRunCallWaiters]) waiter();
   };
+  return { signal: controller.signal, start, finish, active: () => pending > 0 || controller.signal.aborted };
 }
 
 /** Resolves true once none of these runs has an admitted call left, or false at the bound. */
@@ -47,7 +58,16 @@ export function admittedRunCallsSettled(runIds: readonly string[], boundMs = ADM
   return new Promise(resolve => {
     const done = (value: boolean) => { clearTimeout(timer); admittedRunCallWaiters.delete(check); resolve(value); };
     const check = () => { if (settled()) done(true); };
-    const timer = setTimeout(() => done(false), boundMs);
+    const timer = setTimeout(() => {
+      for (const runId of runIds) {
+        if (!isRunHandedOffForShutdown(runId)) continue;
+        const calls = admittedRunCalls.get(runId);
+        admittedRunCalls.delete(runId);
+        for (const call of calls ?? []) call.abort(new Error("native_run_handed_off"));
+      }
+      done(false);
+      for (const waiter of [...admittedRunCallWaiters]) waiter();
+    }, boundMs);
     timer.unref?.();
     admittedRunCallWaiters.add(check);
   });

@@ -208,6 +208,23 @@ pool settings):
 A separate `DATABASE_MIGRATION_URL` adds a second owner with its own pools.
 Admission over the limit after the wait bound can exceed this total.
 
+### Native run calls during controller hand-over
+
+A controller tracks its native run's HTTP handlers separately from their replies,
+including calls already running at the shutdown signal. The run's database work
+is fenced per transaction, not per upload: each standalone statement also gets
+its own transaction. Before commit the transaction checks the controller boot,
+lease and generation under a shared lock on the coordinator row. A successor
+cannot change the owner between that check and commit.
+
+After the 30-second hand-over wait, the old handler cannot start further SQL.
+For each open transaction the controller briefly opens one extra connection
+outside the pools above to interrupt its reserved backend. It matches the PID,
+backend start time, database and role. A transaction-local 30-second lock timeout
+also bounds a stuck lock if the interrupt cannot connect. A disconnected Runner
+gets `api_transport_failure` with outcome `unknown`; inspect state before retrying.
+The fence does not undo earlier commits or replay a mutation.
+
 An explicit `DATABASE_PREPARED_STATEMENTS=true` enables named prepared statements
 for parameterized ORM queries, transactions, reserved connections, and dedicated
 clients. Postgres.js manages the statement cache. This does not cache query

@@ -34,7 +34,7 @@ describeEmbeddedPostgres("a native attachment across controller hand-over", () =
   });
   afterEach(() => { setLiveRunDurableOwnership(null); runtimeApiInternals.resetForTests(); vi.unstubAllEnvs(); });
 
-  it.each(["storage", "insert"] as const)("cuts a disconnected call stuck at %s without blocking reattach or writing later", async stage => {
+  it.each(["storage", "insert", "connected-storage"] as const)("cuts a call stuck at %s without blocking reattach or writing later", async stage => {
     const { db, issueId, runId, native } = await fixture.seedRun(`DRAIN-${stage}`);
     const { agentId, companyId, runtimeRoot, successor } = fixture.current;
     await db.update(heartbeatRuns).set({ processPid: process.pid, processStartedAt: new Date(0), runnerProfileJson: {
@@ -56,7 +56,7 @@ describeEmbeddedPostgres("a native attachment across controller hand-over", () =
       const result = await put(input);
       if (input.originalFilename === "cut.txt") {
         stored.resolve();
-        if (stage === "storage") await release.promise;
+        if (stage !== "insert") await release.promise;
       }
       return result;
     };
@@ -93,8 +93,8 @@ describeEmbeddedPostgres("a native attachment across controller hand-over", () =
     const attachments = () => db.select().from(issueAttachments).where(eq(issueAttachments.issueId, issueId));
     let lock: Promise<void> | undefined;
     try {
-      // One admitted before SIGTERM (early hand-off races the request drain), one during the run drain.
-      if (stage === "insert") admitOnlyLiveRunCalls(server);
+      // Cover calls admitted before SIGTERM (early hand-off races the request drain) and during the run drain.
+      if (stage !== "storage") admitOnlyLiveRunCalls(server);
       expect(await upload("control.txt")).toMatchObject({ ok: true, status: 201 });
       expect(await attachments()).toHaveLength(1);
       if (stage === "insert") {
@@ -114,14 +114,16 @@ describeEmbeddedPostgres("a native attachment across controller hand-over", () =
           and wait_event_type='Lock' and query ilike '%insert into "assets"%'`)).length).toBe(1);
       }
       admitOnlyLiveRunCalls(server);
-      abort.abort();
-      expect(await posting).toMatchObject({ error: "api_transport_failure", outcome: "unknown" });
-      await closed.promise;
+      if (stage !== "connected-storage") {
+        abort.abort();
+        expect(await posting).toMatchObject({ error: "api_transport_failure", outcome: "unknown" });
+        await closed.promise;
+      }
       const handingOff = heartbeatService(db).handOffNativeRunsForShutdown("SIGTERM");
       await expect.poll(() => isRunHandedOffForShutdown(runId)).toBe(true);
       // Exercise the same hand-over deadline with a short budget. Never release the storage/SQL wait to let
       // the successor through. The old transaction locks the heartbeat row before attempting its asset insert.
-      await admittedRunCallsSettled([runId], 100);
+      const settledBeforeCut = await admittedRunCallsSettled([runId], 100);
       const claim = handingOff.then(async ids => {
         expect(ids).toContain(runId);
         return claimNativeRestartRecoveries({ db, controller: successor, runIds: [runId], restartKind: "graceful" });
@@ -134,6 +136,8 @@ describeEmbeddedPostgres("a native attachment across controller hand-over", () =
       await lock;
       await ended.promise;
       expect(await attachments()).toHaveLength(1);
+      expect(settledBeforeCut).toBe(false);
+      if (stage === "connected-storage") expect(await posting).toMatchObject({ ok: false, outcome: "unknown" });
     } finally {
       release.resolve();
       await lock;

@@ -1,4 +1,6 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
+import { withDatabaseRequestFence, type DatabaseRequestFence } from "@paperclipai/db";
+import { currentControllerBootId } from "../services/controller-process-identity.js";
 import { verifyLocalAgentJwt } from "../agent-auth-jwt.js";
 import { adapterExecutionControls } from "../services/adapter-execution-control.js";
 import { nativeExecutionOwnedHere } from "../services/native-runtime/native-active-runs.js";
@@ -125,11 +127,58 @@ function trackAdmitted(server: object, response: ServerResponse): void {
   });
 }
 
+type Call = ReturnType<typeof beginAdmittedRunCall>;
+const requestCalls = new WeakMap<IncomingMessage, { call: Call; fence?: DatabaseRequestFence }>();
+
+function trackRunCall(request: IncomingMessage, response: ServerResponse, runId: string, native: boolean) {
+  const call = beginAdmittedRunCall(runId);
+  let generation: number | undefined;
+  const fence: DatabaseRequestFence | undefined = native ? {
+    signal: call.signal,
+    active: call.active,
+    async lockOwner(tx) {
+      // The successor changes this row to claim the run. Either this commit precedes that change, or it
+      // observes the changed owner and rolls back. A disconnected handler cannot race a lease check and INSERT.
+      const [owner] = await tx`select controller_generation from native_run_finalizations
+        where run_id = ${runId} and controller_boot_id = ${currentControllerBootId()}
+          and lease_owner is not null and lease_expires_at > clock_timestamp() for share`;
+      if (!owner || (generation !== undefined && generation !== owner.controller_generation)) {
+        throw new Error("native_run_call_lease_lost");
+      }
+      generation = owner.controller_generation;
+    },
+  } : undefined;
+  requestCalls.set(request, { call, fence });
+  response.once("close", call.finish);
+  return call;
+}
+
+/** Express may resume a request outside the listener's async context (for instance after a body parser).
+ * Bind each invocation, counting its returned promise independently of the lifetime of the socket. */
+export function invokeRunCallHandler(request: IncomingMessage, invoke: () => unknown) {
+  const tracked = requestCalls.get(request);
+  if (!tracked) return invoke();
+  const { call, fence } = tracked;
+  call.start();
+  try {
+    const result = fence ? withDatabaseRequestFence(fence, invoke) : invoke();
+    if (result && typeof (result as PromiseLike<unknown>).then === "function") {
+      return Promise.resolve(result).finally(call.finish);
+    }
+    call.finish();
+    return result;
+  } catch (error) { call.finish(); throw error; }
+}
+
 /** Wraps a listener's request handler with the drain admission above. */
 export function withLiveRunCallAdmission(server: object, listener: (request: IncomingMessage, response: ServerResponse) => void) {
   return (request: IncomingMessage, response: ServerResponse) => {
-    if (!draining.has(server)) return listener(request, response);
     const runId = verifiedRunId(request);
+    if (!draining.has(server)) {
+      // Early hand-over starts concurrently with the ordinary request drain, not after it.
+      if (runId && nativeExecutionOwnedHere(runId)) trackRunCall(request, response, runId, true);
+      return listener(request, response);
+    }
     const refuse = () => {
       response.shouldKeepAlive = false;
       response.writeHead(503, { "content-type": "application/json", connection: "close", "retry-after": "1" });
@@ -139,12 +188,14 @@ export function withLiveRunCallAdmission(server: object, listener: (request: Inc
     // Track before the ownership read, so the final close, and a hand-over of the run, wait for a call whose proof is
     // still being read.
     trackAdmitted(server, response);
-    response.once("close", beginAdmittedRunCall(runId));
+    const call = trackRunCall(request, response, runId, nativeExecutionOwnedHere(runId));
+    call.start();
     void proveRunOwnedForDrain(runId).then(ownership => {
-      if (!ownership) return refuse();
+      if (response.destroyed) return;
+      if (!ownership || !stillOwned(ownership)) return refuse();
       (request as unknown as Record<symbol, unknown>)[LIVE_RUN_CALL] = true;
       (request as unknown as Record<symbol, unknown>)[ADMITTED_OWNERSHIP] = ownership;
       listener(request, response);
-    }, refuse);
+    }, refuse).finally(call.finish);
   };
 }
