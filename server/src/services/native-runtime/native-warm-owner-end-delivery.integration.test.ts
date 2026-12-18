@@ -4,6 +4,7 @@ import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest
 import {
   agentWakeupRequests, agents, authUsers, companies, companyMemberships, createDb, heartbeatRunEvents, heartbeatRuns, issueComments, issueRecoveryActions, issues,
   nativeRunFinalizations, environmentLeases, environments, agentTaskSessions,
+  issueRelations, issueThreadInteractions, issueQuestionResponseDeliveries,
 } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
 import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../execution-recovery-resolution.js";
@@ -12,10 +13,13 @@ import { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
 import { createRunDispatch, WORKSPACE_BUSY_RETRY_REASON, WORKSPACE_BUSY_WAIT_KEY } from "../../modules/run-dispatch/index.js";
 import { prepareConversationTurn } from "../agent-conversations.js";
 import { claimFirstTurnQueuedInput } from "./first-turn-queued-input.js";
+import { claimNativeSessionResumptions } from "./native-finalization-reconciler.js";
+import { materializeNativeInteractionResponses } from "./native-interaction-bridge.js";
 import { prepareHeartbeatTaskContext } from "../heartbeat/task-context.js";
 import { createHeartbeatRunPreparation } from "../heartbeat/run-preparation.js";
 import { createHeartbeatRunState, shouldResetTaskSessionForWake } from "../heartbeat/run-state.js";
 import { issueService } from "../issues.js";
+import { isVerifiedDependencyInteractionResponse } from "../queued-interaction-response.js";
 import { promoteDeferredWorkIntentsAfterCommit } from "../work-intent-outbox.js";
 import { queuedCommentIdsFromRunContext, queuedCommentIdsFromWakePayload } from "../issue-queued-comment-queue.js";
 import { requeueNativePreDispatchInput } from "./native-predispatch-input.js";
@@ -381,6 +385,44 @@ suite("a run whose wait on a warm owner ends at the bound", () => {
     await expectNextOpening(f, [f.b.id, c.id]);
     await expectSavedSource(f);
   }, 90_000);
+
+  it("a verified card answer waiting behind a dependency keeps its original delivery path", async () => {
+    const f = await waiterWithMessages("refusal");
+    const issueId = f.issueId, interactionId = randomUUID();
+    await db.update(issues).set({ status: "in_progress" }).where(taskRow(issueId));
+    const [blocker] = await db.insert(issues).values({ companyId, title: "Prerequisite", status: "todo" }).returning();
+    await db.insert(issueRelations).values({ companyId, issueId: blocker.id, relatedIssueId: issueId, type: "blocks" });
+    await db.insert(issueThreadInteractions).values({ id: interactionId, companyId, issueId, createdByAgentId: agentId,
+      kind: "ask_user_questions", status: "answered", resolvedAt: new Date(), resolvedByUserId: userId,
+      payload: { version: 1, questions: [{ id: "color", prompt: "Color?", selectionMode: "single", required: true,
+        allowOther: false, options: [{ id: "blue", label: "Blue" }, { id: "green", label: "Green" }] }] },
+      result: { version: 1, answers: [{ questionId: "color", optionIds: ["blue"] }] } });
+    await db.insert(issueQuestionResponseDeliveries).values({ companyId, issueId, interactionId, targetRunId: f.runId,
+      status: "fallback_queued", deliveryMode: "wake_fallback", correlationId: randomUUID(), payloadSha256: "a".repeat(64) });
+    const context = { issueId, conversationSessionGeneration: 0, mutation: "interaction", interactionId,
+      interactionKind: "ask_user_questions", interactionStatus: "answered", source: "issue.interaction.respond" };
+    await db.update(heartbeatRuns).set({ contextSnapshot: context }).where(runRow(f.runId));
+    const wake = and(eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.runId, f.runId));
+    await db.update(agentWakeupRequests).set({ payload: context, idempotencyKey: `question-response:${interactionId}` }).where(wake);
+    expect(await isVerifiedDependencyInteractionResponse(db, { companyId, issueId, agentId, context })).toBe(true);
+    expect((await issueService(db).getDependencyReadiness(issueId, db)).isDependencyReady).toBe(false);
+    const before = Date.now();
+    await recoverPerRun(f.heartbeat);
+    const [run] = await db.select().from(heartbeatRuns).where(runRow(f.runId));
+    expect(run).toMatchObject({ status: "running", contextSnapshot: { interactionId } });
+    expect(await db.select().from(agentWakeupRequests).where(wake)).toMatchObject([{ status: "claimed", payload: { interactionId } }]);
+    const [co] = await db.select().from(nativeRunFinalizations).where(and(eq(nativeRunFinalizations.companyId, companyId), eq(nativeRunFinalizations.runId, f.runId)));
+    expect(co.nextAttemptAt!.getTime()).toBeGreaterThanOrEqual(before + 25_000);
+    expect((await waitingInput(issueId)).some(w => w.payload?.preDispatchInputOnly)).toBe(false);
+    await db.update(issues).set({ status: "done" }).where(taskRow(blocker.id));
+    const claim = () => claimNativeSessionResumptions({ db, runnerInstanceId: "worker", runIds: [f.runId], now: co.nextAttemptAt! });
+    expect((await claim()).map(c => c.runId)).toEqual([f.runId]);
+    expect(await claim()).toEqual([]);
+    const [resumed] = await db.select().from(heartbeatRuns).where(runRow(f.runId));
+    const responses = await materializeNativeInteractionResponses({ db, companyId, issueId, agentId, runId: resumed.id,
+      interactionIds: [String(resumed.contextSnapshot?.interactionId)] });
+    expect(responses.map(answer => answer.interactionId)).toEqual([interactionId]);
+  }, 30_000);
 
   it.each(["another provider", "another generation"])("re-arms rather than dropping an opening from %s", async reason => {
     const f = await waiterWithMessages("refusal", { otherRunHoldsLock: true });
