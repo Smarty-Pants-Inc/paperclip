@@ -8,6 +8,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { aiConnectionService } from "../services/ai-connections.js";
 import { agents, agentTaskSessions, authUsers, companies, companyMemberships, createDb, heartbeatRuns, issues, principalPermissionGrants, toolConnections } from "@paperclipai/db";
 import { agentInstructionsService } from "../services/agent-instructions.js";
 import { agentInstructionRevisionService } from "../services/agent-instruction-revisions.js";
@@ -44,6 +45,7 @@ describePostgres("a saved Pi task session, a skill version bump and an instructi
   let db: ReturnType<typeof createDb>;
   let home: string;
   const oldHome = process.env.PAPERCLIP_HOME;
+  const managedRuntimes: Array<{ cleanup: () => Promise<void> }> = [];
 
   beforeAll(async () => {
     temporary = await startEmbeddedPostgresTestDatabase("skill-and-instructions-session-");
@@ -53,6 +55,7 @@ describePostgres("a saved Pi task session, a skill version bump and an instructi
   }, 60_000);
 
   afterAll(async () => {
+    for (const runtime of managedRuntimes) await runtime.cleanup();
     await db?.$client.end({ timeout: 0 });
     await temporary?.cleanup();
     if (oldHome === undefined) delete process.env.PAPERCLIP_HOME; else process.env.PAPERCLIP_HOME = oldHome;
@@ -101,19 +104,21 @@ describePostgres("a saved Pi task session, a skill version bump and an instructi
   }
 
   /** One heartbeat's real configuration and session selection; the provider is never started. */
-  async function prepareRun(f: Fixture, opts: { standing?: { text: string; digest: string } | null; omissions?: readonly ConnectionInstructionOmission[]; context?: Record<string, unknown>; save?: "delivered" | "failed" | "failed-before-the-debt-was-kept" } = {}) {
+  async function prepareRun(f: Fixture, opts: { standing?: { text: string; digest: string } | null; omissions?: readonly ConnectionInstructionOmission[]; context?: Record<string, unknown>; ai?: { person: string; shared: { connectionId: string; grantId: string }; earlierTokenIdentity?: boolean }; save?: "delivered" | "failed" | "failed-before-the-debt-was-kept" } = {}) {
     const [agent] = await db.select().from(agents).where(eq(agents.id, f.agentId));
     const [run] = await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, issueId: f.issueId,
       scopeKind: "issue", status: "running", contextSnapshot: { issueId: f.issueId, taskKey: f.issueId } }).returning();
     const runState = createHeartbeatRunState(db);
+    let acquired: Awaited<ReturnType<typeof import("../services/ai-connection-runtime.js").prepareManagedAiRuntime>> | undefined;
+    const binding = opts.ai ? { mode: "shared" as const, provider: "openrouter" as const, method: "api_key" as const, ...opts.ai.shared } : undefined;
     const environment = await environmentService(db).ensureLocalEnvironment();
     const resolvedInstanceSettings = await instanceSettingsService(db).get();
     const configured = await prepareHeartbeatExecutionConfiguration(db, {
       run: run!, agent: agent!,
-      task: { issueId: f.issueId, context: { issueId: f.issueId }, responsibleUserId: null, adoptingLiveRunner: false,
+      task: { issueId: f.issueId, context: { issueId: f.issueId }, responsibleUserId: opts.ai?.person ?? null, adoptingLiveRunner: false,
         acceptedPlanContinuationWake: false, acceptedPlanWakeRoutingDecision: null,
         taskProjectContext: null, routineEnvContext: { routineId: null, env: null, responsibleUserId: null } },
-      config: { sourceWorkspaceConfig: agent!.adapterConfig, aiBinding: undefined },
+      config: { sourceWorkspaceConfig: agent!.adapterConfig, aiBinding: binding },
       policy: { trustPreset: { kind: "standard", preset: "standard", boundary: null, sourcePresets: {} }, useIsolatedTaskDirectory: false,
         explicitTaskDirectory: false, requestedExecutionWorkspaceMode: "shared_workspace" },
       environment: { selectedEnvironmentId: environment.id, selectedEnvironmentForConfig: environment,
@@ -123,7 +128,7 @@ describePostgres("a saved Pi task session, a skill version bump and an instructi
           await appendHeartbeatRunEvent(db, { companyId: runRow.companyId, runId: runRow.id, agentId: runRow.agentId, ...event } as never);
         },
         finalizeAiConnectionBusyDeferral: async () => { throw new Error("no shared AI connection is bound in this fixture"); } },
-      onFailureSecretsResolved: () => {}, onManagedAiRuntimeAcquired: () => {}, onIdentityRedactorPrepared: () => {},
+      onFailureSecretsResolved: () => {}, onManagedAiRuntimeAcquired: (runtime: typeof acquired) => { acquired = runtime; managedRuntimes.push(runtime!); }, onIdentityRedactorPrepared: () => {},
     } as Parameters<typeof prepareHeartbeatExecutionConfiguration>[1]);
     if (!configured.prepared) throw new Error("configuration did not finish");
     const [taskSession] = await db.select().from(agentTaskSessions).where(eq(agentTaskSessions.agentId, f.agentId));
@@ -135,10 +140,15 @@ describePostgres("a saved Pi task session, a skill version bump and an instructi
         acceptedPlanContinuationWake: false, acceptedPlanWakeRoutingDecision: null },
       session: { taskSession: taskSession ?? null, taskSessionDecodedParams: taskSession?.sessionParamsJson ?? null,
         explicitResumeSessionParams: null, explicitResumeSessionDisplayId: null, sessionCodec: getAdapterSessionCodec("paperclip_runner") },
-      config: { runtimeConfig: opts.standing === undefined ? configured.runtimeConfig
-          : { ...configured.runtimeConfig, paperclipConnectionInstructions: opts.standing },
+      config: { runtimeConfig: (() => {
+          const base = opts.standing === undefined ? configured.runtimeConfig : { ...configured.runtimeConfig, paperclipConnectionInstructions: opts.standing };
+          if (!opts.ai?.earlierTokenIdentity) return base;
+          // A row saved by the earlier release: the managed account's session identity was not part of the saved settings.
+          const { sessionIdentity: _dropped, ...managed } = base.managedAiConnection as Record<string, unknown>;
+          return { ...base, managedAiConnection: managed };
+        })(),
         ...(opts.omissions ? { connectionInstructionOmissions: opts.omissions } : {}), agentIdentity: configured.agentIdentity, issueAssigneeOverrides: null,
-        originalAiIssueOverrides: null, managedAiRuntime: undefined, aiBinding: undefined, requestedAiBinding: undefined,
+        originalAiIssueOverrides: null, managedAiRuntime: acquired, aiBinding: binding, requestedAiBinding: binding,
         secretManifest: configured.secretManifest, runtimeSkillEntries: configured.runtimeSkillEntries, routineEnvContext: { env: null } },
       workspace: { requestedExecutionWorkspaceMode: "shared_workspace", effectiveExecutionWorkspaceMode: "shared_workspace",
         projectExecutionWorkspacePolicy: null, issueExecutionWorkspaceSettings: null, executionPolicy: null,
@@ -151,7 +161,9 @@ describePostgres("a saved Pi task session, a skill version bump and an instructi
     await db.update(heartbeatRuns).set({ status: "succeeded" }).where(eq(heartbeatRuns.id, run!.id));
     // How the run's save is written: a run that delivered, a run that failed before its turn was dispatched (it records what it was to deliver
     // as owed), and the same failure as the earlier build wrote it (the current fingerprints and nothing owed).
-    const saved = opts.save === "failed" ? sessionConfigMetadataOwingNotice(session.sessionConfigMetadata) : session.sessionConfigMetadata;
+    const identified = acquired ? { ...session.sessionConfigMetadata,
+      aiCredentialIdentity: opts.ai?.earlierTokenIdentity ? acquired.identity : acquired.sessionIdentity } : session.sessionConfigMetadata;
+    const saved = opts.save === "failed" ? sessionConfigMetadataOwingNotice(identified) : identified;
     const sessionParamsJson = attachPaperclipSessionMetadataToSessionParams({ sessionId: f.sessionId },
       session.configuredModel, saved);
     // The row is written by the run writer's own upsert (run-state), as the completion and failure paths write it.
@@ -300,6 +312,68 @@ describePostgres("a saved Pi task session, a skill version bump and an instructi
     expect(next.session.resetTaskSession).toBe(true);
     expect(next.session.instructionsReplayed).toBe(false);
   }, 90_000);
+
+  // ---- a managed account's thread, through the real preparation, the real managed runtime and the real eligibility rule ----
+
+  /** The company's shared account connection (an organization key), and two people who may use it. */
+  async function withAccount(f: Fixture, people: string[]) {
+    for (const person of people) {
+      await db.insert(companyMemberships).values({ companyId: f.companyId, principalType: "user", principalId: person, status: "active", membershipRole: "member" });
+    }
+    return aiConnectionService(db).save(f.companyId, people[0]!, { provider: "openrouter", method: "api_key", ownership: "shared", name: "Company key",
+      apiKey: "fixture-shared", agentIds: [], allAgents: true, routing: { kind: "openrouter", protocol: "chat", auth: "bearer", models: [] } }, "fixture-shared");
+  }
+
+  it("a managed account's thread: the same person keeps the same thread across the edit; another person starts over, edit or not", async () => {
+    const f = await seed();
+    const shared = await withAccount(f, ["alice", "bob"]);
+    await prepareRun(f, { ai: { person: "alice", shared } });
+    const savedByAlice = await prepareRun(f, { ai: { person: "alice", shared } });
+    expect(savedByAlice.session.resetTaskSession, String(savedByAlice.session.sessionResetReason)).toBe(false);
+    await editInstructions(f);
+    const alice = await prepareRun(f, { ai: { person: "alice", shared } });
+    expect(alice.session.resetTaskSession, String(alice.session.sessionResetReason)).toBe(false);
+    expect(alice.session.instructionsReplayed).toBe(true);
+    expect(alice.session.taskSessionCredentialCompatible).toBe(true);
+    expect(alice.session.taskResumeSessionId).toBe(f.sessionId);
+    // The shared account's identity names the person it was written for: another person's thread is never theirs here, whatever the edit.
+    const bob = await prepareRun(f, { ai: { person: "bob", shared } });
+    expect(bob.session.taskSessionCredentialCompatible).toBe(false);
+    expect(bob.session.taskResumeSessionId).toBeNull();
+    expect(bob.session.resetTaskSession).toBe(true);
+    expect(bob.session.instructionsReplayed).toBe(false);
+    // Another account (another credential and grant) for the same person is another identity too.
+    const another = await aiConnectionService(db).save(f.companyId, "alice", { provider: "openrouter", method: "api_key", ownership: "shared", name: "Another key",
+      apiKey: "fixture-another", agentIds: [], allAgents: true, routing: { kind: "openrouter", protocol: "chat", auth: "bearer", models: [] } }, "fixture-another");
+    const elsewhere = await prepareRun(f, { ai: { person: "alice", shared: another } });
+    expect(elsewhere.session.taskSessionCredentialCompatible).toBe(false);
+    expect(elsewhere.session.taskResumeSessionId).toBeNull();
+    expect(elsewhere.session.instructionsReplayed).toBe(false);
+  }, 180_000);
+
+  it("a row saved under the earlier token identity, for the same person: the edit keeps the same thread", async () => {
+    const f = await seed();
+    const shared = await withAccount(f, ["alice"]);
+    await prepareRun(f, { ai: { person: "alice", shared, earlierTokenIdentity: true } });
+    await editInstructions(f);
+    const next = await prepareRun(f, { ai: { person: "alice", shared } });
+    expect(next.session.resetTaskSession, String(next.session.sessionResetReason)).toBe(false);
+    expect(next.session.instructionsReplayed).toBe(true);
+    expect(next.session.taskResumeSessionId).toBe(f.sessionId);
+  }, 180_000);
+
+  it("the edit never carries another change with it on a managed account: a changed adapter setting still starts over", async () => {
+    const f = await seed();
+    const shared = await withAccount(f, ["alice"]);
+    await prepareRun(f, { ai: { person: "alice", shared } });
+    await prepareRun(f, { ai: { person: "alice", shared } });
+    await editInstructions(f);
+    const [agent] = await db.select().from(agents).where(eq(agents.id, f.agentId));
+    await db.update(agents).set({ adapterConfig: { ...agent!.adapterConfig, extraArgs: ["--another-flag"] } }).where(eq(agents.id, f.agentId));
+    const next = await prepareRun(f, { ai: { person: "alice", shared } });
+    expect(next.session.resetTaskSession).toBe(true);
+    expect(next.session.instructionsReplayed).toBe(false);
+  }, 180_000);
 
   it("a skill version bump together with an instructions edit keeps the session, replaying both", async () => {
     const f = await seed();
