@@ -4,7 +4,8 @@ import type { createDeliveryWorkCoordinator } from "./delivery-work-coordinator.
 import { DELIVERY_QUEUES } from "./delivery-work-notifications.js";
 import { registerScopedDeadlineWork } from "./scoped-deadline-work.js";
 import { logger } from "../middleware/logger.js";
-import { recordSteeredWakeReleaseFailure, releaseUncoveredSteeredWakes, steeredWakeReleaseFailureCode, steeredWakeReleaseGaveUp } from "./steered-wake-release.js";
+import { recordSteeredWakeReleaseFailure, releaseUncoveredSteeredWakes, steeredWakeReleaseFailureCode, steeredWakeReleaseGaveUp,
+  STEERED_WAKE_RELEASE_MAX_FAILURES, stopExhaustedSteeredWakeRelease } from "./steered-wake-release.js";
 import { decodeSteeredWakeReleaseScope, type SteeredWakeReleaseScope } from "./steered-wake-release-notifications.js";
 
 /**
@@ -26,7 +27,7 @@ export function steeredWakeReleaseWork(db: Db) {
   /** A run the work still has to decide: a native run that ended with acknowledged steered messages and no decision, which the work has not given up on. */
   const undecided = and(sql`${heartbeatRuns.runtimeMode} = 'native'`, inArray(heartbeatRuns.status, TERMINAL),
     sql`${heartbeatRuns.resultJson} ? 'queuedSteeringAcknowledgements'`, sql`not (${heartbeatRuns.resultJson} ? 'steeredWakeReviewed')`,
-    // A run the work gave up on (bounded failures) is not retried: its failure record says so.
+    sql`(${heartbeatRuns.resultJson}#>>'{steeredWakeReleaseBudget,stoppedAt}') is null`,
     sql`not coalesce(${heartbeatRuns.resultJson}->'steeredWakeReleaseFailure' ? 'gaveUpAt'
       and not (${heartbeatRuns.resultJson}->'steeredWakeReleaseFailure' ? 'settledAt'), false)`);
   /** One company's undecided runs, after a run id: every query that reads runs names its company. */
@@ -71,12 +72,28 @@ export function steeredWakeReleaseWork(db: Db) {
       if (!run || run.reviewed || !TERMINAL.includes(run.status) || steeredWakeReleaseGaveUp(run.resultJson)) return null;
       const graceEnds = (run.finishedAt?.getTime() ?? 0) + PRESENTATION_GRACE_MS;
       if (run.status === "succeeded" && !run.presented && graceEnds > Date.now()) return { ...entry, dueAt: graceEnds, immediate: false };
-      try { await releaseUncoveredSteeredWakes(db, { companyId: entry.companyId, runId: entry.id, graceMs: PRESENTATION_GRACE_MS }); }
+      // Debit before dispatch, independently of the release and its failure record. A crash, a
+      // second worker, or a rejected diagnostic write cannot reuse the same attempt.
+      const scope = { companyId: entry.companyId, runId: entry.id };
+      const used = sql`greatest(coalesce((${heartbeatRuns.resultJson}#>>'{steeredWakeReleaseBudget,count}')::int, 0),
+        coalesce((${heartbeatRuns.resultJson}#>>'{steeredWakeReleaseFailure,count}')::int, 0))`;
+      const [claim] = await db.update(heartbeatRuns).set({
+        resultJson: sql`jsonb_set(${heartbeatRuns.resultJson}, '{steeredWakeReleaseBudget}', jsonb_build_object('count', ${used} + 1))`,
+      }).where(and(eq(heartbeatRuns.id, scope.runId), eq(heartbeatRuns.companyId, scope.companyId), undecided,
+        sql`${used} < ${STEERED_WAKE_RELEASE_MAX_FAILURES}`))
+        .returning({ attempt: sql<number>`(${heartbeatRuns.resultJson}#>>'{steeredWakeReleaseBudget,count}')::int` });
+      if (!claim) { await stopExhaustedSteeredWakeRelease(db, scope); return null; }
+      try { await releaseUncoveredSteeredWakes(db, { ...scope, graceMs: PRESENTATION_GRACE_MS }); }
       catch (error) {
         const code = steeredWakeReleaseFailureCode(error);
         logger.error({ code, runId: entry.id }, "could not release uncovered steered wakes");
-        const gaveUp = await recordSteeredWakeReleaseFailure(db, { companyId: entry.companyId, runId: entry.id, error, notify: false })
-          .catch(markError => { logger.error({ code: steeredWakeReleaseFailureCode(markError), runId: entry.id }, "could not record a steered wake release failure"); return false; });
+        const gaveUp = await recordSteeredWakeReleaseFailure(db, { ...scope, error, notify: false })
+          .catch(async markError => {
+            logger.error({ code: steeredWakeReleaseFailureCode(markError), runId: entry.id }, "could not record a steered wake release failure");
+            if (claim.attempt < STEERED_WAKE_RELEASE_MAX_FAILURES) return false;
+            await stopExhaustedSteeredWakeRelease(db, scope);
+            return true;
+          });
         // Bounded: after STEERED_WAKE_RELEASE_MAX_FAILURES the record says the work gave up, and the entry leaves the work.
         if (gaveUp) { logger.error({ code, runId: entry.id }, "gave up releasing steered wakes after repeated failures"); return null; }
         throw new Error(code);
