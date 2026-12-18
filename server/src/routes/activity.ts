@@ -389,6 +389,10 @@ export function activityRoutes(db: Db) {
     if (normalizedEntityType === "plugin" || normalizedAction.startsWith("plugin.")) {
       throw forbidden("Plugin lifecycle activity events cannot be submitted directly");
     }
+    // Connection content deletion case rows are the server's own record of a case (content-deletion-case.ts).
+    if (normalizedEntityType === "connection_content_deletion_case" || normalizedAction.startsWith("tool_connection.content_deletion_case")) {
+      throw forbidden("Connection content deletion case events cannot be submitted directly");
+    }
     const event = await svc.create({
       companyId,
       ...req.body,
