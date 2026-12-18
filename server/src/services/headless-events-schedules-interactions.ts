@@ -30,6 +30,7 @@ import {
   type AskUserQuestionsPayload,
   type AskUserQuestionsResult,
   type BoardEventView,
+  type DeploymentMode,
   type InteractionView,
   type IssueThreadInteractionPayload,
   type IssueThreadInteractionResult,
@@ -167,6 +168,8 @@ function serializeInteractionRow(
 const SCHEDULE_CONVERSATION_REFUSED = "conversation_write_refused";
 /** An occurrence refused because its author no longer has the access that scheduling it needed: its reason code. */
 const SCHEDULE_AUTHOR_ACCESS_LOST = "author_access_lost";
+/** An occurrence whose author is gone (both author ids null, as when a purged agent's id is nulled): decided as nobody. */
+const SCHEDULE_AUTHOR_MISSING = "author_missing";
 /** The target an author sees for their own schedule into an issue they can no longer read. */
 const UNREADABLE_SCHEDULE_TARGET = "(no longer visible)";
 /** A post someone other than its author cancelled: its activity reason code, and the reason its author sees. */
@@ -1252,6 +1255,8 @@ export async function createSchedule(
         target: normalizedTarget,
         nextRunAt: nextRunAt.toISOString(),
         intervalMs,
+        // The local board the deployment mode grants (never a stored id): its delivery-time access is that grant too.
+        ...(actor.principalType === "local_trusted" ? { localTrusted: true } : {}),
       },
     });
 
@@ -1563,7 +1568,7 @@ async function scheduledPostConversationRefusal(
   if (owners.length === 0) return null;
   // The one exemption: the post's author IS the chat's own agent, and the chat is that agent's owner's own chat with it
   // (a reminder the person asked for, arriving in their chat). The read-only rule keeps others out, not the agent itself,
-  // and not in anyone else's chat with it. Its access is still checked on every delivery (scheduledPostAuthorAccessDenied).
+  // and not in anyone else's chat with it. Its access is still checked on every delivery (scheduledPostAuthorAccessRefusal).
   const ownersOwnChat = owners.some((owner) => owner.userId === issue.conversationUserId);
   if (row.authorAgentId === issue.conversationAgentId && ownersOwnChat) return null;
   return { allowed: false, action: "issue:comment", reason: "deny_primary_agent_owner",
@@ -1571,49 +1576,68 @@ async function scheduledPostConversationRefusal(
 }
 
 /**
- * Whether the post's author has, now, the access that scheduling it into this issue needed (creation asks the same):
- * for a person an active membership (or instance admin), for an agent an agent of this company that is not terminated;
- * then read and comment on the issue, and the issue's channel. No person is inferred for an agent: it is decided on its
- * own grants. A post with no author is not checked here. Returns true when access is denied.
+ * Why the post's author may not have this occurrence delivered now, or null. Creation asks the same: for a person an
+ * active membership (or instance admin), for an agent an agent of this company that is not terminated; then read and
+ * comment on the issue, and its channel. No person is inferred for an agent: it is decided on its own grants. An
+ * author with no ids at all (a purged agent's id is nulled) is nobody: it may write only an open target outside a
+ * person's primary-agent chat, never a private issue or channel. The local board that the deployment mode grants (the
+ * creation record says the request was that grant, and this deployment is not an authenticated one) is that grant now.
  */
-async function scheduledPostAuthorAccessDenied(
+async function scheduledPostAuthorAccessRefusal(
   tx: DbOrTx,
   row: typeof scheduledBoardPosts.$inferSelect,
   issue: typeof issues.$inferSelect,
-): Promise<boolean> {
+  deploymentMode: DeploymentMode | undefined,
+): Promise<string | null> {
   let authActor: AuthorizationActor;
   let isAdmin = false;
+  let channelActor: HeadlessActorContext;
   if (row.authorAgentId) {
     const [author] = await tx.select({ status: agents.status }).from(agents)
       .where(and(eq(agents.id, row.authorAgentId), eq(agents.companyId, row.companyId))).limit(1);
-    if (!author || author.status === "terminated") return true;
+    if (!author || author.status === "terminated") return SCHEDULE_AUTHOR_ACCESS_LOST;
     authActor = { type: "agent", agentId: row.authorAgentId, companyId: row.companyId, onBehalfOfUserId: null };
+    channelActor = { companyId: row.companyId, principalType: "agent", userId: null, agentId: row.authorAgentId, isInstanceAdmin: false } as HeadlessActorContext;
   } else if (row.authorUserId) {
-    const [membership] = await tx.select({ id: companyMemberships.id }).from(companyMemberships)
-      .where(and(eq(companyMemberships.companyId, row.companyId), eq(companyMemberships.principalType, "user"),
-        eq(companyMemberships.principalId, row.authorUserId), eq(companyMemberships.status, "active"))).limit(1);
-    const [admin] = await tx.select({ userId: instanceUserRoles.userId }).from(instanceUserRoles)
-      .where(and(eq(instanceUserRoles.userId, row.authorUserId), eq(instanceUserRoles.role, "instance_admin"))).limit(1);
-    isAdmin = Boolean(admin);
-    if (!membership && !isAdmin) return true;
-    authActor = { type: "board", userId: row.authorUserId, companyIds: [row.companyId], source: "session" };
+    const [created] = deploymentMode === "authenticated" ? [] : await tx.select({ details: activityLog.details }).from(activityLog)
+      .where(and(eq(activityLog.companyId, row.companyId), eq(activityLog.entityType, "scheduled_board_post"),
+        eq(activityLog.entityId, row.id), eq(activityLog.action, "schedule.created"))).limit(1);
+    const localBoard = (created?.details as { localTrusted?: unknown } | null | undefined)?.localTrusted === true;
+    if (localBoard) {
+      isAdmin = true;
+      authActor = { type: "board", userId: row.authorUserId, source: "local_implicit", isInstanceAdmin: true };
+      channelActor = { companyId: row.companyId, principalType: "local_trusted", userId: row.authorUserId, agentId: null, isInstanceAdmin: true } as HeadlessActorContext;
+    } else {
+      const [membership] = await tx.select({ id: companyMemberships.id }).from(companyMemberships)
+        .where(and(eq(companyMemberships.companyId, row.companyId), eq(companyMemberships.principalType, "user"),
+          eq(companyMemberships.principalId, row.authorUserId), eq(companyMemberships.status, "active"))).limit(1);
+      const [admin] = await tx.select({ userId: instanceUserRoles.userId }).from(instanceUserRoles)
+        .where(and(eq(instanceUserRoles.userId, row.authorUserId), eq(instanceUserRoles.role, "instance_admin"))).limit(1);
+      isAdmin = Boolean(admin);
+      if (!membership && !isAdmin) return SCHEDULE_AUTHOR_ACCESS_LOST;
+      authActor = { type: "board", userId: row.authorUserId, companyIds: [row.companyId], source: "session" };
+      channelActor = { companyId: row.companyId, principalType: "user", userId: row.authorUserId, agentId: null, isInstanceAdmin: isAdmin } as HeadlessActorContext;
+    }
   } else {
-    return false;
+    // Nobody: no grants and no membership, so a private issue or channel is closed to it. (Whether the target is a
+    // person's protected chat is decided by scheduledPostConversationRefusal, which also treats this author as nobody.)
+    if (issue.visibility === "private" || issue.privacyRootIssueId) return SCHEDULE_AUTHOR_MISSING;
+    if (issue.channelId) {
+      const [ch] = await tx.select().from(channels).where(eq(channels.id, issue.channelId)).limit(1);
+      if (ch && ch.visibility === "private") return SCHEDULE_AUTHOR_MISSING;
+    }
+    return null;
   }
   try {
     await assertCanonicalIssueAccessForActor(tx, authActor, issue, "issue:comment");
   } catch {
-    return true;
+    return SCHEDULE_AUTHOR_ACCESS_LOST;
   }
   if (issue.channelId) {
     const [ch] = await tx.select().from(channels).where(eq(channels.id, issue.channelId)).limit(1);
-    if (ch) {
-      const channelActor = { companyId: row.companyId, principalType: row.authorAgentId ? "agent" : "user",
-        userId: row.authorAgentId ? null : row.authorUserId, agentId: row.authorAgentId, isInstanceAdmin: isAdmin } as HeadlessActorContext;
-      if (!(await canAccessChannel(tx, ch, channelActor))) return true;
-    }
+    if (ch && !(await canAccessChannel(tx, ch, channelActor))) return SCHEDULE_AUTHOR_ACCESS_LOST;
   }
-  return false;
+  return null;
 }
 
 /**
@@ -1634,6 +1658,8 @@ export function createScheduledBoardPostsWorker(
   db: Db,
   opts: {
     onWakeAssignee?: (wake: ScheduledPostWakeup) => Promise<void>;
+    /** The deployment this worker runs in: an authenticated one grants no local board, whatever a record says. */
+    deploymentMode?: DeploymentMode;
   } = {},
 ) {
   const heartbeat = opts.onWakeAssignee ? null : heartbeatService(db);
@@ -1729,9 +1755,8 @@ export function createScheduledBoardPostsWorker(
             // The author's current access is checked first, on every delivery, as creation checks it: a post is never
             // written for someone who can no longer read and comment on its target, whatever refused it before.
             const refusalReason = !issue ? null
-              : await scheduledPostAuthorAccessDenied(tx, row, issue) ? SCHEDULE_AUTHOR_ACCESS_LOST
-              : await scheduledPostConversationRefusal(tx, row, issue) ? SCHEDULE_CONVERSATION_REFUSED
-              : null;
+              : await scheduledPostAuthorAccessRefusal(tx, row, issue, opts.deploymentMode)
+                ?? (await scheduledPostConversationRefusal(tx, row, issue) ? SCHEDULE_CONVERSATION_REFUSED : null);
             if (refusalReason) {
               await tx.insert(activityLog).values({
                 companyId: row.companyId,

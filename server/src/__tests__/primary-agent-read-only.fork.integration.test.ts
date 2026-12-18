@@ -861,6 +861,85 @@ describe.skipIf(!support.supported)("another person's primary agent is read-only
       .where(and(eq(activityLog.entityId, other!.id), eq(activityLog.action, "schedule.occurrence_refused")))).map(r => r.details)).toEqual([{ reason: "conversation_write_refused" }]);
   });
 
+  it("(3s) a post whose author agent was terminated and purged is decided as nobody: refused into a private or protected chat, the series kept, nothing woken", async () => {
+    const shared = await agent(admin);
+    const helper = await agent(admin);
+    const helperKey = `pcp_${randomUUID()}`;
+    await server.db.insert(agentApiKeys).values({ companyId, agentId: helper, name: "Run-free helper", responsibleUserId: member,
+      scopeConfig: { kind: "standard" }, keyHash: createHash("sha256").update(helperKey).digest("hex") });
+    const commentsIn = (issueId: string, body: string) => server.db.select({ id: issueComments.id }).from(issueComments)
+      .where(and(eq(issueComments.issueId, issueId), eq(issueComments.body, body))).then(rows => rows.length);
+    const records = (id: string, action: string) => server.db.select({ details: activityLog.details }).from(activityLog)
+      .where(and(eq(activityLog.entityId, id), eq(activityLog.action, action)));
+    const schedule = async (issueId: string, message: string) => {
+      const made = await fetch(`${server.apiUrl}/api/companies/${companyId}/schedules`, { method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${helperKey}` },
+        body: JSON.stringify({ target: issueId, message, every: "1h" }) });
+      expect(made.status, await made.clone().text()).toBe(201);
+      return ((await made.json()) as { id: string }).id;
+    };
+    // The helper schedules, for the member, into two open chats of the member's: one that will become only private, one
+    // that will become private and the owner's protected chat.
+    const privateChat = await chatWith(member, await agent(admin));
+    const protectedChat = await chatWith(member, shared);
+    const ids = [await schedule(privateChat, "Into a chat made private"), await schedule(protectedChat, "Into a protected chat")];
+    expect(await status(member, "PATCH", `/issues/${privateChat}`, { visibility: "private" })).toBe(200);
+    expect(await status(member, "PATCH", `/issues/${protectedChat}`, { visibility: "private" })).toBe(200);
+    await server.db.insert(userCompanyPreferences).values({ companyId, userId: member, primaryAgentId: shared, primaryAgentInitialized: true })
+      .onConflictDoUpdate({ target: [userCompanyPreferences.companyId, userCompanyPreferences.userId], set: { primaryAgentId: shared } });
+    // The helper is terminated and purged: the schedules' author is nulled.
+    expect(await status(admin, "POST", `/agents/${helper}/terminate`, {}), "terminate").toBe(200);
+    // Termination completes in the background; here it is completed directly, then the purge goes through its route.
+    await server.db.update(agents).set({ lifecycleState: "terminated" }).where(eq(agents.id, helper));
+    expect(await status(admin, "DELETE", `/agents/${helper}`), "purge").toBe(200);
+    const [purged] = await server.db.select().from(scheduledBoardPosts).where(eq(scheduledBoardPosts.id, ids[0]!));
+    expect(purged?.authorAgentId ?? null, "the author is gone").toBeNull();
+    expect(purged?.authorUserId ?? null).toBeNull();
+    const wakes: string[] = [];
+    await server.db.update(scheduledBoardPosts).set({ nextRunAt: new Date(Date.now() - 5_000) }).where(inArray(scheduledBoardPosts.id, ids));
+    await createScheduledBoardPostsWorker(server.db, { onWakeAssignee: async (wake) => { wakes.push(wake.scheduleId); } }).runDueScheduledPosts();
+    expect.soft(await commentsIn(privateChat, "Into a chat made private"), "nothing posted into the private chat").toBe(0);
+    expect.soft(await commentsIn(protectedChat, "Into a protected chat"), "nothing posted into the protected chat").toBe(0);
+    expect.soft(wakes, "nothing woken").toHaveLength(0);
+    for (const id of ids) {
+      expect.soft((await server.db.select().from(scheduledBoardPosts).where(eq(scheduledBoardPosts.id, id)))[0]?.status, "the series is kept").toBe("scheduled");
+      expect.soft(await records(id, "schedule.failed"), "no failure for the series").toHaveLength(0);
+      expect.soft((await records(id, "schedule.occurrence_refused")).map(r => r.details).length, "one refusal, a reason code only").toBe(1);
+    }
+    expect.soft((await records(ids[0]!, "schedule.occurrence_refused"))[0]?.details, "private chat").toEqual({ reason: "author_missing" });
+    // control: an open chat, outside any protected one, still receives an author-less post
+    const openChat = await chatWith(admin, await agent(admin));
+    const [open] = await server.db.insert(scheduledBoardPosts).values({ companyId, target: openChat, issueId: openChat,
+      message: "Into an open chat", nextRunAt: new Date(Date.now() - 5_000), status: "scheduled" }).returning();
+    await createScheduledBoardPostsWorker(server.db, { onWakeAssignee: async () => undefined }).runDueScheduledPosts();
+    expect(await commentsIn(openChat, "Into an open chat"), "control: an open target is delivered").toBe(1);
+    expect((await server.db.select().from(scheduledBoardPosts).where(eq(scheduledBoardPosts.id, open!.id)))[0]?.status).toBe("completed");
+  });
+
+  it("(3t) the local board's own post is delivered only where the deployment mode granted that board; no id string grants it", async () => {
+    const chatId = await chatWith(admin, await agent(admin));
+    const commentsIn = (body: string) => server.db.select({ id: issueComments.id }).from(issueComments)
+      .where(and(eq(issueComments.issueId, chatId), eq(issueComments.body, body))).then(rows => rows.length);
+    const post = async (message: string, recorded: boolean) => {
+      // The id the local board carries, stored with no membership; its creation record says the deployment granted it, or not.
+      const [made] = await server.db.insert(scheduledBoardPosts).values({ companyId, target: chatId, issueId: chatId, message,
+        nextRunAt: new Date(Date.now() - 5_000), status: "scheduled", authorUserId: "local-board" }).returning();
+      await server.db.insert(activityLog).values({ companyId, actorType: "user", actorId: "local-board", action: "schedule.created",
+        entityType: "scheduled_board_post", entityId: made!.id, details: { target: chatId, ...(recorded ? { localTrusted: true } : {}) } });
+    };
+    const run = (deploymentMode?: "local_trusted" | "authenticated") =>
+      createScheduledBoardPostsWorker(server.db, { onWakeAssignee: async () => undefined, deploymentMode }).runDueScheduledPosts();
+    await post("Recorded, authenticated deployment", true);
+    await run("authenticated");
+    expect.soft(await commentsIn("Recorded, authenticated deployment"), "an authenticated deployment grants no local board").toBe(0);
+    await post("Not recorded as granted", false);
+    await run("local_trusted");
+    expect.soft(await commentsIn("Not recorded as granted"), "the id alone grants nothing").toBe(0);
+    await post("Recorded, local deployment", true);
+    await run("local_trusted");
+    expect(await commentsIn("Recorded, local deployment"), "control: granted by the local deployment mode").toBe(1);
+  });
+
   it("(2c) holds for an agent acting for another person, also in responsible-user shadow mode", async () => {
     const agentId = await mainAgent(owner);
     const helper = await agent(admin);
