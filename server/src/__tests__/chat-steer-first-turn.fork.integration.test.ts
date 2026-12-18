@@ -278,18 +278,17 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(await steeredOpeningNote(db, { companyId: own.companyId, runId: own.runId, messageId: own.alphaId })).toBeNull();
   }, 60_000);
 
-  // What the person sees in shape 2 (one steered message, one reply from the run after it): the chat shows the reply and
-  // owes him nothing. The reply publisher cannot attribute the opening (it needs two finals), so it falls back to the
-  // one reply, and the chat's owed-input read looks only at the newest message, the steered one the run received. The
-  // opening ALPHA is therefore neither shown unanswered nor credited by a receipt (D2 would add only the receipt).
+  // The combined reply names both inputs. Its prose or its timestamp alone is not evidence of that.
   it("shows nothing owed once the run's one reply follows the steered message (what the person sees)", async () => {
     const f = await seed();
     await db.update(heartbeatRuns).set({ resultJson: { queuedSteeringAcknowledgements: {
       [f.kiwiId]: { status: "acknowledged", turnId: "turn-1", afterEventSeq: 2 } } } }).where(eq(heartbeatRuns.id, f.runId));
     const owedBefore = await conversationOwedInputs(db, f.companyId, [f.issueId]);
     expect(owedBefore.get(f.issueId)).toMatchObject({ commentId: f.kiwiId });
-    await db.insert(issueComments).values({ companyId: f.companyId, issueId: f.issueId, authorType: "agent",
-      authorAgentId: f.agentId, createdByRunId: f.runId, body: "KIWI-and-ALPHA-answer", createdAt: new Date() });
+    const [reply] = await db.insert(issueComments).values({ companyId: f.companyId, issueId: f.issueId, authorType: "agent",
+      authorAgentId: f.agentId, createdByRunId: f.runId, body: "KIWI-and-ALPHA-answer", createdAt: new Date() }).returning();
+    await db.update(heartbeatRuns).set({ resultJson: sql`${heartbeatRuns.resultJson} || ${JSON.stringify({ continuousReplies: {
+      final: { commentId: reply!.id, questionCommentIds: [f.alphaId, f.kiwiId] } } })}::jsonb` }).where(eq(heartbeatRuns.id, f.runId));
     const owedAfter = await conversationOwedInputs(db, f.companyId, [f.issueId]);
     process.stdout.write(`SHAPE2_OWED ${JSON.stringify({ before: owedBefore.get(f.issueId)?.commentId === f.kiwiId, after: owedAfter.size })}\n`);
     expect(owedAfter.size).toBe(0);
