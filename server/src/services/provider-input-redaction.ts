@@ -49,6 +49,23 @@ export async function providerInputRedactor(db: Db, input: {
   return Object.assign(<T>(value: T): T => maskProviderText(value, values), { values });
 }
 
+export type ProviderExcerptInput = {
+  maskForProvider?: (text: string) => string;
+  providerExcerpts?: Array<(mask: <T>(value: T) => T) => void>;
+};
+
+/** Project a bounded field. Only provider preparation retains the full source, off the payload, until registration. */
+export function providerExcerpt(input: ProviderExcerptInput, source: string, limit: number) {
+  const full = input.maskForProvider?.(source) ?? source;
+  const truncated = full.length > limit;
+  return {
+    text: full.slice(0, limit), truncated,
+    refresh(write: (text: string) => void) {
+      if (truncated) input.providerExcerpts?.push(mask => write(mask(source).slice(0, limit)));
+    },
+  };
+}
+
 /** Thrown when an identifier, which is never rewritten, holds a registered value: the input is not sent. */
 export const PROVIDER_INPUT_ID_HOLDS_VALUE = "provider_input_id_holds_registered_value";
 
@@ -131,9 +148,9 @@ export async function maskProviderContext(db: Db, scope: { companyId: string; ru
  */
 export async function maskProviderInputAfterEnvironment<Locals extends Record<string, unknown>>(db: Db,
   scope: { companyId: string; runId?: string | null; issueId?: string | null }, context: Record<string, unknown>, locals: Locals,
-  refreshProviderExcerpts: (mask: <T>(value: T) => T) => void) {
+  refreshProviderExcerpts: (mask: <T>(value: T) => T, wake: unknown) => void) {
   const mask = await providerInputRedactor(db, scope);
-  refreshProviderExcerpts(mask);
+  refreshProviderExcerpts(mask, locals.paperclipWakePayload);
   await maskProviderContext(db, scope, context, mask);
   return mask(locals);
 }

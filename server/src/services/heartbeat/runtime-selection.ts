@@ -864,6 +864,7 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
         executionMode === "plan"
           ? await buildPlanReviewContext({
               db,
+              maskForProvider,
               companyId: agent.companyId,
               issueId: issueRef.id,
               issueWorkMode: issueRef.workMode,

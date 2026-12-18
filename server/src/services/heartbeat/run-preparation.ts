@@ -113,7 +113,7 @@ import {
   sanitizeQuarantinedCommentForHigherTrust,
 } from "../source-trust.js";
 import { redactSensitiveText } from "../../redaction.js";
-import { providerInputRedactor } from "../provider-input-redaction.js";
+import { providerExcerpt, providerInputRedactor, type ProviderExcerptInput } from "../provider-input-redaction.js";
 import {
   readPaperclipSkillSyncPreference,
   writePaperclipSkillSyncPreference,
@@ -2349,7 +2349,7 @@ function addressedInteractionPrompt(row: {
  * 409 from the owner's checkout, and never answer. Returns null for every other
  * wake, including when the agent owns the issue or the interaction is resolved.
  */
-export async function readAddressedInteractionWake(input: {
+export async function readAddressedInteractionWake(input: ProviderExcerptInput & {
   db: Db;
   companyId: string;
   agentId?: string | null;
@@ -2386,16 +2386,19 @@ export async function readAddressedInteractionWake(input: {
   if (!row || row.assigneeAgentId === input.agentId) return null;
   const routes = ADDRESSED_INTERACTION_ANSWER_ROUTES[row.kind];
   if (!routes) return null;
-  const prompt = addressedInteractionPrompt(row);
+  const source = addressedInteractionPrompt(row);
+  const prompt = source ? providerExcerpt(input, source, MAX_ADDRESSED_INTERACTION_PROMPT_CHARS) : null;
   const base = `/api/issues/${input.issueId}/interactions`;
-  return {
+  const addressed = {
     id: row.id,
     kind: row.kind,
-    prompt: prompt ? prompt.slice(0, MAX_ADDRESSED_INTERACTION_PROMPT_CHARS) : null,
-    promptTruncated: prompt !== null && prompt.length > MAX_ADDRESSED_INTERACTION_PROMPT_CHARS,
+    prompt: prompt?.text ?? null,
+    promptTruncated: prompt?.truncated ?? false,
     readPath: base,
     answerPaths: routes.map((route) => `${base}/${row.id}/${route}`),
   };
+  prompt?.refresh(text => { addressed.prompt = text; });
+  return addressed;
 }
 
 export async function buildPaperclipWakePayload(input: {
@@ -2406,7 +2409,7 @@ export async function buildPaperclipWakePayload(input: {
   contextSnapshot: Record<string, unknown>;
   wakeCommentRows?: Awaited<ReturnType<typeof readHeartbeatWakeComments>>;
   /** Keep full sources off the wire. The task re-applies these cuts once its environment is known. */
-  providerExcerpts?: Array<(mask: <T>(value: T) => T) => void>;
+  providerExcerpts?: ProviderExcerptInput["providerExcerpts"];
   onParkedInputOpening?: (opening: { commentIds: string[]; withheldCommentIds: string[]; bodySha256: Record<string, string> }) => void;
   continuationSummary?: {
     key: string;
@@ -2458,6 +2461,8 @@ export async function buildPaperclipWakePayload(input: {
   const maskForProvider = issueId || input.runId
     ? await providerInputRedactor(input.db, { companyId: input.companyId, issueId, runId: input.runId ?? null })
     : <T>(value: T): T => value;
+  const cuts: NonNullable<ProviderExcerptInput["providerExcerpts"]> = [];
+  const excerpts = { maskForProvider, providerExcerpts: cuts };
   const conversationMode = input.contextSnapshot.conversationMode === true;
   const continuationSummary = conversationMode ? null : input.continuationSummary ?? null;
   const agentMessage = parseObject(
@@ -2504,13 +2509,10 @@ export async function buildPaperclipWakePayload(input: {
       commentIds: commentRows.filter(row => !row.deletedAt).map(row => row.id), currentRunId: input.runId ?? null })
       .catch(() => new Set<string>())
     : new Set<string>();
-  const issueDescription = conversationMode ? null : maskForProvider(issueSummary?.description ?? null);
-  const issueDescriptionTruncated =
-    issueDescription !== null &&
-    issueDescription.length > maxDescriptionChars;
-  const inlineIssueDescription = issueDescriptionTruncated
-    ? issueDescription.slice(0, maxDescriptionChars)
-    : issueDescription;
+  const description = !conversationMode && issueSummary?.description != null
+    ? providerExcerpt(excerpts, issueSummary.description, maxDescriptionChars) : null;
+  const issueDescriptionTruncated = description?.truncated ?? false;
+  const inlineIssueDescription = description?.text ?? null;
   const selectedComments: Array<Record<string, unknown>> = [];
   const commentCuts = new Map<string, (mask: (text: string) => string) => string>();
   let remainingBodyChars = maxTotalCommentChars;
@@ -2773,34 +2775,35 @@ export async function buildPaperclipWakePayload(input: {
             ),
           )
           .then((rows) =>
-            rows.map((row) => ({
-              id: row.id,
-              issueId: row.issueId,
-              threadId: row.threadId,
-              documentKey: row.documentKey,
-              revisionNumber: row.currentRevisionNumber,
-              quote: row.selectedText,
-              prefix: row.prefixText,
-              suffix: row.suffixText,
-              threadStatus: row.status,
-              anchorState: row.anchorState,
-              anchorConfidence: row.anchorConfidence,
-              body:
-                row.body.length > maxCommentChars
-                  ? row.body.slice(0, maxCommentChars)
-                  : row.body,
-              bodyTruncated:
-                row.body.length > maxCommentChars,
-              createdAt: row.createdAt.toISOString(),
-              author: row.authorAgentId
-                ? { type: "agent", id: row.authorAgentId }
-                : row.authorUserId
-                  ? { type: "user", id: row.authorUserId }
-                  : { type: row.authorType, id: null },
-              reaction: annotationReaction
-                ? { name: annotationReaction, author: annotationReactionAuthor }
-                : null,
-            })),
+            rows.map((row) => {
+              const body = providerExcerpt(excerpts, row.body, maxCommentChars);
+              const entry = {
+                id: row.id,
+                issueId: row.issueId,
+                threadId: row.threadId,
+                documentKey: row.documentKey,
+                revisionNumber: row.currentRevisionNumber,
+                quote: row.selectedText,
+                prefix: row.prefixText,
+                suffix: row.suffixText,
+                threadStatus: row.status,
+                anchorState: row.anchorState,
+                anchorConfidence: row.anchorConfidence,
+                body: body.text,
+                bodyTruncated: body.truncated,
+                createdAt: row.createdAt.toISOString(),
+                author: row.authorAgentId
+                  ? { type: "agent", id: row.authorAgentId }
+                  : row.authorUserId
+                    ? { type: "user", id: row.authorUserId }
+                    : { type: row.authorType, id: null },
+                reaction: annotationReaction
+                  ? { name: annotationReaction, author: annotationReactionAuthor }
+                  : null,
+              };
+              body.refresh(text => { entry.body = text; });
+              return entry;
+            }),
           )
       : [];
   const interactionId = readNonEmptyString(input.contextSnapshot.interactionId);
@@ -2826,6 +2829,7 @@ export async function buildPaperclipWakePayload(input: {
     (interactionStatus === "accepted" || interactionStatus === "rejected");
   const planReviewContext = issueId && (!conversationMode || resolvedPlanInteraction)
     ? await buildPlanReviewContext({
+        ...excerpts,
         db: input.db,
         companyId: input.companyId,
         issueId,
@@ -2837,6 +2841,7 @@ export async function buildPaperclipWakePayload(input: {
     : null;
   const documentReviewContext = issueId && !conversationMode
     ? await buildDocumentReviewContext({
+        ...excerpts,
         db: input.db,
         companyId: input.companyId,
         issueId,
@@ -2908,6 +2913,7 @@ export async function buildPaperclipWakePayload(input: {
         }))
     : [];
   const addressedInteraction = await readAddressedInteractionWake({
+    ...excerpts,
     db: input.db,
     companyId: input.companyId,
     agentId: input.agentId,
@@ -2931,6 +2937,7 @@ export async function buildPaperclipWakePayload(input: {
       eq(issueAttachments.companyId, input.companyId), eq(issueAttachments.issueId, issueId),
       inArray(issueAttachments.issueCommentId, retryPersonIds),
     )).limit(1) : [];
+  const summary = safeContinuationSummary ? providerExcerpt(excerpts, safeContinuationSummary.body, 4_000) : null;
   const payload = {
     reason: readNonEmptyString(input.contextSnapshot.wakeReason),
     addressedInteraction,
@@ -3084,15 +3091,12 @@ export async function buildPaperclipWakePayload(input: {
       Object.keys(executionStage).length > 0 ? executionStage : null,
     taskWatchdog: (input.contextSnapshot.taskWatchdog ?? null) as unknown,
     skillTest: (input.contextSnapshot.paperclipSkillTest ?? null) as unknown,
-    continuationSummary: safeContinuationSummary
+    continuationSummary: safeContinuationSummary && summary
       ? {
           key: safeContinuationSummary.key,
           title: safeContinuationSummary.title,
-          body:
-            safeContinuationSummary.body.length > 4_000
-              ? safeContinuationSummary.body.slice(0, 4_000)
-              : safeContinuationSummary.body,
-          bodyTruncated: safeContinuationSummary.body.length > 4_000,
+          body: summary.text,
+          bodyTruncated: summary.truncated,
           sourceTrust: safeContinuationSummary.sourceTrust ?? null,
           updatedAt: safeContinuationSummary.updatedAt.toISOString(),
         }
@@ -3119,7 +3123,14 @@ export async function buildPaperclipWakePayload(input: {
     fallbackFetchNeeded: payloadTruncated || missingCommentCount > 0,
   };
   // The whole payload once more (annotations and anything not clipped above), with the same values.
+  description?.refresh(text => { if (payload.issue) payload.issue.description = text; });
+  summary?.refresh(text => { if (payload.continuationSummary) payload.continuationSummary.body = text; });
   const masked = maskForProvider(payload);
+  if (cuts.length) input.providerExcerpts?.push(mask => {
+    for (const refresh of cuts) refresh(mask);
+    const { issue, continuationSummary, addressedInteraction, annotationDeltas, planReviewContext, documentReviewContext } = payload;
+    Object.assign(masked, mask({ issue, continuationSummary, addressedInteraction, annotationDeltas, planReviewContext, documentReviewContext }));
+  });
   if (commentCuts.size) input.providerExcerpts?.push(mask => {
     for (const comment of masked.comments) {
       const cut = commentCuts.get(String(comment.id));
