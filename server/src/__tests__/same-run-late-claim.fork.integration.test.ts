@@ -18,7 +18,9 @@ import { advanceStoredTime } from "./helpers/advance-stored-time.js";
 import { leasedTaskWorkspace } from "./helpers/leased-task-workspace.js";
 import { describeEmbeddedPostgres, nativeRestartFixture } from "./helpers/native-restart.js";
 
-describeEmbeddedPostgres("a saved workspace whose successor cannot claim immediately", () => {
+// Recovery sweeps all the agent's tasks. Give each order a separate database,
+// agent and dispatch observer so another case cannot run this continuation.
+for (const slot of ["free", "busy"] as const) describeEmbeddedPostgres(`workspace continuation with the agent slot ${slot}`, () => {
   const fixture = nativeRestartFixture();
   it("keeps the retry claim until the save can be recorded and supplies the files to its own successor", async () => {
     const { companyId, agentId } = fixture.current;
@@ -39,12 +41,16 @@ describeEmbeddedPostgres("a saved workspace whose successor cannot claim immedia
     const owner = and(eq(nativeRunFinalizations.companyId, companyId), eq(nativeRunFinalizations.runId, runId));
     const successors = () => db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId),
       eq(heartbeatRuns.agentId, agentId), sql`${heartbeatRuns.contextSnapshot}->>'previousRunId' = ${runId}`));
+    const claims: string[] = [];
     const openings: string[] = [];
-    const heartbeat = heartbeatService(db, { beforeChatControlRecoveryCheck: async input => {
-      if (input.stage !== "dispatch" || input.issueId !== issueId || input.runId === runId) return;
-      openings.push(input.runId);
-      await heartbeat.cancelRun(input.runId, "Stop at the native dispatch boundary");
-    } });
+    const heartbeat = heartbeatService(db, {
+      beforeRunAttempt: async id => { if (id !== runId) claims.push(id); },
+      beforeChatControlRecoveryCheck: async input => {
+        if (input.stage !== "dispatch" || input.issueId !== issueId || input.runId === runId) return;
+        openings.push(input.runId);
+        await heartbeat.cancelRun(input.runId, "Stop at the native dispatch boundary");
+      },
+    });
     try {
       const execution = buildNativeExecutionInput({ companyId, agentId, runId,
         issue: { id: issueId, identifier: "LATE-CLAIM", title: "Continue with saved work", description: null, workMode: "standard" },
@@ -74,8 +80,9 @@ describeEmbeddedPostgres("a saved workspace whose successor cannot claim immedia
       await advanceStoredTime(db, held!.leaseExpiresAt!.getTime() - Date.now() + 1_000);
       await heartbeat.reapOrphanedRuns({ staleThresholdMs: 0 });
       await heartbeat.drainActiveRunExecutions();
-      // A prior task has the agent's only slot when the continuation is delivered.
-      const [busy] = await db.insert(heartbeatRuns).values({ companyId, agentId, status: "running", startedAt: new Date() }).returning();
+      // The late order keeps the only slot occupied through the first drain.
+      const [busy] = slot === "busy" ? await db.insert(heartbeatRuns).values({ companyId, agentId,
+        invocationSource: "on_demand", status: "running", startedAt: new Date() }).returning() : [];
       await settleUnrecoverableExecutions(db);
       await Promise.all(await reconcileRetainedWorkspaces(db, runtime, heartbeat.resumeRemoteStopComments, true) ?? []);
       // Workspace recovery completed the save. Disposition can now continue the task.
@@ -87,12 +94,23 @@ describeEmbeddedPostgres("a saved workspace whose successor cannot claim immedia
       await heartbeat.drainActiveRunExecutions();
       const rows = await successors();
       expect(rows).toHaveLength(1);
-      const [successor] = rows;
-      expect(successor!.status).toBe("queued");
-      expect(openings[0]).toBe(successor!.id);
-      await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() })
-        .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, busy!.id)));
-      const input = successor!.runnerProfileJson?.nativeExecutionInput as typeof execution;
+      const successorId = rows[0]!.id;
+      if (busy) {
+        // Draining active work does not claim queued work. Release capacity and
+        // run the real queue again, without advancing unrelated clocks.
+        expect(rows[0]!.status).toBe("queued");
+        expect(claims).toEqual([]);
+        expect(openings).toEqual([]);
+        await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() })
+          .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, busy.id)));
+        await heartbeat.resumeQueuedRunsForAgent(companyId, agentId);
+        await heartbeat.drainActiveRunExecutions();
+      }
+      expect(claims).toEqual([successorId]);
+      expect(openings).toEqual([successorId]);
+      const settled = await successors();
+      expect(settled).toMatchObject([{ id: successorId }]);
+      const input = settled[0]!.runnerProfileJson?.nativeExecutionInput as typeof execution;
       expect(input.workspace.cwd).toBe(workspace.host);
       expect(await readFile(join(input.workspace.cwd!, "saved.txt"), "utf8")).toBe("finished work\n");
     } finally {
