@@ -58,7 +58,8 @@ describe.skipIf(!support.supported)("Pi custody across real lease acquisition", 
         if (method === "environmentAcquireLease") return { providerLeaseId: box, metadata: { remoteCwd: "/home/user/paperclip-workspace" } };
         if (method !== "environmentResumeLease") throw new Error(`unexpected method ${method}`);
         resume.push({ requireLive: params.requireLive, held: (await debt())?.status });
-        if (scenario === "pause") throw new JsonRpcCallError({ code: -32000, message: "resume refused",
+        if (scenario === "lost reply then pause" && resume.length === 1) throw new Error("socket hang up");
+        if (scenario === "pause" || scenario === "lost reply then pause") throw new JsonRpcCallError({ code: -32000, message: "resume refused",
           data: { schema: "paperclip/environment-resume-error/v1", diagnostic: { httpStatus: 429,
             unavailableUntil: new Date(Date.now() + 120_000).toISOString() } } });
         if (scenario === "read failure" || scenario === "uncertain") throw new Error("provider state unavailable");
@@ -108,7 +109,7 @@ describe.skipIf(!support.supported)("Pi custody across real lease acquisition", 
     expect(await db.select().from(piCustodyDebts).where(eq(piCustodyDebts.companyId, f.companyId))).toHaveLength(1);
   });
 
-  it.each(["pause", "uncertain"])("never-OK: preserve cold evidence only for proven non-dispatch: %s", async scenario => {
+  it.each(["pause", "uncertain", "lost reply then pause"])("never-OK: preserve cold evidence only for proven non-dispatch: %s", async scenario => {
     const f = await retained(scenario);
     await environmentService(db).releaseLease(f.lease.id, "released", { cleanupStatus: "success" });
     const epoch = randomUUID(), pin = { snapshotId: randomUUID() };
