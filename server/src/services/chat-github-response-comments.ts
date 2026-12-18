@@ -7,7 +7,8 @@ import {
 } from "@paperclipai/db";
 import { registerGitHubTerminalResponseWork } from "./chat-channels/github/terminal-response-work.js";
 import { awaitsAutomaticContinuation, GITHUB_HANDLED_CHECK_STATUS_TEXT, githubResponseExecution, githubResponseRunColumns as responseRunColumns, latestResponseNotice } from "./chat-channels/github/response-execution.js";
-import { FINISHED_RUN_STATUSES, finishedRunStatusSql, runBoundToIssue, runRevisitsRequest, runWokeForComment } from "./chat-channels/github/response-run-state.js";
+import { closedBeforeRun, FINISHED_RUN_STATUSES, finishedRunStatusSql, runBoundToIssue, runRevisitsRequest, runWokeForComment } from "./chat-channels/github/response-run-state.js";
+import { reconcileClosedGitHubResponse } from "./chat-channels/github/closed-delivery.js";
 import { notifyChatResponseAvailability } from "./chat-response-availability.js";
 import { registerGitHubAcknowledgementWork } from "./chat-channels/github/acknowledgement-work.js";
 import type { createDeliveryWorkCoordinator } from "./delivery-work-coordinator.js";
@@ -102,6 +103,15 @@ async function stageResponse(db: Db, source: Source) {
       response.payload.agentId !== source.endpoint.assignedAgentId)
     throw forbidden("GitHub response binding changed");
   return response;
+}
+
+/** Check after writing the acknowledgement row, not before the provider call:
+ * the recovery sweep may have settled the wake while the write was in flight. */
+async function reconcileLateAcknowledgement(tx: Transaction, source: Source) {
+  const scope = { companyId: source.endpoint.companyId, endpointId: source.endpoint.id, deliveryId: source.delivery.id };
+  if (source.conversation.issueId && source.endpoint.assignedAgentId && await closedBeforeRun(tx, {
+    ...scope, issueId: source.conversation.issueId, agentId: source.endpoint.assignedAgentId,
+  })) await reconcileClosedGitHubResponse(tx, scope);
 }
 
 export async function writeGitHubResponseComment(
@@ -225,7 +235,7 @@ export async function writeGitHubResponseComment(
         companyId: source.endpoint.companyId, endpointId: source.endpoint.id,
         conversationId: source.conversation.id, deliveryId: source.delivery.id,
       });
-    }
+    } else if (input.pausedVersion) await reconcileLateAcknowledgement(tx, source);
     await logActivity(tx as unknown as Db, { companyId: source.endpoint.companyId,
       actorType: "system", actorId: "github-response", action: "chat_github.response_updated",
       entityType: "chat_endpoint", entityId: source.endpoint.id,
@@ -291,7 +301,8 @@ export function githubResponseCommentService(db: Db, fetchImpl = fetch) {
           companyId: source.endpoint.companyId, endpointId: source.endpoint.id,
           agentId: source.endpoint.assignedAgentId!, issueId: source.conversation.issueId!, deliveryId,
           sourceMessageId: source.sourceMessageId, issueStatus: source.issueStatus,
-          hasPausedNotice: Boolean(existing.result?.id && existing.result?.pausedVersion && !existing.result?.final),
+          pausedNoticeVersionAt: existing.result?.id && existing.result.pausedVersion && !existing.result.final
+            ? String(existing.result.versionAt ?? source.delivery.createdAt.toISOString()) : undefined,
           deliveryCreatedAt: source.delivery.createdAt, threadId: source.conversation.externalThreadId,
         });
         if (execution.reply === "unsettled") {
@@ -385,6 +396,7 @@ export function githubResponseCommentService(db: Db, fetchImpl = fetch) {
               },
               updatedAt: new Date(),
             }).where(and(eq(chatActions.id, existing.id), sql`coalesce(${chatActions.result}->>'final', 'false') <> 'true'`));
+            await reconcileLateAcknowledgement(tx, source);
           });
           return existing.result?.id ? { id: String(existing.result.id), url: String(existing.result.url) } : undefined;
         }

@@ -3,7 +3,7 @@ import { and, desc, eq, inArray, isNotNull, sql } from "drizzle-orm";
 import { chatActions, chatDeliveries, chatEndpoints, chatEndpointResources,
   chatGitHubConfigurations, chatGitHubReviews, chatMessageLinks, companies,
   heartbeatRuns, type Db } from "@paperclipai/db";
-import type { GitHubReviewEventContext } from "@paperclipai/shared";
+import { isUuidLike, type GitHubReviewEventContext } from "@paperclipai/shared";
 import { closedBeforeRun } from "./response-run-state.js";
 
 export function githubPublicationActionKey(issueId: string, operation: string, key: string) {
@@ -196,6 +196,13 @@ export async function githubReviewCheckState(db: Db, action: typeof chatActions.
     && await closedBeforeRun(db, { companyId: action.companyId, endpointId: action.endpointId,
       issueId: review.issueId, deliveryId: delivery.id, agentId: source.endpoint.assignedAgentId });
   if (skipped && !currentDelivery) return { disposition: "superseded" as const };
+  // A denied reopen has no inbound wake of its own. It cannot restart the
+  // completed check of the last admitted delivery on this same head.
+  if (action.payload.admitted === false && review && !currentDelivery && !run &&
+      isUuidLike(review.deliveryId) && source.endpoint.assignedAgentId &&
+      await closedBeforeRun(db, { companyId: action.companyId, endpointId: action.endpointId,
+        issueId: review.issueId, deliveryId: review.deliveryId, agentId: source.endpoint.assignedAgentId }))
+    return { disposition: "superseded" as const };
   const admissionEnded =
     !review &&
     (delivery?.state === "filtered" || delivery?.state === "failed");

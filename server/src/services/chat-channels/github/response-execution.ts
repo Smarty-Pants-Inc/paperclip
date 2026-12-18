@@ -12,7 +12,7 @@ export type GitHubResponseExecutionInput = {
   deliveryId: string;
   sourceMessageId: string | null;
   issueStatus: string;
-  hasPausedNotice?: boolean;
+  pausedNoticeVersionAt?: string;
   deliveryCreatedAt: Date;
   /** The request's conversation thread, such as `github:owner/repo:12` or `github:owner/repo:12:rc:34`. */
   threadId: string;
@@ -92,7 +92,7 @@ export async function githubResponseExecution(db: Db, input: GitHubResponseExecu
   // any notice about this request's own run, including a refused reply.
   const awaitingContinuation = !!run && !!latestRun && !taskFinished &&
     awaitsAutomaticContinuation(latestRun, run.id === latestRun.id || (run.id === requestRun?.id && latestContinuesRequestRun));
-  const closed = !run && !ownsLatestRequest && input.hasPausedNotice && await closedBeforeRun(db, input);
+  const closed = !run && !ownsLatestRequest && input.pausedNoticeVersionAt && await closedBeforeRun(db, input);
   const outcome: keyof typeof STATUS_TEXT | "link" | "waiting" | null =
     presentationPending ? null
     : closed ? "stopped"
@@ -112,7 +112,8 @@ export async function githubResponseExecution(db: Db, input: GitHubResponseExecu
     /** When the run this request settles from started: a status notice saved before it is about an earlier run. */
     runCreatedAt: run?.createdAt,
     versionAt: run ? new Date(Math.max(run.updatedAt.getTime(), input.deliveryCreatedAt.getTime()))
-      : paused || closed ? input.deliveryCreatedAt : undefined,
+      // Close this pause at its own version. The failed run that caused it may postdate the delivery.
+      : closed ? new Date(input.pausedNoticeVersionAt!) : paused ? input.deliveryCreatedAt : undefined,
     version: JSON.stringify([latestRun?.id ?? null, latestRun?.status ?? null,
       latestRun?.updatedAt.toISOString() ?? null, ownsLatestRequest, input.issueStatus === "blocked", reply, requestRun?.id ?? null]),
   };
