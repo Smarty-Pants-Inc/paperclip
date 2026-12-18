@@ -32,7 +32,7 @@ import { readRemoteWorkspaceWriterHold, releaseSupersededRemoteWorkspaceWriter, 
 import { persistActivity } from "./activity-log.js";
 import { hasRecoveredCleanupStopReceipt, hasRemoteTerminationReceipt } from "./remote-execution-termination.js";
 import {
-  captureRemoteWorkspaceArchive, cleanupRemoteWorkspaceArchive, prepareRemoteWorkspaceDirectory, prepareRemoteRepository, remoteWorkspaceRepositoryPath,
+  captureRemoteWorkspaceArchive, cleanupRemoteWorkspaceArchive, prepareRemoteWorkspaceDirectory, prepareRemoteRepository, verifyRemoteRepositoryAccess, remoteWorkspaceRepositoryPath,
   RemoteWorkspaceOperationTimeoutError, RemoteWorkspacePreparationTimeoutError, remoteWorkspaceFailureCause, hasRemoteRecoveryAttachment,
   requireRemoteWorkspaceTarget, restoreRemoteWorkspaceDirectory, RemoteWorkspaceRestoreError, isRemoteWorkspaceRestoreDiskFull, type RemoteWorkspaceRestoreStep,
   type RemoteWorkspaceSavePhaseTiming, syncRemoteWorkspaceRecoveryDirectory,
@@ -469,7 +469,7 @@ export async function prepareRemoteWorkspace(input: {
   if (!sameAllocation && initial.snapshotId === null && !initial.dirty && migration === null && !input.runtimeProvisionCommand?.trim()) {
     const adopted = await adoptRemoteWorkspaceBase({ db: input.db, workspace: input.workspace, runId: input.runId,
       epoch: initial.epoch, source: input.source ?? initial.source, provisionCommand: input.provisionCommand,
-      environmentId: input.lease.environmentId ?? null });
+      environmentId: input.lease.environmentId ?? null, target });
     // This preparation's own view of the authority, as the workspace row now holds it.
     if (adopted) { initial.snapshotId = adopted; adoptedBase = true; }
   }
@@ -716,7 +716,8 @@ async function settleBaseProvision(db: Db, companyId: string, workspaceId: strin
  * can be named, so a record never opens another workspace's object.
  */
 async function adoptRemoteWorkspaceBase(input: { db: Db; workspace: Workspace; runId: string; epoch: number;
-  source: RemoteWorkspaceSource; provisionCommand?: string | null; environmentId: string | null }): Promise<string | null> {
+  source: RemoteWorkspaceSource; provisionCommand?: string | null; environmentId: string | null;
+  target: ReturnType<typeof requireRemoteWorkspaceTarget> }): Promise<string | null> {
   const { companyId, projectWorkspaceId } = input.workspace;
   if (!projectWorkspaceId) return null;
   const [owner] = await input.db.select({ metadata: projectWorkspaces.metadata }).from(projectWorkspaces)
@@ -731,6 +732,17 @@ async function adoptRemoteWorkspaceBase(input: { db: Db; workspace: Workspace; r
   // A run that brings recovered files is prepared as before: those files are written after the restore.
   if ((Array.isArray(retained) && retained.length > 0) || typeof run?.context?.taskRetryRequestId === "string"
     || run?.context?.explicitUserContinuation) return null;
+  // The base's files include its repositories' checked-out trees. A fresh workspace gets them only by acquiring each
+  // repository with this run's own Git credential, which the repository host authorizes now; so adoption first proves the
+  // same: this run's credential may read every repository of the source, from this sandbox. Outside the transaction.
+  const repositoryUrls = [...(input.source.kind === "git" ? [input.source.repoUrl] : []),
+    ...(input.source.repositories ?? []).map(repository => repository.repoUrl)];
+  if (repositoryUrls.length) {
+    const resolveGitAuth = await createRemoteWorkspaceGitAuth(input.db, companyId, input.runId);
+    for (const repoUrl of repositoryUrls) {
+      if (!await verifyRemoteRepositoryAccess({ target: input.target, repoUrl, resolveGitAuth })) return null;
+    }
+  }
   return input.db.transaction(async tx => {
     const issueId = await lockWorkspaceRunParents(tx, companyId, input.runId);
     const workspace = await currentWorkspace(tx, companyId, input.workspace.id);
