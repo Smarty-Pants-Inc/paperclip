@@ -43,6 +43,9 @@ export function workspaceRecoverySourceEligible(includeCompleted = false) {
         and ${issueRecoveryActions.evidence}#>>'{historicalWorkspaceSource,runId}' = ${heartbeatRuns.id}::text))))`;
   return and(
     sql`${issueRecoveryActions.evidence} ? 'systemRecovery'`,
+    // Ours: a superseded review's settled hold (either settlement's receipt) has nothing left for the worker: it is never
+    // selected, scheduled or attempted again (superseded-review-guard.ts).
+    sql`not (${issueRecoveryActions.evidence} ? 'supersededReviewSettlement' or ${issueRecoveryActions.evidence} ? 'supersededReview')`,
     includeCompleted ? sql`(${actionEligible} or ${issueRecoveryActions.evidence}#>>'{systemRecovery,state}' = 'complete')` : actionEligible,
     sql`coalesce(${heartbeatRuns.nativeIssueId}::text, ${heartbeatRuns.issueId}::text, ${heartbeatRuns.contextSnapshot}->>'issueId') = ${issueRecoveryActions.sourceIssueId}::text`,
     sql`${issueRecoveryActions.evidence}#>>'{systemRecovery,sourceRunId}' = ${heartbeatRuns.id}::text`,

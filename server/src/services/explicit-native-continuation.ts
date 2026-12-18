@@ -34,7 +34,7 @@ import { hasRecoveredCleanupStopReceipt, hasRemoteTerminationReceipt, remoteLeas
 import { z } from "zod";
 import { and, desc, eq, gt, inArray, isNull, ne, not, or, sql, type SQL } from "drizzle-orm";
 import {
-  agents, agentWakeupRequests, approvals, chatMessageLinks, issueApprovals, issueThreadInteractions,
+  agents, agentWakeupRequests, approvals, chatActions, chatGitHubReviews, chatMessageLinks, issueApprovals, issueThreadInteractions,
   environmentLeases, heartbeatRuns, issueComments, issueRecoveryActions,
   issues, nativeRunFinalizations, nativeRunResults, type Db,
 } from "@paperclipai/db";
@@ -105,6 +105,60 @@ export function isUserCommentContinuationReason(reason: string | null | undefine
 function processStopped(pid: number): boolean {
   try { process.kill(pid, 0); return false; }
   catch (error) { return (error as NodeJS.ErrnoException).code === "ESRCH"; }
+}
+
+/**
+ * Ours: an expected SERVER supersession of a GitHub review. The control plane cancelled the native review run because a
+ * newer review replaced it (github_review_superseded), as a system cancellation it expected, and no person or agent asked
+ * for the stop. Such a run is never continued (a continuation could carry the old review's GitHub delivery to an old
+ * head), and its stop is not anyone's decision to make, so its recovery is never handed to the board either.
+ */
+export function isServerSupersededGitHubReview(run: Pick<Run, "runtimeMode" | "status" | "errorCode" | "resultJson">): boolean {
+  return isServerSupersessionCancellation(run) && supersededReviewPersonStop(run) === null;
+}
+
+/** The server's own cancellation of a superseded GitHub review, read from the run's cancellation record and its cancelling actor. */
+export function isServerSupersessionCancellation(run: Pick<Run, "runtimeMode" | "status" | "errorCode" | "resultJson">): boolean {
+  if (run.runtimeMode !== "native" || run.status !== "cancelled" || run.errorCode !== "github_review_superseded") return false;
+  const cancellation = readRunCancellation(run.resultJson);
+  const result = (run.resultJson ?? {}) as Record<string, unknown>;
+  return Boolean(cancellation?.expected) && cancellation!.source === "control_plane" && cancellation!.initiator.type === "system"
+    && result.cancelledByActorType == null && result.cancelledByUserId == null;
+}
+
+/**
+ * Ours: a person's Stop pressed in Pi is recorded on its own (personStop, native-person-stop-delivery.ts), not as the run's
+ * cancelling actor. A confirmed or held one is the person's move ("stopped"). One whose press is still settling is decided once
+ * it settles ("settling"); a press that found no turn leaves no Stop.
+ */
+export function supersededReviewPersonStop(run: Pick<Run, "resultJson">): "stopped" | "settling" | null {
+  const result = run.resultJson;
+  if (result?.personStopHeld != null) return "stopped";
+  const outcome = personStopOutcome(result);
+  return outcome === "confirmed" ? "stopped" : outcome === "pending" ? "settling" : null;
+}
+
+/**
+ * Ours: whether a superseded review's recovery settlement kept the task's block for a person's message, with no person's
+ * veto (workspace-recovery-fallback.ts): its hold keeps the fence (replay blocked). Any person's message continues the
+ * task, whenever it was written; automatic work, the replacement review included, waits behind the block.
+ */
+export function supersededReviewKeptBlock(evidence: Record<string, unknown>): boolean {
+  const settlement = readObject(evidence.supersededReviewSettlement);
+  return settlement?.blockKept === true && settlement.personVeto !== true
+    && readObject(evidence.automaticRecovery)?.replay === "blocked";
+}
+
+const SUPERSEDED_REVIEW_BLOCK_KEPT =
+  "A newer review replaced the stopped one; the task stays blocked until a person sends a message.";
+
+/** Ours: whether a saved chat request is an automatic GitHub review (the review policy's own wake, which keeps a review
+ * receipt for its delivery), not a person's message. */
+async function isAutomaticGitHubReviewRequest(db: Db, companyId: string, requestId: string): Promise<boolean> {
+  const [review] = await db.select({ id: chatGitHubReviews.id }).from(chatActions).innerJoin(chatGitHubReviews, and(
+    eq(chatGitHubReviews.companyId, chatActions.companyId), sql`${chatGitHubReviews.deliveryId} = ${chatActions.deliveryId}::text`,
+  )).where(and(eq(chatActions.companyId, companyId), eq(chatActions.id, requestId))).limit(1);
+  return Boolean(review);
 }
 
 // GitHub supersession stops the stale review after it has a separate queued wake.
@@ -435,7 +489,12 @@ export async function admitExplicitNativeContinuation(input: {
     // A user's message written after their Stop request is new direction even
     // when the stopped native run settled later.
     const stoppedAt = userStopBoundaryAt(run)!;
-    if (!queuedInterrupt && !queuedRequest && authorizedAt <= stoppedAt &&
+    // Ours: a superseded review's block kept for a person's message. The automatic replacement review waits behind it;
+    // any person's message, written before or after the Stop, continues the task.
+    const keptBlock = liveHold ? supersededReviewKeptBlock(liveHold.evidence) : false;
+    if (keptBlock && savedChatRequestId && await isAutomaticGitHubReviewRequest(db, companyId, savedChatRequestId))
+      return blocked("superseded_review_block_kept", SUPERSEDED_REVIEW_BLOCK_KEPT);
+    if (!queuedInterrupt && !queuedRequest && authorizedAt <= stoppedAt && !keptBlock &&
         !(await isSavedGitHubReviewReplacement(db, run, issueId, commentId, savedGitHubConversationId))) {
       return blocked("message_predates_stop",
         "This message arrived before the previous run stopped. Send a new message to continue.");
@@ -567,7 +626,7 @@ export async function admitExplicitNativeContinuation(input: {
     }
     const cancelledStartup = await isCancelledNativeStartup(db, run, coordinator);
     if (partiallyDeliveredQueue && run.runtimeMode !== "native" && !unusedAdmission && !cancelledStartup && !failedPreparation) return null;
-    if ((queuedInterrupt || queuedRequest) && !legacyUserTurn && !unusedAdmission &&
+    if ((queuedInterrupt || queuedRequest) && !legacyUserTurn && !unusedAdmission && !(queuedRequest && keptBlock) &&
         !(queuedRequest && run.runtimeMode === "native" &&
           (run.status !== "cancelled" || authorizedAt > stoppedAt)) &&
         !(queuedRequest && cancelledStartup && authorizedAt > run.finishedAt!) &&
@@ -575,8 +634,9 @@ export async function admitExplicitNativeContinuation(input: {
           (authorizedAt > run.finishedAt! || interruptedByThisClick)) &&
         !(queuedInterrupt && response?.source.requiresFreshSession && run.runtimeMode === "native")) return null;
     // A saved native message sent after Stop is a new user direction. Older
-    // input cannot restart a cancelled run merely because it is still queued.
-    if (queuedRequest && !queuedInterrupt && run.status === "cancelled" && !unusedAdmission &&
+    // input cannot restart a cancelled run merely because it is still queued. Ours: except on a superseded review's block
+    // kept for a person's message, which that saved message continues (the stopped review itself is never continued).
+    if (queuedRequest && !queuedInterrupt && run.status === "cancelled" && !unusedAdmission && !keptBlock &&
         !canContinueCancelledRun(run) && !(run.runtimeMode === "native" && authorizedAt > stoppedAt) &&
         !(cancelledStartup && authorizedAt > run.finishedAt!)) return null;
     const committedCancelledNativeRun = run.runtimeMode === "native" && run.status === "cancelled"

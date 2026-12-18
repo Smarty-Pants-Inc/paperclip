@@ -394,6 +394,14 @@ function admitTaskRetry(input: TaskRetryRequest) {
         latest.agentId !== issue.assigneeAgentId || input.observedRunId !== latest.id) {
       return { requestId: null, accepted: false, stale: true, observedRunId: latest?.id ?? null, chatActionId: undefined };
     }
+    // Ours: a superseded review the system settled is never run again: Retry names it as its source run. The task's own
+    // route (a message) continues it.
+    const [supersededSettlement] = await tx.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions).where(and(
+      eq(issueRecoveryActions.companyId, issue.companyId), eq(issueRecoveryActions.sourceIssueId, issue.id),
+      sql`coalesce(${issueRecoveryActions.evidence}#>>'{supersededReviewSettlement,runId}',
+        ${issueRecoveryActions.evidence}#>>'{supersededReview,runId}') = ${latest.id}::text`)).limit(1);
+    if (supersededSettlement) throw conflict("A newer review replaced this one, so it is not run again. Send a message to continue the task.",
+      { code: "task_retry_superseded_review" });
     const provider = parseObject(parseObject(latest.runnerProfileJson?.nativeExecutionInput).provider);
     const startupModelRefused = issue.conversationAgentId === latest.agentId && latest.nativeIssueId === issue.id &&
       isPiChatStartupModelRejection(latest, typeof provider.kind === "string" ? provider.kind : null,

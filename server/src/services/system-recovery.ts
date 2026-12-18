@@ -5,6 +5,7 @@ import { writeExecutionControl } from "./execution-control-notifications.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { createSystemRecovery, exhaustedSystemRecoveryAction, readSystemRecovery, type SystemRecoveryState } from "./system-recovery-state.js";
 import { workspaceRecoverySourceEligible, type WorkspaceRecoverySourceIdentity } from "./workspace-recovery-source.js";
+import { isSettledSupersededReviewHold } from "./superseded-review-guard.js";
 import { capturePolicyRearmDueAt, capturePolicyRearmPendingCondition, retainedSourceFallbackDueAt,
   retainedSourceFallbackPendingCondition, stopProofRearmDueAt, stopProofRearmPendingCondition } from "./workspace-recovery-fallback-discovery.js";
 
@@ -13,7 +14,8 @@ export async function adoptSystemRecovery(db: Db, source: WorkspaceRecoverySourc
     const [existing] = await tx.select({ evidence: issueRecoveryActions.evidence }).from(issueRecoveryActions)
       .where(and(eq(issueRecoveryActions.companyId, source.companyId), eq(issueRecoveryActions.id, source.actionId),
         eq(issueRecoveryActions.sourceIssueId, source.issueId))).for("update");
-    if (!existing || existing.evidence.systemRecovery) return;
+    // Ours: a superseded review's settled hold (either receipt) has nothing left to recover and is never adopted.
+    if (!existing || existing.evidence.systemRecovery || isSettledSupersededReviewHold(existing.evidence)) return;
     await notifyIssueRecovery(tx, { companyId: source.companyId });
     await notifyDeliveryWork(tx, DELIVERY_QUEUES.workspaceRecovery);
     const state = createSystemRecovery(source.runId);
@@ -80,7 +82,9 @@ export async function updateSystemRecovery(db: Db, source: WorkspaceRecoverySour
       updatedAt: new Date(),
     }).where(and(eq(issueRecoveryActions.companyId, source.companyId), eq(issueRecoveryActions.id, source.actionId),
       sql`${issueRecoveryActions.evidence}#>>'{systemRecovery,generationId}' = ${previous.generationId}`,
-      sql`${issueRecoveryActions.evidence}#>>'{systemRecovery,revision}' = ${String(previous.revision)}`))
+      sql`${issueRecoveryActions.evidence}#>>'{systemRecovery,revision}' = ${String(previous.revision)}`,
+      // Ours: a worker that read the hold before a superseded review's settlement never writes over it.
+      sql`not (${issueRecoveryActions.evidence} ? 'supersededReviewSettlement' or ${issueRecoveryActions.evidence} ? 'supersededReview')`))
       .returning({ id: issueRecoveryActions.id });
     return Boolean(updated);
   }, { companyId: source.companyId });
@@ -101,7 +105,8 @@ export async function handOffExhaustedSystemRecovery(db: Db, source: WorkspaceRe
     sql`${issueRecoveryActions.evidence}#>>'{systemRecovery,state}' = 'exhausted'`,
     sql`${issueRecoveryActions.evidence}#>>'{systemRecovery,generationId}' = ${state.generationId}`,
     sql`${issueRecoveryActions.evidence}#>>'{systemRecovery,revision}' = ${String(state.revision)}`,
-    sql`jsonb_typeof(${issueRecoveryActions.evidence}->'workspaceRecovery') = 'object'`))
+    sql`jsonb_typeof(${issueRecoveryActions.evidence}->'workspaceRecovery') = 'object'`,
+    sql`not (${issueRecoveryActions.evidence} ? 'supersededReviewSettlement' or ${issueRecoveryActions.evidence} ? 'supersededReview')`))
     .returning({ id: issueRecoveryActions.id });
   return Boolean(updated);
 }
