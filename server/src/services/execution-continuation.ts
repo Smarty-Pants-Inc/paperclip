@@ -672,12 +672,14 @@ export async function buildExecutionContinuation(input: {
   }
   const readMessages = readEnvelope && Array.isArray(readEnvelope.messages) ? readEnvelope.messages.map(object) : null;
   // Messages that arrived while that run was starting joined its first turn, appended after the opening it carried
-  // (first-turn-queued-input.ts): its accepted turn delivered them at the revision its receipt sealed. A later edit
-  // is still owed. Same evidence as firstTurnDeliveredSql (queued-comment-delivery.ts).
+  // (first-turn-queued-input.ts): its accepted turn delivered them at the revision its receipt sealed, when it carried
+  // them whole. A later edit, or a message cut at the first turn's limits, is still owed. Same evidence as firstTurnDeliveredSql (queued-comment-delivery.ts).
   const firstTurnReceipt = readRun ? readFirstTurnQueuedInputReceipt({ id: readRun.id, contextSnapshot: readRun.context }) : null;
   const firstTurnSealedAt = firstTurnReceipt ? Date.parse(firstTurnReceipt.claimedAt) : Number.NaN;
   const joinedFirstTurn = (message: ExecutionContinuationEnvelope["messages"][number]) => !!firstTurnReceipt
     && Number.isFinite(firstTurnSealedAt) && firstTurnReceipt.commentIds.includes(message.id)
+    // Only a message the first turn carried whole: a cut one still owes its rest.
+    && !!firstTurnReceipt.wholeCommentIds?.includes(message.id)
     && Date.parse(message.updatedAt) <= firstTurnSealedAt;
   const deliveredById = new Map(readMessages?.map(prior => [prior.id, prior]) ?? []);
   const readCoverage = object(readEnvelope?.coverage);
