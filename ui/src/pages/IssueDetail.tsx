@@ -3,6 +3,7 @@ import { createUuid } from "@/lib/uuid";
 import { invalidateAfterInFlightRead, useRereadAfterJoinedInvalidation } from "@/lib/reread-after-joined-invalidation";
 import { invalidateInteractionRecordViews } from "@/lib/attention-record-views";
 import { companyProjectsQuery } from "@/lib/company-projects-query";
+import { mentionPoolIndexQuery } from "@/lib/mention-pool-query";
 import { IssueRecoveryActionCard, NativeControllerContainmentRecovery } from "../components/IssueRecoveryActionCard";
 import { boardContinuationHold, ContinuationHoldNotice } from "../components/ContinuationHoldNotice";
 import { useIssueIdBatches } from "@/hooks/useIssueIdBatches";
@@ -4456,18 +4457,8 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
   // picker before that starts it at once.
   const { open: taskPickerOpen, setStatus: setTaskPickerStatus } = useTaskMentionPicker();
   const { data: mentionIssues = EMPTY_COMPACT_ISSUES, isPending: mentionIssuesPending, isError: mentionIssuesError } = useQuery({
-    queryKey: resolvedCompanyId
-      ? queryKeys.issues.mentionPoolIndex(resolvedCompanyId)
-      : ["issues", "mention-pool-index", "pending"],
-    queryFn: () =>
-      issuesApi.listCompact(resolvedCompanyId!, {
-        projection: "index",
-        limit: 100,
-        sortField: "updated",
-        sortDir: "desc",
-      }),
+    ...mentionPoolIndexQuery(resolvedCompanyId),
     enabled: !!resolvedCompanyId && (mentionPoolReady || taskPickerOpen),
-    staleTime: 60_000,
   });
   useEffect(() => {
     setTaskPickerStatus(mentionIssuesPending ? "pending" : mentionIssuesError ? "error" : "ready");
