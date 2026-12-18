@@ -75,8 +75,25 @@ export function effectiveReconciliationHoldPredicate() {
   return and(
     inArray(issueRecoveryActions.cause, [...EXECUTION_RECONCILIATION_CAUSES]),
     or(inArray(issueRecoveryActions.status, ["active", "escalated"]),
-      sql`${issueRecoveryActions.evidence}->'automaticRecovery'->>'replay' = 'blocked'`),
+      sql`${issueRecoveryActions.evidence}->'automaticRecovery'->>'replay' = 'blocked'`,
+      supersededReviewReplacementVetoSql()),
   )!;
+}
+
+/** Ours: a superseded review's settlement lifted the block for a waiting replacement, and the task was blocked again
+ * after it (a person's, or anyone's, later decision) while that replacement still waits. That decision is a veto over the replacement, as one made before
+ * the settlement is: the settled hold blocks automatic work again, so the replacement waits behind it and its admission
+ * or checkout never erases the block or its description. A person's own message still continues the task. */
+export function supersededReviewReplacementVetoSql() {
+  return sql`(${issueRecoveryActions.evidence}#>>'{supersededReviewSettlement,replacement}' = 'waiting'
+    and exists (select 1 from issues vetoed where vetoed.company_id = ${issueRecoveryActions.companyId}
+      and vetoed.id = ${issueRecoveryActions.sourceIssueId} and vetoed.status = 'blocked'
+      and coalesce(vetoed.blocked_transition_at, vetoed.updated_at)
+        >= (${issueRecoveryActions.evidence}#>>'{supersededReviewSettlement,recordedAt}')::timestamptz)
+    and exists (select 1 from agent_wakeup_requests vetoed_replacement where vetoed_replacement.company_id = ${issueRecoveryActions.companyId}
+      and vetoed_replacement.id in (select replacement_id::uuid
+        from jsonb_array_elements_text(${issueRecoveryActions.evidence}->'supersededReviewSettlement'->'replacementWakeIds') replacement_id)
+      and vetoed_replacement.status = 'deferred_issue_execution' and vetoed_replacement.run_id is null))`;
 }
 
 /** SQL proof for `isUnclaimedControlPlaneCancellationCandidate`. Callers add

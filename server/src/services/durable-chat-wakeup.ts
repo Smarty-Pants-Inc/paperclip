@@ -272,11 +272,12 @@ export function deferredChatWakeDeclineForError(error: unknown): DeferredChatWak
 export async function recordDeferredChatWakeDecline(db: Db,
   scope: { companyId: string; issueId: string; requestId: string }, decline: DeferredChatWakeDecline) {
   const result = await recordDeferredChatWakeDeclineOnce(db, scope, decline);
-  // Ours: a refusal for good of the last replacement a superseded review's settlement lifted the block for brings the named
-  // wait back (workspace-recovery-fallback.ts), after this commit and taking the task first, so no lock order is inverted.
+  // Ours: a refusal for good of a replacement a superseded review's settlement lifted the block for is reconciled at once
+  // (workspace-recovery-fallback.ts), after this commit and taking the task first, so no lock order is inverted. The
+  // worker's sweep reconciles it too, so a crash between the two commits loses nothing.
   if (result?.outcome === "settled") {
-    const { restoreSupersededReviewWait } = await import("./workspace-recovery-fallback.js");
-    await restoreSupersededReviewWait(db, scope);
+    const { reconcileSupersededReviewReplacements } = await import("./workspace-recovery-fallback.js");
+    await reconcileSupersededReviewReplacements(db, { companyId: scope.companyId, issueId: scope.issueId });
   }
   return result;
 }
