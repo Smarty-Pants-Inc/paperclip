@@ -15,7 +15,7 @@ import { describeEmbeddedPostgres, seedCompanyWithBoardAccess, useEmbeddedPostgr
 describeEmbeddedPostgres("follow-up preparation on a long task", () => {
   const ctx = useEmbeddedPostgres("paperclip-follow-up-mask-");
 
-  it.each(["registration before", "removal after", "update then removal after"] as const)("guards a historical %s the live registry read", async change => {
+  it.each(["registration before", "removal after", "update then removal after", "double update after"] as const)("guards a historical %s the live registry read", async change => {
     const db = ctx.db;
     const { companyId } = await seedCompanyWithBoardAccess(db, "Concurrent registration");
     const agentId = randomUUID(), issueId = randomUUID(), runId = randomUUID(), priorId = randomUUID();
@@ -28,22 +28,27 @@ describeEmbeddedPostgres("follow-up preparation on a long task", () => {
     const scope = { companyId, issueId, runId };
     const late = "marigold-woodland";
     const registry = createRunSecretRedactionRegistry(db);
-    const remove = change !== "registration before";
-    if (remove) await registry.register(companyId, priorId, late);
-    let armed = false, changed = false, updated = false;
+    const unstable = change !== "registration before";
+    if (unstable) await registry.register(companyId, priorId, late);
+    let armed = false, changed = false, updated = false, updates = 0;
     // Forward every query to PostgreSQL. Commit a registration just before the
     // registry statement, or remove this fixture's historical row just after it.
     const reader = drizzle(async (query, params) => {
       const intercept = armed && !changed && query.includes("paperclipOutputSecretRedactions");
-      if (intercept && !remove) await registry.register(companyId, priorId, late);
+      if (intercept && !unstable) await registry.register(companyId, priorId, late);
       const rows = await db.$client.unsafe(query, params).values();
-      if (intercept && change === "update then removal after") {
+      if (intercept && change === "double update after") {
+        // Move once after the live read and again after the historical refresh,
+        // before each corresponding version check. Neither update deletes the row.
+        await db.update(heartbeatRuns).set({ updatedAt: new Date() }).where(eq(heartbeatRuns.id, priorId));
+        changed = ++updates === 2;
+      } else if (intercept && change === "update then removal after") {
         // An acknowledgement changes the version without changing the registry.
         await db.update(heartbeatRuns).set({ updatedAt: new Date() }).where(eq(heartbeatRuns.id, priorId));
         updated = true;
       } else if (intercept || updated) {
         // In the two-step case the version recheck has now observed the update.
-        if (remove) await db.delete(heartbeatRuns).where(eq(heartbeatRuns.id, priorId));
+        if (change === "removal after" || updated) await db.delete(heartbeatRuns).where(eq(heartbeatRuns.id, priorId));
         changed = true;
         updated = false;
       }
@@ -52,7 +57,7 @@ describeEmbeddedPostgres("follow-up preparation on a long task", () => {
     const read = createPreparationRedactor(reader, companyId, runId);
     const first = await read(reader, scope);
     armed = true;
-    if (remove) {
+    if (unstable) {
       expect(first(`Review ${late}`)).not.toContain(late);
       await expect(read(reader, scope)).rejects.toThrow("run_secret_registry_unreadable");
       expect(changed).toBe(true);
@@ -81,6 +86,40 @@ describeEmbeddedPostgres("follow-up preparation on a long task", () => {
     const text = "Review sapphire-orchard and orange-birch";
     expect(canonical(text)).toBe("Review ***REDACTED*** and ***REDACTED***");
     expect(uppercase(text)).toBe(canonical(text));
+  });
+
+  it("refreshes an uppercase live run while reusing the other task's cached history", async () => {
+    const db = ctx.db;
+    const { companyId } = await seedCompanyWithBoardAccess(db, "Cached cross-task read");
+    const agentId = randomUUID(), issueId = randomUUID(), otherId = randomUUID(), priorId = randomUUID();
+    const runId = "cc89147d-6d38-4306-af20-7ba38bfb45bb";
+    await db.insert(agents).values({ id: agentId, companyId, name: "Assistant" });
+    await db.insert(issues).values([{ id: issueId, companyId, title: "Source" }, { id: otherId, companyId, title: "Other" }]);
+    await db.insert(heartbeatRuns).values([
+      { id: runId, companyId, agentId, issueId, status: "running" },
+      { id: priorId, companyId, agentId, issueId: otherId, status: "succeeded" },
+    ]);
+    const registry = createRunSecretRedactionRegistry(db);
+    await registry.register(companyId, priorId, "violet-mountain");
+    await registry.register(companyId, runId, "apricot-lake");
+    const scope = { companyId, issueId: otherId, runId: runId.toUpperCase() };
+    const read = createPreparationRedactor(db, companyId, scope.runId);
+    const debug = db.$client.options.debug;
+    let historyReads = 0;
+    db.$client.options.debug = (_connection, query, params) => {
+      if (query.includes("paperclipOutputSecretRedactions") && params.includes(priorId)) historyReads++;
+    };
+    try {
+      await read(db, scope);
+      await createRunOutputSecretStore(db).registerAll(companyId, runId, ["indigo-garden"]);
+      const cached = await read(db, scope);
+      expect(historyReads).toBe(1);
+      expect(cached("Review violet-mountain, apricot-lake and indigo-garden")).toBe(
+        "Review ***REDACTED***, ***REDACTED*** and ***REDACTED***");
+    } finally {
+      db.$client.options.debug = debug;
+      read.clear();
+    }
   });
 
   it("sees changed and newly linked rows, and refuses a registry that becomes unreadable", async () => {
