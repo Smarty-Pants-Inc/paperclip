@@ -31,7 +31,7 @@ export async function restoreNativeSessionExecution(db: Db, input: {
   });
 }
 
-function nativeSessionResumptionStopped(run: typeof heartbeatRuns.$inferSelect,
+export function nativeSessionResumptionStopped(run: typeof heartbeatRuns.$inferSelect,
   coordinator: typeof nativeRunFinalizations.$inferSelect) {
   const cancellation = readRunCancellation(run.resultJson);
   const nativeCancellation = run.resultJson?.nativeCancellation as { scope?: unknown; dispatchState?: unknown } | undefined;

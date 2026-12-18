@@ -2448,6 +2448,19 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
     onError?: (error: unknown) => void;
   };
 
+  // The dispatcher ended a refused warm-owner wait before any executor ran. Settle it as
+  // a failed native run: ordinary release records the continuation hold and preserves input.
+  async function settleEndedWarmOwnerWaiter(run: HeartbeatRun) {
+    await setWakeupStatus(run.wakeupRequestId, "failed", { finishedAt: run.finishedAt ?? new Date(), error: run.error });
+    await releaseEnvironmentLeasesForRun({ runId: run.id, companyId: run.companyId, agentId: run.agentId,
+      status: run.status, failureReason: run.error ?? undefined });
+    await releaseIssueExecutionAndPromote(run);
+    await finalizeAgentStatus(run.agentId, "failed", run.error ?? run.errorCode ?? undefined, {
+      wasFirstHeartbeat: timerClaimWasFirstHeartbeat(run),
+    });
+    await startNextQueuedRunForAgent(run.agentId);
+  }
+
   async function resumeRetryableNativeProcessSessions(scope: RecoveryScope = {}, beforeDispatch?: () => Promise<void>) {
     const now = new Date();
     // Retryable runs can retain process identifiers from the failed attempt.
@@ -2589,6 +2602,7 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
             runIds: [...claimableNativeRunIds],
             deferIneligible: !scope.runId,
             onError: scope.onError,
+            onEnded: settleEndedWarmOwnerWaiter,
             dispatch: (claim) => {
               const execution = executeRun(claim.runId, {
                 nativeLeaseOwner: claim.leaseOwner,
@@ -3417,6 +3431,7 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
     reconcileHotRestartAdoption,
     recoverNativeRunsAfterRestart,
     reapOrphanedRuns,
+    settleEndedWarmOwnerWaiter,
     resumeRetryableNativeProcessSessions,
     recoverQuestionCancellationRequests,
     recoverActiveExecutions,

@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
-import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   agentWakeupRequests, agents, authUsers, companies, companyMemberships, createDb, heartbeatRunEvents, heartbeatRuns, issueComments, issueRecoveryActions, issues,
   nativeRunFinalizations,
@@ -8,7 +8,9 @@ import {
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
 import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../execution-recovery-resolution.js";
 import { resetBacklogContinuationPacingForTests } from "../fresh-continuation-fallback.js";
+import { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
 import { heartbeatService } from "../heartbeat.js";
+import { appendHeartbeatRunEvent } from "../heartbeat-run-events.js";
 import { deferNativeControllerRecovery, WARM_OWNER_HANDOVER_TIMEOUT_MS } from "./native-controller-recovery.js";
 
 const support = await getEmbeddedPostgresTestSupport();
@@ -30,6 +32,7 @@ suite("a run whose wait on a warm owner ends at the bound", () => {
       emailVerified: true, createdAt: new Date(), updatedAt: new Date() });
     await db.insert(companies).values({ id: companyId, name: "Paperclip", issuePrefix: "WOE",
       requireBoardApprovalForNewAgents: false, defaultResponsibleUserId: userId });
+    await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: userId, status: "active", membershipRole: "owner" });
     await db.insert(agents).values({ id: agentId, companyId, name: "Coder", role: "engineer", status: "idle",
       adapterType: "paperclip_runner", adapterConfig: {}, runtimeConfig: { heartbeat: { maxConcurrentRuns: 1 } }, permissions: {} });
   }, 60_000);
@@ -37,8 +40,6 @@ suite("a run whose wait on a warm owner ends at the bound", () => {
   afterEach(async () => {
     resetBacklogContinuationPacingForTests(db);
     await heartbeatService(db).drainActiveRunExecutions();
-    await db.delete(companyMemberships).where(and(eq(companyMemberships.companyId, companyId),
-      eq(companyMemberships.principalId, userId), eq(companyMemberships.principalType, "user")));
     await db.execute(sql`truncate table issue_recovery_actions, native_run_finalizations, tool_invocations,
       issue_approvals, approvals, issue_thread_interactions, activity_log, agent_wakeup_requests, environment_leases, execution_workspaces, heartbeat_runs, issues cascade`);
   });
@@ -109,6 +110,7 @@ suite("a run whose wait on a warm owner ends at the bound", () => {
     expect(comments).toEqual([...messages].sort());
     expect(runs.length).toBeGreaterThanOrEqual(1);
     const [first] = runs.sort((x, y) => x.createdAt.getTime() - y.createdAt.getTime());
+    expect(first.status).toBe("queued");
     expect(first.contextSnapshot).toMatchObject({ previousRunId: f.runId });
     expect(first.contextSnapshot).not.toHaveProperty("forceFreshSession");
     const [hold] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, f.issueId));
@@ -129,6 +131,8 @@ suite("a run whose wait on a warm owner ends at the bound", () => {
       .rejects.toMatchObject({ name: "NativeWarmOwnerHandoverTimeoutError" });
     await f.heartbeat.reapOrphanedRuns({ staleThresholdMs: 0 });
     await db.update(heartbeatRuns).set({ errorCode: "native_warm_owner_handover_timeout" }).where(eq(heartbeatRuns.id, f.runId));
+    // Occupy the agent's one execution slot so the queued input can be inspected before consumption.
+    await db.insert(heartbeatRuns).values({ companyId, agentId, invocationSource: "on_demand", status: "running", startedAt: new Date() });
     await settleContinuation(f.heartbeat);
     await expectKeptSessionContinuation(f, [f.a.id, f.b.id]);
   }, 90_000);
@@ -177,9 +181,44 @@ suite("a run whose wait on a warm owner ends at the bound", () => {
     expect(co).toMatchObject({ phase: "terminal_failure", leaseOwner: null, nextAttemptAt: null });
   }, 90_000);
 
-  it("refusal end, another run holds the task's lock: that run keeps it, unchanged, and B stays saved behind it", async () => {
+  async function recoverPerRun(heartbeat: ReturnType<typeof heartbeatService>) {
+    const errors: unknown[] = [];
+    const coordinator = createDeliveryWorkCoordinator({ owner: db, canRun: () => true, onError: error => errors.push(error) });
+    try {
+      await heartbeat.registerResidualRecoveryWork(coordinator, () => true).ready;
+      expect(errors).toEqual([]);
+    } finally {
+      await coordinator.stop();
+    }
+  }
+
+  it.each(["Stop", "provider turn"])("does not time out a waiter with a later %s", async (event) => {
+    const f = await waiterWithMessages("refusal");
+    if (event === "Stop") {
+      await db.update(heartbeatRuns).set({ resultJson: { nativeCancellation: { scope: "issue", dispatchState: "pending" } } })
+        .where(eq(heartbeatRuns.id, f.runId));
+    } else {
+      await appendHeartbeatRunEvent(db, { companyId, agentId, runId: f.runId,
+        eventType: "turn.started", stream: "system", level: "info", message: "Provider turn started" });
+    }
+    await recoverPerRun(f.heartbeat);
+    const after = await dumpState(f);
+    expect(after.run.status).toBe("running");
+    expect(after.issue.executionRunId).toBe(f.runId);
+    expect(after.next).toEqual([]);
+  });
+
+  it.each(["sweep", "per-run worker", "timer"])("refusal end via %s: another run keeps the task's lock and B stays saved behind it", async (path) => {
     const f = await waiterWithMessages("refusal", { otherRunHoldsLock: true });
-    await f.heartbeat.reapOrphanedRuns({ staleThresholdMs: 0 });
+    if (path === "sweep") {
+      await f.heartbeat.reapOrphanedRuns({ staleThresholdMs: 0 });
+    } else if (path === "per-run worker") {
+      await recoverPerRun(f.heartbeat);
+    } else {
+      f.heartbeat.scheduleNativeSessionResumeDispatch(f.runId, new Date());
+      await vi.waitFor(async () => expect((await dumpState(f)).run.status).toBe("failed"), { timeout: 10_000 });
+      await f.heartbeat.drainActiveRunExecutions();
+    }
     await settleContinuation(f.heartbeat);
     const ended = await dumpState(f);
     expect(ended.run).toMatchObject({ status: "failed", errorCode: "native_warm_owner_handover_timeout" });

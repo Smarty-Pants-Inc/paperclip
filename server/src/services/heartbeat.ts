@@ -1176,6 +1176,7 @@ export function heartbeatService(
     recoverNativeRunsAfterRestart,
     recoverActiveExecutions,
     reapOrphanedRuns,
+    settleEndedWarmOwnerWaiter,
     sweepOrphanedActiveLeases,
     drainRunningRunsForShutdown,
     handOffNativeRunsForShutdown,
@@ -1981,14 +1982,18 @@ export function heartbeatService(
           await recoverNativeRunsAfterRestart(dueNow, [runId]);
           return;
         }
-        let deferred = false;
+        let handled = false;
         const claims = await dispatchNativeSessionResumptions({
           db,
           runnerInstanceId:
             runtimeEnv.PAPERCLIP_INSTANCE_ID?.trim() || "paperclip-heartbeat",
           now: dueNow,
           runIds: [runId],
-          onDeferred: () => { deferred = true; },
+          onDeferred: () => { handled = true; },
+          onEnded: (run) => {
+            handled = true;
+            return settleEndedWarmOwnerWaiter(run);
+          },
           dispatch: (claim) => {
             const execution = executeRun(claim.runId, {
               nativeLeaseOwner: claim.leaseOwner,
@@ -2006,7 +2011,7 @@ export function heartbeatService(
           },
         });
         // The claim refusing an ineligible run defers it and says why; a run it never saw says nothing there.
-        if (!claims.length && !deferred) warnResumeDispatchExitOnce(runId, "not_a_candidate");
+        if (!claims.length && !handled) warnResumeDispatchExitOnce(runId, "not_a_candidate");
       })().catch((error) => {
         if (!nativeRecoveryDeadlines.has(runId) || nativeRecoveryDeadlines.get(runId) === pending) {
           scheduleNativeSessionResumeDispatch(runId, new Date(Date.now() + 30_000), mode);
