@@ -478,10 +478,10 @@ export interface AgentSecretBindingPolicyView {
   mode: AgentSecretBindingPolicyMode;
   personApprovalSecrets: Array<{ id: string; name: string; key: string }>;
   /**
-   * Live company secrets that existed when the policy was installed and that
-   * no company admin has sorted yet. A binding of one waits for a person until
-   * an admin sorts it once, as fine for agents or as client data. A secret
-   * made after the install is never listed.
+   * Live company secrets that no company admin has sorted yet. Every company
+   * secret starts so, unless the admin who makes it sorts it in the same
+   * request. A binding of one waits for a person until an admin sorts it
+   * once, as fine for agents or as client data.
    */
   unsortedSecrets: Array<{ id: string; name: string; key: string }>;
   /**

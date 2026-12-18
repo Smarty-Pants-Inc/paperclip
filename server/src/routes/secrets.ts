@@ -16,6 +16,7 @@ import {
   updateSecretSchema,
   updateUserSecretDefinitionSchema,
   updateUserSecretValueSchema,
+  type AgentSecretSortChoice,
 } from "@paperclipai/shared";
 import { validate } from "../middleware/validate.js";
 import { assertBoard, assertBoardOrAgent, assertCompanyAccess, getAccessibleResource } from "./authz.js";
@@ -322,8 +323,9 @@ export function secretRoutes(db: Db, deps: SecretRoutesDeps = {}) {
   // company secret onto itself or a report applies at once (`automatic`, the
   // default) or waits for a person (`approval`), and the
   // secrets a company admin marked as holding a client's or another party's
-  // data, whose bindings always wait for a person, and the secrets that existed
-  // at the install and wait for an admin to sort them once. Company admins
+  // data, whose bindings always wait for a person, and the secrets that wait
+  // for an admin to sort them once (every company secret starts so, unless the
+  // admin who makes it sorts it in the same request). Company admins
   // only, for reading, changing and sorting alike; no agent reaches either route.
   router.get("/companies/:companyId/agent-secret-binding-policy", async (req, res) => {
     const companyId = req.params.companyId as string;
@@ -933,6 +935,10 @@ export function secretRoutes(db: Db, deps: SecretRoutesDeps = {}) {
     next();
   }, validate(createSecretSchema), async (req, res) => {
     const companyId = req.params.companyId as string;
+    // Only a company admin sorts the secret it makes, for the agent secret
+    // binding policy; anyone else's request is refused before it writes.
+    const agentSort = req.body.agentSort as AgentSecretSortChoice | undefined;
+    if (agentSort !== undefined) assertSecretDefinitionAdmin(req, companyId);
 
     const created = await svc.create(
       companyId,
@@ -960,6 +966,10 @@ export function secretRoutes(db: Db, deps: SecretRoutesDeps = {}) {
       entityId: created.id,
       details: { name: created.name, provider: created.provider },
     });
+    if (agentSort !== undefined) {
+      const actor = userSecretDefinitionActivityActor(req);
+      await proposals.sortNewSecret(companyId, created.id, agentSort, { ...actor, userId: req.actor.userId ?? null });
+    }
 
     res.status(201).json(created);
   });

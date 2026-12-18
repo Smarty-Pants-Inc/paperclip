@@ -115,9 +115,9 @@ these hold:
 - the target is the proposing agent or one of its reports, and not a person's
   own main agent (their primary agent), whose bindings always go to a person;
 - no company admin marked the secret as needing a person;
-- the secret is not one that already existed when the policy was installed and
-  that no company admin has sorted yet (below); a secret made after the
-  install, and every secret of a company made after it, needs no sorting;
+- a company admin has sorted the secret as fine for agents (below): every
+  company-scope secret starts unsorted, one made later too, unless the admin
+  who makes it sorts it in the same request;
 - no connection or grant uses the secret as its own credential (in its
   credential references, or as a binding onto the connection), whatever the
   path: holding a connection is no right to its raw key.
@@ -195,9 +195,12 @@ is for secrets that hold a client's or another party's data. The admin decides
 it, for the secrets the company has and each one it adds; agents never classify
 them, and an empty list does not mean none exist.
 
-`unsortedSecrets` lists the live company secrets that already existed when the
-policy was installed (migration 0576 records them once) and that no company
-admin has sorted yet. A binding of one of them waits for a person, in
+`unsortedSecrets` lists the live company secrets that no company admin has
+sorted yet. Every company-scope secret starts on it: migration 0576 records
+the secrets that already exist, and a database trigger records each one
+written later, by any release and any path. The company admin who makes a
+secret can sort it in the same request (`agentSort` under Create Secret). A
+binding of one of them waits for a person, in
 `automatic` too, until an admin sorts it once with `sort`: `fine_for_agents`
 takes it off the list, so the policy treats it like any other secret;
 `client_data` takes it off the list and marks it, so its bindings always wait
@@ -259,6 +262,13 @@ POST /api/companies/{companyId}/secrets
 ```
 
 The value is encrypted at rest. Only the secret ID and metadata are returned.
+
+A company admin can sort the new secret for the agent secret binding policy in
+the same request, with `"agentSort": "fine_for_agents"` or
+`"agentSort": "client_data"` (which marks it). Anyone else who sends
+`agentSort` is refused (`403`) and nothing is created. Without it the secret
+starts unsorted: an agent's binding of it waits for a person until a company
+admin sorts it in the policy.
 
 To link a provider-owned secret without copying the value into Paperclip, create
 an external-reference secret:

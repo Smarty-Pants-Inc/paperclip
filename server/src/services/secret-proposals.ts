@@ -684,9 +684,9 @@ export function createSecretProposalsService(db: Db) {
    * proposal. It may apply it only when all of these hold: the policy is
    * `automatic`; the secret is an active company-scope secret (a pending secret
    * proposal and a person's own user secret go to a person); no company admin
-   * marked it as holding a client's or another party's data; it is not a secret
-   * that existed when the policy was installed and that no company admin has
-   * sorted yet (decided from the stored rows, never from a name); no connection or
+   * marked it as holding a client's or another party's data; a company admin
+   * has sorted it (every company secret starts unsorted, decided from the
+   * stored rows, never from a name); no connection or
    * grant uses it as its own credential, since holding a connection is no
    * right to its raw key (a sign-in token is refused outright when written);
    * and the target is not a person's own main agent. The proposer need not hold the secret
@@ -712,12 +712,16 @@ export function createSecretProposalsService(db: Db) {
     const company = await txDb.select({ mode: companies.agentSecretBindingPolicy }).from(companies)
       .where(eq(companies.id, input.companyId)).for("share").then((rows) => rows[0] ?? null);
     if (company?.mode !== "automatic") return { kind: "card" };
-    // A marked secret, and one not sorted since the install, wait for a person.
+    // A connection's sign-in token is left to the write, which refuses it
+    // outright, sorted or not: no card is made for one.
+    const secrets = secretService(txDb);
+    const signInToken = (await secrets.findConnectionOAuthTokenSecretIds(input.companyId, [input.secretId], txDb)).size > 0;
+    // A marked secret, and one no company admin has sorted yet, wait for a person.
     // Both are read here, in the caller's transaction, so a waiting binding is
     // checked again when it applies: a secret sorted as client data meanwhile
     // goes to a person. The caller holds the secret row for share, which
     // orders this read after a company admin's concurrent sort or mark of it.
-    const [marked, unsorted] = await Promise.all([
+    const [marked, unsorted] = signInToken ? [null, null] : await Promise.all([
       txDb.select({ secretId: companySecretBindingApprovalRequirements.secretId })
         .from(companySecretBindingApprovalRequirements)
         .where(and(
@@ -738,12 +742,8 @@ export function createSecretProposalsService(db: Db) {
     // when it applies: a secret that became a connection's credential while it
     // waited goes to a person. A connection's sign-in token is left to the
     // write, which refuses it outright, as before.
-    const secrets = secretService(txDb);
     const connectionCredential = await secrets.findConnectionCredentialSecretIds(input.companyId, [input.secretId], txDb);
-    if (
-      connectionCredential.size > 0
-      && (await secrets.findConnectionOAuthTokenSecretIds(input.companyId, [input.secretId], txDb)).size === 0
-    ) {
+    if (connectionCredential.size > 0 && !signInToken) {
       return { kind: "card" };
     }
     if (await isPersonsPrimaryAgent(txDb, input.companyId, input.targetAgentId)) return { kind: "card" };
@@ -1582,7 +1582,7 @@ export function createSecretProposalsService(db: Db) {
   /**
    * The company's agent secret binding policy, for a company admin: the mode,
    * the live company secrets marked as needing a person, the live company
-   * secrets that existed at the install and are not sorted yet, and a revision
+   * secrets not sorted yet, and a revision
    * of all three that a change names to say what it was based on. Null when
    * the company does not exist.
    */
@@ -1620,8 +1620,8 @@ export function createSecretProposalsService(db: Db) {
   /**
    * A company admin's change to the policy. `personApprovalSecretIds`, when
    * given, replaces the marks: each id must be a live company-scope secret of
-   * this company. `sort` sorts secrets that existed at the install and are not
-   * sorted yet, each once: `fine_for_agents` removes it from that list;
+   * this company. `sort` sorts secrets not sorted yet, each once:
+   * `fine_for_agents` removes it from that list;
    * `client_data` removes it and marks it. A mark given in
    * `personApprovalSecretIds` sorts a secret as client data too, and a change
    * that sorts a secret differently from the marks it sends is refused (422).
@@ -1770,5 +1770,53 @@ export function createSecretProposalsService(db: Db) {
     }
   }
 
-  return { getById, view: enrich, createSecret, createBinding, listForAgent, listForBoard, assertBindingSnapshotCurrent, approve, assertCardHoldReleased, transition, rejectPendingBindingsForSecret, sweepExpired, sweepExpiredForCompany, expiryDeadlines, nextExpiryAt, getBindingPolicy, updateBindingPolicy, settleWaitingBindings };
+  /**
+   * The sort a company admin gives a company secret in the request that makes
+   * it, applied once the secret is written: as `updateBindingPolicy`'s `sort`
+   * for that one new secret, with no `expectedRevision`. Every company secret
+   * starts unsorted (migration 0576's trigger), so until this commits a
+   * binding of it waits for a person. Serialized with policy changes, and the
+   * secret row is locked as there; the activity stays content-free.
+   */
+  async function sortNewSecret(companyId: string, secretId: string, as: AgentSecretSortChoice, actor: {
+    actorType: "user" | "system"; actorId: string; userId: string | null;
+  }) {
+    const publications: ActivityPublication[] = [];
+    await db.transaction(async (tx) => {
+      const txDb = tx as unknown as Db;
+      await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext('agent_secret_binding_policy'), hashtext(${companyId}))`);
+      const [waiting] = await txDb.select({ id: companySecrets.id }).from(companySecrets)
+        .innerJoin(companySecretBindingUnsortedSecrets, eq(companySecretBindingUnsortedSecrets.secretId, companySecrets.id))
+        .where(and(
+          eq(companySecrets.id, secretId),
+          eq(companySecrets.companyId, companyId),
+          eq(companySecretBindingUnsortedSecrets.companyId, companyId),
+          eq(companySecrets.scope, "company"),
+          ne(companySecrets.status, "deleted"),
+        ))
+        .for("no key update");
+      if (!waiting) throw unprocessable(`Not a secret of this company waiting to be sorted: ${secretId}`);
+      if (as === "client_data") {
+        await txDb.insert(companySecretBindingApprovalRequirements)
+          .values({ secretId, companyId, createdByUserId: actor.userId })
+          .onConflictDoNothing();
+      }
+      await txDb.delete(companySecretBindingUnsortedSecrets).where(and(
+        eq(companySecretBindingUnsortedSecrets.companyId, companyId),
+        eq(companySecretBindingUnsortedSecrets.secretId, secretId),
+      ));
+      await logActivity(txDb, {
+        companyId,
+        actorType: actor.actorType,
+        actorId: actor.actorId,
+        action: "company.agent_secret_binding_policy_updated",
+        entityType: "company",
+        entityId: companyId,
+        details: null,
+      }, publications);
+    });
+    for (const publication of publications) publishActivity(publication);
+  }
+
+  return { getById, view: enrich, createSecret, createBinding, listForAgent, listForBoard, assertBindingSnapshotCurrent, approve, assertCardHoldReleased, transition, rejectPendingBindingsForSecret, sweepExpired, sweepExpiredForCompany, expiryDeadlines, nextExpiryAt, getBindingPolicy, updateBindingPolicy, sortNewSecret, settleWaitingBindings };
 }

@@ -15,6 +15,7 @@ import type {
   SecretProposalView,
   SecretProposalStatus,
   AgentSecretBindingPolicyView,
+  AgentSecretSortChoice,
   UpdateAgentSecretBindingPolicy,
   ApproveSecretProposalInput,
   RejectSecretProposalInput,
@@ -80,6 +81,8 @@ export interface CreateSecretInput {
   providerVersionRef?: string | null;
   providerConfigId?: string | null;
   providerMetadata?: Record<string, unknown> | null;
+  /** A company admin's sort of the new secret for agents; without it the secret starts unsorted. */
+  agentSort?: AgentSecretSortChoice;
 }
 
 export interface SecretProviderHealthResponse {

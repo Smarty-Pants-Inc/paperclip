@@ -103,6 +103,13 @@ export const createSecretSchema = z.object({
   externalRef: z.string().optional().nullable(),
   providerMetadata: z.record(z.string(), z.unknown()).optional().nullable(),
   providerVersionRef: z.string().optional().nullable(),
+  /**
+   * How the company admin who makes the secret sorts it for agents, in the same
+   * request: `fine_for_agents`, or `client_data`, which marks it. Without it the
+   * secret starts unsorted, and an agent's binding of it waits for a person
+   * until a company admin sorts it.
+   */
+  agentSort: z.enum(AGENT_SECRET_SORT_CHOICES).optional(),
 }).superRefine((value, ctx) => {
   if ((value.managedMode ?? "paperclip_managed") === "external_reference") {
     if (!value.externalRef?.trim()) {
@@ -181,8 +188,8 @@ export type UpdateSecret = z.infer<typeof updateSecretSchema>;
  * whether an agent's binding of an existing company secret applies at once;
  * `personApprovalSecretIds`, when given, replaces the set of secrets marked as
  * holding a client's or another party's data, whose bindings always wait for a
- * person. `sort` sorts secrets that existed when the policy was installed, each
- * once: `fine_for_agents`, or `client_data`, which marks it. `expectedRevision`
+ * person. `sort` sorts secrets not sorted yet, each once: `fine_for_agents`,
+ * or `client_data`, which marks it. `expectedRevision`
  * is the `revision` of the policy the change was based on; every change needs
  * it, so a stale view cannot undo another admin's change.
  */

@@ -877,9 +877,10 @@ export const AGENT_SECRET_BINDING_POLICY_MODES = ["automatic", "approval"] as co
 export type AgentSecretBindingPolicyMode = (typeof AGENT_SECRET_BINDING_POLICY_MODES)[number];
 export const DEFAULT_AGENT_SECRET_BINDING_POLICY_MODE: AgentSecretBindingPolicyMode = "automatic";
 /**
- * How a company admin sorts a company secret that existed when the policy was
- * installed: `fine_for_agents` lets the policy apply its bindings as for any
- * other secret; `client_data` marks it as holding a client's or another
+ * How a company admin sorts a company secret, once: every company secret starts
+ * unsorted, and its bindings wait for a person until it is sorted, when it is
+ * made or later. `fine_for_agents` lets the policy apply its bindings as for
+ * any other secret; `client_data` marks it as holding a client's or another
  * party's data, so its bindings always wait for a person.
  */
 export const AGENT_SECRET_SORT_CHOICES = ["fine_for_agents", "client_data"] as const;

@@ -171,7 +171,7 @@ describe("agent secret binding policy", () => {
    * as every company that existed when the migration ran and every company
    * Paperclip creates. The lead
    * already holds \`deploy/token\` (an \`access.*\` binding of its own) and does
-   * not hold \`vendor/key\`.
+   * not hold \`vendor/key\`. A company admin has sorted both as fine for agents.
    */
   async function seed(options: { leadPermissions?: Record<string, unknown> } = {}) {
     const companyId = randomUUID();
@@ -210,9 +210,15 @@ describe("agent secret binding policy", () => {
     const notHeld = await secretService(db).create(companyId, {
       name: "vendor/key", key: "VENDOR_KEY", provider: "local_encrypted", value: "binding-policy-not-held-value",
     });
+    await sortedFineForAgents(secret.id);
+    await sortedFineForAgents(notHeld.id);
     return { companyId, leadId, reportId, peerId, runId, issueId, secretId: secret.id, notHeldSecretId: notHeld.id };
   }
   type Fixture = Awaited<ReturnType<typeof seed>>;
+  /** As a company admin's sort of a secret as fine for agents leaves it: off the list of secrets not sorted yet. */
+  async function sortedFineForAgents(secretId: string) {
+    await db.delete(companySecretBindingUnsortedSecrets).where(eq(companySecretBindingUnsortedSecrets.secretId, secretId));
+  }
 
   function agentApp(fixture: Fixture, agentId = fixture.leadId, runId = fixture.runId) {
     const app = express();
@@ -347,9 +353,9 @@ describe("agent secret binding policy", () => {
     expect(response.status).toBe(200);
     return response.body as { mode: string; revision: string; unsortedSecrets?: Array<{ id: string }>; personApprovalSecrets: Array<{ id: string }> };
   };
-  /** A company secret that existed when the policy was installed, as migration 0576 leaves it: not sorted yet. */
+  /** A company secret no admin has sorted yet, as migration 0576 and its trigger leave it. */
   async function existedAtInstall(fixture: Fixture, secretId: string) {
-    await db.insert(companySecretBindingUnsortedSecrets).values({ secretId, companyId: fixture.companyId });
+    await db.insert(companySecretBindingUnsortedSecrets).values({ secretId, companyId: fixture.companyId }).onConflictDoNothing();
   }
   const sortSecret = (fixture: Fixture, role: "admin" | "member", revision: string, secretId: string, as: string) =>
     request(boardApp(fixture, role)).put(`/api/companies/${fixture.companyId}/agent-secret-binding-policy`)
@@ -1049,6 +1055,7 @@ describe("agent secret binding policy", () => {
     const lookalike = await secretService(db).create(fixture.companyId, {
       name: "vault/service-account-token", key: "OP_SERVICE_ACCOUNT_TOKEN", provider: "local_encrypted", value: "an-ordinary-value",
     });
+    await sortedFineForAgents(lookalike.id);
     // Plainly named, but a connection's grant holds it as its credential.
     await useAsConnectionCredential(fixture, fixture.notHeldSecretId, "grant");
 
@@ -1543,31 +1550,102 @@ describe("agent secret binding policy", () => {
     expect(await agentEnv(fixture.reportId)).toEqual({});
   });
 
-  it("applies a secret made after the install with no sorting, beside one that existed at the install", async () => {
+  /** A company secret made through the board's create route, as `role` makes it, with `agentSort` when given. */
+  const createSecret = (fixture: { companyId: string }, role: "admin" | "member", body: Record<string, unknown>) =>
+    request(boardApp(fixture, role)).post(`/api/companies/${fixture.companyId}/secrets`)
+      .send({ provider: "local_encrypted", value: "binding-policy-new-value", ...body });
+
+  it("gives a person's card for a secret made after the install that no admin sorted, as for one that existed at the install", async () => {
     const fixture = await seed();
-    const old = await secretService(db).create(fixture.companyId, {
-      name: "legacy/key", key: "LEGACY_KEY", provider: "local_encrypted", value: "binding-policy-legacy-value",
-    });
-    await existedAtInstall(fixture, old.id);
-    // vendor/key was made after the install: it is not listed, and it needs no sorting.
-    expect((await readPolicy(fixture)).unsortedSecrets).toEqual([expect.objectContaining({ id: old.id, name: "legacy/key" })]);
-    const response = await propose(fixture, {
-      secretId: fixture.notHeldSecretId, targetAgentId: fixture.reportId, configPath: "env.VENDOR_KEY",
-    });
-    expect(response.body).toMatchObject({ status: "approved", resolvedByPolicy: "automatic" });
-    expect(await cards(fixture)).toEqual([]);
+    const made = await createSecret(fixture, "member", { name: "late/key", key: "LATE_KEY" });
+    expect(made.status).toBe(201);
+    expect((await readPolicy(fixture)).unsortedSecrets).toEqual([expect.objectContaining({ id: made.body.id, name: "late/key" })]);
+    const response = await propose(fixture, { secretId: made.body.id, targetAgentId: fixture.reportId, configPath: "env.LATE_KEY" });
+    expect(response.body).toMatchObject({ status: "pending", resolvedByPolicy: null, waitsFor: null, interactionId: expect.any(String) });
+    expect(await cards(fixture)).toHaveLength(1);
+    expect(await agentEnv(fixture.reportId)).toEqual({});
   });
 
-  it("has nothing to sort in a company made after the install", async () => {
+  it("lists a secret of a company made after the install, made with no sort, for an admin to sort", async () => {
     const company = await companyService(db).create({ name: "Made after the install" });
     createdCompanyIds.add(company.id);
-    await secretService(db).create(company.id, {
+    const made = await secretService(db).create(company.id, {
       name: "vendor/key", key: "VENDOR_KEY", provider: "local_encrypted", value: "binding-policy-new-company-value",
     });
     const response = await request(boardApp({ companyId: company.id }, "admin"))
       .get(`/api/companies/${company.id}/agent-secret-binding-policy`);
     expect(response.status).toBe(200);
-    expect(response.body).toMatchObject({ mode: "automatic", unsortedSecrets: [], personApprovalSecrets: [] });
+    expect(response.body).toMatchObject({
+      mode: "automatic", personApprovalSecrets: [], unsortedSecrets: [expect.objectContaining({ id: made.id, name: "vendor/key" })],
+    });
+  });
+
+  it("applies a secret a company admin sorted as fine for agents when making it, with no card", async () => {
+    const fixture = await seed();
+    const made = await createSecret(fixture, "admin", { name: "ready/key", key: "READY_KEY", agentSort: "fine_for_agents" });
+    expect(made.status).toBe(201);
+    expect((await readPolicy(fixture)).unsortedSecrets).toEqual([]);
+    const response = await propose(fixture, { secretId: made.body.id, targetAgentId: fixture.reportId, configPath: "env.READY_KEY" });
+    expect(response.body).toMatchObject({ status: "approved", resolvedByPolicy: "automatic", interactionId: null });
+    expect(await cards(fixture)).toEqual([]);
+    expect(await agentEnv(fixture.reportId)).toEqual({
+      READY_KEY: expect.objectContaining({ type: "secret_ref", secretId: made.body.id }),
+    });
+    // The company activity says only that the policy changed.
+    const [changed] = await db.select().from(activityLog).where(and(
+      eq(activityLog.companyId, fixture.companyId),
+      eq(activityLog.action, "company.agent_secret_binding_policy_updated"),
+    ));
+    expect(changed).toMatchObject({ actorType: "user", actorId: "admin-user", details: null });
+  });
+
+  it("marks a secret a company admin sorted as client data when making it, so its bindings wait for a person", async () => {
+    const fixture = await seed();
+    const made = await createSecret(fixture, "admin", { name: "client/key", key: "CLIENT_KEY", agentSort: "client_data" });
+    expect(made.status).toBe(201);
+    const policy = await readPolicy(fixture);
+    expect(policy.unsortedSecrets).toEqual([]);
+    expect(policy.personApprovalSecrets).toEqual([expect.objectContaining({ id: made.body.id })]);
+    const response = await propose(fixture, { secretId: made.body.id, targetAgentId: fixture.reportId, configPath: "env.CLIENT_KEY" });
+    expect(response.body).toMatchObject({ status: "pending", resolvedByPolicy: null, interactionId: expect.any(String) });
+    expect(await agentEnv(fixture.reportId)).toEqual({});
+  });
+
+  it("refuses a sort sent by a member who is not a company admin (403), and creates nothing", async () => {
+    const fixture = await seed();
+    const before = await db.select({ id: companySecrets.id }).from(companySecrets).where(eq(companySecrets.companyId, fixture.companyId));
+    const made = await createSecret(fixture, "member", { name: "member/key", key: "MEMBER_KEY", agentSort: "fine_for_agents" });
+    expect(made.status).toBe(403);
+    expect(await db.select({ id: companySecrets.id }).from(companySecrets).where(eq(companySecrets.companyId, fixture.companyId)))
+      .toEqual(before);
+  });
+
+  it("binds nothing for a new secret no admin sorted when a proposer that does not hold it asks for an idle report, and a later mark binds nothing either", async () => {
+    const fixture = await seed();
+    // A new company secret, made with no sort; the lead holds no binding of it, and the report is idle.
+    const made = await createSecret(fixture, "member", { name: "new/shared-key", key: "NEW_SHARED_KEY" });
+    expect(made.status).toBe(201);
+    const response = await propose(fixture, {
+      secretId: made.body.id, targetAgentId: fixture.reportId, configPath: "env.NEW_SHARED_KEY",
+    });
+    expect(response.status).toBe(201);
+    expect(response.body).toMatchObject({ status: "pending", resolvedByPolicy: null, waitsFor: null });
+    const reportBindings = () => db.select().from(companySecretBindings).where(and(
+      eq(companySecretBindings.companyId, fixture.companyId),
+      eq(companySecretBindings.targetId, fixture.reportId),
+    ));
+    expect(await agentEnv(fixture.reportId)).toEqual({});
+    expect(await reportBindings()).toEqual([]);
+
+    // An admin then marks it as client data: still nothing is bound, and the request still waits for a person.
+    const read = await readPolicy(fixture);
+    const marked = await request(boardApp(fixture, "admin")).put(`/api/companies/${fixture.companyId}/agent-secret-binding-policy`)
+      .send({ expectedRevision: read.revision, personApprovalSecretIds: [made.body.id] });
+    expect(marked.status).toBe(200);
+    expect(await agentEnv(fixture.reportId)).toEqual({});
+    expect(await reportBindings()).toEqual([]);
+    expect(await db.select().from(companySecretProposals).where(eq(companySecretProposals.id, response.body.id)))
+      .toMatchObject([{ status: "pending", resolvedByPolicy: null }]);
   });
 
   it("lets only a company admin sort a secret: a member gets 403 and the secret stays unsorted", async () => {

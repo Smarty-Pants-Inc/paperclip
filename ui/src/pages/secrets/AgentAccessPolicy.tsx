@@ -18,9 +18,9 @@ const MODE_LABELS: Record<AgentSecretBindingPolicyMode, string> = {
  * The company's agent secret binding policy, for company admins: whether an
  * agent's request to use an existing company secret, for itself or one of its
  * reports, applies at once or waits for a person, which secrets always wait,
- * and the secrets that existed when the policy was installed, which wait until
- * an admin sorts each once. The server answers only company admins; for anyone
- * else this renders nothing.
+ * and the secrets not sorted yet, which wait until an admin sorts each once.
+ * The server answers only company admins; for anyone else this renders
+ * nothing.
  */
 export function AgentAccessPolicy({ companyId }: { companyId: string }) {
   const fieldId = useId();
@@ -70,7 +70,7 @@ export function AgentAccessPolicy({ companyId }: { companyId: string }) {
   });
   const staleSave = save.error instanceof ApiError && save.error.status === 409;
 
-  // Sorts one secret that existed at the install, at once, with the revision
+  // Sorts one secret not sorted yet, at once, with the revision
   // the list was read at; a stale view is refused (409) and read again.
   const sort = useMutation({
     mutationFn: (input: { secretId: string; as: AgentSecretSortChoice }) => {
@@ -113,9 +113,9 @@ export function AgentAccessPolicy({ companyId }: { companyId: string }) {
         <div className="flex max-w-xl flex-col gap-2">
           <p className="text-sm font-medium">Sort these secrets once</p>
           <p className="text-xs text-muted-foreground">
-            These secrets were here before agents could use secrets without asking. Until you sort one, every
-            agent request to use it waits for a person. Sort each as fine for agents, or as holding a client’s or
-            another party’s data, which always asks a person first.
+            No admin has sorted these secrets yet. Until you sort one, every agent request to use it waits for a
+            person. Sort each as fine for agents, or as holding a client’s or another party’s data, which always
+            asks a person first.
           </p>
           <ul className="flex flex-col gap-1.5">
             {saved.unsortedSecrets.map((secret) => (

@@ -3,15 +3,16 @@ import { companies } from "./companies.js";
 import { companySecrets } from "./company_secrets.js";
 
 /**
- * Company secrets that already existed when the agent secret binding policy
- * was installed (migration 0567 fills it once) and that no company admin has
- * sorted yet. An agent's binding proposal for one of them waits for a person,
+ * Company secrets that no company admin has sorted yet. Every company-scope
+ * secret starts here: migration 0576 adds every secret that existed at the
+ * install, and its trigger adds every one written later, by any path. An
+ * agent's binding proposal for one of them waits for a person,
  * whatever the company's policy says, until a company admin sorts it once: as
  * fine for agents (the row goes) or as holding a client's or another party's
  * data (the row goes and the secret is marked in
  * `company_secret_binding_approval_requirements`, in the same transaction).
- * A secret made after the install, and every secret of a company made after
- * it, never has a row. Only company admins read it.
+ * The company admin who makes a secret can sort it in the same request. Only
+ * company admins read it.
  */
 export const companySecretBindingUnsortedSecrets = pgTable(
   "company_secret_binding_unsorted_secrets",
