@@ -10,7 +10,7 @@ import express from "express";
 import request from "supertest";
 import { and, eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
-import { agents, agentWakeupRequests, applyPendingMigrations, companies, completionContracts, createDb, environmentLeases, environments, executionWorkspaces,
+import { agents, agentWakeupRequests, applyPendingMigrations, authUsers, companies, companyMemberships, completionContracts, createDb, environmentLeases, environments, executionWorkspaces,
   heartbeatRuns, issueRecoveryActions, issueRelations, issues, nativeRunFinalizations, nativeRunResults, workspaceOperations } from "@paperclipai/db";
 import { startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
 import { resolveExternalTestDatabaseUrl } from "../../__tests__/helpers/external-test-database.js";
@@ -107,11 +107,15 @@ describe("a stopped run's retained files are held for the right owner with the r
     const f = phase === "copy-back failed" ? await stoppedDuringCopyBackRetry({ transfer: "inline_failed" })
       : await stoppedNativeRun({ status: failed ? "failed" : "cancelled" });
     const { companyId, issueId, runId } = f;
+    const userId = randomUUID();
+    await db.insert(authUsers).values({ id: userId, name: "Owner", email: `${userId}@example.invalid`, createdAt: new Date(), updatedAt: new Date() });
+    await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: userId, status: "active", membershipRole: "owner" });
+    await db.update(companies).set({ defaultDecisionOwnerUserId: userId }).where(eq(companies.id, companyId));
     const [parent, dependent] = await db.insert(agents).values(["Parent", "Dependent"].map(name => ({
       companyId, name, status: "idle" as const, adapterType: "process" as const, adapterConfig: { command: "true" },
     }))).returning();
     const [parentTask, dependentTask] = await db.insert(issues).values([parent!, dependent!].map(agent => ({
-      companyId, title: agent.name, assigneeAgentId: agent.id, status: "blocked" as const,
+      companyId, title: agent.name, assigneeAgentId: agent.id, createdByUserId: userId, responsibleUserId: userId, status: "blocked" as const,
     }))).returning();
     await db.update(issues).set({ parentId: parentTask!.id, status: phase === "not blocked" ? "in_progress" : "blocked" })
       .where(eq(issues.id, issueId));
@@ -135,7 +139,7 @@ describe("a stopped run's retained files are held for the right owner with the r
     if (!expected) {
       const app = express();
       app.use((req, _res, next) => {
-        req.actor = { type: "board", source: "session", userId: randomUUID(), companyIds: [companyId], isInstanceAdmin: true };
+        req.actor = { type: "board", source: "session", userId, companyIds: [companyId], isInstanceAdmin: true };
         next();
       });
       app.use("/api", attentionRoutes(db));
@@ -146,7 +150,12 @@ describe("a stopped run's retained files are held for the right owner with the r
       .where(and(eq(issueRecoveryActions.id, hold.id), recoveryActionSweepCondition()));
     const heartbeat = heartbeatService(db);
     try {
-      const sweep = await wakeWaitersOfStalledIssues(db, heartbeat.wakeup as unknown as BlockerStallWakeup, { companyId });
+      const wake = heartbeat.wakeup as unknown as BlockerStallWakeup;
+      const errors: unknown[] = [];
+      const sweep = await wakeWaitersOfStalledIssues(db, async (id, input) => {
+        try { return await wake(id, input); } catch (error) { errors.push(error); throw error; }
+      }, { companyId });
+      expect(errors).toEqual([]);
       const wakes = await db.select({ agentId: agentWakeupRequests.agentId }).from(agentWakeupRequests)
         .where(and(eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.reason, "issue_blocker_stalled")));
       expect.soft(sweep).toMatchObject({ woken: expected, failed: 0, deferred: 0 });
