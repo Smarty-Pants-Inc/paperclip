@@ -261,8 +261,11 @@ describe("the opening of a kept native session's next turn", () => {
   // delivered one; each run records its digest (a session control run only carries its predecessor's). The next opening
   // is compact only while the assignment's digest is unchanged; any change to any part of it takes the full framing.
   const planDocumentId = randomUUID(), parentId = randomUUID();
-  const assignment = (issue: Awaited<ReturnType<typeof task>>, change: { criteria?: string; parentStatus?: string; title?: string } = {}) =>
-    buildPaperclipTaskMarkdown({ nativeRunner: true,
+  const assignment = (issue: Awaited<ReturnType<typeof task>>,
+    change: { criteria?: string; parentStatus?: string; title?: string; wakeCommentIds?: string[] } = {}) =>
+    buildPaperclipTaskMarkdown({ nativeRunner: true, includeWakeComments: false,
+      // As task-context renders the assignment: the wake's comments by id only (their bodies travel on the wake).
+      wakeComments: (change.wakeCommentIds ?? []).map(id => ({ id, body: "A short post." })),
       issue: { id: issue.id, identifier: issue.identifier, title: change.title ?? issue.title, description: issue.description, workMode: "standard" },
       ancestors: [{ id: parentId, identifier: "KPT-0", title: "Bridge programme", status: change.parentStatus ?? "in_progress" }],
       taskPlan: { documentId: planDocumentId, revisionId: change.criteria ? "revision-2" : "revision-1", revisionNumber: change.criteria ? 2 : 1,
@@ -357,5 +360,14 @@ describe("the opening of a kept native session's next turn", () => {
     const input = await monitorAfter(issue, [{ assignment: unchanged }, ...(control ? [{ assignment: unchanged, control }] : [])], unchanged, edit);
     expect(input.continuationPrompt ?? null, "the full framing").toBeNull();
     expect(input.task.prompt).toContain("status" in edit ? `issue status: ${edit.status}` : `issue priority: ${edit.priority}`);
+  }, 60_000);
+
+  // A new short comment changes only the wake: the next turn stays compact. The assignment task-context renders names
+  // the wake's comments by id, so those ids are not part of the brief.
+  it("opens a short comment's wake compact after an earlier comment's run", async () => {
+    const issue = await task();
+    const input = await monitorAfter(issue, [{ assignment: assignment(issue, { wakeCommentIds: [randomUUID()] }) }],
+      assignment(issue, { wakeCommentIds: [randomUUID()] }));
+    expect(input.continuationPrompt, "the compact continuation").toEqual(expect.any(String));
   }, 60_000);
 });
