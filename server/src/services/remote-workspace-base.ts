@@ -32,6 +32,7 @@ type Reader = Pick<Db, "select">;
 export const provisionCommandSha256 = (command: string | null | undefined) =>
   command?.trim() ? createHash("sha256").update(command).digest("hex") : null;
 
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const TERMINAL_RUN_STATUSES = ["succeeded", "failed", "cancelled", "timed_out", "interrupted"];
 // As the preparation-only writer check reads a run that never reached runtime (remote-workspace-unsaved-files-settlement.ts).
 const WORK_STARTED_EVENT_TYPES = ["adapter.invoke", "adapter.progress"];
@@ -65,11 +66,19 @@ async function cleanPreparation(db: Reader, row: SnapshotRow, workspace: Workspa
   // Every committed save records the repositories it saved: each must be one of the source's (none a task's own).
   const receipt = workspace.metadata?.remoteWorkspaceSnapshotRepositories as { snapshotId?: unknown; repositories?: unknown } | undefined;
   const sourceRepositories = authority.source.repositories ?? [];
-  if (receipt?.snapshotId !== row.id || !Array.isArray(receipt.repositories)
-    || !receipt.repositories.every(saved => sourceRepositories.some(repository => isDeepStrictEqual(saved, repository)))) return null;
+  // Exactly the source's: an adopted workspace has no receipt of its own and is read as saving every declared repository,
+  // so a base that left one out (a provisioner pruned it, say) would fail the new task's checkout instead of cloning it.
+  if (receipt?.snapshotId !== row.id || !Array.isArray(receipt.repositories) || receipt.repositories.length !== sourceRepositories.length
+    || !receipt.repositories.every(saved => sourceRepositories.some(repository => isDeepStrictEqual(saved, repository)))
+    || !sourceRepositories.every(repository => (receipt.repositories as unknown[]).some(saved => isDeepStrictEqual(saved, repository)))) return null;
   const [save] = await db.select().from(workspaceOperations).where(and(eq(workspaceOperations.id, row.sourceOperationId),
     eq(workspaceOperations.companyId, row.companyId), eq(workspaceOperations.executionWorkspaceId, row.executionWorkspaceId)));
-  if (!save || save.phase !== "remote_workspace_snapshot" || save.status !== "succeeded" || save.metadata?.boundary !== "initial") return null;
+  if (!save || save.phase !== "remote_workspace_snapshot" || save.status !== "succeeded" || save.metadata?.boundary !== "initial"
+    || save.heartbeatRunId !== row.sourceRunId) return null;
+  // The environment the initial save was taken in, as its own receipt records it: releasing the run's sandbox (by default it
+  // is destroyed) clears the authority's location, so that location cannot name it.
+  const savedIn = (save.metadata?.exportCleanup as { environmentId?: unknown } | undefined)?.environmentId;
+  if (typeof savedIn !== "string" || !UUID.test(savedIn)) return null;
   // A later save that found the folder unchanged keeps this version and leaves only an empty, deleted record of its own.
   const [other] = await db.select({ id: executionWorkspaceSnapshots.id }).from(executionWorkspaceSnapshots).where(and(
     eq(executionWorkspaceSnapshots.companyId, row.companyId), eq(executionWorkspaceSnapshots.executionWorkspaceId, row.executionWorkspaceId),
@@ -93,7 +102,7 @@ async function cleanPreparation(db: Reader, row: SnapshotRow, workspace: Workspa
   if (journal.some(entry => String(entry.metadata?.index) !== "0") || provision.length > 1
     || provision.some(entry => entry.status !== "succeeded" || typeof entry.metadata?.commandSha256 !== "string")) return null;
   return { authority, provisionCommandSha256: (provision[0]?.metadata?.commandSha256 as string | undefined) ?? null,
-    environmentId: authority.location?.environmentId ?? null };
+    environmentId: savedIn };
 }
 
 /**
@@ -108,7 +117,7 @@ export async function markRemoteWorkspaceBase(db: Db, input: {
   if (!input.actor) throw forbidden("Naming a workspace base needs a caller who may read the base's workspace.");
   const invalid = () => unprocessable("A workspace base must be the clean preparation of a workspace prepared from this project workspace: "
     + "its first saved version, taken before any agent turn and never written to after.", { code: "remote_workspace_base_invalid" });
-  if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(input.snapshotId)) throw invalid();
+  if (!UUID.test(input.snapshotId)) throw invalid();
   const [row] = await db.select({ snapshot: executionWorkspaceSnapshots, workspace: executionWorkspaces })
     .from(executionWorkspaceSnapshots).innerJoin(executionWorkspaces, and(
       eq(executionWorkspaces.id, executionWorkspaceSnapshots.executionWorkspaceId),
@@ -134,7 +143,10 @@ export async function adoptableRemoteWorkspaceBase(db: Reader, input: {
   companyId: string; projectWorkspaceId: string | null; source: RemoteWorkspaceSource; provisionCommand: string | null | undefined;
   environmentId: string | null; baseSnapshotId: unknown;
 }) {
-  if (!remoteWorkspaceBaseAdoptionEnabled() || !input.projectWorkspaceId || typeof input.baseSnapshotId !== "string") return null;
+  // A pointer written outside the update path (a project created with arbitrary metadata, say) that is no version id is
+  // ignored, as a missing one is: it never reaches the uuid comparison.
+  if (!remoteWorkspaceBaseAdoptionEnabled() || !input.projectWorkspaceId || typeof input.baseSnapshotId !== "string"
+    || !UUID.test(input.baseSnapshotId)) return null;
   const [base] = await db.select().from(executionWorkspaceSnapshots).where(and(
     eq(executionWorkspaceSnapshots.id, input.baseSnapshotId), eq(executionWorkspaceSnapshots.companyId, input.companyId),
     eq(executionWorkspaceSnapshots.status, "committed")));

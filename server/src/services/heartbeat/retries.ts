@@ -1,3 +1,4 @@
+import { isWorkspaceBasePreparationContext } from "./workspace-base-preparation.js";
 import { hasPendingRunCleanup } from "../execution-blocker.js";
 import { failedRunWorkspaceHoldRefusesStart, REMOTE_WORKSPACE_WRITER_PENDING_CODE, REMOTE_WORKSPACE_WRITER_PENDING_MESSAGE,
   runOwnerFenceHeldSql } from "../remote-workspace-writer-hold.js";
@@ -545,6 +546,11 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
   ) {
     if (isProviderQuotaActionRequired(run, opts?.now)) return { outcome: "not_scheduled" as const,
       reason: "Review the provider account's billing and usage allowance before retrying.",
+      issueId: readNonEmptyString(run.contextSnapshot?.issueId) };
+    // Ours: a base preparation is never retried automatically. Its successor would be a system wake, not the board's
+    // request, and would run an ordinary (paid) turn on the task; the board asks for the preparation again.
+    if (isWorkspaceBasePreparationContext(run.contextSnapshot)) return { outcome: "not_scheduled" as const,
+      reason: "A workspace base preparation is not retried automatically; ask for it again.",
       issueId: readNonEmptyString(run.contextSnapshot?.issueId) };
     const preparation = parseObject(run.resultJson?.executionRecovery);
     if (typeof preparation.preparationSettledAt === "string" && await isInterruptedNativePreparation(db, run)) {

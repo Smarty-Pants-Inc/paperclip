@@ -732,6 +732,9 @@ async function adoptRemoteWorkspaceBase(input: { db: Db; workspace: Workspace; r
   // A run that brings recovered files is prepared as before: those files are written after the restore.
   if ((Array.isArray(retained) && retained.length > 0) || typeof run?.context?.taskRetryRequestId === "string"
     || run?.context?.explicitUserContinuation) return null;
+  // A base preparation never starts from a base: a refresh must acquire its repositories' current heads, and its first
+  // version must be its own capture to be named (heartbeat/workspace-base-preparation.ts, whose mark this is).
+  if (run.context?.workspaceBasePreparation === true) return null;
   // The base's files include its repositories' checked-out trees. A fresh workspace gets them only by acquiring each
   // repository with this run's own Git credential, which the repository host authorizes now; so adoption first proves the
   // same: this run's credential may read every repository of the source, from this sandbox. Outside the transaction.
