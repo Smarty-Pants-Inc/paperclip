@@ -4,7 +4,9 @@ import { UserRoundCheck } from "lucide-react";
 import type { Agent } from "@paperclipai/shared";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import { QueryView } from "@/components/QueryView";
 import { NativeSelect } from "@/components/ui/select";
+import { Skeleton } from "@/components/ui/skeleton";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { accessApi } from "@/api/access";
 import { primaryAgentApi } from "@/api/primaryAgent";
@@ -42,7 +44,6 @@ export function AssignPrimaryAgentControl({ agent }: { agent: Agent }) {
     onError: (failure) => setError(failure instanceof Error ? failure.message : "Could not set the main agent."),
   });
   if (!mayAssign || agent.status === "terminated" || agent.status === "pending_approval") return null;
-  const choices = (people.data?.users ?? []).filter(entry => entry.user);
   return <>
     <Tooltip>
       <TooltipTrigger asChild>
@@ -61,17 +62,19 @@ export function AssignPrimaryAgentControl({ agent }: { agent: Agent }) {
             Choose the person who will use {agent.name} as their main agent. It replaces the one they have now.
           </DialogDescription>
         </DialogHeader>
-        <label className="flex flex-col gap-1.5 text-sm font-medium">
-          Person
-          <NativeSelect value={userId} onChange={(event) => { setUserId(event.target.value); setError(null); }}
-            disabled={people.isPending} aria-label="Person">
-            <option value="">{people.isPending ? "Loading people…" : "Choose a person"}</option>
-            {choices.map(entry => (
-              <option key={entry.principalId} value={entry.principalId}>{entry.user?.name ?? entry.user?.email ?? entry.principalId}</option>
-            ))}
-          </NativeSelect>
-        </label>
-        {people.isError ? <p role="alert" className="text-sm text-destructive">Could not load the company's people.</p> : null}
+        <QueryView query={people} size="inline" action="load the company's people" loading={<Skeleton className="h-9 w-full" />}>
+          {(directory) => (
+            <label className="flex flex-col gap-1.5 text-sm font-medium">
+              Person
+              <NativeSelect value={userId} onChange={(event) => { setUserId(event.target.value); setError(null); }} aria-label="Person">
+                <option value="">Choose a person</option>
+                {directory.users.filter(entry => entry.user).map(entry => (
+                  <option key={entry.principalId} value={entry.principalId}>{entry.user?.name ?? entry.user?.email ?? entry.principalId}</option>
+                ))}
+              </NativeSelect>
+            </label>
+          )}
+        </QueryView>
         {error ? <p role="alert" className="text-sm text-destructive">{error}</p> : null}
         <DialogFooter className="flex-row justify-between sm:justify-between">
           <Button type="button" variant="ghost" onClick={() => setOpen(false)}>Cancel</Button>

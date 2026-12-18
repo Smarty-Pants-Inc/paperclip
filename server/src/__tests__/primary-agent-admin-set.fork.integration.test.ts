@@ -1,9 +1,9 @@
 import { randomUUID } from "node:crypto";
 import express from "express";
 import request from "supertest";
-import { and, eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { activityLog, agents, issues, authUsers, companies, companyMemberships, createDb, principalPermissionGrants, userCompanyPreferences } from "@paperclipai/db";
+import { activityLog, agentMemberships, agents, issues, authUsers, companies, companyMemberships, createDb, principalPermissionGrants, userCompanyPreferences } from "@paperclipai/db";
 import { primaryAgentService } from "../services/primary-agent.js";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -137,6 +137,47 @@ if (!support.supported) console.warn(`Primary agent admin-set tests unavailable:
       .rejects.toMatchObject({ status: 409 });
     expect(await primaryOf(c, "person-k")).toBe(first.id);
     expect((await put(admin(c), c, "person-k", third.id)).status).toBe(200);
+  });
+
+  it("refuses an instance admin who has no access to the company, and changes no preference, follow or audit row", async () => {
+    const c = await company(["person-k"]);
+    await person("person-k", "Person K"); await person("root-r", "Person Root");
+    const elsewhere = await company(["person-x"]);
+    const made = await agentOf(c, "Candidate");
+    // An admin signed in to a different company only: the company is not theirs to change.
+    const outsider = actor(elsewhere, "root-r", { isInstanceAdmin: true, memberships: [] });
+    const refused = await put(outsider, c, "person-k", made.id);
+    expect(refused.status, JSON.stringify(refused.body)).toBe(403);
+    expect(await primaryOf(c, "person-k")).toBeNull();
+    expect(await db.select().from(agentMemberships).where(eq(agentMemberships.agentId, made.id))).toHaveLength(0);
+    expect(await db.select().from(activityLog).where(and(eq(activityLog.companyId, c), eq(activityLog.action, "primary_agent.set_by_admin")))).toHaveLength(0);
+    // The same admin with access to the company still may.
+    expect((await put(admin(c), c, "person-k", made.id)).status).toBe(200);
+  });
+
+  it("rechecks the person's active membership under the lock: a membership archived while the write waits is refused", async () => {
+    const c = await company(["person-k"]);
+    await person("person-k", "Person K"); await person("root-r", "Person Root");
+    const made = await agentOf(c, "Candidate");
+    // Holding the agent's row lock stops the write after its first reads; the membership is archived meanwhile.
+    let release!: () => void; const hold = new Promise<void>(resolve => { release = resolve; });
+    let locked!: (pid: number) => void; const gotLock = new Promise<number>(resolve => { locked = resolve; });
+    const holding = db.transaction(async tx => {
+      await tx.select().from(agents).where(eq(agents.id, made.id)).for("update");
+      locked(Number((await tx.execute(sql`select pg_backend_pid() as pid`) as unknown as Array<{ pid: number }>)[0]!.pid));
+      await hold;
+      await tx.update(companyMemberships).set({ status: "archived" })
+        .where(and(eq(companyMemberships.companyId, c), eq(companyMemberships.principalId, "person-k")));
+    });
+    const holderPid = await gotLock;
+    const writing = put(admin(c), c, "person-k", made.id).then(response => response);
+    await expect.poll(async () => {
+      const rows = await db.execute(sql`select count(*)::int as n from pg_stat_activity where ${holderPid} = any(pg_blocking_pids(pid))`);
+      return Number((rows as unknown as Array<{ n: number }>)[0]?.n ?? 0);
+    }, { timeout: 20_000 }).toBeGreaterThan(0);
+    release(); await holding;
+    expect((await writing).status).toBe(422);
+    expect(await primaryOf(c, "person-k")).toBeNull();
   });
 
   it("keeps the person's own choice rule: /me still refuses an agent the person did not create", async () => {

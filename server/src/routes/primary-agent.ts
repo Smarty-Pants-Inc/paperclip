@@ -122,6 +122,8 @@ export function primaryAgentRoutes(db: Db) {
     assertBoard(req);
     const companyId = req.params.companyId as string;
     const userId = req.params.userId as string;
+    // The company is the caller's to change: an instance admin signed in elsewhere is refused before anything is read.
+    assertCompanyAccess(req, companyId);
     const refusal = await authorizationService(db).decidePrimaryAgentAssignment({ actor: req.actor });
     if (refusal) throw forbidden(refusal.explanation, authorizationDeniedDetails(refusal));
     if (!await db.query.companies.findFirst({ where: eq(companies.id, companyId) })) throw notFound("Company not found");

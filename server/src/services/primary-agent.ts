@@ -59,10 +59,6 @@ export function primaryAgentService(db: Db) {
     async setForPerson(companyId: string, userId: string, agentId: string, adminUserId: string, options: { whileCurrent?: string | null } = {}) {
       const result = await db.transaction(async tx => {
         const txDb = tx as unknown as Db;
-        const [member] = await tx.select({ id: companyMemberships.id }).from(companyMemberships).where(and(
-          eq(companyMemberships.companyId, companyId), eq(companyMemberships.principalType, "user"),
-          eq(companyMemberships.principalId, userId), eq(companyMemberships.status, "active"))).limit(1);
-        if (!member) throw unprocessable("That person is not an active member of this company.");
         const [agent] = await tx.select().from(agents)
           .where(and(eq(agents.companyId, companyId), eq(agents.id, agentId))).for("update");
         if (!agent) throw notFound("Agent not found");
@@ -77,6 +73,11 @@ export function primaryAgentService(db: Db) {
         if (options.whileCurrent !== undefined && (locked?.primaryAgentId ?? null) !== options.whileCurrent) {
           throw conflict("This person's primary agent changed meanwhile. Reload and choose again.");
         }
+        // Checked under the locks, so a membership archived while this waited is seen.
+        const [member] = await tx.select({ id: companyMemberships.id }).from(companyMemberships).where(and(
+          eq(companyMemberships.companyId, companyId), eq(companyMemberships.principalType, "user"),
+          eq(companyMemberships.principalId, userId), eq(companyMemberships.status, "active"))).limit(1);
+        if (!member) throw unprocessable("That person is not an active member of this company.");
         // The person now follows the agent (as when they choose it themselves).
         await tx.insert(agentMemberships).values({ companyId, agentId, userId, state: "joined", updatedAt: new Date() })
           .onConflictDoUpdate({
