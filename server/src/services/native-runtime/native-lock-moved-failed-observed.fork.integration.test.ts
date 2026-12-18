@@ -197,7 +197,7 @@ suite("a failed native run whose finalization is still observed while the task's
       controllerProcessStartedAt: owner.startsWith("live") ? ownerStart : new Date("2026-09-04T10:00:00.000Z"),
     };
     const [failed] = await db.update(heartbeatRuns).set({ status: options.status ?? "failed", finishedAt: new Date(Date.now() - (options.endedAgoMs ?? 0)),
-      errorCode: "adapter_failed", error: "The previous run's session on this sandbox could not be retired (runner_port_holder_owner_not_settled).",
+      stderrExcerpt: "setup output: cloning client-acme-private-repo", errorCode: "adapter_failed", error: "The previous run's session on this sandbox could not be retired (runner_port_holder_owner_not_settled).",
       ...(options.sessionIdAfter ? { sessionIdAfter: options.sessionIdAfter } : {}),
       ...(options.startedProcess ? { processPid: 4242, processStartedAt: new Date() } : {}),
       // The live row shape: the setup failure's cause is kept in the result.
@@ -302,6 +302,14 @@ suite("a failed native run whose finalization is still observed while the task's
   // The clean-baseline shortcut hands the workspace on at the saved version. When the run failed on an unproven
   // predecessor retirement, that Runner may still write: nothing is handed on as unchanged. The system-owned save is
   // recorded (and its capture waits for the allocation fence), the writer keeps its dirty hold.
+  // The recovery history is kept with the coordinator and read by people: the run's stderr (private setup output) stays in the run.
+  it("records no stderr of the run in the settled coordinator history", async () => {
+    const f = await failedObservedRun({ owner: "stopped_boot_expired" });
+    await recover(f.runId);
+    expect(JSON.stringify((await finalization(f.runId)).recoveryHistory)).not.toContain("client-acme-private-repo");
+    expect((await run(f.runId)).stderrExcerpt).toContain("client-acme-private-repo");
+  }, 60_000);
+
   it("does not hand the workspace on as unchanged when the run failed on an unproven predecessor retirement", async () => {
     const f = await failedObservedRun({ owner: "stopped_boot_expired", cause: "native_predecessor_retirement_unproven" });
     await recover(f.runId);
