@@ -93,6 +93,7 @@ describeEmbeddedPostgres("idle warm owner whose ownership moved to a successor",
     const routeRelease = vi.fn(async () => {}), runnerForceKill = vi.fn(async () => {});
     let transientCloseFailures = options.transientCloseFailures ?? 0;
     let closeSettles = false;
+    let completedCloses = 0;
     transport.close = async () => {
       if (closeSettles) return;
       if (transientCloseFailures > 0) {
@@ -103,6 +104,7 @@ describeEmbeddedPostgres("idle warm owner whose ownership moved to a successor",
       try {
         await runnerdRecoveryInternals.releaseRunnerProcessOwnership({ runnerSettled: false,
           checkpoint: state.checkpoint, release: routeRelease, forceKill: runnerForceKill });
+        completedCloses++;
       } catch (error) { closeFailures.push(String(error)); throw error; }
     };
     const sandboxCommands: string[] = [];
@@ -175,7 +177,7 @@ describeEmbeddedPostgres("idle warm owner whose ownership moved to a successor",
     const binding = (runId: string) => ({ companyId, issueId: fixture.issueId, runId });
     const sessionId = execution.session.normalizedSessionId!;
     return {
-      closeFailures, runnerForceKill, sandboxCommands, ownerRunId: fixture.runId,
+      closeFailures, get completedCloses() { return completedCloses; }, runnerForceKill, sandboxCommands, ownerRunId: fixture.runId,
       storedRecords: () => readStoredTaskRecords(fixture.db, { companyId, issueId: fixture.issueId }),
       /** The successor saves a checkpoint, as its own controller does once its Runner reports. */
       saveSuccessorCheckpoint: async () => {
@@ -260,11 +262,12 @@ describeEmbeddedPostgres("idle warm owner whose ownership moved to a successor",
       const stored = await owner.storedRecords();
       await vi.waitFor(() => expect(readNativeSessionIdleWork()).toBe("none"), { timeout: 15_000, interval: 100 });
       expect(owner.closeFailures).toEqual(Array(5).fill("Error: injected transient close failure"));
-      // The failed closes delete and rewrite no stored record. The close that succeeded records only that it closed.
+      expect(owner.completedCloses).toBe(1);
+      // A successful idle close on this line leaves the finalization intact.
       const closed = await owner.storedRecords();
-      expect(withoutWarmCloseFailureRecords(closed, owner.ownerRunId, { closed: true }))
-        .toEqual(withoutWarmCloseFailureRecords(stored, owner.ownerRunId, { closed: true }));
-      expect(closed.finalizations.find(row => row.runId === owner.ownerRunId)?.failureDetail).toMatchObject({ warmSessionClosed: {} });
+      expect(warmCloseFailureEvents(closed, owner.ownerRunId)).toHaveLength(1);
+      expect(withoutWarmCloseFailureRecords(closed, owner.ownerRunId))
+        .toEqual(withoutWarmCloseFailureRecords(stored, owner.ownerRunId));
     } finally {
       await owner.release();
     }

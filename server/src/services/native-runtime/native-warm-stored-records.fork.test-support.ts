@@ -26,18 +26,12 @@ export const WARM_CLOSE_FAILED_EVENT = "native.warm_session_close_failed";
 
 /**
  * The records with the failed closes' own writes on the owner run taken out: their error events, the event
- * counter and update time those events move, and the owner's "provider state not saved" mark. With `closed`, also
- * the record of a close that succeeded. What is left must be equal before and after any number of failed closes
- * and the owner's release.
+ * counter and update time those events move, and the owner's "provider state not saved" mark. What is left must
+ * be equal before and after any number of failed closes and the owner's release.
  */
-export function withoutWarmCloseFailureRecords(records: StoredTaskRecords, ownerRunId: string, options: { closed?: boolean } = {}) {
+export function withoutWarmCloseFailureRecords(records: StoredTaskRecords, ownerRunId: string) {
   return {
     ...records,
-    finalizations: records.finalizations.map(row => {
-      if (!options.closed || row.runId !== ownerRunId) return row;
-      const { warmSessionClosed: _closed, ...detail } = (row.failureDetail ?? {}) as Record<string, unknown>;
-      return { ...row, failureDetail: Object.keys(detail).length ? detail : null, updatedAt: null };
-    }),
     events: records.events.filter(event => !(event.runId === ownerRunId && event.eventType === WARM_CLOSE_FAILED_EVENT)),
     runs: records.runs.map(run => {
       if (run.id !== ownerRunId) return run;
