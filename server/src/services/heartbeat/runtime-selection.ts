@@ -21,6 +21,7 @@ import { crossProcessWorkEnabled } from "../cross-process-work.js";
 import { isAgentDirectoryCopy } from "../agent-directory-working-copies.js";
 import { isConversation } from "../agent-conversations.js";
 import { renewLegacyControllerLease } from "../legacy-controller-lease.js";
+import { retryTransientLockContention } from "../transient-lock-contention.js";
 import type { prepareManagedAiRuntime } from "../ai-connection-runtime.js";
 import { resolveHeartbeatNativeLifecyclePolicy, type NativeLifecyclePolicy } from "./native-lifecycle.js";
 import { resolveWarmProviderSelection } from "../native-runtime/native-warm-capability.js";
@@ -43,6 +44,7 @@ import {
   completionContracts,
   heartbeatRunEvents,
   heartbeatRuns,
+  issues,
   issueThreadInteractions,
   nativeRunFinalizations,
 } from "@paperclipai/db";
@@ -1329,17 +1331,24 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
     }));
     await beforeNativeRuntimeSelection?.(run.id);
     const freshSelection = createFreshSessionSelection(db, input, run, agent, context, issueRef, taskResumeSessionId);
-    const nativeSelected = await measureRunTransaction(db, "runtime_selection", async (tx) => {
-      // Task before run, in a checkout's order. After a legacy lease renewal the run write below
-      // re-checks the run's task foreign key, and must not wait for the task while holding the run.
-      await tx.execute(sql`select 1 from issues where id = ${issueRef.id} and company_id = ${agent.companyId} for key share`);
-      const lockedRun = await measureRunPhase("runtime_selection.row_lock", () => tx
-        .select()
-        .from(heartbeatRuns)
-        .where(eq(heartbeatRuns.id, run.id))
-        .for("update")
-        .limit(1)
-        .then((rows) => rows[0] ?? null));
+    let ownershipHeld = false;
+    const selectNative = () => measureRunTransaction(db, "runtime_selection", async (tx) => {
+      ownershipHeld = false;
+      const lockedRun = await measureRunPhase("runtime_selection.row_lock", async () => {
+        // Take the task lock before the run lock, in the same order as checkout.
+        await tx
+          .select({ id: issues.id })
+          .from(issues)
+          .where(and(eq(issues.id, issueRef.id), eq(issues.companyId, agent.companyId)))
+          .for("key share");
+        return tx
+          .select()
+          .from(heartbeatRuns)
+          .where(eq(heartbeatRuns.id, run.id))
+          .for("update")
+          .limit(1)
+          .then((rows) => rows[0] ?? null);
+      });
       if (!lockedRun) throw new Error("native_runtime_run_missing");
       // Cancellation and runtime selection serialize on this row. A
       // stopped preparation must never create a new native coordinator.
@@ -1350,7 +1359,7 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
       if (lockedRun.status !== "running" || (lockedRun.resultJson?.startupCancellation && !stopRecovery)) return false;
       if (lockedRun.runtimeMode === "legacy" && lockedRun.controllerBootId &&
           !(await renewLegacyControllerLease(tx as unknown as Db, lockedRun))) {
-        onNativeOwnershipHeld();
+        ownershipHeld = true;
         return false;
       }
       if (
@@ -1543,6 +1552,8 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
       freshSelection.recordedAt(selectionWrite!);
       return true;
     });
+    const nativeSelected = await retryTransientLockContention(selectNative);
+    if (ownershipHeld) onNativeOwnershipHeld();
     if (!nativeSelected) return { selected: false };
     freshSelection.dispatch();
     stopControllerLease();
