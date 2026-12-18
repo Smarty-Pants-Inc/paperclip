@@ -219,8 +219,19 @@ ${options.brokerFile ? String.raw`
       };
       if (program === 'gh') {
         let explicitRepository, urlRepository;
+        // gh search and gh repo list: every flag takes a value except these switches. An argument
+        // that gh reads as another flag's value (--label --repo=x) is never read as -R or --repo.
+        const switches = args[0] === 'search' ? ['--archived', '--draft', '--include-prs', '--locked', '--merge', '--merged',
+          '--no-assignee', '--no-label', '--no-milestone', '--no-project', '-w', '--web', '-h', '--help']
+          : args[0] === 'repo' && args[1] === 'list' ? ['--archived', '--fork', '--no-archived', '--source', '-h', '--help'] : null;
+        const flagValues = new Set();
+        if (switches) for (let index = 2; index < args.length && args[index] !== '--'; index++) {
+          const arg = args[index];
+          if (arg.startsWith('-') && arg !== '-' && !arg.includes('=') && !switches.includes(arg) && (arg.startsWith('--') || arg.length === 2)) flagValues.add(++index);
+        }
         for (let index = 0; index < args.length && args[index] !== '--'; index++) {
           const arg = args[index];
+          if (flagValues.has(index)) continue;
           if (arg === '-R' || arg === '--repo' || arg.startsWith('--repo=') || /^-R./.test(arg)) {
             const value = arg === '-R' || arg === '--repo' ? args[++index] : arg.slice(arg.startsWith('--') ? 7 : 2);
             explicitRepository = normalizeRepo(value) || refuseTarget();
@@ -244,10 +255,7 @@ ${options.brokerFile ? String.raw`
         // repository. Each owner can be served by a different GitHub account, so the owner it
         // names is the target, before GH_REPO or the checkout. One search cannot use two accounts.
         if (args[0] === 'search') {
-          // Every gh search flag takes a value except these switches, so a flag's value
-          // (--label org:x is a label) is never read as the query.
-          const switches = ['--archived', '--draft', '--include-prs', '--locked', '--merge', '--merged', '--no-assignee', '--no-label',
-            '--no-milestone', '--no-project', '-w', '--web', '-h', '--help'];
+          // A flag's value (--label org:x is a label) is never read as the query; the switches are above.
           const owners = new Set(), repositories = new Set(), keywords = [];
           let ownerNamed = false;
           for (let index = 2, positional = false; index < args.length; index++) {
