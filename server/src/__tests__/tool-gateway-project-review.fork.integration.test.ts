@@ -9,7 +9,8 @@ import { browserUseService } from "../services/browser-use.js";
 import { buildPaperclipRuntimeMcpServers } from "../services/heartbeat/run-preparation.js";
 import { heartbeatRuns, issues, principalPermissionGrants, projects, toolActionRequests, toolCatalogEntries, toolInvocations, toolPolicies, toolProfileBindings,
   toolProfileEntries, toolProfiles, toolRateLimitCounters } from "@paperclipai/db";
-import { browserUseRuns, browserUseSessions, connectionGrants, toolAccessAuditEvents, toolApplications, toolCallEvents, toolConnections } from "@paperclipai/db";
+import { authUsers, browserUseRuns, browserUseSessions, companyMemberships, connectionGrants, toolAccessAuditEvents, toolApplications,
+  toolCallEvents, toolConnections, toolGatewaySessions } from "@paperclipai/db";
 import { secretService } from "../services/secrets.js";
 import { findSatisfiedConnection } from "../services/satisfied-connection-intents.js";
 import { createPluginToolDispatcher } from "../services/plugin-tool-dispatcher.js";
@@ -178,8 +179,17 @@ describeEmbeddedPostgres("connector access after a project move", () => {
     expect(await gateway.browserUseSessionAuthorized(scope)).toBe(false);
   });
 
-  it.each(["tool", "project", "explicit grant", "quota", "replay", "plugin route", "last slot", "concurrent", "assigned", "invalid context"])("preserves legacy connector restrictions after a move: %s", async scope => {
-    const db = h.db;
+  it.each(["tool", "project", "explicit grant", "quota", "replay", "plugin route", "last slot", "concurrent", "assigned", "invalid context",
+    "board replay", "board invalid context"])("preserves legacy connector restrictions after a move: %s", async scenario => {
+    const scope = scenario.replace(/^board /, "");
+    if (scenario.startsWith("board ")) {
+      vi.stubEnv("PAPERCLIP_AGENT_JWT_SECRET", randomUUID());
+      onTestFinished(() => { vi.unstubAllEnvs(); });
+    }
+    const board = scenario.startsWith("board ")
+      ? await (await import("./helpers/runner-api-server.js")).startRunnerApiTestServer({ humanSessions: true }) : null;
+    if (board) onTestFinished(() => board.close());
+    const db = board?.db ?? h.db;
     const { company, agent, issue, run } = await createRunFixture(db);
     const action = scope === "plugin route" ? "write-status" : "read-status";
     const companyId = company.id, toolName = `example.legacy:${action}`;
@@ -225,7 +235,24 @@ describeEmbeddedPostgres("connector access after a project move", () => {
     const [review] = await db.insert(toolPolicies).values({ companyId, name: "Review in destination", policyType: "require_approval",
       selectors: { ...(scope === "project" ? {} : { toolName }), projectId: b!.id }, enabled: scope !== "quota" && scope !== "replay" }).returning();
     const gateway = createTestToolGatewayService(db, { pluginToolDispatcher });
-    const session = await gateway.createSession(runSessionInput(company, agent, run));
+    const opener = randomUUID();
+    async function openSession() {
+      const input = runSessionInput(company, agent, run);
+      if (!board) return gateway.createSession(input);
+      await db.insert(authUsers).values({ id: opener, name: "Test member", email: `${opener}@fixture.invalid`,
+        emailVerified: true, createdAt: new Date(), updatedAt: new Date() });
+      await db.insert(companyMemberships).values({ companyId, principalId: opener, principalType: "user", status: "active", membershipRole: "operator" });
+      const cookie = await board.humanSession(opener);
+      const response = await fetch(`${board.apiUrl}/api/tool-gateway/sessions`, { method: "POST",
+        headers: { cookie, origin: board.apiUrl, "Content-Type": "application/json" }, body: JSON.stringify(input) });
+      expect(response.status).toBe(201);
+      const created = await response.json() as { sessionId: string; token: string };
+      const [stored] = await db.select({ userId: toolGatewaySessions.createdByUserId }).from(toolGatewaySessions)
+        .where(eq(toolGatewaySessions.id, created.sessionId));
+      expect(stored?.userId).toBe(opener);
+      return created;
+    }
+    const session = await openSession();
     const tools = async () => (await gateway.listToolsForSession(session.token)).filter(tool => tool.name === toolName);
     const setEnabled = (enabled: boolean) => toolAccessService(db).finishGalleryAppConnection(companyId, connection.id, {
       enabledCatalogEntryIds: enabled ? [entry!.id] : [], askFirstCatalogEntryIds: [], access: "all_agents",
@@ -238,6 +265,9 @@ describeEmbeddedPostgres("connector access after a project move", () => {
       expect.soft(audits.map(row => row.reasonCode)).toEqual([reasonCode]);
       expect(events.map(row => [row.reasonCode, row.runId, row.toolName, row.metadata?.legacyAuditEventId]))
         .toEqual([[reasonCode, run.id, toolName, audits[0]?.id]]);
+      const expected = board ? opener : undefined;
+      expect.soft((audits[0]?.details?.policyExplanation as Record<string, unknown> | null)?.sessionOpenedByUserId).toBe(expected);
+      expect((events[0]?.metadata?.policyExplanation as Record<string, unknown> | null)?.sessionOpenedByUserId).toBe(expected);
     }
     if (scope === "invalid context") {
       await setEnabled(true);
