@@ -27,6 +27,8 @@ import {
   type GitHubReviewPullHead,
 } from "./chat-github-review-check-target.js";
 
+type Transaction = Parameters<Parameters<Db["transaction"]>[0]>[0];
+
 export const GITHUB_REVIEW_CHECK_HEAD_POLL_MS = 5_000;
 export const GITHUB_REVIEW_CHECK_MAX_HEAD_POLL_MS = 300_000;
 const UNCHANGED_HEAD_POLL_LIMIT = Math.ceil(Math.log2(GITHUB_REVIEW_CHECK_MAX_HEAD_POLL_MS / GITHUB_REVIEW_CHECK_HEAD_POLL_MS));
@@ -39,8 +41,9 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
     event: GitHubReviewEventContext,
     admitted: boolean,
     reason: string,
+    transaction?: Transaction,
   ) {
-    const [config] = await db
+    const [config] = await (transaction ?? db)
       .select()
       .from(chatGitHubConfigurations)
       .where(eq(chatGitHubConfigurations.endpointId, endpoint.id));
@@ -53,7 +56,7 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
     // GitHub does not merge a draft, and marking it ready sends a new event
     // that is admitted on its own. A refused draft gets no check.
     if (event.draft && !admitted) return;
-    await db.transaction(async tx => {
+    const insert = async (tx: Transaction) => {
       await notifyGitHubReviewChecks(tx, { companyId: endpoint.companyId, endpointId: endpoint.id,
         repositoryId: event.repositoryId, number: event.pullNumber });
       await tx
@@ -75,7 +78,8 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
           status: "received",
         })
         .onConflictDoNothing();
-    });
+    };
+    return transaction ? insert(transaction) : db.transaction(insert);
   }
   async function dispatch(id: string, canContinue = () => true) {
     if (!canContinue()) return;
