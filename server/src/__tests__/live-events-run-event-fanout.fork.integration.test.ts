@@ -16,9 +16,8 @@ import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } fro
 // Fork: every board page and every reader that holds the live-event socket open is sent each event of a run it
 // watches, and each socket read the person's access, the run's binding, the task decision and the run's secret
 // redactions for itself. The work for one run event grew with the number of open sockets: a person with three
-// pages open cost three times one page. Sockets of one person (one exact authorization context) now share one
-// event's reads, and the run's redaction read is shared by every socket of that event. The existing membership
-// and run-binding caches still apply. A new event cannot join a previous event's shared permission check.
+// cloud pages open cost three times one page. These budgets measure separate events, not queued bursts:
+// each delivery settles before the next publish. The existing membership and run-binding caches still apply.
 // Real PostgreSQL, the real live-event route on a real HTTP server, real ws clients, the real publisher.
 const support = await getEmbeddedPostgresTestSupport();
 
@@ -132,19 +131,32 @@ describe.skipIf(!support.supported)("one run event delivered to many live socket
     return (databaseStatementCount() - before) / events;
   }
 
-  it.each(["session", "cloud_tenant", "agent_key"] as const)(
-    "a person's three %s sockets cost one socket's reads per run event", async source => {
-      const one = await statementsPerEvent(source, 1);
-      const three = await statementsPerEvent(source, 3);
-      expect(one).toBeGreaterThan(0);
-      expect(three, `one socket ${one}, three sockets ${three}`).toBeLessThanOrEqual(one);
-    }, 120_000);
+  describe.each([
+    { ttl: 0, cloud: 4, key: 9 }, // Container image
+    { ttl: 5_000, cloud: 2, key: 7 }, // Server default
+  ])("separate run events with membership cache TTL $ttl ms", ({ ttl, cloud, key }) => {
+    beforeAll(() => {
+      const previous = process.env.PAPERCLIP_MEMBERSHIP_READ_CACHE_TTL_MS;
+      process.env.PAPERCLIP_MEMBERSHIP_READ_CACHE_TTL_MS = String(ttl);
+      return () => {
+        if (previous === undefined) delete process.env.PAPERCLIP_MEMBERSHIP_READ_CACHE_TTL_MS;
+        else process.env.PAPERCLIP_MEMBERSHIP_READ_CACHE_TTL_MS = previous;
+      };
+    });
 
-  // The one-socket cost after warm-up, including the run's redaction read.
-  it.each([["session", 5], ["cloud_tenant", 2], ["agent_key", 7]] as const)(
-    "one %s socket reads a run event's access in at most %i statements", async (source, budget) => {
-      expect(await statementsPerEvent(source, 1)).toBeLessThanOrEqual(budget);
-    }, 120_000);
+    it.each(["session", "cloud_tenant", "agent_key"] as const)(
+      "three %s sockets cost the same as one", async source => {
+        const one = await statementsPerEvent(source, 1);
+        const three = await statementsPerEvent(source, 3);
+        expect(one).toBeGreaterThan(0);
+        expect(three, `one socket ${one}, three sockets ${three}`).toBe(one);
+      }, 120_000);
+
+    it.each([["session", 5], ["cloud_tenant", cloud], ["agent_key", key]] as const)(
+      "one %s socket costs at most %i statements including redaction", async (source, budget) => {
+        expect(await statementsPerEvent(source, 1)).toBeLessThanOrEqual(budget);
+      }, 120_000);
+  });
 
   it("never sends a private task's run event to a socket that may not read the task", async () => {
     const f = await fixture("private");
