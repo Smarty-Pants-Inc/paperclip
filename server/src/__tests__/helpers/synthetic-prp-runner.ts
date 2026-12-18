@@ -39,7 +39,7 @@ const nonce = (prefix: "P3C1" | "P3S1", counter: number): Buffer => {
 };
 
 export async function connectSyntheticRunner(
-  connectUrl: string, token: string, identity: SyntheticIdentity, runner: { version: string; digest: string },
+  connectUrl: string, token: string, identity: SyntheticIdentity, runner: { version: string; digest: string }, acknowledgedSourceSeq = 0,
 ): Promise<SyntheticRunner> {
   const credential = Buffer.from(token);
   const authKey = digest("paperclip-runner-auth-key-v1", [credential]);
@@ -63,7 +63,7 @@ export async function connectSyntheticRunner(
   });
   socket.send(JSON.stringify({ protocol: "paperclip.runner", version: 1, kind: "auth_hello", payload: {
     credentialId, clientNonce: "client-nonce-synthetic", protocolMin: 1, protocolMax: 1, warmTransitionVersion: 1, recoveryCursorVersion: 1,
-    resume: { ackedSourceSeq: 0, nextSourceEventSeq: 1 }, ...identity, runnerVersion: runner.version, runnerDigest: runner.digest,
+    resume: { ackedSourceSeq: acknowledgedSourceSeq, nextSourceEventSeq: acknowledgedSourceSeq + 1 }, ...identity, runnerVersion: runner.version, runnerDigest: runner.digest,
   } }));
   const challenge = (await nextRaw())!.payload as Frame;
   const { serverProof, ...challengeFields } = challenge;
