@@ -799,6 +799,7 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
             nativeRunnerPreparationSpans.push(...drainRunPreparationPhases(run.id).map(phase => ({
               name: phase.name, startedAtMs: phase.startedAtMs, endedAtMs: phase.endedAtMs,
               ...(phase.outcome === "failed" ? { outcome: "failed" as const } : {}),
+              ...(phase.attributes ? { attributes: phase.attributes } : {}),
             })));
             nativeRunnerPreparationSpans.push(
               ...buildNativeHeartbeatPreparationSpans({
@@ -814,6 +815,7 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
             return executePaperclipNativeSession({
               ...(clippedChatWakeComment ? { clippedChatWakeComment } : {}),
               responsibilitiesEnabled: context.paperclipResponsibilitiesEnabled === true,
+              codeModeEnabled: context.paperclipCodeModeEnabled === true,
               db,
               execution: nativeExecution,
               observability,
@@ -887,12 +889,14 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
               // workspace boundary authoritative.
               managedGitHub: !useHostGitHub && githubSelection.configured,
               billingIdentity: managedAiRuntime ? { provider: managedAiRuntime.attribution.provider, biller: managedAiRuntime.attribution.provider === "openai" ? resolveManagedOpenAiBilling(managedAiRuntime.config.managedAiRouting)?.biller ?? managedAiRuntime.attribution.provider : managedAiRuntime.attribution.provider, billingType: managedAiRuntime.attribution.method === "subscription" ? "subscription_included" : "metered_api" } : undefined,
+              ...(agent.runtimeConfig?.quotaFallbackAgentId != null ? { quotaFallbackEnabled: true } : {}),
               managedAiCredentialIdentity: managedAiRuntime?.identity,
               managedAiAccountIdentity: managedAiRuntime?.sessionIdentity,
               ...(managedAiRuntime && "accountEmail" in managedAiRuntime && typeof managedAiRuntime.accountEmail === "string"
                 ? { managedAiAccountEmail: managedAiRuntime.accountEmail } : {}),
               managedAiCredentialWriteback: managedAiRuntime?.credentialWriteback,
-              managedAiCredentialHome: resolveManagedAiCredentialHome(managedAiRuntime, nativeExecution.provider),
+              agySignIn: managedAiRuntime?.agySignIn,
+              managedAiCredentialHome: managedAiRuntime?.agySignIn ? undefined : resolveManagedAiCredentialHome(managedAiRuntime, nativeExecution.provider),
               outputSecrets: [...identityRedactor.secretSources, ...observabilitySecretValues(observability)],
               dotWorkspaceRoot: nativeExecution.provider.kind === "openai_dot" && resolvedConfig.dotWorkspaceAccess === true ? executionWorkspace.cwd : undefined,
               runnerEnvironment: nativeRunnerEnvironment = {

@@ -1,4 +1,3 @@
-import { recordMcpAttachmentCleanup, type McpAttachmentCleanup } from "./public-mcp/upload-cleanup.js";
 import { assertAgentInteraction } from "./agent-interaction-policy.js";
 import { instancePublicOrigin, mayContainInventedHostLink, relativizeInventedHostLinks } from "./agent-invented-host-links.js";
 import { currentPluginInteractionOrigin } from "./plugin-interaction-context.js";
@@ -148,6 +147,7 @@ import {
   authUsers,
   approvals,
   assets,
+  storedObjectDeletions,
   channels,
   companies,
   companyMemberships,
@@ -1971,6 +1971,7 @@ type IssueScheduledRetryRow = {
   scheduledRetryAt: Date | null;
   scheduledRetryAttempt: number;
   scheduledRetryReason: string | null;
+  quotaInputHeld?: boolean;
   retryExhaustedReason?: string | null;
   error?: string | null;
   errorCode?: string | null;
@@ -7907,6 +7908,7 @@ export function issueService(db: Db) {
         responsibleUserId: issues.responsibleUserId,
         executionWorkspaceId: issues.executionWorkspaceId,
         conversationAgentId: issues.conversationAgentId,
+        conversationUserId: issues.conversationUserId,
       })
       .from(issues)
       .where(eq(issues.id, id))
@@ -7929,6 +7931,7 @@ export function issueService(db: Db) {
         responsibleUserId: issues.responsibleUserId,
         executionWorkspaceId: issues.executionWorkspaceId,
         conversationAgentId: issues.conversationAgentId,
+        conversationUserId: issues.conversationUserId,
       })
       .from(issues)
       .where(eq(issues.identifier, identifier.toUpperCase()))
@@ -8061,6 +8064,7 @@ export function issueService(db: Db) {
         scheduledRetryAt: heartbeatRuns.scheduledRetryAt,
         scheduledRetryAttempt: heartbeatRuns.scheduledRetryAttempt,
         scheduledRetryReason: heartbeatRuns.scheduledRetryReason,
+        quotaInputHeld: sql<boolean>`${heartbeatRuns.resultJson}->'quotaInputHeld' = 'true'::jsonb`,
         wakeReason: sql<string | null>`${heartbeatRuns.contextSnapshot} ->> 'wakeReason'`,
         error: heartbeatRuns.error,
         errorCode: heartbeatRuns.errorCode,
@@ -8100,13 +8104,13 @@ export function issueService(db: Db) {
         status !== "running"
       )
         continue;
-      const { wakeReason, ...rest } = row;
+      const { wakeReason, quotaInputHeld, ...rest } = row;
       const scheduledRetryReason =
         row.scheduledRetryReason === "ai_connection_pool_wait" &&
         wakeReason === "provider_limit_retry"
           ? "provider_limit_wait"
           : row.scheduledRetryReason;
-      currentByIssueId.set(row.issueId, { ...rest, scheduledRetryReason, status });
+      currentByIssueId.set(row.issueId, { ...rest, scheduledRetryReason, status, ...(quotaInputHeld ? { quotaInputHeld } : {}) });
     }
     return currentByIssueId;
   }
@@ -12980,38 +12984,6 @@ export function issueService(db: Db) {
       ) {
         throw unprocessable("in_progress issues require an assignee");
       }
-      if (patch.status === "in_progress") {
-        const dependencyReadiness =
-          blockedByIssueIds === undefined
-            ? (
-                await listIssueDependencyReadinessMap(
-                  dbOrTx,
-                  existing.companyId,
-                  [id],
-                )
-              ).get(id)
-            : null;
-        const unresolvedBlockerIssueIds =
-          blockedByIssueIds !== undefined
-            ? await listUnresolvedBlockerIssueIds(
-                dbOrTx,
-                existing.companyId,
-                blockedByIssueIds,
-              )
-            : (dependencyReadiness?.unresolvedBlockerIssueIds ?? []);
-        if (unresolvedBlockerIssueIds.length > 0) {
-          const unresolvedBlockers = await listUnresolvedBlockerDetails(
-            dbOrTx,
-            existing.companyId,
-            unresolvedBlockerIssueIds,
-            dependencyReadiness?.pendingFinalizeBlockerIssueIds,
-          );
-          throw unprocessable("Issue is blocked by unresolved blockers", {
-            unresolvedBlockerIssueIds,
-            unresolvedBlockers,
-          });
-        }
-      }
       const shouldValidateNextAssignee =
         Boolean(nextAssigneeAgentId) &&
         (issueData.assigneeAgentId !== undefined ||
@@ -13180,6 +13152,28 @@ export function issueService(db: Db) {
         }
         if (beforeLockedUpdate) {
           await beforeLockedUpdate(tx, receiptExisting, patch);
+        }
+        // A run can gain a blocker before Stop saves its decision. Only a move
+        // into work needs clearance; distinguish it under the task row lock.
+        if (patch.status === "in_progress" && receiptExisting.status !== "in_progress") {
+          const dependencyReadiness = blockedByIssueIds === undefined
+            ? (await listIssueDependencyReadinessMap(tx, receiptExisting.companyId, [id])).get(id)
+            : null;
+          const unresolvedBlockerIssueIds = blockedByIssueIds !== undefined
+            ? await listUnresolvedBlockerIssueIds(tx, receiptExisting.companyId, blockedByIssueIds)
+            : (dependencyReadiness?.unresolvedBlockerIssueIds ?? []);
+          if (unresolvedBlockerIssueIds.length > 0) {
+            const unresolvedBlockers = await listUnresolvedBlockerDetails(
+              tx,
+              receiptExisting.companyId,
+              unresolvedBlockerIssueIds,
+              dependencyReadiness?.pendingFinalizeBlockerIssueIds,
+            );
+            throw unprocessable("Issue is blocked by unresolved blockers", {
+              unresolvedBlockerIssueIds,
+              unresolvedBlockers,
+            });
+          }
         }
         if (issueData.executionPolicy !== undefined) assertQualityReviewPolicyMutation({ previousPolicy: receiptExisting.executionPolicy, nextPolicy: issueData.executionPolicy, actorAgentId, actorUserId });
         if ((patch.status ?? receiptExisting.status) === "done" &&
@@ -16455,7 +16449,7 @@ export function issueService(db: Db) {
         .where(eq(issueAttachments.id, id))
         .then((rows) => rows[0] ?? null),
 
-    removeAttachment: async (id: string, options?: { mcpCleanup?: McpAttachmentCleanup | null; actorAgentId?: string | null }) =>
+    removeAttachment: async (id: string, options?: { actorAgentId?: string | null }) =>
       db.transaction(async (tx) => {
         const existing = await tx
           .select({
@@ -16485,14 +16479,16 @@ export function issueService(db: Db) {
         await assertAgentInteraction(tx, { companyId: existing.companyId, actorAgentId: options?.actorAgentId,
           operation: "edit", issueId: existing.issueId, lock: true });
         await notifyIssueGraphRecovery(tx, { companyId: existing.companyId, issueId: existing.issueId });
-        await tx.delete(issueAttachments).where(eq(issueAttachments.id, id));
-        await tx.delete(assets).where(eq(assets.id, existing.assetId));
-        if (options?.mcpCleanup?.id === existing.id && options.mcpCleanup.companyId === existing.companyId
-          && options.mcpCleanup.issueId === existing.issueId && options.mcpCleanup.provider === existing.provider
-          && options.mcpCleanup.objectKey === existing.objectKey) {
-          await recordMcpAttachmentCleanup(tx, options.mcpCleanup);
-        }
-        return existing;
+        const [removed] = await tx.delete(issueAttachments).where(and(eq(issueAttachments.companyId, existing.companyId),
+          eq(issueAttachments.id, id), eq(issueAttachments.assetId, existing.assetId))).returning({ id: issueAttachments.id });
+        if (!removed) return null;
+        await tx.delete(assets).where(and(eq(assets.companyId, existing.companyId), eq(assets.id, existing.assetId)));
+        // Never delete bytes before the metadata transaction commits. A cut request leaves the existing
+        // storage worker a durable cleanup record, or rolls back both the removal and that record.
+        await notifyDeliveryWork(tx, DELIVERY_QUEUES.toolConnectionContentDeletion);
+        const [cleanup] = await tx.insert(storedObjectDeletions).values({ companyId: existing.companyId,
+          kind: "asset", objectKey: existing.objectKey }).returning({ id: storedObjectDeletions.id });
+        return { ...existing, cleanupId: cleanup!.id };
       }),
 
     findMentionedAgents: async (companyId: string, body: string) => {

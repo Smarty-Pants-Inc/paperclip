@@ -33,6 +33,7 @@ import { assertAssignableAgent } from "./agent-assignability.js";
 import { authorizationService, type AuthorizationActor, type AuthorizationResource } from "./authorization.js";
 import { ensureHumanRoleDefaultGrants } from "./principal-access-compatibility.js";
 import { deleteGoogleContentWhenAccessEnds } from "./tool-access/connections/google-content-retention.js";
+import { queueMemberGoogleRevocations } from "./tool-access/connections/google-pending-revocation.js";
 import {
   invalidateInstanceAdminReadCache,
   invalidateMembershipReadCache,
@@ -108,7 +109,11 @@ export function accessService(db: Db) {
     const ownedGrants = await tx.select({
       id: connectionGrants.id,
       connectionId: connectionGrants.connectionId,
+      kind: connectionGrants.kind,
       status: connectionGrants.status,
+      subjectUserId: connectionGrants.subjectUserId,
+      subjectAgentId: connectionGrants.subjectAgentId,
+      providerTenant: connectionGrants.providerTenant,
       credentialSecretRefs: connectionGrants.credentialSecretRefs,
     }).from(connectionGrants).where(and(
       eq(connectionGrants.companyId, companyId),
@@ -177,6 +182,8 @@ export function accessService(db: Db) {
         )),
         definitionIds.length === 0 ? Promise.resolve([]) : tx.select({
           userSecretDefinitionId: userSecretDeclarations.userSecretDefinitionId,
+          targetType: userSecretDeclarations.targetType,
+          targetId: userSecretDeclarations.targetId,
         }).from(userSecretDeclarations).where(and(
           eq(userSecretDeclarations.companyId, companyId),
           inArray(userSecretDeclarations.userSecretDefinitionId, definitionIds),
@@ -217,7 +224,11 @@ export function accessService(db: Db) {
           retainedSecretIds.add(binding.secretId);
         }
       }
-      const declaredDefinitions = new Set(declarationRefs.map((row) => row.userSecretDefinitionId));
+      const declaredDefinitions = new Set(
+        declarationRefs
+          .filter((row) => row.targetType !== "tool_connection" || !affectedConnections.has(row.targetId))
+          .map((row) => row.userSecretDefinitionId),
+      );
       for (const secret of ownedSecrets) {
         if (secret.userSecretDefinitionId && declaredDefinitions.has(secret.userSecretDefinitionId)) {
           retainedSecretIds.add(secret.id);
@@ -381,6 +392,12 @@ export function accessService(db: Db) {
         ));
       }
       if (secretIdsToDelete.length > 0) {
+        await queueMemberGoogleRevocations(tx as unknown as Db, {
+          companyId,
+          grants: ownedGrants,
+          deletableSecretIds: new Set(secretIdsToDelete),
+          now,
+        });
         await tx.delete(companySecrets).where(and(
           eq(companySecrets.companyId, companyId),
           inArray(companySecrets.id, secretIdsToDelete),
@@ -1271,8 +1288,8 @@ export function accessService(db: Db) {
       const now = new Date();
       if (
         existing.principalType === "user" &&
-        existing.status !== "suspended" &&
-        nextStatus === "suspended"
+        ((existing.status === "active" && nextStatus !== "active") ||
+          (existing.status !== "suspended" && nextStatus === "suspended"))
       ) {
         await sweepMemberConnectionAccess(tx, companyId, existing.principalId, now);
       }
