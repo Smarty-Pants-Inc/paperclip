@@ -14,7 +14,7 @@ import { REUSABLE_SANDBOX_MIN_FREE_BYTES, retireFullReusableSandbox, retireLowSp
 import {
   companies, environmentLeases, executionWorkspaces, executionWorkspaceSnapshots, heartbeatRuns, issues, projectWorkspaces, workspaceOperations, type Db,
 } from "@paperclipai/db";
-import { adoptableRemoteWorkspaceBase, REMOTE_WORKSPACE_BASE_KEY } from "./remote-workspace-base.js";
+import { adoptableRemoteWorkspaceBase, REMOTE_WORKSPACE_BASE_KEY, remoteWorkspaceBaseAdoptionEnabled } from "./remote-workspace-base.js";
 import {
   adapterSupportsRemoteManagedEnvironments, readRemoteWorkspaceAuthority, remoteWorkspaceRunReferenceSchema, remoteWorkspaceSourceSchema,
   type RemoteWorkspaceAuthority, type RemoteWorkspaceRunReference, type RemoteWorkspaceSource,
@@ -719,7 +719,8 @@ async function adoptRemoteWorkspaceBase(input: { db: Db; workspace: Workspace; r
   source: RemoteWorkspaceSource; provisionCommand?: string | null; environmentId: string | null;
   target: ReturnType<typeof requireRemoteWorkspaceTarget> }): Promise<string | null> {
   const { companyId, projectWorkspaceId } = input.workspace;
-  if (!projectWorkspaceId) return null;
+  // Switched off, nothing is read or asked of any repository host.
+  if (!projectWorkspaceId || !remoteWorkspaceBaseAdoptionEnabled()) return null;
   const [owner] = await input.db.select({ metadata: projectWorkspaces.metadata }).from(projectWorkspaces)
     .where(and(eq(projectWorkspaces.id, projectWorkspaceId), eq(projectWorkspaces.companyId, companyId)));
   const baseSnapshotId = owner?.metadata?.[REMOTE_WORKSPACE_BASE_KEY];
@@ -735,15 +736,19 @@ async function adoptRemoteWorkspaceBase(input: { db: Db; workspace: Workspace; r
   // A base preparation never starts from a base: a refresh must acquire its repositories' current heads, and its first
   // version must be its own capture to be named (heartbeat/workspace-base-preparation.ts, whose mark this is).
   if (run.context?.workspaceBasePreparation === true) return null;
-  // The base's files include its repositories' checked-out trees. A fresh workspace gets them only by acquiring each
-  // repository with this run's own Git credential, which the repository host authorizes now; so adoption first proves the
-  // same: this run's credential may read every repository of the source, from this sandbox. Outside the transaction.
+  // The base's files include its repositories' checked-out trees, which may be private. Adoption hands them only to a run
+  // whose OWN grant (its managed GitHub identity) the repository host authorizes now, for every repository of the source:
+  // the grant is resolved for this run, and the host then lists the repository's refs with it, from this sandbox. A run
+  // with no grant of its own (a company secret, a server token, or no credential at all) never adopts: nothing is read with
+  // any other access, and preparation takes its ordinary path. Outside the transaction.
   const repositoryUrls = [...(input.source.kind === "git" ? [input.source.repoUrl] : []),
     ...(input.source.repositories ?? []).map(repository => repository.repoUrl)];
   if (repositoryUrls.length) {
     const resolveGitAuth = await createRemoteWorkspaceGitAuth(input.db, companyId, input.runId);
     for (const repoUrl of repositoryUrls) {
-      if (!await verifyRemoteRepositoryAccess({ target: input.target, repoUrl, resolveGitAuth })) return null;
+      const own = await resolveGitAuth(repoUrl).catch(() => null);
+      if (own?.source !== "managed_connection") return null;
+      if (!await verifyRemoteRepositoryAccess({ target: input.target, repoUrl, resolveGitAuth: async () => own })) return null;
     }
   }
   return input.db.transaction(async tx => {
