@@ -99,6 +99,7 @@ import { preservedResultHasStop, readPreservedNativeResultFinalization } from ".
 import { issueService } from "../issues.js";
 import { publishChatPublicationCommitSignal } from "../chat-publication-reconciliation.js";
 import { nativeSha256 } from "./canonical.js";
+import { warmOwnerEndReceipt } from "./native-warm-owner-receipt.js";
 import { beginRunPhase, measureRunPhase, withRunResponsePresentationTiming } from "../execution-preparation-timing.js";
 import {
   readNativeBoardResponseWaitOrigin,
@@ -323,7 +324,7 @@ async function claimCoordinator(input: {
         recoveryState: null,
         recoveryRequestId: null,
         failureCode: null,
-        failureDetail: null,
+        failureDetail: warmOwnerEndReceipt(coordinator),
         nextAttemptAt: null,
         updatedAt: now,
       })
@@ -723,6 +724,7 @@ async function recordRetryableFailure(input: {
         leaseExpiresAt: null,
         failureCode,
         failureDetail: {
+          ...warmOwnerEndReceipt(current),
           message: input.message.slice(0, 2_000),
           originalFailureCode: input.failureCode,
           ...(failureCause ? { failureCause } : {}),

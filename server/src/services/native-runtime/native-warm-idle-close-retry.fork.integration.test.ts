@@ -113,9 +113,11 @@ describeEmbeddedPostgres("a warm owner whose idle close failed", () => {
       await db.insert(environmentLeases).values({ id: leaseId, companyId, environmentId, heartbeatRunId: fixture.runId,
         issueId, provider: "fixture", providerLeaseId, leasePolicy: "reuse_by_environment" });
     }
+    let runnerExited: boolean | undefined;
     const backend = createNativeSessionBackend(execution, { runnerInstanceId: fixture.native.runnerInstanceId,
       environment: { CODEX_HOME: codexHome, PATH: process.env.PATH },
       codexTransportFactory: () => createRunnerdCodexTransport({ ...environment.transportOptions(fixture, root),
+        onEvidence: evidence => { runnerExited = evidence.runnerExited; },
         codexArgs: ["--state-file", join(workspace, "provider.json"), "--terminal-result-file", resultFile,
           "--call-log", join(workspace, "calls.log"), "--durable-turn-ids"],
         runtimeContext, runnerRuntimeContext: runtimeContext, sourceCodexHome: codexHome,
@@ -185,6 +187,7 @@ describeEmbeddedPostgres("a warm owner whose idle close failed", () => {
           expect(await closeWarmNativeSessionsForEnvironment({ db, environmentId, providerLeaseId, ownerRunId: runId,
             reason: "warm window ended", forceStopUnsettled: scenario === "forced sweep" })).toMatchObject({ closed: 1, failed: 0 });
         }
+        expect(runnerExited).toBe(scenario !== "live owner");
         // Both the finalizer claim and the status commit normally clear the previous failure detail.
         await finalizeNativeRun({ db, runId, workspaceFinalizeStatus: "succeeded", projectRunStatus: true });
         const finalized = await readOwner();

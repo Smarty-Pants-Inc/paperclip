@@ -80,6 +80,7 @@ import {
 } from "./status-arbiter.js";
 import { RETIRED_CASE_HANDOFF_CONTINUATION_CODE } from "./native-session-resume.js";
 import { nativeSha256 } from "./canonical.js";
+import { warmOwnerEndReceipt } from "./native-warm-owner-receipt.js";
 import { getNativeReviewAssignment, type NativeReviewAssignmentContext } from "./native-review-participant.js";
 import {
   readNativeBoardResponseWaitSource,
@@ -2500,6 +2501,7 @@ export async function commitNativeStatusDecision(input: {
           failureCode: finalizationError?.cause ?? null,
           failureDetail: finalizationError
             ? {
+                ...warmOwnerEndReceipt(coordinator),
                 originalFailureCode: finalizationError.cause,
                 recoveryOwner: {
                   kind: "agent",
@@ -2507,7 +2509,7 @@ export async function commitNativeStatusDecision(input: {
                 },
                 nextAction: finalizationError.nextAction,
               }
-            : null,
+            : warmOwnerEndReceipt(coordinator),
           nextAttemptAt: finalizationError ? new Date(Date.now() + 30_000) : null,
           updatedAt: new Date(),
         })
