@@ -1,0 +1,88 @@
+import { randomUUID } from "node:crypto";
+import { and, eq } from "drizzle-orm";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { agents, companies, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, environmentLeases, environments,
+  heartbeatRuns, issues, piCustodyDebts, plugins } from "@paperclipai/db";
+import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
+import { environmentRuntimeService } from "../services/environment-runtime.js";
+import { environmentService } from "../services/environments.js";
+import { pendingPiEpoch } from "../services/pi-custody-debts.js";
+import { pluginIdleManifestGeneration } from "../services/plugin-idle-catalog.js";
+import type { PluginWorkerManager } from "../services/plugin-worker-manager.js";
+
+const support = await getEmbeddedPostgresTestSupport();
+const pluginId = randomUUID(), pluginKey = "fixture.boat";
+function declaration(live: boolean) {
+  return { id: pluginKey, apiVersion: 1, version: "1.0.0", displayName: "Boat", author: "Fixture", description: "Boat lifecycle",
+    categories: ["automation"], capabilities: ["environment.drivers.register"], entrypoints: { worker: "worker.js" },
+    environmentDrivers: [{ driverKey: "boat", kind: "sandbox_provider", displayName: "Boat", sandboxCapabilities: { reusableLeases: true },
+      configSchema: { type: "object", ...(live ? { "x-paperclip-require-live": true } : {}) } }] } as const;
+}
+
+describe.skipIf(!support.supported)("Pi custody across real lease acquisition", () => {
+  let temporary: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
+  let db: ReturnType<typeof createDb>;
+  beforeAll(async () => {
+    temporary = await startEmbeddedPostgresTestDatabase("pi-custody-handoff-");
+    db = createDb(temporary.connectionString);
+    await db.insert(plugins).values({ id: pluginId, pluginKey, version: "1.0.0", packageName: "@fixture/boat", apiVersion: 1,
+      categories: ["automation"], manifestJson: declaration(true) as never, status: "ready", installOrder: 1 });
+  }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
+  afterAll(async () => { await db?.$client.end({ timeout: 5 }); await temporary?.cleanup(); });
+
+  async function retained(scenario: string) {
+    const companyId = randomUUID(), environmentId = randomUUID(), agentId = randomUUID(), issueId = randomUUID();
+    const runId = randomUUID(), successor = randomUUID(), box = `bx_${runId.slice(0, 8)}`;
+    await db.update(plugins).set({ manifestJson: declaration(scenario !== "old declaration") as never }).where(eq(plugins.id, pluginId));
+    await db.insert(companies).values({ id: companyId, name: "Custody", issuePrefix: `P${companyId.slice(0, 6)}` });
+    await db.insert(agents).values({ companyId, id: agentId, name: "Worker", status: "active", adapterType: "paperclip_runner" });
+    await db.insert(issues).values({ companyId, id: issueId, title: "Continue", status: "in_progress", assigneeAgentId: agentId });
+    await db.insert(environments).values({ id: environmentId, name: `Boat ${box}`, status: "active", driver: "sandbox",
+      config: { provider: "boat", reuseLease: true, "x-paperclip-require-live": true } });
+    await db.insert(heartbeatRuns).values([runId, successor].map(id => ({ id, companyId, issueId, agentId, status: "running",
+      runtimeMode: "native", driverKind: "pi_rpc", nativeSessionId: randomUUID() })));
+    const environment = (await environmentService(db).getById(environmentId))!;
+    const calls: string[] = [], resume: unknown[] = [];
+    const debt = async () => (await db.select().from(piCustodyDebts).where(and(eq(piCustodyDebts.companyId, companyId),
+      eq(piCustodyDebts.providerLeaseId, box))))[0];
+    const loaded = pluginIdleManifestGeneration(declaration(scenario !== "old worker" && scenario !== "old declaration") as never);
+    // Recorded boundary as in environment-runtime.test.ts. Real release, candidate selection, worker capability gate,
+    // resume, handoff, debt and admission. The provider-side no-POST invariant runs through the provider's real SDK.
+    const runtime = environmentRuntimeService(db, { pluginWorkerManager: {
+      isRunning: () => true, getWorker: () => ({ supportedMethods: ["environmentResumeLease", "environmentReleaseLease", "environmentStopLease", "environmentDestroyLease"] }),
+      loadedManifestGeneration: () => loaded,
+      call: async (_id: string, method: string, params: { requireLive?: boolean }) => {
+        calls.push(method);
+        if (method === "environmentAcquireLease") return { providerLeaseId: box, metadata: { remoteCwd: "/home/user/paperclip-workspace" } };
+        if (method !== "environmentResumeLease") throw new Error(`unexpected method ${method}`);
+        resume.push({ requireLive: params.requireLive, held: (await debt())?.status });
+        if (scenario === "read failure") throw new Error("provider state unavailable");
+        if (params.requireLive && scenario !== "running") return { providerLeaseId: null, metadata: { resumeRefusal: "box_not_live" } };
+        return { providerLeaseId: box, metadata: { remoteCwd: "/home/user/paperclip-workspace", resumedFromState: scenario } };
+      },
+    } as unknown as PluginWorkerManager });
+    const acquire = (heartbeatRunId: string) => runtime.acquireRunLease({ companyId, issueId, agentId, environment,
+      heartbeatRunId, adapterType: "paperclip_runner", persistedExecutionWorkspace: null });
+    const { lease } = await acquire(runId);
+    expect(lease.leasePolicy).toBe("reuse_by_environment");
+    await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, runId));
+    await environmentService(db).releaseLease(lease.id, "retained", { cleanupStatus: "success" });
+    return { calls, resume, debt, next: () => acquire(successor), lease, successor, box, companyId };
+  }
+
+  it.each(["archived", "read failure", "old worker", "old declaration", "running"])("never-OK: retained is not proof of liveness: %s", async scenario => {
+    const f = await retained(scenario);
+    const result = await f.next().catch(error => ({ epoch: pendingPiEpoch(error) }));
+    if (scenario === "running") {
+      expect(result).toMatchObject({ lease: { heartbeatRunId: f.successor, providerLeaseId: f.box } });
+      expect((await f.debt())?.status).not.toBe("open");
+    } else {
+      const debt = await f.debt();
+      expect(debt).toMatchObject({ status: "open", leaseId: f.lease.id });
+      expect(result).toEqual({ epoch: debt!.epoch });
+      expect(await f.next().catch(pendingPiEpoch)).toBe(debt!.epoch);
+    }
+    expect(f.resume).toEqual(scenario.startsWith("old") ? [] : [{ requireLive: true, held: "open" }]);
+    expect(f.calls.filter(m => m === "environmentAcquireLease")).toHaveLength(1);
+  });
+});
