@@ -1,9 +1,25 @@
-import { and, eq, inArray, sql, type SQL } from "drizzle-orm";
-import { chatActions, chatMessageLinks, heartbeatRuns, runIdentityContexts, type Db } from "@paperclipai/db";
+import { and, eq, inArray, isNull, sql, type SQL } from "drizzle-orm";
+import { agentWakeupRequests, chatActions, chatMessageLinks, heartbeatRuns, runIdentityContexts, type Db } from "@paperclipai/db";
 import type { HttpError } from "../../../errors.js";
 import { chatRunSourceMessageId, chatRunSourceMessageIds } from "../run-origin.js";
 import { continuesAutomaticallySql } from "../../continuation-cause.js";
 import { canonicalExecutionUuid } from "../../execution-identity.js";
+
+/** A task can have many requests, even on the same head. Only the exact
+ * inbound delivery whose receipt was settled without a run is finished. */
+export async function closedBeforeRun(db: Db, input: {
+  companyId: string; endpointId: string; issueId: string; deliveryId: string; agentId: string;
+}) {
+  const [wake] = await db.select({ id: agentWakeupRequests.id }).from(chatActions)
+    .innerJoin(agentWakeupRequests, and(eq(agentWakeupRequests.companyId, chatActions.companyId),
+      eq(agentWakeupRequests.id, chatActions.id)))
+    .where(and(eq(chatActions.companyId, input.companyId), eq(chatActions.endpointId, input.endpointId),
+      eq(chatActions.deliveryId, input.deliveryId), eq(chatActions.kind, "inbound_wakeup"), eq(chatActions.status, "processed"),
+      sql`${chatActions.payload}->>'issueId' = ${input.issueId}`, eq(agentWakeupRequests.agentId, input.agentId),
+      eq(agentWakeupRequests.status, "skipped"), eq(agentWakeupRequests.error, "task_closed"), isNull(agentWakeupRequests.runId)))
+    .limit(1);
+  return Boolean(wake);
+}
 
 /** Run statuses after which a run publishes nothing more for its request. */
 export const FINISHED_RUN_STATUSES = ["succeeded", "failed", "interrupted", "timed_out", "cancelled"] as const;

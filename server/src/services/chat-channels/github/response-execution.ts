@@ -1,7 +1,7 @@
 import type { Db } from "@paperclipai/db";
 import { githubLatestTaskResponseUrl, githubRunPublishedReviewCheck, githubRunReplyState } from "../../chat-run-publications.js";
 import { baseThreadId, isMainPullThread } from "./response-target.js";
-import { FINISHED_RUN_STATUSES, readGitHubResponseRun, type GitHubResponseRunRead, type GitHubResponseRunState } from "./response-run-state.js";
+import { closedBeforeRun, FINISHED_RUN_STATUSES, readGitHubResponseRun, type GitHubResponseRunRead, type GitHubResponseRunState } from "./response-run-state.js";
 export { responseRunColumns as githubResponseRunColumns } from "./response-run-state.js";
 
 export type GitHubResponseExecutionInput = {
@@ -12,6 +12,7 @@ export type GitHubResponseExecutionInput = {
   deliveryId: string;
   sourceMessageId: string | null;
   issueStatus: string;
+  hasPausedNotice?: boolean;
   deliveryCreatedAt: Date;
   /** The request's conversation thread, such as `github:owner/repo:12` or `github:owner/repo:12:rc:34`. */
   threadId: string;
@@ -91,8 +92,10 @@ export async function githubResponseExecution(db: Db, input: GitHubResponseExecu
   // any notice about this request's own run, including a refused reply.
   const awaitingContinuation = !!run && !!latestRun && !taskFinished &&
     awaitsAutomaticContinuation(latestRun, run.id === latestRun.id || (run.id === requestRun?.id && latestContinuesRequestRun));
+  const closed = !run && !ownsLatestRequest && input.hasPausedNotice && await closedBeforeRun(db, input);
   const outcome: keyof typeof STATUS_TEXT | "link" | "waiting" | null =
     presentationPending ? null
+    : closed ? "stopped"
     : !run ? paused ? "paused" : null
     : reply === "confirmed" ? "handled"
     : reviewCheck ? "handled_check"
@@ -109,7 +112,7 @@ export async function githubResponseExecution(db: Db, input: GitHubResponseExecu
     /** When the run this request settles from started: a status notice saved before it is about an earlier run. */
     runCreatedAt: run?.createdAt,
     versionAt: run ? new Date(Math.max(run.updatedAt.getTime(), input.deliveryCreatedAt.getTime()))
-      : paused ? input.deliveryCreatedAt : undefined,
+      : paused || closed ? input.deliveryCreatedAt : undefined,
     version: JSON.stringify([latestRun?.id ?? null, latestRun?.status ?? null,
       latestRun?.updatedAt.toISOString() ?? null, ownsLatestRequest, input.issueStatus === "blocked", reply, requestRun?.id ?? null]),
   };

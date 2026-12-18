@@ -4,6 +4,7 @@ import { chatActions, chatDeliveries, chatEndpoints, chatEndpointResources,
   chatGitHubConfigurations, chatGitHubReviews, chatMessageLinks, companies,
   heartbeatRuns, type Db } from "@paperclipai/db";
 import type { GitHubReviewEventContext } from "@paperclipai/shared";
+import { closedBeforeRun } from "./response-run-state.js";
 
 export function githubPublicationActionKey(issueId: string, operation: string, key: string) {
   const digest = createHash("sha256").update(JSON.stringify(key)).digest("hex");
@@ -110,6 +111,7 @@ export async function githubReviewCheckState(db: Db, action: typeof chatActions.
     .from(chatGitHubReviews)
     .where(
       and(
+        eq(chatGitHubReviews.companyId, action.companyId),
         eq(chatGitHubReviews.endpointId, action.endpointId),
         eq(chatGitHubReviews.repositoryId, event.repositoryId),
         eq(chatGitHubReviews.pullNumber, event.pullNumber),
@@ -154,6 +156,7 @@ export async function githubReviewCheckState(db: Db, action: typeof chatActions.
       )
       .where(
         and(
+          eq(chatDeliveries.companyId, action.companyId),
           eq(chatDeliveries.endpointId, action.endpointId),
           sql`${chatDeliveries.normalizedEvent}->'githubAutomatic'->'context'->>'deliveryId' = ${event.deliveryId}`,
           isNotNull(chatMessageLinks.commentId),
@@ -175,19 +178,23 @@ export async function githubReviewCheckState(db: Db, action: typeof chatActions.
     }
   }
   const [delivery] = await db
-    .select({ state: chatDeliveries.state })
+    .select({ id: chatDeliveries.id, state: chatDeliveries.state })
     .from(chatDeliveries)
     .where(
       and(
+        eq(chatDeliveries.companyId, action.companyId),
         eq(chatDeliveries.endpointId, action.endpointId),
         sql`${chatDeliveries.normalizedEvent}->'githubAutomatic'->'context'->>'deliveryId' = ${event.deliveryId}`,
       ),
     )
     .limit(1);
+  const skipped = !run && review && delivery && review.deliveryId === delivery.id && source.endpoint.assignedAgentId
+    && await closedBeforeRun(db, { companyId: action.companyId, endpointId: action.endpointId,
+      issueId: review.issueId, deliveryId: delivery.id, agentId: source.endpoint.assignedAgentId });
   const admissionEnded =
     !review &&
     (delivery?.state === "filtered" || delivery?.state === "failed");
-  const terminal =
+  const terminal = Boolean(skipped) ||
     !!run &&
     [
       "succeeded",
@@ -200,7 +207,7 @@ export async function githubReviewCheckState(db: Db, action: typeof chatActions.
     (!action.payload.admitted && !review) || admissionEnded
       ? "manual_required"
       : terminal
-        ? run!.status === "succeeded"
+        ? run?.status === "succeeded"
           ? "incomplete"
           : "error"
         : run?.status === "running"

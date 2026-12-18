@@ -127,8 +127,14 @@ describeEmbeddedPostgres("a saved chat message on a task the person then closed"
     try {
       await s.heartbeat.resumeDeferredExecutionReceipts({ companyId: s.f.companyId });
       expect(await s.state()).toMatchObject({ status: "cancelled", runs: [], receipt: { status: "skipped", error: "task_closed" } });
-      await githubReviewCheckService(db, s.f.providerFetch).processPending();
+      const checks = githubReviewCheckService(db, s.f.providerFetch);
+      await checks.processPending();
       expect(s.writes).toMatchObject([{ head_sha: "b".repeat(40), status: "completed", conclusion: "action_required" }]);
+      const [check] = await db.select().from(chatActions).where(and(eq(chatActions.endpointId, s.f.endpoint.id),
+        eq(chatActions.kind, "github_review_check")));
+      expect(check).toMatchObject({ status: "processed", result: { state: "error" } });
+      await checks.processPending();
+      expect(s.writes).toHaveLength(1);
     } finally { resetProcessRunAdmissionForTests(); }
   }, 120_000);
 
@@ -140,7 +146,19 @@ describeEmbeddedPostgres("a saved chat message on a task the person then closed"
       expect(await s.state()).toMatchObject({ status: "cancelled", runs: [], receipt: { status: "skipped", error: "task_closed" } });
       await s.responses.processPending();
       expect((await s.response())?.result).toMatchObject({ final: true, id: String(id) });
-      expect(s.f.responseComments.get(id)?.body).not.toContain("Work is paused");
+      expect(s.f.responseComments.get(id)?.body).toContain("stopped before completing");
+      await s.responses.processPending();
+      expect(s.f.responseWrites.filter(write => write.id === id).map(write => write.method)).toEqual(["POST", "PATCH"]);
+    } finally { resetProcessRunAdmissionForTests(); }
+  }, 120_000);
+
+  it("keeps the GitHub check in progress when a message reopens a completed task", async () => {
+    const s = await savedThenClosed("done", "review");
+    try {
+      await s.heartbeat.resumeDeferredExecutionReceipts({ companyId: s.f.companyId });
+      expect(await s.state()).toMatchObject({ status: "todo", runs: ["queued"], receipt: { status: "queued" } });
+      await githubReviewCheckService(db, s.f.providerFetch).processPending();
+      expect(s.writes).toMatchObject([{ head_sha: "b".repeat(40), status: "in_progress" }]);
     } finally { resetProcessRunAdmissionForTests(); }
   }, 120_000);
 

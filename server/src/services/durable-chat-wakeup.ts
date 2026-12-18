@@ -7,6 +7,7 @@ import { safeChatWakeAuthorityReason } from "./chat-channels/inbound/wakeup-auth
 import { notifyChatInboundWakeNotices } from "./chat-inbound-wake-notice-notifications.js";
 import { notifyDeferredExecutionWork } from "./deferred-execution-notifications.js";
 import { publishLiveEvent } from "./live-events.js";
+import { revisitClosedGitHubDelivery } from "./chat-channels/github/closed-delivery.js";
 
 export interface CommittedChatResponseAuthorizationInput {
   companyId: string;
@@ -300,6 +301,7 @@ export async function recordDeferredChatWakeDecline(db: Db,
         ? sql`(${agentWakeupRequests.payload} - ${DEFERRED_CHAT_WAKE_RETRY_KEY}::text) || ${JSON.stringify({ [SILENT_CHAT_WAKE_SETTLEMENT_KEY]: true })}::jsonb`
         : sql`${agentWakeupRequests.payload} - ${DEFERRED_CHAT_WAKE_RETRY_KEY}::text`,
     }).where(eq(agentWakeupRequests.id, scope.requestId));
+    if (reason === "task_closed") await revisitClosedGitHubDelivery(tx, scope);
     if (silent) return { outcome: "settled" as const, reason, attempts, silent };
     await notifyChatInboundWakeNotices(tx, { companyId: scope.companyId, issueId: scope.issueId });
     await tx.update(chatDeliveries).set({ redactedError: DECLINED_CHAT_INPUT_NOTICE, updatedAt: now }).where(and(
