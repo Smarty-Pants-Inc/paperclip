@@ -3580,7 +3580,8 @@ export class PaperclipRunnerToolAuthority {
       throw new Error("paperclip_runner_tool_input_invalid");
     }
     const blockedByIssueIds = input.blockedByTaskIds.map(requiredString);
-    return this.#withMutationReceipt("set_dependencies", idempotencyKey, input, async (tx, context) => {
+    let publication: Awaited<ReturnType<typeof persistActivity>>["publication"] | null = null;
+    const result = await this.#withMutationReceipt("set_dependencies", idempotencyKey, input, async (tx, context) => {
       if (this.binding.museRuntime) for (const issueId of blockedByIssueIds) {
         const decision = await authorizationService(tx).decide({ actor: this.#privacyActor(context.run), action: "issue:read",
           resource: { type: "issue", companyId: this.binding.companyId, issueId } });
@@ -3592,6 +3593,37 @@ export class PaperclipRunnerToolAuthority {
         actorRunId: this.binding.runId,
       }, tx);
       if (!updated) throw new Error("paperclip_runner_task_not_found");
+      // The locked update receipt omits unchanged sets. Record a real edit in
+      // the same transaction, including a clear that leaves no relation rows.
+      const change = updated.changes.blockedByIssueIds;
+      if (change && Array.isArray(change.from) && Array.isArray(change.to)) {
+        const previous = new Set<string>(change.from);
+        const next = new Set<string>(change.to);
+        // Activity on a readable task must not disclose a private dependency.
+        const summaries = await tx.select({ id: issues.id, identifier: issues.identifier, title: issues.title })
+          .from(issues).where(and(
+            eq(issues.companyId, this.binding.companyId),
+            eq(issues.visibility, "open"),
+            await issueReadSqlCondition(tx, { type: "none" }),
+            inArray(issues.id, [...previous, ...next]),
+          )).orderBy(issues.title);
+        const blockedByIssues = summaries.filter(issue => next.has(issue.id));
+        const addedBlockedByIssues = blockedByIssues.filter(issue => !previous.has(issue.id));
+        const removedBlockedByIssues = summaries.filter(issue => !next.has(issue.id));
+        const activity = await persistActivity(tx, {
+          companyId: this.binding.companyId, actorType: "agent", actorId: this.binding.agentId,
+          agentId: this.binding.agentId, runId: this.binding.runId, issueId: updated.id,
+          action: "issue.blockers_updated", entityType: "issue", entityId: updated.id,
+          details: {
+            identifier: updated.identifier,
+            blockedByIssueIds: blockedByIssues.map(issue => issue.id),
+            addedBlockedByIssueIds: addedBlockedByIssues.map(issue => issue.id),
+            removedBlockedByIssueIds: removedBlockedByIssues.map(issue => issue.id),
+            blockedByIssues, addedBlockedByIssues, removedBlockedByIssues,
+          },
+        });
+        publication = activity.publication;
+      }
       return {
         commandId: `set-dependencies:${updated.id}:${updated.statusVersion}`,
         disposition: "applied",
@@ -3600,6 +3632,8 @@ export class PaperclipRunnerToolAuthority {
         scheduledWakeIds: [],
       };
     });
+    if (publication) publishActivity(publication);
+    return result;
   }
 
   async #registerDeliverable(input: Record<string, unknown>): Promise<unknown> {

@@ -20,7 +20,7 @@ describe("native set_dependencies activity", () => {
     await temporary?.cleanup();
   });
 
-  it.each(["add", "clear"])("records the agent and run once on %s and resets the failure streak", async (operation) => {
+  it.each(["add", "clear", "clear private"])("records the agent and run once on %s and resets the failure streak", async (operation) => {
     const companyId = randomUUID(), agentId = randomUUID(), issueId = randomUUID(), runId = randomUUID();
     const issuePrefix = `D${companyId.slice(0, 7)}`;
     const identifier = `${issuePrefix}-1`;
@@ -30,7 +30,7 @@ describe("native set_dependencies activity", () => {
     await db.insert(agents).values({ id: agentId, companyId, name: "Worker", adapterType: "codex_local", status: "running" });
     await db.insert(issues).values([
       { companyId, id: issueId, identifier, title: "Work", status: "todo", assigneeAgentId: agentId },
-      { companyId, ...blocker, status: "todo" },
+      { companyId, ...blocker, status: "todo", visibility: operation === "clear private" ? "private" : "open" },
     ]);
     await db.insert(heartbeatRuns).values([
       { companyId, agentId, issueId, status: "failed", finishedAt: new Date(now - 10_000) },
@@ -59,8 +59,12 @@ describe("native set_dependencies activity", () => {
     expect(rows).toMatchObject([{
       entityType: "issue", actorType: "agent", actorId: agentId, agentId, runId,
       details: { identifier, blockedByIssueIds: next, addedBlockedByIssueIds: adding ? [blocker.id] : [],
-        removedBlockedByIssueIds: adding ? [] : [blocker.id], blockedByIssues: adding ? [blocker] : [],
-        addedBlockedByIssues: adding ? [blocker] : [], removedBlockedByIssues: adding ? [] : [blocker] },
+        removedBlockedByIssueIds: operation === "clear" ? [blocker.id] : [], blockedByIssues: adding ? [blocker] : [],
+        addedBlockedByIssues: adding ? [blocker] : [], removedBlockedByIssues: operation === "clear" ? [blocker] : [] },
     }]);
+    if (operation === "clear private") {
+      const details = JSON.stringify(rows[0]!.details);
+      for (const value of Object.values(blocker)) expect(details).not.toContain(value);
+    }
   });
 });
