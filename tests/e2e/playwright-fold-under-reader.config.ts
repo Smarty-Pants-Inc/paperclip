@@ -28,12 +28,13 @@ export default defineConfig({
   reporter: [["list"]],
   webServer: {
     ...server,
+    // Pin only the test server. Its Vite child builds in production mode and must not inherit the test loader.
+    command: "node --import ./cli/node_modules/tsx/dist/loader.mjs --import ./tests/e2e/fixtures/composer-stop-codex-loader.mjs tests/e2e/start-e2e-server.ts",
     env: {
       ...server?.env,
       PAPERCLIP_STOP_CODEX_COMMAND: fixture,
       CODEX_HOME: providerHome,
       OPENAI_API_KEY: "fold-under-reader-fixture-key",
-      NODE_OPTIONS: `${server?.env?.NODE_OPTIONS ?? ""} --import=${path.resolve(import.meta.dirname, "fixtures/composer-stop-codex-loader.mjs")}`,
     },
   },
 });
