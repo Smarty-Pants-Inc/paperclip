@@ -4,8 +4,8 @@
 // Reviewer tasks lost their review to this: the system stopped the review as superseded (github_review_superseded),
 // recovery settled that run's hold under the no-replay policy (replay "blocked", board-owned) and left the task todo,
 // and every following run was queued by the recovery sweep and cancelled by the gate, about every ten minutes, until
-// a person continued the task. Nothing showed the wait. A gate cancel must leave a driver, or the recovery's own wait,
-// named and visible. Real Postgres, the real recovery settlement and the real run-dispatch adapter; nothing is mocked.
+// a person continued the task. The work that follows a superseded review must run; the superseded review itself must
+// never run again. Real Postgres, the real recovery settlement and the real run-dispatch adapter; nothing is mocked.
 import { randomUUID } from "node:crypto";
 import { and, eq, inArray, or, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -45,9 +45,8 @@ describe("the stale-run gate's cancel of a task's last queued retry (fork)", () 
    * blocked, not continued: the task changed), owned as given.
    * Then the run that follows: a queued continuation, or a retry of the stopped run itself.
    */
-  async function heldTask(options: { superseded?: boolean; ownerType?: "board" | "user" | "system"; retryOfSource?: boolean;
-    continuationOfSource?: boolean; personTookHold?: boolean; workspaceSave?: "scheduled" | "exhausted" | "exhausted-refused"; otherQueuedRun?: boolean; queuedWake?: boolean; contextWake?: boolean;
-    monitor?: boolean } = {}) {
+  async function heldTask(options: { superseded?: boolean; ownerType?: "board" | "user"; retryOfSource?: boolean;
+    continuationOfSource?: boolean; personTookHold?: boolean; workspaceSave?: "scheduled" | "exhausted" | "exhausted-refused" | "exhausted-other-refusal"; otherQueuedRun?: boolean } = {}) {
     const issueId = randomUUID(), sourceRunId = randomUUID(), followingId = randomUUID();
     await db.insert(issues).values({ id: issueId, companyId, title: "Review pull request", status: "todo", assigneeAgentId: agentId });
     await db.insert(heartbeatRuns).values({ id: sourceRunId, companyId, agentId: options.superseded ? agentId : previousAgentId,
@@ -84,6 +83,9 @@ describe("the stale-run gate's cancel of a task's last queued retry (fork)", () 
           // The retained-hold fallback refused for good: a newer writer owns the workspace, and it is never touched.
           ...(options.workspaceSave === "exhausted-refused" ? { retainedSourceFallbackCheck: { reason: "workspace_authority_changed",
             checks: 3, nextCheckAt: null } } : {}),
+          // Any other refusal leaves the files with their owner (here the last save is missing).
+          ...(options.workspaceSave === "exhausted-other-refusal" ? { retainedSourceFallbackCheck: { reason: "last_save_missing",
+            checks: 3, nextCheckAt: null } } : {}),
           automaticRecovery: { policy: settled!.evidence.automaticRecovery && (settled!.evidence.automaticRecovery as { policy: string }).policy,
             runId: sourceRunId, replay: "blocked", actionOutcome: "unknown", recordedAt: new Date().toISOString() } } });
       if (options.personTookHold) await db.update(issueRecoveryActions).set({ ownerType: "user", ownerUserId: "user-reviewer" })
@@ -96,11 +98,6 @@ describe("the stale-run gate's cancel of a task's last queued retry (fork)", () 
     await db.update(issues).set({ executionRunId: followingId }).where(eq(issues.id, issueId));
     if (options.otherQueuedRun) await db.insert(heartbeatRuns).values({ id: randomUUID(), companyId, agentId, status: "queued",
       contextSnapshot: { issueId, wakeReason: "issue_commented" } });
-    if (options.queuedWake) await db.insert(agentWakeupRequests).values({ companyId, agentId, source: "automation", triggerDetail: "system",
-      reason: "issue_commented", status: "queued", payload: { issueId } });
-    if (options.contextWake) await db.insert(agentWakeupRequests).values({ companyId, agentId, source: "automation", triggerDetail: "system",
-      reason: "issue_execution_deferred", status: "deferred_issue_execution", payload: { _paperclipWakeContext: { issueId } } });
-    if (options.monitor) await db.update(issues).set({ monitorNextCheckAt: new Date(Date.now() + 600_000) }).where(eq(issues.id, issueId));
     if (!options.workspaceSave) expect(await getExecutionBlocker(db, companyId, issueId)).toMatchObject({ recoveryActionId: hold!.id });
     return { issueId, sourceRunId, followingId, holdId: hold!.id };
   }
@@ -175,8 +172,8 @@ describe("the stale-run gate's cancel of a task's last queued retry (fork)", () 
       expect(await cardsFor(issueId)).toEqual({ interactions: [], approvals: [] });
     }, 120_000);
 
-  it.each(["scheduled", "exhausted"] as const)(
-    "never releases the superseded run's native-workspace hold while its save is %s (pending, or exhausted with the fallback still to check), and leaves the task to that recovery",
+  it.each(["scheduled", "exhausted", "exhausted-other-refusal"] as const)(
+    "never releases the superseded run's native-workspace hold while its save is %s (pending; exhausted with the fallback still to check; or refused for another reason), and leaves the task to that recovery",
     async workspaceSave => {
       const { issueId, sourceRunId, followingId } = await heldTask({ superseded: true, workspaceSave });
       const [before] = await db.select().from(issueRecoveryActions).where(and(eq(issueRecoveryActions.sourceIssueId, issueId),
@@ -193,21 +190,30 @@ describe("the stale-run gate's cancel of a task's last queued retry (fork)", () 
       expect(await cardsFor(issueId)).toEqual({ interactions: [], approvals: [] });
     }, 120_000);
 
-  it("never settles a superseded review's hold that a person took, and shows that person's wait", async () => {
-    const { issueId, followingId, holdId } = await heldTask({ superseded: true, personTookHold: true });
+  it("never settles a superseded review's hold that a person took", async () => {
+    const { followingId, holdId } = await heldTask({ superseded: true, personTookHold: true });
     expect(await gate(followingId)).toMatchObject({ outcome: "cancelled", errorCode: "execution_reconciliation_required" });
     const [hold] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, holdId));
     expect(hold!.evidence).toMatchObject({ automaticRecovery: { replay: "blocked" } });
-    expect((await leftFor(issueId)).issue).toMatchObject({ status: "blocked", unblockDescriptor: { owner: { userId: "user-reviewer" } } });
+    expect(hold).toMatchObject({ ownerUserId: "user-reviewer" });
   }, 120_000);
 
-  it("still refuses a continuation of the superseded review run before its hold is settled", async () => {
-    const { issueId, followingId, holdId } = await heldTask({ superseded: true, continuationOfSource: true, otherQueuedRun: true });
-    expect(await gate(followingId)).toMatchObject({ outcome: "cancelled", errorCode: "execution_reconciliation_required" });
-    const [hold] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, holdId));
-    expect(hold!.evidence).toMatchObject({ automaticRecovery: { replay: "blocked" } });
-    expect((await leftFor(issueId)).issue.status).toBe("todo");
-  }, 120_000);
+  it.each([{ otherQueuedRun: true }, { otherQueuedRun: false }])(
+    "still refuses a continuation of the superseded review run before its hold is settled, never continues the old review, and shows no card (%o)",
+    async ({ otherQueuedRun }) => {
+      const { issueId, followingId, holdId } = await heldTask({ superseded: true, continuationOfSource: true, otherQueuedRun });
+      const runsBefore = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(eq(heartbeatRuns.companyId, companyId));
+      expect(await gate(followingId)).toMatchObject({ outcome: "cancelled", errorCode: "execution_reconciliation_required" });
+      const [hold] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, holdId));
+      expect(hold!.evidence).toMatchObject({ automaticRecovery: { replay: "blocked" } });
+      // No fresh continuation of the old review: no new run, no continuation recorded on its hold.
+      expect(hold!.evidence.freshContinuation).toBeUndefined();
+      expect(hold!.evidence.freshContinuationCheck).toBeUndefined();
+      const runsAfter = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(eq(heartbeatRuns.companyId, companyId));
+      expect(runsAfter.length).toBe(runsBefore.length);
+      expect((await leftFor(issueId)).issue).toMatchObject({ status: "todo", unblockDescriptor: null });
+      expect(await cardsFor(issueId)).toEqual({ interactions: [], approvals: [] });
+    }, 120_000);
 
   it("still refuses a retry of the superseded review run itself", async () => {
     const { issueId, followingId, holdId } = await heldTask({ superseded: true, retryOfSource: true, otherQueuedRun: true });
@@ -217,36 +223,14 @@ describe("the stale-run gate's cancel of a task's last queued retry (fork)", () 
     expect((await leftFor(issueId)).issue.status).toBe("todo");
   }, 120_000);
 
-  it.each([["board", "board"], ["user", { userId: "user-reviewer" }]] as const)(
-    "shows a %s-owned recovery's wait as itself when the gate cancels the task's last run", async (ownerType, owner) => {
-      const { issueId, followingId, holdId } = await heldTask({ ownerType });
-      expect(await gate(followingId)).toMatchObject({ outcome: "cancelled", errorCode: "execution_reconciliation_required" });
-      const left = await leftFor(issueId);
-      expect(left.runs).toEqual([]);
-      expect(left.wakes).toEqual([]);
-      // Never a silent todo: the task waits for the recovery's owner, named, with its next action. Blocked also takes it out
-      // of the recovery sweep that queued a new run for the gate to cancel.
-      // The descriptor names the route a person uses, not only the closure note.
-      expect(left.issue).toMatchObject({ status: "blocked", unblockDescriptor: { owner } });
-      const action = String((left.issue.unblockDescriptor as { action?: unknown }).action);
-      expect(action).toContain(WAIT);
-      expect(action).toMatch(/Retry|Send a message to continue this task/);
-      const [hold] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, holdId));
-      expect(hold!.evidence).toMatchObject({ gateCancelBlock: { runId: followingId, previousStatus: "todo",
-        statusVersion: left.issue.statusVersion } });
-      const activity = await db.select().from(activityLog).where(and(eq(activityLog.entityId, issueId), eq(activityLog.action, "issue.updated")));
-      expect(activity.map(row => row.details)).toContainEqual(expect.objectContaining({ status: "blocked", previousStatus: "todo",
-        reason: "execution_reconciliation_required", recoveryActionId: holdId, unblockOwner: owner }));
-    }, 120_000);
-
-  it.each([{ otherQueuedRun: true }, { queuedWake: true }, { contextWake: true }, { monitor: true }, { ownerType: "system" as const }])(
-    "leaves the task as it was while another run, a wake, a monitor or the system's own recovery drives it (%o)", async options => {
-      const { issueId, followingId } = await heldTask(options);
-      expect(await gate(followingId)).toMatchObject({ outcome: "cancelled", errorCode: "execution_reconciliation_required" });
-      const left = await leftFor(issueId);
-      if (options.otherQueuedRun || options.queuedWake) expect(left.runs.length + left.wakes.length).toBeGreaterThan(0);
-      expect(left.issue.status).toBe("todo");
-      expect(left.issue.unblockDescriptor ?? null).toBeNull();
-      expect(await cardsFor(issueId)).toEqual({ interactions: [], approvals: [] });
-    }, 120_000);
+  it("still holds the run that follows an ordinary stopped run: only a superseded review's hold is settled", async () => {
+    const { issueId, followingId, holdId } = await heldTask({ ownerType: "board" });
+    const [before] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, holdId));
+    expect(await gate(followingId)).toMatchObject({ outcome: "cancelled", errorCode: "execution_reconciliation_required" });
+    const [after] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, holdId));
+    expect(after!.evidence).toMatchObject({ automaticRecovery: { replay: "blocked" } });
+    expect(after!.evidence.supersededReview).toBeUndefined();
+    expect(after!.status).toBe(before!.status);
+    expect((await leftFor(issueId)).issue).toMatchObject({ status: "todo", unblockDescriptor: null });
+  }, 120_000);
 });

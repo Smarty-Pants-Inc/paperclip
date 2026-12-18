@@ -11,9 +11,9 @@ import { canAdoptNativeSourceRetention, isCapturePolicyRearmable, isExhaustedSto
  * Whether a hold still owes work on the stopped run's files or a recheck. Saved-work recovery owes it while it is
  * scheduled, running or awaiting evidence. An exhausted save owes it while something may still act on it: the
  * retained-hold fallback has not checked it yet or rechecks it later (`retainedSourceFallbackCheck.nextCheckAt` ahead),
- * native source retention may adopt it, the capture policy may re-arm it, or a stop-proof wait may re-arm it. A
- * fallback check with no next check is a refusal that repeats (for example `workspace_authority_changed`: a newer
- * writer owns the workspace and is never touched), so nothing acts on that save again. A restore or export obligation
+ * native source retention may adopt it, the capture policy may re-arm it, or a stop-proof wait may re-arm it. It
+ * stops owing work only when the fallback refused it as `workspace_authority_changed` with no next check: a newer
+ * writer owns the workspace and is never touched, so nothing acts on that save again. A restore or export obligation
  * with no saved-work recovery yet, a pending continuation and a fresh-continuation recheck owe work too. A hold that
  * owes work is its owner's to settle: neither the gate's settlement nor its blocked projection takes it.
  */
@@ -29,9 +29,11 @@ export function holdOwesRecoveryWork(evidence: Record<string, unknown>, now: Dat
   if (save.state !== "exhausted") return true;
   if (canAdoptNativeSourceRetention(save) || isCapturePolicyRearmable(save)
     || (isExhaustedStopProofWait(save) && !stopProofRearmsSpent(evidence))) return true;
+  // Only one refusal ends the save's claim: the workspace now has a newer writer, which nothing ever touches, so the
+  // stopped run's unsaved changes can no longer be read from it. Any other refusal stays with its owner.
   const check = object(evidence.retainedSourceFallbackCheck);
-  if (evidence.retainedSourceFallbackCheck === undefined) return true;
-  return typeof check.nextCheckAt === "number" && check.nextCheckAt > now.getTime();
+  return check.reason !== "workspace_authority_changed"
+    || (typeof check.nextCheckAt === "number" && check.nextCheckAt > now.getTime());
 }
 
 /** The replay value of a reconciliation hold whose source was a GitHub review the system stopped as superseded. */
@@ -110,4 +112,11 @@ export async function supersededReviewHoldRefusing(tx: Db, input: { companyId: s
     .where(and(eq(issueRecoveryActions.companyId, input.companyId), eq(issueRecoveryActions.sourceIssueId, input.issueId),
       sql`${issueRecoveryActions.evidence}->'automaticRecovery'->>'replay' = ${SUPERSEDED_REVIEW_REPLAY}`));
   return holds.find(hold => typeof hold.evidence.runId === "string" && runCarriesOnFrom(input.run, hold.evidence.runId)) ?? null;
+}
+
+/** Whether a run is a GitHub review the system stopped as superseded. */
+export async function isSupersededReviewSource(tx: Db, input: { companyId: string; runId: string }) {
+  const [run] = await tx.select({ status: heartbeatRuns.status, errorCode: heartbeatRuns.errorCode }).from(heartbeatRuns)
+    .where(and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.id, input.runId)));
+  return run?.status === "cancelled" && run.errorCode === "github_review_superseded";
 }
