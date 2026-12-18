@@ -1195,6 +1195,11 @@ export function createWakeAdmissionReader(rawTx: IssueAdmissionDbTransaction, ad
             // A passive handback cannot absorb a newly authorized request:
             // it joins that request's first turn instead of inheriting its start.
             sql`coalesce(${agentWakeupRequests.payload}->'preDispatchInputOnly', 'false'::jsonb) <> 'true'::jsonb`,
+            // A removal can expire independently. Never let it absorb the
+            // next request or leak its dependency trigger into a user comment.
+            sql`(${agentWakeupRequests.requestedByActorType} = 'system'
+              and ${agentWakeupRequests.requestedByActorId} like 'native-status-wake-dispatch:%'
+              and ${agentWakeupRequests.payload}->>'mutation' = 'blocker_removed') is not true`,
             // A saved card response (interaction receipt) never absorbs user
             // input. Skip it so a later message joins the existing message
             // wake instead of starting another one behind the receipt.
