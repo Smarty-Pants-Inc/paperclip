@@ -1671,7 +1671,7 @@ async function recoverCommittedNativeChatResponseInScope(
   for (const publication of replyActivity) publishActivity(publication);
   if (input.steeredRepliesOnly) return materialized;
   if (promotionHeld) await promoteDeferredWorkIntentsAfterCommit(db, { ...promotionHeld, trigger: "lock_released" });
-  if (settledWithoutReply) await settleConversationTurnForRun(db, input.companyId, input.runId);
+  if (settledWithoutReply) await settleConversationTurnForRun(db, input.companyId, input.runId, { cardWaitNotice: true });
   if (materialized && agentId) {
     if (conversationReply) await settleConversationTurnForRun(db, input.companyId, input.runId);
     publishChatPublicationCommitSignal({
