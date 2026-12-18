@@ -415,6 +415,11 @@ export function githubResponseCommentService(db: Db, fetchImpl = fetch) {
           return existing.result?.id ? { id: String(existing.result.id), url: String(existing.result.url) } : undefined;
         }
       }
+      const repositoryApi = async (): Promise<Api> => {
+        const github = await githubBotRepositoryClient(db, source.endpoint.companyId, source.endpoint.id, source.repositoryId, lease.fetch);
+        const prefix = `/repos/${source.repository.split("/").map(encodeURIComponent).join("/")}`;
+        return { request: (path, options) => github(`${prefix}${path}`, options) };
+      };
       // For a skipped request, a newer staged acknowledgement alone does not
       // own the shared comment. The writer checks its marker and version instead.
       if (isMainPullResponse(source) && !closingPause) {
@@ -431,6 +436,20 @@ export function githubResponseCommentService(db: Db, fetchImpl = fetch) {
           )).limit(1);
         if (newer) {
           const existing = await stageResponse(db, source);
+          // Before the sweep, a retry can still own the visible pause even if
+          // its POST receipt was lost. Recover it without publishing again.
+          const visible = requestPaused ? await findResponseComment(source, await repositoryApi()) : null;
+          if (visible && isRequestPause(source, visible)) {
+            const receipt = { id: String(visible.id), url: visible.html_url };
+            await assertCurrent();
+            await lease.commit(async tx => {
+              await tx.update(chatActions).set({ status: "processed", updatedAt: new Date(), result: {
+                ...receipt, final: false, pausedVersion, versionAt: providerResponseVersion(visible) ?? versionAt.toISOString(),
+              } }).where(and(eq(chatActions.id, existing.id), sql`${chatActions.result}->>'final' is distinct from 'true'`));
+              await reconcileLateAcknowledgement(tx, source);
+            });
+            return receipt;
+          }
           await lease.commit(async tx => {
             await tx.update(chatActions).set({
               status: "processed",
@@ -445,9 +464,7 @@ export function githubResponseCommentService(db: Db, fetchImpl = fetch) {
           return existing.result?.id ? { id: String(existing.result.id), url: String(existing.result.url) } : undefined;
         }
       }
-      const github = await githubBotRepositoryClient(db, source.endpoint.companyId, source.endpoint.id, source.repositoryId, lease.fetch);
-      const prefix = `/repos/${source.repository.split("/").map(encodeURIComponent).join("/")}`;
-      const api: Api = { request: (path, options) => github(`${prefix}${path}`, options) };
+      const api = await repositoryApi();
       const recovered = onlyExisting ? await findResponseComment(source, api) : null;
       if (onlyExisting && (!recovered || (closingPause && !isRequestPause(source, recovered)))) {
         const existing = await stageResponse(db, source);
