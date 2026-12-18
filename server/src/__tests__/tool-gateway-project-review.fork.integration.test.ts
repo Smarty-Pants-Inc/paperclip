@@ -138,7 +138,7 @@ describeEmbeddedPostgres("connector access after a project move", () => {
     expect(await gateway.browserUseSessionAuthorized(scope)).toBe(false);
   });
 
-  it.each(["tool", "project", "explicit grant", "quota"])("preserves legacy connector restrictions after a move: %s", async scope => {
+  it.each(["tool", "project", "explicit grant", "quota", "replay"])("preserves legacy connector restrictions after a move: %s", async scope => {
     const db = h.db;
     const { company, agent, issue, run } = await createRunFixture(db);
     const companyId = company.id, toolName = "example.legacy:read-status";
@@ -166,13 +166,32 @@ describeEmbeddedPostgres("connector access after a project move", () => {
       await db.insert(toolProfileEntries).values({ companyId, profileId: profile!.id, selectorType: "tool_name", effect: "include", toolName });
     }
     const [review] = await db.insert(toolPolicies).values({ companyId, name: "Review in destination", policyType: "require_approval",
-      selectors: { ...(scope === "project" ? {} : { toolName }), projectId: b!.id }, enabled: scope !== "quota" }).returning();
+      selectors: { ...(scope === "project" ? {} : { toolName }), projectId: b!.id }, enabled: scope !== "quota" && scope !== "replay" }).returning();
     const gateway = createTestToolGatewayService(db, { pluginToolDispatcher });
     const session = await gateway.createSession(runSessionInput(company, agent, run));
     const tools = async () => (await gateway.listToolsForSession(session.token)).filter(tool => tool.name === toolName);
     const setEnabled = (enabled: boolean) => toolAccessService(db).finishGalleryAppConnection(companyId, connection.id, {
       enabledCatalogEntryIds: enabled ? [entry!.id] : [], askFirstCatalogEntryIds: [], access: "all_agents",
     });
+    if (scope === "replay") {
+      await setEnabled(true);
+      const [limit] = await db.insert(toolPolicies).values({ companyId, name: "Two distinct calls", policyType: "rate_limit",
+        selectors: { connectionId: connection.id }, config: { limit: 2, windowSeconds: 3600 } }).returning();
+      const invoke = (idempotencyKey: string, query = "first") => gateway.executeTool({ sessionToken: session.token,
+        tool: toolName, parameters: { query }, idempotencyKey });
+      const remaining = async () => (await db.select().from(toolRateLimitCounters)
+        .where(eq(toolRateLimitCounters.policyId, limit!.id))).map(row => row.remaining);
+      await expect(invoke("K")).rejects.toThrow(/no worker manager/i);
+      await expect(invoke("K")).resolves.toMatchObject({ status: "replayed" });
+      expect.soft(await remaining()).toEqual([1]);
+      await expect(invoke("K2", "second")).rejects.toThrow(/no worker manager/i);
+      expect(await remaining()).toEqual([0]);
+      await expect(invoke("K", "changed")).rejects.toMatchObject({ status: 409 });
+      await db.insert(toolPolicies).values({ companyId, name: "Revoke on replay", policyType: "block", priority: 0,
+        selectors: { connectionId: connection.id } });
+      await expect(invoke("K")).rejects.toMatchObject({ status: 403 });
+      return;
+    }
     await setEnabled(false);
     expect(await tools()).toHaveLength(0);
     await db.update(issues).set({ projectId: b!.id }).where(eq(issues.id, issue.id));
