@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { eq, sql } from "drizzle-orm";
 import { agents, documentAnnotationComments, documentAnnotationThreads, documents, heartbeatRuns, issueComments,
   issueDocuments, issues, issueThreadInteractions } from "@paperclipai/db";
 import { expect, it } from "vitest";
@@ -27,6 +28,22 @@ describeEmbeddedPostgres("provider input excerpts", () => {
     const register = (value: string) => createRunOutputSecretStore(db).registerAll(companyId, runId, [value]);
     return { ...scope, scope, agent: agent!, userId, register };
   }
+
+  it("fails wake setup without carrying local decryption diagnostics into the run failure", async () => {
+    const f = await task();
+    await f.register(randomUUID());
+    const wake = () => buildPaperclipWakePayload({ db: ctx.db, companyId: f.companyId, runId: f.runId,
+      contextSnapshot: { issueId: f.issueId, wakeReason: "issue_assigned" } });
+    expect(await wake()).not.toBeNull();
+    await ctx.db.update(heartbeatRuns).set({ contextSnapshot: sql`jsonb_set(${heartbeatRuns.contextSnapshot},
+      '{paperclipOutputSecretRedactions,0,material,tag}', to_jsonb(${Buffer.alloc(16).toString("base64")}::text))` })
+      .where(eq(heartbeatRuns.id, f.runId));
+    const result = await wake().then(() => "sent", (error: Error) => {
+      if (/fingerprint|original error/i.test(String(error.stack))) return "diagnostic";
+      return error.message === "provider_input_unmaskable" && !error.cause ? "safe refusal" : "other";
+    });
+    expect(result).toBe("safe refusal");
+  });
 
   it("refuses a registered field-shaped data key in stored wake metadata without blocking fixed fields", async () => {
     const f = await task();
