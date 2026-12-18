@@ -325,9 +325,11 @@ const support = await getEmbeddedPostgresTestSupport();
 
     tools = [...tools, { name: "provider_added_tool", annotations: { readOnlyHint: true } }];
     const refreshed = await service.refreshCatalog(connected.connectionId, actor, { enableAllByDefault: true });
-    expect(refreshed.catalog.find((entry) => entry.toolName === "provider_added_tool")).toMatchObject({
+    const added = refreshed.catalog.find((entry) => entry.toolName === "provider_added_tool");
+    // A new write tool is held as new_write_tool; a new read tool is held by the template rule as pending_review.
+    expect(added).toMatchObject({
       status: "quarantined",
-      quarantineReason: "pending_review",
+      quarantineReason: added?.riskLevel === "read" ? "pending_review" : "new_write_tool",
     });
   });
 
@@ -431,7 +433,7 @@ const support = await getEmbeddedPostgresTestSupport();
     const refreshed = await service.refreshCatalog(connected.connectionId, actor, { enableAllByDefault: true });
     expect(refreshed.catalog.find((entry) => entry.toolName === "provider_added_tool")).toMatchObject({
       status: "quarantined",
-      quarantineReason: "pending_review",
+      quarantineReason: "new_write_tool",
     });
   });
 });

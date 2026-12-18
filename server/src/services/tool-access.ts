@@ -40,6 +40,7 @@ import { createAgentGrantStore, reauthorizeAgentGrant } from "./tool-access/conn
 import { createPersonalConnectionIdentity } from "./tool-access/connections/personal-identity.js";
 import { createOAuthStateStore } from "./tool-access/oauth/state.js";
 import { createOAuthCatalogCompletion } from "./tool-access/oauth/catalog-completion.js";
+import { NEW_WRITE_TOOL_REASON } from "./tool-access/catalog/new-write-tool.fork.js";
 import { createOAuthAuthorizationStart } from "./tool-access/oauth/authorization-start.js";
 import { createDirectOAuthCallback } from "./tool-access/oauth/direct-callback.js";
 import { createCloudOAuthCallback } from "./tool-access/oauth/cloud-callback.js";
@@ -3560,8 +3561,8 @@ export function toolAccessService(
         connection.id,
         reviewedIds,
       );
-      const quarantinedRows = await db
-        .select({ id: toolCatalogEntries.id })
+      const quarantinedRows = (await db
+        .select({ id: toolCatalogEntries.id, quarantineReason: toolCatalogEntries.quarantineReason })
         .from(toolCatalogEntries)
         .where(
           and(
@@ -3569,7 +3570,9 @@ export function toolAccessService(
             eq(toolCatalogEntries.connectionId, connection.id),
             eq(toolCatalogEntries.status, "quarantined"),
           ),
-        );
+        ))
+        // A new write tool awaiting a person's review may be left out of a review of the others: it stays quarantined (listed, it is decided).
+        .filter((entry) => entry.quarantineReason !== NEW_WRITE_TOOL_REASON || reviewedIds.includes(entry.id));
       const reviewedIdSet = new Set(reviewedRows.filter((entry) => !isCatalogEntryRemovedByProvider(entry)).map((entry) => entry.id));
       if (
         quarantinedRows.length !== reviewedIdSet.size ||

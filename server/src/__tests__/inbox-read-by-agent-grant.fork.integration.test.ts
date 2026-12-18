@@ -226,13 +226,17 @@ describeEmbeddedPostgres("agents read every person's inbox, read only (fork)", (
     }
     const routesDir = path.resolve(import.meta.dirname, "../routes");
     const uses: Array<{ file: string; verb: string }> = [];
+    // The action is decided in one helper (agent-inbox-read.fork.ts, which registers no route): its callers are what a verb can be
+    // read from, so every call of the helper counts as a use of the action, and so does a literal use in a route file.
     for (const file of readdirSync(routesDir).filter((name) => name.endsWith(".ts"))) {
       const source = readFileSync(path.join(routesDir, file), "utf8");
-      let at = source.indexOf('"inbox:read"');
-      while (at !== -1) {
-        const registrations = [...source.slice(0, at).matchAll(/router\.(get|post|put|patch|delete)\(/g)];
-        uses.push({ file, verb: registrations.at(-1)?.[1] ?? "none" });
-        at = source.indexOf('"inbox:read"', at + 1);
+      for (const marker of ['"inbox:read"', "await authorizeAgentInboxRead("]) {
+        let at = source.indexOf(marker);
+        while (at !== -1) {
+          const registrations = [...source.slice(0, at).matchAll(/router\.(get|post|put|patch|delete)\(/g)];
+          if (registrations.length || file !== "agent-inbox-read.fork.ts") uses.push({ file, verb: registrations.at(-1)?.[1] ?? "none" });
+          at = source.indexOf(marker, at + 1);
+        }
       }
     }
     expect(uses.length).toBeGreaterThan(0);
