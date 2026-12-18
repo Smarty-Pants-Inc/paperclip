@@ -6,6 +6,7 @@ import { HttpError } from "../errors.js";
 import { safeChatWakeAuthorityReason } from "./chat-channels/inbound/wakeup-authorization-error.js";
 import { notifyChatInboundWakeNotices } from "./chat-inbound-wake-notice-notifications.js";
 import { notifyDeferredExecutionWork } from "./deferred-execution-notifications.js";
+import { publishLiveEvent } from "./live-events.js";
 
 export interface CommittedChatResponseAuthorizationInput {
   companyId: string;
@@ -271,7 +272,7 @@ export function deferredChatWakeDeclineForError(error: unknown): DeferredChatWak
 
 export async function recordDeferredChatWakeDecline(db: Db,
   scope: { companyId: string; issueId: string; requestId: string }, decline: DeferredChatWakeDecline) {
-  return db.transaction(async tx => {
+  const recorded = await db.transaction(async tx => {
     const [receipt] = await tx.select({ payload: agentWakeupRequests.payload, createdAt: agentWakeupRequests.createdAt })
       .from(agentWakeupRequests).where(and(
       eq(agentWakeupRequests.companyId, scope.companyId), eq(agentWakeupRequests.id, scope.requestId),
@@ -308,6 +309,12 @@ export async function recordDeferredChatWakeDecline(db: Db,
           and ${chatActions.kind} = 'inbound_wakeup')`));
     return { outcome: "settled" as const, reason, attempts, silent };
   });
+  // A settled message leaves the task's queued comments. Tell open task pages once the settlement has committed,
+  // with the event the queue already publishes when a queued message changes, so they stop showing it as held.
+  if (recorded?.outcome === "settled") {
+    publishLiveEvent({ companyId: scope.companyId, type: "issue.queued_comments.updated", payload: { issueId: scope.issueId } });
+  }
+  return recorded;
 }
 
 export async function clearDeferredChatWakeRetry(db: Db, scope: { companyId: string; requestId: string }) {

@@ -503,13 +503,19 @@ export function createInboundWakeups(db: Db, options: WakeupOptions) {
     if (await recoverGitHubSteeredWake(db, source)) return;
     let closed = false;
     if (sweep) {
-      const [task] = await db.select({ status: issues.status, assigneeAgentId: issues.assigneeAgentId }).from(issues)
+      const [task] = await db.select({ status: issues.status, assigneeAgentId: issues.assigneeAgentId,
+        cancelledAt: issues.cancelledAt }).from(issues)
         .where(and(eq(issues.companyId, scope.companyId), eq(issues.id, scope.issueId)));
       if (!task) return { settle: "task_missing" };
       if (task.assigneeAgentId !== scope.agentId) return { settle: "task_reassigned" };
       if (task.status === "backlog") return { retry: "task_backlog" };
       closed = task.status === "done" || task.status === "cancelled";
       if (closed && receipt.createdAt.getTime() < Date.now() - CLOSED_TASK_CHAT_WAKE_REOPEN_WINDOW_MS) return { settle: "task_closed" };
+      // A message saved before the person cancelled the task does not reopen it: the cancel came later. Outside the
+      // sweep nothing reopens, and the work-start authorization refuses a cancelled task. A done task still reopens
+      // for a message saved before the done.
+      if (task.status === "cancelled" && task.cancelledAt !== null
+        && receipt.createdAt.getTime() <= task.cancelledAt.getTime()) return { settle: "task_closed" };
     }
     const candidates: Awaited<ReturnType<typeof recentClosedTaskChatWakes>> = [];
     if (closed) {
