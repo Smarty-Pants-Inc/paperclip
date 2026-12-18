@@ -1,17 +1,20 @@
+import { randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { eq } from "drizzle-orm";
 import express from "express";
 import request from "supertest";
 import { expect, it } from "vitest";
-import { agents, agentWakeupRequests, companies, companyMemberships, heartbeatRuns, issueRecoveryActions, issues } from "@paperclipai/db";
+import { agents, agentWakeupRequests, companies, companyMemberships, heartbeatRuns, issueRecoveryActions, issueRelations, issues } from "@paperclipai/db";
 import { errorHandler } from "../middleware/index.js";
 import { attentionRoutes } from "../routes/attention.js";
 import { issueRoutes } from "../routes/issues.js";
 import { createLocalDiskStorageProvider } from "../storage/local-disk-provider.js";
 import { createStorageService } from "../storage/service.js";
 import { attentionService } from "../services/attention.js";
+import { heartbeatService } from "../services/heartbeat.js";
 import { issueService } from "../services/issues.js";
+import { requestTaskRetry } from "../services/task-retry.js";
 import { createAttentionServiceHarness, describeAttentionEmbeddedPostgres } from "./helpers/attention-service-harness.js";
 
 describeAttentionEmbeddedPostgres("a blocked task's own coverage", () => {
@@ -70,6 +73,68 @@ describeAttentionEmbeddedPostgres("a blocked task's own coverage", () => {
     expect(await coverage(companyId, parentId)).toMatchObject({
       state: "covered", reason: "active_child", coveredBlockerCount: 1, attentionBlockerCount: 0,
     });
+  });
+
+  async function blockOnDependency(companyId: string, issueId: string, ownerId: string) {
+    const dependencyId = await h.insertIssue({ companyId, identifier: "DEP-2", title: "Dependency",
+      status: "backlog", assigneeAgentId: ownerId });
+    await h.db.insert(issueRelations).values({ companyId, issueId: dependencyId, relatedIssueId: issueId, type: "blocks" });
+    await h.db.update(issues).set({ status: "blocked", blockedTransitionAt: new Date(),
+      unblockDescriptor: { owner: { agentId: ownerId }, action: "Finish the dependency" } }).where(eq(issues.id, issueId));
+    return dependencyId;
+  }
+
+  async function expectDependencyCard(companyId: string, issueId: string, dependencyId: string) {
+    expect.soft(await coverage(companyId, issueId)).toMatchObject({
+      state: "needs_attention", blockingTreeLive: false, terminalBlockerIssueId: dependencyId,
+    });
+    const blockers = (await cards(companyId)).filter(item => item.sourceKind === "blocker_attention");
+    expect.soft(blockers.map(item => item.subject.id)).toEqual([dependencyId]);
+  }
+
+  it("keeps the dependency card while Retry is saved but cannot dispatch past the dependency", async () => {
+    const { companyId, workerId, reviewerId } = await seedCompany();
+    await h.db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: "board-user",
+      status: "active", membershipRole: "admin" });
+    const issueId = await h.insertIssue({ companyId, identifier: "DEP-1", title: "Retry", status: "in_progress", assigneeAgentId: workerId });
+    const [run] = await h.db.insert(heartbeatRuns).values({ companyId, agentId: workerId, issueId, scopeKind: "issue",
+      status: "failed", errorCode: "adapter_failed", contextSnapshot: { issueId }, finishedAt: new Date() }).returning();
+    const dependencyId = await blockOnDependency(companyId, issueId, reviewerId);
+    await expectDependencyCard(companyId, issueId, dependencyId);
+
+    const receipt = await requestTaskRetry({ db: h.db, companyId, issueId, actorId: "board-user", actorSource: "session",
+      observedRunId: run!.id, idempotencyKey: randomUUID() });
+    expect(receipt.accepted).toBe(true);
+    await expectDependencyCard(companyId, issueId, dependencyId);
+    await heartbeatService(h.db).resumeTaskRetry(companyId, receipt.requestId!);
+    await expectDependencyCard(companyId, issueId, dependencyId);
+    const wakes = await h.db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, companyId));
+    expect(wakes.find(wake => wake.id === receipt.requestId)).toMatchObject({ status: "deferred_issue_execution",
+      runId: null, payload: { issueId, taskRetry: { sourceRunId: run!.id } } });
+    expect(wakes.find(wake => wake.reason === "issue_dependencies_blocked")).toMatchObject({
+      status: "skipped", runId: null, payload: { issueId, unresolvedBlockerIssueIds: [dependencyId] },
+    });
+  });
+
+  it("restores the dependency card when a successful run outlives a provider-limit hold", async () => {
+    const { companyId, workerId, reviewerId } = await seedCompany();
+    const issueId = await h.insertIssue({ companyId, identifier: "DEP-1", title: "Limited", status: "blocked", assigneeAgentId: workerId });
+    const base = { companyId, agentId: workerId, issueId, scopeKind: "issue" as const, contextSnapshot: { issueId } };
+    const [run] = await h.db.insert(heartbeatRuns).values({ ...base, status: "failed", errorCode: "native_provider_usage_limit",
+      createdAt: new Date(Date.now() - 60_000), finishedAt: new Date(Date.now() - 50_000) }).returning();
+    await h.db.insert(issueRecoveryActions).values({ companyId, sourceIssueId: issueId, ownerType: "board",
+      kind: "active_run_watchdog", cause: "native_provider_usage_limit", fingerprint: "limit",
+      nextAction: "Retry when capacity returns.", evidence: { runId: run!.id } });
+    const otherId = await h.insertIssue({ companyId, identifier: "DEP-3", title: "Other task", status: "done" });
+    await h.db.insert(heartbeatRuns).values({ ...base, issueId: otherId, contextSnapshot: { issueId: otherId }, status: "succeeded" });
+    expect((await coverage(companyId, issueId))?.state).toBe("covered");
+    expect(await cards(companyId)).toMatchObject([{ sourceKind: "recovery_action" }]);
+
+    // The recovery pass missed the run's live interval. The old hold is still open in storage.
+    await h.db.insert(heartbeatRuns).values({ ...base, status: "succeeded", finishedAt: new Date() });
+    const dependencyId = await blockOnDependency(companyId, issueId, reviewerId);
+    expect((await cards(companyId)).some(item => item.sourceKind === "recovery_action")).toBe(false);
+    await expectDependencyCard(companyId, issueId, dependencyId);
   });
 
   it.each(["active", "escalated", "none"])("routes an assigned channel task with a stranded hold: %s", async (status) => {
