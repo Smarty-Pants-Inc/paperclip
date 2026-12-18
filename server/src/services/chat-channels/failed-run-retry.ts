@@ -13,7 +13,7 @@ import { readTaskChatRetryIntent, taskChatRetryCanAwaitRecovery, taskChatRetryEx
 import { notifyChatActionWork, notifyChatPublicationWork } from "../chat-work-notifications.js";
 import { FAILED_RUN_RETRY_STALE_MS, dueChatAction } from "../chat-action-work.js";
 import { readChatAuthorizationRun } from "./authorization-run-read.js";
-import { selectTaskRetryInput, claimTaskRetryInput, settleTaskRetryInput, releaseUnadmittedTaskRetryInput, taskRetryInputSchema, type TaskRetryInput } from "./task-retry-input.js";
+import { invalidatedRetryDeliveryIds, selectTaskRetryInput, claimTaskRetryInput, settleTaskRetryInput, releaseUnadmittedTaskRetryInput, taskRetryInputSchema, type TaskRetryInput } from "./task-retry-input.js";
 import { queuedCommentIdsFromWakePayload } from "../issue-queued-comment-queue.js";
 import { taskRetryMutationAllowed } from "../task-retry.js";
 import { z } from "zod";
@@ -1202,17 +1202,8 @@ export function createChatFailedRunRetry(db: Db, options: ChatFailedRunRetryOpti
     const deliveriesById = new Map(deliveries.map(delivery => [delivery.id, delivery]));
     const commentsById = new Map(comments.map(comment => [comment.id, comment]));
     const receiptsById = new Map(receipts.map(receipt => [receipt.id, receipt]));
-    const lifecycleRows = await tx.select({
-      target: sql<string>`${chatDeliveries.normalizedEvent}->'message'->>'targetProviderEventId'`,
-      context: sql<Record<string, unknown>>`${chatDeliveries.normalizedEvent}->'runtimeContext'`,
-    }).from(chatDeliveries).where(and(eq(chatDeliveries.companyId, input.companyId),
-      eq(chatDeliveries.endpointId, first.endpointId),
-      or(isNull(chatDeliveries.conversationId), eq(chatDeliveries.conversationId, first.conversationId)),
-      ne(chatDeliveries.state, "filtered"), inArray(chatDeliveries.eventKind, ["message_updated", "message_deleted", "message_restored"]),
-      inArray(sql<string>`${chatDeliveries.normalizedEvent}->'message'->>'targetProviderEventId'`, deliveries.map(delivery => delivery.providerEventId))));
-    const lifecycleKey = (target: string, context: Record<string, unknown> | null) =>
-      JSON.stringify([target, Object.entries(context ?? {}).sort(([left], [right]) => left.localeCompare(right))]);
-    const invalidated = new Set(lifecycleRows.map(row => lifecycleKey(row.target, row.context)));
+    const invalidated = await invalidatedRetryDeliveryIds(tx, { companyId: input.companyId,
+      endpointId: first.endpointId, conversationId: first.conversationId, deliveries });
     const batch = reauthorization ? await authorizeGitHubTaskRetryBatch(tx, ordered, {
       nonblocking: true, terminal: input.publication === true, taskRetry: reauthorization,
       ...endpointContention,
@@ -1258,7 +1249,7 @@ export function createChatFailedRunRetry(db: Db, options: ChatFailedRunRetryOpti
           JSON.stringify(lifecycleRuntimeFence(destination.delivery))
       )
         throw failedChatRetryDenied();
-      if (invalidated.has(lifecycleKey(delivery.providerEventId, lifecycleRuntimeFence(delivery)))) throw failedChatRetryDenied();
+      if (invalidated.has(delivery.id)) throw failedChatRetryDenied();
       if (!receipt) throw failedChatRetryDenied();
       assertFailedRetryReceipt(
         createDurableChatWakeupRequest({
