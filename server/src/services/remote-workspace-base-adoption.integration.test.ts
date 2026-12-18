@@ -9,7 +9,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 import { and, eq, sql } from "drizzle-orm";
 import { agents, applyPendingMigrations, closeRegisteredClients, companies, createDb, environmentLeases, environments,
   executionWorkspaceRepositories, executionWorkspaces, executionWorkspaceSnapshots, heartbeatRuns, issues, projects, projectWorkspaces,
-  connectionGrants, toolApplications, toolConnectionInstalls, toolConnections, workspaceOperations } from "@paperclipai/db";
+  connectionGrants, issueRecoveryActions, toolApplications, toolConnectionInstalls, toolConnections, workspaceOperations } from "@paperclipai/db";
 import { secretService } from "./secrets.js";
 import { initializeRunIdentity } from "./run-identity.js";
 import type { AdapterExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
@@ -421,6 +421,91 @@ suite("a new task's workspace and its project workspace's base, with real Postgr
     process.stdout.write(`BASE_PENDING_SUCCESSOR ${JSON.stringify({ outcome, delivered })}\n`);
     expect({ outcome, delivered, kept: readRemoteWorkspaceAuthority(kept!.metadata)?.snapshotId, pending: kept!.metadata?.remoteWorkspaceBaseProvisionPending })
       .toEqual({ outcome: { prepared: false, code: "remote_workspace_base_grant_required" }, delivered: null, kept: adopted!.id, pending: adopted!.id });
+  }, 120_000);
+
+  /**
+   * An unfinished adoption that a recovery save moved past: a first run adopted the base (its adopted version S1 and the
+   * pending marker, as adoption writes them before the first restore); its provision then failed after changing a captured
+   * file, so the marker stayed, and saved-work recovery published S2 (clean, released, S1 superseded) and recorded the
+   * recovery's receipt on the run. The state is written as those steps write it; S2 names the same stored archive.
+   */
+  async function unfinishedAdoptionAfterRecoverySave() {
+    const repo = await repository();
+    const made = await base({ source: repo.source });
+    const first = randomUUID(), issueId = randomUUID(), firstLease = randomUUID();
+    await db.insert(issues).values({ id: issueId, companyId: ids.company, title: "next", status: "in_progress", assigneeAgentId: ids.agent });
+    await db.insert(heartbeatRuns).values({ id: first, companyId: ids.company, agentId: ids.agent, nativeIssueId: issueId, runtimeMode: "native", status: "running" });
+    const reserved = await reserveRemoteWorkspace({ db, storage, companyId: ids.company, issueId, runId: first, agentId: ids.agent,
+      environmentId: ids.environment, projectId: ids.project, projectWorkspaceId: ids.source, existingWorkspaceId: null, source: repo.source });
+    const authority = readRemoteWorkspaceAuthority(reserved.metadata)!;
+    const archive = { format: made.first.format, objectKey: made.first.objectKey, sha256: made.first.sha256, byteSize: made.first.byteSize,
+      key: made.first.key, manifestDigest: made.first.manifestDigest };
+    const [adoption] = await db.insert(workspaceOperations).values({ companyId: ids.company, executionWorkspaceId: reserved.id,
+      heartbeatRunId: first, issueId, phase: "remote_workspace_base_adoption", status: "succeeded", finishedAt: new Date(),
+      metadata: { epoch: authority.epoch, generation: 1, baseSnapshotId: made.first.id } }).returning();
+    const [s1] = await db.insert(executionWorkspaceSnapshots).values({ companyId: ids.company, executionWorkspaceId: reserved.id,
+      sourceOperationId: adoption!.id, sourceRunId: first, parentSnapshotId: null, generation: 1, epoch: authority.epoch, status: "superseded",
+      ...archive, deleteAfter: null,
+      metadata: { adoptedFrom: made.first.id, sealedAs: { workspaceId: made.workspaceId, id: made.first.id, generation: made.first.generation } } }).returning();
+    const [action] = await db.insert(issueRecoveryActions).values({ companyId: ids.company, sourceIssueId: issueId, kind: "active_run_watchdog",
+      cause: "native_continuation_requires_reconciliation", fingerprint: `native-workspace:${first}`, status: "resolved", outcome: "restored",
+      ownerType: "system", nextAction: "Recovered", resolvedAt: new Date(),
+      evidence: { runId: first, workspaceRecovery: { schema: "paperclip.workspace-recovery.v1", runId: first, status: "recovered",
+        stage: "saving_receipts", attempt: 1, requestIds: [] } } }).returning();
+    const [recovery] = await db.insert(workspaceOperations).values({ companyId: ids.company, executionWorkspaceId: reserved.id,
+      heartbeatRunId: first, issueId, phase: "workspace_recovery", status: "succeeded", finishedAt: new Date(), metadata: {} }).returning();
+    const [s2] = await db.insert(executionWorkspaceSnapshots).values({ companyId: ids.company, executionWorkspaceId: reserved.id,
+      sourceOperationId: recovery!.id, sourceRunId: first, parentSnapshotId: s1!.id, generation: 2, epoch: authority.epoch, status: "committed",
+      ...archive, deleteAfter: null,
+      // The saved archive is the stored base object, sealed under the base's identity, as the adopted version names it.
+      metadata: { sealedAs: { workspaceId: made.workspaceId, id: made.first.id, generation: made.first.generation } } }).returning();
+    await db.update(workspaceOperations).set({ metadata: { recoveryActionId: action!.id, snapshotId: s2!.id, storage: "remote_workspace",
+      leaseId: firstLease, providerLeaseId: `allocation-${firstLease}`, epoch: authority.epoch, sha256: s2!.sha256, generation: 2 } })
+      .where(eq(workspaceOperations.id, recovery!.id));
+    const remoteCwd = path.join(root, "first", ".paperclip-workspaces", `${reserved.id}-${authority.epoch}`);
+    await db.update(executionWorkspaces).set({ metadata: { ...reserved.metadata, config: { provisionCommand: PROVISION },
+      remoteWorkspace: { ...authority, snapshotId: s2!.id, writerRunId: null, dirty: false, location: null },
+      remoteWorkspaceBaseProvisionPending: s1!.id } }).where(eq(executionWorkspaces.id, reserved.id));
+    await db.update(heartbeatRuns).set({ status: "failed", finishedAt: new Date(), errorCode: "remote_workspace_provision_failed",
+      runnerProfileJson: { remoteWorkspace: { schema: "paperclip.remote-workspace-run.v1", workspaceId: reserved.id, leaseId: firstLease,
+        providerLeaseId: `allocation-${firstLease}`, remoteCwd, epoch: authority.epoch, state: "saved", snapshotId: s2!.id } } })
+      .where(eq(heartbeatRuns.id, first));
+    return { repo, first, issueId, workspaceId: reserved.id, s1: s1!.id, s2: s2!.id };
+  }
+
+  /** Another run of the task, with no grant of its own, prepared the way the run orchestrator prepares it. */
+  async function anotherRun(state: Awaited<ReturnType<typeof unfinishedAdoptionAfterRecoverySave>>, name: string,
+    workspace: { existingWorkspaceId: string | null; recoverySourceRunIds?: string[] }) {
+    const run = randomUUID(), leaseId = randomUUID();
+    await db.insert(heartbeatRuns).values({ id: run, companyId: ids.company, agentId: ids.agent, nativeIssueId: state.issueId, runtimeMode: "native", status: "running" });
+    await db.insert(environmentLeases).values({ id: leaseId, companyId: ids.company, environmentId: ids.environment, heartbeatRunId: run,
+      issueId: state.issueId, provider: "daytona", providerLeaseId: `allocation-${leaseId}`, status: "active" });
+    const taken = await reserveRemoteWorkspace({ db, storage, companyId: ids.company, issueId: state.issueId, runId: run, agentId: ids.agent,
+      environmentId: ids.environment, projectId: ids.project, projectWorkspaceId: ids.source, source: state.repo.source, ...workspace });
+    const [lease] = await db.select().from(environmentLeases).where(eq(environmentLeases.id, leaseId));
+    const sandbox = await target(name, leaseId);
+    const outcome = await prepareRemoteWorkspace({ db, storage, workspace: taken, runId: run, lease: lease as EnvironmentLease, target: sandbox,
+      provisionCommand: PROVISION }).then(prepared => ({ prepared: true as const, root: prepared.remoteRoot }),
+      (error: { details?: { code?: string }; message?: string }) => ({ prepared: false as const, code: error.details?.code ?? error.message ?? null }));
+    const files = (await exec("find", [sandbox.remoteCwd, "-name", "README.md"]).catch(() => ({ stdout: "" }))).stdout.trim().split("\n").filter(Boolean);
+    const delivered = (await Promise.all(files.map(file => fs.readFile(file, "utf8").catch(() => "")))).filter(text => text.includes("private source"));
+    return { outcome: outcome.prepared ? { prepared: true } : outcome, delivered: delivered.length };
+  }
+
+  it("RED: after a failed provision and a recovery save, another run without its own grant is denied the unfinished adoption", async () => {
+    const state = await unfinishedAdoptionAfterRecoverySave();
+    const observed = await anotherRun(state, "successor", { existingWorkspaceId: state.workspaceId });
+    const [kept] = await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, state.workspaceId));
+    process.stdout.write(`BASE_AFTER_RECOVERY_SAVE ${JSON.stringify(observed)}\n`);
+    expect({ ...observed, kept: readRemoteWorkspaceAuthority(kept!.metadata)?.snapshotId, pending: kept!.metadata?.remoteWorkspaceBaseProvisionPending })
+      .toEqual({ outcome: { prepared: false, code: "remote_workspace_base_grant_required" }, delivered: 0, kept: state.s2, pending: state.s1 });
+  }, 120_000);
+
+  it("RED: a fresh workspace's recovered copy of an unfinished adoption is denied to a run without its own grant", async () => {
+    const state = await unfinishedAdoptionAfterRecoverySave();
+    const observed = await anotherRun(state, "fresh", { existingWorkspaceId: null, recoverySourceRunIds: [state.first] });
+    process.stdout.write(`BASE_RECOVERY_COPY ${JSON.stringify(observed)}\n`);
+    expect(observed).toEqual({ outcome: { prepared: false, code: "remote_workspace_base_grant_required" }, delivered: 0 });
   }, 120_000);
 
   it("RED: a run that may no longer read the base's private repository is not given its checked-out tree", async () => {
