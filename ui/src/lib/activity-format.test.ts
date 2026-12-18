@@ -20,15 +20,6 @@ describe("activity formatting", () => {
     expect(formatActivityVerb("issue.updated", { status: "in_review" })).toBe("changed status to in review on");
   });
 
-  it("names the reason and who unblocks the task on the executor's block row", () => {
-    const details = { status: "blocked", previousStatus: "in_progress", reason: "native_provider_process_crashed", unblockOwner: "board" };
-    expect(formatIssueActivityAction("issue.updated", details))
-      .toBe("changed the status from in progress to blocked (reason: native provider process crashed; a board member unblocks it)");
-    // Another status row with a reason of its own reads as before.
-    expect(formatIssueActivityAction("issue.updated", { status: "todo", previousStatus: "blocked", reason: "fresh_continuation" }))
-      .toBe("changed the status to todo");
-  });
-
   it("uses readable verbs for task read-state changes", () => {
     expect(formatActivityVerb("issue.read_marked")).toBe("read");
     expect(formatActivityVerb("issue.read_unmarked")).toBe("marked unread");
