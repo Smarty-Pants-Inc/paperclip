@@ -13271,17 +13271,22 @@ export function createToolGatewayService(
       // Monitoring has no copy of the private task arguments. Only the browser work bound to this exact
       // invocation and grant can supply its stored identity. A later status call can adopt the monitor.
       const [invocation] = await db.select({ runId: toolInvocations.runId, gatewayId: toolInvocations.gatewayId,
-        toolName: toolInvocations.toolName, argumentsHash: toolInvocations.argumentsHash }).from(toolInvocations)
+        monitorRunId: browserUseRuns.heartbeatRunId, toolName: toolInvocations.toolName,
+        argumentsHash: toolInvocations.argumentsHash }).from(toolInvocations)
         .innerJoin(browserUseRuns, eq(browserUseRuns.invocationId, toolInvocations.id))
         .innerJoin(browserUseSessions, eq(browserUseSessions.id, browserUseRuns.sessionId))
         .where(and(eq(toolInvocations.companyId, binding.companyId), eq(toolInvocations.id, binding.invocationId),
           eq(toolInvocations.issueId, binding.issueId), eq(toolInvocations.agentId, binding.agentId),
           eq(toolInvocations.connectionId, binding.connectionId), eq(browserUseRuns.companyId, binding.companyId),
-          eq(browserUseRuns.heartbeatRunId, binding.runId), eq(browserUseSessions.companyId, binding.companyId),
+          // The one-time adoption may have committed since reconcile sampled the original parent.
+          or(eq(browserUseRuns.heartbeatRunId, binding.runId), and(eq(toolInvocations.runId, binding.runId),
+            eq(toolInvocations.approvalState, "approved"), isNull(browserUseRuns.detachedUntil))),
+          eq(browserUseSessions.companyId, binding.companyId),
           eq(browserUseSessions.issueId, binding.issueId), eq(browserUseSessions.agentId, binding.agentId),
           eq(browserUseSessions.connectionId, binding.connectionId), eq(browserUseSessions.grantId, binding.grantId)));
       if (!connection || !invocation?.runId || !connection.enabled || connection.status !== "active") return false;
-      const session: ToolGatewaySession = { ...binding, id: randomUUID(), token: "", projectId: null, createdAt: new Date(), expiresAt: new Date(Date.now() + 60000) };
+      const session: ToolGatewaySession = { ...binding, runId: invocation.monitorRunId, id: randomUUID(), token: "",
+        projectId: null, createdAt: new Date(), expiresAt: new Date(Date.now() + 60000) };
       try {
         const grant = await resolveConnectionGrant(session, connection, false);
         if (grant.id !== binding.grantId) return false;

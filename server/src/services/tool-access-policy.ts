@@ -2640,6 +2640,13 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
   ): Promise<ToolAccessDecision> {
     const consumedRateAdmissions: ConsumedRateAdmission[] = [];
     const result = await decideInternal(input, options, consumedRateAdmissions);
+    if (options.dispatchedInvocationId && !input.consumeRateLimit && input.runContext?.gatewayId
+      && (result.allowed || result.decision === "require_approval")) {
+      // The frozen Runner assignment can restrict a dispatch, but cannot keep a revoked connector alive.
+      // Require the current agent-side authority too, retaining the actual gateway for receipt identity.
+      const live = await decideInternal(input, options, [], true);
+      if (!live.allowed) return live;
+    }
     return consumedRateAdmissions.length ? { ...result,
       policyExplanation: { ...result.policyExplanation, consumedRateAdmissions },
     } : result;
@@ -2649,12 +2656,14 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
     input: ToolAccessDecisionInput,
     options: ToolAccessDecisionOptions,
     consumedRateAdmissions: ConsumedRateAdmission[],
+    liveAuthority = false,
   ): Promise<ToolAccessDecision> {
     const cache = input.consumeRateLimit === true || options.admittedInvocationId || options.dispatchedInvocationId ? undefined : options.cache;
     const cacheState = getDecisionCacheState(cache);
     const loaded = await loadContext(input, cache, cacheState);
     if (!loaded.ok) return loaded.decision;
-    const { ctx, redaction } = loaded;
+    const { redaction } = loaded;
+    const ctx = liveAuthority ? { ...loaded.ctx, gatewayId: null } : loaded.ctx;
     const dispatched = !input.consumeRateLimit ? options.dispatchedInvocationId : undefined;
     const receiptId = options.admittedInvocationId ?? dispatched;
     const replayKey = options.recheckDispatchedRequest && input.request.sideEffecting
@@ -2662,7 +2671,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
     // Both views of a legacy action share the invocation recorded under its public name, without connector IDs.
     const nameScope = options.legacyNameDecision ? { ...ctx, applicationId: null, connectionId: null, catalogEntryId: null } : null;
     const admittedRates = receiptId
-      ? await admittedRateLimitAdmissions(nameScope ?? ctx, { id: receiptId }, input.consumeRateLimit ? undefined : options.admittedPreviewHash, !!dispatched)
+      ? await admittedRateLimitAdmissions(nameScope ?? loaded.ctx, { id: receiptId }, input.consumeRateLimit ? undefined : options.admittedPreviewHash, !!dispatched)
       : replayKey ? await admittedRateLimitAdmissions(ctx, { key: replayKey }, undefined, true) : [];
     if (options.admittedInvocationId && input.consumeRateLimit === true && admittedRates === null) {
       return decision("deny", "deny_policy_block", "Tool invocation no longer matches this admission.", [], []);

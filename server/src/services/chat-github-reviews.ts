@@ -53,6 +53,7 @@ import {
 } from "@paperclipai/db";
 import {
   githubCommitSchema,
+  isUuidLike,
   resolveGitHubReviewCheckName,
   type GitHubAutomaticEventContext,
   type GitHubReviewEventContext,
@@ -1557,6 +1558,18 @@ export function githubChatReviewService(
         tool.upstreamToolName === toolName,
     );
     if (!tool) throw forbidden("The bot tool is no longer available");
+    // The outbox keeps the invocation ID, not the Runner's gateway session. Restore the original
+    // gateway only from the matching invocation, never from the publication parameters.
+    const invocationId = action.payload.invocationId;
+    const [invocation] = typeof invocationId === "string" && isUuidLike(invocationId)
+      ? await db.select({ id: toolInvocations.id, gatewayId: toolInvocations.gatewayId,
+          status: toolInvocations.status, approvalState: toolInvocations.approvalState })
+        .from(toolInvocations).where(and(
+          eq(toolInvocations.id, invocationId), eq(toolInvocations.companyId, source.endpoint.companyId),
+          eq(toolInvocations.runId, source.run.id), eq(toolInvocations.issueId, source.issue.id),
+          eq(toolInvocations.agentId, source.agent.id), eq(toolInvocations.connectionId, source.endpoint.connectionId),
+          eq(toolInvocations.toolName, tool.name),
+        )) : [];
     const decision = await toolAccessPolicyService(db).decide({
       companyId: source.endpoint.companyId,
       actor: {
@@ -1565,7 +1578,7 @@ export function githubChatReviewService(
         agentId: source.agent.id,
       },
       // The policy reads admission from the run and restrictions from the current task.
-      runContext: { heartbeatRunId: source.run.id, issueId: source.issue.id },
+      runContext: { heartbeatRunId: source.run.id, issueId: source.issue.id, gatewayId: invocation?.gatewayId },
       request: {
         toolName: tool.name,
         applicationId: tool.applicationId,
@@ -1579,25 +1592,9 @@ export function githubChatReviewService(
         sideEffecting: true,
       },
       consumeRateLimit: false,
-    }, { dispatchedInvocationId: typeof action.payload.invocationId === "string" ? action.payload.invocationId : undefined });
+    }, { dispatchedInvocationId: invocation?.id });
     if (decision.allowed) return;
-    if (
-      decision.decision === "require_approval" &&
-      typeof action.payload.invocationId === "string"
-    ) {
-      const [invocation] = await db
-        .select()
-        .from(toolInvocations)
-        .where(
-          and(
-            eq(toolInvocations.id, action.payload.invocationId),
-            eq(toolInvocations.companyId, source.endpoint.companyId),
-            eq(toolInvocations.runId, source.run.id),
-            eq(toolInvocations.agentId, source.agent.id),
-            eq(toolInvocations.connectionId, source.endpoint.connectionId),
-            eq(toolInvocations.toolName, tool.name),
-          ),
-        );
+    if (decision.decision === "require_approval") {
       if (
         invocation?.approvalState === "approved" &&
         ["executing", "completed", "succeeded", "failed", "timed_out"].includes(invocation.status)
