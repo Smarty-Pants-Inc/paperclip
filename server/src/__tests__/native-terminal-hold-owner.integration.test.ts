@@ -1,6 +1,4 @@
 import { randomUUID } from "node:crypto";
-import express from "express";
-import request from "supertest";
 import { and, eq, inArray, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import {
@@ -19,8 +17,7 @@ import {
   nativeRunResults,
 } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
-import { errorHandler } from "../middleware/index.js";
-import { attentionRoutes } from "../routes/attention.js";
+import { inboxItemsAbout as readInboxItemsAbout } from "./helpers/attention-inbox.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import { NATIVE_COMPLETION_CONTRACT_SCHEMA } from "../services/native-runtime/completion-contracts.js";
 import { executionControlSchedule } from "../services/execution-control-work.js";
@@ -91,30 +88,8 @@ suite("a native run's terminal hold while the system can still recover it", () =
     return { issueId, runId, hold: holds[0]! };
   }
 
-  function boardApp(companyId: string) {
-    const app = express();
-    app.use(express.json());
-    app.use((req, _res, next) => {
-      (req as any).actor = { type: "board", source: "session", userId: PERSON, companyIds: [companyId], isInstanceAdmin: false };
-      next();
-    });
-    app.use("/api", attentionRoutes(db));
-    app.use(errorHandler);
-    return app;
-  }
-
   /** Every Inbox item, in both views, that is about the task, whatever kind of card carries it. */
-  async function inboxItemsAbout(companyId: string, issueId: string) {
-    const found: Array<{ view: string; kind: string; id: string }> = [];
-    for (const view of ["mine", "company"]) {
-      const res = await request(boardApp(companyId)).get(`/api/companies/${companyId}/attention?view=${view}&all=true`);
-      expect(res.status).toBe(200);
-      for (const item of res.body.items as Array<Record<string, unknown>>) {
-        if (JSON.stringify(item).includes(issueId)) found.push({ view, kind: String(item.sourceKind), id: String(item.id) });
-      }
-    }
-    return found;
-  }
+  const inboxItemsAbout = (companyId: string, issueId: string) => readInboxItemsAbout(db, { companyId, issueId, userId: PERSON });
 
   it("puts nothing about the task in the person's Inbox while the system can still recover it", async () => {
     const { companyId, workerId } = await company();

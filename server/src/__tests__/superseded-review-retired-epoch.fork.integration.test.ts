@@ -1,0 +1,186 @@
+import { randomUUID } from "node:crypto";
+import { and, eq, sql } from "drizzle-orm";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import {
+  agentWakeupRequests, agents, authUsers, companies, companyMemberships, createDb, heartbeatRunEvents, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS,
+  environmentLeases, environments, executionWorkspaces, executionWorkspaceSnapshots, heartbeatRuns, issueRecoveryActions, issues,
+  nativeRunFinalizations, workspaceOperations,
+} from "@paperclipai/db";
+import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
+import { inboxItemsAbout } from "./helpers/attention-inbox.js";
+import { environmentRuntimeService } from "../services/environment-runtime.js";
+import { createSystemRecovery } from "../services/system-recovery-state.js";
+import { recoverRetainedWorkspace } from "../services/workspace-recovery.js";
+import { heartbeatService } from "../services/heartbeat.js";
+import { closeProcessRunAdmission, resetProcessRunAdmissionForTests } from "../services/heartbeat/run-admission.js";
+
+// A GitHub review the SERVER superseded while its workspace was only prepared (it saved nothing), whose prepared epoch the
+// workspace already set aside. Verifying that source can only fail (source_unavailable), and the last-save fallback cannot
+// take an epoch the workspace has left, so the workspace hold went to the board at once. It has nothing to recover: the
+// recovery entry settles it by the system before any attempt, lifts a block it owns, and lets a replacement review that waits
+// on the hold run. A review a person stopped, or one that saved its workspace, keeps today's recovery.
+// Real PostgreSQL; the production recovery entry, the wake passes and the Inbox read.
+const support = await getEmbeddedPostgresTestSupport();
+const PERSON = "superseded-review-person";
+
+describe.skipIf(!support.supported)("a server-superseded review's workspace hold whose prepared epoch was set aside", () => {
+  let database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
+  let db: ReturnType<typeof createDb>;
+  beforeAll(async () => {
+    database = await startEmbeddedPostgresTestDatabase("superseded-review-retired-epoch-");
+    db = createDb(database.connectionString);
+  }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
+  afterAll(async () => {
+    await db?.$client.end({ timeout: 5 });
+    await database?.cleanup();
+  });
+
+  async function seed(source: "superseded_review" | "failed" = "superseded_review",
+    options: { retired?: boolean; stoppedBy?: "person"; turnStarted?: boolean; savedByRun?: boolean } = {}) {
+    const companyId = randomUUID(), agentId = randomUUID(), issueId = randomUUID(), runId = randomUUID(), earlierRunId = randomUUID();
+    const workspaceId = randomUUID(), leaseId = randomUUID(), snapshotId = randomUUID(), actionId = randomUUID();
+    const providerLeaseId = `bx_${runId.slice(0, 8)}`;
+    const remoteCwd = `/home/user/paperclip-workspace/.paperclip-workspaces/${workspaceId}-3-${leaseId}`;
+    const finishedAt = new Date(Date.now() - 2 * 3_600_000);
+    await db.insert(authUsers).values({ id: PERSON, name: "Person", email: "person@superseded-review.example.invalid",
+      createdAt: new Date(), updatedAt: new Date() }).onConflictDoNothing();
+    await db.insert(companies).values({ id: companyId, name: "Dead owner", issuePrefix: `D${companyId.replaceAll("-", "").slice(0, 7)}`,
+      defaultResponsibleUserId: "responsible-user", defaultDecisionOwnerUserId: PERSON });
+    await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: PERSON, status: "active", membershipRole: "owner" });
+    await db.insert(agents).values({ id: agentId, companyId, name: "Reviewer", adapterType: "paperclip_runner", status: "idle",
+      runtimeConfig: { heartbeat: { maxConcurrentRuns: 1 } } });
+    await db.insert(issues).values({ id: issueId, companyId, title: "Review the change", status: "blocked", assigneeAgentId: agentId,
+      blockedTransitionAt: finishedAt });
+    const [environment] = await db.insert(environments).values({ name: `env-${runId}`, driver: "sandbox" }).returning();
+    // The last committed save, written by an earlier run.
+    await db.insert(heartbeatRuns).values({ id: earlierRunId, companyId, agentId, issueId, nativeIssueId: issueId, status: "succeeded",
+      runtimeMode: "native", contextSnapshot: { issueId }, createdAt: new Date(finishedAt.getTime() - 3_600_000),
+      finishedAt: new Date(finishedAt.getTime() - 3_000_000) });
+    await db.insert(executionWorkspaces).values({ id: workspaceId, companyId, sourceIssueId: issueId, mode: "isolated_workspace",
+      strategyType: "git_worktree", name: "Task workspace", providerType: "cloud_sandbox",
+      metadata: options.retired
+        // The run's prepared epoch 3 was set aside (its files kept under the abandoned-epoch receipt) and the workspace moved on to epoch 4.
+        ? { remoteWorkspace: { schema: "paperclip.remote-workspace.v1", epoch: 4, dirty: false, source: { kind: "empty" },
+            location: { leaseId, providerLeaseId, remoteCwd, environmentId: environment!.id }, snapshotId, writerRunId: null },
+          remoteWorkspaceAbandonedEpochs: [{ schema: "paperclip.remote-workspace-abandoned-epoch.v1", epoch: 3, runId, snapshotId,
+            location: { leaseId, providerLeaseId, remoteCwd, environmentId: environment!.id }, abandonedAt: finishedAt.toISOString(),
+            retainUntil: new Date(Date.now() + 7 * 86_400_000).toISOString() }] }
+        : { remoteWorkspace: { schema: "paperclip.remote-workspace.v1", epoch: 3, dirty: true, source: { kind: "empty" },
+          location: { leaseId, providerLeaseId, remoteCwd, environmentId: environment!.id }, snapshotId, writerRunId: runId } } });
+    const [save] = await db.insert(workspaceOperations).values({ companyId, executionWorkspaceId: workspaceId,
+      heartbeatRunId: earlierRunId, issueId, phase: "remote_workspace_snapshot", status: "succeeded",
+      metadata: { boundary: "final", epoch: 2, snapshotId } }).returning();
+    await db.insert(executionWorkspaceSnapshots).values({ id: snapshotId, companyId, executionWorkspaceId: workspaceId,
+      sourceOperationId: save!.id, sourceRunId: earlierRunId, generation: 2, epoch: 2, status: "committed",
+      objectKey: `${companyId}/workspace-snapshots/${workspaceId}/${snapshotId}/archive`, sha256: "a".repeat(64), byteSize: 4096,
+      key: { kind: "fixture" }, manifestDigest: "d".repeat(64) });
+    // The source run: native, stopped, its remote workspace still `prepared`. No finalization owner holds it.
+    const sourceStatus = source === "superseded_review" ? { status: "cancelled" as const, errorCode: "github_review_superseded" }
+      : { status: "failed" as const, errorCode: "native_provider_overloaded" };
+    await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, issueId, nativeIssueId: issueId, ...sourceStatus,
+      runtimeMode: "native", contextSnapshot: { issueId },
+      createdAt: new Date(finishedAt.getTime() - 600_000), startedAt: new Date(finishedAt.getTime() - 590_000), finishedAt,
+      // The retention that opened the hold pinned the run's files (recordRequiredWorkspaceRestoreFailure). The server's
+      // supersession is an expected control-plane cancellation by the system; a person's Stop names the person.
+      resultJson: { ...(source === "superseded_review" ? { cancellation: { source: options.stoppedBy ? "operator" : "control_plane", expected: true,
+          initiator: options.stoppedBy ? { type: "user", id: "responsible-user" } : { type: "system" },
+          reason: "A newer review replaced this one", recordedAt: finishedAt.toISOString() },
+          ...(options.stoppedBy ? { cancelledByActorType: "user", cancelledByUserId: "responsible-user" } : {}) } : {}),
+        workspaceRestoreFailure: "restore_failed",
+        workspaceRestoreRecovery: { schema: "paperclip.workspace-restore-recovery.v1", leaseIds: [leaseId] } },
+      runnerProfileJson: { mode: "native", remoteWorkspace: { schema: "paperclip.remote-workspace-run.v1", workspaceId, leaseId,
+        providerLeaseId, remoteCwd, epoch: 3, state: "prepared", snapshotId } } });
+    await db.insert(nativeRunFinalizations).values({ companyId, issueId, runId, phase: "terminal_failure" });
+    // A review that saved its workspace left 'prepared': its own save is recorded.
+    if (options.savedByRun) await db.insert(workspaceOperations).values({ companyId, executionWorkspaceId: workspaceId,
+      heartbeatRunId: runId, issueId, phase: "remote_workspace_snapshot", status: "succeeded", metadata: { boundary: "initial", epoch: 3 } });
+    // A review that started its turn (a turn is not a save).
+    if (options.turnStarted) await db.insert(heartbeatRunEvents).values({ companyId, runId, agentId, seq: 1, eventType: "turn.started",
+      sourceEventId: `${runId}:1`, payload: { prpEvent: { turnId: "turn-1" } } });
+    // The source sandbox is destroyed, with its provider receipt.
+    await db.insert(environmentLeases).values({ id: leaseId, companyId, issueId, heartbeatRunId: runId, executionWorkspaceId: workspaceId,
+      environmentId: environment!.id, provider: "sandbox-test", providerLeaseId, status: "expired", leasePolicy: "reuse_by_environment",
+      releasedAt: finishedAt, cleanupStatus: "success",
+      metadata: { remoteCwd, pendingCleanupInFlight: false, remoteExecutionTermination: { schema: "paperclip.remote-termination.v1",
+        companyId, runId, leaseId, provider: "sandbox-test", providerLeaseId, state: "destroyed", confirmedAt: finishedAt.toISOString() } } });
+    // The retained-file hold: its source can never be verified, and saved-work recovery is exhausted.
+    const system = options.retired ? createSystemRecovery(runId)
+      : { ...createSystemRecovery(runId), phase: "verify_execution", state: "exhausted", attempts: 6, retriesUsed: 5,
+        failure: { code: "source_unavailable", retryClass: "service_required", evidenceFingerprint: "f".repeat(64) } };
+    await db.insert(issueRecoveryActions).values({ id: actionId, companyId, sourceIssueId: issueId, kind: "active_run_watchdog",
+      cause: "native_continuation_requires_reconciliation", fingerprint: `native-workspace:${runId}`, status: "resolved", outcome: "blocked",
+      ownerType: "system", nextAction: "Recovering saved work…", resolvedAt: finishedAt, createdAt: finishedAt,
+      evidence: { runId, originalFailureCode: sourceStatus.errorCode, workspaceRestoreFailure: "restore_failed",
+        workspaceRestoreRecovery: { schema: "paperclip.workspace-restore-recovery.v1", leaseIds: [leaseId] },
+        automaticRecovery: { policy: "preserve_without_replay_v1", runId, replay: "blocked", actionOutcome: "unknown",
+          recordedAt: finishedAt.toISOString() },
+        systemRecovery: system,
+        workspaceRecovery: { schema: "paperclip.workspace-recovery.v1", runId, status: "blocked", stage: "verifying_source",
+          attempt: 6, attemptLimit: 6, retryable: false, requestIds: [] } } });
+    return { companyId, issueId, runId, actionId };
+  }
+
+
+  const recover = (f: Awaited<ReturnType<typeof seed>>) => recoverRetainedWorkspace({ db,
+    environmentRuntime: environmentRuntimeService(db, { drivers: [] }), companyId: f.companyId, issueId: f.issueId, runId: f.runId, actionId: f.actionId });
+
+  // The runs that start by themselves after the settle: the wake passes and the assigned-work sweep, as the scheduler runs them.
+  const runsAfter = async (f: Awaited<ReturnType<typeof seed>>) => {
+    closeProcessRunAdmission();
+    try {
+      const heartbeat = heartbeatService(db);
+      for (let i = 0; i < 2; i++) {
+        await heartbeat.resumeDeferredExecutionReceipts({});
+        await heartbeat.reconcileStrandedAssignedIssues({ companyId: f.companyId });
+      }
+    } finally { resetProcessRunAdmissionForTests(); }
+    return db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, f.companyId), eq(heartbeatRuns.status, "queued"),
+      sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${f.issueId}`));
+  };
+
+  const boardFacing = async (f: Awaited<ReturnType<typeof seed>>) => {
+    const [hold] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, f.actionId));
+    const [task] = await db.select().from(issues).where(eq(issues.id, f.issueId));
+    return { holdOwner: hold!.ownerType, taskStatus: task!.status, route: (task!.unblockDescriptor as { owner?: string } | null)?.owner ?? null };
+  };
+  const inbox = (f: Awaited<ReturnType<typeof seed>>) => inboxItemsAbout(db, { companyId: f.companyId, issueId: f.issueId, userId: PERSON });
+
+  it("settles by the system before any attempt: no board hold or block, nothing in the Inbox, nothing runs by itself", async () => {
+    const f = await seed("superseded_review", { retired: true });
+    await recover(f);
+    const [hold] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, f.actionId));
+    expect({ status: hold!.status, outcome: hold!.outcome, note: hold!.resolutionNote, delivery: hold!.evidence.continuationDelivery,
+      attempts: (hold!.evidence.systemRecovery as { attempts?: number }).attempts })
+      .toEqual({ status: "resolved", outcome: "cancelled", note: "superseded_review_nothing_to_recover", delivery: "not_requested", attempts: 0 });
+    expect(await boardFacing(f)).toEqual({ holdOwner: "system", taskStatus: "todo", route: null });
+    expect(await inbox(f), "nothing in the person's Inbox").toEqual([]);
+    expect(await runsAfter(f), "nothing runs by itself").toEqual([]);
+  }, 60_000);
+
+  it("a replacement review that waits on the hold runs, and it is not a continuation of the stopped review", async () => {
+    const f = await seed("superseded_review", { retired: true });
+    const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId));
+    await db.insert(agentWakeupRequests).values({ companyId: f.companyId, agentId: run!.agentId, source: "assignment",
+      triggerDetail: "system", reason: "issue_execution_deferred", status: "deferred_issue_execution", requestedByActorType: "system",
+      payload: { issueId: f.issueId, executionWait: { reason: "execution_recovery", recoveryActionId: f.actionId },
+        _paperclipWakeContext: { issueId: f.issueId, wakeReason: "issue_assigned" } } });
+    await recover(f);
+    expect(await boardFacing(f)).toEqual({ holdOwner: "system", taskStatus: "todo", route: null });
+    expect(await inbox(f), "nothing in the person's Inbox").toEqual([]);
+    const queued = await runsAfter(f);
+    expect(queued.map(row => row.contextSnapshot?.wakeReason), "only the replacement runs").toEqual(["issue_assigned"]);
+    expect({ retryOf: queued[0]!.retryOfRunId ?? null, carriesOld: JSON.stringify(queued[0]!.contextSnapshot).includes(f.runId) })
+      .toEqual({ retryOf: null, carriesOld: false });
+  }, 60_000);
+
+  it.each([
+    ["a review a person stopped", { stoppedBy: "person" as const }],
+    ["a superseded review that saved its workspace", { savedByRun: true }],
+  ])("guard: %s keeps today's recovery, which reaches the board", async (_label, options) => {
+    const f = await seed("superseded_review", { retired: true, ...options });
+    await recover(f);
+    const [hold] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, f.actionId));
+    expect({ owner: hold!.ownerType, failure: (hold!.evidence.systemRecovery as { failure?: { code?: string } }).failure?.code })
+      .toEqual({ owner: "board", failure: "source_unavailable" });
+  }, 60_000);
+});
