@@ -266,22 +266,23 @@ export function createContentDeletionCaseDelivery(db: Db) {
         // "caseTaskId", not "issueId": the task's own wake diagnostics read activity rows by details.issueId.
         details: { reason: start, caseKey, caseTaskId: issue.id, assigneeAgentId: agent?.id ?? null },
       }, publications);
+      // Logged once this transaction commits, naming the agent the task was actually assigned to (or none).
       afterTransactionCommit(() => {
-        logger.info({ companyId: row.companyId, connectionId: row.connectionId, caseKey, issueId: issue.id, start },
+        logger.info({ companyId: row.companyId, connectionId: row.connectionId, caseKey, issueId: issue.id, start, assigneeAgentId: agent?.id ?? null },
           "Connection content deletion case raised");
+        if (unassignable.length > 0) {
+          logger.warn({ companyId: row.companyId, connectionId: row.connectionId, caseKey, skippedAgentIds: unassignable.map((skipped) => skipped.id), assigneeAgentId: agent?.id ?? null },
+            `An agent named in ${CONNECTION_CONTENT_DELETION_CASE_AGENTS_VARIABLE} could not be assigned work and was skipped`);
+        }
+        if (agent && candidates.length - unassignable.length > 1) {
+          logger.warn({ companyId: row.companyId, connectionId: row.connectionId, caseKey, assigneeAgentId: agent.id },
+            `More than one assignable agent of this company is named in ${CONNECTION_CONTENT_DELETION_CASE_AGENTS_VARIABLE}; the case went to the first of them in the setting's order`);
+        }
+        if (!agent) {
+          logger.warn({ companyId: row.companyId, connectionId: row.connectionId, caseKey, issueId: issue.id, start },
+            `Connection content deletion case raised with no assignee; name one assignable agent of this company in ${CONNECTION_CONTENT_DELETION_CASE_AGENTS_VARIABLE} and assign the task by hand`);
+        }
       });
-      if (candidates.length > 1) {
-        logger.warn({ companyId: row.companyId, connectionId: row.connectionId, caseKey },
-          `More than one agent of this company is named in ${CONNECTION_CONTENT_DELETION_CASE_AGENTS_VARIABLE}; the case went to the first named`);
-      }
-      if (unassignable.length > 0) {
-        logger.warn({ companyId: row.companyId, connectionId: row.connectionId, caseKey, skippedAgentIds: unassignable.map((skipped) => skipped.id) },
-          `An agent named in ${CONNECTION_CONTENT_DELETION_CASE_AGENTS_VARIABLE} cannot be assigned work now; it was skipped`);
-      }
-      if (!agent) {
-        logger.warn({ companyId: row.companyId, connectionId: row.connectionId, caseKey, issueId: issue.id, start },
-          `Connection content deletion case raised with no assignee; name one agent of this company in ${CONNECTION_CONTENT_DELETION_CASE_AGENTS_VARIABLE} and assign the task by hand`);
-      }
       return issue.id;
     });
   }
