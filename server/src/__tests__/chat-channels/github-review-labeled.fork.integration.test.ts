@@ -3,6 +3,7 @@ import { eq, sql } from "drizzle-orm";
 import { beforeAll, expect, it } from "vitest";
 import { chatActions, chatDeliveries, chatGitHubReviews, heartbeatRuns } from "@paperclipai/db";
 import { githubChatReviewService } from "../../services/chat-github-reviews.js";
+import { githubReviewCheckService } from "../../services/chat-github-checks.js";
 import { type TestDb, describeEmbeddedPostgres } from "./providers.js";
 import { createChatChannelHarness } from "./harness.js";
 import { createGitHubHarness } from "./github-harness.js";
@@ -16,16 +17,17 @@ describeEmbeddedPostgres("chat channels: github review started by a label", () =
   beforeAll(() => { db = h.db; });
   const gh = createGitHubHarness(h);
   const rev = createGitHubReviewHarness(h, gh);
+  const headA = "d".repeat(40);
+  const headB = "e".repeat(40);
 
-  it.each(["sequential", "concurrent"])("admits one review per head: %s label and reopen give one request and one wake", async timing => {
+  // A review bot whose repository requires the native-sample label, and one pull request on headA.
+  async function labeledPull() {
     const f = await rev.reviewBotFixture();
     const saved = await f.management.configuration(f.endpoint.id, "owner-user");
     await f.management.saveConfiguration(f.endpoint.id, { expectedRevision: saved.revision, configuration: {
       ...saved.configuration, defaults: { ...saved.configuration.defaults, reviewDrafts: true,
         events: [...new Set([...saved.configuration.defaults.events, "opened" as const, "reopened" as const, "synchronize" as const])],
         requiredLabels: ["native-sample"] } } }, "owner-user");
-    const headA = "d".repeat(40);
-    const headB = "e".repeat(40);
     const pull = { number: 419, title: "Review", body: "", state: "open", draft: true,
       base: { sha: "a".repeat(40), ref: "master" }, head: { sha: headA },
       user: { id: 42, login: "octocat", type: "User" }, labels: [] as Array<{ name: string }> };
@@ -50,8 +52,12 @@ describeEmbeddedPostgres("chat channels: github review started by a label", () =
     const admitted = async (delivery: string) => (await deliveries())
       .filter(row => (row.normalizedEvent.githubAutomatic as { context?: { deliveryId?: string } } | undefined)
         ?.context?.deliveryId === delivery);
+    // Waits until an admitted delivery has made its task, review row and wake. A filtered one has nothing to wait for.
+    const handled = (delivery: string) => expect.poll(async () => (await admitted(delivery))
+      .every(row => ["processed", "filtered", "failed"].includes(row.state)), { timeout: 10_000 }).toBe(true);
     const actions = async (kind: string) => (await db.select().from(chatActions).where(eq(chatActions.endpointId, f.endpoint.id)))
       .filter(row => row.kind === kind);
+    const checks = async () => (await actions("github_review_check")).filter(row => (row.payload as { admitted?: boolean }).admitted);
     const assess = async (head: string, delivery: string) => {
       const receipt = (await reviews()).find(row => row.headSha === head)!;
       const [run] = await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.assignedAgentId,
@@ -65,6 +71,19 @@ describeEmbeddedPostgres("chat channels: github review started by a label", () =
         coverage: { reviewedPaths: ["src/math.ts"], omittedPaths: [], limitations: [] }, findings: [] });
       await db.update(heartbeatRuns).set({ status: "succeeded" }).where(eq(heartbeatRuns.id, run.id));
     };
+    // The check worker's pass: an assessed head's check is settled as owned by its assessment.
+    const settleChecks = () => githubReviewCheckService(db, f.providerFetch).processPending();
+    // What one delivery left behind for this pull request.
+    const outcome = async (status: number, delivery: string) => {
+      await handled(delivery);
+      return { status, admitted: (await admitted(delivery)).length, reviews: (await reviews()).length,
+        wakes: (await actions("inbound_wakeup")).length, checks: (await checks()).length, filtered: await filtered() };
+    };
+    return { f, pull, webhook, reviews, deliveries, filtered, admitted, actions, checks, assess, settleChecks, outcome };
+  }
+
+  it.each(["sequential", "concurrent"])("admits one review per head: %s label and reopen give one request and one wake", async timing => {
+    const { f, pull, webhook, reviews, filtered, admitted, actions, assess } = await labeledPull();
 
     // The create call carries no labels: the opened notice is filtered.
     expect((await webhook("opened", randomUUID())).status).toBe(200);
@@ -144,5 +163,53 @@ describeEmbeddedPostgres("chat channels: github review started by a label", () =
       .toEqual([headA, headB]);
     expect((await actions("github_review_check")).filter(row => (row.payload as { admitted?: boolean }).admitted)
       .map(row => (row.payload as { event: { headSha: string } }).event.headSha).sort()).toEqual([headA, headB]);
+  });
+
+  it("starts no second review when the pull request is closed and reopened on its settled head", async () => {
+    const { pull, webhook, reviews, actions, checks, assess, settleChecks, outcome } = await labeledPull();
+    pull.labels = [{ name: "native-sample" }];
+    const labeled = randomUUID();
+    expect(await outcome((await webhook("labeled", labeled, "native-sample")).status, labeled))
+      .toEqual({ status: 202, admitted: 1, reviews: 1, wakes: 1, checks: 1, filtered: [] });
+
+    // The review is assessed, and the check worker settles the head's check.
+    await assess(headA, labeled);
+    await settleChecks();
+    expect((await checks()).map(row => [row.status, (row.result as { code?: string } | null)?.code]))
+      .toEqual([["processed", "assessment_owns_check"]]);
+
+    // Closed and reopened on the same commit: the assessed head is not reviewed again.
+    pull.state = "closed";
+    expect((await webhook("closed", randomUUID())).status).toBe(200);
+    pull.state = "open";
+    const reopened = randomUUID();
+    expect(await outcome((await webhook("reopened", reopened)).status, reopened))
+      .toEqual({ status: 200, admitted: 0, reviews: 1, wakes: 1, checks: 1, filtered: ["head_already_assessed"] });
+    expect(await reviews()).toEqual([expect.objectContaining({ headSha: headA, assessment: expect.objectContaining({ score: 5 }) })]);
+    expect(await actions("inbound_wakeup")).toHaveLength(1);
+  });
+
+  it("queues nothing for a required label added after the pull request is closed", async () => {
+    const { pull, webhook, reviews, deliveries, actions, outcome } = await labeledPull();
+    const opened = randomUUID();
+    expect(await outcome((await webhook("opened", opened)).status, opened))
+      .toEqual({ status: 200, admitted: 0, reviews: 0, wakes: 0, checks: 0, filtered: ["required_label_missing"] });
+
+    // Closed without its label, then labeled: a closed pull request gets no review.
+    pull.state = "closed";
+    expect((await webhook("closed", randomUUID())).status).toBe(200);
+    pull.labels = [{ name: "native-sample" }];
+    const labeled = randomUUID();
+    expect(await outcome((await webhook("labeled", labeled, "native-sample")).status, labeled))
+      .toEqual({ status: 200, admitted: 0, reviews: 0, wakes: 0, checks: 0, filtered: ["required_label_missing"] });
+    expect(await actions("github_review_check")).toEqual([]);
+    expect(await deliveries()).toHaveLength(1);
+
+    // Reopened with the label it gained while closed: that reopen starts the review.
+    pull.state = "open";
+    const reopened = randomUUID();
+    expect(await outcome((await webhook("reopened", reopened)).status, reopened))
+      .toEqual({ status: 202, admitted: 1, reviews: 1, wakes: 1, checks: 1, filtered: ["required_label_missing"] });
+    expect(await reviews()).toEqual([expect.objectContaining({ headSha: headA })]);
   });
 });
