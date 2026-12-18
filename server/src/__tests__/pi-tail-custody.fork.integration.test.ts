@@ -118,20 +118,19 @@ describe.skipIf(!support.supported)("a stopped box keeps the only copy of Pi his
     expect(await f.read()).toMatchObject({ status: "pending_cleanup", failureReason: "retained_orphan_sandbox_released" });
   });
 
-  it("never-OK: a failed owner keeps a stop-only intent through its drain and no late attempt can attach a stop", async () => {
+  it("never-OK: a failed close admits only an immediate stop and no late attempt can attach a stop", async () => {
     const f = await stoppedBox("unknown", true);
     await db.update(environmentLeases).set({ status: "active", cleanupStatus: null, releasedAt: null,
       metadata: { pluginId: randomUUID(), agentId: f.agentId, sandboxProviderPlugin: true } }).where(eq(environmentLeases.id, f.leaseId));
     const owner = { companyId: f.companyId, runId: f.runId, leaseId: f.leaseId, providerLeaseId: f.box };
-    expect(await db.transaction(tx => containUnsupervisedPi(tx as unknown as typeof db, { ...owner, runId: randomUUID() }, 60_000))).toBeNull();
+    expect(await db.transaction(tx => containUnsupervisedPi(tx as unknown as typeof db, { ...owner, runId: randomUUID() }, "failed"))).toBeNull();
     expect(await f.debt()).toBeUndefined();
-    const drain = await db.transaction(tx => containUnsupervisedPi(tx as unknown as typeof db, owner, 60_000));
+    await db.transaction(tx => containUnsupervisedPi(tx as unknown as typeof db, owner, "failed"));
     const stop = await f.read(), attemptId = String(stop.metadata?.pendingCleanupAttemptId);
     expect(stop).toMatchObject({ status: "pending_cleanup", metadata: { sandboxStopAndRetain: { runId: f.runId, providerLeaseId: f.box } } });
     const eligible = () => db.select({ id: environmentLeases.id }).from(environmentLeases).where(and(eq(environmentLeases.id, f.leaseId),
       recoveredCleanupFirstAttemptSql(), sql`not ${piCustodyBlocksCleanupSql()}`));
-    expect(await eligible()).toHaveLength(0);
-    await drain!(db);
+    expect((await f.debt())?.evidence.runnerClose).toBe("failed");
     expect(await eligible()).toHaveLength(1);
     const receipt = { providerLeaseId: f.box, state: "stopped", dispatchedAt: new Date().toISOString(), stopOperationId: `stop_${randomUUID()}` };
     await settleStopOnlyCleanup(db, stop, { attemptId: randomUUID(), receipt });

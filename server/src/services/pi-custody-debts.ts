@@ -36,11 +36,8 @@ export function piCustodyHeldSql() {
 }
 
 export function piCustodyBlocksCleanupSql() {
-  return sql`(case when coalesce(${environmentLeases.metadata}, '{}'::jsonb) ?| array['sandboxStopAndRetain', 'nativeWorkspaceExportResume']
-    then exists (select 1 from pi_custody_debts custody where custody.company_id = ${environmentLeases.companyId}
-      and custody.provider = ${environmentLeases.provider} and custody.provider_lease_id = ${environmentLeases.providerLeaseId}
-      and custody.status = 'open' and custody.evidence ? 'draining' and custody.due_at > clock_timestamp())
-    else ${piCustodyHeldSql()} end)`;
+  return sql`(not (coalesce(${environmentLeases.metadata}, '{}'::jsonb) ?| array['sandboxStopAndRetain', 'nativeWorkspaceExportResume'])
+    and ${piCustodyHeldSql()})`;
 }
 
 // All owners take their lease row first, then the physical lock. No transaction spans a provider or History call.
@@ -99,20 +96,20 @@ export function stoppedProof(value: unknown, lease: Identity) {
 /** Caller owns the exact lease FOR UPDATE. A missing receipt (including an already stopped box) is never authority.
  * Opening the hold commits even when the requested retirement or handoff is refused. */
 export async function holdPiCustody(tx: Db, lease: CustodyLease, options: {
-  receipt?: unknown; supervisionUnconfirmed?: boolean; resume?: boolean; reserve?: string;
+  receipt?: unknown; runnerClose?: "settled" | "failed" | "unconfirmed"; resume?: boolean; reserve?: string;
 } = {}): Promise<boolean> {
   if (!isBoatBox(lease)) return false;
   const debts = await lockPiBox(tx, lease);
   if (debts.some(d => d.evidence.reservation)) return true;
   const existing = debts.find(d => d.status === "open");
   const proof = stoppedProof(options.receipt, lease);
+  const supervision = options.runnerClose ? { unquiesced_at_stop: true, runnerClose: options.runnerClose } : {};
   if (existing) {
-    if (existing.leaseId === lease.id && (proof || options.supervisionUnconfirmed)) {
+    if (existing.leaseId === lease.id && (proof || options.runnerClose)) {
       const evidence = existing.evidence;
       // Never rebind a queued proof to a different stop, even if a late callback reports success.
       if (proof && evidence.stopOperationId && evidence.stopOperationId !== proof.stopOperationId) return true;
-      await tx.update(piCustodyDebts).set({ evidence: { ...evidence, ...proof,
-        ...(options.supervisionUnconfirmed ? { unquiesced_at_stop: true } : {}) }, dueAt: new Date(), updatedAt: new Date() })
+      await tx.update(piCustodyDebts).set({ evidence: { ...evidence, ...proof, ...supervision }, dueAt: new Date(), updatedAt: new Date() })
         .where(eq(piCustodyDebts.epoch, existing.epoch));
       await notifyEnvironmentCleanup(tx, { companyId: lease.companyId, leaseId: lease.id });
     }
@@ -122,11 +119,11 @@ export async function holdPiCustody(tx: Db, lease: CustodyLease, options: {
   if (options.resume && (latest?.evidence.unquiesced_at_stop || lease.metadata?.pendingCleanupInFlight === true &&
       !lease.metadata?.nativeWorkspaceExportResume && !lease.metadata?.sandboxStopAndRetain)) return true;
   const facts = await piBoxFacts(tx, lease);
-  if (!facts.unknown && !facts.runs.length && !options.supervisionUnconfirmed) return false;
+  if (!facts.unknown && !facts.runs.length && !options.runnerClose) return false;
   const same = latest && latest.leaseId === lease.id && !latest.evidence.consumed &&
     (!latest.evidence.acquiredAt || latest.evidence.acquiredAt === facts.acquiredAt) &&
     JSON.stringify(latest.evidence.runIds) === JSON.stringify(facts.runIds);
-  if (same && !proof && !options.supervisionUnconfirmed && (latest.status === "waived" || latest.status === "covered")) {
+  if (same && !proof && !options.runnerClose && (latest.status === "waived" || latest.status === "covered")) {
     if (options.reserve) {
       // A controller can die after sending the RPC. Make the reservation an open, scheduled hold, never a
       // timeout that restores the old proof. The caller's ownership CAS is the only normal way to consume it.
@@ -141,7 +138,7 @@ export async function holdPiCustody(tx: Db, lease: CustodyLease, options: {
     !lease.metadata?.remoteExecutionTermination && !lease.metadata?.sandboxStopAndRetain) return false; // the same live generation
   const epoch = randomUUID();
   await tx.insert(piCustodyDebts).values({ companyId: lease.companyId, provider: lease.provider!, providerLeaseId: lease.providerLeaseId!,
-    leaseId: lease.id, epoch, evidence: { ...facts, ...proof, ...(options.supervisionUnconfirmed ? { unquiesced_at_stop: true } : {}) } });
+    leaseId: lease.id, epoch, evidence: { ...facts, ...proof, ...supervision } });
   await notifyEnvironmentCleanup(tx, { companyId: lease.companyId, leaseId: lease.id, runId: lease.heartbeatRunId ?? undefined });
   return true;
 }

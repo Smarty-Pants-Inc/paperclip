@@ -101,7 +101,7 @@ async function askHistory(row: CustodyDebt): Promise<Outcome> {
 async function processDebt(db: Db, row: CustodyDebt) {
   const attempt = randomUUID();
   const [claimed] = await db.update(piCustodyDebts).set({ dueAt: new Date(Date.now() + minute), updatedAt: new Date(),
-    evidence: sql`(${piCustodyDebts.evidence} - 'draining') || ${JSON.stringify({ attempt })}::jsonb` })
+    evidence: sql`${piCustodyDebts.evidence} || ${JSON.stringify({ attempt })}::jsonb` })
     .where(and(eq(piCustodyDebts.epoch, row.epoch), eq(piCustodyDebts.status, "open"), lte(piCustodyDebts.dueAt, new Date()))).returning();
   if (!claimed) return;
   const outcome = await askHistory(claimed).catch(() => held("custody_verification_failed"));

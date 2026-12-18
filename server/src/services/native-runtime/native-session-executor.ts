@@ -15222,9 +15222,9 @@ async function executePaperclipNativeSessionAttempt(
       );
   };
   let nativeSessionExecuteStartedAtMs = Date.now();
-  // Runner quarantines a failed session (onSession(null)) before throwing. Retain the exact attempt for
-  // the owner-checked terminal drain only; never republish it or look up a later owner by run id.
-  const attemptSession: { current?: ActiveNativeSession } = {};
+  // The Runner closes its own transport and attempts its bounded drain before returning a failed turn. A
+  // protocol failure already cleared the active turn; a second cancel would only interrupt a terminal session.
+  let runnerCloseSettled = false;
   let sessionStartedAtMs: number | null = null;
   let sessionStartupMode: "bootstrap" | "resume" | null = null;
   let turnSubmittedAtMs: number | null = null;
@@ -16965,9 +16965,12 @@ async function executePaperclipNativeSessionAttempt(
             sessionGoalControl: input.sessionGoalControl,
             resumeSessionGoalHeartbeat: input.resumeSessionGoalHeartbeat,
             sessionCompaction: input.sessionCompaction,
-            requireSessionCloseBeforeReturn: runnerdBackend !== null || input.instructionWorkingCopy !== undefined,
-            onSessionClosed: input.instructionWorkingCopy
-              ? collectStoppedWhileOwner(input.instructionWorkingCopy.collectStopped) : undefined,
+            requireSessionCloseBeforeReturn: runnerdBackend !== null || input.instructionWorkingCopy !== undefined ||
+              (input.execution.provider.kind === "pi_rpc" && input.runnerExecutionTarget?.kind === "remote"),
+            onSessionClosed: async () => {
+              runnerCloseSettled = true;
+              if (input.instructionWorkingCopy) await collectStoppedWhileOwner(input.instructionWorkingCopy.collectStopped)();
+            },
             onCheckpoint: async (snapshot) => {
               // The runtime invokes this only after its existing database
               // snapshot transaction commits. Retirement coalesces into the
@@ -17204,7 +17207,6 @@ async function executePaperclipNativeSessionAttempt(
                   )).orderBy(desc(heartbeatRunEvents.seq)).limit(1);
                   active.taskClaimed = claim?.eventType === "run.result.proposed";
                 }
-                attemptSession.current = active;
                 activeNativeSessions.set(input.execution.binding.runId, active);
                 if (input.execution.provider.kind === "pi_rpc" && input.execution.provider.conversationMode === true) {
                   // Cache selector resolution per hold, but never use hint
@@ -17892,7 +17894,6 @@ async function executePaperclipNativeSessionAttempt(
       // transitions the run into "failed". Read after the transaction
       // commits, so a rolled-back write never reports a false failure.
       let terminalRunToReport: typeof heartbeatRuns.$inferSelect | null = null;
-      const containment: { release?: Awaited<ReturnType<typeof containUnsupervisedPi>> } = {};
       // Activity saved in the transaction below, published once it has committed (never for a rolled-back attempt).
       const failurePublications: ActivityPublication[] = [];
       // A lock timeout rolls this write back whole, so a fresh attempt is safe.
@@ -17900,7 +17901,6 @@ async function executePaperclipNativeSessionAttempt(
       // the task needs reconciliation instead of its recorded recovery.
       await retryTransientLockContention(() => input.db.transaction(async (tx) => {
         terminalRunToReport = null;
-        containment.release = null;
         failurePublications.length = 0;
         await tx.execute(
           sql`select set_config('statement_timeout', '15000', true), set_config('lock_timeout', '1000', true)`,
@@ -18230,8 +18230,9 @@ async function executePaperclipNativeSessionAttempt(
             target.transport === "sandbox" && target.leaseId && providerLeaseId && error instanceof NativeProviderTerminalFailure &&
             error.providerCode === "notification_transport_failed" &&
             /^Notification transport failed closed: runner_process_termination_unconfirmed:/.test(error.message)) {
-            containment.release = await containUnsupervisedPi(tx as unknown as Db, { companyId, runId, leaseId: target.leaseId, providerLeaseId },
-              NATIVE_SESSION_CANCELLATION_CLEANUP_GRACE_MS);
+            // Even a settled transport close is not physical exit or seal evidence. Admit the stop immediately.
+            await containUnsupervisedPi(tx as unknown as Db, { companyId, runId, leaseId: target.leaseId, providerLeaseId },
+              "cleanupError" in error ? "failed" : runnerCloseSettled ? "settled" : "unconfirmed");
           }
         }
         if (
@@ -18476,19 +18477,6 @@ async function executePaperclipNativeSessionAttempt(
         }
         throw failure;
       });
-      if (containment.release) {
-        // Drain only this failed owner's authenticated runner, never a replacement registered under the same run.
-        // A cleanup acknowledgement is not a durable history receipt. Even a clean return needs frozen comparison.
-        try {
-          const owner = attemptSession.current;
-          if (owner?.session.cancel && !owner.cancelRequested) {
-            const signal = AbortSignal.timeout(NATIVE_SESSION_CANCELLATION_CLEANUP_GRACE_MS);
-            const cleanup = owner.session.cancel({ reason: "runner_process_termination_unconfirmed", signal }).cleanup;
-            await Promise.race([cleanup, new Promise<void>(resolve => signal.addEventListener("abort", () => resolve(), { once: true }))]);
-          }
-        } catch { /* Lost supervision is why the durable stop-only fallback exists. */ }
-        await containment.release(input.db).catch(() => undefined); // a crash or failed wake leaves the bounded drain deadline
-      }
       for (const publication of failurePublications) publishActivity(publication);
       if (providerRefusal) logger.warn({ runId, failureCode: sourceFailureCode,
         ...providerRefusal.attributes }, "native run failed on a typed provider failure");
