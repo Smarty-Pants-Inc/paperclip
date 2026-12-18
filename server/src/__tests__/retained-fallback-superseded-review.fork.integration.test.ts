@@ -302,6 +302,22 @@ describe.skipIf(!support.supported)("the retained-hold fallback for a superseded
       .toEqual({ receipt: true, fence: "blocked", task: "blocked", descriptor: described });
   }, 60_000);
 
+  // The same on the last-save fallback (the review's own epoch): the person's description and the fence are kept, and the
+  // settlement's text tells the person how to continue (a message), as the retired-epoch settlement's does.
+  it("never-OK: on the last-save fallback a person's later description is kept, and the settlement says a message continues it", async () => {
+    const f = await seed();
+    const described = { owner: { userId: PERSON }, action: "Confirm the reviewer before it runs again" };
+    await db.update(issues).set({ unblockDescriptor: described }).where(eq(issues.id, f.issueId));
+    expect(await settle(f), "the hold is settled").toBe(true);
+    const [hold] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, f.actionId));
+    const [task] = await db.select().from(issues).where(eq(issues.id, f.issueId));
+    expect({ fence: (hold!.evidence.automaticRecovery as { replay?: string } | undefined)?.replay, task: task!.status,
+      descriptor: task!.unblockDescriptor, says: hold!.nextAction,
+      shown: (hold!.evidence.workspaceRecovery as { message?: string } | undefined)?.message })
+      .toEqual({ fence: "blocked", task: "blocked", descriptor: described, says: expect.stringContaining("a message continues it"),
+        shown: expect.stringContaining("a message continues it") });
+  }, 60_000);
+
   // A person's Stop pressed in Pi is recorded as personStop, not as the run's cancelling actor. A confirmed (or held) Stop is
   // the person's move: the board route stays. One still settling is decided once it settles: nothing changes until then.
   it("never-OK: a review a person stopped in Pi keeps the board route", async () => {
