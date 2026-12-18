@@ -219,7 +219,12 @@ describeEmbeddedPostgres("a warm owner whose idle close failed", () => {
             expect(finalized.failureDetail?.warmSessionEnded).toMatchObject({ controllerBootId: before.controllerBootId,
               controllerGeneration: before.controllerGeneration, disposition: "ended_not_saved" });
           }
-          await db.update(nativeRunFinalizations).set({ leaseOwner: randomUUID(), leaseExpiresAt: new Date(Date.now() + 60_000) })
+          // Losing the receipt's generation while keeping its boot also restores the wait.
+          await db.update(nativeRunFinalizations).set({ controllerGeneration: finalized.controllerGeneration + 1 })
+            .where(eq(nativeRunFinalizations.runId, runId));
+          await expect(check()).rejects.toBeInstanceOf(NativeControllerRecoveryWaitingError);
+          await db.update(nativeRunFinalizations).set({ controllerGeneration: finalized.controllerGeneration,
+            leaseOwner: randomUUID(), leaseExpiresAt: new Date(Date.now() + 60_000) })
             .where(eq(nativeRunFinalizations.runId, runId));
           await expect(check()).rejects.toBeInstanceOf(NativeControllerRecoveryWaitingError);
         }
