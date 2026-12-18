@@ -133,6 +133,8 @@ export type StalenessDecision =
     };
 
 export type QueuedRunFacts = {
+  /** A running removal may proceed only through its own todo checkout. */
+  requiresRemovalCheckout?: boolean;
   pendingResponse?: "interaction" | "approval" | null;
   continuesNoWorkRunOnBlockedTask?: boolean;
   /** Rechecked for automatic native replacements immediately before dispatch. */
@@ -627,6 +629,13 @@ export function decideQueuedRunStaleness(
         currentAssigneeAgentId: facts.issueAssigneeAgentId,
       },
     };
+  }
+
+  if (facts.requiresRemovalCheckout && (facts.issueStatus !== "in_progress" ||
+      facts.issueExecutionRunId !== facts.runId || facts.issueCheckoutRunId !== facts.runId)) {
+    return { stale: true, errorCode: "issue_execution_lock_changed",
+      reason: "Cancelled because the dependency wake no longer owns the released task",
+      details: { issueId: facts.issueId, currentStatus: facts.issueStatus } };
   }
 
   if (facts.wakeReason === "issue_assigned" && facts.issueStatus === "backlog") {
