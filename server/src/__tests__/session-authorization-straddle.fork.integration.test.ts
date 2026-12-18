@@ -162,7 +162,7 @@ describeToolGatewayEmbeddedPostgres("a run's authorizations stand when the saved
     expect(resumes(pair, {})).toBeNull();
   });
 
-  it("control: a genuine guidance change still refuses, whichever way the row was published", async () => {
+  it("control: a genuine guidance change is refused under the notice authorization, whichever way the row was published", async () => {
     const f = await straddleFixture();
     // Row published in the new composition with the guidance as it is now; the saved native context holds older guidance with the notice.
     const row = await f.republishedRow(STANDING_TEXT, "v1");
@@ -174,9 +174,11 @@ describeToolGatewayEmbeddedPostgres("a run's authorizations stand when the saved
     // A notice for another connection than this run's is not the composition of this run.
     const other = nativePair({ connection: `${STANDING_TEXT}\n\n${notice("GitHub gamma")}`, skill: "v1" }, { connection: STANDING_TEXT, skill: "v1" });
     expect(resumes(other, { allowPiConnectionNotice: authorized.connectionNoticeReplayed })).toBeNull();
-    // And a row that really differs from the run (the guidance changed after it was saved) still resets the task session.
+    // And a row whose guidance really differs from the run's (the guidance changed after it was saved) is a guidance change of its own: the
+    // category is carried, the turn is told the current guidance, and no notice authorization is built for it.
     const stale = await f.prepare({ taskSession: row, standing: `${STANDING_TEXT} Also use the gamma checklist.`, skillVersion: "v1", omit: true });
-    expect(stale.resetTaskSession).toBe(true);
+    expect(stale.resetTaskSession).toBe(false);
+    expect(stale.connectionGuidanceReplayed).toBe(true);
     expect(stale.connectionNoticeReplayed).toEqual([]);
   });
 

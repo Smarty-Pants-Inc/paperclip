@@ -140,6 +140,8 @@ export interface HeartbeatRuntimeSelectionInput {
     skillVersionsReplayed?: ReadonlyArray<{ key: string; from: string; to: string }>;
     /** The fingerprint kept the saved session across an instructions edit. */
     instructionsReplayed?: boolean;
+    /** The fingerprint kept the saved session across a change of the standing connection guidance. */
+    connectionGuidanceReplayed?: boolean;
     /** The fingerprint kept the saved session under its previous connection-instruction composition: this run's omissions. */
     connectionNoticeReplayed?: ReadonlyArray<{ id: string; name: string; reason: string }>;
     /** Fork: the authorizations for a saved native context whose digest differs from this run's (session-preparation.ts). */
@@ -200,6 +202,8 @@ export type HeartbeatRuntimeSelectionResult = { selected: false } | {
   allowPiConnectionNotice?: ReadonlyArray<{ id: string; name: string; reason: string }>;
   /** The checkpoint selection's authorization for an edited instructions entry (the update notice was built for this turn). */
   allowPiInstructionChange?: boolean;
+  /** The checkpoint selection's authorization for a changed standing connection guidance (the notice was built for this turn). */
+  allowPiConnectionGuidanceChange?: boolean;
   getNativeFreshSessionHandoff: (() => Promise<string | null>) | undefined;
   nativeWorkspaceSync: Awaited<ReturnType<typeof prepareNativeWorkspaceSync>>;
 };
@@ -449,6 +453,7 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
   let toolRefreshOnResume: boolean | undefined;
   let allowPiConnectionNotice: ReadonlyArray<{ id: string; name: string; reason: string }> | undefined;
   let allowPiInstructionRecovery: boolean | undefined;
+  let allowPiGuidanceRecovery: boolean | undefined;
   let getNativeFreshSessionHandoff: (() => Promise<string | null>) | undefined;
   let nativeRunnerInstanceId: string | null = null;
   let pluginTaskDescription = activeEnvironmentLease?.pluginTaskDescription;
@@ -1210,6 +1215,14 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
         : null;
       const allowPiInstructionChange = instructionsUpdateNotice !== null;
       allowPiInstructionRecovery = allowPiInstructionChange ? true : undefined;
+      // The same authority for a changed standing connection guidance: the turn is told the current guidance.
+      const guidanceUpdateNotice = input.session.connectionGuidanceReplayed === true && taskResumeSessionId !== null
+        && requestedNativeSessionId === taskResumeSessionId
+        ? connectionGuidanceUpdateNotice(runtimeConfig.paperclipConnectionInstructions as { text: string } | null | undefined)
+        : null;
+      const allowPiConnectionGuidanceChange = guidanceUpdateNotice !== null;
+      allowPiGuidanceRecovery = allowPiConnectionGuidanceChange ? true : undefined;
+      const keptUpdateNotice = [instructionsUpdateNotice, guidanceUpdateNotice].filter((note): note is string => note !== null).join("\n\n") || null;
       // The same authority for a session saved while this run's availability notice was in its connection instructions.
       allowPiConnectionNotice = (noticeReplayed?.length ?? 0) > 0 && taskResumeSessionId !== null
         && requestedNativeSessionId === taskResumeSessionId ? noticeReplayed : undefined;
@@ -1223,6 +1236,7 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
         allowPiSkillVersionChange,
         allowPiInstructionChange,
         allowPiConnectionNotice,
+        allowPiConnectionGuidanceChange,
         previousRun: previousNativeRun,
         normalizedSessionId: nativeSessionId,
         executionTargetKind: executionTarget?.kind ?? "local",
@@ -1243,15 +1257,16 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
       }
       // Deliver the changed instructions once, in this turn: the session's saved
       // fingerprint takes the new instructions when this run settles.
-      if (instructionsUpdateNotice !== null && nativeResumeCheckpoint
+      if (keptUpdateNotice !== null && nativeResumeCheckpoint
         && nativeExecutionWithCheckpoint.normalizedSessionId === taskResumeSessionId) {
-        context.paperclipWake = { ...parseObject(context.paperclipWake), agentInstructionsUpdate: instructionsUpdateNotice };
+        context.paperclipWake = { ...parseObject(context.paperclipWake), agentInstructionsUpdate: keptUpdateNotice };
         // Select again with the notice in the wake: the same checkpoint and input
         // format (a retained older format included), now carrying the notice.
         selectedNativeExecution = buildNativeExecutionWithCheckpoint({
           allowPiSkillVersionChange,
           allowPiInstructionChange,
           allowPiConnectionNotice,
+          allowPiConnectionGuidanceChange,
           previousRun: previousNativeRun,
           normalizedSessionId: nativeSessionId,
           executionTargetKind: executionTarget?.kind ?? "local",
@@ -1598,7 +1613,7 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
       .where(eq(heartbeatRuns.id, run.id)));
   }
   return { selected: true, nativeExecution, nativeRunnerInstanceId, pluginTaskDescription, toolRefreshOnResume, allowPiConnectionNotice,
-    allowPiInstructionChange: allowPiInstructionRecovery, getNativeFreshSessionHandoff, nativeWorkspaceSync };
+    allowPiInstructionChange: allowPiInstructionRecovery, allowPiConnectionGuidanceChange: allowPiGuidanceRecovery, getNativeFreshSessionHandoff, nativeWorkspaceSync };
 }
 
 /**
@@ -1621,6 +1636,27 @@ export function resumeAuthorizationsFor(selection: {
  * the change and gives the whole current entry. Null when the entry cannot be read:
  * then the session is not kept and a fresh one starts with the current text.
  */
+/**
+ * The note that carries a changed standing connection guidance into a kept Pi conversation: it holds the guidance it began with, so its next
+ * turn names the change and gives the whole current guidance. Null when this run has none (the session is then not kept).
+ */
+export function connectionGuidanceUpdateNotice(standing: { text: string } | null | undefined): string | null {
+  const text = typeof standing?.text === "string" ? standing.text.trim() : "";
+  if (!text) return null;
+  const longestRun = Math.max(0, ...[...text.matchAll(/`+/gu)].map((match) => match[0].length));
+  const fence = "`".repeat(Math.max(3, longestRun + 1));
+  return [
+    "## Connection instructions changed",
+    "",
+    "This is a Paperclip system notice, not a message from a person.",
+    "Your connection instructions changed since this conversation began (a connection became available to you, or the instructions of one you hold were edited). They now read as below. Follow these instead of the earlier copy.",
+    "",
+    `${fence}markdown`,
+    text,
+    fence,
+  ].join("\n");
+}
+
 export async function readAgentInstructionsUpdateNotice(
   db: Db,
   agent: Parameters<ReturnType<typeof agentInstructionsService>["readFile"]>[0],

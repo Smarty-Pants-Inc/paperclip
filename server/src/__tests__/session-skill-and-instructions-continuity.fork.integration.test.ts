@@ -287,7 +287,7 @@ describePostgres("a saved Pi task session, a skill version bump and an instructi
     expect(notice).toContain(f.lastInstructions());
   }, 90_000);
 
-  it("controls: the moved notice with an instructions edit and a skill added, or an adapter setting changed, still resets; so does an unverified notice", async () => {
+  it("controls: the moved notice with an instructions edit and a skill added, or an adapter setting changed, still resets", async () => {
     const added = await legacyNoticeFixture();
     await editInstructions(added.f);
     const [agentA] = await db.select().from(agents).where(eq(agents.id, added.f.agentId));
@@ -307,13 +307,20 @@ describePostgres("a saved Pi task session, a skill version bump and an instructi
     expect(withConfig.session.resetTaskSession).toBe(true);
     expect(withConfig.session.connectionNoticeReplayed).toEqual([]);
 
-    // The notice names a connection that is not the one the saved row's notice meant (the id does not match): not kept, edit or not.
+  }, 120_000);
+
+  it("an unverified notice is no authority: the saved block's difference is then only a guidance change, which the turn is told", async () => {
+    // The notice names a connection that is not the one the saved row's notice meant (the id does not match). The moved-notice
+    // authorization is never built; the standing guidance differs from the saved block, which is a carried change of its own, and the turn
+    // is told the current guidance in full.
     const unverified = await legacyNoticeFixture();
     await editInstructions(unverified.f);
     const stranger = [{ ...unverified.omissions[0]!, id: randomUUID() }];
-    const withStranger = await prepareRun(unverified.f, { standing: standingBlock, omissions: stranger });
-    expect(withStranger.session.resetTaskSession).toBe(true);
-    expect(withStranger.session.connectionNoticeReplayed).toEqual([]);
+    const next = await prepareRun(unverified.f, { standing: standingBlock, omissions: stranger });
+    expect(next.session.connectionNoticeReplayed).toEqual([]);
+    expect(next.session.connectionGuidanceReplayed).toBe(true);
+    expect(next.session.instructionsReplayed).toBe(true);
+    expect([...next.session.sessionConfigFreshness.keptChangedCategories].sort()).toEqual(["connectionInstructions", "instructions"]);
   }, 120_000);
 
   // ---- the native checkpoint gate resumes under the rules together ----
@@ -501,6 +508,16 @@ describePostgres("a saved Pi task session, a skill version bump and an instructi
       .where(eq(agentTaskSessions.id, row!.id));
     const changed = await prepareRun(f, { standing: G2 });
     expect(changed.session.resetTaskSession).toBe(true);
+    // An edit of the instructions alone, on a row the previous release saved, is carried as it was: the guidance did not change, so the
+    // row's old adapter config fingerprint (guidance inside) still equals this run's earlier-shape one.
+    // The reset above replaced the row; save the previous release's shape again, for the guidance this run holds.
+    await db.delete(agentTaskSessions).where(eq(agentTaskSessions.agentId, f.agentId));
+    await db.insert(agentTaskSessions).values({ ...row!, id: randomUUID(), sessionParamsJson: { ...params, __paperclipConfigCategoryFingerprints: legacyFingerprints } });
+    await editInstructions(f);
+    const edited = await prepareRun(f, { standing: G1 });
+    expect(edited.session.resetTaskSession, String(edited.session.sessionResetReason)).toBe(false);
+    expect(edited.session.sessionConfigFreshness.keptChangedCategories, JSON.stringify(edited.session.sessionConfigFreshness.changedCategories)).toEqual(["instructions"]);
+    expect(edited.session.connectionGuidanceReplayed).toBe(false);
   }, 120_000);
 
   it("the native gate accepts a guidance difference only with the selection's authorization, alone or with the other rules", async () => {

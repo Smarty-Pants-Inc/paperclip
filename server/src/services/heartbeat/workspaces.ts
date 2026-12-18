@@ -2162,7 +2162,14 @@ const EFFECTIVE_RUN_SESSION_CONFIG_CATEGORIES = [
   "envBindings",
   "secrets",
   "runtimeSkills",
+  // The standing connection guidance. Its own category, so a change to it alone can be carried like the instructions.
+  "connectionInstructions",
 ] as const;
+
+/** The categories rows saved before the guidance had its own category hold; there the guidance sat inside "adapterConfig". */
+const LEGACY_SESSION_CONFIG_CATEGORIES = EFFECTIVE_RUN_SESSION_CONFIG_CATEGORIES.filter(
+  (category) => category !== "connectionInstructions",
+);
 
 const EFFECTIVE_RUN_WORKSPACE_CONFIG_CATEGORIES = [
   "mode",
@@ -2189,6 +2196,11 @@ export type EffectiveRunSessionConfigMetadata = {
   fingerprint: string;
   categories: EffectiveRunSessionConfigCategory[];
   categoryFingerprints: Record<EffectiveRunSessionConfigCategory, string>;
+  /**
+   * The fingerprints of the categories as rows saved before the guidance had its own category hold them (the guidance inside
+   * "adapterConfig", no "connectionInstructions"). Never stored; used to compare this run with such a row.
+   */
+  legacyCategoryFingerprints?: Partial<Record<EffectiveRunSessionConfigCategory, string>>;
   fingerprints: EffectiveRunConfigFingerprints;
 };
 
@@ -2446,6 +2458,7 @@ const EFFECTIVE_RUN_SESSION_CONFIG_CATEGORY_LABELS: Record<
   envBindings: "env bindings",
   secrets: "secrets",
   runtimeSkills: "runtime skills",
+  connectionInstructions: "connection instructions",
 };
 
 const EFFECTIVE_RUN_WORKSPACE_CONFIG_CATEGORY_LABELS: Record<
@@ -2531,14 +2544,33 @@ function describeEffectiveRunConfigCategories(
 
 function changedEffectiveRunSessionConfigCategories(input: {
   previous: Partial<Record<EffectiveRunSessionConfigCategory, string>>;
-  next: Record<EffectiveRunSessionConfigCategory, string>;
+  next: Partial<Record<EffectiveRunSessionConfigCategory, string>>;
+  /** The categories both sides hold: every one for a row that has the guidance category, the earlier ten for a row saved before it. */
+  categories?: readonly EffectiveRunSessionConfigCategory[];
 }) {
-  const changed = EFFECTIVE_RUN_SESSION_CONFIG_CATEGORIES.filter(
+  const categories = input.categories ?? EFFECTIVE_RUN_SESSION_CONFIG_CATEGORIES;
+  const changed = categories.filter(
     (category) => input.previous[category] !== input.next[category],
   );
   return changed.length > 0
     ? changed
-    : [...EFFECTIVE_RUN_SESSION_CONFIG_CATEGORIES];
+    : [...categories];
+}
+
+/**
+ * How to compare this run with a saved row: a row that has the guidance category is compared category by category; a row saved before
+ * it existed holds the guidance inside "adapterConfig", so it is compared with this run's earlier-shape fingerprints and the earlier
+ * ten categories (a guidance change on such a row shows as an adapter config change, as it did).
+ */
+function sessionCategoryComparison(
+  storedCategoryFingerprints: Partial<Record<EffectiveRunSessionConfigCategory, string>>,
+  metadata: EffectiveRunSessionConfigMetadata,
+) {
+  const stored = readNonEmptyString(storedCategoryFingerprints.connectionInstructions) !== null;
+  return {
+    categories: stored ? EFFECTIVE_RUN_SESSION_CONFIG_CATEGORIES : LEGACY_SESSION_CONFIG_CATEGORIES,
+    next: stored ? metadata.categoryFingerprints : (metadata.legacyCategoryFingerprints ?? metadata.categoryFingerprints),
+  };
 }
 
 function parseStoredWorkspaceConfigCategoryFingerprints(value: unknown) {
@@ -2881,7 +2913,7 @@ export function buildSessionConfigCategoryValues(input: {
     },
     secrets: sanitizedSecretManifest,
     runtimeSkills: input.runtimeSkills,
-  } satisfies Record<EffectiveRunSessionConfigCategory, unknown>;
+  } satisfies Record<Exclude<EffectiveRunSessionConfigCategory, "connectionInstructions">, unknown>;
 }
 
 export async function buildEffectiveRunSessionConfigMetadata(input: {
@@ -2990,10 +3022,19 @@ export async function buildEffectiveRunSessionConfigMetadata(input: {
       break;
     }
   }
+  // The whole-session fingerprint above is unchanged, so no saved row differs at the deploy. Only the per-category fingerprints split
+  // the standing connection guidance out of "adapterConfig" into its own category.
+  const { paperclipConnectionInstructions: standingGuidance, ...adapterConfigWithoutGuidance } = parseObject(categoryValues.adapterConfig);
   const categoryFingerprints = createEffectiveRunConfigSubcategoryFingerprints({
     category: "session",
-    value: categoryValues,
+    value: { ...categoryValues, adapterConfig: adapterConfigWithoutGuidance, connectionInstructions: standingGuidance ?? null },
     subcategories: EFFECTIVE_RUN_SESSION_CONFIG_CATEGORIES,
+    secretManifest,
+  });
+  const legacyCategoryFingerprints = createEffectiveRunConfigSubcategoryFingerprints({
+    category: "session",
+    value: categoryValues,
+    subcategories: LEGACY_SESSION_CONFIG_CATEGORIES,
     secretManifest,
   });
   return {
@@ -3001,6 +3042,7 @@ export async function buildEffectiveRunSessionConfigMetadata(input: {
     fingerprint: fingerprints.sessionFingerprint.fingerprint,
     categories: [...EFFECTIVE_RUN_SESSION_CONFIG_CATEGORIES],
     categoryFingerprints,
+    legacyCategoryFingerprints,
     fingerprints,
   };
 }
@@ -3388,46 +3430,49 @@ export function resolveTaskSessionConfigFreshness(input: {
       storedConfig.fingerprint !== input.configMetadata.fingerprint &&
       !input.compatibleConfigMetadata?.some(candidate => candidate.version === storedConfig.version && candidate.fingerprint === storedConfig.fingerprint)
     ) {
+      const comparison = sessionCategoryComparison(storedConfig.categoryFingerprints, input.configMetadata);
       changedCategories = changedEffectiveRunSessionConfigCategories({
         previous: storedConfig.categoryFingerprints,
-        next: input.configMetadata.categoryFingerprints,
+        next: comparison.next,
+        categories: comparison.categories,
       });
       const allowed = input.compatibleChangedCategories ?? [];
-      const storedEveryCategory = EFFECTIVE_RUN_SESSION_CONFIG_CATEGORIES.every(
+      const storedEveryCategory = comparison.categories.every(
         (category) => readNonEmptyString(storedConfig.categoryFingerprints[category]) !== null,
       );
-      if (
-        allowed.length > 0 &&
+      const direct = allowed.length > 0 &&
         storedEveryCategory &&
         changedCategories.length > 0 &&
-        changedCategories.length < EFFECTIVE_RUN_SESSION_CONFIG_CATEGORIES.length &&
-        changedCategories.every((category) => allowed.includes(category))
-      ) {
+        changedCategories.length < comparison.categories.length &&
+        changedCategories.every((category) => allowed.includes(category));
+      // Fork: a compatibility candidate together with an allowed change (an instructions edit), for instance a skill version bump or the
+      // moved notice: the candidate already carries the saved equivalence, so against it only the allowed category differs. The candidate
+      // that explains the difference with the fewest categories wins; the current inputs win a tie.
+      const replayed = allowed.length > 0 && storedEveryCategory
+        ? (input.candidateConfigMetadata ?? []).map((candidate, index) => ({
+            index,
+            categories: candidate.version === storedConfig.version
+              ? changedEffectiveRunSessionConfigCategories({
+                  previous: storedConfig.categoryFingerprints,
+                  next: sessionCategoryComparison(storedConfig.categoryFingerprints, candidate).next,
+                  categories: comparison.categories,
+                })
+              : [],
+          })).filter(({ categories }) => categories.length > 0
+            && categories.length < comparison.categories.length
+            && categories.every((category) => allowed.includes(category)))
+            .reduce<{ index: number; categories: EffectiveRunSessionConfigCategory[] } | undefined>(
+              (best, entry) => (best === undefined || entry.categories.length < best.categories.length ? entry : best), undefined)
+        : undefined;
+      if (replayed && (!direct || replayed.categories.length < changedCategories.length)) {
+        keptChangedCategories = replayed.categories;
+        keptCandidateIndex = replayed.index;
+      } else if (direct) {
         keptChangedCategories = changedCategories;
       } else {
-        // Fork: a compatibility candidate together with an allowed change (an instructions edit), for instance a skill
-        // version bump: the candidate already carries the saved equivalence, so against it only the allowed category differs.
-        const replayed = allowed.length > 0 && storedEveryCategory
-          ? (input.candidateConfigMetadata ?? []).map((candidate, index) => ({
-              index,
-              categories: candidate.version === storedConfig.version
-                ? changedEffectiveRunSessionConfigCategories({
-                    previous: storedConfig.categoryFingerprints,
-                    next: candidate.categoryFingerprints,
-                  })
-                : [],
-            })).find(({ categories }) => categories.length > 0
-              && categories.length < EFFECTIVE_RUN_SESSION_CONFIG_CATEGORIES.length
-              && categories.every((category) => allowed.includes(category)))
-          : undefined;
-        if (replayed) {
-          keptChangedCategories = replayed.categories;
-          keptCandidateIndex = replayed.index;
-        } else {
-          reasons.push(
-            `effective run configuration changed: ${describeEffectiveRunConfigCategories(changedCategories)}`,
-          );
-        }
+        reasons.push(
+          `effective run configuration changed: ${describeEffectiveRunConfigCategories(changedCategories)}`,
+        );
       }
     }
   }
