@@ -1,4 +1,5 @@
 import { normalizePiIssueModelSelection, validatePiRunSelection } from "../adapters/pi-model-selection.js";
+import { inheritableIdentityParent } from "./superseded-review-hold.js";
 import { applyPiChatModelCorrection, readRunPiChatModelCorrection } from "./native-runtime/pi-chat-model-retry.js";
 import { registerHeldPreparationResumer } from "./interrupted-preparation-hold-settlement.js";
 import { antigravitySwarmQuotaScope } from "./antigravity-swarm.js";
@@ -2923,7 +2924,7 @@ export function heartbeatService(
           issueContext,
           routineEnvContext,
         }));
-      const identityContext = await timePreparation("run_identity", () => initializeRunIdentity(db, {
+      const identityContext = await timePreparation("run_identity", async () => initializeRunIdentity(db, {
         companyId: agent.companyId,
         runId: run.id,
         responsibleUserId,
@@ -2947,8 +2948,11 @@ export function heartbeatService(
             : (readNonEmptyString(context.originIdentityContextId) ??
               (run.triggerDetail === "manual" || context.parentRunId
                 ? null
-                : (issueContext?.continuationIdentityContextId ??
-                  issueContext?.originIdentityContextId))),
+                // Ours: a person's board comment never inherits the identity of a GitHub review the server stopped as
+                // superseded (its chat source is the old review's delivery); that run has no inherited chat source.
+                : await inheritableIdentityParent(db, { companyId: agent.companyId, runId: run.id, issueId: issueId ?? null,
+                  contextId: issueContext?.continuationIdentityContextId ??
+                    issueContext?.originIdentityContextId ?? null }))),
         parentRunId:
           run.retryOfRunId ??
           readNonEmptyString(context.retryOfRunId) ??

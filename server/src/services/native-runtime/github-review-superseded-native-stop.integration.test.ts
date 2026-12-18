@@ -335,7 +335,8 @@ for await (const line of createInterface({input:process.stdin})) {
     await expect(review.execute({ ...f.session, runId: statusRun.id }, "read_pull_request", { section: "metadata" }))
       .rejects.toMatchObject({ details: { reasonCode: "github_review_superseded", newerReviewQueued: true } });
     await heartbeat.drainActiveRunExecutions();
-    // Without a saved GitHub receipt, the comment keeps a person's rule.
+    // A person's board comment never continues a review the server superseded: admission gives no continuation, and the
+    // comment goes to ordinary admission as work of its own (never on the stopped review's GitHub delivery).
     const refusals: string[] = [];
     const admit = (queued: boolean) => db.transaction(async tx => {
       await tx.select().from(issues).where(eq(issues.id, f.issueId)).for("update");
@@ -346,7 +347,7 @@ for await (const line of createInterface({input:process.stdin})) {
     });
     expect(await admit(false)).toBeNull();
     expect(await admit(true)).toBeNull();
-    expect(refusals).toContain("message_predates_stop");
+    expect(refusals).toEqual([]);
     expect((await db.select({ status: agentWakeupRequests.status, runId: agentWakeupRequests.runId }).from(agentWakeupRequests)
       .where(eq(agentWakeupRequests.id, receipt.id)))[0]).toEqual({ status: "deferred_issue_execution", runId: null });
   }, 240_000);

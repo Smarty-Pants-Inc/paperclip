@@ -199,12 +199,16 @@ export async function supersededReviewSettleVerdict(tx: Db, input: { hold: typeo
     eq(issueRecoveryActions.companyId, hold.companyId), eq(issueRecoveryActions.id, hold.id),
     or(retainedSourceFallbackPendingCondition(), stopProofRearmPendingCondition(), capturePolicyRearmPendingCondition())));
   if (pending) return { kind: "keep", reason: "owes_recovery_work" };
-  // A person's input saved behind the task is the worker's own obligation; a pure chat-inbound receipt (the newer review's
-  // request) is not. A system-actor chat receipt can carry a person's joined comment too.
+  // A person's input saved behind the task. The worker resumes such input by continuing the stopped run, which a
+  // superseded review never is, so a person's own message does not keep the hold: once it settles, ordinary deferred
+  // admission runs the message as work of its own, and that run never takes the stopped review's identity as its parent
+  // (inheritableIdentityParent, superseded-review-hold.ts). A chat-inbound receipt that a person's comment joined still
+  // keeps it: its inbound owner requeues only the chat comment, so the person's would be lost. A pure chat-inbound receipt
+  // (the newer review's request) is not input. A system-actor chat receipt can carry a person's joined comment too.
   const waiting = await tx.select({ id: agentWakeupRequests.id, idempotencyKey: agentWakeupRequests.idempotencyKey,
     payload: agentWakeupRequests.payload }).from(agentWakeupRequests).where(and(
     eq(agentWakeupRequests.companyId, hold.companyId), eq(agentWakeupRequests.status, "deferred_issue_execution"),
-    or(eq(agentWakeupRequests.requestedByActorType, "user"), sql`coalesce(${agentWakeupRequests.idempotencyKey}, '') like 'chat-inbound:%'`),
+    sql`coalesce(${agentWakeupRequests.idempotencyKey}, '') like 'chat-inbound:%'`,
     sql`${agentWakeupRequests.payload}->>'issueId' = ${issue.id}`));
   for (const wake of waiting) {
     if (!await isPureChatInboundReceipt(tx, { companyId: hold.companyId, ...wake })) return { kind: "keep", reason: "person_input_waiting" };

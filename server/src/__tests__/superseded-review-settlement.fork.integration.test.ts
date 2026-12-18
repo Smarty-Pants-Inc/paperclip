@@ -27,8 +27,8 @@ import { issueTreeControlService } from "../services/issue-tree-control.js";
 // the wake passes, the assigned-work sweep and the heartbeat's own checkout of any run they start.
 // - A person who described the block keeps it: no automatic work starts on the task, and its checkout never clears it.
 // - A settled hold leaves the worker: it is never selected, scheduled or attempted again.
-// - What the settlement shares with the following-work settlement (one guard): a write whose outcome is unknown, or a
-//   person's input waiting behind the task, keeps the hold; the settled hold refuses any replay of the stopped review.
+// - What the settlement shares with the following-work settlement (one guard): a write whose outcome is unknown keeps the
+//   hold; a person's waiting comment does not (it runs as work of its own); the settled hold refuses any replay.
 // Real PostgreSQL.
 const support = await getEmbeddedPostgresTestSupport();
 
@@ -240,7 +240,10 @@ describe.skipIf(!support.supported)("a superseded review's settlement, through t
   }, 90_000);
 
   // A person's input saved behind the task is the worker's own obligation (it resumes that input); the shortcut leaves the hold.
-  it("never-OK: a person's input waiting behind the task keeps the hold for the worker", async () => {
+  // A person's input saved behind the task: the worker resumes input only by continuing the stopped run, which a superseded
+  // review never is, so it no longer keeps the hold; the settlement leaves the comment saved for ordinary admission, which
+  // runs it as work of its own (superseded-review-input-handoff).
+  it("a person's input waiting behind the task no longer keeps the hold; the comment stays saved for its own run", async () => {
     const f = await seed("superseded_review", { retired: true });
     const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId));
     const messageId = randomUUID();
@@ -252,7 +255,10 @@ describe.skipIf(!support.supported)("a superseded review's settlement, through t
         recoveryActionId: f.actionId }, _paperclipWakeContext: { issueId: f.issueId, wakeReason: "issue_commented",
         wakeCommentId: messageId, wakeCommentIds: [messageId] } } });
     await sweep();
-    expect((await hold(f)).evidence.supersededReviewSettlement, "the shortcut leaves the hold to the worker").toBeUndefined();
+    expect((await hold(f)).evidence.supersededReviewSettlement, "the settlement takes the hold").toBeDefined();
+    const [saved] = await db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, f.companyId),
+      sql`${agentWakeupRequests.payload}->>'commentId' = ${messageId}`));
+    expect(saved!.status, "the comment stays saved").toBe("deferred_issue_execution");
   }, 90_000);
 
   // The settled hold refuses any replay of the stopped review: its marker is the one the following-work settlement reads.
