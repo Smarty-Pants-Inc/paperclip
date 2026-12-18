@@ -1,0 +1,194 @@
+import { randomUUID } from "node:crypto";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { eq } from "drizzle-orm";
+import express from "express";
+import request from "supertest";
+import { expect, it } from "vitest";
+import { agents, agentWakeupRequests, companies, companyMemberships, heartbeatRuns, issueRecoveryActions, issueRelations, issues } from "@paperclipai/db";
+import { errorHandler } from "../middleware/index.js";
+import { attentionRoutes } from "../routes/attention.js";
+import { issueRoutes } from "../routes/issues.js";
+import { createLocalDiskStorageProvider } from "../storage/local-disk-provider.js";
+import { createStorageService } from "../storage/service.js";
+import { attentionService } from "../services/attention.js";
+import { heartbeatService } from "../services/heartbeat.js";
+import { issueService } from "../services/issues.js";
+import { requestTaskRetry } from "../services/task-retry.js";
+import { createAttentionServiceHarness, describeAttentionEmbeddedPostgres } from "./helpers/attention-service-harness.js";
+
+describeAttentionEmbeddedPostgres("a blocked task's own coverage", () => {
+  const h = createAttentionServiceHarness();
+
+  async function seedCompany() {
+    const company = await h.seedCompany();
+    // The shared harness seeds an unrelated agent error. Start with an empty Inbox.
+    await h.db.update(agents).set({ status: "idle", errorReason: null }).where(eq(agents.id, company.errorAgentId));
+    return company;
+  }
+
+  async function activeRun(companyId: string, agentId: string, issueId: string) {
+    const [run] = await h.db.insert(heartbeatRuns).values({
+      companyId, agentId, issueId, scopeKind: "issue", status: "running", contextSnapshot: { issueId },
+    }).returning();
+    await h.db.update(issues).set({ executionRunId: run!.id }).where(eq(issues.id, issueId));
+  }
+
+  async function coverage(companyId: string, issueId: string) {
+    const service = issueService(h.db);
+    const roots = await service.listBlockerAttentionRoots(companyId, { status: "blocked" });
+    return (await service.listBlockerAttention(companyId, roots)).get(issueId);
+  }
+
+  async function cards(companyId: string) {
+    return (await attentionService(h.db).list(companyId, { userId: "board-user", view: "all" })).items;
+  }
+
+  it.each(["queued wake", "live run", "neither"])("checks the blocked parent's own work with an assigned backlog child: %s", async (work) => {
+    const { companyId, workerId, reviewerId } = await seedCompany();
+    const parentId = await h.insertIssue({ companyId, identifier: "PBW-1", title: "Parent", status: "blocked", assigneeAgentId: workerId });
+    const childId = await h.insertIssue({ companyId, identifier: "PBW-2", title: "Later", status: "backlog", parentId, assigneeAgentId: reviewerId });
+    if (work === "queued wake") {
+      await h.db.insert(agentWakeupRequests).values({
+        companyId, agentId: workerId, source: "automation", reason: "issue_commented", status: "queued", payload: { issueId: parentId },
+      });
+    } else if (work === "live run") {
+      await activeRun(companyId, workerId, parentId);
+    }
+
+    expect.soft(await coverage(companyId, parentId)).toMatchObject({
+      state: work === "neither" ? "needs_attention" : "covered",
+      blockingTreeLive: work !== "neither",
+      unresolvedBlockerCount: 1,
+      attentionBlockerCount: 1,
+      coveredBlockerCount: 0,
+      directBlockerIssueId: childId,
+      terminalBlockerIssueId: childId,
+    });
+    const blockers = (await cards(companyId)).filter(item => item.sourceKind === "blocker_attention");
+    expect(blockers.map(item => item.subject.id)).toEqual(work === "neither" ? [childId] : []);
+
+    // Once the child is active, the graph still explains the wait, even with the parent's own work.
+    await activeRun(companyId, reviewerId, childId);
+    expect(await coverage(companyId, parentId)).toMatchObject({
+      state: "covered", reason: "active_child", coveredBlockerCount: 1, attentionBlockerCount: 0,
+    });
+  });
+
+  async function blockOnDependency(companyId: string, issueId: string, ownerId: string) {
+    const dependencyId = await h.insertIssue({ companyId, identifier: "DEP-2", title: "Dependency",
+      status: "backlog", assigneeAgentId: ownerId });
+    await h.db.insert(issueRelations).values({ companyId, issueId: dependencyId, relatedIssueId: issueId, type: "blocks" });
+    await h.db.update(issues).set({ status: "blocked", blockedTransitionAt: new Date(),
+      unblockDescriptor: { owner: { agentId: ownerId }, action: "Finish the dependency" } }).where(eq(issues.id, issueId));
+    return dependencyId;
+  }
+
+  async function expectDependencyCard(companyId: string, issueId: string, dependencyId: string) {
+    expect.soft(await coverage(companyId, issueId)).toMatchObject({
+      state: "needs_attention", blockingTreeLive: false, terminalBlockerIssueId: dependencyId,
+    });
+    const blockers = (await cards(companyId)).filter(item => item.sourceKind === "blocker_attention");
+    expect.soft(blockers.map(item => item.subject.id)).toEqual([dependencyId]);
+  }
+
+  it("keeps the dependency card while Retry is saved but cannot dispatch past the dependency", async () => {
+    const { companyId, workerId, reviewerId } = await seedCompany();
+    await h.db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: "board-user",
+      status: "active", membershipRole: "admin" });
+    const issueId = await h.insertIssue({ companyId, identifier: "DEP-1", title: "Retry", status: "in_progress", assigneeAgentId: workerId });
+    const [run] = await h.db.insert(heartbeatRuns).values({ companyId, agentId: workerId, issueId, scopeKind: "issue",
+      status: "failed", errorCode: "adapter_failed", contextSnapshot: { issueId }, finishedAt: new Date() }).returning();
+    const dependencyId = await blockOnDependency(companyId, issueId, reviewerId);
+    await expectDependencyCard(companyId, issueId, dependencyId);
+
+    const receipt = await requestTaskRetry({ db: h.db, companyId, issueId, actorId: "board-user", actorSource: "session",
+      observedRunId: run!.id, idempotencyKey: randomUUID() });
+    expect(receipt.accepted).toBe(true);
+    await expectDependencyCard(companyId, issueId, dependencyId);
+    await heartbeatService(h.db).resumeTaskRetry(companyId, receipt.requestId!);
+    await expectDependencyCard(companyId, issueId, dependencyId);
+    const wakes = await h.db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, companyId));
+    expect(wakes.find(wake => wake.id === receipt.requestId)).toMatchObject({ status: "deferred_issue_execution",
+      runId: null, payload: { issueId, taskRetry: { sourceRunId: run!.id } } });
+    expect(wakes.find(wake => wake.reason === "issue_dependencies_blocked")).toMatchObject({
+      status: "skipped", runId: null, payload: { issueId, unresolvedBlockerIssueIds: [dependencyId] },
+    });
+  });
+
+  it("restores the dependency card when a successful run outlives a provider-limit hold", async () => {
+    const { companyId, workerId, reviewerId } = await seedCompany();
+    const issueId = await h.insertIssue({ companyId, identifier: "DEP-1", title: "Limited", status: "blocked", assigneeAgentId: workerId });
+    const base = { companyId, agentId: workerId, issueId, scopeKind: "issue" as const, contextSnapshot: { issueId } };
+    const [run] = await h.db.insert(heartbeatRuns).values({ ...base, status: "failed", errorCode: "native_provider_usage_limit",
+      createdAt: new Date(Date.now() - 60_000), finishedAt: new Date(Date.now() - 50_000) }).returning();
+    await h.db.insert(issueRecoveryActions).values({ companyId, sourceIssueId: issueId, ownerType: "board",
+      kind: "active_run_watchdog", cause: "native_provider_usage_limit", fingerprint: "limit",
+      nextAction: "Retry when capacity returns.", evidence: { runId: run!.id } });
+    const otherId = await h.insertIssue({ companyId, identifier: "DEP-3", title: "Other task", status: "done" });
+    await h.db.insert(heartbeatRuns).values({ ...base, issueId: otherId, contextSnapshot: { issueId: otherId }, status: "succeeded" });
+    expect((await coverage(companyId, issueId))?.state).toBe("covered");
+    expect(await cards(companyId)).toMatchObject([{ sourceKind: "recovery_action" }]);
+
+    // The recovery pass missed the run's live interval. The old hold is still open in storage.
+    await h.db.insert(heartbeatRuns).values({ ...base, status: "succeeded", finishedAt: new Date() });
+    const dependencyId = await blockOnDependency(companyId, issueId, reviewerId);
+    expect((await cards(companyId)).some(item => item.sourceKind === "recovery_action")).toBe(false);
+    await expectDependencyCard(companyId, issueId, dependencyId);
+  });
+
+  it.each(["active", "escalated", "none"])("routes an assigned channel task with a stranded hold: %s", async (status) => {
+    const { companyId, workerId } = await seedCompany();
+    const userId = "decision-owner";
+    await h.db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: userId,
+      status: "active", membershipRole: "admin" });
+    await h.db.update(companies).set({ defaultDecisionOwnerUserId: userId }).where(eq(companies.id, companyId));
+    const issueId = await h.insertIssue({ companyId, identifier: "PBC-1", title: "Channel request",
+      status: "blocked", originKind: "chat_channel", assigneeAgentId: workerId });
+    if (status !== "none") {
+      await h.db.insert(issueRecoveryActions).values({
+        companyId, sourceIssueId: issueId, status, ownerType: "board", kind: "stranded_assigned_issue",
+        cause: "stranded_assigned_issue", fingerprint: `source_scoped_recovery:${companyId}:${issueId}:stranded_assigned_issue`,
+        nextAction: "Check the stranded task.",
+      });
+    }
+
+    const app = express();
+    app.use((req, _res, next) => {
+      req.actor = { type: "board", source: "session", userId, companyIds: [companyId], isInstanceAdmin: false,
+        memberships: [{ companyId, membershipRole: "admin", status: "active" }] };
+      next();
+    });
+    const storage = createStorageService(createLocalDiskStorageProvider(join(tmpdir(), companyId)));
+    app.use("/api", issueRoutes(h.db, storage), attentionRoutes(h.db));
+    app.use(errorHandler);
+    const detail = await request(app).get(`/api/issues/${issueId}`).expect(200);
+    const feed = async (view: string) => (await request(app)
+      .get(`/api/companies/${companyId}/attention?view=${view}&all=true`).expect(200)).body.items;
+    if (status === "none") {
+      expect(detail.body.blockerAttention).toMatchObject({ state: "needs_attention", terminalBlockerIssueId: issueId });
+      expect(await feed("mine")).toMatchObject([{ sourceKind: "blocker_attention", audience: { reason: "escalation_owner" } }]);
+      expect(await feed("company")).toEqual([]);
+    } else {
+      expect.soft(detail.body.blockerAttention).toMatchObject({ state: "covered", terminalBlockerIssueId: null });
+      expect.soft(await feed("mine")).toEqual([]);
+      expect(await feed("company")).toMatchObject([{ sourceKind: "recovery_action", relatedIssue: { id: issueId } }]);
+    }
+  });
+
+  it.each(["board", "user"])("shows only the blocked task's own open %s recovery card until it resolves", async (ownerType) => {
+    const { companyId, workerId } = await seedCompany();
+    const task = await h.insertIssue({ companyId, identifier: "PBH-1", title: "Held", status: "blocked", assigneeAgentId: workerId });
+    const [hold] = await h.db.insert(issueRecoveryActions).values({
+      companyId, sourceIssueId: task, kind: "active_run_watchdog", cause: "provider_crash", fingerprint: "crash",
+      ownerType, ownerUserId: ownerType === "user" ? "board-user" : null, nextAction: "Check the stopped run.",
+    }).returning();
+    expect.soft((await coverage(companyId, task))?.state).toBe("covered");
+    expect.soft((await cards(companyId)).map(item => item.sourceKind)).toEqual(["recovery_action"]);
+
+    await h.db.update(issueRecoveryActions).set({ status: "resolved", outcome: "blocked", resolvedAt: new Date() })
+      .where(eq(issueRecoveryActions.id, hold!.id));
+    expect((await coverage(companyId, task))?.state).toBe("needs_attention");
+    expect((await cards(companyId)).map(item => item.sourceKind)).toEqual(["blocker_attention"]);
+  });
+});
