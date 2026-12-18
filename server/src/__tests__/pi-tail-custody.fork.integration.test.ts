@@ -4,7 +4,7 @@ import { once } from "node:events";
 import { and, eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
-  agents, agentWakeupRequests, companies, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, environmentLeases, environments,
+  activityLog, agents, agentWakeupRequests, companies, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, environmentLeases, environments,
   heartbeatRunEvents, heartbeatRuns, issueComments, issues, piCustodyDebts,
 } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
@@ -166,8 +166,20 @@ describe.skipIf(!support.supported)("a stopped box keeps the only copy of Pi his
     await expect(assertPiCommandOwner(db, stopped)).rejects.toMatchObject({ status: 409 });
     // A receipt never proves the previous process exited. Even verified bytes do not allow a same-machine restart.
     await db.update(piCustodyDebts).set({ status: "covered" }).where(eq(piCustodyDebts.leaseId, f.leaseId));
-    await expect(reservePiResume(db, stopped)).rejects.toMatchObject({ status: 409 });
+    const refusal = await reservePiResume(db, stopped).catch(error => error);
+    expect(refusal).toMatchObject({ status: 409 });
+    expect(refusal.message).toContain("recovery needs a frozen copy");
+    const [maintenance] = await db.select().from(piCustodyDebts).where(eq(piCustodyDebts.epoch, pendingPiEpoch(refusal)!));
+    expect(maintenance).toMatchObject({ status: "open", evidence: { reason: "custody_workspace_frozen_copy_required" } });
     expect(await environmentService(db).listLeases(f.environmentId, { reusableForRunId: randomUUID() })).toHaveLength(0);
+  });
+
+  it("never-OK: an unsupported provider never reaches Boat or implicitly clears custody", async () => {
+    const f = await stoppedBox("reservation");
+    await db.update(environmentLeases).set({ provider: "other" }).where(eq(environmentLeases.id, f.leaseId));
+    await db.update(piCustodyDebts).set({ provider: "other" }).where(eq(piCustodyDebts.epoch, f.generation));
+    await sweepPiCustody(db);
+    expect(await f.debt()).toMatchObject({ status: "open", evidence: { reason: "custody_provider_unsupported" } });
   });
 
   it("never-OK: an absent dispatch stays local; a History 400 cannot clear a real debt or expose the key", async () => {
@@ -228,6 +240,10 @@ describe.skipIf(!support.supported)("a stopped box keeps the only copy of Pi his
     expect(saved).toMatchObject({ status: "queued", error: "pi_custody_pending", payload, runId: owned!.id });
     expect(await waivePiCustody(db, f.generation, "test-admin", "fixture-approval")).toBe(true);
     expect(await waivePiCustody(db, f.generation, "test-admin", "fixture-approval")).toBe(false);
+    const rows = await db.select().from(activityLog).where(and(eq(activityLog.companyId, companyId),
+      eq(activityLog.entityId, f.generation), eq(activityLog.action, "environment_custody.waived")));
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ actorType: "user", actorId: "test-admin", details: { approval: "fixture-approval" } });
     expect(await queue().claimQueuedRun(waiting!)).toMatchObject({ id: owned!.id, status: "running", errorCode: null });
     expect(await queue().claimQueuedRun(waiting!)).toBeNull();
     expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.wakeupRequestId, wake!.id))).toHaveLength(1);

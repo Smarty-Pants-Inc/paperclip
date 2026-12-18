@@ -21,7 +21,7 @@ const { FakeCodexTransport } = await import(new URL("../../../../packages/paperc
 // sweep. Do not replace cancel or close: a protocol failure is already terminal before the server sees it.
 describeEmbeddedPostgres("Pi supervision lost before a result", () => {
   const environment = nativeRestartFixture();
-  it.each(["unconfirmed", "runner exit", "warm successor", "rebound box"])("contains only the permanent owner after quarantine: %s", async cause => {
+  it.each(["unconfirmed", "runner exit", "warm successor", "rebound box", "stop refused"])("contains only the permanent owner after quarantine: %s", async cause => {
     const warm = cause === "warm successor" || cause === "rebound box";
     const { db, runId, issueId, native, preparedProfile } = await environment.seedRun(`pi-stop-${randomUUID()}`);
     const { companyId, agentId, runtimeRoot } = environment.current;
@@ -83,7 +83,7 @@ describeEmbeddedPostgres("Pi supervision lost before a result", () => {
     if (!(failure instanceof NativeProviderTerminalFailure)) throw failure;
     const [coordinator] = await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, runId));
     const [debt] = await db.select().from(piCustodyDebts).where(eq(piCustodyDebts.leaseId, leaseId));
-    if (cause === "unconfirmed" || cause === "warm successor") {
+    if (cause === "unconfirmed" || cause === "warm successor" || cause === "stop refused") {
       expect(coordinator?.phase).toBe("terminal_failure");
       expect(debt).toMatchObject({ status: "open", evidence: { unquiesced_at_stop: true, runnerClose: "settled" } });
       expect(transport.queue.closed).toBe(true);
@@ -93,9 +93,19 @@ describeEmbeddedPostgres("Pi supervision lost before a result", () => {
       await heartbeatService(db, { environmentRuntime: { retryPendingSandboxTeardown: async ({ lease }: { lease: typeof environmentLeases.$inferSelect }) => {
         if (lease.id !== leaseId || !hasStopOnlyCleanup(lease) || !transport.queue.closed) throw new Error("unsafe_teardown");
         dispatched.push(lease.id);
+        if (cause === "stop refused") throw new Error("Boat refused the stop; files are retained and no termination is confirmed.");
         return { providerLeaseId, state: "stopped" };
       } } as unknown as HeartbeatEnvironmentRuntime }).sweepPendingCleanupLeases({ backoffMs: 300_000 });
       expect(dispatched).toEqual([leaseId]);
+      if (cause === "stop refused") {
+        const [held] = await db.select().from(piCustodyDebts).where(eq(piCustodyDebts.leaseId, leaseId));
+        const [kept] = await db.select().from(environmentLeases).where(eq(environmentLeases.id, leaseId));
+        expect(held).toMatchObject({ status: "open", evidence: { reason: "custody_stop_failed" } });
+        expect(held?.evidence.pin).toBeUndefined();
+        expect(kept).toMatchObject({ status: "pending_cleanup", cleanupStatus: "failed" });
+        expect(hasStopOnlyCleanup(kept!)).toBe(true);
+        expect(kept?.metadata?.remoteExecutionTermination).toBeUndefined();
+      }
     } else {
       expect(debt).toBeUndefined();
       expect(transport.queue.closed).toBe(true);

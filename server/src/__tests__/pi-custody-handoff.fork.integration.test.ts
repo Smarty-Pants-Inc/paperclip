@@ -7,7 +7,7 @@ import { JsonRpcCallError } from "@paperclipai/plugin-sdk";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { environmentRuntimeService } from "../services/environment-runtime.js";
 import { environmentService } from "../services/environments.js";
-import { checkPiCustody, pendingPiEpoch, reservePiResume } from "../services/pi-custody-debts.js";
+import { assertPiCommandOwner, checkPiCustody, pendingPiEpoch, reservePiResume, waitForPiCustody } from "../services/pi-custody-debts.js";
 import { sweepPiCustody } from "../services/pi-custody-worker.js";
 import { pluginIdleManifestGeneration } from "../services/plugin-idle-catalog.js";
 import type { PluginWorkerManager } from "../services/plugin-worker-manager.js";
@@ -91,6 +91,22 @@ describe.skipIf(!support.supported)("Pi custody across real lease acquisition", 
       .where(eq(environmentLeases.id, lease.id));
     return { calls, resume, debt, next: () => acquire(successor), lease, successor, box, companyId };
   }
+
+  it("never-OK: a stale command cannot fence the new owner after a successful live handoff", async () => {
+    const f = await retained("running"), current = await f.next();
+    await expect(assertPiCommandOwner(db, f.lease)).rejects.toMatchObject({ status: 409 });
+    await assertPiCommandOwner(db, current.lease);
+    expect(await db.select().from(piCustodyDebts).where(and(eq(piCustodyDebts.companyId, f.companyId),
+      eq(piCustodyDebts.status, "open")))).toHaveLength(0);
+  });
+
+  it("never-OK: clearance between refusal and wait registration does not invent a second hold", async () => {
+    const f = await retained("archived");
+    const epoch = await f.next().then(() => null, pendingPiEpoch);
+    await db.update(piCustodyDebts).set({ status: "covered", dueAt: null }).where(eq(piCustodyDebts.epoch, epoch!));
+    expect(await waitForPiCustody(db, f.lease).catch(pendingPiEpoch)).toBe(epoch);
+    expect(await db.select().from(piCustodyDebts).where(eq(piCustodyDebts.companyId, f.companyId))).toHaveLength(1);
+  });
 
   it.each(["pause", "uncertain"])("never-OK: preserve cold evidence only for proven non-dispatch: %s", async scenario => {
     const f = await retained(scenario);
