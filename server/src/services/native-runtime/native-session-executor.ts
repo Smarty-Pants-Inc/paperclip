@@ -9225,6 +9225,16 @@ function nativeSessionConfigDigest(
   legacyProjectlessRunId?: string,
   recordedToolContractFingerprint?: string,
 ): string {
+  return `sha256:${createHash("sha256").update(JSON.stringify(nativeSessionConfigParts(execution, executionTargetKind, legacyProjectlessRunId, recordedToolContractFingerprint))).digest("hex")}`;
+}
+
+/** What nativeSessionConfigDigest hashes, by name, so a changed digest can say which parts changed. */
+function nativeSessionConfigParts(
+  execution: NativeExecutionInput,
+  executionTargetKind: "local" | "remote" = "local",
+  legacyProjectlessRunId?: string,
+  recordedToolContractFingerprint?: string,
+): Record<string, unknown> {
   const executionLocation = {
     executionKind: "local_process",
     // Use the same workspace identity as the durable session scope. For a
@@ -9237,9 +9247,7 @@ function nativeSessionConfigDigest(
         : execution.binding.executionWorkspaceId,
     cwd: execution.workspace.cwd,
   };
-  return `sha256:${createHash("sha256")
-    .update(
-      JSON.stringify({
+  return {
         companyId: execution.binding.companyId,
         ...(execution.binding.agentKeyId ? { agentKeyId: execution.binding.agentKeyId } : {}),
         normalizedSessionId: nativeSessionKey(execution),
@@ -9261,9 +9269,7 @@ function nativeSessionConfigDigest(
         nativeToolContractFingerprint:
           recordedToolContractFingerprint ?? nativeToolContractFingerprintForTarget(executionTargetKind, execution.provider.kind),
         runtimeContract: nativeRuntimeContractForProvider(execution.provider),
-      }),
-    )
-    .digest("hex")}`;
+  };
 }
 
 function matchesNativeSessionContinuation(
@@ -10980,9 +10986,17 @@ function pluginTaskConfiguredEnvironment(environment: NodeJS.ProcessEnv | undefi
 function nativeProcessReuseKey(input: Parameters<typeof executePaperclipNativeSession>[0]): string | undefined {
   const environment = input.runnerEnvironment;
   if (!input.managedGitHub && environment?.PAPERCLIP_GITHUB_BROKER_TOKEN) return undefined;
+  const parts = nativeProcessReuseParts(input);
+  return parts && nativeSha256(parts);
+}
+
+/** What nativeProcessReuseKey hashes, by name, so two runs' keys can be compared part by part. */
+function nativeProcessReuseParts(input: Parameters<typeof executePaperclipNativeSession>[0]): Record<string, unknown> | undefined {
+  const environment = input.runnerEnvironment;
+  if (!input.managedGitHub && environment?.PAPERCLIP_GITHUB_BROKER_TOKEN) return undefined;
   const schema = "paperclip.native-process-reuse.v2";
   const providerCredentials = PROVIDER_CREDENTIAL_ENVIRONMENT_KEYS.flatMap(key => environment?.[key] ? [[key, environment[key]]] : []);
-  return nativeSha256({
+  return {
     schema,
     environment: configuredEnvironment(environment),
     providerCredentials: createHmac("sha256", `${schema}:${nativeSessionScopeKey(input.execution)}`)
@@ -10993,7 +11007,25 @@ function nativeProcessReuseKey(input: Parameters<typeof executePaperclipNativeSe
     networkAccess: environment?.PAPERCLIP_RUNNER_NETWORK_ACCESS === "enabled",
     coreGitHubAccess: needsCoreGitHubAccess(input),
     instructionRoot: input.instructionWorkingCopy?.root ?? null,
-  });
+  };
+}
+
+/** The terms of the warm Runner reuse decision that fail, by name (empty: the process is reusable). Exported for the tests. */
+export function nativeWarmReuseBlockers(
+  input: Parameters<typeof executePaperclipNativeSession>[0],
+  previous: NativeExecutionInput,
+  processConfigDigest: unknown,
+  portableSource = false,
+): string[] {
+  const blockers: string[] = [];
+  if (portableSource) blockers.push("portable_source");
+  if (needsCoreGitHubAccess(input)) blockers.push("core_github");
+  const before = nativeSessionConfigParts(previous, "remote"), after = nativeSessionConfigParts(input.execution, "remote");
+  const changed = [...new Set([...Object.keys(before), ...Object.keys(after)])].filter(key => JSON.stringify(before[key]) !== JSON.stringify(after[key])).sort();
+  if (changed.length) blockers.push(`config_digest:${changed.join(",")}`);
+  if (typeof processConfigDigest !== "string" || processConfigDigest !== nativeProcessReuseKey(input)) blockers.push("process_key");
+  if (input.refreshTools === true) blockers.push("refresh_tools");
+  return blockers;
 }
 
 function canReuseNativeProcess(input: Parameters<typeof executePaperclipNativeSession>[0], processConfigDigest: unknown): boolean {
@@ -14227,6 +14259,7 @@ async function executePaperclipNativeSessionAttempt(
         !resumedOtherSandbox &&
         (await runnerdAuthorityLifecycleWithVerifiedBackup({ db: input.db, root, identity, execution: input.execution, allowVerifiedBackup: true }) !== "suspended"
           || await custodyCopyOverOwedClose(root, identity, taskTarget, portableSource?.taskId, input.onLog))) {
+      let reuseBlockers: string[] = [];
       remoteWarmRecovery = await inspectRemoteWarmSessionRecovery({
         db: input.db, execution: input.execution, target: input.runnerExecutionTarget, identity,
         portableSourceTaskId: portableSource?.taskId,
@@ -14235,12 +14268,35 @@ async function executePaperclipNativeSessionAttempt(
           "runner_durable_identity_too_large").toString("utf8"))),
         matchesExecution: previous => matchesRemoteWarmExecution(previous, input.execution, input.toolRefreshOnResume, input.allowPiConnectionNotice),
         loadCheckpoint: previous => loadWarmNativeCheckpoint(previous, nativeSessionConfigDigest(previous, "remote"), "remote"),
-        canReuseProcess: previous => !portableSource && !needsCoreGitHubAccess(input) &&
-          nativeSessionConfigDigest(previous, "remote") === nativeSessionConfigDigest(input.execution, "remote") && canReuseNativeProcess(input,
-          record(JSON.parse(readBoundedNativeFile(nativeSessionCheckpointPath(previous),
-            NATIVE_WARM_CHECKPOINT_MAX_BYTES, "native_session_supervisor_checkpoint_too_large").toString("utf8"))).processConfigDigest),
+        canReuseProcess: previous => {
+          // The reading of the saved checkpoint stays behind the cheaper terms, as it always was.
+          reuseBlockers = nativeWarmReuseBlockers(input, previous, undefined, Boolean(portableSource))
+            .filter(term => term !== "process_key");
+          if (reuseBlockers.length) return false;
+          reuseBlockers = nativeWarmReuseBlockers(input, previous,
+            record(JSON.parse(readBoundedNativeFile(nativeSessionCheckpointPath(previous),
+              NATIVE_WARM_CHECKPOINT_MAX_BYTES, "native_session_supervisor_checkpoint_too_large").toString("utf8"))).processConfigDigest);
+          return reuseBlockers.length === 0;
+        },
       }) ?? undefined;
       if (remoteWarmRecovery) {
+        // One run event says whether the warm Runner is reused and, when not, which terms failed: a new Runner on an idle,
+        // kept box is otherwise unexplained. The process key is given by part (12 hex each) so two runs can be compared.
+        const processParts = nativeProcessReuseParts(input);
+        const previousPolicy = remoteWarmRecovery.previousExecution.session.lifecyclePolicy, currentPolicy = input.execution.session.lifecyclePolicy;
+        void appendHeartbeatRunEvent(input.db, {
+          companyId: input.execution.binding.companyId, runId: input.execution.binding.runId, agentId: input.execution.binding.agentId,
+          eventType: "native.warm_reuse_decision", stream: "system", level: "info",
+          message: remoteWarmRecovery.reuseProcess ? "The conversation's warm Runner is reused." : "The conversation's warm Runner is not reused.",
+          payload: {
+            reuse: remoteWarmRecovery.reuseProcess,
+            blockedBy: remoteWarmRecovery.reuseProcess ? [] : reuseBlockers.length ? reuseBlockers : ["owed_close"],
+            previousIdleTimeoutMs: previousPolicy.mode === "warm" ? previousPolicy.idleTimeoutMs ?? null : null,
+            currentIdleTimeoutMs: currentPolicy.mode === "warm" ? currentPolicy.idleTimeoutMs ?? null : null,
+            processKeyParts: processParts ? Object.fromEntries(Object.entries(processParts).filter(([key]) => key !== "schema")
+              .map(([key, value]) => [key, nativeSha256(value).slice(-12)])) : null,
+          },
+        }).catch(() => undefined);
         const releasedSource = portableSource?.identity
           ?? (pluginTaskDescription?.releaseResumeVersion === 1 ? releasedDurableIdentity(identity) : undefined);
         remoteWarmRecovery.releasedSource = releasedSource;
