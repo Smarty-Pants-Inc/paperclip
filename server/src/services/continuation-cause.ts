@@ -5,7 +5,7 @@ import { TRUST_PRESET_DENY_REASONS } from "./trust-preset-resolver.js";
 import { WORKSPACE_PROVIDER_FAILED_CODE } from "./workspace-provider-failure.js";
 import { NATIVE_CHECKPOINT_RESUME_REFUSED, nativeCheckpointRefusalInText } from "./native-runtime/native-checkpoint-resume-stop.js";
 import { NATIVE_WARM_OWNER_HANDOVER_TIMEOUT } from "./native-runtime/native-recovery-wait-codes.js";
-import { NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE } from "./native-runtime/predecessor-retirement.js";
+import { NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE, NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_MESSAGE } from "./native-runtime/predecessor-retirement.js";
 import { NATIVE_REMOTE_RECOVERY_LEASE_MISMATCH } from "./native-runtime/remote-recovery-lease-mismatch.js";
 
 /**
@@ -185,6 +185,9 @@ export function failedOnlyOnControllerLease(run: { errorCode: string | null; err
   if (object(run.contextSnapshot)[RESUME_PREPARATION_EXHAUSTED_KEY] === true) return true;
   // The previous run's warm Runner on a reused sandbox could not be retired, before any provider work of this run.
   if (run.errorCode === NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE) return true;
+  // The same failure under the generic adapter code: the typed error's own message is the only record of it on the run
+  // (NativePredecessorRetirementUnprovenError). The caller's provider-work proof still decides whether any session ran.
+  if (run.errorCode === "adapter_failed" && (run.error ?? "").startsWith(NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_MESSAGE)) return true;
   if (!isRestartClassFailureCode(run.errorCode)) return false;
   if (run.errorCode === NATIVE_WARM_OWNER_HANDOVER_TIMEOUT || run.errorCode === "controller_lease_lost") return true;
   const error = run.error ?? "";

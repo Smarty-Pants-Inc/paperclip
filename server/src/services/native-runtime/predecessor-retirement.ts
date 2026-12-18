@@ -12,6 +12,9 @@ export const NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE = "native_predecessor_r
 export const REPLACE_BEFORE_REUSE_KEY = "replaceBeforeReuse";
 export const REPLACE_BEFORE_REUSE_SCHEMA = "paperclip.replace-before-reuse.v1";
 
+/** The fixed start of the typed error's message; the run's error text carries it when the run took the generic code. */
+export const NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_MESSAGE = "The previous run's session on this sandbox could not be retired (";
+
 export class NativePredecessorRetirementUnprovenError extends Error {
   readonly code = NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE;
   constructor(
@@ -20,7 +23,7 @@ export class NativePredecessorRetirementUnprovenError extends Error {
     readonly providerLeaseId: string | null,
     cause: unknown,
   ) {
-    super(`The previous run's session on this sandbox could not be retired (${
+    super(`${NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_MESSAGE}${
       cause instanceof Error ? cause.message : String(cause)}).`, { cause });
     this.name = "NativePredecessorRetirementUnprovenError";
   }
