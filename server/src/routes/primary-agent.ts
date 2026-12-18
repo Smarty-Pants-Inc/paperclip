@@ -5,10 +5,11 @@ import { updatePrimaryAgentSchema } from "@paperclipai/shared";
 import { forbidden, notFound } from "../errors.js";
 import { validate } from "../middleware/validate.js";
 import { accessService } from "../services/access.js";
+import type { PrimaryAgentPolicy } from "./primary-agent-gates.js";
 import { primaryAgentService } from "../services/primary-agent.js";
 import { assertBoard, hasCompanyAccess } from "./authz.js";
 
-export function primaryAgentRoutes(db: Db) {
+export function primaryAgentRoutes(db: Db, primaryPolicy?: PrimaryAgentPolicy) {
   const router = Router();
   const svc = primaryAgentService(db);
   const access = accessService(db);
@@ -45,7 +46,8 @@ export function primaryAgentRoutes(db: Db) {
     const decision = await access.decide({ actor: req.actor, action: "agent:read",
       resource: { type: "agent", companyId, agentId } });
     if (!decision.allowed) throw forbidden("Agent is outside this actor's authorization boundary");
-    res.json(await svc.set(companyId, req.actor.userId!, agentId, req.actor));
+    const choice = await primaryPolicy?.checkChoice(req, agent);
+    res.json(await svc.set(companyId, req.actor.userId!, agentId, req.actor, choice));
   });
   return router;
 }
