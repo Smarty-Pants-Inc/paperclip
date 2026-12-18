@@ -66,6 +66,10 @@ suite("a new task's workspace and its project workspace's base, with real Postgr
   afterEach(async () => { await fs.rm(root, { recursive: true, force: true }); vi.unstubAllEnvs(); });
 
   /** A sandbox whose commands run here, in its own folder, as the lifecycle suite's sandbox does. */
+  /** A command the sandbox answers itself (a repository host reached over the network, say), or undefined to run it here. */
+  let intercept: ((input: Parameters<CommandManagedRuntimeRunner["execute"]>[0]) => { exitCode: number; stdout: string; stderr: string } | undefined) | undefined;
+  afterEach(() => { intercept = undefined; });
+
   async function target(name: string, leaseId: string): Promise<Extract<AdapterExecutionTarget, { transport: "sandbox" }>> {
     const remoteCwd = path.join(root, name); await fs.mkdir(remoteCwd);
     const transfer = async (operations: Parameters<NonNullable<CommandManagedRuntimeRunner["syncIn"]>>[0]) => ({ operations: await Promise.all(
@@ -80,6 +84,8 @@ suite("a new task's workspace and its project workspace's base, with real Postgr
       })) });
     const runner: CommandManagedRuntimeRunner = {
       execute: async input => {
+        const intercepted = intercept?.(input);
+        if (intercepted) return { ...intercepted, timedOut: false, signal: null, pid: process.pid, startedAt: new Date().toISOString() };
         try {
           const result = await exec(input.command, input.args ?? [], { cwd: input.cwd ?? remoteCwd, env: { ...process.env, ...input.env },
             timeout: input.timeoutMs, maxBuffer: 4 * 1024 * 1024 });
@@ -260,11 +266,39 @@ suite("a new task's workspace and its project workspace's base, with real Postgr
       revoke: () => fs.rename(bare, `${bare}.revoked`) };
   }
 
-  it("guard: a run whose Git credential may read the base's repository starts from the base", async () => {
+  it("guard: a run with no Git grant of its own is not given a Git base, even one any sandbox may read: it clones as before", async () => {
     const repo = await repository();
-    const made = await base({ source: repo.source });
+    await base({ source: repo.source });
     const next = await task("next", { source: repo.source });
-    expect({ captures: next.captures, adopted: next.first.metadata?.adoptedFrom ?? null }).toEqual({ captures: 0, adopted: made.first.id });
+    expect({ captures: next.captures, adopted: next.first.metadata?.adoptedFrom ?? null }).toEqual({ captures: 1, adopted: null });
+  }, 120_000);
+
+  it("RED: a run with no grant of its own never reaches a base's private repository through the server's credential", async () => {
+    // The server holds a GitHub token of its own (ambient access); the run has no managed identity or grant.
+    vi.stubEnv("GITHUB_TOKEN", "server-ambient-token-value");
+    const source: RemoteWorkspaceSource = { kind: "git", repoUrl: "https://github.com/example-org/private-source.git", ref: null };
+    // The base: a clean preparation whose source is that private repository.
+    const made = await task("base");
+    await end(made);
+    await db.update(executionWorkspaces).set({ metadata: sql`jsonb_set(${executionWorkspaces.metadata}, '{remoteWorkspace,source}', ${JSON.stringify(source)}::jsonb)` })
+      .where(eq(executionWorkspaces.id, made.workspaceId));
+    expect(await mark(made.first.id)).toBe("accepted");
+    // The repository host, reached from the sandbox: it lets any request carrying the server's token read the repository.
+    const hostReads: Array<{ serverToken: boolean }> = [];
+    intercept = input => {
+      const args = (input.args ?? []).join(" ");
+      if (!args.includes("github.com/example-org/private-source")) return undefined;
+      const serverToken = Object.values(input.env ?? {}).some(value => String(value).includes("server-ambient-token-value"));
+      hostReads.push({ serverToken });
+      if (args.includes("ls-remote") && serverToken) return { exitCode: 0, stdout: JSON.stringify({ readable: true }), stderr: "" };
+      return { exitCode: 1, stdout: "", stderr: "remote_workspace_prepare_failed: stage=clone" };
+    };
+    const outcome = await task("next", { source }).then(next => ({ adopted: next.first.metadata?.adoptedFrom ?? null }), () => ({ adopted: null }));
+    const adoptedRows = (await db.select().from(executionWorkspaceSnapshots).where(eq(executionWorkspaceSnapshots.companyId, ids.company)))
+      .filter(row => row.metadata?.adoptedFrom !== undefined);
+    const observed = { outcome, adoptedRows: adoptedRows.length, adoptionReadWithServerToken: hostReads.some(read => read.serverToken) && adoptedRows.length > 0 };
+    process.stdout.write(`BASE_SERVER_TOKEN ${JSON.stringify({ ...observed, hostReads })}\n`);
+    expect(observed).toEqual({ outcome: { adopted: null }, adoptedRows: 0, adoptionReadWithServerToken: false });
   }, 120_000);
 
   it("RED: a run that may no longer read the base's private repository is not given its checked-out tree", async () => {
