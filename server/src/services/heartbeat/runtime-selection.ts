@@ -888,6 +888,8 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
           companyId: agent.companyId, issueId: issueRef.id, runId: run.id, agent,
           context, remote: executionTarget?.kind === "remote", planning: executionMode === "plan", workMode: issueRef.workMode ?? null,
         });
+      // Ours: read once, at dispatch, for the session this turn resumes (interruption-notice.ts).
+      const interruptionNotice = await interruptionNoticeForTurn(db, context, { resumedSession: true, previousRunId: previousNativeRun?.id });
       const buildExecution = ({ normalizedSessionId, resumedSession }: { normalizedSessionId: string; resumedSession: boolean }) =>
             buildNativeExecutionInput({
               onDeliveredContinuationMessages: (prompt, delivered, bootstrap) => deliveredContinuationByPrompt.set(prompt, { delivered, bootstrap }),
@@ -916,7 +918,7 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
               githubInstructionSkillKeys: runScopedMentionedSkillKeys,
               resumedSession,
               // Ours: a kept session whose cut turn had already received the person's message gets the fixed notice instead (interruption-notice.ts).
-              interruptionNotice: interruptionNoticeForTurn(context, { resumedSession, previousRunId: previousNativeRun?.id }),
+              interruptionNotice: resumedSession ? interruptionNotice : null,
               previousTurn: (() => {
                 if (!previousNativeRun || nativeReviewRequest) return null;
                 try {

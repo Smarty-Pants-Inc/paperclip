@@ -73,8 +73,8 @@ export function readInterruptionNotice(value: unknown): InterruptionNotice | nul
  * The notice this turn delivers, or null: only a turn that resumes the kept session of the run the notice names. A turn that starts a
  * new session (a refused resume, a forced fresh session) gets the full prompt, the person's message included.
  */
-export function interruptionNoticeForTurn(context: Record<string, unknown>, turn: { resumedSession: boolean; previousRunId: string | null | undefined })
-  : InterruptionNotice | null {
+export async function interruptionNoticeForTurn(_db: Pick<Db, "select">, context: Record<string, unknown>, turn: { resumedSession: boolean; previousRunId: string | null | undefined })
+  : Promise<InterruptionNotice | null> {
   const notice = readInterruptionNotice(context[INTERRUPTION_NOTICE_KEY]);
   if (!notice || !turn.resumedSession || notice.sourceRunId !== turn.previousRunId) return null;
   if (context.keptSessionContinuation !== true || context.forceFreshSession === true || context.retryOfRunId !== notice.sourceRunId) return null;

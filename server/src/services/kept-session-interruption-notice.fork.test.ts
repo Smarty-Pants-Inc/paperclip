@@ -22,7 +22,7 @@ const support = await getEmbeddedPostgresTestSupport();
 const suite = support.supported ? describe : describe.skip;
 
 type Notices = {
-  interruptionNoticeForTurn(context: Record<string, unknown>, turn: { resumedSession: boolean; previousRunId: string | null | undefined }): unknown;
+  interruptionNoticeForTurn(db: unknown, context: Record<string, unknown>, turn: { resumedSession: boolean; previousRunId: string | null | undefined }): Promise<unknown>;
 };
 // This change's own module, read so that the build before (which has none) still runs each case.
 const notices = async () => await import("./native-runtime/interruption-notice.js").catch(() => null) as Notices | null;
@@ -59,7 +59,9 @@ suite("a kept session's cut turn: the interruption notice, never the prompt agai
   afterAll(async () => { await db?.$client.end(); await temporary?.cleanup(); });
 
   async function comment(issueId: string, author: string, body: string) {
-    const [row] = await db.insert(issueComments).values({ companyId, issueId, authorType: "user", authorUserId: author, body }).returning();
+    // A message exists before the run that received it started (the cut run starts well after it).
+    const [row] = await db.insert(issueComments).values({ companyId, issueId, authorType: "user", authorUserId: author, body,
+      createdAt: new Date(Date.now() - 30 * 60_000), updatedAt: new Date(Date.now() - 30 * 60_000) }).returning();
     return row!.id;
   }
 
@@ -68,7 +70,7 @@ suite("a kept session's cut turn: the interruption notice, never the prompt agai
    * leaves it: its own sealed checkpoint, the task's saved session pointing at it), with the board recovery action that restores it. `filed`: its
    * turn had finished (its reply is in the session) before the run failed. `receipt`: a Paperclip API call it made, recorded in its result.
    */
-  async function cutRun(input: { issueId: string; owed: string[]; filed?: boolean; receipt?: Record<string, unknown>; runId?: string }) {
+  async function cutRun(input: { issueId: string; owed: string[]; filed?: boolean; receipt?: Record<string, unknown>; runId?: string; steered?: string[] }) {
     const runId = input.runId ?? randomUUID(), sessionId = randomUUID();
     const finishedAt = new Date(Date.now() - 60_000);
     const failed = { id: runId, companyId, agentId, invocationSource: "assignment", issueId: input.issueId, nativeIssueId: input.issueId, runtimeMode: "native",
@@ -76,7 +78,9 @@ suite("a kept session's cut turn: the interruption notice, never the prompt agai
       error: "runner_ingress_auth_failed: Runner ingress did not complete PRP authentication",
       startedAt: new Date(finishedAt.getTime() - 10 * 60_000), finishedAt, createdAt: new Date(finishedAt.getTime() - 11 * 60_000), responsibleUserId: alice,
       nativePhase: "terminal_failure", contextSnapshot: withQueuedCommentIdsInRunContext({ issueId: input.issueId, wakeReason: "issue_commented" }, input.owed),
-      ...(input.receipt ? { resultJson: { apiToolReceipts: { [randomUUID()]: input.receipt } } } : {}),
+      ...(input.receipt || input.steered ? { resultJson: { ...(input.receipt ? { apiToolReceipts: { [randomUUID()]: input.receipt } } : {}),
+        // A message steered into the cut turn and acknowledged while queued: owed again, but never part of the turn's own input.
+        ...(input.steered ? { queuedSteeringAcknowledgements: Object.fromEntries(input.steered.map(id => [id, { status: "acknowledged" }])) } : {}) } } : {}),
       runnerProfileJson: { sessionCheckpoint: { sessionId, driverKind: "pi_rpc", providerSessionId: "provider-session",
         identity: { companyId, issueId: input.issueId, runId, agentId, sessionId } } } } satisfies typeof heartbeatRuns.$inferInsert;
     if (input.runId) await db.update(heartbeatRuns).set(failed).where(eq(heartbeatRuns.id, runId));
@@ -129,7 +133,7 @@ suite("a kept session's cut turn: the interruption notice, never the prompt agai
       task: { issueRef: issueContext as never, issueContext: issueContext as never, context, taskSession: null },
       policy: { trustPreset: { kind: "standard" } as never, experimentalInstanceSettings: {} },
       services: { issuesSvc: issueService(db), getPinnedSkillTestContext: preparation.getPinnedSkillTestContext } });
-    const notice = (await notices())?.interruptionNoticeForTurn(context, { resumedSession: true, previousRunId: cutRunId }) ?? null;
+    const notice = await (await notices())?.interruptionNoticeForTurn(db, context, { resumedSession: true, previousRunId: cutRunId }) ?? null;
     let delivered: Record<string, string> = {};
     const input = buildNativeExecutionInput({
       companyId, runId: next.id, agentId,
@@ -187,9 +191,64 @@ suite("a kept session's cut turn: the interruption notice, never the prompt agai
     const context = next.contextSnapshot as Record<string, unknown>;
     const observed = { fresh: context.forceFreshSession === true, notice: context.interruptionNotice ?? null,
       carries: owed.every(id => queuedCommentIdsFromRunContext(context).includes(id)),
-      noticeForTurn: (await notices())?.interruptionNoticeForTurn(context, { resumedSession: true, previousRunId: cut }) ?? null };
+      noticeForTurn: await (await notices())?.interruptionNoticeForTurn(db, context, { resumedSession: true, previousRunId: cut }) ?? null };
     console.log("OBS fresh", JSON.stringify(observed));
     expect(observed).toEqual({ fresh: true, notice: null, carries: true, noticeForTurn: null });
+  }, 60_000);
+
+  // What the notice must NOT do: suppress input the kept conversation never received. Each case below ends with the person's message delivered in full.
+  it("RED: a message steered into the cut turn (acknowledged while queued, never part of its input) is still delivered: no notice", async () => {
+    const issueId = await task();
+    const first = `Please publish the March numbers ${randomUUID().slice(0, 8)}`, second = `And also the April ones ${randomUUID().slice(0, 8)}`;
+    const a = await comment(issueId, alice, first), b = await comment(issueId, alice, second);
+    const cut = await cutRun({ issueId, owed: [a], steered: [b], receipt: { state: "executing", toolName: "publish_document", operationId: "publishDocument" } });
+    const next = await continuationOf(cut);
+    const turn = await resumedTurn(next, issueId, cut);
+    const observed = { bothOwed: [a, b].every(id => queuedCommentIdsFromRunContext(next.contextSnapshot).includes(id)),
+      sendsSteered: turn.sent.includes(second), sendsNotice: turn.sent.includes(NOTICE_TEXT), steeredMarkedDelivered: Object.keys(turn.delivered).includes(b) };
+    console.log("OBS steered", JSON.stringify(observed));
+    expect(observed).toEqual({ bothOwed: true, sendsSteered: true, sendsNotice: false, steeredMarkedDelivered: true });
+  }, 60_000);
+
+  it("RED: a message edited after the cut turn took it in is delivered as it is now: no notice, the new text sent, the new revision recorded", async () => {
+    const issueId = await task();
+    const original = `Publish the March numbers ${randomUUID().slice(0, 8)}`, edited = `Publish the April numbers ${randomUUID().slice(0, 8)}`;
+    const a = await comment(issueId, alice, original);
+    const cut = await cutRun({ issueId, owed: [a], receipt: { state: "executing", toolName: "publish_document", operationId: "publishDocument" } });
+    await db.update(issueComments).set({ body: edited, updatedAt: new Date() }).where(eq(issueComments.id, a));
+    const next = await continuationOf(cut);
+    const turn = await resumedTurn(next, issueId, cut);
+    const observed = { sendsEdited: turn.sent.includes(edited), sendsNotice: turn.sent.includes(NOTICE_TEXT), sendsOriginal: turn.sent.includes(original) };
+    console.log("OBS edited-before", JSON.stringify(observed));
+    expect(observed).toEqual({ sendsEdited: true, sendsNotice: false, sendsOriginal: false });
+  }, 60_000);
+
+  it("RED: a message edited between the restore and the turn's dispatch is delivered as it is now: the notice is dropped at dispatch", async () => {
+    const issueId = await task();
+    const original = `Publish the March numbers ${randomUUID().slice(0, 8)}`, edited = `Publish the April numbers ${randomUUID().slice(0, 8)}`;
+    const a = await comment(issueId, alice, original);
+    const cut = await cutRun({ issueId, owed: [a], receipt: { state: "executing", toolName: "publish_document", operationId: "publishDocument" } });
+    const next = await continuationOf(cut);
+    expect((next.contextSnapshot as Record<string, unknown>).interruptionNotice, "the restore recorded a notice").toBeTruthy();
+    await db.update(issueComments).set({ body: edited, updatedAt: new Date() }).where(eq(issueComments.id, a));
+    const turn = await resumedTurn(next, issueId, cut);
+    const observed = { sendsEdited: turn.sent.includes(edited), sendsNotice: turn.sent.includes(NOTICE_TEXT) };
+    console.log("OBS edited-after", JSON.stringify(observed));
+    expect(observed).toEqual({ sendsEdited: true, sendsNotice: false });
+  }, 60_000);
+
+  it("RED: a message added to the queued continuation after the restore is delivered with the rest: the notice is dropped at dispatch", async () => {
+    const issueId = await task();
+    const first = `Publish the March numbers ${randomUUID().slice(0, 8)}`, later = `Also attach the chart ${randomUUID().slice(0, 8)}`;
+    const a = await comment(issueId, alice, first);
+    const cut = await cutRun({ issueId, owed: [a], receipt: { state: "executing", toolName: "publish_document", operationId: "publishDocument" } });
+    const next = await continuationOf(cut);
+    const b = await comment(issueId, alice, later);
+    const joined = { ...(next.contextSnapshot as Record<string, unknown>), ...withQueuedCommentIdsInRunContext(next.contextSnapshot as Record<string, unknown>, [a, b]) };
+    const turn = await resumedTurn({ ...next, contextSnapshot: joined } as typeof next, issueId, cut);
+    const observed = { sendsLater: turn.sent.includes(later), sendsNotice: turn.sent.includes(NOTICE_TEXT) };
+    console.log("OBS joined", JSON.stringify(observed));
+    expect(observed).toEqual({ sendsLater: true, sendsNotice: false });
   }, 60_000);
 
   // The org's condition: the notice run itself ends with no reply. The person's message is owed again, never lost: the next continuation
