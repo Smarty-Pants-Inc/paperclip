@@ -11,6 +11,9 @@
  *   eval's time-window check reports an exclusion as yes, no or inconclusive: it is yes only when the same query
  *     shows the passage without the cutoff and a complete result with the cutoff does not.
  *   search --company <uuid> --query "..." [--mode hybrid|bm25|vector] [--top-k N] [--json]
+ *     prints no passage text: each hit carries its key, ids, role, time, scores, text_sha256 (16 hex of the text) and
+ *     text_chars. Readable passage text comes only through the served search_traces tool, which screens the secret values
+ *     registered in the company; this command cannot know them.
  *   measure [--session-prefix p]... < passages.ndjson   (tokens, over-limit, bytes per vector; no AWS)
  *     every line is counted by disposition; exit 5 (complete: false) if a line was not measured
  *     because it was malformed or would be refused by the ingest.
@@ -85,6 +88,8 @@ const spoolStdin = async (path: string) => {
 const region = () => process.env.PAPERCLIP_TRACE_SEARCH_REGION || TRACE_SEARCH_REGION;
 const bucket = () => traceSearchBucket();
 const print = (value: unknown) => process.stdout.write(`${JSON.stringify(value, null, 2)}\n`);
+/** 16 hex of the sha256 of a passage's text: what a report may say about it instead of the text. */
+const textHash = (text: string) => createHash("sha256").update(text).digest("hex").slice(0, 16);
 /** --top-k as an integer from 1 to 100, or the default; anything else is refused before anything is printed. */
 const topKFlag = (value: string | undefined, fallback: number) => {
   const topK = value === undefined ? fallback : Number(value);
@@ -158,7 +163,10 @@ async function main() {
     const { hits, incomplete } = await searchTracesCounted({ companyId: company, query, mode, topK: topKFlag(f.one("top-k"), 5) },
       { client: new S3VectorsClient({ region: region() }), embedder: createLocalEmbedder({ threads, cacheDir }), bucket: bucket() });
     // incomplete: a hit was withheld, the index has more, or the result filled top-k; nothing of what was withheld.
-    print({ mode, query_sha256: queryHash(query), ms: Math.round(performance.now() - started), hits, ...(incomplete ? { incomplete: true } : {}) });
+    // No passage text: the CLI has no registered secret values to screen it with (see the header). A hit is told apart
+    // and matched to its key by text_sha256 and text_chars.
+    const shownHits = hits.map(({ text, ...rest }) => ({ ...rest, text_sha256: textHash(text), text_chars: text.length }));
+    print({ mode, query_sha256: queryHash(query), ms: Math.round(performance.now() - started), hits: shownHits, ...(incomplete ? { incomplete: true } : {}) });
     return;
   }
   if (command === "eval") {
