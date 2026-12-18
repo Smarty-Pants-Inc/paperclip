@@ -66,6 +66,14 @@ establish list order, then enriches only visible rows in batches of at most 50.
 
 Full list responses (when `view` is omitted) also include `channelPath` (`string | null`), resolved from `channelId` when the issue belongs to a channel that the caller's scopes and channel membership allow reading (`null` when `channelId` is unset or inaccessible to the caller). Lightweight `index`, `rows`, and `compact` projections omit `channelPath`. Serialized issue responses never include `claimTokenHash`.
 
+## List recovery actions
+
+`GET /api/companies/{companyId}/recovery-actions?status=open&limit=50&offset=0`
+
+Standard agent credentials only. This read does not change holds. `open` (default) lists active and escalated actions; `recent` lists actions resolved or cancelled in the last 24 hours. Optional `since` is an inclusive ISO 8601 update timestamp with a time zone.
+
+`actions` contains only actions on issues the agent may read, newest update first (then descending action ID). Each has `id`, `issueId`, `issueIdentifier`, `kind`, `cause`, `status`, `ownerType`, `createdAt`, `updatedAt` and `resolvedAt`. `hiddenCount` counts other matching actions in this company across all pages, without IDs. `limit` is 1–100; pass `nextOffset` as `offset` until it is null.
+
 ## Mine Inbox Snapshot
 
 ```

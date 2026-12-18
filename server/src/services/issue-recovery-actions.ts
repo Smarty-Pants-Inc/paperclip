@@ -99,20 +99,32 @@ function readModelNextAction(row: IssueRecoveryActionRow): string {
     ? exhaustedSystemRecoveryAction(system, row.evidence) : row.nextAction;
 }
 
-function toReadModel(row: IssueRecoveryActionRow): IssueRecoveryAction {
+/** The part of the issue read model safe to list without loading evidence or owner identities. */
+export function issueRecoveryActionSummary(row: Pick<IssueRecoveryActionRow,
+  "id" | "kind" | "status" | "ownerType" | "cause" | "resolvedAt" | "createdAt" | "updatedAt"
+>) {
   return {
     id: row.id,
-    companyId: row.companyId,
-    sourceIssueId: row.sourceIssueId,
-    recoveryIssueId: row.recoveryIssueId,
     kind: row.kind as IssueRecoveryAction["kind"],
     status: row.status as IssueRecoveryAction["status"],
     ownerType: row.ownerType as IssueRecoveryAction["ownerType"],
+    cause: row.cause,
+    resolvedAt: row.resolvedAt,
+    createdAt: row.createdAt,
+    updatedAt: row.updatedAt,
+  };
+}
+
+function toReadModel(row: IssueRecoveryActionRow): IssueRecoveryAction {
+  return {
+    ...issueRecoveryActionSummary(row),
+    companyId: row.companyId,
+    sourceIssueId: row.sourceIssueId,
+    recoveryIssueId: row.recoveryIssueId,
     ownerAgentId: row.ownerAgentId,
     ownerUserId: row.ownerUserId,
     previousOwnerAgentId: row.previousOwnerAgentId,
     returnOwnerAgentId: row.returnOwnerAgentId,
-    cause: row.cause,
     fingerprint: row.fingerprint,
     evidence: row.evidence,
     nextAction: readModelNextAction(row),
@@ -124,9 +136,6 @@ function toReadModel(row: IssueRecoveryActionRow): IssueRecoveryAction {
     lastAttemptAt: row.lastAttemptAt,
     outcome: row.outcome as IssueRecoveryAction["outcome"],
     resolutionNote: row.resolutionNote,
-    resolvedAt: row.resolvedAt,
-    createdAt: row.createdAt,
-    updatedAt: row.updatedAt,
   };
 }
 
