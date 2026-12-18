@@ -10,7 +10,8 @@ import { aiConnectionMetadataSchema, aiRuntimeConnectionBindingSchema, isAntigra
 import { parseProviderQuotaClockReset } from "../provider-quota-reset.js";
 import { PROVIDER_LIMIT_DEFAULT_COOLDOWN_MS } from "../system-recovery-state.js";
 import {
-  agentHasProviderLimitEvidence, agentProviderLimitCooldown, runProviderLimitCredential, runProviderQuotaScope, type ProviderLimitCredential,
+  agentHasProviderLimitEvidence, agentProviderLimitCooldown, runProviderLimitCredential, runProviderQuotaScope,
+  type AgentProviderLimitCooldown, type ProviderLimitCredential,
 } from "../native-runtime/native-startup-retry.js";
 
 /** Plain words for the work a scoped quota serves. */
@@ -26,6 +27,7 @@ import type { ActivityPublication } from "../../types/activity-publication.js";
 
 type HeartbeatRun = typeof heartbeatRuns.$inferSelect;
 type Agent = typeof agents.$inferSelect;
+type DispatchCooldown = AgentProviderLimitCooldown & { accountSha256?: string; maxAttempts?: number };
 
 export interface ProviderLimitWaitDependencies {
   setRunStatusIfRunning: (runId: string, status: "cancelled", patch: {
@@ -60,11 +62,14 @@ export type SshAuthentication = "host" | "managed" | null;
  * third-party model bucket says nothing about this Gemini task. */
 export function geminiQuotaWait(usage: AiConnectionUsage, now: Date) {
   if (usage.status !== "ok" || usage.source !== "agy_usage" || usage.provider !== "google" || usage.method !== "subscription") return null;
-  const empty = usage.limits.filter(limit => ["gemini-5h", "gemini-weekly"].includes(limit.id) && limit.limitReached === true
-    && (!limit.resetsAt || Date.parse(limit.resetsAt) > now.getTime()));
+  const empty = usage.limits.filter(limit => ["gemini-5h", "gemini-weekly"].includes(limit.id) && limit.allowed !== false
+    && limit.limitReached === true && (!limit.resetsAt || Date.parse(limit.resetsAt) > now.getTime()));
   if (!empty.length) return null;
   const reset = empty.every(limit => limit.resetsAt) ? Math.max(...empty.map(limit => Date.parse(limit.resetsAt!))) : null;
   return { category: "quota_exhausted", grantId: usage.grantId, sourceRunId: null, resetReported: reset !== null,
+    // Without a known reset the observation can persist indefinitely. Allow
+    // one recheck for the whole episode, not one per hourly observation.
+    maxAttempts: reset === null ? 1 : undefined,
     resetAt: new Date(reset ?? now.getTime() + PROVIDER_LIMIT_DEFAULT_COOLDOWN_MS) };
 }
 
@@ -78,7 +83,10 @@ async function probeGeminiQuota(db: Db, agent: Agent, run: HeartbeatRun, binding
   const metadata = aiConnectionMetadataSchema.parse(connection.config.ai);
   if (!supportsAiConnectionUsage(metadata.provider, metadata.method, metadata.agyOsUser)) return null;
   const usage = await service.probeUsage(run.companyId, run.responsibleUserId, connection.id, grant.id);
-  return geminiQuotaWait(usage, new Date());
+  const wait = geminiQuotaWait(usage, new Date());
+  if (!wait || !grant.providerTenant?.name) return null;
+  const { antigravityAccountDigest } = await import("../native-runtime/antigravity-runner-credentials.js");
+  return { ...wait, accountSha256: antigravityAccountDigest(grant.providerTenant.name) };
 }
 
 /** Holds new work while the agent's provider account is out of allowance. */
@@ -112,11 +120,11 @@ export function createProviderLimitWait(db: Db, deps: ProviderLimitWaitDependenc
     // use another account, or whose limited account was revoked, is not held.
     // A direct Gemini task can also discover an empty account before its first refusal.
     const issueId = run.issueId ?? run.nativeIssueId ?? run.contextSnapshot?.issueId;
-    const geminiTask = isAntigravityAgent(agent) && typeof issueId === "string";
-    const binding = geminiTask ? aiRuntimeConnectionBindingSchema.safeParse(agent.runtimeConfig?.aiConnection).data : null;
+    const geminiTask = isAntigravityAgent(agent) && typeof issueId === "string" && agent.runtimeConfig?.quotaFallbackAgentId != null;
+    const binding = geminiTask ? aiRuntimeConnectionBindingSchema.safeParse(agent.runtimeConfig.aiConnection).data : null;
     const probeBinding = binding?.mode === "shared" && binding.provider === "google" && binding.method === "subscription" ? binding : null;
     let quotaScope: string | null = null;
-    const cooldown = await agentHasProviderLimitEvidence(db, {
+    const cooldown: DispatchCooldown | null = await agentHasProviderLimitEvidence(db, {
       companyId: run.companyId, agentId: run.agentId, runId: run.id, now,
     }).then(async limited => {
       if (!limited && !probeBinding) return null;
@@ -141,18 +149,20 @@ export function createProviderLimitWait(db: Db, deps: ProviderLimitWaitDependenc
     const resetAt = cooldown.resetAt.toISOString();
     // The native wait caps its deadline at one day. Never present that cap as
     // Google's weekly reset, or mistake a former provider's cooldown for Gemini.
-    let googleQuota: { resetAt: Date | null } | null = null;
+    let googleQuota: { resetAt: Date | null; accountSha256?: string } | null = null;
     if (geminiTask && !quotaScope && cooldown.category === "quota_exhausted") {
       if (cooldown.sourceRunId) {
         const [source] = await db.select({ failure: sql<unknown>`${heartbeatRuns.resultJson}->'providerFailure'`,
+          account: sql<string | null>`${heartbeatRuns.runnerProfileJson}#>>'{quotaAttribution,accountSha256}'`,
           finishedAt: heartbeatRuns.finishedAt }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, run.companyId),
           eq(heartbeatRuns.agentId, agent.id), eq(heartbeatRuns.id, cooldown.sourceRunId)));
         const failure = readProviderFailure(source?.failure);
         if (failure?.provider === "antigravity" && failure.category === "quota_exhausted") {
-          googleQuota = { resetAt: failure.retryAt ? new Date(failure.retryAt) : parseProviderQuotaClockReset(failure.message, source.finishedAt ?? now) };
+          googleQuota = { resetAt: failure.retryAt ? new Date(failure.retryAt) : parseProviderQuotaClockReset(failure.message, source.finishedAt ?? now),
+            accountSha256: source.account ?? undefined };
         }
-      } else {
-        googleQuota = { resetAt: cooldown.resetReported ? cooldown.resetAt : null };
+      } else if (cooldown.accountSha256) {
+        googleQuota = { resetAt: cooldown.resetReported ? cooldown.resetAt : null, accountSha256: cooldown.accountSha256 };
       }
     }
     const message = googleQuota ? "Antigravity quota exhausted before dispatch. See the task for the next step." : quotaScope !== null
@@ -188,7 +198,7 @@ export function createProviderLimitWait(db: Db, deps: ProviderLimitWaitDependenc
         try {
           const { continueAfterQuota } = await import("../quota-fallback.js");
           const handoff = await continueAfterQuota(db, { companyId: run.companyId, issueId, agentId: agent.id, runId: run.id,
-            resetAt: googleQuota.resetAt });
+            ...googleQuota });
           reassigned = Boolean(handoff?.requestId);
         } catch (err) {
           // Cancellation already committed. A failed handoff still needs the
@@ -210,7 +220,7 @@ export function createProviderLimitWait(db: Db, deps: ProviderLimitWaitDependenc
           // Each wait is one retry at the reset; evidence expires within a day.
           const retry = await scheduleBoundedRetryForRun(deferred, agent, {
             now, retryReason: PROVIDER_LIMIT_WAIT_RETRY_REASON, wakeReason: "provider_limit_retry",
-            maxAttempts: (run.scheduledRetryAttempt ?? 0) + 1,
+            maxAttempts: cooldown.maxAttempts ?? (run.scheduledRetryAttempt ?? 0) + 1,
             delayMs: Math.max(1000, cooldown.resetAt.getTime() - now.getTime() + 1000),
           });
           scheduled = retry.outcome === "scheduled";

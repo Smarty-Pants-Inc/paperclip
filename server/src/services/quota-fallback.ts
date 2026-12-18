@@ -4,50 +4,74 @@ import {
 } from "@paperclipai/db";
 import { isAntigravityAgent, isUuidLike } from "@paperclipai/shared";
 import { HttpError, unprocessable } from "../errors.js";
+import { PROVIDER_LIMIT_WAIT_RETRY_REASON } from "../modules/run-dispatch/index.js";
 import { persistActivity, publishActivity } from "./activity-log.js";
 import { assertAssignableAgent } from "./agent-assignability.js";
 import { notifyDeferredExecutionWork } from "./deferred-execution-notifications.js";
 import { hasPendingRunCleanup } from "./execution-blocker.js";
+import { isHeartbeatWakeOnDemandEnabled } from "./heartbeat-policy.js";
+import { appendHeartbeatRunEvent } from "./heartbeat-run-events.js";
+import { queuedCommentIdsFromRunContext, queuedCommentIdsFromWakePayload } from "./issue-queued-comment-queue.js";
 import { issueService } from "./issues.js";
+import { deliveredQueuedCommentIds } from "./queued-comment-delivery.js";
 import { taskAttemptCondition } from "./task-retry-eligibility.js";
 import { readTaskRetryHold } from "./task-retry-hold.js";
 import { hasRequiredWorkspaceRecovery } from "./workspace-restore-recovery-state.js";
 
 /** Snapshot the root requester once, before dispatch. UNION also terminates a malformed parent cycle. */
-export async function readQuotaAttribution(db: Db, binding: { companyId: string; issueId: string; runId: string }, accountSha256: string) {
-  const { companyId, issueId, runId } = binding;
-  const [root] = await db.execute<{ id: string; requester: string | null; agent: string | null }>(sql`
+export function quotaAttributionPatch({ companyId, issueId }: { companyId: string; issueId: string }, accountSha256: string) {
+  return sql`(
     with recursive lineage as (
       select id, parent_id, created_by_user_id, created_by_agent_id from ${issues}
         where company_id = ${companyId} and id = ${issueId}
       union
       select p.id, p.parent_id, p.created_by_user_id, p.created_by_agent_id from ${issues} p
         join lineage l on l.parent_id = p.id where p.company_id = ${companyId}
-    ) select l.id, coalesce(l.created_by_user_id, r.responsible_user_id) as requester, l.created_by_agent_id as agent
-      from ${heartbeatRuns} r left join lineage l on l.parent_id is null
-      where r.company_id = ${companyId} and r.id = ${runId}`);
-  return { companyId, rootIssueId: root?.id ?? null, requesterUserId: root?.requester ?? null,
-    requesterAgentId: root?.agent ?? null, accountSha256 };
+    ) select jsonb_build_object('quotaAttribution', jsonb_build_object(
+        'companyId', ${companyId}::text, 'rootIssueId', l.id,
+        'requesterUserId', coalesce(l.created_by_user_id, ${heartbeatRuns.responsibleUserId}),
+        'requesterAgentId', l.created_by_agent_id, 'accountSha256', ${accountSha256}::text))
+      from (values (1)) seed(n) left join lineage l on l.parent_id is null)`;
 }
 
 /** Operator choice, not a model-routing rule. Validate on save and again under the task lock. */
 export async function quotaFallbackAgent(db: Db, companyId: string, id: unknown) {
   if (id == null) return null;
   const [agent] = typeof id === "string" && isUuidLike(id) ? await db.select({
-    id: agents.id, name: agents.name, adapterType: agents.adapterType, adapterConfig: agents.adapterConfig,
+    id: agents.id, name: agents.name, adapterType: agents.adapterType, adapterConfig: agents.adapterConfig, runtimeConfig: agents.runtimeConfig,
   }).from(agents).where(and(eq(agents.companyId, companyId), eq(agents.id, id),
     eq(agents.lifecycleState, "ready"), inArray(agents.status, ["active", "idle", "running"]))).for("share") : [];
-  if (!agent || isAntigravityAgent(agent)) {
-    throw unprocessable("Choose an active, non-Antigravity quota fallback agent in this company.");
+  if (!agent || isAntigravityAgent(agent) || !isHeartbeatWakeOnDemandEnabled(agent)) {
+    throw unprocessable("Choose an active, non-Antigravity quota fallback agent in this company with on-demand wakes enabled.");
   }
   await assertAssignableAgent(db, companyId, agent.id);
   return agent;
 }
 
+/** A cancelled pre-dispatch run has a start time but sent no prompt. Check
+ * delivery receipts, not just the presence of the comment in run history. */
+async function hasUndeliveredInput(db: Db, issueId: string, run: typeof heartbeatRuns.$inferSelect) {
+  const { companyId, agentId, contextSnapshot: context } = run;
+  const wakes = await db.select({ payload: agentWakeupRequests.payload }).from(agentWakeupRequests).where(and(
+    eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.agentId, agentId),
+    or(eq(agentWakeupRequests.runId, run.id), and(isNull(agentWakeupRequests.runId),
+      inArray(agentWakeupRequests.status, ["deferred_issue_execution", "coalesced"]),
+      sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`))));
+  const ids = [context?.commentId, context?.wakeCommentId, ...queuedCommentIdsFromRunContext(context),
+    ...wakes.flatMap(({ payload }) => [payload?.commentId, payload?.wakeCommentId, ...queuedCommentIdsFromWakePayload(payload)])]
+    .filter((id): id is string => typeof id === "string" && isUuidLike(id));
+  if (!ids.length) return false;
+  const comments = await db.select({ id: issueComments.id }).from(issueComments).where(and(
+    eq(issueComments.companyId, companyId), eq(issueComments.issueId, issueId), eq(issueComments.authorType, "user"),
+    isNull(issueComments.deletedAt), inArray(issueComments.id, ids)));
+  const delivered = await deliveredQueuedCommentIds(db, { companyId, issueId, agentId, commentIds: comments.map(c => c.id) });
+  return comments.some(c => !delivered.has(c.id));
+}
+
 /** A provider refusal and a never-dispatched wait are the only handoff boundaries. */
 export async function continueAfterQuota(db: Db, input: {
   companyId: string; issueId: string; runId: string; agentId: string; resetAt: Date | null;
-  actionId?: string;
+  actionId?: string; accountSha256?: string;
 }) {
   const { companyId, issueId, runId, agentId, actionId } = input;
   const result = await db.transaction(async tx => {
@@ -76,6 +100,7 @@ export async function continueAfterQuota(db: Db, input: {
       .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1).for("update");
     if (run?.id !== runId || run.agentId !== agentId || !run.finishedAt || run.resultJson?.personStop ||
         run.resultJson?.startupCancellation || run.resultJson?.nativeCancellation || run.resultJson?.personStopHeld) return null;
+    if (await hasUndeliveredInput(store, issueId, run)) return null;
     const holds = await tx.select().from(issueRecoveryActions).where(and(eq(issueRecoveryActions.companyId, companyId),
       eq(issueRecoveryActions.sourceIssueId, issueId), inArray(issueRecoveryActions.status, ["active", "escalated"]))).for("update");
     if (actionId) {
@@ -97,6 +122,7 @@ export async function continueAfterQuota(db: Db, input: {
     if (!source || !isAntigravityAgent(source) || source.lifecycleState !== "ready" ||
         !["active", "idle", "running", "error"].includes(source.status)) return null;
     const configured = source.runtimeConfig?.quotaFallbackAgentId;
+    if (configured == null) return null;
     const target = await quotaFallbackAgent(store, companyId, configured).catch((error: unknown) => {
       if (!(error instanceof HttpError)) throw error;
       return null;
@@ -105,10 +131,12 @@ export async function continueAfterQuota(db: Db, input: {
     const reset = input.resetAt ? `Google reports a reset at ${input.resetAt.toISOString()}.` : "Google did not report a reset time.";
     const decision = target
       ? `Reassigned to ${target.name} (${target.adapterType}, configured model: ${typeof model === "string" && model ? model : "default"}) to continue from this task thread in a fresh session.`
-      : `${configured == null ? "No quota fallback agent is configured" : "The configured quota fallback agent is unavailable or invalid"}. The task remains on hold.`;
+      : "The configured quota fallback agent is unavailable or invalid. The task remains on hold.";
     const svc = issueService(db);
     const key = `quota-fallback:${runId}`;
-    const clientRequestId = target ? key : `${key}:held`;
+    const episode = run.scheduledRetryReason === PROVIDER_LIMIT_WAIT_RETRY_REASON && run.retryOfRunId
+      ? run.retryOfRunId : runId;
+    const clientRequestId = target ? key : `quota-fallback:${episode}:held`;
     // A hold can be read again on restart. Only user comments deduplicate automatically.
     if (!target && (await tx.select({ id: issueComments.id }).from(issueComments).where(and(
       eq(issueComments.companyId, companyId), eq(issueComments.issueId, issueId),
@@ -134,9 +162,18 @@ export async function continueAfterQuota(db: Db, input: {
     if (actionId) {
       const now = new Date();
       await tx.update(issueRecoveryActions).set({ status: "resolved", outcome: "delegated", resolvedAt: now, updatedAt: now,
-        resolutionNote: decision, evidence: sql`${issueRecoveryActions.evidence} || ${JSON.stringify({
+        resolutionNote: comment.body, evidence: sql`${issueRecoveryActions.evidence} || ${JSON.stringify({
           providerLimitResume: { state: "reassigned", requestId: wake.id, agentId: target.id },
         })}::jsonb` }).where(and(eq(issueRecoveryActions.companyId, companyId), eq(issueRecoveryActions.id, actionId)));
+    } else {
+      await tx.update(heartbeatRuns).set({ resultJson: sql`${heartbeatRuns.resultJson} - 'retryAt'`,
+        ...(input.accountSha256 ? { runnerProfileJson: sql`coalesce(${heartbeatRuns.runnerProfileJson}, '{}'::jsonb)
+          || ${quotaAttributionPatch(input, input.accountSha256)}` } : {}),
+      })
+        .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId)));
+      await appendHeartbeatRunEvent(store, { companyId, agentId, runId, eventType: "lifecycle", stream: "system", level: "info",
+        message: "Quota exhausted; reassigned before dispatch.",
+        payload: { reassigned: true, retryScheduled: false, requestId: wake.id, assigneeAgentId: target.id } });
     }
     await notifyDeferredExecutionWork(tx, { companyId, requestId: wake.id });
     const { publication } = await persistActivity(store, { companyId, actorType: "system", actorId: "quota-fallback",

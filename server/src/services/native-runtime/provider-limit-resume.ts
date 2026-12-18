@@ -9,6 +9,7 @@ import {
 } from "@paperclipai/db";
 import { readProviderFailure, type ProviderFailure } from "@paperclipai/shared";
 import { HttpError } from "../../errors.js";
+import { boundedErrorFields } from "../../lib/bounded-log.js";
 import { persistActivity, publishActivity } from "../activity-log.js";
 import { logger } from "../../middleware/logger.js";
 import type { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
@@ -238,11 +239,17 @@ export async function requestProviderLimitResumeRetry(db: Db, input: {
     return done("source_run_mismatch");
   const evidence = await readUsageLimitEvidence(db, run, holdStartupLimit(action.evidence));
   const reset = evidence && limitReset(evidence);
-  if (evidence?.failure.provider === "antigravity" && evidence.failure.category === "quota_exhausted" &&
+  if (run.runnerProfileJson?.quotaFallbackEnabled === true && evidence?.failure.provider === "antigravity" &&
+      evidence.failure.category === "quota_exhausted" &&
       (!reset || reset.resetAt > now) && !runProviderQuotaScope(run.contextSnapshot, run.runnerProfileJson)) {
     const { continueAfterQuota } = await import("../quota-fallback.js");
     const handoff = await continueAfterQuota(db, { companyId: run.companyId, issueId: action.sourceIssueId,
-      runId: run.id, agentId: run.agentId, actionId: action.id, resetAt: reset?.resetAt ?? null });
+      runId: run.id, agentId: run.agentId, actionId: action.id, resetAt: reset?.resetAt ?? null }).catch(error => {
+        // The deadline worker aggregates thrown errors and logs their nested
+        // fields. Preserve retry semantics without retaining the query or cause.
+        const { errorClass, errorCode } = boundedErrorFields(error);
+        throw new Error(`Quota handoff failed: ${errorClass}${errorCode ? ` (${errorCode})` : ""}`);
+      });
     if (handoff?.pending) return { requested: false, waitUntil: new Date(now.getTime() + 60_000) };
     // This is an assignment receipt, not a task Retry. Its owner was notified in the transaction.
     if (handoff?.requestId) return { requested: false, reason: "reassigned" };
