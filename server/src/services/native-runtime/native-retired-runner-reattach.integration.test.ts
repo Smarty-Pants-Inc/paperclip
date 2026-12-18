@@ -38,8 +38,8 @@ import { NATIVE_RUNNER_RETIREMENT_SCHEMA } from "./native-runner-retirement.js";
 import { currentControllerProcess } from "../controller-process-identity.js";
 import { createReusableLeaseHandoff } from "../environment-lease-handoff.js";
 import { appendHeartbeatRunEvent } from "../heartbeat-run-events.js";
-import { PROCESS_START_REQUESTED } from "../native-process-start-events.js";
-import { NATIVE_PROVIDER_DURABLE_EVENT_TYPES } from "./native-retired-backup-source.js";
+import { PROCESS_IDENTITY_RECORDED, PROCESS_START_REQUESTED } from "../native-process-start-events.js";
+import { nativeHarnessBackupManifestSha256, NATIVE_PROVIDER_DURABLE_EVENT_TYPES } from "./native-retired-backup-source.js";
 import { DurablePrpControlPlane, parseNativeExecutionInput } from "../../vendor/paperclip-runner/index.js";
 
 process.env.PAPERCLIP_SECRETS_MASTER_KEY ??= randomBytes(32).toString("hex");
@@ -51,6 +51,8 @@ type Case = {
   compareSave?: "legacy" | "current";
   reusable?: "sameRun" | "handoff";
   leaseChange?: "moved" | "otherHolder" | "differentBox" | "otherPolicy";
+  publisher?: "A" | "B" | "third";
+  publicationConflict?: "digest" | "processIdentity" | "handoff" | "turn";
   /** The retired Runner's exit was recorded by a successor (process_exit). */
   stopProven: boolean;
   /** A person pressed Stop before the claim. */
@@ -200,6 +202,13 @@ describe.skipIf(!support.supported)("reattach of a proven-exited retired Runner 
     const manifest = await ex.buildNativeHarnessBackupManifestStreamed({ execution: previous, runnerInstanceId, sourceProviderLeaseId: boxA,
       providerSessionIdentity, backupRoot, completedAt: at(-455).toISOString() });
     await sole(join(backupRoot, "manifest.json"), manifest);
+    if (c.publisher) {
+      // Publishing the bytes and owning the suspended state inside them are distinct.
+      const manifestSha256 = nativeHarnessBackupManifestSha256(readFileSync(join(backupRoot, "manifest.json")));
+      await db.insert(nativeHarnessBackups).values({ companyId, issueId, scopeDigest: basename(root),
+        runId: c.publisher === "A" ? a : c.publisher === "B" ? b : uuid(), status: "current", reference: {},
+        manifestSha256: c.publicationConflict === "digest" ? `sha256:${"0".repeat(64)}` : manifestSha256 });
+    }
     const verify = () => ex.verifyNativeHarnessBackupStreamed({ root, execution, runnerInstanceId });
     const verified = await verify();
     expect(verified?.root).toBe(backupRoot);
@@ -290,6 +299,13 @@ describe.skipIf(!support.supported)("reattach of a proven-exited retired Runner 
       where company_id=$1 and run_id=$2 and part <> 'run-attach-template'`, [companyId, b]);
 
     // A condition of the proof made false at migration time (the claim itself is unchanged).
+    if (c.publicationConflict === "processIdentity" || c.publicationConflict === "turn") {
+      await appendHeartbeatRunEvent(db, { companyId, runId: b, agentId, stream: "system", level: "info",
+        eventType: c.publicationConflict === "processIdentity" ? PROCESS_IDENTITY_RECORDED : "turn.accepted" });
+    } else if (c.publicationConflict === "handoff") {
+      await db.update(environmentLeases).set({ metadata: bindingFor(false).metadata })
+        .where(and(eq(environmentLeases.companyId, companyId), eq(environmentLeases.id, leaseB)));
+    }
     if (c.leaseChange === "otherHolder") {
       await db.insert(environmentLeases).values({ ...bindingFor(true), id: uuid(), providerLeaseId: boxB,
         status: "active", leasePolicy: "reuse_by_environment" });
@@ -437,6 +453,29 @@ describe.skipIf(!support.supported)("reattach of a proven-exited retired Runner 
     expect(o.passedMigration).toBe(false);
     expect(o.error).toBe("runner_state_identity_mismatch: authority_indeterminate");
   }, 120_000);
+
+  it.each(["A", "B"] as const)("a verified suspended A save published by %s on the same handoff", async publisher => {
+    // Same box, same matching manifest and A-owned suspended record; vary only the publisher.
+    const o = await runCase(publisher === "A" ? "apub" : "bpub", {
+      backupOwner: "A", stopProven: true, personStop: false, reusable: "handoff", noIncarnation: true, publisher,
+    });
+    expect(o.claimKind).toBe("reattach_remote_runner");
+    expect(o.retiredCommandMatches && o.historyCommandMatches).toBe(true);
+    expect(o.journal).toMatchObject({ owner: "B", connections: 0, acked: 0, committed: 0, commands: ["run.attach:pending"] });
+    expect({ error: o.error, quarantined: o.quarantined, passedMigration: o.passedMigration })
+      .toEqual({ error: PROBE, quarantined: false, passedMigration: true });
+    expect(o.dispatch).toEqual({ live: true, localFile: false, connected: false, unusedTickets: 1 });
+  }, 120_000);
+
+  it.each(["third", "digest", "processIdentity", "handoff", "incarnation", "turn"] as const)(
+    "refuses a conflicting publication or ownership fact (%s)", async conflict => {
+      const o = await runCase(`p${conflict}`, { backupOwner: "A", stopProven: true, personStop: false,
+        reusable: "handoff", noIncarnation: conflict !== "incarnation", publisher: conflict === "third" ? "third" : "B",
+        publicationConflict: conflict === "third" || conflict === "incarnation" ? undefined : conflict });
+      expect(o.claimKind).toBe("reattach_remote_runner");
+      expect(o.passedMigration).toBe(false);
+      expect(o.error).toBe("runner_state_identity_mismatch: authority_indeterminate");
+    }, 120_000);
 
   it.each(["legacy", "current"] as const)("matches a verified %s Pi save across a launch-time model change", async compareSave => {
     const o = await runCase(compareSave === "legacy" ? "oldsave" : "pisave", {
