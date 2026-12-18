@@ -259,8 +259,8 @@ type QueuedRunCandidate = Pick<HeartbeatRun, "id" | "companyId" | "agentId" | "s
   | "startedAt" | "wakeupRequestId" | "retryOfRunId" | "scheduledRetryAt" | "scheduledRetryAttempt" | "scheduledRetryReason"
   | "contextSnapshot"> & { configurationSupersessionReady?: boolean };
 type QueuedDispatchRequest = { attachSetupRequest: boolean; retryRefused: boolean; continuesChain: boolean; triedRunIds: ReadonlySet<string>;
-  // A priority pass may only claim the runs selected for it, not the agent's other tasks.
-  onlyRunIds?: ReadonlySet<string> };
+  // Reserved passes are exclusive. Reviews yield only to the agent's due oldest-run share.
+  onlyRunIds?: ReadonlySet<string>; allowOldestShare?: boolean };
 type HeartbeatRunState = ReturnType<typeof createHeartbeatRunState>;
 type RunPreparation = ReturnType<typeof createHeartbeatRunPreparation>;
 
@@ -2930,15 +2930,16 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       .$dynamic();
     const queuedRuns = await (limited ? query.orderBy(heartbeatRuns.createdAt, heartbeatRuns.id) : query);
 
-    // Visit agents by their oldest run in each class. Restrict the first two passes to those runs so a
-    // reviewer's other work cannot jump the queue. Slot checks still decide admission at claim time.
+    // Visit agents by their oldest run in each class. Slot checks still decide admission at claim time.
     const agentsOf = (runs: typeof queuedRuns) => new Set(runs.map(run => run.agentId));
-    for (const runs of [queuedRuns.filter(run => run.reserved), queuedRuns.filter(run => !run.reserved && run.review)]) {
+    const priorityPass = async (runs: typeof queuedRuns, allowOldestShare: boolean) => {
       const onlyRunIds = new Set(runs.map(run => run.id));
       for (const agentId of agentsOf(runs)) {
-        await startNextQueuedRunForAgent(agentId, true, true, { onlyRunIds });
+        await startNextQueuedRunForAgent(agentId, true, true, { onlyRunIds, allowOldestShare });
       }
-    }
+    };
+    await priorityPass(queuedRuns.filter(run => run.reserved), false);
+    await priorityPass(queuedRuns.filter(run => !run.reserved && run.review), true);
     for (const agentId of agentsOf(queuedRuns.filter(run => !run.reserved && !run.review))) {
       await startNextQueuedRunForAgent(agentId, true, true);
     }
@@ -3084,6 +3085,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     dependencyReadiness: Map<string, { isDependencyReady: boolean }>,
     issueById: Map<string, { status: string; priority: string | null; updatedAt: Date; executionRunId: string | null;
       createdByUserId: string | null }>,
+    priorityRunIds?: ReadonlySet<string>,
   ) {
     const now = new Date();
     pruneDeclinedAgedClaims(now);
@@ -3091,7 +3093,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     const { facts, dispatchInput, personOriginChecked } = await queuedRunDispatchFacts(db, {
       agent, queuedRuns, dependencyReadiness, issueById, now,
       shareDeferred: runId => declinedAgedClaimAt.has(runId) || claimBackedOff(runId, now, queuedRunTaskStamp(runById.get(runId)!, issueById)) });
-    const dispatcher = createQueuedRunDispatcher(facts, dispatchInput);
+    const dispatcher = createQueuedRunDispatcher(facts, dispatchInput, priorityRunIds);
     const byRun = new Map(facts.map(entry => [entry.run, entry]));
     return {
       next: () => dispatcher.next()?.run ?? null,
@@ -3105,9 +3107,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
   }
 
   function startNextQueuedRunForAgent(agentId: string, attachSetupRequest = false, retryRefused = false,
-    { onlyRunIds }: { onlyRunIds?: ReadonlySet<string> } = {}) {
+    { onlyRunIds, allowOldestShare }: Pick<QueuedDispatchRequest, "onlyRunIds" | "allowOldestShare"> = {}) {
     return requestQueuedDispatch(agentId, { attachSetupRequest, retryRefused, continuesChain: false, triedRunIds: new Set(),
-      onlyRunIds });
+      onlyRunIds, allowOldestShare });
   }
 
   function requestQueuedDispatch(agentId: string, request: QueuedDispatchRequest) {
@@ -3120,6 +3122,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         continuesChain: current.continuesChain && next.continuesChain,
         triedRunIds: current.continuesChain && next.continuesChain
           ? new Set([...current.triedRunIds, ...next.triedRunIds]) : new Set<string>(),
+        allowOldestShare: current.allowOldestShare && next.allowOldestShare,
         onlyRunIds: current.onlyRunIds && next.onlyRunIds
           ? new Set([...current.onlyRunIds, ...next.onlyRunIds]) : undefined,
       }),
@@ -3133,7 +3136,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
   }
 
   async function runQueuedDispatchPass(agentId: string,
-    { attachSetupRequest, retryRefused, triedRunIds, onlyRunIds }: QueuedDispatchRequest,
+    { attachSetupRequest, retryRefused, triedRunIds, onlyRunIds, allowOldestShare }: QueuedDispatchRequest,
     signal: AbortSignal) {
     // Cancelled after the pass ends: cancelRunInternal promotes the agent's
     // next queued run, which asks for another pass of this agent.
@@ -3185,7 +3188,13 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       const candidates = await listQueuedRunCandidates(agentId, cutoff);
       let queuedRuns = pluginWorkerWaits ? candidates.filter(run => !pluginWorkerWaits.has(run.id)) : candidates;
       forgetSettledClaimBackoffs(agentId, queuedRuns);
-      if (onlyRunIds) queuedRuns = queuedRuns.filter(run => onlyRunIds.has(run.id));
+      // Keep aged candidates visible to dispatch history and the in-pass counter. They can take only a
+      // due oldest-share turn, never an ordinary review slot. No review left means no review pass.
+      if (onlyRunIds) {
+        const now = new Date();
+        queuedRuns = queuedRuns.filter(run => onlyRunIds.has(run.id) || (allowOldestShare && hasQueuedRunAged(run, now)));
+        if (!queuedRuns.some(run => onlyRunIds.has(run.id))) return [];
+      }
       if (queuedRuns.length === 0) return [];
       if (queuedRuns.every(run => !run.startedAt) && !await canStartNewExternalBotWork(agent)) return [];
 
@@ -3209,7 +3218,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         : [];
       const issueById = new Map(issueRows.map((row) => [row.id, row]));
       const companyAgents = await listCompanyAgentOrgRows(agent.companyId);
-      const dispatcher = await queuedRunDispatcherForAgent(agent, queuedRuns, dependencyReadiness, issueById);
+      const dispatcher = await queuedRunDispatcherForAgent(agent, queuedRuns, dependencyReadiness, issueById,
+        allowOldestShare ? onlyRunIds : undefined);
 
       const claimedRuns: Array<typeof heartbeatRuns.$inferSelect> = [];
       const slots: NonNullable<Parameters<typeof claimQueuedRun>[4]> = { refused: null };
@@ -3221,7 +3231,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         const taskStamp = queuedRunTaskStamp(candidate, issueById);
         if (triedRunIds.has(candidate.id) || (!retryRefused && claimBackedOff(candidate.id, new Date(), taskStamp))) continue;
         if (claimAttempts >= QUEUED_RUN_CLAIM_ATTEMPTS_PER_PASS) {
-          void requestQueuedDispatch(agentId, { attachSetupRequest: false, retryRefused, onlyRunIds,
+          void requestQueuedDispatch(agentId, { attachSetupRequest: false, retryRefused, onlyRunIds, allowOldestShare,
             continuesChain: true, triedRunIds: new Set([...triedRunIds, ...triedThisPass]) });
           break;
         }
