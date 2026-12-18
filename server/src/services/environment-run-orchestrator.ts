@@ -31,6 +31,7 @@ import { EnvironmentProviderUnavailableError, findEnvironmentProviderUnavailable
 import { injectLeaseAcquisitionFault } from "./environment-lease-fault-injection.js";
 import { findReusableSandboxResumeError } from "./reusable-sandbox-resume-error.js";
 import { findPluginWorkerUnavailableError } from "./plugin-worker-unavailable-error.js";
+import { findPluginRunnerTaskCleanupPendingError } from "./plugin-runner-task-cleanup-pending-error.js";
 import { ConfigurationIncompleteFailure } from "./configuration-incomplete.js";
 import { SSH_WORKSPACE_PATH_UNAVAILABLE, SshWorkspacePathUnavailableError } from "./ssh-workspace-path-reason.js";
 import { newTaskHostRunHarness } from "./native-runtime/native-warm-capability.js";
@@ -401,6 +402,7 @@ export function environmentRunOrchestrator(
       // by the runtime; it keeps that time and is not classified again.
       const transient = findReusableSandboxResumeError(err) || findPluginWorkerUnavailableError(err)
         || findEnvironmentProviderUnavailableError(err)
+        || findPluginRunnerTaskCleanupPendingError(err)
         ? null : readTransientLeaseAcquisitionFailure(err, { id: input.heartbeatRunId, companyId: input.companyId });
       throw new EnvironmentRunError(
         "lease_acquire_failed",

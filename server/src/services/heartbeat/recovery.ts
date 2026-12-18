@@ -1715,15 +1715,6 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
     return claimed.length > 0;
   }
 
-  // Defer a pending_cleanup lease whose provider plugin is not ready this tick.
-  // The sweep reads one page of the oldest rows, ordered by `updatedAt`. A lease
-  // that the sweep only skips keeps its old `updatedAt`, so it stays the oldest
-  // and refills the page on every tick. That starves a newer lease whose
-  // provider is ready. The defer bumps `updatedAt` to now, so the unavailable
-  // lease moves to the back of the queue and a ready lease takes its page slot.
-  // The defer never writes the attempt count, so a long provider outage never
-  // consumes a finite retry. The status guard keeps the write on a lease that is
-  // still pending_cleanup.
   /** A pausing or terminating agent waits for its runs' sandboxes. Once the sweep
    * settled the last lease of a run, wake that agent's stop to look again now,
    * as the run's own release does, not after its retry backoff. */
@@ -1737,11 +1728,24 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
     if (!unsettled) await db.transaction(tx => wakeStoppingAgentLifecycle(tx as unknown as Db, run.agentId));
   }
 
-  async function deferPendingCleanupLease(leaseId: string): Promise<void> {
+  // The sweep reads one page of the lowest-attempt, oldest rows. A lease that
+  // the sweep only skips keeps its old `updatedAt` and zero attempts, so it
+  // would refill the page on every tick and starve ready leases behind it. The
+  // defer bumps `updatedAt` to now and, when `deferMs > 0`, sets a future
+  // `pendingCleanupRetryAfterMs` deadline so `pendingCleanupRetryDueSql`
+  // excludes the deferred lease until the cooldown elapses — letting ready
+  // higher-attempt leases take page slots without consuming a finite retry.
+  async function deferPendingCleanupLease(leaseId: string, deferMs = 0): Promise<void> {
     const now = new Date();
+    const retryAfterMs = deferMs > 0 ? now.getTime() + Math.min(deferMs, 30 * 60_000) : null;
     await db
       .update(environmentLeases)
-      .set({ updatedAt: now })
+      .set(retryAfterMs !== null
+        ? {
+            updatedAt: now,
+            metadata: sql`jsonb_set(${pendingCleanupMetadataObjectSql()}, '{pendingCleanupRetryAfterMs}', to_jsonb(${retryAfterMs}::bigint), true)`,
+          }
+        : { updatedAt: now })
       .where(
         and(
           eq(environmentLeases.id, leaseId),
@@ -2018,9 +2022,10 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
           backoffMs > 0 ? or(lte(environmentLeases.updatedAt, cutoff), recoveredCleanupFirstAttemptSql()) : undefined,
         ),
       )
-      .orderBy(asc(environmentLeases.updatedAt))
+      .orderBy(asc(pendingCleanupAttemptsSql()), asc(environmentLeases.updatedAt))
       .limit(opts?.environmentRetry ? ENVIRONMENT_CLEANUP_RETRY_LIMIT : PENDING_CLEANUP_SWEEP_PAGE_SIZE);
 
+    const deferMs = backoffMs > 0 ? Math.min(backoffMs, 30 * 60_000) : 0;
     let destroyed = 0;
     let capped = 0;
     let swept = 0;
@@ -2029,11 +2034,11 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
       if (pendingCleanupAttemptsInFlight.has(row.id)) return;
       if (!hasStopOnlyCleanup(row) && await parkAbandonedWorkspaceFilesLease(db, row, ["pending_cleanup"])) return;
       if (!hasStopOnlyCleanup(row) && await nativeWorkspaceExportPendingForLease(db, row)) {
-        await deferPendingCleanupLease(row.id);
+        await deferPendingCleanupLease(row.id, deferMs);
         return;
       }
       if (!(await allowLegacyShutdownWorkspaceCleanup(db, row))) {
-        await deferPendingCleanupLease(row.id);
+        await deferPendingCleanupLease(row.id, deferMs);
         return;
       }
       const metadata = { ...(row.metadata ?? {}) } as Record<string, unknown>;
@@ -2082,11 +2087,10 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
           })
         : true;
       if (!workerReady) {
-        // Move the unavailable lease to the back of the sweep queue. Otherwise
-        // the oldest unavailable rows refill the page on every tick and starve a
-        // newer lease that has a ready provider. The defer bumps `updatedAt`
-        // only, so it consumes no finite retry attempt.
-        await deferPendingCleanupLease(row.id);
+        // Defer the unavailable lease past the current cooldown so it does not
+        // refill every sweep page ahead of ready higher-attempt leases. This
+        // consumes no finite retry attempt.
+        await deferPendingCleanupLease(row.id, deferMs);
         return;
       }
 
