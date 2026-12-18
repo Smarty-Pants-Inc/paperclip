@@ -1,7 +1,11 @@
 import { randomUUID } from "node:crypto";
+import express from "express";
+import request from "supertest";
+import { errorHandler } from "../middleware/error-handler.js";
+import { issueRoutes } from "../routes/issues.js";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { and, eq, sql } from "drizzle-orm";
-import { agentTaskSessions, agentWakeupRequests, agents, companies, createDb, heartbeatRunEvents, heartbeatRuns, issueComments,
+import { agentTaskSessions, agentWakeupRequests, agents, companies, companyMemberships, createDb, heartbeatRunEvents, heartbeatRuns, issueComments,
   issueRecoveryActions, issues, nativeRunFinalizations, chatConversations, chatEndpoints, toolApplications, toolConnections,
   nativeHarnessBackups, nativeRunnerCheckpoints } from "@paperclipai/db";
 import { ensureFreshContinuation } from "./fresh-continuation-fallback.js";
@@ -116,6 +120,39 @@ describe("a person's message after a controller-only failure keeps the task's se
   const LIVE_ERROR = "The previous run's session on this sandbox could not be retired (Boat command result_unconfirmed, evidence=unknown (possibly ran).)";
 
   const retirement = { errorCode: "adapter_failed", error: LIVE_ERROR, coordinatorCode: "native_continuation_requires_reconciliation" };
+
+  it.each(["board", "other-operator"])("queued Interrupt by %s delivers the saved comment once but never inherits its session", async clicker => {
+    const f = await seed(retirement);
+    const { companyId, issueId, agentId, commentId, sourceRunId } = f;
+    await db.insert(companyMemberships).values(["board", "other-operator"].map(principalId => ({ companyId,
+      principalType: "user", principalId, status: "active", membershipRole: "operator" })));
+    await db.update(heartbeatRuns).set({ responsibleUserId: "board" }).where(eq(heartbeatRuns.id, sourceRunId));
+    const [saved] = await db.insert(agentWakeupRequests).values({ companyId, agentId, source: "issue_comment",
+      reason: "Follow-up comments arrived during the active run", status: "deferred_issue_execution",
+      requestedByActorType: "user", requestedByActorId: "board", payload: { issueId, commentId,
+        _paperclipWakeContext: { commentId, wakeCommentId: commentId, wakeCommentIds: [commentId] } } }).returning();
+    const app = express();
+    app.use(express.json());
+    app.use((req, _res, next) => {
+      req.actor = { type: "board", userId: clicker, source: "session", companyIds: [companyId],
+        memberships: [{ companyId, status: "active", membershipRole: "operator" }], isInstanceAdmin: false };
+      next();
+    });
+    app.use("/api", issueRoutes(db, {} as Parameters<typeof issueRoutes>[1]));
+    app.use(errorHandler);
+    const url = `/api/issues/${issueId}/queued-comments`;
+    const queue = await request(app).get(url).expect(200);
+    expect(queue.body.queueId).toBe(saved.id);
+    await request(app).post(`${url}/interrupt`).send({ queueId: saved.id, revision: queue.body.revision, targetRunId: null }).expect(200);
+    const [receipt] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, saved.id));
+    expect(receipt).toMatchObject({ status: "coalesced", payload: { queuedCommentInterrupt: { actorId: clicker } } });
+    const [next] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, receipt.runId!));
+    expect(next.contextSnapshot?.explicitUserContinuation).toMatchObject({ previousRunId: sourceRunId,
+      queuedCommentInterruptId: saved.id, commentId });
+    await expectDeliveredOnce(f, next);
+    expect(next.contextSnapshot?.forceFreshSession).toBe(true);
+    expect(next.sessionIdBefore).toBeNull();
+  });
 
   async function connect({ companyId, issueId, agentId }: Awaited<ReturnType<typeof seed>>) {
     const [app] = await db.insert(toolApplications).values({ companyId, name: "Slack", type: "chat" }).returning();
