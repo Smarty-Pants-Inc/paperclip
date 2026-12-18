@@ -2460,6 +2460,7 @@ export function heartbeatService(
         }
       | undefined;
     let pluginWorkerWait: { pending: Promise<boolean> } | null = null;
+    let waiterReplyDeferred = false;
     let managedAiRuntime: Awaited<ReturnType<typeof prepareManagedAiRuntime>> | undefined;
     let cloudTrialRuntimeCleanup: (() => Promise<void>) | undefined;
     let providerTraceCapture: Awaited<
@@ -2525,6 +2526,12 @@ export function heartbeatService(
       const preparedConversation = skipNonConversationPrepare
         ? { context: { ...(run.contextSnapshot ?? {}) }, reset: false, conversation: false }
         : await timePreparation("conversation", () => prepareConversationTurn(db, run));
+      if ("deferWaiterReply" in preparedConversation && preparedConversation.deferWaiterReply) {
+        // Like a plugin-worker wait, hand back this exact claim after its watcher
+        // stops. It has not acquired an environment or reached a provider.
+        waiterReplyDeferred = true;
+        return;
+      }
       run = { ...run, contextSnapshot: preparedConversation.context };
       if (preparedConversation.reset) {
         const contextSnapshot = { ...preparedConversation.context, conversationReset: true };
@@ -4919,7 +4926,7 @@ export function heartbeatService(
         // running or queued, force a terminal status before the lease is
         // released, so the UI never shows a finished task as "Live".
         if (
-          latestRun && !pluginWorkerWait &&
+          latestRun && !pluginWorkerWait && !waiterReplyDeferred &&
           !nativeSessionResumeScheduled &&
           !nativeWorkspaceFinalizeScheduled &&
           !nativeOwnershipHeld && !nativeStartupCleanupScheduled && !nativeStartupCleanupError
@@ -4946,7 +4953,7 @@ export function heartbeatService(
             latestRun?.status,
           );
         if (
-          !pluginWorkerWait && !nativeSessionResumeScheduled &&
+          !pluginWorkerWait && !waiterReplyDeferred && !nativeSessionResumeScheduled &&
           !nativeWorkspaceFinalizeScheduled &&
           !nativeOwnershipHeld && !nativeStartupCleanupScheduled && !nativeStartupCleanupError
         ) {
@@ -5188,6 +5195,7 @@ export function heartbeatService(
             .catch(err => logger.error({ err, runId: run.id }, "failed to finish native retirement Retry settlement"));
         }
       }
+      if (waiterReplyDeferred) await releaseRunClaimedJustBeforeSuppression(run.id, run);
       if (pluginWorkerWait) await heartbeatQueue.releaseRunForPluginWorker(run, pluginWorkerWait.pending);
       if (configurationSuperseded && legacyCleanupSettled && await requeueConfigurationSupersession(db, run)) {
         // Use the ordinary serialized queue claim, not a second direct executor

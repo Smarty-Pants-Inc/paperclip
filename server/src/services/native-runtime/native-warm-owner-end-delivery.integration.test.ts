@@ -416,7 +416,15 @@ suite("a run whose wait on a warm owner ends at the bound", () => {
     expect(claims).toEqual([reply.id]);
     expect(selected).toEqual([]);
     expect((await dumpState(f)).issue).toEqual({ status: "blocked", executionRunId: null });
-    expect(await nextRuns(f.issueId, f.runId)).toMatchObject([{ id: reply.id, status: "queued" }]);
+    expect(await nextRuns(f.issueId, f.runId)).toMatchObject([{ id: reply.id, status: "queued", wakeupRequestId: reply.wakeupRequestId }]);
+    await db.update(issues).set({ status: "in_progress", updatedAt: new Date() }).where(taskRow(f.issueId));
+    const reopened = heartbeatService(db, { beforeRunAttempt: async id => {
+      claims.push(id);
+      await f.heartbeat.cancelRun(id, "Stop after observing the reopened claim");
+    } });
+    await reopened.resumeQueuedRunsForAgent(companyId, agentId);
+    await reopened.drainActiveRunExecutions();
+    expect(claims).toEqual([reply.id, reply.id]);
   }, 30_000);
 
   it("a queued reply waits through a second board block, then becomes claimable on reopen", async () => {
