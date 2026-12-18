@@ -14,6 +14,12 @@ import { RUN_CONTENT_DELETED_MARKER } from "./run-session-reset.js";
 import { settledRunSql } from "./tool-invocation-liveness.js";
 
 const CONTINUATION_BATCH_SIZE = 200;
+// Fork divergence: a deletion clears only the runs in its own scope (the runs that used the
+// connection, or the task's runs). It does not reach later runs of the same agent and session that
+// never used the connection: deleting those runs' stored logs would delete agent traces the fork
+// keeps. Widening the scope is the product owner's decision; until then later runs are neither
+// marked as tainted continuations nor scrubbed.
+const CLEAR_SAME_SESSION_CONTINUATIONS = false;
 
 export const TAINTED_CONTINUATION_CONNECTION_IDS_KEY = "_paperclipTaintedByConnectionIds";
 export const TAINTED_CONTINUATION_ISSUE_DELETION_IDS_KEY = "_paperclipTaintedByIssueDeletionIds";
@@ -844,6 +850,9 @@ export async function forgetRunInteractions(
   deletedAt: string,
 ): Promise<{ unsettledContinuationCount: number; newlyMarkedSettledRunIds: string[] }> {
   await scrubInteractionsForRunBatch(tx, scope.companyId, [run.id], run, deletedAt);
+  if (!CLEAR_SAME_SESSION_CONTINUATIONS) {
+    return { unsettledContinuationCount: 0, newlyMarkedSettledRunIds: [] };
+  }
 
   const taskSessions = await tx
     .select({
