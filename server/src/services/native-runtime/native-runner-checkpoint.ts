@@ -444,6 +444,13 @@ export async function registerNativeRunnerCheckpoint(input: {
       const writer = boundWriters.get(snapshot.runId);
       if (!writer) throw new Error("native_runner_checkpoint_owner_lost");
       await writer.write(snapshot);
+    }, {
+      // The control plane keeps an acknowledged tool answer as a digest in memory and rewrites the whole record from here.
+      loadRecord: async (runId, part) => {
+        const writer = boundWriters.get(runId);
+        if (!writer) throw new Error("native_runner_checkpoint_owner_lost");
+        return loadNativeRunnerCheckpointPart(input.db, { companyId: writer.owner.companyId, issueId: writer.owner.issueId, runId }, part);
+      },
     });
     authorities.set(input.authority, writers);
   }
@@ -462,6 +469,15 @@ export async function registerNativeRunnerCheckpoint(input: {
     } });
   }
   await input.authority.flushCheckpoint();
+}
+
+/** One stored record of a run's checkpoint, decrypted; null when the run holds none under that part. */
+export async function loadNativeRunnerCheckpointPart(db: Pick<Db, "select">, binding: Binding, part: string): Promise<string | null> {
+  const [row] = await db.select({ material: nativeRunnerCheckpoints.material }).from(nativeRunnerCheckpoints).where(and(
+    eq(nativeRunnerCheckpoints.companyId, binding.companyId), eq(nativeRunnerCheckpoints.issueId, binding.issueId),
+    eq(nativeRunnerCheckpoints.runId, binding.runId), eq(nativeRunnerCheckpoints.part, part))).limit(1);
+  if (!row) return null;
+  return decryptPart(createLocalEncryptedCipher("read"), binding, part, row.material);
 }
 
 /** Exact-run bounded metadata read; never loads command/event payload records. */
