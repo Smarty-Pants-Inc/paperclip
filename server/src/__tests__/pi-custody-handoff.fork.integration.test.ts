@@ -6,7 +6,8 @@ import { agents, companies, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, environ
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { environmentRuntimeService } from "../services/environment-runtime.js";
 import { environmentService } from "../services/environments.js";
-import { pendingPiEpoch } from "../services/pi-custody-debts.js";
+import { pendingPiEpoch, reservePiResume } from "../services/pi-custody-debts.js";
+import { sweepPiCustody } from "../services/pi-custody-worker.js";
 import { pluginIdleManifestGeneration } from "../services/plugin-idle-catalog.js";
 import type { PluginWorkerManager } from "../services/plugin-worker-manager.js";
 
@@ -69,6 +70,23 @@ describe.skipIf(!support.supported)("Pi custody across real lease acquisition", 
     await environmentService(db).releaseLease(lease.id, "retained", { cleanupStatus: "success" });
     return { calls, resume, debt, next: () => acquire(successor), lease, successor, box, companyId };
   }
+
+  it.each(["active", "stopped", "unknown"] as const)("never-OK: recover a provisional marker left before the provider call: %s", async state => {
+    const f = await retained("running");
+    const reservation = await reservePiResume(db, f.lease);
+    expect(reservation?.requireLive).toBe(true);
+    const provisional = await f.debt();
+    expect(provisional?.evidence.provisional).toBe(true);
+    expect(provisional?.evidence.paged).toBeUndefined();
+    await db.update(piCustodyDebts).set({ dueAt: new Date() }).where(eq(piCustodyDebts.epoch, reservation!.epoch));
+    await sweepPiCustody(db, async lease => ({ state, providerLeaseId: lease.providerLeaseId! }));
+    const recovered = await f.debt();
+    expect(recovered?.evidence.reservation).toBeUndefined();
+    expect(recovered?.status).toBe(state === "active" ? "covered" : "open");
+    if (state !== "active") expect(await f.next().catch(pendingPiEpoch)).toBe(reservation!.epoch);
+    else expect(recovered?.evidence.consumed).toBe(true); // a live observation cannot authorize a cold resume
+    expect(f.resume).toHaveLength(0);
+  });
 
   it.each(["archived", "read failure", "old worker", "old declaration", "running"])("never-OK: retained is not proof of liveness: %s", async scenario => {
     const f = await retained(scenario);
