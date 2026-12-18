@@ -499,6 +499,15 @@ export async function buildExecutionContinuation(input: {
       inArray(heartbeatRunEvents.eventType, ["session.started", "session.resumed", "session.reconciled"]),
       accepted ? sql`${heartbeatRunEvents.seq} <= ${accepted.seq}` : undefined,
     )).orderBy(desc(heartbeatRunEvents.seq)).limit(1) : [];
+  // A run attached to the session's live warm process (run.attached for this run, before its turn was accepted)
+  // submitted the compact prompt: the Runner sends it to a session it attached to, the bootstrap only to a new one.
+  const [warmAttached] = input.previousContextRunId && accepted
+    ? await db.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(
+      eq(heartbeatRunEvents.companyId, companyId), eq(heartbeatRunEvents.runId, input.previousContextRunId),
+      eq(heartbeatRunEvents.eventType, "run.attached"), sql`${heartbeatRunEvents.seq} <= ${accepted.seq}`,
+      sql`${heartbeatRunEvents.payload}->'prpEvent'->'payload'->>'sameSession' = 'true'`,
+      sql`${heartbeatRunEvents.payload}->'prpEvent'->'payload'->>'runId' = ${input.previousContextRunId}`,
+    )).limit(1) : [];
   const priorCoverage = object(priorEnvelope.coverage);
   const savedReadState = object(previousRun?.context?.nativeContinuationReadState);
   const checkpoint = object(object(previousRun?.profile).sessionCheckpoint);
@@ -538,8 +547,8 @@ export async function buildExecutionContinuation(input: {
     && (eventOrCoverageProviderId ?? savedReadProviderId) === input.nativeProviderSessionId);
   // A witness proves the session, not what the run's opening carried: the stored snapshot is not what the run
   // delivered (its opening could clip it). Only revisions its opening carried WHOLE count, from its receipt, in the
-  // form the run submitted: a session.started event proves the bootstrap (a fresh session), a resume event proves the
-  // compact prompt when the run had one; with no event (the read state, or the coverage alone) a revision both forms
+  // form the run submitted: a session.started event proves the bootstrap (a fresh session), a resume event or an
+  // attachment to the warm process proves the compact prompt when the run had one; with neither (the read state, or the coverage alone) a revision both forms
   // carried. Revisions the run itself already counted as delivered (its snapshot without its own delta) stay delivered.
   // A session control run's receipt was recorded before dispatch and proves nothing: only what it carried forward counts.
   // Under an event or the coverage, a run recorded before receipts existed keeps its snapshot as the witness.
@@ -553,7 +562,7 @@ export async function buildExecutionContinuation(input: {
     const delivered = taskOpening ? object(previousProfile.nativeDeliveredContinuationMessages) : {};
     const bootstrap = object(previousProfile.nativeBootstrapDeliveredContinuationMessages);
     const compact = typeof object(previousProfile.nativeExecutionInput).continuationPrompt === "string";
-    const submittedForm = !compact ? "delivered" : !savingEventProviderId ? "both"
+    const submittedForm = !compact ? "delivered" : warmAttached ? "delivered" : !savingEventProviderId ? "both"
       : previousGeneration?.eventType === "session.started" ? "bootstrap" : "delivered";
     const receipt = submittedForm === "bootstrap" ? bootstrap : delivered;
     for (const [id, revision] of Object.entries(receipt)) {
