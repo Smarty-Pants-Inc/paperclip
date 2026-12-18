@@ -33,7 +33,8 @@ describe.skipIf(!support.supported)("a chat's report run and the person's messag
   afterEach(() => { vi.unstubAllEnvs(); });
 
   async function chatWithQueuedReport() {
-    const companyId = randomUUID(), agentId = randomUUID(), issueId = randomUUID(), reportRunId = randomUUID();
+    const companyId = randomUUID(), agentId = randomUUID(), issueId = randomUUID();
+    const reportRunId: string = randomUUID();
     const deliveryId = randomUUID();
     await db.insert(companies).values({ id: companyId, name: "Chat company", issuePrefix: `CH${companyId.slice(0, 6).toUpperCase()}`, requireBoardApprovalForNewAgents: false });
     await db.insert(authUsers).values({ id: OWNER, name: "Owner", email: "chat-report-owner@paperclip.test",
