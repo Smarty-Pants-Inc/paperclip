@@ -370,11 +370,15 @@ export async function githubAutomaticAdmission(
  * reviewed again. The delivery's own action is not another request.
  */
 export async function githubPendingReview(
-  db: Db,
+  tx: Parameters<Parameters<Db["transaction"]>[0]>[0],
   endpoint: Pick<typeof chatEndpoints.$inferSelect, "id" | "companyId">,
   event: Pick<GitHubReviewEventContext, "repositoryId" | "pullNumber" | "headSha" | "deliveryId">,
 ) {
-  const [pending] = await db
+  // Different deliveries have different action IDs. Serialize the pending read
+  // and enqueue for this head, not other heads or the later message processing.
+  const key = `github-review-admission:${endpoint.id}:${event.repositoryId}:${event.pullNumber}:${event.headSha}`;
+  await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${key}, 0))`);
+  const [pending] = await tx
     .select({ id: chatActions.id })
     .from(chatActions)
     .where(

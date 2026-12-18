@@ -140,6 +140,8 @@ describeEmbeddedPostgres("chat channels: github review started by a label", () =
     const synchronized = randomUUID();
     expect((await webhook("synchronize", synchronized)).status).toBe(202);
     expect(await admitted(synchronized)).toHaveLength(1);
+    await expect.poll(async () => (await reviews()).map(review => review.headSha).sort(), { timeout: 10_000 })
+      .toEqual([headA, headB]);
     expect((await actions("github_review_check")).filter(row => (row.payload as { admitted?: boolean }).admitted)
       .map(row => (row.payload as { event: { headSha: string } }).event.headSha).sort()).toEqual([headA, headB]);
   });

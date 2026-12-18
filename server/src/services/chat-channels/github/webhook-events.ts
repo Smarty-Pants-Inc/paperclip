@@ -139,15 +139,14 @@ export function createGitHubWebhookEvents(db: Db, options: EventOptions) {
         await recordGitHubAutomaticSkip(endpoint, event.deliveryId, "pull request event", "head_already_assessed", runtimeContext);
         return new Response("ignored", { status: 200 });
       }
-      // One review per head: the label and a reopen (or any repeat notice) of a
-      // head whose review is still pending admit nothing a second time. A new head
-      // has no pending review and is admitted as before.
-      if (await githubPendingReview(db, endpoint, event)) {
-        await recordGitHubAutomaticSkip(endpoint, event.deliveryId, "pull request event", "review_already_pending", runtimeContext);
-        return new Response("ignored", { status: 200 });
-      }
-      const admission = await githubAutomaticAdmission(db, endpoint, event);
-      if (admission) await githubReviewCheckService(db, fetchImpl).enqueue(endpoint, event, admission.allowed, admission.reason);
+      const admission = await db.transaction(async tx => {
+        if (await githubPendingReview(tx, endpoint, event)) {
+          return { allowed: false as const, reason: "review_already_pending" };
+        }
+        const decision = await githubAutomaticAdmission(tx, endpoint, event);
+        if (decision) await githubReviewCheckService(db, fetchImpl).enqueue(endpoint, event, decision.allowed, decision.reason, tx);
+        return decision;
+      });
       if (!admission?.allowed) {
         await recordGitHubAutomaticSkip(endpoint, event.deliveryId, "pull request event", admission?.reason, runtimeContext);
         return new Response("ignored", { status: 200 });
