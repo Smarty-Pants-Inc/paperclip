@@ -8,7 +8,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, expect, vi } from "vitest";
 import { completionContracts, environmentLeases, environments, heartbeatRunEvents, heartbeatRuns, issues, nativeRunFinalizations,
   nativeRunnerCheckpoints } from "@paperclipai/db";
@@ -17,7 +17,7 @@ import { createLocalDiskStorageProvider } from "../../storage/local-disk-provide
 import { createStorageService } from "../../storage/service.js";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { CONTROL_PLANE_CONFORMANCE_RESULT, CONTROL_PLANE_CONFORMANCE_TERMINAL } from "../../vendor/paperclip-runner/testing.js";
-import { defaultCapabilityRunnerdBinary, DurablePrpControlPlane } from "../../vendor/paperclip-runner/index.js";
+import { defaultCapabilityRunnerdBinary, DurablePrpControlPlane, NativeSessionCloseUnrecoverableError } from "../../vendor/paperclip-runner/index.js";
 import { PROCESS_IDENTITY_RECORDED, PROCESS_START_REQUESTED } from "../native-process-start-events.js";
 
 type ProviderTransport = ReturnType<NonNullable<NonNullable<Parameters<typeof import("../../vendor/paperclip-runner/index.js").createNativeSessionBackend>[1]>["codexTransportFactory"]>>;
@@ -61,7 +61,7 @@ describeEmbeddedPostgres("idle warm owner whose ownership moved to a successor",
   afterAll(async () => { state.storage = null; await rm(root, { recursive: true, force: true }); });
 
   async function idleOwnerSupersededBySuccessor(label: string, successorKind: Successor, idleTimeoutMs: number,
-    options: { transientCloseFailures?: number } = {}) {
+    options: { transientCloseFailures?: number; refusedSuspend?: { unavailableInventories: number } } = {}) {
     const fixture = await environment.seedRun(label);
     const { companyId, agentId } = environment.current;
     const [contract] = await fixture.db.select().from(completionContracts).where(eq(completionContracts.issueId, fixture.issueId));
@@ -93,8 +93,16 @@ describeEmbeddedPostgres("idle warm owner whose ownership moved to a successor",
     const routeRelease = vi.fn(async () => {}), runnerForceKill = vi.fn(async () => {});
     let transientCloseFailures = options.transientCloseFailures ?? 0;
     let closeSettles = false;
+    // A transport keeps a close whose suspend the Runner refused: every later close returns that same rejection.
+    const refusedSuspend = new NativeSessionCloseUnrecoverableError({ runnerSuspended: false, runnerRetained: true,
+      providerDrained: true, suspensionState: { commandStatus: "failed", runnerLifecycle: "ready", runnerIdentityMatches: true },
+      proofWindowEnd: "suspend_not_completed" });
     transport.close = async () => {
       if (closeSettles) return;
+      if (options.refusedSuspend) {
+        closeFailures.push(String(refusedSuspend));
+        throw refusedSuspend;
+      }
       if (transientCloseFailures > 0) {
         transientCloseFailures -= 1;
         closeFailures.push("Error: injected transient close failure");
@@ -107,6 +115,43 @@ describeEmbeddedPostgres("idle warm owner whose ownership moved to a successor",
     };
     const sandboxCommands: string[] = [];
     let ownerFinished = false;
+    // The sandbox of a retained Runner: its port-holder inventory is unavailable a given number of times, then lists the
+    // Runner, which stops on TERM.
+    const retained = { alive: true, signals: [] as string[], unavailableInventories: options.refusedSuspend?.unavailableInventories ?? 0 };
+    const retainedRunnerInstanceId = "runner-instance-retained";
+    const retainedStateDirectory = `${root}/.paperclip-runtime/paperclip-runner/sessions/${createHash("sha256")
+      .update(fixture.native.normalizedSessionId).digest("hex")}/runner`;
+    const encode = (value: string) => Buffer.from(value).toString("base64");
+    const retainedSandbox = (args: string[]) => {
+      const label = args[2] ?? "";
+      if (label === "paperclip-runner-port-holders") {
+        if (retained.unavailableInventories > 0) {
+          retained.unavailableInventories -= 1;
+          return { exitCode: 1, timedOut: false, stdout: "", stderr: "inventory unavailable" };
+        }
+        const identity = `retainednonce\n522\n2026-11-16T00:47:54.000Z\n${retainedRunnerInstanceId}\nlinux:abcd-1234:100\n`;
+        const compact = { runnerInstanceId: retainedRunnerInstanceId, runId: fixture.runId, outbox: [], pendingTerminalDelivery: null };
+        const rows = `${retainedStateDirectory}/runner-process.identity\t${encode(identity)}\t${encode(JSON.stringify(compact))}\n`;
+        return { exitCode: 0, timedOut: false, stderr: "",
+          stdout: `${rows}END\t1\t${createHash("sha256").update(rows).digest("hex")}\n` };
+      }
+      if (label === "paperclip-runner-port-holder-check" || label === "paperclip-runner-exit-check") {
+        if (args[8]) {
+          retained.signals.push(args[8]);
+          retained.alive = false;
+          return { exitCode: 0, timedOut: false, stdout: "", stderr: "" };
+        }
+        return { exitCode: retained.alive ? 0 : 45, timedOut: false, stdout: "", stderr: "" };
+      }
+      if (label === "paperclip-runner-session-inspect") {
+        return { exitCode: 0, timedOut: false, stderr: "", stdout: JSON.stringify({
+          state: { lifecycle: "ready", runId: fixture.runId, normalizedSessionId: fixture.native.normalizedSessionId,
+            runnerInstanceId: retainedRunnerInstanceId, settled: true },
+          markerPid: 522, markerRunnerIdMatchesState: true, procfs: true, unreadableProcesses: 0,
+          processes: retained.alive ? [{ pid: 522, state: "S", carriesRunnerId: true }] : [] }) };
+      }
+      return { exitCode: 1, timedOut: false, stdout: "", stderr: "" };
+    };
     state.execute.mockReset().mockImplementation(async options => {
       const session = await options.backend.openSession({ identity: { companyId, agentId, issueId: fixture.issueId,
         runId: fixture.runId, sessionId: execution.session.normalizedSessionId }, workingDirectory: root });
@@ -132,6 +177,7 @@ describeEmbeddedPostgres("idle warm owner whose ownership moved to a successor",
         sandboxLeaseAcquisition: { outcome: "created", providerLeaseId },
         runner: { execute: async (command: { command?: string; args?: string[] }) => {
           if (ownerFinished) sandboxCommands.push([command.command, ...(command.args ?? [])].join(" "));
+          if (ownerFinished && options.refusedSuspend) return retainedSandbox(command.args ?? []);
           return command.args?.[1] === "uname -s; uname -m"
           ? { exitCode: 0, timedOut: false, stdout: `${process.platform === "darwin" ? "Darwin" : "Linux"}\n${process.arch === "arm64" ? "arm64" : "x86_64"}\n`, stderr: "" }
           : command.args?.[2] === "paperclip-runner-port-holders"
@@ -175,7 +221,7 @@ describeEmbeddedPostgres("idle warm owner whose ownership moved to a successor",
     const binding = (runId: string) => ({ companyId, issueId: fixture.issueId, runId });
     const sessionId = execution.session.normalizedSessionId!;
     return {
-      closeFailures, runnerForceKill, sandboxCommands, ownerRunId: fixture.runId,
+      closeFailures, runnerForceKill, sandboxCommands, ownerRunId: fixture.runId, db: fixture.db, retained,
       storedRecords: () => readStoredTaskRecords(fixture.db, { companyId, issueId: fixture.issueId }),
       /** The successor saves a checkpoint, as its own controller does once its Runner reports. */
       saveSuccessorCheckpoint: async () => {
@@ -266,6 +312,52 @@ describeEmbeddedPostgres("idle warm owner whose ownership moved to a successor",
         .toEqual(withoutWarmCloseFailureRecords(stored, owner.ownerRunId, { closed: true }));
       expect(closed.finalizations.find(row => row.runId === owner.ownerRunId)?.failureDetail).toMatchObject({ warmSessionClosed: {} });
     } finally {
+      await owner.release();
+    }
+  }, 45_000);
+
+  realProcessIt("keeps base's bounded checks for a close that returns the same refused suspend, and stops the finished Runner once the sandbox answers", async () => {
+    Object.assign(warmIdleCloseRetryTiming, { retryMs: 200, backoffStartMs: 500, backoffMaxMs: 2_000 });
+    // Every close returns the same refused suspend. The check that stops a finished owner's retained Runner cannot read
+    // the sandbox's port holders twice; the third check can.
+    const owner = await idleOwnerSupersededBySuccessor("WARM-REFUSED-SUSPEND", "none", 1_000,
+      { refusedSuspend: { unavailableInventories: 2 } });
+    try {
+      const stored = await owner.storedRecords();
+      await vi.waitFor(() => expect(readNativeSessionIdleWork()).toBe("none"), { timeout: 15_000, interval: 100 });
+      expect(owner.closeFailures).toHaveLength(3);
+      expect(owner.retained.signals).toEqual(["TERM"]);
+      const released = await owner.storedRecords();
+      expect(warmCloseFailureEvents(released, owner.ownerRunId)).toHaveLength(1);
+      expect(withoutWarmCloseFailureRecords(released, owner.ownerRunId).checkpoints)
+        .toEqual(withoutWarmCloseFailureRecords(stored, owner.ownerRunId).checkpoints);
+    } finally {
+      await owner.release();
+    }
+  }, 45_000);
+
+  realProcessIt("records a failed close once, on a later retry when the database refused the first record", async () => {
+    Object.assign(warmIdleCloseRetryTiming, { retryMs: 200, backoffStartMs: 500, backoffMaxMs: 2_000 });
+    const owner = await idleOwnerSupersededBySuccessor("WARM-REFUSED-RECORD", "none", 3_000, { transientCloseFailures: 5 });
+    // The database refuses the first failure event of a warm close, once.
+    await owner.db.execute(sql.raw(`
+      create sequence if not exists warm_close_event_refusal;
+      create or replace function refuse_first_warm_close_event() returns trigger language plpgsql as $$
+      begin
+        if new.event_type = 'native.warm_session_close_failed' and nextval('warm_close_event_refusal') = 1 then
+          raise exception 'warm close event refused once';
+        end if;
+        return new;
+      end $$;
+      create trigger refuse_first_warm_close_event before insert on heartbeat_run_events
+        for each row execute function refuse_first_warm_close_event();`));
+    try {
+      await vi.waitFor(() => expect(readNativeSessionIdleWork()).toBe("none"), { timeout: 15_000, interval: 100 });
+      expect(owner.closeFailures).toEqual(Array(5).fill("Error: injected transient close failure"));
+      expect(warmCloseFailureEvents(await owner.storedRecords(), owner.ownerRunId)).toHaveLength(1);
+    } finally {
+      await owner.db.execute(sql.raw(`drop trigger if exists refuse_first_warm_close_event on heartbeat_run_events;
+        drop function if exists refuse_first_warm_close_event(); drop sequence if exists warm_close_event_refusal;`));
       await owner.release();
     }
   }, 45_000);
