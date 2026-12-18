@@ -273,6 +273,22 @@ describe("onepassword secrets provider through the real routes", () => {
     expect(await server.db.select().from(secretAccessEvents).where(eq(secretAccessEvents.secretId, foreignSecret!.id))).toEqual([]);
   });
 
+  it("records one creation for a field: linking it again returns the pointer and records none", async () => {
+    const f = await company();
+    f.ready();
+    const vault = await f.createVault();
+    expect(vault.status).toBe(201);
+    const pointer = await f.linkedEarlier(vault.body.id);
+    // The field is already linked, so the link returns that pointer before any call to 1Password.
+    const again = await f.link(vault.body.id, ref(ITEM));
+    expect(again.status, JSON.stringify(again.body)).toBe(201);
+    expect(again.body.id).toBe(pointer.id);
+    const activity = await f.board("GET", `/companies/${f.companyId}/activity?entityType=secret&entityId=${pointer.id}`);
+    expect(activity.status, JSON.stringify(activity.body)).toBe(200);
+    expect((activity.body as Array<{ action: string }>).filter((entry) => entry.action === "secret.created")).toEqual([]);
+    expect(await f.listed()).toEqual([expect.objectContaining({ id: pointer.id })]);
+  });
+
   it("is link only: it refuses values, rotations, relinks and renames, and keeps the pointer as it was", async () => {
     const f = await company();
     f.ready();

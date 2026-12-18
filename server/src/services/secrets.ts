@@ -6239,6 +6239,30 @@ function createSecretService(db: Db | DbTransaction) {
     // closes the account-home cleanup race for every provider: a create can no
     // longer commit a value between the cleanup's final claimant scan and its
     // delete just because it named a provider the old check treated as safe.
+    /**
+     * Links a 1Password field as a company secret, as `create` does, and says whether this call created the pointer. A
+     * second link of the same field returns the existing pointer with `created: false`, so no creation is recorded for it.
+     */
+    linkOnePassword: async (
+      companyId: string,
+      input: {
+        name: string;
+        providerConfigId?: string | null;
+        managedMode?: "paperclip_managed" | "external_reference";
+        value?: string | null;
+        description?: string | null;
+        externalRef?: string | null;
+        providerVersionRef?: string | null;
+      },
+      actor?: { userId?: string | null; agentId?: string | null },
+    ) => {
+      if ((input.managedMode ?? "paperclip_managed") !== "external_reference" || input.value?.trim()) {
+        throw onePasswordHttpError(onePasswordProviderError("invalid_request", "secret.create", ONEPASSWORD_REFUSALS.linkOnly));
+      }
+      return withAccountHomeSecretMutationLock(undefined, companyId, () =>
+        linkOnePasswordPointer(companyId, input, actor, "secret.create"));
+    },
+
     create: async (
       companyId: string,
       input: {
