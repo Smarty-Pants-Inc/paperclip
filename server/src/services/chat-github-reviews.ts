@@ -1564,11 +1564,8 @@ export function githubChatReviewService(
         actorId: source.agent.id,
         agentId: source.agent.id,
       },
-      runContext: {
-        heartbeatRunId: source.run.id,
-        issueId: source.issue.id,
-        projectId: source.issue.projectId,
-      },
+      // The policy reads admission from the run and restrictions from the current task.
+      runContext: { heartbeatRunId: source.run.id, issueId: source.issue.id },
       request: {
         toolName: tool.name,
         applicationId: tool.applicationId,
