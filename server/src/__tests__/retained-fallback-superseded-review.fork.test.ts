@@ -227,6 +227,11 @@ describe.skipIf(!support.supported)("the retained-hold fallback for a superseded
     } finally { resetProcessRunAdmissionForTests(); }
     const queued = await runsAfter(f);
     expect(queued.map(row => row.contextSnapshot?.wakeReason), "the message starts one run").toEqual(["issue_commented"]);
+    // The run's own checkout, as the heartbeat does it at run start, takes the task and clears any block and its route.
+    await issueService(db).checkout(f.issueId, run!.agentId, ["todo", "backlog", "blocked"], queued[0]!.id);
+    const [claimed] = await db.select().from(issues).where(eq(issues.id, f.issueId));
+    expect({ status: claimed!.status, unblockDescriptor: claimed!.unblockDescriptor, executionRunId: claimed!.executionRunId },
+      "no stale route once the message run has the task").toEqual({ status: "in_progress", unblockDescriptor: null, executionRunId: queued[0]!.id });
   }, 60_000);
 
   // The live shape: the review's prepared epoch was already set aside and the workspace moved on. Verifying that source can only
