@@ -1,4 +1,4 @@
-import { and, eq, or, sql } from "drizzle-orm";
+import { and, eq, inArray, or, sql } from "drizzle-orm";
 import { heartbeatRuns, issueComments, type Db } from "@paperclipai/db";
 import { logActivity, type ActivityPublication } from "./activity-log.js";
 import { redactionForms, redactRegisteredSecretValues, registeredSecretValuesForRuns } from "./run-secret-redaction.js";
@@ -46,10 +46,11 @@ async function readProviderInputRedactor(db: Db, input: ProviderInputScope, hist
   if (!input.runId && !issueId) throw new Error("provider_input_scope_unavailable");
   // The issue's runs (as the issue redaction reads them, run-secret-redaction.ts valuesForIssue, plus runs that name the
   // issue only as their native issue or task), and the live run.
+  // ctid also changes when two updates share the same transaction id.
+  const version = sql<string>`${heartbeatRuns}.xmin::text || ':' || ${heartbeatRuns}.ctid::text`;
   const issueRuns = issueId ? await executor.select({
     id: heartbeatRuns.id,
-    // ctid also changes when two updates share the same transaction id.
-    ...(history ? { version: sql<string>`${heartbeatRuns}.xmin::text || ':' || ${heartbeatRuns}.ctid::text` } : {}),
+    ...(history ? { version } : {}),
   }).from(heartbeatRuns).where(and(
     eq(heartbeatRuns.companyId, input.companyId),
     or(eq(heartbeatRuns.issueId, issueId), eq(heartbeatRuns.nativeIssueId, issueId),
@@ -60,6 +61,17 @@ async function readProviderInputRedactor(db: Db, input: ProviderInputScope, hist
   const changed = prior.filter(row => !row.version || history?.get(row.id)?.version !== row.version);
   const fresh = await registeredSecretValuesForRuns(db, input.companyId,
     [...(input.runId ? [input.runId] : []), ...changed.map(row => row.id)]);
+  // A prior run can register another value between discovery and the registry SELECT.
+  // Reuse only rows unchanged across that statement's snapshot. If one moved or
+  // disappeared, take the ordinary uncached path once, with its strict registry read.
+  if (history && changed.length < prior.length) {
+    const reusedIds = prior.filter(row => !fresh.has(row.id)).map(row => row.id);
+    const checked = await executor.select({ id: heartbeatRuns.id, version }).from(heartbeatRuns)
+      .where(and(eq(heartbeatRuns.companyId, input.companyId), inArray(heartbeatRuns.id, reusedIds)));
+    if (checked.length !== reusedIds.length || checked.some(row => row.version !== history.get(row.id)?.version)) {
+      return providerInputRedactor(db, input);
+    }
+  }
   // Reassemble in discovery order, live run first, including ties in the longest-first sort.
   const ordered = new Set(input.runId ? fresh.get(input.runId) : []);
   for (const row of prior) {
