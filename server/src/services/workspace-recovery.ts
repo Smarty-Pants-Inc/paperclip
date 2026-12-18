@@ -393,7 +393,8 @@ export async function recoverRetainedWorkspace(input: Source & { db: Db; environ
           // and a stopped box brings running programs back on resume. Recovery checks database ownership, not process
           // exit: nothing is captured, or attributed to this run, until no earlier Runner is left on the reopened
           // allocation. The dirty hold and this action stay and retry.
-          if (await failedOnUnprovenPredecessorRetirement(db, inspected.run)
+          const unprovenPredecessor = await failedOnUnprovenPredecessorRetirement(db, inspected.run);
+          if (unprovenPredecessor
             && !await sandboxRunnerHoldersGone({ runner: target.runner, runtimeRoot: posix.join(remoteCwd, ".paperclip-runtime", "paperclip-runner") }))
             throw new SystemRecoveryFailure("agent_stop_unconfirmed", "recheck_evidence");
           await progress({ phase: "preserve_files" });
@@ -404,7 +405,9 @@ export async function recoverRetainedWorkspace(input: Source & { db: Db; environ
             ));
             if (!workspace) throw workspaceSourceBindingFailure("workspace_reference_mismatch");
             const save = () => saveRemoteWorkspace({ db, workspace, runId: input.runId,
-              lease: cleanupLease as EnvironmentLease, target, assertOwned: ownership.assertHeld });
+              lease: cleanupLease as EnvironmentLease, target, assertOwned: ownership.assertHeld,
+              // An earlier Runner's edits before it exited are invisible to the failed run's own rows: capture, never certify.
+              allowUnchangedRelease: !unprovenPredecessor });
             let saved: Awaited<ReturnType<typeof save>>;
             try { saved = await save(); }
             catch (error) {

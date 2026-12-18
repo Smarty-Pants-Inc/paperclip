@@ -800,6 +800,8 @@ export async function saveRemoteWorkspace(input: {
   repositories?: NonNullable<RemoteWorkspaceSource["repositories"]>;
   /** Offered only by preparation for a folder it just made; elected only when this call creates generation 1. */
   initialSeed?: InitialWorkspaceSeed;
+  /** False when an earlier writer may have changed files the run's own rows cannot show: capture, never certify unchanged. */
+  allowUnchangedRelease?: boolean;
 }) {
   const saveStarted = performance.now();
   const target = requireRemoteWorkspaceTarget(input.target), boundary = input.boundary ?? "final";
@@ -816,7 +818,7 @@ export async function saveRemoteWorkspace(input: {
     if (!current || current.epoch !== expected.epoch || (current.writerRunId !== input.runId && current.dirty)) throw new Error("remote_workspace_authority_changed");
     // A writer that ended without changing its files keeps its saved version.
     // No capture runs; a repeated call returns the same version.
-    if (boundary === "final") {
+    if (boundary === "final" && input.allowUnchangedRelease !== false) {
       const baseline = readUnchangedBaseline(workspace.metadata);
       const replayed = baseline?.releasedAt && baseline.runId === input.runId && baseline.epoch === current.epoch
         && baseline.snapshotId === current.snapshotId && !current.dirty && current.writerRunId === null;
