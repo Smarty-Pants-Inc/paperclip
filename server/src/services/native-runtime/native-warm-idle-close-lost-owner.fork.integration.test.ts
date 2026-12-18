@@ -263,11 +263,19 @@ describeEmbeddedPostgres("idle warm owner whose ownership moved to a successor",
       await vi.waitFor(() => expect(readNativeSessionIdleWork()).toBe("none"), { timeout: 15_000, interval: 100 });
       expect(owner.closeFailures).toEqual(Array(5).fill("Error: injected transient close failure"));
       expect(owner.completedCloses).toBe(1);
-      // A successful idle close on this line leaves the finalization intact.
+      // Only the controller that owned the turn can record a successful close for a waiting peer.
       const closed = await owner.storedRecords();
       expect(warmCloseFailureEvents(closed, owner.ownerRunId)).toHaveLength(1);
-      expect(withoutWarmCloseFailureRecords(closed, owner.ownerRunId))
-        .toEqual(withoutWarmCloseFailureRecords(stored, owner.ownerRunId));
+      const before = stored.finalizations.find(row => row.runId === owner.ownerRunId);
+      expect(before?.controllerBootId).toEqual(expect.any(String));
+      expect(before?.failureDetail?.warmSessionClosed).toBeUndefined();
+      expect(withoutWarmCloseFailureRecords(closed, owner.ownerRunId)).toEqual({
+        ...withoutWarmCloseFailureRecords(stored, owner.ownerRunId),
+        finalizations: stored.finalizations.map(row => row !== before ? row : {
+          ...row,
+          failureDetail: { ...row.failureDetail, warmSessionClosed: { controllerBootId: row.controllerBootId, at: expect.any(String) } },
+        }),
+      });
     } finally {
       await owner.release();
     }

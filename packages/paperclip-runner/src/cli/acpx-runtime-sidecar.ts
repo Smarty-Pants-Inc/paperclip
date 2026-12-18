@@ -454,7 +454,7 @@ async function dispatch(
     };
   }
   if (request.command === "run.attach") {
-    requireHost();
+    const activeHost = requireHost();
     if (turnId) throw new Error("cannot attach a run during an active turn");
     if (turnStartedInProcess) throw new Error("cannot attach another run after this sidecar started a turn");
     const attachedTools = parseTools(request.params.tools);
@@ -464,6 +464,7 @@ async function dispatch(
       throw new Error("ACPX run tool catalog differs from the opened session");
     }
     const attachment = parseAcpxRunAttachment(request.params);
+    await activeHost.assertRunAttachment();
     if (initializedCandidateAdmission) parseAcpxCandidateStartupAdmission(initializedCandidateAdmission, { agent: initializedAgent!, model: initializedModel!, runId: attachment.runId, normalizedSessionId: openParams!.normalizedSessionId });
     runId = attachment.runId;
     return {

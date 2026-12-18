@@ -69,6 +69,8 @@ import {
   githubReviewConclusion,
   githubReviewPathIsExcluded,
   githubReviewLineIsInPatch,
+  githubReviewFindingIsEnabled,
+  githubReviewSummaryWithFindings,
   validateGitHubReviewAssessment,
 } from "./chat-github-review-policy.js";
 import {
@@ -1257,27 +1259,12 @@ export function githubChatReviewService(
             source.policy,
           ),
       );
-      const paths = new Set(permittedFiles.map((f) => f.filename));
       const byPath = new Map(
         permittedFiles.map((file) => [file.filename, file]),
       );
       if (
-        assessment.findings.some(
-          (finding) =>
-            !githubReviewLineIsInPatch(
-              byPath.get(finding.path)?.patch,
-              finding.line,
-              finding.side,
-            ),
-        )
-      )
-        throw conflict(
-          "Each inline finding must identify a line and side in GitHub's current diff. Move findings outside the available diff into the summary.",
-          { reasonCode: "github_review_finding_line_not_in_diff" },
-        );
-      if (
-        assessment.findings.some((f) => !paths.has(f.path)) ||
-        assessment.coverage.reviewedPaths.some((path) => !paths.has(path))
+        assessment.findings.some((f) => !byPath.has(f.path)) ||
+        assessment.coverage.reviewedPaths.some((path) => !byPath.has(path))
       )
         throw conflict(
           "Assessment coverage and findings must refer to this PR's allowed changed files",
@@ -1293,6 +1280,23 @@ export function githubChatReviewService(
         throw conflict(coverageGap, {
           reasonCode: "github_review_coverage_incomplete",
         });
+      const unanchoredFindingIndexes = assessment.findings.flatMap((finding, index) =>
+        githubReviewLineIsInPatch(byPath.get(finding.path)?.patch, finding.line, finding.side) ? [] : [index],
+      );
+      const summaryFindingIndexes = unanchoredFindingIndexes
+        .filter(index => githubReviewFindingIsEnabled(assessment.findings[index], source.policy));
+      const summaryFindings = summaryFindingIndexes.map(index => assessment.findings[index]);
+      if (summaryFindings.length && !source.policy.publishSummary)
+        throw conflict(
+          "Summary publication is disabled. Use a line and side from GitHub's current diff for each inline finding.",
+          { reasonCode: "github_review_finding_line_not_in_diff" },
+        );
+      githubReviewSummaryWithFindings(assessment.summary, summaryFindings);
+      const publication = {
+        reviewedCommit: pull.head.sha,
+        ...(unanchoredFindingIndexes.length ? { unanchoredFindingIndexes } : {}),
+        ...(summaryFindingIndexes.length ? { summaryFindingIndexes } : {}),
+      };
       // Commit the immutable assessment and its publication together. A restart
       // must never leave a stored result with no durable publication intent.
       const conclusion = githubReviewConclusion(
@@ -1335,7 +1339,7 @@ export function githubChatReviewService(
             const actionId = await stage(
               source,
               "assessment",
-              { reviewId: inserted.id, reviewedCommit: pull.head.sha },
+              { reviewId: inserted.id, ...publication },
               inserted.id,
               invocationId,
               name,
@@ -1387,7 +1391,7 @@ export function githubChatReviewService(
         const actionId = await stage(
           source,
           "assessment",
-          { reviewId: current.id, reviewedCommit: pull.head.sha },
+          { reviewId: current.id, ...publication },
           current.id,
           invocationId,
           name,
@@ -1829,6 +1833,26 @@ export function githubChatReviewService(
                 ],
               },
             );
+            const findingIndexes = z.array(z.number().int().nonnegative().lt(assessment.findings.length));
+            const savedSummaryIndexes = findingIndexes.safeParse(action.payload.summaryFindingIndexes ?? []);
+            const savedUnanchoredIndexes = findingIndexes.safeParse(
+              action.payload.unanchoredFindingIndexes ?? action.payload.summaryFindingIndexes ?? [],
+            );
+            if (!savedSummaryIndexes.success || !savedUnanchoredIndexes.success)
+              throw conflict("Review finding locations are unavailable");
+            const unanchoredFindingIndexes = new Set(savedUnanchoredIndexes.data);
+            const summaryFindings = [...new Set(savedSummaryIndexes.data)]
+              .filter(index => unanchoredFindingIndexes.has(index))
+              .map(index => assessment.findings[index])
+              .filter(finding => githubReviewFindingIsEnabled(finding, source.policy));
+            const assertSummaryFindingPolicy = (policy: GitHubReviewPolicy) => {
+              if (!summaryFindings.length) return;
+              if (!policy.publishSummary) throw forbidden("Summary publication is disabled");
+              if (summaryFindings.some(finding =>
+                !githubReviewFindingIsEnabled(finding, policy) || githubReviewPathIsExcluded(finding.path, policy)))
+                throw forbidden("A summary finding is no longer eligible for publication");
+            };
+            assertSummaryFindingPolicy(source.policy);
             const conclusion = githubReviewConclusion(
               assessment,
               review.policySnapshot.ratingThreshold,
@@ -1848,7 +1872,7 @@ export function githubChatReviewService(
                 botUsername: source.endpoint.botUsername,
                 agentName: source.agent.name,
                 score: assessment.complete ? assessment.score : null,
-                summary: assessment.summary,
+                summary: githubReviewSummaryWithFindings(assessment.summary, summaryFindings),
                 rationale: assessment.rationale,
                 useGenericHeading,
               })}\n\nReviewed commit: \`${review.headSha}\`\n\nCoverage: ${assessment.coverage.reviewedPaths.length} files.\n${assessment.coverage.limitations.join("\n")}`;
@@ -1882,7 +1906,11 @@ export function githubChatReviewService(
                   return `${renderedSummary}\n\n${summaryMarker}`;
                 },
                 final: true, versionAt: action.createdAt,
-              }, async () => { currentSummary = await currentHead(review.headSha); });
+              }, async () => {
+                currentSummary = await currentHead(review.headSha);
+                if (!currentSummary.policy.publishSummary) throw forbidden("Summary publication is disabled");
+                assertSummaryFindingPolicy(currentSummary.policy);
+              });
               const isNewSummary = !review.publicationReceipts.summary;
               summaryReceipt = { id: Number(published.id), html_url: published.url };
               receipts.summary = { id: published.id, url: published.url,
@@ -1909,12 +1937,11 @@ export function githubChatReviewService(
                 async () => { await currentHead(review.headSha); });
             }
             let firstInlineReceipt: { id: string; url: string } | null = null;
-            const severity = { info: 0, warning: 1, error: 2 };
             if (source.policy.publishInline)
-              for (const finding of assessment.findings) {
+              for (const [index, finding] of assessment.findings.entries()) {
                 if (
-                  severity[finding.severity] <
-                  severity[source.policy.minimumCommentSeverity]
+                  unanchoredFindingIndexes.has(index) ||
+                  !githubReviewFindingIsEnabled(finding, source.policy)
                 )
                   continue;
                 const key = hash({
@@ -1932,11 +1959,7 @@ export function githubChatReviewService(
                   findingMarker,
                 );
                 const currentFindingSource = await currentHead(review.headSha);
-                if (
-                  !currentFindingSource.policy.publishInline ||
-                  severity[finding.severity] <
-                    severity[currentFindingSource.policy.minimumCommentSeverity]
-                )
+                if (!githubReviewFindingIsEnabled(finding, currentFindingSource.policy))
                   continue;
                 if (
                   githubReviewPathIsExcluded(
@@ -2068,6 +2091,7 @@ export function githubChatReviewService(
               });
             }
             const detailsUrl = allowBoardMetadata ? (board ? `${board}/issues/${source.issue.id}` : null) : nonPrivateDetailsUrl;
+            assertSummaryFindingPolicy((await currentHead(review.headSha)).policy);
             await releaseEdges!.intent(lease.commit);
             const postedCheck = await api.request<{
               id: number;
