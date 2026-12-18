@@ -98,6 +98,7 @@ const support = await getEmbeddedPostgresTestSupport();
     const transport = vi.spyOn(native, "steerNativeSession").mockResolvedValue({ turnId: "turn-1" });
     try {
       expect(await steerCommittedQueuedComment(db, f.scope)).toMatchObject({ turnId: "turn-1" });
+      expect(transport.mock.calls[0]?.[0].message.includes("an earlier message you have not replied to yet")).toBe(progress);
     } finally { transport.mockRestore(); }
     const wakeStatus = async () => (await db.select().from(agentWakeupRequests)
       .where(eq(agentWakeupRequests.companyId, f.companyId)))[0]!.status;
@@ -131,6 +132,7 @@ const support = await getEmbeddedPostgresTestSupport();
     // KIWI's later presentation must not replace ALPHA's earlier answer. A progress note isn't an answer.
     const pending = progress ? [f.alphaId] : named ? [] : [f.kiwiId];
     expect(owed?.commentId).toBe(pending.at(-1));
+    if (progress) expect(owed?.deliveryOwner).toBe(false);
     expect(await unansweredHandedInputs(db, f.companyId, f.issueId, [f.alphaId, f.kiwiId])).toEqual(pending);
     expect({ state: issue!.conversationState, wake: await wakeStatus(), owed: owed?.commentId === f.kiwiId && owed.deliveryOwner })
       .toEqual(named ? { state: "waiting", wake: "cancelled", owed: false } : { state: "active", wake: "deferred_issue_execution", owed: true });
