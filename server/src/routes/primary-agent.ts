@@ -1,11 +1,12 @@
 import { Router } from "express";
 import { agents, authUsers, companies, companyMemberships, issues, userCompanyPreferences, type Db } from "@paperclipai/db";
-import { and, eq, isNotNull, ne } from "drizzle-orm";
+import { and, eq, inArray, isNotNull, ne } from "drizzle-orm";
 import { updatePrimaryAgentSchema } from "@paperclipai/shared";
 import { forbidden, notFound } from "../errors.js";
 import { validate } from "../middleware/validate.js";
 import { accessService } from "../services/access.js";
 import { authorizationDeniedDetails, authorizationService } from "../services/authorization.js";
+import { instanceSettingsService } from "../services/instance-settings.js";
 import { primaryAgentService } from "../services/primary-agent.js";
 import { assertBoard, assertCompanyAccess, hasCompanyAccess } from "./authz.js";
 
@@ -69,10 +70,12 @@ export function primaryAgentRoutes(db: Db) {
   // preference outlives their membership), and not the implicit local board account (the product marks no other
   // setup or service account). An email is never returned as a name, and an agent the actor may not read is left out.
   // Same audience as the company user directory: assertCompanyAccess also refuses a restricted integration key.
+  // When the operator has set experimental.principalAgentIds, only the listed agents are other people's Smarties.
   router.get("/companies/:companyId/primary-agents", async (req, res) => {
     assertBoard(req);
     const companyId = req.params.companyId as string;
     assertCompanyAccess(req, companyId);
+    const listed = (await instanceSettingsService(db).getExperimental()).principalAgentIds;
     // Two people can pick the same agent: leave out the caller's own agent, not only the caller's own row.
     const mine = req.actor.userId ? await svc.get(companyId, req.actor.userId) : null;
     const rows = await db.select({
@@ -86,7 +89,7 @@ export function primaryAgentRoutes(db: Db) {
       .where(and(eq(userCompanyPreferences.companyId, companyId), isNotNull(userCompanyPreferences.primaryAgentId),
         ne(agents.status, "terminated"), ne(userCompanyPreferences.userId, req.actor.userId ?? ""),
         ne(userCompanyPreferences.userId, LOCAL_BOARD_USER_ID),
-        mine?.primaryAgentId ? ne(agents.id, mine.primaryAgentId) : undefined))
+        mine?.primaryAgentId ? ne(agents.id, mine.primaryAgentId) : undefined, listed ? inArray(agents.id, listed) : undefined))
       .orderBy(agents.name, userCompanyPreferences.userId);
     const visible: Array<{ userId: string; userName: string | null; agentId: string; conversationIssueId: string | null }> = [];
     for (const row of rows) {

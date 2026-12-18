@@ -182,6 +182,12 @@ export interface InstanceExperimentalSettings {
    */
   enableWorktreeRunExecution: boolean;
   /**
+   * Not a flag. The ids of the principals' agents, set by the instance operator
+   * (no product UI). When set, the sidebar lists another person's main agent
+   * only if it is listed; unset (absent or null) keeps every member's main agent.
+   */
+  principalAgentIds?: string[] | null;
+  /**
    * Server-managed cutoff recorded when worktree run execution is enabled in
    * this instance. Client PATCH payloads must not control this value.
    */
