@@ -714,6 +714,20 @@ describe("completed tool results", () => {
     });
   }, 60_000);
 
+  it("tells a replay that differs only by a literal __proto__ key from the call it replays, after compaction", async () => {
+    const result = { text: "r".repeat(BIG) };
+    await withPlane({ "call-proto": result }, async (core, runner) => {
+      const { command } = await answeredCall(core, runner, { callId: "call-proto", operationId: "get_task_context", sourceSeq: 1, result }, true);
+      const { result: _body, payloadDigest: _digest, ...metadata } = command.payload;
+      // An own property named __proto__ (what JSON.parse makes), which an object literal assignment would turn into a prototype instead.
+      const withProto = JSON.parse(`{"text":${JSON.stringify(result.text)},"__proto__":{"polluted":true}}`) as Record<string, unknown>;
+      expect(Object.keys(withProto)).toContain("__proto__");
+      expect(() => core.queueCommand("semantic_tool.result", { ...metadata, result: withProto }, command.commandId, true)).toThrow(/replay conflicts/);
+      // The same call and result is still answered as a replay.
+      expect(core.queueCommand("semantic_tool.result", { ...metadata, result }, command.commandId, true).commandId).toBe(command.commandId);
+    });
+  }, 60_000);
+
   it("is settled and takes the next event after a restart from the compacted journal", async () => {
     const result = { text: "r".repeat(BIG) };
     const root = mkdtempSync(resolve(tmpdir(), "paperclip-fork-compaction-restart-"));
