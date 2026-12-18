@@ -3,6 +3,7 @@ import { useQuery } from "@tanstack/react-query";
 import { ChevronDown, ChevronRight, Eye } from "lucide-react";
 import type { Agent } from "@paperclipai/shared";
 import { accessApi } from "@/api/access";
+import { authApi } from "@/api/auth";
 import { primaryAgentApi } from "@/api/primaryAgent";
 import { usePrimaryAgentPresentation } from "@/components/primary-agent/PrimaryAgentPresentation";
 import { useSidebar } from "@/context/SidebarContext";
@@ -54,19 +55,13 @@ function PrimaryAgentCard({ agent, owner }: { agent: Agent; owner: string | null
   </div>;
 }
 
-function OwnerChip({ owner }: { owner: string | null }) {
-  return <span className="ml-auto flex shrink-0 items-center gap-1 text-(length:--text-nano) text-muted-foreground">
-    <Eye className="size-3" aria-hidden />{owner ? <span className="max-w-16 truncate">{owner}</span> : <span className="sr-only">Read only</span>}
-  </span>;
-}
-
 function ReadOnlyAgentRow({ agent, owner, conversationIssueId }: { agent: Agent; owner: string | null; conversationIssueId: string | null }) {
   const { isMobile } = useSidebar();
   const [open, setOpen] = useState(false);
   // The owner's conversation with their Smarty, to read (the server refuses every write there).
   if (conversationIssueId) {
     return <SidebarNavItem className="design-sidebar-item" to={`/issues/${encodeURIComponent(conversationIssueId)}`}
-      label={agent.name} iconNode={<AgentAvatar agent={agent} size={16} />} trailing={<OwnerChip owner={owner} />} />;
+      label={agent.name} iconNode={<AgentAvatar agent={agent} size={16} />} />;
   }
   return <Flyout open={open} onOpenChange={setOpen}>
     <FlyoutTrigger asChild>
@@ -74,7 +69,6 @@ function ReadOnlyAgentRow({ agent, owner, conversationIssueId }: { agent: Agent;
         className="design-sidebar-item flex w-auto items-center gap-2.5 rounded-lg py-1.5 text-left font-medium transition-colors hover:bg-sidebar-accent focus-visible:ring-2 focus-visible:ring-ring">
         <span data-slot="sidebar-nav-icon" className="relative flex size-4 shrink-0 items-center justify-center"><AgentAvatar agent={agent} size={16} /></span>
         <TruncatedText className="min-w-0 flex-1 truncate">{agent.name}</TruncatedText>
-        <OwnerChip owner={owner} />
       </button>
     </FlyoutTrigger>
     <FlyoutContent side={isMobile ? "bottom" : "right"} align="start" className="w-auto p-0" aria-label={`${agent.name}, read only`}>
@@ -115,6 +109,26 @@ export function useOtherPrimaryAgents(companyId: string | null, userId: string |
   return query.isError ? { ...query, data: undefined } : query;
 }
 
+/** The reason shown where a rename control is replaced. */
+export const AGENT_NAME_FIXED_REASON = "This Smarty's name is fixed.";
+
+/**
+ * True when the agent is someone's main agent, so its name cannot be changed here (an instance admin can).
+ * It knows the viewer's own main agent and the listed ones; the server refuses a rename of any other
+ * main agent with the same reason.
+ */
+export function useAgentNameFixed(agent: Pick<Agent, "id" | "companyId"> | null | undefined): boolean {
+  const companyId = agent?.companyId ?? null;
+  const own = usePrimaryAgentPresentation(companyId);
+  const session = useQuery({ queryKey: queryKeys.auth.session, queryFn: () => authApi.getSession() });
+  const userId = session.data?.user?.id ?? session.data?.session?.userId ?? null;
+  const others = useOtherPrimaryAgents(companyId, userId);
+  const access = useQuery({ queryKey: queryKeys.access.currentBoardAccess, queryFn: () => accessApi.getCurrentBoardAccess() });
+  if (!agent) return false;
+  if (access.data?.source === "local_implicit" || access.data?.isInstanceAdmin) return false;
+  return own?.primaryAgentId === agent.id || (others.data ?? []).some(entry => entry.agentId === agent.id);
+}
+
 /**
  * The person's own main agent, always first and bold, then other people's main
  * agents as read-only rows. A row opens the owner's conversation with it, to read
@@ -122,8 +136,10 @@ export function useOtherPrimaryAgents(companyId: string | null, userId: string |
  * conversation the viewer may read. A person with no main agent gets no bold row:
  * none is invented.
  */
-export function SidebarPrimaryAgents({ companyId, userId, agents }: { companyId: string | null; userId: string | null; agents: readonly Agent[] }) {
-  const [open, setOpen] = useState(true);
+export function SidebarPrimaryAgents({ companyId, userId, agents, unreadAgentIds, open: openProp, onOpenChange }: { companyId: string | null; userId: string | null; agents: readonly Agent[]; unreadAgentIds?: ReadonlySet<string>; open?: boolean; onOpenChange?: (open: boolean) => void }) {
+  const [openState, setOpenState] = useState(true);
+  const open = openProp ?? openState;
+  const setOpen = onOpenChange ?? setOpenState;
   const [expanded, setExpanded] = useState(false);
   const primary = usePrimaryAgentPresentation(companyId);
   const others = useOtherPrimaryAgents(companyId, userId);
@@ -142,7 +158,8 @@ export function SidebarPrimaryAgents({ companyId, userId, agents }: { companyId:
   const hidden = rows.length - shown.length;
   return <SidebarSection label="Smarties" collapsible={{ open, onOpenChange: setOpen }}>
     {own ? <SidebarNavItem className="design-sidebar-item font-semibold !text-foreground" to={`/chats/${encodeURIComponent(agentRouteRef(own))}`}
-      label={own.name} iconNode={<AgentAvatar agent={own} size={16} />} />
+      label={own.name} iconNode={<AgentAvatar agent={own} size={16} />}
+      badge={unreadAgentIds?.has(own.id) ? 1 : undefined} badgeLabel="unread chats" />
       : primary?.loading ? <div className="mx-4 flex h-8 items-center gap-2.5" aria-hidden><Skeleton className="size-4 rounded-full" /><Skeleton className="h-3 w-24" /></div> : null}
     {others.isPending ? <div className="mx-4 flex h-8 items-center gap-2.5" role="status" aria-label="Loading Smarties"><Skeleton className="size-4 rounded-full" /><Skeleton className="h-3 w-20" /></div> : null}
     {others.isError ? <div role="alert" className="mx-4 flex min-h-8 items-center gap-2 text-xs text-muted-foreground">
