@@ -55,6 +55,7 @@ import {
 } from "./tool-profile-binding-precedence.js";
 import { recordToolRuntimeAuditWriteFailure } from "./tool-runtime-metrics.js";
 import { createRunSecretRedactionRegistry } from "./run-secret-redaction.js";
+import { ADMITTED_PROJECT_ID_KEY } from "./admitted-project.js";
 import { canonicalToolArguments, maskProviderSecrets, priorToolRequestIdentityHash, readSignedToolArgumentsPayload, toolRequestIdentityHash,
   WITHHELD_SHAPE_DIGEST, withheldProviderShapeDigest } from "./tool-content-guards.js";
 import {
@@ -84,6 +85,8 @@ export type ToolAccessContext = {
   heartbeatRunId: string | null;
   issueId: string | null;
   projectId: string | null;
+  /** Only restrictions, never grants, come from the task's new project. */
+  movedToProjectId?: string | null;
   routineId: string | null;
   gatewayId: string | null;
   applicationId: string | null;
@@ -169,6 +172,18 @@ export function runContextSnapshotString(key: "issueId" | "projectId" | "routine
     then ${heartbeatRuns.contextSnapshot} ->> ${field} end`;
 }
 
+// A stored JSON null is an admission without a project. Only a missing key
+// falls back to the saved project of a run from an earlier release.
+const admittedProject = sql`${heartbeatRuns.contextSnapshot} -> ${sql.raw(`'${ADMITTED_PROJECT_ID_KEY}'`)}`;
+export function runAdmittedProjectIdSql() {
+  return sql<string | null>`case when (${admittedProject}) is null then ${runContextSnapshotString("projectId")}
+    when jsonb_typeof(${admittedProject}) = 'string' then ${admittedProject} #>> '{}' end`;
+}
+
+export function runAdmittedNoProjectSql() {
+  return sql<boolean>`coalesce((${admittedProject}) = 'null'::jsonb, false)`;
+}
+
 /**
  * Memo for one batch of `decide` calls that share a company, actor and run
  * context, such as one tools/list response. A listing decides every tool
@@ -233,6 +248,7 @@ type DecisionCacheState = {
     agentId: string;
     issueId: string | null;
     projectId: string | null;
+    admittedNoProject: boolean;
     routineId: string | null;
   }> | undefined;
   lastIssueId: string | null;
@@ -1799,15 +1815,11 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
     if (originatingAgentId && (input.actor.actorType !== "agent" || input.actor.actorId !== originatingAgentId)) {
       return { ok: false, redaction, decision: decision("deny", "deny_run_context_mismatch", "Run origin does not match the authenticated actor.", [], [], { redactionPlan: redaction.redactionPlan }) };
     }
+    let keepAdmission = false;
+    let movedToProjectId: string | null | undefined;
     if (heartbeatRunId) {
       const runId = heartbeatRunId;
-      let runRows: Array<{
-        companyId: string;
-        agentId: string;
-        issueId: string | null;
-        projectId: string | null;
-        routineId: string | null;
-      }>;
+      let runRows: NonNullable<DecisionCacheState["lastRunRows"]>;
       if (cacheState && cacheState.lastRunId === runId && cacheState.lastRunRows !== undefined) {
         runRows = cacheState.lastRunRows;
       } else {
@@ -1821,7 +1833,8 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
                   companyId: heartbeatRuns.companyId,
                   agentId: heartbeatRuns.agentId,
                   issueId: boundRunIssueIdSql(),
-                  projectId: runContextSnapshotString("projectId"),
+                  projectId: runAdmittedProjectIdSql(),
+                  admittedNoProject: runAdmittedNoProjectSql(),
                   routineId: runContextSnapshotString("routineId"),
                 })
                 .from(heartbeatRuns)
@@ -1840,10 +1853,11 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
       const runProjectId = nonBlankString(run.projectId);
       const runRoutineId = nonBlankString(run.routineId);
       if ((issueId && runIssueId && issueId !== runIssueId)
-        || (projectId && runProjectId && projectId !== runProjectId)
+        || (projectId && (run.admittedNoProject || (runProjectId && projectId !== runProjectId)))
         || (routineId && runRoutineId && routineId !== runRoutineId)) {
         return { ok: false, redaction, decision: decision("deny", "deny_run_context_mismatch", "Supplied run context does not match the stored heartbeat context.", [], [], { redactionPlan: redaction.redactionPlan }) };
       }
+      keepAdmission = Boolean(runIssueId && (runProjectId || run.admittedNoProject));
       issueId = runIssueId ?? issueId;
       projectId = runProjectId ?? projectId;
       routineId = runRoutineId ?? routineId;
@@ -1870,10 +1884,11 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
       if (!issue || issue.companyId !== input.companyId) {
         return { ok: false, redaction, decision: decision("deny", "deny_company_boundary", "Issue context is outside the company.", [], [], { redactionPlan: redaction.redactionPlan }) };
       }
-      if (projectId && projectId !== issue.projectId) {
+      if (keepAdmission) {
+        if (projectId !== issue.projectId) movedToProjectId = issue.projectId;
+      } else if (projectId && projectId !== issue.projectId) {
         return { ok: false, redaction, decision: decision("deny", "deny_run_context_mismatch", "Project context does not match the issue context.", [], [], { redactionPlan: redaction.redactionPlan }) };
-      }
-      projectId = projectId ?? issue.projectId;
+      } else projectId ??= issue.projectId;
     }
     if (projectId) {
       const contextProjectId = projectId;
@@ -2116,6 +2131,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
         heartbeatRunId,
         issueId,
         projectId,
+        ...(movedToProjectId !== undefined ? { movedToProjectId } : {}),
         routineId,
         gatewayId,
         applicationId,
@@ -2729,7 +2745,34 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
         },
       );
     }
-    const matchingPolicies = policyMatch.matching;
+    let matchingPolicies = policyMatch.matching;
+    if (ctx.movedToProjectId !== undefined) {
+      const moved = { ...ctx, projectId: ctx.movedToProjectId };
+      const current = matchEnabledToolPolicies(enabledPolicies, moved);
+      if ("unsupportedConditions" in current) {
+        return decision("deny", "deny_policy_block", "Tool access denied because a matching policy uses unsupported runtime conditions.",
+          effectiveProfileIds, [current.unsupportedConditions.policy.id], { redactionPlan: redaction.redactionPlan });
+      }
+      // The ordinary policy loop takes the first match. On a move, a grant of
+      // either priority must not override a block in either project. Never
+      // expose a policy's private description in the refusal.
+      const blocks = [...matchingPolicies, ...current.matching].filter(({ policy }) => policy.policyType === "block");
+      const first = blocks[0];
+      if (first) return decision("deny", "deny_policy_block", "Tool access is blocked by policy.",
+        effectiveProfileIds, [...new Set(blocks.map(({ policy }) => policy.id))], { redactionPlan: redaction.redactionPlan,
+          policyExplanation: { policyId: first.policy.id, policyType: "block", selectorMatched: true,
+            conditionsMatched: first.conditionEvaluation.matchedGroups } });
+      const approvals = current.matching.filter(({ policy }) => policy.policyType === "require_approval");
+      if (approvals.length) {
+        const ids = new Set(approvals.map(({ policy }) => policy.id));
+        matchingPolicies = [...approvals, ...matchingPolicies.filter(({ policy }) => !ids.has(policy.id))];
+      }
+      const movedProfiles = await effectiveProfiles(moved, cache, cacheState);
+      if (movedProfiles.entries.some(entry => entry.effect === "exclude" && profileEntryMatches(entry, moved))) {
+        return decision("deny", "deny_policy_block", "Tool access is excluded by a profile of the project the task moved to.",
+          effectiveProfileIds, [], { redactionPlan: redaction.redactionPlan });
+      }
+    }
     if (matchingPolicies.length > 0) {
       const explicitBlock = matchingPolicies.find(({ policy }) => policy.policyType === "block");
       for (const { policy, conditionEvaluation } of matchingPolicies) {

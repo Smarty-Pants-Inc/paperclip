@@ -1,4 +1,5 @@
 import { FINISHED_COORDINATOR_PHASES } from "../../../services/system-recovery-state.js";
+import { insertHeartbeatRun } from "../../../services/admitted-project.js";
 import { projectGitAuthorizationService } from "../../../services/project-git-authorization.js";
 import { notifyStrandedAgentStatus } from "../../../services/live-run-recovery-notifications.js";
 import { retireStoppedNativeStatusRetry } from "../../../services/native-runtime/native-status-retry-supersession.js";
@@ -725,8 +726,7 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
       const holderId = input.payload.quotaQuestionHolderRunId;
       const quotaQuestion = input.payload.mutation === "annotation_reaction" &&
         input.contextSnapshot.annotationReaction === "question" && typeof holderId === "string" && isUuidLike(holderId);
-      const newRun = await tx
-        .insert(heartbeatRuns)
+      const newRun = await insertHeartbeatRun(tx)
         .values({
           companyId: input.deferredAgent.companyId,
           agentId: input.deferredAgent.id,
@@ -896,8 +896,7 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
         .then((rows) => rows[0]);
 
       await notifyRunDispatch(tx, { companyId, issueId: issue.id });
-      const queuedRun = await tx
-        .insert(heartbeatRuns)
+      const queuedRun = await insertHeartbeatRun(tx)
         .values({
           companyId,
           agentId: recoveryAgent.id,
@@ -975,8 +974,7 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
         .then((rows) => rows[0]);
 
       await notifyRunDispatch(tx, { companyId, issueId: issue.id });
-      const queuedRun = await tx
-        .insert(heartbeatRuns)
+      const queuedRun = await insertHeartbeatRun(tx)
         .values({
           companyId,
           agentId: recoveryAgent.id,
@@ -2025,7 +2023,9 @@ export function createFreshIssueRunStore(
     },
     async insertQueuedRun(seed) {
       await notifyQueuedRunCommitted(tx, { companyId, agentId: seed.agentId });
-      const [run] = await tx.insert(heartbeatRuns).values({
+      // Under the issue admission lock: the admission project is minted from the LOCKED task row here, not from a read taken
+      // before the lock (a project edit committed in between must not pass the old project through).
+      const [run] = await insertHeartbeatRun(tx).values({
         ...seed, companyId, status: "queued",
       }).returning();
       return run;

@@ -594,6 +594,7 @@ import {
 
 
 import { createRunOutputSecretStore, createRunSecretRedactionRegistry, runContextWithRedactionHistory } from "./run-secret-redaction.js";
+import { admittedProjectOf } from "./admitted-project.js";
 import { maskProviderInputAfterEnvironment } from "./provider-input-redaction.js";
 import { registerStoredRunProtectedText } from "./run-protected-text.js";
 
@@ -2952,6 +2953,11 @@ export function heartbeatService(
           issueContext,
         )),
       ]);
+      // Placement follows the live task; its run keeps its admission project for
+      // environment and gateway authority. Explicit null means no project.
+      const admittedProject = admittedProjectOf(context);
+      const admittedProjectContext = admittedProject === undefined || admittedProject === taskProjectId
+        ? taskProjectContext : await loadProjectContext(admittedProject);
       const [taskWorkspaceIntentRow] = taskWorkspaceIntentRows;
       const [selectedWorkspaceSource] = !externalProvider && !boundSourceWorkspace && projectWorkspaceId
         ? (executionWorkspaceId
@@ -3111,6 +3117,9 @@ export function heartbeatService(
           },
           project: taskProjectContext
             ? { companyId: agent.companyId, executionWorkspacePolicy: taskProjectContext.executionWorkspacePolicy }
+            : null,
+          admittedProject: admittedProjectContext && admittedProjectContext.id !== taskProjectContext?.id
+            ? { companyId: agent.companyId, executionWorkspacePolicy: admittedProjectContext.executionWorkspacePolicy }
             : null,
           workspaceSourceProject: workspaceProjectContext && workspaceProjectContext.id !== taskProjectContext?.id
             ? { companyId: agent.companyId, executionWorkspacePolicy: workspaceProjectContext.executionWorkspacePolicy }
@@ -3345,7 +3354,7 @@ export function heartbeatService(
       const executionConfiguration = await timePreparation("execution_configuration", () => prepareHeartbeatExecutionConfiguration(db, {
         run, agent,
         task: { issueId, issueLaunchConfiguration: issueContext,
-          context, responsibleUserId, acceptedPlanContinuationWake, acceptedPlanWakeRoutingDecision, taskProjectContext, routineEnvContext, pinnedSkillTest,
+          context, responsibleUserId, acceptedPlanContinuationWake, acceptedPlanWakeRoutingDecision, taskProjectContext: admittedProjectContext, routineEnvContext, pinnedSkillTest,
           adoptingLiveRunner: adoptsLiveRemoteRunner({ run, restartRecovery: runOptions.nativeRestartRecovery, leaseOwner: runOptions.nativeLeaseOwner }),
           liveRunnerAdoption: () => adoptsLiveRunner({ run, restartRecovery: runOptions.nativeRestartRecovery,
             leaseOwner: runOptions.nativeLeaseOwner, executionTarget: fenceExecutionTarget }),
@@ -3393,7 +3402,7 @@ export function heartbeatService(
       ];
       const prepareSession = () => timePreparation("session", () => prepareHeartbeatSession(db, {
         run, agent,
-        task: { context, issueRef, issueContext, taskProjectContext, workspaceProjectContext, wakeCommentId, acceptedPlanContinuationWake, acceptedPlanWakeRoutingDecision },
+        task: { context, issueRef, issueContext, taskProjectContext: admittedProjectContext, workspaceProjectContext, wakeCommentId, acceptedPlanContinuationWake, acceptedPlanWakeRoutingDecision },
         session: { taskSession, taskSessionDecodedParams, explicitResumeSessionParams, explicitResumeSessionDisplayId, sessionCodec },
         config: {
           runtimeConfig, agentIdentity, issueAssigneeOverrides, originalAiIssueOverrides,

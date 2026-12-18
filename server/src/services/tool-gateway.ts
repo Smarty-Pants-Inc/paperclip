@@ -283,7 +283,8 @@ import {
 } from "./remote-url-credentials.js";
 import {
   createToolAccessDecisionCache,
-  runContextSnapshotString,
+  runAdmittedProjectIdSql,
+  runAdmittedNoProjectSql,
   toolAccessPolicyService,
   type ToolAccessDecisionCache,
 } from "./tool-access-policy.js";
@@ -2736,6 +2737,7 @@ export function createToolGatewayService(
       status: string;
       issueId: string | null;
       projectId: string | null;
+      admittedNoProject: boolean;
     };
   }): Promise<{ issueId: string | null; projectId: string | null }> {
     const scope = matchingToolDiscoveryScope(db, {
@@ -2751,7 +2753,8 @@ export function createToolGatewayService(
           agentId: heartbeatRuns.agentId,
           status: heartbeatRuns.status,
           issueId: boundRunIssueIdSql(),
-          projectId: runContextSnapshotString("projectId"),
+          projectId: runAdmittedProjectIdSql(),
+          admittedNoProject: runAdmittedNoProjectSql(),
         })
         .from(heartbeatRuns)
         .where(eq(heartbeatRuns.id, input.runId))
@@ -2779,9 +2782,8 @@ export function createToolGatewayService(
       const snapshotProjectId = stringValue(run.projectId);
       if (
         (input.issueId && snapshotIssueId && input.issueId !== snapshotIssueId) ||
-        (input.projectId &&
-          snapshotProjectId &&
-          input.projectId !== snapshotProjectId)
+        (input.projectId && (run.admittedNoProject ||
+          (snapshotProjectId && input.projectId !== snapshotProjectId)))
       ) {
         throw new ToolGatewayHttpError(
           403,
@@ -2804,14 +2806,16 @@ export function createToolGatewayService(
             "run_context_mismatch",
           );
         }
-        if (projectId && projectId !== issue.projectId) {
+        // Only the run's own saved task can move. Never accept a mismatch
+        // supplied by the caller. The policy also checks the live restrictions.
+        if (projectId && projectId !== issue.projectId && !(snapshotIssueId && snapshotProjectId)) {
           throw new ToolGatewayHttpError(
             403,
             "Project context does not match issue context",
             "run_context_mismatch",
           );
         }
-        projectId = projectId ?? issue.projectId;
+        if (!run.admittedNoProject) projectId ??= issue.projectId;
       }
       if (projectId) {
         const [project] = await db
@@ -10856,7 +10860,8 @@ export function createToolGatewayService(
           status: heartbeatRuns.status,
           responsibleUserId: heartbeatRuns.responsibleUserId,
           issueId: boundRunIssueIdSql(),
-          projectId: runContextSnapshotString("projectId"),
+          projectId: runAdmittedProjectIdSql(),
+          admittedNoProject: runAdmittedNoProjectSql(),
         })
         .from(heartbeatRuns)
         .where(eq(heartbeatRuns.id, tokenRunId))

@@ -51,6 +51,7 @@ describePostgres("a run keeps its admitted project through heartbeat preparation
   let heartbeat: ReturnType<typeof heartbeatService>;
   const adapterType = "codex_local";
   const oldHome = process.env.PAPERCLIP_HOME;
+  const oldApiUrl = process.env.PAPERCLIP_API_URL;
   let home: string;
   const during = new Map<string, (input: AdapterExecutionContext) => Promise<void>>();
   const seen = new Map<string, AdapterExecutionContext>();
@@ -60,6 +61,7 @@ describePostgres("a run keeps its admitted project through heartbeat preparation
     db = createDb(temporary.connectionString);
     home = await mkdtemp(path.join(tmpdir(), "paperclip-admitted-project-"));
     process.env.PAPERCLIP_HOME = home;
+    process.env.PAPERCLIP_API_URL = "https://paperclip.example.test";
     registerAssignedMcpGateway(db, createTestToolGatewayService(db));
     heartbeat = heartbeatService(db, { beforeRunAttempt: async runId => {
       const [run] = await db.select({ issueId: heartbeatRuns.issueId }).from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
@@ -82,6 +84,7 @@ describePostgres("a run keeps its admitted project through heartbeat preparation
     await db?.$client.end({ timeout: 0 });
     await temporary?.cleanup();
     if (oldHome === undefined) delete process.env.PAPERCLIP_HOME; else process.env.PAPERCLIP_HOME = oldHome;
+    if (oldApiUrl === undefined) delete process.env.PAPERCLIP_API_URL; else process.env.PAPERCLIP_API_URL = oldApiUrl;
     if (home) await rm(home, { recursive: true, force: true });
   });
 
