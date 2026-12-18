@@ -57,7 +57,7 @@ export interface RunnerApiIo {
   /** Reserve before spilling. Settle completed bytes; failed captures retain their reservation. */
   reserveResponseCapture?(wait?: RunnerApiCaptureWait): Promise<(completedBytes?: number, cleanupSucceeded?: boolean) => Promise<void>>;
   readFile(file: RunnerApiFile): Promise<{ bytes: Buffer; filename: string; contentType: string }>;
-  /** `retain`: the saved response records an action that already happened (a mutation's response); the capture retention never evicts it. */
+  /** Retain evidence of an action that already happened, even under storage pressure. */
   saveResponse(bytes: RunnerApiResponseBody, contentType: string, options?: { retain?: boolean }): Promise<Record<string, unknown>>;
 }
 
@@ -366,7 +366,6 @@ export async function executeRunnerApi(input: RunnerApiCall, context: RunnerApiC
   const saveResponse = async (body: RunnerApiResponseBody, type: string) => {
     // Small binary responses also create assets and need storage admission.
     settleCapture ??= await reserveCapture();
-    // A response to a request that changes something (any method but GET) is evidence of an action that already happened: it is kept, never evicted for space.
     return io.saveResponse(body, type, operation.method === "GET" ? undefined : { retain: true });
   };
   await io.beforeDispatch?.();
