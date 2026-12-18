@@ -116,6 +116,7 @@ export interface NativeLifecycleTelemetry {
 }
 
 export interface HeartbeatRuntimeSelectionInput {
+  readMask?: typeof providerInputRedactor;
   run: Run;
   agent: Agent;
   nativeRuntimeResolution: ReturnType<typeof resolveHeartbeatNativeRuntimeMode>;
@@ -361,7 +362,8 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
   // registries (provider-input-redaction.ts), read strictly: the task brief (title, description), the continuation,
   // the wake's comments and the saved answers below. These are provider-facing copies; the stored task, comments and
   // answers keep their text, and ids and revision receipts are not text a value can match.
-  const maskForProvider = await providerInputRedactor(db, { companyId: agent.companyId, issueId: input.task.issueRef?.id ?? null, runId: run.id });
+  const maskForProvider = await (input.readMask ?? providerInputRedactor)(db,
+    { companyId: agent.companyId, issueId: input.task.issueRef?.id ?? null, runId: run.id });
   const { executionContinuation, safeWakeComments, safeWakeCommentContext, paperclipWakePayload } = maskForProvider({
     executionContinuation: input.task.executionContinuation, safeWakeComments: input.task.safeWakeComments,
     safeWakeCommentContext: input.task.safeWakeCommentContext, paperclipWakePayload: input.task.paperclipWakePayload,

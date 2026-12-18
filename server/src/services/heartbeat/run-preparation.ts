@@ -2400,6 +2400,7 @@ export async function readAddressedInteractionWake(input: {
 
 export async function buildPaperclipWakePayload(input: {
   db: Db;
+  readMask?: typeof providerInputRedactor;
   companyId: string;
   agentId?: string | null;
   runId?: string | null;
@@ -2454,7 +2455,7 @@ export async function buildPaperclipWakePayload(input: {
   // texts are masked BEFORE they are clipped, so a value cut by a preview's edge leaves none of its characters, and a
   // clipped preview stays a prefix of the masked full copy (runtime-execution.ts readClippedChatWakeComment).
   const maskForProvider = issueId || input.runId
-    ? await providerInputRedactor(input.db, { companyId: input.companyId, issueId, runId: input.runId ?? null })
+    ? await (input.readMask ?? providerInputRedactor)(input.db, { companyId: input.companyId, issueId, runId: input.runId ?? null })
     : <T>(value: T): T => value;
   const conversationMode = input.contextSnapshot.conversationMode === true;
   const continuationSummary = conversationMode ? null : input.continuationSummary ?? null;

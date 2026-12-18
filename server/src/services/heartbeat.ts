@@ -584,7 +584,7 @@ import {
 
 
 import { createRunOutputSecretStore, createRunSecretRedactionRegistry, runContextWithRedactionHistory } from "./run-secret-redaction.js";
-import { maskProviderInputAfterEnvironment } from "./provider-input-redaction.js";
+import { createPreparationRedactor, maskProviderInputAfterEnvironment } from "./provider-input-redaction.js";
 import { registerStoredRunProtectedText } from "./run-protected-text.js";
 
 
@@ -3152,8 +3152,9 @@ export function heartbeatService(
       await db.update(heartbeatRuns).set({
         usageJson: sql`coalesce(${heartbeatRuns.usageJson}, '{}'::jsonb) || ${JSON.stringify({ ledgerScope: runLedgerScope })}::jsonb`,
       }).where(eq(heartbeatRuns.id, run.id));
+      const readMask = createPreparationRedactor(db, agent.companyId, run.id);
       const preparedTaskContext = await timePreparation("task_context", () => prepareHeartbeatTaskContext(db, {
-        run, agent,
+        run, agent, readMask,
         task: { issueRef, issueContext, context, taskSession },
         policy: { trustPreset, experimentalInstanceSettings, recovering: Boolean(runOptions.nativeRestartRecovery || runOptions.nativeLeaseOwner) },
         services: { issuesSvc, getPinnedSkillTestContext },
@@ -3223,7 +3224,7 @@ export function heartbeatService(
           identityRedactor.secretSources.filter((value) => secretOutputForms([value]).length > 0));
         ({ paperclipWakePayload, safeWakeComments, safeWakeCommentContext } = await maskProviderInputAfterEnvironment(db,
           { companyId: agent.companyId, issueId: issueRef.id, runId: run.id }, context,
-          { paperclipWakePayload, safeWakeComments, safeWakeCommentContext }));
+          { paperclipWakePayload, safeWakeComments, safeWakeCommentContext }, readMask));
       }
       let { mergedConfig, configSnapshot } = executionConfiguration;
       const { runScopedMentionedSkillKeys, githubSelection, useHostGitHub,
@@ -3981,6 +3982,7 @@ export function heartbeatService(
           ? adapter.supportsInstructionsBundle === true
           : nativeRuntimeHasInstructionFilesystem(nativeRuntimeResolution.profile.backend);
         const runtimeSelection = await prepareAndSelectHeartbeatRuntime(db, {
+          readMask,
           run,
           agent,
           nativeRuntimeResolution,
@@ -4060,7 +4062,7 @@ export function heartbeatService(
               { waitMs: runOptions.nativeRestartRecovery ? REATTACH_AGENT_DIRECTORY_WAIT_MS : 0 });
             return { runtimeConfig, instructionCopy: preparedInstructions.instructionCopy };
           },
-        });
+        }).finally(readMask.clear);
         if (!runtimeSelection.selected) return;
         const { nativeExecution, nativeRunnerInstanceId, getNativeFreshSessionHandoff } = runtimeSelection;
         nativeWorkspaceSync = runtimeSelection.nativeWorkspaceSync;

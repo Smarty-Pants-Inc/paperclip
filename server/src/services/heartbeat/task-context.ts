@@ -13,7 +13,7 @@ import { buildExecutionContinuation } from "../execution-continuation.js";
 import { withholdUnsendableAnswers } from "../withheld-answers.js";
 import { getIssueContinuationSummaryDocument } from "../issue-continuation-summary.js";
 import type { issueService } from "../issues.js";
-import { maskProviderContext } from "../provider-input-redaction.js";
+import { maskProviderContext, type providerInputRedactor } from "../provider-input-redaction.js";
 import { isLowTrustQuarantined, redactQuarantinedBodyForHigherTrust, sanitizeQuarantinedCommentForHigherTrust } from "../source-trust.js";
 import { getTaskPlanContext } from "../task-plan-context.js";
 import { loadResponsibilityBarGuidance } from "../responsibility-bar-guidance.js";
@@ -33,6 +33,7 @@ type RunPreparation = ReturnType<typeof createHeartbeatRunPreparation>;
 type IssueContext = NonNullable<Awaited<ReturnType<RunPreparation["getIssueExecutionContext"]>>>;
 
 export interface HeartbeatTaskContextInput {
+  readMask?: typeof providerInputRedactor;
   run: Pick<typeof heartbeatRuns.$inferSelect, "id">;
   agent: Pick<typeof agents.$inferSelect, "id" | "companyId" | "adapterType"> & Partial<Pick<typeof agents.$inferSelect, "adapterConfig">>;
   task: {
@@ -181,12 +182,12 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
   // Ours: an answer whose question or choice id holds a registered value is left out, with an id-free marker, so the task
   // keeps running (withheld-answers.ts).
   const executionContinuation = issueRef
-    ? await withholdUnsendableAnswers(db, builtExecutionContinuation, { companyId: agent.companyId, issueId: issueRef.id, runId: run.id })
+    ? await withholdUnsendableAnswers(db, builtExecutionContinuation, { companyId: agent.companyId, issueId: issueRef.id, runId: run.id }, input.readMask)
     : builtExecutionContinuation;
   context.executionContinuation = executionContinuation;
   let parkedWithheld: string[] = [];
   const paperclipWakePayload = await buildPaperclipWakePayload({
-    db,
+    db, readMask: input.readMask,
     companyId: agent.companyId,
     agentId: agent.id,
     runId: run.id,
@@ -531,7 +532,7 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
     // Ours: the union of both registries of the issue's runs and this run, read strictly (provider-input-redaction.ts).
     // The full wake comment is the copy a Pi chat receives whole when its preview was clipped, so it takes the same mask
     // as the preview; an unreadable registry fails the preparation rather than sending an unmasked copy.
-    await maskProviderContext(db, { companyId: agent.companyId, issueId: issueRef.id, runId: input.run.id }, context);
+    await maskProviderContext(db, { companyId: agent.companyId, issueId: issueRef.id, runId: input.run.id }, context, input.readMask);
   }
   if (issueRef) {
     const digest = (value: string | null | undefined) =>

@@ -1,7 +1,21 @@
-import { and, eq, or, sql } from "drizzle-orm";
+import { and, eq, inArray, or, sql } from "drizzle-orm";
 import { heartbeatRuns, issueComments, type Db } from "@paperclipai/db";
 import { logActivity, type ActivityPublication } from "./activity-log.js";
-import { redactionForms, redactRegisteredSecretValues, registeredSecretValuesForRuns } from "./run-secret-redaction.js";
+import { redactionForms, redactRegisteredSecretValues, registeredSecretValuesForRuns, refreshRunRegistries, runRegistryVersion } from "./run-secret-redaction.js";
+
+type ProviderInputScope = { companyId: string; runId?: string | null; issueId?: string | null };
+type RegistryHistory = Map<string, { version: string; values: string[] }>;
+
+/** Decrypted values from prior runs stay in memory for one preparation of one run
+ * in one company. This cache is never persisted or shared with a later turn.
+ * Rediscover membership and row versions at each boundary. Only unchanged historical rows
+ * can skip the large context read; the live run may have just registered its environment. */
+export function createPreparationRedactor(db: Db, companyId: string, runId: string) {
+  const history: RegistryHistory = new Map();
+  const read = (executor: Db, scope: ProviderInputScope) => readProviderInputRedactor(executor, scope,
+    executor === db && scope.companyId === companyId && scope.runId === runId ? history : undefined);
+  return Object.assign(read, { clear: () => history.clear() });
+}
 
 /**
  * Ours: the masker for a person's input on its way to a provider: a wake's own comments, the messages a run's first turn
@@ -11,23 +25,24 @@ import { redactionForms, redactRegisteredSecretValues, registeredSecretValuesFor
  * as empty) or a failed decryption. Callers then send nothing and keep the input on its normal queued path, or fail the
  * preparation of a wake rather than send an unmasked copy.
  */
-export async function providerInputRedactor(db: Db, input: {
-  companyId: string;
-  /** The live run the text goes to, when known. */
-  runId?: string | null;
-  /** The run's issue, when known; otherwise read from the run. */
-  issueId?: string | null;
-}): Promise<(<T>(value: T) => T) & { values: string[] }> {
+export function providerInputRedactor(db: Db, input: ProviderInputScope) {
+  return readProviderInputRedactor(db, input);
+}
+
+async function readProviderInputRedactor(db: Db, input: ProviderInputScope, history?: RegistryHistory): Promise<(<T>(value: T) => T) & { values: string[] }> {
   // Every read uses this one connection: a caller inside a transaction passes it, so no second pool connection waits
   // on the locks it holds.
   const executor = db;
   let issueId = input.issueId ?? null;
+  let liveId = input.runId;
   if (input.runId) {
-    const [run] = await executor.select({ contextSnapshot: heartbeatRuns.contextSnapshot, nativeIssueId: heartbeatRuns.nativeIssueId,
+    const [run] = await executor.select({ id: heartbeatRuns.id, contextSnapshot: heartbeatRuns.contextSnapshot, nativeIssueId: heartbeatRuns.nativeIssueId,
       issueId: heartbeatRuns.issueId }).from(heartbeatRuns)
       .where(and(eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId)));
     // A run that is not (or no longer) there leaves the issue's runs; with no issue either, nothing can be masked.
     if (!run && !issueId) throw new Error("provider_input_run_unavailable");
+    // Registry rows use PostgreSQL's UUID spelling, even for an uppercase caller id.
+    liveId = run?.id ?? input.runId;
     const context = (run?.contextSnapshot ?? {}) as Record<string, unknown>;
     issueId ??= typeof context.issueId === "string" ? context.issueId
       : typeof context.taskId === "string" ? context.taskId : run?.nativeIssueId ?? run?.issueId ?? null;
@@ -35,15 +50,41 @@ export async function providerInputRedactor(db: Db, input: {
   if (!input.runId && !issueId) throw new Error("provider_input_scope_unavailable");
   // The issue's runs (as the issue redaction reads them, run-secret-redaction.ts valuesForIssue, plus runs that name the
   // issue only as their native issue or task), and the live run.
-  const issueRuns = issueId ? await executor.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+  const issueRuns = issueId ? await executor.select({
+    id: heartbeatRuns.id,
+    ...(history ? { version: runRegistryVersion } : {}),
+  }).from(heartbeatRuns).where(and(
     eq(heartbeatRuns.companyId, input.companyId),
     or(eq(heartbeatRuns.issueId, issueId), eq(heartbeatRuns.nativeIssueId, issueId),
       sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' = ${issueId}`, sql`${heartbeatRuns.contextSnapshot} ->> 'taskId' = ${issueId}`,
       sql`${heartbeatRuns.contextSnapshot} -> 'paperclipIssue' ->> 'id' = ${issueId}`),
   )) : [];
-  const byRun = await registeredSecretValuesForRuns(db, input.companyId,
-    [...(input.runId ? [input.runId] : []), ...issueRuns.map(row => row.id)]);
-  const values = [...new Set([...byRun.values()].flat())].sort((left, right) => right.length - left.length);
+  const prior = issueRuns.filter(row => row.id !== liveId);
+  const changed = prior.filter(row => !row.version || history?.get(row.id)?.version !== row.version);
+  const fresh = await registeredSecretValuesForRuns(db, input.companyId,
+    [...(liveId ? [liveId] : []), ...changed.map(row => row.id)]);
+  // A prior run can register another value between discovery and the registry SELECT.
+  // Reuse only rows unchanged across that statement's snapshot. A changed row can
+  // be read afresh, but rediscovery after removal would silently drop its protection.
+  if (history && changed.length < prior.length) {
+    const reusedIds = prior.filter(row => !fresh.has(row.id)).map(row => row.id);
+    const checked = await executor.select({ id: heartbeatRuns.id, version: runRegistryVersion }).from(heartbeatRuns)
+      .where(and(eq(heartbeatRuns.companyId, input.companyId), inArray(heartbeatRuns.id, reusedIds)));
+    if (checked.length !== reusedIds.length) throw new Error("run_secret_registry_unreadable");
+    const moved = checked.filter(row => row.version !== history.get(row.id)?.version).map(row => row.id);
+    if (moved.length) {
+      for (const row of await refreshRunRegistries(db, input.companyId, moved)) history.set(row.id, row);
+    }
+  }
+  // Reassemble in discovery order, live run first, including ties in the longest-first sort.
+  const ordered = new Set(liveId ? fresh.get(liveId) : []);
+  for (const row of prior) {
+    const entries = fresh.get(row.id) ?? history?.get(row.id)?.values;
+    if (!entries) throw new Error("run_secret_registry_unreadable");
+    if (row.version && fresh.has(row.id)) history?.set(row.id, { version: row.version, values: entries });
+    for (const value of entries) ordered.add(value);
+  }
+  const values = [...ordered].sort((left, right) => right.length - left.length);
   // Nothing registered: nothing to mask (the text is returned as it is).
   if (values.length === 0) return Object.assign(<T>(value: T): T => value, { values });
   return Object.assign(<T>(value: T): T => maskProviderText(value, values), { values });
@@ -140,12 +181,12 @@ export const PROVIDER_CONTEXT_TEXT_KEYS = [
   "paperclipTaskMarkdown", "paperclipTaskMarkdownCompact", "paperclipTaskMarkdownAssignment", "paperclipTaskMarkdownAssignmentCompact",
 ] as const;
 
-export async function maskProviderContext(db: Db, scope: { companyId: string; runId?: string | null; issueId?: string | null },
-  context: Record<string, unknown>) {
+export async function maskProviderContext(db: Db, scope: ProviderInputScope,
+  context: Record<string, unknown>, readMask = providerInputRedactor) {
   const fields = Object.fromEntries(PROVIDER_CONTEXT_TEXT_KEYS.filter(key => context[key] !== undefined && context[key] !== null)
     .map(key => [key, context[key]]));
   if (Object.keys(fields).length === 0) return;
-  const masked = (await providerInputRedactor(db, scope))(fields);
+  const masked = (await readMask(db, scope))(fields);
   for (const [key, value] of Object.entries(masked)) context[key] = value;
 }
 
@@ -155,9 +196,9 @@ export async function maskProviderContext(db: Db, scope: { companyId: string; ru
  * runtime-selection.ts). Returns the masked copies.
  */
 export async function maskProviderInputAfterEnvironment<Locals extends Record<string, unknown>>(db: Db,
-  scope: { companyId: string; runId?: string | null; issueId?: string | null }, context: Record<string, unknown>, locals: Locals) {
-  await maskProviderContext(db, scope, context);
-  const mask = await providerInputRedactor(db, scope);
+  scope: ProviderInputScope, context: Record<string, unknown>, locals: Locals, readMask = providerInputRedactor) {
+  await maskProviderContext(db, scope, context, readMask);
+  const mask = await readMask(db, scope);
   const masked = mask(locals);
   // A value new to this run can be cut by a clipped preview: drop its dangling start, so the preview stays a prefix of
   // the masked full copy and carries none of the value.
