@@ -2697,7 +2697,10 @@ export function heartbeatService(
           // that has never started has nothing parked, so it may start here.
           const issueStatus = issueContext.status;
           checkedOutIssue = await timePreparation("issue_checkout", async () => {
-            if (removal) return issuesSvc.checkout(issueId, agent.id, ["todo"], run.id, { removal, companyId: agent.companyId });
+            if (removal) {
+              const status = removal.payload?.removalCheckedOut === true ? "in_progress" : "todo";
+              return issuesSvc.checkout(issueId, agent.id, [status], run.id, { removal, companyId: agent.companyId });
+            }
             const startsUnstartedTask = issueStatus === "todo" &&
               await isUnstartedTaskQuestionAnswer(db, { companyId: agent.companyId, issueId, interactionId: context.interactionId });
             const blockedState = issueStatus === "blocked"

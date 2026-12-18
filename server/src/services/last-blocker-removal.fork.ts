@@ -1,5 +1,5 @@
 import { isDeepStrictEqual } from "node:util";
-import { and, desc, eq, inArray, isNull, sql } from "drizzle-orm";
+import { and, desc, eq, inArray, isNull, or, sql } from "drizzle-orm";
 import { activityLog, agentWakeupRequests, approvals, heartbeatRuns, issueApprovals, issueRelations, issues, statusDecisions, type Db } from "@paperclipai/db";
 import { redactNativeResultText } from "../redaction.js";
 import {
@@ -121,27 +121,50 @@ export async function releaseAfterLastBlockerRemoval(
   return { status: "todo", unblockDescriptor: null, blockedTransitionAt: null, blockedOwnerNotifiedAt: null } as const;
 }
 
-type Intent = Pick<typeof agentWakeupRequests.$inferSelect, "companyId" | "agentId" | "reason" | "payload" | "idempotencyKey">;
+type Intent = Pick<typeof agentWakeupRequests.$inferSelect, "companyId" | "agentId" | "reason" | "payload" | "idempotencyKey" | "runId">;
 
 export function isLastBlockerRemoval(intent: Intent) {
   return intent.reason === ISSUE_BLOCKERS_RESOLVED_WAKE_REASON && intent.payload?.mutation === "blocker_removed";
 }
 
-/** A wake reason alone is not provenance: completion uses the same reason.
- * Only the exact system dispatch receipt makes this a removal run. */
-export async function removalForRun(db: Db, run: Pick<typeof heartbeatRuns.$inferSelect,
-  "id" | "companyId" | "agentId" | "wakeupRequestId" | "contextSnapshot">) {
+type RemovalRun = Pick<typeof heartbeatRuns.$inferSelect,
+  "id" | "companyId" | "agentId" | "wakeupRequestId" | "contextSnapshot" | "retryOfRunId" | "scheduledRetryReason">;
+
+/** A wake reason alone is not provenance. Only the exact system dispatch or
+ * its automatic retry receipt can carry the removal's checkout restriction. */
+export async function removalForRun(db: Db, run: RemovalRun) {
   const intentId = run.contextSnapshot?.nativeStatusWakeIntentId;
-  if (!run.wakeupRequestId || typeof intentId !== "string" ||
-      run.contextSnapshot?.wakeReason !== ISSUE_BLOCKERS_RESOLVED_WAKE_REASON) return null;
+  if (!run.wakeupRequestId || typeof intentId !== "string") return null;
+  const retry = run.retryOfRunId && run.scheduledRetryReason;
+  if (!retry && run.contextSnapshot?.wakeReason !== ISSUE_BLOCKERS_RESOLVED_WAKE_REASON) return null;
   const [receipt] = await db.select().from(agentWakeupRequests).where(and(
     eq(agentWakeupRequests.companyId, run.companyId), eq(agentWakeupRequests.agentId, run.agentId),
     eq(agentWakeupRequests.id, run.wakeupRequestId), eq(agentWakeupRequests.runId, run.id),
     eq(agentWakeupRequests.requestedByActorType, "system"),
-    eq(agentWakeupRequests.requestedByActorId, `native-status-wake-dispatch:${intentId}`),
+    retry ? and(
+      isNull(agentWakeupRequests.requestedByActorId),
+      sql`${agentWakeupRequests.payload}->>'retryOfRunId' = ${run.retryOfRunId}`,
+      sql`${agentWakeupRequests.payload}->>'nativeStatusWakeIntentId' = ${intentId}`,
+    ) : eq(agentWakeupRequests.requestedByActorId, `native-status-wake-dispatch:${intentId}`),
     sql`${agentWakeupRequests.payload}->>'mutation' = 'blocker_removed'`,
   ));
   return receipt ?? null;
+}
+
+/** Called under the scheduler's task lock before it transfers execution to
+ * the retry and clears the parent's checkout. Never infer a checkout from status. */
+export async function removalRetryPayload(db: Db, run: RemovalRun, issueId: string) {
+  const source = await removalForRun(db, run);
+  if (!source || source.payload?.issueId !== issueId) return;
+  const [task] = await db.select({ checkout: issues.checkoutRunId }).from(issues).where(and(
+    eq(issues.companyId, run.companyId), eq(issues.id, issueId), eq(issues.executionRunId, run.id),
+    eq(issues.status, "in_progress"),
+  ));
+  return {
+    mutation: "blocker_removed", blockActivityId: source.payload.blockActivityId,
+    nativeStatusWakeIntentId: run.contextSnapshot?.nativeStatusWakeIntentId,
+    removalCheckedOut: task?.checkout === run.id || (task?.checkout === null && source.payload.removalCheckedOut === true),
+  };
 }
 
 /** The release cleared blockedTransitionAt. Its immutable activity still
@@ -149,8 +172,14 @@ export async function removalForRun(db: Db, run: Pick<typeof heartbeatRuns.$infe
 export async function removalStillCurrent(db: Db, intent: Intent, issueId: string) {
   const blockActivityId = intent.payload?.blockActivityId;
   if (typeof blockActivityId !== "string" || intent.payload?.issueId !== issueId) return false;
+  // A fresh todo has no execution lock until claim. After checkout, only
+  // the successor holding the transferred lock can continue the preparation.
+  const checkedOut = intent.payload.removalCheckedOut === true;
   const [task] = await db.select({ id: issues.id }).from(issues).where(and(
-    eq(issues.companyId, intent.companyId), eq(issues.id, issueId), eq(issues.status, "todo"),
+    eq(issues.companyId, intent.companyId), eq(issues.id, issueId),
+    eq(issues.status, checkedOut ? "in_progress" : "todo"),
+    intent.payload.retryOfRunId && intent.runId ? or(eq(issues.executionRunId, intent.runId),
+      checkedOut ? undefined : isNull(issues.executionRunId)) : undefined,
     eq(issues.assigneeAgentId, intent.agentId), isNull(issues.conversationAgentId),
   ));
   // The scheduler dispatches one request ID at a time. Leave a pending
