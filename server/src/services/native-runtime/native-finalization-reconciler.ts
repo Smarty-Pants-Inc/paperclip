@@ -10,7 +10,7 @@ import { notifyLiveRunRecovery } from "../live-run-recovery-notifications.js";
 import { currentControllerProcessStamp } from "../controller-process-identity.js";
 import { crossProcessWorkEnabled } from "../cross-process-work.js";
 import { NATIVE_SESSION_RESUMPTION_ISSUE_STATUSES } from "./native-session-resumption-statuses.js";
-import { NATIVE_RESUME_PREPARATION_FAILED } from "./native-recovery-wait-codes.js";
+import { NATIVE_RESUME_PREPARATION_FAILED, NATIVE_RETAINED_OWNER_WAIT } from "./native-recovery-wait-codes.js";
 import { notifyExternalAgentSettlement } from "../../modules/external-agents/index.js";
 import { pendingNativeRunProjectionCondition } from "./native-run-projection.js";
 import { wakeWorkspaceWaitersAfterRunEnded } from "../workspace-busy-wake-after-run-end.js";
@@ -114,6 +114,19 @@ export async function dispatchNativeSessionResumptions(input: {
 }
 
 /**
+ * A run waiting for a warm owner (native_controller_recovery_waiting_for_owner) whose resume claim the task refuses
+ * (status, open dependency, another run holding the execution lock, a competing run) stays due: it was dropped
+ * on the worker's per-run path, which writes no attempt time of its own, so nothing looked at it again. The
+ * refusal now re-arms it with the same +30 s write as the sweep's. The run itself is not changed. A run whose
+ * Runner ownership is held is left as it is.
+ */
+function isRefusedWarmOwnerWaiter(run: typeof heartbeatRuns.$inferSelect, coordinator: typeof nativeRunFinalizations.$inferSelect): boolean {
+  const wait = record(record(coordinator.failureDetail).waitingForOwner);
+  return coordinator.failureCode === NATIVE_RETAINED_OWNER_WAIT && typeof wait.runId === "string"
+    && typeof wait.controllerBootId === "string" && !isNativeRunnerOwnershipHeld(run);
+}
+
+/**
  * Claims explicit, result-less retryable failures for same-run recovery.
  * Merely expired `observed` ownership stays blocked because lease expiry alone
  * does not prove that the original provider owner stopped. Eligibility remains
@@ -172,7 +185,9 @@ export async function claimNativeSessionResumptions(input: {
     let claimedAttempt = 0;
     let leaseLiveByDatabaseClock = false;
     let restartOnlyRouted = false;
+    let waiterRefused = false;
     const claimed = await input.db.transaction(async (tx) => {
+      waiterRefused = false;
       endedRunningRun = false;
       await tx.execute(sql`select set_config('statement_timeout', '10000', true), set_config('lock_timeout', '2000', true)`);
       // FOR UPDATE, not NO KEY UPDATE: the task update below locks this issue FOR UPDATE again, and a
@@ -200,7 +215,10 @@ export async function claimNativeSessionResumptions(input: {
         }
         return false;
       }
-      if (!(NATIVE_SESSION_RESUMPTION_ISSUE_STATUSES as readonly string[]).includes(issue.status)) return false;
+      if (!(NATIVE_SESSION_RESUMPTION_ISSUE_STATUSES as readonly string[]).includes(issue.status)) {
+        waiterRefused = isRefusedWarmOwnerWaiter(run, coordinator);
+        return false;
+      }
       const row = { run, coordinator };
       if (
         row.run.runtimeMode !== "native" ||
@@ -219,7 +237,10 @@ export async function claimNativeSessionResumptions(input: {
         return false;
 
       const agent = await readNativeSessionResumptionAgent(tx as unknown as Db, { issue, run, coordinator });
-      if (!agent) return false;
+      if (!agent) {
+        waiterRefused = isRefusedWarmOwnerWaiter(run, coordinator);
+        return false;
+      }
 
       const profile = row.run.runnerProfileJson ?? {};
       const persistedInput = profile.nativeExecutionInput;
@@ -437,7 +458,7 @@ export async function claimNativeSessionResumptions(input: {
     // The run left running in the committed transaction: wake its waiters now.
     if (endedRunningRun) await wakeWorkspaceWaitersAfterRunEnded(input.db, candidate.runId);
     if (claimed) claims.push({ runId: candidate.runId, leaseOwner, attempt: claimedAttempt });
-    else if (!leaseLiveByDatabaseClock && !restartOnlyRouted && (claimFailed || input.deferIneligible !== false)) await input.db.transaction(async tx => {
+    else if (!leaseLiveByDatabaseClock && !restartOnlyRouted && (claimFailed || input.deferIneligible !== false || waiterRefused)) await input.db.transaction(async tx => {
       await tx.execute(sql`select set_config('statement_timeout', '10000', true), set_config('lock_timeout', '2000', true)`);
       await notifyLiveRunRecovery(tx, { companyId: candidate.companyId, runId: candidate.runId });
       await tx.update(nativeRunFinalizations).set({
