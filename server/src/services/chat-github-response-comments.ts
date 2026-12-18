@@ -445,7 +445,7 @@ export function githubResponseCommentService(db: Db, fetchImpl = fetch) {
             await lease.commit(async tx => {
               await tx.update(chatActions).set({ status: "processed", updatedAt: new Date(), result: {
                 ...receipt, final: false, pausedVersion, versionAt: providerResponseVersion(visible) ?? versionAt.toISOString(),
-              } }).where(and(eq(chatActions.id, existing.id), sql`${chatActions.result}->>'final' is distinct from 'true'`));
+              } }).where(and(eq(chatActions.id, existing.id), eq(chatActions.companyId, source.endpoint.companyId), sql`${chatActions.result}->>'final' is distinct from 'true'`));
               await reconcileLateAcknowledgement(tx, source);
             });
             return receipt;
@@ -471,7 +471,7 @@ export function githubResponseCommentService(db: Db, fetchImpl = fetch) {
         await lease.commit(async tx => {
           await tx.update(chatActions).set({ status: closingPause ? "processed" : "cancelled", updatedAt: new Date(),
             result: closingPause ? { final: true, statusNotice: false, code: "task_closed" } : { final: true, code: "run_already_answered" },
-          }).where(and(eq(chatActions.id, existing.id), sql`${chatActions.result}->>'final' is distinct from 'true'`));
+          }).where(and(eq(chatActions.id, existing.id), eq(chatActions.companyId, source.endpoint.companyId), sql`${chatActions.result}->>'final' is distinct from 'true'`));
           await stageGitHubDeliveryReceiptRemoval(tx as unknown as Db, {
             companyId: source.endpoint.companyId, endpointId: source.endpoint.id,
             conversationId: source.conversation.id, deliveryId: source.delivery.id,
