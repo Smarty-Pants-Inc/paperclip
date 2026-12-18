@@ -446,8 +446,7 @@ export async function settleConversationTurn(
                   and reply.deleted_at is null
                 where answering_run.id = ${run.id} and answering_run.company_id = ${run.companyId}
                   and receipt.value->'questionCommentIds' ? ${issueComments.id}::text)`,
-              // ONE reply the run saved AFTER the provider acknowledged this message (so the model had read it) answers it too, without a receipt naming it: the same rule as the run's end
-              // (steered-reply-coverage.ts): a reply bound to a final the model wrote after the message entered its turn; a progress note or a suppressed final answers nothing.
+              // As at the run's end, a presented final can also answer a steered message, but only if its answer list names it.
               sql`not exists (select 1 from ${heartbeatRuns} acked_run
                 cross join lateral jsonb_each(case when jsonb_typeof(acked_run.result_json->'queuedSteeringAcknowledgements') = 'object'
                   then acked_run.result_json->'queuedSteeringAcknowledgements' else '{}'::jsonb end) ack
