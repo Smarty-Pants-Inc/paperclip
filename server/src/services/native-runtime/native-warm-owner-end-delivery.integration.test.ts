@@ -349,7 +349,7 @@ suite("a run whose wait on a warm owner ends at the bound", () => {
     next: (await nextRuns(f.issueId, f.runId)).map(r => ({ s: r.status, ids: (r.contextSnapshot as { wakeCommentIds?: string[] }).wakeCommentIds })),
   });
 
-  async function sendLaterMessage(f: Pick<Awaited<ReturnType<typeof prepareWaiter>>, "issueId" | "heartbeat">, reset = false) {
+  async function sendLaterMessage(f: { issueId: string; heartbeat: ReturnType<typeof heartbeatService> }, reset = false) {
     const [c] = await db.insert(issueComments).values({ companyId, issueId: f.issueId, authorType: "user",
       authorUserId: userId, body: "Reply with C" } as typeof issueComments.$inferInsert).returning();
     await f.heartbeat.wakeup(agentId, { source: "automation", triggerDetail: "system", reason: "issue_commented",
@@ -737,7 +737,7 @@ suite("a run whose wait on a warm owner ends at the bound", () => {
     expect(queued.status).toBe("queued");
     const run = await blockOpening(chat, queued.targetRunId!);
     const occupied = await slot();
-    const reply = () => sendLaterMessage({ issueId, heartbeat });
+    const reply = () => sendLaterMessage(chat);
     let later: Awaited<ReturnType<typeof reply>> | undefined;
     // Send at the first post-commit opportunity, before cleanup can create a hold.
     await claimNativeSessionResumptions({ db, runIds: [run.id], runnerInstanceId: "worker", onEnded: async () => { later = await reply(); } });
