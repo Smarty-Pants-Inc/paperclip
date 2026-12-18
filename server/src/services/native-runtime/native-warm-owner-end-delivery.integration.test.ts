@@ -67,8 +67,8 @@ suite("a run whose wait on a warm owner ends at the bound", () => {
   const runRow = (id: string) => and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, id));
   const taskHold = (id: string) => and(eq(issueRecoveryActions.companyId, companyId), eq(issueRecoveryActions.sourceIssueId, id));
 
-  /** Waiter A holds the task; its message A is its owed input; message B is saved behind it. */
-  async function waiterWithMessages(mode: "executor" | "refusal", options: { leaseLive?: boolean; otherRunHoldsLock?: boolean; reset?: boolean; mutualWait?: boolean; peerSaving?: boolean } = {}) {
+  type WaiterOptions = { leaseLive?: boolean; otherRunHoldsLock?: boolean; reset?: boolean; mutualWait?: boolean; peerSaving?: boolean };
+  async function prepareWaiter(mode: "executor" | "refusal", options: WaiterOptions = {}) {
     const issueId = randomUUID(), runId = randomUUID(), ownerRunId = randomUUID(), ownerBootId = randomUUID(), ownBootId = randomUUID();
     await db.insert(issues).values({ id: issueId, companyId, title: "Chat", status: mode === "refusal" && !options.otherRunHoldsLock ? "blocked" : "in_progress", assigneeAgentId: agentId,
       conversationUserId: userId, conversationAgentId: agentId, conversationState: "active" } as typeof issues.$inferInsert);
@@ -138,13 +138,20 @@ suite("a run whose wait on a warm owner ends at the bound", () => {
         expect(parked.scheduledRetryAt!.getTime()).toBeGreaterThan(Date.now());
       }
     }
-    const b = await say("Reply with B");
-    const heartbeat = heartbeatService(db);
+    return { issueId, runId, ownerRunId, ownerBootId, ownBootId, otherRunId, sessionId, a, say, heartbeat: heartbeatService(db),
+      reset: options.reset === true, mutualWait: options.mutualWait === true };
+  }
+
+  /** Waiter A holds the task; its message A is its owed input; message B is saved behind it. */
+  async function waiterWithMessages(mode: "executor" | "refusal", options: WaiterOptions = {}) {
+    const f = await prepareWaiter(mode, options);
+    const { issueId, heartbeat } = f;
+    const b = await f.say("Reply with B");
     await heartbeat.wakeup(agentId, { source: "automation", triggerDetail: "system", reason: "issue_commented",
       payload: { issueId, commentId: b.id, mutation: "comment" }, requestedByActorType: "user", requestedByActorId: userId,
       contextSnapshot: { issueId, taskId: issueId, commentId: b.id, wakeCommentId: b.id, source: "issue.comment", wakeReason: "issue_commented",
         ...(options.reset ? { forceFreshSession: true } : {}) } });
-    return { issueId, runId, ownerRunId, ownerBootId, ownBootId, otherRunId, sessionId, a, b, heartbeat, reset: options.reset === true, mutualWait: options.mutualWait === true };
+    return { ...f, b };
   }
 
   const nextRuns = (issueId: string, sourceRunId: string) => db.select().from(heartbeatRuns).where(and(
@@ -208,6 +215,21 @@ suite("a run whose wait on a warm owner ends at the bound", () => {
     eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.status, "deferred_issue_execution"),
     sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`));
 
+  // Model the sandbox provider's acknowledgment at the external boundary only. The
+  // release, stop-only claim, receipt validation and promotion are the real services.
+  async function confirmStop(runId: string) {
+    const [lease] = await db.select().from(environmentLeases).where(and(eq(environmentLeases.companyId, companyId),
+      eq(environmentLeases.heartbeatRunId, runId)));
+    expect(readStopOnlyCleanup(lease)).toMatchObject({ leaseId: lease.id, runId, providerLeaseId: lease.providerLeaseId });
+    const released = await settleStopOnlyCleanup(db, lease, { attemptId: String(lease.metadata?.pendingCleanupAttemptId),
+      receipt: { providerLeaseId: lease.providerLeaseId, state: "stopped" } });
+    expect(released && hasConfirmedSandboxStopAndRetain(released)).toBe(true);
+    return released;
+  }
+
+  const slot = async () => (await db.insert(heartbeatRuns).values({ companyId, agentId, invocationSource: "on_demand",
+    status: "running", startedAt: new Date() }).returning({ id: heartbeatRuns.id }))[0]!;
+
   async function expectNextOpening(f: Awaited<ReturnType<typeof waiterWithMessages>>, later: string[]) {
     // The failed wake itself is not a delivery path. A must have a passive receipt even when
     // the lock moved and release recorded no continuation. A second release cannot duplicate it.
@@ -219,18 +241,9 @@ suite("a run whose wait on a warm owner ends at the bound", () => {
     await requeueNativePreDispatchInput(db, { companyId, id: f.runId });
     expect(await waitingInput(f.issueId)).toHaveLength(pending.length);
 
-    // Model the sandbox provider's acknowledgment at the external boundary only. The
-    // release, stop-only claim, receipt validation and promotion are the real services.
-    const [lease] = await db.select().from(environmentLeases).where(and(eq(environmentLeases.companyId, companyId),
-      eq(environmentLeases.heartbeatRunId, f.runId)));
-    expect(readStopOnlyCleanup(lease)).toMatchObject({ leaseId: lease.id, runId: f.runId, providerLeaseId: lease.providerLeaseId });
-    const released = await settleStopOnlyCleanup(db, lease, { attemptId: String(lease.metadata?.pendingCleanupAttemptId),
-      receipt: { providerLeaseId: lease.providerLeaseId, state: "stopped" } });
-    expect(released && hasConfirmedSandboxStopAndRetain(released)).toBe(true);
+    const released = await confirmStop(f.runId);
     // The real worker claims the queued runs. Stop at executor entry to exercise the
     // production opening, prompt and seal without launching a provider in the test.
-    const slot = async () => (await db.insert(heartbeatRuns).values({ companyId, agentId, invocationSource: "on_demand",
-      status: "running", startedAt: new Date() }).returning({ id: heartbeatRuns.id }))[0]!;
     let occupied = await slot();
     // Cleanup reoffers the saved comments immediately when the retry of the sandbox
     // stop succeeds. The board has not unblocked the task or released a different lock.
@@ -332,14 +345,29 @@ suite("a run whose wait on a warm owner ends at the bound", () => {
     next: (await nextRuns(f.issueId, f.runId)).map(r => ({ s: r.status, ids: (r.contextSnapshot as { wakeCommentIds?: string[] }).wakeCommentIds })),
   });
 
-  async function sendLaterMessage(f: Awaited<ReturnType<typeof waiterWithMessages>>) {
+  async function sendLaterMessage(f: Awaited<ReturnType<typeof prepareWaiter>>, reset = false) {
     const [c] = await db.insert(issueComments).values({ companyId, issueId: f.issueId, authorType: "user",
       authorUserId: userId, body: "Reply with C" } as typeof issueComments.$inferInsert).returning();
     await f.heartbeat.wakeup(agentId, { source: "automation", triggerDetail: "system", reason: "issue_commented",
       payload: { issueId: f.issueId, commentId: c.id, mutation: "comment" }, requestedByActorType: "user", requestedByActorId: userId,
-      contextSnapshot: { issueId: f.issueId, taskId: f.issueId, commentId: c.id, wakeCommentId: c.id, source: "issue.comment", wakeReason: "issue_commented" } });
+      contextSnapshot: { issueId: f.issueId, taskId: f.issueId, commentId: c.id, wakeCommentId: c.id, source: "issue.comment", wakeReason: "issue_commented",
+        ...(reset ? { forceFreshSession: true } : {}) } });
     return c;
   }
+
+  it.each([false, true])("a new comment after unblock with no earlier queued reply honors reset=%s", async reset => {
+    const f = await prepareWaiter("refusal");
+    await recoverPerRun(f.heartbeat);
+    await settleContinuation(f.heartbeat);
+    await confirmStop(f.runId);
+    await slot();
+    await db.update(issues).set({ status: "in_progress" }).where(taskRow(f.issueId));
+    const c = await sendLaterMessage(f, reset);
+    const queued = await nextRuns(f.issueId, f.runId);
+    expect(queued).toHaveLength(1);
+    expect(queued[0]!.contextSnapshot).toMatchObject({ previousRunId: f.runId, wakeCommentId: c.id });
+    expect(shouldResetTaskSessionForWake(queued[0]!.contextSnapshot)).toBe(reset);
+  }, 30_000);
 
   it.each([false, true])("refusal end, task blocked by another decision: the saved A, B, C reach the openings once after unblock (reset: %s)", async reset => {
     const f = await waiterWithMessages("refusal", { reset });
