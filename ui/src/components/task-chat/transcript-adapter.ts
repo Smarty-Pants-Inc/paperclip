@@ -2800,6 +2800,7 @@ export function coalesceSettledTurns(
         const merged: TaskChatTurnItem = {
           ...held,
           historical: latest.historical,
+          sourceRunId: item.sourceRunId ?? held.sourceRunId,
           continuedAfterSteering: held.continuedAfterSteering || item.continuedAfterSteering,
           items: [...held.items, ...(meta.chainId && held.finalResponse ? [held.finalResponse] : []), ...item.items],
           ...(mcpStartupFailures ? { mcpStartupFailures } : {}),
