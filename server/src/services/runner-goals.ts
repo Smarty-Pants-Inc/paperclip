@@ -722,9 +722,13 @@ export async function applyRunnerGoalPrpEvent(
       const prior = owners.find((run) => run.id === priorRunId);
       const next = owners.find((run) => run.id === nextRunId);
       const priorGoal = storedGoal(session);
-      // A follow-up on a task in review runs under the same execution lock and assignee (tracker #24976).
+      // Fork: a blocked or pending task can finish a comment turn without checkout. Advance only the empty session stub.
+      const goalLessCompletion = event.eventType === "turn.completed" && session.goalJson === null &&
+        payload.awaitingProviderTurn !== true && !asRecord(payload.sessionGoals) &&
+        (issue?.status === "blocked" || issue?.status === "todo");
       const currentFreshSession = issue?.executionRunId === nextRunId &&
-        issue.assigneeAgentId === binding.agentId && ["in_progress", "in_review"].includes(issue.status) &&
+        issue.assigneeAgentId === binding.agentId &&
+        (["in_progress", "in_review"].includes(issue.status) || goalLessCompletion) &&
         next?.runtimeMode === "native" && prior?.runtimeMode === "native" &&
         !!prior.nativeSessionId && (session.goalJson === null || priorGoal?.status === "complete");
       if (
