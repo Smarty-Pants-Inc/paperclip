@@ -147,7 +147,7 @@ describeEmbeddedPostgres("idle warm owner whose session another controller's run
       await closeWarmNativeSessionsForEnvironment({ environmentId, reason: "fixture cleanup" });
     };
     return {
-      closeFailures, release, db: fixture.db, ownerRunId: fixture.runId, waiting: {
+      closeFailures, release, db: fixture.db, ownerRunId: fixture.runId, successorRunId, waiting: {
         ownerBootId: finalized.controllerBootId!,
         // The holder's run row as the waiting controller reads it: from another process, so the holder's own
         // controller identity is not its own. Its live-owner wait decides from this row.
@@ -211,6 +211,22 @@ describeEmbeddedPostgres("idle warm owner whose session another controller's run
     } finally {
       unsubscribe();
       armed.mockRestore();
+      await owner.release();
+    }
+  }, 45_000);
+
+  it("recovers a matching company wait from the database after a notification was missed", async () => {
+    const owner = await idleOwnerWithWaitingSuccessor("WARM-WAITING-RECONNECT", 900_000);
+    try {
+      // No signal reached this boot. On reconnect only the committed wait is available.
+      await owner.waiting.waitOnOwner(randomUUID());
+      await owner.db.update(nativeRunFinalizations).set({ failureDetail: { waitingForOwner: {
+        runId: owner.ownerRunId, controllerBootId: owner.waiting.ownerBootId,
+      } } }).where(eq(nativeRunFinalizations.runId, owner.successorRunId));
+      await owner.db.transaction(tx => notifyDeliveryWork(tx, DELIVERY_QUEUES.nativeWarmOwnerHandover));
+      await vi.waitFor(async () => expect(await owner.waiting.waitFromOtherController()).toBeNull(), { timeout: 10_000, interval: 100 });
+      expect(owner.closeFailures).toEqual([]);
+    } finally {
       await owner.release();
     }
   }, 45_000);
