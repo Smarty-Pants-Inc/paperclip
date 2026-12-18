@@ -228,15 +228,20 @@ export function createContentDeletionCaseDelivery(db: Db) {
         eq(activityLog.action, CONTENT_DELETION_CASE_RAISED), sql`${activityLog.details} ->> 'caseKey' = ${caseKey}`,
       )).limit(1);
       if (done) return null;
-      // The first agent named in the setting that belongs to this company and can be assigned work now (not
-      // terminated, not pending approval, with a sound reporting chain), in the setting's order. A named agent that
-      // cannot is skipped with a warning; the task is never held back by it.
+      // The first agent named in the setting that belongs to this company and can be assigned work and run now (not
+      // terminated, pending approval or paused, with a sound reporting chain), in the setting's order. A named agent
+      // that cannot is skipped with a warning; the task is never held back by it.
       const caseAgentIds = contentDeletionCaseAgentIds();
       const companyAgents = caseAgentIds.length === 0 ? [] : await tx.select({
         id: agents.id, companyId: agents.companyId, name: agents.name, status: agents.status, reportsTo: agents.reportsTo,
       }).from(agents).where(eq(agents.companyId, row.companyId));
       const candidates = caseAgentIds.map((id) => companyAgents.find((candidate) => candidate.id === id)).filter((found) => found !== undefined);
-      const unassignable = candidates.filter((candidate) => !getAgentWorkEligibility({ agent: candidate, agents: companyAgents }).assignable);
+      // Assignable by task assignment's own rule, and invokable: a paused agent may be assigned work, but its runs do
+      // not start, so the case would wait on it.
+      const unassignable = candidates.filter((candidate) => {
+        const eligibility = getAgentWorkEligibility({ agent: candidate, agents: companyAgents });
+        return !(eligibility.assignable && eligibility.invokable);
+      });
       const agent = candidates.find((candidate) => !unassignable.includes(candidate)) ?? null;
       const requestedBy = row.details?.requestedByActorType;
       const requestedById = typeof row.details?.requestedByActorId === "string" ? row.details.requestedByActorId : null;
@@ -279,7 +284,7 @@ export function createContentDeletionCaseDelivery(db: Db) {
             `More than one assignable agent of this company is named in ${CONNECTION_CONTENT_DELETION_CASE_AGENTS_VARIABLE}; the case went to the first of them in the setting's order`);
         }
         if (!agent) {
-          logger.warn({ companyId: row.companyId, connectionId: row.connectionId, caseKey, issueId: issue.id, start },
+          logger.warn({ companyId: row.companyId, connectionId: row.connectionId, caseKey, issueId: issue.id, start, assigneeAgentId: null },
             `Connection content deletion case raised with no assignee; name one assignable agent of this company in ${CONNECTION_CONTENT_DELETION_CASE_AGENTS_VARIABLE} and assign the task by hand`);
         }
       });
