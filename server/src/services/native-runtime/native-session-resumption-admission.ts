@@ -45,17 +45,19 @@ function nativeSessionResumptionStopped(run: typeof heartbeatRuns.$inferSelect,
 /**
  * A stalled blocker wakes its waiter on purpose while the blocker is open (queue admission's `allowsDependencyBlockedWake`),
  * so the assignee can re-delegate, escalate or block. A run admitted that way and then waiting for a warm owner resumes under
- * the same exception, as long as the stall still verifies against server state (`verifyBlockerStallWake`): it passes the open
- * blocker and the task's blocked status. A wake that is not from the system, a stall that is no longer the blocker's current
- * one, or any other run is refused as before. Nothing else about the resume changes.
+ * a narrower exception: the current stall must still be an unresolved dependency of this task. A child can remain stalled
+ * after the board removes the dependency, and the wake never authorizes clearing a separate unblock action.
  */
 async function stallWakeMayResume(db: Db, input: {
-  issue: Pick<typeof issues.$inferSelect, "id" | "companyId">;
+  issue: Pick<typeof issues.$inferSelect, "id" | "companyId" | "unblockDescriptor">;
+  unresolvedBlockerIssueIds: readonly string[];
   run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId" | "agentId" | "contextSnapshot" | "wakeupRequestId" | "retryOfRunId">;
 }): Promise<boolean> {
   const { issue, run } = input;
   const context = run.contextSnapshot;
   if (!context?.blockerStall || (context.wakeReason !== ISSUE_BLOCKER_STALLED_WAKE_REASON && !run.retryOfRunId)) return false;
+  const { stalledIssueId } = context.blockerStall as { stalledIssueId?: unknown };
+  if (issue.unblockDescriptor !== null || typeof stalledIssueId !== "string" || !input.unresolvedBlockerIssueIds.includes(stalledIssueId)) return false;
   // Only a wake the system made: the run (or the run it retries, up to a few hops) was admitted from a system wake.
   let current: Pick<typeof heartbeatRuns.$inferSelect, "id" | "wakeupRequestId" | "retryOfRunId"> | undefined = run;
   let system = false;
@@ -78,7 +80,7 @@ async function stallWakeMayResume(db: Db, input: {
 }
 
 export async function readNativeSessionResumptionAgent(db: Db, input: {
-  issue: Pick<typeof issues.$inferSelect, "id" | "companyId" | "status" | "executionRunId" | "checkoutRunId" | "assigneeAgentId">;
+  issue: Pick<typeof issues.$inferSelect, "id" | "companyId" | "status" | "executionRunId" | "checkoutRunId" | "assigneeAgentId" | "unblockDescriptor">;
   run: typeof heartbeatRuns.$inferSelect;
   coordinator: typeof nativeRunFinalizations.$inferSelect;
 }) {
@@ -87,10 +89,7 @@ export async function readNativeSessionResumptionAgent(db: Db, input: {
       coordinator.companyId !== run.companyId || coordinator.issueId !== issue.id || coordinator.runId !== run.id ||
       (issue.executionRunId && issue.executionRunId !== run.id) ||
       (issue.checkoutRunId && issue.checkoutRunId !== run.id)) return null;
-  let stallWake: boolean | undefined;
-  const stallPasses = async () => stallWake ??= await stallWakeMayResume(db, { issue, run });
-  if (!(NATIVE_SESSION_RESUMPTION_ISSUE_STATUSES as readonly string[]).includes(issue.status)
-      && !(issue.status === "blocked" && await stallPasses())) return null;
+  if (issue.status !== "blocked" && !(NATIVE_SESSION_RESUMPTION_ISSUE_STATUSES as readonly string[]).includes(issue.status)) return null;
   const [agent] = await db.select().from(agents).where(and(
     eq(agents.companyId, run.companyId), eq(agents.id, run.agentId),
   )).limit(1);
@@ -99,7 +98,9 @@ export async function readNativeSessionResumptionAgent(db: Db, input: {
     companyId: run.companyId, issueId: issue.id, agentId: run.agentId, contextSnapshot: run.contextSnapshot,
   })) return null;
   if (await isAutomaticRecoverySuppressedByPauseHold(db, run.companyId, issue.id)) return null;
-  if (!(await issueService(db).getDependencyReadiness(issue.id, db)).isDependencyReady && !await stallPasses()) return null;
+  const readiness = await issueService(db).getDependencyReadiness(issue.id, db);
+  if ((issue.status === "blocked" || !readiness.isDependencyReady) &&
+      !await stallWakeMayResume(db, { issue, run, unresolvedBlockerIssueIds: readiness.unresolvedBlockerIssueIds })) return null;
   const [competing] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
     eq(heartbeatRuns.companyId, run.companyId), ne(heartbeatRuns.id, run.id),
     inArray(heartbeatRuns.status, issue.executionRunId === run.id

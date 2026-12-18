@@ -1456,7 +1456,7 @@ export async function claimNativeRestartRecoveries(input: {
       // or waiting while holding a lock the serving controller needs.
       const [issue] = await tx
         .select({ id: issues.id, companyId: issues.companyId, status: issues.status,
-          executionRunId: issues.executionRunId, checkoutRunId: issues.checkoutRunId,
+          executionRunId: issues.executionRunId, checkoutRunId: issues.checkoutRunId, unblockDescriptor: issues.unblockDescriptor,
           assigneeAgentId: issues.assigneeAgentId, assigneeUserId: issues.assigneeUserId })
         .from(issues)
         .where(and(eq(issues.id, candidate.issueId), eq(issues.companyId, candidate.companyId)))

@@ -44,10 +44,12 @@ describe("a stall wake's run that waits for a warm owner", () => {
     const stalledId = randomUUID(), unrelatedId = randomUUID(), actionId = randomUUID();
     await db.insert(companies).values({ id: companyId, name: "Stall wake", issuePrefix: randomUUID().slice(0, 8) });
     await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: "test-board", status: "active", membershipRole: "owner" });
-    const [environment] = await db.insert(environments).values({ name: `Sandbox ${runId}`, driver: "sandbox", config: { provider: "daytona" } }).returning();
+    // Stop after checkout at a deliberately unregistered sandbox provider, before any outside work.
+    const [environment] = await db.insert(environments).values({ name: `Sandbox ${runId}`, driver: "sandbox", config: { provider: "test-no-lease" } }).returning();
     await db.insert(agents).values({ id: agentId, companyId, name: "Chat agent", status: "active", adapterType: "paperclip_runner",
       adapterConfig: { provider: "codex", model: "test-model", cwd: home.home }, defaultEnvironmentId: environment.id });
-    await db.insert(issues).values({ id: issueId, companyId, title: "Waiter", responsibleUserId: "test-board", status: input.status, assigneeAgentId: agentId });
+    const [issue] = await db.insert(issues).values({ id: issueId, companyId, title: "Waiter", responsibleUserId: "test-board",
+      status: input.status, assigneeAgentId: agentId }).returning();
     await db.insert(issues).values({ id: stalledId, companyId, title: "Stalled blocker", responsibleUserId: "test-board", status: input.blockerDone ? "done" : "blocked" });
     await db.insert(issues).values({ id: unrelatedId, companyId, title: "Unrelated", responsibleUserId: "test-board", status: "blocked" });
     await db.insert(issueRelations).values({ companyId, issueId: stalledId, relatedIssueId: issueId, type: "blocks" });
@@ -74,7 +76,6 @@ describe("a stall wake's run that waits for a warm owner", () => {
       await db.insert(heartbeatRuns).values({ ...failed, id: rootId, wakeupRequestId: wakeRequest!.id, contextSnapshot: context });
       await db.insert(heartbeatRuns).values({ ...failed, id: parentId, retryOfRunId: rootId, contextSnapshot: retryContext(rootId) });
     }
-    const issue = { id: issueId, identifier: null, title: "Waiter", description: null, workMode: "standard" };
     const { row, contract } = await ensureNativeCompletionContract({ db, companyId, issue, actorId: agentId });
     const nativeSessionId = randomUUID();
     const nativeExecutionInput = buildNativeExecutionInput({ companyId, agentId, issue, runId, normalizedSessionId: nativeSessionId,
@@ -107,6 +108,11 @@ describe("a stall wake's run that waits for a warm owner", () => {
     expect(run.runnerProfileJson?.sessionCheckpoint).toEqual(checkpoint);
     expect((await coordinator(seeded.runId)).phase).toBe("observed");
   }, 30_000);
+
+  it("uses ordinary admission once the blocker is done and the waiter is ready", async () => {
+    const { runId } = await waiter({ status: "todo", wake: "stall", blockerDone: true, stallOpen: false });
+    expect((await recheck(runId)).map(claim => claim.runId)).toEqual([runId]);
+  });
 
   it.each(["removed dependency", "different dependency", "separate action"] as const)("refuses a still-stalled child with a %s", async change => {
     const { companyId, issueId, stalledId, runId } = await waiter({ status: "blocked", wake: "stall" });
@@ -146,6 +152,11 @@ describe("a stall wake's run that waits for a warm owner", () => {
     expect((await issueService(db).getDependencyReadiness(issueId)).blockerIssueIds).toEqual([]);
     expect(parent).toMatchObject({ status: "blocked", startedAt: null, checkoutRunId: null, unblockDescriptor, blockedTransitionAt, blockedOwnerNotifiedAt });
     expect(attempts).toEqual(when === "before claim" ? [] : [runId]);
+    if (when === "after claim") {
+      // The executor really passed checkout; a setup failure before it would not prove the guard.
+      const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+      expect(run.resultJson).toMatchObject({ failureCause: "lease_acquire_failed" });
+    }
   }, 30_000);
 
   it.each(["system", "user"] as const)("checks the %s wake at the root of two retries, not just the copied stall", async wakeBy => {
