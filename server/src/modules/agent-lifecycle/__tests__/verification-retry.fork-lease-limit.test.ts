@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { agents, companies, createDb, environmentLeases, environments, plugins, type Db } from "@paperclipai/db";
 import manifest from "../../../../../packages/plugins/paperclip-plugin-fake-sandbox/src/manifest.js";
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../../../__tests__/helpers/embedded-postgres.js";
 import { createAgentLifecycle, configureAgentLifecycle, startAgentLifecycle } from "../../../services/agent-lifecycle.js";
@@ -50,7 +50,9 @@ const support = await getEmbeddedPostgresTestSupport();
     const current = async () => (await db.select().from(agents).where(eq(agents.id, id)))[0]!;
     const leases = () => db.select({ run: environmentLeases.heartbeatRunId, status: environmentLeases.status })
       .from(environmentLeases).where(eq(environmentLeases.environmentId, environmentId));
-    return { id, driver, processOnce, current, leases };
+    // Make only the saved deadline due. Keep the operation id and its progress across worker restarts.
+    const due = () => db.update(agents).set({ lifecycleOperation: sql`${agents.lifecycleOperation} - 'retryAt'` }).where(eq(agents.id, id));
+    return { id, environmentId, driver, processOnce, current, leases, due };
   }
 
   it.each([
@@ -75,7 +77,77 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(await f.leases()).toEqual([{ run: null, status: "failed" }]);
     await createAgentLifecycle(db).pauseAgent(f.id);
     await f.processOnce();
-    expect((await f.current()).lifecycleState).toBe("paused");
+    expect(await f.current()).toMatchObject({ lifecycleState: "paused", lifecycleOperation: { attempts: 0, resumeState: "verifying" } });
     expect(await f.leases()).toHaveLength(1);
+  });
+
+  it("backs off, stops creating boxes across restarts and exposes an actionable Retry", async () => {
+    const f = await fixture();
+    for (const minutes of [1, 2, 4, 8, 10]) {
+      await f.processOnce();
+      const row = await f.current();
+      expect(Date.parse(row.lifecycleOperation!.retryAt!) - row.updatedAt.getTime()).toBe(minutes * 60_000);
+      await f.processOnce();
+      expect((await f.current()).lifecycleOperation).toEqual(row.lifecycleOperation);
+      await f.due();
+    }
+    await f.processOnce();
+    const held = await f.current();
+    await f.due();
+    await f.processOnce();
+    expect(await f.leases()).toEqual(Array(6).fill({ run: null, status: "failed" }));
+    expect(held.lifecycleOperation).toMatchObject({ retryRequired: true, failureCode: "test_environment_unavailable" });
+    expect(held.lifecycleOperation).not.toHaveProperty("retryAt");
+    expect(held.lifecycleError).toContain("Retry now");
+    expect(held.lifecycleError).not.toContain("retry automatically");
+    await createAgentLifecycle(db).retry(f.id);
+    await f.processOnce();
+    expect(await f.leases()).toHaveLength(7);
+    expect((await f.current()).lifecycleOperation).toMatchObject({ unavailablePasses: 1 });
+  });
+
+  it("parks an already exhausted outage before another lease, then honors configuration repair", async () => {
+    const f = await fixture();
+    await db.update(agents).set({ lifecycleOperation: sql`${agents.lifecycleOperation} ||
+      '{"attempts":79,"unavailablePasses":79,"retryAt":"2000-01-01T00:00:00Z"}'::jsonb` }).where(eq(agents.id, f.id));
+    await f.processOnce();
+    expect(await f.leases()).toEqual([]);
+    expect((await f.current()).lifecycleOperation?.retryRequired).toBe(true);
+    await createAgentLifecycle(db).updateConfiguration(f.id, { adapterConfig: { command: process.execPath, cwd: process.cwd() } });
+    await f.processOnce();
+    expect((await f.current()).lifecycleOperation).toMatchObject({ unavailablePasses: 1 });
+    expect(await f.leases()).toHaveLength(1);
+  });
+
+  it("survives a short outage even with two prior generic failures, and completes the hire", async () => {
+    const f = await fixture();
+    await db.update(agents).set({ lifecycleOperation: sql`${agents.lifecycleOperation} ||
+      '{"attempts":79,"verificationFailures":2}'::jsonb` }).where(eq(agents.id, f.id));
+    for (let attempt = 0; attempt < 5; attempt++) {
+      await f.processOnce();
+      expect((await f.current()).lifecycleOperation?.verificationFailures).toBe(2);
+      await f.due();
+    }
+    expect(await f.leases()).toHaveLength(5);
+    // Restore a usable target without starting a new lifecycle operation.
+    await db.update(agents).set({ defaultEnvironmentId: null }).where(eq(agents.id, f.id));
+    await f.processOnce();
+    expect(await f.current()).toMatchObject({ status: "idle", lifecycleState: "ready", lifecycleError: null });
+  });
+
+  it("also bounds unclassified host errors without spending generic test failures", async () => {
+    const f = await fixture();
+    // The built-in probe-only provider is refused by environment selection before allocation.
+    await db.update(environments).set({ config: { provider: "fake", image: "local" } }).where(eq(environments.id, f.environmentId));
+    for (let attempt = 0; attempt < 6; attempt++) {
+      await f.processOnce();
+      await f.due();
+    }
+    await f.processOnce();
+    const row = await f.current();
+    expect(row.lifecycleOperation).toMatchObject({ attempts: 6, retryRequired: true });
+    expect(row.lifecycleOperation?.verificationFailures).toBeUndefined();
+    expect(row.lifecycleError).toContain("Retry now");
+    expect(row.lifecycleError).not.toContain("retry automatically");
   });
 });
