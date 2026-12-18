@@ -215,7 +215,8 @@ export async function claimNativeSessionResumptions(input: {
         }
         return false;
       }
-      if (!(NATIVE_SESSION_RESUMPTION_ISSUE_STATUSES as readonly string[]).includes(issue.status)) {
+      // A blocked task still needs the stall check in readNativeSessionResumptionAgent below.
+      if (issue.status !== "blocked" && !(NATIVE_SESSION_RESUMPTION_ISSUE_STATUSES as readonly string[]).includes(issue.status)) {
         waiterRefused = isRefusedWarmOwnerWaiter(run, coordinator);
         return false;
       }
