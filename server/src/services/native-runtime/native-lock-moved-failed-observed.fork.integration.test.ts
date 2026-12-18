@@ -204,6 +204,21 @@ suite("a failed native run whose finalization is still observed while the task's
     return { runId, run: failed!, workspaceId: reserved.id, saved, remoteRoot: prepared.remoteRoot, otherRunId };
   }
 
+  /** A later run on the task takes the workspace the failed run held. Throws the setup refusal when a writer still holds it. */
+  async function nextRunReserves(workspaceId: string) {
+    const nextRunId = randomUUID(), nextLeaseId = randomUUID();
+    await db.insert(heartbeatRuns).values({ id: nextRunId, companyId: ids.company, agentId: ids.agent, issueId: ids.issue,
+      nativeIssueId: ids.issue, status: "running", runtimeMode: "native", contextSnapshot: { issueId: ids.issue } });
+    const [nextLease] = await db.insert(environmentLeases).values({ id: nextLeaseId, companyId: ids.company,
+      environmentId: ids.environment, heartbeatRunId: nextRunId, issueId: ids.issue, provider: "daytona",
+      providerLeaseId: `allocation-${ids.lease}`, leasePolicy: "reuse_by_environment", status: "active" }).returning();
+    const claimed = await reserveRemoteWorkspace({ db, storage, companyId: ids.company, issueId: ids.issue, runId: nextRunId,
+      agentId: ids.agent, environmentId: ids.environment, projectId: null, projectWorkspaceId: null,
+      existingWorkspaceId: workspaceId, source: { kind: "empty" } });
+    return prepareRemoteWorkspace({ db, storage, workspace: claimed, runId: nextRunId,
+      lease: nextLease as EnvironmentLease, target: { ...(await target("next-box")), leaseId: nextLeaseId } });
+  }
+
   const recover = async (runId: string) => {
     const successor = { bootId: randomUUID(), pid: process.pid,
       processStartedAt: new Date((await readProcessStartedAt(process.pid)) ?? Date.now()) };
@@ -230,18 +245,7 @@ suite("a failed native run whose finalization is still observed while the task's
     // The task's lock is left exactly as it was (it never named this run).
     expect((await db.select().from(issues).where(eq(issues.id, ids.issue)))[0]!.executionRunId).toBe(f.otherRunId);
     // A new run on the task is no longer refused for an unfinished writer.
-    const nextRunId = randomUUID(), nextLeaseId = randomUUID();
-    await db.insert(heartbeatRuns).values({ id: nextRunId, companyId: ids.company, agentId: ids.agent, issueId: ids.issue,
-      nativeIssueId: ids.issue, status: "running", runtimeMode: "native", contextSnapshot: { issueId: ids.issue } });
-    const [nextLease] = await db.insert(environmentLeases).values({ id: nextLeaseId, companyId: ids.company,
-      environmentId: ids.environment, heartbeatRunId: nextRunId, issueId: ids.issue, provider: "daytona",
-      providerLeaseId: `allocation-${ids.lease}`, leasePolicy: "reuse_by_environment", status: "active" }).returning();
-    const claimed = await reserveRemoteWorkspace({ db, storage, companyId: ids.company, issueId: ids.issue, runId: nextRunId,
-      agentId: ids.agent, environmentId: ids.environment, projectId: null, projectWorkspaceId: null,
-      existingWorkspaceId: f.workspaceId, source: { kind: "empty" } });
-    const prepared = await prepareRemoteWorkspace({ db, storage, workspace: claimed, runId: nextRunId,
-      lease: nextLease as EnvironmentLease, target: { ...(await target("next-box")), leaseId: nextLeaseId } });
-    expect(prepared.remoteRoot).toBeTruthy();
+    expect((await nextRunReserves(f.workspaceId)).remoteRoot).toBeTruthy();
   }, 90_000);
 
   // NEVER OK: files that may have changed are never handed on as unchanged and never deleted: the run settles, its
