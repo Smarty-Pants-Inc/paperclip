@@ -94,7 +94,7 @@ describeAttentionEmbeddedPostgres("removing the last dependency of a blocked tas
       await issueService(h.db).update(blockerId, { status: "done" });
       return heartbeat.reconcileResolvedDependencyWakes({ companyId, blockerIssueId: blockerId });
     };
-    const patch = async (body: Record<string, unknown>, db = h.db) => {
+    const patch = async (body: Record<string, unknown>, db = h.db, expected = 200) => {
       const app = express();
       app.use(express.json());
       app.use((req, _res, next) => {
@@ -105,7 +105,7 @@ describeAttentionEmbeddedPostgres("removing the last dependency of a blocked tas
       app.use("/api", issueRoutes(db, createStorageService(createLocalDiskStorageProvider(join(tmpdir(), companyId)))));
       app.use(errorHandler);
       const response = await request(app).patch(`/api/issues/${issueId}`).send(body);
-      expect(response.status, response.body.error).toBe(200);
+      expect(response.status, response.body.error).toBe(expected);
       return response.body;
     };
     if (origin === "rest") await patch({ status: "blocked", blockedByIssueIds: [blockerId] });
@@ -125,13 +125,17 @@ describeAttentionEmbeddedPostgres("removing the last dependency of a blocked tas
     const runId = randomUUID();
     await h.db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, nativeIssueId: issueId, runtimeMode: "native",
       status: "running", startedAt: new Date(), responsibleUserId: userId, contextSnapshot: { issueId, taskId: issueId } });
-    await h.db.update(issues).set({ executionRunId: runId, executionLockedAt: new Date() }).where(eq(issues.id, issueId));
+    const lease = { checkoutRunId: runId, executionRunId: runId, executionLockedAt: new Date(), executionAgentNameKey: "editor" };
+    await h.db.update(issues).set(lease).where(eq(issues.id, issueId));
     await initializeRunIdentity(h.db, { companyId, runId, issueId, responsibleUserId: userId, cause: "instruction" });
     const authority = new PaperclipRunnerToolAuthority(h.db, { companyId, agentId, issueId, runId });
     const call = { tool: "set_dependencies", callId: randomUUID(), arguments: { idempotencyKey: randomUUID(), blockedByTaskIds: [] } };
     await expect(authority.execute(call)).resolves.toMatchObject({ disposition: "applied" });
     await authority.execute(call);
     expect((await issueService(h.db).getRelationSummaries(issueId)).blockedBy).toEqual([]);
+    const [released] = await h.db.select().from(issues).where(eq(issues.id, issueId));
+    expect.soft(released).toMatchObject({ ...lease, status: "todo", unblockDescriptor: null,
+      blockedTransitionAt: null, blockedOwnerNotifiedAt: null });
     expect.soft(await wakes()).toMatchObject([{ status: "queued", payload: { issueId, resolvedBlockerIssueId: blockerId } }]);
     // Keep a real process registered until admission. An untracked run takes the zombie path instead.
     const child = spawn(process.execPath, ["-e", "process.stdin.resume()"]);
@@ -168,10 +172,11 @@ describeAttentionEmbeddedPostgres("removing the last dependency of a blocked tas
       await closed;
     }
 
-    // The source finishes still blocked. Resume the saved follow-up through the release drain.
+    // The editing run retains its lease until it ends. Resume the saved follow-up through the release drain.
     await h.db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, runId));
     await h.db.insert(nativeRunFinalizations).values({ runId, companyId, issueId, phase: "committed" });
-    await h.db.update(issues).set({ executionRunId: null, executionLockedAt: null }).where(eq(issues.id, issueId));
+    await h.db.update(issues).set({ checkoutRunId: null, executionRunId: null, executionAgentNameKey: null,
+      executionLockedAt: null }).where(eq(issues.id, issueId));
     if (action !== "continue") await issueService(h.db).update(issueId, { status: "backlog", actorUserId: userId });
     await heartbeat.resumeDeferredExecutionReceipts({ companyId });
     await heartbeat.reconcileResolvedDependencyWakes({ companyId, issueId });
@@ -322,16 +327,25 @@ describeAttentionEmbeddedPostgres("removing the last dependency of a blocked tas
     expect((await issueService(h.db).getById(issueId))?.status).toBe("backlog");
   });
 
-  it.each(["before", "after"])("retains a descriptor-only replacement for the same native assignee %s removal", async when => {
+  it.each(["before", "after"])("respects a same-assignee action %s the dependency-only release", async when => {
     const { companyId, agentId, issueId, heartbeat, patch, wakes } = await fixture("native");
     const unblockDescriptor = { owner: { agentId }, action: "Wait for the signed release." };
     if (when === "before") await patch({ unblockDescriptor });
     await patch({ blockedByIssueIds: [] });
-    if (when === "after") await patch({ unblockDescriptor });
-    if (when === "before") expect.soft(await wakes()).toHaveLength(0);
+    if (when === "after") {
+      // Removing the last dependency already moved the task to todo. A new
+      // wait must set blocked; its action must survive the older wake.
+      await patch({ unblockDescriptor }, h.db, 422);
+      expect((await issueService(h.db).getById(issueId))?.status).toBe("todo");
+      await patch({ status: "blocked", unblockDescriptor });
+    } else {
+      expect.soft(await wakes()).toHaveLength(0);
+    }
     await heartbeat.dispatchPendingNativeStatusWakeups({ companyId });
     await heartbeat.drainActiveRunExecutions();
     expect.soft((await wakes()).some(wake => wake.runId)).toBe(false);
+    const runs = await h.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, companyId));
+    expect.soft(runs.filter(run => run.contextSnapshot?.wakeReason === reason)).toHaveLength(0);
     expect(await issueService(h.db).getById(issueId)).toMatchObject({ status: "blocked", unblockDescriptor });
   });
 
@@ -346,7 +360,7 @@ describeAttentionEmbeddedPostgres("removing the last dependency of a blocked tas
     await heartbeat.dispatchPendingNativeStatusWakeups({ companyId });
     await heartbeat.drainActiveRunExecutions();
     expect.soft((await wakes()).map(wake => wake.status)).toEqual(["skipped"]);
-    expect((await issueService(h.db).getById(issueId))?.status).toBe("blocked");
+    expect((await issueService(h.db).getById(issueId))?.status).toBe("todo");
   });
 
   it.each(["wake_assignee", "wake_assignee_on_accept", "accepted"] as const)("respects a human confirmation: %s", async policy => {
@@ -526,13 +540,13 @@ describeAttentionEmbeddedPostgres("removing the last dependency of a blocked tas
     await heartbeat.drainActiveRunExecutions();
     expect((await wakes()).map(w => w.status)).toEqual(["queued"]);
     if (replay) {
-      // The dispatcher's preflight sees the prior version. Commit the real
-      // empty PATCH only once admission is waiting on its row lock.
+      // A todo replay is a no-op. Commit the real empty PATCH only once
+      // admission is waiting on its row lock.
       let dispatch: Promise<unknown> | undefined;
       await h.db.transaction(async tx => {
         const before = await issueService(h.db).getById(issueId);
         const after = await patch({ blockedByIssueIds: [] }, tx as unknown as Db);
-        expect(after.statusVersion).toBe(before!.statusVersion + 1);
+        expect.soft(after.statusVersion).toBe(before!.statusVersion);
         dispatch = heartbeat.dispatchPendingNativeStatusWakeups({ companyId });
         const deadline = Date.now() + 5000;
         do {
@@ -585,15 +599,16 @@ describeAttentionEmbeddedPostgres("removing the last dependency of a blocked tas
       principalType: "user", userId, agentId: null, agentName: null, agentRole: null, actorProfile: null,
       scopes: null, isInstanceAdmin: false, responsibleUserId: userId,
     }, { remove: [blockerId] });
-    await remove();
-    await remove();
+    expect.soft((await remove()).status).toBe("todo");
+    expect.soft((await remove()).status).toBe("todo");
     expect(await wakes()).toMatchObject([{ status: "queued", payload: { issueId } }]);
   });
 
   it("queues once on a board PATCH, not on a repeated empty edit or later completion", async () => {
     const { patch, wakes, blockerCards, issueId, completeBlocker } = await fixture();
-    await patch({ blockedByIssueIds: [] });
-    await patch({ blockedByIssueIds: [] });
+    const first = await patch({ blockedByIssueIds: [] });
+    expect.soft(first.status).toBe("todo");
+    expect.soft(await patch({ blockedByIssueIds: [] })).toMatchObject({ status: "todo", statusVersion: first.statusVersion });
     await completeBlocker();
     expect.soft(await wakes()).toMatchObject([{ status: "queued", payload: { issueId } }]);
     expect((await blockerCards()).map(item => [item.subject.id, item.audience.reason])).toEqual([]);
