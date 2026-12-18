@@ -687,6 +687,25 @@ function runnerConnectionLabel(payload: Record<string, unknown> | null): string 
 }
 
 /** Current receipt-backed activity, not elapsed-time guesses or retrospective span starts. */
+/** The receipt labels nativeRunActivityLabel gives before the agent's turn starts. */
+export const NATIVE_PRE_TURN_ACTIVITY_LABELS: ReadonlySet<string> = new Set([
+  "Preparing run…", "Workspace ready", "Conversation ready", "Sending message…", "Message sent",
+]);
+
+/** What one event's startup receipt says of the run's environment (the computer it runs on): reused or started fresh. */
+export function nativeEnvironmentStartupReceipt(event: Pick<HeartbeatRunEvent, "eventType" | "payload">): "reused" | "fresh" | undefined {
+  const outer = record(event.payload);
+  if (event.eventType !== "run.startup.reuse" || outer?.schema !== "paperclip.startup-reuse.v1" || outer.layer !== "environment") return undefined;
+  return outer.state === "reused" ? "reused" : outer.state === "fresh" ? "fresh" : undefined;
+}
+
+/** The run's environment receipt among its events, the latest one winning. */
+export function nativeEnvironmentStartup(events: readonly HeartbeatRunEvent[]): "reused" | "fresh" | undefined {
+  let state: "reused" | "fresh" | undefined;
+  for (const event of events) state = nativeEnvironmentStartupReceipt(event) ?? state;
+  return state;
+}
+
 export function nativeRunActivityLabel(events: readonly HeartbeatRunEvent[]): string | undefined {
   let stage = 0;
   let label: string | undefined;

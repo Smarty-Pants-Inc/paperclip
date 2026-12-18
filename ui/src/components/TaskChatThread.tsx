@@ -215,6 +215,8 @@ import { TaskChatPresentationProvider } from "@/components/task-chat/presentatio
 import { isRunStopConfirmed } from "@/lib/wait-for-stopped-runs";
 import { safeNavigableUrl } from "@/lib/safe-url";
 import { taskStatusIconProps } from "@/lib/task-status-presentation";
+import { RUN_STARTUP_STAGE_LABELS, runStartupStageLabel, useHeldLabel } from "@/components/task-chat/run-startup-stage";
+import { NATIVE_PRE_TURN_ACTIVITY_LABELS } from "@/components/transcript/native-run-events";
 
 const EMPTY_BROWSERS: TaskBrowser[] = [];
 const EMPTY_DOCUMENTS: NonNullable<TaskChatThreadProps["documents"]> = [];
@@ -1854,6 +1856,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   const {
     transcriptByRun: nativeTranscriptByRun,
     activityLabelByRun: nativeActivityLabelByRun,
+    environmentStartupByRun: nativeEnvironmentStartupByRun,
     errorsByRun: nativeTranscriptErrorsByRun,
     catchingUpRunIds: nativeCatchingUpRunIds,
     isInitialHydrating: nativeEventsAreInitiallyHydrating,
@@ -5087,6 +5090,30 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   const openedStatusSocket = useRef<string | null>(null);
   if (statusSocketConnected) openedStatusSocket.current = companyId ?? null;
   else if (openedStatusSocket.current !== companyId) openedStatusSocket.current = null;
+  // Before the agent's turn starts, the line names the run's startup step (run-startup-stage.ts), the words the run's
+  // tail shows where no line owns the status. A computer the startup receipt says was reused is never named as starting.
+  // Any receipt past the startup ones (the turn started, or later work) ends the startup words.
+  const statusLineNativeLabel = statusLineRun ? nativeActivityLabelByRun?.get(statusLineRun.id) : undefined;
+  const statusLineSteering = Boolean(statusLineRun && statusLineFreshTurn && statusLineRun.status === "running" &&
+    statusLineInputAt != null && statusLineInputAt > toMs(statusLineRun.createdAt));
+  const statusLineBeforeTurn = Boolean(statusLineRun && statusLineRun.id === tailRunId && tailBeforeTurn && !statusLineSteering &&
+    (statusLineNativeLabel === undefined || NATIVE_PRE_TURN_ACTIVITY_LABELS.has(statusLineNativeLabel)));
+  // A queued run names no stage, as the tail does (runnerStartupLabel): the server reports one only for a claimed run.
+  const statusLineStage = statusLineBeforeTurn && statusLineRun?.status === "running" && "startupStage" in statusLineRun
+    ? statusLineRun.startupStage ?? null : null;
+  // The computer is named as starting only while no receipt says it was reused. A run this page reads in compact
+  // form (it was already under way when the page opened) has no receipt unless one arrived live, so it names no
+  // computer starting then unless a receipt said fresh. A held 'Waking up' never outlives the news of a reuse.
+  const statusLineEnvironment = statusLineRun ? nativeEnvironmentStartupByRun?.get(statusLineRun.id) : undefined;
+  const statusLineNamesComputerStart = statusLineEnvironment !== "reused" &&
+    (!statusLineRun || !compactNativeRunIds.has(statusLineRun.id) || statusLineEnvironment === "fresh");
+  const statusLineStageWords = statusLineStage === "starting_environment" && !statusLineNamesComputerStart
+    ? null : runStartupStageLabel(statusLineStage, Boolean(statusLineRun && "startupSessionResumed" in statusLineRun && statusLineRun.startupSessionResumed === true));
+  const statusLineHeldWords = useHeldLabel(statusLineStageWords);
+  // A held 'Waking up' the reuse made untrue gives way to the line's usual words, not to the next step at once: that
+  // step still waits its show delay.
+  const statusLineStartupWords = statusLineHeldWords === RUN_STARTUP_STAGE_LABELS.starting_environment && !statusLineNamesComputerStart
+    ? null : statusLineHeldWords;
   const runStatusLine = statusLineRun && !statusLineFinished ? <TaskChatStatusLine
     agent={agentMap?.get(statusLineRun.agentId ?? linkedRunMetaById.get(statusLineRun.id)?.agentId ?? "")}
     clockKey={`${statusLineRun.id}:${statusLineClock?.startedAtMs ?? ""}`}
@@ -5107,6 +5134,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       items: statusLineItems,
       stopping: stoppingReply,
       reconnecting: Boolean(companyId && openedStatusSocket.current === companyId && !statusSocketConnected),
+      // A run sent back to the queue names no step, not even one still held for reading.
+      startupLabel: statusLineBeforeTurn && statusLineRun.status === "running" ? statusLineStartupWords : null,
     })}
   /> : null;
 
