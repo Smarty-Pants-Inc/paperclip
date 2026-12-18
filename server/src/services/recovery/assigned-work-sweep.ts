@@ -49,6 +49,8 @@ import { isReattachPhaseActive, reattachPhaseRecheckAt } from "../heartbeat/run-
 import { wakeBecameFreshContinuation } from "./wake-became-fresh-continuation.js";
 import { continueSweepTaskFromSavedWork } from "./sweep-saved-work-continuation.js";
 import { personStopOutcome } from "../person-stop-result.js";
+import { readWorkspaceWait } from "./workspace-wait.js";
+import type { WakeupOptions } from "../heartbeat/run-preparation.js";
 import { isSetupFailureBeforeProviderWork, setupFailureBeforeProviderWorkSql } from "../continuation-cause.js";
 import { STRANDED_CONTINUATION_MAX_AGE_MS, STRANDED_KIND, STRANDED_PRE_PROVIDER_SETUP_MAX_AGE_MS, strandedHoldContinuesAutomatically,
   type StrandedHoldRun } from "./stranded-hold-continuation.js";
@@ -126,6 +128,7 @@ export type AssignedWorkDeps = {
     source: "automation" | "assignment"; triggerDetail: "system"; reason: string;
     payload: Record<string, unknown>; requestedByActorType: "system"; requestedByActorId: null;
     contextSnapshot: Record<string, unknown>;
+    issueStateGuard?: WakeupOptions["issueStateGuard"];
   }) => Promise<{ id: string } | null>;
   /** Runs this process executes now. */
   liveRunExecutions?: Readonly<{ has(id: string): boolean }>;
@@ -524,7 +527,9 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
       const agent = issue.assigneeAgentId ? agentsById.get(issue.assigneeAgentId) ?? null : null;
       const ownedRuns = ownedRunsByIssue.get(issue.id)!;
       const latest = latestByIssue.get(issue.id) ?? null;
-      const waitRunId = latest && responseWaitCandidate(latest);
+      const workspace = latest?.workspaceHolderId && latest.agentId === issue.assigneeAgentId
+        ? await readWorkspaceWait(database, issue, latest, latest.workspaceHolderId) : null;
+      const waitRunId = latest?.status === "succeeded" ? latest.id : workspace && !workspace.owed ? workspace.holder.id : null;
       const latestFinishedAt = latest?.finishedAt ? new Date(latest.finishedAt) : null;
       const leaseUntil = latest?.controllerLeaseExpiresAt ? new Date(latest.controllerLeaseExpiresAt) : null;
       const goal = goals.find(row => row.taskKey === issue.id && row.agentId === issue.assigneeAgentId);
@@ -539,7 +544,7 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
           hidden: Boolean(issue.hiddenAt), blockedTransitionAt: issue.blockedTransitionAt, updatedAt: issue.updatedAt,
           createdAt: issue.createdAt,
           unblockOwner: (issue.unblockDescriptor?.owner ?? null) as AssignedWorkFacts["issue"]["unblockOwner"],
-          monitorNextCheckAt: issue.monitorNextCheckAt,
+          monitorNextCheckAt: workspace?.owed ? null : issue.monitorNextCheckAt,
           isConversation: Boolean(issue.conversationAgentId)
             || (issue.originKind === "chat_channel" && !(issue.status === "blocked" && chatFailedBeforeProviderWork(latest, issue, at))),
           awaitingFirstMessage: onboardingIds.has(issue.id),
@@ -547,6 +552,7 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
         activeRuns: ownedRuns,
         latestRun: latest ? {
           id: latest.id, status: latest.status, runtimeMode: latest.runtimeMode, errorCode: latest.errorCode, finishedAt: latestFinishedAt,
+          ...(workspace ? { workspaceWait: true } : {}),
           boardResponseWaiting: waitRunId !== null && boardWaitRunIds.has(waitRunId) && issue.status === "in_progress"
             && latest.agentId === issue.assigneeAgentId && (await hasCommittedNativeBoardResponseWait(database, {
               companyId, issueId: issue.id, runId: waitRunId, agentId: latest.agentId,
@@ -557,11 +563,11 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
             && !NON_TERMINAL_RUN_STATUSES.includes(latest.status) ? leaseUntil
             // Seam 0260: a person's Stop still settling (0233) defers this pass, up to the invariant's settling bound.
             : latest.status === "succeeded" && personStopOutcome(latest.resultJson) === "pending" ? new Date(8.64e15) : null,
-          operatorStopped: latest.agentId === issue.assigneeAgentId && (
+          operatorStopped: workspace?.stopped || (latest.agentId === issue.assigneeAgentId && (
             [CHAT_CONTROL_RECOVERY_STOP_CODE, CHAT_CONTROL_RECOVERY_UNRESOLVED_CODE, "operator_interrupted"].includes(latest.errorCode ?? "")
             || (latest.status === "cancelled" && ["user", "board"].includes(String(json(latest.resultJson).cancelledByActorType)))
             // Seam 0260: a person's Stop that ended the turn (0233, run succeeded) is the person's move too.
-            || (latest.status === "succeeded" && personStopOutcome(latest.resultJson) === "confirmed")),
+            || (latest.status === "succeeded" && personStopOutcome(latest.resultJson) === "confirmed"))),
         } : null,
         pendingWakes: (wakeCounts.get(issue.id) ?? 0) + (chatWakeIds.has(issue.id) ? 1 : 0),
         nativeRecoveryPending: nativeIds.has(issue.id),
@@ -846,6 +852,11 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
       source: facts.latestRun ? "automation" : "assignment", triggerDetail: "system",
       reason: facts.latestRun ? "issue_continuation_needed" : "issue_assigned",
       payload: { issueId: issue.id, mutation: "assigned_work_invariant" },
+      // A scheduled retry may win between the claim and wake admission.
+      ...(facts.latestRun?.workspaceWait ? { issueStateGuard: {
+        statuses: [claimed.restoredTo ?? issue.status], assigneeAgentId: issue.assigneeAgentId!,
+        withoutSuccessorOfRunId: facts.latestRun.id,
+      } } : {}),
       requestedByActorType: "system", requestedByActorId: null,
       contextSnapshot: { issueId: issue.id, taskId: issue.id, wakeReason: facts.latestRun ? "issue_continuation_needed" : "issue_assigned",
         source: ASSIGNED_WORK_CONTINUATION_SOURCE, assignedWorkViolation: claimed.reason,

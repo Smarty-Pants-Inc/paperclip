@@ -101,7 +101,6 @@ import {
   ONBOARDING_FIRST_TASK_ORIGIN_KIND,
   PROVIDER_QUOTA_MONITOR_SERVICE_NAME,
   ISSUE_DISPOSITION_REPAIR_RETRY_REASON,
-  isUuidLike,
   requiresExecutionReconciliation,
   type IssueCommentMetadata,
   type IssueCommentPresentation,
@@ -163,7 +162,8 @@ import {
 } from "../activity-log.js";
 import { appendHeartbeatRunEvent } from "../heartbeat-run-events.js";
 import { emitAgentTaskRun } from "../agent-task-run-telemetry.js";
-import { budgetService } from "../budgets.js";
+import { budgetService, budgetServiceInTransaction } from "../budgets.js";
+import { issueRunColumns, parkedWorkspaceInput, readWorkspaceWait } from "./workspace-wait.js";
 import { isBoardOwnedBudgetBlock } from "../budget-block-ownership.js";
 import { unadmittedChatWakeupCondition } from "../durable-chat-wakeup.js";
 import { issueRecoveryActionService, SOURCE_TERMINAL_RESOLUTION } from "../issue-recovery-actions.js";
@@ -321,7 +321,7 @@ type RecoveryWakeupOptions = {
   contextSnapshot?: Record<string, unknown>;
   issueStateGuard?: {
     statuses: string[];
-    assigneeAgentId: string;
+    assigneeAgentId: string | null;
     withoutSuccessorOfRunId?: string;
     workspaceWait?: StrandedWorkspaceRetry;
   };
@@ -1194,35 +1194,11 @@ export function recoveryService(
     return (await listExternalReviewWaits(reader, issue.companyId, [issue.id])).length > 0;
   }
 
-  function recoveryRunQuery() {
-    return db
-      .select({
-        id: heartbeatRuns.id,
-        agentId: heartbeatRuns.agentId,
-        status: heartbeatRuns.status,
-        error: heartbeatRuns.error,
-        errorCode: heartbeatRuns.errorCode,
-        contextSnapshot: recoveryRunContextColumn,
-        rowVersion: recoveryRunVersionColumn,
-        livenessState: heartbeatRuns.livenessState,
-        resultJson: recoveryRunResultColumn,
-        startedAt: heartbeatRuns.startedAt,
-        createdAt: heartbeatRuns.createdAt,
-        finishedAt: heartbeatRuns.finishedAt,
-        retryOfRunId: heartbeatRuns.retryOfRunId,
-        scheduledRetryReason: heartbeatRuns.scheduledRetryReason,
-        runnerProfileJson: heartbeatRuns.runnerProfileJson,
-        runtimeMode: heartbeatRuns.runtimeMode,
-        controllerBootId: heartbeatRuns.controllerBootId,
-      })
-      .from(heartbeatRuns);
-  }
-
   async function getLatestIssueRun(
     companyId: string,
     issueId: string,
   ): Promise<LatestIssueRun> {
-    return recoveryRunQuery()
+    return db.select(issueRunColumns).from(heartbeatRuns)
       .where(
         and(
           eq(heartbeatRuns.companyId, companyId),
@@ -1355,9 +1331,11 @@ export function recoveryService(
     companyId: string,
     issueId: string,
     agentId?: string | null,
+    waiterId?: string,
+    reader = db,
   ) {
     const [run, deferredWake, nativeRecovery] = await Promise.all([
-      db
+      reader
         .select({ id: heartbeatRuns.id })
         .from(heartbeatRuns)
         .where(
@@ -1372,13 +1350,15 @@ export function recoveryService(
         )
         .limit(1)
         .then((rows) => rows[0] ?? null),
-      db
+      reader
         .select({ id: agentWakeupRequests.id })
         .from(agentWakeupRequests)
         .where(
           and(
             eq(agentWakeupRequests.companyId, companyId),
+            waiterId ? sql`(${parkedWorkspaceInput(waiterId)}) is not true` : undefined,
             or(
+              waiterId ? eq(agentWakeupRequests.status, "queued") : undefined,
               eq(agentWakeupRequests.status, "deferred_issue_execution"),
               and(
                 eq(agentWakeupRequests.requestedByActorType, "system"),
@@ -1393,7 +1373,7 @@ export function recoveryService(
         )
         .limit(1)
         .then((rows) => rows[0] ?? null),
-      db
+      reader
         .select({ id: nativeRunFinalizations.runId })
         .from(nativeRunFinalizations)
         .innerJoin(
@@ -2322,6 +2302,7 @@ export function recoveryService(
     source: string;
     retryOfRunId?: string | null;
     workspaceWait?: StrandedWorkspaceRetry;
+    reviewAssigneeId?: string | null;
     extraContext?: Record<string, unknown>;
     /**
      * Out-parameter: set `retryExhausted` when no successor was queued
@@ -2409,7 +2390,9 @@ export function recoveryService(
       // The sweep can combine an old in-progress issue snapshot with a newer
       // successful run. Validate eligibility under the enqueue issue lock so
       // completion or reassignment cannot create a redundant continuation.
-      ...(input.source === "issue.productive_terminal_continuation_recovery"
+      ...(input.workspaceWait && input.reviewAssigneeId !== undefined
+        ? { issueStateGuard: { statuses: ["in_review"], assigneeAgentId: input.reviewAssigneeId, workspaceWait: input.workspaceWait } }
+        : input.source === "issue.productive_terminal_continuation_recovery"
         ? {
             issueStateGuard: {
               statuses: ["in_progress"],
@@ -4440,6 +4423,13 @@ export function recoveryService(
   }
 
   function sameStrandedIssue(current: RecoveryIssue, observed: RecoveryIssue) {
+    if (current.status === "in_review") {
+      const now = parseIssueExecutionState(current.executionState);
+      const then = parseIssueExecutionState(observed.executionState);
+      if (now?.status !== then?.status || now?.currentStageId !== then?.currentStageId ||
+        now?.currentParticipant?.type !== then?.currentParticipant?.type || now?.currentParticipant?.agentId !== then?.currentParticipant?.agentId ||
+        now?.currentParticipant?.userId !== then?.currentParticipant?.userId) return false;
+    }
     return !current.hiddenAt && current.status === observed.status && !["done", "cancelled"].includes(current.status)
       && current.statusVersion === observed.statusVersion && current.lastStatusDecisionId === observed.lastStatusDecisionId
       && current.assigneeAgentId === observed.assigneeAgentId && current.assigneeUserId === observed.assigneeUserId
@@ -4456,6 +4446,7 @@ export function recoveryService(
     notice?: StrandedRecoveryNoticeSeed | null;
     recoveryCause?: StrandedRecoveryCause;
     successfulRunHandoffEvidence?: SuccessfulRunHandoffRecoveryEvidence | null;
+    workspaceWait?: StrandedWorkspaceRetry;
   }) {
     const publications: ActivityPublication[] = [];
     const postCommitActions: IssuePostCommitAction[] = [];
@@ -4468,6 +4459,7 @@ export function recoveryService(
         eq(issues.id, input.issue.id),
       )).for("update").limit(1).then((rows) => rows[0] ?? null);
       if (!current || !sameStrandedIssue(current, input.issue)) return null;
+      if (input.workspaceWait && !await input.workspaceWait.stillNeeded(tx as unknown as Db)) return null;
 
       if (input.latestRun && await projectGitAuthorizationService(tx as unknown as Db).hasAcceptedPreparationAuthorization(
         current.companyId, current.id, input.latestRun)) return null;
@@ -5032,22 +5024,16 @@ export function recoveryService(
   }
 
   async function strandedWorkspaceRun(issue: RecoveryIssue, run: LatestIssueRun, participantId?: string) {
-    const ordinary = { latest: run, holder: null, workspaceWait: undefined };
+    const ordinary = { latest: run, holder: null, workspaceWait: undefined, stopped: false, owed: false };
     if (run?.status !== "failed" || run.errorCode !== "configuration_incomplete") return ordinary;
     const gap = readConfigurationIncompletePayload(run);
     // The actual failure takes precedence: a missing secret on a workspace
     // retry still needs the secret step, regardless of the earlier wait.
     if (gap?.reason !== "shared_realization_unsupported" || gap.holderStale !== true) return ordinary;
     const holderId = readNonEmptyString(gap.holderRunId);
-    if (!holderId || !isUuidLike(holderId) || holderId === run.id) return ordinary;
-    // The failure's issueId identifies the waiter, not the holder. A child
-    // sharing its parent's workspace still needs the normal configuration step.
-    const [holder] = await recoveryRunQuery().where(and(
-      eq(heartbeatRuns.companyId, issue.companyId), eq(heartbeatRuns.id, holderId),
-      sql`coalesce(${heartbeatRuns.issueId}::text, ${heartbeatRuns.nativeIssueId}::text,
-        ${heartbeatRuns.contextSnapshot}->>'issueId', ${heartbeatRuns.contextSnapshot}->>'taskId') = ${issue.id}`,
-    ));
-    if (!holder) return ordinary;
+    const pair = holderId && await readWorkspaceWait(db, issue, run, holderId);
+    if (!pair) return ordinary;
+    const { holder, stopped, owed } = pair;
     // Whichever run ended last, both a new wake and a bounded retry must
     // still be needed when their owner holds the issue lock.
     const workspaceWait: StrandedWorkspaceRetry = {
@@ -5059,18 +5045,29 @@ export function recoveryService(
         const runs = await tx.select({ id: heartbeatRuns.id, version: recoveryRunVersionColumn }).from(heartbeatRuns)
           .where(and(eq(heartbeatRuns.companyId, issue.companyId), inArray(heartbeatRuns.id, [holder.id, run.id])))
           .for("share");
-        return runs.some(r => r.id === holder.id && r.version === holder.rowVersion)
-          && runs.some(r => r.id === run.id && r.version === run.rowVersion)
-          && isTerminalIssueRun(holder) && !await hasPersistedDurableWaitPath(current, holder, undefined, tx);
+        if (!runs.some(r => r.id === holder.id && r.version === holder.rowVersion)
+          || !runs.some(r => r.id === run.id && r.version === run.rowVersion) || !isTerminalIssueRun(holder)) return false;
+        // Both versions are fenced. Stop on either run beats even new input;
+        // a parked receipt needs an opener, not a second execution owner.
+        if (stopped || await hasActiveExecutionPath(issue.companyId, issue.id, null, run.id, tx)
+          || await hasPendingWakeInteraction(tx, issue.companyId, issue.id)
+          || (await recoveryActionsSvc.getActiveForIssue(issue.companyId, issue.id, tx))?.ownerType === "board"
+          || await isAutomaticRecoverySuppressedByPauseHold(tx, issue.companyId, issue.id)
+          || await budgetServiceInTransaction(tx).getInvocationBlock(issue.companyId, run.agentId,
+            { issueId: issue.id, projectId: current.projectId })) return false;
+        const fresh = await readWorkspaceWait(tx, current, run, holder.id);
+        if (!fresh || fresh.stopped || fresh.owed !== owed) return false;
+        return fresh.owed || !await hasPersistedDurableWaitPath(current, holder, undefined, tx);
       },
     };
     // The retry row was created at deferral. Compare execution times only for
     // this pair, without replacing a review participant with a different agent.
     const lastEvent = (r: NonNullable<LatestIssueRun>) => (r.finishedAt ?? r.startedAt ?? r.createdAt).getTime();
-    if ((!participantId || holder.agentId === participantId) && lastEvent(holder) > lastEvent(run)) {
-      return { latest: holder, holder: null, workspaceWait };
+    if (!stopped && !owed && holder.status === "succeeded" && (!participantId || holder.agentId === participantId)
+      && lastEvent(holder) > lastEvent(run)) {
+      return { latest: holder, holder: null, workspaceWait, stopped, owed };
     }
-    return { latest: run, holder, workspaceWait };
+    return { latest: run, holder, workspaceWait, stopped, owed };
   }
 
   async function reconcileStrandedAssignedIssues(opts?: {
@@ -5248,6 +5245,7 @@ export function recoveryService(
       }
 
       const stranded = await strandedWorkspaceRun(issue, await getLatestIssueRun(issue.companyId, issue.id));
+      if (stranded.stopped) { result.skipped += 1; continue; }
       let latestRun = stranded.latest;
       await deps.afterStrandedLatestRunRead?.({ issueId: issue.id, runId: latestRun?.id ?? null });
       // The run's own executor still settles it: it schedules the bounded retry
@@ -5443,6 +5441,9 @@ export function recoveryService(
           issue.companyId,
           issue.id,
           issue.status === "in_review" ? agentId : null,
+          // Assigned work takes parked input after its grace period, except
+          // for reviews and monitored tasks that its scan does not visit.
+          stranded.owed && (issue.monitorNextCheckAt || issue.status === "in_review") ? latestRun?.id : undefined,
         )
       ) {
         result.skipped += 1;
@@ -5486,6 +5487,7 @@ export function recoveryService(
       const participant = issue.status === "in_review" && participantAgentId
         ? await strandedWorkspaceRun(issue, await getLatestIssueRunForAgent(issue.companyId, issue.id, participantAgentId), participantAgentId)
         : null;
+      if (participant?.stopped) { result.skipped += 1; continue; }
       const participantLatestRunForRecovery = participant?.latest ?? null;
       const executionRecoverySource =
         issue.status === "in_review"
@@ -5667,9 +5669,9 @@ export function recoveryService(
       // Environment selection stopped before provider work. Waiting on our
       // own run needs no configuration change. Honor an existing wait first;
       // otherwise use the same bounded scheduler and predecessor claim.
-      const { holder, workspaceWait } = participant ?? stranded;
+      const { holder, workspaceWait, owed } = participant ?? stranded;
       if (executionRecoverySource?.agentId === agentId && holder) {
-        if (personStopOutcome(executionRecoverySource.resultJson) || await hasPersistedDurableWaitPath(issue, holder, pass)) {
+        if (!owed && await hasPersistedDurableWaitPath(issue, holder, pass)) {
           result.skipped += 1;
           continue;
         }
@@ -5682,7 +5684,7 @@ export function recoveryService(
         }
         // A stale observation cannot authorize escalation either. Other
         // refusals, like exhaustion, still need the normal workspace step.
-        if (outcome.personStopped || outcome.workspaceWaitChanged) {
+        if (outcome.personStopped || outcome.workspaceWaitChanged || await hasActiveExecutionPath(issue.companyId, issue.id, null, executionRecoverySource.id)) {
           result.skipped += 1;
           continue;
         }
@@ -5725,6 +5727,7 @@ export function recoveryService(
             previousStatus: issue.status as StrandedPreviousStatus,
             latestRun,
             recoveryCause: "configuration_incomplete",
+            workspaceWait,
             comment:
               "Paperclip classified the latest adapter failure as `configuration_incomplete`. " +
               "Moving the issue to `blocked` with the configuration fix recorded instead of creating a recovery takeover.",
@@ -5969,6 +5972,7 @@ export function recoveryService(
             previousStatus: "in_review",
             latestRun: participantLatestRun,
             recoveryCause: "configuration_incomplete",
+            workspaceWait,
             comment:
               "Paperclip classified the active review participant's latest adapter failure as " +
               "`configuration_incomplete`. Moving the issue to `blocked` with the configuration fix " +
@@ -6051,6 +6055,8 @@ export function recoveryService(
           retryReason: EXECUTION_REVIEW_PARTICIPANT_RECOVERY_REASON,
           source: "issue.execution_review_recovery",
           retryOfRunId: participantLatestRun.id,
+          workspaceWait: participant?.workspaceWait,
+          reviewAssigneeId: issue.assigneeAgentId,
           extraContext: {
             currentStageId: pendingExecutionState.currentStageId ?? null,
             currentStageType: pendingExecutionState.currentStageType ?? null,
@@ -7648,7 +7654,21 @@ export function recoveryService(
   // task with nothing running, nothing pending and no one else's move. The
   // stranded sweep above still decides how a known failure resumes.
   const assignedWork = assignedWorkSweep(db, {
-    enqueueWakeup: (agentId, opts) => deps.enqueueWakeup(agentId, opts),
+    enqueueWakeup: async (agentId, opts) => {
+      // The assigned-work claim commits before admission. Use the same locked
+      // decision as the scheduler for its failed workspace waiter, too.
+      const guard = opts.issueStateGuard;
+      if (!guard?.withoutSuccessorOfRunId) return deps.enqueueWakeup(agentId, opts);
+      const issueId = readNonEmptyString(opts.payload.issueId);
+      if (!issueId) return null;
+      const [issue] = await db.select(recoveryIssueFields).from(issues).where(eq(issues.id, issueId));
+      if (!issue || issue.assigneeAgentId !== agentId) return null;
+      const waiter = await getLatestIssueRun(issue.companyId, issue.id);
+      if (waiter?.id !== guard.withoutSuccessorOfRunId) return null;
+      const { workspaceWait } = await strandedWorkspaceRun(issue, waiter);
+      if (!workspaceWait) return null;
+      return deps.enqueueWakeup(agentId, { ...opts, issueStateGuard: { ...guard, workspaceWait } });
+    },
     liveRunExecutions: deps.liveRunExecutions,
     settleLostRunProcess: deps.settleLostRunProcess,
     startSavedWorkRecovery: deps.startSavedWorkRecovery,
