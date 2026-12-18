@@ -184,11 +184,15 @@ describe("the assignee's low-trust boundary at assignment", () => {
     });
     app.use("/api", headlessQueuesEventsRoutes(db));
     app.use(errorHandler);
-    const response = await request(app).post(`/api/issues/${f.targetId}/${action}`).send({ assignee: f.reviewer });
+    const assign = () => request(app).post(`/api/issues/${f.targetId}/${action}`).send({ assignee: f.reviewer });
+    const response = await assign();
     expect.soft(response.status, response.body.error).toBe(422);
     expect.soft(response.body.details).toEqual(f.refusal.details);
     expect((await db.select().from(issues).where(eq(issues.id, f.targetId)))[0]?.assigneeAgentId).toBe(f.agentId);
     expect(await f.wakes()).toHaveLength(0);
+    await db.update(agents).set({ permissions: f.permissions(f.outside) }).where(eq(agents.id, f.reviewer));
+    await assign().expect(200);
+    expect((await db.select().from(issues).where(eq(issues.id, f.targetId)))[0]?.assigneeAgentId).toBe(f.reviewer);
   });
 
   it("keeps the REST agent refusal", async () => {

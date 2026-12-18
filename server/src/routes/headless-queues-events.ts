@@ -9,6 +9,7 @@ import {
 import { assertNotSupportSession } from "../services/cloud-support-session.js";
 import { badRequest, forbidden, notFound, unauthorized } from "../errors.js";
 import { authorizationDeniedDetails, authorizationService } from "../services/authorization.js";
+import { assertAgentTaskInAssigneeTrustBoundary } from "../services/assignee-trust-boundary.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import {
   assertCanonicalIssueAccess,
@@ -223,6 +224,13 @@ export function headlessQueuesEventsRoutes(
     });
     if (!decision.allowed) {
       throw forbidden(decision.explanation, authorizationDeniedDetails(decision));
+    }
+    if (targetAssigneeAgentId && req.actor.type === "agent") {
+      // Both assign and handoff hold the task lock here. Use its current
+      // placement, not the route's snapshot from before the transaction.
+      const current = await resolveIssueByIdOrIdentifier(txOrDb, issue.id, issue.companyId);
+      await assertAgentTaskInAssigneeTrustBoundary(txOrDb as Db, req.actor, issue.companyId, targetAssigneeAgentId,
+        { id: current.id, projectId: current.projectId, parentId: current.parentId, executionPolicy: current.executionPolicy }, "assigned");
     }
   }
 
