@@ -1,14 +1,14 @@
 import { createHash, randomUUID } from "node:crypto";
 import { desc, eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { agentWakeupRequests, agents, assets, cases, companies, createDb, documentRevisions, documents, heartbeatRunEvents, heartbeatRuns, issueAttachments, issueComments, issueDocuments, issues, issueThreadInteractions } from "@paperclipai/db";
+import { agentWakeupRequests, agents, assets, cases, companies, createDb, documentAnnotationThreads, documentRevisions, documents, heartbeatRunEvents, heartbeatRuns, issueAttachments, issueComments, issueDocuments, issues, issueThreadInteractions } from "@paperclipai/db";
 import { caseFactsFingerprint, type CaseExecutionContext } from "../case-context.js";
 import { buildExecutionContinuation } from "../execution-continuation.js";
 import { startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
 import { buildPaperclipWakePayload } from "../heartbeat/run-preparation.js";
 import { buildPaperclipTaskMarkdown } from "../heartbeat/task-markdown.js";
 import { prepareHeartbeatTaskContext } from "../heartbeat/task-context.js";
-import { nativeAssignmentDigest, nativeAssignmentDigestToRecord, nativeRunSubmittedTurn, previousNativeTurn } from "../heartbeat/runtime-selection.js";
+import { nativeAssignmentDigest, nativeAssignmentDigestToRecord, nativeTaskDocumentRevisions, nativeRunSubmittedTurn, previousNativeTurn } from "../heartbeat/runtime-selection.js";
 import { buildNativeExecutionInput } from "./native-execution-input.js";
 import { findNativeSessionResumeRun } from "./native-session-resume.js";
 import { claimFirstTurnQueuedInput } from "./first-turn-queued-input.js";
@@ -509,8 +509,10 @@ describe("the opening of a kept native session's next turn", () => {
         completionContract: { id: randomUUID(), sha256: `sha256:${"a".repeat(64)}`, schemaVersion: "paperclip.run-result.v1",
           contract: { revision: "1", objective: "Keep the bridge running.", criteria: [{ id: "objective", requirement: "Answer the wake" }] } },
         ...extra });
+    // As runtime selection records it: the brief, the task's own fields and decisions on the wake, the documents' revisions.
     const digestOf = async (turnRunId: string, prepared: Awaited<ReturnType<typeof prepare>>) => nativeAssignmentDigest({
       brief: prepared.paperclipTaskBriefSha256, sections: "",
+      documentRevisions: await nativeTaskDocumentRevisions(db, { companyId, issueId: issue.id }),
       wakeIssue: (await buildPaperclipWakePayload({ db, companyId, agentId, runId: turnRunId, contextSnapshot: prepared }) as { issue?: unknown }).issue });
     let previous: { run: { runnerProfileJson: unknown }; submitted: boolean } | null = null;
     for (const run of runs) {
@@ -717,6 +719,18 @@ describe("the opening of a kept native session's next turn", () => {
     const { issue, notesId } = await documentedTask();
     const { input } = await preparedRunsThen(issue, [{}], () => writePlan(notesId, "Bridge notes: the east span is open again."),
       { comment: "Short follow-up on the bridge." });
+    expect(input.continuationPrompt ?? null, "the full framing").toBeNull();
+  }, 60_000);
+
+  // An open thread on the Plan is the person's review: the comment's wake keeps the full framing that renders it.
+  it("keeps the full framing for a comment's wake on a task whose Plan has an open thread", async () => {
+    const { issue, planId } = await documentedTask();
+    const { input, wake } = await preparedRunsThen(issue, [{}], async () => {
+      await db.insert(documentAnnotationThreads).values({ companyId, issueId: issue.id, documentId: planId, documentKey: "plan",
+        originalRevisionNumber: 1, currentRevisionNumber: 1, selectedText: "publish the report", normalizedStart: 25,
+        normalizedEnd: 43, markdownStart: 25, markdownEnd: 43, anchorSelector: {} as never, createdByUserId: owner } as never);
+    }, { comment: "Short follow-up on the bridge." });
+    expect((wake.planReviewContext as { threads?: unknown[] } | undefined)?.threads, "the open thread").toHaveLength(1);
     expect(input.continuationPrompt ?? null, "the full framing").toBeNull();
   }, 60_000);
 });

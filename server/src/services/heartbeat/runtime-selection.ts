@@ -40,7 +40,9 @@ import { agentHarnessType, CHAT_PROVIDERS } from "@paperclipai/shared";
 import {
   type agents,
   completionContracts,
+  documents,
   heartbeatRunEvents,
+  issueDocuments,
   heartbeatRuns,
   issueThreadInteractions,
   nativeRunFinalizations,
@@ -115,7 +117,19 @@ type IssueRef = Parameters<typeof ensureNativeCompletionContract>[0]["issue"] & 
  * priority, work mode). Versioned: a digest of another version never matches. Without a recorded brief the digest
  * matches nothing (fail closed).
  */
-export function nativeAssignmentDigest(input: { brief: unknown; sections: string; wakeIssue?: unknown; wakeDecisions?: unknown }) {
+/**
+ * The revision of each of the task's documents (its Plan among them). A kept session's compact turn names none of them,
+ * so a change to any document changes the assignment digest and takes the full framing.
+ */
+export async function nativeTaskDocumentRevisions(db: Db, input: { companyId: string; issueId: string }) {
+  return db.select({ key: issueDocuments.key, documentId: documents.id, revisionId: documents.latestRevisionId })
+    .from(issueDocuments).innerJoin(documents, and(eq(documents.id, issueDocuments.documentId), eq(documents.companyId, input.companyId)))
+    .where(and(eq(issueDocuments.companyId, input.companyId), eq(issueDocuments.issueId, input.issueId)))
+    .orderBy(issueDocuments.key, documents.id);
+}
+
+export function nativeAssignmentDigest(input: { brief: unknown; sections: string; wakeIssue?: unknown; wakeDecisions?: unknown;
+  documentRevisions?: ReadonlyArray<{ key: string; documentId: string; revisionId: string | null }> }) {
   const brief = readNonEmptyString(input.brief);
   if (!brief) return `unproven:${randomUUID()}`;
   const issue = parseObject(input.wakeIssue);
@@ -130,7 +144,9 @@ export function nativeAssignmentDigest(input: { brief: unknown; sections: string
   return "v3:" + createHash("sha256").update(JSON.stringify({ brief, sections: input.sections, issue: {
     title: field("title"), description: field("description"), descriptionTruncated: field("descriptionTruncated"),
     status: field("status"), priority: field("priority"), workMode: field("workMode"),
-  }, ...(decisions.length ? { decisions } : {}) })).digest("hex");
+  }, ...(decisions.length ? { decisions } : {}),
+  ...(input.documentRevisions?.length ? { documents: input.documentRevisions.map(({ key, documentId, revisionId }) => ({ key, documentId, revisionId })) } : {}),
+  })).digest("hex");
 }
 
 /**
@@ -1032,6 +1048,7 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
           context, remote: executionTarget?.kind === "remote", planning: executionMode === "plan", workMode: issueRef.workMode ?? null,
         });
       const previousTurnSubmitted = previousNativeRun ? await nativeRunSubmittedTurn(db, previousNativeRun) : false;
+      const taskDocumentRevisions = await nativeTaskDocumentRevisions(db, { companyId: agent.companyId, issueId: issueRef.id });
       const buildExecution = ({ normalizedSessionId, resumedSession }: { normalizedSessionId: string; resumedSession: boolean }) => {
             const taskMarkdownText =
                 nativeReviewRequest ?? readNonEmptyString(maskForProvider(
@@ -1051,7 +1068,8 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
             const assignment = [taskMarkdownText, ownSections].filter(Boolean).join("\n\n");
             const assignmentDigest = nativeAssignmentDigest({ brief: nativeReviewRequest ? null : context.paperclipTaskBriefSha256,
               sections: ownSections, wakeIssue: parseObject(maskForProvider(context.paperclipWake)).issue,
-              wakeDecisions: parseObject(parseObject(maskForProvider(context.paperclipWake)).executionContinuation).humanResponses });
+              wakeDecisions: parseObject(parseObject(maskForProvider(context.paperclipWake)).executionContinuation).humanResponses,
+              documentRevisions: taskDocumentRevisions });
             const built = buildNativeExecutionInput({
               onDeliveredContinuationMessages: (prompt, delivered, bootstrap) => deliveredContinuationByPrompt.set(prompt, { delivered, bootstrap }),
               onOpeningHumanResponses: (prompt, responses) => openingResponsesByPrompt.set(prompt, responses),

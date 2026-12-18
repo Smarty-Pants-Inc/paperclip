@@ -14,6 +14,21 @@ export const KEPT_SESSION_FRAMED_WAKE_REASONS = [
   "issue_monitor_due", "issue_blockers_resolved", "issue_reopened_via_comment", "issue_continuation_needed",
 ] as const;
 
+type WakeReviewContext = {
+  threads: unknown[]; interaction?: unknown; truncated: boolean; totals: { openThreadCount: number };
+};
+/**
+ * A plan or document review context that only names the task's documents (no open thread, no plan interaction, nothing
+ * cut) brings the kept session nothing new: the documents' revisions are under the assignment digest. Any thread or
+ * interaction keeps the full framing that renders it.
+ */
+function quietReviewContext(context: WakeReviewContext | null | undefined) {
+  return !context || (context.threads.length === 0 && context.totals.openThreadCount === 0 && !context.interaction && !context.truncated);
+}
+function quietDocumentReviewContext(context: { documents: WakeReviewContext[]; truncated: boolean; totals: { openThreadCount: number } } | null | undefined) {
+  return !context || (!context.truncated && context.totals.openThreadCount === 0 && context.documents.every(quietReviewContext));
+}
+
 export function buildNativeContinuationPrompt(input: {
   wakePayload: unknown;
   previousRunId: string;
@@ -85,7 +100,8 @@ export function buildNativeContinuationPrompt(input: {
     (wake.externalChatExecutionBound && !externalChat) || wake.externalChatQuestionResponse ||
     wake.taskWatchdog || wake.livenessContinuation || wake.activeTreeHold ||
     wake.skillTest || wake.executionStage || wake.agentMessage ||
-    wake.documentReviewContext || wake.planReviewContext || wake.annotationDeltas.length > 0
+    !quietReviewContext(wake.planReviewContext) || !quietDocumentReviewContext(wake.documentReviewContext) ||
+    wake.annotationDeltas.length > 0
   ) return null;
   const taskChanges = Object.fromEntries(
     (["title", "description"] as const)
