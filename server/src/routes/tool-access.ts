@@ -98,6 +98,7 @@ import { ToolGatewayHttpError, type ToolGatewayService } from "../services/tool-
 import { authorizationService } from "../services/authorization.js";
 import { mcpAppViewsService } from "../services/mcp-app-views.js";
 import { createConnectionContentDeletion } from "../services/tool-access/connections/content-deletion.js";
+import { connectionContentDeletionDisabled } from "../services/tool-access/connections/content-deletion-policy.js";
 import { revokeGoogleAccessForRemovedInstance } from "../services/tool-access/connections/google-pending-revocation.js";
 import { secretService } from "../services/secrets.js";
 import { logger } from "../middleware/logger.js";
@@ -2963,7 +2964,10 @@ function connectorEnrollmentPrincipal(req: Request): string {
     if (aiConnectionRouterPluginKey(existing)) throw badRequest("Remove this connection pool through its revision-checked pool settings.");
     const applicationBefore = await svc.getApplication(existing.applicationId);
     const deleteStoredContent = req.query.deleteStoredContent === "true";
-    if (deleteStoredContent) assertBoard(req);
+    if (deleteStoredContent) {
+      assertBoard(req);
+      assertContentDeletionEnabled();
+    }
     const pluginKeyBeforeArchive = await aiProviderPlugins.readConnectionPluginKey(existing.companyId, existing.id);
     const { connection, removal } = await svc.archiveConnection(
       existing.id,
@@ -3040,6 +3044,12 @@ function connectorEnrollmentPrincipal(req: Request): string {
     res.json({ abandoned: true, connection: result.connection });
   });
 
+  function assertContentDeletionEnabled() {
+    if (connectionContentDeletionDisabled()) {
+      throw forbidden("Deletion is switched off on this server; nothing was removed.");
+    }
+  }
+
   async function requestStoredContentDeletion(req: Request, connection: { id: string; companyId: string }) {
     const actor = getActorInfo(req);
     const { deletion, created } = await contentDeletion.request(connection, {
@@ -3065,7 +3075,7 @@ function connectorEnrollmentPrincipal(req: Request): string {
     const existing = await getAccessibleResource(req, res, svc.getConnection(req.params.connectionId as string), "Tool connection not found");
     if (!existing) return;
     await assertToolConnectionConfigureAccess(req, existing);
-    res.json(await contentDeletion.storedContent(existing));
+    res.json({ ...await contentDeletion.storedContent(existing), contentDeletionDisabled: existing.contentDeletionDisabled });
   });
 
   router.post("/tool-connections/:connectionId/stored-content/deletion", managementGuard("connections:configure", "POST /tool-connections/:connectionId/stored-content/deletion", { personal: true }), async (req, res) => {
@@ -3073,6 +3083,7 @@ function connectorEnrollmentPrincipal(req: Request): string {
     const existing = await getAccessibleResource(req, res, svc.getConnection(req.params.connectionId as string), "Tool connection not found");
     if (!existing) return;
     await assertToolConnectionConfigureAccess(req, existing);
+    assertContentDeletionEnabled();
     res.status(202).json({ deletion: await requestStoredContentDeletion(req, existing) });
   });
 
@@ -3081,7 +3092,7 @@ function connectorEnrollmentPrincipal(req: Request): string {
     const existing = await getAccessibleResource(req, res, svc.getConnection(req.params.connectionId as string), "Tool connection not found");
     if (!existing) return;
     await assertToolConnectionConfigureAccess(req, existing);
-    res.json({ deletion: await contentDeletion.latestDeletion(existing) });
+    res.json({ deletion: await contentDeletion.latestDeletion(existing), contentDeletionDisabled: existing.contentDeletionDisabled });
   });
 
   router.post("/tool-connections/:connectionId/health-check", managementGuard("connections:configure", "POST /tool-connections/:connectionId/health-check", { personal: true }), async (req, res) => {
