@@ -34,4 +34,7 @@ export interface LifecycleEffects {
   initializeHeadless(db: Db, agent: { companyId: string; id: string }): Promise<void>;
   prepareHireApproval(db: Db, agent: AgentHireRecord, payload?: Record<string, unknown> | null): Promise<AgentConfigurationPatch>;
   completeHireApproval(db: Db, agent: AgentHireRecord, previous: AgentHireRecord): Promise<void>;
+  /** A hire that completes an existing row (finishing a setup draft, or approving a pending hire) may change that
+   * row's permissions without going through configuration; the service retires what the change would revive. */
+  afterHirePermissionsChange?(db: Db, change: { companyId: string; agentId: string; before: unknown; after: unknown; source: string }): Promise<void>;
 }

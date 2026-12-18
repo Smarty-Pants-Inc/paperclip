@@ -59,22 +59,22 @@ export async function workspaceArchive(input: {
   const fail = (reason: string): never => { throw new Error(`remote_workspace_archive_${reason}`); };
   // Never attach raw source paths, stat values, or Git contents to a refusal. The
   // one path a refusal may name is a Git repository's path inside the workspace,
-  // in a closed character set (failGitSetting below).
+  // in a closed character set (failGitSetting below). Ours: a changed file is
+  // named by nothing: any hash of a path tells which path.
   let captureRoot = ".";
-  const failChanged = (check: string, key: string, relative: string): never => {
-    const hash = crypto.createHash("sha256").update(relative || ".").digest("hex").slice(0, 12);
-    return fail(`changed: check=${check} key=${key} pathHash=${hash}`);
-  };
+  const failChanged = (check: string, key: string, _relative?: string): never => fail(`changed: check=${check} key=${key}`);
   // A refused Git setting names the repository's path in the workspace and the
   // setting's config key or Git file, never a value. A name outside a small safe
-  // set is replaced: a repository path by its hash, a remote or branch name by
-  // `(url)` or `(name)`, because a remote can be named by a URL with a credential.
+  // set is replaced: a repository path by its place in capture's order (`#2 of 3`,
+  // never a hash of it), a remote or branch name by `(url)` or `(name)`, because a
+  // remote can be named by a URL with a credential.
   const repositoryNames = new Map<string, string>();
+  let repositoryOrder: string[] = [];
   const repositoryField = (repo: string) => {
     const relative = repositoryNames.get(repo) ?? (path.relative(captureRoot, repo).split(path.sep).join("/") || ".");
     return relative.length <= 256 && /^(?:\.|[A-Za-z0-9._@+-]{1,128}(?:\/[A-Za-z0-9._@+-]{1,128}){0,31})$/u.test(relative)
       && !relative.split("/").includes("..")
-      ? `repo=${relative}` : `repoHash=${crypto.createHash("sha256").update(relative).digest("hex").slice(0, 12)}`;
+      ? `repo=${relative}` : `repo=#${repositoryOrder.indexOf(relative) + 1} of ${repositoryOrder.length}`;
   };
   const settingName = (key: string) => {
     const parts = /^([a-z0-9-]{1,32})\.(?:(.+)\.)?([a-z0-9-]{1,32})$/iu.exec(key);
@@ -631,7 +631,8 @@ export async function workspaceArchive(input: {
     if (!sourceEntry.isDirectory() || sourceEntry.isSymbolicLink()) fail("source_invalid");
     const root = captureRoot = await fs.realpath(input.cwd!);
     const entries = await walk(root, true);
-    for (const relative of new Set(directories)) {
+    repositoryOrder = [...new Set(directories)];
+    for (const relative of repositoryOrder) {
       const repo = path.join(root, relative);
       repositoryNames.set(repo, relative || ".");
       try {
@@ -669,7 +670,7 @@ export async function workspaceArchive(input: {
     try {
       const tree = path.join(scratch, "tree"); await fs.mkdir(tree, { mode: 0o700 });
       const before = await walk(root, true, true);
-      const repositories = [...new Set(directories)];
+      const repositories = repositoryOrder = [...new Set(directories)];
       const gitSignatures = new Map<string, string>();
       const signature = async (repo: string, settings?: Awaited<ReturnType<typeof portableGitSettings>>) => {
         const fence = await assertGitSourceFence(repo);
@@ -1113,11 +1114,11 @@ export function remoteWorkspaceCaptureFailureMessage(error: unknown): string | n
   if (typeof failure.message === "string" && (validation.includes(failure.message)
     // This allowlist also runs in the relay and controller; a bare prefix
     // match there would copy untrusted sandbox text into save receipts.
-    || /^remote_workspace_archive_changed: check=(?:file_open|file_read|directory|git_state|git_copy|archive_entry|manifest_write|tree_compare|git_recheck) key=(?:type|dev|ino|realpath|size|mode|mtimeNs|ctimeNs|sha256|signature|entry)(?:,(?:dev|ino|size|mode|mtimeNs|ctimeNs)){0,5} pathHash=[a-f0-9]{12}$/.test(failure.message)
+    || /^remote_workspace_archive_changed: check=(?:file_open|file_read|directory|git_state|git_copy|archive_entry|manifest_write|tree_compare|git_recheck) key=(?:type|dev|ino|realpath|size|mode|mtimeNs|ctimeNs|sha256|signature|entry)(?:,(?:dev|ino|size|mode|mtimeNs|ctimeNs)){0,5}$/.test(failure.message)
     // A refused Git setting: the repository's path in the workspace and the
     // setting's key or Git file, in the closed grammar workspaceArchive writes.
     || failure.message.length <= 640
-      && /^remote_workspace_archive_unsupported_git_setting: (?:repo=(?:\.|(?!\.\.?[/ ])[A-Za-z0-9._@+-]{1,128}(?:\/(?!\.\.?[/ ])[A-Za-z0-9._@+-]{1,128}){0,31})|repoHash=[a-f0-9]{12}) (?:key=(?:[a-z0-9-]{1,32}\.(?:[A-Za-z0-9_-][A-Za-z0-9._-]{0,63}(?:\/[A-Za-z0-9_-][A-Za-z0-9._-]{0,63}){0,31}\.|\(url\)\.|\(name\)\.)?[a-z0-9-]{1,32}|\(unprintable\))|file=objects\/(?:[A-Za-z0-9._-]{1,64}(?:\/[A-Za-z0-9._-]{1,64}){0,3}|\(name\))) reason=[a-z_]{1,48}$/.test(failure.message))) {
+      && /^remote_workspace_archive_unsupported_git_setting: (?:repo=(?:\.|(?!\.\.?[/ ])[A-Za-z0-9._@+-]{1,128}(?:\/(?!\.\.?[/ ])[A-Za-z0-9._@+-]{1,128}){0,31})|repo=#[1-9][0-9]{0,5} of [1-9][0-9]{0,5}) (?:key=(?:[a-z0-9-]{1,32}\.(?:[A-Za-z0-9_-][A-Za-z0-9._-]{0,63}(?:\/[A-Za-z0-9_-][A-Za-z0-9._-]{0,63}){0,31}\.|\(url\)\.|\(name\)\.)?[a-z0-9-]{1,32}|\(unprintable\))|file=objects\/(?:[A-Za-z0-9._-]{1,64}(?:\/[A-Za-z0-9._-]{1,64}){0,3}|\(name\))) reason=[a-z_]{1,48}$/.test(failure.message))) {
     return failure.message;
   }
   const childText = (typeof failure.stderr === "string" ? failure.stderr : "")
@@ -1205,7 +1206,7 @@ export function readRemoteWorkspaceSaveCheck(stdout: string): RemoteWorkspaceSav
   if (record.ok !== false || typeof record.refusal !== "string") return null;
   if (remoteWorkspaceCaptureFailureMessage({ message: record.refusal }) !== record.refusal) return null;
   const repository = typeof record.repository === "string" && record.repository.length <= 300
-    && /^(?:repo=(?:\.|(?!\.\.?[/ ])[A-Za-z0-9._@+-]{1,128}(?:\/(?!\.\.?[/ ])[A-Za-z0-9._@+-]{1,128}){0,31})|repoHash=[a-f0-9]{12})$/.test(record.repository)
+    && /^(?:repo=(?:\.|(?!\.\.?[/ ])[A-Za-z0-9._@+-]{1,128}(?:\/(?!\.\.?[/ ])[A-Za-z0-9._@+-]{1,128}){0,31})|repo=#[1-9][0-9]{0,5} of [1-9][0-9]{0,5})$/.test(record.repository)
     // Capture never names a repository through a `.` or `..` segment.
     && (record.repository === "repo=." || !record.repository.slice("repo=".length).split("/").some(part => part === "." || part === ".."))
     ? record.repository : null;
