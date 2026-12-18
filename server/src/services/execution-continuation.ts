@@ -494,7 +494,7 @@ export async function buildExecutionContinuation(input: {
     eq(heartbeatRunEvents.companyId, companyId), eq(heartbeatRunEvents.runId, input.previousContextRunId),
     inArray(heartbeatRunEvents.eventType, ["turn.accepted", "turn.started"]))).orderBy(asc(heartbeatRunEvents.seq)).limit(1) : [];
   const [previousGeneration] = input.previousContextRunId && input.nativeProviderSessionId
-    ? await db.select({ payload: heartbeatRunEvents.payload }).from(heartbeatRunEvents).where(and(
+    ? await db.select({ payload: heartbeatRunEvents.payload, eventType: heartbeatRunEvents.eventType }).from(heartbeatRunEvents).where(and(
       eq(heartbeatRunEvents.companyId, companyId), eq(heartbeatRunEvents.runId, input.previousContextRunId),
       inArray(heartbeatRunEvents.eventType, ["session.started", "session.resumed", "session.reconciled"]),
       accepted ? sql`${heartbeatRunEvents.seq} <= ${accepted.seq}` : undefined,
@@ -536,20 +536,28 @@ export async function buildExecutionContinuation(input: {
   const sameGeneration = legacySameSession || (!!input.nativeSessionId && input.nativeSessionId === previousRun?.nativeSessionId
     && !!input.nativeProviderSessionId
     && (eventOrCoverageProviderId ?? savedReadProviderId) === input.nativeProviderSessionId);
-  // Proved by the read state alone: the stored snapshot is not what the run delivered (its opening could clip it).
-  // Only revisions its opening carried WHOLE count, from its receipt: when it had a compact prompt, a revision both
-  // forms carried, since nothing records whether the Runner fell back to the bootstrap. Revisions the run itself
-  // already counted as delivered (its snapshot without its own delta) stay delivered.
+  // A witness proves the session, not what the run's opening carried: the stored snapshot is not what the run
+  // delivered (its opening could clip it). Only revisions its opening carried WHOLE count, from its receipt, in the
+  // form the run submitted: a session.started event proves the bootstrap (a fresh session), a resume event proves the
+  // compact prompt when the run had one; with no event (the read state, or the coverage alone) a revision both forms
+  // carried. Revisions the run itself already counted as delivered (its snapshot without its own delta) stay delivered.
   // A session control run's receipt was recorded before dispatch and proves nothing: only what it carried forward counts.
+  // Under an event or the coverage, a run recorded before receipts existed keeps its snapshot as the witness.
   const readStateWitness = sameGeneration && !legacySameSession && !eventOrCoverageProviderId;
+  const previousProfile = object(previousRun?.profile);
+  const recordedReceipt = previousProfile.nativeDeliveredContinuationMessages !== null
+    && typeof previousProfile.nativeDeliveredContinuationMessages === "object";
+  const receiptWitness = readStateWitness || (sameGeneration && !legacySameSession && taskOpening && recordedReceipt);
   const provenWhole = new Map<string, string>();
-  if (readStateWitness) {
-    const profile = object(previousRun?.profile);
-    const delivered = taskOpening ? object(profile.nativeDeliveredContinuationMessages) : {};
-    const bootstrap = object(profile.nativeBootstrapDeliveredContinuationMessages);
-    const compact = typeof object(profile.nativeExecutionInput).continuationPrompt === "string";
-    for (const [id, revision] of Object.entries(delivered)) {
-      if (typeof revision === "string" && (!compact || bootstrap[id] === revision)) provenWhole.set(id, revision);
+  if (receiptWitness) {
+    const delivered = taskOpening ? object(previousProfile.nativeDeliveredContinuationMessages) : {};
+    const bootstrap = object(previousProfile.nativeBootstrapDeliveredContinuationMessages);
+    const compact = typeof object(previousProfile.nativeExecutionInput).continuationPrompt === "string";
+    const submittedForm = !compact ? "delivered" : !savingEventProviderId ? "both"
+      : previousGeneration?.eventType === "session.started" ? "bootstrap" : "delivered";
+    const receipt = submittedForm === "bootstrap" ? bootstrap : delivered;
+    for (const [id, revision] of Object.entries(receipt)) {
+      if (typeof revision === "string" && (submittedForm !== "both" || bootstrap[id] === revision)) provenWhole.set(id, revision);
     }
     const priorDelta = Array.isArray(object(priorEnvelope.resumeDelta).messages)
       ? (object(priorEnvelope.resumeDelta).messages as unknown[]).map(object) : null;
@@ -618,7 +626,7 @@ export async function buildExecutionContinuation(input: {
       && Array.isArray(readCoverage.omitted) ? readCoverage.omitted.map(object) : [];
   const acceptedSnapshotRevision = (message: ExecutionContinuationEnvelope["messages"][number]) => {
     if (!readMessages) return false;
-    if (readStateWitness && readEnvelope === priorEnvelope) return provenWhole.get(message.id) === message.updatedAt;
+    if (receiptWitness && readEnvelope === priorEnvelope) return provenWhole.get(message.id) === message.updatedAt;
     const prior = deliveredById.get(message.id);
     return readOmitted.some(prior => prior.id === message.id && prior.updatedAt === message.updatedAt)
       || !!(prior && prior.updatedAt === message.updatedAt && prior.body === message.body
