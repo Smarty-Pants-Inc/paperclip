@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { sql } from "drizzle-orm";
-import { agents, applyPendingMigrations, companies, createDb, environmentLeases, environments, executionWorkspaces, heartbeatRuns, issues } from "@paperclipai/db";
+import { agents, applyPendingMigrations, companies, createDb, environmentLeases, environments, executionWorkspaces, heartbeatRuns, issues, nativeRunFinalizations } from "@paperclipai/db";
 import { startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
 import { resolveExternalTestDatabaseUrl } from "../../__tests__/helpers/external-test-database.js";
 import { nativeWorkspaceExportPendingForResource, nativeWorkspaceExportSources } from "./native-workspace-finalization-state.js";
@@ -50,7 +50,10 @@ describe("native workspace export sources of one sandbox", () => {
       return { row: row!, runId };
     };
     for (let message = 0; message < history; message++) await lease(message % 2 ? "finalized" : null, "expired");
-    return { companyId, lease, custom, newest: () => lease(null, "retained") };
+    // A failed run whose coordinator row is still `observed`, with no result: the state in which nativeWorkspaceSourcePending answers yes
+    // for any remote workspace reference that is not JSON null.
+    const observe = (runId: string) => db.insert(nativeRunFinalizations).values({ runId, companyId, issueId, phase: "observed", resultId: null });
+    return { companyId, lease, custom, observe, newest: () => lease(null, "retained") };
   }
 
   it("reads only the rows that can still hold unsaved files, not every message the sandbox ever served", async () => {
@@ -91,6 +94,33 @@ describe("native workspace export sources of one sandbox", () => {
     const next = await f.newest();
     const ids = (await nativeWorkspaceExportSources(db, next.row)).map(source => source.lease.id);
     expect(ids).toEqual(included ? [row.row.id] : []);
+  });
+
+  // The filter is a necessary condition of `observedRemoteWorkspace`: `remoteWorkspace is not null and <> 'null'::jsonb`. Any value that is
+  // present and is not JSON null, including an empty array, an array holding null and an empty object, still protects a failed run's files.
+  it.each([
+    ["an empty array", []],
+    ["an array holding null", [null]],
+    ["an array holding an object", [{ state: "saved" }]],
+    ["an empty object", {}],
+    ["a string", "saved"],
+    ["a number", 0],
+    ["false", false],
+  ] as const)("a failed run whose remote workspace reference is %s stays in the read and its files stay protected", async (_name, remoteWorkspace) => {
+    const f = await sandboxHistory(0);
+    const row = await f.custom("failed", { remoteWorkspace });
+    await f.observe(row.runId);
+    const next = await f.newest();
+    expect((await nativeWorkspaceExportSources(db, next.row)).map(source => source.lease.id)).toEqual([row.row.id]);
+    expect(await nativeWorkspaceExportPendingForResource(db, next.row, next.runId)).toBe(true);
+  });
+
+  it("does not protect a failed run whose remote workspace reference is JSON null or absent", async () => {
+    const f = await sandboxHistory(0);
+    for (const profile of [{ remoteWorkspace: null }, {}]) await f.observe((await f.custom("failed", profile)).runId);
+    const next = await f.newest();
+    expect(await nativeWorkspaceExportSources(db, next.row)).toEqual([]);
+    expect(await nativeWorkspaceExportPendingForResource(db, next.row, next.runId)).toBe(false);
   });
 
   // The workspace of a run is named inside its profile JSON as text. Joining it by casting the table's key to text cannot use the key's index,
