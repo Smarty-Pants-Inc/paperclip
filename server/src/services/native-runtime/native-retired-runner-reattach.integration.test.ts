@@ -411,17 +411,17 @@ describe.skipIf(!support.supported)("reattach of a proven-exited retired Runner 
             await ex.withRetiredAttachLaunch(fence, async () => {
               // The holder scan just passed. A different allocation can still be recorded.
               await environmentService(db).insertPendingCleanupLease({ ...allocation, providerLeaseId: `other-${boxB}`, failureReason: "orphan" });
-              const writer = Promise.withResolvers<number>();
+              let writerPid: number | undefined;
               inserting = db.transaction(async tx => {
                 const [peer] = await tx.execute<{ pid: number }>(sql`select pg_backend_pid() as pid`);
-                writer.resolve(peer!.pid);
+                writerPid = peer!.pid;
                 const service = environmentService(tx as unknown as Db);
                 if (c.race === "cleanup") await service.insertPendingCleanupLease({ ...allocation, failureReason: "orphan" });
                 else await service.acquireLease({ ...allocation, assertCompanyBinding: c.race === "bound" });
               }).then(() => { committed = true; });
-              const pid = await writer.promise;
               await vi.waitFor(async () => {
-                const [wait] = await db.execute(sql`select 1 from pg_locks where pid = ${pid} and locktype = 'advisory'
+                expect(writerPid).toBeDefined();
+                const [wait] = await db.execute(sql`select 1 from pg_locks where pid = ${writerPid} and locktype = 'advisory'
                   and not granted and cardinality(pg_blocking_pids(pid)) > 0`);
                 expect(committed || !!wait).toBe(true);
               }, { timeout: 10_000 });
