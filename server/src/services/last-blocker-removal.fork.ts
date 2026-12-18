@@ -3,6 +3,7 @@ import { and, desc, eq, inArray, sql } from "drizzle-orm";
 import { activityLog, agentWakeupRequests, issueRelations, issues, statusDecisions, type Db } from "@paperclipai/db";
 import { redactNativeResultText } from "../redaction.js";
 import { hasPendingWakeInteraction } from "./recovery/service.js";
+import { hasUnstartedChildReport } from "./native-runtime/native-child-completion-delivery.js";
 import { blockedStatusDetailsSql } from "./interruption-block-release.js";
 import {
   buildIssueBlockersResolvedWakeStateKey,
@@ -109,8 +110,12 @@ export async function removalStillCurrent(db: Db, intent: Intent, issueId: strin
   const key = buildIssueBlockersResolvedWakeStateKey({ dependentIssueId: issueId, blockerIssueIds,
     blockedTransitionAt: task.blockedTransitionAt });
   const blockActivityId = intent.payload?.blockActivityId;
+  // A pending child report owns the next turn, even when the scheduler
+  // dispatches one request at a time. Leave its authorized payload intact.
   return key === intent.idempotencyKey && typeof blockActivityId === "string" &&
-    blockActivityId === await dependencyBlockActivity(db, task);
+    blockActivityId === await dependencyBlockActivity(db, task) && !await hasUnstartedChildReport(db, {
+      companyId: intent.companyId, issueId, agentId: intent.agentId,
+    });
 }
 
 /** A completion may have checked the ready set before this edit committed.
