@@ -6,8 +6,8 @@ import { logger } from "../middleware/logger.js";
 import { notifyEnvironmentCleanup } from "./environment-cleanup-notifications.js";
 import { appendHeartbeatRunEvent } from "./heartbeat-run-events.js";
 import { notifyQueuedRunDispatch } from "./run-dispatch-notifications.js";
-import { lockPiBox, piBoxFacts, type CustodyDebt } from "./pi-custody-debts.js";
-import { prepareUnconfirmedSourceSandboxStop } from "./sandbox-stop-and-retain.js";
+import { lockPiBox, piBoxFacts, settlePiResumeFailure, type CustodyDebt } from "./pi-custody-debts.js";
+import { prepareHistoricalSandboxStopVerification, prepareUnconfirmedSourceSandboxStop } from "./sandbox-stop-and-retain.js";
 
 type Fields = Record<string, unknown>;
 const object = (value: unknown): Fields => value && typeof value === "object" && !Array.isArray(value) ? value as Fields : {};
@@ -107,6 +107,10 @@ async function processDebt(db: Db, row: CustodyDebt, inspect?: Inspect) {
     .where(and(eq(piCustodyDebts.epoch, row.epoch), eq(piCustodyDebts.status, "open"), lte(piCustodyDebts.dueAt, new Date()))).returning();
   if (!claimed) return;
   const provisional = claimed.evidence.provisional === true;
+  if (!provisional && typeof claimed.evidence.reservation === "string") {
+    await settlePiResumeFailure(db, claimed.leaseId, { epoch: claimed.epoch, token: claimed.evidence.reservation, requireLive: false }, false);
+    return;
+  }
   const observation = provisional && inspect ? await inspect(claimed).catch(() => undefined) : undefined;
   const outcome = provisional ? held("box_not_live") : await askHistory(claimed).catch(() => held("custody_verification_failed"));
   await db.transaction(async transaction => {
@@ -131,11 +135,13 @@ async function processDebt(db: Db, row: CustodyDebt, inspect?: Inspect) {
       if (facts.unknown || facts.acquiredAt !== claimed.evidence.acquiredAt || !isDeepStrictEqual(facts.runs, claimed.evidence.runs) ||
           !["released", "pending_cleanup", "failed", "expired"].includes(lease.status)) next = held("custody_owner_changed");
     } else if (outcome.patch.reason === "custody_missing_stop" && lease.heartbeatRunId &&
-        !lease.metadata?.remoteExecutionTermination && !lease.metadata?.workspaceRecoveryCleanup && !lease.metadata?.sandboxStopAndRetain) {
+        (claimed.evidence.uncertainResume || !lease.metadata?.remoteExecutionTermination) &&
+        !lease.metadata?.workspaceRecoveryCleanup && !lease.metadata?.sandboxStopAndRetain) {
       const [owner] = await tx.select({ status: heartbeatRuns.status }).from(heartbeatRuns).where(and(
         eq(heartbeatRuns.companyId, lease.companyId), eq(heartbeatRuns.id, lease.heartbeatRunId)));
       if (owner && ["succeeded", "failed", "cancelled", "timed_out", "interrupted"].includes(owner.status)) {
-        await prepareUnconfirmedSourceSandboxStop(tx, lease);
+        if (claimed.evidence.uncertainResume && lease.status === "released") await prepareHistoricalSandboxStopVerification(tx, lease);
+        else await prepareUnconfirmedSourceSandboxStop(tx, lease);
       }
     }
     const { attempt: _done, ...evidence } = claimed.evidence;

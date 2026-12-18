@@ -45,7 +45,7 @@ import { executeEnvironmentTask, pluginEnvironmentSupportsTasks, settleDispatche
 import { withoutPortableTaskHandoff } from "./plugin-task-ownership.js";
 import { allowLegacyShutdownWorkspaceCleanup, legacyShutdownWorkspaceResourceProtected } from "./legacy-shutdown-workspace-settlement.js";
 import { nativeWorkspaceExportPendingForLease, nativeWorkspaceExportPendingForResource } from "./native-runtime/native-workspace-finalization-state.js";
-import { assertPiCommandOwner, checkPiCustody, consumeLifecyclePin, fencePiCandidate, piCustodyBlocksCleanupSql, piCustodyHeldSql, piCustodyPending, PiHandoffChanged, refusePiResume, reservePiResume, waitForPiCustody } from "./pi-custody-debts.js";
+import { assertPiCommandOwner, checkPiCustody, consumeLifecyclePin, fencePiCandidate, piCustodyBlocksCleanupSql, piCustodyHeldSql, piCustodyPending, PiHandoffChanged, refusePiResume, reservePiResume, settlePiResumeFailure, waitForPiCustody } from "./pi-custody-debts.js";
 import { pluginIdleManifestGeneration } from "./plugin-idle-catalog.js";
 import { abandonedWorkspaceFilesHeldOnLease, abandonedWorkspaceFilesParked, parkAbandonedWorkspaceFilesLease } from "./remote-workspace-abandoned-files-hold.js";
 import { beginIdleTrackedWork } from "./task-admission.js";
@@ -2501,12 +2501,17 @@ function createSandboxEnvironmentDriver(
                   : "expired";
             }
           } catch (error) {
-            // An uncertain resume has spent the old proof. Do not allocate a replacement around the reservation.
+            // A named start embargo proves the provider never sent the start. Preserve the original pin.
+            if (error instanceof EnvironmentProviderUnavailableError) {
+              if (piResumeReservation) await settlePiResumeFailure(db, reusableLease.id, piResumeReservation, true);
+              throw error;
+            }
             if (piResumeReservation?.requireLive) return refusePiResume(db, piResumeReservation);
-            if (piResumeReservation) throw piCustodyPending(piResumeReservation.epoch);
-            // The provider starts no sandbox before a named time: a new one
-            // would be refused too. Keep the lease untouched for the wait.
-            if (error instanceof EnvironmentProviderUnavailableError) throw error;
+            if (piResumeReservation) {
+              const epoch = await settlePiResumeFailure(db, reusableLease.id, piResumeReservation, false);
+              if (epoch) throw piCustodyPending(epoch);
+              return waitForPiCustody(db, reusableLease);
+            }
             // A refusal is not proof the sandbox is lost. Replace it only when
             // nothing lives solely on it; otherwise preserve it for the retry.
             replacementPlan = await reusableSandboxReplacementPlan({
@@ -2524,7 +2529,10 @@ function createSandboxEnvironmentDriver(
             replacementReason = "resume_failed";
           }
           if (!providerLease && piResumeReservation?.requireLive) return refusePiResume(db, piResumeReservation);
-          if (!providerLease && piResumeReservation) throw piCustodyPending(piResumeReservation.epoch);
+          if (!providerLease && piResumeReservation) {
+            await settlePiResumeFailure(db, reusableLease.id, piResumeReservation, false);
+            return waitForPiCustody(db, reusableLease);
+          }
           if (!providerLease && replacementReason !== "resume_failed") {
             if (
               input.adapterType === "paperclip_runner" &&
@@ -3340,8 +3348,21 @@ function createSandboxEnvironmentDriver(
         leaseStatus: input.lease.status, lastRun,
         ...(input.requestedCwd !== undefined ? { requestedCwd: input.requestedCwd } : {}),
       }, Math.min(resolvePluginSandboxRpcTimeoutMs(config) ?? 60_000, input.timeoutMs ?? Number.POSITIVE_INFINITY))
-        .catch(error => { if (reservation?.requireLive) return refusePiResume(db, reservation); throw error; });
-      if (reservation?.requireLive && resumed?.providerLeaseId !== input.lease.providerLeaseId) return refusePiResume(db, reservation);
+        .catch(async error => {
+          if (!reservation) throw error;
+          if (readProviderUnavailableWindow(error)) {
+            await settlePiResumeFailure(db, input.lease.id, reservation, true);
+            throw error;
+          }
+          if (reservation.requireLive) return refusePiResume(db, reservation);
+          await settlePiResumeFailure(db, input.lease.id, reservation, false);
+          return waitForPiCustody(db, input.lease);
+        });
+      if (reservation && resumed?.providerLeaseId !== input.lease.providerLeaseId) {
+        if (reservation.requireLive) return refusePiResume(db, reservation);
+        await settlePiResumeFailure(db, input.lease.id, reservation, false);
+        return waitForPiCustody(db, input.lease);
+      }
       if (resumed?.providerLeaseId === input.lease.providerLeaseId) await consumeLifecyclePin(db, input.lease, reservation?.token);
       if (resumed?.providerLeaseId !== input.lease.providerLeaseId) {
         if (resumeReplyConfirmsAbsence(resumed)) throw new RetainedSandboxAbsentError();

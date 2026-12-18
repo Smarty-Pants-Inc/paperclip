@@ -247,8 +247,36 @@ export async function refusePiResume(db: Db, reservation: PiResume, reason = "bo
   throw piCustodyPending(reservation.epoch);
 }
 
-// A lifecycle resume has no handoff CAS. Mark its old proof spent before the RPC. The existing export/repair
-// marker continues to own the sandbox and the next verified stop must open an independent epoch.
+/** A validated start embargo is positive non-dispatch evidence. A lost reply or a dead controller is not:
+ * retire the old pin and re-stop/re-prove under a different job id. Never ask History to replay the old result. */
+export async function settlePiResumeFailure(db: Db, leaseId: string, reservation: PiResume, noSend: boolean) {
+  return db.transaction(async transaction => {
+    const tx = transaction as unknown as Db;
+    const [lease] = await tx.select().from(environmentLeases).where(eq(environmentLeases.id, leaseId)).for("update");
+    const [reserved] = await tx.select().from(piCustodyDebts).where(and(eq(piCustodyDebts.leaseId, leaseId),
+      eq(piCustodyDebts.epoch, reservation.epoch), eq(piCustodyDebts.status, "open"),
+      sql`${piCustodyDebts.evidence}->>'reservation' = ${reservation.token}`));
+    if (!reserved) return null;
+    const debts = await lockPiBox(tx, reserved);
+    const latest = debts[0];
+    if (latest?.epoch !== reserved.epoch || latest.evidence.reservation !== reservation.token) return null;
+    const { reservation: _token, priorStatus, provisional, attempt: _attempt, ...history } = latest.evidence;
+    await tx.update(piCustodyDebts).set({ status: priorStatus === "waived" ? "waived" : "covered", dueAt: null,
+      evidence: { ...history, ...(!noSend || provisional ? { consumed: true } : {}) }, updatedAt: new Date() })
+      .where(eq(piCustodyDebts.epoch, reserved.epoch));
+    const { companyId, provider, providerLeaseId } = reserved;
+    await notifyEnvironmentCleanup(tx, { companyId, leaseId });
+    if (noSend) return null;
+    const matched = lease && lease.companyId === companyId && lease.provider === provider && lease.providerLeaseId === providerLeaseId;
+    const facts = matched ? await piBoxFacts(tx, lease) : { unknown: true, runs: [], runIds: [] };
+    const [next] = await tx.insert(piCustodyDebts).values({ companyId, provider, providerLeaseId, leaseId,
+      evidence: { ...facts, reason: "custody_resume_unconfirmed", uncertainResume: true } }).returning();
+    return next!.epoch;
+  });
+}
+
+// A lifecycle resume has no handoff CAS. The reservation blocks other use throughout the RPC; the existing
+// export/repair marker continues to own the sandbox and the next stop must open an independent epoch.
 export async function consumeLifecyclePin(db: Db, lease: Identity, reservation?: string) {
   if (!reservation) return;
   await db.transaction(async transaction => {
