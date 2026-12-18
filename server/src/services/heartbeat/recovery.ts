@@ -2452,8 +2452,9 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
   // a failed native run: ordinary release records the continuation hold and preserves input.
   async function settleEndedWarmOwnerWaiter(run: HeartbeatRun) {
     await setWakeupStatus(run.wakeupRequestId, "failed", { finishedAt: run.finishedAt ?? new Date(), error: run.error });
+    // A failed native turn stops and retains its reusable sandbox through the warm-close fence.
     await releaseEnvironmentLeasesForRun({ runId: run.id, companyId: run.companyId, agentId: run.agentId,
-      status: run.status, failureReason: run.error ?? undefined });
+      status: run.status, failureReason: run.error, providerResourceDisposition: nativeEnvironmentSettlementDisposition(run, false) });
     await releaseIssueExecutionAndPromote(run);
     await finalizeAgentStatus(run.agentId, "failed", run.error ?? run.errorCode ?? undefined, {
       wasFirstHeartbeat: timerClaimWasFirstHeartbeat(run),
@@ -2603,6 +2604,9 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
             deferIneligible: !scope.runId,
             onError: scope.onError,
             onEnded: settleEndedWarmOwnerWaiter,
+            onDeferred: (_id, recheckInMs) => {
+              if (recheckInMs !== undefined) scope.onDeferredDeadline?.(Date.now() + recheckInMs);
+            },
             dispatch: (claim) => {
               const execution = executeRun(claim.runId, {
                 nativeLeaseOwner: claim.leaseOwner,

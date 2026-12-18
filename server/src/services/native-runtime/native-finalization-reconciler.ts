@@ -8,7 +8,10 @@ import {
   predecessorWarmOwnerRetryAt,
 } from "./native-restart-recovery.js";
 import { endOwnerWaitAtBound, WARM_OWNER_HANDOVER_TIMEOUT_MS, warmOwnerHandoverHint } from "./native-controller-recovery.js";
-import { nativeSessionProviderEvidence } from "./native-session-resume.js";
+import { PROVIDER_WORK_EVENT_TYPES } from "./stopped-follower.js";
+import { hasNativeExecutionStartEvidence } from "./native-execution-start-evidence.js";
+import { parkRefusedWaiterInput } from "./native-predispatch-input.js";
+import { lockQueuedStopWakes } from "../person-stop-before-turn.js";
 import { notifyNativeFinalizationWork } from "../native-finalization-notifications.js";
 import { notifyExecutionRunWork } from "../execution-control-notifications.js";
 import { notifyChatRunMilestones } from "../chat-run-milestone-notifications.js";
@@ -118,7 +121,7 @@ export async function dispatchNativeSessionResumptions(input: {
   deferIneligible?: boolean;
   onError?: (error: unknown) => void;
   /** Called for each candidate the claim deferred instead of claiming. */
-  onDeferred?: (runId: string) => void;
+  onDeferred?: (runId: string, recheckInMs?: number) => void;
 }) {
   const claims = await claimNativeSessionResumptions(input);
   for (const claim of claims) input.dispatch(claim);
@@ -128,37 +131,56 @@ export async function dispatchNativeSessionResumptions(input: {
 // Called only under the claim's task, coordinator and run locks. A refusal must not strand a
 // named wait on the per-run path (which otherwise leaves ineligible candidates unscheduled).
 async function refuseWarmOwnerWaiter(tx: Parameters<Parameters<Db["transaction"]>[0]>[0],
-  run: typeof heartbeatRuns.$inferSelect, coordinator: typeof nativeRunFinalizations.$inferSelect,
+  issue: typeof issues.$inferSelect, run: typeof heartbeatRuns.$inferSelect, coordinator: typeof nativeRunFinalizations.$inferSelect,
   refusedBy: string, canSettle: boolean,
-): Promise<false | { deferredUntil: Date } | { ended: typeof heartbeatRuns.$inferSelect }> {
+): Promise<false | { deferredUntil: Date; recheckInMs: number } | { ended: typeof heartbeatRuns.$inferSelect }> {
   const detail = record(coordinator.failureDetail);
   const wait = record(detail.waitingForOwner);
   if (coordinator.failureCode !== NATIVE_RETAINED_OWNER_WAIT || typeof wait.runId !== "string"
     || typeof wait.controllerBootId !== "string" || run.status !== "running" || run.processStartedAt
-    || run.resultJson?.startupCancellation || nativeSessionResumptionStopped(run, coordinator)) return false;
+    || run.resultJson?.startupCancellation || run.resultJson?.personStop || run.resultJson?.personStopHeld
+    || nativeSessionResumptionStopped(run, coordinator)) return false;
 
   // A caller's due time is not authority to expire a peer's lease or the handover itself.
   const [clock] = await tx.execute<{ now: Date }>(sql`select clock_timestamp() as now`);
   const now = new Date(clock.now);
-  if ((coordinator.leaseOwner && coordinator.leaseExpiresAt && coordinator.leaseExpiresAt > now)
-    || (coordinator.nextAttemptAt && coordinator.nextAttemptAt > now)) return false;
+  // A fast worker may already consider the stored deadline past. Return the remaining
+  // interval as measured by the database, so it keeps a local deadline even in that case.
+  const defer = (deferredUntil: Date) => ({ deferredUntil, recheckInMs: deferredUntil.getTime() - now.getTime() });
+  if (coordinator.leaseOwner && coordinator.leaseExpiresAt && coordinator.leaseExpiresAt > now) return defer(coordinator.leaseExpiresAt);
+  if (coordinator.nextAttemptAt && coordinator.nextAttemptAt > now) return defer(coordinator.nextAttemptAt);
   const since = typeof wait.since === "string" ? Date.parse(wait.since) : NaN;
   const waitedMs = now.getTime() - since;
-  if (!Number.isFinite(since) || waitedMs < WARM_OWNER_HANDOVER_TIMEOUT_MS) {
-    const deferredUntil = dueWithinOwnerWaitBound(new Date(now.getTime() + 30_000), wait, WARM_OWNER_HANDOVER_TIMEOUT_MS);
+  const recheck = async (deferredUntil: Date) => {
     await notifyLiveRunRecovery(tx, { companyId: run.companyId, runId: run.id, agentId: run.agentId });
     await tx.update(nativeRunFinalizations).set({ nextAttemptAt: deferredUntil, updatedAt: now })
-      .where(eq(nativeRunFinalizations.runId, run.id));
-    return { deferredUntil };
+      .where(and(eq(nativeRunFinalizations.companyId, run.companyId), eq(nativeRunFinalizations.runId, run.id)));
+    return defer(deferredUntil);
+  };
+  const retryAt = new Date(now.getTime() + 30_000);
+  if (!Number.isFinite(since) || waitedMs < WARM_OWNER_HANDOVER_TIMEOUT_MS) {
+    return recheck(dueWithinOwnerWaitBound(retryAt, wait, WARM_OWNER_HANDOVER_TIMEOUT_MS));
   }
 
   // Only the never-started wait can end this way. A provider turn or a checkpoint of this
   // run's own belongs to ordinary recovery, not to the inherited session's owner wait.
+  const recovery = record(run.resultJson?.executionRecovery);
   if (!canSettle || detail.providerSessionEstablished !== false || detail.providerEventsExist !== false
-    || (await nativeSessionProviderEvidence(tx, [run.id])).size) return false;
+    || run.sessionIdAfter || recovery.providerWorkStarted === true || await hasNativeExecutionStartEvidence(tx, run)) return false;
+  const [work] = await tx.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(
+    eq(heartbeatRunEvents.companyId, run.companyId), eq(heartbeatRunEvents.runId, run.id),
+    inArray(heartbeatRunEvents.eventType, PROVIDER_WORK_EVENT_TYPES))).limit(1);
+  if (work) return false;
+  const [result] = await tx.select({ id: nativeRunResults.id }).from(nativeRunResults)
+    .where(and(eq(nativeRunResults.companyId, run.companyId), eq(nativeRunResults.runId, run.id))).limit(1);
+  if (result) return false;
   const [ownCheckpoint] = await tx.select({ id: nativeRunnerCheckpoints.runId }).from(nativeRunnerCheckpoints)
     .where(and(eq(nativeRunnerCheckpoints.companyId, run.companyId), eq(nativeRunnerCheckpoints.runId, run.id))).limit(1);
   if (ownCheckpoint) return false;
+  // Another run may already own the issue, in which case release creates no continuation
+  // hold. Park the input before ending this run, atomically with the terminal write. The
+  // ordinary release hook uses this same source-run key and cannot make a second copy.
+  if (!await parkRefusedWaiterInput(tx, issue, run)) return recheck(retryAt);
   const scope = { companyId: run.companyId, runId: run.id, agentId: run.agentId, issueId: coordinator.issueId };
   await notifyNativeFinalizationWork(tx, scope);
   await notifyExecutionRunWork(tx, scope);
@@ -172,9 +194,10 @@ async function refuseWarmOwnerWaiter(tx: Parameters<Parameters<Db["transaction"]
     waitingForOwner: { runId: wait.runId, controllerBootId: wait.controllerBootId }, waitingSince: new Date(since).toISOString() });
   const [ended] = await tx.update(heartbeatRuns).set({
     status: "failed", finishedAt: now, executionControlDeadlineAt: null, errorCode: timeout.code,
+    resultJson: { ...run.resultJson, executionRecovery: { ...recovery, providerWorkStarted: false } },
     error: `Stopped waiting for the controller that holds this task's session: ${timeout.message}. The task keeps its session.`,
     updatedAt: now,
-  }).where(eq(heartbeatRuns.id, run.id)).returning();
+  }).where(and(eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.id, run.id))).returning();
   return { ended };
 }
 
@@ -193,17 +216,17 @@ export async function claimNativeSessionResumptions(input: {
   deferIneligible?: boolean;
   onError?: (error: unknown) => void;
   /** Called for each candidate the claim deferred instead of claiming. */
-  onDeferred?: (runId: string) => void;
+  onDeferred?: (runId: string, recheckInMs?: number) => void;
   /** Only a dispatcher able to release an ended run may take it terminal. */
   onEnded?: (run: typeof heartbeatRuns.$inferSelect) => Promise<void>;
 }): Promise<NativeSessionResumeClaim[]> {
   const now = input.now ?? new Date();
   const candidates = await input.db
-    .select({ runId: heartbeatRuns.id, companyId: heartbeatRuns.companyId, issueId: nativeRunFinalizations.issueId })
+    .select({ runId: heartbeatRuns.id, companyId: heartbeatRuns.companyId, agentId: heartbeatRuns.agentId, issueId: nativeRunFinalizations.issueId })
     .from(heartbeatRuns)
     .innerJoin(
       nativeRunFinalizations,
-      eq(nativeRunFinalizations.runId, heartbeatRuns.id),
+      and(eq(nativeRunFinalizations.companyId, heartbeatRuns.companyId), eq(nativeRunFinalizations.runId, heartbeatRuns.id)),
     )
     .where(
       and(
@@ -258,6 +281,10 @@ export async function claimNativeSessionResumptions(input: {
         eq(nativeRunFinalizations.companyId, candidate.companyId), eq(nativeRunFinalizations.runId, candidate.runId),
         eq(nativeRunFinalizations.issueId, issue.id),
       )).for("update").limit(1);
+      // A routed Stop and a handback take the issue's queued wakes before the run.
+      if (coordinator?.failureCode === NATIVE_RETAINED_OWNER_WAIT && crossProcessWorkEnabled()) {
+        await lockQueuedStopWakes(tx, candidate);
+      }
       const [run] = await tx.select().from(heartbeatRuns).where(and(
         eq(heartbeatRuns.companyId, candidate.companyId), eq(heartbeatRuns.id, candidate.runId),
         eq(heartbeatRuns.nativeIssueId, issue.id),
@@ -309,7 +336,7 @@ export async function claimNativeSessionResumptions(input: {
         : { refused: "task_status" };
       if (!("agent" in admission)) {
         refusedBy = admission.refused;
-        const result = await refuseWarmOwnerWaiter(tx, run, coordinator, refusedBy, !!input.onEnded);
+        const result = await refuseWarmOwnerWaiter(tx, issue, run, coordinator, refusedBy, !!input.onEnded);
         if (result && "ended" in result && isNewTerminalRunFailure(run, result.ended)) terminalRunToEmit = result.ended;
         return result;
       }
@@ -568,15 +595,18 @@ export async function claimNativeSessionResumptions(input: {
     }
     if (typeof claimed === "object") {
       if ("deferredUntil" in claimed) {
-        input.onDeferred?.(candidate.runId);
+        input.onDeferred?.(candidate.runId, claimed.recheckInMs);
         logger.warn({ runId: candidate.runId, check: refusedBy, deferredUntil: claimed.deferredUntil },
           "a warm-owner waiter's resume claim was refused; recheck scheduled");
         continue;
       }
       // Only the transaction that ended the wait settles it. Never release another run's lock by hand.
-      await input.onEnded!(claimed.ended).catch((error: unknown) => {
-        input.onError?.(error);
-        logger.warn({ err: error, runId: candidate.runId }, "failed to settle an ended warm-owner waiter");
+      await input.onEnded!(claimed.ended).catch(() => {
+        // The opening is already durable. sweepStaleIssueLocks can release a remaining
+        // execution lock, and sweepOrphanedActiveLeases retries outstanding lease releases.
+        const reason = "warm_owner_waiter_settlement_failed";
+        input.onError?.(new Error(reason));
+        logger.warn({ companyId: candidate.companyId, runId: candidate.runId, reason }, "failed to settle an ended warm-owner waiter");
       });
       await wakeWorkspaceWaitersAfterRunEnded(input.db, candidate.runId);
       continue;

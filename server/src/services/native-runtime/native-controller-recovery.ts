@@ -250,9 +250,9 @@ export async function endOwnerWaitAtBound(tx: Parameters<Parameters<Db["transact
       waitingForOwner: { ...owner, since: waitingSince }, waitedSeconds: timeout.waitedSeconds,
       ...(input.refusedBy ? { refusedBy: input.refusedBy } : {}) },
     updatedAt: new Date(),
-  }).where(eq(nativeRunFinalizations.runId, input.runId));
+  }).where(and(eq(nativeRunFinalizations.companyId, input.companyId), eq(nativeRunFinalizations.runId, input.runId)));
   await tx.update(heartbeatRuns).set({ nativePhase: "terminal_failure", nativePhaseUpdatedAt: new Date() })
-    .where(eq(heartbeatRuns.id, input.runId));
+    .where(and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.id, input.runId)));
   await appendHeartbeatRunEvent(tx as unknown as Db, { companyId: input.companyId, runId: input.runId, agentId: input.agentId,
     eventType: "lifecycle", stream: "system", level: "error",
     message: `native continuation stopped waiting: the controller holding this session did not hand it over in ${
