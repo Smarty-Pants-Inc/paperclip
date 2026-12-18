@@ -432,13 +432,15 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
     const handoff = await getFreshSessionHandoff();
     if (handoff) context.paperclipFreshSessionHandoffMarkdown = handoff;
   }
-  // A Compact now run is an empty maintenance turn: it cannot tell the conversation about a carried instructions edit, yet it saves the row
-  // (and its native checkpoint) under the current configuration. The row says what is owed, and the next task turn delivers it; any other
-  // run's save clears it. The fingerprints stay the current ones, so they always describe the checkpoint the compaction saved.
-  if (isContextCompactionRun(context) && piSession) {
-    const owedNow: SessionNoticeOwedCategory[] = [];
-    if (instructionsReplayed) owedNow.push("instructions");
-    if (owedNow.length > 0) sessionConfigMetadata.noticeOwed = owedNow;
+  // The carried categories this run's turn is to tell the conversation about. A run that delivers them saves nothing owed. A Compact now run
+  // is an empty maintenance turn, and a run may fail before its turn is dispatched: both save the row under the current fingerprints (which
+  // describe the checkpoint), so they record the debt on the row instead, and the next task turn tells the conversation. Any save of a run
+  // that delivered clears it.
+  if (piSession) {
+    const carried: SessionNoticeOwedCategory[] = [];
+    if (instructionsReplayed) carried.push("instructions");
+    if (carried.length > 0) sessionConfigMetadata.noticeCarried = carried;
+    if (carried.length > 0 && isContextCompactionRun(context)) sessionConfigMetadata.noticeOwed = carried;
   }
   return { sessionConfigMetadata, configuredModel, sessionConfigFreshness, resetTaskSession, sessionResetReason, sessionResetReasons, taskSessionForRun,
     skillVersionsReplayed, instructionsReplayed, connectionNoticeReplayed, authorizeSavedContext, taskSessionCredentialCompatible, credentialIdentityResetRunId, taskResumeSessionId, getFreshSessionHandoff, previousSessionParams };
