@@ -44,6 +44,7 @@ import {
   nativeRunnerCheckpoints,
 } from "@paperclipai/db";
 import { REMOTE_CONTROLLER_LEASE_MS } from "./native-runner-recovery-contract.js";
+import { OWN_PROCESS_START_EVENT_TYPES } from "../native-process-start-events.js";
 import { PROVIDER_ATTEMPT_CREDIT_GENERATION_LIMIT, providerAttemptChargesBudget, providerAttemptWindowStart, readProviderAttemptOutcome } from "./provider-attempt-outcome.js";
 import { readProcessStartedAt } from "../hot-restart.js";
 import { currentProcessProbe, proveOwnerGone, type ProcessProbe } from "../owner-proof.js";
@@ -1336,10 +1337,18 @@ async function settleLockMovedFailedObservedRun(tx: Db, row: {
   const providerIdentity = checkpoint?.providerIdentity as Record<string, unknown> | null | undefined;
   if (typeof checkpoint?.providerSessionId === "string" && checkpoint.providerSessionId.length > 0) return false;
   if (providerIdentity && typeof providerIdentity === "object" && Object.keys(providerIdentity).length > 0) return false;
-  const [providerEvent] = await tx.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(
+  if (checkpoint?.activeTurnId != null
+    || (Array.isArray(checkpoint?.pendingRuntimeRequests) && checkpoint.pendingRuntimeRequests.length > 0)) return false;
+  const recovery = run.resultJson?.executionRecovery as { providerWorkStarted?: unknown } | null | undefined;
+  if (recovery?.providerWorkStarted === true) return false;
+  // Any sign that a process was requested, a session opened, a turn was accepted or a warm attachment submitted one.
+  const [workEvent] = await tx.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(
     eq(heartbeatRunEvents.companyId, run.companyId), eq(heartbeatRunEvents.runId, run.id),
-    inArray(heartbeatRunEvents.eventType, [...NATIVE_PROVIDER_PROCESS_EVENT_TYPES]))).limit(1);
-  if (providerEvent) return false;
+    or(inArray(heartbeatRunEvents.eventType, [...NATIVE_PROVIDER_PROCESS_EVENT_TYPES, ...OWN_PROCESS_START_EVENT_TYPES,
+      "turn.accepted", "turn.submitted", "turn.completed", "session.reconciled", "run.attached"]),
+    sql`${heartbeatRunEvents.eventType} like 'item.%'`, sql`${heartbeatRunEvents.eventType} like 'tool.%'`))).limit(1);
+  if (workEvent) return false;
+  if (await readProviderAttemptOutcome(tx, { runId: run.id, sinceSeq: 0 }) !== "provider_not_started") return false;
   if (await hasNativeRunnerCheckpoint(tx, { companyId: run.companyId, issueId: coordinator.issueId, runId: run.id })) return false;
   const processSpaceUnverified = Boolean(owner && coordinator.leaseExpiresAt)
     && !isCurrentNativeControllerProcess(coordinator)
