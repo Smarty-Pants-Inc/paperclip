@@ -199,7 +199,7 @@ describe.skipIf(!support.supported)("a stopped box keeps the only copy of Pi his
     expect(await f.debt()).toMatchObject({ status: "open", evidence: { reason: "custody_provider_unsupported" } });
   });
 
-  it.each(["stale", "wrong company", "untrusted reason", "exhausted", "current", "matching cuts", "conflicting seal", "conflicting cuts"])(
+  it.each(["stale", "wrong company", "untrusted reason", "exhausted", "current", "matching cuts", "conflicting seal", "conflicting cuts", "conflicting full"])(
     "never-OK: only current scoped pin evidence can advance a debt: %s", async scenario => {
       const f = await stoppedBox("older"), { companyId, runId, agentId, box, leaseId, runIds } = f;
       const turn = f.finishedAt.getTime() - 1000;
@@ -223,6 +223,7 @@ describe.skipIf(!support.supported)("a stopped box keeps the only copy of Pi his
           { runId, part: 2, end: 2, throughSha256: scenario === "conflicting seal" ? sha(Buffer.from("zz")) : two },
           { runId, part: 3, end: 3, throughSha256: three },
           { runId, part: 4, end: 3, throughSha256: scenario === "conflicting cuts" ? sha(Buffer.from("zzz")) : three },
+          { runId, part: 5, end: 4, throughSha256: scenario === "conflicting full" ? sha(Buffer.from("zzzz")) : sha(bytes) },
         ] };
       await db.update(piCustodyDebts).set({ evidence: { ...initial.evidence, stopOperationId, dispatchedAt: time(-600) },
         ...(scenario === "exhausted" ? { createdAt: new Date(Date.now() - 2 * 86400_000) } : {}) })
@@ -251,6 +252,16 @@ describe.skipIf(!support.supported)("a stopped box keeps the only copy of Pi his
           const good = scenario === "matching cuts";
           expect({ status: (await f.debt())!.status, released: released.settled, lease: (await f.read()).status }).toEqual({
             status: good ? "covered" : "open", released: good, lease: good ? "pending_cleanup" : "released" });
+          const notices = await db.select().from(heartbeatRunEvents).where(and(eq(heartbeatRunEvents.runId, runId),
+            eq(heartbeatRunEvents.eventType, "lifecycle")));
+          if (good) expect(notices).toHaveLength(0);
+          else {
+            const offset = scenario === "conflicting seal" ? 2 : scenario === "conflicting cuts" ? 3 : 4;
+            expect(notices).toHaveLength(1);
+            for (const text of ["needs a person", session.sessionId, sha(bytes.subarray(0, offset)), sha(Buffer.alloc(offset, 122))]) {
+              expect(notices[0]!.message).toContain(text);
+            }
+          }
         } else if (scenario === "current") expect(debt.evidence.pin).toEqual(pin);
         else expect(debt.evidence.pin).toBeUndefined();
         if (scenario === "untrusted reason") expect(debt.evidence.reason).toBe("custody_held");
