@@ -11,6 +11,7 @@ import { isHiringManagerOf } from "../services/hiring-manager.js";
 import { INBOX_READ_PERMISSION } from "../services/inbox-read-grant-scope.js";
 import { assertAgentInteraction } from "../services/agent-interaction-policy.js";
 import { assertAuthenticated, assertBoard, assertCompanyAccess, getActorInfo, hasCompanyAccess } from "./authz.js";
+import { assertMayControlPrimaryAgent } from "./primary-agent-gates.js";
 
 export function agentPermissionGrantRoutes(db: Db) {
   const router = Router();
@@ -28,6 +29,8 @@ export function agentPermissionGrantRoutes(db: Db) {
       if (!agent || !hasCompanyAccess(req, agent.companyId)) throw notFound("Agent not found");
       assertCompanyAccess(req, agent.companyId);
       const txDb = tx as unknown as Db;
+      // What another person's primary agent may do is theirs to change.
+      await assertMayControlPrimaryAgent(txDb, req, { companyId: agent.companyId, agentId: agent.id });
       const access = accessService(txDb);
       // Besides the Board, the agent that hired a direct report may change its
       // grants, and may enable only a permission it holds itself, unscoped.

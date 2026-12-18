@@ -460,10 +460,12 @@ import {
 import { isCloudManagedInstance } from "../services/cloud-instance.js";
 import {
   authorizationDeniedDetails,
+  authorizationService,
   issueReadSqlCondition,
   readInstanceAdmin,
   projectReadSqlCondition,
 } from "../services/authorization.js";
+import { assertMayWriteConversation } from "./primary-agent-gates.js";
 import { stalledReviewDecisionService } from "../services/stalled-review-decisions.js";
 import { environmentService } from "../services/environments.js";
 import { environmentRuntimeService } from "../services/environment-runtime.js";
@@ -4189,6 +4191,9 @@ export function issueRoutes(
     }
     next();
   });
+
+  // Writes under /issues/:id to a person's conversation with their primary agent are gated before every router:
+  // see primaryConversationWriteGate (routes/primary-agent-gates.ts), mounted in app.ts.
 
   const taskWatchdogFactory: TaskWatchdogServiceFactory | undefined =
     Object.prototype.hasOwnProperty.call(serviceIndex, "taskWatchdogService")
@@ -14212,6 +14217,7 @@ export function issueRoutes(
         return;
       }
       if (!(await assertAgentIssueMutationAllowed(req, res, issue))) return;
+      await assertMayWriteConversation(db, req, issue);
       if (
         !(await assertDeliverableMutationAllowedByRunContext(req, res, issue))
       )
@@ -14307,6 +14313,7 @@ export function issueRoutes(
       return;
     }
     if (!(await assertAgentIssueMutationAllowed(req, res, issue))) return;
+    await assertMayWriteConversation(db, req, issue);
     if (!(await assertDeliverableMutationAllowedByRunContext(req, res, issue)))
       return;
     const removed = await workProductsSvc.remove(id, req.actor.type === "agent" ? req.actor.agentId : null);
@@ -22295,6 +22302,9 @@ export function issueRoutes(
         res.json(conversation);
         return;
       }
+      // A new chat would let its messages wake the agent: not for another person's primary agent.
+      const denial = await authorizationService(db).decidePrimaryAgentControl({ actor: req.actor, action: "agent:wake", companyId, agentId: agent.id });
+      if (denial) throw forbidden(denial.explanation, authorizationDeniedDetails(denial));
       const issue = await svc.create(companyId, {
         title: `Chat with ${agent.name}`, generateConversationTitle: true, assigneeAgentId: agent.id,
         conversationAgentId: agent.id, conversationUserId: req.actor.userId,
@@ -24024,6 +24034,7 @@ export function issueRoutes(
       return;
     }
     if (!(await assertAgentIssueMutationAllowed(req, res, issue))) return;
+    await assertMayWriteConversation(db, req, issue);
     if (!(await assertDeliverableMutationAllowedByRunContext(req, res, issue)))
       return;
 

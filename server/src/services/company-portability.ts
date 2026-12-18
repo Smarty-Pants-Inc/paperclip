@@ -776,6 +776,8 @@ type ImportBehaviorOptions = {
   pauseAutomations?: boolean;
   /** Runs before writes when the import would create agents; throws to refuse. */
   assertCanCreateAgents?: () => Promise<void>;
+  /** Runs before writes with the existing agents a replace would overwrite; throws to refuse. */
+  assertMayReplaceAgents?: (companyId: string, agentIds: string[]) => Promise<void>;
 };
 
 type AgentLike = {
@@ -5330,6 +5332,11 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
     }
     if (options?.assertCanCreateAgents && plan.preview.plan.agentPlans.some((entry) => entry.action === "create")) {
       await options.assertCanCreateAgents();
+    }
+    const replacedAgentIds = plan.preview.plan.agentPlans
+      .flatMap((entry) => entry.action === "update" && entry.existingAgentId ? [entry.existingAgentId] : []);
+    if (options?.assertMayReplaceAgents && replacedAgentIds.length > 0 && input.target.mode === "existing_company") {
+      await options.assertMayReplaceAgents(input.target.companyId, replacedAgentIds);
     }
     if (
       mode === "agent_safe"
