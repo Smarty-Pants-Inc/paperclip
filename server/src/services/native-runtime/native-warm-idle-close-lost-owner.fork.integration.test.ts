@@ -14,7 +14,7 @@ import { createLocalDiskStorageProvider } from "../../storage/local-disk-provide
 import { createStorageService } from "../../storage/service.js";
 import { describeEmbeddedPostgres, nativeRestartFixture } from "../../__tests__/helpers/native-restart.js";
 import { CONTROL_PLANE_CONFORMANCE_RESULT, CONTROL_PLANE_CONFORMANCE_TERMINAL } from "../../vendor/paperclip-runner/testing.js";
-import { defaultCapabilityRunnerdBinary } from "../../vendor/paperclip-runner/index.js";
+import { defaultCapabilityRunnerdBinary, DurablePrpControlPlane } from "../../vendor/paperclip-runner/index.js";
 import { PROCESS_IDENTITY_RECORDED, PROCESS_START_REQUESTED } from "../native-process-start-events.js";
 
 type ProviderTransport = ReturnType<NonNullable<NonNullable<Parameters<typeof import("../../vendor/paperclip-runner/index.js").createNativeSessionBackend>[1]>["codexTransportFactory"]>>;
@@ -46,7 +46,8 @@ vi.mock("../../vendor/paperclip-runner/index.js", async original => {
 });
 import { closeIdleWarmNativeSessionsForRestart, closeWarmNativeSessionsForEnvironment, executePaperclipNativeSession,
   readNativeSessionIdleWork, warmIdleCloseRetryTiming } from "./native-session-executor.js";
-import { assertNativeRunnerCheckpointOwner } from "./native-runner-checkpoint.js";
+import { assertNativeRunnerCheckpointOwner, registerNativeRunnerCheckpoint, restoreNativeRunnerCheckpoint } from "./native-runner-checkpoint.js";
+import { readStoredTaskRecords, warmCloseFailureEvents, withoutWarmCloseFailureRecords } from "./native-warm-stored-records.fork.test-support.js";
 
 type Successor = "none" | "own_runner" | "owner_clock_ahead" | "own_runner_resumed" | "own_runner_reconciled" | "other_sandbox" | "start_requested_only" | "inherited_events" | "events_before_owner_finished";
 
@@ -166,8 +167,30 @@ describeEmbeddedPostgres("idle warm owner whose ownership moved to a successor",
         sourceInstanceId: successorRunner, sourceEventId: `session-${successorRunId}`, sourceSeq: 1 },
     ]);
     }
+    const binding = (runId: string) => ({ companyId, issueId: fixture.issueId, runId });
+    const sessionId = execution.session.normalizedSessionId!;
     return {
-      closeFailures, runnerForceKill, sandboxCommands,
+      closeFailures, runnerForceKill, sandboxCommands, ownerRunId: fixture.runId,
+      storedRecords: () => readStoredTaskRecords(fixture.db, { companyId, issueId: fixture.issueId }),
+      /** The successor saves a checkpoint, as its own controller does once its Runner reports. */
+      saveSuccessorCheckpoint: async () => {
+        const bootId = randomUUID();
+        await fixture.db.update(nativeRunFinalizations).set({ controllerBootId: bootId, leaseOwner: randomUUID(),
+          leaseExpiresAt: new Date(Date.now() + 10 * 60_000) }).where(eq(nativeRunFinalizations.runId, successorRunId));
+        const authority = new DurablePrpControlPlane({ stateDirectory: join(root, `successor-${successorRunId}`),
+          identity: { runnerInstanceId: successorRunner, environmentLeaseId: providerLeaseId, runId: successorRunId,
+            normalizedSessionId: sessionId, turnId: `turn-${successorRunId}`, itemId: `item-${successorRunId}` },
+          expectedRunnerVersion: "successor-fixture", expectedRunnerDigest: `sha256:${"b".repeat(64)}` });
+        try { await registerNativeRunnerCheckpoint({ db: fixture.db, binding: binding(successorRunId), bootId, authority }); }
+        finally { await authority.stop(); }
+      },
+      /** What a restart reads back and restores to replay the successor. */
+      replaySuccessor: async () => {
+        const checkpoint = await restoreNativeRunnerCheckpoint(fixture.db, binding(successorRunId),
+          await mkdtemp(join(root, "restart-")), sessionId);
+        return checkpoint && { runId: checkpoint.runId, predecessor: checkpoint.predecessor,
+          recoveryEvidence: checkpoint.recoveryEvidence, records: Object.fromEntries(checkpoint.records) };
+      },
       successorRunId,
       successorLease: () => fixture.db.select().from(environmentLeases).where(eq(environmentLeases.heartbeatRunId, successorRunId)),
       successorRun: () => fixture.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, successorRunId)),
@@ -188,8 +211,13 @@ describeEmbeddedPostgres("idle warm owner whose ownership moved to a successor",
   it.each<Successor>(["start_requested_only", "other_sandbox", "inherited_events", "events_before_owner_finished", "own_runner_reconciled"])(
     "releases the local owner at the first lost-ownership close failure and never touches the Runner: %s", async successor => {
       Object.assign(warmIdleCloseRetryTiming, { retryMs: 200, backoffStartMs: 500, backoffMaxMs: 2_000 });
-      const owner = await idleOwnerSupersededBySuccessor(`WARM-LOST-OWNER-${successor}`, successor, 1_000);
+      const owner = await idleOwnerSupersededBySuccessor(`WARM-LOST-OWNER-${successor}`, successor, 3_000);
       try {
+        await owner.saveSuccessorCheckpoint();
+        const stored = await owner.storedRecords();
+        expect(stored.checkpoints.map(row => row.runId)).toContain(owner.successorRunId);
+        const replayed = await owner.replaySuccessor();
+        expect(replayed).toMatchObject({ runId: owner.successorRunId });
         // The owner's idle close meets the fence: its ownership moved. It is released here at once.
         await vi.waitFor(() => expect(readNativeSessionIdleWork()).toBe("none"), { timeout: 10_000, interval: 100 });
         expect(owner.closeFailures).toEqual(["Error: native_runner_checkpoint_owner_lost"]);
@@ -202,10 +230,21 @@ describeEmbeddedPostgres("idle warm owner whose ownership moved to a successor",
         await expect(owner.assertOwner()).rejects.toThrow("native_runner_checkpoint_owner_lost");
         expect(await owner.successorRun()).toMatchObject([{ status: "running" }]);
         expect(await owner.successorLease()).toMatchObject([{ status: "active" }]);
-        // No later retry closes it again.
+        // The release frees in-memory references only. The failed close recorded its failure on the owner run, as
+        // every failed close does; no other stored record is deleted or rewritten.
+        const released = await owner.storedRecords();
+        expect(warmCloseFailureEvents(released, owner.ownerRunId)).toMatchObject([{ payload: {
+          closeAttempt: 1, failureCode: "native_runner_checkpoint_owner_lost" } }]);
+        expect(withoutWarmCloseFailureRecords(released, owner.ownerRunId))
+          .toEqual(withoutWarmCloseFailureRecords(stored, owner.ownerRunId));
+        // No later retry closes it again or writes anything, past the first backoff retry's time.
         expect(await closeIdleWarmNativeSessionsForRestart()).toEqual({ closed: 0, busy: 0, failed: 0, failures: [] });
+        await new Promise(resolve => setTimeout(resolve, warmIdleCloseRetryTiming.backoffStartMs + warmIdleCloseRetryTiming.retryMs));
         expect(owner.closeFailures).toHaveLength(1);
         expect(owner.runnerForceKill).toHaveBeenCalledTimes(1);
+        expect(await owner.storedRecords()).toEqual(released);
+        // A restart replays the successor's checkpoint exactly as it was saved.
+        expect(await owner.replaySuccessor()).toEqual(replayed);
       } finally {
         await owner.release();
       }
@@ -216,8 +255,14 @@ describeEmbeddedPostgres("idle warm owner whose ownership moved to a successor",
     // The first close and its three fast retries fail, and so does the first backoff retry. The next one succeeds.
     const owner = await idleOwnerSupersededBySuccessor("WARM-TRANSIENT-CLOSE", "none", 1_000, { transientCloseFailures: 5 });
     try {
+      const stored = await owner.storedRecords();
       await vi.waitFor(() => expect(readNativeSessionIdleWork()).toBe("none"), { timeout: 15_000, interval: 100 });
       expect(owner.closeFailures).toEqual(Array(5).fill("Error: injected transient close failure"));
+      // The failed closes delete and rewrite no stored record. The close that succeeded records only that it closed.
+      const closed = await owner.storedRecords();
+      expect(withoutWarmCloseFailureRecords(closed, owner.ownerRunId, { closed: true }))
+        .toEqual(withoutWarmCloseFailureRecords(stored, owner.ownerRunId, { closed: true }));
+      expect(closed.finalizations.find(row => row.runId === owner.ownerRunId)?.failureDetail).toMatchObject({ warmSessionClosed: {} });
     } finally {
       await owner.release();
     }
