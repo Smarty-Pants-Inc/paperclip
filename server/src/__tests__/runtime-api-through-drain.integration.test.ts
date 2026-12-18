@@ -1,5 +1,8 @@
 import { request as httpRequest } from "node:http";
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { eq } from "drizzle-orm";
 import express from "express";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -14,7 +17,7 @@ import { adapterExecutionControls, createAdapterExecutionControl } from "../serv
 import { legacyControllerLeaseHeldByThisController } from "../services/legacy-controller-lease.js";
 import { admittedRunCallsSettled, markRunHandedOffForShutdown } from "../services/heartbeat/shutdown-handoff.js";
 import { registerRunnerPrpAuthority, runnerPrpWebSocketInternals } from "../realtime/runner-prp-ws.js";
-import type { DurablePrpControlPlane } from "@paperclipai/paperclip-runner";
+import { DurablePrpControlPlane } from "../vendor/paperclip-runner/index.js";
 import { agents, companies, createDb, heartbeatRuns, issues, nativeRunFinalizations } from "@paperclipai/db";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { currentControllerBootId } from "../services/controller-process-identity.js";
@@ -52,7 +55,7 @@ describe("the local runtime API through a controller's drain", () => {
   // An upgrade request's answer: the status line the listener writes before any WebSocket handshake.
   const upgradeStatus = (apiUrl: string, path: string) => new Promise<number>((resolve, reject) => {
     const request = httpRequest(`${apiUrl}${path}`, { headers: { connection: "Upgrade", upgrade: "websocket",
-      "sec-websocket-version": "13", "sec-websocket-key": Buffer.from(randomUUID()).toString("base64").slice(0, 24) } });
+      "sec-websocket-version": "13", "sec-websocket-key": randomBytes(16).toString("base64") } });
     request.on("response", response => { resolve(response.statusCode ?? 0); response.resume(); });
     request.on("upgrade", (_response, socket) => { socket.destroy(); resolve(101); });
     request.on("error", reject);
@@ -169,28 +172,51 @@ describe("the local runtime API through a controller's drain", () => {
     }
   }, 30_000);
 
-  // Ownership is the controller's lease, not activity in this process: a run handed to the next server, or whose lease
-  // this controller no longer holds (released, lost, expired, taken over), is not admitted, though it is still active
-  // here while its cleanup runs.
-  it("refuses a live run's calls once it is handed off or this controller no longer holds its lease", async () => {
+  it("refuses another company's signed call and tunnel registration without disturbing the owner", async () => {
+    const database = await startEmbeddedPostgresTestDatabase("drain-company-");
+    const db = createDb(database.connectionString);
+    const stateDirectory = await mkdtemp(join(tmpdir(), "drain-prp-"));
+    const companyId = randomUUID(), other = randomUUID(), agentId = randomUUID(), issueId = randomUUID(), runId = randomUUID();
+    const authority = new DurablePrpControlPlane({ stateDirectory, expectedRunnerVersion: "0.3.0",
+      expectedRunnerDigest: `sha256:${"a".repeat(64)}`, identity: { runId, runnerInstanceId: randomUUID(),
+        environmentLeaseId: randomUUID(), normalizedSessionId: randomUUID(), turnId: randomUUID(), itemId: randomUUID() } });
     const app = express();
     app.get("/api/companies/:companyId/projects", (_req, res) => { res.json([]); });
-    const leaseHeld = new Set(["run-a"]);
-    setLiveRunDurableOwnership(async runId => leaseHeld.has(runId));
     const { apiUrl, close } = await drainingServer(app);
-    const asRunA = { authorization: `Bearer ${runToken("run-a")}`, "x-paperclip-run-id": "run-a" };
+    const asCompany = (id: string) => call(apiUrl, { authorization: `Bearer ${createLocalAgentJwt(agentId, id, "paperclip_runner", runId)}` });
+    const connect = () => upgradeStatus(apiUrl, `/api/runner/v1/connect/${runId}`);
     try {
-      expect(await call(apiUrl, asRunA)).toBe(200);
-      leaseHeld.delete("run-a");
-      expect(await call(apiUrl, asRunA)).toBe(503);
-      leaseHeld.add("run-a");
-      markRunHandedOffForShutdown("run-a");
-      expect(await call(apiUrl, asRunA)).toBe(503);
+      await db.insert(companies).values([{ id: companyId, name: "Holder", issuePrefix: "HLD" },
+        { id: other, name: "Other", issuePrefix: "OTH" }]);
+      await db.insert(agents).values({ id: agentId, companyId, name: "Agent" });
+      await db.insert(issues).values({ id: issueId, companyId, title: "Task" });
+      await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, status: "running", runtimeMode: "native", nativeIssueId: issueId });
+      await db.insert(nativeRunFinalizations).values({ runId, companyId, issueId, phase: "observed", leaseOwner: "here",
+        leaseExpiresAt: new Date(Date.now() + 60_000), controllerBootId: currentControllerBootId() });
+      setLiveRunDurableOwnership(id => nativeExecutionLeaseHeldByThisController(db, id));
+      const mismatched = await registerRunnerPrpAuthority({ companyId: other, runId, authority });
+      expect(await connect()).toBe(503);
+      setNativeExecutionActive(runId, true);
+      const wrong = await Promise.all([asCompany(other), connect()]);
+      await mismatched.release();
+      const own = await registerRunnerPrpAuthority({ companyId, runId, authority });
+      expect(await asCompany(companyId)).toBe(200);
+      expect(await connect()).toBe(101);
+      expect(wrong).toEqual([503, 503]);
+      await db.update(nativeRunFinalizations).set({ leaseExpiresAt: new Date(0) }).where(eq(nativeRunFinalizations.runId, runId));
+      expect(await asCompany(companyId)).toBe(503);
+      expect(await connect()).toBe(503);
+      await own.release();
     } finally {
+      setNativeExecutionActive(runId, false);
       setLiveRunDurableOwnership(null);
+      runnerPrpWebSocketInternals.resetForTests();
+      await authority.stop();
       await close();
+      await database.cleanup();
+      await rm(stateDirectory, { recursive: true, force: true });
     }
-  }, 30_000);
+  }, 60_000);
 
   // The lease read the server registers: this controller's boot, a lease owner, and a lease that has not expired.
   it("reads this controller's live execution lease from the database", async () => {
