@@ -53,7 +53,7 @@ describePostgres("managed boot: plugin capability approval needs the operator's 
     await ensureBundledPlugins(
       image.installs,
       { registry: pluginRegistryService(db), loader: loaderFor(image), lifecycle: { load }, logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() } },
-      { reinstallUninstalled: true, preservePackagePath: true, ...managedPluginAutoApproval({ managed: true, operatorManagedPlugins: true, env }) },
+      { preservePackagePath: true, ...managedPluginAutoApproval({ managed: true, operatorManagedPlugins: true, env }) },
     );
     return { load, row: await pluginRegistryService(db).getByKey(image.manifest.id) };
   }
