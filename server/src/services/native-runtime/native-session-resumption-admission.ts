@@ -58,21 +58,25 @@ async function stallWakeMayResume(db: Db, input: {
   if (!context?.blockerStall || (context.wakeReason !== ISSUE_BLOCKER_STALLED_WAKE_REASON && !run.retryOfRunId)) return false;
   const { stalledIssueId } = context.blockerStall as { stalledIssueId?: unknown };
   if (issue.unblockDescriptor !== null || typeof stalledIssueId !== "string" || !input.unresolvedBlockerIssueIds.includes(stalledIssueId)) return false;
-  // Only a wake the system made: the run (or the run it retries, up to a few hops) was admitted from a system wake.
+  // The retry scheduler issues its own system receipts even for a person's wake.
+  // Check the original wake, failing closed on missing or overlong chains.
   let current: Pick<typeof heartbeatRuns.$inferSelect, "id" | "wakeupRequestId" | "retryOfRunId"> | undefined = run;
   let system = false;
   for (let hop = 0; current && hop < 5; hop++) {
     if (current.wakeupRequestId) {
-      const [wake] = await db.select({ actor: agentWakeupRequests.requestedByActorType }).from(agentWakeupRequests)
+      const [wake] = await db.select({ actor: agentWakeupRequests.requestedByActorType, reason: agentWakeupRequests.reason }).from(agentWakeupRequests)
         .where(and(eq(agentWakeupRequests.companyId, issue.companyId), eq(agentWakeupRequests.agentId, run.agentId),
           eq(agentWakeupRequests.id, current.wakeupRequestId))).limit(1);
-      system = wake?.actor === "system";
-      break;
+      if (wake?.actor !== "system") return false;
+      if (!current.retryOfRunId) {
+        system = wake.reason === ISSUE_BLOCKER_STALLED_WAKE_REASON;
+        break;
+      }
     }
     if (!current.retryOfRunId) break;
     [current] = await db.select({ id: heartbeatRuns.id, wakeupRequestId: heartbeatRuns.wakeupRequestId, retryOfRunId: heartbeatRuns.retryOfRunId })
       .from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.agentId, run.agentId),
-        eq(heartbeatRuns.id, current.retryOfRunId))).limit(1);
+        eq(heartbeatRuns.id, current.retryOfRunId), eq(heartbeatRuns.issueId, issue.id))).limit(1);
   }
   if (!system) return false;
   const { verifyBlockerStallWake } = await import("../recovery/blocker-stall-wakeups.js");

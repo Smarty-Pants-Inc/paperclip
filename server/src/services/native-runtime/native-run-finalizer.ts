@@ -53,6 +53,7 @@ import { conversationNativeDecision, isConversation, settleConversationTurnForRu
 import { issueTreeControlService } from "../issue-tree-control.js";
 import { COMPLETION_REVIEW_STAGE_REASON, completionReviewStageEntry } from "../issue-execution-policy.js";
 import { randomUUID } from "node:crypto";
+import { stallResumeSuperseded } from "./native-stall-resume.js";
 import { preserveNativeWorkspaceExportLease } from "./native-workspace-export-resume.js";
 import { and, desc, eq, gt, inArray, isNotNull, isNull, or, sql } from "drizzle-orm";
 import { laterConversationTurn, laterTurns } from "./native-response-presentation-query.js";
@@ -2135,6 +2136,14 @@ export async function finalizeNativeRun(input: {
     else if (stoppedStatusOverride || stoppedContinuation)
       proposedDecision = { ...proposedDecision, statusAction: "preserve", toStatus: authoritativeStatus(authoritativeIssue.status),
         reasonCode: NATIVE_RESPONSE_WAKE_WAITING_REASON, unblockDescriptor: null, effects: [{ kind: "release_checkout" }] };
+    // A stall claim authorizes work on the then-current block, not a decision the board
+    // saved later. The committer rechecks this read under lock; a race repeats this check.
+    if (stallResumeSuperseded(run, authoritativeIssue) &&
+        !proposedDecision.effects.some(effect => effect.kind === "record_finalization_error")) {
+      proposedDecision = { policyVersion: NATIVE_STATUS_ARBITER_POLICY_VERSION, statusAction: "preserve",
+        toStatus: authoritativeStatus(authoritativeIssue.status), reasonCode: "stall_resume_superseded",
+        unblockDescriptor: null, effects: [{ kind: "release_checkout" }] };
+    }
     proposedDecision = gateDoneOnConfiguredReview(proposedDecision, reviewStage, run.agentId);
     const decision = conversationNativeDecision({
       conversation: isConversation(authoritativeIssue), terminalState,

@@ -165,16 +165,20 @@ describe("a stall wake's run that waits for a warm owner", () => {
       // The executor really passed checkout; a setup failure before it would not prove the guard.
       const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
       expect(run.resultJson).toMatchObject({ failureCause: "lease_acquire_failed" });
+      expect(await db.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions)
+        .where(eq(issueRecoveryActions.sourceIssueId, issueId))).toEqual([]);
     }
   }, 30_000);
 
-  it.each([true, false])("settles the resumed agent's blocker against the decision at claim (board edited: %s)", async edited => {
+  it.each(["unchanged", "new action", "new action without dependency"] as const)("settles the resumed agent's blocker against the decision at claim: %s", async edit => {
+    const edited = edit !== "unchanged";
     const { companyId, agentId, issueId, runId, nativeSessionId, runnerInstanceId, contract, row } =
       await waiter({ status: "blocked", wake: "stall", retryChain: true });
     const [claim] = await recheck(runId);
     expect(claim?.runId).toBe(runId);
     const action = { owner: "board" as const, action: "Wait for a separate approval." };
-    if (edited) await issueService(db).update(issueId, { actorUserId: "test-board", unblockDescriptor: action });
+    if (edited) await issueService(db).update(issueId, { actorUserId: "test-board", unblockDescriptor: action,
+      ...(edit === "new action without dependency" ? { blockedByIssueIds: [] } : {}) });
     const [before] = await db.select().from(issues).where(eq(issues.id, issueId));
     expect(before.executionRunId).toBe(runId);
     const store = new NativeRunCoordinatorStore(db, { companyId, agentId, issueId, runId, normalizedSessionId: nativeSessionId,
@@ -185,7 +189,8 @@ describe("a stall wake's run that waits for a warm owner", () => {
       completionClaim: { contractRevision: contract.revision, objectiveSatisfied: false,
         criteria: contract.criteria.map(c => ({ criterionId: c.id, status: "not_satisfied" as const, evidenceRefs: [] })),
         remainingWork: [{ description: unblockAction, blocksCompletion: true }] },
-      blocker: { owner: { kind: "agent", name: "Chat agent" }, scope: "task_wide", reasonCode: "work_incomplete", unblockAction },
+      blocker: { owner: { kind: "agent", name: "Chat agent" }, scope: edit === "new action without dependency" ? "current_track" : "task_wide",
+        reasonCode: "work_incomplete", unblockAction },
       evidence: [], verification: [], attentionRequests: [], artifacts: [] },
       terminal: { schema: "paperclip.prp.terminal.v1", runTerminalState: "succeeded", turnTerminalState: "completed", reportedWorkDisposition: "blocked" } });
     await db.update(nativeRunFinalizations).set({ leaseOwner: null, leaseExpiresAt: null })
@@ -194,7 +199,8 @@ describe("a stall wake's run that waits for a warm owner", () => {
       expect((await finalizeNativeRun({ db, runId, workspaceFinalizeStatus: "succeeded", projectRunStatus: true }))?.phase).toBe("committed");
       const [after] = await db.select().from(issues).where(eq(issues.id, issueId));
       expect(after).toMatchObject({ status: "blocked", unblockDescriptor: edited ? action : { owner: { agentId }, action: unblockAction } });
-      if (edited) expect(after.statusVersion).toBe(before.statusVersion);
+      if (edited) expect(after).toMatchObject({ statusVersion: before.statusVersion, lastStatusDecisionId: before.lastStatusDecisionId,
+        blockedTransitionAt: before.blockedTransitionAt, blockedOwnerNotifiedAt: before.blockedOwnerNotifiedAt });
     }
     const [decision] = await db.select().from(statusDecisions).where(eq(statusDecisions.runId, runId));
     expect(decision.decisionJson).toMatchObject({ statusAction: edited ? "preserve" : "blocked" });

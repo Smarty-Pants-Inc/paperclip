@@ -1,6 +1,7 @@
 import { FINISHED_COORDINATOR_PHASES } from "../../../services/system-recovery-state.js";
 import { projectGitAuthorizationService } from "../../../services/project-git-authorization.js";
 import { notifyStrandedAgentStatus } from "../../../services/live-run-recovery-notifications.js";
+import { stallResumeSuperseded } from "../../../services/native-runtime/native-stall-resume.js";
 import { retireStoppedNativeStatusRetry } from "../../../services/native-runtime/native-status-retry-supersession.js";
 import { notifyDeferredExecutionWork } from "../../../services/deferred-execution-notifications.js";
 import { upsertParkedAgentMessageNotice, writeDeferredExecutionWait } from "../../../services/deferred-execution-wait.js";
@@ -1024,6 +1025,8 @@ async function recordNativeTerminalRecoveryIfNeeded(tx: Db, run: ReleaseRun, iss
     issue.assigneeAgentId === run.agentId &&
     !["done", "cancelled"].includes(issue.status);
   if (!applies || isAcknowledgedNativeStop(run) || isAcknowledgedNativeReassignmentStop(run)) return false;
+  // Even a result-less preparation failure must not re-block a task the board just parked.
+  if (stallResumeSuperseded(run, issue)) return false;
   // The finalizer already committed this run's status decision: that decision owns the task.
   const [finalization] = await tx.select({ phase: nativeRunFinalizations.phase }).from(nativeRunFinalizations)
     .where(and(eq(nativeRunFinalizations.companyId, issue.companyId), eq(nativeRunFinalizations.runId, run.id)));

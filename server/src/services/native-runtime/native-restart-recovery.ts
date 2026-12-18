@@ -3,6 +3,7 @@ import { readPendingNativeRunStop } from "./native-cancellation-request.js";
 import { nativeRunHandedOffTask } from "./native-human-self-handoff.js";
 import { CONTROLLER_LEASE_RENEW_MS } from "../controller-instance-lease.js";
 import { currentControllerProcessStamp, UNKNOWN_PROCESS_SPACE } from "../controller-process-identity.js";
+import { stallResumeClaimFields } from "./native-stall-resume.js";
 import { readNativeSessionResumptionAgent, restoreNativeSessionExecution } from "./native-session-resumption-admission.js";
 import { getNativeReviewAssignment } from "./native-review-participant.js";
 import { notifyLiveRunRecovery } from "../live-run-recovery-notifications.js";
@@ -1456,7 +1457,8 @@ export async function claimNativeRestartRecoveries(input: {
       // or waiting while holding a lock the serving controller needs.
       const [issue] = await tx
         .select({ id: issues.id, companyId: issues.companyId, status: issues.status,
-          executionRunId: issues.executionRunId, checkoutRunId: issues.checkoutRunId, unblockDescriptor: issues.unblockDescriptor,
+          executionRunId: issues.executionRunId, checkoutRunId: issues.checkoutRunId,
+          unblockDescriptor: issues.unblockDescriptor, statusVersion: issues.statusVersion,
           assigneeAgentId: issues.assigneeAgentId, assigneeUserId: issues.assigneeUserId })
         .from(issues)
         .where(and(eq(issues.id, candidate.issueId), eq(issues.companyId, candidate.companyId)))
@@ -2520,6 +2522,7 @@ export async function claimNativeRestartRecoveries(input: {
       await tx
         .update(heartbeatRuns)
         .set({
+          ...stallResumeClaimFields(issue, row.run),
           status: "running",
           finishedAt: null,
           error: null,

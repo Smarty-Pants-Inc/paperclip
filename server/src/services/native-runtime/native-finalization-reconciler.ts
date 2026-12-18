@@ -83,6 +83,7 @@ import {
   type NativeAuthoritativeIssueStatus,
 } from "./status-arbiter.js";
 
+import { stallResumeClaimFields } from "./native-stall-resume.js";
 import { readNativeSessionResumptionAgent, restoreNativeSessionExecution } from "./native-session-resumption-admission.js";
 import { retireSupersededNativeRetry } from "./native-superseded-retry.js";
 import { legacyWorkspaceRecoveryNotMigrated } from "../legacy-workspace-recovery-migration.js";
@@ -431,6 +432,7 @@ export async function claimNativeSessionResumptions(input: {
       }
       claimedAttempt = row.coordinator.attempt;
       await tx.update(heartbeatRuns).set({
+        ...stallResumeClaimFields(issue, row.run),
         status: "running",
         finishedAt: null,
         error: null,

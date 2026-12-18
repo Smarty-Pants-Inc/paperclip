@@ -2694,14 +2694,13 @@ export function heartbeatService(
           context[PAPERCLIP_HARNESS_CHECKOUT_KEY] = true;
         } else {
           try {
-            // A stall resume may discuss a blocker, not lift a block. Keep blocked out of the
-            // atomic checkout predicate even if the board edits the task after the claim.
+            // A stall resume may discuss a blocker, not lift a block or start parked work.
+            // Enforce that in the atomic checkout even if the board edits the task after claim.
             const stallResume = runOptions.nativeLeaseOwner && context.blockerStall;
             await timePreparation("issue_checkout", () => issuesSvc.checkout(
               issueId,
               agent.id,
-              typeof context.workspaceReconstructionActionId === "string" ? ["todo"]
-                : stallResume ? ["todo", "backlog"] : ["todo", "backlog", "blocked"],
+              stallResume || typeof context.workspaceReconstructionActionId === "string" ? ["todo"] : ["todo", "backlog", "blocked"],
               run.id,
             ));
             context[PAPERCLIP_HARNESS_CHECKOUT_KEY] = true;
