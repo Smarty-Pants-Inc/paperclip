@@ -771,6 +771,96 @@ describe.skipIf(!support.supported)("another person's primary agent is read-only
     expect.soft(await commentsIn(memberChat, "Member hourly"), "decided again: delivered").toBe(2);
   });
 
+  it("(3p) a series refused while its chat was protected is not delivered once the owner moves their main agent, the chat staying private", async () => {
+    const agentId = await mainAgent(owner);
+    const chatId = await chatWith(owner, agentId);
+    const commentsIn = (body: string) => server.db.select({ id: issueComments.id }).from(issueComments)
+      .where(and(eq(issueComments.issueId, chatId), eq(issueComments.body, body))).then(rows => rows.length);
+    const records = (id: string, action: string) => server.db.select({ details: activityLog.details }).from(activityLog)
+      .where(and(eq(activityLog.entityId, id), eq(activityLog.action, action)));
+    // A series the member scheduled into the owner's chat before the rule; the owner then makes the chat private.
+    const [made] = await server.db.insert(scheduledBoardPosts).values({ companyId, target: chatId, issueId: chatId, intervalMs: 3_600_000,
+      message: "A series from before", nextRunAt: new Date(Date.now() - 5_000), status: "scheduled", authorUserId: member }).returning();
+    expect(await status(owner, "PATCH", `/issues/${chatId}`, { visibility: "private" }), "the owner makes the chat private").toBe(200);
+    const wakes: string[] = [];
+    const tick = async () => {
+      await server.db.update(scheduledBoardPosts).set({ nextRunAt: new Date(Date.now() - 5_000) }).where(eq(scheduledBoardPosts.id, made!.id));
+      await createScheduledBoardPostsWorker(server.db, { onWakeAssignee: async (wake) => { wakes.push(wake.scheduleId); } }).runDueScheduledPosts();
+    };
+    await tick();
+    expect(await commentsIn("A series from before"), "refused while the chat is private and protected").toBe(0);
+    // The owner moves their main agent: the chat is no longer a protected conversation, and is still private.
+    await mainAgent(owner);
+    await tick();
+    expect.soft(await commentsIn("A series from before"), "not posted into a private chat its author cannot read").toBe(0);
+    expect.soft(wakes, "nothing woken").toHaveLength(0);
+    expect.soft((await records(made!.id, "schedule.occurrence_refused")).map(r => r.details), "each occurrence refused, a reason code only")
+      .toEqual([{ reason: "author_access_lost" }, { reason: "author_access_lost" }]);
+    expect.soft(await records(made!.id, "schedule.failed"), "no failure for the series").toHaveLength(0);
+    expect.soft((await server.db.select().from(scheduledBoardPosts).where(eq(scheduledBoardPosts.id, made!.id)))[0]?.status, "the series stays").toBe("scheduled");
+    // control: the chat is open again, and the member may read it: the next occurrence is delivered
+    expect(await status(owner, "PATCH", `/issues/${chatId}`, { visibility: "open" }), "the owner opens the chat").toBe(200);
+    await tick();
+    expect(await commentsIn("A series from before"), "decided again: delivered").toBe(1);
+  });
+
+  it("(3q) a post whose human author's membership is archived is refused for that occurrence, and delivered again once it is active", async () => {
+    const shared = await agent(admin);
+    const memberChat = await chatWith(member, shared);
+    const [made] = await server.db.insert(scheduledBoardPosts).values({ companyId, target: memberChat, issueId: memberChat, intervalMs: 3_600_000,
+      message: "A series by a former member", nextRunAt: new Date(Date.now() - 5_000), status: "scheduled", authorUserId: member }).returning();
+    const memberRow = and(eq(companyMemberships.companyId, companyId), eq(companyMemberships.principalId, member));
+    const comments = () => server.db.select({ id: issueComments.id }).from(issueComments)
+      .where(and(eq(issueComments.issueId, memberChat), eq(issueComments.body, "A series by a former member"))).then(rows => rows.length);
+    const tick = async () => {
+      await server.db.update(scheduledBoardPosts).set({ nextRunAt: new Date(Date.now() - 5_000) }).where(eq(scheduledBoardPosts.id, made!.id));
+      await createScheduledBoardPostsWorker(server.db, { onWakeAssignee: async () => undefined }).runDueScheduledPosts();
+    };
+    try {
+      await server.db.update(companyMemberships).set({ status: "archived" }).where(memberRow);
+      await tick();
+      expect.soft(await comments(), "not posted for an archived member").toBe(0);
+      expect.soft((await server.db.select().from(scheduledBoardPosts).where(eq(scheduledBoardPosts.id, made!.id)))[0]?.status, "the series stays").toBe("scheduled");
+    } finally {
+      await server.db.update(companyMemberships).set({ status: "active" }).where(memberRow);
+    }
+    await tick();
+    expect(await comments(), "control: an active member's occurrence is delivered").toBe(1);
+  });
+
+  it("(3r) the chat's own agent posting a reminder into its owner's own chat is delivered, until its own access is gone, and only there", async () => {
+    const agentId = await mainAgent(owner);
+    const chatId = await chatWith(owner, agentId);
+    const [made] = await server.db.insert(scheduledBoardPosts).values({ companyId, target: chatId, issueId: chatId, intervalMs: 3_600_000,
+      message: "A reminder you asked for", nextRunAt: new Date(Date.now() - 5_000), status: "scheduled", authorAgentId: agentId }).returning();
+    const comments = () => server.db.select({ id: issueComments.id }).from(issueComments)
+      .where(and(eq(issueComments.issueId, chatId), eq(issueComments.body, "A reminder you asked for"))).then(rows => rows.length);
+    const tick = async () => {
+      await server.db.update(scheduledBoardPosts).set({ nextRunAt: new Date(Date.now() - 5_000) }).where(eq(scheduledBoardPosts.id, made!.id));
+      await createScheduledBoardPostsWorker(server.db, { onWakeAssignee: async () => undefined }).runDueScheduledPosts();
+    };
+    await tick();
+    expect(await comments(), "the owner's own agent's reminder arrives").toBe(1);
+    await server.db.update(agents).set({ status: "terminated" }).where(eq(agents.id, agentId));
+    await tick();
+    expect(await comments(), "its access is rechecked: a terminated agent posts nothing").toBe(1);
+    expect((await server.db.select({ details: activityLog.details }).from(activityLog)
+      .where(and(eq(activityLog.entityId, made!.id), eq(activityLog.action, "schedule.occurrence_refused")))).map(r => r.details)).toEqual([{ reason: "author_access_lost" }]);
+    // The exemption holds only in the owner's own chat with the agent: the same agent's post into another person's
+    // chat with it (here a member's, the agent having become the owner's main agent) is refused, though it authored it.
+    const shared = await agent(admin);
+    const memberChat = await chatWith(member, shared);
+    await server.db.insert(userCompanyPreferences).values({ companyId, userId: owner, primaryAgentId: shared, primaryAgentInitialized: true })
+      .onConflictDoUpdate({ target: [userCompanyPreferences.companyId, userCompanyPreferences.userId], set: { primaryAgentId: shared } });
+    const [other] = await server.db.insert(scheduledBoardPosts).values({ companyId, target: memberChat, issueId: memberChat,
+      message: "A reminder into someone else's chat", nextRunAt: new Date(Date.now() - 5_000), status: "scheduled", authorAgentId: shared }).returning();
+    await createScheduledBoardPostsWorker(server.db, { onWakeAssignee: async () => undefined }).runDueScheduledPosts();
+    expect(await server.db.select({ id: issueComments.id }).from(issueComments)
+      .where(and(eq(issueComments.issueId, memberChat), eq(issueComments.body, "A reminder into someone else's chat"))), "not the owner's own chat: refused").toHaveLength(0);
+    expect((await server.db.select({ details: activityLog.details }).from(activityLog)
+      .where(and(eq(activityLog.entityId, other!.id), eq(activityLog.action, "schedule.occurrence_refused")))).map(r => r.details)).toEqual([{ reason: "conversation_write_refused" }]);
+  });
+
   it("(2c) holds for an agent acting for another person, also in responsible-user shadow mode", async () => {
     const agentId = await mainAgent(owner);
     const helper = await agent(admin);

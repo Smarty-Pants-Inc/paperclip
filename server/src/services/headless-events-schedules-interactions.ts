@@ -9,6 +9,8 @@ import {
   agents,
   channels,
   companies,
+  companyMemberships,
+  instanceUserRoles,
   issueComments,
   issues,
   issueThreadInteractions,
@@ -163,6 +165,8 @@ function serializeInteractionRow(
 
 /** An occurrence refused at delivery: its activity reason code, which names nothing. */
 const SCHEDULE_CONVERSATION_REFUSED = "conversation_write_refused";
+/** An occurrence refused because its author no longer has the access that scheduling it needed: its reason code. */
+const SCHEDULE_AUTHOR_ACCESS_LOST = "author_access_lost";
 /** The target an author sees for their own schedule into an issue they can no longer read. */
 const UNREADABLE_SCHEDULE_TARGET = "(no longer visible)";
 /** A post someone other than its author cancelled: its activity reason code, and the reason its author sees. */
@@ -1555,11 +1559,61 @@ async function scheduledPostConversationRefusal(
       ?? await authorization.decidePrimaryAgentControl({ actor, action: "issue:comment",
         companyId: issue.companyId, agentId: issue.conversationAgentId });
   }
-  if (row.authorAgentId === issue.conversationAgentId) return null;
   const owners = await primaryAgentOwners(tx as unknown as Db, issue.companyId, issue.conversationAgentId);
   if (owners.length === 0) return null;
+  // The one exemption: the post's author IS the chat's own agent, and the chat is that agent's owner's own chat with it
+  // (a reminder the person asked for, arriving in their chat). The read-only rule keeps others out, not the agent itself,
+  // and not in anyone else's chat with it. Its access is still checked on every delivery (scheduledPostAuthorAccessDenied).
+  const ownersOwnChat = owners.some((owner) => owner.userId === issue.conversationUserId);
+  if (row.authorAgentId === issue.conversationAgentId && ownersOwnChat) return null;
   return { allowed: false, action: "issue:comment", reason: "deny_primary_agent_owner",
     explanation: "This post's author may not write in a person's chat with their primary agent, so it is not delivered." };
+}
+
+/**
+ * Whether the post's author has, now, the access that scheduling it into this issue needed (creation asks the same):
+ * for a person an active membership (or instance admin), for an agent an agent of this company that is not terminated;
+ * then read and comment on the issue, and the issue's channel. No person is inferred for an agent: it is decided on its
+ * own grants. A post with no author is not checked here. Returns true when access is denied.
+ */
+async function scheduledPostAuthorAccessDenied(
+  tx: DbOrTx,
+  row: typeof scheduledBoardPosts.$inferSelect,
+  issue: typeof issues.$inferSelect,
+): Promise<boolean> {
+  let authActor: AuthorizationActor;
+  let isAdmin = false;
+  if (row.authorAgentId) {
+    const [author] = await tx.select({ status: agents.status }).from(agents)
+      .where(and(eq(agents.id, row.authorAgentId), eq(agents.companyId, row.companyId))).limit(1);
+    if (!author || author.status === "terminated") return true;
+    authActor = { type: "agent", agentId: row.authorAgentId, companyId: row.companyId, onBehalfOfUserId: null };
+  } else if (row.authorUserId) {
+    const [membership] = await tx.select({ id: companyMemberships.id }).from(companyMemberships)
+      .where(and(eq(companyMemberships.companyId, row.companyId), eq(companyMemberships.principalType, "user"),
+        eq(companyMemberships.principalId, row.authorUserId), eq(companyMemberships.status, "active"))).limit(1);
+    const [admin] = await tx.select({ userId: instanceUserRoles.userId }).from(instanceUserRoles)
+      .where(and(eq(instanceUserRoles.userId, row.authorUserId), eq(instanceUserRoles.role, "instance_admin"))).limit(1);
+    isAdmin = Boolean(admin);
+    if (!membership && !isAdmin) return true;
+    authActor = { type: "board", userId: row.authorUserId, companyIds: [row.companyId], source: "session" };
+  } else {
+    return false;
+  }
+  try {
+    await assertCanonicalIssueAccessForActor(tx, authActor, issue, "issue:comment");
+  } catch {
+    return true;
+  }
+  if (issue.channelId) {
+    const [ch] = await tx.select().from(channels).where(eq(channels.id, issue.channelId)).limit(1);
+    if (ch) {
+      const channelActor = { companyId: row.companyId, principalType: row.authorAgentId ? "agent" : "user",
+        userId: row.authorAgentId ? null : row.authorUserId, agentId: row.authorAgentId, isInstanceAdmin: isAdmin } as HeadlessActorContext;
+      if (!(await canAccessChannel(tx, ch, channelActor))) return true;
+    }
+  }
+  return false;
 }
 
 /**
@@ -1672,8 +1726,13 @@ export function createScheduledBoardPostsWorker(
             // A person's chat with their primary agent is written only by that person and instance admins. Asked again
             // at each occurrence, as the person who scheduled the post: a refusal skips that one occurrence (nothing is
             // posted or woken) and records it; the series stays, and its next occurrence is decided again.
-            const refusal = issue ? await scheduledPostConversationRefusal(tx, row, issue) : null;
-            if (refusal) {
+            // The author's current access is checked first, on every delivery, as creation checks it: a post is never
+            // written for someone who can no longer read and comment on its target, whatever refused it before.
+            const refusalReason = !issue ? null
+              : await scheduledPostAuthorAccessDenied(tx, row, issue) ? SCHEDULE_AUTHOR_ACCESS_LOST
+              : await scheduledPostConversationRefusal(tx, row, issue) ? SCHEDULE_CONVERSATION_REFUSED
+              : null;
+            if (refusalReason) {
               await tx.insert(activityLog).values({
                 companyId: row.companyId,
                 actorType: "system",
@@ -1684,7 +1743,7 @@ export function createScheduledBoardPostsWorker(
                 entityId: row.id,
                 // Company activity: a reason code only. The target chat, whose it is and the explanation stay out of
                 // it, since every member can read company activity and the chat may be private.
-                details: { reason: SCHEDULE_CONVERSATION_REFUSED },
+                details: { reason: refusalReason },
               });
               await advanceSeries(tx, row, now, false);
               continue;
