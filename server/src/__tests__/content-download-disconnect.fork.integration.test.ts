@@ -18,6 +18,7 @@ import { assetRoutes } from "../routes/assets.js";
 import { issueRoutes } from "../routes/issues.js";
 import { createLocalDiskStorageProvider } from "../storage/local-disk-provider.js";
 import { S3_CLIENT_MAX_SOCKETS } from "../storage/s3-client-limits.js";
+import { recordS3BodyFailure } from "../storage/s3-failure.js";
 import { createS3StorageProvider } from "../storage/s3-provider.js";
 import { createStorageService } from "../storage/service.js";
 import type { StorageProvider } from "../storage/types.js";
@@ -111,6 +112,24 @@ describe("leaving a download must release the shared object store", () => {
       response.destroy();
       await vi.waitFor(() => expect(body?.destroyed).toBe(true), { timeout: 3000 });
     } finally { onBody = undefined; body?.destroy(); }
+  });
+
+  it.each(["asset", "attachment"])("preserves the HTTP error when an opened %s fails before the first byte", async kind => {
+    // Fail the real body between open and delivery. The client has not disconnected.
+    const error = kind === "asset" ? new Error("File could not be opened")
+      : Object.assign(new Error("aborted"), { code: "ECONNRESET" });
+    if (kind === "attachment") recordS3BodyFailure(error, {});
+    onBody = stream => { stream.destroy(error); };
+    try {
+      const response = await request(url).get(kind === "asset" ? asset : attachment);
+      expect(response.status).toBe(kind === "asset" ? 500 : 503);
+      expect(response.headers["content-type"]).toMatch(/^application\/json/);
+      expect(response.headers["content-disposition"]).toBeUndefined();
+      if (kind === "attachment") {
+        expect(response.headers["retry-after"]).toBe("30");
+        expect(response.body.code).toBe("storage_unavailable");
+      }
+    } finally { onBody = undefined; }
   });
 
   it("still serves full and ranged originals and a real thumbnail", async () => {
