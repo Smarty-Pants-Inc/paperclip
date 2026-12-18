@@ -14,6 +14,7 @@ import { issueService } from "./issues.js";
 import { issueTreeControlService } from "./issue-tree-control.js";
 import { nativeEffectiveRunTerminalStateSql } from "./native-runtime/native-accepted-outcome.js";
 import { hasNewerIssueRun } from "./native-runtime/native-run-ownership.js";
+import { NATIVE_WARM_OWNER_HANDOVER_TIMEOUT } from "./native-runtime/native-recovery-wait-codes.js";
 import {
   nativeWorkspaceFinalizationBlockSchema,
   preservedResultHasStop,
@@ -21,6 +22,12 @@ import {
 
 const object = (value: unknown): Record<string, unknown> =>
   value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
+
+/** Warm handover timeouts postdate versioned receipts. If the failure set
+ * the block it has a receipt; a nearby board edit is never that proof. */
+export function legacyBlockTime(run: { finishedAt: Date | null; errorCode?: string | null }) {
+  return run.errorCode === NATIVE_WARM_OWNER_HANDOVER_TIMEOUT ? null : run.finishedAt?.getTime() ?? null;
+}
 
 /**
  * Whether the task's Blocked status still belongs to this recovery hold: its
@@ -32,19 +39,21 @@ const object = (value: unknown): Record<string, unknown> =>
 export function holdOwnsBlockedStatus(
   action: Pick<typeof issueRecoveryActions.$inferSelect, "evidence" | "createdAt">,
   issue: Pick<typeof issues.$inferSelect, "id" | "status" | "statusVersion" | "lastStatusDecisionId" | "blockedTransitionAt">,
-  run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "finishedAt">,
+  run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "finishedAt"> & { errorCode?: string | null },
 ): boolean {
   const block = nativeWorkspaceFinalizationBlockSchema.safeParse(action.evidence.workspaceFinalizationBlock);
   // A native no-replay hold records the Blocked status version its run's failure set.
   const failureBlock = object(action.evidence.nativeFailureBlock);
   const blockedAt = issue.blockedTransitionAt?.getTime();
+  const failedAt = legacyBlockTime(run);
   return issue.status === "blocked" && (block.success
     ? block.data.issueId === issue.id && block.data.runId === run.id
       && block.data.statusVersion === Number(issue.statusVersion) && block.data.priorDecisionId === issue.lastStatusDecisionId
     : action.evidence.nativeFailureBlock !== undefined
       ? failureBlock.runId === run.id && failureBlock.statusVersion === Number(issue.statusVersion)
       : action.evidence.workspaceFinalizationBlock === undefined && issue.lastStatusDecisionId === null && blockedAt !== undefined
-        && run.finishedAt !== null && blockedAt >= run.finishedAt.getTime() - 1_000 && blockedAt <= action.createdAt.getTime() + 60_000);
+        && action.evidence.originalFailureCode !== NATIVE_WARM_OWNER_HANDOVER_TIMEOUT
+        && failedAt !== null && blockedAt >= failedAt - 1_000 && blockedAt <= action.createdAt.getTime() + 60_000);
 }
 
 const RESTORABLE_PRIOR_STATUSES = new Set(["backlog", "todo", "in_progress", "in_review"]);
