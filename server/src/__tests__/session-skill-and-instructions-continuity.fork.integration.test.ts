@@ -14,7 +14,8 @@ import { agentInstructionRevisionService } from "../services/agent-instruction-r
 import { connectionInstructionsWithUnavailableNotice, type ConnectionInstructionOmission } from "../services/connection-instructions.js";
 import { rebindNativeSessionCheckpoint, nativeToolContractFingerprintForTarget } from "../services/native-runtime/native-session-resume.js";
 import { matchesRemoteWarmExecution, piPackPredecessorMatches } from "../services/native-runtime/native-session-executor.js";
-import { readAgentInstructionsUpdateNotice } from "../services/heartbeat/runtime-selection.js";
+import { readAgentInstructionsUpdateNotice, resumeAuthorizationsFor } from "../services/heartbeat/runtime-selection.js";
+import { readFileSync } from "node:fs";
 import { buildNativeExecutionInput } from "../services/native-runtime/native-execution-input.js";
 import { nativeRuntimeContextFixture } from "../services/native-runtime/runtime-context.test-fixture.js";
 import { canonicalNativeRuntimeContextDigest } from "../vendor/paperclip-runner/index.js";
@@ -413,6 +414,25 @@ describePostgres("a saved Pi task session, a skill version bump and an instructi
     const predecessor = previousOf(modelPair);
     expect(piPackPredecessorMatches(predecessor, modelPair.current, predecessor.binding.runId, undefined, undefined, true)).toBe(true);
     expect(piPackPredecessorMatches(predecessor, modelPair.current, predecessor.binding.runId, undefined, undefined, undefined)).toBe(false);
+  });
+});
+
+// The selection's authorizations must reach the executor, or the warm recovery refuses what the selection kept. They travel in one
+// object built by one function, which the heartbeat hands to the runtime execution; the handoff field is required there, so the compiler
+// names the next one that is dropped.
+describe("the selection's resume authorizations reach the runtime handoff (fork)", () => {
+  const omissions = [{ id: randomUUID(), name: "GitHub beta", reason: "not available" }];
+  it("carries every authorization the selection set, and nothing it did not", () => {
+    expect(resumeAuthorizationsFor({ allowPiConnectionNotice: omissions, allowPiInstructionChange: true })).toEqual({
+      allowPiConnectionNotice: omissions, allowPiInstructionChange: true });
+    expect(resumeAuthorizationsFor({ allowPiInstructionChange: true })).toEqual({ allowPiConnectionNotice: undefined, allowPiInstructionChange: true });
+    expect(resumeAuthorizationsFor({})).toEqual({ allowPiConnectionNotice: undefined, allowPiInstructionChange: undefined });
+  });
+
+  it("is the one place the heartbeat takes them from: no field of the selection is copied by hand", () => {
+    const heartbeat = readFileSync(new URL("../services/heartbeat.ts", import.meta.url), "utf8");
+    expect(heartbeat).toContain("...resumeAuthorizationsFor(runtimeSelection)");
+    expect(heartbeat).not.toMatch(/allowPi\w+:\s*runtimeSelection\./);
   });
 });
 
