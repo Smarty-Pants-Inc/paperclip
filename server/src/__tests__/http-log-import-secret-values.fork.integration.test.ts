@@ -94,7 +94,7 @@ describePg("failure logs of company imports and team installs", () => {
     const chunks: string[] = [];
     const response = await request(appLoggingTo(chunks)).post("/api/invites/no-such-invite-token/accept").send({
       requestType: "agent", agentName: "probe", responsesWebhookUrl: "https://example.test/hook",
-      responsesWebhookHeaders: { "X-Hook-Token": [FAKE_SECRET, `${FAKE_SECRET}-2`], "X-Nested": { inner: [{ deep: `${FAKE_SECRET}-3` }] }, "X-Plain": `${FAKE_SECRET}-4` },
+      responsesWebhookHeaders: { "X-Hook-Token": [FAKE_SECRET, `${FAKE_SECRET}-2`], "X-Nested": { inner: [{ deep: `${FAKE_SECRET}-3` }] }, "X-Plain": `${FAKE_SECRET}-4`, "X-Count": 4242, "X-Flag": [true, 7] },
     });
 
     expect(response.status).toBe(404);
@@ -102,7 +102,10 @@ describePg("failure logs of company imports and team installs", () => {
     expect(output, "the fake header values").not.toContain(FAKE_SECRET);
     const failure = output.trim().split("\n").filter(Boolean).map((line) => JSON.parse(line)).find((entry) => entry.reqBody !== undefined);
     // Header names stay for diagnosis; every string under them is a value.
-    expect(Object.keys(failure.reqBody.responsesWebhookHeaders).sort()).toEqual(["X-Hook-Token", "X-Nested", "X-Plain"]);
+    expect(Object.keys(failure.reqBody.responsesWebhookHeaders).sort()).toEqual(["X-Count", "X-Flag", "X-Hook-Token", "X-Nested", "X-Plain"]);
+    // Non-string header data is a value as well: numbers and booleans are redacted, the keys stay.
+    expect(failure.reqBody.responsesWebhookHeaders["X-Count"]).toBe("[REDACTED]");
+    expect(failure.reqBody.responsesWebhookHeaders["X-Flag"]).toEqual(["[REDACTED]", "[REDACTED]"]);
     expect(failure.reqBody.agentName).toBe("probe");
   });
 
@@ -114,7 +117,7 @@ describePg("failure logs of company imports and team installs", () => {
     const response = await request(appLoggingTo(chunks)).patch(`/api/environments/${environment!.id}`)
       .send({ envVars: { PLAIN_NAME: `${FAKE_SECRET}\u0000tail` } });
 
-    expect(response.status).toBeGreaterThanOrEqual(400);
+    expect(response.status).toBe(500);
     expect(JSON.stringify(response.body), "the response").not.toContain(FAKE_SECRET);
     const output = chunks.join("");
     expect(output, "the whole failure log").not.toContain(FAKE_SECRET);

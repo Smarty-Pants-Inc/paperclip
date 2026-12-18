@@ -195,9 +195,9 @@ function createRedactedKeyAllocator(existingKeys: ReadonlySet<string>): () => st
   };
 }
 
-/** Every string below a value-redacted map's key is a value, at any depth (an array, a nested object): only keys stay. */
+/** Every string, number and boolean below a value-redacted map's key is a value, at any depth (an array, a nested object): only keys stay. */
 function redactEveryString(value: unknown, depth: number): unknown {
-  if (typeof value === "string") return REDACTED;
+  if (typeof value === "string" || typeof value === "number" || typeof value === "boolean") return REDACTED;
   if (value === null || typeof value !== "object") return value;
   if (depth > MAX_DEPTH) return undefined;
   if (Array.isArray(value)) return value.map((entry) => redactEveryString(entry, depth + 1));
