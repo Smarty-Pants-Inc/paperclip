@@ -38,6 +38,7 @@ import { gitStateSaveRest, readSystemRecovery } from "./system-recovery-state.js
 import { readWorkspaceProviderFailure } from "./workspace-provider-failure.js";
 import { readProviderAttemptOutcome } from "./native-runtime/provider-attempt-outcome.js";
 import { isSystemHeldProviderCrash } from "./native-runtime/native-terminal-hold.js";
+import { retryKeepsSession } from "./native-runtime/retry-keeps-session.js";
 import { RESTART_CLASS_FAILURE_CODES, continuationCauseIsSystemOwned, failedOnlyOnControllerLease, isLegacyLaunchUnpreparedFailure, isPersonOwnedFailureCode }
   from "./continuation-cause.js";
 import { sharedContinuationAttempts } from "./recovery/continuation-ledger.js";
@@ -121,6 +122,13 @@ const EXACT_RECOVERY_STATES = ["scheduled", "running", "awaiting_evidence"];
 export type FreshContinuationIsolation = "remote_epoch" | "writer_ended" | "fresh_isolated_workspace";
 
 export type FreshContinuationTrigger = "recovery_refused" | "held_recovery" | "continuation_wake" | "assigned_work";
+
+/**
+ * Why the fallback gives a Pi provider crash the system holds to the board (native-interruption-continuation.ts hands
+ * it over) instead of continuing it: a person's input waits for the task, or retryKeepsSession cannot prove the saved
+ * session is still the task's (a person's Retry already kept it, an external chat). Never a fresh session.
+ */
+export const PROVIDER_CRASH_BOARD_REASONS = ["provider_crash_person_input_waiting", "provider_crash_session_not_kept"] as const;
 
 export type FreshContinuationResult =
   | { kind: "continued"; recoveryActionId: string; delivery: "recorded" | "caller_owns" | "saved_input" | "restore_only"; isolation: FreshContinuationIsolation }
@@ -752,6 +760,13 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
     }
   }
 
+  // A Pi provider crash the system holds continues only in its own saved session, and only while no input waits for the
+  // task: decided here, under the task lock and before the delivery, so every carrier gets the same answer.
+  const providerCrash = holds.some(hold => isSystemHeldProviderCrash(hold) && hold.evidence.runId === run.id && blocksExecution(hold));
+  if (providerCrash && savedInput) return { kind: "person_owned", reason: PROVIDER_CRASH_BOARD_REASONS[0] };
+  if (providerCrash && !await retryKeepsSession(tx, { companyId, issueId: issue.id, agentId: run.agentId,
+    adapterType: "paperclip_runner", sourceRunId: run.id })) return { kind: "person_owned", reason: PROVIDER_CRASH_BOARD_REASONS[1] };
+
   // (c) Only a person's saved wake can bypass the cap, and only for this turn.
   // Count every continuation when deciding whether the next system run is due.
   let delivery: "recorded" | "caller_owns" | "saved_input" | "restore_only" = input.delivery === "caller_owns" ? "caller_owns"
@@ -798,7 +813,8 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
   // A run that ended only because a controller's lease or hand-over did not complete, before any provider turn,
   // ran nothing in the task's session: there is no interrupted turn to replay, so the continuation resumes that
   // same session instead of starting a fresh one.
-  const sessionKept = await nativeSessionUntouchedByRun(tx, run);
+  // A crash proven above keeps its session too: freshContinuation.session 'kept' for every carrier.
+  const sessionKept = providerCrash || await nativeSessionUntouchedByRun(tx, run);
   const created = await createdObjects(tx, run);
   const note = freshContinuationNote({ runId: run.id, unverified, created,
     workspace: isolation === "writer_ended" ? "kept" : "restored_last_save" });

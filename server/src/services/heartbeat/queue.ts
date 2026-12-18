@@ -4651,11 +4651,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               !readNonEmptyString(decision.outcomeEvidence) ||
               enrichedContextSnapshot.previousRunId !== sourceRunId ||
               enrichedContextSnapshot.retryOfRunId !== sourceRunId ||
-              // Fresh unless the recorded continuation resumes the task's session, or the continuation of a crashed provider
-              // start keeps it (execution-recovery-resolution.ts proved the saved session is still the task's).
-              (enrichedContextSnapshot.forceFreshSession === true) === (freshContinuationKeepsSession(action.evidence)
-                || (enrichedContextSnapshot.keepSessionContinuation === true
-                  && action.evidence.sourceFailureCode === "native_provider_process_crashed")) ||
+              // Fresh unless the recorded continuation resumes the task's session.
+              (enrichedContextSnapshot.forceFreshSession === true) === freshContinuationKeepsSession(action.evidence) ||
               !["pending", "delivered"].includes(
                 String(action.evidence.continuationDelivery),
               )
