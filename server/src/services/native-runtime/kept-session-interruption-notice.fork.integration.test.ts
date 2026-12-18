@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
-import { mkdtemp, readFile } from "node:fs/promises";
+import { appendFile, mkdtemp, readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { spawnSync } from "node:child_process";
@@ -8,7 +8,7 @@ import { fileURLToPath } from "node:url";
 import { eq } from "drizzle-orm";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
-  completionContracts, environmentLeases, environments, heartbeatRunEvents, heartbeatRuns, issues, nativeRunFinalizations, nativeRunnerCheckpoints,
+  completionContracts, environmentLeases, environments, heartbeatRunEvents, heartbeatRuns, issueComments, issues, nativeRunFinalizations, nativeRunnerCheckpoints,
 } from "@paperclipai/db";
 import { describeEmbeddedPostgres, nativeRestartFixture } from "../../__tests__/helpers/native-restart.js";
 import { currentControllerProcess } from "../controller-process-identity.js";
@@ -45,6 +45,8 @@ if (existsSync(runnerdBinary)) {
   process.stdout.write(`RUNNERD_UNDER_TEST sha256=${hash(readFileSync(runnerdBinary))} path=${runnerdBinary} build_runner_tree=${process.env.PAPERCLIP_RUNNERD_BUILD_RUNNER_TREE ?? "unstated"} head_runner_tree=${headRunnerTree} required=${requireRunnerd}\n`);
 }
 if (requireRunnerd && runnerdProblem) describe("the runnerd under test", () => { it("is built from this head", () => { throw new Error(runnerdProblem); }); });
+const noticeOf = (sourceRunId: string, commentId: string) => ({ schema: INTERRUPTION_NOTICE_SCHEMA, sourceRunId, commentIds: [commentId],
+  messages: [{ id: commentId, revision: "2026-12-16T00:00:00.000Z" }] });
 const suite = process.platform === "linux" && !runnerdProblem && !localSandboxPiBoxUnavailable ? describeEmbeddedPostgres : describe.skip;
 
 suite("a kept Pi session continued after its turn was cut before any result: what the resumed turn receives", () => {
@@ -52,7 +54,7 @@ suite("a kept Pi session continued after its turn was cut before any result: wha
   // The Runner leaves read-only directories (its context mounts) in the session root; the fixture removes the root after the last case and cannot remove them as they are.
   afterEach(() => { try { spawnSync("chmod", ["-R", "u+w", environment.current.runtimeRoot]); } catch { /* nothing to clean */ } });
 
-  const scenario = async (withNotice: boolean) => {
+  const scenario = async (withNotice: boolean, userEntry: "written" | "absent" = "written") => {
     const { companyId, agentId, runtimeRoot } = environment.current;
     const { db, issueId, runId: ownerId, native } = await environment.seedRun(randomUUID());
     const { normalizedSessionId, runnerInstanceId } = native;
@@ -90,9 +92,13 @@ suite("a kept Pi session continued after its turn was cut before any result: wha
             originCommentIds: [aliceId], messages: [message], resumeDelta: { baseRunId: ownerId, messages: [message] },
             humanResponses: [], interactionOutcomes: [], completedWork: null, unresolvedInteractionIds: [],
             coverage: { kind: "full_task_history", throughCommentId: aliceId, summaryThroughCommentId: null } } },
-          ...(withNotice ? { interruptionNotice: { schema: INTERRUPTION_NOTICE_SCHEMA, sourceRunId: ownerId, commentIds: [aliceId] } } : {}),
+          ...(withNotice ? { interruptionNotice: noticeOf(ownerId, aliceId) } : {}),
         } : {}),
       } as Parameters<typeof buildNativeExecutionInput>[0]);
+      // Alice's message as a row (the proof reads its text), and as the cut turn's prompt: the Pi proxy of this local box keeps the session file, and Pi appends the person's message to it
+      // as a user entry once the prompt is taken in: here the case writes it (or leaves it out) before the cut, as the box would have it.
+      await db.insert(issueComments).values({ id: aliceId, companyId, issueId, authorType: "user", authorUserId: "alice", body: aliceMessage,
+        createdAt: new Date("2026-12-16T00:00:00Z"), updatedAt: new Date("2026-12-16T00:00:00Z") });
       const prior = build(ownerId, aliceMessage, false);
       const controller = await currentNativeControllerIdentity();
       const hostHash = (await currentControllerProcess()).hostHash;
@@ -135,6 +141,11 @@ suite("a kept Pi session continued after its turn was cut before any result: wha
       const snapshot = await bSession.snapshot();
       process.stdout.write(`NOTICE B committed ${committedTypes.join(",")}; snapshot activeTurnId=${String(snapshot.activeTurnId)} sessionId=${String(snapshot.sessionId)}\n`);
       process.stdout.write(`NOTICE B events at the cut: ${bEvents.map(event => event.eventType).join(",")}\n`);
+      if (userEntry === "written") {
+        const found = spawnSync("find", [box.runtime, "-name", "session.jsonl", "-path", "*pi-sessions*"], { encoding: "utf8" }).stdout.split("\n").filter(Boolean);
+        expect(found, "the box keeps one Pi session file").toHaveLength(1);
+        await appendFile(found[0]!, `${JSON.stringify({ type: "message", id: "user-entry-1", parentId: null, message: { role: "user", content: [{ type: "text", text: `Wake prompt: ${aliceMessage}` }] } })}\n`);
+      }
       await box.cut();
       // The command was still running when the box was lost: it never finished, and no completion of its item was ever sent.
       if (withNotice) {
@@ -179,7 +190,7 @@ suite("a kept Pi session continued after its turn was cut before any result: wha
       process.stdout.write(`NOTICE H continuationPrompt=${JSON.stringify((execution as { continuationPrompt?: unknown }).continuationPrompt).slice(0, 300)}\n`);
       await db.insert(heartbeatRuns).values({ id: keptId, companyId, agentId, nativeIssueId: issueId, status: "running", runtimeMode: "native", nativeSessionId: normalizedSessionId,
         runnerInstanceId, driverKind: "pi_rpc", createdAt: at(1), responsibleUserId: null,
-        contextSnapshot: { issueId, retryOfRunId: ownerId, keptSessionContinuation: true, wakeCommentIds: [aliceId] },
+        contextSnapshot: { issueId, retryOfRunId: ownerId, keptSessionContinuation: true, wakeCommentIds: [aliceId], ...(withNotice ? { interruptionNotice: noticeOf(ownerId, aliceId) } : {}) },
         completionContractId: contract.id, completionContractSha256: contract.canonicalSha256,
         runnerProfileJson: { nativeExecutionInput: execution, sessionCheckpoint: selected.checkpoint, nativeToolContractFingerprint: nativeToolContractFingerprintForTarget("remote", "pi_rpc") } });
       await db.update(issues).set({ executionRunId: keptId }).where(eq(issues.id, issueId));
@@ -218,7 +229,12 @@ suite("a kept Pi session continued after its turn was cut before any result: wha
       expect(allInputs[0], "B's turn received alice's message").toContain(aliceMessage);
       expect(hInputs).toHaveLength(1);
       const received = hInputs[0]!;
-      if (withNotice) {
+      if (withNotice && userEntry === "absent") {
+        // The kept session holds no user entry for alice's message (the box was lost before Pi wrote it): the notice would point at nothing, so her message goes in full.
+        expect(received, "H's turn received alice's message").toContain(aliceMessage);
+        expect(received, "no notice").not.toContain(INTERRUPTION_NOTICE_TEXT);
+        expect(logs.join(""), "the drop is logged with its reason").toContain("The interruption notice was not sent, the person's message goes in full: ");
+      } else if (withNotice) {
         expect(received.split(INTERRUPTION_NOTICE_TEXT).length - 1, "H's turn received the notice exactly once").toBe(1);
         expect(received, "H's turn did not receive alice's message again").not.toContain(aliceMessage);
       } else {
@@ -238,5 +254,6 @@ suite("a kept Pi session continued after its turn was cut before any result: wha
   };
 
   it("a continuation with the interruption notice: the resumed turn receives the fixed notice once, and not alice's message", () => scenario(true), 360_000);
+  it("a continuation with the notice whose kept session holds no user entry for the message (the box was lost before Pi wrote it): the message goes in full, no notice", () => scenario(true, "absent"), 360_000);
   it("the same continuation without a notice (the unchanged path): the resumed turn receives alice's message again", () => scenario(false), 360_000);
 });
