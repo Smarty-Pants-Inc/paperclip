@@ -13,6 +13,7 @@ import { activityLog, agents, companies, createDb, EMBEDDED_POSTGRES_TEST_TIMEOU
 import { readRemoteWorkspaceAuthority, remoteWorkspaceAuthoritySchema, remoteWorkspaceRunReferenceSchema } from "@paperclipai/shared";
 import { startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
 import { WORKSPACE_BUSY_HOLDER_STALE_AFTER_MS } from "../../modules/run-dispatch/index.js";
+import { createPostgresWakeQueueAdapter } from "../../modules/wake-queue/adapters/postgres.js";
 import { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
 import { preparePredecessorRetirementFallback, releaseUnchangedFallbackWorkspace } from "../heartbeat/predecessor-retirement-fallback.js";
 import { proveRemoteWorkspaceUnchanged, UNCHANGED_BASELINE_KEY, UNCHANGED_BASELINE_SCHEMA } from "../remote-workspace-unchanged-proof.js";
@@ -223,6 +224,55 @@ describe("an ended native writer whose save was not recorded still gets a system
     await expectSystemSave(f);
     await expectFilesKept(f);
     expect(remoteWorkspaceHoldRefusesStart(await holdForNextRun(f))).toBe(false);
+  });
+
+  /** The run's release: the wake queue's task lock and incident decision. Its drain is not reached when it records the incident. */
+  async function release(f: Writer) {
+    let drained = false;
+    await createPostgresWakeQueueAdapter(db, { resolveResponsibleUserId: async () => null, getRoutineEnv: async () => ({}),
+      resolveSessionBeforeForWakeup: async () => null } as never)
+      .withIssueExecutionLock({ companyId: f.companyId, runId: f.runId, now: new Date() },
+        async () => { drained = true; return { outcome: { kind: "released" }, postCommitEffects: [] }; });
+    return drained;
+  }
+
+  // Seen on a test server: with the coordinator ended at once, the failure path's save can land before the run's release.
+  it.each([["the release lands first", "release_first"], ["the save lands first", "save_first"]] as const)(
+    "the failed run gets the same continuation whichever lands first (%s)", async (_label, order) => {
+      const f = await resumedWriter({ endedAgoMs: 1_000, claim: "live" });
+      const failed = await failBeforeProviderWork(f);
+      expect(await endUnstartedNativeCoordinator(db, failed)).toBe(true);
+      if (order === "release_first") expect(await release(f)).toBe(false);
+      expect(await preserveNativeFailedWorkspace(db, failed, { allowPreterminal: true })).toBeTruthy();
+      if (order === "save_first") expect(await release(f)).toBe(false);
+
+      const holds = await holdsOf(f);
+      expect(holds.map(hold => hold.fingerprint).sort()).toEqual([`native-continuation:${f.runId}`, `native-workspace:${f.runId}`]);
+      // The continuation the disposition pass takes up once the save is done: the run continues from its saved work.
+      expect(holds.find(hold => hold.fingerprint === `native-continuation:${f.runId}`)).toMatchObject({ status: "active",
+        ownerType: "board", returnOwnerAgentId: f.run.agentId, cause: "native_continuation_requires_reconciliation",
+        evidence: { runId: f.runId, nativeFailureBlock: { runId: f.runId } } });
+      const save = holds.find(hold => hold.fingerprint === `native-workspace:${f.runId}`)!;
+      expect(save).toMatchObject({ status: "resolved", ownerType: "system" });
+      expect(save.evidence.nativeFailureBlock).toBeUndefined();
+      expect(readSystemRecovery(save.evidence)).toMatchObject({ sourceRunId: f.runId, state: "scheduled" });
+      expect((await db.select().from(issues).where(eq(issues.id, f.issueId)))[0]).toMatchObject({ status: "blocked" });
+      expect(await coordinatorOf(f)).toMatchObject({ phase: "terminal_failure", leaseOwner: null, resultId: null });
+      await expectFilesKept(f);
+    });
+
+  it("control: a save already continued is still the run's incident, so a later release writes no second continuation", async () => {
+    const f = await resumedWriter({ endedAgoMs: 1_000, claim: "live" });
+    const failed = await failBeforeProviderWork(f);
+    expect(await endUnstartedNativeCoordinator(db, failed)).toBe(true);
+    expect(await preserveNativeFailedWorkspace(db, failed, { allowPreterminal: true })).toBeTruthy();
+    const [save] = await holdsOf(f);
+    await db.update(issueRecoveryActions).set({ evidence: { ...save!.evidence, coalescedIntoRecoveryActionId: randomUUID(),
+      continuationDelivery: "delivered" } }).where(eq(issueRecoveryActions.id, save!.id));
+
+    expect(await release(f)).toBe(false);
+
+    expect((await holdsOf(f)).map(hold => hold.fingerprint)).toEqual([`native-workspace:${f.runId}`]);
   });
 
   // NEVER OK: a run that may have done provider work, or whose owner may still be live, is never ended here.
