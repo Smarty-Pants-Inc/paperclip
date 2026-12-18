@@ -17,7 +17,7 @@ const prompts = z
     comment: z.string().max(12000),
   })
   .strict();
-export const githubReviewPolicySchema = z
+const githubReviewPolicyObject = z
   .object({
     invocation: z.enum(["mentions_only", "linked_authors", "allowed_authors"]),
     events: z
@@ -25,6 +25,9 @@ export const githubReviewPolicySchema = z
       .max(GITHUB_REVIEW_EVENTS.length),
     issueOpened: z.boolean().optional(),
     issueOpenedInstructions: z.string().max(12000).optional(),
+    // Retired setting. Policies saved before it was removed still carry it, so it is accepted
+    // and then dropped by dropRetiredReviewPolicyKeys: it is never stored or acted on.
+    returnFailuresToRegisteredTask: z.boolean().optional(),
     reviewDrafts: z.boolean(),
     reviewBotAuthors: z.boolean(),
     includeAuthors: shortList,
@@ -52,6 +55,12 @@ export const githubReviewPolicySchema = z
     ]),
   })
   .strict();
+function dropRetiredReviewPolicyKeys<T extends { returnFailuresToRegisteredTask?: boolean }>(policy: T) {
+  const { returnFailuresToRegisteredTask: _retired, ...kept } = policy;
+  return kept;
+}
+export const githubReviewPolicySchema = githubReviewPolicyObject.transform(dropRetiredReviewPolicyKeys);
+const githubReviewPolicyOverrideSchema = githubReviewPolicyObject.partial().transform(dropRetiredReviewPolicyKeys);
 const person = {
   githubUserId: githubIdSchema,
   login: z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9-]{0,38}(?:\[bot\])?$/),
@@ -80,7 +89,7 @@ export const githubChatConfigurationSchema = z
     people: z.array(githubAllowedPersonSchema).max(500),
     defaults: githubReviewPolicySchema,
     repositories: z
-      .record(githubIdSchema, githubReviewPolicySchema.partial())
+      .record(githubIdSchema, githubReviewPolicyOverrideSchema)
       .refine((value) => Object.keys(value).length <= 500),
   })
   .strict()
