@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { randomUUID } from "node:crypto";
 import { mkdtemp, realpath, rm } from "node:fs/promises";
 import os from "node:os";
@@ -21,8 +21,6 @@ import { trackedNativeSession } from "./helpers/tracked-native-session.js";
 let database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
 let db: ReturnType<typeof createDb>;
 let home: string;
-const companyId = randomUUID();
-const agentId = randomUUID();
 type Runtime = Awaited<ReturnType<typeof prepareManagedAiRuntime>>;
 type Saved = { params: Record<string, unknown> | null; lastRunId: string };
 const personForm = (identity: string, person: string) => identity.replace(/^([^:]+):[^:]+:/, `$1:${person}:`);
@@ -33,14 +31,12 @@ beforeAll(async () => {
   vi.stubEnv("PAPERCLIP_INSTANCE_ID", "shared-grant-instructions");
   database = await startEmbeddedPostgresTestDatabase("paperclip-shared-grant-instructions-");
   db = createDb(database.connectionString);
-  await db.insert(companies).values({ id: companyId, name: "Shared grant instructions", issuePrefix: "SGI" });
-  await db.insert(agents).values({ id: agentId, companyId, name: "Nova", adapterType: "claude_local" });
-  await db.insert(companyMemberships).values(["alice", "bob"].map(principalId =>
-    ({ companyId, principalId, principalType: "user", status: "active", membershipRole: "member" })));
 }, 90_000);
 afterAll(async () => { await database?.cleanup(); vi.unstubAllEnvs(); if (home) await rm(home, { recursive: true, force: true }); });
 
 describe("an instructions edit and another person's thread on a shared AI connection (fork)", () => {
+  let companyId: string;
+  let agentId: string;
   let shared: { connectionId: string; grantId: string };
   const runtimes: Runtime[] = [];
   const prepare = async (responsibleUserId: string | null) => {
@@ -93,11 +89,18 @@ describe("an instructions edit and another person's thread on a shared AI connec
     });
   }
 
-  beforeAll(async () => {
+  beforeEach(async () => {
+    // Personal credential history is company-wide and deliberately survives revocation.
+    companyId = randomUUID();
+    agentId = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "Shared grant instructions", issuePrefix: `SGI${companyId}` });
+    await db.insert(agents).values({ id: agentId, companyId, name: "Nova", adapterType: "claude_local" });
+    await db.insert(companyMemberships).values(["alice", "bob"].map(principalId =>
+      ({ companyId, principalId, principalType: "user", status: "active", membershipRole: "member" })));
     shared = await aiConnectionService(db).save(companyId, "alice", { provider: "anthropic", method: "api_key", ownership: "shared",
       name: "Company key", apiKey: "fixture-shared", agentIds: [], allAgents: true }, "fixture-shared");
   });
-  afterAll(async () => { for (const runtime of runtimes) await runtime.cleanup(); });
+  afterEach(async () => { for (const runtime of runtimes.splice(0)) await runtime.cleanup(); });
 
   it("the record lets the next person continue: the edit keeps the same thread, and its audience is saved as an unedited kept thread's is", async () => {
     const alice = await prepare("alice");
