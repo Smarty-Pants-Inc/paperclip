@@ -1549,6 +1549,7 @@
     "server/src/services/native-runtime/paperclip-control-plane-timing.test.ts": 7019,
     "server/src/services/native-runtime/paperclip-runner-real-server.integration.test.ts": 2492,
     "server/src/services/native-runtime/paperclip-runner-tool-authority.test.ts": 25186,
+    "server/src/services/native-runtime/person-message-history-isolation.integration.test.ts": 31000,
     "server/src/services/native-runtime/plan-mode-status.test.ts": 3142,
     "server/src/services/native-runtime/plugin-runner-credentials.test.ts": 1927,
     "server/src/services/native-runtime/plugin-runner-eviction-claude-abrupt.integration.test.ts": 78000,

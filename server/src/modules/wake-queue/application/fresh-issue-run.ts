@@ -84,6 +84,8 @@ type FreshIssueRunInput = {
   /** A model correction repeats the saved turn, not newly queued input. */
   retryOnlySource?: boolean;
   explicitContinuationRunId: string | null;
+  /** The person's message continues a run that left the task's session untouched: the run resumes it. */
+  explicitContinuationKeepsSession?: boolean;
   retryOfRunId: string | null;
   reconciledSourceRunId: string | null;
   reconciledRestoreRetryCount: number | null;
@@ -192,7 +194,7 @@ export function createFreshIssueRunAdmission<Run extends { id: string }>(store: 
       wakeupRequestId: primary.id,
       retryOfRunId: input.reconciledSourceRunId || input.retryOfRunId,
       contextSnapshot: adopted.length ? withQueuedCommentIdsInRunContext(contextSnapshot, commentIds, adoptedWakeIds) : contextSnapshot,
-      sessionIdBefore: input.explicitContinuationRunId ? null : await input.resolveSessionIdBefore(),
+      sessionIdBefore: input.explicitContinuationRunId && !input.explicitContinuationKeepsSession ? null : await input.resolveSessionIdBefore(),
       continuationAttempt: input.continuationAttempt,
       ...(input.reconciledRestoreRetryCount !== null ? {
         scheduledRetryAttempt: input.reconciledRestoreRetryCount,

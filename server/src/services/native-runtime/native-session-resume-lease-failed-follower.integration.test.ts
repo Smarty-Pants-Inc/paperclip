@@ -4,6 +4,7 @@ import { describe, expect, it } from "vitest";
 import { agents, companies, createDb, heartbeatRunEvents, heartbeatRuns, issues, nativeRunFinalizations } from "@paperclipai/db";
 import { startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
 import { buildNativeExecutionInput } from "./native-execution-input.js";
+import { nativeSessionUntouchedByRun } from "../fresh-continuation-fallback.js";
 import { nativeRuntimeContextFixture } from "./runtime-context.test-fixture.js";
 import {
   buildNativeExecutionWithCheckpoint,
@@ -52,7 +53,7 @@ describe("resuming a native session past a later run that failed only on a contr
   // lease) before any provider work. It still staged a checkpoint: a copy of the source's terminal and a cursor of
   // its own, and its dispatch was handed off. It ran nothing in the session, so a person's next message resumes the
   // last run that did, in the same session. Any provider work, a person's Stop, or another failure still stops it.
-  it("resumes the last run that touched the session past a later run that failed only on a controller lease", async () => {
+  it.each(["turn.started", "semantic_tool.result", "runtime_request.created", "retirement Retry Stop"])("resumes past a controller-only failure until the follower has a %s", async eventType => {
     const database = await startEmbeddedPostgresTestDatabase("paperclip-native-lease-failed-follower-");
     const db = createDb(database.connectionString);
     try {
@@ -104,7 +105,24 @@ describe("resuming a native session past a later run that failed only on a contr
       // Provider work in it: the barrier.
       await db.update(heartbeatRuns).set({ status: "failed", resultJson: null }).where(eq(heartbeatRuns.id, leaseRunId));
       expect((await findNativeSessionResumeRun(db, selection))?.id).toBe(previousRunId);
-      await db.insert(heartbeatRunEvents).values({ companyId, agentId, runId: leaseRunId, seq: 10, eventType: "turn.started" });
+      if (eventType !== "turn.started") {
+        // Runtime selection stages a copy rebound to this run before a provider opens. Its identity alone
+        // is not work. Neither the controller-failure rule nor ordinary inheritance may skip later evidence.
+        const [failed] = await db.update(heartbeatRuns).set({ errorCode: "adapter_failed",
+          error: "The previous run's session on this sandbox could not be retired (unconfirmed).",
+          runnerProfileJson: { nativeExecutionInput: execution(leaseRunId), sessionCheckpoint: staged },
+        }).where(eq(heartbeatRuns.id, leaseRunId)).returning();
+        expect(staged?.identity.runId).toBe(leaseRunId);
+        expect((await findNativeSessionResumeRun(db, selection))?.id).toBe(previousRunId);
+        if (eventType === "semantic_tool.result") expect(await nativeSessionUntouchedByRun(db, failed)).toBe(true);
+      }
+      if (eventType === "retirement Retry Stop") {
+        await db.update(heartbeatRuns).set({ resultJson: { retirementRetryStop: { requestedAt: at(4).toISOString(), userId: "board" } } })
+          .where(eq(heartbeatRuns.id, leaseRunId));
+      } else {
+        await db.insert(heartbeatRunEvents).values({ companyId, agentId, runId: leaseRunId, seq: 10, eventType,
+          sourceEventId: eventType === "turn.started" ? null : randomUUID() });
+      }
       expect((await findNativeSessionResumeRun(db, selection))?.id).toBe(leaseRunId);
     } finally {
       await database.cleanup();
