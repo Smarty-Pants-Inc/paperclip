@@ -67,7 +67,13 @@ export const aiConnectionBindingSchema = z.discriminatedUnion("mode", [
     .strict(),
 ]);
 export type AiConnectionBinding = z.infer<typeof aiConnectionBindingSchema>;
-export const aiConnectionMetadataSchema = z.object({ ...requirement, routing: aiProviderRoutingSchema.optional(), usePaidCredits: z.boolean().optional() }).strict();
+const agyOsUser = z.string().regex(/^[a-z_][a-z0-9_-]{0,63}$/);
+const agyTarget = { agyOsUser: agyOsUser.optional(), agyEnvironmentId: z.string().uuid().nullable().optional() };
+export const aiConnectionMetadataSchema = z.object({
+  ...requirement, routing: aiProviderRoutingSchema.optional(), usePaidCredits: z.boolean().optional(), ...agyTarget,
+}).strict().refine(v => v.agyOsUser === undefined ? v.agyEnvironmentId === undefined
+  : v.agyEnvironmentId !== undefined && v.provider === "google" && v.method === "subscription" && !v.routing && v.usePaidCredits === false,
+"An agy-managed sign-in requires a Google subscription, a target and paid credits off.");
 export type AiConnectionMetadata = z.infer<typeof aiConnectionMetadataSchema>;
 
 /**
@@ -255,6 +261,8 @@ export const createAiConnectionSchema = z
     apiKey: z.string().trim().min(1).max(32768).optional(),
     environmentId: z.string().uuid().nullable().optional(),
     loginSessionId: z.string().max(128).optional(),
+    ...agyTarget,
+    agyAccountEmail: z.string().email().max(254).optional(),
     connectionId: z.string().uuid().optional(),
     agentIds: z.array(z.string().uuid()).max(1000).default([]),
     allAgents: z.boolean().default(false),
@@ -267,6 +275,14 @@ export const createAiConnectionSchema = z
       ctx.addIssue({ code: "custom", message: "Routing requires the matching provider and API authentication." });
     if (v.routing && ["gateway", "local", "plugin"].includes(v.routing.kind) && v.provider !== (v.routing.protocol === "messages" ? "anthropic" : "openai"))
       ctx.addIssue({ code: "custom", message: "The provider must match the endpoint’s API format." });
+    if (v.agyOsUser !== undefined || v.agyAccountEmail !== undefined || v.agyEnvironmentId !== undefined) {
+      if (!v.agyOsUser || !v.agyAccountEmail || v.agyEnvironmentId === undefined || v.provider !== "google"
+        || v.method !== "subscription" || v.ownership !== "shared" || v.routing || v.apiKey || v.loginSessionId
+        || v.environmentId !== undefined || v.connectionId) {
+        ctx.addIssue({ code: "custom", message: "Create a separate shared Google subscription with the agy user, target and account email only." });
+      }
+      return;
+    }
     if (v.routing?.auth === "none" || v.routing?.kind === "plugin") {
       if (v.apiKey || v.loginSessionId) ctx.addIssue({ code: "custom", message: "Provide only the selected authentication method." });
       return;
