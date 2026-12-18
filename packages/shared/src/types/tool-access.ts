@@ -176,6 +176,7 @@ export interface ToolApplication {
 }
 
 export interface ToolConnection {
+  contentDeletionDisabled?: boolean;
   agentInstructions?: import("../connection-instructions.js").ConnectionAgentInstructions | null;
   id: string;
   companyId: string;
@@ -555,6 +556,7 @@ export interface ToolConnectionContentDeletion {
 }
 
 export interface ToolConnectionStoredContent {
+  contentDeletionDisabled?: boolean;
   stored: ToolConnectionStoredContentCounts;
   deletion: ToolConnectionContentDeletion | null;
 }

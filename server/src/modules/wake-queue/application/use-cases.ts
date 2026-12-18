@@ -471,7 +471,8 @@ async function promoteDeferredWake(
     workingCandidate.requestedByActorType === "user" &&
     workingCandidate.agentId === currentIssue.assigneeAgentId
   ) {
-    const owed = await ports.transaction.owedInteractionAnswer({ companyId: run.companyId, issueId: currentIssue.id, payload: workingCandidate.payload });
+    const owed = await ports.transaction.owedInteractionAnswer({ companyId: run.companyId, issueId: currentIssue.id,
+      wakeId: workingCandidate.id, actorId: workingCandidate.requestedByActorId, payload: workingCandidate.payload });
     if (owed === "blocked") {
       await ports.transaction.cancelDeferredWake({
         companyId: run.companyId, wakeId: workingCandidate.id, agentId: workingCandidate.agentId,
@@ -480,6 +481,7 @@ async function promoteDeferredWake(
       return null;
     }
     if (owed === "deliver") shouldReopen = reopenForAnswer = true;
+    if (owed === "question") shouldReopen = true;
   }
 
   // Agent continuations can outlive the work they addressed. Live,

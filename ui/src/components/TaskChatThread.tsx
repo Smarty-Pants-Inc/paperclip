@@ -21,10 +21,8 @@ import { useOptionalCompany } from "@/context/CompanyContext";
 import { useCompanyLiveEvent, useHasCompanyLiveConnection } from "@/context/LiveUpdatesProvider";
 import { TaskChatLoadingShell } from "@/components/task-chat/TaskChatLoadingShell";
 import {
-  ISSUE_DETAIL_CONTENT_PAINT_MARK,
-  ISSUE_DETAIL_CONTENT_MEASURE,
-  scheduleIssueDetailPaintMeasure,
   recordIssueDetailReadiness,
+  useScheduleIssueDetailContentPaint,
 } from "@/lib/issue-detail-performance";
 import { hasWorkspaceRestoreFailure } from "@paperclipai/shared";
 import { relativizeInventedHostLinks } from "@paperclipai/shared/agent-invented-host-links";
@@ -78,6 +76,7 @@ import { TaskChatMarker } from "@/components/task-chat/TaskChatMarker";
 import { McpAppIssueProvider } from "@/components/mcp-app/McpAppIssueContext";
 import { ProviderToolIconsProvider } from "@/components/ProviderToolIcon";
 import { McpAppTurnViews, mcpAppRunRefreshKey } from "@/components/mcp-app/McpAppTurnViews";
+import { PluginChatTurnEmbeds } from "@/components/plugin-chat-embed/PluginChatTurnEmbeds";
 import { ToolCallProgressProvider } from "@/components/task-chat/tool-call-progress";
 import { TaskChatAnswerFooter, TaskChatAnswerNoticeContext, answerEndState, answerCopyText, formatAnswerDuration } from "@/components/task-chat/TaskChatAnswerFooter";
 import { TaskChatRunnerHeader, TaskChatRunnerTurn } from "@/components/task-chat/TaskChatRunnerTurn";
@@ -719,6 +718,7 @@ function resolvedWithoutUserFacingResponse(value: unknown): boolean {
 }
 
 export type TaskChatThreadProps = ComponentProps<typeof IssueChatThread> & {
+  composerInactive?: boolean; // the dock is drawn but inert until the task's pause state is known
   /** Existing host controls only; explicit server remedies still own visibility. */
   refusalRemedyControls?: ExecutionRefusalRemedyControls;
   onFailureNoticeChange?: (runId: string | null) => void;
@@ -3230,7 +3230,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         animateEntry: liveHandoffIds.has(handoff.id) }));
   }, [creationScope, conversationMode, recordedHandoffs, deletedTaskIds, props.createdTasks,
     taskHandoffs.handoffs, taskHandoffs.isSuccess, taskHandoffs.hasNextPage, interactions, conversationWindowStart, liveHandoffIds]);
-  const { items, settledRunIds, settledReplyRunIds, emptyStoppedRunIds, runnerSegmentsById, cutLogNoteRunIds, stopMarkerCommentIds, stopMarkerRunIds } = useMemo(() => {
+  const { items, settledRunIds, settledReplyRunIds, emptyStoppedRunIds, runnerSegmentsById, runnerSegmentRunIdByItemId, cutLogNoteRunIds, stopMarkerCommentIds, stopMarkerRunIds } = useMemo(() => {
     const stopMarkerCommentIds = new Set(savedStopMarkerOwners.keys());
     const stopMarkerRunIds = new Set(savedStopMarkerOwners.values());
     const embeddedHandoffIds = new Set<string>();
@@ -3801,6 +3801,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
             turn: {
               id: turnId,
               kind: "turn",
+              sourceRunId: source.id,
               settled: true,
               historical,
               agentName:
@@ -4320,6 +4321,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
           turn: {
             id: turnId,
             kind: "turn",
+            sourceRunId: source.id,
             settled: true,
             historical,
             agentName:
@@ -4512,6 +4514,11 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       settledReplyRunIds,
       emptyStoppedRunIds,
       runnerSegmentsById,
+      // Each runner segment mounts its own run's plugin embeds (TaskChatRunnerTurn), so the
+      // thread view must not give the same run a second embed owner.
+      runnerSegmentRunIdByItemId: new Map(
+        [...runnerSegmentsById].flatMap(([itemId, segment]) => segment.runId ? [[itemId, segment.runId] as const] : []),
+      ),
       cutLogNoteRunIds,
       stopMarkerCommentIds,
       stopMarkerRunIds,
@@ -6146,10 +6153,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     frame = requestAnimationFrame(revealWhenSettled);
     return () => cancelAnimationFrame(frame);
   }, [historyPending, historyRevealed, historyKey]);
-  useEffect(() => {
-    if (!historyRevealed || !issueId) return;
-    scheduleIssueDetailPaintMeasure(ISSUE_DETAIL_CONTENT_PAINT_MARK, ISSUE_DETAIL_CONTENT_MEASURE);
-  }, [historyRevealed, issueId]);
+  useScheduleIssueDetailContentPaint(Boolean(historyRevealed && issueId));
   const retryHistory = () => {
     onRetryInitialHistory?.();
     retryLogs?.();
@@ -6243,7 +6247,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                 <TaskChatSessionLogContext.Provider value={statusLineRun?.id ?? null}><TaskChatAnswerNoticeContext.Provider value={answerNotice}>
                 {prepareInitialContent ? (
                   <>
-                    {items.length === 0 && !tailRunId && !optimisticRunnerStartup && !scrollingHistory?.hasMore ? (
+                    {items.length === 0 && !tailRunId && !optimisticRunnerStartup && !(conversationMode && queuedMessageQueue) && !scrollingHistory?.hasMore ? (
                       <div
                         className={cn("min-h-0 flex-1 overflow-y-auto", ANALYTICS_MASK_CLASS)}
                       >
@@ -6299,6 +6303,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                         renderMessageActions={renderMessageActions}
                         renderQueuedAction={renderQueuedAction}
                         renderTurn={renderRunnerSegment}
+                        runnerSegmentRunIdByItemId={runnerSegmentRunIdByItemId}
                         renderStoppedRunPause={renderStoppedRunPause}
                         executionNotice={answerNotice && failureNotice ? { ...failureNotice, content: null } : failureNotice}
                         onTryAgainNoLiveExecutionPath={
@@ -6320,6 +6325,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                         onOpenSkill={onOpenSkill}
                         onOpenBrowser={onOpenBrowser}
                         companyId={companyId}
+                        activeTailRunId={tailRunId}
                         tail={
                           (tailRunId && !tailSegmentSettled && !recoveryOwnsStatus &&
                             (!tailUsesRunner || visibleThreadItems.length < threadItems.length || taskChatRunHasContent(paperclipRunnerTimelineItems(tailItems)) ||
@@ -6414,6 +6420,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                                         state={answerEndState({ duration: formatAnswerDuration(tailStartedAtMs == null || tailFinishedAtMs == null ? null : tailFinishedAtMs - tailStartedAtMs),
                                           failed: tailStatus !== "succeeded", cancelled: tailStatus === "cancelled", personStopped: isUserStop(tailRunId ?? "") })}
                                         at={tailFinishedAtMs} copyText={answerCopyText(tailItems)} /> : null}
+                                      <PluginChatTurnEmbeds runId={tailRunId} />
                                     </TaskChatShimmerScope>
                                   )}
                                   </TaskChatShimmerScope>
@@ -6455,7 +6462,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
             ) : null}
             {!showComposer ? <div className="mx-auto w-full max-w-(--tc-shell-max-w) px-4">{statusLine}{composerDisabledReason ? <p role="status" className="py-3 text-sm text-muted-foreground">{composerDisabledReason}</p> : null}</div> : null}
             {showComposer ? (
-              <TaskChatComposerDock mobile={isMobile} streamlined={streamlinedUiEnabled} concealed={!historyRevealed}>
+              <TaskChatComposerDock mobile={isMobile} streamlined={streamlinedUiEnabled} concealed={!historyRevealed} inactive={props.composerInactive}>
                 {prepareInitialContent ? (
                   <>
                     {composerAccessory}
@@ -6495,7 +6502,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                           userProfileMap={userProfileMap}
                           onEdit={beginQueuedEdit}
                           editingCommentId={queuedEdit?.commentId ?? null}
-                          autoSteerDelayMs={stopPending || stoppingReply ? null : browserSteerDelayMs}
+                          autoSteerDelayMs={stopPending || stoppingReply || props.composerInactive ? null : browserSteerDelayMs}
                           attemptedAutoSteerKeys={queuedMessageAutoSteerDelayMs ? autoSteerChoices.attempted : attemptedAutoSteer.current}
                           cancelledAutoSteerIds={autoSteerChoices.cancelled}
                           autoSteerCommentIds={locallySubmittedCommentIds}
@@ -6570,6 +6577,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                           onWorkModeChange={onWorkModeChange}
                           disabled={Boolean(runtimeComposerDisabledReason)}
                           disabledReason={runtimeComposerDisabledReason}
+                          resendHeld={props.composerInactive}
                           onAttachImage={onAttachImage}
                           onImageUpload={imageUploadHandler}
                           mentions={mentions}
