@@ -3,6 +3,7 @@ import { and, eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { agents, companies, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, environmentLeases, environments,
   executionWorkspaces, executionWorkspaceSnapshots, heartbeatRuns, issues, piCustodyDebts, plugins, workspaceOperations } from "@paperclipai/db";
+import { JsonRpcCallError } from "@paperclipai/plugin-sdk";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { environmentRuntimeService } from "../services/environment-runtime.js";
 import { environmentService } from "../services/environments.js";
@@ -57,7 +58,10 @@ describe.skipIf(!support.supported)("Pi custody across real lease acquisition", 
         if (method === "environmentAcquireLease") return { providerLeaseId: box, metadata: { remoteCwd: "/home/user/paperclip-workspace" } };
         if (method !== "environmentResumeLease") throw new Error(`unexpected method ${method}`);
         resume.push({ requireLive: params.requireLive, held: (await debt())?.status });
-        if (scenario === "read failure") throw new Error("provider state unavailable");
+        if (scenario === "pause") throw new JsonRpcCallError({ code: -32000, message: "resume refused",
+          data: { schema: "paperclip/environment-resume-error/v1", diagnostic: { httpStatus: 429,
+            unavailableUntil: new Date(Date.now() + 120_000).toISOString() } } });
+        if (scenario === "read failure" || scenario === "uncertain") throw new Error("provider state unavailable");
         if (params.requireLive && scenario !== "running") return { providerLeaseId: null, metadata: { resumeRefusal: "box_not_live" } };
         return { providerLeaseId: box, metadata: { remoteCwd: "/home/user/paperclip-workspace", resumedFromState: scenario } };
       },
@@ -87,6 +91,29 @@ describe.skipIf(!support.supported)("Pi custody across real lease acquisition", 
       .where(eq(environmentLeases.id, lease.id));
     return { calls, resume, debt, next: () => acquire(successor), lease, successor, box, companyId };
   }
+
+  it.each(["pause", "uncertain"])("never-OK: preserve cold evidence only for proven non-dispatch: %s", async scenario => {
+    const f = await retained(scenario);
+    await environmentService(db).releaseLease(f.lease.id, "released", { cleanupStatus: "success" });
+    const epoch = randomUUID(), pin = { snapshotId: randomUUID() };
+    await db.insert(piCustodyDebts).values({ epoch, companyId: f.companyId, leaseId: f.lease.id, provider: "boat",
+      providerLeaseId: f.box, status: "covered", dueAt: null, evidence: { runIds: [f.lease.heartbeatRunId], pin, covered: true } });
+    const refused = await f.next().catch(error => error);
+    expect(f.resume).toEqual([{ requireLive: undefined, held: "open" }]);
+    const [prior] = await db.select().from(piCustodyDebts).where(eq(piCustodyDebts.epoch, epoch));
+    expect(prior?.evidence.reservation).toBeUndefined();
+    if (scenario === "pause") {
+      expect(refused).toMatchObject({ code: "environment_provider_unavailable" });
+      expect(prior).toMatchObject({ status: "covered", dueAt: null, evidence: { pin } });
+      expect(prior?.evidence.consumed).toBeUndefined();
+    } else {
+      expect(prior?.evidence.consumed).toBe(true);
+      const [held] = await db.select().from(piCustodyDebts).where(and(eq(piCustodyDebts.companyId, f.companyId), eq(piCustodyDebts.status, "open")));
+      expect(pendingPiEpoch(refused)).toBe(held!.epoch);
+      expect(held!.epoch).not.toBe(epoch);
+      expect(held!.evidence.pin).toBeUndefined();
+    }
+  });
 
   it("never-OK: replacement of an unretired owner carries the actual blocking epoch to the queued run", async () => {
     const f = await retained("replace");
