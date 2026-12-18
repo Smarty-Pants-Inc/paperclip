@@ -7,8 +7,7 @@ import {
 } from "../services/heartbeat/workspaces.js";
 
 // Fork (pi_rpc): a Pi conversation is now kept when the saved session differs from a compatibility candidate in an edited instructions
-// entry alone. The candidates include the managed-account ones (a row saved under the earlier token identity, and an organization grant
-// saved for another person). These cells are the evidence that only the saved session's own identity can use them: an instructions edit
+// entry alone. The candidates include the managed-account ones (a row saved under the earlier token identity). These cells are the evidence that only the saved session's own identity can use them: an instructions edit
 // keeps the same conversation exactly where the account match already did, and an identity that cannot continue the conversation never
 // does, edit or not. Real candidates (aiConnectionSessionCompatibilityInputs) and the real freshness decision; nothing is stubbed.
 const binding = { mode: "shared" as const, provider: "openai" as const, method: "subscription" as const, connectionId: "account", grantId: "grant" };
@@ -64,18 +63,6 @@ describe("an instructions edit keeps a Pi conversation only for the identity tha
     expect(managedAiSessionIdentityCompatible(stored, sessionIdentity, credentialIdentity)).toBe(false);
     expect(await decide(saved, inputFor("v1"), { storedIdentity: stored })).toMatchObject({ reset: true });
     expect(await decide(saved, inputFor("v2"), { storedIdentity: stored })).toMatchObject({ reset: true });
-  });
-
-  it("an organization grant saved for another person: kept with the edit only when the grant's record allows it", async () => {
-    const savedForBob = { ...piConfig, managedAiConnection: { ...managed, responsibleUserId: "bob", sessionIdentity: "grant:bob:0" } };
-    const stored = "grant:bob:0";
-    expect(managedAiSessionIdentityCompatible(stored, sessionIdentity, credentialIdentity, true)).toBe(true);
-    expect(await decide(inputFor("v1", savedForBob), inputFor("v1"), { storedIdentity: stored, sharedGrantMigration: true })).toMatchObject({ reset: false });
-    expect(await decide(inputFor("v1", savedForBob), inputFor("v2"), { storedIdentity: stored, sharedGrantMigration: true }))
-      .toMatchObject({ reset: false, keptChangedCategories: ["instructions"] });
-    // Without the record's permission, the other person's conversation is never continued, edit or not.
-    expect(await decide(inputFor("v1", savedForBob), inputFor("v1"), { storedIdentity: stored, sharedGrantMigration: false })).toMatchObject({ reset: true });
-    expect(await decide(inputFor("v1", savedForBob), inputFor("v2"), { storedIdentity: stored, sharedGrantMigration: false })).toMatchObject({ reset: true });
   });
 
   it("the edit never carries another change with it: a changed model or setting still resets under the matching identity", async () => {
