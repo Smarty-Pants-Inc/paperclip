@@ -579,11 +579,32 @@ describeAttentionEmbeddedPostgres("removing the last dependency of a blocked tas
         onBehalfOfUserId: userId, onBehalfOfMemberships: memberships },
       title: "Keep the release on hold?", body: "Wait for the review.", options: [{ id: "hold", label: "Hold",
         effects: [{ type: "update_issue_status", targetIssueId: issueId, status: "blocked", staleness: "lenient" }] }] });
+    const blockedSince = async () => (await h.db.select({ at: issues.blockedTransitionAt }).from(issues)
+      .where(eq(issues.id, issueId)))[0]!.at;
+    const before = await blockedSince();
     const result = await service.decide({ id: proposal.id, optionId: "hold", decidedByUserId: userId,
       userActor: { type: "board", source: "session", userId, companyIds: [companyId], memberships } });
     expect(result.executions).toMatchObject([{ status: "executed" }]);
+    expect(await blockedSince()).toEqual(before);
     expect.soft((await patch({ blockedByIssueIds: [] })).status).toBe("blocked");
     expect(await wakes()).toEqual([]);
+  });
+
+  it("invalidates the earlier dependency wait before a plain block's route activity is published", async () => {
+    const { issueId, patch, wakes } = await fixture();
+    await issueService(h.db).update(issueId, { status: "blocked", actorUserId: userId });
+    expect.soft((await patch({ blockedByIssueIds: [] })).status).toBe("blocked");
+    expect(await wakes()).toEqual([]);
+  });
+
+  it("keeps the original dependency decision through relation-only edits and releases on the last one", async () => {
+    const { companyId, blockerId, patch, wakes } = await fixture();
+    const other = await h.insertIssue({ companyId, identifier: "DEP-3", title: "Another requirement", status: "todo" });
+    await patch({ blockedByIssueIds: [blockerId, other] });
+    await patch({ blockedByIssueIds: [other] });
+    expect(await wakes()).toEqual([]);
+    expect((await patch({ blockedByIssueIds: [] })).status).toBe("todo");
+    expect(await wakes()).toHaveLength(1);
   });
 
   it.each(["unmet", "met"] as const)("keeps record requirements in the release decision: %s", async cachedOutcome => {
