@@ -38,6 +38,7 @@ import { chatActionDeadline } from "./chat-action-work.js";
 import { NATIVE_CLEANUP_SETTLING_MESSAGE, NATIVE_SESSION_CLEANUP_QUARANTINED } from "./native-runtime/completed-turn-cleanup.js";
 import { isAcknowledgedLegacyUserStop, isQueuedDependencyWait } from "./run-cancellation.js";
 import {
+  GITHUB_REVIEW_SOURCE_UNAVAILABLE,
   heldRetryOffersRetry,
   isSuppressedDispositionRepairRun,
 } from "./task-retry-eligibility.js";
@@ -278,6 +279,7 @@ const retryWaitMessages: Record<string, string> = {
   // fresh attempt under the clicker's access, so Retry stays available.
   retry_authority_denied: "Retry could not start with the requesting user's access. Press Retry to start it with yours.",
   previous_execution_unverified: "Retry can't continue because Paperclip can't confirm that the previous attempt stopped before it started work. Your message is saved.",
+  github_review_source_unavailable: GITHUB_REVIEW_SOURCE_UNAVAILABLE,
   // An edited saved message can never be replayed; only new input continues.
   retry_source_changed: "Retry cannot continue because its saved message changed. Send a new message to continue from saved work.",
 };

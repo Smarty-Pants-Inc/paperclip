@@ -90,6 +90,8 @@ import { canRetryStoppedRun } from "../cancelled-native-startup.js";
 import { getExecutionBlocker, hasPendingRunCleanup } from "../execution-blocker.js";
 import { nativeManualAdmissionHoldsExecution, nativePendingResumeHoldsExecution } from "../native-runtime/native-runner-ownership.js";
 import { taskChatRetrySourceCleanupPending } from "../chat-channels/task-retry-authority.js";
+import { githubBoardRetryOrigin } from "../chat-channels/github/task-retry-authorization.js";
+import { GITHUB_REVIEW_SOURCE_UNAVAILABLE } from "../task-retry-eligibility.js";
 import { validateNativeWorkspaceReconstruction } from "../native-runtime/native-workspace-reconstruction.js";
 import { isConversationAdapter } from "../conversation-continuation.js";
 import { recordExecutionWait } from "../execution-wait.js";
@@ -4236,6 +4238,13 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               if (!await taskRetryMutationAllowed(tx as unknown as Db, { companyId: agent.companyId, issueId,
                 actorId: retry.actorId, actorSource: retry.actorSource }))
                 return declineRetry("retry_authority_denied", "The user who requested Retry can no longer change this task.");
+              if (lockedIssue?.originKind === "chat_channel" && !retry.initiatedBy && !retry.boardMessageOrigin && !retry.acceptedConfirmationOrigin) {
+                const origin = await githubBoardRetryOrigin(tx as unknown as Db, { companyId: agent.companyId,
+                  issueId, agentId, sourceRunId: retry.sourceRunId, actorId: retry.actorId });
+                if (origin?.kind === "unavailable") return declineRetry("github_review_source_unavailable", GITHUB_REVIEW_SOURCE_UNAVAILABLE);
+                // Carry provenance, not a second delivery or an exact-run retry.
+                if (origin) enrichedContextSnapshot.originIdentityContextId = origin.identityContextId;
+              }
               modelCorrection = retry.modelCorrection;
               if (retry.initiatedBy === "restart_recovery") restartCommentIds = retry.wakeCommentIds ?? [];
               if (retry.boardMessageOrigin) {
