@@ -102,8 +102,8 @@ function assertConfigurationFields(data: AgentConfigurationPatch) {
 
 /**
  * A person's primary agent keeps its name once it is live: the check runs under the agent row lock taken above
- * (choosing a primary takes the same lock), so no rename can slip past a concurrent choice. Only an instance admin,
- * taken from the authenticated request, may rename one. A hire still waiting for approval, or still in setup, has
+ * (choosing a primary takes the same lock), so no rename can slip past a concurrent choice. An instance admin's
+ * request is refused too; only an import they run may rename one. A hire still waiting for approval, or still in setup, has
  * no live name yet.
  */
 async function assertPrimaryNameKept(tx: Db, current: typeof agents.$inferSelect, nextName: string | undefined) {
