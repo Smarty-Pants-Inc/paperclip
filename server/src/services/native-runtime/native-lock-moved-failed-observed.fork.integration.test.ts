@@ -1,4 +1,4 @@
-// Fork suite (SMA-5292): restart recovery of a FAILED native run whose finalization still reads `observed`
+// Fork suite: restart recovery of a FAILED native run whose finalization still reads `observed`
 // while the task's execution lock names another run (or none). The run has no result, no provider evidence and
 // no live owner, so nothing else ever settles it: its workspace writer hold never ends and every new run on the
 // task fails setup. Real Postgres, real files in an independent sandbox directory (same harness as
@@ -183,7 +183,7 @@ suite("a failed native run whose finalization is still observed while the task's
       errorCode: "adapter_failed", error: "The previous run's session on this sandbox could not be retired (runner_port_holder_owner_not_settled).",
       ...(options.sessionIdAfter ? { sessionIdAfter: options.sessionIdAfter } : {}),
       ...(options.startedProcess ? { processPid: 4242, processStartedAt: new Date() } : {}),
-      // The live row (SMA-5292 run 410747fb): the setup failure's cause is kept in the result.
+      // The live row shape: the setup failure's cause is kept in the result.
       resultJson: { failureCause: "native_predecessor_retirement_unproven", stopReason: "adapter_failed" },
       runnerProfileJson: profile,
     }).where(eq(heartbeatRuns.id, runId)).returning();
