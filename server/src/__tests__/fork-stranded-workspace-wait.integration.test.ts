@@ -17,6 +17,7 @@ import { heartbeatService } from "../services/heartbeat.js";
 import { createRunDispatch } from "../modules/run-dispatch/index.js";
 import { reserveRunBudget } from "../services/budget-reservations.js";
 import { issueApprovalService } from "../services/issue-approvals.js";
+import { legacyExecutionNeedsReconciliationWithEvidence } from "../services/legacy-execution-recovery.js";
 import { BOUNDED_TRANSIENT_HEARTBEAT_RETRY_MAX_ATTEMPTS } from "../services/heartbeat/retries.js";
 import { recoveryService } from "../services/recovery/service.js";
 import { automaticFollowUpPacing } from "../services/recovery/automatic-follow-up-pacing.js";
@@ -342,6 +343,20 @@ describe("a stranded task waiting for a shared workspace", () => {
     }
   });
 
+  it.each(["valid", "provider started", "untagged", "different task", "wrong version", "process", "turn"])("requires trusted pre-dispatch evidence to release a workspace review wait: %s", async scenario => {
+    const { f } = await reviewFixture();
+    const [run] = await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, issueId: f.issueId, scopeKind: "issue",
+      status: "cancelled", runtimeMode: "legacy", startedAt: new Date(), finishedAt: new Date(), errorCode: "issue_waiting_for_response",
+      processPid: scenario === "process" ? 424242 : null,
+      contextSnapshot: { issueId: f.issueId, ...(scenario === "untagged" ? {} : { workspaceWaitIssueId: scenario === "different task" ? randomUUID() : f.issueId }) },
+      resultJson: { stopReason: "issue_waiting_for_response", timeoutSource: "stale_queued_run_gate",
+        preDispatchResponseWait: { version: scenario === "wrong version" ? 2 : 1, providerWorkStarted: scenario === "provider started" } },
+    }).returning();
+    if (scenario === "turn") await db.insert(heartbeatRunEvents).values({ companyId: f.companyId, agentId: f.agentId,
+      runId: run.id, eventType: "turn.started", seq: 1 });
+    expect(await legacyExecutionNeedsReconciliationWithEvidence(db, run)).toBe(scenario !== "valid");
+  });
+
   it.each(["pending", "revision_requested"])("neither recovery worker replaces the cancelled assignee retry during %s", async status => {
     const f = await seed("retry");
     const heartbeat = heartbeatService(db);
@@ -353,7 +368,8 @@ describe("a stranded task waiting for a shared workspace", () => {
     await occupyAgent(f);
     await db.update(heartbeatRuns).set({ finishedAt: new Date(Date.now() - 300_000) }).where(eq(heartbeatRuns.id, retry.id));
     await heartbeat.reconcileStrandedAssignedIssues({ ...f, skipRelatedRecovery: true });
-    await heartbeat.checkAssignedWorkInvariant(f);
+    const backstop = await heartbeat.checkAssignedWorkInvariant(f);
+    expect.soft(backstop?.verdict).toMatchObject({ kind: "ok", clause: "waiting", reason: "approval" });
     const work = await db.select({ status: heartbeatRuns.status }).from(heartbeatRuns).where(and(
       eq(heartbeatRuns.companyId, f.companyId), sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${f.issueId}`,
       inArray(heartbeatRuns.status, ["queued", "running", "scheduled_retry"])));
