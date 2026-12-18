@@ -557,26 +557,31 @@ export async function buildExecutionContinuation(input: {
   const recordedReceipt = previousProfile.nativeDeliveredContinuationMessages !== null
     && typeof previousProfile.nativeDeliveredContinuationMessages === "object";
   const receiptWitness = readStateWitness || (sameGeneration && !legacySameSession && taskOpening && recordedReceipt);
-  const provenWhole = new Map<string, string>();
-  if (receiptWitness) {
-    const delivered = taskOpening ? object(previousProfile.nativeDeliveredContinuationMessages) : {};
-    const bootstrap = object(previousProfile.nativeBootstrapDeliveredContinuationMessages);
-    const compact = typeof object(previousProfile.nativeExecutionInput).continuationPrompt === "string";
-    const submittedForm = !compact ? "delivered" : warmAttached ? "delivered" : !savingEventProviderId ? "both"
-      : previousGeneration?.eventType === "session.started" ? "bootstrap" : "delivered";
+  /** The revisions a run's opening carried whole (its receipt, in the form it submitted) and those it carried forward. */
+  const wholeDelivery = (run: { profile: Record<string, unknown>; envelope: Record<string, unknown>; opening: boolean;
+    generationEvent: string | null; warmAttached: boolean }) => {
+    const proven = new Map<string, string>();
+    const delivered = run.opening ? object(run.profile.nativeDeliveredContinuationMessages) : {};
+    const bootstrap = object(run.profile.nativeBootstrapDeliveredContinuationMessages);
+    const compact = typeof object(run.profile.nativeExecutionInput).continuationPrompt === "string";
+    const submittedForm = !compact || run.warmAttached ? "delivered" : !run.generationEvent ? "both"
+      : run.generationEvent === "session.started" ? "bootstrap" : "delivered";
     const receipt = submittedForm === "bootstrap" ? bootstrap : delivered;
     for (const [id, revision] of Object.entries(receipt)) {
-      if (typeof revision === "string" && (submittedForm !== "both" || bootstrap[id] === revision)) provenWhole.set(id, revision);
+      if (typeof revision === "string" && (submittedForm !== "both" || bootstrap[id] === revision)) proven.set(id, revision);
     }
-    const priorDelta = Array.isArray(object(priorEnvelope.resumeDelta).messages)
-      ? (object(priorEnvelope.resumeDelta).messages as unknown[]).map(object) : null;
-    if (priorDelta) {
-      for (const prior of deliveredMessages ?? []) {
+    const ownDelta = Array.isArray(object(run.envelope.resumeDelta).messages)
+      ? (object(run.envelope.resumeDelta).messages as unknown[]).map(object) : null;
+    if (ownDelta && Array.isArray(run.envelope.messages)) {
+      for (const prior of run.envelope.messages.map(object)) {
         if (typeof prior.id === "string" && typeof prior.updatedAt === "string" && prior.deleted !== true
-          && !priorDelta.some(owed => owed.id === prior.id)) provenWhole.set(prior.id, prior.updatedAt);
+          && !ownDelta.some(owed => owed.id === prior.id)) proven.set(prior.id, prior.updatedAt);
       }
     }
-  }
+    return proven;
+  };
+  let provenWhole = receiptWitness ? wholeDelivery({ profile: previousProfile, envelope: priorEnvelope, opening: taskOpening,
+    generationEvent: savingEventProviderId ? previousGeneration?.eventType ?? null : null, warmAttached: !!warmAttached }) : new Map<string, string>();
   const omitted = accepted && taskOpening && input.nativeSessionId && savingSessionId === input.nativeSessionId
     && priorCoverage.nativeSessionId === input.nativeSessionId
     && input.nativeProviderSessionId && (priorCoverage.providerSessionId === input.nativeProviderSessionId
@@ -589,6 +594,7 @@ export async function buildExecutionContinuation(input: {
   // A session control run proved by an event or its coverage delivered nothing: the walk-back below finds the last task
   // run instead. Under the read-state witness its carried-forward revisions (above) are what it delivered.
   let readEnvelope = sameGeneration && accepted && (taskOpening || readStateWitness) ? priorEnvelope : null;
+  let foundByReceipt = false;
   if (!readEnvelope && previousRun && input.nativeSessionId && input.nativeProviderSessionId
     && (!savingSessionId || savingSessionId === input.nativeSessionId)) {
     // A predecessor that proves no delivery neither delivers its snapshot nor
@@ -600,7 +606,13 @@ export async function buildExecutionContinuation(input: {
     // the direct path: the provider at that run's FIRST acceptance, not at a
     // later replacement, else the provider sealed into its cut coverage.
     // Never look beyond the predecessor.
-    const [lastAccepted] = await db.select({ envelope: sql<Record<string, unknown>>`${heartbeatRuns.contextSnapshot}->'executionContinuation'` })
+    const [lastAccepted] = await db.select({ id: heartbeatRuns.id, envelope: sql<Record<string, unknown>>`${heartbeatRuns.contextSnapshot}->'executionContinuation'`,
+      profile: heartbeatRuns.runnerProfileJson,
+      eventOrCoverage: sql<boolean>`coalesce((select generation.payload->'prpEvent'->'payload'->>'providerSessionId'
+          from ${heartbeatRunEvents} generation
+          where generation.company_id = ${companyId} and generation.run_id = "heartbeat_runs"."id"
+            and generation.event_type in ('session.started', 'session.resumed', 'session.reconciled')
+          limit 1), ${heartbeatRuns.contextSnapshot}->'executionContinuation'->'coverage'->>'providerSessionId') is not null` })
       .from(heartbeatRuns).where(and(
         eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, input.agentId),
         sql`coalesce(${heartbeatRuns.nativeSessionId}::text, ${heartbeatRuns.runnerProfileJson}->'sessionCheckpoint'->>'sessionId') = ${input.nativeSessionId}`,
@@ -623,9 +635,34 @@ export async function buildExecutionContinuation(input: {
                 and first_accepted.event_type in ('turn.accepted', 'turn.started')
               order by first_accepted.seq limit 1)
           order by generation.seq desc limit 1),
-          ${heartbeatRuns.contextSnapshot}->'executionContinuation'->'coverage'->>'providerSessionId') = ${input.nativeProviderSessionId}`,
+          ${heartbeatRuns.contextSnapshot}->'executionContinuation'->'coverage'->>'providerSessionId',
+          -- No session event and no provider in the coverage (Pi, a warm attachment): the read state names the session
+          -- the run prepared for, which its checkpoint must not contradict.
+          case when ${heartbeatRuns.contextSnapshot}->'nativeContinuationReadState'->>'nativeSessionId' = ${input.nativeSessionId}
+            and coalesce(${heartbeatRuns.runnerProfileJson}->'sessionCheckpoint'->>'providerSessionId',
+              ${heartbeatRuns.contextSnapshot}->'nativeContinuationReadState'->>'providerSessionId')
+              = ${heartbeatRuns.contextSnapshot}->'nativeContinuationReadState'->>'providerSessionId'
+            then ${heartbeatRuns.contextSnapshot}->'nativeContinuationReadState'->>'providerSessionId' end) = ${input.nativeProviderSessionId}`,
       )).orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1);
     readEnvelope = lastAccepted ? object(lastAccepted.envelope) : null;
+    // The run found delivered what its own receipt proves, as on the direct path: under its read state always, under an
+    // event or its coverage when it recorded one.
+    const foundProfile = object(lastAccepted?.profile);
+    if (lastAccepted && readEnvelope && (!lastAccepted.eventOrCoverage || (foundProfile.nativeDeliveredContinuationMessages !== null
+      && typeof foundProfile.nativeDeliveredContinuationMessages === "object"))) {
+      const opening = await db.select({ type: heartbeatRunEvents.eventType, payload: heartbeatRunEvents.payload, seq: heartbeatRunEvents.seq })
+        .from(heartbeatRunEvents).where(and(eq(heartbeatRunEvents.companyId, companyId), eq(heartbeatRunEvents.runId, lastAccepted.id),
+          inArray(heartbeatRunEvents.eventType, ["session.started", "session.resumed", "session.reconciled", "run.attached", "turn.accepted", "turn.started"])))
+        .orderBy(asc(heartbeatRunEvents.seq));
+      const firstAccepted = opening.findIndex(event => event.type === "turn.accepted" || event.type === "turn.started");
+      const beforeAcceptance = firstAccepted < 0 ? opening : opening.slice(0, firstAccepted);
+      const generationEvent = beforeAcceptance.filter(event => event.type.startsWith("session.")).at(-1)?.type ?? null;
+      const attached = beforeAcceptance.some(event => event.type === "run.attached"
+        && object(object(object(event.payload).prpEvent).payload).sameSession === true
+        && object(object(object(event.payload).prpEvent).payload).runId === lastAccepted.id);
+      provenWhole = wholeDelivery({ profile: foundProfile, envelope: readEnvelope, opening: true, generationEvent, warmAttached: attached });
+      foundByReceipt = true;
+    }
   }
   const readMessages = readEnvelope && Array.isArray(readEnvelope.messages) ? readEnvelope.messages.map(object) : null;
   const deliveredById = new Map(readMessages?.map(prior => [prior.id, prior]) ?? []);
@@ -635,7 +672,7 @@ export async function buildExecutionContinuation(input: {
       && Array.isArray(readCoverage.omitted) ? readCoverage.omitted.map(object) : [];
   const acceptedSnapshotRevision = (message: ExecutionContinuationEnvelope["messages"][number]) => {
     if (!readMessages) return false;
-    if (receiptWitness && readEnvelope === priorEnvelope) return provenWhole.get(message.id) === message.updatedAt;
+    if ((receiptWitness && readEnvelope === priorEnvelope) || foundByReceipt) return provenWhole.get(message.id) === message.updatedAt;
     const prior = deliveredById.get(message.id);
     return readOmitted.some(prior => prior.id === message.id && prior.updatedAt === message.updatedAt)
       || !!(prior && prior.updatedAt === message.updatedAt && prior.body === message.body
