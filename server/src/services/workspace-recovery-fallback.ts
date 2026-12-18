@@ -282,6 +282,10 @@ async function confirmSourceAllocationStopped(db: Db, input: Source & { environm
 const STOPPED_RUN_MESSAGE_ROUTE =
   "Send a message to continue this task from the last saved version. You stopped the run, so it does not continue by itself.";
 
+/** The person's route on a superseded review's block when no replacement is waiting: nothing else would run the task. */
+const SUPERSEDED_REVIEW_NO_REPLACEMENT_ROUTE =
+  "Send a message to continue this task. A newer review replaced the stopped one, and none is waiting now, so nothing continues it by itself.";
+
 /** The person's route on a superseded review's kept block: the stopped review is never continued by itself. */
 const SUPERSEDED_REVIEW_MESSAGE_ROUTE =
   "Send a message to continue this task from the last saved version. A newer review replaced the stopped one, so it does not continue by itself.";
@@ -355,21 +359,25 @@ export async function continueFromLastSavedWorkspace(input: Source & {
     const serverSuperseded = await isPreparedOnlyServerSupersededReview(tx as unknown as Db, run);
     const heldForPerson = (supersededReview && !serverSuperseded) || stopped;
     const dispatchable = !heldForPerson && !serverSuperseded && (issue.status !== "blocked" || ownsBlock);
+    // A server-superseded review under a person's veto keeps the hold's fence (replay blocked) and lifts nothing: no automatic
+    // work starts on the task until that person acts. Without a veto, its no-replay record names it superseded (never replayed).
+    const personVeto = serverSuperseded && issue.status === "blocked" && await personVetoOnTask(tx as unknown as Db, action, issue, run);
+    // With no replacement waiting, the block stays and names the message route: lifting it would leave nothing to run the task.
+    const waitsForMessage = serverSuperseded && !personVeto && issue.status === "blocked"
+      && !await supersededReviewReplacementWaiting(tx as unknown as Db, issue);
     // A superseded export's files were not unverifiable: saving them kept failing.
     const could = isSupersededWorkspaceExportHold(action.evidence) ? "could not save" : "could not verify";
     const continues = stopped
       ? `Paperclip ${could} the stopped run's unsaved files. You stopped it, so the task does not continue by itself; a message continues it from the last saved version.`
       : serverSuperseded
-      ? "A newer review replaced this one before it saved any files, so there was nothing to keep. The stopped review is not continued."
+      ? `A newer review replaced this one before it saved any files, so there was nothing to keep. The stopped review is not continued.${
+        waitsForMessage ? " No newer review is waiting, so the task stays blocked; a message continues it." : ""}`
       : supersededReview
       ? `Paperclip ${could} the stopped review's unsaved files. A newer review replaced this one, so it does not continue by itself; a message continues the task from the last saved version.`
       : `Paperclip ${could} the previous run's unsaved files, so the task continues from the last saved version.`;
     const userText = quarantine.state === "captured"
       ? `${continues} Those files are attached to the task, unapplied.`
       : `${continues} Those files could not be read.`;
-    // A server-superseded review under a person's veto keeps the hold's fence (replay blocked) and lifts nothing: no automatic
-    // work starts on the task until that person acts. Without a veto, its no-replay record names it superseded (never replayed).
-    const personVeto = serverSuperseded && issue.status === "blocked" && await personVetoOnTask(tx as unknown as Db, action, issue, run);
     const automatic = action.evidence.automaticRecovery as Record<string, unknown> | undefined;
     const evidence = { ...action.evidence,
       automaticRecovery: serverSuperseded && automatic ? { ...automatic, replay: personVeto ? "blocked" : SUPERSEDED_REVIEW_REPLAY } : undefined,
@@ -392,7 +400,9 @@ export async function continueFromLastSavedWorkspace(input: Source & {
     await tx.update(nativeRunFinalizations).set({ failureDetail: sql`coalesce(${nativeRunFinalizations.failureDetail}, '{}'::jsonb)
       || ${JSON.stringify({ replacementDenied: RETAINED_SOURCE_FALLBACK_OUTCOME })}::jsonb` }).where(and(
       eq(nativeRunFinalizations.companyId, input.companyId), eq(nativeRunFinalizations.runId, run.id)));
-    if (serverSuperseded && !personVeto) {
+    if (serverSuperseded && waitsForMessage && ownsBlock) {
+      await nameSupersededReviewWait(tx as unknown as Db, issue, now);
+    } else if (serverSuperseded && !personVeto && !waitsForMessage) {
       // No one else made the block theirs: it is lifted, and a waiting replacement review goes through, as after a released lock.
       if (issue.status === "blocked") await liftSupersededReviewBlock(tx as unknown as Db, issue, now);
       await promoteDeferredWorkIntents(tx, { companyId: input.companyId, trigger: "lock_released", issueId: issue.id });
@@ -461,6 +471,23 @@ async function preparedOnlySupersededReviewState(db: Db, run: typeof heartbeatRu
  * Lifts the task's block to todo once the guard found no person's veto on it (personVetoOnTask): the update names the status
  * version it read, so a block or description set since is kept.
  */
+/** Whether a replacement waits behind the task's hold: deferred work for the task that a released lock promotes. Without one,
+ * lifting a superseded review's block would leave the task with nothing to run it. */
+async function supersededReviewReplacementWaiting(tx: Db, issue: typeof issues.$inferSelect) {
+  const [waiting] = await tx.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
+    eq(agentWakeupRequests.companyId, issue.companyId), eq(agentWakeupRequests.status, "deferred_issue_execution"),
+    sql`${agentWakeupRequests.payload}->'executionWait' is not null`,
+    sql`${agentWakeupRequests.payload}->>'issueId' = ${issue.id}`)).limit(1);
+  return Boolean(waiting);
+}
+
+/** A superseded review's block, kept when no replacement is waiting: it names the person's message route. */
+async function nameSupersededReviewWait(tx: Db, issue: typeof issues.$inferSelect, now: Date) {
+  await tx.update(issues).set({ unblockDescriptor: { owner: "board", action: SUPERSEDED_REVIEW_NO_REPLACEMENT_ROUTE }, updatedAt: now })
+    .where(and(eq(issues.companyId, issue.companyId), eq(issues.id, issue.id), eq(issues.status, "blocked"),
+      eq(issues.statusVersion, issue.statusVersion)));
+}
+
 async function liftSupersededReviewBlock(tx: Db, issue: typeof issues.$inferSelect, now: Date) {
   const lifted = await tx.update(issues).set({ status: "todo", unblockDescriptor: null, blockedTransitionAt: null,
     blockedOwnerNotifiedAt: null, updatedAt: now }).where(and(eq(issues.companyId, issue.companyId), eq(issues.id, issue.id),
@@ -508,7 +535,11 @@ export async function settleSupersededReviewRetiredHold(db: Db, input: Source): 
     if (verdict.personVeto && !automatic) return null;
     const now = new Date();
     const veto = verdict.personVeto;
-    const text = veto ? `${SUPERSEDED_REVIEW_SETTLED_TEXT} The task stays blocked as it was left; a message continues it.` : SUPERSEDED_REVIEW_SETTLED_TEXT;
+    // With no replacement waiting, the block stays and names the message route: lifting it would leave nothing to run the task.
+    const waitsForMessage = !veto && issue.status === "blocked" && !await supersededReviewReplacementWaiting(tx, issue);
+    const text = veto ? `${SUPERSEDED_REVIEW_SETTLED_TEXT} The task stays blocked as it was left; a message continues it.`
+      : waitsForMessage ? `${SUPERSEDED_REVIEW_SETTLED_TEXT} No newer review is waiting, so the task stays blocked; a message continues it.`
+      : SUPERSEDED_REVIEW_SETTLED_TEXT;
     await tx.update(issueRecoveryActions).set({ status: "resolved", outcome: veto ? "blocked" : "cancelled", resolvedAt: now, updatedAt: now,
       ownerType: "system", ownerAgentId: null, ownerUserId: null, returnOwnerAgentId: hold.returnOwnerAgentId ?? run.agentId,
       resolutionNote: SUPERSEDED_REVIEW_NOTHING_TO_RECOVER, nextAction: text, wakePolicy: null, monitorPolicy: null,
@@ -525,7 +556,9 @@ export async function settleSupersededReviewRetiredHold(db: Db, input: Source): 
     await tx.update(nativeRunFinalizations).set({ failureDetail: sql`coalesce(${nativeRunFinalizations.failureDetail}, '{}'::jsonb)
       || ${JSON.stringify({ replacementDenied: SUPERSEDED_REVIEW_NOTHING_TO_RECOVER })}::jsonb` }).where(and(
       eq(nativeRunFinalizations.companyId, input.companyId), eq(nativeRunFinalizations.runId, run.id)));
-    if (!veto) {
+    if (waitsForMessage) {
+      await nameSupersededReviewWait(tx, issue, now);
+    } else if (!veto) {
       // No one else made the block theirs: it is lifted, and a waiting replacement review goes through, as after a released lock.
       if (issue.status === "blocked") await liftSupersededReviewBlock(tx, issue, now);
       await promoteDeferredWorkIntents(tx, { companyId: input.companyId, trigger: "lock_released", issueId: issue.id });
