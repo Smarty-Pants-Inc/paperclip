@@ -122,9 +122,16 @@ jobs:
           version: 9.15.4
           run_install: false
 
+      # An upstream merge can change a patch, an override or a range without the lockfile (the refresh renews
+      # it after landing); resolve it inline as setup-ci-dependencies does, so the check still runs.
       - name: Install database test dependencies
         if: steps.preservation.outputs.fork_renumber == 'true'
-        run: pnpm --filter @paperclipai/db... --fail-if-no-match install --frozen-lockfile --ignore-scripts
+        run: |
+          if ! pnpm --filter @paperclipai/db... --fail-if-no-match install --frozen-lockfile --ignore-scripts; then
+            echo '::notice title=Lockfile::checked-in lockfile is stale for this merge tree; resolving it inline'
+            pnpm install --resolution-only --ignore-scripts --no-frozen-lockfile
+            pnpm --filter @paperclipai/db... --fail-if-no-match install --frozen-lockfile --ignore-scripts
+          fi
 
       - name: Check migration snapshot chain
         if: steps.preservation.outputs.fork_renumber == 'true'
