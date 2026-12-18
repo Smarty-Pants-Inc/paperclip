@@ -3,7 +3,7 @@ import { and, eq, inArray, sql } from "drizzle-orm";
 import express from "express";
 import request from "supertest";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { agents, agentWakeupRequests, approvals, companies, completionContracts, createDb, heartbeatRunEvents, heartbeatRuns,
+import { agents, agentWakeupRequests, approvals, companies, companyMemberships, completionContracts, createDb, heartbeatRunEvents, heartbeatRuns,
   issueApprovals, issueComments, issueRecoveryActions, issues,
   nativeRunFinalizations, nativeRunResults, statusDecisions, workAssessments } from "@paperclipai/db";
 import { hasCommittedNativeResponseWakeWait } from "../services/native-runtime/native-response-wake-wait.js";
@@ -247,6 +247,62 @@ describe("a stranded task waiting for a shared workspace", () => {
     return { f, ownerId, executionState };
   }
 
+  async function linkReviewApproval(f: Awaited<ReturnType<typeof seed>>, status: string) {
+    const [approval] = await db.insert(approvals).values({ companyId: f.companyId, type: "hire_agent", status, payload: {} }).returning();
+    await db.insert(issueApprovals).values({ companyId: f.companyId, issueId: f.issueId, approvalId: approval.id });
+  }
+
+  it.each(["pending", "revision_requested", "approved"])("checks the reviewer's linked approval independently of the review stage: %s", async status => {
+    const { f } = await reviewFixture();
+    await linkReviewApproval(f, status);
+    const heartbeat = heartbeatService(db);
+    for (let i = 0; i < 2; i++) await heartbeat.reconcileStrandedAssignedIssues({ ...f, skipRelatedRecovery: true });
+    const retries = await db.select({ agent: heartbeatRuns.agentId, status: heartbeatRuns.status }).from(heartbeatRuns)
+      .where(eq(heartbeatRuns.retryOfRunId, f.retryId));
+    expect(retries).toEqual(status === "approved" ? [{ agent: f.agentId, status: "scheduled_retry" }] : []);
+    expect(await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, f.issueId))).toHaveLength(0);
+  });
+
+  it.each(["waiter", "holder"])("checks a late approval under the review %s's admission lock", async last => {
+    const { f } = await reviewFixture();
+    await occupyAgent(f);
+    if (last === "holder") await db.update(heartbeatRuns).set({ finishedAt: new Date() }).where(eq(heartbeatRuns.id, f.holderId));
+    const heartbeat = heartbeatService(db);
+    const recovery = recoveryService(db, {
+      enqueueWakeup: async (agentId, options) => {
+        await linkReviewApproval(f, "revision_requested");
+        return heartbeat.wakeup(agentId, options);
+      },
+      scheduleRecoveryRetry: async (runId, outcome, workspaceWait) => {
+        await linkReviewApproval(f, "pending");
+        const options = { now: new Date(), workspaceWait };
+        const result = await heartbeat.scheduleBoundedRetry(runId, options);
+        if (outcome && "errorCode" in result && result.errorCode === "workspace_wait_changed") outcome.workspaceWaitChanged = true;
+        return result.outcome === "scheduled" ? result.run : null;
+      },
+    });
+    await recovery.reconcileStrandedAssignedIssues({ ...f, skipRelatedRecovery: true });
+    expect(await db.select().from(issueApprovals).where(eq(issueApprovals.issueId, f.issueId))).toHaveLength(1);
+    expect(await db.select().from(heartbeatRuns).where(inArray(heartbeatRuns.retryOfRunId, [f.retryId, f.holderId]))).toHaveLength(0);
+    expect(await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, f.issueId))).toHaveLength(0);
+  });
+
+  it("commits the paused reviewer refusal and handoff together before restart", async () => {
+    const { f } = await reviewFixture();
+    await db.update(agents).set({ status: "paused" }).where(eq(agents.id, f.agentId));
+    await heartbeatService(db).reconcileStrandedAssignedIssues({ ...f, skipRelatedRecovery: true });
+    const restarted = createDb(temporary.connectionString);
+    try {
+      const proof = () => restarted.execute<{ same_commit: boolean }>(sql`
+        select e.xmin = a.xmin as same_commit from heartbeat_run_events e join issue_recovery_actions a
+          on a.company_id = e.company_id and a.source_issue_id = ${f.issueId} and a.owner_type = 'board'
+        where e.run_id = ${f.retryId} and e.message = 'Scheduled retry suppressed because the agent is not invokable'`);
+      expect([...await proof()]).toEqual([{ same_commit: true }]);
+      await heartbeatService(restarted).reconcileStrandedAssignedIssues({ ...f, skipRelatedRecovery: true });
+      expect([...await proof()]).toEqual([{ same_commit: true }]);
+    } finally { await restarted.$client.end(); }
+  });
+
   it("hands off a paused reviewer's refused retry once despite its lifecycle event", async () => {
     const { f } = await reviewFixture();
     await db.update(agents).set({ status: "paused" }).where(eq(agents.id, f.agentId));
@@ -311,6 +367,30 @@ describe("a stranded task waiting for a shared workspace", () => {
     await heartbeatService(db).reconcileStrandedAssignedIssues({ companyId: f.companyId, issueId: f.issueId });
     const runs = await db.select({ status: heartbeatRuns.status }).from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, f.retryId));
     expect(runs).toEqual(scenario === "live" || scenario === "own stale" ? [{ status: "scheduled_retry" }] : []);
+    expect(await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, f.issueId))).toHaveLength(0);
+  });
+
+  it.each(["accepted", "started", "unaccepted", "edited", "read and cited", "read only", "another message"])("only undelivered revisions override the workspace monitor: %s", async receipt => {
+    const f = await seed("live");
+    const createdAt = new Date("2026-12-17T05:43:25Z"), claimedAt = new Date("2026-12-17T05:43:26Z");
+    const message = { companyId: f.companyId, issueId: f.issueId, authorType: "user", authorUserId: "board", body: "Continue", createdAt, updatedAt: createdAt };
+    const [comment] = await db.insert(issueComments).values(message).returning();
+    const event = { companyId: f.companyId, agentId: f.agentId, runId: f.holderId, seq: 1 };
+    if (receipt.startsWith("read")) {
+      await db.insert(heartbeatRunEvents).values({ ...event, eventType: "task_history.read", payload: { comments: { [comment.id]: createdAt.toISOString() } } });
+      if (receipt === "read and cited") await db.insert(heartbeatRunEvents).values({ ...event, seq: 2, eventType: "run.result.accepted",
+        payload: { prpEvent: { payload: { result: { evidence: [{ ref: `comment:${comment.id}` }] } } } } });
+    } else {
+      await db.update(heartbeatRuns).set({ contextSnapshot: { issueId: f.issueId, firstTurnQueuedInput: {
+        schema: "paperclip.first-turn-queued-input.v1", runId: f.holderId, claimedAt: claimedAt.toISOString(), commentIds: [comment.id],
+      } } }).where(eq(heartbeatRuns.id, f.holderId));
+      if (receipt !== "unaccepted") await db.insert(heartbeatRunEvents).values({ ...event, eventType: receipt === "started" ? "turn.started" : "turn.accepted" });
+      if (receipt === "edited") await db.update(issueComments).set({ body: "Changed", updatedAt: new Date("2026-12-17T05:43:27Z") }).where(eq(issueComments.id, comment.id));
+      if (receipt === "another message") await db.insert(issueComments).values({ ...message, body: "Follow up" });
+    }
+    await heartbeatService(db).reconcileStrandedAssignedIssues({ ...f, skipRelatedRecovery: true });
+    const runs = await db.select({ status: heartbeatRuns.status }).from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, f.retryId));
+    expect(runs).toEqual(["accepted", "started", "read and cited"].includes(receipt) ? [] : [{ status: "scheduled_retry" }]);
     expect(await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, f.issueId))).toHaveLength(0);
   });
 
@@ -481,6 +561,39 @@ describe("a stranded task waiting for a shared workspace", () => {
     expect(f.actions[0]).toMatchObject({ ownerType: "board", cause: "configuration_incomplete", evidence: { latestRunId: f.retryId } });
     expect(f.actions[0].nextAction).toContain(step);
     if (scenario !== "secret") expect(f.actions[0].nextAction).not.toMatch(/secret/i);
+  });
+
+  it("denies a different tenant and masks support text on the historical latest-run lookup", async () => {
+    const f = await sweep("other stale");
+    const [action] = f.actions;
+    const other = await seed("no retry");
+    const marker = `fixture-only-${randomUUID()}`;
+    await db.update(issueRecoveryActions).set({ status: "resolved", outcome: "restored", resolvedAt: new Date(),
+      nextAction: marker, resolutionNote: marker, evidence: { latestRunId: f.retryId, failureSummary: marker } }).where(eq(issueRecoveryActions.id, action.id));
+    const inspect = async (companyId: string, supportSession: boolean) => {
+      const userId = randomUUID();
+      await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: userId, membershipRole: "owner", status: "active" });
+      const tenant = express();
+      tenant.use((req, _res, next) => {
+        req.actor = { type: "board", source: "cloud_tenant", userId, companyIds: [companyId], isInstanceAdmin: false, supportSession };
+        next();
+      });
+      tenant.use("/api", issueRoutes(db, {} as Parameters<typeof issueRoutes>[1]));
+      tenant.use(errorHandler);
+      return request(tenant).get(`/api/issues/${f.issue.id}/recovery-actions`).query({ inspectSourceRunId: f.retryId, inspectSourceActionId: action.id });
+    };
+    const denied = await inspect(other.companyId, false);
+    expect(denied.status).toBe(404);
+    expect(denied.body).toEqual({ error: "Issue not found" });
+    const owner = await inspect(f.issue.companyId, false);
+    expect(owner.status).toBe(200);
+    expect(owner.body.actions).toMatchObject([{ id: action.id, nextAction: marker, evidence: { failureSummary: marker }, resolutionNote: marker }]);
+    const support = await inspect(f.issue.companyId, true);
+    expect(support.status).toBe(200);
+    expect(support.body).toMatchObject({ active: null, actions: [{ id: action.id, nextAction: "Not shown in a Paperclip support session.", resolutionNote: null }] });
+    expect(support.body.actions[0].evidence).toEqual({});
+    expect(support.body.sourceInspection).toBeUndefined();
+    expect(support.text).not.toContain(marker);
   });
 
   it("reads the stranded action by the run it names, with or without an action ID", async () => {
