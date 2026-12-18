@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
 import { expect, it } from "vitest";
-import { authUsers, companyMemberships, instanceUserRoles, issues, issueThreadInteractions } from "@paperclipai/db";
+import { activityLog, authUsers, companyMemberships, instanceUserRoles, issues, issueThreadInteractions } from "@paperclipai/db";
 import { describeEmbeddedPostgres, nativeRestartFixture } from "../../__tests__/helpers/native-restart.js";
 import { attentionService } from "../attention.js";
 import { PaperclipRunnerToolAuthority } from "./paperclip-runner-tool-authority.js";
@@ -35,11 +35,11 @@ describeEmbeddedPostgres("a native human-input card on a task created by someone
     const mine = async (userId: string, id: string) => (await attentionService(db).list(companyId, { userId, view: "mine" }))
       .items.find(item => item.subject.id === id)?.audience;
     const cards = () => db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.issueId, issueId));
-    return { db, creator, recipient, agentId, authority, ask, mine, cards };
+    return { db, issueId, creator, recipient, agentId, authority, ask, mine, cards };
   }
 
   it("offers the argument and routes a question to the named member's Inbox, not the creator's", async () => {
-    const { authority, ask, mine, creator, recipient, cards } = await task();
+    const { db, issueId, authority, ask, mine, creator, recipient, cards } = await task();
     const tool = authority.definitions().find(t => t.name === "request_human_input");
     expect.soft(tool?.inputSchema).toMatchObject({ properties: { addresseeUserId: { type: "string" } } });
     const { interaction } = await ask(recipient);
@@ -48,6 +48,10 @@ describeEmbeddedPostgres("a native human-input card on a task created by someone
     expect.soft(interaction.addresseeUserId).toBe(recipient);
     expect((await ask(recipient)).interaction.id).toBe(interaction.id);
     expect(await cards()).toHaveLength(1);
+    const activity = await db.select().from(activityLog).where(eq(activityLog.entityId, issueId));
+    expect(activity.filter(row => row.action === "issue.thread_interaction_created")).toMatchObject([
+      { details: { interactionId: interaction.id, addresseeUserId: recipient } },
+    ]);
   });
 
   it("still uses the instigator when omitted", async () => {
@@ -60,6 +64,27 @@ describeEmbeddedPostgres("a native human-input card on a task created by someone
   it("forwards the recipient on confirmations too", async () => {
     const { ask, recipient } = await task();
     expect((await ask(recipient, "confirmation")).interaction.addresseeUserId).toBe(recipient);
+  });
+
+  it("refuses a suspended member before creating a card", async () => {
+    const { db, recipient, ask, cards } = await task();
+    await db.update(companyMemberships).set({ status: "suspended" }).where(eq(companyMemberships.principalId, recipient));
+    await expect(ask(recipient)).rejects.toMatchObject({ status: 403 });
+    expect(await cards()).toHaveLength(0);
+  });
+
+  it("does not use a card to grant an active member access to a private task", async () => {
+    const { db, issueId, recipient, ask, cards } = await task();
+    await db.update(issues).set({ visibility: "private" }).where(eq(issues.id, issueId));
+    const previous = process.env.PAPERCLIP_ISSUE_PRIVACY_MODE;
+    process.env.PAPERCLIP_ISSUE_PRIVACY_MODE = "enforce";
+    try {
+      await expect(ask(recipient)).rejects.toMatchObject({ status: 422, message: "This person cannot access the task." });
+      expect(await cards()).toHaveLength(0);
+    } finally {
+      if (previous === undefined) delete process.env.PAPERCLIP_ISSUE_PRIVACY_MODE;
+      else process.env.PAPERCLIP_ISSUE_PRIVACY_MODE = previous;
+    }
   });
 
   it("refuses an agent and a nonmember even with instance privileges, without saving a card", async () => {
