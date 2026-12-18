@@ -419,6 +419,9 @@ export async function findAutomaticSteeringHead(
     sql`${agentWakeupRequests.payload}->>'issueId' = ${issue.id}`,
   )).orderBy(...wakeDispatchOrder);
   const claimed = firstTurnClaimedCommentIds(activeRun);
+  // A chat's saved card answer closes the live turn at its next idle and runs as the next turn. Another agent's message is not steered into the turn that is to close: the reply publisher attributes only
+  // a person's messages, so it waits for the next turn with the answer.
+  const answerWaits = Boolean(issue.conversationAgentId) && wakes.some(wake => isInteractionWake(wake) && Boolean(queuedInteractionId(wake.payload)));
   let chatBoundary: number | undefined;
   const steerAnswers = includeAnswers && !crossProcessWorkEnabled();
   if (steerAnswers && !issue.conversationAgentId && await findPendingManualSteer(executor, issue, activeRun, wakes)) return null;
@@ -464,6 +467,7 @@ export async function findAutomaticSteeringHead(
       comment.chatDeliveryIntent.mode === "interrupt" && comment.chatDeliveryIntent.runId === activeRun.id)) return null;
     if (wake.payload?.queuedCommentInterrupt) return null;
     for (const comment of ordered) {
+      if (answerWaits && comment.authorAgentId) continue;
       if (!isAutomaticSteeringComment(comment, issue.assigneeAgentId)) continue;
       const intent = comment.chatDeliveryIntent;
       if (intent?.mode === "queue" || intent?.mode === "interrupt") continue;
@@ -624,7 +628,8 @@ export async function readBoardQueuedComments(input: {
   if (queueState?.state === "deferred" && input.activeRun?.status === "running")
     await markAutomaticHolds(input.executor, input.issue, input.activeRun.id, wake, queue);
   if (wake && queuedInteractionId(wake.payload)) {
-    if (response?.source.requiresFreshSession) queue.steeringDisposition = "unsupported";
+    // An Agent Chat's card answer goes as the chat's next turn, not into the working reply (a person's own Steer included): the tray does not offer it.
+    if (response?.source.requiresFreshSession || input.issue.conversationAgentId) queue.steeringDisposition = "unsupported";
     const entry = response && comments.some(comment => comment.id === response.comment.id) ? queuedInteractionEntry(response, input.actor) : null;
     queue.entries = entry ? [entry] : [];
   } else if (wake && queueState?.state === "deferred" && input.activeRun?.status === "running") {
@@ -890,6 +895,11 @@ export function createQueuedCommentSteeringAdapter(db: Db, options: SteeringQueu
             ...(lockedDisposition ? { steeringDisposition: lockedDisposition } : {}),
           }),
           async readPendingQueue() {
+            // The same rule at admission, for a person's Steer and an automatic send alike: an Agent Chat's card answer is not steered into a working reply (its receipt is the card, not a stored comment).
+            if (issue.conversationAgentId && wake && queuedInteractionId(wake.payload)) {
+              throw new QueuedCommentMutationError("queued_response_requires_fresh_session",
+                "This answer goes as the chat's next turn. Wait for the current reply to finish.");
+            }
             const group = options.validateChatGroup && isChatDispatchRevision(input.revision)
               ? await lockChatDispatchGroup(tx, issue, input) : null;
             if (group && group.members[0].comment.id !== commentId) {
