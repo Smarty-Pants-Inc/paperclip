@@ -491,6 +491,27 @@ describeEmbeddedPostgres("agents read every person's inbox, read only (fork)", (
     }
   });
 
+  it("(b3) a denial row never carries the requested path text: the person's id if they belong to the company, else a fixed token", async () => {
+    const f = await seedCompany();
+    const other = await addReader(f.companyId, {}, false);
+    const stranger = randomUUID(); // a well-formed id of nobody in this company
+    const probes = ["<script>alert(1)</script>", "Person P's inbox\n[click](https://x.test)", "x".repeat(300), stranger];
+    for (const probe of probes) {
+      const seen = new Set((await readRows(f.companyId, "inbox.read_by_agent_denied")).map((row) => row.id));
+      const res = await request(appFor(agentActor(f, other.id))).get(`/api/agents/me/inboxes/${encodeURIComponent(probe)}`);
+      expect(res.status, probe.slice(0, 20)).toBe(403);
+      const added = (await readRows(f.companyId, "inbox.read_by_agent_denied")).filter((row) => !seen.has(row.id));
+      expect(added, probe.slice(0, 20)).toHaveLength(1);
+      expect(JSON.stringify(added[0]), probe.slice(0, 20)).not.toContain(probe.slice(0, 12));
+      expect(added[0]!.entityId, probe.slice(0, 20)).toBe("unresolved_user");
+    }
+    // A person of this company keeps their id in the row.
+    const seen = new Set((await readRows(f.companyId, "inbox.read_by_agent_denied")).map((row) => row.id));
+    await request(appFor(agentActor(f, other.id))).get(`/api/agents/me/inboxes/${f.otherUserId}`).expect(403);
+    const added = (await readRows(f.companyId, "inbox.read_by_agent_denied")).filter((row) => !seen.has(row.id));
+    expect(added.map((row) => row.entityId)).toEqual([f.otherUserId]);
+  });
+
   it("(c) an agent whose company membership is not active is refused even with the grant", async () => {
     const f = await seedCompany();
     const reader = await addReader(f.companyId);

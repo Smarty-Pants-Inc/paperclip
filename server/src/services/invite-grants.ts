@@ -91,7 +91,8 @@ export function assertNoDuplicateInviteGrantKeys(defaultsPayload: Record<string,
     for (const item of grants) {
       const key = item && typeof item === "object" ? (item as Record<string, unknown>).permissionKey : null;
       if (typeof key !== "string" || key === INBOX_READ_PERMISSION) continue;
-      if (seen.has(key)) throw unprocessable(`The invite defaults list the ${key} permission more than once`);
+      // The stored text is the inviter's: another person reads this refusal, so only a known key is named.
+      if (seen.has(key)) throw unprocessable(`The invite defaults list ${(PERMISSION_KEYS as readonly string[]).includes(key) ? `the ${key} permission` : "a permission that is not recognised"} more than once`);
       seen.add(key);
     }
   }

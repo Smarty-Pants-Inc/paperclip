@@ -356,6 +356,45 @@ describeEmbeddedPostgres("inbox:read grant writers (fork)", () => {
       eq(principalPermissionGrants.principalId, hired!.id), eq(principalPermissionGrants.permissionKey, "tasks:assign")))).length).toBe(1);
   });
 
+  it("a duplicate key in stored invite defaults is refused naming only a known permission, never the stored text", async () => {
+    const f = await seed();
+    await addAgent(f.companyId, { role: "ceo", name: "Company CEO" });
+    const approve = (joinId: string) => request(accessApp(boardActor2(f, f.userId, "owner")))
+      .post(`/api/companies/${f.companyId}/join-requests/${joinId}/approve`).send({});
+
+    const odd = await pendingAgentJoin(f, [{ permissionKey: "zz<b>evil</b> [click](https://x.test)", scope: null }, { permissionKey: "zz<b>evil</b> [click](https://x.test)", scope: null }]);
+    const unknown = await approve(odd.join.id);
+    expect(unknown.status).toBe(422);
+    expect(JSON.stringify(unknown.body)).not.toContain("evil");
+    expect(JSON.stringify(unknown.body)).not.toContain("x.test");
+
+    const known = await pendingAgentJoin(f, [{ permissionKey: "tasks:assign", scope: null }, { permissionKey: "tasks:assign", scope: null }]);
+    const named = await approve(known.join.id);
+    expect(named.status).toBe(422);
+    expect(JSON.stringify(named.body)).toContain("tasks:assign");
+    expect(await joinedAgents(f)).toEqual([]);
+  });
+
+  it("two approvers pressing Approve at once hire one agent, and the request keeps that agent's link", async () => {
+    const f = await seed();
+    await addAgent(f.companyId, { role: "ceo", name: "Company CEO" });
+    const { join } = await pendingAgentJoin(f, [{ permissionKey: "tasks:assign", scope: null }]);
+    const approve = () => request(accessApp(boardActor2(f, f.userId, "owner")))
+      .post(`/api/companies/${f.companyId}/join-requests/${join.id}/approve`).send({});
+
+    const results = await Promise.all([approve(), approve(), approve()]);
+
+    const hired = await joinedAgents(f);
+    expect(hired, results.map((res) => res.status).join(",")).toHaveLength(1);
+    const [request_] = await ctx.db.select().from(joinRequests).where(eq(joinRequests.id, join.id));
+    expect(request_!.status).toBe("approved");
+    expect(request_!.createdAgentId).toBe(hired[0]!.id);
+    expect(results.filter((res) => res.status < 300)).toHaveLength(1);
+    expect(results.filter((res) => res.status === 409)).toHaveLength(2);
+    expect((await ctx.db.select().from(principalPermissionGrants).where(and(
+      eq(principalPermissionGrants.principalId, hired[0]!.id), eq(principalPermissionGrants.permissionKey, "tasks:assign")))).length).toBe(1);
+  });
+
   // ---- no re-activation restores a retained inbox:read grant ----
 
   const canReadInbox = async (f: Fixture, agentId: string, targetUserId: string) => (await accessService(ctx.db).decide({
