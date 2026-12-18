@@ -1,10 +1,10 @@
 import { notifyIssueRecovery } from "./issue-recovery-notifications.js";
-import { and, eq, sql } from "drizzle-orm";
+import { and, eq, inArray, sql } from "drizzle-orm";
 import { agents, issues, heartbeatRuns, issueComments, issueRecoveryActions, type Db } from "@paperclipai/db";
 import { writeExecutionControl } from "./execution-control-notifications.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { createSystemRecovery, exhaustedSystemRecoveryAction, readSystemRecovery, type SystemRecoveryState } from "./system-recovery-state.js";
-import { workspaceRecoverySourceEligible, type WorkspaceRecoverySourceIdentity } from "./workspace-recovery-source.js";
+import { workspaceRecoveryActionEligible, workspaceRecoverySourceEligible, type WorkspaceRecoverySourceIdentity } from "./workspace-recovery-source.js";
 import { capturePolicyRearmDueAt, capturePolicyRearmPendingCondition, retainedSourceFallbackDueAt,
   retainedSourceFallbackPendingCondition, stopProofRearmDueAt, stopProofRearmPendingCondition } from "./workspace-recovery-fallback-discovery.js";
 
@@ -12,7 +12,7 @@ export async function adoptSystemRecovery(db: Db, source: WorkspaceRecoverySourc
   return db.transaction(async tx => {
     const [existing] = await tx.select({ evidence: issueRecoveryActions.evidence }).from(issueRecoveryActions)
       .where(and(eq(issueRecoveryActions.companyId, source.companyId), eq(issueRecoveryActions.id, source.actionId),
-        eq(issueRecoveryActions.sourceIssueId, source.issueId))).for("update");
+        eq(issueRecoveryActions.sourceIssueId, source.issueId), workspaceRecoveryActionEligible())).for("update");
     if (!existing || existing.evidence.systemRecovery) return;
     await notifyIssueRecovery(tx, { companyId: source.companyId });
     await notifyDeliveryWork(tx, DELIVERY_QUEUES.workspaceRecovery);
@@ -57,10 +57,10 @@ export async function updateSystemRecovery(db: Db, source: WorkspaceRecoverySour
   previous: SystemRecoveryState, next: SystemRecoveryState) {
   const status = next.state === "complete" ? "recovered" : next.state === "exhausted" ? "blocked"
     : next.state === "running" ? "recovering" : "queued";
-  // A spent budget is not system work any more. Hand it to the board with the
-  // one action that can progress it, instead of leaving an inert system owner.
-  const exhausted = next.state === "exhausted";
-  const handoff = exhausted ? exhaustedSystemRecoveryAction(next, await loadActionEvidence(db, source)) : null;
+  // Files-only maintenance can run out of attempts without reopening a task.
+  // Check again in the CAS: resolution need not change the recovery revision.
+  const openEvidence = next.state === "exhausted" ? await loadOpenActionEvidence(db, source) : null;
+  const handoff = openEvidence ? exhaustedSystemRecoveryAction(next, openEvidence) : null;
   const compatibility = {
     schema: "paperclip.workspace-recovery.v1", runId: source.runId, status,
     stage: next.phase === "verify_execution" ? "verifying_stop" : next.phase === "preserve_files" ? "restoring_files" : "saving_receipts",
@@ -69,7 +69,7 @@ export async function updateSystemRecovery(db: Db, source: WorkspaceRecoverySour
   };
   return writeExecutionControl(db, DELIVERY_QUEUES.workspaceRecovery, async tx => {
     const [updated] = await tx.update(issueRecoveryActions).set({
-      ownerType: exhausted ? "board" : "system", ownerAgentId: null, ownerUserId: null,
+      ownerType: handoff ? "board" : "system", ownerAgentId: null, ownerUserId: null,
       ...(handoff ? { nextAction: handoff } : {}),
       evidence: sql`${issueRecoveryActions.evidence} || jsonb_build_object('systemRecovery', ${JSON.stringify(next)}::jsonb ||
         ${next.generationId === previous.generationId && next.intentId === previous.intentId
@@ -79,6 +79,8 @@ export async function updateSystemRecovery(db: Db, source: WorkspaceRecoverySour
           coalesce(${issueRecoveryActions.evidence}#>'{workspaceRecovery,requestIds}', '[]'::jsonb)))`,
       updatedAt: new Date(),
     }).where(and(eq(issueRecoveryActions.companyId, source.companyId), eq(issueRecoveryActions.id, source.actionId),
+      // Retry may still bind intent to an already completed snapshot.
+      handoff ? openAction() : previous.state === "complete" && next.state === "complete" ? undefined : workspaceRecoveryActionEligible(),
       sql`${issueRecoveryActions.evidence}#>>'{systemRecovery,generationId}' = ${previous.generationId}`,
       sql`${issueRecoveryActions.evidence}#>>'{systemRecovery,revision}' = ${String(previous.revision)}`))
       .returning({ id: issueRecoveryActions.id });
@@ -91,13 +93,15 @@ export async function updateSystemRecovery(db: Db, source: WorkspaceRecoverySour
 export async function handOffExhaustedSystemRecovery(db: Db, source: WorkspaceRecoverySourceIdentity,
   state: SystemRecoveryState) {
   if (state.state !== "exhausted") return false;
-  const handoff = exhaustedSystemRecoveryAction(state, await loadActionEvidence(db, source));
+  const evidence = await loadOpenActionEvidence(db, source);
+  if (!evidence) return false;
+  const handoff = exhaustedSystemRecoveryAction(state, evidence);
   const [updated] = await db.update(issueRecoveryActions).set({
     ownerType: "board", ownerAgentId: null, ownerUserId: null, nextAction: handoff,
     evidence: sql`jsonb_set(${issueRecoveryActions.evidence}, '{workspaceRecovery,message}', ${JSON.stringify(handoff)}::jsonb)`,
     updatedAt: new Date(),
   }).where(and(eq(issueRecoveryActions.companyId, source.companyId), eq(issueRecoveryActions.id, source.actionId),
-    eq(issueRecoveryActions.sourceIssueId, source.issueId), eq(issueRecoveryActions.ownerType, "system"),
+    eq(issueRecoveryActions.sourceIssueId, source.issueId), eq(issueRecoveryActions.ownerType, "system"), openAction(),
     sql`${issueRecoveryActions.evidence}#>>'{systemRecovery,state}' = 'exhausted'`,
     sql`${issueRecoveryActions.evidence}#>>'{systemRecovery,generationId}' = ${state.generationId}`,
     sql`${issueRecoveryActions.evidence}#>>'{systemRecovery,revision}' = ${String(state.revision)}`,
@@ -106,16 +110,20 @@ export async function handOffExhaustedSystemRecovery(db: Db, source: WorkspaceRe
   return Boolean(updated);
 }
 
-async function loadActionEvidence(db: Db, source: WorkspaceRecoverySourceIdentity) {
+function openAction() {
+  return inArray(issueRecoveryActions.status, ["active", "escalated"]);
+}
+
+async function loadOpenActionEvidence(db: Db, source: WorkspaceRecoverySourceIdentity) {
   const [row] = await db.select({ evidence: issueRecoveryActions.evidence }).from(issueRecoveryActions).where(and(
-    eq(issueRecoveryActions.companyId, source.companyId), eq(issueRecoveryActions.id, source.actionId)));
+    eq(issueRecoveryActions.companyId, source.companyId), eq(issueRecoveryActions.id, source.actionId), openAction()));
   return row?.evidence ?? null;
 }
 
 export async function loadSystemRecovery(db: Db, source: WorkspaceRecoverySourceIdentity) {
   const [row] = await db.select({ evidence: issueRecoveryActions.evidence }).from(issueRecoveryActions).where(and(
     eq(issueRecoveryActions.companyId, source.companyId), eq(issueRecoveryActions.sourceIssueId, source.issueId),
-    eq(issueRecoveryActions.id, source.actionId)));
+    eq(issueRecoveryActions.id, source.actionId), workspaceRecoveryActionEligible()));
   return readSystemRecovery(row?.evidence);
 }
 
