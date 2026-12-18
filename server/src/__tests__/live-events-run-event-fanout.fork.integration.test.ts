@@ -159,6 +159,39 @@ describe.skipIf(!support.supported)("one run event delivered to many live socket
     }
   }, 120_000);
 
+  it.each(["enforce", "shadow"] as const)("checks cloud membership for task notifications and run output in %s mode", async mode => {
+    process.env.PAPERCLIP_ISSUE_PRIVACY_MODE = mode;
+    onTestFinished(() => { process.env.PAPERCLIP_ISSUE_PRIVACY_MODE = "enforce"; });
+    const f = await fixture();
+    const owner = await f.connect("cloud_tenant", f.owner);
+    const viewer = await f.connect("cloud_tenant", f.other);
+    const all = [owner, viewer];
+    const send = async (receivers: Client[]) => {
+      const task = publishLiveEvent({ companyId: f.companyId, type: "activity.logged", payload: {
+        action: "issue.updated", entityType: "issue", entityId: f.issueId, actorType: "system",
+        details: { description: "not in the notification" },
+      } });
+      const progress = publishLiveEvent({ companyId: f.companyId, type: "agent_setup_progress.updated",
+        payload: { progressId: randomUUID(), extra: "not in the notification" } });
+      const output = await deliver(f, receivers, all);
+      for (const client of all) {
+        const messages = client.events.filter(e => e.id === task.id || e.id === progress.id || e.id === output.id);
+        if (!receivers.includes(client)) {
+          expect(messages).toEqual([]);
+          continue;
+        }
+        expect(messages.map(e => e.id)).toEqual([task.id, progress.id, output.id]);
+        expect(messages[0].payload).toMatchObject({ entityId: f.issueId, issueTitle: "Task" });
+        expect(messages[0].payload).not.toHaveProperty("details");
+        expect(messages[1].payload).toEqual({ progressId: progress.payload.progressId });
+      }
+    };
+    await send(all);
+    await db.update(companyMemberships).set({ status: "suspended" }).where(and(
+      eq(companyMemberships.companyId, f.companyId), eq(companyMemberships.principalId, f.other)));
+    await send([owner]);
+  }, 120_000);
+
   it("stops a socket at the next run event after its person's membership is suspended", async () => {
     const f = await fixture();
     const suspended = await Promise.all([f.connect("session", f.other), f.connect("session", f.other), f.connect("cloud_tenant", f.other)]);

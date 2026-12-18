@@ -343,11 +343,12 @@ export function setupLiveEventsWebSocketServer(
 
     const access = authorizationService(db);
     const viewer = JSON.stringify([context.actor, context.apiKeyId, context.companyId]);
-    // Outside privacy shadow mode, every socket of one authorization context (a person's signed-in or cloud pages,
-    // or one agent key) shares an event's reads with that context's other sockets. A local implicit board reads none.
-    const sharesEventReads = context.actor.source !== "local_implicit";
+    // Signed-in pages share event reads. Cloud pages and agent keys share only run events;
+    // other notifications keep their per-socket principal check.
+    const sharesEventReads = (event: LiveEvent) => (context.actor.source === "session" ||
+      (context.actor.source !== "local_implicit" && event.type.startsWith("heartbeat.run."))) && issuePrivacyMode() !== "shadow";
     const eventRead = <T,>(reads: LiveDeliveryReads, event: LiveEvent, sharedAs: string | null, key: string, read: () => Promise<T>) =>
-      sharesEventReads && issuePrivacyMode() !== "shadow"
+      sharesEventReads(event)
         ? sharedEventRead(reads, event, sharedAs, key, read)
         : sharedDeliveryRead(reads, key, read);
     const canReadCompany = async (companyId: string) => (await access.decide({
@@ -405,10 +406,9 @@ export function setupLiveEventsWebSocketServer(
       // A signed-in page reads the company check, run binding and task decision of a task or run event in one
       // shared read, made after the last page joined it, rather than its own company check and run binding first.
       const folded = useSessionReads && Boolean(issueId || runId);
-      // Every other sharing context (a cloud page, an agent key) reads its principal check, company scope and run
-      // binding of a task or run event inside its one shared task decision too, so the authorization reads it
-      // shares (the membership, the agent) are read once for that event.
-      const foldedContext = !useSessionReads && sharesEventReads && issuePrivacyMode() !== "shadow" && Boolean(issueId || runId);
+      // For run events, cloud pages and agent keys check the principal, scope and run binding in one
+      // shared decision, so it reads the membership or agent only once.
+      const foldedContext = !useSessionReads && sharesEventReads(event) && Boolean(issueId || runId);
       const readPrincipal = async () => {
         if (useSessionReads || context!.actor.source === "local_implicit") return canReadCompany(event.companyId);
         if (context!.apiKeyId) {
@@ -416,11 +416,16 @@ export function setupLiveEventsWebSocketServer(
             .where(and(eq(agentApiKeys.id, context!.apiKeyId), isNull(agentApiKeys.revokedAt))).limit(1);
           return active.length > 0;
         }
-        // Read as the company scope decision reads it, so a folded decision that checks both reads it once.
-        const membership = await readActiveCompanyMembership(db, context!.companyId, "user", context!.actorId);
+        // Only a folded cloud decision also needs the full membership row for its company scope check.
+        if (foldedContext && context!.actor.source === "cloud_tenant") {
+          return (await readActiveCompanyMembership(db, context!.companyId, "user", context!.actorId)) !== null;
+        }
+        const membership = await db.select({ id: companyMemberships.id }).from(companyMemberships)
+          .where(and(eq(companyMemberships.companyId, context!.companyId), eq(companyMemberships.principalType, "user"),
+            eq(companyMemberships.principalId, context!.actorId), eq(companyMemberships.status, "active"))).limit(1);
         const admin = context!.actor.source !== "cloud_tenant" && await db.select({ id: instanceUserRoles.id }).from(instanceUserRoles)
           .where(and(eq(instanceUserRoles.userId, context!.actorId), eq(instanceUserRoles.role, "instance_admin"))).limit(1).then(rows => rows.length > 0);
-        return membership !== null || admin;
+        return membership.length > 0 || admin;
       };
       const principalActive = folded || foldedContext || await eventRead(reads, event, viewer, "principal", readPrincipal);
       if (!principalActive) return null;
