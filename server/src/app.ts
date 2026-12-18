@@ -1634,9 +1634,8 @@ export async function createApp(
     bundledPluginInstalls,
     { registry: pluginRegistry, loader, lifecycle, logger },
     {
-      reinstallUninstalled: managedAutoInstallKeys !== null,
       preservePackagePath: managedAutoInstallKeys !== null,
-      // Fork: capability auto-approval only on the operator's explicit opt-in (managed-plugin-auto-approve.ts).
+      // Fork: reinstall and capability auto-approval only on the operator's explicit opt-in (managed-plugin-auto-approve.ts).
       ...managedPluginAutoApproval({ managed: managedAutoInstallKeys !== null, operatorManagedPlugins }),
     },
   ));
