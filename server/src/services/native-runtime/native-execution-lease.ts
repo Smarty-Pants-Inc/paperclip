@@ -290,6 +290,8 @@ export type ReattachPreparationHandBack =
 export async function handBackFailedReattachPreparation(input: {
   db: Db; companyId: string; runId: string; leaseOwner: string; controllerGeneration: number; providerAttempt: number;
   failure: ReattachPreparationFailure; nextAttemptAt: Date; maxHandBacks?: number;
+  /** The claim handed back: a remote re-attach claim (default) or a same-run resume claim. */
+  claimKind?: "reattach" | "resume";
 }): Promise<ReattachPreparationHandBack> {
   const maxHandBacks = input.maxHandBacks ?? REATTACH_PREPARATION_MAX_HAND_BACKS;
   return input.db.transaction(async tx => {
@@ -323,13 +325,29 @@ export async function handBackFailedReattachPreparation(input: {
     const event = await appendHeartbeatRunEvent(tx as unknown as Db, {
       companyId: input.companyId, runId: input.runId, agentId: run.agentId,
       eventType: "lifecycle", stream: "system", level: "warn",
-      message: "Preparation failed while re-attaching to this run's live Runner; the same run is handed back to restart recovery",
-      payload: { retryReasonCode: "reattach_preparation_failed", handBack: count + 1,
+      message: input.claimKind === "resume"
+        ? "Preparation failed under this run's resume claim before any provider turn; the same run is handed back to restart recovery"
+        : "Preparation failed while re-attaching to this run's live Runner; the same run is handed back to restart recovery",
+      payload: { retryReasonCode: input.claimKind === "resume" ? "resume_preparation_failed" : "reattach_preparation_failed", handBack: count + 1,
         maxHandBacks, ...input.failure, nextAttemptAt: input.nextAttemptAt.toISOString() },
       runUpdate: { contextSnapshot: { ...context, reattachPreparationHandBacks: count + 1 } },
     });
     return { handedBack: true, count: count + 1, event: event.row };
   });
+}
+
+/**
+ * The same-run resume claim (`nativeLeaseOwner`) this invocation holds, read at the moment its preparation failed:
+ * the coordinator is `observed`, owned by exactly this lease owner, with no result and an unexpired lease.
+ */
+export async function readOwnNativeResumeClaim(db: Db, input: { companyId: string; runId: string; leaseOwner: string }) {
+  const [row] = await db.select({ issueId: nativeRunFinalizations.issueId, controllerGeneration: nativeRunFinalizations.controllerGeneration,
+    attempt: nativeRunFinalizations.attempt }).from(nativeRunFinalizations)
+    .where(and(eq(nativeRunFinalizations.companyId, input.companyId), eq(nativeRunFinalizations.runId, input.runId),
+      eq(nativeRunFinalizations.phase, "observed"), isNull(nativeRunFinalizations.resultId),
+      eq(nativeRunFinalizations.leaseOwner, input.leaseOwner), sql`${nativeRunFinalizations.leaseExpiresAt} > clock_timestamp()`))
+    .limit(1);
+  return row ? { issueId: row.issueId, leaseOwner: input.leaseOwner, controllerGeneration: row.controllerGeneration, providerAttempt: row.attempt } : null;
 }
 
 /**
