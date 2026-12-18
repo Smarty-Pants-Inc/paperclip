@@ -35,7 +35,8 @@ describeEmbeddedPostgres("a saved chat message on a task the person then closed"
   /** A GitHub chat task whose last run failed and whose recovery action holds it. The person's next chat message is
    * saved behind that hold; then the person closes the task on the board (the issues route). */
   async function savedThenClosed(closeAs: "cancelled",
-    providerCase?: "review" | "same-head" | "paused" | "late-version" | "posting" | "busy" | "lost-receipt" | "shared-busy" | "shared-lost") {
+    providerCase?: "review" | "same-head" | "paused" | "late-version" | "posting" | "busy" | "lost-receipt" | "shared-busy" | "shared-lost",
+    beforeRetry?: (id: string, retry: () => Promise<unknown>) => Promise<void>) {
     const f = await rev.reviewBotFixture();
     const heartbeat = heartbeatService(db);
     const automatic = providerCase === "review" || providerCase === "same-head";
@@ -171,7 +172,9 @@ describeEmbeddedPostgres("a saved chat message on a task the person then closed"
         // Retry A while still blocked. B has staged an acknowledgement but never acquired the lease.
         expect(await response()).toMatchObject({ status: "failed", result: { code: "acknowledgement_unconfirmed" } });
         expect((await response())?.result?.id).toBeUndefined();
-        await responses.tryAcknowledge(source!.deliveryId!);
+        const retry = () => responses.tryAcknowledge(source!.deliveryId!);
+        if (beforeRetry) await beforeRetry((await response())!.id, retry);
+        else await retry();
       }
     }
     // The same person closes the task on the board.
@@ -256,6 +259,39 @@ describeEmbeddedPostgres("a saved chat message on a task the person then closed"
       expect(await b.readReceipt()).toEqual(otherReceipt);
       expect(await b.checkActions()).toEqual(other);
       expect(b.writes).toHaveLength(0);
+    } finally { resetProcessRunAdmissionForTests(); }
+  }, 120_000);
+
+  it.each(["recover", "no-match"] as const)("does not update another company's response after a stale read: %s", async path => {
+    const other = await rev.reviewBotFixture();
+    // IDs are globally unique. Use a real row lock to change the binding after
+    // the worker reads it but before Postgres rechecks its UPDATE predicate.
+    const changeOwner = async (id: string, write: () => Promise<unknown>) => {
+      let pending: Promise<unknown> | undefined;
+      const before = await db.transaction(async tx => {
+        const [holder] = await tx.execute<{ pid: number }>(sql`select pg_backend_pid() as pid`);
+        const [row] = await tx.update(chatActions).set({ companyId: other.companyId, endpointId: other.endpoint.id,
+          deliveryId: null, conversationId: null, principalId: null, payload: {}, result: { final: false, code: "other_company" },
+        }).where(eq(chatActions.id, id)).returning();
+        pending = write();
+        await expect.poll(async () => {
+          const [waiter] = await db.execute(sql`select 1 from pg_stat_activity where datname = current_database()
+            and ${holder!.pid} = any(pg_blocking_pids(pid)) and query ilike '%update%chat_actions%'`);
+          return Boolean(waiter);
+        }, { timeout: 10_000 }).toBe(true);
+        return row;
+      });
+      await pending;
+      const [after] = await db.select().from(chatActions).where(and(eq(chatActions.id, id), eq(chatActions.companyId, other.companyId)));
+      expect(after).toEqual(before);
+    };
+    try {
+      if (path === "recover") await savedThenClosed("cancelled", "shared-lost", changeOwner);
+      else {
+        const s = await savedThenClosed("cancelled", "busy");
+        await s.heartbeat.resumeDeferredExecutionReceipts({ companyId: s.f.companyId });
+        await changeOwner((await s.response())!.id, () => s.responses.tryAcknowledge(s.deliveryId));
+      }
     } finally { resetProcessRunAdmissionForTests(); }
   }, 120_000);
 
