@@ -11,6 +11,8 @@ import os from "node:os";
 import path from "node:path";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { and, eq, sql } from "drizzle-orm";
+import { createSystemRecovery, failSystemRecovery, readSystemRecovery, SystemRecoveryFailure } from "../system-recovery-state.js";
+import { continueFromLastSavedWorkspace } from "../workspace-recovery-fallback.js";
 import { activityLog, agents, applyPendingMigrations, closeRegisteredClients, companies, createDb, environmentLeases, environments,
   executionWorkspaces, executionWorkspaceSnapshots, heartbeatRunEvents, heartbeatRuns, issueRecoveryActions, issues,
   nativeRunFinalizations, nativeRunnerCheckpoints, workspaceOperations, controllerInstances } from "@paperclipai/db";
@@ -330,6 +332,27 @@ suite("a failed native run whose finalization is still observed while the task's
     expect(operations.length).toBeGreaterThan(0);
     expect(saved.sha256).toBe(f.saved.sha256);
     expect(await writer(f.workspaceId)).toMatchObject({ dirty: false, writerRunId: null });
+  }, 90_000);
+
+  // A hold whose source can never be verified is settled by the fallback: it reads the live box into an unverified archive,
+  // stops it and abandons the epoch. For a run that failed on an unproven predecessor retirement nothing is read, stopped or
+  // abandoned until no earlier Runner is proven to remain: the hold stays.
+  it("the fallback of an unverifiable hold reads nothing while an earlier Runner is not proven gone", async () => {
+    const f = await failedObservedRun({ owner: "stopped_boot_expired", cause: "native_predecessor_retirement_unproven" });
+    await recover(f.runId);
+    const [hold] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, ids.issue));
+    const current = readSystemRecovery(hold!.evidence) ?? createSystemRecovery(f.runId);
+    const exhausted = failSystemRecovery(current, new SystemRecoveryFailure("allocation_ownership_ambiguous", "service_required"), {});
+    await db.update(issueRecoveryActions).set({ evidence: { ...hold!.evidence, systemRecovery: exhausted } }).where(eq(issueRecoveryActions.id, hold!.id));
+    expect(readSystemRecovery((await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, hold!.id)))[0]!.evidence)?.state).toBe("exhausted");
+    const stopped: string[] = [];
+    const result = await continueFromLastSavedWorkspace({ db, companyId: ids.company, issueId: ids.issue, runId: f.runId, actionId: hold!.id,
+      ownership: { token: randomUUID(), assertHeld: async () => undefined } as never,
+      environmentRuntime: { retryPendingSandboxTeardown: async () => { stopped.push("stop"); throw new Error("must not stop"); } } as never });
+    expect(result).toEqual({ kind: "ineligible", reason: "predecessor_runner_unproven" });
+    expect(stopped).toEqual([]);
+    expect(await db.select().from(workspaceOperations).where(eq(workspaceOperations.phase, "workspace_recovery_quarantine"))).toEqual([]);
+    expect(await writer(f.workspaceId)).toMatchObject({ dirty: true, writerRunId: f.runId });
   }, 90_000);
 
   it("does not hand the workspace on as unchanged when the run failed on an unproven predecessor retirement", async () => {
