@@ -45,6 +45,7 @@ import {
 } from "@paperclipai/shared";
 import { conflict, forbidden, notFound, unprocessable } from "../errors.js";
 import { aiConnectionConfigurationFailure, aiConnectionCredentialNotSharedFailure } from "./ai-connection-configuration-failure.js";
+import { assertAgySignInAllowed } from "./agy-sign-in.js";
 import { assertCompanyAiBillingPolicyAllowsConnection, getCompanyAiBillingPolicy } from "./ai-billing-policy.js";
 import { quotaCredentialRecovery, quotaCredentialHash } from "./quota-credential-recovery.js";
 import { prepareAntigravityCredentialRecovery } from "./native-runtime/antigravity-runner-credentials.js";
@@ -153,11 +154,13 @@ export function aiConnectionService(db: Db) {
           id: connection.id,
           grantId: grant.id,
           companyId,
-          ...metadata.data,
+          provider: metadata.data.provider,
+          method: metadata.data.method,
+          ...(metadata.data.routing ? { routing: metadata.data.routing } : {}),
           ...(metadata.data.provider === "google" && metadata.data.method === "subscription" && !metadata.data.routing
             ? { usePaidCredits: metadata.data.usePaidCredits !== false }
             : {}),
-          usageProbeSupported: supportsAiConnectionUsage(metadata.data.provider, metadata.data.method),
+          usageProbeSupported: supportsAiConnectionUsage(metadata.data.provider, metadata.data.method, metadata.data.agyOsUser),
           name: connection.name,
           accountLabel: grant.providerTenant?.name,
           ...(needsReconnect ? { unavailableReason: "Reconnect with a separate sign-in to protect your existing terminal login." } : {}),
@@ -248,14 +251,14 @@ export function aiConnectionService(db: Db) {
   /** On-demand account observation for either runner; never probes ambient CLI auth. */
   async function probeUsage(companyId: string, userId: string, connectionId: string, grantId?: string): Promise<AiConnectionUsage> {
     const { row, metadata } = await readableAccount(companyId, userId, connectionId, grantId);
-    const identity = { connectionId: row.connection.id, grantId: row.grant.id, ...metadata };
+    const identity = { connectionId: row.connection.id, grantId: row.grant.id, provider: metadata.provider, method: metadata.method };
     const empty = { ...identity, checkedAt: new Date().toISOString(), source: null, planType: null, limits: [], overage: null };
     if (row.grant.status !== "active" || !row.connection.enabled || row.connection.status !== "active" ||
       row.connection.healthStatus !== "ok" || aiSubscriptionNeedsIsolatedLogin(row.connection.config)) {
       return { ...empty, status: "unavailable", errorCode: "connection_unavailable", message: "Reconnect or enable this AI connection before checking usage." };
     }
-    if (!supportsAiConnectionUsage(metadata.provider, metadata.method)) {
-      return { ...identity, ...await probeAiConnectionUsage(metadata, "") };
+    if (metadata.provider === "google" || !supportsAiConnectionUsage(metadata.provider, metadata.method)) {
+      return { ...identity, ...await probeAiConnectionUsage(metadata, "", { db, companyId }) };
     }
     const value = await credential(row);
     return { ...identity, ...await probeAiConnectionUsage(metadata, value) };
@@ -596,6 +599,7 @@ export function aiConnectionService(db: Db) {
         code: "incompatible_connection",
       });
     }
+    if (metadata.agyOsUser) throw unprocessable("Only agy can access this sign-in.");
     if (metadata.routing?.auth === "none") return "";
     const ref = row.grant.credentialSecretRefs.find(
       (r) => r.configPath === "ai.credential",
@@ -684,11 +688,20 @@ export function aiConnectionService(db: Db) {
       : undefined;
     const isGoogleSubscription =
       input.provider === "google" && input.method === "subscription" && !routing;
+    const agy = "agyOsUser" in input && input.agyOsUser ? input : undefined;
+    if (agy) {
+      if (!isGoogleSubscription || agy.ownership !== "shared" || !agy.agyAccountEmail || agy.agyEnvironmentId === undefined
+        || verifiedCredential || loginSession || input.connectionId) throw unprocessable("Invalid agy sign-in connection.");
+      assertAgySignInAllowed(companyId, { agyOsUser: agy.agyOsUser!, agyEnvironmentId: agy.agyEnvironmentId, agyPath: agy.agyPath });
+    }
+    if (reconnect && (reconnect.connection.config.ai as AiConnectionMetadata).agyOsUser) {
+      throw unprocessable("Renew this sign-in directly with agy on its execution host.");
+    }
     const existingUsePaidCredits = reconnect
       ? (reconnect.connection.config.ai as AiConnectionMetadata).usePaidCredits
       : undefined;
     const effectiveUsePaidCredits = isGoogleSubscription
-      ? (await getCompanyAiBillingPolicy(db, companyId)) === "subscription_only"
+      ? agy || (await getCompanyAiBillingPolicy(db, companyId)) === "subscription_only"
         ? false
         : existingUsePaidCredits
       : "usePaidCredits" in input
@@ -951,6 +964,7 @@ export function aiConnectionService(db: Db) {
                 provider: input.provider,
                 method: input.method,
                 ...(routing ? { routing } : {}),
+                ...(agy ? { agyOsUser: agy.agyOsUser, agyEnvironmentId: agy.agyEnvironmentId, agyPath: agy.agyPath } : {}),
                 ...(isGoogleSubscription && effectiveUsePaidCredits !== undefined
                   ? { usePaidCredits: effectiveUsePaidCredits }
                   : {}),
@@ -959,8 +973,8 @@ export function aiConnectionService(db: Db) {
             },
             createdByUserId: userId,
           });
-      let accountLabel: string | undefined = input.provider === "google" ? verifiedAccountLabel : undefined;
-      if (input.method === "subscription" && input.provider !== "anthropic") {
+      let accountLabel: string | undefined = input.provider === "google" ? agy?.agyAccountEmail ?? verifiedAccountLabel : undefined;
+      if (!agy && input.method === "subscription" && input.provider !== "anthropic") {
         try {
           const credential = JSON.parse(verifiedCredential);
           const claims = credential.tokens?.id_token
@@ -1402,6 +1416,7 @@ export function aiConnectionService(db: Db) {
       throw unprocessable("Paid credit settings are only available for Google Antigravity sign-in connections");
     }
     if (input.usePaidCredits) {
+      if (metadata.data.agyOsUser) throw unprocessable("Paid credits must stay off for agy-managed sign-in.");
       await assertCompanyAiBillingPolicyAllowsConnection(db, companyId, {
         method: metadata.data.method,
         provider: metadata.data.provider,

@@ -19,6 +19,7 @@ import { instanceSettingsService } from "./instance-settings.js";
 import { environmentService } from "./environments.js";
 import { environmentRuntimeService } from "./environment-runtime.js";
 import { resolveEnvironmentExecutionTarget } from "./environment-execution-target.js";
+import { assertAgyTarget } from "./agy-sign-in.js";
 import { prepareManagedAiRuntime, assertManagedAiProjectAuth, ManagedProjectAuthCheckUnavailableError } from "./ai-connection-runtime.js";
 import { isRunnerRevisionMismatch, runnerRevisionMismatchTestResult } from "./runner-revision-mismatch.js";
 import { aiConnectionService } from "./ai-connections.js";
@@ -557,6 +558,12 @@ export function agentEnvironmentTestService(db: Db, pluginWorkerManager?: Plugin
         throw unprocessable("The Google runtime credential home does not match the selected managed account.");
       }
       context = { ...context, managedAiCredentialHome: selectedHome };
+    }
+    if (managed.agySignIn) {
+      assertAgyTarget(managed.agySignIn, context.executionTarget);
+      // Keep account selection out of agent-editable adapter config.
+      const agyContext = { ...context, managedAiCredentialHome: undefined, agySignIn: managed.agySignIn };
+      context = agyContext;
     }
     const target = context.executionTarget;
     if (managed.credentialWriteback && target?.kind === "remote" && target.transport === "sandbox" && target.runnerTask && target.leaseId) {
