@@ -114,8 +114,8 @@ describe.skipIf(!support.supported)("heartbeat run completion keeps a notice owe
       const [row] = await db.select().from(agentTaskSessions).where(eq(agentTaskSessions.agentId, agentId));
       return (row?.sessionParamsJson as Record<string, unknown> | undefined)?.__paperclipNoticeOwed;
     };
-    for (const [carried, expected] of [[["instructions"], ["instructions"]], [undefined, undefined]] as const) {
-      const f = await fixture({}, carried ? "OWD" : "NOD");
+    for (const [carried, expected] of [[["instructions"], ["instructions"]], [["connectionInstructions"], ["connectionInstructions"]], [undefined, undefined]] as const) {
+      const f = await fixture({}, carried ? `OW${carried[0]!.slice(0, 1).toUpperCase()}` : "NOD");
       f.input.session.previousSessionParams = { sessionId: "provider-session" };
       f.input.session.sessionConfigMetadata = { ...f.input.session.sessionConfigMetadata, ...(carried ? { noticeCarried: [...carried] } : {}) };
       await f.completion.failRun(f.failure(new Error("the turn was never dispatched")));

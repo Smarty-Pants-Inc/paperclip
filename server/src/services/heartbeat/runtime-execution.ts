@@ -171,6 +171,8 @@ export interface HeartbeatRuntimeExecutionInput {
     allowPiConnectionNotice?: ReadonlyArray<{ id: string; name: string; reason: string }>;
     /** The checkpoint selection's authorization for an edited instructions entry (warm recovery reuses it). Handed over whole by resumeAuthorizationsFor. */
     allowPiInstructionChange?: boolean;
+    /** The checkpoint selection's authorization for a changed standing connection guidance (warm recovery reuses it). */
+    allowPiConnectionGuidanceChange?: boolean;
     nativeRuntimeResolution: Selection["nativeRuntimeResolution"];
     adapter: ServerAdapterModule;
     runtimeForAdapter: AdapterExecutionContext["runtime"];
@@ -824,6 +826,7 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
               toolRefreshOnResume: input.runtime.toolRefreshOnResume,
               allowPiConnectionNotice: input.runtime.allowPiConnectionNotice,
               allowPiInstructionChange: input.runtime.allowPiInstructionChange,
+              allowPiConnectionGuidanceChange: input.runtime.allowPiConnectionGuidanceChange,
               conversationMode: isConversation(issueContext),
               turnTimeoutMs: Math.max(0, asNumber(runtimeConfig.timeoutSec, 0)) * 1_000,
               runnerInstanceId: nativeRunnerInstanceId,

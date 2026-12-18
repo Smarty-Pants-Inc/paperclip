@@ -14,7 +14,7 @@ import { agentInstructionRevisionService } from "../services/agent-instruction-r
 import { connectionInstructionsWithUnavailableNotice, type ConnectionInstructionOmission } from "../services/connection-instructions.js";
 import { rebindNativeSessionCheckpoint, nativeToolContractFingerprintForTarget } from "../services/native-runtime/native-session-resume.js";
 import { matchesRemoteWarmExecution, piPackPredecessorMatches } from "../services/native-runtime/native-session-executor.js";
-import { readAgentInstructionsUpdateNotice } from "../services/heartbeat/runtime-selection.js";
+import { readAgentInstructionsUpdateNotice, resumeAuthorizationsFor, connectionGuidanceUpdateNotice } from "../services/heartbeat/runtime-selection.js";
 import { buildNativeExecutionInput } from "../services/native-runtime/native-execution-input.js";
 import { nativeRuntimeContextFixture } from "../services/native-runtime/runtime-context.test-fixture.js";
 import { canonicalNativeRuntimeContextDigest } from "../vendor/paperclip-runner/index.js";
@@ -29,6 +29,7 @@ import { createHeartbeatRunState, getAdapterSessionCodec } from "../services/hea
 import { appendHeartbeatRunEvent } from "../services/heartbeat-run-events.js";
 import {
   attachPaperclipSessionMetadataToSessionParams,
+  buildEffectiveRunSessionConfigMetadata,
   sessionConfigMetadataOwingNotice,
 } from "../services/heartbeat/workspaces.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
@@ -427,15 +428,22 @@ describePostgres("a saved Pi task session, a skill version bump and an instructi
       expect(withConfig.session.resetTaskSession).toBe(true);
       expect(withConfig.session.connectionNoticeReplayed).toEqual([]);
 
-      // The notice names a connection that is not the one the saved row's notice meant (the id does not match): not kept, edit or not.
-      const unverified = await legacyNoticeFixture();
-      await editInstructions(unverified.f);
-      const stranger = [{ ...unverified.omissions[0]!, id: randomUUID() }];
-      const withStranger = await prepareRun(unverified.f, { standing: standingBlock, omissions: stranger });
-      expect(withStranger.session.resetTaskSession).toBe(true);
-      expect(withStranger.session.connectionNoticeReplayed).toEqual([]);
     }
   }, 240_000);
+
+  it("an unverified notice is no authority: the saved block's difference is then only a guidance change, which the turn is told", async () => {
+    // The notice names a connection that is not the one the saved row's notice meant (the id does not match). The moved-notice
+    // authorization is never built; the standing guidance differs from the saved block, which is a carried change of its own, and the turn
+    // is told the current guidance in full.
+    const unverified = await legacyNoticeFixture();
+    await editInstructions(unverified.f);
+    const stranger = [{ ...unverified.omissions[0]!, id: randomUUID() }];
+    const next = await prepareRun(unverified.f, { standing: standingBlock, omissions: stranger });
+    expect(next.session.connectionNoticeReplayed).toEqual([]);
+    expect(next.session.connectionGuidanceReplayed).toBe(true);
+    expect(next.session.instructionsReplayed).toBe(true);
+    expect([...next.session.sessionConfigFreshness.keptChangedCategories].sort()).toEqual(["connectionInstructions", "instructions"]);
+  }, 120_000);
 
   // ---- the native checkpoint gate resumes under the rules together ----
 
@@ -554,5 +562,322 @@ describePostgres("a saved Pi task session, a skill version bump and an instructi
     const predecessor = previousOf(modelPair);
     expect(piPackPredecessorMatches(predecessor, modelPair.current, predecessor.binding.runId, undefined, undefined, true)).toBe(true);
     expect(piPackPredecessorMatches(predecessor, modelPair.current, predecessor.binding.runId, undefined, undefined, undefined)).toBe(false);
+  });
+  // ---- the standing connection guidance is its own carried category ----
+
+  const guidanceBlock = (text: string) => ({ text, digest: createHash("sha256").update(text).digest("hex") });
+  const G1 = guidanceBlock("## Connection instructions\n\nUse the release checklist.");
+  /** A connection became available to the agent: its guidance joins the standing block. */
+  const G2 = guidanceBlock("## Connection instructions\n\nUse the release checklist.\n\n### Gamma\nUse the gamma checklist.");
+  /** The guidance of a held connection was edited. */
+  const G3 = guidanceBlock("## Connection instructions\n\nUse the new release checklist.");
+
+  async function guidanceFixture(saved = G1) {
+    const f = await seed();
+    await prepareRun(f, { standing: saved });
+    return f;
+  }
+
+  it("a connection newly available to the agent keeps the conversation: only the guidance category changed", async () => {
+    const f = await guidanceFixture();
+    const next = await prepareRun(f, { standing: G2 });
+    expect(next.session.resetTaskSession, String(next.session.sessionResetReason)).toBe(false);
+    expect(next.session.taskResumeSessionId).toBe(f.sessionId);
+    expect(next.session.sessionConfigFreshness.keptChangedCategories).toEqual(["connectionInstructions"]);
+    expect(next.session.connectionGuidanceReplayed).toBe(true);
+    expect(next.session.instructionsReplayed).toBe(false);
+    // The negative half: a row saved before the category existed is kept at the deploy when nothing changed
+    {
+      const f = await guidanceFixture();
+      // The row as the previous release stored it: the guidance sat inside the adapter config category, and there was no guidance category.
+      const [row] = await db.select().from(agentTaskSessions).where(eq(agentTaskSessions.agentId, f.agentId));
+      const params = row!.sessionParamsJson as Record<string, unknown>;
+      const stored = params.__paperclipConfigCategoryFingerprints as Record<string, string> | undefined;
+      expect(stored).toBeTruthy();
+      const unchanged = await prepareRun(f, { standing: G1 });
+      expect(unchanged.session.resetTaskSession, String(unchanged.session.sessionResetReason)).toBe(false);
+      const legacyFingerprints = { ...(unchanged.session.sessionConfigMetadata as { legacyCategoryFingerprints?: Record<string, string> }).legacyCategoryFingerprints
+        ?? unchanged.session.sessionConfigMetadata.categoryFingerprints };
+      delete (legacyFingerprints as Record<string, unknown>).connectionInstructions;
+      await db.update(agentTaskSessions).set({ sessionParamsJson: { ...params, __paperclipConfigCategoryFingerprints: legacyFingerprints } })
+        .where(eq(agentTaskSessions.id, row!.id));
+      const atDeploy = await prepareRun(f, { standing: G1 });
+      expect(atDeploy.session.resetTaskSession, String(atDeploy.session.sessionResetReason)).toBe(false);
+      expect(atDeploy.session.connectionGuidanceReplayed).toBe(false);
+      // The first change after the deploy, on a row the previous release saved, still resets once; the run that follows saves the new shape.
+      await db.update(agentTaskSessions).set({ sessionParamsJson: { ...params, __paperclipConfigCategoryFingerprints: legacyFingerprints } })
+        .where(eq(agentTaskSessions.id, row!.id));
+      const changed = await prepareRun(f, { standing: G2 });
+      expect(changed.session.resetTaskSession).toBe(true);
+      // An edit of the instructions alone, on a row the previous release saved, is carried as it was: the guidance did not change, so the
+      // row's old adapter config fingerprint (guidance inside) still equals this run's earlier-shape one.
+      // The reset above replaced the row; save the previous release's shape again, for the guidance this run holds.
+      await db.delete(agentTaskSessions).where(eq(agentTaskSessions.agentId, f.agentId));
+      await db.insert(agentTaskSessions).values({ ...row!, id: randomUUID(), sessionParamsJson: { ...params, __paperclipConfigCategoryFingerprints: legacyFingerprints } });
+      await editInstructions(f);
+      const edited = await prepareRun(f, { standing: G1 });
+      expect(edited.session.resetTaskSession, String(edited.session.sessionResetReason)).toBe(false);
+      expect(edited.session.sessionConfigFreshness.keptChangedCategories, JSON.stringify(edited.session.sessionConfigFreshness.changedCategories)).toEqual(["instructions"]);
+      expect(edited.session.connectionGuidanceReplayed).toBe(false);
+    }
+  }, 240_000);
+
+  it("an edit of a held connection's guidance keeps it, and so does the guidance together with an instructions edit or a skill version", async () => {
+    const edited = await guidanceFixture();
+    const guidanceOnly = await prepareRun(edited, { standing: G3 });
+    expect(guidanceOnly.session.resetTaskSession, String(guidanceOnly.session.sessionResetReason)).toBe(false);
+    expect(guidanceOnly.session.connectionGuidanceReplayed).toBe(true);
+
+    const withInstructions = await guidanceFixture();
+    await editInstructions(withInstructions);
+    const both = await prepareRun(withInstructions, { standing: G2 });
+    expect(both.session.resetTaskSession, String(both.session.sessionResetReason)).toBe(false);
+    expect([...both.session.sessionConfigFreshness.keptChangedCategories].sort()).toEqual(["connectionInstructions", "instructions"]);
+    expect(both.session.connectionGuidanceReplayed).toBe(true);
+    expect(both.session.instructionsReplayed).toBe(true);
+
+    const withSkill = await guidanceFixture();
+    await bumpSkill(withSkill);
+    const skillAndGuidance = await prepareRun(withSkill, { standing: G2 });
+    expect(skillAndGuidance.session.resetTaskSession, String(skillAndGuidance.session.sessionResetReason)).toBe(false);
+    expect(skillAndGuidance.session.connectionGuidanceReplayed).toBe(true);
+    expect(skillAndGuidance.session.skillVersionsReplayed).toHaveLength(1);
+    // The negative half: controls: the guidance changed together with an adapter setting, or a skill added, still resets
+    {
+      const config = await guidanceFixture();
+      const [agent] = await db.select().from(agents).where(eq(agents.id, config.agentId));
+      await db.update(agents).set({ adapterConfig: { ...agent!.adapterConfig, env: { GUIDANCE_PROBE: { type: "plain", value: "1" } } } }).where(eq(agents.id, config.agentId));
+      const withConfig = await prepareRun(config, { standing: G2 });
+      expect(withConfig.session.resetTaskSession).toBe(true);
+      expect(withConfig.session.connectionGuidanceReplayed).toBe(false);
+
+      const added = await guidanceFixture();
+      const [agentB] = await db.select().from(agents).where(eq(agents.id, added.agentId));
+      await db.update(agents).set({ adapterConfig: { ...agentB!.adapterConfig,
+        paperclipSkillSync: { desiredSkills: [added.skill.key, added.other.key, added.extra.key] } } }).where(eq(agents.id, added.agentId));
+      const withSkill = await prepareRun(added, { standing: G2 });
+      expect(withSkill.session.resetTaskSession).toBe(true);
+      expect(withSkill.session.connectionGuidanceReplayed).toBe(false);
+    }
+  }, 240_000);
+
+  it("the native gate accepts a guidance difference only with the selection's authorization, alone or with the other rules", async () => {
+    const pair = (savedSkill: string, currentSkill: string, savedInstr: string, currentInstr: string) =>
+      nativePair({ connection: G1, skill: savedSkill, instructions: savedInstr }, { connection: G2, skill: currentSkill, instructions: currentInstr });
+    const guidance = (value: Authority & { allowPiConnectionGuidanceChange?: boolean }) => value as Authority;
+    const alone = pair("v1", "v1", "one", "one");
+    expect(resumes(alone, guidance({ allowPiConnectionGuidanceChange: true }))).toBe("provider-thread-123");
+    expect(resumes(alone, {})).toBeNull();
+    const withInstructions = pair("v1", "v1", "one", "two");
+    expect(resumes(withInstructions, guidance({ allowPiConnectionGuidanceChange: true, allowPiInstructionChange: true }))).toBe("provider-thread-123");
+    expect(resumes(withInstructions, guidance({ allowPiConnectionGuidanceChange: true }))).toBeNull();
+    expect(resumes(withInstructions, { allowPiInstructionChange: true })).toBeNull();
+    const withSkill = pair("v1", "v2", "one", "one");
+    expect(resumes(withSkill, guidance({ allowPiConnectionGuidanceChange: true, allowPiSkillVersionChange: true }))).toBe("provider-thread-123");
+    expect(resumes(withSkill, guidance({ allowPiConnectionGuidanceChange: true }))).toBeNull();
+    // Another part of the runtime context differing (the tool set) is still refused, authority or not.
+    const toolSet = pair("v1", "v1", "one", "one");
+    (toolSet.current.runtimeContext.mcp as { digest: string }).digest = "d".repeat(64);
+    toolSet.current.runtimeContext.aggregateDigest = canonicalNativeRuntimeContextDigest(toolSet.current.runtimeContext);
+    expect(resumes(toolSet, guidance({ allowPiConnectionGuidanceChange: true }))).toBeNull();
+    // The warm recovery's predecessor match takes the same authorization.
+    const previous = (alone.source.runnerProfileJson as { nativeExecutionInput: Parameters<typeof matchesRemoteWarmExecution>[0] }).nativeExecutionInput;
+    const warm = matchesRemoteWarmExecution as unknown as (a: unknown, b: unknown, c?: unknown, d?: unknown, e?: unknown, f?: unknown) => boolean;
+    expect(warm(previous, alone.current, undefined, undefined, undefined, true)).toBe(true);
+    expect(warm(previous, alone.current, undefined, undefined, undefined, undefined)).toBe(false);
+  });
+
+  it("the kept turn is told the current guidance, that instructions it no longer names are withdrawn, and that this removes no access", async () => {
+    const notice = connectionGuidanceUpdateNotice(G2)!;
+    expect(notice).toContain("Connection instructions changed");
+    expect(notice).toContain("Use the gamma checklist.");
+    // Superseded instructions are withdrawn, and an account that replaced another is named as a replacement, not left to be guessed.
+    expect(notice).toMatch(/instructions[^.]*withdrawn/i);
+    expect(notice).toMatch(/stop following/i);
+    expect(notice).toMatch(/replaced/);
+    expect(notice).toMatch(/dedicated account/);
+    // It is about instructions, never about access the agent still has: with two guided connections, turning one's instructions off keeps
+    // its tools, and the notice (built from the other's guidance) must not say the connection or its account is withdrawn.
+    expect(notice).not.toMatch(/connection or account[^.]*withdrawn/i);
+    expect(notice).not.toMatch(/do not use it/i);
+    expect(notice).toMatch(/does not (itself )?(remove|change) (your )?(access|tools)/i);
+    expect(connectionGuidanceUpdateNotice(null)).toBeNull();
+  });
+
+  // Evidence for the cases the change must not widen: access that was revoked or narrowed, an account that replaced another, a principal
+  // that must not see another's guidance, and a guidance block that disappears. A guidance difference bypasses continuity only: it never
+  // grants a tool, and the notice is built from this run's own standing block alone.
+  const SECRET = "Use the PRIVATE-LEDGER connection for quarterly numbers.";
+  const FULL = guidanceBlock(`${G1.text}\n\n### Ledger\n${SECRET}`);
+  const SHARED_ACCOUNT = guidanceBlock("## Connection instructions\n\n### GitHub\nUse the shared GitHub account.");
+  const DEDICATED_ACCOUNT = guidanceBlock("## Connection instructions\n\n### GitHub\nUse the dedicated GitHub account for this agent.");
+
+  it("a revoked or narrowed connection keeps the conversation, and the notice names only what is left", async () => {
+    const f = await guidanceFixture(FULL);
+    const next = await prepareRun(f, { standing: G1 }); // the Ledger connection is no longer available to this agent
+    expect(next.session.resetTaskSession, String(next.session.sessionResetReason)).toBe(false);
+    expect(next.session.connectionGuidanceReplayed).toBe(true);
+    const notice = connectionGuidanceUpdateNotice(G1)!;
+    expect(notice).toContain("Use the release checklist.");
+    expect(notice).not.toContain("PRIVATE-LEDGER");
+    expect(notice).toMatch(/withdrawn/i);
+  }, 90_000);
+
+  it("an account that replaced another keeps the conversation and the notice carries only the replacement", async () => {
+    const f = await guidanceFixture(SHARED_ACCOUNT);
+    const next = await prepareRun(f, { standing: DEDICATED_ACCOUNT });
+    expect(next.session.resetTaskSession, String(next.session.sessionResetReason)).toBe(false);
+    expect(next.session.connectionGuidanceReplayed).toBe(true);
+    const notice = connectionGuidanceUpdateNotice(DEDICATED_ACCOUNT)!;
+    expect(notice).toContain("dedicated GitHub account");
+    expect(notice).not.toContain("shared GitHub account");
+  }, 90_000);
+
+  it("a guidance difference never grants a tool: the gate refuses a changed tool set, a skill, a connection text or a prompt with the guidance authority", async () => {
+    const authority = { allowPiConnectionGuidanceChange: true } as Authority;
+    const toolSet = nativePair({ connection: FULL, skill: "v1", instructions: "one" }, { connection: G1, skill: "v1", instructions: "one" });
+    expect(resumes(toolSet, authority)).toBe("provider-thread-123"); // the guidance alone is carried
+    (toolSet.current.runtimeContext.mcp as { digest: string }).digest = "d".repeat(64);
+    toolSet.current.runtimeContext.aggregateDigest = canonicalNativeRuntimeContextDigest(toolSet.current.runtimeContext);
+    expect(resumes(toolSet, authority)).toBeNull();
+    const skills = nativePair({ connection: FULL, skill: "v1", instructions: "one" }, { connection: G1, skill: "v2", instructions: "one" });
+    expect(resumes(skills, authority)).toBeNull(); // a skill version needs its own authority
+    const instructions = nativePair({ connection: FULL, skill: "v1", instructions: "one" }, { connection: G1, skill: "v1", instructions: "two" });
+    expect(resumes(instructions, authority)).toBeNull(); // so does an instructions edit
+  });
+
+  it("the last guidance block disappearing is not carried: no notice is built, so no authorization, and the session starts fresh", async () => {
+    expect(connectionGuidanceUpdateNotice(null)).toBeNull();
+    expect(connectionGuidanceUpdateNotice({ text: "   " })).toBeNull();
+    const pair = nativePair({ connection: G1, skill: "v1", instructions: "one" }, { connection: G1, skill: "v1", instructions: "one" });
+    delete (pair.current.runtimeContext as { connectionInstructions?: unknown }).connectionInstructions;
+    pair.current.runtimeContext.aggregateDigest = canonicalNativeRuntimeContextDigest(pair.current.runtimeContext);
+    // The selection builds no authorization without a notice, so the gate is asked without it.
+    expect(resumes(pair, {})).toBeNull();
+  });
+
+  it("a row saved before the category existed, whose notice cannot be verified, resets rather than being carried", async () => {
+    const { f, legacy } = await legacyNoticeFixture().then(({ f, legacy }) => ({ f, legacy }));
+    expect(legacy.text).toContain("Unavailable connection instructions");
+    const [row] = await db.select().from(agentTaskSessions).where(eq(agentTaskSessions.agentId, f.agentId));
+    const params = row!.sessionParamsJson as Record<string, unknown>;
+    const stored = { ...(params.__paperclipConfigCategoryFingerprints as Record<string, string>) };
+    delete stored.connectionInstructions;
+    await db.update(agentTaskSessions).set({ sessionParamsJson: { ...params, __paperclipConfigCategoryFingerprints: stored } }).where(eq(agentTaskSessions.id, row!.id));
+    const stranger = [{ id: randomUUID(), name: "GitHub beta", reason: OMISSION_REASON }];
+    const next = await prepareRun(f, { standing: standingBlock, omissions: stranger });
+    expect(next.session.resetTaskSession).toBe(true);
+    expect(next.session.connectionNoticeReplayed).toEqual([]);
+    expect(next.session.connectionGuidanceReplayed).toBe(false);
+  }, 90_000);
+
+  it("the whole-session fingerprint is byte-identical to the previous release's, so a deploy or a rollback keeps every saved conversation", async () => {
+    // The values were computed with the build before this change, for the same inputs.
+    const input = { adapterType: "paperclip_runner",
+      effectiveAdapterConfig: { provider: "pi_rpc", model: "paperclip/gpt-6.1-sol", paperclipConnectionInstructions: { text: "## Connection instructions\n\nUse the release checklist.", digest: "d1" } } as Record<string, unknown>,
+      agentRuntimeConfig: {}, issueOverrides: null, workspaceConfig: {}, environment: null, environmentEnv: null, projectEnv: null, routineEnv: null, runtimeSkills: [] };
+    const without = { ...input, effectiveAdapterConfig: { provider: "pi_rpc", model: "paperclip/gpt-6.1-sol" } };
+    expect((await buildEffectiveRunSessionConfigMetadata(input)).fingerprint)
+      .toBe("v1:sha256:abf59c68b3ceb4a99fee4e310a65e866c65e35a86f54d522c91591c7f056bdc5");
+    expect((await buildEffectiveRunSessionConfigMetadata(without)).fingerprint)
+      .toBe("v1:sha256:5c00e1e33755a58bb2b98e7d53d8011ead232ef327093051f53c3126497b6a23");
+  });
+
+  it("principal isolation: a guidance change on one agent's session is not carried to another's", async () => {
+    const changed = await guidanceFixture();
+    const untouched = await guidanceFixture();
+    const a = await prepareRun(changed, { standing: G2 });
+    const b = await prepareRun(untouched, { standing: G1 });
+    expect(a.session.connectionGuidanceReplayed).toBe(true);
+    expect(b.session.connectionGuidanceReplayed).toBe(false);
+    expect(b.session.sessionConfigFreshness.keptChangedCategories).toEqual([]);
+  }, 120_000);
+
+  it("a Compact now turn leaves a guidance change owed: the next task turn is still told, and the one after is not", async () => {
+    const f = await guidanceFixture();
+    const compaction = await prepareRun(f, { standing: G2, context: { contextCompactionRequestId: randomUUID() } });
+    expect(compaction.session.resetTaskSession, String(compaction.session.sessionResetReason)).toBe(false);
+    expect(compaction.session.connectionGuidanceReplayed).toBe(true);
+    // The turn is to tell the conversation: a failed run keeps it owed (noticeCarried), and a compaction run owes it (noticeOwed).
+    expect(compaction.session.sessionConfigMetadata.noticeCarried).toEqual(["connectionInstructions"]);
+    expect(compaction.session.sessionConfigMetadata.noticeOwed).toEqual(["connectionInstructions"]);
+    const next = await prepareRun(f, { standing: G2 });
+    expect(next.session.resetTaskSession, String(next.session.sessionResetReason)).toBe(false);
+    expect(next.session.connectionGuidanceReplayed).toBe(true);
+    expect(next.session.sessionConfigMetadata.noticeOwed).toBeUndefined();
+    const after = await prepareRun(f, { standing: G2 });
+    expect(after.session.resetTaskSession).toBe(false);
+    expect(after.session.connectionGuidanceReplayed).toBe(false);
+  }, 90_000);
+
+  it("guidance G1 to G2, Compact now, and back to G1 before the next turn: the conversation is still told", async () => {
+    const f = await guidanceFixture();
+    const compaction = await prepareRun(f, { standing: G2, context: { contextCompactionRequestId: randomUUID() } });
+    expect(compaction.session.resetTaskSession, String(compaction.session.sessionResetReason)).toBe(false);
+    const back = await prepareRun(f, { standing: G1 });
+    expect(back.session.resetTaskSession, String(back.session.sessionResetReason)).toBe(false);
+    expect(back.session.connectionGuidanceReplayed).toBe(true);
+  }, 90_000);
+
+  it("a complete row saved before the guidance category carries an instructions edit through Compact now, and the next turn is told", async () => {
+    const f = await seed();
+    await prepareRun(f);
+    const saved = await prepareRun(f);
+    // The row as the previous release saved it: every category but the eleventh (the guidance had no hash of its own, it was inside the
+    // adapter config's).
+    const [row] = await db.select().from(agentTaskSessions).where(eq(agentTaskSessions.agentId, f.agentId));
+    const params = row!.sessionParamsJson as Record<string, unknown>;
+    const stored = { ...(params.__paperclipConfigCategoryFingerprints as Record<string, string>) };
+    delete stored.connectionInstructions;
+    const legacyAdapterConfig = saved.session.sessionConfigMetadata.legacyCategoryFingerprints?.adapterConfig;
+    if (legacyAdapterConfig) stored.adapterConfig = legacyAdapterConfig;
+    await db.update(agentTaskSessions).set({ sessionParamsJson: { ...params, __paperclipConfigCategoryFingerprints: stored } }).where(eq(agentTaskSessions.id, row!.id));
+    await editInstructions(f);
+    const compaction = await prepareRun(f, { context: { contextCompactionRequestId: randomUUID() } });
+    expect(compaction.session.resetTaskSession, String(compaction.session.sessionResetReason)).toBe(false);
+    expect(compaction.session.instructionsReplayed).toBe(true);
+    const next = await prepareRun(f);
+    expect(next.session.resetTaskSession, String(next.session.sessionResetReason)).toBe(false);
+    expect(next.session.instructionsReplayed).toBe(true);
+  }, 90_000);
+
+  it("a run that failed before its turn between the saved run and this one: the guidance debt it kept lets this run resume the saved thread and tell it; without the debt the gate refuses", async () => {
+    const thread = "provider-thread-123";
+    const guidanceEdit = nativePair({ connection: G1, skill: "v1", instructions: "one" }, { connection: G2, skill: "v1", instructions: "one" });
+    for (const [save, kept] of [["failed", true], ["failed-before-the-debt-was-kept", false]] as const) {
+      const f = await guidanceFixture();
+      const failed = await prepareRun(f, { standing: G2, save });
+      expect(failed.session.resetTaskSession, String(failed.session.sessionResetReason)).toBe(false);
+      expect(failed.session.connectionGuidanceReplayed).toBe(true);
+      const next = await prepareRun(f, { standing: G2 });
+      expect(next.session.resetTaskSession, String(next.session.sessionResetReason)).toBe(false);
+      expect(next.session.connectionGuidanceReplayed).toBe(kept);
+      const authority = { allowPiConnectionGuidanceChange: next.session.connectionGuidanceReplayed } as Authority;
+      expect(resumes(guidanceEdit, authority)).toBe(kept ? thread : null);
+    }
+  }, 120_000);
+
+  it("a release prompt change together with a guidance edit is refused where it was refused before, in the gate and the warm recovery", async () => {
+    const authority = { allowPiConnectionGuidanceChange: true } as Authority;
+    const withNewPrompt = (pair: ReturnType<typeof nativePair>) => {
+      const text = `${pair.current.runtimeContext.prompt.text}\nAn instruction this release added.`;
+      pair.current.runtimeContext.prompt = { revision: "paperclip-execution.v9", text, digest: createHash("sha256").update(text).digest("hex") };
+      pair.current.runtimeContext.aggregateDigest = canonicalNativeRuntimeContextDigest(pair.current.runtimeContext);
+      return pair;
+    };
+    const warm = matchesRemoteWarmExecution as unknown as (a: unknown, b: unknown, c?: unknown, d?: unknown, e?: unknown, f?: unknown) => boolean;
+    const savedOf = (pair: ReturnType<typeof nativePair>) =>
+      (pair.source.runnerProfileJson as { nativeExecutionInput: Parameters<typeof matchesRemoteWarmExecution>[0] }).nativeExecutionInput;
+    // Controls: a release prompt change alone, and a guidance edit alone, are each accepted as before.
+    const promptOnly = withNewPrompt(nativePair({ connection: G1, skill: "v1", instructions: "one" }, { connection: G1, skill: "v1", instructions: "one" }));
+    expect(resumes(promptOnly, {})).toBe("provider-thread-123");
+    const guidanceOnly = nativePair({ connection: G1, skill: "v1", instructions: "one" }, { connection: G2, skill: "v1", instructions: "one" });
+    expect(resumes(guidanceOnly, authority)).toBe("provider-thread-123");
+    // Both together: the prompt exception is strict and alone, so the substituted context must not satisfy it.
+    const both = withNewPrompt(nativePair({ connection: G1, skill: "v1", instructions: "one" }, { connection: G2, skill: "v1", instructions: "one" }));
+    expect(resumes(both, authority)).toBeNull();
+    expect(resumes(both, {})).toBeNull();
+    expect(warm(savedOf(both), both.current, undefined, undefined, undefined, true)).toBe(false);
+    expect(warm(savedOf(promptOnly), promptOnly.current, undefined, undefined, undefined, undefined)).toBe(true);
   });
 });
