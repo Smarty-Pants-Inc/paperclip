@@ -8,7 +8,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { eq } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import { afterAll, beforeAll, expect, vi } from "vitest";
 import { completionContracts, environmentLeases, environments, heartbeatRunEvents, heartbeatRuns, issues, nativeRunFinalizations,
   nativeRunnerCheckpoints } from "@paperclipai/db";
@@ -64,7 +64,8 @@ describeEmbeddedPostgres("idle warm owner whose ownership moved to a successor",
     options: { transientCloseFailures?: number } = {}) {
     const fixture = await environment.seedRun(label);
     const { companyId, agentId } = environment.current;
-    const [contract] = await fixture.db.select().from(completionContracts).where(eq(completionContracts.issueId, fixture.issueId));
+    const [contract] = await fixture.db.select().from(completionContracts).where(and(
+      eq(completionContracts.companyId, companyId), eq(completionContracts.issueId, fixture.issueId)));
     const execution: NativeExecutionInputV1 = {
       schema: "paperclip.native-execution-input.v1",
       binding: { companyId, agentId, issueId: fixture.issueId, runId: fixture.runId, executionWorkspaceId: randomUUID() },
@@ -125,7 +126,7 @@ describeEmbeddedPostgres("idle warm owner whose ownership moved to a successor",
     const providerLeaseId = randomUUID();
     await fixture.db.insert(environments).values({ id: environmentId, name: `Sandbox ${label}`, driver: "sandbox" });
     await fixture.db.update(heartbeatRuns).set({ runnerProfileJson: { ...fixture.preparedProfile, nativeExecutionInput: execution } })
-      .where(eq(heartbeatRuns.id, fixture.runId));
+      .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, fixture.runId)));
     const owner = await executePaperclipNativeSession({ db: fixture.db, execution, runnerInstanceId: fixture.native.runnerInstanceId,
       useRunnerd: true, runnerIngressAuthorized: true,
       runnerRemoteBinaryPath: defaultCapabilityRunnerdBinary(), runnerRemoteCodexPath: defaultCapabilityRunnerdBinary(),
@@ -148,9 +149,10 @@ describeEmbeddedPostgres("idle warm owner whose ownership moved to a successor",
     await fixture.db.insert(heartbeatRunEvents).values({ companyId, runId: fixture.runId, agentId, seq: 1_000_000, eventType: "turn.completed",
       sourceInstanceId: fixture.native.runnerInstanceId, sourceEventId: `owner-terminal-${fixture.runId}`, sourceSeq: 1_000_000 });
     const ownerFinishedAt = new Date(Date.now() + (successorKind === "owner_clock_ahead" ? 10 * 60_000 : -1_000));
-    await fixture.db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: ownerFinishedAt }).where(eq(heartbeatRuns.id, fixture.runId));
+    await fixture.db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: ownerFinishedAt })
+      .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, fixture.runId)));
     const [finalized] = await fixture.db.update(nativeRunFinalizations).set({ phase: "committed", leaseOwner: null, leaseExpiresAt: null })
-      .where(eq(nativeRunFinalizations.runId, fixture.runId)).returning();
+      .where(and(eq(nativeRunFinalizations.companyId, companyId), eq(nativeRunFinalizations.runId, fixture.runId))).returning();
     expect(finalized.resultId).not.toBeNull();
     const successorRunId = randomUUID(), successorRunner = randomUUID();
     if (successorKind !== "none") await insertSuccessor();
@@ -158,7 +160,8 @@ describeEmbeddedPostgres("idle warm owner whose ownership moved to a successor",
     await fixture.db.insert(heartbeatRuns).values({ id: successorRunId, companyId, agentId, status: "running", runtimeMode: "native",
       nativeIssueId: fixture.issueId, invocationSource: "automation", triggerDetail: "system", contextSnapshot: { issueId: fixture.issueId },
       runnerInstanceId: successorRunner, startedAt: new Date() });
-    await fixture.db.update(issues).set({ executionRunId: successorRunId }).where(eq(issues.id, fixture.issueId));
+    await fixture.db.update(issues).set({ executionRunId: successorRunId })
+      .where(and(eq(issues.companyId, companyId), eq(issues.id, fixture.issueId)));
     await fixture.db.insert(nativeRunFinalizations).values({ runId: successorRunId, companyId, issueId: fixture.issueId, phase: "observed",
       controllerBootId: randomUUID() });
     await fixture.db.insert(environmentLeases).values({ companyId, environmentId, issueId: fixture.issueId, heartbeatRunId: successorRunId,
@@ -183,7 +186,8 @@ describeEmbeddedPostgres("idle warm owner whose ownership moved to a successor",
       saveSuccessorCheckpoint: async () => {
         const bootId = randomUUID();
         await fixture.db.update(nativeRunFinalizations).set({ controllerBootId: bootId, leaseOwner: randomUUID(),
-          leaseExpiresAt: new Date(Date.now() + 10 * 60_000) }).where(eq(nativeRunFinalizations.runId, successorRunId));
+          leaseExpiresAt: new Date(Date.now() + 10 * 60_000) })
+          .where(and(eq(nativeRunFinalizations.companyId, companyId), eq(nativeRunFinalizations.runId, successorRunId)));
         const authority = new DurablePrpControlPlane({ stateDirectory: join(root, `successor-${successorRunId}`),
           identity: { runnerInstanceId: successorRunner, environmentLeaseId: providerLeaseId, runId: successorRunId,
             normalizedSessionId: sessionId, turnId: `turn-${successorRunId}`, itemId: `item-${successorRunId}` },
@@ -199,16 +203,20 @@ describeEmbeddedPostgres("idle warm owner whose ownership moved to a successor",
           recoveryEvidence: checkpoint.recoveryEvidence, records: Object.fromEntries(checkpoint.records) };
       },
       successorRunId,
-      successorLease: () => fixture.db.select().from(environmentLeases).where(eq(environmentLeases.heartbeatRunId, successorRunId)),
-      successorRun: () => fixture.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, successorRunId)),
-      ownerCheckpoints: () => fixture.db.select().from(nativeRunnerCheckpoints).where(eq(nativeRunnerCheckpoints.runId, fixture.runId)),
+      successorLease: () => fixture.db.select().from(environmentLeases).where(and(
+        eq(environmentLeases.companyId, companyId), eq(environmentLeases.heartbeatRunId, successorRunId))),
+      successorRun: () => fixture.db.select().from(heartbeatRuns).where(and(
+        eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, successorRunId))),
+      ownerCheckpoints: () => fixture.db.select().from(nativeRunnerCheckpoints).where(and(
+        eq(nativeRunnerCheckpoints.companyId, companyId), eq(nativeRunnerCheckpoints.runId, fixture.runId))),
       assertOwner: () => fixture.db.transaction(tx => assertNativeRunnerCheckpointOwner(tx, { companyId, issueId: fixture.issueId,
         runId: fixture.runId, authorityRunId: fixture.runId, bootId: finalized.controllerBootId!, generation: finalized.controllerGeneration,
         leaseOwner: "" }, false)),
       release: async () => {
         // An owner whose ownership moved is still registered here and still retried: let its last close settle.
         closeSettles = true;
-        await fixture.db.update(issues).set({ executionRunId: null, status: "done" }).where(eq(issues.id, fixture.issueId));
+        await fixture.db.update(issues).set({ executionRunId: null, status: "done" })
+          .where(and(eq(issues.companyId, companyId), eq(issues.id, fixture.issueId)));
         await closeWarmNativeSessionsForEnvironment({ environmentId, reason: "fixture cleanup" });
         await vi.waitFor(() => expect(readNativeSessionIdleWork()).toBe("none"), { timeout: 10_000, interval: 100 });
       },

@@ -1350,8 +1350,8 @@ type WarmNativeSession = {
   idleCloseRetries?: number;
   /** The rejection of this owner's last failed idle close. A retry that returns the same one re-attempted nothing. */
   lastIdleCloseRejection?: unknown;
-  /** While one append is pending, coalesce later failures into one request to check its receipt. */
-  closeFailureEvent?: { queued: boolean } | "written";
+  /** Only idle timer attempts share this receipt. A sweep records its own reason separately. */
+  idleCloseFailureEvent?: { queued: boolean } | "written";
   /** Set by a terminal destroy's failed close: its retries never stop an unsaved Runner. */
   forbidUnsettledStop?: boolean;
   /** Set by a terminal destroy's failed close: runs once after a later close of this owner succeeds (its save is confirmed). */
@@ -1516,14 +1516,13 @@ async function closeWarmNativeSession(entry: WarmNativeSession, reason: string, 
   finally { await stopping; }
 }
 
-/** Every failed close of a host-held warm session, from any caller, leaves one error event on
- * the owner run: the run's log is sealed by then, and a failed close means its last turn is not
- * saved yet. The payload carries an allowlisted code and the recovery stage, never the text. */
+/** Report a failed close on the owner run, whose log is already sealed. Idle retries share one
+ * warning, distinct from the sweep that may have armed them. Report only allowlisted fields. */
 async function recordWarmCloseFailure(entry: WarmNativeSession, error: unknown, reason: string, closeAttempt: number, idle: boolean): Promise<void> {
   const { sandboxLeaseDb: db, companyId, runId, agentId, ownerToken, inRunAttempt } = entry;
   if (!db) return;
-  if (idle && entry.closeFailureEvent) {
-    if (entry.closeFailureEvent !== "written") entry.closeFailureEvent.queued = true;
+  if (idle && entry.idleCloseFailureEvent) {
+    if (entry.idleCloseFailureEvent !== "written") entry.idleCloseFailureEvent.queued = true;
     return;
   }
   const event = {
@@ -1533,8 +1532,8 @@ async function recordWarmCloseFailure(entry: WarmNativeSession, error: unknown, 
       environmentId: entry.environmentId ?? null, providerLeaseId: entry.providerLeaseId ?? null },
   };
   const pending = { queued: false };
-  entry.closeFailureEvent = pending;
-  const current = () => entry.closeFailureEvent === pending && entry.ownerToken === ownerToken && entry.runId === runId;
+  if (idle) entry.idleCloseFailureEvent = pending;
+  const current = () => entry.idleCloseFailureEvent === pending && entry.ownerToken === ownerToken && entry.runId === runId;
   // A lost reply is not proof of rollback. Wait for the first append's run-row lock, then check its
   // receipt in a new statement before reserving a sequence. Never put a wait on the close itself.
   const appendUnlessRecorded = () => db.transaction(async tx => {
@@ -1555,14 +1554,14 @@ async function recordWarmCloseFailure(entry: WarmNativeSession, error: unknown, 
     };
     try {
       await (inRunAttempt ? inRunAttempt(append) : append());
-      if (current()) entry.closeFailureEvent = "written";
+      if (current()) entry.idleCloseFailureEvent = "written";
       return;
     } catch (failure) {
       if (failure instanceof RunEventOwnerLostError) break;
       checkReceipt = true;
     }
   } while (pending.queued && current());
-  if (current()) entry.closeFailureEvent = undefined;
+  if (current()) entry.idleCloseFailureEvent = undefined;
 }
 
 function warmSandboxRunner(target?: AdapterExecutionTarget | null): WarmNativeSession["sandboxRunner"] {

@@ -2,7 +2,7 @@ import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { chmod, cp, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { eq, sql } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { completionContracts, environmentLeases, environments, heartbeatRuns, issues } from "@paperclipai/db";
 import type { AdapterSandboxExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
 import { afterAll, expect, vi } from "vitest";
@@ -38,8 +38,9 @@ describeEmbeddedPostgres("a warm owner whose idle close failed", () => {
     vi.stubEnv("PAPERCLIP_RUNNER_STATE_DIR", join(runtimeRoot, "idle-close-state"));
     const fixture = await environment.seedRun(`IDLE-CLOSE-${randomUUID().slice(0, 6)}`);
     const { db, issueId } = fixture;
-    const [issue] = await db.select().from(issues).where(eq(issues.id, issueId));
-    const [contract] = await db.select().from(completionContracts).where(eq(completionContracts.issueId, issueId));
+    const [issue] = await db.select().from(issues).where(and(eq(issues.companyId, companyId), eq(issues.id, issueId)));
+    const [contract] = await db.select().from(completionContracts).where(and(
+      eq(completionContracts.companyId, companyId), eq(completionContracts.issueId, issueId)));
     const workspace = join(runtimeRoot, `idle-close-workspace-${fixture.runId}`);
     const codexHome = join(runtimeRoot, `idle-close-codex-home-${fixture.runId}`);
     await mkdir(workspace, { recursive: true });
@@ -66,7 +67,7 @@ describeEmbeddedPostgres("a warm owner whose idle close failed", () => {
           criterionId: criterion.id, status: "satisfied", evidenceRefs: [] })), remainingWork: [] },
       evidence: [], verification: [], artifacts: [], attentionRequests: [] }));
     await db.update(heartbeatRuns).set({ runnerProfileJson: { ...fixture.preparedProfile, nativeExecutionInput: execution } })
-      .where(eq(heartbeatRuns.id, fixture.runId));
+      .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, fixture.runId)));
     const root = scopedRunnerdStateRoot(execution);
     const journalDirectory = join(root, "control-plane");
     const retained = scenario === "retained runner";
@@ -137,7 +138,7 @@ describeEmbeddedPostgres("a warm owner whose idle close failed", () => {
         create sequence warm_close_event_attempts;
         create function intercept_warm_close_event() returns trigger language plpgsql as $$
         begin
-          if new.event_type = 'native.warm_session_close_failed' and new.run_id = '${fixture.runId}'
+          if new.event_type = 'native.warm_session_close_failed' and new.company_id = '${companyId}' and new.run_id = '${fixture.runId}'
               and nextval('warm_close_event_attempts') = 1 then
             perform pg_advisory_xact_lock(${lock});
             ${refuse ? "raise exception 'warm close event refused once';" : ""}
@@ -159,7 +160,8 @@ describeEmbeddedPostgres("a warm owner whose idle close failed", () => {
         const start = (await readFile(`/proc/${child.pid}/stat`, "utf8")).split(" ")[21];
         await writeFile(join(stateDirectory, "runner-process.identity"),
           [randomUUID(), child.pid, new Date().toISOString(), identity.runnerInstanceId, `linux:${boot}:${start}`, ""].join("\n"));
-        await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, fixture.runId));
+        await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() })
+          .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, fixture.runId)));
         expect(child.kill("SIGSTOP")).toBe(true);
         unresponsive = true;
       } else {

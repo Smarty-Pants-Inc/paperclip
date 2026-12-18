@@ -1,7 +1,7 @@
 // Fork-only test support: every stored record of one task, as a controller restart would read it back, and the
 // difference a failed warm close may leave in it. A close that fails records its failure on the owner run; nothing
 // else may change, and no stored record may be deleted.
-import { eq } from "drizzle-orm";
+import { and, eq, inArray } from "drizzle-orm";
 import { environmentLeases, heartbeatRunEvents, heartbeatRuns, issues, nativeRunFinalizations, nativeRunnerCheckpoints,
   nativeRunResults, type Db } from "@paperclipai/db";
 
@@ -11,14 +11,22 @@ const byKey = <T extends { id?: unknown; runId?: unknown; part?: unknown }>(rows
   [...rows].sort((a, b) => String(a.id ?? `${a.runId}:${a.part}`).localeCompare(String(b.id ?? `${b.runId}:${b.part}`)));
 
 export async function readStoredTaskRecords(db: Db, input: { companyId: string; issueId: string }) {
+  const { companyId, issueId } = input;
+  const runs = byKey(await db.select().from(heartbeatRuns).where(and(
+    eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.nativeIssueId, issueId))));
   return {
-    runs: byKey(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.nativeIssueId, input.issueId))),
-    finalizations: byKey(await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.issueId, input.issueId))),
-    results: byKey(await db.select().from(nativeRunResults).where(eq(nativeRunResults.issueId, input.issueId))),
-    checkpoints: byKey(await db.select().from(nativeRunnerCheckpoints).where(eq(nativeRunnerCheckpoints.issueId, input.issueId))),
-    events: byKey(await db.select().from(heartbeatRunEvents).where(eq(heartbeatRunEvents.companyId, input.companyId))),
-    leases: byKey(await db.select().from(environmentLeases).where(eq(environmentLeases.issueId, input.issueId))),
-    issue: await db.select().from(issues).where(eq(issues.id, input.issueId)),
+    runs,
+    finalizations: byKey(await db.select().from(nativeRunFinalizations).where(and(
+      eq(nativeRunFinalizations.companyId, companyId), eq(nativeRunFinalizations.issueId, issueId)))),
+    results: byKey(await db.select().from(nativeRunResults).where(and(
+      eq(nativeRunResults.companyId, companyId), eq(nativeRunResults.issueId, issueId)))),
+    checkpoints: byKey(await db.select().from(nativeRunnerCheckpoints).where(and(
+      eq(nativeRunnerCheckpoints.companyId, companyId), eq(nativeRunnerCheckpoints.issueId, issueId)))),
+    events: byKey(await db.select().from(heartbeatRunEvents).where(and(
+      eq(heartbeatRunEvents.companyId, companyId), inArray(heartbeatRunEvents.runId, runs.map(run => run.id))))),
+    leases: byKey(await db.select().from(environmentLeases).where(and(
+      eq(environmentLeases.companyId, companyId), eq(environmentLeases.issueId, issueId)))),
+    issue: await db.select().from(issues).where(and(eq(issues.companyId, companyId), eq(issues.id, issueId))),
   };
 }
 
