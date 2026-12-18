@@ -480,9 +480,11 @@ describe("the opening of a kept native session's next turn", () => {
       body } as never).returning();
     await db.update(documents).set({ latestRevisionId: revision!.id, latestBody: body } as never).where(eq(documents.id, documentId));
   }
-  /** Runs of a case task over one kept session, each prepared by task-context, then a monitor wake's native input. */
-  async function caseRunsThenMonitor(issue: Awaited<ReturnType<typeof task>>,
-    runs: Array<{ before?: () => Promise<void>; control?: boolean }>, beforeMonitor: () => Promise<void>) {
+  /** Runs of a task over one kept session, each prepared by task-context, then the next wake's native input (a monitor
+   * wake, or a person's comment). */
+  async function preparedRunsThen(issue: Awaited<ReturnType<typeof task>>,
+    runs: Array<{ before?: () => Promise<void>; control?: boolean }>, beforeMonitor: () => Promise<void>,
+    next: { comment?: string } = {}) {
     const sessionId = randomUUID(), providerSessionId = randomUUID();
     const prepare = async (turnRunId: string, context: Record<string, unknown>) => {
       const [row] = await db.select().from(issues).where(eq(issues.id, issue.id));
@@ -528,16 +530,28 @@ describe("the opening of a kept native session's next turn", () => {
     }
     await beforeMonitor();
     const runId = randomUUID();
-    const prepared = await prepare(runId, { issueId: issue.id, wakeReason: "issue_monitor_due", source: "issue.monitor" });
+    const [comment] = next.comment ? await db.insert(issueComments).values({ companyId, issueId: issue.id, authorType: "user",
+      authorUserId: owner, body: next.comment }).returning() : [];
+    const prepared = await prepare(runId, comment
+      ? { issueId: issue.id, wakeReason: "issue_commented", wakeCommentIds: [comment.id] }
+      : { issueId: issue.id, wakeReason: "issue_monitor_due", source: "issue.monitor" });
     const previousRun = await findNativeSessionResumeRun(db, { companyId, agentId, issueId: issue.id, normalizedSessionId: sessionId,
       currentRunId: runId, beforeCreatedAt: new Date() });
+    const messages = comment ? [{ id: comment.id, body: comment.body, authorType: "user", authorId: owner, createdByRunId: null,
+      createdAt: comment.createdAt.toISOString(), updatedAt: comment.updatedAt.toISOString(), deleted: false }] : [];
     const wake = await buildPaperclipWakePayload({ db, companyId, agentId, runId, contextSnapshot: { ...prepared,
-      executionContinuation: { version: 1, objective: "Keep the bridge running.", messages: [],
-        resumeDelta: { baseRunId: previousRun!.id, messages: [] } } } });
+      executionContinuation: { version: 1, objective: "Keep the bridge running.", messages,
+        resumeDelta: { baseRunId: previousRun!.id, messages } } } });
     const previousTurn = previousNativeTurn(previousRun!, { issueId: issue.id, currentExternalChat: false,
       assignmentDigest: await digestOf(runId, prepared), previousSubmitted: await nativeRunSubmittedTurn(db, previousRun!) });
+    return { input: inputFor(runId, prepared, { resumedSession: true, previousTurn, wakePayload: wake }), prepared,
+      wake: wake as Record<string, unknown> };
+  }
+  async function caseRunsThenMonitor(issue: Awaited<ReturnType<typeof task>>,
+    runs: Array<{ before?: () => Promise<void>; control?: boolean }>, beforeMonitor: () => Promise<void>) {
+    const { input, prepared } = await preparedRunsThen(issue, runs, beforeMonitor);
     expect(prepared.paperclipCase, "the case task-context projects").toMatchObject({ phase: expect.any(String) });
-    return inputFor(runId, prepared, { resumedSession: true, previousTurn, wakePayload: wake });
+    return input;
   }
 
   it.each([false, true])("keeps the full framing for a case run's monitor wake after its plan changed (Compact now between: %s)", async (control) => {
@@ -675,5 +689,34 @@ describe("the opening of a kept native session's next turn", () => {
     expect(deltas[1]).toContain(edited);
     expect(deltas[1]).not.toContain(untouched);
     expect(deltas[1]).toContain(postedIds[2]![0]);
+  }, 60_000);
+
+  // A task with a Plan or other documents: a person's comment wake carries a plan or document review context. With no
+  // open thread, no annotation change and no plan interaction it names only the documents, which the kept session
+  // already holds: the next turn is compact. Any change to a document (a new revision) takes the full framing.
+  async function documentedTask() {
+    const issue = await task();
+    const [plan] = await db.insert(documents).values({ companyId, title: "Plan", format: "markdown", latestBody: "" } as never).returning();
+    await db.insert(issueDocuments).values({ companyId, issueId: issue.id, documentId: plan!.id, key: "plan" } as never);
+    await writePlan(plan!.id, "Plan\n\nAcceptance criteria: publish the report on Friday");
+    const [notes] = await db.insert(documents).values({ companyId, title: "Bridge notes", format: "markdown", latestBody: "" } as never).returning();
+    await db.insert(issueDocuments).values({ companyId, issueId: issue.id, documentId: notes!.id, key: "notes" } as never);
+    await writePlan(notes!.id, "Bridge notes: the east span is closed.");
+    return { issue, planId: plan!.id, notesId: notes!.id };
+  }
+  it("opens a short comment's wake compact on a task with a Plan and another document and no open thread", async () => {
+    const { issue } = await documentedTask();
+    const { input, wake } = await preparedRunsThen(issue, [{}], async () => {}, { comment: "Short follow-up on the bridge." });
+    expect(wake.planReviewContext, "the comment wake carries the plan context").toBeTruthy();
+    // (A document without an open thread adds no document review context.)
+    expect(input.continuationPrompt, "the compact continuation").toEqual(expect.any(String));
+    expect(input.continuationPrompt).toContain("Short follow-up on the bridge.");
+  }, 60_000);
+
+  it("keeps the full framing for a comment's wake after a person edited a document between the turns", async () => {
+    const { issue, notesId } = await documentedTask();
+    const { input } = await preparedRunsThen(issue, [{}], () => writePlan(notesId, "Bridge notes: the east span is open again."),
+      { comment: "Short follow-up on the bridge." });
+    expect(input.continuationPrompt ?? null, "the full framing").toBeNull();
   }, 60_000);
 });
