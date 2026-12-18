@@ -16,10 +16,14 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { agentWakeupRequests, agents, authUsers, companies, companyMemberships, createDb, heartbeatRuns, issues, projects, toolApplications, toolConnectionInstalls,
+import { agentWakeupRequests, agents, authUsers, companies, companyMemberships, createDb, heartbeatRuns, issues, principalPermissionGrants, projects, toolApplications, toolConnectionInstalls,
   toolConnections, toolMcpGateways, toolMcpGatewayTokens, toolPolicies, toolProfileBindings, toolProfileEntries, toolProfiles } from "@paperclipai/db";
 import { LOW_TRUST_REVIEW_PRESET } from "@paperclipai/shared";
 import { secretService } from "../services/secrets.js";
+import { accessService } from "../services/access.js";
+import { connectionManagementService } from "../services/connection-management.js";
+import { initializeRunIdentity } from "../services/run-identity.js";
+import { toolAccessPolicyService } from "../services/tool-access-policy.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import { companySkillService } from "../services/company-skills.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
@@ -163,6 +167,42 @@ describePostgres("a run keeps its admitted project through heartbeat preparation
     // The tool gateway decides on the persisted snapshot: the admitted project's block still holds.
     expect(decision).toMatchObject({ status: 403, reasonCode: "deny_policy_block" });
   }, 60_000);
+
+  it.each(["project", "none"])("keeps connection test and message authorization on the admitted scope: %s", async from => {
+    const f = await seed();
+    const { companyId, agentId, issueId, userId } = f;
+    const admittedProjectId = from === "project" ? f.p1 : null;
+    const access = accessService(db);
+    await access.ensureMembership(companyId, "user", userId, "operator", "active");
+    await access.ensureMembership(companyId, "agent", agentId, "member", "active");
+    await db.insert(principalPermissionGrants).values([
+      { companyId, principalType: "agent", principalId: agentId, permissionKey: "tools:use" },
+      { companyId, principalType: "user", principalId: userId, permissionKey: "tools:use" },
+    ]);
+    await db.update(issues).set({ projectId: admittedProjectId }).where(eq(issues.id, issueId));
+    const [run] = await db.insert(heartbeatRuns).values({ companyId, agentId, issueId, status: "running", responsibleUserId: userId,
+      contextSnapshot: { issueId, admittedProjectId, projectId: admittedProjectId } }).returning();
+    await initializeRunIdentity(db, { companyId, runId: run!.id, issueId, responsibleUserId: userId, cause: "company_default" });
+    const { connection, catalogEntry } = await createRemoteMcpToolFixture(db, companyId);
+    const connectionId = connection.id;
+    await db.insert(toolPolicies).values({ companyId, name: "Review the test call", policyType: "require_approval", selectors: { connectionId } });
+    const managementContext = await connectionManagementService(db).authorize({ type: "agent", companyId, agentId,
+      runId: run!.id, onBehalfOfUserId: userId }, "connections:test", { type: "connection_management", companyId,
+      operation: "test", purpose: "tool", connectionId });
+    await f.moveTask();
+    await managementContext.reauthorize();
+    const gateway = createTestToolGatewayService(db, { remoteHttpRequest: async () => { throw new Error("No external dispatch"); } });
+    const testCall = () => gateway.executeTestCall({ companyId, agentId, userId, managementContext, connectionId,
+      toolName: catalogEntry.toolName!, parameters: {} });
+    const message = () => toolAccessPolicyService(db).decide({ companyId, actor: { actorType: "agent", actorId: agentId, agentId },
+      runContext: { ...managementContext.workContext, heartbeatRunId: run!.id, originatingAgentId: agentId },
+      request: { connectionId, toolName: "slack.send_message", upstreamToolName: "chat.postMessage", arguments: {} } });
+    expect.soft((await message()).decision).toBe("require_approval");
+    expect.soft((await testCall()).decision).toBe("ask_first");
+    expect.soft(managementContext.workContext.projectId).toBe(admittedProjectId);
+    await db.insert(toolPolicies).values({ companyId, name: "Block in destination", policyType: "block", selectors: { connectionId, projectId: f.p2 } });
+    expect((await message()).reasonCode).toBe("deny_policy_block");
+  });
 
   it("ends a held native turn on rotation of its admitted project's binding after a move", async () => {
     const f = await seed(), other = await seed();
