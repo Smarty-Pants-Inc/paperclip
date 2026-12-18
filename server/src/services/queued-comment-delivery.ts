@@ -1,5 +1,6 @@
 import { and, desc, eq, inArray, isNotNull, isNull, or, sql, type SQL, type SQLWrapper } from "drizzle-orm";
-import { activityLog, agentWakeupRequests, heartbeatRunEvents, heartbeatRuns, issueComments, type Db } from "@paperclipai/db";
+import { activityLog, agentWakeupRequests, chatCompletionDeliveries, heartbeatRunEvents, heartbeatRuns, issueComments, issues,
+  type Db } from "@paperclipai/db";
 import { ANTIGRAVITY_SWARM_REQUESTED_ACTION } from "./antigravity-swarm-refusal.js";
 import { appendHeartbeatRunEvent } from "./heartbeat-run-events.js";
 import { agentDirectoryPreparationWaitPredicate } from "./pre-dispatch-execution-evidence.js";
@@ -179,7 +180,7 @@ export async function steeredInputDeliveryRecords(tx: Pick<Db, "select">, input:
     )).where(and(
       eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.agentId, input.agentId),
       sql`((${heartbeatRuns.nativeIssueId} = ${input.issueId}) or ${heartbeatRuns.contextSnapshot}->>'issueId' = ${input.issueId})`,
-      eq(heartbeatRuns.status, "succeeded"),
+      eq(heartbeatRuns.status, "succeeded"), deliversSteeredInputSql(sql`${heartbeatRuns.contextSnapshot}`),
       sql`${heartbeatRuns.finishedAt} >= date_trunc('milliseconds', ${issueComments.updatedAt})`,
       input.conversationSessionGeneration != null
         ? sql`${heartbeatRuns.contextSnapshot}->'conversationSessionGeneration' = to_jsonb(${input.conversationSessionGeneration}::integer)` : undefined,
@@ -190,12 +191,19 @@ export async function steeredInputDeliveryRecords(tx: Pick<Db, "select">, input:
     )).orderBy(issueComments.id, heartbeatRunEvents.createdAt, heartbeatRuns.id);
 }
 
+/** A chat report run (chat_task_completed) publishes one final reply, for its opening, and none per message steered
+ * into it (native-steered-chat-replies.ts): a message steered into one is not delivered by its success. Automatic and
+ * manual steering hold every message from a report run (queued-comment-board-postgres.ts waitsForCarriedOpening). */
+function deliversSteeredInputSql(contextSnapshot: SQL) {
+  return sql`(${contextSnapshot}->>'wakeReason' is distinct from 'chat_task_completed')`;
+}
+
 function steeredInputDeliveredSql(companyId: string, issueId: string, agentId: string) {
   return sql`exists (select 1 from ${heartbeatRuns} steered_run
     join ${heartbeatRunEvents} entered on entered.company_id = steered_run.company_id and entered.run_id = steered_run.id
     where steered_run.company_id = ${companyId} and steered_run.agent_id = ${agentId}
       and (steered_run.native_issue_id = ${issueId} or steered_run.context_snapshot->>'issueId' = ${issueId})
-      and steered_run.status = 'succeeded'
+      and steered_run.status = 'succeeded' and ${deliversSteeredInputSql(sql`steered_run.context_snapshot`)}
       and steered_run.finished_at >= date_trunc('milliseconds', ${issueComments.updatedAt})
       and entered.event_type = 'item.started' and entered.source_event_id is not null
       and entered.payload->'prpEvent'->'payload'->>'kind' = 'userMessage'
@@ -391,21 +399,42 @@ export function taskHistoryHandlingGuidance(commentIds: readonly string[]) {
  * A chat's report run (chat_task_completed) can take the person's waiting
  * message into its first turn (first-turn-queued-input.ts). Unlike a task
  * run's, its turn delivers that message only while the run lives or once the
- * run saved a reply after taking it: a report run that fails, or ends with
- * its reply refused (a superseded report saves none), leaves the message
- * undelivered, so the release drain gives its waiting wake a run of its own
- * instead of cancelling it. The wake is consumed by that run, so the message
- * is released once. Every other run keeps the receipt's meaning.
+ * run's final reply was saved: the reply its completion delivery recorded
+ * (chat-completion-delivery.ts acknowledgeChatCompletionReply), posted by the
+ * run in the same chat and session after it took the message. That reply
+ * answers the run's opening, and nothing is steered into a report run that
+ * took a message (queued-comment-board-postgres.ts waitsForCarriedOpening).
+ * A progress note (report_progress) and a failed run's result summary are
+ * never an answer (conversation-owed-input.ts). A report run that fails, or
+ * ends with its final reply refused (a superseded report saves none), leaves
+ * the message undelivered, so the release drain gives its waiting wake a run
+ * of its own instead of cancelling it. The wake is consumed by that run, so
+ * the message is released once. Every other run keeps the receipt's meaning.
  */
-function firstTurnJoinAnsweredSql(run: { id: SQL; companyId: SQL; agentId: SQL; contextSnapshot: SQL; finishedAt: SQL }) {
+function firstTurnJoinAnsweredSql(run: { id: SQL; companyId: SQL; agentId: SQL; contextSnapshot: SQL; finishedAt: SQL;
+  resultJson: SQL; status: SQL; nativeIssueId: SQL }) {
   return sql`(${run.contextSnapshot}->>'wakeReason' is distinct from 'chat_task_completed'
     or ${run.finishedAt} is null
-    or exists (select 1 from ${issueComments} report_reply
-      where report_reply.company_id = ${run.companyId} and report_reply.created_by_run_id = ${run.id}
-        and report_reply.author_agent_id = ${run.agentId} and report_reply.deleted_at is null
+    or exists (select 1 from ${chatCompletionDeliveries} answered
+      join ${issueComments} report_reply on report_reply.company_id = answered.company_id
+        and report_reply.id = answered.response_comment_id
+      join ${issues} chat on chat.company_id = report_reply.company_id and chat.id = report_reply.issue_id
+      where answered.company_id = ${run.companyId} and answered.target_run_id = ${run.id} and answered.status = 'delivered'
+        and report_reply.created_by_run_id = ${run.id} and report_reply.author_agent_id = ${run.agentId}
+        and report_reply.deleted_at is null
+        and report_reply.issue_id::text = coalesce(${run.nativeIssueId}::text, ${run.contextSnapshot}->>'issueId')
+        and chat.conversation_session_generation::text
+          = coalesce(${run.contextSnapshot}->>'conversationSessionGeneration', chat.conversation_session_generation::text)
         and report_reply.created_at >= (${run.contextSnapshot}->'firstTurnQueuedInput'->>'claimedAt')::timestamptz
         and btrim(report_reply.body) <> ''
-        and report_reply.body <> 'Run completed. Agent did not post a summary comment this run (transcript withheld — see run log).'))`;
+        and report_reply.body <> 'Run completed. Agent did not post a summary comment this run (transcript withheld — see run log).'
+        and not coalesce(${run.status} = 'failed'
+          and ${run.resultJson}#>>'{presentationDecision,chosenSource}' = 'semantic_result_summary'
+          and ${run.resultJson}#>>'{presentationDecision,commentId}' = report_reply.id::text, false)
+        and not exists (select 1 from jsonb_each(case when jsonb_typeof(${run.resultJson}->'semanticToolReceipts') = 'object'
+            then ${run.resultJson}->'semanticToolReceipts' else '{}'::jsonb end) progress
+          where progress.value->>'operationId' = 'report_progress'
+            and progress.value#>>'{result,commentId}' = report_reply.id::text)))`;
 }
 
 /**
@@ -425,7 +454,8 @@ function firstTurnDeliveredSql(companyId: string, issueId: string, agentId: stri
             and accepted.event_type in ('turn.accepted', 'turn.started'))
         and ${firstTurnJoinAnsweredSql({ id: sql`first_turn_run.id`, companyId: sql`first_turn_run.company_id`,
           agentId: sql`first_turn_run.agent_id`, contextSnapshot: sql`first_turn_run.context_snapshot`,
-          finishedAt: sql`first_turn_run.finished_at` })})`;
+          finishedAt: sql`first_turn_run.finished_at`, resultJson: sql`first_turn_run.result_json`,
+          status: sql`first_turn_run.status`, nativeIssueId: sql`first_turn_run.native_issue_id` })})`;
 }
 
 /**
@@ -436,7 +466,8 @@ function firstTurnDeliveredSql(companyId: string, issueId: string, agentId: stri
  * evidence as `firstTurnDeliveredSql`.
  */
 export function acceptedFirstTurnCommentIdsSql(run: { id: typeof heartbeatRuns.id; companyId: typeof heartbeatRuns.companyId;
-  agentId: typeof heartbeatRuns.agentId; contextSnapshot: typeof heartbeatRuns.contextSnapshot; finishedAt: typeof heartbeatRuns.finishedAt }) {
+  agentId: typeof heartbeatRuns.agentId; contextSnapshot: typeof heartbeatRuns.contextSnapshot; finishedAt: typeof heartbeatRuns.finishedAt;
+  resultJson: typeof heartbeatRuns.resultJson; status: typeof heartbeatRuns.status; nativeIssueId: typeof heartbeatRuns.nativeIssueId }) {
   return sql<string[] | null>`case
     when ${run.contextSnapshot} #>> '{firstTurnQueuedInput,schema}' = 'paperclip.first-turn-queued-input.v1'
       and ${run.contextSnapshot} #>> '{firstTurnQueuedInput,runId}' = ${run.id}::text
@@ -446,7 +477,8 @@ export function acceptedFirstTurnCommentIdsSql(run: { id: typeof heartbeatRuns.i
         where accepted.company_id = ${run.companyId} and accepted.run_id = ${run.id}
           and accepted.event_type in ('turn.accepted', 'turn.started'))
       and ${firstTurnJoinAnsweredSql({ id: sql`${run.id}`, companyId: sql`${run.companyId}`, agentId: sql`${run.agentId}`,
-        contextSnapshot: sql`${run.contextSnapshot}`, finishedAt: sql`${run.finishedAt}` })}
+        contextSnapshot: sql`${run.contextSnapshot}`, finishedAt: sql`${run.finishedAt}`, resultJson: sql`${run.resultJson}`,
+        status: sql`${run.status}`, nativeIssueId: sql`${run.nativeIssueId}` })}
     then (select jsonb_agg(sealed_comment.id::text order by sealed.position)
       from (select case when raw.id ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
           then raw.id::uuid end as id, raw.position

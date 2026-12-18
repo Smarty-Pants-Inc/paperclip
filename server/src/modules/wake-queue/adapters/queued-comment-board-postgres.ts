@@ -349,10 +349,14 @@ function pauseSaved(wake: typeof agentWakeupRequests.$inferSelect) {
 
 /** The reply publisher cannot attribute an opening final to several questions once a steer joins the turn: an
  * opening with more than one input (a batch, or a carried question plus a message) is held, so the release drain
- * takes the next message. A one-input opening is steered into. */
+ * takes the next message. A one-input opening is steered into. A chat report run (chat_task_completed) is never
+ * steered into: its one final reply answers its opening (the report, and a message it took into its first turn),
+ * and a report run publishes no reply per steered message (native-steered-chat-replies.ts), so a reply could not
+ * say which message it answers (queued-comment-delivery.ts firstTurnJoinAnsweredSql, deliversSteeredInputSql). */
 function waitsForCarriedOpening(run: Pick<IssueQueueRun, "id" | "contextSnapshot">, wake: Pick<IssueQueueWake, "payload">) {
   // Parked input has no independent turn. Interaction responses have their own delivery contract.
   if (wake.payload?.preDispatchInputOnly === true || isInteractionWake(wake)) return false;
+  if (parseObject(run.contextSnapshot).wakeReason === "chat_task_completed") return true;
   const opening = new Set([...queuedCommentIdsFromRunContext(run.contextSnapshot),
     ...(readFirstTurnQueuedInputReceipt({ id: run.id, contextSnapshot: run.contextSnapshot })?.commentIds ?? [])]);
   return opening.size > 1;
