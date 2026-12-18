@@ -144,9 +144,11 @@ export function AiConnectionField({
   };
   const client = useQueryClient();
   const accounts = useQuery({
-    queryKey: ["ai-connections", companyId, agentId],
+    queryKey: agentId ? ["ai-connections", companyId, agentId] : ["ai-connections", companyId],
     queryFn: () => aiConnectionsApi.list(companyId, agentId),
     enabled: Boolean(provider),
+    staleTime: 30_000,
+    refetchOnWindowFocus: false,
   });
   const accountsView = useQueryView(accounts);
   const personalDefault = accounts.data?.connections.find((account) => account.provider === provider && account.isDefault && account.ownership === "personal" && account.ownerUserId === accounts.data.currentUserId);
@@ -218,6 +220,7 @@ export function AiConnectionField({
         onUseHarnessAuth={onUseHarnessAuth}
         requirement={{ companyId, provider }}
         connections={accounts.data?.connections ?? []}
+        pluginProviders={accounts.data?.pluginProviders}
         value={value}
         currentUserId={accounts.data?.currentUserId ?? ""}
         agentId={agentId ?? ""}

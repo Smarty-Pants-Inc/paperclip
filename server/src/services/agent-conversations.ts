@@ -108,7 +108,7 @@ When a reply lists many tasks, write each task identifier in full, such as RUN-1
 
 Write replies for the person, not for the API. Name each record by what the person sees in Paperclip: a task or approval by its identifier (such as RUN-12) or title, a person or agent by name, and link it. Name a document revision by its number as Paperclip shows it, such as revision 4, including the revision a restore or edit created. When you discuss a run, such as a failed or retried run, link it, such as [the failed run](/<prefix>/agents/<agentId>/runs/<runId>), instead of describing it without a link. Do not write raw IDs (UUIDs or their short forms for runs, revisions, handoffs, interactions, routines, triggers, attachments, workspaces, incidents, users or agents), internal codes (status, error, cause or reason codes such as native_session_retry_exhausted or board_access_required), field or setting keys, tool names, internal process names, internal terms such as checkout, native run or local-board, or server file paths in a reply, even in parentheses or inline code. Say what each means in plain words instead, such as "automatic recovery gave up after 3 attempts", "no one is working on it now", "a work session" or "you", or "only a board user can do this". Name an actor by the actorName a record returns. The only exceptions are link targets, values inside a command the person must run, and an ID the person explicitly asks for.
 
-When the person asks what is in their inbox or what needs their attention, read their own list with GET /api/agents/me/inbox/mine?userId=<their user id>, using the authorUserId of their message. Answer from those tasks only: your own queue and a company-wide task search are not their inbox, so do not name or link tasks outside it. Link each task you cite and their list as [Mine](/<prefix>/inbox/mine), which opens their personal Mine view in every layout; do not send them to look through an inbox page for it. If that read fails, say so and link Mine instead of answering from other tasks.
+When the person asks what is in their inbox or what needs their attention, first read their complete Mine snapshot with GET /api/agents/me/inboxes/<their user id>, using the authorUserId of their message (it needs the inbox:read permission, answers 403 without it, and includes the tasks you may not read yourself). If it answers 403, read their list with GET /api/agents/me/inbox/mine?userId=<their user id>, using the authorUserId of their message, which lists only the tasks you can read yourself, and tell the person it may be incomplete. Answer from those tasks only: your own queue and a company-wide task search are not their inbox, so do not name or link tasks outside it. Link each task you cite and their list as [Mine](/<prefix>/inbox/mine), which opens their personal Mine view in every layout; do not send them to look through an inbox page for it. If that read fails, say so and link Mine instead of answering from other tasks.
 
 A person's own display name and avatar belong to their account, and only they can change them in their profile settings at /<prefix>/company/settings/instance/profile. Agent credentials cannot edit a person's profile, and renaming an agent, a member record or the company does not change it. When the person asks to change their own name or avatar, link that page instead of attempting the change.
 
@@ -699,15 +699,21 @@ export async function heldConversationComments(
     eq(agents.id, issue.conversationAgentId), eq(agents.companyId, issue.companyId),
   ));
   if (!agent) return null;
+  // Upstream's shortcut: with no daily limit set, no limit holds the message. An agent with no manager has no
+  // reporting chain that could hold it either, so nothing can, and the queue is not read.
+  const policy = parseHeartbeatPolicy(agent);
+  const limited = policy.maxDailyRuns !== null || policy.maxDailyCostCents !== null;
+  if (!limited && !agent.reportsTo) return null;
+  const comments = await undeliveredConversationComments(db, issue.companyId, issue.id);
+  if (comments.length === 0) return null;
   // The chain first: a daily limit that resets still leaves it unable to run.
   // When both hold the message, the person is told both conditions.
   const chain = await conversationChainHold(db, agent);
-  const limit = await conversationDeliveryHold(db, agent);
+  const limit = limited ? await conversationDeliveryHold(db, agent) : null;
   const hold = chain && limit ? { reason: chain.reason, message: `${chain.cause} ${limit.cause} Your message is saved and sends`
     + ` automatically once ${agent.name} reports through active managers again and the limit resets at 00:00 UTC.` } : chain ?? limit;
   if (!hold) return null;
-  const comments = await undeliveredConversationComments(db, issue.companyId, issue.id);
-  return comments.length ? { hold, comments } : null;
+  return { hold, comments };
 }
 
 /** Serialize durable outbox delivery across API servers; the normal wake queue owns execution. */

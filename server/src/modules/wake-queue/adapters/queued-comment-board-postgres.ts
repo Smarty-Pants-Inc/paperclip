@@ -523,20 +523,34 @@ export async function closeConversationResetHold(executor: Db, scope: { companyI
   }
   return false;
 }
+type ActiveIssueRunSnapshot = Pick<
+  IssueQueueRun,
+  "id" | "status" | "runtimeMode" | "runtimeModeResolvedAt" | "runnerProfileJson" | "contextSnapshot"
+> & Partial<Pick<IssueQueueRun, "resultJson">>;
 
 export async function readBoardQueuedComments(input: {
   executor: IssueQueueDb;
   issue: ChatDispatchIssue;
-  activeRun: (Pick<IssueQueueRun, "id" | "status" | "runtimeMode" | "runtimeModeResolvedAt" | "runnerProfileJson" | "contextSnapshot">
-    & Partial<Pick<IssueQueueRun, "resultJson">>) | null;
+  activeRun?: ActiveIssueRunSnapshot | null;
+  resolveActiveRun?: () => Promise<ActiveIssueRunSnapshot | null>;
   actor: QueuedCommentActor;
   queueState?: IssueQueueState | null;
   steeringDisposition?: IssueQueuedCommentQueue["steeringDisposition"];
 }): Promise<IssueQueuedCommentQueue> {
-  const queueState =
+  // The active run, read at most once: given, or resolved lazily (upstream) when a queue needs it.
+  let lazyActiveRun: Promise<ActiveIssueRunSnapshot | null> | undefined;
+  const readActiveRun = () => input.activeRun !== undefined ? Promise.resolve(input.activeRun)
+    : (lazyActiveRun ??= input.resolveActiveRun ? input.resolveActiveRun() : Promise.resolve(null));
+  let queueState =
     input.queueState === undefined
       ? await findQueuedCommentWake(input.executor, input.issue, firstTurnClaimedCommentIds(input.activeRun))
       : input.queueState;
+  // Ours: the wake search skips the messages the active run's first turn already took. Read lazily, that run is
+  // known only once a wake is found (no wake without those claims means none with them); search again with them.
+  if (input.queueState === undefined && input.activeRun === undefined && input.resolveActiveRun && queueState) {
+    const claimed = firstTurnClaimedCommentIds(await readActiveRun());
+    if (claimed.size > 0) queueState = await findQueuedCommentWake(input.executor, input.issue, claimed);
+  }
   const wake = queueState?.wake ?? null;
   // Read an interaction receipt once per snapshot.
   const response = wake && queuedInteractionId(wake.payload)
@@ -544,31 +558,54 @@ export async function readBoardQueuedComments(input: {
       ? queueState.response
       : await readQueuedInteractionResponse(input.executor as Db, input.issue.companyId, input.issue.id, wake.payload)
     : null;
+  // Only deferred queues ever inspect the active run; resolve it lazily and in
+  // parallel with loading queued comments so empty/queued reads skip it completely.
+  const activeRunPromise =
+    queueState?.state === "deferred"
+      ? readActiveRun()
+      : Promise.resolve(input.activeRun ?? null);
+  const [activeRun, rawComments] = await Promise.all([
+    activeRunPromise,
+    queueCommentsForWake(input.executor, input.issue.id, wake, response),
+  ]);
   // Messages the active run took into its first turn are no longer queued.
-  const claimedByFirstTurn = queueState?.state === "deferred" ? firstTurnClaimedCommentIds(input.activeRun) : new Set<string>();
+  const claimedByFirstTurn = queueState?.state === "deferred" ? firstTurnClaimedCommentIds(activeRun) : new Set<string>();
   const candidateGroup = input.queueState === undefined && queueState?.state === "deferred"
     ? await readChatDispatchGroup(input.executor, input.issue) : null;
   const group = candidateGroup?.queueId === wake?.id ? candidateGroup : null;
   const comments: IssueComment[] = group ? group.members.map(({ comment }) => ({ ...comment, authorType: "user" }))
-    : (await queueCommentsForWake(input.executor, input.issue.id, wake, response))
-      .filter((comment) => !claimedByFirstTurn.has(comment.id));
-  const assignedAgent = input.issue.assigneeAgentId
-    ? await input.executor
-        .select({ adapterType: agents.adapterType })
-        .from(agents)
-        .where(
-          and(
-            eq(agents.id, input.issue.assigneeAgentId),
-            eq(agents.companyId, input.issue.companyId),
-          ),
-        )
-        .limit(1)
-        .then((rows) => rows[0] ?? null)
-    : null;
+    : rawComments.filter((comment) => !claimedByFirstTurn.has(comment.id));
+  const hasPersistedRuntimeMode =
+    queueState?.state === "queued"
+      ? queueState.queueRun?.runtimeMode != null
+      : queueState?.state === "deferred"
+        ? activeRun?.runtimeMode != null
+        : false;
+  // Skip the agents lookup when there is no live queue, the thread is a
+  // conversation (steering is always unsupported), or the run already carries
+  // a persisted runtimeMode that determines the protocol without an agent read.
+  const assignedAgent =
+    input.issue.assigneeAgentId &&
+    queueState !== null &&
+    comments.length > 0 &&
+    !input.issue.conversationAgentId &&
+    !hasPersistedRuntimeMode
+      ? await input.executor
+          .select({ adapterType: agents.adapterType })
+          .from(agents)
+          .where(
+            and(
+              eq(agents.id, input.issue.assigneeAgentId),
+              eq(agents.companyId, input.issue.companyId),
+            ),
+          )
+          .limit(1)
+          .then((rows) => rows[0] ?? null)
+      : null;
   const steering = decideQueuedCommentQueueSteering({
     state: queueState?.state ?? null,
     queueRunRuntimeMode: queueState?.state === "queued" ? queueState.queueRun?.runtimeMode ?? null : null,
-    activeRun: input.activeRun,
+    activeRun,
     assignedAgentAdapterType: assignedAgent?.adapterType ?? null,
     queuedCommentCount: comments.length,
   });
@@ -597,7 +634,7 @@ export async function readBoardQueuedComments(input: {
         ? { reason: wait.reason, message: wait.message } : null,
     queueId: wake?.id ?? null,
     state: queueState?.state ?? null,
-    activeRunId: input.activeRun?.id ?? null,
+    activeRunId: activeRun?.id ?? null,
     protocol: steering.protocol,
     steeringDisposition,
     comments,
@@ -605,21 +642,21 @@ export async function readBoardQueuedComments(input: {
     actorId: input.actor.actorId,
   });
   if (group) queue.revision = group.revision;
-  if (queueState?.state === "deferred" && input.activeRun?.status === "running")
-    await markAutomaticHolds(input.executor, input.issue, input.activeRun.id, wake, queue);
+  if (queueState?.state === "deferred" && activeRun?.status === "running")
+    await markAutomaticHolds(input.executor, input.issue, activeRun.id, wake, queue);
   if (wake && queuedInteractionId(wake.payload)) {
     if (response?.source.requiresFreshSession) queue.steeringDisposition = "unsupported";
     const entry = response && comments.some(comment => comment.id === response.comment.id) ? queuedInteractionEntry(response, input.actor) : null;
     queue.entries = entry ? [entry] : [];
-  } else if (wake && queueState?.state === "deferred" && input.activeRun?.status === "running") {
+  } else if (wake && queueState?.state === "deferred" && activeRun?.status === "running") {
     // A starting run (a booting sandbox, say) cannot be steered yet, but its
     // first turn takes these messages. The view shows them as sent.
     const firstTurnCommentIds = await firstTurnQueuedCommentIds(input.executor, {
-      companyId: input.issue.companyId, issueId: input.issue.id, runId: input.activeRun.id, wake,
+      companyId: input.issue.companyId, issueId: input.issue.id, runId: activeRun.id, wake,
     });
     if (firstTurnCommentIds.length > 0) queue.firstTurnCommentIds = firstTurnCommentIds;
     const intents = manualSteers(wake?.payload);
-    const targetRunId = input.activeRun.id;
+    const targetRunId = activeRun.id;
     const turnId = intents.length ? await readActiveNativeTurn(input.executor, input.issue.companyId, targetRunId) : null;
     if (turnId) for (const entry of queue.entries) {
       if (intents.some(intent => pendingManualSteer(intent, targetRunId, turnId, entry.comment))) entry.steeringPending = true;

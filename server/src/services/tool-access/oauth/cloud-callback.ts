@@ -29,6 +29,7 @@ import type { RefreshConnectionCatalog } from "../catalog/contracts.js";
 
 import { toApplication } from "../applications/projection.js";
 import { groupedActions } from "../catalog/action-summary.js";
+import { NEW_WRITE_TOOL_REASON } from "../catalog/new-write-tool.fork.js";
 
 type Dependencies = {
   now: () => Date;
@@ -139,7 +140,7 @@ export function createCloudOAuthCallback(db: Db, dependencies: Dependencies) {
       if (!isGoogleWorkspaceScopeGrant(credentials.scopes)) throw unprocessable("Google did not grant any selected service permissions", { code: "oauth_scope_grant_invalid" });
     }
     const refreshToken = credentials.refreshToken;
-    if ((profile.provider === "google" || profile.provider === "asana" || profile.provider === "buffer") && !refreshToken) {
+    if ((profile.provider === "google" || profile.provider === "asana" || profile.provider === "buffer" || profile.provider === "dreamdata") && !refreshToken) {
       throw unprocessable(
         `${providerName} did not return offline access. Reconnect and grant the requested permissions.`,
         {
@@ -488,7 +489,8 @@ export function createCloudOAuthCallback(db: Db, dependencies: Dependencies) {
     const activatedCatalogEntryIds = new Set(
       shouldFinalizeManagedDefaults
         ? refresh.catalog
-            .filter((entry) => entry.status === "quarantined")
+            // A new write tool stays quarantined (the completion leaves it for a person's review), so it is not reported active.
+            .filter((entry) => entry.status === "quarantined" && entry.quarantineReason !== NEW_WRITE_TOOL_REASON)
             .map((entry) => entry.id)
         : [],
     );

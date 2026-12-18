@@ -72,6 +72,7 @@ import { forgetSessionsOfDeletedRun, RUN_CONTENT_DELETED_MARKER } from "../tool-
 import { forgetHandoffAfterDeletedRuns } from "../tool-access/connections/run-copies.js";
 import { isConversation, settleConversationTurn } from "../agent-conversations.js";
 import { legacyExecutionNeedsReconciliationWithEvidence } from "../legacy-execution-recovery.js";
+import { findTemporaryRepositoryError } from "../repository-busy-error.js";
 import { isWorkspaceGitScanError } from "../workspace-git-operation-scheduler.js";
 import { randomUUID } from "node:crypto";
 import { and, eq, inArray, isNull, sql } from "drizzle-orm";
@@ -92,7 +93,7 @@ import { isUnresolvedWorkspaceBaseRefError, readUnresolvedWorkspaceBaseRefDiagno
 import { runnerGoalService } from "../runner-goals.js";
 import { resolveChatRunPresentationAuthorizationReason } from "../chat-run-publications.js";
 import { hasChatRunOwnedProviderInteraction } from "../chat-interaction-arbitration.js";
-import { conversationTurnPresentsAnswer } from "../native-runtime/native-governance.js";
+import { boardResponseWaitPresentsAnswer, conversationTurnPresentsAnswer } from "../native-runtime/native-governance.js";
 import { readAcceptedTaskContinuationSummary } from "../heartbeat-run-summary.js";
 import { SANDBOX_PROVIDER_PLUGIN_NOT_READY_REASON } from "../recovery/stranded-notice.js";
 import { MAX_TURN_CONTINUATION_RETRY_REASON, allowsIssueInteractionWake, isResolvedInteractionContinuationWakeContext } from "../../modules/run-dispatch/index.js";
@@ -117,6 +118,7 @@ import type { EffectiveRunSessionConfigMetadata } from "./workspaces.js";
 import type { Db, agents } from "@paperclipai/db";
 import { setupCommandFailureResultJson } from "../workspace-setup-command-failure.js";
 import { confirmKeptSkillVersions as confirmKeptSkillVersionsFor } from "./skill-version-continuity.js";
+import { sharedAudienceForSaveOrNone } from "../managed-ai-session-personal-use.js";
 
 type Run = typeof heartbeatRuns.$inferSelect;
 type Agent = typeof agents.$inferSelect;
@@ -226,6 +228,8 @@ export interface FailHeartbeatRunSetupInput {
   nativeDispatchMayHaveStarted?: boolean;
   identityRedactor: Pick<ReturnType<typeof createAgentIdentityRedactor>, "redact">;
   readFailureReportSecrets: () => string[];
+  /** Fail only while no controller holds an unexpired native claim: a run another controller took over is left to it. */
+  onlyWhileNativeLeaseLapsed?: true;
 }
 
 /**
@@ -717,6 +721,12 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
             nextSessionState.params,
             configuredModel,
             sessionConfigMetadata,
+            // No record if it cannot be computed, or for a session this run did not continue that it hands back unchanged (a
+            // conversation it was refused): only that session's own writer then continues it, as today.
+            sessionConfigMetadata.sharedAudience && (sessionConfigMetadata.sharedAudience.continued || !previousSessionParams
+              || nextSessionState.params?.sessionId !== previousSessionParams.sessionId)
+              ? await sharedAudienceForSaveOrNone(db, { companyId: agent.companyId, runId: finalizedRun.id,
+                carry: sessionConfigMetadata.sharedAudience }) : null,
           ),
           sessionDisplayId: nextSessionState.displayId,
           lastRunId: finalizedRun.id,
@@ -1100,6 +1110,13 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
           conversationTurnFinished: Boolean(issueId) && isConversation(issueContext) && livenessRun.status === "succeeded"
             && await measureRunPhase("response.resolve", () => conversationTurnPresentsAnswer({
               db, companyId: livenessRun.companyId, issueId: issueId!, runId: livenessRun.id,
+              finalizationPhase: persistedResultJson?.finalizationPhase,
+              finalizationReasonCode: persistedResultJson?.finalizationReasonCode,
+            })),
+          boardResponseTurnFinished: Boolean(issueId) && !isConversation(issueContext) && !externalChatPresentationContext && livenessRun.status === "succeeded"
+            && await measureRunPhase("response.resolve", () => boardResponseWaitPresentsAnswer({
+              db, companyId: livenessRun.companyId, issueId: issueId!, runId: livenessRun.id,
+              agentId: livenessRun.agentId,
               finalizationPhase: persistedResultJson?.finalizationPhase,
               finalizationReasonCode: persistedResultJson?.finalizationReasonCode,
             })),
@@ -2059,13 +2076,16 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
             agentId: agent.id,
             adapterType: agent.adapterType,
             taskKey,
-            sessionParamsJson:
-              goalCheckpointSession.current?.params ??
-              attachPaperclipSessionMetadataToSessionParams(
-                previousSessionParams,
-                configuredModel,
-                sessionConfigMetadata,
-              ),
+            // A goal checkpoint's record was taken mid-run; the run's record is taken now, over all of its people.
+            sessionParamsJson: attachPaperclipSessionMetadataToSessionParams(
+              goalCheckpointSession.current?.params ?? previousSessionParams,
+              configuredModel,
+              sessionConfigMetadata,
+              // Only for this run's own conversation: a session the run did not continue gets no record from it.
+              sessionConfigMetadata.sharedAudience && (goalCheckpointSession.current || sessionConfigMetadata.sharedAudience.continued)
+                ? await sharedAudienceForSaveOrNone(db, { companyId: agent.companyId, runId: failedRun.id,
+                  carry: sessionConfigMetadata.sharedAudience }) : null,
+            ),
             sessionDisplayId:
               goalCheckpointSession.current?.displayId ??
               previousSessionDisplayId,
@@ -2226,6 +2246,8 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     const projectAuthCheckUnavailable = !providerDispatchStarted && run.runtimeMode === "legacy"
       && run.nativeSessionId === null && run.runnerInstanceId === null && outerErr instanceof ManagedProjectAuthCheckUnavailableError
       ? outerErr : null;
+    const repositoryBusy = !providerDispatchStarted && run.runtimeMode === "legacy"
+      && run.nativeSessionId === null && run.runnerInstanceId === null ? findTemporaryRepositoryError(outerErr) : null;
     const runnerRevisionMismatch = !providerDispatchStarted && run.runtimeMode === "legacy"
       && run.nativeSessionId === null && run.runnerInstanceId === null && isRunnerRevisionMismatch(outerErr);
     const sandboxDiskFull = !storageUnavailable
@@ -2249,6 +2271,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       repositoryCatalogUnavailable?.code ??
       reviewedChatBindingNotReady?.code ??
       projectAuthCheckUnavailable?.code ??
+      repositoryBusy?.code ??
       (runnerRevisionMismatch ? RUNNER_REVISION_MISMATCH_CODE : null) ??
       workspaceGitScanFailure?.code ??
       workspaceValidationSetupFailure?.code ??
@@ -2374,7 +2397,8 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       ...(repositoryCatalogRetry ? { repositoryCatalogRetry: "pending" as const } : {}),
       ...(projectAuthCheckRetry ? { projectAuthCheckRetry: "pending" as const } : {}),
       ...(runnerRevisionRetry ? { runnerRevisionRetry: "pending" as const } : {}),
-    }, { setupFailure: true, deferLiveStatusBroadcast: true }).catch(() => ({ run: null, updated: false as const }));
+    }, { setupFailure: true, deferLiveStatusBroadcast: true,
+      ...(input.onlyWhileNativeLeaseLapsed ? { onlyWhileNativeLeaseLapsed: true as const } : {}) }).catch(() => ({ run: null, updated: false as const }));
     let setupRetryScheduled = false;
     let broadcastSetupRun: Run | null = setupFailureWrite.updated ? setupFailureWrite.run : null;
     try {
