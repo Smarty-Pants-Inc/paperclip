@@ -115,15 +115,22 @@ type IssueRef = Parameters<typeof ensureNativeCompletionContract>[0]["issue"] & 
  * priority, work mode). Versioned: a digest of another version never matches. Without a recorded brief the digest
  * matches nothing (fail closed).
  */
-export function nativeAssignmentDigest(input: { brief: unknown; sections: string; wakeIssue?: unknown }) {
+export function nativeAssignmentDigest(input: { brief: unknown; sections: string; wakeIssue?: unknown; wakeDecisions?: unknown }) {
   const brief = readNonEmptyString(input.brief);
   if (!brief) return `unproven:${randomUUID()}`;
   const issue = parseObject(input.wakeIssue);
   const field = (key: string) => issue[key] ?? null;
+  // People's decisions on the task's questions and confirmations (the wake's verified human responses): one made
+  // between two turns may wake no one, and only the full framing renders every decision, so a new or changed one
+  // changes the digest.
+  const decisions = (Array.isArray(input.wakeDecisions) ? input.wakeDecisions : []).map((entry) => {
+    const decision = parseObject(entry);
+    return { id: decision.id ?? null, status: decision.status ?? null, resolvedAt: decision.resolvedAt ?? null, result: decision.result ?? null };
+  }).sort((left, right) => String(left.id).localeCompare(String(right.id)));
   return "v3:" + createHash("sha256").update(JSON.stringify({ brief, sections: input.sections, issue: {
     title: field("title"), description: field("description"), descriptionTruncated: field("descriptionTruncated"),
     status: field("status"), priority: field("priority"), workMode: field("workMode"),
-  } })).digest("hex");
+  }, ...(decisions.length ? { decisions } : {}) })).digest("hex");
 }
 
 /**
@@ -1043,7 +1050,8 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
               ].filter(Boolean).join("\n\n");
             const assignment = [taskMarkdownText, ownSections].filter(Boolean).join("\n\n");
             const assignmentDigest = nativeAssignmentDigest({ brief: nativeReviewRequest ? null : context.paperclipTaskBriefSha256,
-              sections: ownSections, wakeIssue: parseObject(maskForProvider(context.paperclipWake)).issue });
+              sections: ownSections, wakeIssue: parseObject(maskForProvider(context.paperclipWake)).issue,
+              wakeDecisions: parseObject(parseObject(maskForProvider(context.paperclipWake)).executionContinuation).humanResponses });
             const built = buildNativeExecutionInput({
               onDeliveredContinuationMessages: (prompt, delivered, bootstrap) => deliveredContinuationByPrompt.set(prompt, { delivered, bootstrap }),
               onOpeningHumanResponses: (prompt, responses) => openingResponsesByPrompt.set(prompt, responses),
