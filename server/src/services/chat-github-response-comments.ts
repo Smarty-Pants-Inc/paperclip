@@ -409,7 +409,7 @@ export function githubResponseCommentService(db: Db, fetchImpl = fetch) {
                 versionAt: source.delivery.createdAt.toISOString(),
               },
               updatedAt: new Date(),
-            }).where(and(eq(chatActions.id, existing.id), sql`coalesce(${chatActions.result}->>'final', 'false') <> 'true'`));
+            }).where(and(eq(chatActions.id, existing.id), eq(chatActions.companyId, source.endpoint.companyId), sql`coalesce(${chatActions.result}->>'final', 'false') <> 'true'`));
             await reconcileLateAcknowledgement(tx, source);
           });
           return existing.result?.id ? { id: String(existing.result.id), url: String(existing.result.url) } : undefined;
@@ -455,7 +455,7 @@ export function githubResponseCommentService(db: Db, fetchImpl = fetch) {
               status: "processed",
               result: { ...existing.result, final: true, code: "status_superseded", versionAt: versionAt.toISOString() },
               updatedAt: new Date(),
-            }).where(and(eq(chatActions.id, existing.id), sql`coalesce(${chatActions.result}->>'final', 'false') <> 'true'`));
+            }).where(and(eq(chatActions.id, existing.id), eq(chatActions.companyId, source.endpoint.companyId), sql`coalesce(${chatActions.result}->>'final', 'false') <> 'true'`));
             await stageGitHubDeliveryReceiptRemoval(tx as unknown as Db, {
               companyId: source.endpoint.companyId, endpointId: source.endpoint.id,
               conversationId: source.conversation.id, deliveryId: source.delivery.id,
