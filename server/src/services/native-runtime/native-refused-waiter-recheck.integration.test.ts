@@ -1,8 +1,9 @@
 import { randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import { agents, authUsers, companies, companyMemberships, createDb, environments, heartbeatRunEvents, heartbeatRuns, issues,
-  nativeRunFinalizations } from "@paperclipai/db";
+import { agents, authUsers, companies, companyMemberships, createDb, environmentLeases, environments, heartbeatRunEvents, heartbeatRuns,
+  issues, nativeRunFinalizations } from "@paperclipai/db";
+import { heartbeatService } from "../heartbeat.js";
 import { createIsolatedTestHome } from "../../__tests__/helpers/isolated-test-home.js";
 import { startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
 import { claimNativeSessionResumptions } from "./native-finalization-reconciler.js";
@@ -50,7 +51,7 @@ describe("a waiter for a warm owner whose resume claim is refused", () => {
       failureDetail: { originalFailureCode: NATIVE_RETAINED_OWNER_WAIT, recoveryMode: "same_session_resume",
         providerSessionEstablished: false, providerEventsExist: false,
         waitingForOwner: { runId: ownerRunId, controllerBootId: randomUUID(), since } } });
-    return { companyId, agentId, issueId, runId, ownerRunId };
+    return { companyId, agentId, issueId, runId, ownerRunId, environmentId: environment.id };
   }
 
   /** The per-run recheck of the live-recovery worker: it passes `deferIneligible: false` (heartbeat/recovery.ts). */
@@ -99,6 +100,10 @@ describe("a waiter for a warm owner whose resume claim is refused", () => {
           runtimeMode: "native", nativeIssueId: seeded.issueId, issueId: seeded.issueId, contextSnapshot: { issueId: seeded.issueId }, invocationSource: "on_demand" });
         await db.update(issues).set({ executionRunId: otherRunId }).where(eq(issues.id, seeded.issueId));
       }
+      // The waiter holds the task's workspace through an active environment lease.
+      const [lease] = await db.insert(environmentLeases).values({ companyId: seeded.companyId, environmentId: seeded.environmentId,
+        issueId: seeded.issueId, heartbeatRunId: seeded.runId, status: "active", leasePolicy: "reuse_by_environment", provider: "fake",
+        providerLeaseId: `sandbox://fake/${seeded.runId}`, metadata: { driver: "sandbox" } }).returning();
       expect(await recheck(seeded.runId)).toEqual([]);
       const { run, coordinator, issue } = await read(seeded.runId, seeded.issueId);
       expect(run).toMatchObject({ status: "failed", errorCode: NATIVE_WARM_OWNER_HANDOVER_TIMEOUT });
@@ -114,6 +119,23 @@ describe("a waiter for a warm owner whose resume claim is refused", () => {
       // Ended once: the next re-check finds a terminal run and writes nothing.
       expect(await recheck(seeded.runId)).toEqual([]);
       expect((await read(seeded.runId, seeded.issueId)).coordinator.updatedAt).toEqual(coordinator.updatedAt);
+      // The ended run no longer holds the workspace: the lease sweep that the end announces settles its lease.
+      await heartbeatService(db).sweepOrphanedActiveLeases({ backoffMs: 0, companyId: seeded.companyId });
+      const [settledLease] = await db.select().from(environmentLeases).where(eq(environmentLeases.id, lease.id));
+      expect(settledLease.status).not.toBe("active");
+      if (refusal.executionRunIsWaiter) {
+        // The task's next run proceeds: with the lock free and the task open, another run of the task claims its resume.
+        await db.update(issues).set({ status: "in_progress" }).where(eq(issues.id, seeded.issueId));
+        const nextRunId = randomUUID();
+        await db.insert(heartbeatRuns).values({ id: nextRunId, companyId: seeded.companyId, agentId: seeded.agentId, status: "running",
+          runtimeMode: "native", nativeIssueId: seeded.issueId, issueId: seeded.issueId, scopeKind: "issue", contextSnapshot: { issueId: seeded.issueId },
+          invocationSource: "on_demand", runnerProfileJson: { nativeExecutionInput: { schema: "paperclip.native-execution-input.v1" }, sessionCheckpoint: checkpoint } });
+        await db.insert(nativeRunFinalizations).values({ runId: nextRunId, companyId: seeded.companyId, issueId: seeded.issueId, phase: "retryable_failure",
+          nextAttemptAt: new Date(Date.now() - 1_000), failureCode: "native_session_interrupted",
+          failureDetail: { originalFailureCode: "native_session_interrupted", recoveryMode: "same_session_resume" } });
+        expect((await recheck(nextRunId)).map(claim => claim.runId)).toEqual([nextRunId]);
+        expect((await read(nextRunId, seeded.issueId)).issue.executionRunId).toBe(nextRunId);
+      }
     }, 30_000);
   }
 
