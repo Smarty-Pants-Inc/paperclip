@@ -109,9 +109,18 @@ type Agent = typeof agents.$inferSelect;
 type IssueContext = Awaited<ReturnType<ReturnType<typeof createHeartbeatRunPreparation>["getIssueExecutionContext"]>> | null;
 type IssueRef = Parameters<typeof ensureNativeCompletionContract>[0]["issue"] & Parameters<typeof buildNativeExecutionInput>[0]["issue"];
 
-/** The digest of a task's assignment as a run renders it, everything but the wake: the brief a kept session holds. */
-export function nativeAssignmentDigest(assignment: string) {
-  return createHash("sha256").update(assignment).digest("hex");
+/**
+ * The digest of the brief a kept session holds, as a run's full opening prints it: the assignment it renders (everything
+ * but the wake) and the task's own fields the wake prints (title, description, status, priority, work mode). Versioned:
+ * a digest of another version never matches.
+ */
+export function nativeAssignmentDigest(assignment: string, wakeIssue?: unknown) {
+  const issue = parseObject(wakeIssue);
+  const field = (key: string) => issue[key] ?? null;
+  return "v2:" + createHash("sha256").update(JSON.stringify({ assignment, issue: {
+    title: field("title"), description: field("description"), descriptionTruncated: field("descriptionTruncated"),
+    status: field("status"), priority: field("priority"), workMode: field("workMode"),
+  } })).digest("hex");
 }
 
 /**
@@ -1157,7 +1166,7 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
                   : null,
                 configuredSecretGuidance(input.config.configuredSecretNames ?? []),
               ].filter(Boolean).join("\n\n");
-            const assignmentDigest = nativeAssignmentDigest(assignment);
+            const assignmentDigest = nativeAssignmentDigest(assignment, parseObject(maskForProvider(context.paperclipWake)).issue);
             const built = buildNativeExecutionInput({
               onDeliveredContinuationMessages: (prompt, delivered, bootstrap) => deliveredContinuationByPrompt.set(prompt, { delivered, bootstrap }),
               onOpeningHumanResponses: (prompt, responses) => openingResponsesByPrompt.set(prompt, responses),
