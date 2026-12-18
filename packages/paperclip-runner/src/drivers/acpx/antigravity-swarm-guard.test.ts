@@ -18,7 +18,7 @@ function initializeResult(overrides: Record<string, unknown> = {}) {
   return {
     protocolVersion: 1,
     agentCapabilities: { _meta: { antigravity: { systemPrompt: { append: true } } } },
-    agentInfo: { name: "Antigravity ACP Server", version: "1.5.19" },
+    agentInfo: { name: "Antigravity ACP Server", version: "1.5.32" },
     ...overrides,
   };
 }
@@ -63,7 +63,7 @@ function admitted() {
 describe("Antigravity CLI swarm guard (replaces the registry admission receipt)", () => {
   it("records a receipt when identity, workspace, tools, instructions, auto mode and model all read back", () => {
     expect(admitted().receipt()).toMatchObject({
-      agentName: "Antigravity ACP Server", agentVersion: "1.5.19", sessionId: SESSION, workspace: WORKSPACE,
+      agentName: "Antigravity ACP Server", agentVersion: "1.5.32", sessionId: SESSION, workspace: WORKSPACE,
       mode: "auto", model: "gemini-3.8-flash-low", modelFamily: "gemini-3.8-flash", thoughtLevel: "low", mcpServers: ["paperclip"],
     });
   });
@@ -72,7 +72,7 @@ describe("Antigravity CLI swarm guard (replaces the registry admission receipt)"
     const guard = () => createAntigravitySwarmGuard({ model: "gemini-3.8-flash-low", instructions: INSTRUCTIONS, workspace: WORKSPACE });
     expect(() => guard().initialize(initializeResult({ agentInfo: { name: "Antigravity ACP Server", version: "1.5.20" } })))
       .toThrow(expect.objectContaining({ code: "ANTIGRAVITY_SWARM_RECEIPT_MISMATCH" }));
-    expect(() => guard().initialize(initializeResult({ agentInfo: { name: "antigravity-acp", version: "1.5.19" } }))).toThrow(/pinned version/);
+    expect(() => guard().initialize(initializeResult({ agentInfo: { name: "antigravity-acp", version: "1.5.32" } }))).toThrow(/pinned version/);
     expect(() => guard().initialize(initializeResult({ agentCapabilities: {} }))).toThrow(/instructions/);
   });
 
@@ -221,7 +221,7 @@ describe("Antigravity CLI swarm guard (replaces the registry admission receipt)"
         guard.observe(config("gemini-4-neon", cliLevel!));
         guard.bindModel();
         expect(guard.receipt()).toMatchObject({ model: `gemini-4-neon-${level}`, modelFamily: "gemini-4-neon", thoughtLevel: cliLevel,
-          agentVersion: "1.5.19", modelName: expect.stringMatching(/^Gemini 4 Neon \((Low|Medium|High|XHigh)\)$/) });
+          agentVersion: "1.5.32", modelName: expect.stringMatching(/^Gemini 4 Neon \((Low|Medium|High|XHigh)\)$/) });
       }
     });
 

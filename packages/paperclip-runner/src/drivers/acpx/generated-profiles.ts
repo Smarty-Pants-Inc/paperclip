@@ -11,10 +11,10 @@ export const QUALIFIED_ACPX_PROFILE_DATA = {
     "agent": "antigravity",
     "agentProfileVersion": 3,
     "agentServerPackage": "native:antigravity-cli",
-    "agentServerVersion": "1.5.19",
+    "agentServerVersion": "1.5.32",
     "agentRuntimePackage": null,
     "agentRuntimeVersion": null,
-    "commandDigest": "sha256:7dd51fb0646187701141c5e1a2ddd6296518e5799117e59b5ad2227e64e8394d",
+    "commandDigest": "sha256:8a690642d7a6f2aa6cf7e7caaadf500e7e572541a378313a578979516219a536",
     "permissionPolicy": "interactive"
   },
   "grok": {
@@ -128,32 +128,32 @@ export const CURSOR_DISTRIBUTION_PINS = {
   }
 } as const;
 
-export const ANTIGRAVITY_RUNTIME_VERSION = "1.5.19" as const;
+export const ANTIGRAVITY_RUNTIME_VERSION = "1.5.32" as const;
 
 export const ANTIGRAVITY_DISTRIBUTION_PINS = {
   "darwin-arm64": {
-    "closureSha256": "83d5143264b2f6e944eae9dda9dbdb489e2a7805b2c5246990bf4756e0f6502c",
+    "closureSha256": "b3decd9dfea3175702b89fcabf5332a1ade00e64e1a8dec9bc9416063b8c4f5c",
     "executable": "agy",
     "args": [
       "acp"
     ]
   },
   "darwin-x64": {
-    "closureSha256": "4d9bca68a74eefbea4aa2545eb50b36afbd5c5b81d9f1278388611f89ec0a0ca",
+    "closureSha256": "fca5f9050d4fcef904018ad85b3d10b3e21b89e166e57331535fefcb73504215",
     "executable": "agy",
     "args": [
       "acp"
     ]
   },
   "linux-x64": {
-    "closureSha256": "8af424d013ce999900951e707888199ad63f4681ef8c5a5cd4ccae43ba60bfe6",
+    "closureSha256": "3709a9f1ccfae0aafe0f2e45180abc3e55d7f39416a52e4fd370325a0d35f4e9",
     "executable": "agy",
     "args": [
       "acp"
     ]
   },
   "linux-arm64": {
-    "closureSha256": "abbc84893dde911e12878bb611f9e068796686259efcaf9a2bd2e312a4626c8e",
+    "closureSha256": "6270d2d75a8be9b4ec79889e38e0a6c769673ac4f5f48b1891b11f6874f301b6",
     "executable": "agy",
     "args": [
       "acp"
