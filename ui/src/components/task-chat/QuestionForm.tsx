@@ -600,8 +600,8 @@ function QuestionFormForRequest({
             {question.header}
           </p>
         ) : null}
-        <div ref={promptRef} tabIndex={-1} className={cn("leading-5", decision ? "text-(length:--text-compact)" : "text-sm", decision && promptStated && "sr-only", uiRefresh && decision && !promptStated && "flex flex-wrap items-baseline justify-between gap-x-2")}>
-          <div id={`${id}-${question.id}-prompt`} className="flex items-start gap-1 font-medium text-foreground">
+        <div ref={promptRef} tabIndex={-1} className={cn("leading-5", decision ? "text-(length:--text-compact)" : "text-sm", uiRefresh && decision && !promptStated && "flex flex-wrap items-baseline justify-between gap-x-2")}>
+          <div id={`${id}-${question.id}-prompt`} className={cn("flex items-start gap-1 font-medium text-foreground", decision && promptStated && "sr-only")}>
             {decision && questionSet.questions.length > 1 ? <span>{page + 1}.</span> : null}
             <MarkdownBody
               mediaMode="render"
@@ -613,7 +613,7 @@ function QuestionFormForRequest({
             </MarkdownBody>
           </div>
           {decision ? <span aria-hidden className={cn("text-muted-foreground", uiRefresh && "text-xs")}>
-            {uiRefresh ? null : " · "}{question.required ? "Required" : "Optional"}
+            {uiRefresh || promptStated ? null : " · "}{question.required ? "Required" : "Optional"}
           </span> : null}
         </div>
         {question.helpText ? (
