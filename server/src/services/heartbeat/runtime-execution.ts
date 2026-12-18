@@ -102,7 +102,8 @@ import type { createHeartbeatRunControl } from "./run-control.js";
 import type { createHeartbeatQueue } from "./queue.js";
 import { secretOutputForms, type createAgentIdentityRedactor } from "../agent-identity-redaction.js";
 import { holdRunProtectedText, registerStoredRunProtectedText } from "../run-protected-text.js";
-import { createRunOutputSecretStore } from "../run-secret-redaction.js";
+import { createRunOutputSecretStore, RunSecretMaterialUnreadableError } from "../run-secret-redaction.js";
+import { readRegisteredSecrets, recordNativeSecretProtectionFailure, resolveMalformedSecretCause } from "../native-runtime/native-run-finalizer.js";
 import type { createAdapterExecutionControl } from "../adapter-execution-control.js";
 import type { executionWorkspaceService } from "../execution-workspaces.js";
 import type { workspaceOperationService } from "../workspace-operations.js";
@@ -268,7 +269,7 @@ export class NativeWorkspaceFinalizeScheduledError extends Error {
     readonly original: unknown,
     readonly terminalFailure: boolean,
     readonly reasonCode:
-      "workspace_sync_out_failed" | "workspace_sync_out_unrecoverable" | "run_secret_protection_failed",
+      "workspace_sync_out_failed" | "workspace_sync_out_unrecoverable" | "run_secret_protection_failed" | "run_secrets_unavailable",
   ) {
     super("Native workspace finalization recovery has been scheduled.");
     this.name = "NativeWorkspaceFinalizeScheduledError";
@@ -616,10 +617,17 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
   // the gateway registers it for this run. Read the run's values again before
   // its result, excerpts and errors are written.
   // Without them the output is withheld, never written raw.
+  let registeredSecretsRead = false; // the last read above succeeded: finalizeNativeRun need not read them again
+  // The output is withheld from every publication while a read has failed. Only a stored record that is not a secret at
+  // all proves the run's output can never be protected: any other failure may pass, and the answer must survive it.
+  let registeredSecretsMalformed = false;
   const addRunToolSecrets = async () => {
     try {
-      identityRedactor.addSecretValues(await createRunOutputSecretStore(db).valuesForRun(run.companyId, run.id));
-    } catch {
+      identityRedactor.addSecretValues(await readRegisteredSecrets(db, run));
+      registeredSecretsRead = true;
+    } catch (error) {
+      registeredSecretsRead = false;
+      if (error instanceof RunSecretMaterialUnreadableError) registeredSecretsMalformed = true;
       runOutputWithheld.add(identityRedactor);
       throw new Error(WITHHELD_RUN_OUTPUT);
     }
@@ -1165,6 +1173,7 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
               db,
               runId: run.id,
               workspaceFinalizeStatus,
+              registeredSecretsRead,
               preserveProviderAttempt: Boolean(nativeWorkspaceSync || remoteWorkspaceAuthority),
             }));
             await dispatchPendingNativeStatusWakeups({
@@ -1364,7 +1373,7 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
           .catch(() => undefined);
         try {
           await measureRunPhase("execution.native_finalize", () => finalizeNativeRun({
-            db, runId: run.id, workspaceFinalizeStatus: "succeeded",
+            db, runId: run.id, workspaceFinalizeStatus: "succeeded", registeredSecretsRead,
           }));
           await dispatchPendingNativeStatusWakeups({ companyId: run.companyId });
         } catch (finalizeErr) {
@@ -1382,11 +1391,15 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
         .limit(1)
         .then((rows) => rows[0]?.resultId ?? null);
       if (proposedResult && runOutputWithheld.has(identityRedactor)) {
-        // The run's secrets could not be read: fail its result for good, so recovery never publishes it.
-        const failure = await recordNativeFinalizationFailure({ db, runId: run.id,
-          error: new Error("native_run_secret_protection_failed"), projectRunStatus: true, permanent: true });
+        // The run's secrets could not be read. Nothing is published either way. Only a record that is not a stored secret
+        // fails the result for good; any other fault leaves the accepted answer as it is and the finalization retryable.
+        // A malformed output copy: the tool registry holds the same values and decides (mask, replace, or defer). Any other
+        // failed read may pass, and defers.
+        const withhold = registeredSecretsMalformed ? await resolveMalformedSecretCause(db, run) : { mode: "defer" as const };
+        const failure = await recordNativeSecretProtectionFailure({ db, runId: run.id, projectRunStatus: true, withhold });
         input.effects.onNativeWorkspaceFinalizeScheduled();
-        throw new NativeWorkspaceFinalizeScheduledError(adapterErr, failure.phase === "terminal_failure", "run_secret_protection_failed");
+        throw new NativeWorkspaceFinalizeScheduledError(adapterErr, failure.phase === "terminal_failure",
+          withhold.mode === "defer" ? "run_secrets_unavailable" : "run_secret_protection_failed");
       }
       const runnerTaskWorkspaceOwner = persistedExecutionWorkspace?.metadata?.runnerTaskWorkspaceOwner;
       const usesPluginWorkspaceFinalization =
@@ -1441,6 +1454,7 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
             db,
             runId: run.id,
             workspaceFinalizeStatus: "failed",
+            registeredSecretsRead,
           }));
           await dispatchPendingNativeStatusWakeups({
             companyId: run.companyId,

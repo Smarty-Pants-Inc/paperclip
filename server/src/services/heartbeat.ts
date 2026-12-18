@@ -4333,6 +4333,8 @@ export function heartbeatService(
             level: err.terminalFailure ? "error" : "warn",
             message: err.reasonCode === "run_secret_protection_failed"
               ? "native result withheld: the run's registered secrets could not be read"
+              : err.reasonCode === "run_secrets_unavailable"
+              ? "native result kept, not published: the run's registered secrets could not be read; finalization will retry without another provider turn"
               : err.terminalFailure
               ? err.reasonCode === "workspace_sync_out_failed"
                   ? "native result is durable; automatic workspace copy-back retries stopped and saved work is retained for export repair"

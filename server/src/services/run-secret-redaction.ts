@@ -76,24 +76,90 @@ export function redactionForms(values: string[]) {
 /** A string cut out of a longer text (a run-log byte range, a streamed delta) can begin or end inside a value, or lie
  * inside one: mask an edge, or the whole string, that is 8+ characters of a form (the floor for a registered value).
  * Edges are found on the text as read, before whole forms are replaced. */
-function redactText(input: string, values: string[]) {
+function redactText(input: string, values: string[], edge = 8) {
   const forms = redactionForms(values);
   if (!input || forms.length === 0) return input; // Nothing to mask: an empty or unregistered string stays as it is.
-  if (input.length >= 8 && forms.some(form => form.length > input.length && form.includes(input))) return REDACTED_EVENT_VALUE;
+  if (input.length >= edge && forms.some(form => form.length > input.length && form.includes(input))) return REDACTED_EVENT_VALUE;
   let head = 0, tail = input.length;
   for (const form of forms) {
-    if (form.length <= 8) continue;
-    const end = input.slice(-(form.length - 1)), lead = form.slice(0, 8);
+    if (form.length <= edge) continue;
+    const end = input.slice(-(form.length - 1)), lead = form.slice(0, edge);
     for (let at = end.indexOf(lead); at >= 0; at = end.indexOf(lead, at + 1))
       if (form.startsWith(end.slice(at))) { tail = Math.min(tail, input.length - end.length + at); break; }
-    const start = input.slice(0, form.length - 1), last = form.slice(-8);
+    const start = input.slice(0, form.length - 1), last = form.slice(-edge);
     for (let at = start.lastIndexOf(last); at >= 0; at = at > 0 ? start.lastIndexOf(last, at - 1) : -1)
-      if (form.endsWith(start.slice(0, at + 8))) { head = Math.max(head, at + 8); break; }
+      if (form.endsWith(start.slice(0, at + edge))) { head = Math.max(head, at + edge); break; }
   }
   if (head >= tail) return REDACTED_EVENT_VALUE;
   const middle = forms.reduce((result, value) => value.length > 0 ? result.split(value).join(REDACTED_EVENT_VALUE) : result,
     input.slice(head, tail));
   return (head ? REDACTED_EVENT_VALUE : "") + middle + (tail < input.length ? REDACTED_EVENT_VALUE : "");
+}
+
+/** The edge a retained answer is held to: a piece of a registered value this long, at the start or end of a string, is masked. */
+export const RETAINED_TEXT_PIECE_LENGTH = 6;
+
+/** Every RETAINED_TEXT_PIECE_LENGTH-character piece of the values, in each form a value is stored in. */
+function secretPieces(values: readonly string[]): Set<string> {
+  const pieces = new Set<string>();
+  for (const value of values) {
+    for (const form of new Set([value, value.trim(), escaped(value)])) {
+      for (let at = 0; at + RETAINED_TEXT_PIECE_LENGTH <= form.length; at += 1) pieces.add(form.slice(at, at + RETAINED_TEXT_PIECE_LENGTH));
+    }
+  }
+  return pieces;
+}
+
+/** `text` with every span that is a piece of a value (RETAINED_TEXT_PIECE_LENGTH characters or more) masked. The rest stays. */
+function maskPieceSpans(text: string, pieces: ReadonlySet<string>): string {
+  const covered = new Array<boolean>(text.length).fill(false);
+  let found = false;
+  for (let at = 0; at + RETAINED_TEXT_PIECE_LENGTH <= text.length; at += 1) {
+    if (!pieces.has(text.slice(at, at + RETAINED_TEXT_PIECE_LENGTH))) continue;
+    found = true;
+    for (let index = at; index < at + RETAINED_TEXT_PIECE_LENGTH; index += 1) covered[index] = true;
+  }
+  if (!found) return text;
+  let out = "";
+  for (let index = 0; index < text.length; index += 1) {
+    if (!covered[index]) { out += text[index]; continue; }
+    while (index + 1 < text.length && covered[index + 1]) index += 1;
+    out += REDACTED_EVENT_VALUE;
+  }
+  return out;
+}
+
+/**
+ * `input` with every registered value masked, an edge fragment of a value masked from RETAINED_TEXT_PIECE_LENGTH characters
+ * (redaction's own floor is 8), and every other span that is a piece of that length masked too. The rest of the text stays:
+ * an answer kept at rest is held to the stricter rule, and only the spans that carry a value are lost.
+ */
+export function maskRetainedText<T>(input: T, values: string[]): T {
+  const pieces = secretPieces(values);
+  const visit = (node: unknown): unknown => {
+    if (typeof node === "string") return maskPieceSpans(redactText(node, values, RETAINED_TEXT_PIECE_LENGTH), pieces);
+    if (Array.isArray(node)) return node.map(visit);
+    if (node instanceof Date) return node;
+    const record = asRecord(node);
+    return record ? Object.fromEntries(Object.entries(record).map(([key, value]) => [key, visit(value)])) : node;
+  };
+  return visit(input) as T;
+}
+
+/** True when any string of `input` holds a contiguous piece of RETAINED_TEXT_PIECE_LENGTH characters of a value. */
+export function carriesSecretPiece(input: unknown, values: readonly string[]): boolean {
+  const pieces = secretPieces(values);
+  if (pieces.size === 0) return false;
+  const visit = (node: unknown): boolean => {
+    if (typeof node === "string") {
+      for (let at = 0; at + RETAINED_TEXT_PIECE_LENGTH <= node.length; at += 1) if (pieces.has(node.slice(at, at + RETAINED_TEXT_PIECE_LENGTH))) return true;
+      return false;
+    }
+    if (Array.isArray(node)) return node.some(visit);
+    const record = asRecord(node);
+    return record ? Object.values(record).some(visit) : false;
+  };
+  return visit(input);
 }
 
 export function redactRegisteredSecretValues<T>(input: T, values: string[], credentialConnectionName: string | null = null): T {
@@ -197,6 +263,73 @@ export function runContextWithRedactionHistory(next: Record<string, unknown>): S
   return sql<Record<string, unknown>>`(${JSON.stringify(next)}::jsonb || ${keep(REGISTRY_KEY)} || ${keep(OUTPUT_SECRET_KEY)})`;
 }
 
+/**
+ * A stored value of the run's is not a record of the secret store at all: it lacks the iv, tag and ciphertext of a
+ * `local_encrypted_v1` secret. This is the only read failure that proves the run's output cannot be protected. A failed
+ * decryption does not: a cipher or provider fault, or a master key that was changed against intact material, fails the
+ * same way as corrupt ciphertext, and a retry or a repair of the key may succeed. Nor does a failed query, a dropped
+ * connection or a key file that is missing or could not be opened. The message is fixed, so no value or path reaches a log.
+ */
+export class RunSecretMaterialUnreadableError extends Error {
+  constructor() {
+    super("run secret material is not a stored secret");
+    this.name = "RunSecretMaterialUnreadableError";
+  }
+}
+
+/** The record check of the local_encrypted provider (asLocalEncryptedMaterial), before any key or cipher is used. */
+export function isMalformedMaterial(error: unknown): boolean {
+  for (let depth = 0; depth < 5 && error && typeof error === "object"; depth += 1) {
+    const { message, cause } = error as { message?: unknown; cause?: unknown };
+    if (message === "Invalid local_encrypted secret material") return true;
+    error = cause;
+  }
+  return false;
+}
+
+/** What the two stores prove, together, about a run whose output copy could not be read. */
+export type SecondRegistryCoverage =
+  | { kind: "covered"; values: string[] } // every value of either store resolves; these are all of them
+  | { kind: "none" } // proven: some value cannot be resolved from either copy, and none can be made
+  | { kind: "unknown" }; // it cannot be told: a fault that may pass
+
+/**
+ * Resolve every entry of both stores from its own material and name each value by the sha256 of what it resolves to: the union
+ * of the stores by digest. An entry whose stored fingerprint is absent or wrong still yields its value. An entry whose material
+ * cannot be read is covered when the other store resolves the same fingerprint, and it stays a fault that may pass when the
+ * other store's entry for it failed for a reason that may pass (a key, authentication or provider fault). It is lost, for good,
+ * when no copy resolves it. `none` is returned only on proof that a complete mask cannot exist.
+ */
+export async function secondRegistryCoverage(db: Db, companyId: string, runId: string): Promise<SecondRegistryCoverage> {
+  const provider = getSecretProvider("local_encrypted");
+  const [row] = await db.select({
+    output: sql<unknown>`${heartbeatRuns.contextSnapshot} -> ${sql.raw(`'${OUTPUT_SECRET_KEY}'`)}`,
+    tool: sql<unknown>`${heartbeatRuns.contextSnapshot} -> ${sql.raw(`'${REGISTRY_KEY}'`)}`,
+  }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId)));
+  if (!row) return { kind: "unknown" };
+  const elements = [row.output, row.tool].flatMap((raw) => Array.isArray(raw) ? raw as unknown[] : []);
+  if (elements.length === 0) return { kind: "unknown" };
+  const fingerprintOf = (entry: unknown) => typeof asRecord(entry)?.fingerprintSha256 === "string" ? asRecord(entry)!.fingerprintSha256 as string : null;
+  const resolved = new Map<string, string>(); // digest -> value
+  const lost: Array<string | null> = [];
+  const unknown: Array<string | null> = [];
+  await Promise.all(elements.map(async (entry) => {
+    const material = asRecord(asRecord(entry)?.material);
+    if (!material) { lost.push(fingerprintOf(entry)); return; }
+    try {
+      const value = await provider.resolveVersion({ material: material as StoredSecretVersionMaterial, externalRef: null });
+      resolved.set(createHash("sha256").update(value).digest("hex"), value);
+    } catch (error) {
+      (isMalformedMaterial(error) ? lost : unknown).push(fingerprintOf(entry));
+    }
+  }));
+  const unknownFingerprints = new Set(unknown.filter((fingerprint): fingerprint is string => fingerprint !== null));
+  const uncovered = (fingerprint: string | null) => fingerprint === null || !resolved.has(fingerprint);
+  if (lost.some((fingerprint) => uncovered(fingerprint) && (fingerprint === null || !unknownFingerprints.has(fingerprint)))) return { kind: "none" };
+  if (lost.some(uncovered) || unknown.some(uncovered)) return { kind: "unknown" };
+  return { kind: "covered", values: [...resolved.values()].sort((left, right) => right.length - left.length) };
+}
+
 export function createRunOutputSecretStore(db: Db) {
   const provider = getSecretProvider("local_encrypted");
   const snapshot = sql`jsonb_build_object('paperclipOutputSecretRedactions', ${heartbeatRuns.contextSnapshot} -> 'paperclipOutputSecretRedactions')`;
@@ -207,7 +340,9 @@ export function createRunOutputSecretStore(db: Db) {
       const rows = await db.select({ contextSnapshot: snapshot }).from(heartbeatRuns)
         .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId)));
       return Promise.all(rows.flatMap((row) => registryEntries(row.contextSnapshot, OUTPUT_SECRET_KEY))
-        .map((entry) => provider.resolveVersion({ material: entry.material, externalRef: null })));
+        .map((entry) => provider.resolveVersion({ material: entry.material, externalRef: null }).catch((error: unknown) => {
+          throw isMalformedMaterial(error) ? new RunSecretMaterialUnreadableError() : error;
+        })));
     },
   };
 }
