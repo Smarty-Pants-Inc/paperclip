@@ -4,6 +4,7 @@ import { logger } from "../../middleware/logger.js";
 import { connectionInstructionsWithUnavailableNotice, type ConnectionInstructionOmission } from "../connection-instructions.js";
 import { readNativeStartupCleanup } from "./native-startup-cleanup-marker.js";
 import { OWN_PROCESS_START_EVENT_TYPES } from "../native-process-start-events.js";
+import { NATIVE_SESSION_PROVIDER_EVENT_TYPES } from "./native-session-provider-events.js";
 import { and, desc, eq, exists, inArray, isNotNull, ne, not, notInArray, or, sql } from "drizzle-orm";
 import {
   heartbeatRunEvents, heartbeatRuns, nativeRunFinalizations, nativeRunnerCheckpoints, nativeRunResults, type Db,
@@ -303,15 +304,7 @@ export function selectNativeSessionResumeRun<
   return null;
 }
 
-export const NATIVE_SESSION_PROVIDER_EVENT_TYPES = [
-  "harness.ready",
-  "session.started",
-  "session.resumed",
-  "session.updated",
-  "turn.started",
-  "provider.event",
-  "provider.rpc_result",
-];
+export { NATIVE_SESSION_PROVIDER_EVENT_TYPES };
 
 export async function nativeSessionProviderEvidence(
   db: Pick<Db, "select">,
