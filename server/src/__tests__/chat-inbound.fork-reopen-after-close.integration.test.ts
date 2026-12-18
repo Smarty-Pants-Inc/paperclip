@@ -69,6 +69,8 @@ describeEmbeddedPostgres("a saved chat message on a task the person then closed"
     const deferred = async () => (await saved()).filter(row => row.status === "deferred_issue_execution");
     // The receipt is visible before the webhook finishes its acknowledgement.
     // The check writer uses the same publication lease and yields if it is busy.
+    const publisherIdle = async () => !(await db.select({ id: chatEndpointLeases.id }).from(chatEndpointLeases).where(and(
+      eq(chatEndpointLeases.endpointId, f.endpoint.id), eq(chatEndpointLeases.leaseKey, "github-publication:97531:427")))).length;
     const waitForReview = async (count: number) => {
       await expect.poll(deferred, { timeout: 10_000 }).toHaveLength(count);
       await expect.poll(async () => {
@@ -77,9 +79,7 @@ describeEmbeddedPostgres("a saved chat message on a task the person then closed"
           const source = actions.find(a => a.id === wake.id && a.status === "processed");
           return source && actions.some(a => a.deliveryId === source.deliveryId && a.kind === "github_response_comment" && a.status === "processed");
         });
-        const leases = await db.select({ id: chatEndpointLeases.id }).from(chatEndpointLeases).where(and(
-          eq(chatEndpointLeases.endpointId, f.endpoint.id), eq(chatEndpointLeases.leaseKey, "github-publication:97531:427")));
-        return settled && leases.length === 0;
+        return settled && await publisherIdle();
       }, { timeout: 10_000 }).toBe(true);
     };
     let reopen: (() => Promise<number>) | undefined;
@@ -125,7 +125,11 @@ describeEmbeddedPostgres("a saved chat message on a task the person then closed"
       });
       const sent = followUp();
       await posting.promise;
-      finishPost = async () => { release.resolve(); await sent; };
+      finishPost = async () => {
+        release.resolve();
+        await sent;
+        await expect.poll(publisherIdle, { timeout: 10_000 }).toBe(true);
+      };
     } else if (providerCase === "busy") {
       await withGitHubPublicationLease(db, { companyId: f.companyId, endpointId: f.endpoint.id,
         repositoryId: "97531", number: 427 }, f.providerFetch, followUp);
@@ -269,11 +273,25 @@ describeEmbeddedPostgres("a saved chat message on a task the person then closed"
       await s.heartbeat.resumeDeferredExecutionReceipts({ companyId: s.f.companyId });
       expect(await s.readReceipt()).toMatchObject({ status: "skipped", error: "task_closed" });
       await s.finishPost!();
-      await expect.poll(async () => (await s.response())?.result?.id).toBeTruthy();
+      expect((await s.response())?.result?.id).toBeTruthy();
       await s.responses.processPending();
       const ack = await s.response();
       expect(ack?.result?.final).toBe(true);
       expect(s.f.responseComments.get(Number(ack!.result!.id))?.body).toContain("stopped before completing");
+    } finally { resetProcessRunAdmissionForTests(); }
+  }, 120_000);
+
+  it("does not keep requeuing the late pause when the task is blocked again for other work", async () => {
+    const s = await savedThenClosed("cancelled", "posting");
+    try {
+      await s.heartbeat.resumeDeferredExecutionReceipts({ companyId: s.f.companyId });
+      await s.finishPost!();
+      await db.update(issues).set({ status: "blocked" }).where(eq(issues.id, s.issueId));
+      await s.responses.processPending();
+      expect(await s.response()).toMatchObject({ status: "processed", result: { final: true } });
+      const writes = s.f.responseWrites.length;
+      await s.responses.processPending();
+      expect(s.f.responseWrites).toHaveLength(writes);
     } finally { resetProcessRunAdmissionForTests(); }
   }, 120_000);
 
@@ -284,7 +302,7 @@ describeEmbeddedPostgres("a saved chat message on a task the person then closed"
       const writes = s.f.responseWrites.length;
       await s.heartbeat.resumeDeferredExecutionReceipts({ companyId: s.f.companyId });
       await s.responses.processPending();
-      expect((await s.response())?.result?.final).toBe(true);
+      expect(await s.response()).toMatchObject({ status: "processed", result: { final: true, code: "task_closed" } });
       const removals = await db.select().from(chatActions).where(and(eq(chatActions.companyId, s.f.companyId),
         eq(chatActions.endpointId, s.f.endpoint.id), eq(chatActions.providerActionId, `receipt_reaction_remove:${s.deliveryId}`)));
       expect(removals).toHaveLength(1);
@@ -304,7 +322,8 @@ describeEmbeddedPostgres("a saved chat message on a task the person then closed"
       await checks.processPending();
       const actions = await s.checkActions();
       expect(actions).toHaveLength(2);
-      expect(actions[1]).toMatchObject({ status: "processed", payload: { admitted: false, reason: "identity_revoked" } });
+      expect(actions[1]).toMatchObject({ status: "processed", result: { code: "superseded" },
+        payload: { admitted: false, reason: "identity_revoked" } });
       expect(s.writes).toHaveLength(1);
     } finally { resetProcessRunAdmissionForTests(); }
   }, 120_000);
