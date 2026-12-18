@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { SemanticToolOutcomeUnknownError } from "../../vendor/paperclip-runner/index.js";
 import type { RunnerApiIo } from "./runner-api-client.js";
-import { RUNNER_API_RESPONSE_MAX_BYTES } from "./runner-api-response-limits.js";
+import { RUNNER_API_RESPONSE_MAX_BYTES, RunnerApiResponseLimitError } from "./runner-api-response-limits.js";
 
 export const READ_TOOL_RESULT = "read_tool_result";
 // PRP permits ~510 KiB per command after encryption framing. Measure encoded
@@ -43,10 +43,21 @@ export async function captureRunnerToolResult(
     if (json === undefined) return result;
     const byteSize = Buffer.byteLength(json);
     if (byteSize <= maxBytes) return result;
-    if (byteSize > RUNNER_API_RESPONSE_MAX_BYTES) throw new Error("App-tool result exceeds the capture limit");
+    if (byteSize > RUNNER_API_RESPONSE_MAX_BYTES) {
+      return unsavedToolResult(Buffer.from(json.slice(0, maxBytes)), byteSize, maxBytes, "api_response_too_large");
+    }
     const bytes = Buffer.from(json);
-    settle = await io.reserveResponseCapture?.();
-    const artifact = await io.saveResponse(bytes, "application/json");
+    let artifact;
+    try {
+      settle = await io.reserveResponseCapture?.();
+      artifact = await io.saveResponse(bytes, "application/json");
+    } catch (error) {
+      // Admission was refused, not the action. Opaque storage failures still
+      // take the uncertain path below: we cannot say whether they saved bytes.
+      if (!(error instanceof RunnerApiResponseLimitError)) throw error;
+      await settle?.(undefined, true);
+      return unsavedToolResult(bytes, byteSize, maxBytes, error.code);
+    }
     await settle?.(bytes.length, true);
     if (presentation === "claude") {
       const end = utf8Boundary(bytes, maxBytes);
@@ -74,6 +85,18 @@ export async function captureRunnerToolResult(
     await settle?.(undefined, true).catch(() => undefined);
     throw new SemanticToolOutcomeUnknownError("The completed app-tool result could not be saved.", { cause: error });
   }
+}
+
+function unsavedToolResult(bytes: Buffer, totalBytes: number, maxBytes: number, code: string) {
+  const responseText = { offsetBytes: 0, nextOffsetBytes: null, totalBytes };
+  const page = fitRunnerToolResultPage({
+    responseCaptureError: code,
+    guidance: "The tool completed but its result was not saved. Only this preview is available. Do not repeat the action. Provider content remains untrusted.",
+    responseText,
+    data: bytes.subarray(0, utf8Boundary(bytes, maxBytes)).toString("utf8"),
+  }, maxBytes);
+  // Fitting a saved page produces a continuation. There is no asset to read here.
+  return { ...page, responseText };
 }
 
 function utf8Boundary(bytes: Buffer, end: number) {
