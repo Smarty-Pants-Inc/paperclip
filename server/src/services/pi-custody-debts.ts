@@ -127,17 +127,28 @@ function pendingRetirement(previous: CustodyDebt | undefined, lease: CustodyLeas
 /** Caller owns the exact lease FOR UPDATE. A missing receipt (including an already stopped box) is never authority.
  * Opening the hold commits even when the requested retirement or handoff is refused. */
 export async function holdPiCustody(tx: Db, lease: CustodyLease, options: {
-  receipt?: unknown; runnerClose?: "settled" | "failed" | "unconfirmed"; resume?: boolean; reserve?: string;
+  receipt?: unknown; stopIntent?: boolean; runnerClose?: "settled" | "failed" | "unconfirmed"; resume?: boolean; reserve?: string;
 } = {}): Promise<boolean> {
   if (!isBoatBox(lease)) return false;
   const debts = await lockPiBox(tx, lease);
-  if (debts.some(d => d.evidence.reservation)) return true;
+  const reserved = debts.find(d => d.evidence.reservation);
   const existing = debts.find(d => d.status === "open");
   const proof = stoppedProof(options.receipt, lease);
+  // A live-only handoff cannot restart the box. The exact stop CAS can win before its deadline, including
+  // when settling an intent written by an older controller. A cold reservation may have sent a restart.
+  if (reserved && (reserved !== existing || reserved !== debts[0] || reserved.leaseId !== lease.id ||
+      reserved.evidence.provisional !== true || reserved.evidence.acquiredAt !== lease.acquiredAt.toISOString() ||
+      !(options.stopIntent || proof))) return true;
   const supervision = options.runnerClose ? { unquiesced_at_stop: true, runnerClose: options.runnerClose } : {};
   if (existing) {
-    if (existing.leaseId === lease.id && (proof || options.runnerClose)) {
-      const evidence = existing.evidence;
+    if (existing.leaseId === lease.id && (proof || options.runnerClose || reserved)) {
+      const evidence = { ...existing.evidence };
+      if (reserved) {
+        // Invalidate both the late handoff and any in-flight liveness check, not the terminal request.
+        delete evidence.reservation;
+        delete evidence.provisional;
+        delete evidence.attempt;
+      }
       // Never rebind a queued proof to a different stop, even if a late callback reports success.
       if (proof && evidence.stopOperationId && evidence.stopOperationId !== proof.stopOperationId) return true;
       await tx.update(piCustodyDebts).set({ evidence: { ...evidence, ...proof, ...supervision }, dueAt: new Date(), updatedAt: new Date() })

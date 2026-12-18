@@ -229,7 +229,7 @@ async function prepareStopAndRetain(db: Db, lease: Lease, fromStatus: string, re
     const [updated] = await prepare(tx);
     // The pending lease leaves the candidate list immediately. Publish the physical fence in the same
     // transaction, before any stop RPC, so a rejection cannot look like permission to allocate a new box.
-    if (updated) await holdPiCustody(tx, updated);
+    if (updated) await holdPiCustody(tx, updated, { stopIntent: true });
     return updated ?? null;
   }, { companyId: lease.companyId, runId: lease.heartbeatRunId ?? undefined });
 }
