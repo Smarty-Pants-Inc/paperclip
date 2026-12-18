@@ -26,7 +26,7 @@ export type InitialRecipe = z.infer<typeof recipeSchema>;
 type Workspace = Pick<typeof executionWorkspaces.$inferSelect, "companyId" | "id" | "metadata">;
 type Commands = readonly (string | null | undefined)[];
 export const INITIAL_RECIPE = "remoteWorkspaceInitialRecipe";
-export const INITIAL_STAGE = "remote_workspace_initial_stage";
+export const INITIAL_RESERVATION = "remote_workspace_initial_reservation";
 export const INITIAL_SOURCE_UNAVAILABLE = "remote_workspace_initial_source_unavailable";
 
 function networkOrigin(url: string) {
@@ -148,11 +148,13 @@ export async function sealInitialRecipe(db: Db, expected: InitialRecipe) {
         item.exitCode = 0;
       }
     }
-    // Only first reservations (new workspace, epoch 1) can get here. Reserve the same operation
-    // the first boundary will consume. A completed staging step is not a completed snapshot.
+    // Only the first reservation can get here. This transaction completes the reservation,
+    // not the snapshot. Inventory is optional: treat it as abandoned until its reply commits.
+    // A controller death must never leave a running operation that blocks loss recovery.
     const [operation] = await tx.insert(workspaceOperations).values({ companyId: current.companyId,
       executionWorkspaceId: workspace.id, heartbeatRunId: current.runId, issueId: current.issueId,
-      phase: INITIAL_STAGE, status: "running", metadata: { epoch: current.epoch, generation: 1 } }).returning({ id: workspaceOperations.id });
+      phase: INITIAL_RESERVATION, status: "succeeded", finishedAt: new Date(), metadata: { epoch: current.epoch, generation: 1,
+        inventory: { state: "abandoned", reason: "reply_unconfirmed" } } }).returning({ id: workspaceOperations.id });
     current.operationId = operation!.id;
     await beginWorkspaceSnapshot(tx as unknown as Db, { companyId: current.companyId, workspaceId: workspace.id,
       operationId: current.operationId, runId: current.runId, epoch: current.epoch, parentSnapshotId: null, generation: 1 });

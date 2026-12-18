@@ -300,7 +300,7 @@ describe("first save of a new repository workspace", () => {
     const home = await fs.mkdtemp(path.join(directory, "stage-crash-"));
     const worker = fork(new URL("../__tests__/helpers/initial-workspace-handoff.fork.test-worker.ts", import.meta.url), [], {
       execArgv: ["--import", createRequire(import.meta.url).resolve("tsx")],
-      env: { NODE_ENV: "test", PATH: process.env.PATH, TMPDIR: os.tmpdir(), HOME: home, PAPERCLIP_HOME: home,
+      env: { NODE_ENV: "test", TSX_DISABLE_CACHE: "1", PATH: process.env.PATH, TMPDIR: os.tmpdir(), HOME: home, PAPERCLIP_HOME: home,
         PAPERCLIP_SECRETS_MASTER_KEY: process.env.PAPERCLIP_SECRETS_MASTER_KEY },
       stdio: ["ignore", "ignore", "ignore", "ipc"],
     });
@@ -319,6 +319,9 @@ describe("first save of a new repository workspace", () => {
       eq(workspaceOperations.companyId, companyId), eq(workspaceOperations.executionWorkspaceId, input.workspace.id),
       eq(workspaceOperations.status, "running")));
     expect(blocking).toEqual([]);
+    const [reservation] = await db.select().from(workspaceOperations).where(eq(workspaceOperations.executionWorkspaceId, input.workspace.id));
+    expect(reservation).toMatchObject({ phase: "remote_workspace_initial_reservation", status: "succeeded",
+      metadata: { inventory: { state: "abandoned", reason: "reply_unconfirmed" } } });
     expect(await nativeWorkspaceExportPendingForLease(db, input.lease)).toBe(true);
     release.resolve();
     const workspace = await read();
@@ -326,6 +329,22 @@ describe("first save of a new repository workspace", () => {
     const target = sandbox(authority.location!.remoteCwd, input.lease);
     const saved = await saveRemoteWorkspace({ ...input, workspace, target, assertOwned: async () => {} });
     expect(saved.generation).toBe(1);
+    expect(await nativeWorkspaceExportPendingForLease(db, input.lease)).toBe(false);
+  }, 120_000);
+
+  it("recovers an expired unused reservation without reopening it or losing the held files", async () => {
+    const { input, read, release } = await fresh(true);
+    const ready = await prepareRemoteWorkspace(input);
+    await joinInitialSave({ ...input, workspace: ready.workspace }, readRemoteWorkspaceAuthority(ready.workspace.metadata)!);
+    // Simulate the ledger after retention of an old empty candidate. No object was uploaded or removed.
+    const [prior] = await db.update(executionWorkspaceSnapshots).set({ status: "deleted" }).where(and(
+      eq(executionWorkspaceSnapshots.executionWorkspaceId, input.workspace.id), eq(executionWorkspaceSnapshots.status, "pending"))).returning();
+    expect(prior).toMatchObject({ objectKey: null, generation: 1 });
+    expect(await nativeWorkspaceExportPendingForLease(db, input.lease)).toBe(true);
+    release.resolve();
+    const saved = await saveRemoteWorkspace({ ...input, workspace: ready.workspace, assertOwned: async () => {} });
+    expect(saved.generation).toBe(2);
+    expect(initialRecipe(await read())?.publication).toEqual({ snapshotId: saved.snapshotId, state: "first_boundary" });
     expect(await nativeWorkspaceExportPendingForLease(db, input.lease)).toBe(false);
   }, 120_000);
 
@@ -487,7 +506,8 @@ describe("first save of a new repository workspace", () => {
         .where(eq(executionWorkspaceSnapshots.executionWorkspaceId, input.workspace.id));
       expect(candidate).toMatchObject({ generation: 1, status: "pending", objectKey: null });
       const [stage] = await db.select().from(workspaceOperations).where(eq(workspaceOperations.id, candidate!.sourceOperationId));
-      expect(stage).toMatchObject({ phase: "remote_workspace_initial_stage", status: "succeeded", metadata: { treeBytes: expect.any(Number) } });
+      expect(stage).toMatchObject({ phase: "remote_workspace_initial_reservation", status: "succeeded",
+        metadata: { inventory: { state: "succeeded", treeBytes: expect.any(Number) } } });
     }
     for (const repo of [ready.remoteRoot, ...repositories.map(r => path.join(ready.remoteRoot, r.relativePath))]) {
       expect(await fs.readFile(path.join(repo, "note"), "utf8")).toMatch(/^(main|one|two)$/);

@@ -1,5 +1,5 @@
 import { and, eq } from "drizzle-orm";
-import { executionWorkspaces, type Db } from "@paperclipai/db";
+import { executionWorkspaces, issues, type Db } from "@paperclipai/db";
 import { readRemoteWorkspaceAuthority, type RemoteWorkspaceAuthority } from "@paperclipai/shared";
 import { persistActivity } from "./activity-log.js";
 import { initialRecipe, recipeOwnsSource } from "./remote-workspace-initial-recipe.js";
@@ -65,8 +65,10 @@ export async function abandonUnverifiedRemoteWorkspaceEpoch(tx: Transaction, inp
   const recipe = current.snapshotId === null ? initialRecipe(workspace) : null;
   const fromRecipe = !!recipe?.sealedAt && recipeOwnsSource(recipe, current);
   if (fromRecipe) {
+    const [task] = await tx.select({ id: issues.id }).from(issues).where(and(eq(issues.companyId, input.companyId), eq(issues.id, recipe.issueId)));
+    if (!task) throw new Error("remote_workspace_run_binding_changed");
     const { issueService } = await import("./issues.js");
-    await issueService(tx as unknown as Db).addComment(recipe.issueId,
+    await issueService(tx as unknown as Db).addComment(task.id,
       "The first turn's workspace edits were not saved. Recovery will use the original repository commits and rerun provisioning. "
       + "If those commits are unavailable, recovery will stop rather than substitute newer files.", {},
       { authorType: "system", presentation: systemNoticePresentation({ tone: "warning", title: "Workspace changes not saved" }) });

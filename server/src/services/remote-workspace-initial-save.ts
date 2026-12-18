@@ -2,7 +2,7 @@ import { and, eq } from "drizzle-orm";
 import { executionWorkspaces, issues, workspaceOperations, type Db } from "@paperclipai/db";
 import { readRemoteWorkspaceAuthority, type RemoteWorkspaceAuthority } from "@paperclipai/shared";
 import { logger } from "../middleware/logger.js";
-import { INITIAL_RECIPE, INITIAL_STAGE, initialRecipe, recipeOwnsSource, type InitialRecipe } from "./remote-workspace-initial-recipe.js";
+import { INITIAL_RECIPE, INITIAL_RESERVATION, initialRecipe, recipeOwnsSource, type InitialRecipe } from "./remote-workspace-initial-recipe.js";
 import { stageInitialWorkspaceCapture, type RemoteWorkspaceTarget } from "./remote-workspace-transport.js";
 import { systemNoticePresentation } from "./recovery/notice-format.js";
 import { measureRunPhase } from "./execution-preparation-timing.js";
@@ -78,10 +78,11 @@ export function startInitialSave(db: Db, recipe: InitialRecipe, target: RemoteWo
   const settle = async (status: "succeeded" | "failed", treeBytes: number | null) => {
     const finishedAt = new Date();
     // The boundary can already have claimed the reservation on another controller.
-    const [stored] = await db.update(workspaceOperations).set({ status, finishedAt, updatedAt: finishedAt,
-      metadata: { epoch: recipe.epoch, generation: 1, stageMs: finishedAt.getTime() - start, treeBytes },
+    const [stored] = await db.update(workspaceOperations).set({ updatedAt: finishedAt,
+      metadata: { epoch: recipe.epoch, generation: 1, inventory: { state: status, stageMs: finishedAt.getTime() - start,
+        treeBytes, ...(status === "failed" ? { reason: "setup_failed" } : {}) } },
     }).where(and(eq(workspaceOperations.companyId, companyId), eq(workspaceOperations.id, operationId),
-      eq(workspaceOperations.phase, INITIAL_STAGE), eq(workspaceOperations.status, "running"))).returning({ id: workspaceOperations.id });
+      eq(workspaceOperations.phase, INITIAL_RESERVATION))).returning({ id: workspaceOperations.id });
     if (stored && status === "failed") await reportInitialSaveFailure(db, recipe);
   };
   const job = setup.then(bytes => settle("succeeded", bytes), () => settle("failed", null))

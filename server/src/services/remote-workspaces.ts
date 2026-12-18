@@ -2,7 +2,7 @@ import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notificatio
 import { currentControllerProcessStamp, type ControllerProcess } from "./controller-process-identity.js";
 import { workspaceAllocationFiles } from "./remote-workspace-allocation.js";
 import { firstPublication, joinInitialSave, reportInitialSaveFailure, startInitialSave } from "./remote-workspace-initial-save.js";
-import { INITIAL_RECIPE, INITIAL_SOURCE_UNAVAILABLE, INITIAL_STAGE, initialRecipe, inspectInitialRepositories, matchesInitialCheckout, newInitialRecipe,
+import { INITIAL_RECIPE, INITIAL_SOURCE_UNAVAILABLE, INITIAL_RESERVATION, initialRecipe, inspectInitialRepositories, matchesInitialCheckout, newInitialRecipe,
   pinnedInitialSource, recipeOwnsSource, sealInitialRecipe } from "./remote-workspace-initial-recipe.js";
 import { readNativeWorkspaceMigration } from "./native-runtime/native-workspace-migration.js";
 import { createHash, randomUUID } from "node:crypto";
@@ -931,12 +931,18 @@ export async function saveRemoteWorkspace(input: {
     // the boundary performs the entire capture and verification itself, even after a restart.
     const recipe = !current.snapshotId ? initialRecipe(workspace) : null;
     if (recipe?.operationId && recipeOwnsSource(recipe, current)) {
-      const [candidate] = await tx.select().from(workspaceOperations).where(and(
-        eq(workspaceOperations.companyId, workspace.companyId), eq(workspaceOperations.executionWorkspaceId, workspace.id),
-        eq(workspaceOperations.id, recipe.operationId), eq(workspaceOperations.phase, INITIAL_STAGE),
+      // Retention can have retired an unused pending reservation. Never reopen a deleted
+      // generation: in that case reserve the next number below, from the same held source.
+      const [candidate] = await tx.select({ id: workspaceOperations.id, metadata: workspaceOperations.metadata,
+        status: workspaceOperations.status, startedAt: workspaceOperations.startedAt, issueId: workspaceOperations.issueId,
+      }).from(workspaceOperations).innerJoin(executionWorkspaceSnapshots, and(
+        eq(executionWorkspaceSnapshots.companyId, workspace.companyId), eq(executionWorkspaceSnapshots.executionWorkspaceId, workspace.id),
+        eq(executionWorkspaceSnapshots.sourceOperationId, workspaceOperations.id), eq(executionWorkspaceSnapshots.status, "pending"),
+      )).where(and(eq(workspaceOperations.companyId, workspace.companyId), eq(workspaceOperations.executionWorkspaceId, workspace.id),
+        eq(workspaceOperations.id, recipe.operationId), eq(workspaceOperations.phase, INITIAL_RESERVATION),
         eq(workspaceOperations.heartbeatRunId, input.runId))).for("update");
       if (candidate) {
-        if (!recipe.sealedAt || recipe.issueId !== issueId || candidate.metadata?.epoch !== current.epoch
+        if (!recipe.sealedAt || recipe.issueId !== issueId || candidate.issueId !== issueId || candidate.metadata?.epoch !== current.epoch
           || !sameExportLocation(current.location, expected.location!)) throw new Error("remote_workspace_authority_changed");
         const [claimed] = await tx.update(workspaceOperations).set({ phase: "remote_workspace_snapshot", status: "running",
           startedAt: new Date(), finishedAt: null, updatedAt: new Date(), metadata: {
