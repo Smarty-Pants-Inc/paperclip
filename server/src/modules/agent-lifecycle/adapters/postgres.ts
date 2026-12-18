@@ -24,10 +24,13 @@ export function lifecycleUnavailableRetryDelayMs(passes: number) {
 }
 type ChangeOptions = { version?: number; owner?: string; reason?: string; responsibleUserId?: string | null };
 
-// Prepared drafts wait for the wizard; they have no background verification obligation.
+// Every verifying hire reports status=paused. Only the saved holds (including
+// setup drafts) and pause reason distinguish a pause from ordinary setup.
+const verificationAllowed = sql`${agents.lifecycleHolds} = '[]'::jsonb and ${agents.pauseReason} is null`;
+
 export const pendingLifecycleWork = and(
   inArray(agents.lifecycleState, ["preparing", "verifying", "pausing", "resuming", "terminating", "cleaning_up"]),
-  sql`not (${agents.lifecycleState} = 'verifying' and ${agents.lifecycleHolds} @> '["setup"]'::jsonb)`,
+  sql`(${agents.lifecycleState} <> 'verifying' or (${verificationAllowed}))`,
   sql`not (${agents.lifecycleState} in ('verifying', 'resuming') and coalesce(${agents.lifecycleOperation}->>'retryRequired', 'false') = 'true')`,
   sql`not (${agents.lifecycleState} = 'verifying' and coalesce(${agents.lifecycleOperation}->>'waitingForSignal', 'false') = 'true')`,
 );
@@ -35,6 +38,7 @@ export const pendingLifecycleWork = and(
 /** A bounded startup pass rechecks this saved wait once, without a timer. */
 export const lifecycleSignalWait = and(
   eq(agents.lifecycleState, "verifying"),
+  verificationAllowed,
   sql`coalesce(${agents.lifecycleOperation}->>'waitingForSignal', 'false') = 'true'`,
   sql`coalesce(${agents.lifecycleOperation}->>'retryRequired', 'false') <> 'true'`,
 );
