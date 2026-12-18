@@ -136,8 +136,10 @@ export function useAgentNameFixed(agent: Pick<Agent, "id" | "companyId"> | null 
  * conversation the viewer may read. A person with no main agent gets no bold row:
  * none is invented.
  */
-export function SidebarPrimaryAgents({ companyId, userId, agents }: { companyId: string | null; userId: string | null; agents: readonly Agent[] }) {
-  const [open, setOpen] = useState(true);
+export function SidebarPrimaryAgents({ companyId, userId, agents, unreadAgentIds, open: openProp, onOpenChange }: { companyId: string | null; userId: string | null; agents: readonly Agent[]; unreadAgentIds?: ReadonlySet<string>; open?: boolean; onOpenChange?: (open: boolean) => void }) {
+  const [openState, setOpenState] = useState(true);
+  const open = openProp ?? openState;
+  const setOpen = onOpenChange ?? setOpenState;
   const [expanded, setExpanded] = useState(false);
   const primary = usePrimaryAgentPresentation(companyId);
   const others = useOtherPrimaryAgents(companyId, userId);
@@ -156,7 +158,8 @@ export function SidebarPrimaryAgents({ companyId, userId, agents }: { companyId:
   const hidden = rows.length - shown.length;
   return <SidebarSection label="Smarties" collapsible={{ open, onOpenChange: setOpen }}>
     {own ? <SidebarNavItem className="design-sidebar-item font-semibold !text-foreground" to={`/chats/${encodeURIComponent(agentRouteRef(own))}`}
-      label={own.name} iconNode={<AgentAvatar agent={own} size={16} />} />
+      label={own.name} iconNode={<AgentAvatar agent={own} size={16} />}
+      badge={unreadAgentIds?.has(own.id) ? 1 : undefined} badgeLabel="unread chats" />
       : primary?.loading ? <div className="mx-4 flex h-8 items-center gap-2.5" aria-hidden><Skeleton className="size-4 rounded-full" /><Skeleton className="h-3 w-24" /></div> : null}
     {others.isPending ? <div className="mx-4 flex h-8 items-center gap-2.5" role="status" aria-label="Loading Smarties"><Skeleton className="size-4 rounded-full" /><Skeleton className="h-3 w-20" /></div> : null}
     {others.isError ? <div role="alert" className="mx-4 flex min-h-8 items-center gap-2 text-xs text-muted-foreground">
