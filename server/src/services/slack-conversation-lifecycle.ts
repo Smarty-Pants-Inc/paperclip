@@ -5,6 +5,7 @@ import { notifyUnsafeWorkspaceExportRecovery } from "./unsafe-workspace-export-n
 import { and, asc, desc, eq, gt, inArray, isNull, sql } from "drizzle-orm";
 import { chatConversations, chatEndpoints, heartbeatRuns, issueComments, issues, type Db } from "@paperclipai/db";
 import { persistActivity, publishActivity, type ActivityPublication } from "./activity-log.js";
+import { PROSE_BESIDE_CARD_REPLY_KEY_PREFIX } from "./chat-prose-beside-card.js";
 
 export type ExternalConversationSettlementScope = { companyId: string; issueId?: string; runId?: string };
 
@@ -69,6 +70,7 @@ async function readSettlement(db: Pick<Db, "select" | "execute">, companyId: str
         and p.state = 'published' and p.provider_message_id is not null
         and response.created_by_run_id = ${run.id} and response.author_agent_id = ${run.agentId}
         and response.deleted_at is null
+        and coalesce(response.client_request_id, '') not like ${PROSE_BESIDE_CARD_REPLY_KEY_PREFIX + '%'}
         and response.created_at >= (select original.created_at from issue_comments original
           where original.company_id = ${companyId} and original.id = ${wake.id})
         and response.metadata->>'authorizationReason' = 'allow_chat_run_presentation')
