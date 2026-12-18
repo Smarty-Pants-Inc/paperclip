@@ -229,9 +229,10 @@ describe("the opening of a kept native session's next turn", () => {
         contextSnapshot: { ...context, executionContinuation: envelope, nativeContinuationReadState: readState },
         runnerProfileJson: { sessionCheckpoint: { sessionId: providerSessionId, providerSessionId }, nativeExecutionInput: built,
           nativeDeliveredContinuationMessages: receipt.delivered, nativeBootstrapDeliveredContinuationMessages: receipt.bootstrap } });
-      // Codex records the provider session each run resumed (session.resumed); Pi records none.
+      // Codex records the provider session each run started or resumed (session.started, then session.resumed); Pi none.
       await db.insert(heartbeatRunEvents).values([
-        ...(options.sessionEvents ? [{ eventType: "session.resumed", payload: { prpEvent: { payload: { providerSessionId } } } }] : []),
+        ...(options.sessionEvents ? [{ eventType: previousRunId ? "session.resumed" : "session.started",
+          payload: { prpEvent: { payload: { providerSessionId } } } }] : []),
         { eventType: "turn.started" }, { eventType: "turn.accepted" },
       ].map((event, index) => ({ companyId, agentId, runId: turnRunId, seq: index + 1, ...event })));
       previousRunId = turnRunId;
@@ -253,12 +254,13 @@ describe("the opening of a kept native session's next turn", () => {
 
   // A person's long instruction that the first opening's bootstrap history clipped was not delivered whole: the next
   // run's delta still carries it. One the history carried whole is not sent again.
-  it("keeps a comment the bootstrap history clipped in the next run's delta, and not one it carried whole", async () => {
+  // The same whichever witness proves the session: a session event proves the session, not what the opening carried.
+  it.each([false, true])("keeps a comment the bootstrap history clipped in the next run's delta, and not one it carried whole (session events: %s)", async (sessionEvents) => {
     const issue = await task();
     const { deltas, postedIds } = await keptSessionRuns(issue, [
       [{ body: `Long pasted instruction: ${"y".repeat(500_000)} END`, atMinute: 0 }, { body: "Short note", atMinute: 1 }],
       [{ body: "Bridge post 1", atMinute: 20 }],
-    ]);
+    ], {}, { sessionEvents });
     const [clipped, whole] = postedIds[0]!;
     expect(deltas[0]).toContain(clipped);
     expect(deltas[0]).not.toContain(whole);
