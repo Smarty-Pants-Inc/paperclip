@@ -1084,6 +1084,11 @@ type RecoveryIssue = Omit<typeof issues.$inferSelect, "description">;
 
 const { description: _unusedIssueDescription, ...recoveryIssueFields } = getTableColumns(issues);
 
+export type StrandedWorkspaceRetry = {
+  issueId: string;
+  stillNeeded: (tx: Db) => Promise<boolean>;
+};
+
 /** Why the stranded sweep could not queue a successor. A spent budget and a
  * refused continuation both end automatic recovery for that run, so the sweep
  * escalates the task once instead of trying again on every pass. */
@@ -1091,6 +1096,7 @@ export type StrandedRecoveryOutcome = {
   retryExhausted?: boolean;
   /** Stop won the scheduler's locked recheck after the sweep read the run. */
   personStopped?: boolean;
+  workspaceWaitChanged?: boolean;
   /** The person's original Retry or message no longer authorizes this run's
    * continuation (for example the task or its message changed since). */
   continuationRefused?: boolean;
@@ -1103,6 +1109,7 @@ export function recoveryService(
     scheduleRecoveryRetry?: (
       runId: string,
       outcome?: StrandedRecoveryOutcome,
+      workspaceWait?: StrandedWorkspaceRetry,
     ) => Promise<typeof heartbeatRuns.$inferSelect | null>;
     /** Settle retained explicit retry claims through the queue-first release policy. */
     settleExplicitContinuationRetry?: (run: typeof heartbeatRuns.$inferSelect) => Promise<void>;
@@ -1172,18 +1179,18 @@ export function recoveryService(
     return { agent, invokable };
   }
 
-  async function hasExternalReviewWait(issue: RecoveryIssue, pass?: RecoveryPassReads) {
+  async function hasExternalReviewWait(issue: RecoveryIssue, pass?: RecoveryPassReads, reader = db) {
     if (pass?.issueIds.has(issue.id)) {
       const key = `external-review-waits:${issue.companyId}`;
       let waiting = pass.reads.get(key) as Promise<Set<string>> | undefined;
       if (!waiting) {
-        waiting = listExternalReviewWaits(db, issue.companyId, [...pass.issueIds])
+        waiting = listExternalReviewWaits(reader, issue.companyId, [...pass.issueIds])
           .then((waits) => new Set(waits.map((wait) => wait.issueId)));
         pass.reads.set(key, waiting);
       }
       if ((await waiting).has(issue.id)) return true;
     }
-    return (await listExternalReviewWaits(db, issue.companyId, [issue.id])).length > 0;
+    return (await listExternalReviewWaits(reader, issue.companyId, [issue.id])).length > 0;
   }
 
   function recoveryRunQuery() {
@@ -1704,19 +1711,20 @@ export function recoveryService(
     issue: RecoveryIssue,
     latestRun: LatestIssueRun,
     pass?: RecoveryPassReads,
+    reader = db,
   ) {
     if (issue.monitorNextCheckAt) return true;
     if (issue.status === "in_review" && latestRun?.status === "succeeded" &&
-      await hasExternalReviewWait(issue, pass)) return true;
+      await hasExternalReviewWait(issue, pass, reader)) return true;
     if (issue.status === "in_progress" && latestRun?.status === "succeeded" && latestRun.agentId === issue.assigneeAgentId &&
-      await hasCommittedNativePlanWait(db, { companyId: issue.companyId, issueId: issue.id, runId: latestRun.id, agentId: latestRun.agentId })) return true;
+      await hasCommittedNativePlanWait(reader, { companyId: issue.companyId, issueId: issue.id, runId: latestRun.id, agentId: latestRun.agentId })) return true;
     if (issue.status === "in_progress" && latestRun?.status === "succeeded" && latestRun.agentId === issue.assigneeAgentId &&
-      await hasCommittedNativeResponseWakeWait(db, { companyId: issue.companyId, issueId: issue.id, runId: latestRun.id, agentId: latestRun.agentId })) return true;
+      await hasCommittedNativeResponseWakeWait(reader, { companyId: issue.companyId, issueId: issue.id, runId: latestRun.id, agentId: latestRun.agentId })) return true;
     if (
       issue.status === "in_progress" &&
       latestRun?.status === "succeeded" &&
       latestRun.agentId === issue.assigneeAgentId &&
-      (await hasCommittedNativeBoardResponseWait(db, {
+      (await hasCommittedNativeBoardResponseWait(reader, {
         companyId: issue.companyId,
         issueId: issue.id,
         runId: latestRun.id,
@@ -1735,7 +1743,7 @@ export function recoveryService(
       latestRun?.status === "succeeded" &&
       isExternalChatPresentationContext(latestRun.contextSnapshot)
     ) {
-      const activeConversation = await db
+      const activeConversation = await reader
         .select({ id: chatConversations.id })
         .from(chatConversations)
         .where(
@@ -1759,7 +1767,7 @@ export function recoveryService(
       ) {
         return true;
       }
-      const pendingApproval = await db
+      const pendingApproval = await reader
         .select({ id: approvals.id })
         .from(issueApprovals)
         .innerJoin(approvals, eq(approvals.id, issueApprovals.approvalId))
@@ -1776,7 +1784,7 @@ export function recoveryService(
       if (pendingApproval) return true;
     }
 
-    return db
+    return reader
       .select({ id: issueRelations.issueId })
       .from(issueRelations)
       .innerJoin(issues, eq(issueRelations.issueId, issues.id))
@@ -4427,6 +4435,15 @@ export function recoveryService(
     return scheduled ? "queued" : "skipped";
   }
 
+  function sameStrandedIssue(current: RecoveryIssue, observed: RecoveryIssue) {
+    return !current.hiddenAt && current.status === observed.status && !["done", "cancelled"].includes(current.status)
+      && current.statusVersion === observed.statusVersion && current.lastStatusDecisionId === observed.lastStatusDecisionId
+      && current.assigneeAgentId === observed.assigneeAgentId && current.assigneeUserId === observed.assigneeUserId
+      && current.executionRunId === observed.executionRunId && current.checkoutRunId === observed.checkoutRunId
+      && current.executionAgentNameKey === observed.executionAgentNameKey
+      && current.updatedAt.getTime() === observed.updatedAt.getTime();
+  }
+
   async function escalateStrandedAssignedIssue(input: {
     issue: RecoveryIssue;
     previousStatus: StrandedPreviousStatus;
@@ -4446,19 +4463,7 @@ export function recoveryService(
         eq(issues.companyId, input.issue.companyId),
         eq(issues.id, input.issue.id),
       )).for("update").limit(1).then((rows) => rows[0] ?? null);
-      if (!current || current.hiddenAt
-        || current.status !== input.issue.status
-        || ["done", "cancelled"].includes(current.status)
-        || current.statusVersion !== input.issue.statusVersion
-        || current.lastStatusDecisionId !== input.issue.lastStatusDecisionId
-        || current.assigneeAgentId !== input.issue.assigneeAgentId
-        || current.assigneeUserId !== input.issue.assigneeUserId
-        || current.executionRunId !== input.issue.executionRunId
-        || current.checkoutRunId !== input.issue.checkoutRunId
-        || current.executionAgentNameKey !== input.issue.executionAgentNameKey
-        || current.updatedAt.getTime() !== input.issue.updatedAt.getTime()) {
-        return null;
-      }
+      if (!current || !sameStrandedIssue(current, input.issue)) return null;
 
       if (input.latestRun && await projectGitAuthorizationService(tx as unknown as Db).hasAcceptedPreparationAuthorization(
         current.companyId, current.id, input.latestRun)) return null;
@@ -5023,7 +5028,7 @@ export function recoveryService(
   }
 
   async function strandedWorkspaceRun(issue: RecoveryIssue, run: LatestIssueRun, participantId?: string) {
-    const ordinary = { latest: run, ownWait: false };
+    const ordinary = { latest: run, holder: null };
     if (run?.status !== "failed" || run.errorCode !== "configuration_incomplete") return ordinary;
     const gap = readConfigurationIncompletePayload(run);
     // The actual failure takes precedence: a missing secret on a workspace
@@ -5043,9 +5048,9 @@ export function recoveryService(
     // this pair, without replacing a review participant with a different agent.
     const lastEvent = (r: NonNullable<LatestIssueRun>) => (r.finishedAt ?? r.startedAt ?? r.createdAt).getTime();
     if ((!participantId || holder.agentId === participantId) && lastEvent(holder) > lastEvent(run)) {
-      return { latest: holder, ownWait: false };
+      return { latest: holder, holder: null };
     }
-    return { latest: run, ownWait: true };
+    return { latest: run, holder };
   }
 
   async function reconcileStrandedAssignedIssues(opts?: {
@@ -5642,20 +5647,37 @@ export function recoveryService(
       // Environment selection stopped before provider work. Waiting on our
       // own run needs no configuration change. Honor an existing wait first;
       // otherwise use the same bounded scheduler and predecessor claim.
-      if (executionRecoverySource?.agentId === agentId && (participant ?? stranded).ownWait) {
-        if (personStopOutcome(executionRecoverySource.resultJson) || await hasPersistedDurableWaitPath(issue, latestRun, pass)) {
+      const holder = (participant ?? stranded).holder;
+      if (executionRecoverySource?.agentId === agentId && holder) {
+        if (personStopOutcome(executionRecoverySource.resultJson) || await hasPersistedDurableWaitPath(issue, holder, pass)) {
           result.skipped += 1;
           continue;
         }
         const outcome: StrandedRecoveryOutcome = {};
-        if (await deps.scheduleRecoveryRetry?.(executionRecoverySource.id, outcome)) {
+        const retry = await deps.scheduleRecoveryRetry?.(executionRecoverySource.id, outcome, {
+          issueId: issue.id,
+          // The scheduler holds the issue and predecessor locks. Recheck both
+          // observations and all durable waits on its connection, not the pool.
+          stillNeeded: async tx => {
+            const [current] = await tx.select(recoveryIssueFields).from(issues).where(and(
+              eq(issues.companyId, issue.companyId), eq(issues.id, issue.id)));
+            if (!current || !sameStrandedIssue(current, issue)) return false;
+            const runs = await tx.select({ id: heartbeatRuns.id, version: recoveryRunVersionColumn }).from(heartbeatRuns)
+              .where(and(eq(heartbeatRuns.companyId, issue.companyId), inArray(heartbeatRuns.id, [holder.id, executionRecoverySource.id])))
+              .for("share");
+            return runs.some(r => r.id === holder.id && r.version === holder.rowVersion)
+              && runs.some(r => r.id === executionRecoverySource.id && r.version === executionRecoverySource.rowVersion)
+              && isTerminalIssueRun(holder) && !await hasPersistedDurableWaitPath(current, holder, undefined, tx);
+          },
+        });
+        if (retry) {
           result.continuationRequeued += 1;
           result.issueIds.push(issue.id);
           continue;
         }
-        // Only a person's Stop ends recovery here. Any other refusal, like
-        // exhaustion, leaves no successor and needs the normal workspace step.
-        if (outcome.personStopped) {
+        // A stale observation cannot authorize escalation either. Other
+        // refusals, like exhaustion, still need the normal workspace step.
+        if (outcome.personStopped || outcome.workspaceWaitChanged) {
           result.skipped += 1;
           continue;
         }

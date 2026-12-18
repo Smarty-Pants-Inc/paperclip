@@ -1088,7 +1088,7 @@ export function heartbeatService(
     startSavedWorkRecovery: source => startOverdueWorkspaceRecovery(db, environmentRuntime, resumeRemoteStopComments, source),
     cancelStalledQueuedRun: createStalledQueuedRunCancel({ setRunStatusFromLive, setWakeupStatus, appendRunEvent, releaseIssueExecutionAndPromote }),
     settleExplicitContinuationRetry: releaseIssueExecutionAndPromote,
-    scheduleRecoveryRetry: async (runId, outcome) => {
+    scheduleRecoveryRetry: async (runId, outcome, workspaceWait) => {
       const [run] = await db
         .select()
         .from(heartbeatRuns)
@@ -1096,7 +1096,7 @@ export function heartbeatService(
       if (!run) return null;
       const agent = await getAgent(run.agentId);
       if (!agent || agent.companyId !== run.companyId) return null;
-      const result = await scheduleBoundedRetryForRun(run, agent);
+      const result = await scheduleBoundedRetryForRun(run, agent, { workspaceWait });
       // The scheduler's own lane verdict, so the sweep reports exhaustion even
       // when its lane (for example interrupted_preparation after cleanup)
       // differs from the synchronous budget check below.
@@ -1104,6 +1104,7 @@ export function heartbeatService(
       if (outcome && result.outcome === "not_scheduled" && "errorCode" in result) {
         if (result.errorCode === "continuation_user_authorization_missing") outcome.continuationRefused = true;
         if (result.errorCode === "person_stopped") outcome.personStopped = true;
+        if (result.errorCode === "workspace_wait_changed") outcome.workspaceWaitChanged = true;
       }
       return result.outcome === "scheduled" ? result.run : null;
     },
