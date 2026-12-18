@@ -1309,6 +1309,13 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
       .where(eq(heartbeatRuns.id, runId))
       .then((rows) => rows[0] ?? null);
     const previousStatus = previous?.run ?? null;
+    // Native finalization can publish success before the live executor finishes.
+    // Return the winning row for late metadata without waking every status worker
+    // for an impossible transition. Explicit same-status patches still write.
+    if (previousStatus?.runtimeMode === "native" && previousStatus.status === "succeeded"
+      && status === "succeeded" && !fromStatuses.includes(status)) {
+      return { updated: false, run: previousStatus };
+    }
     if (status === "failed" && patch?.errorCode === "process_lost" && previousStatus?.runtimeMode === "native" && readNativeStartupCleanup(previousStatus)) {
       return { updated: false, run: previousStatus };
     }
