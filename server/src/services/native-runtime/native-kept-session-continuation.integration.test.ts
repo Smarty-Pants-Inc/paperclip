@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { agents, assets, companies, createDb, heartbeatRunEvents, heartbeatRuns, issueAttachments, issueComments, issues } from "@paperclipai/db";
+import { agents, assets, companies, createDb, heartbeatRunEvents, heartbeatRuns, issueAttachments, issueComments, issues, issueThreadInteractions } from "@paperclipai/db";
 import { buildExecutionContinuation } from "../execution-continuation.js";
 import { startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
 import { buildPaperclipWakePayload } from "../heartbeat/run-preparation.js";
@@ -41,9 +41,10 @@ describe("the opening of a kept native session's next turn", () => {
 
   /** The native input of the kept session's next turn, from the wake the server builds for this context. */
   async function nextTurn(issue: Awaited<ReturnType<typeof task>>, contextSnapshot: Record<string, unknown>,
-    newMessages: Array<{ id: string; body: string }>, extraWake: Record<string, unknown> = {}) {
-    const messages = newMessages.map(message => ({ id: message.id, body: message.body, authorType: "user", authorId: owner,
-      createdByRunId: null, createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(), deleted: false }));
+    newMessages: Array<{ id: string; body: string; authorType?: string; authorId?: string; createdByRunId?: string | null }>,
+    extraWake: Record<string, unknown> = {}) {
+    const messages = newMessages.map(message => ({ id: message.id, body: message.body, authorType: message.authorType ?? "user",
+      authorId: message.authorId ?? owner, createdByRunId: message.createdByRunId ?? null, createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(), deleted: false }));
     const wake = await buildPaperclipWakePayload({ db, companyId, agentId, runId, contextSnapshot: { issueId: issue.id, ...contextSnapshot },
       executionContinuationPromise: Promise.resolve({ version: 1, objective: "Keep the bridge running.", messages,
         resumeDelta: { baseRunId: previousRunId, messages } }) });
@@ -274,7 +275,8 @@ describe("the opening of a kept native session's next turn", () => {
   /** Runs over one kept session, each with its assignment, then a monitor wake's native input under the last one. */
   async function monitorAfter(issue: Awaited<ReturnType<typeof task>>,
     runs: Array<{ assignment: string; brief?: string; control?: boolean; noDigest?: boolean; unsubmitted?: boolean; startedOnly?: boolean }>, current: string,
-    issueEdit: Partial<{ status: string; priority: string }> = {}, currentBrief = current) {
+    issueEdit: Partial<{ status: string; priority: string }> = {}, currentBrief = current,
+    between: { rejection?: string } = {}) {
     // The brief's digest as task-context records it (paperclipTaskBriefSha256): the assignment without the wake's comments.
     const briefSha = (brief: string) => createHash("sha256").update(brief).digest("hex");
     const sessionId = randomUUID(), providerSessionId = randomUUID();
@@ -308,15 +310,28 @@ describe("the opening of a kept native session's next turn", () => {
     }
     // A person's edit to the task itself between the turns (no wake of its own).
     if (Object.keys(issueEdit).length) await db.update(issues).set(issueEdit).where(eq(issues.id, issue.id));
+    // A person's decision on a confirmation between the turns: under the default policy it wakes no one.
+    if (between.rejection) await db.insert(issueThreadInteractions).values({ companyId, issueId: issue.id, kind: "request_confirmation",
+      status: "rejected", continuationPolicy: "none", payload: { version: 1, prompt: "Publish the report now?" } as never,
+      result: { version: 1, outcome: "rejected", reason: between.rejection } as never, resolvedByUserId: owner, resolvedAt: new Date() });
     const runId = randomUUID();
     const previousRun = await findNativeSessionResumeRun(db, { companyId, agentId, issueId: issue.id, normalizedSessionId: sessionId,
       currentRunId: runId, beforeCreatedAt: new Date() });
-    const wake = await buildPaperclipWakePayload({ db, companyId, agentId, runId,
-      contextSnapshot: { issueId: issue.id, wakeReason: "issue_monitor_due", source: "issue.monitor" },
-      executionContinuationPromise: Promise.resolve({ version: 1, objective: "Keep the bridge running.", messages: [],
-        resumeDelta: { baseRunId: previousRun!.id, messages: [] } } as never) });
+    const monitorContext = { issueId: issue.id, wakeReason: "issue_monitor_due", source: "issue.monitor" };
+    // The server's envelope for the wake (its decisions read from the task's rows); nothing new in the thread since the
+    // previous run, so its delta is empty (these runs saved no snapshot of their own to measure it against).
+    const resumeDelta = { baseRunId: previousRun!.id, messages: [] };
+    const envelope = between.rejection
+      ? { ...await buildExecutionContinuation({ db, companyId, issueId: issue.id, agentId, context: monitorContext,
+        previousContextRunId: previousRun!.id, nativeSessionId: sessionId, nativeProviderSessionId: providerSessionId, runId,
+        summary: null, exposeLowTrustRaw: false }), resumeDelta }
+      : { version: 1, objective: "Keep the bridge running.", messages: [], resumeDelta };
+    const wake = await buildPaperclipWakePayload({ db, companyId, agentId, runId, contextSnapshot: monitorContext,
+      executionContinuationPromise: Promise.resolve(envelope as never) });
+    const wakeContinuation = (wake as { executionContinuation?: { humanResponses?: unknown } }).executionContinuation;
     const previousTurn = previousNativeTurn(previousRun!, { issueId: issue.id, currentExternalChat: false,
-      assignmentDigest: nativeAssignmentDigest({ brief: briefSha(currentBrief), sections: "", wakeIssue: (wake as { issue?: unknown }).issue }),
+      assignmentDigest: nativeAssignmentDigest({ brief: briefSha(currentBrief), sections: "", wakeIssue: (wake as { issue?: unknown }).issue,
+        wakeDecisions: wakeContinuation?.humanResponses } as Parameters<typeof nativeAssignmentDigest>[0]),
       previousSubmitted: await nativeRunSubmittedTurn(db, previousRun!) });
     return inputFor(runId, current, { resumedSession: true, previousTurn, wakePayload: wake });
   }
@@ -374,5 +389,16 @@ describe("the opening of a kept native session's next turn", () => {
     const input = await monitorAfter(issue, [{ assignment: assignment(issue, { wakeCommentIds: [randomUUID()] }), brief }],
       assignment(issue, { wakeCommentIds: [randomUUID()] }), {}, brief);
     expect(input.continuationPrompt, "the compact continuation").toEqual(expect.any(String));
+  }, 60_000);
+
+  // A person's decision between two turns (a rejected confirmation, which under the default policy wakes no one) is
+  // not an event of the next monitor wake: the compact turn would drop it and its reason. It takes the full framing,
+  // which renders every decision.
+  it("keeps the full framing for a monitor wake after a person rejected a confirmation between the turns", async () => {
+    const issue = await task();
+    const unchanged = assignment(issue);
+    const input = await monitorAfter(issue, [{ assignment: unchanged }], unchanged, {}, unchanged,
+      { rejection: "Not this week: the numbers are wrong" });
+    expect(input.continuationPrompt ?? null, "the full framing").toBeNull();
   }, 60_000);
 });
