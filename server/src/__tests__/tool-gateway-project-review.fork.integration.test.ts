@@ -3,13 +3,13 @@ import { fileURLToPath } from "node:url";
 import type { PaperclipPluginManifestV1 } from "@paperclipai/shared";
 import { companyService } from "../services/companies.js";
 import { createPluginWorkerManager } from "../services/plugin-worker-manager.js";
-import { eq } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import { expect, it, onTestFinished, vi } from "vitest";
 import { browserUseService } from "../services/browser-use.js";
 import { buildPaperclipRuntimeMcpServers } from "../services/heartbeat/run-preparation.js";
 import { heartbeatRuns, issues, principalPermissionGrants, projects, toolActionRequests, toolCatalogEntries, toolInvocations, toolPolicies, toolProfileBindings,
   toolProfileEntries, toolProfiles, toolRateLimitCounters } from "@paperclipai/db";
-import { browserUseRuns, browserUseSessions, connectionGrants, toolApplications, toolConnections } from "@paperclipai/db";
+import { browserUseRuns, browserUseSessions, connectionGrants, toolAccessAuditEvents, toolApplications, toolCallEvents, toolConnections } from "@paperclipai/db";
 import { secretService } from "../services/secrets.js";
 import { findSatisfiedConnection } from "../services/satisfied-connection-intents.js";
 import { createPluginToolDispatcher } from "../services/plugin-tool-dispatcher.js";
@@ -178,7 +178,7 @@ describeEmbeddedPostgres("connector access after a project move", () => {
     expect(await gateway.browserUseSessionAuthorized(scope)).toBe(false);
   });
 
-  it.each(["tool", "project", "explicit grant", "quota", "replay", "plugin route", "last slot", "concurrent", "assigned"])("preserves legacy connector restrictions after a move: %s", async scope => {
+  it.each(["tool", "project", "explicit grant", "quota", "replay", "plugin route", "last slot", "concurrent", "assigned", "invalid context"])("preserves legacy connector restrictions after a move: %s", async scope => {
     const db = h.db;
     const { company, agent, issue, run } = await createRunFixture(db);
     const action = scope === "plugin route" ? "write-status" : "read-status";
@@ -230,6 +230,26 @@ describeEmbeddedPostgres("connector access after a project move", () => {
     const setEnabled = (enabled: boolean) => toolAccessService(db).finishGalleryAppConnection(companyId, connection.id, {
       enabledCatalogEntryIds: enabled ? [entry!.id] : [], askFirstCatalogEntryIds: [], access: "all_agents",
     });
+    async function expectDenial(reasonCode: string) {
+      const audits = await db.select().from(toolAccessAuditEvents).where(and(eq(toolAccessAuditEvents.companyId, companyId),
+        eq(toolAccessAuditEvents.action, "tool_access.policy_decision"), eq(toolAccessAuditEvents.outcome, "denied")));
+      const events = await db.select().from(toolCallEvents).where(and(eq(toolCallEvents.companyId, companyId),
+        eq(toolCallEvents.eventType, "policy_decision"), eq(toolCallEvents.outcome, "denied")));
+      expect.soft(audits.map(row => row.reasonCode)).toEqual([reasonCode]);
+      expect(events.map(row => [row.reasonCode, row.runId, row.toolName, row.metadata?.legacyAuditEventId]))
+        .toEqual([[reasonCode, run.id, toolName, audits[0]?.id]]);
+    }
+    if (scope === "invalid context") {
+      await setEnabled(true);
+      // An older run has no saved admission. Its open session still asserts the former project.
+      await db.update(heartbeatRuns).set({ contextSnapshot: { issueId: issue.id } }).where(eq(heartbeatRuns.id, run.id));
+      await db.update(issues).set({ projectId: b!.id }).where(eq(issues.id, issue.id));
+      await expect(gateway.executeTool({ sessionToken: session.token, tool: toolName, parameters: {}, idempotencyKey: "invalid" }))
+        .rejects.toMatchObject({ status: 403, reasonCode: "deny_run_context_mismatch" });
+      expect(await db.select().from(toolInvocations).where(eq(toolInvocations.companyId, companyId))).toHaveLength(0);
+      await expectDenial("deny_run_context_mismatch");
+      return;
+    }
     if (scope === "assigned") {
       await setEnabled(true);
       vi.stubEnv("PAPERCLIP_API_URL", "https://paperclip.example.test");
@@ -259,6 +279,7 @@ describeEmbeddedPostgres("connector access after a project move", () => {
       await db.insert(toolPolicies).values({ companyId, name: "Deny replay", policyType: "block", priority: 0,
         selectors: { connectionId: connection.id } });
       await expect(invoke("first")).rejects.toMatchObject({ status: 403 });
+      await expectDenial("deny_policy_block");
       return;
     }
     if (["replay", "last slot", "concurrent"].includes(scope)) {
@@ -296,6 +317,8 @@ describeEmbeddedPostgres("connector access after a project move", () => {
       await db.insert(toolPolicies).values({ companyId, name: "Revoke on replay", policyType: "block", priority: 0,
         selectors: { connectionId: connection.id } });
       await expect(invoke("K")).rejects.toMatchObject({ status: 403 });
+      await expectDenial("deny_policy_block");
+      expect(await remaining()).toEqual([0]);
       return;
     }
     await setEnabled(false);
