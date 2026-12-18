@@ -27,20 +27,29 @@ export function workspaceSourceBindingFailure(reason: WorkspaceSourceVerificatio
 
 export class WorkspaceSourceInspectionLimit extends Error {}
 
-// A resolved hold that a sibling's save settled has nothing left to recover,
-// so it is never selected again, even when it names a historical source.
-export function workspaceRecoverySourceEligible(includeCompleted = false) {
-  const actionEligible = sql`(${issueRecoveryActions.status} in ('active', 'escalated') or
+// Discovery, adoption and a worker holding an earlier candidate must agree.
+// A resolved-but-blocked file obligation and a historical maintenance record
+// created without a disposition still own files. A closed hold does not regain
+// that authority just because backfill attached its historical source.
+export function workspaceRecoveryActionEligible() {
+  const runId = sql`${issueRecoveryActions.evidence}->>'runId'`;
+  return sql`(${issueRecoveryActions.status} in ('active', 'escalated') or
     (${issueRecoveryActions.status} = 'cancelled'
       and ${inArray(issueRecoveryActions.cause, workspaceExportCauses)}
       and jsonb_typeof(${issueRecoveryActions.evidence}#>'{workspaceRecovery,requestIds}') = 'array'
       and ${issueRecoveryActions.evidence}#>'{workspaceRecovery,requestIds}' <> '[]'::jsonb) or
     (${issueRecoveryActions.status} = 'resolved' and ${issueRecoveryActions.evidence}->'siblingWorkspaceRecovery' is null and (
-      (${issueRecoveryActions.evidence}#>>'{automaticRecovery,policy}' = 'preserve_without_replay_v1'
+      (${issueRecoveryActions.outcome} = 'blocked'
+        and ${issueRecoveryActions.evidence}#>>'{automaticRecovery,policy}' = 'preserve_without_replay_v1'
         and ${issueRecoveryActions.evidence}#>>'{automaticRecovery,replay}' = 'blocked'
-        and ${issueRecoveryActions.evidence}#>>'{automaticRecovery,runId}' = ${heartbeatRuns.id}::text) or
-      (${issueRecoveryActions.evidence}#>>'{historicalWorkspaceSource,schema}' = 'paperclip.historical-workspace-source.v1'
-        and ${issueRecoveryActions.evidence}#>>'{historicalWorkspaceSource,runId}' = ${heartbeatRuns.id}::text))))`;
+        and ${issueRecoveryActions.evidence}#>>'{automaticRecovery,runId}' = ${runId}) or
+      ((${issueRecoveryActions.outcome} = 'blocked' or (${issueRecoveryActions.outcome} is null and ${issueRecoveryActions.resolvedAt} is null))
+        and ${issueRecoveryActions.evidence}#>>'{historicalWorkspaceSource,schema}' = 'paperclip.historical-workspace-source.v1'
+        and ${issueRecoveryActions.evidence}#>>'{historicalWorkspaceSource,runId}' = ${runId}))))`;
+}
+
+export function workspaceRecoverySourceEligible(includeCompleted = false) {
+  const actionEligible = workspaceRecoveryActionEligible();
   return and(
     sql`${issueRecoveryActions.evidence} ? 'systemRecovery'`,
     includeCompleted ? sql`(${actionEligible} or ${issueRecoveryActions.evidence}#>>'{systemRecovery,state}' = 'complete')` : actionEligible,
