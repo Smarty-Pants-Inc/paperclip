@@ -9,7 +9,8 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 import { and, eq, sql } from "drizzle-orm";
 import { agents, applyPendingMigrations, closeRegisteredClients, companies, createDb, environmentLeases, environments,
   executionWorkspaceRepositories, executionWorkspaces, executionWorkspaceSnapshots, heartbeatRuns, issues, projects, projectWorkspaces,
-  workspaceOperations } from "@paperclipai/db";
+  toolApplications, toolConnectionInstalls, toolConnections, workspaceOperations } from "@paperclipai/db";
+import { initializeRunIdentity } from "./run-identity.js";
 import type { AdapterExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
 import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/command-managed-runtime";
 import { readRemoteWorkspaceAuthority, type EnvironmentLease, type RemoteWorkspaceSource } from "@paperclipai/shared";
@@ -104,7 +105,7 @@ suite("a new task's workspace and its project workspace's base, with real Postgr
 
   /** A task's run, prepared the way the run orchestrator prepares it, from a project workspace with its commands. */
   async function task(name: string, options: { projectWorkspaceId?: string; provision?: string; runtimeProvision?: string;
-    agentId?: string; environmentId?: string; privateTask?: boolean; failFirstRestore?: boolean; source?: RemoteWorkspaceSource; basePreparation?: boolean } = {}) {
+    agentId?: string; environmentId?: string; privateTask?: boolean; failFirstRestore?: boolean; source?: RemoteWorkspaceSource; basePreparation?: boolean; identity?: boolean } = {}) {
     const run = randomUUID(), issue = randomUUID(), leaseId = randomUUID(), projectWorkspaceId = options.projectWorkspaceId ?? ids.source;
     const provision = options.provision === undefined ? PROVISION : options.provision || null, agentId = options.agentId ?? ids.agent;
     await db.insert(issues).values({ id: issue, companyId: ids.company, title: name, status: "in_progress", assigneeAgentId: agentId,
@@ -112,6 +113,8 @@ suite("a new task's workspace and its project workspace's base, with real Postgr
     await db.insert(heartbeatRuns).values({ id: run, companyId: ids.company, agentId, nativeIssueId: issue, runtimeMode: "native", status: "running",
       // A base preparation's run carries the mark its admission sets (heartbeat/workspace-base-preparation.ts).
       ...(options.basePreparation ? { contextSnapshot: { issueId: issue, workspaceBasePreparation: true } } : {}) });
+    // The run's captured identity context, as dispatch initializes it for a run of a person's company.
+    if (options.identity) await initializeRunIdentity(db, { companyId: ids.company, runId: run, responsibleUserId: null, issueId: issue, cause: "queued" });
     await db.insert(environmentLeases).values({ id: leaseId, companyId: ids.company, environmentId: options.environmentId ?? ids.environment, heartbeatRunId: run,
       issueId: issue, provider: "daytona", providerLeaseId: `allocation-${leaseId}`, status: "active" });
     const reserved = await reserveRemoteWorkspace({ db, storage, companyId: ids.company, issueId: issue, runId: run, agentId,
@@ -299,6 +302,36 @@ suite("a new task's workspace and its project workspace's base, with real Postgr
     const observed = { outcome, adoptedRows: adoptedRows.length, adoptionReadWithServerToken: hostReads.some(read => read.serverToken) && adoptedRows.length > 0 };
     process.stdout.write(`BASE_SERVER_TOKEN ${JSON.stringify({ ...observed, hostReads })}\n`);
     expect(observed).toEqual({ outcome: { adopted: null }, adoptedRows: 0, adoptionReadWithServerToken: false });
+  }, 120_000);
+
+  it("RED: a run whose managed GitHub identity is configured but unavailable (no grant of its own) never adopts, and asks the host nothing", async () => {
+    // The company installed a GitHub connection, but no grant of it matches this run's agent or person.
+    const [application] = await db.insert(toolApplications).values({ companyId: ids.company, name: "GitHub", type: "rest_api",
+      applicationKey: `github-${ids.company}` }).returning();
+    const [connection] = await db.insert(toolConnections).values({ companyId: ids.company, applicationId: application!.id, name: "GitHub",
+      uid: `github-${ids.company}`, transport: "rest_api", status: "active", enabled: true, config: { sourceTemplateKey: "github" } }).returning();
+    await db.insert(toolConnectionInstalls).values({ companyId: ids.company, connectionId: connection!.id, targetType: "company", targetId: ids.company });
+    const source: RemoteWorkspaceSource = { kind: "git", repoUrl: "https://github.com/example-org/public-source.git", ref: null };
+    const made = await task("base");
+    await end(made);
+    await db.update(executionWorkspaces).set({ metadata: sql`jsonb_set(${executionWorkspaces.metadata}, '{remoteWorkspace,source}', ${JSON.stringify(source)}::jsonb)` })
+      .where(eq(executionWorkspaces.id, made.workspaceId));
+    expect(await mark(made.first.id)).toBe("accepted");
+    // The repository host, reached from the sandbox: the repository is public, so any request may list its refs.
+    const hostReads: string[] = [];
+    intercept = input => {
+      const args = (input.args ?? []).join(" ");
+      if (!args.includes("github.com/example-org/public-source")) return undefined;
+      hostReads.push(args.includes("ls-remote") ? "ls-remote" : "other");
+      if (args.includes("ls-remote")) return { exitCode: 0, stdout: JSON.stringify({ readable: true }), stderr: "" };
+      return { exitCode: 1, stdout: "", stderr: "remote_workspace_prepare_failed: stage=clone" };
+    };
+    const outcome = await task("next", { source, identity: true }).then(next => ({ adopted: next.first.metadata?.adoptedFrom ?? null }), () => ({ adopted: null }));
+    const adoptedRows = (await db.select().from(executionWorkspaceSnapshots).where(eq(executionWorkspaceSnapshots.companyId, ids.company)))
+      .filter(row => row.metadata?.adoptedFrom !== undefined);
+    process.stdout.write(`BASE_UNAVAILABLE_GRANT ${JSON.stringify({ outcome, adoptedRows: adoptedRows.length, hostReads })}\n`);
+    expect({ outcome, adoptedRows: adoptedRows.length, adoptionHostReads: hostReads.filter(read => read === "ls-remote").length })
+      .toEqual({ outcome: { adopted: null }, adoptedRows: 0, adoptionHostReads: 0 });
   }, 120_000);
 
   it("RED: a run that may no longer read the base's private repository is not given its checked-out tree", async () => {
