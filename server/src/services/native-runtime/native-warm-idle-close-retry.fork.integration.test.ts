@@ -1,17 +1,19 @@
-import { randomUUID } from "node:crypto";
-import { chmod, cp, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { spawn, spawnSync, type ChildProcess } from "node:child_process";
+import { createHash, randomUUID } from "node:crypto";
+import { chmod, cp, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { eq } from "drizzle-orm";
-import { completionContracts, heartbeatRuns, issues } from "@paperclipai/db";
+import { eq, sql } from "drizzle-orm";
+import { completionContracts, environmentLeases, environments, heartbeatRuns, issues } from "@paperclipai/db";
+import type { AdapterSandboxExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
 import { afterAll, expect, vi } from "vitest";
 import { canonicalNativeRuntimeContextDigest, createNativeSessionBackend, createRunnerdCodexTransport, DurablePrpControlPlane }
   from "../../vendor/paperclip-runner/index.js";
-import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
+import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt, waitForCondition } from "../../__tests__/helpers/native-restart.js";
 import { buildNativeExecutionInput } from "./native-execution-input.js";
 import { buildNativeCompletionContract } from "./completion-contracts.js";
 import {
   closeIdleWarmNativeSessionsForRestart, executePaperclipNativeSession, idleWarmNativeSessionOwners, scopedRunnerdStateRoot,
-  warmIdleCloseRetryTiming,
+  WARM_IDLE_CLOSE_MAX_RETRIES, warmIdleCloseRetryTiming, warmNativeSessionHeldOnSandbox,
 } from "./native-session-executor.js";
 import { materializeAsset } from "./runtime-context.js";
 import { nativeRuntimeContextFixture } from "./runtime-context.test-fixture.js";
@@ -27,7 +29,8 @@ describeEmbeddedPostgres("a warm owner whose idle close failed", () => {
     vi.restoreAllMocks();
   });
 
-  realProcessIt("records one failure, stops retrying a close that returns its earlier failure, and its journal restores", async () => {
+  realProcessIt.each(["first write commits", "first write refused", "late refusal", "late commit", "retained runner"])(
+    "one durable warning and a restorable journal after failed idle close: %s", async scenario => {
     // Keep the real schedule's shape, only shorter: fast retries, then a backoff.
     Object.assign(warmIdleCloseRetryTiming, { retryMs: 200, backoffStartMs: 500, backoffMaxMs: 2_000 });
     const { companyId, agentId, runtimeRoot } = environment.current;
@@ -65,6 +68,38 @@ describeEmbeddedPostgres("a warm owner whose idle close failed", () => {
       .where(eq(heartbeatRuns.id, fixture.runId));
     const root = scopedRunnerdStateRoot(execution);
     const journalDirectory = join(root, "control-plane");
+    const retained = scenario === "retained runner";
+    const stateDirectory = join(workspace, ".paperclip-runtime", "paperclip-runner", "sessions",
+      createHash("sha256").update(fixture.native.normalizedSessionId).digest("hex"), "runner");
+    const children: ChildProcess[] = [];
+    let unresponsive = false, inventories = 0;
+    const signals: string[] = [];
+    const environmentId = randomUUID(), leaseId = randomUUID(), providerLeaseId = randomUUID();
+    const target: AdapterSandboxExecutionTarget = { kind: "remote", transport: "sandbox", providerKey: "fixture",
+      environmentId, leaseId, remoteCwd: workspace, sandboxLeaseAcquisition: { outcome: "created", providerLeaseId },
+      effectiveCapabilities: { runnerWebSocketIngress: true, reusableLeases: true, nativeSyncIn: false, nativeSyncOut: false,
+        persistentProcessSessions: false, independentControlCommands: true, incrementalSessionOutput: false,
+        concurrentSyncOperations: false, duplexCommandStream: false },
+      runner: { async execute({ command, args = [], timeoutMs }) {
+        const label = args[2];
+        if (unresponsive && label === "paperclip-runner-port-holders" && ++inventories <= 2) throw new Error("inventory unavailable");
+        const signal = label === "paperclip-runner-port-holder-check" && args[8];
+        if (signal && (Number(args[6]) !== children[0]?.pid || !args[3]?.startsWith(`${stateDirectory}/`))) throw new Error("not our Runner");
+        const startedAt = new Date().toISOString();
+        const result = spawnSync(command, args, { cwd: workspace, timeout: timeoutMs, encoding: "utf8" });
+        if (result.error) throw result.error;
+        if (signal && result.status === 0) {
+          signals.push(signal);
+          children[0]!.kill("SIGCONT");
+        }
+        return { pid: result.pid, startedAt, exitCode: result.status, signal: result.signal, timedOut: false,
+          stdout: result.stdout, stderr: result.stderr };
+      } } };
+    if (retained) {
+      await db.insert(environments).values({ id: environmentId, name: `Box ${fixture.runId}`, driver: "sandbox" });
+      await db.insert(environmentLeases).values({ id: leaseId, companyId, environmentId, heartbeatRunId: fixture.runId,
+        issueId, provider: "fixture", providerLeaseId, leasePolicy: "reuse_by_environment" });
+    }
     const backend = createNativeSessionBackend(execution, { runnerInstanceId: fixture.native.runnerInstanceId,
       environment: { CODEX_HOME: codexHome, PATH: process.env.PATH },
       codexTransportFactory: () => createRunnerdCodexTransport({ ...environment.transportOptions(fixture, root),
@@ -72,6 +107,16 @@ describeEmbeddedPostgres("a warm owner whose idle close failed", () => {
           "--call-log", join(workspace, "calls.log"), "--durable-turn-ids"],
         runtimeContext, runnerRuntimeContext: runtimeContext, sourceCodexHome: codexHome,
         environment: { CODEX_HOME: codexHome, PATH: process.env.PATH }, closeGraceMs: 1_000, lifecyclePolicy,
+        ...(retained ? { runnerStateDirectory: stateDirectory, runnerReconnectGraceMs: 60_000,
+          runnerProcessLauncher: (spec: import("../../vendor/paperclip-runner/index.js").RunnerProcessLaunchSpec) => {
+            const child = spawn(spec.command, spec.args, { cwd: spec.cwd, env: spec.environment, stdio: "ignore" });
+            children.push(child);
+            return { child, isExitConfirmed: () => child.exitCode !== null || child.signalCode !== null,
+              completion: new Promise<{ code: number | null; signal: NodeJS.Signals | null; stdout: string; stderr: string }>((resolve, reject) => {
+                child.once("error", reject);
+                child.once("exit", (code, signal) => resolve({ code, signal, stdout: "", stderr: "" }));
+              }) };
+          } } : {}),
         prpIdentity: identity }).transport });
     const identity = { runnerInstanceId: fixture.native.runnerInstanceId, environmentLeaseId: fixture.native.environmentLeaseId,
       runId: fixture.runId, normalizedSessionId: fixture.native.normalizedSessionId,
@@ -79,25 +124,77 @@ describeEmbeddedPostgres("a warm owner whose idle close failed", () => {
     const failureEvents = async () => warmCloseFailureEvents(await readStoredTaskRecords(db, { companyId, issueId }), fixture.runId);
     const restartRoot = await mkdtemp(join(runtimeRoot, "idle-close-restart-"));
 
+    const delayed = scenario.startsWith("late");
+    const refuse = scenario === "late refusal" || scenario === "first write refused";
+    const intercept = delayed || refuse;
+    const lock = Math.floor(Math.random() * 2_000_000_000);
+    let attempts = 0;
     try {
+      if (intercept) await db.execute(sql.raw(`
+        create sequence warm_close_event_attempts;
+        create function intercept_warm_close_event() returns trigger language plpgsql as $$
+        begin
+          if new.event_type = 'native.warm_session_close_failed' and new.run_id = '${fixture.runId}'
+              and nextval('warm_close_event_attempts') = 1 then
+            perform pg_advisory_xact_lock(${lock});
+            ${refuse ? "raise exception 'warm close event refused once';" : ""}
+          end if;
+          return new;
+        end $$;
+        create trigger intercept_warm_close_event before insert on heartbeat_run_events
+          for each row execute function intercept_warm_close_event();`));
       const running = executePaperclipNativeSession({ db, execution, backend, useRunnerd: true,
+        runnerExecutionTarget: retained ? target : undefined, runnerIngressAuthorized: retained,
+        instructionWorkingCopy: { hasChanges: async () => false, collectStopped: async () => {}, retirementFailed: async () => { attempts++; } },
         runnerInstanceId: fixture.native.runnerInstanceId, turnTimeoutMs: 30_000 });
       await expect(running).resolves.toMatchObject({ exitCode: 0, timedOut: false });
-      // The run is parked, warm. Its owner's idle close cannot write the control-plane journal.
-      await chmod(journalDirectory, 0o500);
+      if (retained) {
+        // An unreachable live Runner cannot complete suspension. Its real sandbox retirement scripts must
+        // check the exact process identity again when the inventory becomes available.
+        const child = children[0]!;
+        const boot = (await readFile("/proc/sys/kernel/random/boot_id", "utf8")).trim();
+        const start = (await readFile(`/proc/${child.pid}/stat`, "utf8")).split(" ")[21];
+        await writeFile(join(stateDirectory, "runner-process.identity"),
+          [randomUUID(), child.pid, new Date().toISOString(), identity.runnerInstanceId, `linux:${boot}:${start}`, ""].join("\n"));
+        await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, fixture.runId));
+        expect(child.kill("SIGSTOP")).toBe(true);
+        unresponsive = true;
+      } else {
+        // The run is parked, warm. Its owner's idle close cannot write the control-plane journal.
+        await chmod(journalDirectory, 0o500);
+      }
       expect(idleWarmNativeSessionOwners().map(owner => owner.runId)).toContain(fixture.runId);
       // What a restart reads back for this run: its row, finalization, accepted result and events. (A local run
       // saves no controller checkpoint.)
       const stored = await readStoredTaskRecords(db, { companyId, issueId });
       expect(stored.results).toMatchObject([{ runId: fixture.runId, schemaStatus: "accepted" }]);
 
-      // The close fails. The journal latched its failed write, so a retry returns that same failure: nothing is attempted
-      // again. The owner keeps it, as base keeps an owner whose retries are spent, and the failure is recorded once.
-      await vi.waitFor(async () => expect(await failureEvents()).toHaveLength(1), { timeout: 60_000, interval: 100 });
-      // Past the time of three fast retries, none of which records anything more.
-      await new Promise(resolve => setTimeout(resolve, 4 * warmIdleCloseRetryTiming.retryMs + 100));
-      expect(await failureEvents()).toHaveLength(1);
-      expect(idleWarmNativeSessionOwners().map(owner => owner.runId)).toContain(fixture.runId);
+      const owned = () => idleWarmNativeSessionOwners().some(owner => owner.runId === fixture.runId);
+      const exhausted = () => waitForCondition("all three fast checks completed", () => attempts === WARM_IDLE_CLOSE_MAX_RETRIES + 1 && owned(), 20_000);
+      if (delayed) {
+        // Block only this insert, not the other pool connections. The trigger has taken the sequence value,
+        // but the first transaction is still open when the last bounded retirement check ends.
+        await db.transaction(async tx => {
+          await tx.execute(sql`select pg_advisory_xact_lock(${lock})`);
+          await exhausted();
+          const [first] = await tx.execute(sql`select is_called, last_value from warm_close_event_attempts`);
+          expect(first?.is_called).toBe(true);
+          expect(Number(first?.last_value)).toBe(1);
+          expect(await failureEvents()).toEqual([]);
+        });
+      } else if (retained) {
+        await waitForCondition("exact retained Runner retired", () => !warmNativeSessionHeldOnSandbox({ environmentId, providerLeaseId,
+          ownerRunId: fixture.runId }) && (children[0]!.exitCode !== null || children[0]!.signalCode !== null), 20_000);
+        expect(signals).toEqual(["TERM"]);
+        expect(attempts).toBe(3);
+        expect(inventories).toBeGreaterThanOrEqual(3);
+      } else await exhausted();
+      await vi.waitFor(async () => expect(await failureEvents()).toHaveLength(1), { timeout: 5_000, interval: 100 });
+      if (intercept) {
+        const [writes] = await db.execute(sql`select last_value from warm_close_event_attempts`);
+        expect(Number(writes?.last_value)).toBe(refuse ? 2 : 1);
+      }
+      expect(owned()).toBe(!retained);
       // No failed close deletes or rewrites a stored record of the run; it only records its failure.
       const afterRetries = await readStoredTaskRecords(db, { companyId, issueId });
       expect(withoutWarmCloseFailureRecords(afterRetries, fixture.runId)).toEqual(withoutWarmCloseFailureRecords(stored, fixture.runId));
@@ -116,6 +213,9 @@ describeEmbeddedPostgres("a warm owner whose idle close failed", () => {
         await plane.stop();
       }
     } finally {
+      for (const child of children) if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+      if (intercept) await db.execute(sql.raw(`drop trigger if exists intercept_warm_close_event on heartbeat_run_events;
+        drop function if exists intercept_warm_close_event(); drop sequence if exists warm_close_event_attempts;`));
       await chmod(journalDirectory, 0o700).catch(() => undefined);
       await rm(workspace, { recursive: true, force: true });
       await rm(codexHome, { recursive: true, force: true });
