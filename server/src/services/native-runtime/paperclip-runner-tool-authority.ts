@@ -46,6 +46,7 @@ import { RUNNER_BRIDGE_READ_OPERATIONS, RUNNER_BRIDGE_SCHEMAS, runnerBridgeDefin
 import type { NativeRuntimeContextSnapshot } from "../../vendor/paperclip-runner/index.js";
 import { assertCanManageIssueMonitor, eligibleIssueMonitorWait, prepareIssueMonitorUpdate, setTaskMonitorSchema, summarizeIssueMonitor } from "../issue-monitors.js";
 import { readTaskQuestionContext } from "../issue-question-context.js";
+import { maskedProjection } from "../withheld-answers.js";
 import { isConversation } from "../agent-conversations.js";
 import { setIssueTitle } from "../issue-title.js";
 import { externalObjectService } from "../external-objects.js";
@@ -1279,10 +1280,11 @@ export class PaperclipRunnerToolAuthority {
         return apiToolResult(await this.#withWorkspacePageHref(await this.#callApi(call.callId, call.arguments, context), context.companyPrefix));
       }
       case "get_task_context": {
+        const projection = await maskedProjection(this.db, this.binding);
         const cached = this.#fullContextSnapshot;
         if (cached && input.view === "full" && Number(input.offset) > 0 && input.contextDigest === cached.snapshot.contextDigest) {
           await this.#authorizeContextSnapshot(context, cached.scopeIssueIds);
-          return await this.#deliverFullContextPage(cached, input);
+          return await this.#deliverFullContextPage(cached, input, projection.registryRevision);
         }
         const channelActor = this.#channelActor(context);
         const contextBlocksBudget = createSchemaBlocksResponseBudget();
@@ -1290,14 +1292,14 @@ export class PaperclipRunnerToolAuthority {
           const { accessiblePaths, inaccessibleIds } = await resolveAccessibleTaskChannelPaths(
             this.db, this.binding.companyId, channelActor, [context.issue.channelId],
           );
-          const taskContext = {
+          const taskContext = projection.value({
             company: { id: this.binding.companyId }, actor: redactedActor(context.actor),
             activeTask: redactedTask(context.issue, accessiblePaths, inaccessibleIds, contextBlocksBudget), childTasks: [], childReviewOutcomes: [],
             run: { id: context.run.id, status: context.run.status, invocationSource: context.run.invocationSource },
             ...(input.view === "full" ? await authorizedRunExecutionContinuation(this.db, this.#contextAccess(context),
-              await this.#runExecutionContinuationSnapshot(), this.binding.issueId) : {}),
-          };
-          return input.view === "full" ? await this.#fullContextPage(taskContext, input) : fitNativeTaskContext(taskContext);
+              await this.#runExecutionContinuationSnapshot(), this.binding.issueId, this.binding.runId) : {}),
+          });
+          return input.view === "full" ? await this.#fullContextPage(taskContext, input, projection.registryRevision) : fitNativeTaskContext(taskContext);
         }
         const monitorCheckAt = !this.binding.nativeReview && context.issue.workMode === "standard" &&
           context.issue.executionRunId === this.binding.runId
@@ -1351,7 +1353,7 @@ export class PaperclipRunnerToolAuthority {
           // The wake prompt bounds this history to fit one turn. The paged full
           // view returns the envelope subject to current child-review access.
           input.view === "full" ? (async () => authorizedRunExecutionContinuation(this.db, this.#contextAccess(context),
-            await this.#runExecutionContinuationSnapshot(), this.binding.issueId))() : Promise.resolve({}),
+            await this.#runExecutionContinuationSnapshot(), this.binding.issueId, this.binding.runId))() : Promise.resolve({}),
         ]);
         const channelVisibleChildren = visibleChildTasks.filter(
           (task) => !task.channelId || !inaccessibleIds.has(task.channelId),
@@ -1359,15 +1361,15 @@ export class PaperclipRunnerToolAuthority {
         const shownChildren = channelVisibleChildren.slice(0, 100);
         const activeTask = redactedTask(context.issue, accessiblePaths, inaccessibleIds, contextBlocksBudget);
         const redactedChildren = shownChildren.map((child) => redactedTask(child, accessiblePaths, inaccessibleIds, contextBlocksBudget));
-        const children = nativeChildTaskContext(redactedChildren);
-        const taskContext = {
+        // Mask before excerpting child descriptions or cutting the serialized context into pages.
+        const taskContext = projection.value({
           company: { id: this.binding.companyId },
           actor: redactedActor(context.actor),
           taskQuestionContext,
           activeTask,
           completionContinuation,
-          childTasks: input.view === "full" ? redactedChildren : children.tasks,
-          childTasksTruncated: (input.view !== "full" && children.truncated) || childTasks.length > 100,
+          childTasks: redactedChildren,
+          childTasksTruncated: childTasks.length > 100,
           delegationGuidance: "Reuse existing child tasks for delegated work. Inspect a completed child's comments and documents before creating another task for the same deliverable. Child titles and descriptions can be excerpts, marked with titleTruncated or descriptionTruncated. Use get_task_context with view=full to read the complete authorized context in pages, including child requirements and exact approved plan revisions. The child list contains at most 100 tasks; do not infer that omitted tasks do not exist.",
           run: {
             id: this.binding.runId,
@@ -1380,10 +1382,12 @@ export class PaperclipRunnerToolAuthority {
           childReviewOutcomes: childReviewOutcomesForContext,
           ...(this.binding.nativeReview ? { assignedReview: assignedReview?.interaction } : {}),
           ...fullContinuation,
-        };
-        if (input.view === "full") return await this.#fullContextPage(taskContext, input, shownChildren);
-        const result = fitNativeTaskContext(taskContext);
-        if (result === taskContext) {
+        });
+        if (input.view === "full") return await this.#fullContextPage(taskContext, input, projection.registryRevision, shownChildren);
+        const children = nativeChildTaskContext(taskContext.childTasks);
+        const overview = { ...taskContext, childTasks: children.tasks, childTasksTruncated: taskContext.childTasksTruncated || children.truncated };
+        const result = fitNativeTaskContext(overview);
+        if (result === overview) {
           const deliveredIds = new Set(children.tasks.map(child => child.id));
           await this.#recordContextChildReads(shownChildren.filter(child => deliveredIds.has(child.id)));
         }
@@ -1412,14 +1416,6 @@ export class PaperclipRunnerToolAuthority {
           ))
           .orderBy(desc(issueComments.createdAt))
           .limit(limit)]);
-        // Recording the read and classifying arrivals touch different rows.
-        const [, arrived] = await Promise.all([
-          recordTaskHistoryRead(this.db, { companyId: this.binding.companyId, agentId: this.binding.agentId,
-            runId: this.binding.runId, comments }).catch(error =>
-            logger.warn({ err: error, runId: this.binding.runId }, "could not record the task history a run read")),
-          commentsArrivedDuringRun(this.db, { companyId: this.binding.companyId,
-            runId: this.binding.runId, agentId: this.binding.agentId, comments }).catch(() => [] as string[]),
-        ]);
         // Allocate the response-wide schemaBlocks byte budget newest-first so
         // recent comments retain full blocks and older comments report truncation
         // before reversing into chronological order.
@@ -1441,7 +1437,16 @@ export class PaperclipRunnerToolAuthority {
             ...projectedBlocks,
           };
         });
-        return { comments: projectedNewestFirst.reverse(), ...taskHistoryHandlingGuidance(arrived) };
+        const visible = (await maskedProjection(this.db, this.binding)).value(projectedNewestFirst.reverse());
+        // Only a successful projection may credit the read, using the original ids and revision times.
+        const [, arrived] = await Promise.all([
+          recordTaskHistoryRead(this.db, { companyId: this.binding.companyId, agentId: this.binding.agentId,
+            runId: this.binding.runId, comments }).catch(error =>
+            logger.warn({ err: error, runId: this.binding.runId }, "could not record the task history a run read")),
+          commentsArrivedDuringRun(this.db, { companyId: this.binding.companyId,
+            runId: this.binding.runId, agentId: this.binding.agentId, comments }).catch(() => [] as string[]),
+        ]);
+        return { comments: visible, ...taskHistoryHandlingGuidance(arrived) };
       }
       case "search_tasks": {
         const channelActor = this.#channelActor(context);
@@ -2613,9 +2618,9 @@ export class PaperclipRunnerToolAuthority {
       logger.warn({ err: error, runId: this.binding.runId }, "could not record the child tasks a run read"));
   }
 
-  async #fullContextPage(taskContext: Record<string, unknown>, input: Record<string, unknown>,
+  async #fullContextPage(taskContext: Record<string, unknown>, input: Record<string, unknown>, registryRevision: string,
     children: Parameters<typeof recordChildTaskRead>[1]["children"] = []) {
-    const snapshot = prepareNativeTaskContextSnapshot(taskContext);
+    const snapshot = prepareNativeTaskContextSnapshot(taskContext, registryRevision);
     if (this.#fullContextSnapshot?.snapshot.contextDigest !== snapshot.contextDigest) this.#fullContextCoverage.clear();
     this.#fullContextSnapshot = null;
     if (snapshot.byteSize > NATIVE_TASK_CONTEXT_SNAPSHOT_MAX_BYTES) return pageNativeTaskContextSnapshot(snapshot, input);
@@ -2636,11 +2641,11 @@ export class PaperclipRunnerToolAuthority {
       scopeIssueIds: [...new Set([this.binding.issueId, ...children.map(child => child.id), ...reviewedChildIds,
         ...(typeof sourceIssueId === "string" ? [sourceIssueId] : [])])] };
     this.#fullContextSnapshot = cached;
-    return await this.#deliverFullContextPage(cached, input);
+    return await this.#deliverFullContextPage(cached, input, registryRevision);
   }
 
-  async #deliverFullContextPage(cached: FullContextSnapshot, input: Record<string, unknown>) {
-    const page = pageNativeTaskContextSnapshot(cached.snapshot, input);
+  async #deliverFullContextPage(cached: FullContextSnapshot, input: Record<string, unknown>, registryRevision: string) {
+    const page = pageNativeTaskContextSnapshot(cached.snapshot, input, registryRevision);
     if (!("jsonText" in page) || typeof page.contextDigest !== "string") return page;
     const digest = page.contextDigest;
     const offset = Number(page.offset ?? 0);

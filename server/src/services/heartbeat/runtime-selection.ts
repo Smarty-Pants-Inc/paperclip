@@ -103,7 +103,9 @@ import type { ProviderResourceDisposition } from "../environment-runtime.js";
 import { stageNativeRuntimeSkillAssets, bindStagedNativeRuntimeSkillAssets } from "../native-runtime/runtime-skill-preservation.js";
 import { isPinnedPluginWorkspaceBranch } from "../native-runtime/native-plugin-workspace-finalization.js";
 import { configuredSecretGuidance } from "../native-runtime/configured-secret-guidance.js";
-import { providerInputRedactor } from "../provider-input-redaction.js";
+import { PROVIDER_INPUT_ID_HOLDS_VALUE, PROVIDER_INPUT_NOT_SENT_CODES, providerInputRedactor } from "../provider-input-redaction.js";
+import { failRefusedWakeAnswers } from "../question-response-delivery.js";
+import { failRefusedCarriedAnswers, sendableInteractionResponses, storedContinuationProjection } from "../withheld-answers.js";
 import { nominateKeptSkillVersions } from "./skill-version-continuity.js";
 import { authorizationsForSelectedSource } from "./saved-context-authorization.fork.js";
 
@@ -474,7 +476,28 @@ export async function prepareAndSelectHeartbeatRuntime(
   }));
 }
 
+/**
+ * Ours: a selection that refuses what it would send (an id or a key that holds a registered value) sends nothing, so the
+ * answers this run was woken to carry (its wake-fallback deliveries) were not sent either. They fail, bounded, and the
+ * person is told once (question-response-delivery.ts), rather than the answer being lost with no word. The refusal stands.
+ */
 export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSelectionInput): Promise<HeartbeatRuntimeSelectionResult> {
+  try {
+    return await selectHeartbeatRuntimeOnce(db, input);
+  } catch (error) {
+    const code = error instanceof Error ? error.message : "";
+    // An id that holds a value fails only the carried answers whose own card holds it (withheld-answers.ts); values that
+    // cannot be checked at all leave every carried answer unsent.
+    if (code === PROVIDER_INPUT_ID_HOLDS_VALUE) {
+      await failRefusedCarriedAnswers(db, { companyId: input.agent.companyId, runId: input.run.id });
+    } else if (PROVIDER_INPUT_NOT_SENT_CODES.includes(code)) {
+      await failRefusedWakeAnswers(db, { companyId: input.agent.companyId, runId: input.run.id, errorCode: code });
+    }
+    throw error;
+  }
+}
+
+async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelectionInput): Promise<HeartbeatRuntimeSelectionResult> {
   const { run, agent, nativeRuntimeResolution, issuesSvc, runtimeEnv, beforeNativeRuntimeSelection, onAdapterEvent,
     onNativeLifecycleSelected, onProviderResourceDisposition, onNativeOwnershipHeld, stopControllerLease } = input;
   const { issueContext, context, acceptedPlanContinuationWake } = input.task;
@@ -1078,7 +1101,14 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
         nativeRuntimeContextResult,
         antigravitySwarmResult,
       ] = postInstructionInputsResult.value!;
-      const interactionResponses = maskForProvider(unwrapSettled(interactionResponsesResult));
+      // Ours: each answer masked on its own; one whose ids hold a registered value is left out (withheld-answers.ts).
+      const verifiedResponses = unwrapSettled(interactionResponsesResult);
+      const interactionResponses = await sendableInteractionResponses(db, maskForProvider, verifiedResponses,
+        { companyId: agent.companyId, issueId: issueRef.id, runId: run.id });
+      const latest = verifiedResponses.at(-1);
+      const withheldExternalChatAnswer = Boolean(context[EXTERNAL_CHAT_QUESTION_RESPONSE_KEY] && interactionId
+        && latest?.interactionId === interactionId && latest.kind === "ask_user_questions" && latest.response.status === "answered"
+        && !interactionResponses.some(response => response.interactionId === interactionId));
       const managedProfile = unwrapSettled(managedProfileResult);
       const agentCoreProfile = unwrapSettled(agentCoreProfileResult);
       const pinnedPlan = unwrapSettled(pinnedPlanResult);
@@ -1266,6 +1296,7 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
               ...(antigravitySwarm ? { antigravitySwarmRequest: antigravitySwarm.request } : {}),
               lifecyclePolicy: effectiveLifecyclePolicy,
               interactionResponses,
+              withheldExternalChatAnswer,
               completionContract: {
                 id: completionContract.row.id,
                 sha256: completionContract.row.canonicalSha256,
@@ -1422,6 +1453,9 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
     }));
     await beforeNativeRuntimeSelection?.(run.id);
     const freshSelection = createFreshSessionSelection(db, input, run, agent, context, issueRef, taskResumeSessionId);
+    // Ours: the run's record keeps the continuation's masked projection, with its revision evidence (withheld-answers.ts).
+    const storedContinuation = await storedContinuationProjection(db, context.executionContinuation,
+      { companyId: agent.companyId, issueId: issueRef.id, runId: run.id });
     let ownershipHeld = false;
     const selectNative = () => measureRunTransaction(db, "runtime_selection", async (tx) => {
       ownershipHeld = false;
@@ -1506,7 +1540,7 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
             runtimeMode: "native",
             // Full renders save their bounded projection; delta renders keep
             // the full baseline of messages already held by the same session.
-            ...(!lockedProfile.nativeExecutionInput ? { contextSnapshot: sql`coalesce(${heartbeatRuns.contextSnapshot}, '{}'::jsonb) || ${JSON.stringify({ executionContinuation: context.executionContinuation })}::jsonb` } : {}),
+            ...(!lockedProfile.nativeExecutionInput ? { contextSnapshot: sql`coalesce(${heartbeatRuns.contextSnapshot}, '{}'::jsonb) || ${JSON.stringify({ executionContinuation: storedContinuation })}::jsonb` } : {}),
             legacyProcessSettlement: null,
             controllerBootId: null,
             controllerLeaseExpiresAt: null,
