@@ -19,9 +19,11 @@ import {
   toolProfileBindings,
   toolProfileEntries,
   toolProfiles,
+  toolInvocations,
   toolRateLimitCounters,
 } from "@paperclipai/db";
 import { toolRateLimitRuleSchema } from "@paperclipai/shared";
+import { createLocalAgentJwt } from "../agent-auth-jwt.js";
 import { buildPaperclipRuntimeMcpServers } from "../services/heartbeat.js";
 import { createToolGatewayService } from "../services/tool-gateway.js";
 import { startRunnerApiTestServer } from "./helpers/runner-api-server.js";
@@ -34,9 +36,13 @@ import { startRunnerApiTestServer } from "./helpers/runner-api-server.js";
  *
  * - The run keeps its gateway tools after the move.
  * - A run that started under a project's block, require_approval or rate_limit policy
- *   stays under it after its task moves out; allow only permits, so it stays on the
- *   task's current project. A run whose task moves into a blocked project is blocked
- *   from its next call.
+ *   stays under it after its task moves out, also when the policy's selector matches
+ *   both projects and only its conditions name the start project, and an allow or trust
+ *   rule of the project the task moved to does not lift it. allow only permits, so it
+ *   stays on the task's current project. A run whose task moves into a blocked project
+ *   is blocked from its next call.
+ * - The run moves its own task the way a run does: PATCH /api/issues/:id with
+ *   projectId, authenticated with the run's own agent token.
  * - A project-bound gateway serves a run only while the run's task is in the gateway's
  *   project; after the task leaves it, the run token is refused with 403
  *   gateway_run_task_moved, recorded as tool_gateway.session_rejected on the run and
@@ -45,9 +51,12 @@ import { startRunnerApiTestServer } from "./helpers/runner-api-server.js";
 describe("tool gateway after a run's task moves to another project", () => {
   let server!: Awaited<ReturnType<typeof startRunnerApiTestServer>>;
   const originalApiUrl = process.env.PAPERCLIP_API_URL;
+  const originalJwtSecret = process.env.PAPERCLIP_AGENT_JWT_SECRET;
   const mcpServers: Server[] = [];
 
   beforeAll(async () => {
+    // The secret the server signs and checks run tokens with, for this test only.
+    process.env.PAPERCLIP_AGENT_JWT_SECRET = randomUUID();
     server = await startRunnerApiTestServer();
     // The URL the run's MCP server entry points at: this server.
     process.env.PAPERCLIP_API_URL = server.apiUrl;
@@ -56,6 +65,8 @@ describe("tool gateway after a run's task moves to another project", () => {
   afterAll(async () => {
     if (originalApiUrl === undefined) delete process.env.PAPERCLIP_API_URL;
     else process.env.PAPERCLIP_API_URL = originalApiUrl;
+    if (originalJwtSecret === undefined) delete process.env.PAPERCLIP_AGENT_JWT_SECRET;
+    else process.env.PAPERCLIP_AGENT_JWT_SECRET = originalJwtSecret;
     await Promise.all(mcpServers.splice(0).map((mcp) => new Promise<void>((resolve) => {
       mcp.close(() => resolve());
       mcp.closeAllConnections();
@@ -168,7 +179,9 @@ describe("tool gateway after a run's task moves to another project", () => {
         toolName: "ping",
         title: `Ping ${label}`,
         description: `Call ping on ${label}`,
-        inputSchema: { type: "object", properties: {}, additionalProperties: false },
+        // `note` lets a case send arguments new to the task, which the gateway decides
+        // afresh instead of replaying an earlier request for approval of the same call.
+        inputSchema: { type: "object", properties: { note: { type: "string" } }, additionalProperties: false },
         annotations: { readOnlyHint: true },
         riskLevel: "read",
         isReadOnly: true,
@@ -218,6 +231,15 @@ describe("tool gateway after a run's task moves to another project", () => {
         status: "in_progress",
         assigneeAgentId: agent!.id,
       }).returning();
+      // The run is written as a row, the way the heartbeat writes it when a run starts.
+      // The public route that starts a run (POST /api/agents/:id/wakeup) also executes
+      // the agent's adapter, and this harness has no model account behind it: such a
+      // run fails on its own (acpx_auth_required) a few seconds after it starts, at a
+      // time the test does not control, and its gateway token is handed only to the
+      // adapter's process. Keeping one running would need a model account or a stand-in
+      // adapter, which is a test double. The run's gateway entry and its agent token are
+      // minted below by the functions a run start uses, and the task moves only through
+      // the issue route.
       const [run] = await db.insert(heartbeatRuns).values({
         companyId: company!.id,
         agentId: agent!.id,
@@ -231,13 +253,25 @@ describe("tool gateway after a run's task moves to another project", () => {
       const entry = servers[0]!;
       const path = new URL(entry.url!).pathname;
       const rpc = (method: string, params?: Record<string, unknown>) => rpcAt(path, entry.token!, method, params);
-      return {
-        issue: issue!,
-        run: run!,
-        token: entry.token!,
-        rpc,
-        moveTask: (projectId: string | null) => db.update(issues).set({ projectId }).where(eq(issues.id, issue!.id)),
+      // The run's own agent token, as the heartbeat gives it to the run.
+      const agentToken = createLocalAgentJwt(agent!.id, company!.id, agent!.adapterType, run!.id);
+      expect(agentToken, "run token").toBeTruthy();
+      // The run moves its own task, through the issue update route.
+      const moveTask = async (projectId: string | null) => {
+        const response = await fetch(`${server.apiUrl}/api/issues/${issue!.id}`, {
+          method: "PATCH",
+          headers: {
+            Authorization: `Bearer ${agentToken}`,
+            "X-Paperclip-Run-Id": run!.id,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({ projectId }),
+        });
+        const text = await response.text();
+        expect(response.status, `PATCH /api/issues/:id projectId=${projectId}: ${text}`).toBe(200);
+        expect((JSON.parse(text) as { projectId?: string | null }).projectId, "the route moved the task").toBe(projectId);
       };
+      return { issue: issue!, run: run!, token: entry.token!, rpc, moveTask };
     };
     return { company: company!, agent: agent!, profile: profile!, projectA: projectA!, projectB: projectB!, named, control, startRun };
   }
@@ -287,7 +321,16 @@ describe("tool gateway after a run's task moves to another project", () => {
   const answered = (body: { result?: { content?: Array<{ text?: string }>; isError?: boolean } } | null, label: string) =>
     body?.result?.isError !== true && body?.result?.content?.[0]?.text === `pong from ${label}`;
 
-  const call = (rpc: Rpc, name: string) => rpc("tools/call", { name, arguments: {} });
+  const call = (rpc: Rpc, name: string, args: Record<string, unknown> = {}) => rpc("tools/call", { name, arguments: args });
+
+  /**
+   * The policies that decided the gateway's call `invocationId`. A 409 approval_required
+   * names its invocation; with arguments new to the task, that is the call just made.
+   */
+  const decidedBy = async (invocationId: string) => {
+    const [row] = await server.db.select().from(toolInvocations).where(eq(toolInvocations.id, invocationId));
+    return { policyDecision: row?.policyDecision, matchedPolicyIds: row?.matchedPolicyIds };
+  };
 
   const APPROVAL_NOTE = /Requires human approval/;
 
@@ -440,15 +483,21 @@ describe("tool gateway after a run's task moves to another project", () => {
     const s = await seed();
     const run = await s.startRun(s.projectA);
     const names = await toolNames(run.rpc);
-    await policyOnCInProjectA(s, "require_approval");
+    const policy = await policyOnCInProjectA(s, "require_approval");
 
     const expectApprovalStill = async (stage: string) => {
-      const called = await call(run.rpc, names.c);
+      // Arguments new to the task at each stage: the gateway decides the call after the
+      // move, rather than replaying the request for approval made before it.
+      const called = await call(run.rpc, names.c, { note: stage });
       expect(answered(called.body, "C"), `${stage}: gateway answered a connection that needs approval: ${JSON.stringify(called.body)}`).toBe(false);
       expect(called.status, `${stage}: ${JSON.stringify(called.body)}`).toBe(409);
       expect(called.body.error?.data, `${stage}: the call waits for approval on the run's task`).toMatchObject({
         reasonCode: "approval_required",
         issueId: run.issue.id,
+      });
+      expect(await decidedBy(called.body.error.data.invocationId), `${stage}: the policy asked for approval`).toEqual({
+        policyDecision: "require_approval",
+        matchedPolicyIds: [policy.id],
       });
       // tools/list still lists the tool and marks it as needing approval, as before the move.
       const listed = await listedPing(run.rpc, "C");
@@ -568,6 +617,207 @@ describe("tool gateway after a run's task moves to another project", () => {
       expect(d, `${stage}: tools/list lists D`).toBeDefined();
       expect(answered((await call(run.rpc, d!.name)).body, "D"), `${stage}: control`).toBe(true);
     }
+  });
+
+  /** The policies that let each of a run's calls to C through, oldest first. */
+  const permitsOfCalls = async (s: Seeded, runId: string) => (await server.db.select().from(toolInvocations)
+    .where(and(eq(toolInvocations.runId, runId), eq(toolInvocations.connectionId, s.named.connection.id))))
+    .sort((left, right) => left.createdAt.getTime() - right.createdAt.getTime())
+    .map((row) => row.matchedPolicyIds);
+
+  type Restriction = "block" | "require_approval" | "rate_limit";
+  const RESTRICTIONS: readonly Restriction[] = ["block", "require_approval", "rate_limit"];
+
+  /** A policy on connection C with the given selectors and conditions. */
+  async function policyOnC(
+    s: Seeded,
+    policyType: Restriction | "allow",
+    selectors: Record<string, unknown>,
+    extra: { conditions?: Record<string, unknown>; config?: Record<string, unknown>; priority?: number } = {},
+  ) {
+    const [policy] = await server.db.insert(toolPolicies).values({
+      companyId: s.company.id,
+      name: `${policyType} on C`,
+      policyType,
+      priority: extra.priority ?? 100,
+      selectors: { ...selectors, connectionId: s.named.connection.id },
+      ...(extra.conditions ? { conditions: extra.conditions } : {}),
+      ...(extra.config ? { config: extra.config } : {}),
+    }).returning();
+    return policy!;
+  }
+
+  /**
+   * A trust rule on connection C in `project`, for any arguments, in the shape its writer
+   * gives it. That writer promotes a reviewed action request once two matching actions
+   * were approved, so the rule is written as its row here, like the other policies.
+   */
+  async function trustRuleOnC(s: Seeded, project: { id: string }, priority: number) {
+    const [policy] = await server.db.insert(toolPolicies).values({
+      companyId: s.company.id,
+      name: "trust_rule on C",
+      policyType: "trust_rule",
+      priority,
+      selectors: {
+        agentId: s.agent.id,
+        projectId: project.id,
+        applicationId: s.named.connection.applicationId,
+        connectionId: s.named.connection.id,
+      },
+      config: {
+        trustRule: {
+          argumentFilters: { allowAny: true },
+          approvalThreshold: 2,
+          sourceApprovalCount: 2,
+          expiresAt: null,
+          revokedAt: null,
+          hitCount: 0,
+          lastHitAt: null,
+          catalogVersionHash: null,
+          schemaHash: null,
+        },
+      },
+    }).returning();
+    return policy!;
+  }
+
+  /** The call to C is refused by `policyId` the way `kind` refuses, and tools/list shows it. */
+  async function expectRestricted(stage: string, run: { rpc: Rpc; issue: { id: string } }, name: string, kind: Restriction, policyId: string) {
+    // Arguments new to the task: the gateway decides this call, it does not replay one.
+    const called = await call(run.rpc, name, { note: `${stage} ${randomUUID()}` });
+    expect(answered(called.body, "C"), `${stage}: gateway answered C: ${JSON.stringify(called.body)}`).toBe(false);
+    if (kind === "block") {
+      expect(called.status, `${stage}: ${JSON.stringify(called.body)}`).toBe(403);
+      expect(called.body.error?.data, `${stage}: refusal is the block`).toMatchObject({
+        reasonCode: "deny_policy_block",
+        decision: "deny",
+        matchedPolicyIds: [policyId],
+      });
+      expect(await listedPing(run.rpc, "C"), `${stage}: tools/list hides C`).toBeUndefined();
+    } else if (kind === "require_approval") {
+      expect(called.status, `${stage}: ${JSON.stringify(called.body)}`).toBe(409);
+      expect(called.body.error?.data, `${stage}: the call waits for approval on the run's task`).toMatchObject({
+        reasonCode: "approval_required",
+        issueId: run.issue.id,
+      });
+      expect(await decidedBy(called.body.error.data.invocationId), `${stage}: the policy asked for approval`).toEqual({
+        policyDecision: "require_approval",
+        matchedPolicyIds: [policyId],
+      });
+      expect((await listedPing(run.rpc, "C"))?.description, `${stage}: tools/list marks C`).toMatch(APPROVAL_NOTE);
+    } else {
+      expect(called.status, `${stage}: ${JSON.stringify(called.body)}`).toBe(429);
+      expect(called.body.error?.data, `${stage}: refusal is the rate limit`).toMatchObject({
+        reasonCode: "rate_limited",
+        matchedPolicyIds: [policyId],
+      });
+    }
+  }
+
+  for (const kind of RESTRICTIONS) {
+    it(`keeps a ${kind} policy whose selector matches both projects and whose conditions hold only in the start project, after the task moves out of it`, async () => {
+      const s = await seed();
+      const run = await s.startRun(s.projectA);
+      const names = await toolNames(run.rpc);
+      // The selector names connection C only, so it matches in every project; the
+      // condition holds only in project A.
+      const policy = await policyOnC(s, kind, {}, {
+        conditions: { context: { projectId: s.projectA.id } },
+        ...(kind === "rate_limit" ? { config: windowAroundNow(1) } : {}),
+      });
+      if (kind === "rate_limit") {
+        expect(answered((await call(run.rpc, names.c)).body, "C"), "task in project A: the one call the limit allows").toBe(true);
+      }
+
+      await expectRestricted("task in project A", run, names.c, kind, policy.id);
+      await run.moveTask(s.projectB.id);
+      await expectRestricted("task moved to project B, where the condition does not hold", run, names.c, kind, policy.id);
+      await run.moveTask(null);
+      await expectRestricted("task moved to no project", run, names.c, kind, policy.id);
+      // The control: D is not restricted.
+      expect(answered((await call(run.rpc, names.d)).body, "D"), "control connection").toBe(true);
+
+      // The condition still decides: a run that started in project B is not restricted.
+      const startedInB = await s.startRun(s.projectB);
+      const inB = await call(startedInB.rpc, names.c);
+      expect(answered(inB.body, "C"), `run that started in project B: ${JSON.stringify(inB.body)}`).toBe(true);
+    });
+  }
+
+  for (const kind of RESTRICTIONS) {
+    for (const permission of ["allow", "trust_rule"] as const) {
+      it(`keeps the start project's ${kind} on C after the task moves to a project whose ${permission} on C comes first in priority order`, async () => {
+        const s = await seed();
+        const run = await s.startRun(s.projectA);
+        const names = await toolNames(run.rpc);
+        const restriction = await policyOnC(s, kind, { projectId: s.projectA.id }, {
+          priority: 100,
+          ...(kind === "rate_limit" ? { config: windowAroundNow(1) } : {}),
+        });
+        // Project B's permission on C, ahead of the restriction in priority order.
+        const permit = permission === "allow"
+          ? await policyOnC(s, "allow", { projectId: s.projectB.id }, { priority: 10 })
+          : await trustRuleOnC(s, s.projectB, 10);
+        if (kind === "rate_limit") {
+          expect(answered((await call(run.rpc, names.c)).body, "C"), "task in project A: the one call the limit allows").toBe(true);
+        }
+
+        await expectRestricted("task in project A", run, names.c, kind, restriction.id);
+        await run.moveTask(s.projectB.id);
+        await expectRestricted(`task moved to project B, which has the ${permission}`, run, names.c, kind, restriction.id);
+        await expectRestricted(`task in project B, next call`, run, names.c, kind, restriction.id);
+        expect(answered((await call(run.rpc, names.d)).body, "D"), "control connection").toBe(true);
+
+        // The permission is in force in project B: a run that started there calls C through it.
+        const startedInB = await s.startRun(s.projectB);
+        const inB = await call(startedInB.rpc, names.c);
+        expect(answered(inB.body, "C"), `run that started in project B: ${JSON.stringify(inB.body)}`).toBe(true);
+        expect(await permitsOfCalls(s, startedInB.run.id), `the ${permission} let the call through`).toEqual([[permit.id]]);
+      });
+    }
+  }
+
+  it("does not carry over a start project's require_approval that the start project's own trust rule clears, and the trust rule does not follow the run", async () => {
+    const s = await seed();
+    const run = await s.startRun(s.projectA);
+    const names = await toolNames(run.rpc);
+    // Project A asks approval for C, and its trust rule, ahead in priority order, clears C.
+    await policyOnC(s, "require_approval", { projectId: s.projectA.id }, { priority: 100 });
+    const trust = await trustRuleOnC(s, s.projectA, 40);
+
+    for (const [stage, projectId] of [
+      ["task in project A", s.projectA.id],
+      ["task moved to project B", s.projectB.id],
+      ["task moved to no project", null],
+    ] as const) {
+      await run.moveTask(projectId);
+      const called = await call(run.rpc, names.c);
+      expect(called.status, `${stage}: ${JSON.stringify(called.body)}`).toBe(200);
+      expect(answered(called.body, "C"), `${stage}: ${JSON.stringify(called.body)}`).toBe(true);
+      expect((await listedPing(run.rpc, "C"))?.description, `${stage}: tools/list does not mark C`).not.toMatch(APPROVAL_NOTE);
+    }
+    // In A the trust rule let the call through. After the move neither project A policy
+    // applies: the agent's profile lets it through, as for a run that started in B.
+    expect(await permitsOfCalls(s, run.run.id)).toEqual([[trust.id], [], []]);
+  });
+
+  it("keeps the priority order of policies that name no project: an allow ahead of a block still permits after the move", async () => {
+    const s = await seed();
+    const run = await s.startRun(s.projectA);
+    const names = await toolNames(run.rpc);
+    const allow = await policyOnC(s, "allow", {}, { priority: 50 });
+    await policyOnC(s, "block", {}, { priority: 200 });
+
+    for (const [stage, projectId] of [
+      ["task in project A", s.projectA.id],
+      ["task moved to project B", s.projectB.id],
+      ["task moved to no project", null],
+    ] as const) {
+      await run.moveTask(projectId);
+      const called = await call(run.rpc, names.c);
+      expect(answered(called.body, "C"), `${stage}: ${JSON.stringify(called.body)}`).toBe(true);
+    }
+    expect(await permitsOfCalls(s, run.run.id)).toEqual([[allow.id], [allow.id], [allow.id]]);
   });
 
   /** A gateway bound to `projectId`, and a token for the run on it, made by the gateway service. */

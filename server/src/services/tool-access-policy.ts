@@ -86,8 +86,9 @@ export type ToolAccessContext = {
   /**
    * The project the run started in (the project in its context snapshot), when the
    * call comes from a run. `projectId` is the task's project as it is now, which
-   * differs after the task moves. Block, require_approval and rate_limit policies
-   * match either one.
+   * differs after the task moves. After a move, the block, require_approval and
+   * rate_limit policies that the start project applies to a call are applied to it
+   * first (see runStartRestrictions).
    */
   runStartProjectId?: string | null;
   routineId: string | null;
@@ -718,12 +719,24 @@ export function indexEnabledToolPolicies(
   );
 }
 
-/** The restricting policy types that also match through the project a run started in. */
+/** The restricting policy types that a run keeps from the project it started in. */
 const RUN_START_PROJECT_POLICY_TYPES: ReadonlySet<string> = new Set(["block", "require_approval", "rate_limit"]);
+
+export type MatchedToolPolicy = { policy: typeof toolPolicies.$inferSelect; conditionEvaluation: PolicyConditionEvaluation };
 
 export type EnabledToolPolicyMatch =
   | { unsupportedConditions: { policy: typeof toolPolicies.$inferSelect; issues: Array<{ path: string; message: string }> } }
-  | { matching: Array<{ policy: typeof toolPolicies.$inferSelect; conditionEvaluation: PolicyConditionEvaluation }> };
+  | {
+    /** The policies whose selector and conditions match the call. */
+    matching: MatchedToolPolicy[];
+    /**
+     * Only for a call from a run whose task is no longer in the project the run
+     * started in: the policies whose selector and conditions match the call as if the
+     * task were still in that project, each evaluated on its own (a match in the
+     * current project does not stand in for it).
+     */
+    startMatching?: MatchedToolPolicy[];
+  };
 
 /**
  * The enabled policies that apply to one call, in evaluation order. The first
@@ -734,47 +747,87 @@ export function matchEnabledToolPolicies(
   index: PolicySelectorIndex<EnabledToolPolicy>,
   ctx: ToolAccessContext,
 ): EnabledToolPolicyMatch {
-  // A policy that restricts (block, require_approval, rate_limit) and is scoped to the
-  // project a run started in keeps applying after the run's task moves to another
-  // project or out of every project: it is also matched against the run's start
-  // project (and its conditions evaluated with it). A rate limit's bucket does not
-  // depend on the project (see rateBucket), so a limit matched this way counts in the
-  // bucket it counted in at the start. allow and trust_rule permit, so they stay on the
-  // task's current project only: a run must not keep a permission its task left.
+  // After a run's task moves out of the project the run started in, every policy is
+  // also matched against that start project, selector and conditions, apart from the
+  // match in the current project: a policy whose selector matches both projects but
+  // whose conditions hold only in the start project matches there. The candidates are
+  // the same for both, because the index keys (catalog entry, tool name) do not depend
+  // on the project.
   const startCtx = ctx.runStartProjectId && ctx.runStartProjectId !== ctx.projectId
     ? { ...ctx, projectId: ctx.runStartProjectId }
     : null;
-  const evaluatedWith = new Map<EnabledToolPolicy, ToolAccessContext>();
-  const selected = index.candidates(ctx).filter((entry) => {
-    if (entry.selector.matches(ctx)) {
-      evaluatedWith.set(entry, ctx);
-      return true;
+  const current: EnabledToolPolicy[] = [];
+  const start: EnabledToolPolicy[] = [];
+  for (const entry of index.candidates(ctx)) {
+    const inCurrent = entry.selector.matches(ctx);
+    const inStart = startCtx !== null && entry.selector.matches(startCtx);
+    if (!inCurrent && !inStart) continue;
+    if (entry.conditions) {
+      entry.conditionsCheck ??= toolPolicyConditionsSchema.safeParse(entry.conditions);
+      if (!entry.conditionsCheck.success) {
+        // A selected policy, or a restriction selected through the start project, that
+        // the runtime cannot evaluate denies the call. A permission selected only
+        // through the start project never permits, so it is left out instead.
+        if (inCurrent || RUN_START_PROJECT_POLICY_TYPES.has(entry.policy.policyType)) {
+          return {
+            unsupportedConditions: {
+              policy: entry.policy,
+              issues: entry.conditionsCheck.error.issues.map((issue) => ({ path: issue.path.join("."), message: issue.message })),
+            },
+          };
+        }
+        continue;
+      }
     }
-    if (startCtx && RUN_START_PROJECT_POLICY_TYPES.has(entry.policy.policyType) && entry.selector.matches(startCtx)) {
-      evaluatedWith.set(entry, startCtx);
-      return true;
+    if (inCurrent) current.push(entry);
+    if (inStart) start.push(entry);
+  }
+  const matchIn = (entries: EnabledToolPolicy[], context: ToolAccessContext) => {
+    const matched: MatchedToolPolicy[] = [];
+    for (const { policy, conditions } of entries) {
+      const conditionEvaluation = evaluatePolicyConditions(conditions, context);
+      if (conditionEvaluation.matched) matched.push({ policy, conditionEvaluation });
     }
-    return false;
-  });
-  for (const entry of selected) {
-    if (!entry.conditions) continue;
-    entry.conditionsCheck ??= toolPolicyConditionsSchema.safeParse(entry.conditions);
-    if (!entry.conditionsCheck.success) {
-      return {
-        unsupportedConditions: {
-          policy: entry.policy,
-          issues: entry.conditionsCheck.error.issues.map((issue) => ({ path: issue.path.join("."), message: issue.message })),
-        },
-      };
+    return matched;
+  };
+  const matching = matchIn(current, ctx);
+  return startCtx ? { matching, startMatching: matchIn(start, startCtx) } : { matching };
+}
+
+/**
+ * The restrictions a run keeps from the project it started in after its task moved:
+ * those that the start project applies to this call now. The policies that match the
+ * call in the start project (`startMatching`) are walked in priority order, as a
+ * decision there walks them, and every block, require_approval and rate_limit met
+ * before a permission that ends that walk (an allow, or a trust rule that permits) is
+ * kept. A restriction that a permission of the start project overrides first did not
+ * hold there and is not kept. The decision applies the kept restrictions before any
+ * other policy, so no permission of the task's current project lifts one of them, and
+ * no permission of the start project follows the run. A rate limit's bucket does not
+ * depend on the project (see rateBucket), so a kept limit counts in the bucket it
+ * counted in at the start.
+ */
+function runStartRestrictions(
+  startMatching: readonly MatchedToolPolicy[],
+  ctx: ToolAccessContext,
+  blockedByConnectionInstall: boolean,
+): MatchedToolPolicy[] {
+  const kept: MatchedToolPolicy[] = [];
+  // A trust rule never permits a call that a matching block refuses.
+  const startBlock = startMatching.some(({ policy }) => policy.policyType === "block");
+  for (const entry of startMatching) {
+    const { policy } = entry;
+    if (RUN_START_PROJECT_POLICY_TYPES.has(policy.policyType)) {
+      kept.push(entry);
+      continue;
+    }
+    if (policy.policyType === "allow") break;
+    if (policy.policyType === "trust_rule" && !blockedByConnectionInstall && !startBlock) {
+      const rule = trustRuleConfig(policy);
+      if (rule && trustRuleIsActive(policy) && argumentFiltersMatch(rule.argumentFilters, ctx) && !trustRuleNeedsReview(policy, ctx)) break;
     }
   }
-  const matching = [];
-  for (const entry of selected) {
-    const { policy, conditions } = entry;
-    const conditionEvaluation = evaluatePolicyConditions(conditions, evaluatedWith.get(entry) ?? ctx);
-    if (conditionEvaluation.matched) matching.push({ policy, conditionEvaluation });
-  }
-  return { matching };
+  return kept;
 }
 
 function profileEntryMatches(entry: typeof toolProfileEntries.$inferSelect, ctx: ToolAccessContext): boolean {
@@ -1770,14 +1823,27 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
         },
       );
     }
-    const matchingPolicies = policyMatch.matching;
+    // After the run's task moved, the restrictions the start project applies to this
+    // call come first, in their priority order; then the policies of the current
+    // project, in theirs. An allow or trust rule ends the walk, so ordering them by
+    // priority alone would let a permission of the current project end it before a
+    // restriction kept from the start project was reached.
+    const retainedPolicies = policyMatch.startMatching
+      ? runStartRestrictions(policyMatch.startMatching, ctx, blockedByConnectionInstall)
+      : [];
+    const retainedPolicyIds = new Set(retainedPolicies.map(({ policy }) => policy.id));
+    const matchingPolicies: Array<MatchedToolPolicy & { retainedFromRunStartProjectId?: string }> = [
+      ...retainedPolicies.map((entry) => ({ ...entry, retainedFromRunStartProjectId: ctx.runStartProjectId ?? undefined })),
+      ...policyMatch.matching.filter(({ policy }) => !retainedPolicyIds.has(policy.id)),
+    ];
     const explicitBlock = matchingPolicies.find(({ policy }) => policy.policyType === "block");
-    for (const { policy, conditionEvaluation } of matchingPolicies) {
+    for (const { policy, conditionEvaluation, retainedFromRunStartProjectId } of matchingPolicies) {
       const policyExplanation = {
         policyId: policy.id,
         policyType: policy.policyType,
         selectorMatched: true,
         conditionsMatched: conditionEvaluation.matchedGroups,
+        ...(retainedFromRunStartProjectId ? { retainedFromRunStartProjectId } : {}),
       };
       if (unsupportedRuntimePolicyType(policy.policyType)) {
         return decision(
