@@ -21,7 +21,7 @@ export const INTERACTION_RESPONSE_READ_EVENT = "interaction.response_read";
 export async function recordInteractionResponseRead(db: Db, input: {
   companyId: string; agentId: string; runId: string;
   issue: { id: string; companyId: string; assigneeAgentId: string | null };
-  interactions: Array<{ id: string; status: string; result?: unknown; resolvedAt?: Date | string | null }>;
+  interactions: Array<{ id: string; status: string; resultSha256: string; resolvedAt?: Date | string | null }>;
 }) {
   if (input.issue.companyId !== input.companyId || input.issue.assigneeAgentId !== input.agentId) return;
   const resolved = input.interactions.filter(row => ["accepted", "answered", "rejected"].includes(row.status) && row.resolvedAt);
@@ -45,11 +45,8 @@ export async function recordInteractionResponseRead(db: Db, input: {
       seen.set(id, [...(seen.get(id) ?? []), event.payload]);
     }
     for (const row of resolved) {
-      // Ours: the receipt names the answer's stored revision by its digest, never its text, which can hold a value
-      // registered for the task (the agent read it masked). Postgres normalizes the JSON as it does the stored result.
-      const [revision] = await tx.execute<{ digest: string }>(sql`select ${resultRevisionSql(sql`${JSON.stringify(row.result ?? null)}::jsonb`)} as digest`);
       const payload = { issueId: input.issue.id, interactionId: row.id, status: row.status,
-        resolvedAt: new Date(row.resolvedAt!).toISOString(), resultSha256: revision!.digest };
+        resolvedAt: new Date(row.resolvedAt!).toISOString(), resultSha256: row.resultSha256 };
       if (seen.get(row.id)?.some(previous => isDeepStrictEqual(previous, payload))) continue;
       await appendHeartbeatRunEvent(tx, { companyId: input.companyId, agentId: input.agentId, runId: input.runId,
         eventType: INTERACTION_RESPONSE_READ_EVENT, stream: "system", level: "info", payload });

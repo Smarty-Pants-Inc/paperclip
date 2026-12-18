@@ -100,7 +100,7 @@ import { stageNativeRuntimeSkillAssets, bindStagedNativeRuntimeSkillAssets } fro
 import { configuredSecretGuidance } from "../native-runtime/configured-secret-guidance.js";
 import { PROVIDER_INPUT_ID_HOLDS_VALUE, PROVIDER_INPUT_NOT_SENT_CODES, providerInputRedactor } from "../provider-input-redaction.js";
 import { failRefusedWakeAnswers } from "../question-response-delivery.js";
-import { failRefusedCarriedAnswers, sendableInteractionResponses } from "../withheld-answers.js";
+import { failRefusedCarriedAnswers, sendableInteractionResponses, storedContinuationProjection } from "../withheld-answers.js";
 import { nominateKeptSkillVersions } from "./skill-version-continuity.js";
 
 type Run = typeof heartbeatRuns.$inferSelect;
@@ -1168,6 +1168,9 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
     }));
     await beforeNativeRuntimeSelection?.(run.id);
     const freshSelection = createFreshSessionSelection(db, input, run, agent, context, issueRef, taskResumeSessionId);
+    // Ours: the run's record keeps the continuation's masked projection, with its revision evidence (withheld-answers.ts).
+    const storedContinuation = await storedContinuationProjection(db, context.executionContinuation,
+      { companyId: agent.companyId, issueId: issueRef.id, runId: run.id });
     const nativeSelected = await measureRunTransaction(db, "runtime_selection", async (tx) => {
       // Task before run, in a checkout's order. After a legacy lease renewal the run write below
       // re-checks the run's task foreign key, and must not wait for the task while holding the run.
@@ -1241,7 +1244,7 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
           runtimeMode: "native",
           // Full renders save their bounded projection; delta renders keep
           // the full baseline of messages already held by the same session.
-          ...(!lockedProfile.nativeExecutionInput ? { contextSnapshot: sql`coalesce(${heartbeatRuns.contextSnapshot}, '{}'::jsonb) || ${JSON.stringify({ executionContinuation: context.executionContinuation })}::jsonb` } : {}),
+          ...(!lockedProfile.nativeExecutionInput ? { contextSnapshot: sql`coalesce(${heartbeatRuns.contextSnapshot}, '{}'::jsonb) || ${JSON.stringify({ executionContinuation: storedContinuation })}::jsonb` } : {}),
           legacyProcessSettlement: null,
           controllerBootId: null,
           controllerLeaseExpiresAt: null,

@@ -129,5 +129,13 @@ export async function readTaskQuestionContext(db: Db, input: {
     eq(issueThreadInteractions.status, "pending"),
     or(ordinaryQuestionCondition(), isNotNull(issueThreadInteractions.dismissedAt)),
   )).orderBy(desc(issueThreadInteractions.createdAt), desc(issueThreadInteractions.id)).limit(51);
-  return { questions: rows.slice(0, 50), truncated: rows.length > 50, guidance: TASK_QUESTION_GUIDANCE };
+  // Board reads omit runId. An agent without a run still gets the task-wide projection.
+  let questions = rows.slice(0, 50);
+  if (input.runId !== undefined && questions.length) {
+    // The delivery service imports these SQL predicates during initialization.
+    const { maskedProjection } = await import("./withheld-answers.js");
+    const projection = await maskedProjection(db, { companyId: input.companyId, issueId: input.issueId, runId: input.runId });
+    questions = projection.items(questions, row => row.id).kept;
+  }
+  return { questions, truncated: rows.length > 50, guidance: TASK_QUESTION_GUIDANCE };
 }

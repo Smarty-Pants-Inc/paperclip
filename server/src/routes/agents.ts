@@ -165,6 +165,7 @@ import { NATIVE_WORKSPACE_OWNER_UNVERIFIED } from "../services/native-runtime/na
 import { ONBOARDING_FIRST_TASK_SKILL_KEY, PAPERCLIP_CORE_SKILL_KEYS } from "../services/company-skills.js";
 import { readArchivedRunLogExcerpts } from "../services/run-log-excerpts.js";
 import { createRunSecretRedactionRegistry } from "../services/run-secret-redaction.js";
+import { withStoredContinuationProjection } from "../services/withheld-answers.js";
 import { runContentDeleted } from "../services/tool-access/connections/run-session-reset.js";
 import { agentBudgetPage, assertAuthenticated, assertBoard, assertCompanyAccess, COMPANY_BUDGETS_PAGE, assertInstanceAdmin, buildActorSecretContext, getAccessibleResource, getActorInfo, hasCompanyAccess } from "./authz.js";
 import { runAdapterLoginStartSpine } from "./adapter-login-route-spine.js";
@@ -7880,7 +7881,8 @@ export function agentRoutes(
         res.off("close", cancelRead);
       }
     }
-    const decoratedRun = heartbeat.decorateActiveRunStatus({ ...responseRun, ...excerpts });
+    // Ours: a run read returns its continuation's masked projection, however it was saved (withheld-answers.ts).
+    const decoratedRun = heartbeat.decorateActiveRunStatus({ ...await withStoredContinuationProjection(db, responseRun), ...excerpts });
     res.json(await runRedactions.redactForRun(
       run.companyId,
       run.id,
@@ -7900,7 +7902,7 @@ export function agentRoutes(
     if (!(await assertRunReadAllowed(req, res, existing))) return;
     // Stopping another person's primary agent is theirs (and instance admins') to do.
     await assertMayControlPrimaryAgent(req, { id: existing.agentId, companyId: existing.companyId });
-    if (personStopHolds.has(runId)) { res.status(202).json(await runRedactions.redactForRun(existing.companyId, runId, withoutRunLogBookkeeping(existing), getActorInfo(req).actorId)); return; }
+    if (personStopHolds.has(runId)) { res.status(202).json(await runRedactions.redactForRun(existing.companyId, runId, await withStoredContinuationProjection(db, withoutRunLogBookkeeping(existing)), getActorInfo(req).actorId)); return; }
     const requestId = cancellationRequestId(req.body?.cancellationRequestId);
     const PERSON_STOP_TURN_WAIT_MS = 60_000, stopDeadline = Date.now() + PERSON_STOP_TURN_WAIT_MS, pressedAt = new Date().toISOString();
     // A person's Stop on a live Pi turn ends that turn only (seam 0233). The run then
@@ -7919,7 +7921,7 @@ export function agentRoutes(
       if (settled) {
         // The same accepted Stop of an already-failed run that the ordinary door below records in Activity.
         if (existing.status === "failed" && settled.status === "failed") await logStopActivity(settled);
-        res.json(await runRedactions.redactForRun(settled.companyId, runId, withoutRunLogBookkeeping(settled), getActorInfo(req).actorId)); return;
+        res.json(await runRedactions.redactForRun(settled.companyId, runId, await withStoredContinuationProjection(db, withoutRunLogBookkeeping(settled)), getActorInfo(req).actorId)); return;
       }
     }
     if ((existing.status === "running" && existing.runtimeMode === "native" && provider?.kind === "pi_rpc") || (preparing && agent?.adapterType === "paperclip_runner" && agent.adapterConfig?.provider === "pi_rpc")) {
@@ -7970,7 +7972,7 @@ export function agentRoutes(
         const answer = admitted.kind === "turn" ? await answerPersonStop(db, existing.companyId, runId, admitted) : admitted.kind === "hold" ? "pending" : null;
         const current = (await heartbeat.getRun(runId)) ?? existing;
         if (admitted.kind === "finalization") await rejectStopOnHeldSave(current);
-        res.status(answer === "pending" ? 202 : 200).json(await runRedactions.redactForRun(current.companyId, runId, withoutRunLogBookkeeping(current), getActorInfo(req).actorId));
+        res.status(answer === "pending" ? 202 : 200).json(await runRedactions.redactForRun(current.companyId, runId, await withStoredContinuationProjection(db, withoutRunLogBookkeeping(current)), getActorInfo(req).actorId));
         return;
       }
       await claim(); try { // To this block's end; then the finally releases the claim if still pending, whatever the client's connection did.
@@ -7990,7 +7992,7 @@ export function agentRoutes(
           else {
             const settled = (await heartbeat.getRun(runId)) ?? stoppedBeforeTurn;
             if (recordedRetirementRetryStop(settled)) await logStopActivity(settled);
-            res.json(await runRedactions.redactForRun(settled.companyId, runId, withoutRunLogBookkeeping(settled), getActorInfo(req).actorId));
+            res.json(await runRedactions.redactForRun(settled.companyId, runId, await withStoredContinuationProjection(db, withoutRunLogBookkeeping(settled)), getActorInfo(req).actorId));
           }
           return;
         }
@@ -8000,9 +8002,9 @@ export function agentRoutes(
         // admitted Stop on the failed Retry can veto retirement renewal here.
         if (!held) { await settle("missed"); const ended = (await heartbeat.getRun(runId)) ?? existing;
           if (recordedRetirementRetryStop(ended)) await logStopActivity(ended);
-          res.json(await runRedactions.redactForRun(ended.companyId, runId, withoutRunLogBookkeeping(ended), getActorInfo(req).actorId)); return; }
+          res.json(await runRedactions.redactForRun(ended.companyId, runId, await withStoredContinuationProjection(db, withoutRunLogBookkeeping(ended)), getActorInfo(req).actorId)); return; }
         await settle("confirmed");
-        res.status(202).json(await runRedactions.redactForRun(existing.companyId, runId, withoutRunLogBookkeeping(existing), getActorInfo(req).actorId));
+        res.status(202).json(await runRedactions.redactForRun(existing.companyId, runId, await withStoredContinuationProjection(db, withoutRunLogBookkeeping(existing)), getActorInfo(req).actorId));
         if (personStopHolds.has(runId)) return; personStopHolds.add(runId); let why: "turn" | "terminal" | "non_pi" = "turn";
         void (async () => { for (;;) {
             const current = await heartbeat.getRun(runId);
@@ -8021,7 +8023,7 @@ export function agentRoutes(
         if (!landed) await settle(finishing?.resultId ? "accepted_result" : "missed", !finishing?.resultId);
         const stopped = (await heartbeat.getRun(runId)) ?? existing;
         if (!landed && finishing?.resultId) await rejectStopOnHeldSave(stopped);
-        res.json(await runRedactions.redactForRun(stopped.companyId, stopped.id, withoutRunLogBookkeeping(stopped), getActorInfo(req).actorId));
+        res.json(await runRedactions.redactForRun(stopped.companyId, stopped.id, await withStoredContinuationProjection(db, withoutRunLogBookkeeping(stopped)), getActorInfo(req).actorId));
         return;
       }
       await cancelStoppedRun(); return; // An unconfirmed send: the real cancellation, while this press's claim still holds the transfer.
@@ -8103,7 +8105,7 @@ export function agentRoutes(
       }
     }
 
-    if (!res.headersSent) res.json(run ? await runRedactions.redactForRun(run.companyId, run.id, withoutRunLogBookkeeping(run),
+    if (!res.headersSent) res.json(run ? await runRedactions.redactForRun(run.companyId, run.id, await withStoredContinuationProjection(db, withoutRunLogBookkeeping(run)),
       getActorInfo(req).actorId) : null);
     }
   });
