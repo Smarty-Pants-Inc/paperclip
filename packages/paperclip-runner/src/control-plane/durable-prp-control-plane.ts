@@ -83,6 +83,8 @@ const retirementCommandTypes = new Set([
 ]);
 const terminalToolResultOperations = new Set(["paperclip_finish", "paperclip_block"]);
 const terminalToolResultReserve = 16;
+/** A tool answer smaller than this is left as it is when the runner acknowledges it: compacting it would save nothing. */
+const COMPACT_TOOL_RESULT_MIN_BYTES = 1_024;
 const retirementCommandReserve = 64;
 const maxJournalCommands = maxCommands + retirementCommandReserve;
 const maxCommandsAtAttach = 32;
@@ -590,8 +592,8 @@ class VersionedRecordMap {
           if (previous.get(key) !== undefined) removed.push(key);
           continue;
         }
-        if (entry.json !== undefined) written.push(entry);
-        if (!sameRecordText(previous.get(key), entry)) changed.set(key, recordText(entry));
+        if (holdsText(entry)) written.push(entry);
+        if (!sameRecordText(previous.get(key), entry)) changed.set(key, persistedText(entry));
       }
       return true;
     }
@@ -629,12 +631,12 @@ function materializeSnapshotRecords(snapshot: IncrementalCheckpointSnapshot, wri
     records.set("staged-attachment-template", snapshot.stagedTemplateJson);
   }
   for (const [key, entry] of snapshot.commands.materialize()) {
-    records.set(key, recordText(entry));
-    if (written !== undefined && entry.json !== undefined) written.push(entry);
+    records.set(key, persistedText(entry));
+    if (written !== undefined && holdsText(entry)) written.push(entry);
   }
   for (const [key, entry] of snapshot.events.materialize()) {
-    records.set(key, recordText(entry));
-    if (written !== undefined && entry.json !== undefined) written.push(entry);
+    records.set(key, persistedText(entry));
+    if (written !== undefined && holdsText(entry)) written.push(entry);
   }
   records.set("header", snapshot.headerJson);
   records.set("cursor", snapshot.cursorJson);
@@ -646,8 +648,8 @@ function diffSectionMaps(previous: ReadonlyMap<string, CheckpointRecord>, curren
   for (const [key, entry] of current) {
     const prior = previous.get(key);
     if (prior === entry) continue;
-    if (entry.json !== undefined) written.push(entry);
-    if (!sameRecordText(prior, entry)) changed.set(key, recordText(entry));
+    if (holdsText(entry)) written.push(entry);
+    if (!sameRecordText(prior, entry)) changed.set(key, persistedText(entry));
   }
   for (const key of previous.keys()) {
     if (!current.has(key)) removed.push(key);
@@ -808,6 +810,24 @@ class CheckpointRecordCache {
     return created;
   }
 
+  /**
+   * Records a command whose fields are a smaller view of the record `whole` that is to be persisted. The version of the record it
+   * replaces (the command as it was queued, holding the whole answer) is never written again and is not kept alive by the
+   * checkpoint's version patches: it is given the view too.
+   */
+  seedWhole(prefix: "command:" | "event:", sequence: number, value: object, whole: string): void {
+    const fields: unknown[] = [];
+    for (const key in value) fields.push(key, (value as Record<string, unknown>)[key]);
+    const superseded = this.#entries.get(value);
+    if (superseded !== undefined) {
+      superseded.json = undefined;
+      for (let index = 0; index < superseded.fields.length; index += 2) {
+        if (superseded.fields[index] === "payload") (superseded.fields as unknown[])[index + 1] = (value as Record<string, unknown>).payload;
+      }
+    }
+    this.#entries.set(value, { key: `${prefix}${sequence}`, json: undefined, fields, whole });
+  }
+
   /** Records `value`'s text when the caller has already serialized it (and only then), so it is not serialized a second time. */
   seed(prefix: "command:" | "event:", sequence: number, value: object, json: string): void {
     const fields: unknown[] = [];
@@ -821,7 +841,36 @@ class CheckpointRecordCache {
  * `json` is dropped once a persisted checkpoint holds it; `fields` keeps the
  * top-level values it was built from, so `recordText` can rebuild it.
  */
-type CheckpointRecord = { readonly key: string; json: string | undefined; readonly fields: readonly unknown[] };
+type CheckpointRecord = {
+  readonly key: string; json: string | undefined; readonly fields: readonly unknown[];
+  /** The whole record to persist while `fields` hold its smaller in-memory view (an acknowledged tool answer kept as its digest). */
+  whole?: string;
+};
+
+/** The text a checkpoint writes for this record: the whole record when memory holds only a view of it. */
+function persistedText(entry: CheckpointRecord): string {
+  if (entry.whole !== undefined) return entry.whole;
+  // A view is never a record: its whole text was dropped once persisted, and is read back before any full rewrite.
+  if (holdsCompactedAnswer(entry)) throw new Error("native_runner_checkpoint_record_not_whole");
+  return recordText(entry);
+}
+/** Whether the entry holds record text that a persisted checkpoint lets go of. */
+function holdsText(entry: CheckpointRecord): boolean {
+  return entry.json !== undefined || entry.whole !== undefined;
+}
+function dropText(entry: CheckpointRecord): void {
+  entry.json = undefined;
+  entry.whole = undefined;
+}
+/** A command whose answer is held as a marker: its record must be written from the whole text, never from the view. */
+function holdsCompactedAnswer(entry: CheckpointRecord): boolean {
+  for (let index = 0; index < entry.fields.length; index += 2) {
+    if (entry.fields[index] !== "payload") continue;
+    const payload = entry.fields[index + 1] as { result?: { compacted?: unknown }; payloadDigest?: unknown } | null;
+    return payload?.result?.compacted === true && typeof payload.payloadDigest === "string";
+  }
+  return false;
+}
 
 function recordText(entry: CheckpointRecord): string {
   if (entry.json !== undefined) return entry.json;
@@ -876,6 +925,32 @@ function sameJsonData(previous: unknown, current: unknown, depth: number): boole
     if (!sameJsonData((previous as Record<string, unknown>)[key], (current as Record<string, unknown>)[key], depth + 1)) return false;
   }
   return true;
+}
+
+/**
+ * When the runner acknowledges a semantic_tool.result, its answer body (up to ~510 KB) has done its work: nothing reads it again except the
+ * retained-session check of a finished run's terminal paperclip_finish / paperclip_block result. Every other answer is replaced by a marker
+ * with its digest and size, and the command keeps the digest of its whole payload so that a replay of the same call is still answered by
+ * the existing command and a different one still conflicts. Done at completion, so the journal, its checkpoint records and every file
+ * derived from them carry the same bytes.
+ */
+/** A digest of the JSON a value is sent as, with object keys in order: it takes whatever JSON.stringify takes (a Date, a Map, NaN, an undefined member, any size). */
+function wireDigest(value: unknown): string {
+  const text = JSON.stringify(value, (_key, member: unknown) => {
+    if (member === null || typeof member !== "object" || Array.isArray(member)) return member;
+    const sorted: Record<string, unknown> = {};
+    for (const key of Object.keys(member).sort()) sorted[key] = (member as Record<string, unknown>)[key];
+    return sorted;
+  });
+  return createHash("sha256").update(text ?? "null").digest("hex");
+}
+
+/** Whether a command queued again carries the payload an existing command was queued with, compacted or not. */
+function sameQueuedPayload(existing: Record<string, unknown>, next: Record<string, unknown>): boolean {
+  if (typeof existing.payloadDigest === "string" && (existing.result as { compacted?: unknown } | undefined)?.compacted === true) {
+    try { return wireDigest(next) === existing.payloadDigest; } catch { return false; }
+  }
+  return controllerJson(existing) === controllerJson(next);
 }
 
 function sameRecordFields(value: object, fields: readonly unknown[]): boolean {
@@ -3034,6 +3109,7 @@ export class DurablePrpControlPlane {
   #lastCheckpointSnapshot?: IncrementalCheckpointSnapshot;
   #incrementalCheckpoint: IncrementalCheckpointSnapshot | null = null;
   readonly #checkpointRecords = new CheckpointRecordCache();
+  #loadPersistedRecord: ((runId: string, part: string) => Promise<string | null>) | null = null;
   #publishedState?: StoredCoreState;
   #publishedStore?: DurablePrpControlPlaneStore;
   #publicationHeader?: { record: string; state: CheckpointHeader["state"] };
@@ -3486,15 +3562,48 @@ export class DurablePrpControlPlane {
     return this.#recoveredCursor?.runId === this.#identity.runId ? this.#recoveredCursor.sourceSeq : 0;
   }
 
-  setCheckpointPersistence(persist: (checkpoint: DurablePrpCheckpoint) => Promise<void>): void {
+  setCheckpointPersistence(persist: (checkpoint: DurablePrpCheckpoint) => Promise<void>,
+    options?: { loadRecord?: (runId: string, part: string) => Promise<string | null> }): void {
     if (this.#connections.size > 0 || this.#persistCheckpoint !== null) {
       throw new Error("runner_controller_persistence_already_active");
     }
     this.#store.useExternalPersistence();
     this.#persistCheckpoint = persist;
+    this.#loadPersistedRecord = options?.loadRecord ?? null;
     this.#publishedState = this.#captureCheckpointAndPublication().published;
     const core = this;
     this.#publishedStore = { path: this.#store.path, get state() { return core.#visibleState(); } };
+  }
+
+  /**
+   * When the runner acknowledges a semantic_tool.result, its answer body (up to ~510 KB) has done its work in memory: nothing reads it again
+   * except the retained-session check of a finished run's terminal paperclip_finish / paperclip_block result. Every other answer is held as
+   * a marker with its digest and size. The checkpoint record that is persisted stays WHOLE: its text is made before the answer is
+   * replaced and written as the command's record; a later full rewrite of the checkpoint reads it back through the persistence's
+   * `loadRecord`. Without a persistence that can read records back nothing is compacted. A replay of the same call is still answered by
+   * the existing command (compared by the digest of its whole payload) and a different one still conflicts. Done at completion, so
+   * every comparison of the journal sees the same bytes. Compaction only saves memory: whatever it cannot digest is kept whole, and the
+   * acknowledgement is never refused because of it.
+   */
+  #compactAcknowledgedToolResult(command: DurableRecoveryCoreCommand): void {
+    if (this.#persistCheckpoint === null || this.#loadPersistedRecord === null) return;
+    if (command.type !== "semantic_tool.result" || command.status !== "completed") return;
+    const payload = command.payload;
+    if (typeof payload.operationId !== "string" || terminalToolResultOperations.has(payload.operationId)) return;
+    if (payload.payloadDigest !== undefined || !("result" in payload)) return;
+    try {
+      // One serialization of the whole command gives its size and the whole record; one of the payload (keys in order) gives the digest
+      // that marks the answer and that a replay of the same call is compared by.
+      const whole = JSON.stringify(command);
+      const bytes = Buffer.byteLength(whole);
+      if (bytes < COMPACT_TOOL_RESULT_MIN_BYTES) return;
+      const digest = wireDigest(payload);
+      const view = { ...payload, result: { compacted: true, digest, bytes }, payloadDigest: digest };
+      command.payload = view;
+      this.#checkpointRecords.seedWhole("command:", command.controllerSeq, command, whole);
+    } catch {
+      // kept whole
+    }
   }
 
   /** Diagnostic timestamps for one command's round trip. They never change delivery. */
@@ -3526,8 +3635,35 @@ export class DurablePrpControlPlane {
     const pending = this.#persistenceTail.catch(() => undefined).then(async () => {
       if (this.#waitingCheckpoint === job) this.#waitingCheckpoint = null;
       const { snapshot, published, revision } = job;
-      const { checkpoint, written } = buildCheckpointWithDelta(snapshot,
-        this.#checkpointPersistenceFailed ? undefined : this.#lastCheckpointSnapshot);
+      const base = this.#checkpointPersistenceFailed ? undefined : this.#lastCheckpointSnapshot;
+      let built: ReturnType<typeof buildCheckpointWithDelta>;
+      try {
+        // A full rewrite (the first write, a retry after a failed one, another run) writes every record. A command held as a view
+        // is written from its whole record, read back from where it was persisted.
+        if (this.#loadPersistedRecord !== null && (base === undefined || base.runId !== snapshot.runId)) {
+          const originRunId = this.#lastCheckpointSnapshot?.runId ?? snapshot.runId;
+          for (const entry of snapshot.commandEntries) {
+            if (entry.whole !== undefined || !holdsCompactedAnswer(entry)) continue;
+            const text = await this.#loadPersistedRecord(originRunId, entry.key);
+            if (text === null) throw new Error("native_runner_checkpoint_record_unavailable");
+            entry.whole = text;
+          }
+        }
+        built = buildCheckpointWithDelta(snapshot, base);
+        // Never write a view where the whole record belongs.
+        for (const [key, text] of built.checkpoint.changedRecords) {
+          if (key.startsWith("command:") && text.includes('"compacted":true')) {
+            const payload = (JSON.parse(text) as { payload?: { result?: { compacted?: unknown }; payloadDigest?: unknown } }).payload;
+            if (payload?.result?.compacted === true && typeof payload.payloadDigest === "string") {
+              throw new Error("native_runner_checkpoint_record_not_whole");
+            }
+          }
+        }
+      } catch (error) {
+        this.#checkpointPersistenceFailed = true;
+        throw error;
+      }
+      const { checkpoint, written } = built;
       try {
         const timing = this.#commandTiming, startedAt = Date.now();
         const timed = timing !== null && timing.resultAt === undefined && timing.flushes.length < 16;
@@ -3538,7 +3674,7 @@ export class DurablePrpControlPlane {
         this.#persistedRevision = revision;
         // Persisted: drop the record text it wrote. Never earlier, and never for
         // a failed write, whose next (reset) checkpoint still needs it.
-        for (const entry of written) entry.json = undefined;
+        for (const entry of written) dropText(entry);
         this.#checkpointPersistenceFailed = false;
         this.#readableStateChanged();
       } catch (error) {
@@ -4208,7 +4344,7 @@ export class DurablePrpControlPlane {
       && !(type === "run.attach" && isRecord(payload.paperclipNextAuthority)
         && isRecord(payload.paperclipNextAuthority.identity)
         && payload.paperclipNextAuthority.identity.runId === authorityRunId)
-      && !(prior && prior.status !== "pending" && prior.type === type && controllerJson(prior.payload) === controllerJson(payload))) {
+      && !(prior && prior.status !== "pending" && prior.type === type && sameQueuedPayload(prior.payload, payload))) {
       throw new Error("native_runner_source_attachment_pending");
     }
     const staged = this.#store.state.stagedRunAttachment;
@@ -4266,7 +4402,7 @@ export class DurablePrpControlPlane {
       if (existing !== undefined) {
         if (
           existing.type !== type ||
-          controllerJson(existing.payload) !== controllerJson(payload)
+          !sameQueuedPayload(existing.payload, payload)
         ) {
           throw new Error(
             "Durable PRP command replay conflicts with persisted state.",
@@ -4310,8 +4446,10 @@ export class DurablePrpControlPlane {
     const commandJson = JSON.stringify(command);
     if (Buffer.byteLength(commandJson) > maxCommandBytes)
       throw new CommandJournalLimitError("command_payload_too_large");
-    // The checkpoint record of a command is its JSON: the text just built is that record while its fields stay as they are.
-    this.#checkpointRecords.seed("command:", controllerSeq, command, commandJson);
+    // The checkpoint record of a command is its JSON: the text just built is that record while its fields stay as they are. Only a plane
+    // that persists checkpoints keeps it: it is dropped when a persisted checkpoint holds it, and a plane with none (a local runner target,
+    // whose journal is its state file) would hold it for as long as the command.
+    if (this.#persistCheckpoint !== null) this.#checkpointRecords.seed("command:", controllerSeq, command, commandJson);
     const journalLength = this.#store.state.commands.length;
     const isTerminalToolResult =
       type === "semantic_tool.result"
@@ -5655,6 +5793,7 @@ export class DurablePrpControlPlane {
     if (turnStart) crashPoint("runner.turn_start.after_runner_accept_before_controller_checkpoint");
     command.status = status;
     command.result = structuredClone(result);
+    this.#compactAcknowledgedToolResult(command);
     this.#store.save({ eventsUnchanged: true, headerUnchanged: true });
     if (turnStart) crashPoint("runner.turn_start.after_controller_journal_before_db_checkpoint");
     if (this.#isTerminalLifecycleCommand(command) && status === "completed") {
