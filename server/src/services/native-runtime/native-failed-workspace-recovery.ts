@@ -101,7 +101,9 @@ async function provedFailedCopyBack(tx: Db, run: Pick<typeof heartbeatRuns.$infe
 
 export async function preserveNativeFailedWorkspace(db: Db, selected: Pick<typeof heartbeatRuns.$inferSelect,
   "id" | "companyId" | "nativeIssueId" | "issueId" | "contextSnapshot" | "runnerProfileJson">,
-  options: { allowPreterminal?: boolean; requireCancelledStop?: boolean; restartRecovery?: NativeRestartRecoveryClaim } = {}) {
+  options: { allowPreterminal?: boolean; requireCancelledStop?: boolean; restartRecovery?: NativeRestartRecoveryClaim;
+    /** False when an earlier Runner on the box may still write: nothing is handed on as unchanged. */
+    unchangedRelease?: boolean } = {}) {
   if (workspaceRecoveryReference(selected.runnerProfileJson)?.state !== "prepared") return;
   const issueId = selected.nativeIssueId ?? selected.issueId ?? selected.contextSnapshot?.issueId;
   if (typeof issueId !== "string") return;
@@ -173,7 +175,7 @@ export async function preserveNativeFailedWorkspace(db: Db, selected: Pick<typeo
     if (!exhaustedAcceptedCopyback && !coordinator.resultId && coordinator.phase === "terminal_failure"
       && run.runnerProfileJson?.nativeWorkspaceSync == null) run = await recordRefusedTurnBeforeProviderTurn(tx, run);
     if (!exhaustedAcceptedCopyback && !coordinator.resultId && coordinator.phase === "terminal_failure"
-      && run.runnerProfileJson?.nativeWorkspaceSync == null
+      && run.runnerProfileJson?.nativeWorkspaceSync == null && options.unchangedRelease !== false
       && await releaseUnchangedRemoteWorkspaceWriterById(tx, { companyId: run.companyId,
         workspaceId: currentReference.workspaceId, runId: run.id })) return;
     // A host-synced workspace whose run the provider refused before any session opened

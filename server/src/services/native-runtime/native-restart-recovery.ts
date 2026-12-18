@@ -45,6 +45,8 @@ import {
 } from "@paperclipai/db";
 import { REMOTE_CONTROLLER_LEASE_MS } from "./native-runner-recovery-contract.js";
 import { OWN_PROCESS_START_EVENT_TYPES } from "../native-process-start-events.js";
+import { provesNoRunProviderWorkInRows } from "./native-run-provider-work.js";
+import { failedOnUnprovenPredecessorRetirement } from "./unproven-predecessor-retirement.js";
 import { PROVIDER_ATTEMPT_CREDIT_GENERATION_LIMIT, providerAttemptChargesBudget, providerAttemptWindowStart, readProviderAttemptOutcome } from "./provider-attempt-outcome.js";
 import { readProcessStartedAt } from "../hot-restart.js";
 import { currentProcessProbe, proveOwnerGone, type ProcessProbe } from "../owner-proof.js";
@@ -1341,13 +1343,13 @@ async function settleLockMovedFailedObservedRun(tx: Db, row: {
     || (Array.isArray(checkpoint?.pendingRuntimeRequests) && checkpoint.pendingRuntimeRequests.length > 0)) return false;
   const recovery = run.resultJson?.executionRecovery as { providerWorkStarted?: unknown } | null | undefined;
   if (recovery?.providerWorkStarted === true) return false;
-  // Any sign that a process was requested, a session opened, a turn was accepted or a warm attachment submitted one.
-  const [workEvent] = await tx.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(
+  // The shared durable-row proof (provider, source-sequenced or tool event, tool invocation, result), and the signs it
+  // does not read: a process requested, a warm attachment, a session reconciliation.
+  if (!await provesNoRunProviderWorkInRows(tx, { companyId: run.companyId, runId: run.id })) return false;
+  const [extraEvent] = await tx.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(
     eq(heartbeatRunEvents.companyId, run.companyId), eq(heartbeatRunEvents.runId, run.id),
-    or(inArray(heartbeatRunEvents.eventType, [...NATIVE_PROVIDER_PROCESS_EVENT_TYPES, ...OWN_PROCESS_START_EVENT_TYPES,
-      "turn.accepted", "turn.submitted", "turn.completed", "session.reconciled", "run.attached"]),
-    sql`${heartbeatRunEvents.eventType} like 'item.%'`, sql`${heartbeatRunEvents.eventType} like 'tool.%'`))).limit(1);
-  if (workEvent) return false;
+    inArray(heartbeatRunEvents.eventType, [...OWN_PROCESS_START_EVENT_TYPES, "run.attached", "session.reconciled"]))).limit(1);
+  if (extraEvent) return false;
   if (await readProviderAttemptOutcome(tx, { runId: run.id, sinceSeq: 0 }) !== "provider_not_started") return false;
   if (await hasNativeRunnerCheckpoint(tx, { companyId: run.companyId, issueId: coordinator.issueId, runId: run.id })) return false;
   const processSpaceUnverified = Boolean(owner && coordinator.leaseExpiresAt)
@@ -1380,7 +1382,9 @@ async function settleLockMovedFailedObservedRun(tx: Db, row: {
   await notifyInstructionCollection(tx, { companyId: run.companyId, runId: run.id });
   await notifyCancelledWorkspacePreservation(tx, { companyId: run.companyId, runId: run.id });
   await notifyNativeStatusReassessment(tx, { companyId: run.companyId, issueId: coordinator.issueId });
-  await preserveNativeFailedWorkspace(tx, projected ?? run);
+  // An earlier Runner that was never proven stopped may still write: nothing is handed on as unchanged, and its capture
+  // waits for the allocation fence in recovery.
+  await preserveNativeFailedWorkspace(tx, projected ?? run, { unchangedRelease: !await failedOnUnprovenPredecessorRetirement(tx, run) });
   return true;
 }
 

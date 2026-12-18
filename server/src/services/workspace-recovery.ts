@@ -36,7 +36,7 @@ import { SYSTEM_RECOVERY_MAX_RETRIES, createSystemRecovery, failSystemRecovery, 
 import { inspectWorkspaceRecoverySource, workspaceRecoverySourceEligible, workspaceSourceBindingFailure } from "./workspace-recovery-source.js";
 import { preserveWorkspaceSnapshot } from "./workspace-recovery-snapshot.js";
 import { adoptHistoricalWorkspaceRecoveries } from "./workspace-recovery-backfill.js";
-import { NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE, readPredecessorRetirementFallback } from "./native-runtime/predecessor-retirement.js";
+import { failedOnUnprovenPredecessorRetirement } from "./native-runtime/unproven-predecessor-retirement.js";
 import { sandboxRunnerHoldersGone } from "./native-runtime/sandbox-runner-port-holders.js";
 import { posix } from "node:path";
 import { canAdoptNativeSourceRetention, retainNativeRecoverySource, settleRecoveredNativeSourceRetention } from "./native-runtime/native-source-retention.js";
@@ -220,12 +220,6 @@ async function newerSiblingOwnsSave(db: Db, input: Source) {
 
 /** Physical repair remains serialized by the existing source ownership lock.
  * Neither preservation nor cleanup creates an agent turn. */
-/** The run's own record says its setup failed on a predecessor Runner it could not retire. */
-function failedOnUnprovenPredecessorRetirement(resultJson: unknown): boolean {
-  const result = resultJson !== null && typeof resultJson === "object" ? resultJson as Record<string, unknown> : {};
-  return result.failureCause === NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE || readPredecessorRetirementFallback(result) !== null;
-}
-
 export async function recoverRetainedWorkspace(input: Source & { db: Db; environmentRuntime: EnvironmentRuntimeService }) {
   const { db } = input;
   await adoptSystemRecovery(db, input);
@@ -399,7 +393,7 @@ export async function recoverRetainedWorkspace(input: Source & { db: Db; environ
           // and a stopped box brings running programs back on resume. Recovery checks database ownership, not process
           // exit: nothing is captured, or attributed to this run, until no earlier Runner is left on the reopened
           // allocation. The dirty hold and this action stay and retry.
-          if (failedOnUnprovenPredecessorRetirement(inspected.run.resultJson)
+          if (await failedOnUnprovenPredecessorRetirement(db, inspected.run)
             && !await sandboxRunnerHoldersGone({ runner: target.runner, runtimeRoot: posix.join(remoteCwd, ".paperclip-runtime", "paperclip-runner") }))
             throw new SystemRecoveryFailure("agent_stop_unconfirmed", "recheck_evidence");
           await progress({ phase: "preserve_files" });
