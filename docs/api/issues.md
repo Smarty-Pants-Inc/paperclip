@@ -217,7 +217,9 @@ When the request includes `blockedByIssueIds`, the response also includes:
 
 Empty arrays are confirmed-empty state, not missing data. For example, clearing all blockers returns `blockedByIssueIds: []` and `blockedBy: []`; `blocks: []` likewise confirms that the issue blocks nothing.
 
-When the recorded reason for `blocked` is the dependency set alone, removing the last blocker queues `issue_blockers_resolved` for the assignee. The removed blocker need not be `done`. For a REST dependency wait, set `status: "blocked"` and the nonempty `blockedByIssueIds` together, without a separate `unblockDescriptor`. A later status-only block, an independent unblock request or a missing decision keeps the task blocked. Repeating an empty list does not queue another wake. An explicit change to `todo` uses the normal status-change wake instead.
+When the task is blocked solely by its dependencies, removing the last one moves the task to `todo` and queues `issue_blockers_resolved` for the assignee in the same transaction. The editing run keeps its lease until release. Completing a blocker instead leaves the task `blocked` until checkout. Repeating an empty list does not queue another wake.
+
+For a REST dependency wait, set `status: "blocked"` and a nonempty `blockedByIssueIds` together, without a separate `unblockDescriptor`. Removing dependencies does not release an independent wait or a pending confirmation that will wake the assignee. To block the released task again, include `status: "blocked"` with the new `unblockDescriptor`. A descriptor alone on `todo` returns 422. An explicit change to `todo` uses the normal status-change wake.
 
 For a compact write receipt, request the minimal representation:
 
