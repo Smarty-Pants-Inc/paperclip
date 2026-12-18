@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { eq } from "drizzle-orm";
@@ -22,7 +23,8 @@ describeEmbeddedPostgres("verification with inherited environments", () => {
       status: "ready", manifestJson: manifest });
     await manager.startWorker(pluginId, {
       entrypointPath: fileURLToPath(new URL("../../../packages/plugins/paperclip-plugin-fake-sandbox/src/worker.ts", import.meta.url)),
-      execArgv: ["--import", "tsx"], manifest, config: {}, instanceInfo: { instanceId: randomUUID(), hostVersion: "1.0.0" },
+      execArgv: ["--import", createRequire(import.meta.url).resolve("tsx")],
+      manifest, config: {}, instanceInfo: { instanceId: randomUUID(), hostVersion: "1.0.0" },
       apiVersion: 1, hostHandlers: {}, autoRestart: false, env: { TMPDIR: tmpdir() },
     });
   });
