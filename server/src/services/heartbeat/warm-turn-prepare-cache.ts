@@ -82,6 +82,8 @@ export interface WarmTurnExecutionConfigurationSnapshot {
   agentIdentity: ResolvedAgentIdentity | undefined;
   observabilityCache: WarmTurnObservabilityCacheState;
   connectionInstructions: ConnectionInstructionsSnapshot | null;
+  /** Connections whose guidance the run's identity cannot use: this turn's notice, kept apart from the standing snapshot. */
+  connectionInstructionOmissions?: Array<{ id: string; name: string; reason: string }>;
   connectorSkillInstructions: string | null;
   mcpAppContext: unknown;
   skillSnapshotPatch: Record<string, unknown> | null;
@@ -469,6 +471,7 @@ export function cloneWarmTurnExecutionConfigurationSnapshot(
         }
       : { ...snapshot.observabilityCache },
     connectionInstructions: snapshot.connectionInstructions ? { ...snapshot.connectionInstructions } : null,
+    connectionInstructionOmissions: snapshot.connectionInstructionOmissions?.map((omission) => ({ ...omission })) ?? [],
     mcpAppContext: structuredClone(snapshot.mcpAppContext),
     skillSnapshotPatch: snapshot.skillSnapshotPatch ? structuredClone(snapshot.skillSnapshotPatch) : null,
     resolvedSkillVersions: snapshot.resolvedSkillVersions ? { ...snapshot.resolvedSkillVersions } : null,

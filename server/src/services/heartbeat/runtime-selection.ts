@@ -139,6 +139,8 @@ export interface HeartbeatRuntimeSelectionInput {
     skillVersionsReplayed?: ReadonlyArray<{ key: string; from: string; to: string }>;
     /** The fingerprint kept the saved session across an instructions edit. */
     instructionsReplayed?: boolean;
+    /** The fingerprint kept the saved session under its previous connection-instruction composition: this run's omissions. */
+    connectionNoticeReplayed?: ReadonlyArray<{ id: string; name: string; reason: string }>;
     isFailedChatRunRetry: boolean;
     getFreshSessionHandoff: (() => Promise<string | null>) | undefined;
   };
@@ -188,6 +190,8 @@ export type HeartbeatRuntimeSelectionResult = { selected: false } | {
   nativeRunnerInstanceId: string | null;
   pluginTaskDescription?: PluginTaskDescription;
   toolRefreshOnResume?: boolean;
+  /** The checkpoint selection's authorization for a session saved with this run's availability notice (verified omissions). */
+  allowPiConnectionNotice?: ReadonlyArray<{ id: string; name: string; reason: string }>;
   getNativeFreshSessionHandoff: (() => Promise<string | null>) | undefined;
   nativeWorkspaceSync: Awaited<ReturnType<typeof prepareNativeWorkspaceSync>>;
 };
@@ -435,6 +439,7 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
   const deliveredContinuationByPrompt = new Map<string, { delivered: Record<string, string>; bootstrap: Record<string, string> }>();
   const openingResponsesByPrompt = new Map<string, Record<"bootstrap" | "resume", Record<string, string>>>();
   let toolRefreshOnResume: boolean | undefined;
+  let allowPiConnectionNotice: ReadonlyArray<{ id: string; name: string; reason: string }> | undefined;
   let getNativeFreshSessionHandoff: (() => Promise<string | null>) | undefined;
   let nativeRunnerInstanceId: string | null = null;
   let pluginTaskDescription = activeEnvironmentLease?.pluginTaskDescription;
@@ -1191,6 +1196,9 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
         ? await readAgentInstructionsUpdateNotice(db, agent, runtimeConfig, nativeRuntimeContext.instructions.workingCopy?.rootPath ?? null)
         : null;
       const allowPiInstructionChange = instructionsUpdateNotice !== null;
+      // The same authority for a session saved while this run's availability notice was in its connection instructions.
+      allowPiConnectionNotice = (input.session.connectionNoticeReplayed?.length ?? 0) > 0 && taskResumeSessionId !== null
+        && requestedNativeSessionId === taskResumeSessionId ? input.session.connectionNoticeReplayed : undefined;
       // A Pi blocker continuation keeps its task session (native-provider-capacity-retry.ts keepTaskSession): it may
       // resume only that exact session. A refused resume is reported and continued fresh by the resume-refused lane,
       // never answered by archiving the session and opening a replacement.
@@ -1200,6 +1208,7 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
       const nativeExecutionWithCheckpoint = buildNativeExecutionWithCheckpoint({
         allowPiSkillVersionChange,
         allowPiInstructionChange,
+        allowPiConnectionNotice,
         previousRun: previousNativeRun,
         normalizedSessionId: nativeSessionId,
         executionTargetKind: executionTarget?.kind ?? "local",
@@ -1228,6 +1237,7 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
         selectedNativeExecution = buildNativeExecutionWithCheckpoint({
           allowPiSkillVersionChange,
           allowPiInstructionChange,
+          allowPiConnectionNotice,
           previousRun: previousNativeRun,
           normalizedSessionId: nativeSessionId,
           executionTargetKind: executionTarget?.kind ?? "local",
@@ -1573,7 +1583,8 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
       })
       .where(eq(heartbeatRuns.id, run.id)));
   }
-  return { selected: true, nativeExecution, nativeRunnerInstanceId, pluginTaskDescription, toolRefreshOnResume, getNativeFreshSessionHandoff, nativeWorkspaceSync };
+  return { selected: true, nativeExecution, nativeRunnerInstanceId, pluginTaskDescription, toolRefreshOnResume, allowPiConnectionNotice,
+    getNativeFreshSessionHandoff, nativeWorkspaceSync };
 }
 
 /**
