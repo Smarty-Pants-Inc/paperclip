@@ -3,7 +3,7 @@ import express from "express";
 import request from "supertest";
 import { and, eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { agents, authUsers, companies, companyMemberships, createDb, userCompanyPreferences } from "@paperclipai/db";
+import { agents, authUsers, companies, companyMemberships, createDb, issues, userCompanyPreferences } from "@paperclipai/db";
 import { createAgentLifecycle } from "../services/agent-lifecycle.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { errorHandler } from "../middleware/index.js";
@@ -56,7 +56,7 @@ if (!support.supported) console.warn(`Primary agent list tests unavailable: ${su
     // A terminated agent that still sits in a preference row must not be offered.
     await db.update(agents).set({ status: "terminated", lifecycleState: "terminated" }).where(eq(agents.id, gone.id));
     const listed = await list(c).expect(200);
-    expect(listed.body).toEqual([{ userId: "user-b", userName: "Bea Burns", agentId: b.id }]);
+    expect(listed.body).toEqual([{ userId: "user-b", userName: "Bea Burns", agentId: b.id, conversationIssueId: null }]);
     expect(JSON.stringify(listed.body)).not.toContain(a.id);
     expect(JSON.stringify(listed.body)).not.toContain(elsewhere.id);
     const reverse = await list(c, actor(c, "user-b")).expect(200);
@@ -74,7 +74,7 @@ if (!support.supported) console.warn(`Primary agent list tests unavailable: ${su
     // Removal deletes the membership row; the preference row and the agent stay.
     await db.delete(companyMemberships).where(and(eq(companyMemberships.companyId, c), eq(companyMemberships.principalId, "removed-user")));
     const listed = await list(c).expect(200);
-    expect(listed.body).toEqual([{ userId: "user-b", userName: "Bea Burns", agentId: b.id }]);
+    expect(listed.body).toEqual([{ userId: "user-b", userName: "Bea Burns", agentId: b.id, conversationIssueId: null }]);
     expect(JSON.stringify(listed.body)).not.toMatch(/Sam|Pat|Rex|suspended-user|pending-user|removed-user/);
   });
 
@@ -82,7 +82,7 @@ if (!support.supported) console.warn(`Primary agent list tests unavailable: ${su
     const c = await company([["user-b", "active"], ["ghost", "active"]]);
     await person("user-a", "Ann Archer"); await person("user-b", "Bea Burns");
     const b = await create(c, "B-main", "user-b"); await create(c, "Ghost-main", "ghost");
-    expect((await list(c).expect(200)).body).toEqual([{ userId: "user-b", userName: "Bea Burns", agentId: b.id }]);
+    expect((await list(c).expect(200)).body).toEqual([{ userId: "user-b", userName: "Bea Burns", agentId: b.id, conversationIssueId: null }]);
   });
 
   it("never returns an email address as the owner's name", async () => {
@@ -95,9 +95,9 @@ if (!support.supported) console.warn(`Primary agent list tests unavailable: ${su
     const byEmail = await create(c, "Email-main", "by-email"), addressLike = await create(c, "Address-main", "address-like"), plain = await create(c, "Plain-main", "plain");
     const listed = await list(c).expect(200);
     expect(listed.body).toEqual(expect.arrayContaining([
-      { userId: "by-email", userName: null, agentId: byEmail.id },
-      { userId: "address-like", userName: null, agentId: addressLike.id },
-      { userId: "plain", userName: "Pia Plain", agentId: plain.id },
+      { userId: "by-email", userName: null, agentId: byEmail.id, conversationIssueId: null },
+      { userId: "address-like", userName: null, agentId: addressLike.id, conversationIssueId: null },
+      { userId: "plain", userName: "Pia Plain", agentId: plain.id, conversationIssueId: null },
     ]));
     expect(JSON.stringify(listed.body)).not.toContain("@");
   });
@@ -115,8 +115,27 @@ if (!support.supported) console.warn(`Primary agent list tests unavailable: ${su
     const listed = await list(c).expect(200);
     expect(JSON.stringify(listed.body)).not.toContain(mine.id);
     expect(listed.body).toEqual([
-      { userId: "user-c", userName: "Cy Cole", agentId: shared.id },
-      { userId: "user-d", userName: "Dee Dunn", agentId: shared.id },
+      { userId: "user-c", userName: "Cy Cole", agentId: shared.id, conversationIssueId: null },
+      { userId: "user-d", userName: "Dee Dunn", agentId: shared.id, conversationIssueId: null },
+    ]);
+  });
+
+  it("names the owner's one conversation with the agent when the caller may read it, and never a private one", async () => {
+    const c = await company([["user-b", "active"], ["user-c", "active"]]);
+    for (const [id, name] of [["user-a", "Ann Archer"], ["user-b", "Bea Burns"], ["user-c", "Cy Cole"]] as const) await person(id, name);
+    const b = await create(c, "B-main", "user-b"), cy = await create(c, "C-main", "user-c");
+    const conversation = (agentId: string, userId: string, visibility: "open" | "private") => db.insert(issues).values({
+      companyId: c, title: "Chat", status: "in_review", assigneeAgentId: agentId, conversationAgentId: agentId,
+      conversationUserId: userId, conversationState: "waiting", createdByUserId: userId, visibility,
+    }).returning().then(rows => rows[0]!);
+    const open = await conversation(b.id, "user-b", "open");
+    // A conversation someone else holds with that agent is not the owner's.
+    await conversation(b.id, "user-c", "open");
+    await conversation(cy.id, "user-c", "private");
+    const listed = await list(c).expect(200);
+    expect(listed.body).toEqual([
+      { userId: "user-b", userName: "Bea Burns", agentId: b.id, conversationIssueId: open.id },
+      { userId: "user-c", userName: "Cy Cole", agentId: cy.id, conversationIssueId: null },
     ]);
   });
 
