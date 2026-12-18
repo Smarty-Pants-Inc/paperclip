@@ -1,7 +1,8 @@
 import { randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
 import { expect, it } from "vitest";
-import { heartbeatRuns, issues, principalPermissionGrants, projects, toolActionRequests, toolCatalogEntries, toolInvocations, toolPolicies, toolRateLimitCounters } from "@paperclipai/db";
+import { heartbeatRuns, issues, principalPermissionGrants, projects, toolActionRequests, toolCatalogEntries, toolInvocations, toolPolicies, toolProfileBindings,
+  toolProfileEntries, toolProfiles, toolRateLimitCounters } from "@paperclipai/db";
 import { pluginManifestV1Schema } from "@paperclipai/shared";
 import { createPluginToolDispatcher } from "../services/plugin-tool-dispatcher.js";
 import { toolAccessService } from "../services/tool-access.js";
@@ -15,7 +16,7 @@ import { createRemoteMcpToolFixture, createRunFixture, createTestToolGatewayServ
 
 describeEmbeddedPostgres("connector access after a project move", () => {
   const h = useEmbeddedPostgres("project-connector-reviews-");
-  it.each(["tool", "project"])("keeps a disabled legacy connector hidden under a destination %s approval", async scope => {
+  it.each(["tool", "project", "explicit grant"])("keeps a disabled legacy connector hidden under destination approval: %s", async scope => {
     const db = h.db;
     const { company, agent, issue, run } = await createRunFixture(db);
     const companyId = company.id, toolName = "example.legacy:read-status";
@@ -33,10 +34,17 @@ describeEmbeddedPostgres("connector access after a project move", () => {
     const [entry] = await db.insert(toolCatalogEntries).values({ companyId, applicationId: connection.applicationId,
       connectionId: connection.id, name: "read-status", toolName: "read-status", status: "active", riskLevel: "read",
       versionHash: randomUUID(), schemaHash: randomUUID() }).returning();
-    await db.insert(principalPermissionGrants).values({ companyId, principalType: "agent", principalId: agent.id,
-      permissionKey: "tools:use", scope: { toolName } });
+    if (scope === "explicit grant") {
+      await db.insert(principalPermissionGrants).values({ companyId, principalType: "agent", principalId: agent.id,
+        permissionKey: "tools:use", scope: { toolName } });
+    } else {
+      const [profile] = await db.insert(toolProfiles).values({ companyId, profileKey: randomUUID(), name: "Legacy names",
+        defaultAction: "deny" }).returning();
+      await db.insert(toolProfileBindings).values({ companyId, profileId: profile!.id, targetType: "agent", targetId: agent.id });
+      await db.insert(toolProfileEntries).values({ companyId, profileId: profile!.id, selectorType: "tool_name", effect: "include", toolName });
+    }
     await db.insert(toolPolicies).values({ companyId, name: "Review in destination", policyType: "require_approval",
-      selectors: { ...(scope === "tool" ? { toolName } : {}), projectId: b!.id } });
+      selectors: { ...(scope === "project" ? {} : { toolName }), projectId: b!.id } });
     const gateway = createTestToolGatewayService(db, { pluginToolDispatcher });
     const session = await gateway.createSession(runSessionInput(company, agent, run));
     const tools = async () => (await gateway.listToolsForSession(session.token)).filter(tool => tool.name === toolName);
