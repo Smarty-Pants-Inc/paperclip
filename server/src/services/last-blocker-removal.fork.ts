@@ -1,6 +1,9 @@
 import { isDeepStrictEqual } from "node:util";
 import { and, desc, eq, inArray, isNull, or, sql } from "drizzle-orm";
-import { activityLog, agentWakeupRequests, approvals, heartbeatRuns, issueApprovals, issueRelations, issues, statusDecisions, type Db } from "@paperclipai/db";
+import {
+  activityLog, agentWakeupRequests, approvals, heartbeatRuns, issueApprovals, issueThreadInteractions, issues, statusDecisions, type Db,
+} from "@paperclipai/db";
+import { activeIssueInteractionCondition } from "./issue-question-context.js";
 import { redactNativeResultText } from "../redaction.js";
 import {
   buildIssueBlockersResolvedWakeStateKey,
@@ -26,22 +29,29 @@ async function latestBlock(tx: Db, companyId: string, issueId: string) {
   return block;
 }
 
-async function hasIndependentWait(db: Db, companyId: string, issueId: string) {
-  const { hasPendingWakeInteraction } = await import("./recovery/service.js");
-  if (await hasPendingWakeInteraction(db, companyId, issueId)) return true;
+/** Read the same current waits at release and through the final locked handoff.
+ * A wake policy determines who resumes the task, not whether it is blocked. */
+async function readyRemovalBlock(db: Db, companyId: string, issueId: string, phase: "release" | "delivery") {
+  const { listIssueDependencyReadinessMap } = await import("./issues.js");
+  const readiness = (await listIssueDependencyReadinessMap(db, companyId, [issueId])).get(issueId);
+  if (!readiness?.isDependencyReady || (phase === "release" && readiness.blockerIssueIds.length)) return null;
+  const [interaction] = await db.select({ id: issueThreadInteractions.id }).from(issueThreadInteractions).where(and(
+    eq(issueThreadInteractions.companyId, companyId), eq(issueThreadInteractions.issueId, issueId),
+    eq(issueThreadInteractions.status, "pending"), activeIssueInteractionCondition(),
+  )).limit(1);
+  if (interaction) return null;
   const [approval] = await db.select({ id: approvals.id }).from(issueApprovals)
     .innerJoin(approvals, eq(approvals.id, issueApprovals.approvalId)).where(and(
       eq(issueApprovals.companyId, companyId), eq(issueApprovals.issueId, issueId),
       eq(approvals.companyId, companyId), inArray(approvals.status, ["pending", "revision_requested"]),
     )).limit(1);
-  return Boolean(approval);
+  return approval ? null : latestBlock(db, companyId, issueId);
 }
 
 async function dependencyBlockActivity(tx: Db, issue: BlockedTask) {
-  const [remaining] = await tx.select({ id: issueRelations.issueId }).from(issueRelations).where(and(
-    eq(issueRelations.companyId, issue.companyId), eq(issueRelations.relatedIssueId, issue.id), eq(issueRelations.type, "blocks"),
-  )).limit(1);
-  if (remaining || await hasIndependentWait(tx, issue.companyId, issue.id)) return null;
+  const block = await readyRemovalBlock(tx, issue.companyId, issue.id, "release");
+  const decision = block?.details;
+  if (!decision) return null;
   // A saved answer owns the next turn. Moving a started task to todo would
   // invalidate its typed continuation before the assignee can read it.
   const { hasQueuedInteractionResponse, isVerifiedDependencyInteractionResponse } = await import("./queued-interaction-response.js");
@@ -59,9 +69,6 @@ async function dependencyBlockActivity(tx: Db, issue: BlockedTask) {
       })) return null;
     }
   }
-  const block = await latestBlock(tx, issue.companyId, issue.id);
-  const decision = block?.details;
-  if (!decision) return null;
   if (block.actorType === "system") {
     const owner = issue.unblockDescriptor?.owner;
     if (block.actorId !== NATIVE_STATUS_COMMITTER_ACTOR_ID || decision.source !== "native_status_decision" ||
@@ -169,12 +176,12 @@ export async function removalRetryPayload(db: Db, run: RemovalRun, issueId: stri
 
 /** The release cleared blockedTransitionAt. Its immutable activity still
  * distinguishes two releases of the same task with the same prerequisites. */
-export async function removalStillCurrent(db: Db, intent: Intent, issueId: string) {
+export async function removalStillCurrent(db: Db, intent: Intent, issueId: string, phase: "pending" | "dispatch" = "pending") {
   const blockActivityId = intent.payload?.blockActivityId;
   if (typeof blockActivityId !== "string" || intent.payload?.issueId !== issueId) return false;
   // A fresh todo has no execution lock until claim. After checkout, only
   // the successor holding the transferred lock can continue the preparation.
-  const checkedOut = intent.payload.removalCheckedOut === true;
+  const checkedOut = phase === "dispatch" || intent.payload.removalCheckedOut === true;
   const [task] = await db.select({ id: issues.id }).from(issues).where(and(
     eq(issues.companyId, intent.companyId), eq(issues.id, issueId),
     eq(issues.status, checkedOut ? "in_progress" : "todo"),
@@ -185,8 +192,7 @@ export async function removalStillCurrent(db: Db, intent: Intent, issueId: strin
   // The scheduler dispatches one request ID at a time. Leave a pending
   // child report its own turn with its authorized summary, not a bare wake.
   const { hasUnstartedChildReport } = await import("./native-runtime/native-child-completion-delivery.js");
-  return Boolean(task) && (await latestBlock(db, intent.companyId, issueId))?.id === blockActivityId &&
-    !await hasIndependentWait(db, intent.companyId, issueId) &&
+  return Boolean(task) && (await readyRemovalBlock(db, intent.companyId, issueId, "delivery"))?.id === blockActivityId &&
     !await hasUnstartedChildReport(db, { companyId: intent.companyId, issueId, agentId: intent.agentId });
 }
 

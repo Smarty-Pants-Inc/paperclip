@@ -1,5 +1,5 @@
 import { notifyExecutionRunWork } from "../../../services/execution-control-notifications.js";
-import { removalForRun } from "../../../services/last-blocker-removal.fork.js";
+import { removalForRun, removalStillCurrent } from "../../../services/last-blocker-removal.fork.js";
 import { wakeWorkspaceWaitersAfterCommit } from "../../../services/workspace-busy-wake-after-run-end.js";
 import { notifyDeferredExecutionWork, notifyDeferredWakesForIssue } from "../../../services/deferred-execution-notifications.js";
 import { hasRequiredWorkspaceRecovery } from "../../../services/workspace-restore-recovery-state.js";
@@ -1660,11 +1660,19 @@ export function createPostgresRunDispatchAdapter(
           // These facts read current issue authority. The reconstruction/source
           // coordinator validation remains in the accounting phase, avoiding a
           // source coordinator lock after issue/run in this final phase.
+          const removal = await removalForRun(tx, run);
           const facts = await loadStalenessFacts({ runId: run.id, companyId: run.companyId, agentId: run.agentId,
-            requiresRemovalCheckout: Boolean(await removalForRun(tx, run)), responsibleUserId: run.responsibleUserId,
+            requiresRemovalCheckout: Boolean(removal), responsibleUserId: run.responsibleUserId,
             conversationContinuation: run.runtimeMode === "legacy" && hasConversationContinuationPolicy(run.resultJson),
             issueId, contextSnapshot, scheduledRetryReason: run.scheduledRetryReason }, input.now, tx);
           const semantic = decideQueuedRunStaleness(facts, input.now);
+          // A new wait can leave both checkout and execution ownership intact.
+          if (!semantic.stale && removal && !await removalStillCurrent(tx, removal, issueId, "dispatch")) {
+            return { dispatched: false as const, cancellation: await cancelStaleRunInTx(tx, run, issueId, {
+              stale: true, errorCode: "issue_dependencies_blocked",
+              reason: "The task is no longer ready for this dependency wake", details: { issueId },
+            }, input.expectedStatus, input.now, true) };
+          }
           const decision = semantic.stale || facts.issueExecutionRunId === run.id ? semantic : {
             stale: true as const, errorCode: "issue_execution_lock_changed" as const,
             reason: "Cancelled because continuation no longer owns the issue execution lock before adapter dispatch",
