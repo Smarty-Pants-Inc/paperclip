@@ -49,7 +49,7 @@ vi.mock("../services/native-runtime/native-session-executor.js", async (importOr
 const { issueRoutes } = await import("../routes/issues.js");
 const { createRunOutputSecretStore, createRunSecretRedactionRegistry } = await import("../services/run-secret-redaction.js");
 const { deliverNativeQuestionResponse, registerNativeQuestionCommandTarget } = await import("../services/native-runtime/native-question-bridge.js");
-const { buildPaperclipWakePayload } = await import("../services/heartbeat.js");
+const { buildPaperclipWakePayload, heartbeatService } = await import("../services/heartbeat.js");
 const { claimFirstTurnQueuedInput } = await import("../services/native-runtime/first-turn-queued-input.js");
 const { describeEmbeddedPostgres, routeApp, seedCompanyWithBoardAccess, useEmbeddedPostgres } = await import("./helpers/route-test-harness.js");
 const { prepareHeartbeatTaskContext } = await import("../services/heartbeat/task-context.js");
@@ -328,6 +328,21 @@ describeEmbeddedPostgres("a person's input sent to a live provider outside a wak
     // Nothing resends it after a repair: the notice says what to do.
     expect(told[0]?.body).toContain("Send your answer again");
   }, 60_000);
+
+  it("does not tell a person a readable registry failed when an answer id cannot be sent safely", async () => {
+    const f = await task();
+    const q = await answeredQuestion(f, "A plain answer", `choice-${OUTPUT_ONLY}`);
+    await ctx.db.insert(issueQuestionResponseDeliveries).values(questionResponseDeliveryValues(q.interaction as never));
+    const service = questionResponseDeliveryService(ctx.db, { heartbeat: heartbeatService(ctx.db),
+      resolveNativeQuestion: candidate => deliverNativeQuestionResponse(ctx.db, candidate as never) });
+    try {
+      for (let attempt = 0; attempt < 5; attempt++) await service.deliver(q.interaction.id);
+    } finally { q.unregister(); }
+    const told = await notices(f.issueId);
+    expect({ sent: q.sent.length, notices: told.length, blamesRegistry: told.some(row => row.body.includes("could not be read")),
+      echoes: told.some(row => row.body.includes(OUTPUT_ONLY)), nextStep: told.some(row => row.body.includes("as a message")) })
+      .toEqual({ sent: 0, notices: 1, blamesRegistry: false, echoes: false, nextStep: true });
+  });
 
   it("(1) an id that holds a registered value is never sent: the answer's delivery fails closed", async () => {
     const f = await task();
