@@ -208,7 +208,35 @@ describe("first save of a new repository workspace", () => {
     return { input, read, uploading, release, repositories, companyId, issueId, agentId, environmentId };
   }
 
-  it("elects an isolated git_worktree from a configured project with three remote sources", async () => {
+  // Pins govern setup, not work after dispatch. The turn's commits exist only on the worker.
+  async function saveTurnCommits(root: string, input: Parameters<typeof saveRemoteWorkspace>[0]) {
+    const authority = readRemoteWorkspaceAuthority(input.workspace.metadata)!;
+    const commits = [];
+    for (const relative of [".", ...authority.source.repositories!.map(repo => repo.relativePath)]) {
+      const cwd = path.join(root, relative);
+      const parent = await git(cwd, "rev-parse", "HEAD");
+      await git(cwd, "switch", "-c", "turn-work");
+      await fs.writeFile(path.join(cwd, "note"), input.runId);
+      await git(cwd, "commit", "-m", "turn edit", "--", "note");
+      commits.push({ relative, parent, head: await git(cwd, "rev-parse", "HEAD") });
+    }
+    const saved = await saveRemoteWorkspace(input);
+    expect(saved.snapshotId).not.toBe(authority.snapshotId);
+    const archive = await createSavedWorkspaceLoader(db, input.storage)({ companyId: input.workspace.companyId,
+      workspaceId: input.workspace.id, snapshotId: saved.snapshotId });
+    try {
+      for (const { relative, parent, head } of commits) {
+        const cwd = path.join(archive.root, relative);
+        expect(await git(cwd, "branch", "--show-current")).toBe("turn-work");
+        expect(await git(cwd, "rev-parse", "HEAD")).toBe(head);
+        expect(await git(cwd, "rev-parse", "HEAD^")).toBe(parent);
+        expect(await git(cwd, "show", "HEAD:note")).toBe(input.runId);
+      }
+    } finally { await archive.cleanup(); }
+    return saved;
+  }
+
+  it("elects an isolated git_worktree from a configured project and publishes the turn's own commits", async () => {
     const { input, read, release } = await fresh(true, true);
     expect(input.workspace).toMatchObject({ mode: "isolated_workspace", strategyType: "git_worktree",
       projectId: expect.any(String), projectWorkspaceId: expect.any(String) });
@@ -223,7 +251,7 @@ describe("first save of a new repository workspace", () => {
     expect(await initialSaveDispatch(db, ready.workspace, input.runId, "native", async () => {
       throw new Error("unexpected pre-turn save");
     })).toBe("overlap");
-    const saved = await saveRemoteWorkspace({ ...input, workspace: await read(), assertOwned: async () => {} });
+    const saved = await saveTurnCommits(ready.remoteRoot, { ...input, workspace: await read(), assertOwned: async () => {} });
     expect(initialRecipe(await read())?.publication).toEqual({ snapshotId: saved.snapshotId, state: "first_boundary" });
   }, 120_000);
 
@@ -437,7 +465,7 @@ describe("first save of a new repository workspace", () => {
     expect(await nativeWorkspaceExportPendingForResource(db, input.lease, next)).toBe(false);
   }, 120_000);
 
-  it("warns without waking or reassigning on a failed first save and keeps the box until repair", async () => {
+  it("warns once without waking or reassigning across two failed first saves and a successful repair", async () => {
     const fixture = await fresh(true);
     const { input, read, uploading, release, companyId, issueId } = fixture;
     const before = await seedContinuation(fixture, input.runId);
@@ -452,9 +480,18 @@ describe("first save of a new repository workspace", () => {
     expect(await identitySnapshot(companyId, issueId)).toEqual(before);
     expect(await nativeWorkspaceExportPendingForLease(db, input.lease)).toBe(true);
     expect(readRemoteWorkspaceAuthority((await read()).metadata)?.snapshotId).toBeNull();
+    await expect(saveRemoteWorkspace({ ...input, workspace: await read(), assertOwned: async () => {} }))
+      .rejects.toThrow("fixture_upload_refused");
+    expect(await nativeWorkspaceExportPendingForLease(db, input.lease)).toBe(true);
     input.storage.putFile = put;
-    await saveRemoteWorkspace({ ...input, workspace: await read(), assertOwned: async () => {} });
+    const saved = await saveRemoteWorkspace({ ...input, workspace: await read(), assertOwned: async () => {} });
+    expect(readRemoteWorkspaceAuthority((await read()).metadata)?.snapshotId).toBe(saved.snapshotId);
     expect(await nativeWorkspaceExportPendingForLease(db, input.lease)).toBe(false);
+    expect(await identitySnapshot(companyId, issueId)).toEqual(before);
+    const notes = await db.select().from(issueComments).where(eq(issueComments.issueId, issueId));
+    expect(notes).toHaveLength(1);
+    expect(notes[0]).toMatchObject({ authorType: "system",
+      clientRequestId: `initial-save-failed:${input.workspace.id}:${ready.reference.epoch}` });
   }, 120_000);
 
   it("takes a blocking snapshot if provisioning advances a checkout before the original seal", async () => {
@@ -551,7 +588,10 @@ describe("first save of a new repository workspace", () => {
     const recover = () => prepareRemoteWorkspace({ db, storage: input.storage, workspace, runId, lease, target, provisionCommand });
     const restore = recover();
     if (scenario === "detached" || scenario === "configured branches") {
-      const { remoteRoot, reference } = await restore;
+      const { remoteRoot, reference, workspace: restored } = await restore;
+      // The replacement's blocking copy must already be committed before dispatch.
+      expect(reference.snapshotId).toEqual(expect.any(String));
+      expect(readRemoteWorkspaceAuthority((await read()).metadata)?.snapshotId).toBe(reference.snapshotId);
       expect.soft(await heads(remoteRoot)).toEqual(before);
       expect.soft(await branches(remoteRoot)).toEqual(originalBranches);
       expect(await fs.readFile(path.join(remoteRoot, "prepared.txt"), "utf8")).toBe("provisioned");
@@ -560,6 +600,12 @@ describe("first save of a new repository workspace", () => {
         expect(await heads(saved.root)).toEqual(before);
         expect(await branches(saved.root)).toEqual(originalBranches);
       } finally { await saved.cleanup(); }
+      expect(await initialSaveDispatch(db, restored, runId, "native", async () => {
+        throw new Error("replacement already has its initial save");
+      })).toBeNull();
+      const next = await saveTurnCommits(remoteRoot, { db, storage: input.storage, workspace: restored, runId, lease, target,
+        assertOwned: async () => {} });
+      expect(readRemoteWorkspaceAuthority((await read()).metadata)?.snapshotId).toBe(next.snapshotId);
     } else {
       const refusal = await restore.then(() => "unexpectedly published another source", (error: Error) => error.message);
       expect.soft(refusal).toMatch(/remote_workspace_initial_source_unavailable/);
