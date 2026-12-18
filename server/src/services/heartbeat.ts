@@ -2200,6 +2200,16 @@ export function heartbeatService(
       run = claimed;
     }
 
+    // Shutdown can close admission after the queue commits but before this attempt
+    // enters preparation. Return only that claim, not a recovery or a peer's run.
+    if (isProcessRunAdmissionClosed() && !runOptions.portablePreparationLeaseId) {
+      const claim = runOptions.claim ?? (!crossProcessWorkEnabled() ? run : null);
+      if (claim?.runtimeMode === "legacy" && claim.controllerBootId === legacyControllerBootId && claim.executionStage === "preparing") {
+        await releaseRunClaimedJustBeforeSuppression(runId, claim);
+        return;
+      }
+    }
+
     const releaseInstructionCopy = createHeartbeatInstructionCopyRelease(run, instructionCopies, appendRunEvent);
 
     if (
