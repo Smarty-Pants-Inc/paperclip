@@ -4,9 +4,42 @@ import { issues, type Db } from "@paperclipai/db";
 import { isUuidLike, normalizeIssueIdentifier } from "@paperclipai/shared";
 import { forbidden, notFound } from "../errors.js";
 import { authorizationDeniedDetails, authorizationService, primaryAgentRuleAlwaysAllows } from "../services/authorization.js";
+import { primaryAgentService } from "../services/primary-agent.js";
+import { hasCompanyAccess } from "./authz.js";
 
 export { primaryAgentRuleAlwaysAllows };
-import { hasCompanyAccess } from "./authz.js";
+
+/** The app supplies the same ownership policy to the preference and routine routers. */
+export function primaryAgentPolicy(db: Db) {
+  const authorization = authorizationService(db);
+  const preferences = primaryAgentService(db);
+  return {
+    async checkChoice(req: Request, agent: { id: string; companyId: string; createdByUserId: string | null }) {
+      const { companyId, id: agentId } = agent;
+      // Claiming someone else's primary agent would make the caller a co-owner.
+      const takeover = await authorization.decidePrimaryAgentControl({ actor: req.actor, action: "agent_config:update", companyId, agentId });
+      if (takeover) throw forbidden(`${takeover.explanation} Choose an agent of your own as your primary.`);
+      const current = (await preferences.get(companyId, req.actor.userId!)).primaryAgentId;
+      const refusal = await authorization.decidePrimaryAgentChoice({ actor: req.actor, agent, currentPrimaryAgentId: current });
+      if (refusal) throw forbidden(refusal.explanation, authorizationDeniedDetails(refusal));
+      // The service checks this value again under the preference lock.
+      return { whileCurrent: current };
+    },
+    async checkRoutineTargets(req: Request, companyId: string, ...agentIds: Array<string | null | undefined>) {
+      for (const agentId of new Set(agentIds)) await assertMayControlPrimaryAgent(db, req, { companyId, agentId }, "tasks:assign");
+    },
+    restoreOptions(req: Request, companyId: string) {
+      if (primaryAgentRuleAlwaysAllows(req.actor)) return undefined;
+      // A restored revision can target a different agent. Decide inside the restore transaction.
+      return {
+        assertMayRestoreAssignee: (agentId: string | null, txDb: Db) =>
+          assertMayControlPrimaryAgent(txDb, req, { companyId, agentId }, "tasks:assign"),
+      };
+    },
+  };
+}
+
+export type PrimaryAgentPolicy = ReturnType<typeof primaryAgentPolicy>;
 
 /** The issue fields the conversation write gate decides on. */
 export type GatedConversationIssue = {
