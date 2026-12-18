@@ -4,6 +4,7 @@ import { expect, it, onTestFinished, vi } from "vitest";
 import { agents, chatDeliveries, chatIdentityLinks, completionContracts, heartbeatRuns, issueRecoveryActions,
   issues, statusDecisions } from "@paperclipai/db";
 import { attentionService } from "../../services/attention.js";
+import { GitHubWakeLabelRefreshRequired, readCurrentGitHubWakeLabels, resolveGitHubWakeAuthority } from "../../services/chat-channels/github/wake-authority.js";
 import { buildPaperclipRuntimeMcpServers } from "../../services/heartbeat/run-preparation.js";
 import { createAssignedMcpTools } from "../../services/native-runtime/assigned-mcp-tools.js";
 import { finalizeNativeRun } from "../../services/native-runtime/native-run-finalizer.js";
@@ -51,7 +52,16 @@ describeEmbeddedPostgres("saved GitHub reviews after a settings change", () => {
         defaults: { ...settings.configuration.defaults, requiredLabels,
           ...(disableEvent ? { events: ["synchronize"] } : {}) } },
     }, "owner-user");
-    return { ...f, read, begin, revise };
+    // The provider's current labels need not match the original webhook.
+    const currentPull = (labels: string[], sha = f.event.headSha) => f.setSupplementalProviderFetch(async input => {
+      if (!String(input).endsWith(`/pulls/${f.event.pullNumber}`)) return undefined;
+      f.requests.push(String(input));
+      const repo = { id: Number(f.event.repositoryId), full_name: f.event.repository };
+      return Response.json({ number: f.event.pullNumber, state: "open", base: { repo, ref: f.event.baseBranch },
+        head: { sha, repo }, labels: labels.map(name => ({ name })) });
+    });
+    currentPull([]);
+    return { ...f, read, begin, revise, currentPull };
   }
 
   it.each(["required_label_missing", "event_disabled"])("gives a definitive preflight result for %s", async reason => {
@@ -61,17 +71,29 @@ describeEmbeddedPostgres("saved GitHub reviews after a settings change", () => {
     await expect(f.begin()).resolves.toMatchObject({ data: { status: "not_admitted", retryable: false,
       reasonCode: "github_review_no_longer_admitted", admissionReason: reason,
       message: expect.stringMatching(/finish the task as done.*do not block/i) } });
-    expect(f.requests).toHaveLength(requests);
+    expect(f.requests).toHaveLength(requests + (reason === "required_label_missing" ? 1 : 0));
     expect(f.writes).toHaveLength(0);
   });
 
-  it("keeps admitted requests and superseded heads distinct", async () => {
+  it("runs a delayed review admitted on refreshed same-head labels, even though the saved labels are stale", async () => {
     const f = await fixture();
-    await f.revise([]);
-    await expect(f.read()).resolves.toMatchObject({ data: { pull: { head: { sha: f.event.headSha } } } });
-    f.setRemoteHead("d".repeat(40));
-    await expect(f.begin()).resolves.toMatchObject({ data: { status: "superseded", reasonCode: "github_review_superseded",
-      retryable: false, newerReviewQueued: false } });
+    await f.revise(["ready"]);
+    f.currentPull(["ready"]);
+    const [delivery] = await h.db.select().from(chatDeliveries).where(eq(chatDeliveries.endpointId, f.endpoint.id));
+    const refresh = await resolveGitHubWakeAuthority(h.db, f.endpoint, delivery!, "refresh_if_denied")
+      .catch(error => { if (error instanceof GitHubWakeLabelRefreshRequired) return error; throw error; });
+    if (!(refresh instanceof GitHubWakeLabelRefreshRequired)) throw new Error("Expected the saved labels to require refresh");
+    const current = await readCurrentGitHubWakeLabels(h.db, f.providerFetch, refresh.target);
+    await expect(resolveGitHubWakeAuthority(h.db, f.endpoint, delivery!, current)).resolves.toMatchObject({ kind: "allowed" });
+    await expect(f.begin()).resolves.toMatchObject({ data: { reviewedCommit: f.event.headSha, reviewId: expect.any(String) } });
+  });
+
+  it("does not use a different head's labels to authorize or retire this review", async () => {
+    const f = await fixture();
+    await f.revise(["ready"]);
+    f.currentPull(["ready"], "d".repeat(40));
+    await expect(f.begin()).rejects.toThrow();
+    expect(f.writes).toHaveLength(0);
   });
 
   it.each([true, false])("does not turn lost authority into a finished review (manual: %s)", async manual => {
