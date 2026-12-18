@@ -113,6 +113,7 @@ import { deferredWakeJoinsFirstTurn, firstTurnTakesAllQueuedComments, runAccepts
 import { reconstructNativeWorkspace, unreconciledNativeExportPredicate } from "../services/native-runtime/native-workspace-reconstruction.js";
 import { reconstructWorkspaceSchema } from "@paperclipai/shared";
 import { hasQueuedInteractionResponse } from "../services/queued-interaction-response.js";
+import { chatPinnedMessageBeaconHandler, type ChatPinnedMessageBeaconRouteOptions } from "./chat-pinned-message-beacon.js";
 import { chatDeliveryForSend, chatManualSteeringAllowed, readAgentChatDelivery } from "../services/agent-chat-delivery.js";
 import { deliverConversationComments, heldConversationComments, isConversation, isConversationReset } from "../services/agent-conversations.js";
 import { assertOnboardingFirstTaskDependenciesAllowed } from "../services/onboarding-first-task-admission.js";
@@ -3946,6 +3947,7 @@ export function issueRoutes(
       options: Parameters<ReturnType<typeof heartbeatService>["wakeup"]>[1],
     ) => ReturnType<ReturnType<typeof heartbeatService>["wakeup"]>;
     issueListDiagnostics?: IssueListDiagnostics;
+    pinnedMessageBeacon?: ChatPinnedMessageBeaconRouteOptions;
     declineToolActionRequest?: (input: {
       companyId: string;
       issueId?: string;
@@ -8766,6 +8768,11 @@ export function issueRoutes(
       next(err);
     }
   });
+
+  router.post(
+    "/companies/:companyId/issues/:issueId/pinned-message-beacon",
+    chatPinnedMessageBeaconHandler(db, opts.pinnedMessageBeacon),
+  );
 
   // Common malformed path when companyId is empty in "/api/companies/{companyId}/issues".
   router.get("/issues", (_req, res) => {

@@ -48,6 +48,7 @@ suite("pinned-message beacon accepts only ids of the caller's own issue", () => 
   }
 
   function app(memberOf: string) {
+    logged.length = 0;
     const server = express(); server.use(express.json());
     server.use((req, _res, next) => {
       req.actor = { type: "board", userId: "user-a", source: "session", isInstanceAdmin: true, companyIds: [memberOf] } as never;
