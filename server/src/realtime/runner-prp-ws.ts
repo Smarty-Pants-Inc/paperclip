@@ -101,7 +101,7 @@ export function setupRunnerPrpWebSocketServer(server: Server): void {
       // While the listener drains, a Runner reconnects only to a run this controller still owns, proven before any
       // handshake answer. The Runner sends nothing before that answer.
       if (isDrainingListener(server)) {
-        void runOwnedForDrain(runId).then(owned => {
+        void runOwnedForDrain({ companyId: registration.companyId, runId }).then(owned => {
           if (!owned) return rejectUpgrade(socket, "503 Service Unavailable");
           if (registrations.get(runId) !== registration || socket.destroyed) return rejectUpgrade(socket, "404 Not Found");
           registration.authority.handleUpgrade(request, socket, url.pathname, head);

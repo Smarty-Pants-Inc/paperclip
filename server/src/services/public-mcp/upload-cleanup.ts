@@ -29,9 +29,8 @@ export async function confirmMcpAttachmentCleanup(db: Db, storage: StorageServic
   return { ...attachment, verifiedAt: new Date() };
 }
 
-/** Keep attachmentId as immutable replay identity. For attachment removal this
- * runs in the metadata deletion transaction; issue removal stamps each object
- * after its existing post-transaction storage cleanup completes. */
+/** Keep attachmentId as immutable replay identity. Both issue and attachment removal stamp the exact
+ * upload only after post-transaction storage cleanup has verified that the object is absent. */
 export async function recordMcpAttachmentCleanup(db: Pick<Db, "update">, cleanup: McpAttachmentCleanup | null | undefined) {
   if (!cleanup) return;
   await db.update(mcpAttachmentUploads).set({ cleanedAt: cleanup.verifiedAt, cleanupVerifiedAt: cleanup.verifiedAt }).where(uploadIdentity(cleanup));

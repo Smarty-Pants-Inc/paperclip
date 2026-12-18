@@ -48,9 +48,10 @@ async function fenced<T>(tx: postgres.TransactionSql, fence: DatabaseRequestFenc
   };
   signal.addEventListener("abort", abort, { once: true });
   try {
-    const result = await work();
-    signal.throwIfAborted();
+    // The authority row is first in the lock order (also used by Stop and takeover), held through COMMIT.
     if (!backend.read_only) await fence.lockOwner(tx);
+    signal.throwIfAborted();
+    const result = await work();
     signal.throwIfAborted();
     return result;
   } finally {

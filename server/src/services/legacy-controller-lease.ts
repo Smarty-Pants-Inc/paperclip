@@ -173,9 +173,10 @@ export async function liveLegacyControllerExpiresAt(db: Db, run: Run): Promise<D
 }
 
 /** Whether this controller (its boot) still holds a running legacy run's controller lease, by the database clock. */
-export async function legacyControllerLeaseHeldByThisController(db: Pick<Db, "select">, runId: string): Promise<boolean> {
+export async function legacyControllerLeaseHeldByThisController(db: Pick<Db, "select">, run: { companyId: string; runId: string }): Promise<boolean> {
   const [held] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
-    eq(heartbeatRuns.id, runId), eq(heartbeatRuns.status, "running"), ne(heartbeatRuns.runtimeMode, "native"),
+    eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.id, run.runId),
+    eq(heartbeatRuns.status, "running"), ne(heartbeatRuns.runtimeMode, "native"),
     eq(heartbeatRuns.controllerBootId, currentControllerBootId()),
     gt(heartbeatRuns.controllerLeaseExpiresAt, sql`clock_timestamp()`),
   )).limit(1);

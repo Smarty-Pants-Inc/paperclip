@@ -17,56 +17,65 @@ export function isRunHandedOffForShutdown(runId: string): boolean {
   return runsHandedOffForShutdown.has(runId);
 }
 
-/**
- * Include calls already in flight at the signal. A disconnected caller may leave work behind in the handler;
- * if the hand-over cannot wait for that work, revoke its database authority before releasing the run.
- */
+export type RunCallIdentity = { companyId: string; runId: string };
+export function runCallKey({ companyId, runId }: RunCallIdentity) {
+  return JSON.stringify([companyId, runId]);
+}
+
+/** Include calls already in flight at the signal. A disconnected caller may leave work behind in the handler. */
 const admittedRunCalls = new Map<string, Set<AbortController>>();
 const admittedRunCallWaiters = new Set<() => void>();
 export const ADMITTED_RUN_CALL_HANDOFF_BOUND_MS = 30_000;
 
-export function beginAdmittedRunCall(runId: string) {
-  const calls = admittedRunCalls.get(runId) ?? new Set<AbortController>();
+function notifyWaiters() {
+  for (const waiter of [...admittedRunCallWaiters]) waiter();
+}
+
+export function revokeAdmittedRunCalls(run: RunCallIdentity) {
+  const key = runCallKey(run);
+  const calls = admittedRunCalls.get(key);
+  if (!calls) return;
+  admittedRunCalls.delete(key);
+  for (const call of calls) call.abort(new Error("native_run_call_lease_lost"));
+  notifyWaiters();
+}
+
+export function beginAdmittedRunCall(run: RunCallIdentity) {
+  const key = runCallKey(run);
   const controller = new AbortController();
-  calls.add(controller);
-  admittedRunCalls.set(runId, calls);
-  let pending = 1; // response close; ingress and handler promises take their own references
+  let pending = 0;
   const start = () => {
     if (pending++ !== 0 || controller.signal.aborted) return;
     // A callback (e.g. a body parser) can dispatch the next layer after the socket has gone away.
-    if (isRunHandedOffForShutdown(runId)) controller.abort(new Error("native_run_handed_off"));
+    if (isRunHandedOffForShutdown(run.runId)) controller.abort(new Error("native_run_handed_off"));
     else {
-      const active = admittedRunCalls.get(runId) ?? calls;
+      const active = admittedRunCalls.get(key) ?? new Set<AbortController>();
       active.add(controller);
-      admittedRunCalls.set(runId, active);
+      admittedRunCalls.set(key, active);
     }
   };
   const finish = () => {
     if (--pending !== 0) return;
-    const active = admittedRunCalls.get(runId);
+    const active = admittedRunCalls.get(key);
     active?.delete(controller);
-    if (active?.size === 0) admittedRunCalls.delete(runId);
-    for (const waiter of [...admittedRunCallWaiters]) waiter();
+    if (active?.size === 0) admittedRunCalls.delete(key);
+    notifyWaiters();
   };
+  start(); // response close; ingress and handler promises take their own references
   return { signal: controller.signal, start, finish, active: () => pending > 0 || controller.signal.aborted };
 }
 
 /** Resolves true once none of these runs has an admitted call left, or false at the bound. */
-export function admittedRunCallsSettled(runIds: readonly string[], boundMs = ADMITTED_RUN_CALL_HANDOFF_BOUND_MS): Promise<boolean> {
-  const settled = () => runIds.every(runId => !admittedRunCalls.has(runId));
+export function admittedRunCallsSettled(runs: readonly RunCallIdentity[], boundMs = ADMITTED_RUN_CALL_HANDOFF_BOUND_MS): Promise<boolean> {
+  const keys = runs.map(runCallKey);
+  const settled = () => keys.every(key => !admittedRunCalls.has(key));
   if (settled()) return Promise.resolve(true);
   return new Promise(resolve => {
     const done = (value: boolean) => { clearTimeout(timer); admittedRunCallWaiters.delete(check); resolve(value); };
     const check = () => { if (settled()) done(true); };
     const timer = setTimeout(() => {
-      for (const runId of runIds) {
-        if (!isRunHandedOffForShutdown(runId)) continue;
-        const calls = admittedRunCalls.get(runId);
-        admittedRunCalls.delete(runId);
-        for (const call of calls ?? []) call.abort(new Error("native_run_handed_off"));
-      }
       done(false);
-      for (const waiter of [...admittedRunCallWaiters]) waiter();
+      for (const run of runs) if (isRunHandedOffForShutdown(run.runId)) revokeAdmittedRunCalls(run);
     }, boundMs);
     timer.unref?.();
     admittedRunCallWaiters.add(check);

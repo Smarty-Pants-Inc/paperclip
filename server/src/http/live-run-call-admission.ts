@@ -3,8 +3,8 @@ import { withDatabaseRequestFence, type DatabaseRequestFence } from "@paperclipa
 import { currentControllerBootId } from "../services/controller-process-identity.js";
 import { verifyLocalAgentJwt } from "../agent-auth-jwt.js";
 import { adapterExecutionControls } from "../services/adapter-execution-control.js";
-import { nativeExecutionOwnedHere } from "../services/native-runtime/native-active-runs.js";
-import { beginAdmittedRunCall, isRunHandedOffForShutdown } from "../services/heartbeat/shutdown-handoff.js";
+import { nativeExecutionOwnedHere, type NativeExecutionBinding } from "../services/native-runtime/native-active-runs.js";
+import { beginAdmittedRunCall, isRunHandedOffForShutdown, type RunCallIdentity } from "../services/heartbeat/shutdown-handoff.js";
 
 /**
  * Between a controller's shutdown signal and the end of its run drain, its listener serves only the server calls of
@@ -52,14 +52,14 @@ export function liveRunCallsSettled(server: object, boundMs: number): Promise<vo
 }
 
 /** The run a request's verified run token belongs to, when a run-id header, if sent, names that same run. */
-function verifiedRunId(request: IncomingMessage): string | null {
+function verifiedRun(request: IncomingMessage): RunCallIdentity | null {
   const authorization = request.headers.authorization;
   const token = typeof authorization === "string" ? /^Bearer\s+(\S+)$/i.exec(authorization)?.[1] : undefined;
   const claims = token ? verifyLocalAgentJwt(token) : null;
-  if (!claims?.run_id) return null;
+  if (!claims?.run_id || !claims.company_id) return null;
   const header = request.headers["x-paperclip-run-id"];
   if (header !== undefined && header !== claims.run_id) return null;
-  return claims.run_id;
+  return { companyId: claims.company_id, runId: claims.run_id };
 }
 
 /**
@@ -68,18 +68,19 @@ function verifiedRunId(request: IncomingMessage): string | null {
  * admitted only while it holds. Registered by the server with its database; without it, only the in-process proof
  * below decides.
  */
-let durableOwnership: ((runId: string, kind: "native" | "legacy") => Promise<boolean>) | null = null;
-export function setLiveRunDurableOwnership(check: ((runId: string, kind: "native" | "legacy") => Promise<boolean>) | null): void {
+type LeaseCheck = (run: RunCallIdentity, lease?: NativeExecutionBinding) => Promise<boolean>;
+let durableOwnership: LeaseCheck | null = null;
+export function setLiveRunDurableOwnership(check: LeaseCheck | null): void {
   durableOwnership = check;
 }
 
-type DrainOwnership = { runId: string; native: boolean; control: ReturnType<typeof adapterExecutionControls.get> };
+type DrainOwnership = RunCallIdentity & { native?: NativeExecutionBinding; control: ReturnType<typeof adapterExecutionControls.get> };
 const ADMITTED_OWNERSHIP = Symbol.for("paperclip.liveRunCallOwnership");
 
 /** The in-process half of ownership, read synchronously: not handed over, and the same execution still live here. */
 function stillOwned(ownership: DrainOwnership): boolean {
   if (isRunHandedOffForShutdown(ownership.runId)) return false;
-  return ownership.native ? nativeExecutionOwnedHere(ownership.runId)
+  return ownership.native ? nativeExecutionOwnedHere(ownership) === ownership.native
     : adapterExecutionControls.get(ownership.runId) === ownership.control && !ownership.control!.controller.signal.aborted;
 }
 
@@ -89,18 +90,18 @@ function stillOwned(ownership: DrainOwnership): boolean {
  * execution lease, or the legacy controller lease). The hand-over fence and the in-process execution are read again
  * after the lease proof, with nothing awaited between that read and the caller's dispatch. A failed proof refuses.
  */
-async function proveRunOwnedForDrain(runId: string): Promise<DrainOwnership | null> {
-  if (isRunHandedOffForShutdown(runId)) return null;
-  const native = nativeExecutionOwnedHere(runId);
-  const control = native ? undefined : adapterExecutionControls.get(runId);
-  if (!native && (!control || control.controller.signal.aborted)) return null;
-  if (durableOwnership && !await durableOwnership(runId, native ? "native" : "legacy").catch(() => false)) return null;
-  const ownership = { runId, native, control };
+async function proveRunOwnedForDrain(run: RunCallIdentity): Promise<DrainOwnership | null> {
+  if (isRunHandedOffForShutdown(run.runId)) return null;
+  const native = nativeExecutionOwnedHere(run);
+  const control = native ? undefined : adapterExecutionControls.get(run.runId);
+  if (!native && (!control || control.controller.signal.aborted || !durableOwnership)) return null;
+  if (durableOwnership && !await durableOwnership(run, native).catch(() => false)) return null;
+  const ownership = { ...run, native, control };
   return stillOwned(ownership) ? ownership : null;
 }
 
-export async function runOwnedForDrain(runId: string): Promise<boolean> {
-  return (await proveRunOwnedForDrain(runId)) !== null;
+export async function runOwnedForDrain(run: RunCallIdentity): Promise<boolean> {
+  return (await proveRunOwnedForDrain(run)) !== null;
 }
 
 /**
@@ -130,22 +131,19 @@ function trackAdmitted(server: object, response: ServerResponse): void {
 type Call = ReturnType<typeof beginAdmittedRunCall>;
 const requestCalls = new WeakMap<IncomingMessage, { call: Call; fence?: DatabaseRequestFence }>();
 
-function trackRunCall(request: IncomingMessage, response: ServerResponse, runId: string, native: boolean) {
-  const call = beginAdmittedRunCall(runId);
-  let generation: number | undefined;
+function trackRunCall(request: IncomingMessage, response: ServerResponse, run: RunCallIdentity, native?: NativeExecutionBinding) {
+  const call = beginAdmittedRunCall(run);
   const fence: DatabaseRequestFence | undefined = native ? {
     signal: call.signal,
     active: call.active,
     async lockOwner(tx) {
-      // The successor changes this row to claim the run. Either this commit precedes that change, or it
-      // observes the changed owner and rolls back. A disconnected handler cannot race a lease check and INSERT.
-      const [owner] = await tx`select controller_generation from native_run_finalizations
-        where run_id = ${runId} and controller_boot_id = ${currentControllerBootId()}
-          and lease_owner is not null and lease_expires_at > clock_timestamp() for share`;
-      if (!owner || (generation !== undefined && generation !== owner.controller_generation)) {
-        throw new Error("native_run_call_lease_lost");
-      }
-      generation = owner.controller_generation;
+      // Match the exact execution (not a later finalizer on the same boot). Like Stop, lock the coordinator
+      // before the handler can lock the run. Release and takeover cannot change it until this commit.
+      const [owner] = await tx`select 1 from native_run_finalizations
+        where company_id = ${run.companyId} and run_id = ${run.runId} and controller_boot_id = ${currentControllerBootId()}
+          and controller_generation = ${native.controllerGeneration} and lease_owner = ${native.leaseOwner}
+          and lease_expires_at > clock_timestamp() for share`;
+      if (!owner) throw new Error("native_run_call_lease_lost");
     },
   } : undefined;
   requestCalls.set(request, { call, fence });
@@ -173,10 +171,11 @@ export function invokeRunCallHandler(request: IncomingMessage, invoke: () => unk
 /** Wraps a listener's request handler with the drain admission above. */
 export function withLiveRunCallAdmission(server: object, listener: (request: IncomingMessage, response: ServerResponse) => void) {
   return (request: IncomingMessage, response: ServerResponse) => {
-    const runId = verifiedRunId(request);
+    const run = verifiedRun(request);
+    const lease = run ? nativeExecutionOwnedHere(run) : undefined;
     if (!draining.has(server)) {
       // Early hand-over starts concurrently with the ordinary request drain, not after it.
-      if (runId && nativeExecutionOwnedHere(runId)) trackRunCall(request, response, runId, true);
+      if (run && lease) trackRunCall(request, response, run, lease);
       return listener(request, response);
     }
     const refuse = () => {
@@ -184,13 +183,13 @@ export function withLiveRunCallAdmission(server: object, listener: (request: Inc
       response.writeHead(503, { "content-type": "application/json", connection: "close", "retry-after": "1" });
       response.end(JSON.stringify({ error: "server_draining" }));
     };
-    if (!runId) return refuse();
+    if (!run) return refuse();
     // Track before the ownership read, so the final close, and a hand-over of the run, wait for a call whose proof is
     // still being read.
     trackAdmitted(server, response);
-    const call = trackRunCall(request, response, runId, nativeExecutionOwnedHere(runId));
+    const call = trackRunCall(request, response, run, lease);
     call.start();
-    void proveRunOwnedForDrain(runId).then(ownership => {
+    void proveRunOwnedForDrain(run).then(ownership => {
       if (response.destroyed) return;
       if (!ownership || !stillOwned(ownership)) return refuse();
       (request as unknown as Record<symbol, unknown>)[LIVE_RUN_CALL] = true;

@@ -1145,9 +1145,9 @@ async function startServerWithDatabaseTeardown(
     httpOptions: cloudWarmStandbyServerOptions(() => isWarmStandby() || isIdleTaskDrainActive()),
   });
   // During a shutdown drain a live run's calls are admitted only while this controller still holds its lease.
-  setLiveRunDurableOwnership((runId, kind) => kind === "native"
-    ? nativeExecutionLeaseHeldByThisController(db as any, runId)
-    : legacyControllerLeaseHeldByThisController(db as any, runId));
+  setLiveRunDurableOwnership((run, lease) => lease
+    ? nativeExecutionLeaseHeldByThisController(db as any, lease)
+    : legacyControllerLeaseHeldByThisController(db as any, run));
   // Outlive reverse-proxy idle timeouts to avoid intermittent resets.
   server.keepAliveTimeout = 185000;
   server.headersTimeout = 186000;

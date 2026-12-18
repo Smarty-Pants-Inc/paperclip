@@ -202,7 +202,7 @@ import { scheduledResumeContinuationAllowed } from "./scheduled-resume-continuat
 import { readNativeLocalProcessStop, recordedLocalExecutionStopped, PRIOR_OWNER_FENCE_REFUSED, PROCESS_IDENTITY_RECORDED, PROCESS_START_REQUESTED, withReleasedNativeRunProcess } from "../native-local-process-stop.js";
 import { hasRemoteTerminationReceipt, remoteLeaseCleanupScope, resolveRemoteTerminationLease } from "../remote-execution-termination.js";
 import { connectorToolDefinitionsForSkills } from "../connector-runtime.js";
-import { NATIVE_PREPARATION_FENCING_VERSION, markNativeExecutionLeaseReleased, setNativeExecutionActive } from "./native-active-runs.js";
+import { NATIVE_PREPARATION_FENCING_VERSION, bindNativeExecutionLease, markNativeExecutionLeaseReleased, setNativeExecutionActive } from "./native-active-runs.js";
 import { preserveNativeFailedWorkspace } from "./native-failed-workspace-recovery.js";
 import {
   boundedExecutionCleanup,
@@ -13489,7 +13489,7 @@ export async function executePaperclipNativeSession({ clippedChatWakeComment, ..
         startup.settle();
         if (nativeSessionStartups.get(runId) === startup) {
           nativeSessionStartups.delete(runId);
-          setNativeExecutionActive(runId, false);
+          setNativeExecutionActive(runId, false, input.execution.binding.companyId);
         }
       }
       if (startupUnsettled) throw new NativeStartupCleanupPendingError(startup.executionContext!.id,
@@ -14538,6 +14538,8 @@ async function executePaperclipNativeSessionAttempt(
           const startup = nativeSessionStartups.get(input.execution.binding.runId);
           if (!startup) throw new Error("native_session_startup_owner_missing");
           startup.leaseOwner = leaseOwner;
+          bindNativeExecutionLease({ companyId: input.execution.binding.companyId, runId: input.execution.binding.runId,
+            leaseOwner, controllerGeneration });
           // Across processes, this attempt's own run writes now require that the coordinator still names it.
           if (crossProcessWorkEnabled() && input.runnerExecutionTarget?.kind === "remote") {
             bindRunAttemptOwner({ authorityRunId: input.execution.binding.runId, bootId: controller.bootId,
@@ -18266,6 +18268,8 @@ async function executePaperclipNativeSessionAttempt(
       if (nativeRunsDetachingForRestart.has(input.execution.binding.runId)) {
         throw new NativeControllerDetachedForRestartError();
       }
+      // Stop admitted work before waiting for the coordinator lock that its transaction may hold.
+      markNativeExecutionLeaseReleased(input.execution.binding);
       const releaseNow = new Date();
       const released = await timeController("coordinator_release", () => input.db.transaction(async tx => {
         // A lease that lapsed untouched (host sleep) is still this owner's to release.
@@ -18299,8 +18303,6 @@ async function executePaperclipNativeSessionAttempt(
           .returning({ runId: nativeRunFinalizations.runId })
           .then((rows) => rows[0] ?? null);
       }));
-      // From here the run is not this process's to serve: a draining listener stops admitting its calls.
-      markNativeExecutionLeaseReleased(input.execution.binding.runId);
       if (!released) {
         if (input.runnerExecutionTarget?.kind !== "remote") throw new Error("native_session_lease_lost");
         loseRunToSuccessor();

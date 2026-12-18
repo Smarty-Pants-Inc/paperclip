@@ -1,20 +1,34 @@
+import { isRunHandedOffForShutdown, revokeAdmittedRunCalls, runCallKey, type RunCallIdentity } from "../heartbeat/shutdown-handoff.js";
+
 export const activeNativeExecutionRunIds = new Set<string>();
-// Active runs whose execution here has released its coordinator lease: another controller may own the run now.
-const leaseReleasedNativeRunIds = new Set<string>();
+export type NativeExecutionBinding = RunCallIdentity & { leaseOwner: string; controllerGeneration: number };
+const leases = new Map<string, NativeExecutionBinding>();
 const listeners = new Set<() => void>();
-export function setNativeExecutionActive(runId: string, active: boolean) {
+export function setNativeExecutionActive(runId: string, active: boolean, companyId?: string) {
   if (active) activeNativeExecutionRunIds.add(runId);
-  else activeNativeExecutionRunIds.delete(runId);
-  leaseReleasedNativeRunIds.delete(runId);
+  else {
+    activeNativeExecutionRunIds.delete(runId);
+    if (companyId) {
+      const run = { companyId, runId };
+      leases.delete(runCallKey(run));
+      // Deliberate hand-over lets already admitted calls finish within its deadline.
+      if (!isRunHandedOffForShutdown(runId)) revokeAdmittedRunCalls(run);
+    }
+  }
   for (const listener of listeners) listener();
 }
-/** The run's execution here released its coordinator lease; its cleanup may still run in this process. */
-export function markNativeExecutionLeaseReleased(runId: string) {
-  if (activeNativeExecutionRunIds.has(runId)) leaseReleasedNativeRunIds.add(runId);
+/** Bind the exact committed execution claim. A finalizer on the same boot and generation is not that claim. */
+export function bindNativeExecutionLease(binding: NativeExecutionBinding) {
+  const key = runCallKey(binding);
+  if (leases.has(key)) revokeAdmittedRunCalls(binding);
+  leases.set(key, binding);
 }
-/** The run executes in this process and still holds its coordinator lease here. */
-export function nativeExecutionOwnedHere(runId: string): boolean {
-  return activeNativeExecutionRunIds.has(runId) && !leaseReleasedNativeRunIds.has(runId);
+export function markNativeExecutionLeaseReleased(run: RunCallIdentity) {
+  leases.delete(runCallKey(run));
+  revokeAdmittedRunCalls(run);
+}
+export function nativeExecutionOwnedHere(run: RunCallIdentity): NativeExecutionBinding | undefined {
+  return activeNativeExecutionRunIds.has(run.runId) ? leases.get(runCallKey(run)) : undefined;
 }
 export function subscribeActiveNativeExecutions(listener: () => void) {
   listeners.add(listener);
