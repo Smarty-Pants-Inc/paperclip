@@ -7,6 +7,7 @@ import { JsonRpcCallError } from "@paperclipai/plugin-sdk";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { environmentRuntimeService } from "../services/environment-runtime.js";
 import { heartbeatService } from "../services/heartbeat.js";
+import { createOwnershipReportState, runOwnershipReconciliationPass } from "../services/recovery/ownership-invariant-report.js";
 import { resolveEnvironmentExecutionTarget } from "../services/environment-execution-target.js";
 import { readRemoteRunnerState } from "../services/native-runtime/native-session-executor.js";
 import { environmentService } from "../services/environments.js";
@@ -122,20 +123,32 @@ describe.skipIf(!support.supported)("Pi custody across real lease acquisition", 
     expect(f.calls).not.toContain("environmentDestroyLease");
   });
 
-  it.each(["done", "reopened"])("never-OK: retry a saved terminal destroy only while still terminal (%s)", async scenario => {
+  it.each(["done", "waived", "reopened", "new terminal version"])("never-OK: retry a saved terminal destroy only while still terminal (%s)", async scenario => {
     const f = await retained("stop succeeded"), { companyId, issueId } = f;
+    await db.update(heartbeatRuns).set({ status: "cancelled", finishedAt: new Date() }).where(eq(heartbeatRuns.id, f.successor));
     await db.update(issues).set({ status: "done" }).where(eq(issues.id, issueId));
     await f.runtime.releaseRunLeases(f.runId, "released", undefined, "stop_and_retain");
     const debt = (await f.debt())!;
     expect(debt.status).toBe("open");
     await f.runtime.destroyReusableSandboxLeases({ companyId, issueId, failureReason: "issue_done" });
     expect(f.calls).not.toContain("environmentDestroyLease");
-    if (scenario === "reopened") await db.update(issues).set({ status: "in_progress" }).where(eq(issues.id, issueId));
-    expect(await waivePiCustody(db, debt.epoch, "test-admin", "fixture-approval", companyId)).toBe(true);
+    const reconcile = async () => {
+      await runOwnershipReconciliationPass(db, { state: createOwnershipReportState(), record: true });
+      await heartbeatService(db, { environmentRuntime: f.runtime }).sweepPendingCleanupLeases({ backoffMs: 0 });
+    };
+    await reconcile();
+    expect(f.calls).not.toContain("environmentDestroyLease");
+    if (scenario === "reopened" || scenario === "new terminal version") {
+      await db.update(issues).set({ status: "in_progress" }).where(eq(issues.id, issueId));
+      if (scenario === "new terminal version") await db.update(issues).set({ status: "done" }).where(eq(issues.id, issueId));
+    }
+    if (scenario === "waived") expect(await waivePiCustody(db, debt.epoch, "test-admin", "fixture-approval", companyId)).toBe(true);
+    else await db.update(piCustodyDebts).set({ status: "covered", dueAt: null }).where(eq(piCustodyDebts.epoch, debt.epoch));
     // The initiating caller is gone. Only durable work can re-drive the original request on the next pass.
-    for (let i = 0; i < 2; i++) await heartbeatService(db, { environmentRuntime: f.runtime }).sweepPendingCleanupLeases({ backoffMs: 0 });
-    expect(f.calls.filter(c => c === "environmentDestroyLease")).toHaveLength(scenario === "done" ? 1 : 0);
-    expect((await environmentService(db).getLeaseById(f.lease.id))?.status).toBe(scenario === "done" ? "expired" : "released");
+    await reconcile(); await reconcile();
+    const terminal = scenario === "done" || scenario === "waived";
+    expect(f.calls.filter(c => c === "environmentDestroyLease")).toHaveLength(terminal ? 1 : 0);
+    expect((await environmentService(db).getLeaseById(f.lease.id))?.status).toBe(terminal ? "expired" : "released");
   });
 
   it.each(["pi_rpc", "codex_app_server"])("never-OK: only the retained Runner reader can follow two verified warm handoffs (%s)", async driverKind => {
