@@ -362,6 +362,43 @@ describeAttentionEmbeddedPostgres("removing the last dependency of a blocked tas
     expect((await issueService(h.db).getById(issueId))?.status).toBe("backlog");
   });
 
+  it.each(["todo", "after checkout", "parked", "parked twice"])("keeps the removal guard across preparation retry: %s", async mode => {
+    const { companyId, issueId, agentId, patch, heartbeat } = await fixture();
+    await h.db.update(agents).set({ runtimeConfig: { heartbeat: { wakeOnDemand: true, maxConcurrentRuns: 1 } } })
+      .where(eq(agents.id, agentId));
+    const [busy] = await h.db.insert(heartbeatRuns).values({ companyId, agentId, status: "running", startedAt: new Date() }).returning();
+    await patch({ blockedByIssueIds: [] });
+    await heartbeat.dispatchPendingNativeStatusWakeups({ companyId });
+    const all = await h.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, companyId));
+    const source = all.find(run => run.contextSnapshot?.wakeReason === reason);
+    expect(source?.status).toBe("queued");
+    if (mode === "after checkout") await issueService(h.db).checkout(issueId, agentId, ["todo"], source!.id);
+    let targetId = source!.id;
+    for (let attempt = 1; attempt <= (mode === "parked twice" ? 2 : 1); attempt++) {
+      const now = new Date();
+      await h.db.update(heartbeatRuns).set({ status: "interrupted", startedAt: now, finishedAt: now,
+        errorCode: "server_shutdown_interrupted", resultJson: { executionRecovery: { kind: "bootstrap", providerWorkStarted: false } },
+      }).where(eq(heartbeatRuns.id, targetId));
+      const result = await heartbeat.scheduleBoundedRetry(targetId, { now, retryReason: "interrupted_preparation",
+        preserveWakeContext: mode !== "parked twice" });
+      expect(result).toMatchObject({ outcome: "scheduled" });
+      const [retry] = await h.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, targetId));
+      targetId = retry!.id;
+      expect((await heartbeat.promoteDueScheduledRetries(retry!.scheduledRetryAt!)).runIds).toContain(targetId);
+    }
+    const park = mode.startsWith("parked");
+    const worker = heartbeatService(h.db, { beforeRunAttempt: async id => {
+      if (park && id === targetId) await patch({ status: "backlog" });
+    } });
+    await h.db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, busy!.id));
+    await worker.resumeQueuedRunsForAgent(companyId, agentId);
+    await worker.drainActiveRunExecutions();
+    const [retried] = await h.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, targetId));
+    expect.soft(retried?.status).toBe(park ? "cancelled" : "succeeded");
+    expect.soft(retried?.stdoutExcerpt?.includes("dependency-ready") ?? false).toBe(!park);
+    expect((await issueService(h.db).getById(issueId))?.status).toBe(park ? "backlog" : "in_progress");
+  });
+
   it.each(["before", "after (board)", "after (assignee)"])("respects an independent action %s release", async when => {
     const { companyId, agentId, issueId, heartbeat, patch, wakes } = await fixture("native");
     const unblockDescriptor = { owner: when === "after (board)" ? "board" : { agentId }, action: "Wait for the signed release." };
