@@ -1451,6 +1451,20 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
 }
 
 /**
+ * The selection's authorizations for a kept Pi session, as the runtime execution takes them (warm recovery reuses them). One object built
+ * by one function: the heartbeat hands it over whole, so no authorization is dropped by a hand-written copy.
+ */
+export function resumeAuthorizationsFor(selection: {
+  allowPiConnectionNotice?: ReadonlyArray<{ id: string; name: string; reason: string }>;
+  allowPiInstructionChange?: boolean;
+}) {
+  return {
+    allowPiConnectionNotice: selection.allowPiConnectionNotice,
+    allowPiInstructionChange: selection.allowPiInstructionChange,
+  };
+}
+
+/**
  * The note that carries an edited instruction entry into a kept Pi conversation.
  * The conversation holds the instructions it began with, so its next turn names
  * the change and gives the whole current entry. Null when the entry cannot be read:

@@ -165,7 +165,7 @@ export interface HeartbeatRuntimeExecutionInput {
   runtime: Pick<Selected, "nativeExecution" | "nativeRunnerInstanceId" | "pluginTaskDescription" | "toolRefreshOnResume" | "getNativeFreshSessionHandoff"> & {
     /** The checkpoint selection's authorization for a session saved with this run's availability notice (warm recovery reuses it). */
     allowPiConnectionNotice?: ReadonlyArray<{ id: string; name: string; reason: string }>;
-    /** The checkpoint selection's authorization for an edited instructions entry (warm recovery reuses it). */
+    /** The checkpoint selection's authorization for an edited instructions entry (warm recovery reuses it). Handed over whole by resumeAuthorizationsFor. */
     allowPiInstructionChange?: boolean;
     nativeRuntimeResolution: Selection["nativeRuntimeResolution"];
     adapter: ServerAdapterModule;
