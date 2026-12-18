@@ -335,6 +335,20 @@ describeAttentionEmbeddedPostgres("removing the last dependency of a blocked tas
     expect(await issueService(h.db).getById(issueId)).toMatchObject({ status: "blocked", unblockDescriptor });
   });
 
+  it.each(["missing", "mismatched"])("refuses a removal whose block activity ID is %s", async kind => {
+    const { companyId, issueId, patch, heartbeat, wakes } = await fixture();
+    await patch({ blockedByIssueIds: [] });
+    const [intent] = await wakes();
+    const payload = { ...intent!.payload };
+    if (kind === "missing") delete payload.blockActivityId;
+    else payload.blockActivityId = randomUUID();
+    await h.db.update(agentWakeupRequests).set({ payload }).where(eq(agentWakeupRequests.id, intent!.id));
+    await heartbeat.dispatchPendingNativeStatusWakeups({ companyId });
+    await heartbeat.drainActiveRunExecutions();
+    expect.soft((await wakes()).map(wake => wake.status)).toEqual(["skipped"]);
+    expect((await issueService(h.db).getById(issueId))?.status).toBe("blocked");
+  });
+
   it.each(["wake_assignee", "wake_assignee_on_accept", "accepted"] as const)("respects a human confirmation: %s", async policy => {
     const { companyId, issueId, agentId, heartbeat, patch, wakes } = await fixture("native");
     const interactions = issueThreadInteractionService(h.db);
