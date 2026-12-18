@@ -271,6 +271,18 @@ export function deferredChatWakeDeclineForError(error: unknown): DeferredChatWak
 
 export async function recordDeferredChatWakeDecline(db: Db,
   scope: { companyId: string; issueId: string; requestId: string }, decline: DeferredChatWakeDecline) {
+  const result = await recordDeferredChatWakeDeclineOnce(db, scope, decline);
+  // Ours: a refusal for good of the last replacement a superseded review's settlement lifted the block for brings the named
+  // wait back (workspace-recovery-fallback.ts), after this commit and taking the task first, so no lock order is inverted.
+  if (result?.outcome === "settled") {
+    const { restoreSupersededReviewWait } = await import("./workspace-recovery-fallback.js");
+    await restoreSupersededReviewWait(db, scope);
+  }
+  return result;
+}
+
+async function recordDeferredChatWakeDeclineOnce(db: Db,
+  scope: { companyId: string; issueId: string; requestId: string }, decline: DeferredChatWakeDecline) {
   return db.transaction(async tx => {
     const [receipt] = await tx.select({ payload: agentWakeupRequests.payload, createdAt: agentWakeupRequests.createdAt })
       .from(agentWakeupRequests).where(and(
