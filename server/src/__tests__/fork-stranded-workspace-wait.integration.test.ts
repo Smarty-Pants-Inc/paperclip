@@ -29,7 +29,7 @@ describe("a stranded task waiting for a shared workspace", () => {
     const holderId = randomUUID(), retryId = randomUUID();
     const holderIssueId = scenario === "other stale" ? randomUUID() : issueId;
     const checkAt = scenario === "retry" || scenario === "spent" ? null : new Date(Date.now() + 60 * 60_000);
-    await db.insert(companies).values({ id: companyId, name: "Shared workspace", issuePrefix: `SW${companyId.slice(0, 6)}` });
+    await db.insert(companies).values({ id: companyId, name: "Shared workspace", defaultResponsibleUserId: "board", issuePrefix: `SW${companyId.slice(0, 6)}` });
     await db.insert(agents).values({ id: agentId, companyId, name: "Worker", adapterType: "paperclip_runner", status: "idle" });
     await db.insert(issues).values({ id: issueId, companyId, title: "Check progress", status: "in_progress", assigneeAgentId: agentId,
       monitorNextCheckAt: checkAt, executionPolicy: checkAt ? { mode: "normal", commentRequired: true, stages: [],
