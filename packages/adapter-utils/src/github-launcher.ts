@@ -227,8 +227,9 @@ ${options.brokerFile ? String.raw`
           }
         }
         if (explicitRepository) return explicitRepository;
-        // URLs are targets regardless of command-specific option arity.
-        for (const value of args) if (/^https?:\/\/(?:www\.)?github\.com(?::\d+)?(?:\/|$)/i.test(value)) {
+        // URLs are targets regardless of command-specific option arity. In gh search a URL is
+        // text to search for, not a target: the owner it names comes from the search below.
+        if (args[0] !== 'search') for (const value of args) if (/^https?:\/\/(?:www\.)?github\.com(?::\d+)?(?:\/|$)/i.test(value)) {
           let url;
           try { url = new URL(value); } catch { refuseTarget(); }
           const segments = url.pathname.split('/').slice(1), owner = segments[0].toLowerCase();
@@ -269,8 +270,9 @@ ${options.brokerFile ? String.raw`
           }).join(' ');
           const terms = [...query.matchAll(/(?:"(?:\\.|[^"\\])*"?|[^\s"])+/g)].map(match => match[0]);
           terms.forEach((term, position) => {
-            const qualifier = /^(org|user|repo):(.+)$/i.exec(term);
-            if (!qualifier || terms[position - 1] === 'NOT') return;
+            // Parentheses group terms ((org:a OR org:b)); they are not part of a value.
+            const qualifier = /^(org|user|repo):(.+)$/i.exec(term.replace(/^\(+/, '').replace(/\)+$/, ''));
+            if (!qualifier || /^\(*NOT$/.test(terms[position - 1] || '')) return;
             let value = qualifier[2];
             if (value.startsWith('"')) try { value = JSON.parse(value); } catch { return; }
             if (qualifier[1].toLowerCase() !== 'repo') {
@@ -290,7 +292,7 @@ ${options.brokerFile ? String.raw`
           }
           if (owners.size === 1) return repositories.size === 1 && !ownerNamed ? [...repositories][0] : [...owners][0];
           const context = contextRepository();
-          if (!context && !args.includes('--help') && !args.includes('-h')) process.stderr.write("Paperclip: this gh search names no owner or repository that can choose a GitHub account, so it runs on the default GitHub account and can miss another owner's private results. Name --owner, --repo or GH_REPO to choose.\n");
+          if (!context && !args.includes('--help') && !args.includes('-h')) process.stderr.write("Paperclip: this gh search names no owner or repository that can choose a GitHub account, so it runs on the default GitHub account and can miss another owner's private results. Name the owner with --owner or org:, or set GH_REPO, to choose.\n");
           return context;
         }
         // gh repo list <owner> lists that owner's repositories.

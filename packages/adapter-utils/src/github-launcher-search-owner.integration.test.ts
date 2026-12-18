@@ -89,6 +89,8 @@ describe("gh launcher: the owner a search or repo list names chooses the account
     [["search", "repos", "x", "--owner", "example-org,second-org"]],
     [["search", "issues", "org:example-org", "--owner", "second-org"]],
     [["search", "code", "repo:example-org/app", "repo:second-org/app"]],
+    [["search", "issues", "https://github.com/third-org/app", "--owner", "example-org", "--owner", "second-org"]],
+    [["search", "issues", "(org:example-org", "OR", "org:second-org)"]],
   ])("refuses a search across two owners before any credential is asked: %j", async args => {
     const result = await run(args);
     expect(result).toMatchObject({ code: 1, stdout: "", hints: [] });
@@ -105,8 +107,11 @@ describe("gh launcher: the owner a search or repo list names chooses the account
     ["org: inside a quoted phrase, with --owner", ["search", "issues", '"error org:second-org"', "--owner", "example-org"], "example-org"],
     ["org: whose text gh quotes as one value", ["search", "issues", "org:second-org crash"], "example-org/fetch"],
     ["NOT org:<other>", ["search", "issues", "crash", "NOT", "org:second-org"], "example-org/fetch"],
+    ["NOT (org:<other>)", ["search", "issues", "crash", "NOT", "(org:second-org)"], "example-org/fetch"],
     ["-org:<other>", ["search", "issues", "--", "crash", "-org:second-org"], "example-org/fetch"],
     ["gh repo list <a login the server cannot take>", ["repo", "list", "example_corp"], "example-org/fetch"],
+    ["a GitHub URL in the query, with --owner", ["search", "issues", "https://github.com/second-org/app/issues/1", "--owner", "example-org"], "example-org"],
+    ["a GitHub URL in the query alone", ["search", "code", "https://github.com/second-org/app"], "example-org/fetch"],
   ])("does not read %s as the owner", async (_name, args, expected) => {
     const result = await run(args, { cwd: checkout });
     expect(result).toMatchObject({ code: 0, stdout: `token-${expected}`, hints: [expected], stderr: "" });
@@ -122,6 +127,9 @@ describe("gh launcher: the owner a search or repo list names chooses the account
     const result = await run(["search", "repos", "app", "--json", "fullName"]);
     expect(result).toMatchObject({ code: 0, stdout: "token-default", hints: [undefined] });
     expect(result.stderr).toContain("names no owner or repository");
+    // gh search repos takes no --repo, so the note names only what every gh search takes.
+    expect(result.stderr).toContain("Name the owner with --owner or org:, or set GH_REPO");
+    expect(result.stderr).not.toContain("--repo");
   });
 
   it("keeps the checkout as the target of a search naming no owner, without the note", async () => {
