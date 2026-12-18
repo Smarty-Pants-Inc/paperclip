@@ -586,13 +586,14 @@ completed tasks do not certify recovery of earlier workspace files.
 
 ### Quiet task recovery and provider verification
 
-Closing a recovery action stops automatic workspace attempts, even if a worker
-already selected it. Only active or escalated actions can ask the board to
-retry after exhaustion. A resolved action can still carry a blocked files-only
-obligation or a historical source with no disposition. An explicit export
-request can also preserve files on a cancelled or resolved action while its
-receipt is queued or recovering. A past request ID alone does not start another
-save. These repairs do not transfer the closed action to the board.
+For workspace recovery, a closed hold has no outstanding file obligation or
+pending explicit save request. It stops automatic attempts and cannot reach
+the board, even if a worker already selected it. A resolved action can still
+owe a file save: a blocked no-replay repair, a historical source without a
+disposition, or a queued or recovering export request. An explicit export can
+also remain pending on a cancelled action. If recovery exhausts its attempts,
+the board gets the outstanding repair, just as for an active or escalated hold.
+A past request ID alone does not start another save.
 
 The task conversation does not ask its user to certify recovered infrastructure
 files. A source-bound recovery with a live native run or an eligible future

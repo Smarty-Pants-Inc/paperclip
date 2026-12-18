@@ -133,21 +133,32 @@ describe("workspace recovery after a hold closes", () => {
       evidence: { systemRecovery: { state: "complete", attempts: 1 } } });
   });
 
-  it("records exhaustion of a files-only obligation without a board prompt", async () => {
+  it.each(["blocked", "cancelled"] as const)("checks the %s disposition before handing off a no-replay file repair", async outcome => {
     const f = await seed();
     await adoptSystemRecovery(db, f);
     const before = await action(f.actionId);
     const running = reserveSystemRecoveryAttempt({ ...readSystemRecovery(before.evidence)!, attempts: 5, retriesUsed: 4 })!;
-    await db.update(issueRecoveryActions).set({ status: "resolved", outcome: "blocked", resolvedAt: new Date(),
+    await db.update(issueRecoveryActions).set({ status: "resolved", outcome, resolvedAt: new Date(),
       evidence: { ...before.evidence, systemRecovery: running,
         automaticRecovery: { policy: "preserve_without_replay_v1", runId: f.runId, replay: "blocked" } } })
       .where(eq(issueRecoveryActions.id, f.actionId));
     await startWriter(f);
-    await recoverRetainedWorkspace(f.input);
+    const resolved = await action(f.actionId);
     await recoverRetainedWorkspace(f.input);
     const after = await action(f.actionId);
+    if (outcome === "cancelled") {
+      expect(after).toEqual(resolved);
+      return;
+    }
     expect(readSystemRecovery(after.evidence)).toMatchObject({ state: "exhausted", attempts: 6 });
-    expect(after).toMatchObject({ status: "resolved", ownerType: "system", nextAction: before.nextAction });
-    expect(readWorkspaceRecovery(after.evidence)?.message).toBeUndefined();
+    expect(after).toMatchObject({ status: "resolved", outcome, ownerType: "board" });
+    expect(after.nextAction).toContain("Retry");
+    expect(readWorkspaceRecovery(after.evidence)?.message).toBe(after.nextAction);
+    // A previous release could have left the same spent repair system-owned.
+    await db.update(issueRecoveryActions).set({ ownerType: "system", nextAction: before.nextAction })
+      .where(eq(issueRecoveryActions.id, f.actionId));
+    await recoverRetainedWorkspace(f.input);
+    expect(await action(f.actionId)).toMatchObject({ ownerType: "board", nextAction: after.nextAction,
+      evidence: { systemRecovery: after.evidence.systemRecovery } });
   });
 });
