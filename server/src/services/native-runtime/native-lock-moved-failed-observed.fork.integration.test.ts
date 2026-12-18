@@ -10,7 +10,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import { activityLog, agents, applyPendingMigrations, closeRegisteredClients, companies, createDb, environmentLeases, environments,
   executionWorkspaces, executionWorkspaceSnapshots, heartbeatRunEvents, heartbeatRuns, issueRecoveryActions, issues,
   nativeRunFinalizations, nativeRunnerCheckpoints, workspaceOperations, controllerInstances } from "@paperclipai/db";
@@ -130,7 +130,7 @@ suite("a failed native run whose finalization is still observed while the task's
    * during setup (its predecessor's session could not be retired), leaving its finalization `observed`. The
    * task's execution lock names another run, or no run. */
   async function failedObservedRun(options: {
-    owner?: Owner; lockHeldBy?: "other_run" | "none"; status?: "failed" | "running"; providerEvent?: boolean;
+    owner?: Owner | "dead_no_expiry"; lockHeldBy?: "other_run" | "none"; status?: "failed" | "running"; providerEvent?: boolean;
     checkpointProvider?: boolean; sessionIdAfter?: string; startedProcess?: boolean; result?: boolean;
     /** A save of the workspace was recorded for this run: its files may have changed. */
     snapshotOperation?: boolean;
@@ -142,6 +142,10 @@ suite("a failed native run whose finalization is still observed while the task's
     providerWorkStarted?: boolean; activeTurn?: boolean;
     /** How long ago the run failed (the workspace-busy cutoff is an hour). */
     endedAgoMs?: number;
+    /** Other facts the run's own record holds: a person's Stop, a startup cancellation. */
+    resultExtra?: Record<string, unknown>;
+    /** The workspace preservation cannot bind the run's lease to the prepared directory. */
+    leaseCwdMismatch?: boolean;
     /** What the run's own record says it failed on. The live row failed on its predecessor's unproven retirement. */
     cause?: "native_predecessor_retirement_unproven" | "adapter_failed";
   } = {}) {
@@ -169,6 +173,8 @@ suite("a failed native run whose finalization is still observed while the task's
     const prepared = await prepareRemoteWorkspace({ db, storage, workspace: claimed, runId,
       lease: followUpLease as EnvironmentLease, target: { ...box, leaseId } });
     expect(prepared.remoteRoot).toBe(first.remoteRoot);
+    if (options.leaseCwdMismatch) await db.update(environmentLeases).set({ metadata: sql`coalesce(${environmentLeases.metadata}, '{}'::jsonb) || '{"remoteCwd":"/another/directory"}'::jsonb` })
+      .where(eq(environmentLeases.id, leaseId));
     for (const eventType of options.events ?? []) await appendHeartbeatRunEvent(db, { companyId: ids.company, runId, agentId: ids.agent,
       eventType, stream: "system" });
     if (options.providerEvent) await appendHeartbeatRunEvent(db, { companyId: ids.company, runId, agentId: ids.agent,
@@ -192,7 +198,7 @@ suite("a failed native run whose finalization is still observed while the task's
     const ownerColumns = owner === "none" ? {} : {
       leaseOwner: `${randomUUID()}:${randomUUID()}`, controllerBootId: otherSpace ? bootId : randomUUID(),
       controllerHostHash: otherSpace ? "another-container-space" : hostHash, controllerGeneration: 1,
-      leaseExpiresAt: new Date(Date.now() + (owner.endsWith("_unexpired") ? 10 * 60_000 : -5 * 60_000)),
+      leaseExpiresAt: owner === "dead_no_expiry" ? null : new Date(Date.now() + (owner.endsWith("_unexpired") ? 10 * 60_000 : -5 * 60_000)),
       controllerPid: otherSpace ? 7 : owner.startsWith("live") ? process.pid : 2_000_000_004,
       controllerProcessStartedAt: owner.startsWith("live") ? ownerStart : new Date("2026-09-04T10:00:00.000Z"),
     };
@@ -202,7 +208,8 @@ suite("a failed native run whose finalization is still observed while the task's
       ...(options.startedProcess ? { processPid: 4242, processStartedAt: new Date() } : {}),
       // The live row shape: the setup failure's cause is kept in the result.
       resultJson: { failureCause: options.cause ?? "adapter_failed", stopReason: "adapter_failed",
-        ...(options.providerWorkStarted ? { executionRecovery: { kind: "bootstrap", providerWorkStarted: true } } : {}) },
+        ...(options.providerWorkStarted ? { executionRecovery: { kind: "bootstrap", providerWorkStarted: true } } : {}),
+        ...(options.resultExtra ?? {}) },
       runnerProfileJson: profile,
     }).where(eq(heartbeatRuns.id, runId)).returning();
     await db.insert(nativeRunFinalizations).values({ companyId: ids.company, runId, issueId: ids.issue, phase: "observed",
@@ -353,6 +360,11 @@ suite("a failed native run whose finalization is still observed while the task's
     ["the lease holds although its controller is gone", { owner: "dead_unexpired" }],
     ["its boot in another process space still renews and its lease lapsed", { owner: "live_boot_expired" }],
     ["the run is still running", { status: "running" }],
+    ["a person pressed Stop", { resultExtra: { personStop: { pressedAt: "2026-12-18T08:00:00.000Z", userId: "u" } } }],
+    ["a person's Stop is held", { resultExtra: { personStopHeld: { pressedAt: "2026-12-18T08:00:00.000Z", userId: "u" } } }],
+    ["a startup cancellation was requested", { resultExtra: { startupCancellation: { requestedAt: "2026-12-18T08:00:00.000Z" } } }],
+    ["its owner holds a lease with no expiry", { owner: "dead_no_expiry" }],
+    ["the preservation cannot bind the lease to the prepared directory and records nothing", { leaseCwdMismatch: true }],
   ] as const)("stays blocked, with no write, when %s", async (_label, options) => {
     const f = await failedObservedRun(options as Parameters<typeof failedObservedRun>[0]);
     const before = { finalization: await finalization(f.runId), run: await run(f.runId), writer: await writer(f.workspaceId) };
