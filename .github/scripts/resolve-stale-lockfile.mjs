@@ -4,6 +4,12 @@ import { fileURLToPath } from 'node:url';
 
 export const STALE_LOCKFILE_ERROR_PATTERN = /\b(ERR_PNPM_OUTDATED_LOCKFILE|ERR_PNPM_LOCKFILE_CONFIG_MISMATCH)\b/;
 
+// pnpm's own output can carry registry URLs and other diagnostics, so an error names only its ERR_PNPM codes.
+function pnpmErrorCodes(output) {
+  const codes = [...new Set(output.match(/\bERR_PNPM_[A-Z0-9_]+\b/g) ?? [])];
+  return codes.length > 0 ? codes.join(', ') : 'no ERR_PNPM code';
+}
+
 function defaultRun(command, args, options = {}) {
   return spawnSync(command, args, {
     encoding: 'utf8',
@@ -65,7 +71,7 @@ export function resolveStaleLockfile({
   const match = STALE_LOCKFILE_ERROR_PATTERN.exec(checkOutput);
   if (!match) {
     throw new Error(
-      `Offline frozen-lockfile check failed with non-stale error (exit ${check.status}):\n${checkOutput.trim()}`,
+      `Offline frozen-lockfile check failed with non-stale error (exit ${check.status}): ${pnpmErrorCodes(checkOutput)}`,
     );
   }
 
@@ -78,7 +84,7 @@ export function resolveStaleLockfile({
   if (resolve.error) throw resolve.error;
   if (resolve.status !== 0) {
     const resolveOutput = `${resolve.stdout ?? ''}\n${resolve.stderr ?? ''}`;
-    throw new Error(`Lockfile resolution failed (exit ${resolve.status}):\n${resolveOutput.trim()}`);
+    throw new Error(`Lockfile resolution failed (exit ${resolve.status}): ${pnpmErrorCodes(resolveOutput)}`);
   }
 
   const status = run('git', ['status', '--porcelain', '-z'], { cwd });
