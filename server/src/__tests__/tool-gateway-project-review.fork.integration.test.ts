@@ -1,6 +1,8 @@
 import { randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
-import { expect, it } from "vitest";
+import { expect, it, onTestFinished, vi } from "vitest";
+import { browserUseService } from "../services/browser-use.js";
+import { buildPaperclipRuntimeMcpServers } from "../services/heartbeat/run-preparation.js";
 import { heartbeatRuns, issues, principalPermissionGrants, projects, toolActionRequests, toolCatalogEntries, toolInvocations, toolPolicies, toolProfileBindings,
   toolProfileEntries, toolProfiles, toolRateLimitCounters } from "@paperclipai/db";
 import { browserUseRuns, browserUseSessions, connectionGrants, toolApplications, toolConnections } from "@paperclipai/db";
@@ -40,8 +42,12 @@ describeEmbeddedPostgres("connector access after a project move", () => {
     expect(await ready(placed!)).toBe(false);
   });
 
-  it.each(["browser_start", "browser_continue"].flatMap(name => [false, true].map(limited => ({ name, limited }))))(
-    "keeps $name authorized after placement and attributes the hold to the live project (one slot: $limited)", async ({ name, limited }) => {
+  it.each([
+    ...["browser_start", "browser_continue"].flatMap(name => ["lost response", "one slot"].map(mode => ({ name, mode }))),
+    { name: "browser_start", mode: "gallery revocation" }, { name: "browser_start", mode: "adoption" },
+  ])("rechecks $name after dispatch: $mode", async ({ name, mode }) => {
+    const limited = mode === "one slot";
+    const assigned = mode === "gallery revocation";
     const db = h.db;
     const { company, agent, issue, run } = await createRunFixture(db);
     const binding = { companyId: company.id, agentId: agent.id, issueId: issue.id, runId: run.id };
@@ -60,16 +66,25 @@ describeEmbeddedPostgres("connector access after a project move", () => {
       credentialSecretRefs: [{ configPath: "credentials.apiKey", secretId: synthetic.id, versionSelector: "latest" }] }).returning();
     const [entry] = await db.insert(toolCatalogEntries).values({ companyId, applicationId, connectionId, name, toolName: name,
       versionHash: randomUUID(), schemaHash: randomUUID(), status: "active", riskLevel: "write" }).returning();
-    await toolAccessService(db).finishGalleryAppConnection(companyId, connectionId, {
-      enabledCatalogEntryIds: [entry!.id], askFirstCatalogEntryIds: [], access: { agentIds: [agent.id] },
+    const [status] = await db.insert(toolCatalogEntries).values({ companyId, applicationId, connectionId,
+      name: "browser_status", toolName: "browser_status", versionHash: randomUUID(), schemaHash: randomUUID(), status: "active", riskLevel: "read" }).returning();
+    const configure = (enabled: boolean) => toolAccessService(db).finishGalleryAppConnection(companyId, connectionId, {
+      enabledCatalogEntryIds: enabled ? [entry!.id, status!.id] : [status!.id],
+      askFirstCatalogEntryIds: mode === "adoption" ? [entry!.id] : [], access: { agentIds: [agent.id] },
     });
+    await configure(true);
     // The provider boundary is local. Exercise receipt checks after both a lost response and a confirmed start.
     const gateway = createTestToolGatewayService(db, { remoteHttpRequest: async () => {
-      if (!limited) throw new Error("No external dispatch");
+      if (mode === "lost response") throw new Error("No external dispatch");
       return Response.json({ id: randomUUID(), sessionId: randomUUID(), status: "running", model: "fixture" });
     } });
-    const session = await gateway.createSession(binding);
-    const tool = (await gateway.listToolsForSession(session.token)).find(t => t.upstreamToolName === name);
+    vi.stubEnv("PAPERCLIP_API_URL", "https://paperclip.example.test");
+    onTestFinished(() => { vi.unstubAllEnvs(); });
+    const [server] = assigned ? await buildPaperclipRuntimeMcpServers({ db, agent, runId: run.id }) : [];
+    if (assigned) expect(Boolean(server?.token)).toBe(true);
+    const auth = server ? { sessionToken: server.token, gatewayPublicId: server.url.split("/").at(-1)! }
+      : { sessionToken: (await gateway.createSession(binding)).token };
+    const tool = (await gateway.listToolsForSession((await gateway.createSession(binding)).token)).find(t => t.upstreamToolName === name);
     expect(tool).toBeDefined();
     const [prior] = name === "browser_continue" ? await db.insert(browserUseSessions).values({ ...binding, connectionId,
       grantId: grant!.id, providerSessionId: randomUUID(), status: "idle" }).returning() : [];
@@ -78,17 +93,41 @@ describeEmbeddedPostgres("connector access after a project move", () => {
       await db.insert(toolPolicies).values({ companyId, name: "One browser", policyType: "rate_limit",
         selectors: { connectionId, projectId: b!.id }, config: { limit: 1, windowSeconds: 3600 } });
     }
-    await db.update(issues).set({ projectId: b!.id }).where(eq(issues.id, issue.id));
-    const call = (task: string) => gateway.executeTool({ sessionToken: session.token, tool: tool!.name,
+    if (!assigned) await db.update(issues).set({ projectId: b!.id }).where(eq(issues.id, issue.id));
+    const call = (task: string) => gateway.executeTool({ ...auth, tool: tool!.name,
       parameters: { task, ...(prior ? { sessionId: prior.id } : {}) } });
     const attempt = call("Check the fixture");
-    if (limited) await expect(attempt).resolves.toMatchObject({ status: "completed" });
-    else await expect.soft(attempt).rejects.toThrow(/could not be confirmed/);
+    if (mode === "adoption") {
+      await expect(attempt).rejects.toMatchObject({ reasonCode: "approval_required" });
+      const [request] = await db.select().from(toolActionRequests).where(eq(toolActionRequests.companyId, companyId));
+      await expect(gateway.approveActionRequest({ companyId, actionRequestId: request!.id, actor: { userId: "board-user" } }))
+        .resolves.toMatchObject({ status: "executed" });
+    } else if (mode === "lost response") await expect.soft(attempt).rejects.toThrow(/could not be confirmed/);
+    else await expect(attempt).resolves.toMatchObject({ status: "completed" });
     const [work] = await db.select().from(browserUseRuns).where(eq(browserUseRuns.companyId, companyId));
-    expect.soft(work?.result).toMatchObject({ paperclipBudgetHold: { projectId: b!.id, dispatchCommittedAt: expect.any(String) } });
+    expect.soft(work?.result).toMatchObject({ paperclipBudgetHold: { projectId: assigned ? null : b!.id, dispatchCommittedAt: expect.any(String) } });
     const [invocation] = await db.select().from(toolInvocations).where(eq(toolInvocations.companyId, companyId));
     const scope = { ...binding, connectionId, grantId: grant!.id, invocationId: invocation!.id };
     expect.soft(await gateway.browserUseSessionAuthorized(scope)).toBe(true);
+    if (assigned) {
+      expect(invocation!.gatewayId).not.toBeNull();
+      await configure(false); // The assigned profile still lists start. Only status is permitted now.
+      expect(await gateway.browserUseSessionAuthorized(scope)).toBe(false);
+      return;
+    }
+    if (mode === "adoption") {
+      expect(work!.detachedUntil).not.toBeNull();
+      await db.update(heartbeatRuns).set({ status: "succeeded" }).where(eq(heartbeatRuns.id, run.id));
+      const [next] = await db.insert(heartbeatRuns).values({ companyId, agentId: agent.id, issueId: issue.id, status: "running",
+        contextSnapshot: { issueId: issue.id, admittedProjectId: b!.id } }).returning();
+      await browserUseService(db, async () => { throw new Error("Status must be local"); }).execute({ ...binding, runId: next!.id },
+        grant!, randomUUID(), "browser_status", { sessionId: work!.sessionId });
+      const [owner] = await db.select().from(browserUseRuns).where(eq(browserUseRuns.id, work!.id));
+      expect(owner).toMatchObject({ heartbeatRunId: next!.id, detachedUntil: null });
+      // Reconcile already read the old heartbeat when browser_status adopted the work.
+      expect.soft(await gateway.browserUseSessionAuthorized(scope)).toBe(true);
+      expect(await gateway.browserUseSessionAuthorized({ ...scope, runId: next!.id })).toBe(true);
+    }
     if (limited) {
       expect(await gateway.browserUseSessionAuthorized({ ...scope, grantId: randomUUID() })).toBe(false);
       await expect(call("Another request")).rejects.toMatchObject({ reasonCode: "rate_limited" });
