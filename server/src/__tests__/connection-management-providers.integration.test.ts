@@ -83,6 +83,14 @@ describe("connection management Slack, GitHub, email, activity, and local-login 
           }
         }
         expect((await f.request("GET", `/chat-endpoints/${result.body.id}/github/configuration`)).body).toMatchObject({ revision: 1, configuration: updated.body.configuration });
+        // A policy saved before the return setting was retired still carries it; saving that policy again must work, and the key is not kept.
+        const retired = structuredClone(updated.body.configuration);
+        retired.defaults.returnFailuresToRegisteredTask = false;
+        const resaved = await f.request("PUT", `/chat-endpoints/${result.body.id}/github/configuration`, { expectedRevision: 1, configuration: retired });
+        expect(resaved, JSON.stringify(resaved)).toMatchObject({ status: 200, body: { revision: 2 } });
+        expect(resaved.body.configuration.defaults).not.toHaveProperty("returnFailuresToRegisteredTask");
+        const stored = await f.request("GET", `/chat-endpoints/${result.body.id}/github/configuration`);
+        expect(stored.body.configuration.defaults).not.toHaveProperty("returnFailuresToRegisteredTask");
         const handoff = await f.request("POST", `/chat-endpoints/${result.body.id}/github/identity/start`, {});
         expect(handoff).toMatchObject({ status: 200, body: { requiredUserAction: { userId: f.userId, resource: { id: result.body.id } } } });
       }
