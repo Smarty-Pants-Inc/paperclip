@@ -1,5 +1,7 @@
-import { sql } from "drizzle-orm";
-import { heartbeatRuns, type issues } from "@paperclipai/db";
+import { and, eq, sql } from "drizzle-orm";
+import { heartbeatRuns, issues, type Db } from "@paperclipai/db";
+
+export const STALL_RESUME_SUPERSEDED = "stall_resume_superseded";
 
 type Run = Pick<typeof heartbeatRuns.$inferSelect, "id" | "contextSnapshot">;
 type Task = Pick<typeof issues.$inferSelect, "id" | "status" | "statusVersion">;
@@ -16,6 +18,17 @@ export function stallResumeClaimFields(issue: Task, run: Run) {
   if (!run.contextSnapshot?.blockerStall || claimFor(run, issue)) return {};
   const receipt: StallClaim = { runId: run.id, issueId: issue.id, status: issue.status, statusVersion: issue.statusVersion };
   return { contextSnapshot: sql`${heartbeatRuns.contextSnapshot} || ${JSON.stringify({ nativeStallResume: receipt })}::jsonb` };
+}
+
+/** Checkout may conflict because the child finished but its parent is still blocked.
+ * Only the very same block the resume claimed permits work without checkout. */
+export async function stallResumeKeepsBlock(db: Db, run: Run & { companyId: string; agentId: string }, issueId: string) {
+  const [issue] = await db.select({ id: issues.id, status: issues.status, statusVersion: issues.statusVersion,
+    checkoutRunId: issues.checkoutRunId, unblockDescriptor: issues.unblockDescriptor }).from(issues)
+    .where(and(eq(issues.companyId, run.companyId), eq(issues.id, issueId), eq(issues.assigneeAgentId, run.agentId),
+      eq(issues.executionRunId, run.id)));
+  return issue?.status === "blocked" && claimFor(run, issue)?.status === "blocked" &&
+    (!issue.checkoutRunId || issue.checkoutRunId === run.id) && !stallResumeSuperseded(run, issue);
 }
 
 /** A new unblock action bumps statusVersion even if status stays blocked. Parking

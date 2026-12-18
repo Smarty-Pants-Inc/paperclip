@@ -171,11 +171,11 @@ describe("a stall wake's run that waits for a warm owner", () => {
         return;
       }
       // A superseded attempt stops before even acquiring the sandbox, not at the provider boundary.
-      expect(run.status).toBe("cancelled");
+      expect(run).toMatchObject({ status: "cancelled", errorCode: "stall_resume_superseded" });
       expect(run.resultJson?.failureCause).toBeUndefined();
       expect(run.usageJson?.budgetDispatch).toBeUndefined();
       expect(parent.executionRunId).toBeNull();
-      expect((await coordinator(runId)).leaseOwner).toBeNull();
+      expect(await coordinator(runId)).toMatchObject({ phase: "terminal_failure", leaseOwner: null, nextAttemptAt: null });
       expect(await db.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions)
         .where(eq(issueRecoveryActions.sourceIssueId, issueId))).toEqual([]);
     }

@@ -2,6 +2,7 @@ import { currentProcessSpaceHash } from "../controller-process-identity.js";
 import type { ExecutionReconciliation } from "@paperclipai/shared";
 import { nativeControllerAuthorityDigest, readNativeRemoteExecutionOwnership, isNativeRunnerOwnershipHeld } from "./native-runner-ownership.js";
 import { preserveNativeFailedWorkspace } from "./native-failed-workspace-recovery.js";
+import { STALL_RESUME_SUPERSEDED } from "./native-stall-resume.js";
 import { settleNativeTerminalWake } from "./native-run-projection.js";
 import { wakeWorkspaceWaitersAfterCommit } from "../workspace-busy-wake-after-run-end.js";
 import { notifyNativeStatusReassessment } from "../native-status-reassessment-notifications.js";
@@ -217,7 +218,8 @@ async function settleFailedRunOwner(db: Db, release: Release, now: Date): Promis
     const [run] = await tx.select().from(heartbeatRuns).where(and(
       eq(heartbeatRuns.companyId, binding.companyId), eq(heartbeatRuns.id, release.runId))).for("update");
     if (!coordinator || !run || run.runtimeMode !== "native"
-      || !(RELEASABLE_RUN_STATUSES.includes(run.status) || (release.kind === "operator_containment" && run.status === "running"))
+      || !(RELEASABLE_RUN_STATUSES.includes(run.status) || (release.kind === "operator_containment" && run.status === "running")
+        || (release.kind === "unstarted_resume" && run.status === "cancelled" && run.errorCode === STALL_RESUME_SUPERSEDED))
       || !(coordinator.phase === "observed" || (release.kind === "operator_containment" && coordinator.phase === "retryable_failure"))
       || coordinator.resultId !== null
       || coordinator.leaseOwner !== release.leaseOwner || coordinator.attempt !== release.attempt) return false;

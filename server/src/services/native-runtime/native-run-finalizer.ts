@@ -53,7 +53,7 @@ import { conversationNativeDecision, isConversation, settleConversationTurnForRu
 import { issueTreeControlService } from "../issue-tree-control.js";
 import { COMPLETION_REVIEW_STAGE_REASON, completionReviewStageEntry } from "../issue-execution-policy.js";
 import { randomUUID } from "node:crypto";
-import { stallResumeSuperseded } from "./native-stall-resume.js";
+import { stallResumeSuperseded, STALL_RESUME_SUPERSEDED } from "./native-stall-resume.js";
 import { preserveNativeWorkspaceExportLease } from "./native-workspace-export-resume.js";
 import { and, desc, eq, gt, inArray, isNotNull, isNull, or, sql } from "drizzle-orm";
 import { laterConversationTurn, laterTurns } from "./native-response-presentation-query.js";
@@ -2141,7 +2141,7 @@ export async function finalizeNativeRun(input: {
     if (stallResumeSuperseded(run, authoritativeIssue) &&
         !proposedDecision.effects.some(effect => effect.kind === "record_finalization_error")) {
       proposedDecision = { policyVersion: NATIVE_STATUS_ARBITER_POLICY_VERSION, statusAction: "preserve",
-        toStatus: authoritativeStatus(authoritativeIssue.status), reasonCode: "stall_resume_superseded",
+        toStatus: authoritativeStatus(authoritativeIssue.status), reasonCode: STALL_RESUME_SUPERSEDED,
         unblockDescriptor: null, effects: [{ kind: "release_checkout" }] };
     }
     proposedDecision = gateDoneOnConfiguredReview(proposedDecision, reviewStage, run.agentId);
