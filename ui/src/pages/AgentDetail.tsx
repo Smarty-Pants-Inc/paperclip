@@ -4,6 +4,7 @@ import { describeError } from "../api/errors";
 import { useSelectedHeartbeatRun } from "../hooks/useSelectedHeartbeatRun";
 import { grokBotApi } from "@/api/grokBot";
 import { GrokBotWorkSummary } from "@/components/GrokBotWorkSummary";
+import { AssignPrimaryAgentControl } from "@/components/primary-agent/AssignPrimaryAgentControl";
 import { PrimaryAgentCrownButton } from "@/components/primary-agent/PrimaryAgentPresentation";
 import { AGENT_NAME_FIXED_REASON, useAgentNameFixed } from "@/components/SidebarPrimaryAgents";
 import { AiConnectionPoolRunDetails } from "@/components/ai-connections/AiConnectionPoolRunDetails";
@@ -1001,6 +1002,7 @@ export function AgentDetail() {
               />
             )}
             <PrimaryAgentCrownButton agent={agent} />
+            <AssignPrimaryAgentControl agent={agent} />
             <AgentPausePill state={showPausePill ? pauseState : undefined} />
           </div>
           <div className="mt-1 flex min-w-0 items-center gap-2 text-sm leading-5 text-muted-foreground">
