@@ -83,7 +83,7 @@ const INSPECT = String.raw`
 const fs = require('node:fs/promises'), path = require('node:path');
 const exec = require('node:util').promisify(require('node:child_process').execFile);
 (async () => {
-  const [root, spec] = process.argv.slice(1);
+  const [root, spec, phase] = process.argv.slice(1);
   const expected = JSON.parse(spec), heads = [];
   if (!path.isAbsolute(root) || await fs.realpath(root) !== root) throw Error();
   for (const entry of expected) {
@@ -96,24 +96,37 @@ const exec = require('node:util').promisify(require('node:child_process').execFi
     const commit = await git('rev-parse', '--verify', 'HEAD^{commit}');
     if (await git('remote', 'get-url', 'origin') !== entry.repoUrl ||
         !(await git('for-each-ref', '--count=1', '--contains=HEAD', '--format=%(refname)', 'refs/remotes/origin/')) ||
-        await git('status', '--porcelain=v1', '--untracked-files=normal')) throw Error();
+        (phase === 'checkout' && await git('status', '--porcelain=v1', '--untracked-files=normal'))) throw Error();
     const branch = await git('symbolic-ref', '--short', '-q', 'HEAD').catch(e => { if (e.code === 1) return null; throw e; });
     heads.push({ commit, branch });
   }
   process.stdout.write(JSON.stringify(heads));
 })().catch(() => { process.exitCode = 1; });`;
 
-export async function inspectInitialRepositories(target: RemoteWorkspaceTarget, root: string, source: RemoteWorkspaceSource,
-  primaryId: string | null) {
+async function inspectRepositories(target: RemoteWorkspaceTarget, root: string, source: RemoteWorkspaceSource,
+  primaryId: string | null, phase: "checkout" | "provisioned") {
   const expected = repositories(source, primaryId);
   if (!expected.length || expected.some(repo => !networkOrigin(repo.repoUrl))) return null;
   try {
-    const result = await target.runner!.execute({ command: "node", args: ["-e", INSPECT, root, JSON.stringify(expected)],
+    const result = await target.runner!.execute({ command: "node", args: ["-e", INSPECT, root, JSON.stringify(expected), phase],
       cwd: target.remoteCwd, env: { NODE_OPTIONS: "", NODE_PATH: "" }, timeoutMs: 60_000, bypassSession: true });
     if (result.timedOut || result.exitCode !== 0) return null;
     const heads = z.array(z.object({ commit: head, branch: z.string().nullable() })).length(expected.length).parse(JSON.parse(result.stdout));
-    return expected.map((repo, i) => ({ ...repo, ...heads[i]!, clean: true as const }));
-  } catch { return null; } // No positive proof: take the original synchronous save.
+    return expected.map((repo, i) => ({ ...repo, ...heads[i]! }));
+  } catch { return null; }
+}
+
+export async function inspectInitialRepositories(target: RemoteWorkspaceTarget, root: string, source: RemoteWorkspaceSource,
+  primaryId: string | null) {
+  const checked = await inspectRepositories(target, root, source, primaryId, "checkout");
+  return checked?.map(repo => ({ ...repo, clean: true as const })) ?? null;
+}
+
+// Provisioning can generate files, but it must not select a different checkout. Verify every
+// HEAD, branch and origin again after the last command, not only when the clone was clean.
+export async function matchesProvisionedCheckout(recipe: InitialRecipe, target: RemoteWorkspaceTarget, root: string,
+  source: RemoteWorkspaceSource, primaryId: string | null) {
+  return matchesInitialCheckout(recipe, await inspectRepositories(target, root, source, primaryId, "provisioned"));
 }
 
 export function newInitialRecipe(workspace: Workspace, issueId: string, authority: RemoteWorkspaceAuthority,
@@ -125,7 +138,7 @@ export function newInitialRecipe(workspace: Workspace, issueId: string, authorit
 }
 
 /** The prepared transaction opens the receipt. Only confirmed provisioning under the same writer can seal it. */
-export async function sealInitialRecipe(db: Db, expected: InitialRecipe) {
+export async function sealInitialRecipe(db: Db, expected: InitialRecipe, checkoutUnchanged: boolean) {
   return db.transaction(async tx => {
     const [workspace] = await tx.select().from(executionWorkspaces).where(and(eq(executionWorkspaces.companyId, expected.companyId),
       eq(executionWorkspaces.id, expected.workspaceId))).for("update");
@@ -147,6 +160,15 @@ export async function sealInitialRecipe(db: Db, expected: InitialRecipe) {
         }
         item.exitCode = 0;
       }
+    }
+    if (!checkoutUnchanged) {
+      // The pending receipt described the pre-provision clone, not the files the turn will see.
+      // Retire it without sealing and take the original blocking snapshot before admission.
+      const { [INITIAL_RECIPE]: _pending, ...metadata } = workspace.metadata!;
+      const [saved] = await tx.update(executionWorkspaces).set({ metadata: { ...metadata,
+        remoteWorkspaceInitialFallback: { epoch: current.epoch, runId: current.runId, reason: "provision_checkout_unverified" } },
+        updatedAt: new Date() }).where(and(eq(executionWorkspaces.companyId, current.companyId), eq(executionWorkspaces.id, workspace.id))).returning();
+      return saved!;
     }
     // Only the first reservation can get here. This transaction completes the reservation,
     // not the snapshot. Inventory is optional: treat it as abandoned until its reply commits.
@@ -187,7 +209,8 @@ export function pinnedInitialSource(recipe: InitialRecipe, source: RemoteWorkspa
     : { ...source, repositories: nested };
 }
 
-export function matchesInitialCheckout(recipe: InitialRecipe, checked: InitialRecipe["repositories"] | null) {
+export function matchesInitialCheckout(recipe: InitialRecipe, checked: Awaited<ReturnType<typeof inspectRepositories>>) {
   return checked !== null && checked.length === recipe.repositories.length && checked.every(repo => recipe.repositories.some(pin =>
-    pin.repositoryId === repo.repositoryId && pin.path === repo.path && pin.repoUrl === recipeOrigin(repo.repoUrl) && pin.commit === repo.commit));
+    pin.repositoryId === repo.repositoryId && pin.path === repo.path && pin.repoUrl === recipeOrigin(repo.repoUrl)
+      && pin.commit === repo.commit && pin.branch === repo.branch));
 }

@@ -2,7 +2,7 @@ import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notificatio
 import { currentControllerProcessStamp, type ControllerProcess } from "./controller-process-identity.js";
 import { workspaceAllocationFiles } from "./remote-workspace-allocation.js";
 import { firstPublication, joinInitialSave, reportInitialSaveFailure, startInitialSave } from "./remote-workspace-initial-save.js";
-import { INITIAL_RECIPE, INITIAL_SOURCE_UNAVAILABLE, INITIAL_RESERVATION, initialRecipe, inspectInitialRepositories, matchesInitialCheckout, newInitialRecipe,
+import { INITIAL_RECIPE, INITIAL_SOURCE_UNAVAILABLE, INITIAL_RESERVATION, initialRecipe, inspectInitialRepositories, matchesInitialCheckout, matchesProvisionedCheckout, newInitialRecipe,
   pinnedInitialSource, recipeOwnsSource, sealInitialRecipe } from "./remote-workspace-initial-recipe.js";
 import { readNativeWorkspaceMigration } from "./native-runtime/native-workspace-migration.js";
 import { createHash, randomUUID } from "node:crypto";
@@ -585,6 +585,7 @@ export async function prepareRemoteWorkspace(input: {
         // descriptors still follow normal acquisition and origin verification.
         await prepareRemoteRepository({ target, remoteCwd: remoteWorkspaceRepositoryPath(remoteRoot, repository),
           repoUrl: repository.repoUrl, ref: repository.ref, pinnedCommit: repository.pinnedCommit,
+          restoreBranch: recovering?.repositories.find(pin => pin.repositoryId === repository.id && pin.path === repository.relativePath)?.branch,
           savedArchive: isSavedWorkspaceRepository(input.workspace, initial, repository),
           resolveGitAuth }).catch(error => {
             if (recovering) throw new Error(INITIAL_SOURCE_UNAVAILABLE, { cause: error });
@@ -720,11 +721,18 @@ export async function prepareRemoteWorkspace(input: {
       commands }));
     if (!initial.snapshotId) {
       const pending = initialRecipe(prepared.workspace);
+      const reprovisioned = commands.some(command => command?.trim());
+      if (recovering && reprovisioned && !await matchesProvisionedCheckout(recovering, target, remoteRoot, source,
+        input.workspace.projectWorkspaceId)) throw new Error(INITIAL_SOURCE_UNAVAILABLE);
       if (pending && !pending.sealedAt && recipeOwnsSource(pending, readRemoteWorkspaceAuthority(prepared.workspace.metadata)!)) {
+        const unchanged = !reprovisioned || await matchesProvisionedCheckout(pending, target, remoteRoot, source, input.workspace.projectWorkspaceId);
         await input.assertOwned?.();
-        prepared.workspace = await sealInitialRecipe(input.db, pending);
-        startInitialSave(input.db, initialRecipe(prepared.workspace)!, target, prepared.lease);
-        return prepared;
+        prepared.workspace = await sealInitialRecipe(input.db, pending, unchanged);
+        const sealed = initialRecipe(prepared.workspace);
+        if (sealed) {
+          startInitialSave(input.db, sealed, target, prepared.lease);
+          return prepared;
+        }
       } else if (pending?.sealedAt && recipeOwnsSource(pending, readRemoteWorkspaceAuthority(prepared.workspace.metadata)!)) {
         // The candidate is durable. A retry must not publish a dirty root as a pristine save.
         return prepared;
@@ -883,7 +891,17 @@ export async function saveRemoteWorkspace(input: {
   const target = requireRemoteWorkspaceTarget(input.target), boundary = input.boundary ?? "final";
   const expected = readRemoteWorkspaceAuthority(input.workspace.metadata);
   if (!expected?.location || expected.location.providerLeaseId !== input.lease.providerLeaseId || expected.location.leaseId !== input.lease.id) throw new Error("remote_workspace_save_binding_mismatch");
-  if (!expected.snapshotId) await joinInitialSave(input, expected);
+  if (!expected.snapshotId) {
+    await joinInitialSave(input, expected);
+    // A failed replacement may reach recovery or finalization under a different boundary.
+    // Never let those callers publish the branch tip that preparation already refused.
+    const recipe = initialRecipe(input.workspace);
+    if (recipe?.sealedAt && recipe.epoch !== expected.epoch) {
+      await input.assertOwned();
+      if (!await matchesProvisionedCheckout(recipe, target, expected.location.remoteCwd, expected.source,
+        input.workspace.projectWorkspaceId)) throw new Error(INITIAL_SOURCE_UNAVAILABLE);
+    }
+  }
   await input.assertOwned();
   const invocationId = randomUUID();
   const owner = { [invocationId]: currentControllerProcessStamp() };

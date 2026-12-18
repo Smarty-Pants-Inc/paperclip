@@ -711,7 +711,7 @@ export function remoteWorkspaceRepositoryPath(remoteRoot: string, repository: {
 
 export async function prepareRemoteRepository(input: {
   target: RemoteWorkspaceTarget; remoteCwd: string; repoUrl: string; ref: string | null;
-  pinnedCommit?: string; verifyOnly?: boolean; savedArchive?: boolean; resolveGitAuth: GitRemoteAuthProvider;
+  pinnedCommit?: string; restoreBranch?: string | null; verifyOnly?: boolean; savedArchive?: boolean; resolveGitAuth: GitRemoteAuthProvider;
 }) {
   const script = String.raw`const fs=require('node:fs/promises'),path=require('node:path'),cp=require('node:child_process');const {promisify}=require('node:util');const exec=promisify(cp.execFile);
   ${DISK_FULL_CHECK}${CAPTURE_FAILURE_CHECK}${SETUP_FAILURE_CHECK}let stage='validate';
@@ -730,6 +730,11 @@ export async function prepareRemoteRepository(input: {
     const git=async args=>exec('git',['-c','core.hooksPath=/dev/null',...input.authArgs,'-C',staged,...args],{env:cloneEnv});
     stage='checkout_ref';
     ${checkoutConfiguredRefScript}
+    if(input.restoreBranch){
+      if(!input.pinnedCommit||input.ref!==input.pinnedCommit)throw Error('missing_branch_pin');
+      await git(['check-ref-format','--branch',input.restoreBranch]);
+      await git(['checkout','-B',input.restoreBranch,input.pinnedCommit]);
+    }
     stage='publish';await fs.rename(staged,root);
    }finally{await fs.rm(staged,{recursive:true,force:true});}}
   const git=async args=>(await exec('git',['-c','core.hooksPath=/dev/null','-C',root,...args],opts)).stdout.trim();
