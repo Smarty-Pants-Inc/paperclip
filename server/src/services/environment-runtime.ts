@@ -1195,7 +1195,15 @@ async function predecessorStopPassOver(db: Db, input: {
   return newest?.id === input.arbitration.leaseId ? null : input.arbitration.leaseId;
 }
 
-async function waitForSettlingReusableLease(db: Db, input: {
+/** Named in the run's startup steps: it polls the database in 250 ms steps, which no provider call or query span shows. */
+export function waitForSettlingReusableLease(db: Db, input: {
+  companyId: string; environmentId: string; executionWorkspaceId: string | null; issueId: string | null;
+  agentId: string; heartbeatRunId: string; arbitration?: PredecessorStopArbitration;
+}) {
+  return measureRunPhase("environment.acquire.settle_wait", () => settleWait(db, input));
+}
+
+async function settleWait(db: Db, input: {
   companyId: string; environmentId: string; executionWorkspaceId: string | null; issueId: string | null;
   agentId: string; heartbeatRunId: string; arbitration?: PredecessorStopArbitration;
 }): Promise<{ waited: boolean }> {
@@ -2047,7 +2055,7 @@ function createSandboxEnvironmentDriver(
               })
             : Promise.resolve(null),
           prefetchReusableLeaseInputs
-            ? listReusableSandboxLeaseCandidates(db, {
+            ? measureRunPhase("environment.acquire.candidates", () => listReusableSandboxLeaseCandidates(db, {
                 companyId: input.companyId,
                 environmentId: input.environment.id,
                 executionWorkspaceId: input.executionWorkspaceId,
@@ -2055,7 +2063,7 @@ function createSandboxEnvironmentDriver(
                 agentId: input.agentId!,
                 heartbeatRunId: input.heartbeatRunId!,
                 environmentsSvc,
-              })
+              }))
             : Promise.resolve(null),
         ]);
         if (parsedResult.status === "rejected") throw parsedResult.reason;
@@ -2124,7 +2132,7 @@ function createSandboxEnvironmentDriver(
             ? preResolvedCandidatesResult.value
             : null;
         const [fingerprintResult, candidatesResult] = await Promise.allSettled([
-          buildReusableSandboxLeaseFingerprint({
+          measureRunPhase("environment.acquire.fingerprint", () => buildReusableSandboxLeaseFingerprint({
             db,
             companyId: input.companyId,
             environment: input.environment,
@@ -2137,12 +2145,14 @@ function createSandboxEnvironmentDriver(
             providerPlugin: params.providerPlugin,
             preResolvedSecretMetadata,
             preResolvedWorkspaceMigration,
-          }),
+          })),
           (async () => {
             // Fork (a56986a0): an arbitrated predecessor stop is passed over, and its wait shares the
             // arbitration's deadline. Upstream: settling and candidates come from the parallel prefetch.
             const [passOverLeaseId, candidates] = await Promise.all([
-              predecessorStopPassOver(db, { ...reusableScope, arbitration: input.predecessorStopArbitration }),
+              measureRunPhase("environment.acquire.pass_over", () => predecessorStopPassOver(db, {
+                ...reusableScope, arbitration: input.predecessorStopArbitration,
+              })),
               preResolvedSettling !== null &&
               !preResolvedSettling.waited &&
               preResolvedCandidates !== null &&
@@ -2151,7 +2161,8 @@ function createSandboxEnvironmentDriver(
                 : (preResolvedSettling !== null
                     ? Promise.resolve(preResolvedSettling)
                     : waitForSettlingReusableLease(db, { ...reusableScope, arbitration: input.predecessorStopArbitration })
-                  ).then(() => listReusableSandboxLeaseCandidates(db, { ...reusableScope, environmentsSvc })),
+                  ).then(() => measureRunPhase("environment.acquire.candidates", () =>
+                    listReusableSandboxLeaseCandidates(db, { ...reusableScope, environmentsSvc }))),
             ]);
             return passOverLeaseId === null ? candidates : candidates.filter((lease) => lease.id !== passOverLeaseId);
           })(),
@@ -2161,20 +2172,20 @@ function createSandboxEnvironmentDriver(
         const rawCandidates = candidatesResult.value;
         const protectionChecks =
           rawCandidates.length > 0
-            ? await Promise.all(
+            ? await measureRunPhase("environment.acquire.guards", () => Promise.all(
                 rawCandidates.map(async (lease) => {
                   // Protected allocations must stay out of both selection and obsolete cleanup.
                   const [exportPending, shutdownProtected, neverLaunched] = await Promise.all([
-                    nativeWorkspaceExportPendingForResource(db, lease, input.heartbeatRunId),
-                    legacyShutdownWorkspaceResourceProtected(db, lease),
+                    measureRunPhase("environment.acquire.guard_export_pending", () => nativeWorkspaceExportPendingForResource(db, lease, input.heartbeatRunId)),
+                    measureRunPhase("environment.acquire.guard_legacy_shutdown", () => legacyShutdownWorkspaceResourceProtected(db, lease)),
                     input.adapterType === "paperclip_runner" && input.issueId !== null && input.heartbeatRunId !== null
-                      ? nativeSandboxNeverLaunched(db, { companyId: input.companyId, issueId: input.issueId,
-                        currentRunId: input.heartbeatRunId, lease })
+                      ? measureRunPhase("environment.acquire.guard_never_launched", () => nativeSandboxNeverLaunched(db, { companyId: input.companyId, issueId: input.issueId!,
+                        currentRunId: input.heartbeatRunId!, lease }))
                       : false,
                   ]);
                   return exportPending || shutdownProtected || neverLaunched ? null : lease;
                 }),
-              )
+              ))
             : [];
         return {
           leaseFingerprint: fingerprintResult.value,
@@ -2183,27 +2194,29 @@ function createSandboxEnvironmentDriver(
           ),
         };
       };
-      let pinnedSnapshotId: string | null = null;
-      if (input.adapterType === "paperclip_runner" && !usesManagedCloudSandboxImage(configuredEnvironment, selectedTemplate.value)) {
-        pinnedSnapshotId = qualifiedSandboxSnapshotId(configuredEnvironment, input.companyId, parsed.config, selectedTemplate.value);
-        if (!pinnedSnapshotId && hasSandboxSnapshotQualification(configuredEnvironment, input.companyId)) {
-          // A saved proof goes stale whenever its snapshot, config or captured
-          // image changes, or a probe is interrupted. Re-run the same check the
-          // agent's Run test performs instead of waiting for a person to click it.
-          // Another run may have just re-qualified it; read the saved proof first.
-          const saved = await environmentService(db).getById(configuredEnvironment.id);
-          pinnedSnapshotId = saved ? qualifiedSandboxSnapshotId(saved, input.companyId, parsed.config, selectedTemplate.value) : null;
-          if (!pinnedSnapshotId) {
-            const requalified = await requalifyStaleSandboxSnapshot(saved ?? configuredEnvironment, input.companyId);
-            if (requalified.environment) {
-              pinnedSnapshotId = qualifiedSandboxSnapshotId(requalified.environment, input.companyId, parsed.config, selectedTemplate.value);
-            }
+      let pinnedSnapshotId = null as string | null; // assigned inside the step below
+      await measureRunPhase("environment.acquire.snapshot_qualification", async () => {
+        if (input.adapterType === "paperclip_runner" && !usesManagedCloudSandboxImage(configuredEnvironment, selectedTemplate.value)) {
+          pinnedSnapshotId = qualifiedSandboxSnapshotId(configuredEnvironment, input.companyId, parsed.config, selectedTemplate.value);
+          if (!pinnedSnapshotId && hasSandboxSnapshotQualification(configuredEnvironment, input.companyId)) {
+            // A saved proof goes stale whenever its snapshot, config or captured
+            // image changes, or a probe is interrupted. Re-run the same check the
+            // agent's Run test performs instead of waiting for a person to click it.
+            // Another run may have just re-qualified it; read the saved proof first.
+            const saved = await environmentService(db).getById(configuredEnvironment.id);
+            pinnedSnapshotId = saved ? qualifiedSandboxSnapshotId(saved, input.companyId, parsed.config, selectedTemplate.value) : null;
             if (!pinnedSnapshotId) {
-              throw new Error(`sandbox_snapshot_qualification_required: Paperclip could not re-check this sandbox image before starting Paperclip Runner.${requalified.reason ? ` ${requalified.reason}` : ""}`);
+              const requalified = await requalifyStaleSandboxSnapshot(saved ?? configuredEnvironment, input.companyId);
+              if (requalified.environment) {
+                pinnedSnapshotId = qualifiedSandboxSnapshotId(requalified.environment, input.companyId, parsed.config, selectedTemplate.value);
+              }
+              if (!pinnedSnapshotId) {
+                throw new Error(`sandbox_snapshot_qualification_required: Paperclip could not re-check this sandbox image before starting Paperclip Runner.${requalified.reason ? ` ${requalified.reason}` : ""}`);
+              }
             }
           }
         }
-      }
+      });
       if (input.configuredEnvironment) parsed.config = { ...parsed.config, reuseLease: storedParsed.config.reuseLease, archiveOnRelease: storedParsed.config.archiveOnRelease };
       if (pinnedSnapshotId) parsed.config = { ...parsed.config, snapshot: pinnedSnapshotId };
 
@@ -2390,7 +2403,7 @@ function createSandboxEnvironmentDriver(
             let retryDelayMs = RESUME_RETRY_FIRST_DELAY_MS;
             let idleStartWaitExtended = false;
             let everyResumeTimedOut = true;
-            const lastRun = await resumeLeaseLastRun(db, reusableLease);
+            const lastRun = await measureRunPhase("environment.acquire.last_run", () => resumeLeaseLastRun(db, reusableLease));
             const reusableLeaseProviderId = reusableLease.providerLeaseId;
             let resumed: PluginEnvironmentResumeLeaseResult;
             resumed = await measureRunPhase("environment.acquire.resume_rpc", async () => {
