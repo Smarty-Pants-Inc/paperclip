@@ -497,7 +497,7 @@ export const toolsApi = {
   deleteStoredContent: (connectionId: string) =>
     api.post<{ deletion: ToolConnectionContentDeletion }>(`/tool-connections/${connectionId}/stored-content/deletion`, {}),
   getStoredContentDeletion: (connectionId: string) =>
-    api.get<{ deletion: ToolConnectionContentDeletion | null }>(`/tool-connections/${connectionId}/stored-content/deletion`),
+    api.get<Pick<ToolConnectionStoredContent, "deletion" | "contentDeletionDisabled">>(`/tool-connections/${connectionId}/stored-content/deletion`),
   checkConnectionHealth: (connectionId: string) =>
     api.post<ToolConnectionHealthCheckResult>(`/tool-connections/${connectionId}/health-check`, {}),
   reconnectConnection: (connectionId: string, credentialValues: Record<string, string>) =>

@@ -9,7 +9,7 @@ import type { Agent, AttentionItem, AttentionPersonalView, AttentionSubject } fr
 import { useNavigate, useSearchParams } from "@/lib/router";
 import { accessApi } from "../api/access";
 import { attentionApi } from "../api/attention";
-import { agentsApi } from "../api/agents";
+import { companyAgentsQuery } from "@/lib/company-agents-query";
 import { decisionsApi } from "../api/decisions";
 import { useCompany } from "../context/CompanyContext";
 import { useBreadcrumbs } from "../context/BreadcrumbContext";
@@ -212,8 +212,7 @@ function ClassicWhatNeedsMe() {
   usePageContentReady(!selectedCompanyId || !currentUserId || !feedWaiting);
 
   const { data: agents } = useQuery({
-    queryKey: queryKeys.agents.list(selectedCompanyId!),
-    queryFn: () => agentsApi.list(selectedCompanyId!),
+    ...companyAgentsQuery(selectedCompanyId!),
     enabled: !!selectedCompanyId,
   });
 
@@ -645,7 +644,7 @@ function ClassicWhatNeedsMe() {
       </div>
 
       <AttentionReceiptList receipts={receipts} userLabelMap={userLabelMap}
-        onDismiss={receiptActions.dismiss} dismissingId={receiptActions.dismissingId} onOpen={navigate} />
+        onDismiss={receiptActions.dismiss} dismissingId={receiptActions.dismissingId} />
 
       {/* Queue quicklinks + date-range chips (§4.1–§4.2). The rail self-hides
           when the company has no queues; the chips filter the desk server-side. */}

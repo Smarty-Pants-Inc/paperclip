@@ -93,6 +93,8 @@ export interface BuildNativeExecutionInput {
   previousTurn?: {
     runId: string;
     task: { title: string; description: string | null };
+    /** The previous run submitted no task brief (a session control run): the session holds an older brief. */
+    deliveredNoBrief?: boolean;
     githubReviewConfigurationKeys?: string[];
     nativeExecutionInput?: {
       binding: { companyId: string; runId: string; issueId: string; agentId: string };
@@ -155,6 +157,8 @@ export interface BuildNativeExecutionInput {
   executionMode?: "default" | "plan";
   planningContext?: NativePlanningContext | null;
   interactionResponses?: NativeInteractionResponseEnvelope[];
+  /** Ours: the verified external-chat answer this run carries was withheld (its ids hold a registered value). */
+  withheldExternalChatAnswer?: boolean;
   completionContract: {
     id: string;
     sha256: string;
@@ -200,6 +204,8 @@ export function buildNativeExecutionInput(input: BuildNativeExecutionInput): Nat
           response.response.status === "answered",
       )
     : null;
+  // A missing response is not proof of withholding. Only runtime selection can attest the filtered chain.
+  const withheldExternalChatAnswer = input.withheldExternalChatAnswer === true && !question;
   const answerResult = question?.response.result as
     Record<string, unknown> | undefined;
   // The server supplies only the revalidated answer chain, in source order.
@@ -246,6 +252,7 @@ export function buildNativeExecutionInput(input: BuildNativeExecutionInput): Nat
   const promptOptions = {
     includeCommunicationGuidance: false,
     nativeWakeReaderAvailable: true,
+    withheldExternalChatAnswer,
     // The history gets what remains of the runner turn after the task text.
     boundContinuationForRunnerTurn: {
       maxBytes: Math.max(RUNNER_TURN_HISTORY_MIN_BYTES,
@@ -255,7 +262,7 @@ export function buildNativeExecutionInput(input: BuildNativeExecutionInput): Nat
     },
   };
   const externalChatContract = isPaperclipExternalChatContractTurn(wakePayload);
-  const externalChatTurn = externalChatContract || isPaperclipExternalChatQuestionResponseTurn(wakePayload);
+  const externalChatTurn = externalChatContract || isPaperclipExternalChatQuestionResponseTurn(wakePayload, withheldExternalChatAnswer);
   const configuredGitHubSkillKeys = new Set(input.githubInstructionSkillKeys ?? []);
   const configuredGitHubSkills = externalChatTurn && wake?.externalChatProvider === "github"
     ? input.runtimeContext.skills.filter((skill) => configuredGitHubSkillKeys.has(skill.key))
@@ -323,10 +330,12 @@ export function buildNativeExecutionInput(input: BuildNativeExecutionInput): Nat
     ...((input.initialCommunicationGuidance || input.freshSessionHandoff) ? {
       initialCommunicationGuidance: [input.initialCommunicationGuidance, input.freshSessionHandoff].filter(Boolean).join("\n\n"),
     } : {}),
-    ...(input.resumedSession === true && input.conversationMode !== true && input.previousTurn ? {
+    // A planning task's input pins the Plan again after task-context built the brief its digest covers (an edit between
+    // the two reaches the planning snapshot only), so a planning turn keeps the full framing.
+    ...(input.resumedSession === true && input.conversationMode !== true && input.previousTurn && executionMode !== "plan" ? {
       continuationPrompt: buildNativeContinuationPrompt({
         wakePayload: input.wakePayload, previousRunId: input.previousTurn.runId,
-        previousIssue: input.previousTurn.task, previousGitHubReviewConfigurationKeys: input.previousTurn.githubReviewConfigurationKeys,
+        previousIssue: input.previousTurn.deliveredNoBrief ? null : input.previousTurn.task, previousGitHubReviewConfigurationKeys: input.previousTurn.githubReviewConfigurationKeys,
         allowExternalChat: true, issue: input.issue,
       }),
     } : {}),

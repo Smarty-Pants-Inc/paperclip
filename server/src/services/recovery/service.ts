@@ -25,6 +25,7 @@ import { REMOTE_WORKSPACE_PREPARATION_TIMEOUT_CODE, REMOTE_WORKSPACE_RESTORE_FAI
 import { REUSABLE_SANDBOX_RESUME_FAILED_CODE } from "../reusable-sandbox-resume-error.js";
 import { PLUGIN_WORKER_UNAVAILABLE_CODE } from "../plugin-worker-unavailable-error.js";
 import { ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE } from "../environment-provider-unavailable-error.js";
+import { REPOSITORY_BUSY_CODE, REPOSITORY_NOT_WRITABLE_CODE } from "../repository-busy-error.js";
 import { MANAGED_PROJECT_AUTH_CHECK_UNAVAILABLE_CODE } from "../managed-project-auth-check-unavailable-error.js";
 import { RUNNER_REVISION_MISMATCH_CODE } from "../runner-revision-mismatch.js";
 import { NATIVE_SANDBOX_DISK_FULL } from "../native-runtime/native-sandbox-disk-full.js";
@@ -694,6 +695,7 @@ const NON_RETRYABLE_CONTINUATION_ERROR_CODES = new Set<string>([
   ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE,
   RUNNER_REVISION_MISMATCH_CODE,
   MANAGED_PROJECT_AUTH_CHECK_UNAVAILABLE_CODE,
+  REPOSITORY_BUSY_CODE, REPOSITORY_NOT_WRITABLE_CODE,
   "low_trust_isolation_unavailable",
   "low_trust_requires_isolated_workspace",
   "low_trust_boundary_mismatch",
@@ -5102,6 +5104,8 @@ export function recoveryService(
             .catch((err) => logger.warn({ err, runId: lastRun.id }, "Pi selection notice repair deferred"));
         }
         if (lastRun?.status === "succeeded" || lastRun?.errorCode === "pi_model_provider_required") {
+          // No card-wait line here: this sweep can settle a succeeded run before its final prose is presented
+          // (run-completion.ts). Only the run-end callers, after the reply is settled, ask for it.
           if (await settleConversationTurnForRun(db, issue.companyId, lastRun.id)) {
             const [current] = await db.select().from(issues).where(eq(issues.id, issue.id));
             if (current) Object.assign(issue, current);
