@@ -136,7 +136,7 @@ export interface HeartbeatRetryDependencies {
     message?: string;
     payload?: Record<string, unknown>;
     retryExhaustion?: AppendHeartbeatRunEventInput["retryExhaustion"];
-  }) => Promise<unknown>;
+  }, stage?: StrandedWorkspaceRetry["stageRefusal"]) => Promise<unknown>;
   escalatePlanApprovalResumeFailureNeedsAttention: (input: PlanApprovalResumeFailure) => Promise<string | null>;
   recordPlanApprovalResumeFailureRetry: (input: PlanApprovalResumeFailure & { retryRunId: string | null }) => Promise<string | null>;
   setRunStatusIfRunning: (runId: string, status: string, patch?: Partial<typeof heartbeatRuns.$inferInsert>) => Promise<{
@@ -701,11 +701,8 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
     // issue binding: that could either violate the FK or misclassify history.
     const issueId = run.scopeKind === "issue" ? run.issueId : null;
 
-    const recordRefusal = async (event: Parameters<typeof appendRunEvent>[1]) => {
-      const write = async () => { await appendRunEvent(run, event); };
-      if (opts?.workspaceWait?.refusalEvents) opts.workspaceWait.refusalEvents.defer(write);
-      else await write();
-    };
+    const recordRefusal = (event: Parameters<typeof appendRunEvent>[1]) =>
+      opts?.workspaceWait?.stageRefusal ? appendRunEvent(run, event, opts.workspaceWait.stageRefusal) : appendRunEvent(run, event);
     const reportRetryExhausted = async () => {
       const exhaustion = {
         retryReason,

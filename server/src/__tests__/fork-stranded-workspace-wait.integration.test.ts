@@ -389,7 +389,7 @@ describe("a stranded task waiting for a shared workspace", () => {
   it.each(["accepted", "started", "unaccepted", "edited", "read and cited", "read only", "another message"])("only undelivered revisions override the workspace monitor: %s", async receipt => {
     const f = await seed("live");
     const createdAt = new Date("2026-12-17T05:43:25Z"), claimedAt = new Date("2026-12-17T05:43:26Z");
-    const message = { companyId: f.companyId, issueId: f.issueId, authorType: "user", authorUserId: "board", body: "Continue", createdAt, updatedAt: createdAt };
+    const message = { companyId: f.companyId, issueId: f.issueId, authorType: "user" as const, authorUserId: "board", body: "Continue", createdAt, updatedAt: createdAt };
     const [comment] = await db.insert(issueComments).values(message).returning();
     const event = { companyId: f.companyId, agentId: f.agentId, runId: f.holderId, seq: 1 };
     if (receipt.startsWith("read")) {

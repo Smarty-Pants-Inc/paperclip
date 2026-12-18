@@ -160,6 +160,7 @@ import {
   type ActivityPublication,
 } from "../activity-log.js";
 import { appendHeartbeatRunEvent } from "../heartbeat-run-events.js";
+import type { StagedRunEvent } from "../heartbeat/run-lifecycle.js";
 import { emitAgentTaskRun } from "../agent-task-run-telemetry.js";
 import { budgetService, budgetServiceInTransaction } from "../budgets.js";
 import { issueRunColumns, readWorkspaceWait } from "./workspace-wait.js";
@@ -1089,7 +1090,7 @@ const { description: _unusedIssueDescription, ...recoveryIssueFields } = getTabl
 export type StrandedWorkspaceRetry = {
   issueId: string;
   stillNeeded: (tx: Db) => Promise<boolean>;
-  refusalEvents?: AsyncDisposableStack;
+  stageRefusal?: (write: StagedRunEvent) => void;
 };
 
 /** Why the stranded sweep could not queue a successor. A spent budget and a
@@ -4420,7 +4421,9 @@ export function recoveryService(
     recoveryCause?: StrandedRecoveryCause;
     successfulRunHandoffEvidence?: SuccessfulRunHandoffRecoveryEvidence | null;
     workspaceWait?: StrandedWorkspaceRetry;
+    refusals?: StagedRunEvent[];
   }) {
+    const publishRefusals: Array<() => void> = [];
     const publications: ActivityPublication[] = [];
     const postCommitActions: IssuePostCommitAction[] = [];
     const updated = await db.transaction(async (tx) => {
@@ -4449,8 +4452,14 @@ export function recoveryService(
         if (restored) return null;
       }
 
+      // Allocating a run event changes the waiter's xmin. Do it after the
+      // version check, but commit its receipt atomically with the handoff.
+      // Once claimed by this transaction, a rollback must not flush the
+      // refusal separately as though the handoff had been skipped.
+      for (const write of input.refusals?.splice(0) ?? []) publishRefusals.push(await write(tx as unknown as Db));
       return applyStrandedAssignedIssueEscalation(input, tx, publications, postCommitActions);
     });
+    for (const publish of publishRefusals) publish();
     if (updated) {
       for (const publication of publications) publishActivity(publication);
       await executeIssuePostCommitActions(db, postCommitActions);
@@ -5629,16 +5638,24 @@ export function recoveryService(
       // own run needs no configuration change. Honor an existing wait first;
       // otherwise use the same bounded scheduler and predecessor claim.
       const { holder, workspaceWait, owed } = participant ?? stranded;
-      // Logging a refusal allocates an event sequence on the waiter, changing
-      // its xmin. Flush after this task's locked disposition, even on a skip.
-      await using refusalEvents = holder ? new AsyncDisposableStack() : null;
-      if (executionRecoverySource?.agentId === agentId && holder && refusalEvents) {
+      const refusals: StagedRunEvent[] = [];
+      await using skipped = holder ? new AsyncDisposableStack() : null;
+      if (executionRecoverySource?.agentId === agentId && holder && skipped) {
         if (await hasPersistedDurableWaitPath(issue, holder, pass, db, owed)) {
           result.skipped += 1;
           continue;
         }
         const outcome: StrandedRecoveryOutcome = {};
-        const retry = await deps.scheduleRecoveryRetry?.(executionRecoverySource.id, outcome, { ...workspaceWait, refusalEvents });
+        // A skipped handoff (e.g. a late Stop) still records the scheduler's verdict.
+        skipped.defer(async () => {
+          for (const write of refusals) {
+            const publish = await write(db);
+            publish();
+          }
+        });
+        const retry = await deps.scheduleRecoveryRetry?.(executionRecoverySource.id, outcome, {
+          ...workspaceWait, stageRefusal: write => refusals.push(write),
+        });
         if (retry) {
           result.continuationRequeued += 1;
           result.issueIds.push(issue.id);
@@ -5690,7 +5707,7 @@ export function recoveryService(
             previousStatus: issue.status as StrandedPreviousStatus,
             latestRun,
             recoveryCause: "configuration_incomplete",
-            workspaceWait,
+            workspaceWait, refusals,
             comment:
               "Paperclip classified the latest adapter failure as `configuration_incomplete`. " +
               "Moving the issue to `blocked` with the configuration fix recorded instead of creating a recovery takeover.",
@@ -5935,7 +5952,7 @@ export function recoveryService(
             previousStatus: "in_review",
             latestRun: participantLatestRun,
             recoveryCause: "configuration_incomplete",
-            workspaceWait,
+            workspaceWait, refusals,
             comment:
               "Paperclip classified the active review participant's latest adapter failure as " +
               "`configuration_incomplete`. Moving the issue to `blocked` with the configuration fix " +
