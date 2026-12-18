@@ -588,15 +588,20 @@ describePostgres("a saved Pi task session, a skill version bump and an instructi
     expect(warm(previous, alone.current, undefined, undefined, undefined, undefined)).toBe(false);
   });
 
-  it("the kept turn is told the current guidance, and that what it no longer names is withdrawn", async () => {
+  it("the kept turn is told the current guidance, that instructions it no longer names are withdrawn, and that this removes no access", async () => {
     const notice = connectionGuidanceUpdateNotice(G2)!;
     expect(notice).toContain("Connection instructions changed");
     expect(notice).toContain("Use the gamma checklist.");
-    // Missing guidance is withdrawn, and an account that replaced another is named as a replacement, not left to be guessed.
-    expect(notice).toMatch(/withdrawn/);
+    // Superseded instructions are withdrawn, and an account that replaced another is named as a replacement, not left to be guessed.
+    expect(notice).toMatch(/instructions[^.]*withdrawn/i);
+    expect(notice).toMatch(/stop following/i);
     expect(notice).toMatch(/replaced/);
     expect(notice).toMatch(/dedicated account/);
-    expect(notice).toMatch(/do not use/i);
+    // It is about instructions, never about access the agent still has: with two guided connections, turning one's instructions off keeps
+    // its tools, and the notice (built from the other's guidance) must not say the connection or its account is withdrawn.
+    expect(notice).not.toMatch(/connection or account[^.]*withdrawn/i);
+    expect(notice).not.toMatch(/do not use it/i);
+    expect(notice).toMatch(/does not (itself )?(remove|change) (your )?(access|tools)/i);
     expect(connectionGuidanceUpdateNotice(null)).toBeNull();
   });
 
@@ -616,7 +621,7 @@ describePostgres("a saved Pi task session, a skill version bump and an instructi
     const notice = connectionGuidanceUpdateNotice(G1)!;
     expect(notice).toContain("Use the release checklist.");
     expect(notice).not.toContain("PRIVATE-LEDGER");
-    expect(notice).toMatch(/withdrawn/);
+    expect(notice).toMatch(/withdrawn/i);
   }, 90_000);
 
   it("an account that replaced another keeps the conversation and the notice carries only the replacement", async () => {
@@ -688,6 +693,43 @@ describePostgres("a saved Pi task session, a skill version bump and an instructi
     expect(b.session.connectionGuidanceReplayed).toBe(false);
     expect(b.session.sessionConfigFreshness.keptChangedCategories).toEqual([]);
   }, 120_000);
+
+  it("a Compact now turn leaves a guidance change owed: the next task turn is still told, and the one after is not", async () => {
+    const f = await guidanceFixture();
+    const compaction = await prepareRun(f, { standing: G2, context: { contextCompactionRequestId: randomUUID() } });
+    expect(compaction.session.resetTaskSession, String(compaction.session.sessionResetReason)).toBe(false);
+    expect(compaction.session.connectionGuidanceReplayed).toBe(true);
+    const next = await prepareRun(f, { standing: G2 });
+    expect(next.session.resetTaskSession, String(next.session.sessionResetReason)).toBe(false);
+    expect(next.session.connectionGuidanceReplayed).toBe(true);
+    const after = await prepareRun(f, { standing: G2 });
+    expect(after.session.resetTaskSession).toBe(false);
+    expect(after.session.connectionGuidanceReplayed).toBe(false);
+  }, 90_000);
+
+  it("a release prompt change together with a guidance edit is refused where it was refused before, in the gate and the warm recovery", async () => {
+    const authority = { allowPiConnectionGuidanceChange: true } as Authority;
+    const withNewPrompt = (pair: ReturnType<typeof nativePair>) => {
+      const text = `${pair.current.runtimeContext.prompt.text}\nAn instruction this release added.`;
+      pair.current.runtimeContext.prompt = { revision: "paperclip-execution.v9", text, digest: createHash("sha256").update(text).digest("hex") };
+      pair.current.runtimeContext.aggregateDigest = canonicalNativeRuntimeContextDigest(pair.current.runtimeContext);
+      return pair;
+    };
+    const warm = matchesRemoteWarmExecution as unknown as (a: unknown, b: unknown, c?: unknown, d?: unknown, e?: unknown, f?: unknown) => boolean;
+    const savedOf = (pair: ReturnType<typeof nativePair>) =>
+      (pair.source.runnerProfileJson as { nativeExecutionInput: Parameters<typeof matchesRemoteWarmExecution>[0] }).nativeExecutionInput;
+    // Controls: a release prompt change alone, and a guidance edit alone, are each accepted as before.
+    const promptOnly = withNewPrompt(nativePair({ connection: G1, skill: "v1", instructions: "one" }, { connection: G1, skill: "v1", instructions: "one" }));
+    expect(resumes(promptOnly, {})).toBe("provider-thread-123");
+    const guidanceOnly = nativePair({ connection: G1, skill: "v1", instructions: "one" }, { connection: G2, skill: "v1", instructions: "one" });
+    expect(resumes(guidanceOnly, authority)).toBe("provider-thread-123");
+    // Both together: the prompt exception is strict and alone, so the substituted context must not satisfy it.
+    const both = withNewPrompt(nativePair({ connection: G1, skill: "v1", instructions: "one" }, { connection: G2, skill: "v1", instructions: "one" }));
+    expect(resumes(both, authority)).toBeNull();
+    expect(resumes(both, {})).toBeNull();
+    expect(warm(savedOf(both), both.current, undefined, undefined, undefined, true)).toBe(false);
+    expect(warm(savedOf(promptOnly), promptOnly.current, undefined, undefined, undefined, undefined)).toBe(true);
+  });
 });
 
 // The selection's authorizations must reach the executor, or the warm recovery refuses what the selection kept. They travel in one
