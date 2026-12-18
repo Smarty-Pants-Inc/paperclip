@@ -98,11 +98,17 @@ describeEmbeddedPostgres("GitHub review response head", () => {
     await h.db.update(heartbeatRuns).set({ status: "failed" }).where(eq(heartbeatRuns.id, f.run.id));
     f.moveDuringLookup();
     const responses = githubResponseCommentService(h.db, f.providerFetch);
-    await responses.tryAcknowledge(f.review.deliveryId);
-    expect(f.responseWrites).toHaveLength(0);
-    const [response] = await h.db.select().from(chatActions).where(and(
+    const read = async () => (await h.db.select().from(chatActions).where(and(
       eq(chatActions.deliveryId, f.review.deliveryId), eq(chatActions.kind, "github_response_comment"),
-    ));
+    )))[0];
+    // The inbound wake for this request acknowledges it too. While another pass
+    // holds the publication lane, this one leaves the request for the next.
+    await expect.poll(async () => {
+      await responses.tryAcknowledge(f.review.deliveryId);
+      return (await read())?.result?.final;
+    }, { timeout: 15_000 }).toBe(true);
+    expect(f.responseWrites).toHaveLength(0);
+    const response = await read();
     expect(response).toMatchObject({ status: "cancelled", result: { code: "stale_head", final: true, retryable: false } });
     expect(await chatHistoryActionBlocks(h.db, response.id)).toBe(false);
     expect(f.reads()).toBe(1);
