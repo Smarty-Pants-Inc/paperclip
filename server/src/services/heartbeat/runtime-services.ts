@@ -3,6 +3,7 @@ import { heartbeatRuns, type Db } from "@paperclipai/db";
 import type { AdapterExecutionResult } from "@paperclipai/adapter-utils";
 import { parseObject } from "../../adapters/utils.js";
 import { assertLowTrustRuntimeServicesAllowed } from "../low-trust-runtime-containment.js";
+import { preparedContextSnapshot } from "../withheld-answers.js";
 import {
   buildWorkspaceReadyComment, buildWorkspaceReadyMetadata, buildWorkspaceReadyPresentation,
   ensureRuntimeServicesForRun, persistAdapterManagedRuntimeServices,
@@ -127,7 +128,8 @@ export async function startHeartbeatRuntimeServices(db: Db, input: RuntimeServic
     await db
       .update(heartbeatRuns)
       .set({
-        contextSnapshot: runContextWithRedactionHistory(context),
+        contextSnapshot: runContextWithRedactionHistory(await preparedContextSnapshot(db, context,
+          { companyId: agent.companyId, issueId, runId: run.id })),
         updatedAt: new Date(),
       })
       .where(eq(heartbeatRuns.id, run.id));
@@ -190,7 +192,8 @@ export async function recordHeartbeatAdapterRuntimeServices(db: Db, input: Runti
     await db
       .update(heartbeatRuns)
       .set({
-        contextSnapshot: runContextWithRedactionHistory(context),
+        contextSnapshot: runContextWithRedactionHistory(await preparedContextSnapshot(db, context,
+          { companyId: agent.companyId, issueId, runId: run.id })),
         updatedAt: new Date(),
       })
       .where(eq(heartbeatRuns.id, run.id));

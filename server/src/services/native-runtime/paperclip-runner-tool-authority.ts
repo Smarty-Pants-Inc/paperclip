@@ -1152,7 +1152,7 @@ export class PaperclipRunnerToolAuthority {
             activeTask: redactedTask(context.issue, accessiblePaths, inaccessibleIds, contextBlocksBudget), childTasks: [], childReviewOutcomes: [],
             run: { id: context.run.id, status: context.run.status, invocationSource: context.run.invocationSource },
             ...(input.view === "full" ? await authorizedRunExecutionContinuation(this.db, this.#contextAccess(context),
-              await this.#runExecutionContinuationSnapshot(), this.binding.issueId) : {}),
+              await this.#runExecutionContinuationSnapshot(), this.binding.issueId, this.binding.runId) : {}),
           };
           return input.view === "full" ? await this.#fullContextPage(taskContext, input) : fitNativeTaskContext(taskContext);
         }
@@ -1221,7 +1221,7 @@ export class PaperclipRunnerToolAuthority {
           // The wake prompt bounds this history to fit one turn. The paged full
           // view returns the envelope subject to current child-review access.
           ...(input.view === "full" ? await authorizedRunExecutionContinuation(this.db, this.#contextAccess(context),
-            await this.#runExecutionContinuationSnapshot(), this.binding.issueId) : {}),
+            await this.#runExecutionContinuationSnapshot(), this.binding.issueId, this.binding.runId) : {}),
         };
         if (input.view === "full") return await this.#fullContextPage(taskContext, input, shownChildren);
         const result = fitNativeTaskContext(taskContext);

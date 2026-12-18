@@ -291,7 +291,7 @@ export { buildPaperclipTaskMarkdown } from "./heartbeat/task-markdown.js";
 
 import { decisionModelService } from "./decision-models.js";
 import { TASK_QUESTION_GUIDANCE } from "./issue-question-context.js";
-import { createAgentIdentityRedactor } from "./agent-identity-redaction.js";
+import { createAgentIdentityRedactor, secretOutputForms } from "./agent-identity-redaction.js";
 
 
 import {
@@ -582,7 +582,9 @@ import {
 } from "./agent-invokability.js";
 
 
-import { createRunSecretRedactionRegistry, runContextWithRedactionHistory } from "./run-secret-redaction.js";
+import { createRunOutputSecretStore, createRunSecretRedactionRegistry, runContextWithRedactionHistory } from "./run-secret-redaction.js";
+import { maskProviderInputAfterEnvironment } from "./provider-input-redaction.js";
+import { preparedContextSnapshot, withholdAfterEnvironment } from "./withheld-answers.js";
 import { registerStoredRunProtectedText } from "./run-protected-text.js";
 
 
@@ -3106,14 +3108,15 @@ export function heartbeatService(
       await db.update(heartbeatRuns).set({
         usageJson: sql`coalesce(${heartbeatRuns.usageJson}, '{}'::jsonb) || ${JSON.stringify({ ledgerScope: runLedgerScope })}::jsonb`,
       }).where(eq(heartbeatRuns.id, run.id));
-      const {
-        continuationSummary, executionContinuation, paperclipWakePayload, safeWakeComments, safeWakeCommentContext, pinnedSkillTest,
-      } = await timePreparation("task_context", () => prepareHeartbeatTaskContext(db, {
+      const preparedTaskContext = await timePreparation("task_context", () => prepareHeartbeatTaskContext(db, {
         run, agent,
         task: { issueRef, issueContext, context, taskSession },
         policy: { trustPreset, experimentalInstanceSettings, recovering: Boolean(runOptions.nativeRestartRecovery || runOptions.nativeLeaseOwner) },
         services: { issuesSvc, getPinnedSkillTestContext },
       }));
+      const { continuationSummary, executionContinuation: preparedContinuation, pinnedSkillTest } = preparedTaskContext;
+      let executionContinuation = preparedContinuation;
+      let { paperclipWakePayload, safeWakeComments, safeWakeCommentContext } = preparedTaskContext;
       const selectWorkspace = async () => {
         const sourceWorkspaceConfig = buildExecutionWorkspaceAdapterConfig({
           agentConfig: config,
@@ -3168,6 +3171,22 @@ export function heartbeatService(
         onIdentityRedactorPrepared: (redactor) => { identityRedactor = redactor; },
       }));
       if (!executionConfiguration.prepared) return;
+      // Ours: the task's text was masked before this run's environment resolved. Register the values it resolved to
+      // (as runtime-execution.ts does again before dispatch) and mask the provider-bound context and the wake copies
+      // once more, so a value new to this run is masked in the wake, the full wake comment, the task markdown and the
+      // completion contract built from the wake's comments.
+      if (issueRef) {
+        await createRunOutputSecretStore(db).registerAll(agent.companyId, run.id,
+          identityRedactor.secretSources.filter((value) => secretOutputForms([value]).length > 0));
+        // Ours: an answer whose id holds a value this environment just resolved to is left out now (withheld-answers.ts),
+        // as the task context leaves out one registered before, rather than refusing the run here.
+        ({ continuation: executionContinuation, wakePayload: paperclipWakePayload } = await withholdAfterEnvironment(db,
+          { companyId: agent.companyId, issueId: issueRef.id, runId: run.id },
+          { continuation: executionContinuation, context, wakePayload: paperclipWakePayload }));
+        ({ paperclipWakePayload, safeWakeComments, safeWakeCommentContext } = await maskProviderInputAfterEnvironment(db,
+          { companyId: agent.companyId, issueId: issueRef.id, runId: run.id }, context,
+          { paperclipWakePayload, safeWakeComments, safeWakeCommentContext }));
+      }
       let { mergedConfig, configSnapshot } = executionConfiguration;
       const { runScopedMentionedSkillKeys, githubSelection, useHostGitHub,
         resolvedConfig, configuredTaskEnvironment, secretKeys, secretManifest,
@@ -3631,7 +3650,8 @@ export function heartbeatService(
       await db
         .update(heartbeatRuns)
         .set({
-          contextSnapshot: runContextWithRedactionHistory(context),
+          contextSnapshot: runContextWithRedactionHistory(await preparedContextSnapshot(db, context,
+            { companyId: agent.companyId, issueId, runId: run.id })),
           updatedAt: new Date(),
         })
         .where(eq(heartbeatRuns.id, run.id));
@@ -3753,13 +3773,14 @@ export function heartbeatService(
       } = { current: null };
       try {
         const startedAt = run.startedAt ?? new Date();
+        const startContext = await preparedContextSnapshot(db, context, { companyId: agent.companyId, issueId, runId: run.id });
         const runningWithSession = await timePreparation("execution_start", () => db
           .update(heartbeatRuns)
           .set({
             startedAt,
             sessionIdBefore:
               runtimeForAdapter.sessionDisplayId ?? runtimeForAdapter.sessionId,
-            contextSnapshot: runContextWithRedactionHistory(context),
+            contextSnapshot: runContextWithRedactionHistory(startContext),
             updatedAt: new Date(),
           })
           .where(eq(heartbeatRuns.id, run.id))

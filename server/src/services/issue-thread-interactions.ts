@@ -17,6 +17,7 @@ import { projectGitHubInteractionErrors } from "./tool-access/github-action-erro
 import { normalizeEscapedLineBreaks } from "@paperclipai/shared/validators/text";
 import { notifyDeliveryWork, DELIVERY_QUEUES } from "./delivery-work-notifications.js";
 import { hasGovernedPayload, historicalQuestionCondition } from "./issue-question-context.js";
+import { resultRevisionSql } from "./queued-interaction-response.js";
 import { leftNativeReviewerCondition } from "./native-runtime/native-review-round.js";
 import {
   currentContinuationOrigins,
@@ -34,6 +35,7 @@ import {
   asc,
   desc,
   eq,
+  getTableColumns,
   gte,
   inArray,
   isNotNull,
@@ -4898,16 +4900,24 @@ export function issueThreadInteractionService(
     listForIssue: async (
       issueId: string,
       known?: { status: string; companyId: string; executionWorkspaceId: string | null },
+      // Ours: keep the receipt digest private, from the same snapshot as the answer, before hydration or masking.
+      resultRevisions?: Map<string, string>,
     ) => {
-      const [rows, issue] = await Promise.all([
-        db
-          .select()
+      const scope = eq(issueThreadInteractions.issueId, issueId);
+      const order = [asc(issueThreadInteractions.createdAt), asc(issueThreadInteractions.id)] as const;
+      // Ours: only a caller that keeps the receipt digest reads it; every other read keeps the plain row query.
+      const interactionRows: PromiseLike<Array<typeof issueThreadInteractions.$inferSelect & { resultSha256?: string }>> = resultRevisions
+        ? db
+          .select({
+            ...getTableColumns(issueThreadInteractions),
+            resultSha256: resultRevisionSql(sql`${issueThreadInteractions.result}`),
+          })
           .from(issueThreadInteractions)
-          .where(eq(issueThreadInteractions.issueId, issueId))
-          .orderBy(
-            asc(issueThreadInteractions.createdAt),
-            asc(issueThreadInteractions.id),
-          ),
+          .where(scope)
+          .orderBy(...order)
+        : db.select().from(issueThreadInteractions).where(scope).orderBy(...order);
+      const [rows, issue] = await Promise.all([
+        interactionRows,
         known ? { status: known.status, companyId: known.companyId, executionWorkspaceId: known.executionWorkspaceId } : db
           .select({
             status: issues.status,
@@ -4921,7 +4931,10 @@ export function issueThreadInteractionService(
 
       const interactions = rows
         .filter((row) => !isHeldRoutineSuggestion(row, issue?.status))
-        .map((row) => hydrateInteractionForIssue(row, issue));
+        .map(({ resultSha256, ...row }) => {
+          if (resultSha256) resultRevisions?.set(row.id, resultSha256);
+          return hydrateInteractionForIssue(row, issue);
+        });
       return withAcceptanceReadiness(interactions, issue);
     },
 

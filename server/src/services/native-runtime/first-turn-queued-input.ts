@@ -1,3 +1,4 @@
+import { providerInputRedactor } from "../provider-input-redaction.js";
 import { createHash } from "node:crypto";
 import { and, asc, eq, inArray, isNull, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
@@ -6,7 +7,6 @@ import type { SourceTrustMetadata } from "@paperclipai/shared";
 
 import { queuedCommentIdsFromWakePayload } from "../issue-queued-comment-queue.js";
 import { deliveredQueuedCommentIds } from "../queued-comment-delivery.js";
-import { createRunSecretRedactionRegistry } from "../run-secret-redaction.js";
 import { sanitizeQuarantinedCommentForHigherTrust } from "../source-trust.js";
 import { PROVIDER_TURN_ACCEPTED_EVENT_TYPES } from "./provider-attempt-outcome.js";
 
@@ -260,8 +260,9 @@ export async function claimFirstTurnQueuedInput(
   return db.transaction(async (tx) => {
     // Redact on this transaction's own connection: a second pool connection
     // while the seal holds its locks can wait forever on a one-connection pool.
+    // Ours: the union of both registries of the issue's runs and this run, read strictly (provider-input-redaction.ts).
     const redact = async (messages: QueuedMessage[]) => messages.length === 0 ? [] :
-      createRunSecretRedactionRegistry(tx as unknown as Db).redactForIssue(binding.companyId, binding.issueId,
+      (await providerInputRedactor(tx as unknown as Db, { companyId: binding.companyId, issueId: binding.issueId, runId: binding.runId }))(
         [...new Map(messages.map(message => [message.id, message])).values()].sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime()));
     // Lock in the queue routes' order (task, queue, run) so a concurrent
     // Interrupt and this seal serialize instead of deadlocking.
