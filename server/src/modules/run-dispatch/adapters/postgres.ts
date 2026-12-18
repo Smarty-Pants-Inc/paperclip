@@ -16,7 +16,8 @@ import { readClaimedNativeStopRecovery } from "../../../services/native-runtime/
 import { hasConversationContinuationPolicy } from "../../../services/conversation-continuation.js";
 import { recordedUserStop, userStopBoundaryAt } from "../../../services/run-cancellation.js";
 import { getExecutionBlocker } from "../../../services/execution-blocker.js";
-import { isSupersededReviewSource, runCarriesOnFrom, settleSupersededReviewHold, supersededReviewHoldRefusing }
+import { isSupersededReviewSource, newerReviewWaiting, runCarriesOnFrom, runHasOwnMessage, settledSupersededHoldOnIssue,
+  settleSupersededReviewHold, supersededReviewHoldRefusing }
   from "../../../services/superseded-review-hold.js";
 import { continueFreshInTransaction, recordFreshContinuationCheck } from "../../../services/fresh-continuation-fallback.js";
 import { validateReconstructedWorkspaceDispatch } from "../../../services/native-runtime/native-workspace-reconstruction.js";
@@ -1411,10 +1412,26 @@ export function createPostgresRunDispatchAdapter(
     ]);
     // Fork: a superseded GitHub review's no-replay hold does not hold the work that follows it (this run), unless
     // this run carries on from the superseded run itself. Bounded: each pass settles a distinct hold or stops.
+    let settledSupersededHoldId: string | null = null;
     for (let pass = 0; pass < 4 && recovery?.recoveryActionId && recovery.runId && !runCarriesOnFrom(run, recovery.runId); pass += 1) {
       if (!await settleSupersededReviewHold(tx, { companyId: run.companyId, issueId, recoveryActionId: recovery.recoveryActionId,
         sourceRunId: recovery.runId, followingRunId: run.id, now })) break;
+      settledSupersededHoldId = recovery.recoveryActionId;
       recovery = await blockerFor();
+    }
+    // The newer review's saved request is the follower: a run without a message of its own would carry the superseded
+    // run's delivery (the task's continuation identity). It yields, the task is left free, and the request's inbound
+    // owner is hinted now to release it (the deferred-execution receipt pass).
+    const supersededHoldId = recovery || runHasOwnMessage(contextSnapshot) ? null
+      : settledSupersededHoldId ?? await settledSupersededHoldOnIssue(tx, { companyId: run.companyId, issueId });
+    const newerReview = supersededHoldId ? await newerReviewWaiting(tx, { companyId: run.companyId, issueId }) : null;
+    if (newerReview) {
+      await notifyDeferredExecutionWork(tx, { companyId: run.companyId, requestId: newerReview.id, immediate: true });
+      return { issueId, facts: null, executionBlocker: null, decision: { stale: true as const,
+        errorCode: "execution_reconciliation_required" as const,
+        reason: "A newer review request is waiting for this task. It continues the task with its own delivery.",
+        details: { issueId, recoveryActionId: supersededHoldId, waitingRequestId: newerReview.id },
+      } };
     }
     // A retry, resume or continuation of the superseded review itself would deliver the old review: its settled hold
     // still refuses it.

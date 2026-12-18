@@ -93,9 +93,12 @@ export async function settleSupersededReviewHold(tx: Db, input: {
   if (pending) return false;
   // A person's input saved behind the task (a deferred user wake) is the worker's own obligation: it reconsiders the
   // hold, even after a final refusal, and resumes that input (workspace-recovery.ts, waitingInput). The hold stays.
+  // A saved inbound chat delivery (the newer review's request) is not: its inbound owner releases it once the hold is
+  // settled and the task is free (newerReviewWaiting), whichever actor type it carries.
   const [waitingInput] = await tx.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
     eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.status, "deferred_issue_execution"),
-    eq(agentWakeupRequests.requestedByActorType, "user"), sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`)).limit(1);
+    eq(agentWakeupRequests.requestedByActorType, "user"), sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`,
+    sql`coalesce(${agentWakeupRequests.idempotencyKey}, '') not like 'chat-inbound:%'`)).limit(1);
   if (waitingInput) return false;
   // Pending or uncertain external effects of the stopped run keep their reconciliation fence. The fallback refuses
   // workspace_authority_changed before it reaches these checks, so they are made here: a status decision effect
@@ -157,4 +160,38 @@ export async function isSupersededReviewSource(tx: Db, input: { companyId: strin
   const [run] = await tx.select({ status: heartbeatRuns.status, errorCode: heartbeatRuns.errorCode }).from(heartbeatRuns)
     .where(and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.id, input.runId)));
   return run?.status === "cancelled" && run.errorCode === "github_review_superseded";
+}
+
+/**
+ * The newer review's saved request: the task's deferred inbound chat wake (`chat-inbound:` key) with its own comment.
+ * Only its inbound owner releases it (resumeDeferredChatWake, from the deferred-execution receipt pass), which
+ * re-authorizes the source and queues a run that carries the NEW delivery. A run without a message of its own would
+ * instead inherit the task's continuation identity, the superseded run's, and so the old delivery.
+ */
+export async function newerReviewWaiting(tx: Db, input: { companyId: string; issueId: string }) {
+  const [wake] = await tx.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
+    eq(agentWakeupRequests.companyId, input.companyId), eq(agentWakeupRequests.status, "deferred_issue_execution"),
+    sql`${agentWakeupRequests.payload}->>'issueId' = ${input.issueId}`,
+    sql`coalesce(${agentWakeupRequests.idempotencyKey}, '') like 'chat-inbound:%'`,
+    sql`jsonb_typeof(${agentWakeupRequests.payload} #> '{_paperclipWakeContext,wakeCommentIds}') = 'array'`,
+    sql`${agentWakeupRequests.payload} #> '{_paperclipWakeContext,wakeCommentIds}' <> '[]'::jsonb`)).limit(1);
+  return wake ?? null;
+}
+
+/** Whether a run carries a message of its own (a comment, queued comments or an interaction), so it does not inherit
+ * the task's continuation identity. */
+export function runHasOwnMessage(contextSnapshot: Record<string, unknown>): boolean {
+  const list = (value: unknown) => Array.isArray(value) && value.some(item => typeof item === "string" && item.length > 0);
+  const text = (value: unknown) => typeof value === "string" && value.length > 0;
+  return text(contextSnapshot.wakeCommentId) || text(contextSnapshot.commentId) || list(contextSnapshot.wakeCommentIds)
+    || list(contextSnapshot.queuedCommentIds) || text(contextSnapshot.interactionId) || Boolean(contextSnapshot.durableChatRequest);
+}
+
+/** A hold of this task already settled for a superseded review (the newest). */
+export async function settledSupersededHoldOnIssue(tx: Db, input: { companyId: string; issueId: string }) {
+  const [hold] = await tx.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions).where(and(
+    eq(issueRecoveryActions.companyId, input.companyId), eq(issueRecoveryActions.sourceIssueId, input.issueId),
+    sql`${issueRecoveryActions.evidence}->'automaticRecovery'->>'replay' = ${SUPERSEDED_REVIEW_REPLAY}`))
+    .orderBy(sql`${issueRecoveryActions.updatedAt} desc`).limit(1);
+  return hold?.id ?? null;
 }
