@@ -1,5 +1,6 @@
 import { eq, sql } from "drizzle-orm";
 import { environmentLeases, issueRecoveryActions, type Db } from "@paperclipai/db";
+import { automaticRunBrake } from "../../services/recovery/automatic-run-brake.js";
 
 function earlier(value: unknown, ms: number): unknown {
   if (typeof value === "number") return value > 1_500_000_000_000 && value < 4_000_000_000_000 ? value - ms : value;
@@ -24,4 +25,6 @@ export async function advanceStoredTime(db: Db, ms: number) {
     for (const row of await tx.select().from(issueRecoveryActions))
       await tx.update(issueRecoveryActions).set({ evidence: earlier(row.evidence, ms) as typeof row.evidence, updatedAt: row.updatedAt }).where(eq(issueRecoveryActions.id, row.id));
   });
+  // The probe guard uses real time; reload its deadlines after advancing stored time.
+  automaticRunBrake.reset();
 }
