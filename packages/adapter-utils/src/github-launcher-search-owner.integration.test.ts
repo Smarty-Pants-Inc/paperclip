@@ -75,6 +75,7 @@ describe("gh launcher: the owner a search or repo list names chooses the account
     ["a query after a switch", ["search", "issues", "--locked", "org:example-org"], {}, "example-org"],
     ["a query after a short flag and its value", ["search", "repos", "-L", "5", "user:example-org"], {}, "example-org"],
     ["a query after --", ["search", "issues", "--", "crash", "org:example-org"], {}, "example-org"],
+    ["org: in a group of its own", ["search", "issues", "crash", "(org:second-org)"], {}, "second-org"],
     ["repo: and its own owner", ["search", "prs", "repo:example-org/app", "--owner", "example-org"], {}, "example-org"],
     ["gh repo list <owner>", ["repo", "list", "Example-Org", "--json", "name", "-L", "5"], { cwd: "checkout" }, "example-org"],
     ["gh repo list with flags first", ["repo", "list", "--limit", "5", "second-org"], {}, "second-org"],
@@ -113,6 +114,23 @@ describe("gh launcher: the owner a search or repo list names chooses the account
     ["a GitHub URL in the query, with --owner", ["search", "issues", "https://github.com/second-org/app/issues/1", "--owner", "example-org"], "example-org"],
     ["a GitHub URL in the query alone", ["search", "code", "https://github.com/second-org/app"], "example-org/fetch"],
   ])("does not read %s as the owner", async (_name, args, expected) => {
+    const result = await run(args, { cwd: checkout });
+    expect(result).toMatchObject({ code: 0, stdout: `token-${expected}`, hints: [expected], stderr: "" });
+  });
+
+  // NOT before a group, or a '-' on it, negates every qualifier in the group, at any depth. None of
+  // them chooses the account, refuses the search or hides an owner named outside the group.
+  it.each<[string, string[], string]>([
+    ["NOT (org:<a> OR org:<b>)", ["search", "issues", "crash", "NOT", "(org:example-org", "OR", "org:second-org)"], "example-org/fetch"],
+    ["NOT (org:<a> OR org:<b>) with --owner", ["search", "issues", "crash", "NOT", "(org:example-org", "OR", "org:second-org)", "--owner", "third-org"], "third-org"],
+    ["NOT (three owners)", ["search", "issues", "NOT", "(org:example-org", "OR", "org:second-org", "OR", "org:third-org)"], "example-org/fetch"],
+    ["-(org:<a> OR org:<b>)", ["search", "issues", "--", "crash", "-(org:example-org", "OR", "org:second-org)"], "example-org/fetch"],
+    ["NOT (repo:<a> OR repo:<b>)", ["search", "code", "NOT", "(repo:example-org/x", "OR", "repo:second-org/y)"], "example-org/fetch"],
+    ["org:<c> before the negated group", ["search", "issues", "org:third-org", "NOT", "(org:example-org", "OR", "org:second-org)"], "third-org"],
+    ["org:<c> after the negated group", ["search", "issues", "NOT", "(crash", "OR", "org:second-org)", "org:third-org"], "third-org"],
+    ["a group nested in a negated group", ["search", "issues", "NOT", "(crash", "OR", "(org:second-org", "OR", "org:third-org))"], "example-org/fetch"],
+    ["a negated group left open to the end", ["search", "issues", "org:third-org", "NOT", "(crash", "OR", "org:second-org"], "third-org"],
+  ])("a negated group chooses no account: %s", async (_name, args, expected) => {
     const result = await run(args, { cwd: checkout });
     expect(result).toMatchObject({ code: 0, stdout: `token-${expected}`, hints: [expected], stderr: "" });
   });
