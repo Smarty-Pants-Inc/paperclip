@@ -11,14 +11,15 @@ import { secretOutputForms } from "../agent-identity-redaction.js";
  * the characters whose 6 bits lie wholly inside the value's bytes are kept (its stable core), so the value is found
  * wherever it sits, for example inside "user:pass". Standard and URL-safe alphabets. A core is at least
  * MIN_CORE_CHARS characters, so a short core cannot match ordinary text.
+ *
+ * Percent-encoding has many spellings (encodeURIComponent, form serialization with "+", every byte, either hex case), so
+ * the caller reads a field percent-decoded instead of listing spellings: percentDecodedViews.
  */
 export const MIN_CORE_CHARS = 8;
 
 export type EncodedForms = {
-  /** Matched as they are (base64 is case-sensitive). */
+  /** Base64 cores, matched as they are (base64 is case-sensitive). */
   exact: string[];
-  /** Lower-cased, matched against lower-cased text (percent-encoding hex digits may be either case). */
-  lower: string[];
 };
 
 function base64Cores(form: string): string[] {
@@ -33,28 +34,28 @@ function base64Cores(form: string): string[] {
   return [...cores].filter(core => core.length >= MIN_CORE_CHARS);
 }
 
-function percentForms(form: string): string[] {
-  const component = encodeURIComponent(form);
-  const everyByte = [...Buffer.from(form, "utf8")].map(byte => `%${byte.toString(16).padStart(2, "0")}`).join("");
-  return [component, component.replace(/%20/g, "+"), everyByte].filter(encoded => encoded !== form);
-}
-
 /** The encoded forms of values that are already screened as they are (each of 8 or more characters). */
 export function encodedValueForms(values: readonly string[]): EncodedForms {
-  const exact = new Set<string>(), lower = new Set<string>();
+  const exact = new Set<string>();
   for (const value of values) {
-    for (const form of secretOutputForms([value])) {
-      for (const core of base64Cores(form)) exact.add(core);
-      for (const encoded of percentForms(form)) lower.add(encoded.toLowerCase());
-    }
+    for (const form of secretOutputForms([value])) for (const core of base64Cores(form)) exact.add(core);
   }
-  return { exact: [...exact], lower: [...lower] };
+  return { exact: [...exact] };
 }
 
 /** Whether the text holds any encoded form. */
 export function holdsEncodedValue(text: string, forms: EncodedForms): boolean {
-  if (forms.exact.some(core => text.includes(core))) return true;
-  if (!forms.lower.length) return false;
-  const lowered = text.toLowerCase();
-  return forms.lower.some(encoded => lowered.includes(encoded));
+  return forms.exact.some(core => text.includes(core));
+}
+
+const PERCENT_RUN = /(?:%[0-9a-fA-F]{2})+/g;
+const decodeRuns = (text: string) => text.replace(PERCENT_RUN, run => Buffer.from(run.replace(/%/g, ""), "hex").toString("utf8"));
+
+/** The field read percent-decoded, as a URL (a "+" kept) and as a form (a "+" read as a space); none if nothing decodes. */
+export function percentDecodedViews(text: string): string[] {
+  const hasRun = /%[0-9a-fA-F]{2}/.test(text);
+  if (!hasRun && !text.includes("+")) return [];
+  const url = hasRun ? decodeRuns(text) : text;
+  const form = decodeRuns(text.replace(/\+/g, " "));
+  return [...new Set([url, form])].filter(view => view !== text);
 }
