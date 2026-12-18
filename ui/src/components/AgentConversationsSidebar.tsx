@@ -5,6 +5,7 @@ import { queryViewKind } from "./QueryView";
 import { useAgentChatNavigation, useOpenAgentChat } from "@/hooks/useAgentChatNavigation";
 import { topTaskTargets, usePreloadTaskChats } from "@/hooks/usePreloadTaskChats";
 import { loadIssueChatBootstraps, startIssueChatBootstrap } from "@/lib/issue-chat-bootstrap";
+import { isColdIssueChat } from "@/lib/issueDetailCache";
 import { useLocation, useNavigate } from "@/lib/router";
 import { useSidebar } from "@/context/SidebarContext";
 import { agentRouteRef } from "@/lib/utils";
@@ -51,8 +52,10 @@ export function AgentConversationsSidebar({ compact = false, mobileSwitcher = fa
       .flatMap(chat => chat.conversationAgentId && !rosterIds.has(chat.conversationAgentId) ? [chat.conversationAgentId] : []))];
   }, [agents.isSuccess, chats.data, roster]);
   const historyAgents = useQueries({ queries: missingIds.map(id => ({
-    queryKey: queryKeys.agents.detail(id), queryFn: () => agentsApi.get(id, companyId!),
+    queryKey: queryKeys.agents.detail(id),
+    queryFn: ({ signal }: { signal?: AbortSignal }) => agentsApi.get(id, companyId!, { signal }),
     staleTime: 60_000,
+    refetchOnWindowFocus: false,
   })) });
   const historyAgentsSignature = historyAgents
     .map(result => `${result.data?.id ?? ""}:${String(result.data?.updatedAt ?? "")}`)
@@ -131,7 +134,12 @@ export function AgentConversationsSidebar({ compact = false, mobileSwitcher = fa
     }
     return topTaskTargets(orderedConversationChats(), (chat) => ({ id: chat.id, identifier: chat.identifier ?? null }));
   }, [chats.data, chatByAgentId, orderedAgents, pinnedAgentIds]);
-  usePreloadTaskChats(companyId, preloadTargets, Boolean(companyId && chats.isSuccess && preloadTargets.length > 0));
+  usePreloadTaskChats(
+    companyId,
+    preloadTargets,
+    Boolean(companyId && chats.isSuccess && preloadTargets.length > 0),
+    { cooldownScope: "agent-conversations" },
+  );
 
   const agentByEncodedRef = useMemo(
     () =>
@@ -148,6 +156,7 @@ export function AgentConversationsSidebar({ compact = false, mobileSwitcher = fa
       if (!agent || !companyId) return;
       const existing = chatByAgentId.get(agent.id);
       if (!existing?.id) return;
+      if (!isColdIssueChat(queryClient, [existing.id, existing.identifier])) return;
       if (options?.foreground) {
         void startIssueChatBootstrap(queryClient, companyId, existing.id, [existing.id, existing.identifier]);
       } else {

@@ -1,4 +1,5 @@
 import { adapterStartsNoHostProcess } from "../../adapters/registry.js";
+import { PROMPT_SECTIONS_BEYOND_TASK_KEY } from "../managed-ai-session-personal-use.js";
 import { managedSandboxRequired } from "../managed-sandbox-host-floor.js";
 import { assertProviderApiPlacementPolicy, resolveProviderApiPlacement } from "../native-runtime/provider-api-placement.js";
 import { heartbeatExternalProvider, nativeExecutionUsesTaskWorkspace } from "./external-provider.js";
@@ -147,7 +148,79 @@ function readNonEmptyString(value: unknown): string | null {
   return typeof value === "string" && value.trim().length > 0 ? value : null;
 }
 
+export function applyConcurrentWorkspaceNoteToContext(
+  context: Record<string, unknown>,
+  concurrentWorkspaceNote: string | null | undefined,
+): void {
+  if (!concurrentWorkspaceNote) return;
+  // Ours (a shared AI connection): the note names another task's run and identifier, a section beyond this run's own task. It is named on
+  // the same list task-context.ts fills, where it is appended (after task preparation), so runtime selection marks the run with it
+  // (recordRunPromptSources).
+  context[PROMPT_SECTIONS_BEYOND_TASK_KEY] = [...new Set([...(Array.isArray(context[PROMPT_SECTIONS_BEYOND_TASK_KEY])
+    ? (context[PROMPT_SECTIONS_BEYOND_TASK_KEY] as unknown[]).filter((name): name is string => typeof name === "string") : []),
+    "sharedWorkspaceHolder"])];
+  const appendConcurrentWorkspaceNote = (value: unknown) => {
+    const existing = typeof value === "string" ? value.trimEnd() : "";
+    return existing
+      ? `${existing}\n${concurrentWorkspaceNote}`
+      : concurrentWorkspaceNote;
+  };
+  context.paperclipTaskMarkdown = appendConcurrentWorkspaceNote(
+    context.paperclipTaskMarkdown,
+  );
+  context.paperclipTaskMarkdownAssignment = appendConcurrentWorkspaceNote(
+    context.paperclipTaskMarkdownAssignment,
+  );
+  if (typeof context.paperclipTaskMarkdownCompact === "string") {
+    context.paperclipTaskMarkdownCompact = appendConcurrentWorkspaceNote(
+      context.paperclipTaskMarkdownCompact,
+    );
+  }
+  if (typeof context.paperclipTaskMarkdownAssignmentCompact === "string") {
+    context.paperclipTaskMarkdownAssignmentCompact = appendConcurrentWorkspaceNote(
+      context.paperclipTaskMarkdownAssignmentCompact,
+    );
+  }
+}
+
+export async function executeParallelTaskAndEnvironmentPreparation<
+  TTaskContext,
+  TLedgerScope,
+  TWorkspaceSelection extends { concurrentWorkspaceNote?: string | null },
+>(input: {
+  context: Record<string, unknown>;
+  prepareTaskContext: () => Promise<TTaskContext>;
+  persistLedgerScope: () => Promise<TLedgerScope>;
+  selectWorkspace: () => Promise<TWorkspaceSelection>;
+}): Promise<{
+  taskContext: TTaskContext;
+  ledgerScope: TLedgerScope;
+  workspaceSelection: TWorkspaceSelection;
+}> {
+  const [taskContextRes, ledgerScopeRes, workspaceSelectionRes] =
+    await Promise.allSettled([
+      input.prepareTaskContext(),
+      input.persistLedgerScope(),
+      input.selectWorkspace(),
+    ]);
+  if (taskContextRes.status === "rejected") throw taskContextRes.reason;
+  if (ledgerScopeRes.status === "rejected") throw ledgerScopeRes.reason;
+  if (workspaceSelectionRes.status === "rejected") {
+    throw workspaceSelectionRes.reason;
+  }
+  applyConcurrentWorkspaceNoteToContext(
+    input.context,
+    workspaceSelectionRes.value.concurrentWorkspaceNote,
+  );
+  return {
+    taskContext: taskContextRes.value,
+    ledgerScope: ledgerScopeRes.value,
+    workspaceSelection: workspaceSelectionRes.value,
+  };
+}
+
 export async function selectHeartbeatEnvironment(db: Db, input: HeartbeatEnvironmentSelectionInput) {
+  let concurrentWorkspaceNote: string | null = null;
   const { run, agent } = input;
   const { issueRef, issueContext, issueId, context, executionProjectId, workspaceProjectContext, boundSourceWorkspace, hasSelectedWorkspaceSource, responsibleUserId } = input.task;
   let taskWorkspaceIntent = input.task.taskWorkspaceIntent;
@@ -456,7 +529,7 @@ export async function selectHeartbeatEnvironment(db: Db, input: HeartbeatEnviron
       authorizationActor: { type: "agent", agentId: agent.id, companyId: agent.companyId, source: "agent_jwt", runId: run.id,
         onBehalfOfUserId: responsibleUserId === "local-board" ? null : responsibleUserId },
     });
-    if (!reopened.ok) throw new Error(reopened.message);
+    if (!reopened.ok) throw new Error(reopened.message, { cause: reopened.cause });
     if (reopened.reopened) {
       await executionWorkspacesSvc.clearReopenPendingConsumptionForUnconsumedReopen({
         workspaceId: existingExecutionWorkspace.id, issue: boundIssue, actor, expectedGeneration: reopened.generation,
@@ -663,33 +736,9 @@ export async function selectHeartbeatEnvironment(db: Db, input: HeartbeatEnviron
 
       const holderIssueLabel =
         workspaceHolder.issueIdentifier ?? workspaceHolder.issueId;
-      const concurrentWorkspaceNote =
+      concurrentWorkspaceNote =
         `shared workspace is concurrently held by run ${workspaceHolder.runId} (issue ${holderIssueLabel}); ` +
         "expect concurrent mutations, coordinate via commits";
-      const appendConcurrentWorkspaceNote = (value: unknown) => {
-        const existing = typeof value === "string" ? value.trimEnd() : "";
-        return existing
-          ? `${existing}\n${concurrentWorkspaceNote}`
-          : concurrentWorkspaceNote;
-      };
-      context.paperclipTaskMarkdown = appendConcurrentWorkspaceNote(
-        context.paperclipTaskMarkdown,
-      );
-      context.paperclipTaskMarkdownAssignment = appendConcurrentWorkspaceNote(
-        context.paperclipTaskMarkdownAssignment,
-      );
-      if (typeof context.paperclipTaskMarkdownCompact === "string") {
-        context.paperclipTaskMarkdownCompact =
-          appendConcurrentWorkspaceNote(
-            context.paperclipTaskMarkdownCompact,
-          );
-      }
-      if (typeof context.paperclipTaskMarkdownAssignmentCompact === "string") {
-        context.paperclipTaskMarkdownAssignmentCompact =
-          appendConcurrentWorkspaceNote(
-            context.paperclipTaskMarkdownAssignmentCompact,
-          );
-      }
       logger.info(
         {
           event: "shared_workspace_concurrent_dispatch",
@@ -784,5 +833,6 @@ export async function selectHeartbeatEnvironment(db: Db, input: HeartbeatEnviron
     explicitTaskDirectory,
     useIsolatedTaskDirectory,
     detachedCrossStorageReview,
+    concurrentWorkspaceNote,
   };
 }

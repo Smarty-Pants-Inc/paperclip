@@ -320,7 +320,7 @@ describe("agent secret binding policy", () => {
     expect(response.status).toBe(200);
     return response.body as { mode: string; revision: string; unsortedSecrets?: Array<{ id: string }>; personApprovalSecrets: Array<{ id: string }> };
   };
-  /** A company secret that existed when the policy was installed, as migration 0571 leaves it: not sorted yet. */
+  /** A company secret that existed when the policy was installed, as migration 0576 leaves it: not sorted yet. */
   async function existedAtInstall(fixture: Fixture, secretId: string) {
     await db.insert(companySecretBindingUnsortedSecrets).values({ secretId, companyId: fixture.companyId });
   }

@@ -7,6 +7,7 @@ import {
 } from "./membership-read-cache.js";
 import { and, eq, inArray, isNull, or, sql, type SQL } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
+import { INBOX_READ_PERMISSION, parseInboxReadScope } from "./inbox-read-grant-scope.js";
 import { preparedStatement, preparedStatements } from "./prepared-statements.js";
 import { agentInteractionDenial, type AgentInteractionDenial, type AgentInteractionOperation } from "./agent-interaction-policy.js";
 import { currentPluginInteractionOrigin } from "./plugin-interaction-context.js";
@@ -45,6 +46,7 @@ import type {
 } from "@paperclipai/shared";
 import {
   LOW_TRUST_REVIEW_PRESET,
+  isAgentStatusInvokable,
   extractAgentMentionIds,
   trustPresetSchema,
   lowTrustBoundarySchema,
@@ -1914,6 +1916,7 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
       input.action === "agent_config:update" ||
       input.action === "skill_config:update" ||
       input.action === "inbox:manage" ||
+      input.action === "inbox:read" ||
       input.action === "runtime:manage" ||
       input.action === "secrets:read" ||
       input.action === "secrets:propose"
@@ -2982,6 +2985,69 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
     }
 
 
+    if (input.action === "inbox:read") {
+      // Read only. A grantable permission, decided like inbox:manage's grant: an agent holding an
+      // inbox:read grant may read the inbox of every active member the grant's scope covers (an
+      // unscoped grant covers every member). There is no default-allow rule here; the default is
+      // written as data, by granting the permission. Low-trust runs are denied above. The agent must be
+      // eligible to run at the moment of the read (a paused agent keeps its grant but cannot read): the
+      // status is checked beside the memberships below, so a writer that re-activates a membership or
+      // resumes an agent without clearing the grant still fails closed.
+      const targetUserId = typeof input.scope?.userId === "string" ? input.scope.userId.trim() : "";
+      if (!targetUserId) {
+        return deny({
+          action: input.action,
+          reason: "inbox_target_user_unresolved",
+          explanation: "Inbox target user could not be resolved from the request.",
+        });
+      }
+      const targetMembership = await getActiveMembership(companyId, "user", targetUserId);
+      if (!targetMembership) {
+        return deny({
+          action: input.action,
+          reason: "deny_missing_membership",
+          explanation: "The person whose inbox was requested is not an active member of this company.",
+        });
+      }
+      const readerMembership = await getActiveMembership(companyId, "agent", actorAgentId);
+      if (!readerMembership) {
+        return deny({
+          action: input.action,
+          reason: "deny_missing_membership",
+          explanation: "This agent is not an active member of this company.",
+        });
+      }
+      if (!isAgentStatusInvokable(actorAgent.status)) {
+        return deny({
+          action: input.action,
+          reason: "deny_missing_membership",
+          explanation: "Actor agent is not active in the target company.",
+        });
+      }
+      const readGrant = await findGrant(companyId, "agent", actorAgentId, INBOX_READ_PERMISSION);
+      if (!readGrant) {
+        return deny({ action: input.action, reason: "deny_missing_grant", explanation: "Missing permission: inbox:read." });
+      }
+      // Only an explicitly unscoped grant covers every member. Any scope must be exactly { userId } of the
+      // requested member; an unknown, blank or extra key never means "no limit" for this key.
+      const readScope = parseInboxReadScope(readGrant.scope);
+      if (readScope.kind === "everyone" || (readScope.kind === "user" && readScope.userId === targetUserId)) {
+        return allow({
+          action: input.action,
+          reason: "allow_explicit_grant",
+          explanation: "Allowed by explicit grant inbox:read.",
+          grant: { principalType: "agent", principalId: actorAgentId, permissionKey: "inbox:read", scope: readGrant.scope ?? null },
+        });
+      }
+      return deny({
+        action: input.action,
+        reason: "deny_scope",
+        explanation: readScope.kind === "malformed"
+          ? "This agent's inbox:read grant has a scope that cannot be read, so it covers nobody."
+          : "Permission inbox:read does not cover the requested user.",
+      });
+    }
+
     if (input.action === "inbox:manage") {
       if (!isSimpleAssignableAgentStatus(actorAgent.status)) {
         return deny({
@@ -3347,6 +3413,7 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
     if (
       input.actor.type !== "agent" ||
       input.action === "inbox:manage" ||
+      input.action === "inbox:read" ||
       !responsibleUserId ||
       !agentDecision.allowed
     ) {
