@@ -1,6 +1,7 @@
 import { chatGitHubReviews } from "@paperclipai/db";
 import { eq } from "drizzle-orm";
 import { expect, it } from "vitest";
+import { chatHistoryActionBlocks } from "../helpers/chat-history-proof.js";
 import { createGitHubHarness } from "./github-harness.js";
 import { createGitHubReviewHarness } from "./github-review-harness.js";
 import { createChatChannelHarness } from "./harness.js";
@@ -59,6 +60,7 @@ describeEmbeddedPostgres("GitHub review checks on an unchanged head", () => {
     expect(result.writes).toHaveLength(0);
     expect(result.statuses).toEqual([]);
     expect(result.action.status).toBe("cancelled");
+    expect(await chatHistoryActionBlocks(h.db, result.action.id)).toBe(false);
     expect(result.review.state).not.toBe("superseded");
   });
 
@@ -67,6 +69,7 @@ describeEmbeddedPostgres("GitHub review checks on an unchanged head", () => {
     expect(result.writes).toHaveLength(0);
     expect(result.statuses).toEqual(["in_progress"]);
     expect(result.action.status).toBe("cancelled");
+    expect(await chatHistoryActionBlocks(h.db, result.action.id)).toBe(false);
   });
 
   it.each([false, true])("publishes on an open pull request (existing check: %s)", async existing => {
