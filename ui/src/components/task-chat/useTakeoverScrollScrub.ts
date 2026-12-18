@@ -429,7 +429,7 @@ export function useTakeoverScrollScrub({
 
     if (resizeOnScroll) {
       scroller.addEventListener("scroll", onScroll, { passive: true });
-      syncFromScroll(0);
+      if (!scroller.closest("[inert]")) syncFromScroll(0); // a hidden conversation is parked at the top, not at a reader's place
     }
     takeoverEl.addEventListener("wheel", onWheel, { passive: false });
     takeoverEl.addEventListener("touchstart", onTouchStart, { passive: true });
