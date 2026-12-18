@@ -12,7 +12,7 @@ import { and, eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
   activityLog, agents, agentWakeupRequests, assets, companies, companyMemberships, connectionGrants, createDb, heartbeatRunEvents,
-  heartbeatRuns, issues, runnerApiResponseReservations, storedObjectDeletions, toolApplications, toolConnectionContentDeletions,
+  heartbeatRuns, issueComments, issues, runnerApiResponseReservations, storedObjectDeletions, toolApplications, toolConnectionContentDeletions,
   toolConnections, toolInvocations,
 } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
@@ -29,6 +29,7 @@ const SAME_HOUR = "This case goes to the product owner the same hour.";
 const RAISED_LOG = "Connection content deletion case raised";
 const FAILED_LOG = "Could not write the connection content deletion case; it stays owed and is retried";
 const REPEATED = "tool_connection.content_deletion_case_repeated";
+const NOTED_LOG = "Connection content deletion start added to its case";
 const OWED = "tool_connection.content_deletion_case_owed";
 // Every connection the tests make has this display name. A task is visible to the whole company; a connection's name
 // and full id are not, so neither is in a task.
@@ -91,10 +92,19 @@ async function startServerProcess(databaseUrl: string, home: string, env: Record
     resolve();
   }));
 
-  /** Resolves once `count` log lines match, counting lines already seen; fails at the deadline or if the server exits. */
-  function waitForLines(match: (line: LogLine) => boolean, count = 1, ms = DEADLINE_MS): Promise<LogLine[]> {
+  /**
+   * Resolves once `count` log lines match (or, with `key`, `count` distinct keys of matching lines), counting lines
+   * already seen; fails at the deadline or if the server exits.
+   */
+  function waitForLines(match: (line: LogLine) => boolean, count = 1, ms = DEADLINE_MS, key?: (line: LogLine) => unknown): Promise<LogLine[]> {
     return new Promise((resolve, reject) => {
-      const found = () => lines.filter(match);
+      const found = () => {
+        const matching = lines.filter(match);
+        if (!key) return matching;
+        const seen = new Map<unknown, LogLine>();
+        for (const line of matching) if (!seen.has(key(line))) seen.set(key(line), line);
+        return [...seen.values()];
+      };
       const done = (error?: Error) => {
         clearTimeout(timer);
         events.off("line", onLine);
@@ -308,8 +318,20 @@ describe.skipIf(!support.supported)("connection content deletion, left at its de
   const tasksOf = (companyId: string) => db.select().from(issues).where(eq(issues.companyId, companyId)).orderBy(issues.createdAt);
   const recordedOn = (connectionId: string, action: string) => db.select().from(activityLog)
     .where(and(eq(activityLog.entityType, "tool_connection"), eq(activityLog.entityId, connectionId), eq(activityLog.action, action)));
-  /** Closes a raised task, as its assignee would once the case is decided. */
-  const closeTask = (issueId: string) => db.update(issues).set({ status: "cancelled" }).where(eq(issues.id, issueId));
+  /** Closes a raised task through the API, as its assignee would once the case is decided. */
+  const closeTask = async (issueId: string) => {
+    const closed = await server.api("PATCH", `/issues/${issueId}`, { status: "cancelled" });
+    expect(closed.status, JSON.stringify(closed.body)).toBe(200);
+    expect((await db.select().from(issues).where(eq(issues.id, issueId)))[0]?.status).toBe("cancelled");
+  };
+  /** Resolves once `check` holds; fails at the one deadline. It waits on the outcome itself, not on elapsed time. */
+  async function until(check: () => Promise<boolean>, what: string, ms = DEADLINE_MS) {
+    const deadline = Date.now() + ms;
+    while (!(await check())) {
+      if (Date.now() > deadline) throw new Error(`Not reached by the deadline: ${what}`);
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+  }
   const raisedFor = (connectionId: string) => (line: LogLine) => line.msg === RAISED_LOG && line.connectionId === connectionId;
 
   /** Waits for the running server to raise `count` cases for the connection, then checks one task per event. */
@@ -409,6 +431,27 @@ describe.skipIf(!support.supported)("connection content deletion, left at its de
     await expectNothingDeleted(f);
   }, 120_000);
 
+  it("adds another start for a connection to its open case's task, and raises no second task", async () => {
+    const f = await fixture();
+    expect((await server.api("POST", `${f.url}/stored-content/deletion`)).status).toBe(403);
+    const [task] = await expectCases(f, "requested", 1);
+    const grantId = randomUUID();
+    await db.insert(connectionGrants).values({ id: grantId, companyId: f.companyId, connectionId: f.connectionId, kind: "organization", status: "active" });
+    expect((await server.api("DELETE", `${f.url}/grants/${grantId}`)).status).toBe(200);
+    // One case for the connection: the revocation is recorded on it, not owed as a case of its own.
+    expect(await recordedOn(f.connectionId, OWED)).toHaveLength(1);
+    expect(await recordedOn(f.connectionId, REPEATED)).toHaveLength(1);
+    // The server's worker adds the revocation to the open task.
+    await server.waitForLines((line) => line.msg === NOTED_LOG && line.connectionId === f.connectionId);
+    const comments = await db.select().from(issueComments).where(eq(issueComments.issueId, task!.id));
+    const notes = comments.filter((comment) => comment.body.includes("`access_revoked`"));
+    expect(notes).toHaveLength(1);
+    expect(notes[0]!.body).not.toContain(f.connectionId);
+    expect(notes[0]!.body).not.toContain(f.name);
+    expect(await tasksOf(f.companyId)).toHaveLength(1);
+    await expectNothingDeleted(f);
+  }, 120_000);
+
   it("removes a Google connection without deleting what was read, and raises connection_removed", async () => {
     const f = await fixture();
     expect((await server.api("DELETE", f.url)).status).toBe(200);
@@ -497,7 +540,7 @@ describe.skipIf(!support.supported)("connection content deletion, left at its de
       expect((await server.api("GET", "/tools/oauth/cloud-connector/enrollment")).status).toBe(200);
       expect(await recordedOn(f.connectionId, OWED)).toHaveLength(1);
       expect(await recordedOn(f.connectionId, REPEATED)).toHaveLength(2);
-      await new Promise((resolve) => setTimeout(resolve, 2_000));
+      // A task is only ever written for an owed case, and the one owed case is raised: no other task can follow.
       expect(await tasksOf(f.companyId)).toHaveLength(1);
       await expectNothingDeleted(f);
     } finally {
@@ -550,7 +593,9 @@ describe.skipIf(!support.supported)("connection content deletion, left at its de
       }
       expect((await server.api("POST", `${healthy.url}/stored-content/deletion`)).status).toBe(403);
       const blockedIds = new Set<string>(blockedConnections.map((target) => target.connectionId));
-      const failed = await server.waitForLines((line) => line.msg === FAILED_LOG && blockedIds.has(line.connectionId ?? ""), 26);
+      // One deadline for 26 distinct cases: a retried case cannot fill the count early.
+      const failed = await server.waitForLines((line) => line.msg === FAILED_LOG && blockedIds.has(line.connectionId ?? ""), 26,
+        DEADLINE_MS, (line) => line.caseKey);
       expect(new Set(failed.map((line) => line.caseKey)).size).toBe(26);
       // A failure is logged by bounded fields: no query, no parameters, no task text.
       for (const line of failed) {
@@ -602,17 +647,25 @@ describe.skipIf(!support.supported)("connection content deletion, left at its de
     ]).returning();
     await db.insert(runnerApiResponseReservations).values({ companyId, runId: run!.id, assetId: saved!.id, reservedBytes: READ.length });
 
+    // Queued before this change by the earlier writer, whose kind ("asset") cannot tell a file from a saved response,
+    // for a company already deleted: nothing about it says it is safe to delete.
+    const goneCompanyId = randomUUID();
+    const legacy = await put(`${goneCompanyId}/runner-api-responses/earlier.json`);
+    await db.insert(storedObjectDeletions).values({ companyId: goneCompanyId, kind: "asset", objectKey: legacy });
+
     const removed = await server.api("DELETE", `/companies/${companyId}`);
     expect(removed.status, JSON.stringify(removed.body)).toBe(200);
     const queued = () => db.select().from(storedObjectDeletions).where(eq(storedObjectDeletions.companyId, companyId));
-    // The uploaded file is deleted by the server's own worker, with its queue row.
-    const deadline = Date.now() + DEADLINE_MS;
-    while (await exists(uploaded) && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 250));
-    expect(await exists(uploaded)).toBe(false);
+    // The uploaded file is deleted by the server's own worker, with its queue row: both, under one deadline.
+    await until(async () => !(await exists(uploaded)) && !(await queued()).some((row) => row.objectKey === uploaded),
+      "the uploaded file and its queue row deleted");
     const left = await queued();
-    expect(left.map((row) => row.objectKey)).not.toContain(uploaded);
     // The run log and the saved response stay queued, and the saved response's file stays.
     expect(left.map((row) => row.objectKey).sort()).toEqual([`${companyId}/run.ndjson`, savedResponse].sort());
     expect(await exists(savedResponse)).toBe(true);
+    // The earlier, ambiguous row stays queued and its object stays.
+    expect((await db.select().from(storedObjectDeletions).where(eq(storedObjectDeletions.companyId, goneCompanyId)))
+      .map((row) => row.objectKey)).toEqual([legacy]);
+    expect(await exists(legacy)).toBe(true);
   }, 120_000);
 });
