@@ -1,12 +1,13 @@
 import { createHash, randomUUID } from "node:crypto";
-import { eq } from "drizzle-orm";
+import { desc, eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { agents, assets, companies, createDb, heartbeatRunEvents, heartbeatRuns, issueAttachments, issueComments, issues, issueThreadInteractions } from "@paperclipai/db";
-import { caseExecutionMarkdown, caseFactsFingerprint, type CaseExecutionContext } from "../case-context.js";
+import { agents, assets, cases, companies, createDb, documentRevisions, documents, heartbeatRunEvents, heartbeatRuns, issueAttachments, issueComments, issueDocuments, issues, issueThreadInteractions } from "@paperclipai/db";
+import { caseFactsFingerprint, type CaseExecutionContext } from "../case-context.js";
 import { buildExecutionContinuation } from "../execution-continuation.js";
 import { startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
 import { buildPaperclipWakePayload } from "../heartbeat/run-preparation.js";
 import { buildPaperclipTaskMarkdown } from "../heartbeat/task-markdown.js";
+import { prepareHeartbeatTaskContext } from "../heartbeat/task-context.js";
 import { nativeAssignmentDigest, nativeAssignmentDigestToRecord, nativeRunSubmittedTurn, previousNativeTurn } from "../heartbeat/runtime-selection.js";
 import { buildNativeExecutionInput } from "./native-execution-input.js";
 import { findNativeSessionResumeRun } from "./native-session-resume.js";
@@ -309,7 +310,7 @@ describe("the opening of a kept native session's next turn", () => {
   /** Runs over one kept session, each with its assignment, then a monitor wake's native input under the last one. */
   async function monitorAfter(issue: Awaited<ReturnType<typeof task>>,
     runs: Array<{ assignment: string; brief?: string; control?: boolean; noDigest?: boolean; unsubmitted?: boolean; startedOnly?: boolean }>, current: string,
-    issueEdit: Partial<{ status: string; priority: string }> = {}, currentBrief = current, _caseRun = false,
+    issueEdit: Partial<{ status: string; priority: string }> = {}, currentBrief = current,
     between: { rejection?: string } = {}) {
     // The brief's digest as task-context records it (paperclipTaskBriefSha256): the assignment without the wake's comments.
     const briefSha = (brief: string) => createHash("sha256").update(brief).digest("hex");
@@ -426,29 +427,103 @@ describe("the opening of a kept native session's next turn", () => {
     expect(input.continuationPrompt, "the compact continuation").toEqual(expect.any(String));
   }, 60_000);
 
-  // A workflow case's run renders the case section before the task's assignment. The case projection delivers case
-  // changes (facts, hand-overs, phase); the rest of the brief (the plan among it) is the digest's, as for any task.
-  const caseSection = (issue: Awaited<ReturnType<typeof task>>, phase: string) => {
-    const facts = { summary: "Bridge case", fields: {}, documents: [], relatedTasks: [], workProducts: [] };
-    return caseExecutionMarkdown({ id: "case", identifier: "KPT-C1", title: issue.title, phase, handoffVersion: phase === "triage" ? 1 : 2,
-      taskId: issue.id, issueStatusVersion: 1, factsSha256: caseFactsFingerprint(facts), data: JSON.stringify(facts),
-      incomingHandoff: null, omitted: false, readPath: "/api/cases/case" } as unknown as CaseExecutionContext);
-  };
-  it.each([false, true])("keeps the full framing for a case run's monitor wake after its plan changed (Compact now between: %s)", async (control) => {
+  // A workflow case's kept session on the real path: the case row, the task's plan document, task-context's brief and
+  // case projection for each run, and runtime selection's digest. The case projection delivers case changes (facts,
+  // hand-overs, phase); the rest of the brief (the plan among it) is the digest's, as for any task.
+  async function caseTask() {
     const issue = await task();
-    const before = assignment(issue), after = assignment(issue, { criteria: "draft only, do not publish" });
-    const input = await monitorAfter(issue, [{ assignment: caseSection(issue, "triage") + before, brief: before },
-      ...(control ? [{ assignment: caseSection(issue, "triage") + after, brief: after, control }] : [])],
-    caseSection(issue, "triage") + after, {}, after, true);
+    const [caseRow] = await db.insert(cases).values({ companyId, workIssueId: issue.id, phase: "triage", handoffVersion: 1,
+      caseNumber: Math.floor(Math.random() * 1_000_000), identifier: `KPT-C${randomUUID().slice(0, 6)}`, caseType: "bridge",
+      title: "Bridge case", summary: "Keep the bridge running", status: "in_progress" }).returning();
+    const [document] = await db.insert(documents).values({ companyId, title: "Plan", format: "markdown",
+      latestBody: "Plan\n\nAcceptance criteria: publish the report on Friday" } as never).returning();
+    await db.insert(issueDocuments).values({ companyId, issueId: issue.id, documentId: document!.id, key: "plan" } as never);
+    return { issue, caseId: caseRow!.id, planDocumentId: document!.id };
+  }
+  async function writePlan(documentId: string, body: string) {
+    const [current] = await db.select({ count: documentRevisions.revisionNumber }).from(documentRevisions)
+      .where(eq(documentRevisions.documentId, documentId)).orderBy(desc(documentRevisions.revisionNumber)).limit(1);
+    const [revision] = await db.insert(documentRevisions).values({ companyId, documentId, revisionNumber: (current?.count ?? 0) + 1,
+      body } as never).returning();
+    await db.update(documents).set({ latestRevisionId: revision!.id, latestBody: body } as never).where(eq(documents.id, documentId));
+  }
+  /** Runs of a case task over one kept session, each prepared by task-context, then a monitor wake's native input. */
+  async function caseRunsThenMonitor(issue: Awaited<ReturnType<typeof task>>,
+    runs: Array<{ before?: () => Promise<void>; control?: boolean }>, beforeMonitor: () => Promise<void>) {
+    const sessionId = randomUUID(), providerSessionId = randomUUID();
+    const prepare = async (turnRunId: string, context: Record<string, unknown>) => {
+      const [row] = await db.select().from(issues).where(eq(issues.id, issue.id));
+      await db.insert(heartbeatRuns).values({ id: turnRunId, companyId, agentId, status: "running", runtimeMode: "native",
+        nativeIssueId: issue.id, issueId: issue.id, nativeSessionId: sessionId, invocationSource: "automation",
+        createdAt: new Date(), contextSnapshot: context });
+      const prepared = { ...context };
+      await prepareHeartbeatTaskContext(db, { run: { id: turnRunId }, agent: { id: agentId, companyId, adapterType: "paperclip_runner" },
+        task: { issueRef: { id: row!.id, identifier: row!.identifier, title: row!.title, status: row!.status, priority: row!.priority,
+          workMode: row!.workMode, conversationAgentId: null, description: row!.description, projectId: null } as never,
+          issueContext: null, context: prepared, taskSession: null },
+        policy: { trustPreset: { kind: "standard" } as never, experimentalInstanceSettings: { enableCases: true } },
+        services: { issuesSvc: { getAncestors: async () => [] } as never, getPinnedSkillTestContext: async () => null } });
+      return prepared as Record<string, unknown> & { paperclipCase?: CaseExecutionContext; paperclipTaskMarkdownAssignment?: string };
+    };
+    const brief = { id: issue.id, identifier: issue.identifier, title: issue.title, description: issue.description, workMode: "standard" };
+    const inputFor = (turnRunId: string, prepared: Awaited<ReturnType<typeof prepare>>, extra: Partial<Parameters<typeof buildNativeExecutionInput>[0]> = {}) =>
+      buildNativeExecutionInput({ companyId, runId: turnRunId, agentId, issue: brief, taskPrompt: prepared.paperclipTaskMarkdownAssignment ?? "",
+        caseContext: prepared.paperclipCase ?? null,
+        workspace: { id: turnRunId, cwd: "/workspace", repoUrl: null, repoRef: null, branchName: null }, normalizedSessionId: sessionId,
+        provider: "codex", runtimeContext: nativeRuntimeContextFixture(),
+        completionContract: { id: randomUUID(), sha256: `sha256:${"a".repeat(64)}`, schemaVersion: "paperclip.run-result.v1",
+          contract: { revision: "1", objective: "Keep the bridge running.", criteria: [{ id: "objective", requirement: "Answer the wake" }] } },
+        ...extra });
+    const digestOf = async (turnRunId: string, prepared: Awaited<ReturnType<typeof prepare>>) => nativeAssignmentDigest({
+      brief: prepared.paperclipTaskBriefSha256, sections: "",
+      wakeIssue: (await buildPaperclipWakePayload({ db, companyId, agentId, runId: turnRunId, contextSnapshot: prepared }) as { issue?: unknown }).issue });
+    let previous: { run: { runnerProfileJson: unknown }; submitted: boolean } | null = null;
+    for (const run of runs) {
+      await run.before?.();
+      const turnRunId = randomUUID();
+      const context = run.control ? { issueId: issue.id, wakeReason: "context_compaction", contextCompactionRequestId: randomUUID() }
+        : { issueId: issue.id, wakeReason: "issue_commented" };
+      const prepared = await prepare(turnRunId, context);
+      const recorded = nativeAssignmentDigestToRecord({ context, previous, assignmentDigest: await digestOf(turnRunId, prepared) });
+      const [saved] = await db.update(heartbeatRuns).set({ status: "succeeded", contextSnapshot: prepared,
+        runnerProfileJson: { nativeExecutionInput: inputFor(turnRunId, prepared), nativeDeliveredAssignmentDigest: recorded,
+          sessionCheckpoint: { sessionId: providerSessionId, providerSessionId } } }).where(eq(heartbeatRuns.id, turnRunId)).returning();
+      await db.insert(heartbeatRunEvents).values(["turn.started", "turn.accepted"].map((eventType, seq) =>
+        ({ companyId, agentId, runId: turnRunId, seq: seq + 1, eventType })));
+      previous = { run: saved!, submitted: await nativeRunSubmittedTurn(db, saved!) };
+      await new Promise(resolve => setTimeout(resolve, 5));
+    }
+    await beforeMonitor();
+    const runId = randomUUID();
+    const prepared = await prepare(runId, { issueId: issue.id, wakeReason: "issue_monitor_due", source: "issue.monitor" });
+    const previousRun = await findNativeSessionResumeRun(db, { companyId, agentId, issueId: issue.id, normalizedSessionId: sessionId,
+      currentRunId: runId, beforeCreatedAt: new Date() });
+    const wake = await buildPaperclipWakePayload({ db, companyId, agentId, runId, contextSnapshot: { ...prepared,
+      executionContinuation: { version: 1, objective: "Keep the bridge running.", messages: [],
+        resumeDelta: { baseRunId: previousRun!.id, messages: [] } } } });
+    const previousTurn = previousNativeTurn(previousRun!, { issueId: issue.id, currentExternalChat: false,
+      assignmentDigest: await digestOf(runId, prepared), previousSubmitted: await nativeRunSubmittedTurn(db, previousRun!) });
+    expect(prepared.paperclipCase, "the case task-context projects").toMatchObject({ phase: expect.any(String) });
+    return inputFor(runId, prepared, { resumedSession: true, previousTurn, wakePayload: wake });
+  }
+
+  it.each([false, true])("keeps the full framing for a case run's monitor wake after its plan changed (Compact now between: %s)", async (control) => {
+    const { issue, planDocumentId } = await caseTask();
+    await writePlan(planDocumentId, "Plan\n\nAcceptance criteria: publish the report on Friday");
+    const edit = () => writePlan(planDocumentId, "Plan\n\nAcceptance criteria: draft only, do not publish");
+    const input = await caseRunsThenMonitor(issue, control ? [{}, { before: edit, control: true }] : [{}], control ? async () => {} : edit);
     expect(input.continuationPrompt ?? null, "the full framing").toBeNull();
+    expect(input.task.prompt).toContain("draft only, do not publish");
   }, 60_000);
 
-  it("opens a case run compact when only the case section changed", async () => {
-    const issue = await task();
-    const brief = assignment(issue);
-    const input = await monitorAfter(issue, [{ assignment: caseSection(issue, "triage") + brief, brief }],
-      caseSection(issue, "verification") + brief, {}, brief, true);
+  it("opens a case run compact when only the case's phase changed, and carries the change", async () => {
+    const { issue, caseId, planDocumentId } = await caseTask();
+    await writePlan(planDocumentId, "Plan\n\nAcceptance criteria: publish the report on Friday");
+    const input = await caseRunsThenMonitor(issue, [{}], async () => {
+      await db.update(cases).set({ phase: "verification", handoffVersion: 2 }).where(eq(cases.id, caseId));
+    });
     expect(input.continuationPrompt, "the compact continuation").toEqual(expect.any(String));
+    expect(JSON.parse(input.continuationPrompt!).workflowCase).toMatchObject({ phase: "verification" });
   }, 60_000);
 
   // A case's document list can become incomplete without any fact changing (a 21st document sorts after the 20 the
@@ -473,7 +548,7 @@ describe("the opening of a kept native session's next turn", () => {
   it("keeps the full framing for a monitor wake after a person rejected a confirmation between the turns", async () => {
     const issue = await task();
     const unchanged = assignment(issue);
-    const input = await monitorAfter(issue, [{ assignment: unchanged }], unchanged, {}, unchanged, false,
+    const input = await monitorAfter(issue, [{ assignment: unchanged }], unchanged, {}, unchanged,
       { rejection: "Not this week: the numbers are wrong" });
     expect(input.continuationPrompt ?? null, "the full framing").toBeNull();
   }, 60_000);
