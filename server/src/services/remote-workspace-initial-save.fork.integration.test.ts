@@ -25,6 +25,7 @@ import { loadNativeRunnerCheckpoint, registerNativeRunnerCheckpoint } from "./na
 import { nativeWorkspaceExportPendingForLease, nativeWorkspaceExportPendingForResource } from "./native-runtime/native-workspace-finalization-state.js";
 import { abandonUnverifiedRemoteWorkspaceEpoch } from "./remote-workspace-epoch-abandonment.js";
 import { initialSaveDispatch, joinInitialSave } from "./remote-workspace-initial-save.js";
+import { initialRecipe, newInitialRecipe, pinnedInitialSource } from "./remote-workspace-initial-recipe.js";
 import { reusableSandboxReplacementPlan } from "./reusable-sandbox-resume-replacement.js";
 import { prepareRemoteWorkspace, readRemoteWorkspaceAuthority, reserveRemoteWorkspace, saveRemoteWorkspace } from "./remote-workspaces.js";
 
@@ -189,6 +190,28 @@ describe("first save of a new repository workspace", () => {
     return { input, read, uploading, release, repositories, companyId, issueId, agentId, environmentId };
   }
 
+  it("stores only a credential-free source identity and still matches the same repository on recovery", async () => {
+    const { input, read, issueId, environmentId } = await fresh(true);
+    const token = randomUUID();
+    const repoUrl = `https://x-access-token:${token}@example.invalid/org/project.git?auth=${token}#${token}`;
+    const commit = await git(source.paths[0]!, "rev-parse", "HEAD");
+    const repositoryId = randomUUID();
+    const authority = readRemoteWorkspaceAuthority(input.workspace.metadata)!;
+    const recipe = newInitialRecipe(input.workspace, issueId, { ...authority, location: { environmentId, leaseId: input.lease.id,
+      providerLeaseId: input.lease.providerLeaseId!, remoteCwd: "/workspaces/fixture" } },
+    [{ repositoryId, path: ".", repoUrl, commit, branch: "main", clean: true }], []);
+    expect(JSON.stringify(recipe).includes(token)).toBe(false);
+    await db.update(executionWorkspaces).set({ metadata: { ...input.workspace.metadata,
+      remoteWorkspaceInitialRecipe: { ...recipe, sealedAt: new Date().toISOString() } } }).where(eq(executionWorkspaces.id, input.workspace.id));
+    const stored = initialRecipe(await read())!;
+    expect(stored.repositories[0]!.repoUrl).toBe("https://example.invalid/org/project");
+    const original = { kind: "git" as const, repoUrl, ref: "main" };
+    expect(pinnedInitialSource(stored, original, [], repositoryId)).toHaveProperty("ref", commit);
+    expect(pinnedInitialSource(stored, { ...original, repoUrl: "https://example.invalid/org/project/" }, [], repositoryId))
+      .toHaveProperty("ref", commit);
+    expect(() => pinnedInitialSource(stored, original, [], randomUUID())).toThrow("remote_workspace_initial_source_unavailable");
+  });
+
   it.each(["native", "legacy"] as const)("uses the resolved runtime at dispatch: %s", async mode => {
     const { input, read, uploading, release } = await fresh(true);
     // This is how new tasks reach preparation: the default mode is not the selected runtime.
@@ -300,6 +323,11 @@ describe("first save of a new repository workspace", () => {
       await Promise.race([uploading.promise, preparing.then(() => uploading.promise)]);
       const authority = readRemoteWorkspaceAuthority((await read()).metadata)!;
       expect(authority.snapshotId).toBeNull();
+      const receipt = initialRecipe(await read())!;
+      expect(receipt.repositories.map(repo => repo.commit)).toEqual(before);
+      expect(receipt.repositories.map(repo => repo.repositoryId)).toEqual([null, ...repositories.map(r => r.id)]);
+      expect(receipt.provisions).toEqual([{ index: 0, digest: expect.stringMatching(/^[a-f0-9]{64}$/), exitCode: 0 }]);
+      expect(receipt).toMatchObject({ seedId: null, sealedAt: expect.any(String) });
       await db.update(heartbeatRuns).set({ status: "failed", finishedAt: new Date() }).where(eq(heartbeatRuns.id, input.runId));
       const abandon = (rollback = false) => db.transaction(async tx => {
         await abandonUnverifiedRemoteWorkspaceEpoch(tx, { companyId, workspaceId: input.workspace.id,
@@ -347,6 +375,9 @@ describe("first save of a new repository workspace", () => {
       expect.soft(refusal).toMatch(/remote_workspace_initial_source_unavailable/);
       expect.soft(readRemoteWorkspaceAuthority((await read()).metadata)?.snapshotId).toBeNull();
     }
+    const retained = initialRecipe(await read())!;
+    expect(retained.runId).toBe(input.runId);
+    expect(retained.clearedAt).toBeUndefined();
     const notes = await db.select().from(issueComments).where(eq(issueComments.issueId, issueId));
     expect(notes.filter(note => note.authorType === "system" && note.body.includes("edits were not saved"))).toHaveLength(1);
   }, 120_000);

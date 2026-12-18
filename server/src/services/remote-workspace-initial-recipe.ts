@@ -5,6 +5,7 @@ import { executionWorkspaces, workspaceOperations, type Db } from "@paperclipai/
 import {
   readRemoteWorkspaceAuthority, remoteWorkspaceAuthoritySchema, type RemoteWorkspaceAuthority, type RemoteWorkspaceSource,
 } from "@paperclipai/shared";
+import { projectRepositoryIdentity } from "./managed-project-checkout-name.js";
 import type { RemoteWorkspaceTarget } from "./remote-workspace-transport.js";
 
 // A reconstruction recipe is not a snapshot. In particular, it never makes an unsaved writer clean.
@@ -14,7 +15,8 @@ const recipeSchema = z.object({
   companyId: z.string().uuid(), workspaceId: z.string().uuid(), issueId: z.string().uuid(), runId: z.string().uuid(),
   epoch: z.number().int().positive(), location: remoteWorkspaceAuthoritySchema.shape.location.unwrap(),
   createdAt: z.string().datetime(), sealedAt: z.string().datetime().nullable(), seedId: z.null(),
-  repositories: z.array(z.object({ path: z.string(), repoUrl: z.string(), commit: head, clean: z.literal(true) })).min(1),
+  repositories: z.array(z.object({ path: z.string(), repositoryId: z.string().nullable(), repoUrl: z.string(),
+    branch: z.string().nullable(), commit: head, clean: z.literal(true) })).min(1),
   provisions: z.array(z.object({ index: z.number().int(), digest: z.string().regex(/^[a-f0-9]{64}$/), exitCode: z.literal(0).nullable() })),
   admittedAt: z.string().datetime().optional(), clearedAt: z.string().datetime().optional(),
   publication: z.object({ snapshotId: z.string().uuid(), state: z.enum(["pre_turn", "first_boundary"]) }).optional(),
@@ -34,15 +36,26 @@ function networkOrigin(url: string) {
   } catch { return false; }
 }
 
+// This is a public source identity, never the transport address or authentication material.
+function recipeOrigin(value: string) {
+  const url = new URL(value);
+  url.username = "";
+  url.password = "";
+  url.search = "";
+  url.hash = "";
+  if (!networkOrigin(url.href)) throw new Error(INITIAL_SOURCE_UNAVAILABLE);
+  return projectRepositoryIdentity(url.href);
+}
+
 function provisions(commands: Commands) {
   return commands.flatMap((command, index) => command?.trim()
     ? [{ index, digest: createHash("sha256").update(command).digest("hex"), exitCode: null }] : []);
 }
 
-function repositories(source: RemoteWorkspaceSource) {
+function repositories(source: RemoteWorkspaceSource, primaryId: string | null) {
   return [
-    ...(source.kind === "git" ? [{ path: ".", repoUrl: source.repoUrl }] : []),
-    ...(source.repositories ?? []).map(repo => ({ path: repo.relativePath, repoUrl: repo.repoUrl })),
+    ...(source.kind === "git" ? [{ path: ".", repoUrl: source.repoUrl, repositoryId: primaryId }] : []),
+    ...(source.repositories ?? []).map(repo => ({ path: repo.relativePath, repoUrl: repo.repoUrl, repositoryId: repo.id })),
   ];
 }
 
@@ -63,7 +76,7 @@ export function recipeOwnsSource(recipe: InitialRecipe, authority: RemoteWorkspa
     && recipe.location.environmentId === location.environmentId && recipe.location.remoteCwd === location.remoteCwd;
 }
 
-// Run once in the sandbox, not one RPC per file. Only return object IDs. Never read credentials or run a fetch here.
+// One sandbox RPC for all checkouts. Return only object IDs and branch names. No network fetch.
 const INSPECT = String.raw`
 const fs = require('node:fs/promises'), path = require('node:path');
 const exec = require('node:util').promisify(require('node:child_process').execFile);
@@ -82,20 +95,22 @@ const exec = require('node:util').promisify(require('node:child_process').execFi
     if (await git('remote', 'get-url', 'origin') !== entry.repoUrl ||
         !(await git('for-each-ref', '--count=1', '--contains=HEAD', '--format=%(refname)', 'refs/remotes/origin/')) ||
         await git('status', '--porcelain=v1', '--untracked-files=normal')) throw Error();
-    heads.push(commit);
+    const branch = await git('symbolic-ref', '--short', '-q', 'HEAD').catch(e => { if (e.code === 1) return null; throw e; });
+    heads.push({ commit, branch });
   }
   process.stdout.write(JSON.stringify(heads));
 })().catch(() => { process.exitCode = 1; });`;
 
-export async function inspectInitialRepositories(target: RemoteWorkspaceTarget, root: string, source: RemoteWorkspaceSource) {
-  const expected = repositories(source);
+export async function inspectInitialRepositories(target: RemoteWorkspaceTarget, root: string, source: RemoteWorkspaceSource,
+  primaryId: string | null) {
+  const expected = repositories(source, primaryId);
   if (!expected.length || expected.some(repo => !networkOrigin(repo.repoUrl))) return null;
   try {
     const result = await target.runner!.execute({ command: "node", args: ["-e", INSPECT, root, JSON.stringify(expected)],
       cwd: target.remoteCwd, env: { NODE_OPTIONS: "", NODE_PATH: "" }, timeoutMs: 60_000, bypassSession: true });
     if (result.timedOut || result.exitCode !== 0) return null;
-    const heads = z.array(head).length(expected.length).parse(JSON.parse(result.stdout));
-    return expected.map((repo, i) => ({ ...repo, commit: heads[i]!, clean: true as const }));
+    const heads = z.array(z.object({ commit: head, branch: z.string().nullable() })).length(expected.length).parse(JSON.parse(result.stdout));
+    return expected.map((repo, i) => ({ ...repo, ...heads[i]!, clean: true as const }));
   } catch { return null; } // No positive proof: take the original synchronous save.
 }
 
@@ -103,7 +118,8 @@ export function newInitialRecipe(workspace: Workspace, issueId: string, authorit
   checked: InitialRecipe["repositories"], commands: Commands): InitialRecipe {
   return recipeSchema.parse({ schema: "paperclip.remote-workspace-initial-recipe.v1", companyId: workspace.companyId,
     workspaceId: workspace.id, issueId, epoch: authority.epoch, runId: authority.writerRunId, location: authority.location,
-    repositories: checked, provisions: provisions(commands), seedId: null, createdAt: new Date().toISOString(), sealedAt: null });
+    repositories: checked.map(repo => ({ ...repo, repoUrl: recipeOrigin(repo.repoUrl) })),
+    provisions: provisions(commands), seedId: null, createdAt: new Date().toISOString(), sealedAt: null });
 }
 
 /** The prepared transaction opens the receipt. Only confirmed provisioning under the same writer can seal it. */
@@ -138,20 +154,28 @@ export async function sealInitialRecipe(db: Db, expected: InitialRecipe) {
 }
 
 /** Resolve only paths the current task is still authorized to use. The checkout's ref, not just its object-existence check, is pinned. */
-export function pinnedInitialSource(recipe: InitialRecipe, source: RemoteWorkspaceSource, commands: Commands): RemoteWorkspaceSource {
+export function pinnedInitialSource(recipe: InitialRecipe, source: RemoteWorkspaceSource, commands: Commands,
+  primaryId: string | null): RemoteWorkspaceSource {
   const requested = provisions(commands);
   if (!recipe.sealedAt || recipe.publication || requested.length !== recipe.provisions.length ||
     recipe.provisions.some((p, i) => p.exitCode !== 0 || requested[i]?.index !== p.index || requested[i]?.digest !== p.digest) ||
-    repositories(source).length !== recipe.repositories.length) throw new Error(INITIAL_SOURCE_UNAVAILABLE);
-  const pin = (path: string, repoUrl: string) => {
-    const match = recipe.repositories.find(repo => repo.path === path && repo.repoUrl === repoUrl);
-    if (!match || !networkOrigin(repoUrl)) throw new Error(INITIAL_SOURCE_UNAVAILABLE);
+    repositories(source, primaryId).length !== recipe.repositories.length) throw new Error(INITIAL_SOURCE_UNAVAILABLE);
+  const pin = (path: string, repoUrl: string, id: string | null) => {
+    const origin = recipeOrigin(repoUrl);
+    const match = recipe.repositories.find(repo => repo.path === path && repo.repositoryId === id && repo.repoUrl === origin);
+    if (!match) throw new Error(INITIAL_SOURCE_UNAVAILABLE);
     return match.commit;
   };
   const nested = source.repositories?.map(repo => {
-    const commit = pin(repo.relativePath, repo.repoUrl);
+    const commit = pin(repo.relativePath, repo.repoUrl, repo.id);
     return { ...repo, ref: commit, pinnedCommit: commit };
   });
-  return source.kind === "git" ? { ...source, branchMode: "create", ref: pin(".", source.repoUrl), repositories: nested }
+  return source.kind === "git" ? { ...source, branchMode: "create", ref: pin(".", source.repoUrl, primaryId),
+    branchName: recipe.repositories.find(repo => repo.path === ".")?.branch, repositories: nested }
     : { ...source, repositories: nested };
+}
+
+export function matchesInitialCheckout(recipe: InitialRecipe, checked: InitialRecipe["repositories"] | null) {
+  return checked !== null && checked.length === recipe.repositories.length && checked.every(repo => recipe.repositories.some(pin =>
+    pin.repositoryId === repo.repositoryId && pin.path === repo.path && pin.repoUrl === recipeOrigin(repo.repoUrl) && pin.commit === repo.commit));
 }

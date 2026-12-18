@@ -2,7 +2,7 @@ import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notificatio
 import { currentControllerProcessStamp, type ControllerProcess } from "./controller-process-identity.js";
 import { workspaceAllocationFiles } from "./remote-workspace-allocation.js";
 import { firstPublication, joinInitialSave, startInitialSave } from "./remote-workspace-initial-save.js";
-import { INITIAL_RECIPE, INITIAL_SOURCE_UNAVAILABLE, initialRecipe, inspectInitialRepositories, newInitialRecipe,
+import { INITIAL_RECIPE, INITIAL_SOURCE_UNAVAILABLE, initialRecipe, inspectInitialRepositories, matchesInitialCheckout, newInitialRecipe,
   pinnedInitialSource, recipeOwnsSource, sealInitialRecipe } from "./remote-workspace-initial-recipe.js";
 import { readNativeWorkspaceMigration } from "./native-runtime/native-workspace-migration.js";
 import { createHash, randomUUID } from "node:crypto";
@@ -457,7 +457,7 @@ export async function prepareRemoteWorkspace(input: {
   const priorRecipe = initial.snapshotId ? null : initialRecipe(input.workspace);
   const recovering = priorRecipe?.sealedAt && priorRecipe.epoch !== initial.epoch ? priorRecipe : null;
   const source = input.source ?? initial.source;
-  const checkout = recovering ? pinnedInitialSource(recovering, source, commands) : source;
+  const checkout = recovering ? pinnedInitialSource(recovering, source, commands, input.workspace.projectWorkspaceId) : source;
   const sameAllocation = initial.location?.providerLeaseId === input.lease.providerLeaseId
     && initial.location?.environmentId === input.lease.environmentId;
   if (initial.location && !sameAllocation && initial.dirty) {
@@ -645,9 +645,9 @@ export async function prepareRemoteWorkspace(input: {
   const eligible = input.deferInitialSave && target.transport === "sandbox" && initial.epoch === 1 && !initial.location
     && !initial.snapshotId && !priorRecipe && !migration && !recoveredFiles.length && !input.workspace.metadata?.remoteWorkspaceRecoverySourceRunIds
     && input.workspace.metadata?.workspaceFilesUnavailable === undefined;
-  const checked = eligible || recovering ? await inspectInitialRepositories(target, remoteRoot, source) : null;
-  if (recovering && (!checked || checked.some(repo => !recovering.repositories.some(pin =>
-    pin.path === repo.path && pin.repoUrl === repo.repoUrl && pin.commit === repo.commit)))) throw new Error(INITIAL_SOURCE_UNAVAILABLE);
+  const checked = eligible || recovering
+    ? await inspectInitialRepositories(target, remoteRoot, source, input.workspace.projectWorkspaceId) : null;
+  if (recovering && !matchesInitialCheckout(recovering, checked)) throw new Error(INITIAL_SOURCE_UNAVAILABLE);
   const prepared = await measureRunPhase("workspace.remote.commit", () => input.db.transaction(async tx => {
     const taskId = await lockWorkspaceRunParents(tx, input.workspace.companyId, input.runId);
     const workspace = await currentWorkspace(tx, input.workspace.companyId, input.workspace.id);
