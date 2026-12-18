@@ -1994,6 +1994,17 @@ export function createToolGatewayService(
     "deny_missing_tool",
   ]);
 
+  class RejectedLegacyAdmission extends Error {
+    constructor(readonly decision: ToolAccessDecision) { super(decision.explanation); }
+  }
+
+  async function rejectWithAudit(input: ToolAccessDecisionInput, decision: ToolAccessDecision): Promise<never> {
+    await basePolicyService.writeAudit(input, decision);
+    throw new ToolGatewayHttpError(policyErrorStatus(decision), decision.explanation, decision.reasonCode, {
+      tool: input.request.toolName, decision: decision.decision, matchedPolicyIds: decision.matchedPolicyIds,
+    });
+  }
+
   // Both plugin entry points and durable publications must recognize a result read before spending.
   // A failed publication preflight without an outbox record is still a dispatch, not a result read.
   async function checkDispatch<T>(input: ToolAccessDecisionInput, readPublication?: (id: string) => Promise<T>) {
@@ -2008,11 +2019,17 @@ export function createToolGatewayService(
         });
         const access = await decideWithLegacyPluginRules(replayId ? { ...input, consumeRateLimit: false } : input,
           replayId ? { dispatchedInvocationId: replayId } : {}, policy, database);
-        if (replayId && !access.allowed) throw new ToolGatewayHttpError(policyErrorStatus(access), access.explanation, access.reasonCode);
+        if (!access.allowed && (replayId || INVALID_CONTEXT_DENIAL_CODES.has(access.reasonCode))) {
+          throw new RejectedLegacyAdmission(access);
+        }
         const opener = input.runContext?.sessionOpenedByUserId;
         if (opener) access.policyExplanation = { ...access.policyExplanation, sessionOpenedByUserId: opener };
         const reserved = await recordToolInvocation(input, access, { replayId }, policy, database);
         return { access, previousReceipt: null, replayId, reserved };
+      }).catch(error => {
+        // Roll back the reservation and any charges first. The denial must outlive that transaction.
+        if (error instanceof RejectedLegacyAdmission) return rejectWithAudit(input, error.decision);
+        throw error;
       });
     }
     const previousId = readPublication ? await policyService.findDispatchedRequest(input) : null;
@@ -2038,17 +2055,7 @@ export function createToolGatewayService(
     database: Db = db,
   ) {
     if (!decision.allowed && INVALID_CONTEXT_DENIAL_CODES.has(decision.reasonCode)) {
-      await policy.writeAudit(input, decision);
-      throw new ToolGatewayHttpError(
-        policyErrorStatus(decision),
-        decision.explanation,
-        decision.reasonCode,
-        {
-          tool: input.request.toolName,
-          decision: decision.decision,
-          matchedPolicyIds: decision.matchedPolicyIds,
-        },
-      );
+      return rejectWithAudit(input, decision);
     }
     if (recordOptions?.replayId) {
       // If the result disappeared mid-check, never insert a new invocation on a read-only decision.
