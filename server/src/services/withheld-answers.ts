@@ -100,6 +100,8 @@ export async function maskedProjection(db: Db, scope: { companyId: string; issue
   return {
     /** Whether anything is registered for the scope: with nothing registered, the stored text is returned as it is. */
     active,
+    // Private cache binding only: never retain the values themselves between context pages.
+    get registryRevision() { return storedRevisionSha256([...mask.values].sort()); },
     /** One value masked whole (it throws PROVIDER_INPUT_ID_HOLDS_VALUE when an id holds a registered value). */
     value: <V>(value: V): V => active ? mask(value) : value,
     /** Each item masked on its own; one whose ids hold a registered value is left out. */

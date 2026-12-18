@@ -24,7 +24,8 @@ export async function providerInputRedactor(db: Db, input: {
   // on the locks it holds.
   const executor = db;
   let issueId = input.issueId ?? null;
-  if (input.runId) {
+  // A bound task reader already knows the issue. Do not fetch its full launch snapshot on each page.
+  if (input.runId && !issueId) {
     const [run] = await executor.select({ contextSnapshot: heartbeatRuns.contextSnapshot, nativeIssueId: heartbeatRuns.nativeIssueId,
       issueId: heartbeatRuns.issueId }).from(heartbeatRuns)
       .where(and(eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId)));
