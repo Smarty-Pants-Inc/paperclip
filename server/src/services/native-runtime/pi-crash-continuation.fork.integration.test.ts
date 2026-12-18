@@ -3,9 +3,9 @@ import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { and, asc, eq, sql } from "drizzle-orm";
 import { expect } from "vitest";
-import { agents, authUsers, companies, companyMemberships, createDb, heartbeatRuns, issueComments, issues, issueRecoveryActions,
-  nativeRunResults } from "@paperclipai/db";
-import { describeEmbeddedPostgres, fakeCodexAppServer, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
+import { activityLog, agents, agentTaskSessions, agentWakeupRequests, authUsers, companies, companyMemberships, createDb,
+  heartbeatRuns, issueComments, issues, issueRecoveryActions, nativeRunResults } from "@paperclipai/db";
+import { describeEmbeddedPostgres, fakeCodexAppServer, nativeRestartFixture, realProcessIt, waitForCondition } from "../../__tests__/helpers/native-restart.js";
 import { createNativeSessionBackend, createRunnerdCodexTransport, defaultCapabilityRunnerdBinary,
   type NativeExecutionInput } from "../../vendor/paperclip-runner/index.js";
 import { registerRunnerPrpAuthority } from "../../realtime/runner-prp-ws.js";
@@ -16,12 +16,14 @@ import { ensureFreshContinuation } from "../fresh-continuation-fallback.js";
 import { requestTaskRetry } from "../task-retry.js";
 import { NATIVE_TERMINAL_HOLD_HANDOFF_MS } from "./native-terminal-hold.js";
 import { createSystemRecovery } from "../system-recovery-state.js";
+import { assignedWorkSweep } from "../recovery/assigned-work-sweep.js";
+import { issueService } from "../issues.js";
 
 // Real heartbeat preparation, runnerd, PRP, run completion, release and recovery. Only the external
 // Pi process is a protocol fixture. Record what it actually opened, not the queue's sessionIdBefore.
 describeEmbeddedPostgres("Pi provider crash at run.attach", () => {
   const fixture = nativeRestartFixture();
-  async function task(firstFault: "exit" | "timeout" = "exit", duringCrash?: "workspace" | "message") {
+  async function task(firstFault: "exit" | "timeout" = "exit", duringCrash?: "workspace" | "message" | "publication") {
     const { companyId, runtimeRoot, temporary } = fixture.current;
     const db = createDb(temporary.connectionString);
     const agentId = randomUUID(), issueId = randomUUID(), owner = randomUUID();
@@ -62,6 +64,7 @@ child.on('exit', code => process.exit(code ?? 0));
       adapterConfig: { provider: "pi_rpc", model: "example/model", lifecycleMode: "per_turn" }, runtimeConfig: {}, permissions: {} });
     await db.insert(issues).values({ id: issueId, companyId, title: "Check March", status: "in_progress", priority: "medium",
       assigneeAgentId: agentId, responsibleUserId: owner, createdByUserId: owner });
+    let earlyPass: Promise<{ pointer: string | null; owner: string }> | undefined;
     const transports: ReturnType<typeof createRunnerdCodexTransport>[] = [];
     async function driver(execution: NativeExecutionInput) {
       const { runId } = execution.binding;
@@ -90,6 +93,23 @@ child.on('exit', code => process.exit(code ?? 0));
       return { descriptor: async () => (await backend).descriptor(), openSession: async input => (await backend).openSession(input),
         recoverSession: async (session, options) => {
           const result = await (await backend).recoverSession!(session, options);
+          if (result.failureClass === "provider_process_crashed" && duringCrash === "publication") {
+            // Hold just this wake, not the issue or the session. failRun waits in setWakeupStatus
+            // after the executor commits, so a second connection can run disposition first.
+            const locked = Promise.withResolvers<void>();
+            earlyPass = db.transaction(async tx => {
+              const [wake] = await tx.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests)
+                .where(eq(agentWakeupRequests.runId, execution.binding.runId)).for("no key update");
+              expect(wake).toBeDefined();
+              locked.resolve();
+              await waitForCondition("failure hold committed", async () => (await holds()).length === 1);
+              const [saved] = await tx.select().from(agentTaskSessions).where(and(eq(agentTaskSessions.companyId, companyId),
+                eq(agentTaskSessions.agentId, agentId), eq(agentTaskSessions.taskKey, issueId)));
+              await settleUnrecoverableExecutions(db, new Date());
+              return { pointer: saved!.lastRunId, owner: (await holds())[0]!.ownerType };
+            });
+            await Promise.race([locked.promise, earlyPass]);
+          }
           if (result.failureClass === "provider_process_crashed" && duringCrash === "workspace") {
             const runId = execution.binding.runId;
             await db.insert(issueRecoveryActions).values({ companyId, sourceIssueId: issueId, kind: "active_run_watchdog",
@@ -147,6 +167,7 @@ child.on('exit', code => process.exit(code ?? 0));
         continuationDelivery: "pending", freshContinuation: { session: "kept", sourceRunId: crashed!.id } } }]);
     };
     return { db, heartbeat, companyId, agentId, issueId, owner, first: first!, crashed: crashed!, holds, checkpoint, resume, status, cards, settle,
+      drain, earlyPass: await earlyPass,
       opens: async () => (await readFile(calls, "utf8")).trim().split("\n"),
       async recover(fault: string) {
         await writeFile(mode, fault);
@@ -267,6 +288,73 @@ child.on('exit', code => process.exit(code ?? 0));
     expect(runs[2]).toMatchObject({ status: "failed", nativeSessionId: t.first.nativeSessionId, errorCode: "native_checkpoint_resume_refused" });
     expect((await t.holds()).filter(h => h.status === "active")).toMatchObject([{ ownerType: "board" }]);
     expect(await t.recover("ok")).toHaveLength(3);
+  }, 120_000);
+
+  realProcessIt("disposition before session publication waits for completion and then resumes once", async () => {
+    const t = await task("exit", "publication");
+    expect(t.earlyPass).toEqual({ pointer: t.first.id, owner: "system" });
+    const runs = await t.recover("ok");
+    expect(runs).toHaveLength(3);
+    expect(runs[2]).toMatchObject({ nativeSessionId: t.first.nativeSessionId, status: "succeeded" });
+    expect(await t.opens()).toEqual(["thread/start:-", t.resume, t.resume]);
+  }, 120_000);
+
+  realProcessIt.each(["age", "excluded Retry"])("board handoff fences the assigned-work sweep and records the block: %s", async reason => {
+    const t = await task();
+    const at = new Date(Date.now() + NATIVE_TERMINAL_HOLD_HANDOFF_MS + 1_000);
+    if (reason === "age") await handOffAgedNativeTerminalHolds(t.db, at);
+    else {
+      // The durable Retry marker of a run which already kept its session.
+      await t.db.update(heartbeatRuns).set({ contextSnapshot: { ...t.crashed.contextSnapshot, taskRetryRequestId: randomUUID() } })
+        .where(eq(heartbeatRuns.id, t.crashed.id));
+      await settleUnrecoverableExecutions(t.db, new Date());
+    }
+    expect(await t.holds()).toMatchObject([{ ownerType: "board", status: "active" }]);
+    const sweep = assignedWorkSweep(t.db, { enqueueWakeup: t.heartbeat.wakeup, now: () => at });
+    const check = await sweep.checkIssue({ companyId: t.companyId, issueId: t.issueId });
+    const runs = await t.drain();
+    expect(runs, `sweep: ${check?.outcome}`).toHaveLength(2);
+    const [issue] = await t.db.select().from(issues).where(eq(issues.id, t.issueId));
+    expect(issue!.status).toBe("blocked");
+    expect((await t.holds())[0]!.evidence.nativeFailureBlock).toEqual({ runId: t.crashed.id, statusVersion: issue!.statusVersion });
+    const blocks = await t.db.select().from(activityLog).where(and(eq(activityLog.entityId, t.issueId),
+      eq(activityLog.runId, t.crashed.id), eq(activityLog.action, "issue.updated")));
+    expect(blocks).toMatchObject([{ details: { status: "blocked", previousStatus: "in_progress", unblockOwner: "board" } }]);
+  }, 120_000);
+
+  realProcessIt("ordinary system admission cannot race the watchdog or bypass a board wait", async () => {
+    const t = await task();
+    const wake = () => t.heartbeat.wakeup(t.agentId, { source: "automation", triggerDetail: "system", reason: "issue_continuation_needed",
+      payload: { issueId: t.issueId, mutation: "assigned_work_invariant" }, requestedByActorType: "system", requestedByActorId: null,
+      contextSnapshot: { issueId: t.issueId, taskId: t.issueId, source: "issue.assigned_work_invariant", previousRunId: t.crashed.id } });
+    const before = await wake();
+    await t.drain();
+    expect(before?.id).toBeUndefined();
+    await handOffAgedNativeTerminalHolds(t.db, new Date(Date.now() + NATIVE_TERMINAL_HOLD_HANDOFF_MS + 1));
+    const after = await wake();
+    expect(await t.drain()).toHaveLength(2);
+    expect(after?.id).toBeUndefined();
+  }, 120_000);
+
+  realProcessIt("reassignment invalidates the former agent's pending crash decision before the new assignment", async () => {
+    const t = await task();
+    await t.settle();
+    const nextAgent = randomUUID();
+    await t.db.insert(agents).values({ id: nextAgent, companyId: t.companyId, name: "New worker", role: "engineer", status: "active",
+      adapterType: "paperclip_runner", adapterConfig: { provider: "pi_rpc", model: "example/model", lifecycleMode: "per_turn" },
+      runtimeConfig: {}, permissions: {} });
+    await issueService(t.db).update(t.issueId, { assigneeAgentId: nextAgent });
+    const pending = (await t.holds())[0]!.evidence.continuationDelivery;
+    await t.heartbeat.wakeup(nextAgent, { source: "assignment", triggerDetail: "system", reason: "issue_assigned",
+      payload: { issueId: t.issueId, mutation: "update" }, requestedByActorType: "user", requestedByActorId: t.owner,
+      contextSnapshot: { issueId: t.issueId, source: "issue.update" } });
+    await t.drain();
+    const [next] = await t.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, nextAgent));
+    expect({ pending, status: next?.status, retryOf: next?.retryOfRunId, exact: next?.contextSnapshot?.requireSameSession,
+      delivery: (await t.holds())[0]!.evidence.continuationDelivery }).toEqual({ pending: "invalidated", status: "succeeded",
+      retryOf: null, exact: undefined, delivery: "invalidated" });
+    expect(await t.recover("ok")).toHaveLength(2);
+    expect(await t.opens()).toEqual(["thread/start:-", t.resume, "thread/start:-"]);
   }, 120_000);
 
   realProcessIt("a resolved workspace sibling cannot continue a crash the board holds", async () => {
