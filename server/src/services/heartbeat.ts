@@ -1973,8 +1973,11 @@ export function heartbeatService(
           return;
         }
         nativeRecoveryDeadlines.delete(runId);
+        // A timer can fire just before its deadline. The claim must see the retry as due:
+        // there is no second timer if it skips this run.
+        const dueNow = new Date(Math.max(Date.now(), nextAttemptAt.getTime()));
         if (mode === "restart") {
-          await recoverNativeRunsAfterRestart(new Date(), [runId]);
+          await recoverNativeRunsAfterRestart(dueNow, [runId]);
           return;
         }
         let deferred = false;
@@ -1982,6 +1985,7 @@ export function heartbeatService(
           db,
           runnerInstanceId:
             runtimeEnv.PAPERCLIP_INSTANCE_ID?.trim() || "paperclip-heartbeat",
+          now: dueNow,
           runIds: [runId],
           onDeferred: () => { deferred = true; },
           dispatch: (claim) => {
