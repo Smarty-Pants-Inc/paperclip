@@ -1,7 +1,10 @@
 import { randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
 import { expect, it } from "vitest";
-import { activityLog, authUsers, companyMemberships, instanceUserRoles, issues, issueThreadInteractions } from "@paperclipai/db";
+import {
+  activityLog, authUsers, companyMemberships, instanceUserRoles, issueAccessGrants, issues,
+  issueThreadInteractions, projectAccessMembers, projects,
+} from "@paperclipai/db";
 import { describeEmbeddedPostgres, nativeRestartFixture } from "../../__tests__/helpers/native-restart.js";
 import { attentionService } from "../attention.js";
 import { PaperclipRunnerToolAuthority } from "./paperclip-runner-tool-authority.js";
@@ -64,6 +67,44 @@ describeEmbeddedPostgres("a native human-input card on a task created by someone
   it("forwards the recipient on confirmations too", async () => {
     const { ask, recipient } = await task();
     expect((await ask(recipient, "confirmation")).interaction.addresseeUserId).toBe(recipient);
+  });
+
+  it("does not keep a private project task readable after the recipient loses project access", async () => {
+    const { db, issueId, recipient, ask, mine } = await task();
+    const { companyId } = fixture.current;
+    const projectId = randomUUID();
+    await db.insert(projects).values({ id: projectId, companyId, name: "Private", visibility: "private" });
+    await db.update(issues).set({ projectId, visibility: "private", privacyRootIssueId: issueId }).where(eq(issues.id, issueId));
+    const [member] = await db.insert(projectAccessMembers).values({
+      companyId, projectId, subjectType: "user", subjectId: recipient,
+    }).returning();
+    const { interaction } = await ask(recipient);
+    expect(await mine(recipient, interaction.id)).toMatchObject({ userId: recipient, reason: "addressee" });
+    await db.delete(projectAccessMembers).where(eq(projectAccessMembers.id, member!.id));
+    expect.soft(await mine(recipient, interaction.id)).toBeUndefined();
+    expect(await db.select().from(issueAccessGrants).where(eq(issueAccessGrants.subjectId, recipient))).toHaveLength(0);
+  });
+
+  it("checks the current reader even when the task became private after the question", async () => {
+    const { db, issueId, recipient, ask, mine } = await task();
+    const { interaction } = await ask(recipient);
+    expect(await mine(recipient, interaction.id)).toMatchObject({ userId: recipient, reason: "addressee" });
+    await db.update(issues).set({ visibility: "private", privacyRootIssueId: issueId }).where(eq(issues.id, issueId));
+    expect(await mine(recipient, interaction.id)).toBeUndefined();
+  });
+
+  it("rejects a chat confirmation for a non-owner and still lets the owner receive it", async () => {
+    const { db, issueId, creator, agentId, recipient, ask, cards, mine } = await task();
+    await db.update(issues).set({
+      conversationAgentId: agentId, conversationUserId: creator, conversationState: "active",
+    }).where(eq(issues.id, issueId));
+    await expect(ask(recipient, "confirmation")).rejects.toMatchObject({
+      status: 422, details: { code: "interaction_chat_addressee_mismatch" },
+    });
+    expect(await cards()).toHaveLength(0);
+    const { interaction } = await ask(creator, "confirmation");
+    expect(await mine(creator, interaction.id)).toMatchObject({ userId: creator });
+    expect(await mine(recipient, interaction.id)).toBeUndefined();
   });
 
   it("refuses a suspended member before creating a card", async () => {
