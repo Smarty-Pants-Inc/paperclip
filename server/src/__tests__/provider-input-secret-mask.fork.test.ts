@@ -49,7 +49,7 @@ vi.mock("../services/native-runtime/native-session-executor.js", async (importOr
 const { issueRoutes } = await import("../routes/issues.js");
 const { createRunOutputSecretStore, createRunSecretRedactionRegistry } = await import("../services/run-secret-redaction.js");
 const { deliverNativeQuestionResponse, registerNativeQuestionCommandTarget } = await import("../services/native-runtime/native-question-bridge.js");
-const { buildPaperclipWakePayload } = await import("../services/heartbeat.js");
+const { buildPaperclipWakePayload, heartbeatService } = await import("../services/heartbeat.js");
 const { claimFirstTurnQueuedInput } = await import("../services/native-runtime/first-turn-queued-input.js");
 const { describeEmbeddedPostgres, routeApp, seedCompanyWithBoardAccess, useEmbeddedPostgres } = await import("./helpers/route-test-harness.js");
 const { prepareHeartbeatTaskContext } = await import("../services/heartbeat/task-context.js");
@@ -250,19 +250,14 @@ describeEmbeddedPostgres("a person's input sent to a live provider outside a wak
     const [comment] = await ctx.db.insert(issueComments).values({ companyId: f.companyId, issueId: f.issueId, authorType: "user",
       authorUserId: f.userId, body: `deploy with ${NEW_TO_RUN} today` }).returning();
     const context = await taskContext(f, comment!.id);
-    const { prepared } = context as unknown as { prepared: { safeWakeComments: Array<{ id?: string; body: string }>;
-      safeWakeCommentContext: { id: string; body: string } | null; paperclipWakePayload: unknown } };
+    const { prepared } = context;
     // The environment resolves after the task context is built (heartbeat.ts), and its values are registered.
     await createRunOutputSecretStore(ctx.db).registerAll(f.companyId, f.runId, [NEW_TO_RUN]);
-    type Locals = typeof prepared;
     const scope = { companyId: f.companyId, issueId: f.issueId, runId: f.runId };
-    // What the run's preparation hands the runtime selection after the environment resolved.
-    const afterEnvironment = providerInputRedaction.maskProviderInputAfterEnvironment as undefined |
-      ((db: unknown, scope: unknown, context: Record<string, unknown>, locals: Locals) => Promise<Locals>);
-    const locals = afterEnvironment
-      ? await afterEnvironment(ctx.db, scope, context, prepared)
-      : (await (providerInputRedaction.maskProviderContext as (db: unknown, scope: unknown, context: Record<string, unknown>) => Promise<void>)(
-        ctx.db, scope, context), prepared);
+    const { maskProviderInputAfterEnvironment } = await import("../services/provider-input-redaction.js");
+    const { paperclipWakePayload, safeWakeComments, safeWakeCommentContext, refreshProviderExcerpts } = prepared;
+    const locals = await maskProviderInputAfterEnvironment(ctx.db, scope, context,
+      { paperclipWakePayload, safeWakeComments, safeWakeCommentContext }, refreshProviderExcerpts);
     // The completion contract's requirements are built from these (runtime-selection.ts -> completion-contracts.ts).
     const { requests } = nativeCompletionRequestsWithSources(locals.safeWakeComments.length > 0 ? locals.safeWakeComments as never
       : locals.safeWakeCommentContext ? [locals.safeWakeCommentContext] as never : []);
@@ -271,10 +266,9 @@ describeEmbeddedPostgres("a person's input sent to a live provider outside a wak
       .toEqual({ requests: true, newValue: false, keepsTheRest: true });
   }, 60_000);
 
-  // The 4,000-byte cap is the Codex provider's (the Runner's Codex question response); OpenCode takes the portable contract's longer answers.
-  it("(b) the answer cap is the bound provider's: a 4,500-byte OpenCode answer is sent, the same answer to Codex is not", async () => {
+  it("applies the 4,000-byte Codex answer limit to Codex but not OpenCode or ACPX", async () => {
     const outcomes: Record<string, unknown> = {};
-    for (const kind of ["opencode", "codex"] as const) {
+    for (const kind of ["opencode", "acpx", "codex"] as const) {
       const f = await task();
       await ctx.db.update(heartbeatRuns).set({ runnerProfileJson: { nativeExecutionInput: { provider: { kind } } } }).where(eq(heartbeatRuns.id, f.runId));
       const q = await answeredQuestion(f, `${"é".repeat(2_000)}${"a".repeat(500)}`);
@@ -283,7 +277,8 @@ describeEmbeddedPostgres("a person's input sent to a live provider outside a wak
       } finally { q.unregister(); }
       outcomes[`${kind}Sent`] = q.sent.length;
     }
-    expect(outcomes).toEqual({ opencode: "queued", opencodeSent: 1, codex: "error:provider_input_masked_too_long", codexSent: 0 });
+    expect(outcomes).toEqual({ opencode: "queued", opencodeSent: 1, acpx: "queued", acpxSent: 1,
+      codex: "error:provider_input_masked_too_long", codexSent: 0 });
   }, 60_000);
 
   it("(b) a valid 4,000-character answer whose mask makes it longer is never sent over the limit: it fails bounded, and the person is told", async () => {
@@ -333,6 +328,47 @@ describeEmbeddedPostgres("a person's input sent to a live provider outside a wak
     // Nothing resends it after a repair: the notice says what to do.
     expect(told[0]?.body).toContain("Send your answer again");
   }, 60_000);
+
+  it("requests cancellation only for a still waiting native question after its final failed delivery", async () => {
+    for (const expired of [false, true]) {
+      const f = await task();
+      const q = await answeredQuestion(f, "A plain answer", `choice-${OUTPUT_ONLY}`);
+      const event = { companyId: f.companyId, runId: f.runId, agentId: f.agentId };
+      await ctx.db.insert(heartbeatRunEvents).values({ ...event, seq: 1, eventType: "runtime_request.created",
+        payload: { prpEvent: { payload: { request: { requestId: "question-1", type: "input" } } } } });
+      await ctx.db.insert(issueQuestionResponseDeliveries).values(questionResponseDeliveryValues(q.interaction as never));
+      const service = questionResponseDeliveryService(ctx.db, { heartbeat: heartbeatService(ctx.db),
+        resolveNativeQuestion: candidate => deliverNativeQuestionResponse(ctx.db, candidate as never) });
+      const cancellation = async () => {
+        const [run] = await ctx.db.select({ context: heartbeatRuns.contextSnapshot }).from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId));
+        return (run!.context as { nativeQuestionCancellation?: { interactionId?: string } }).nativeQuestionCancellation?.interactionId;
+      };
+      try {
+        for (let attempt = 0; attempt < 4; attempt++) await service.deliver(q.interaction.id);
+        expect(await cancellation()).toBeUndefined();
+        if (expired) await ctx.db.insert(heartbeatRunEvents).values({ ...event, seq: 2, eventType: "runtime_request.expired",
+          payload: { prpEvent: { payload: { requestId: "question-1" } } } });
+        await service.deliver(q.interaction.id);
+      } finally { q.unregister(); }
+      expect({ sent: q.sent.length, cancellation: await cancellation(), notices: (await notices(f.issueId)).length })
+        .toEqual({ sent: 0, cancellation: expired ? undefined : q.interaction.id, notices: 1 });
+    }
+  });
+
+  it("does not tell a person a readable registry failed when an answer id cannot be sent safely", async () => {
+    const f = await task();
+    const q = await answeredQuestion(f, "A plain answer", `choice-${OUTPUT_ONLY}`);
+    await ctx.db.insert(issueQuestionResponseDeliveries).values(questionResponseDeliveryValues(q.interaction as never));
+    const service = questionResponseDeliveryService(ctx.db, { heartbeat: heartbeatService(ctx.db),
+      resolveNativeQuestion: candidate => deliverNativeQuestionResponse(ctx.db, candidate as never) });
+    try {
+      for (let attempt = 0; attempt < 5; attempt++) await service.deliver(q.interaction.id);
+    } finally { q.unregister(); }
+    const told = await notices(f.issueId);
+    expect({ sent: q.sent.length, notices: told.length, blamesRegistry: told.some(row => row.body.includes("could not be read")),
+      echoes: told.some(row => row.body.includes(OUTPUT_ONLY)), nextStep: told.some(row => row.body.includes("as a message")) })
+      .toEqual({ sent: 0, notices: 1, blamesRegistry: false, echoes: false, nextStep: true });
+  });
 
   it("(1) an id that holds a registered value is never sent: the answer's delivery fails closed", async () => {
     const f = await task();

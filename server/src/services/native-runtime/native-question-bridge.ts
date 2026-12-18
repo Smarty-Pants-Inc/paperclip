@@ -326,8 +326,8 @@ export async function deliverNativeQuestionResponse(
   // The mask can make a text longer than the provider takes: the size is checked on what is SENT. Too long, it is not
   // sent; its delivery fails (bounded) and the person is told (question-response-delivery.ts).
   if (!deliveredQuestionResponseFits(interaction.payload.questionSet, interaction.payload.questions, masked as unknown as typeof response,
-    // The Runner applies the Codex limits to every question response except OpenCode's, which follows the portable contract.
-    { codexTextLimit: run.providerKind !== "opencode" })) {
+    // ACPX and OpenCode submit portable responses. Keep the stricter limit for unknown or older bindings.
+    { codexTextLimit: run.providerKind !== "opencode" && run.providerKind !== "acpx" })) {
     logger.warn({ reason: PROVIDER_INPUT_MASKED_TOO_LONG, runId: run.id, interactionId: interaction.id },
       "native question response not sent: masked, it is longer than the provider takes");
     throw new Error(PROVIDER_INPUT_MASKED_TOO_LONG);
@@ -409,6 +409,7 @@ export async function requestNativeQuestionRunCancellation(
   db: NativeQuestionMutationDb,
   interaction: NativeQuestionAuthorizationIdentity,
   cause: NativeQuestionCancellationCause,
+  options?: { onlyIfPending: boolean },
 ): Promise<string | null> {
   const run = await authorizedNativeRun(db, interaction);
   if (!run || !["queued", "running"].includes(run.status)) return null;
@@ -437,6 +438,15 @@ export async function requestNativeQuestionRunCancellation(
     eq(heartbeatRuns.nativeIssueId, interaction.issueId),
     eq(heartbeatRuns.runtimeMode, "native"),
     inArray(heartbeatRuns.status, ["queued", "running"]),
+    // Do not interrupt a turn that has already moved past the refused request, or replace an existing Stop.
+    options?.onlyIfPending ? sql`${heartbeatRuns.contextSnapshot}->'nativeQuestionCancellation' is null
+      and (select ${heartbeatRunEvents.eventType} from ${heartbeatRunEvents}
+        where ${heartbeatRunEvents.companyId} = ${interaction.companyId} and ${heartbeatRunEvents.runId} = ${run.id}
+          and ${heartbeatRunEvents.eventType} in ('runtime_request.created', 'runtime_request.resolved',
+            'runtime_request.cancelled', 'runtime_request.expired')
+          and coalesce(${heartbeatRunEvents.payload} #>> '{prpEvent,payload,request,requestId}',
+            ${heartbeatRunEvents.payload} #>> '{prpEvent,payload,requestId}') = ${run.requestId}
+        order by ${heartbeatRunEvents.seq} desc limit 1) = 'runtime_request.created'` : undefined,
   )).returning({ id: heartbeatRuns.id }).then((rows) => rows[0]?.id ?? null);
 }
 

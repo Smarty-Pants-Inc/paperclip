@@ -1,5 +1,7 @@
 import { and, eq, or, sql } from "drizzle-orm";
 import { heartbeatRuns, issueComments, type Db } from "@paperclipai/db";
+import { REDACTED_EVENT_VALUE } from "../redaction.js";
+import { isSecretProviderClientError } from "../secrets/types.js";
 import { logActivity, type ActivityPublication } from "./activity-log.js";
 import { redactionForms, redactRegisteredSecretValues, registeredSecretValuesForRuns } from "./run-secret-redaction.js";
 
@@ -42,11 +44,59 @@ export async function providerInputRedactor(db: Db, input: {
       sql`${heartbeatRuns.contextSnapshot} -> 'paperclipIssue' ->> 'id' = ${issueId}`),
   )) : [];
   const byRun = await registeredSecretValuesForRuns(db, input.companyId,
-    [...(input.runId ? [input.runId] : []), ...issueRuns.map(row => row.id)]);
+    [...(input.runId ? [input.runId] : []), ...issueRuns.map(row => row.id)]).catch((error: unknown) => {
+      // Setup records the thrown message and stack. Never carry the local key diagnostic or its cause there.
+      if (isSecretProviderClientError(error)) throw new Error(PROVIDER_INPUT_UNMASKABLE);
+      throw error;
+    });
   const values = [...new Set([...byRun.values()].flat())].sort((left, right) => right.length - left.length);
   // Nothing registered: nothing to mask (the text is returned as it is).
   if (values.length === 0) return Object.assign(<T>(value: T): T => value, { values });
   return Object.assign(<T>(value: T): T => maskProviderText(value, values), { values });
+}
+
+/** Both detectors must see the original. A marker inside a URL password can otherwise hide its remaining bytes
+ * from the shape detector; masking the password first can likewise break a longer registered match. */
+export function maskProviderCredentials(source: string, mask: (text: string) => string, redact: (text: string) => string) {
+  const registered = mask(source);
+  const shaped = redact(source);
+  if (registered === source) return shaped;
+  if (shaped === source || registered === shaped) return registered;
+  const combined = mask(shaped);
+  if (combined === redact(registered)) return combined;
+
+  // Overlapping substitutions disagree. Keep only the unchanged edges outside both masks. Never guess which
+  // part of a credential a marker replaced, including when the source itself contains a marker.
+  const first = Math.min(registered.indexOf(REDACTED_EVENT_VALUE), shaped.indexOf(REDACTED_EVENT_VALUE));
+  const trailing = (text: string) => text.length - text.lastIndexOf(REDACTED_EVENT_VALUE) - REDACTED_EVENT_VALUE.length;
+  const last = source.length - Math.min(trailing(registered), trailing(shaped));
+  if (first < 0 || last <= first) return REDACTED_EVENT_VALUE;
+  const prefix = source.slice(0, first), suffix = source.slice(last);
+  if (![registered, shaped].every(text => text.startsWith(prefix) && text.endsWith(suffix))) return REDACTED_EVENT_VALUE;
+  return prefix + REDACTED_EVENT_VALUE + suffix;
+}
+
+/** The budget is in UTF-16 units. Never send half a character to the JSONB writer. */
+export function providerTextPrefix(text: string, limit: number) {
+  if (text.length <= limit) return text;
+  return text.slice(0, /[\uD800-\uDBFF]/.test(text.charAt(limit - 1)) ? limit - 1 : limit);
+}
+
+export type ProviderExcerptInput = {
+  maskForProvider?: (text: string) => string;
+  providerExcerpts?: Array<(mask: <T>(value: T) => T) => void>;
+};
+
+/** Project a bounded field. Only provider preparation retains the full source, off the payload, until registration. */
+export function providerExcerpt(input: ProviderExcerptInput, source: string, limit: number) {
+  const full = input.maskForProvider?.(source) ?? source;
+  const truncated = full.length > limit;
+  return {
+    text: providerTextPrefix(full, limit), truncated,
+    refresh(write: (text: string) => void) {
+      if (truncated) input.providerExcerpts?.push(mask => write(providerTextPrefix(mask(source), limit)));
+    },
+  };
 }
 
 /** Thrown when an identifier, which is never rewritten, holds a registered value: the input is not sent. */
@@ -66,8 +116,9 @@ const MINTED_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}
 /** A fixed protocol field name (a schema key, a wake key): written by the code, never data, so never checked. An agent that
  * registers a value equal to one cannot block input. */
 const FIELD_NAME = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
-/** Objects keyed by data: a question response's answers, keyed by question id. */
-const DATA_KEYED = new Set(["answers"]);
+/** Data maps use IDs or caller names as keys, even when those names look like schema fields. Stored metadata
+ * may include nested provider-specific maps. An array of option records, by contrast, has fixed record fields. */
+const DATA_KEYED = new Set(["answers", "options", "optionsById", "optionMap", "kvLabels", "previousGenerations"]);
 
 /** Whether an id or a data key that is never rewritten holds a registered value the ordinary masker would mask in text,
  * whatever its length. */
@@ -88,46 +139,21 @@ const PROTOCOL_KEY = /^(?:id|ids|identifier|kind|type|schema|status|mode|role|so
  * shape are kept exactly (an answer keyed by its question's id keeps that key and its answer). The registry redaction's
  * own object handling (dropped registry keys, a reset credentialAccess) is for stored run data, not for provider input.
  */
-function maskProviderText<T>(value: T, values: string[], key?: string): T {
+function maskProviderText<T>(value: T, values: string[], key?: string, inMetadata = false): T {
   if (typeof value === "string") {
     if (key === undefined || !PROTOCOL_KEY.test(key)) return redactRegisteredSecretValues(value, values);
     // An id is kept as it is, so one that holds a registered value (a free-text question id, say) is refused instead.
     if (ID_KEY.test(key) ? dataHoldsRegisteredValue(value, values) : holdsRegisteredValue(value, values)) throw new Error(PROVIDER_INPUT_ID_HOLDS_VALUE);
     return value;
   }
-  if (Array.isArray(value)) return value.map(item => maskProviderText(item, values, key)) as T;
+  if (Array.isArray(value)) return value.map(item => maskProviderText(item, values,
+    key === "options" ? undefined : key, inMetadata)) as T;
   if (value === null || typeof value !== "object" || value instanceof Date) return value;
   return Object.fromEntries(Object.entries(value).map(([entryKey, entry]) => {
-    // A key that carries data (an answer's question id, or any key that is not a field name) is checked like an id.
-    if ((DATA_KEYED.has(key ?? "") || !FIELD_NAME.test(entryKey)) && dataHoldsRegisteredValue(entryKey, values))
+    if ((inMetadata || DATA_KEYED.has(key ?? "") || !FIELD_NAME.test(entryKey)) && dataHoldsRegisteredValue(entryKey, values))
       throw new Error(PROVIDER_INPUT_ID_HOLDS_VALUE);
-    return [entryKey, maskProviderText(entry, values, entryKey)];
+    return [entryKey, maskProviderText(entry, values, entryKey, inMetadata || entryKey === "metadata")];
   })) as T;
-}
-
-/**
- * A preview cut at a fixed length can end inside a value, leaving fewer of its first characters than the masker can
- * recognise. Drop such a dangling start: up to seven final characters that begin a registered form.
- */
-export function withoutDanglingValueStart(text: string, values: string[]) {
-  const forms = redactionForms(values);
-  for (let length = Math.min(7, text.length); length >= 1; length -= 1) {
-    const tail = text.slice(-length);
-    if (forms.some(form => form.length > length && form.startsWith(tail))) return text.slice(0, -length);
-  }
-  return text;
-}
-
-/** Drop a dangling value start from every clipped comment preview of a wake payload (bodyTruncated), in place. */
-function trimClippedPreviews(wake: unknown, values: string[]) {
-  const comments = wake && typeof wake === "object" ? (wake as { comments?: unknown }).comments : undefined;
-  if (!Array.isArray(comments) || values.length === 0) return;
-  for (const comment of comments) {
-    if (comment && typeof comment === "object" && (comment as { bodyTruncated?: unknown }).bodyTruncated === true
-      && typeof (comment as { body?: unknown }).body === "string") {
-      (comment as { body: string }).body = withoutDanglingValueStart((comment as { body: string }).body, values);
-    }
-  }
 }
 
 /**
@@ -141,11 +167,11 @@ export const PROVIDER_CONTEXT_TEXT_KEYS = [
 ] as const;
 
 export async function maskProviderContext(db: Db, scope: { companyId: string; runId?: string | null; issueId?: string | null },
-  context: Record<string, unknown>) {
+  context: Record<string, unknown>, mask?: <T>(value: T) => T) {
   const fields = Object.fromEntries(PROVIDER_CONTEXT_TEXT_KEYS.filter(key => context[key] !== undefined && context[key] !== null)
     .map(key => [key, context[key]]));
   if (Object.keys(fields).length === 0) return;
-  const masked = (await providerInputRedactor(db, scope))(fields);
+  const masked = (mask ?? await providerInputRedactor(db, scope))(fields);
   for (const [key, value] of Object.entries(masked)) context[key] = value;
 }
 
@@ -155,18 +181,15 @@ export async function maskProviderContext(db: Db, scope: { companyId: string; ru
  * runtime-selection.ts). Returns the masked copies.
  */
 export async function maskProviderInputAfterEnvironment<Locals extends Record<string, unknown>>(db: Db,
-  scope: { companyId: string; runId?: string | null; issueId?: string | null }, context: Record<string, unknown>, locals: Locals) {
-  await maskProviderContext(db, scope, context);
+  scope: { companyId: string; runId?: string | null; issueId?: string | null }, context: Record<string, unknown>, locals: Locals,
+  refreshProviderExcerpts: (mask: <T>(value: T) => T, wake: unknown) => void) {
   const mask = await providerInputRedactor(db, scope);
-  const masked = mask(locals);
-  // A value new to this run can be cut by a clipped preview: drop its dangling start, so the preview stays a prefix of
-  // the masked full copy and carries none of the value.
-  trimClippedPreviews(context.paperclipWake, mask.values);
-  trimClippedPreviews((masked as { paperclipWakePayload?: unknown }).paperclipWakePayload, mask.values);
-  return masked;
+  refreshProviderExcerpts(mask, locals.paperclipWakePayload);
+  await maskProviderContext(db, scope, context, mask);
+  return mask(locals);
 }
 
-/** The error a delivery records when a person's input could not be masked (an unreadable registry). */
+/** The input could not be safely masked, including an unreadable registry or an unsafe identifier. */
 export const PROVIDER_INPUT_UNMASKABLE = "provider_input_unmaskable";
 /** The error a delivery records when an answer, once masked, is longer than the provider takes: it is not sent. */
 export const PROVIDER_INPUT_MASKED_TOO_LONG = "provider_input_masked_too_long";
@@ -190,7 +213,7 @@ export function providerInputFailureCode(error: unknown) {
 export const PROVIDER_INPUT_ANSWER_WITHHELD = "provider_input_answer_withheld";
 
 export async function writeUnmaskableAnswerNotice(tx: Db, input: { companyId: string; issueId: string; interactionId: string;
-  /** Why it was not sent: its values could not be read (the default), or the masked answer was too long. */
+  /** The default covers any reason the answer could not be masked safely. */
   reason?: string }, publications: ActivityPublication[]) {
   const key = `unmaskable-answer:${input.interactionId}`;
   const [existing] = await tx.select({ id: issueComments.id }).from(issueComments).where(and(
@@ -207,9 +230,8 @@ export async function writeUnmaskableAnswerNotice(tx: Db, input: { companyId: st
     : input.reason === PROVIDER_INPUT_ID_HOLDS_VALUE
     ? "Your answer was not sent to the agent: its question or one of its choices is named with one of this task's secret " +
       "values, which would reach the agent with it. It stays on its card. Send your answer as a plain message."
-    : "Your answer was not sent to the agent: this task's record of secret values could not be read, so the " +
-      "answer could not be checked for secrets before sending. It stays on its card. Send your answer again as a message " +
-      "once an admin has repaired the record.";
+    : "Your answer was not sent to the agent because it could not be sent safely. It stays on its card. " +
+      "Send your answer again as a message without secret values. If it still cannot be sent, contact an admin.";
   const notice = await issueService(tx).addComment(input.issueId, body, {}, {
     authorType: "system", clientRequestId: key,
     presentation: { kind: "system_notice", tone: "warning", detailsDefaultOpen: true, density: "compact",

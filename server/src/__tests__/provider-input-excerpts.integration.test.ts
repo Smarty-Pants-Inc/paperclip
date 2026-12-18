@@ -1,0 +1,203 @@
+import { randomUUID } from "node:crypto";
+import { eq, sql } from "drizzle-orm";
+import { agents, documentAnnotationComments, documentAnnotationThreads, documents, heartbeatRuns, issueComments,
+  issueDocuments, issues, issueThreadInteractions } from "@paperclipai/db";
+import { expect, it } from "vitest";
+import { REDACTED_EVENT_VALUE } from "../redaction.js";
+import { buildPaperclipWakePayload, createHeartbeatRunPreparation } from "../services/heartbeat/run-preparation.js";
+import { prepareHeartbeatTaskContext } from "../services/heartbeat/task-context.js";
+import { issueService } from "../services/issues.js";
+import { ensureNativeCompletionContract, nativeCompletionRequestsWithSources } from "../services/native-runtime/completion-contracts.js";
+import { buildNativeSessionHandoff } from "../services/native-runtime/native-session-handoff.js";
+import { maskProviderInputAfterEnvironment } from "../services/provider-input-redaction.js";
+import { createRunOutputSecretStore } from "../services/run-secret-redaction.js";
+import { describeEmbeddedPostgres, seedCompanyWithBoardAccess, useEmbeddedPostgres } from "./helpers/route-test-harness.js";
+
+describeEmbeddedPostgres("provider input excerpts", () => {
+  const ctx = useEmbeddedPostgres("paperclip-provider-excerpts-");
+
+  async function task(chat = false) {
+    const { db } = ctx;
+    const { companyId, userId } = await seedCompanyWithBoardAccess(db, "Excerpts");
+    const [agent] = await db.insert(agents).values({ companyId, name: "Worker", adapterType: "paperclip_runner" }).returning();
+    const issueId = randomUUID(), runId = randomUUID();
+    await db.insert(issues).values({ id: issueId, companyId, title: "Excerpts", assigneeAgentId: agent!.id,
+      ...(chat ? { conversationAgentId: agent!.id, conversationUserId: userId, conversationState: "active" } : {}) });
+    await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId: agent!.id, invocationSource: "on_demand",
+      status: "running", nativeIssueId: issueId, contextSnapshot: { issueId } });
+    const scope = { companyId, issueId, runId };
+    const register = (value: string) => createRunOutputSecretStore(db).registerAll(companyId, runId, [value]);
+    return { ...scope, scope, agent: agent!, userId, register };
+  }
+
+  it("fails wake setup without carrying local decryption diagnostics into the run failure", async () => {
+    const f = await task();
+    await f.register(randomUUID());
+    const wake = () => buildPaperclipWakePayload({ db: ctx.db, companyId: f.companyId, runId: f.runId,
+      contextSnapshot: { issueId: f.issueId, wakeReason: "issue_assigned" } });
+    expect(await wake()).not.toBeNull();
+    await ctx.db.update(heartbeatRuns).set({ contextSnapshot: sql`jsonb_set(${heartbeatRuns.contextSnapshot},
+      '{paperclipOutputSecretRedactions,0,material,tag}', to_jsonb(${Buffer.alloc(16).toString("base64")}::text))` })
+      .where(eq(heartbeatRuns.id, f.runId));
+    const result = await wake().then(() => "sent", (error: Error) => {
+      if (/fingerprint|original error/i.test(String(error.stack))) return "diagnostic";
+      return error.message === "provider_input_unmaskable" && !error.cause ? "safe refusal" : "other";
+    });
+    expect(result).toBe("safe refusal");
+  });
+
+  it("refuses a registered field-shaped data key in stored wake metadata without blocking fixed fields", async () => {
+    const f = await task();
+    const value = `Field${randomUUID().replaceAll("-", "")}`;
+    await f.register(value);
+    await f.register("metadata");
+    const read = async (key: string) => {
+      const [comment] = await ctx.db.insert(issueComments).values({ companyId: f.companyId, issueId: f.issueId,
+        authorUserId: f.userId, body: "Plain message",
+        // Historical JSON can carry keys outside the current write schema.
+        metadata: sql`${JSON.stringify({ version: 1, [key]: "plain" })}::jsonb` }).returning();
+      return buildPaperclipWakePayload({ db: ctx.db, companyId: f.companyId, runId: f.runId,
+        contextSnapshot: { issueId: f.issueId, wakeCommentIds: [comment!.id] } })
+        .then(wake => JSON.stringify(wake).includes(value) ? "exposed" : wake?.comments[0]?.body,
+          (error: Error) => error.message);
+    };
+    expect(await read("ordinaryField")).toBe("Plain message");
+    expect(await read(value)).toBe("provider_input_id_holds_registered_value");
+  });
+
+  it("keeps a whole URL password hidden when it overlaps a registered value in fresh history", async () => {
+    const f = await task();
+    const inner = randomUUID(), rest = randomUUID();
+    const url = `https://example:${inner}${rest}@example.test/path`;
+    const outer = `outer-${randomUUID()}-https://example:${randomUUID()}@example.test/end`;
+    await f.register(inner);
+    await f.register(outer);
+    const before = new Date();
+    for (const body of [`Before ${url} after`, `Keep ${outer} here`, `Also ${inner} only`]) {
+      await ctx.db.insert(issueComments).values({ companyId: f.companyId, issueId: f.issueId, authorUserId: f.userId, body, createdAt: before });
+    }
+    const text = await buildNativeSessionHandoff({ db: ctx.db, ...f.scope, agentId: f.agent.id, before });
+    expect({ password: text?.includes(rest), registered: text?.includes(inner),
+      url: text?.includes(`Before https://example:${REDACTED_EVENT_VALUE}@example.test/path after`),
+      enclosing: text?.includes(`Keep ${REDACTED_EVENT_VALUE} here`), plain: text?.includes(`Also ${REDACTED_EVENT_VALUE} only`) })
+      .toEqual({ password: false, registered: false, url: true, enclosing: true, plain: true });
+  });
+
+  it.each([false, true])("stores a whole-character completion when masking moves an emoji to the cut (late: %s)", async late => {
+    const f = await task(true);
+    const { db } = ctx;
+    const value = randomUUID().slice(0, 16);
+    const lead = "a".repeat(3_985);
+    if (!late) await f.register(value);
+    const [comment] = await db.insert(issueComments).values({ companyId: f.companyId, issueId: f.issueId,
+      authorUserId: f.userId, authorType: "user", body: value + lead + "🌳 ending" }).returning();
+    const context: Record<string, unknown> = { issueId: f.issueId, taskId: f.issueId, conversationMode: true,
+      wakeReason: "issue_commented", source: "issue.comment", wakeCommentId: comment!.id, wakeCommentIds: [comment!.id] };
+    const preparation = createHeartbeatRunPreparation(db);
+    const issue = await preparation.getIssueExecutionContext(f.companyId, f.issueId);
+    const { paperclipWakePayload, safeWakeComments, safeWakeCommentContext, refreshProviderExcerpts } = await prepareHeartbeatTaskContext(db, {
+      run: { id: f.runId }, agent: f.agent, task: { issueRef: issue, issueContext: issue, context, taskSession: null },
+      policy: { trustPreset: { kind: "standard" }, experimentalInstanceSettings: {}, recovering: false },
+      services: { issuesSvc: issueService(db), getPinnedSkillTestContext: preparation.getPinnedSkillTestContext },
+    });
+    if (late) await f.register(value);
+    const locals = await maskProviderInputAfterEnvironment(db, f.scope, context,
+      { paperclipWakePayload, safeWakeComments, safeWakeCommentContext }, refreshProviderExcerpts);
+    const { requests } = nativeCompletionRequestsWithSources(locals.safeWakeComments);
+    const saved = await ensureNativeCompletionContract({ db, companyId: f.companyId, issue: issue!, actorId: f.agent.id,
+      immediateRequests: requests }).then(({ row }) => row.issueId === f.issueId, () => false);
+    const expected = REDACTED_EVENT_VALUE + lead;
+    expect({ saved, request: requests[0] === expected, wake: locals.paperclipWakePayload?.comments[0]?.body === expected,
+      full: (context.paperclipWakeComment as { body: string }).body === expected + "🌳 ending" })
+      .toEqual({ saved: true, request: true, wake: true, full: true });
+  });
+
+  it("masks both edges of history before inserting the omission marker", async () => {
+    const f = await task();
+    const value = `Z${randomUUID()}Q`;
+    await f.register(value);
+    const body = `${"x".repeat(2_890)}${value}${"y".repeat(800)}${value}${"w".repeat(896)}`;
+    // Use one explicit cutoff rather than comparing a microsecond DB timestamp with a millisecond JS clock.
+    const before = new Date();
+    await ctx.db.insert(issueComments).values({ companyId: f.companyId, issueId: f.issueId, authorUserId: f.userId, body, createdAt: before });
+    const handoff = await buildNativeSessionHandoff({ db: ctx.db, ...f.scope, agentId: f.agent.id, before });
+    expect({ clipped: handoff?.includes("[content omitted]"), left: handoff?.includes("xxZ"), right: handoff?.includes("Qww"),
+      kept: handoff?.includes("w".repeat(896)) }).toEqual({ clipped: true, left: false, right: false, kept: true });
+  });
+
+  it("masks the addressed prompt, annotation, summary and review excerpts before their distinct cuts", async () => {
+    const f = await task();
+    const { companyId, issueId } = f;
+    const { db } = ctx;
+    const value = `Z${randomUUID()}`;
+    await f.register(value);
+    const crossing = (limit: number) => `${"x".repeat(limit - 3)}${value} after`;
+    const [other] = await db.insert(agents).values({ companyId, name: "Reviewer", adapterType: "paperclip_runner" }).returning();
+    const [card] = await db.insert(issueThreadInteractions).values({ companyId, issueId, addresseeAgentId: other!.id,
+      kind: "ask_user_questions", title: crossing(1_000), continuationPolicy: "none", payload: { version: 1, questions: [] } }).returning();
+    let annotationCommentId: string | undefined;
+    for (const documentKey of ["plan", "notes"]) {
+      const [doc] = await db.insert(documents).values({ companyId, latestBody: "Document" }).returning();
+      const documentId = doc!.id;
+      await db.insert(issueDocuments).values({ companyId, issueId, documentId, key: documentKey });
+      const position = { normalizedStart: 0, normalizedEnd: 1, markdownStart: 0, markdownEnd: 1 };
+      const [thread] = await db.insert(documentAnnotationThreads).values({ companyId, issueId, documentId, documentKey,
+        originalRevisionNumber: 1, currentRevisionNumber: 1, selectedText: crossing(500), ...position,
+        anchorSelector: { quote: { exact: "D", prefix: "", suffix: "ocument" }, position } }).returning();
+      const [comment] = await db.insert(documentAnnotationComments).values({ companyId, issueId, documentId,
+        threadId: thread!.id, authorType: "user", authorUserId: f.userId,
+        body: crossing(1_200).padEnd(3_997, "x") + value }).returning();
+      annotationCommentId = comment!.id;
+    }
+    const wake = await buildPaperclipWakePayload({ db, companyId, runId: f.runId, agentId: other!.id,
+      contextSnapshot: { issueId, wakeReason: "interaction_pending", interactionId: card!.id, annotationCommentId },
+      continuationSummary: { key: "summary", title: "Summary", body: crossing(4_000), updatedAt: new Date() } });
+    const safe = (text?: string | null) => Boolean(text?.startsWith("xxx") && !text.includes("xxZ"));
+    const review = (thread?: { selectedText: string; comments: { body: string }[] }) =>
+      safe(thread?.selectedText) && safe(thread?.comments[0]?.body);
+    expect({ prompt: safe(wake?.addressedInteraction?.prompt), annotation: safe(wake?.annotationDeltas[0]?.body),
+      summary: safe(wake?.continuationSummary?.body), plan: review(wake?.planReviewContext?.threads[0]),
+      notes: review(wake?.documentReviewContext?.documents[0]?.threads[0]) })
+      .toEqual({ prompt: true, annotation: true, summary: true, plan: true, notes: true });
+  });
+
+  it.each([1, 2, 3, 4, 5, 6, 7])("masks the exact repeated prefix at a %i-character cut before and after registration", async cut => {
+    const { db } = ctx;
+    for (const late of [false, true]) {
+      const f = await task(true);
+      const value = `ZZZZZZZ${randomUUID()}`;
+      const lead = "x".repeat(4_000 - cut - 2) + "ZZ";
+      const expected = lead + REDACTED_EVENT_VALUE.slice(0, cut);
+      const sessionLead = "y".repeat(12_000 - cut - 2) + "ZZ";
+      const sessionText = sessionLead + value + " keep the ending";
+      const [comment] = await db.insert(issueComments).values({ companyId: f.companyId, issueId: f.issueId,
+        authorUserId: f.userId, authorType: "user", body: `${lead}${value} keep the ending` }).returning();
+      if (!late) await f.register(value);
+      const context: Record<string, unknown> = { issueId: f.issueId, taskId: f.issueId, conversationMode: true,
+        wakeReason: "issue_commented", source: "issue.comment", wakeCommentId: comment!.id, wakeCommentIds: [comment!.id],
+        paperclipAgentMessage: { text: sessionText, untrustedToolResults: [{ resultSummary: sessionText }] } };
+      const preparation = createHeartbeatRunPreparation(db);
+      const issue = await preparation.getIssueExecutionContext(f.companyId, f.issueId);
+      const prepared = await prepareHeartbeatTaskContext(db, {
+        run: { id: f.runId }, agent: f.agent, task: { issueRef: issue, issueContext: issue, context, taskSession: null },
+        policy: { trustPreset: { kind: "standard" }, experimentalInstanceSettings: {}, recovering: false },
+        services: { issuesSvc: issueService(db), getPinnedSkillTestContext: preparation.getPinnedSkillTestContext },
+      });
+      if (late) await f.register(value);
+      const { paperclipWakePayload, safeWakeComments, safeWakeCommentContext, refreshProviderExcerpts } = prepared;
+      const locals = await maskProviderInputAfterEnvironment(db, f.scope, context,
+        { paperclipWakePayload, safeWakeComments, safeWakeCommentContext }, refreshProviderExcerpts);
+      const { requests } = nativeCompletionRequestsWithSources(locals.safeWakeComments);
+      const full = (context.paperclipWakeComment as { body: string }).body;
+      const preview = String(locals.paperclipWakePayload?.comments[0]?.body);
+      const session = locals.paperclipWakePayload?.agentMessage;
+      const expectedSession = sessionLead + REDACTED_EVENT_VALUE.slice(0, cut);
+      expect.soft({ late, clipped: locals.paperclipWakePayload?.comments[0]?.bodyTruncated,
+        full: full === lead + REDACTED_EVENT_VALUE + " keep the ending", exact: preview === expected,
+        requirement: requests.length === 1 && requests[0] === expected,
+        message: session?.text === expectedSession, result: session?.untrustedToolResults?.[0]?.resultSummary === expectedSession,
+        fragment: JSON.stringify([context, requests]).includes(lead + value[0]) })
+        .toEqual({ late, clipped: true, full: true, exact: true, requirement: true, message: true, result: true, fragment: false });
+    }
+  });
+});

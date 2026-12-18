@@ -1,9 +1,9 @@
 import { redactNativeReplyText } from "../../redaction.js";
 import { CHAT_CARD_WAIT_NOTICE_KEY_PREFIX } from "../chat-card-wait-notice.js";
-import { and, asc, desc, eq, isNull, lte, notInArray, or, sql, type SQL } from "drizzle-orm";
+import { and, asc, desc, eq, isNull, lte, notInArray, or, sql } from "drizzle-orm";
 import { agentWakeupRequests, documents, heartbeatRunEvents, heartbeatRuns, issueComments, issueDocuments, issues, issueThreadInteractions, type Db } from "@paperclipai/db";
 import { WAKE_DISPATCH_SLOT } from "../../modules/wake-queue/index.js";
-import { providerInputRedactor } from "../provider-input-redaction.js";
+import { maskProviderCredentials, providerInputRedactor, providerTextPrefix } from "../provider-input-redaction.js";
 import { ISSUE_CONTINUATION_SUMMARY_DOCUMENT_KEY, withoutLegacyRunLines } from "../issue-continuation-summary.js";
 import { buildLowTrustSourceTrust, redactQuarantinedBodyForHigherTrust, sanitizeQuarantinedCommentForHigherTrust } from "../source-trust.js";
 import { resolveCoreTrustPreset } from "../trust-preset-resolver.js";
@@ -43,7 +43,8 @@ export function renderNativeSessionHandoff(input: {
   const add = (entry: HandoffEntry) => {
     const clipped = entry.body.length > ENTRY_MAX_CHARS;
     // Preserve both the start and latest direction in exceptionally long messages.
-    const body = clipped ? `${entry.body.slice(0, 2_900)}\n[content omitted]\n${entry.body.slice(-900)}` : entry.body;
+    const tail = /[\uDC00-\uDFFF]/.test(entry.body.at(-900) ?? "") ? 899 : 900;
+    const body = clipped ? `${providerTextPrefix(entry.body, 2_900)}\n[content omitted]\n${entry.body.slice(-tail)}` : entry.body;
     const { id, ...modelEntry } = modelFacingObject(entry);
     const retrievable = entry.kind !== "run_summary" && entry.kind !== "agent_reply";
     const entryTruncated = entry.truncated === true || clipped;
@@ -70,7 +71,7 @@ export function renderNativeSessionHandoff(input: {
   return render();
 }
 
-/** All reads are company/task scoped, row bounded and text bounded in SQL. */
+/** Company/task scoped and row bounded. Cut text only after masking both ends of each entry. */
 export async function buildNativeSessionHandoff(input: {
   db: Db; companyId: string; issueId: string; agentId: string; before: Date;
   throughCommentId?: string | null; excludeCommentIds?: string[];
@@ -91,8 +92,6 @@ export async function buildNativeSessionHandoff(input: {
   if (input.throughCommentId && !cutoff) return null;
   const afterBoundary = (date: typeof issueComments.createdAt | typeof issueThreadInteractions.createdAt | typeof heartbeatRuns.createdAt | typeof issueDocuments.createdAt) =>
     boundary ? sql`${date} > ${boundary.createdAt.toISOString()}::timestamptz` : undefined;
-  const excerpt = (body: SQL) => sql<string>`case when length(${body}) > ${ENTRY_MAX_CHARS}
-    then left(${body}, 2900) || ${"\n[content omitted]\n"} || right(${body}, 900) else ${body} end`;
   const commentFields = {
     // The whole comment, masked before it is cut (maskedExcerpt): a comment can repeat a run's command or reply.
     id: issueComments.id, body: issueComments.body,
@@ -129,9 +128,8 @@ export async function buildNativeSessionHandoff(input: {
     // Only conversational summaries are history. Never replay a toolAction,
     // connection authorization payload, credentials, or approval as live authority.
     db.select({ id: issueThreadInteractions.id, kind: issueThreadInteractions.kind, status: issueThreadInteractions.status,
-      title: sql<string>`left(coalesce(${issueThreadInteractions.title}, ''), 256)`,
-      body: excerpt(sql`coalesce(${issueThreadInteractions.result}->>'summaryMarkdown', ${issueThreadInteractions.summary}, '')`),
-      truncated: sql<boolean>`length(coalesce(${issueThreadInteractions.result}->>'summaryMarkdown', ${issueThreadInteractions.summary}, '')) > ${ENTRY_MAX_CHARS}`,
+      title: issueThreadInteractions.title,
+      body: sql<string>`coalesce(${issueThreadInteractions.result}->>'summaryMarkdown', ${issueThreadInteractions.summary}, '')`,
     }).from(issueThreadInteractions).where(and(eq(issueThreadInteractions.companyId, companyId), eq(issueThreadInteractions.issueId, issueId),
       eq(issueThreadInteractions.createdByAgentId, agentId), sql`${issueThreadInteractions.status} <> 'pending'`,
       sql`${issueThreadInteractions.kind} in ('ask_user_questions', 'request_confirmation', 'request_checkbox_confirmation', 'connection_intent')`,
@@ -157,9 +155,7 @@ export async function buildNativeSessionHandoff(input: {
       // their body into fresh-history packets as another prompt instruction.
       body: sql<string>`case when ${issueDocuments.key} = 'workflow'
         then ${'Read this task\'s workflow instructions with read_document using key "workflow" before choosing the next phase.'}
-        else ${excerpt(sql`${documents.latestBody}`)} end`,
-      truncated: sql<boolean>`case when ${issueDocuments.key} = 'workflow' then false
-        else length(${documents.latestBody}) > ${ENTRY_MAX_CHARS} end`, sourceTrust: documents.sourceTrust,
+        else ${documents.latestBody} end`, sourceTrust: documents.sourceTrust,
     }).from(issueDocuments).innerJoin(documents, and(eq(documents.id, issueDocuments.documentId), eq(documents.companyId, companyId)))
       .where(and(eq(issueDocuments.companyId, companyId), eq(issueDocuments.issueId, issueId), lte(documents.updatedAt, input.before), afterBoundary(issueDocuments.createdAt),
         cutoff ? lte(documents.updatedAt, cutoff.createdAt) : undefined))
@@ -183,8 +179,10 @@ export async function buildNativeSessionHandoff(input: {
     return trust.kind === "standard" ? null : buildLowTrustSourceTrust({ issueId, agentId, runId });
   };
   // Text the next model reads, masked as the run's events are and then cut on a code-point boundary.
-  const maskedExcerpt = (body: string) => {
-    const masked = redactNativeReplyText(body);
+  const mask = await providerInputRedactor(db, { companyId, issueId });
+  const maskedExcerpt = (body: string, summary = false) => {
+    const text = maskProviderCredentials(body, mask, redactNativeReplyText);
+    const masked = summary ? withoutLegacyRunLines(text) : text;
     const points = Array.from(masked);
     const truncated = points.length > ENTRY_MAX_CHARS;
     return { truncated, body: truncated ? `${points.slice(0, 2900).join("")}\n[content omitted]\n${points.slice(-900).join("")}` : masked };
@@ -199,17 +197,20 @@ export async function buildNativeSessionHandoff(input: {
   };
   if (origin[0]) addComment(origin[0], "original_request");
   recent.slice(0, LIMIT).forEach(row => addComment(row, "message"));
-  decisions.slice(0, 8).forEach(row => entries.push({ ...row, kind: "resolved_interaction", interactionKind: row.kind }));
+  decisions.slice(0, 8).forEach(row => entries.push({ ...row, ...maskedExcerpt(row.body),
+    title: Array.from(mask(row.title ?? "")).slice(0, 256).join(""), kind: "resolved_interaction", interactionKind: row.kind }));
   for (const reply of replies.slice(0, 4)) {
     const row = { ...reply, ...maskedExcerpt(String(reply.body ?? "")) };
     const { executionPolicy, ...entry } = row;
     const sourceTrust = historicalTrust(row.runId, executionPolicy);
     entries.push({ ...sanitizeQuarantinedCommentForHigherTrust({ ...entry, sourceTrust }), kind: "agent_reply" });
   }
-  savedDocuments.slice(0, 3).forEach(row => entries.push({ ...redactQuarantinedBodyForHigherTrust(
-    row.key === ISSUE_CONTINUATION_SUMMARY_DOCUMENT_KEY ? { ...row, body: withoutLegacyRunLines(row.body) } : row), kind: "document",
-    ...(row.key === "workflow" ? { readPath: `/api/issues/${issueId}/documents/workflow` } : {}),
-  }));
+  for (const row of savedDocuments.slice(0, 3)) {
+    const excerpt = maskedExcerpt(row.body, row.key === ISSUE_CONTINUATION_SUMMARY_DOCUMENT_KEY);
+    entries.push({ ...redactQuarantinedBodyForHigherTrust({ ...row, ...excerpt }), kind: "document",
+      ...(row.key === "workflow" ? { readPath: `/api/issues/${issueId}/documents/workflow` } : {}),
+    });
+  }
   for (const summary of runSummaries.slice(0, 2)) {
     if (!summary.body) continue;
     const row = { ...summary, ...maskedExcerpt(String(summary.body)) };
@@ -231,7 +232,7 @@ export async function buildNativeSessionHandoff(input: {
   const prioritized = [...new Set([...priority, ...entries])];
   // Ours: the runner prepends the handoff to a fresh session's first turn. Mask it like every other provider-facing copy
   // of a person's text: both registries of the issue's runs, read strictly, text only (provider-input-redaction.ts).
-  const redacted = (await providerInputRedactor(db, { companyId, issueId }))([...prioritized, ...earlier]);
+  const redacted = mask([...prioritized, ...earlier]);
   return renderNativeSessionHandoff({ issueId, generation: issue.conversationAgentId ? issue.generation : null,
     entries: redacted.slice(0, prioritized.length), omittedEntriesAtLeast, earlier: { entries: redacted.slice(prioritized.length),
       provisional: Number(recent.length > LIMIT),
