@@ -80,7 +80,9 @@ export async function updateSystemRecovery(db: Db, source: WorkspaceRecoverySour
       updatedAt: new Date(),
     }).where(and(eq(issueRecoveryActions.companyId, source.companyId), eq(issueRecoveryActions.id, source.actionId),
       sql`${issueRecoveryActions.evidence}#>>'{systemRecovery,generationId}' = ${previous.generationId}`,
-      sql`${issueRecoveryActions.evidence}#>>'{systemRecovery,revision}' = ${String(previous.revision)}`))
+      sql`${issueRecoveryActions.evidence}#>>'{systemRecovery,revision}' = ${String(previous.revision)}`,
+      // Ours: a worker that read the hold before a superseded review's settlement never writes over it.
+      sql`not (${issueRecoveryActions.evidence} ? 'supersededReviewSettlement' or ${issueRecoveryActions.evidence} ? 'supersededReview')`))
       .returning({ id: issueRecoveryActions.id });
     return Boolean(updated);
   }, { companyId: source.companyId });
@@ -101,7 +103,8 @@ export async function handOffExhaustedSystemRecovery(db: Db, source: WorkspaceRe
     sql`${issueRecoveryActions.evidence}#>>'{systemRecovery,state}' = 'exhausted'`,
     sql`${issueRecoveryActions.evidence}#>>'{systemRecovery,generationId}' = ${state.generationId}`,
     sql`${issueRecoveryActions.evidence}#>>'{systemRecovery,revision}' = ${String(state.revision)}`,
-    sql`jsonb_typeof(${issueRecoveryActions.evidence}->'workspaceRecovery') = 'object'`))
+    sql`jsonb_typeof(${issueRecoveryActions.evidence}->'workspaceRecovery') = 'object'`,
+    sql`not (${issueRecoveryActions.evidence} ? 'supersededReviewSettlement' or ${issueRecoveryActions.evidence} ? 'supersededReview')`))
     .returning({ id: issueRecoveryActions.id });
   return Boolean(updated);
 }
