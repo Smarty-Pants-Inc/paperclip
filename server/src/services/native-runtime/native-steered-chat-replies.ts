@@ -93,6 +93,8 @@ export async function readSteeredChatReplies(tx: Db, input: {
   const replies = [];
   const seen = new Set<string>();
   let answeredSteer = false;
+  /** The messages the last block that named steered messages answered: a later block with an empty list continues it (the driver drains its list per block). */
+  let continuing: string[] | null = null;
   for (const row of [...input.finals].sort((a, b) => a.seq - b.seq)) {
     const event = item(row);
     if (event?.payload.kind !== "agentMessage" || event.payload.channel !== "final") continue;
@@ -111,6 +113,10 @@ export async function readSteeredChatReplies(tx: Db, input: {
       if (!answers.every(id => isCommentId(id) && person.has(id) && (applied.get(id) ?? Infinity) < row.seq)) return null;
       questionCommentIds = [...new Set(answers as string[])];
       answeredSteer = true;
+      continuing = questionCommentIds;
+    } else if (continuing) {
+      // The tail of the answer to the steered messages: its own block, presented with them, never a separate answer.
+      questionCommentIds = continuing;
     } else {
       // ACK can precede the opening answer. The actual user item, not the ACK, changes attribution.
       if (firstTurn?.id !== input.turnId || openIds.length !== 1 || !person.has(openIds[0]) || row.seq >= nextInputSeq) return null;
