@@ -28,18 +28,18 @@ describeEmbeddedPostgres("follow-up preparation on a long task", () => {
     const scope = { companyId, issueId, runId };
     const late = "marigold-woodland";
     const registry = createRunSecretRedactionRegistry(db);
-    const unstable = change !== "registration before";
-    if (unstable) await registry.register(companyId, priorId, late);
+    const removal = change === "removal after" || change === "update then removal after";
+    if (change !== "registration before") await registry.register(companyId, priorId, late);
     let armed = false, changed = false, updated = false, updates = 0;
     // Forward every query to PostgreSQL. Commit a registration just before the
     // registry statement, or remove this fixture's historical row just after it.
     const reader = drizzle(async (query, params) => {
       const intercept = armed && !changed && query.includes("paperclipOutputSecretRedactions");
-      if (intercept && !unstable) await registry.register(companyId, priorId, late);
+      if (intercept && change === "registration before") await registry.register(companyId, priorId, late);
       const rows = await db.$client.unsafe(query, params).values();
       if (intercept && change === "double update after") {
-        // Move once after the live read and again after the historical refresh,
-        // before each corresponding version check. Neither update deletes the row.
+        // Two metadata-only updates, one after each read. Finishing a prior run
+        // must not prevent a follow-up from using its still valid registry.
         await db.update(heartbeatRuns).set({ updatedAt: new Date() }).where(eq(heartbeatRuns.id, priorId));
         changed = ++updates === 2;
       } else if (intercept && change === "update then removal after") {
@@ -57,7 +57,7 @@ describeEmbeddedPostgres("follow-up preparation on a long task", () => {
     const read = createPreparationRedactor(reader, companyId, runId);
     const first = await read(reader, scope);
     armed = true;
-    if (unstable) {
+    if (removal) {
       expect(first(`Review ${late}`)).not.toContain(late);
       await expect(read(reader, scope)).rejects.toThrow("run_secret_registry_unreadable");
       expect(changed).toBe(true);
