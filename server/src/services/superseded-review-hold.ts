@@ -1,8 +1,10 @@
-import { and, eq, sql } from "drizzle-orm";
+import { and, eq, or, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { heartbeatRuns, issueRecoveryActions } from "@paperclipai/db";
 import { EXECUTION_RECONCILIATION_CAUSES } from "@paperclipai/shared";
 import { persistActivity } from "./activity-log.js";
+import { capturePolicyRearmPendingCondition, retainedSourceFallbackPendingCondition, stopProofRearmPendingCondition }
+  from "./workspace-recovery-fallback-discovery.js";
 import { isHumanGate } from "./fresh-continuation-fallback.js";
 import { canAdoptNativeSourceRetention, isCapturePolicyRearmable, isExhaustedStopProofWait, readSystemRecovery,
   stopProofRearmsSpent } from "./system-recovery-state.js";
@@ -17,7 +19,7 @@ import { canAdoptNativeSourceRetention, isCapturePolicyRearmable, isExhaustedSto
  * with no saved-work recovery yet, a pending continuation and a fresh-continuation recheck owe work too. A hold that
  * owes work is its owner's to settle: neither the gate's settlement nor its blocked projection takes it.
  */
-export function holdOwesRecoveryWork(evidence: Record<string, unknown>, now: Date): boolean {
+export function holdOwesRecoveryWork(evidence: Record<string, unknown>): boolean {
   const object = (value: unknown) => value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
   if (evidence.freshContinuation !== undefined || evidence.continuationDelivery === "pending"
     || ["exact_recovery_pending", "backoff"].includes(String(object(evidence.freshContinuationCheck).kind))) return true;
@@ -30,10 +32,12 @@ export function holdOwesRecoveryWork(evidence: Record<string, unknown>, now: Dat
   if (canAdoptNativeSourceRetention(save) || isCapturePolicyRearmable(save)
     || (isExhaustedStopProofWait(save) && !stopProofRearmsSpent(evidence))) return true;
   // Only one refusal ends the save's claim: the workspace now has a newer writer, which nothing ever touches, so the
-  // stopped run's unsaved changes can no longer be read from it. Any other refusal stays with its owner.
+  // stopped run's unsaved changes can no longer be read from it. It must be final (no next check, due or not) and
+  // recorded for this save's current generation. Any other refusal stays with its owner. The caller also applies
+  // the fallback's own pending predicate under the hold's lock (late lease evidence reopens a final check).
   const check = object(evidence.retainedSourceFallbackCheck);
-  return check.reason !== "workspace_authority_changed"
-    || (typeof check.nextCheckAt === "number" && check.nextCheckAt > now.getTime());
+  return check.reason !== "workspace_authority_changed" || check.nextCheckAt !== null
+    || check.generationId !== save.generationId;
 }
 
 /** The replay value of a reconciliation hold whose source was a GitHub review the system stopped as superseded. */
@@ -76,7 +80,13 @@ export async function settleSupersededReviewHold(tx: Db, input: {
   if (evidence.runId !== sourceRunId || !automatic || automatic.replay !== "blocked" || automatic.actionOutcome !== "unknown"
     || typeof automatic.policy !== "string" || !automatic.policy.startsWith("preserve_without_replay_") || automatic.runId !== sourceRunId
     || evidence.explicitUserContinuation || evidence.executionReconciliation || evidence.ownerGoneAttestation
-    || holdOwesRecoveryWork(evidence, now)) return false;
+    || holdOwesRecoveryWork(evidence)) return false;
+  // The recovery worker's own discovery predicates, read under the hold's row lock: a fallback check still pending
+  // (any next check, a changed generation, or lease evidence after the last check) or a re-arm still pending.
+  const [pending] = await tx.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions).where(and(
+    eq(issueRecoveryActions.companyId, companyId), eq(issueRecoveryActions.id, recoveryActionId),
+    or(retainedSourceFallbackPendingCondition(), stopProofRearmPendingCondition(), capturePolicyRearmPendingCondition())));
+  if (pending) return false;
   const supersededReview = { sourceRunId, followingRunId, settledAt: now.toISOString() };
   await tx.update(issueRecoveryActions).set({
     evidence: sql`${issueRecoveryActions.evidence} || ${JSON.stringify({

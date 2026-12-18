@@ -9,7 +9,7 @@
 import { randomUUID } from "node:crypto";
 import { and, eq, inArray, or, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { activityLog, agentWakeupRequests, agents, approvals, companies, createDb, heartbeatRuns, issueApprovals, issueRecoveryActions,
+import { activityLog, agentWakeupRequests, agents, approvals, companies, createDb, environmentLeases, heartbeatRuns, issueApprovals, issueRecoveryActions,
   issueThreadInteractions, issues } from "@paperclipai/db";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { createRunDispatch } from "../modules/run-dispatch/index.js";
@@ -45,8 +45,10 @@ describe("the stale-run gate's cancel of a task's last queued retry (fork)", () 
    * blocked, not continued: the task changed), owned as given.
    * Then the run that follows: a queued continuation, or a retry of the stopped run itself.
    */
+  type WorkspaceSave = "scheduled" | "exhausted" | "exhausted-refused" | "exhausted-other-refusal" | "exhausted-overdue"
+    | "exhausted-new-generation" | "exhausted-late-receipt";
   async function heldTask(options: { superseded?: boolean; ownerType?: "board" | "user"; retryOfSource?: boolean;
-    continuationOfSource?: boolean; personTookHold?: boolean; workspaceSave?: "scheduled" | "exhausted" | "exhausted-refused" | "exhausted-other-refusal"; otherQueuedRun?: boolean } = {}) {
+    continuationOfSource?: boolean; personTookHold?: boolean; workspaceSave?: WorkspaceSave; otherQueuedRun?: boolean } = {}) {
     const issueId = randomUUID(), sourceRunId = randomUUID(), followingId = randomUUID();
     await db.insert(issues).values({ id: issueId, companyId, title: "Review pull request", status: "todo", assigneeAgentId: agentId });
     await db.insert(heartbeatRuns).values({ id: sourceRunId, companyId, agentId: options.superseded ? agentId : previousAgentId,
@@ -70,24 +72,34 @@ describe("the stale-run gate's cancel of a task's last queued retry (fork)", () 
       expect((await db.select().from(issues).where(eq(issues.id, issueId)))[0]!.status).toBe("todo");
       // The same run's native-workspace hold, as legacy-execution-recovery.ts writes it for a stopped native run with
       // retained files: resolved as blocked, replay blocked, a restore obligation, and its saved-work recovery.
-      if (options.workspaceSave) await db.insert(issueRecoveryActions).values({ companyId, sourceIssueId: issueId,
-        kind: "active_run_watchdog", status: "resolved", outcome: "blocked", ownerType: "board", attemptCount: 1,
-        cause: "native_continuation_requires_reconciliation", fingerprint: `native-workspace:${sourceRunId}`, resolvedAt: new Date(),
-        nextAction: "Paperclip is saving the files from the stopped run.",
-        evidence: { runId: sourceRunId, originalFailureCode: "github_review_superseded", workspaceRestoreFailure: "restore_failed",
-          workspaceRestoreRecovery: { schema: LEGACY_WORKSPACE_RECOVERY_SCHEMA }, continuationDelivery: "invalidated",
-          workspaceRecovery: { runId: sourceRunId, requestIds: [] },
-          systemRecovery: options.workspaceSave === "scheduled" ? createSystemRecovery(sourceRunId)
-            : { ...createSystemRecovery(sourceRunId), state: "exhausted", attempts: 1, revision: 2,
-              failure: { code: "source_unavailable", retryClass: "use_alternative_strategy", evidenceFingerprint: "source" } },
-          // The retained-hold fallback refused for good: a newer writer owns the workspace, and it is never touched.
-          ...(options.workspaceSave === "exhausted-refused" ? { retainedSourceFallbackCheck: { reason: "workspace_authority_changed",
-            checks: 3, nextCheckAt: null } } : {}),
-          // Any other refusal leaves the files with their owner (here the last save is missing).
-          ...(options.workspaceSave === "exhausted-other-refusal" ? { retainedSourceFallbackCheck: { reason: "last_save_missing",
-            checks: 3, nextCheckAt: null } } : {}),
-          automaticRecovery: { policy: settled!.evidence.automaticRecovery && (settled!.evidence.automaticRecovery as { policy: string }).policy,
-            runId: sourceRunId, replay: "blocked", actionOutcome: "unknown", recordedAt: new Date().toISOString() } } });
+      if (options.workspaceSave) {
+        const save = options.workspaceSave;
+        const systemRecovery = save === "scheduled" ? createSystemRecovery(sourceRunId)
+          : { ...createSystemRecovery(sourceRunId), state: "exhausted" as const, attempts: 1, revision: 2,
+            failure: { code: "source_unavailable", retryClass: "use_alternative_strategy", evidenceFingerprint: "source" } };
+        const checkedAt = Date.now() - 60_000;
+        // The retained-hold fallback's check marker (workspace-recovery-fallback.ts): refused for good as
+        // workspace_authority_changed (a newer writer owns the workspace, never touched), for this save's generation.
+        // The variants: another refusal, a check still due, a check of an older generation, and lease evidence after it.
+        const check = save === "scheduled" || save === "exhausted" ? undefined : {
+          generationId: save === "exhausted-new-generation" ? randomUUID() : systemRecovery.generationId,
+          reason: save === "exhausted-other-refusal" ? "last_save_missing" : "workspace_authority_changed",
+          checks: 3, checkedAt, nextCheckAt: save === "exhausted-overdue" ? Date.now() - 1_000 : null };
+        await db.update(heartbeatRuns).set({ runnerProfileJson: { remoteWorkspace: { state: "prepared" } } })
+          .where(eq(heartbeatRuns.id, sourceRunId));
+        if (save === "exhausted-late-receipt") await db.insert(environmentLeases).values({ companyId, heartbeatRunId: sourceRunId,
+          updatedAt: new Date() });
+        await db.insert(issueRecoveryActions).values({ companyId, sourceIssueId: issueId,
+          kind: "active_run_watchdog", status: "resolved", outcome: "blocked", ownerType: "board", attemptCount: 1,
+          cause: "native_continuation_requires_reconciliation", fingerprint: `native-workspace:${sourceRunId}`, resolvedAt: new Date(),
+          nextAction: "Paperclip is saving the files from the stopped run.",
+          evidence: { runId: sourceRunId, originalFailureCode: "github_review_superseded", workspaceRestoreFailure: "restore_failed",
+            workspaceRestoreRecovery: { schema: LEGACY_WORKSPACE_RECOVERY_SCHEMA }, continuationDelivery: "invalidated",
+            workspaceRecovery: { runId: sourceRunId, requestIds: [] }, systemRecovery,
+            ...(check ? { retainedSourceFallbackCheck: check } : {}),
+            automaticRecovery: { policy: (settled!.evidence.automaticRecovery as { policy: string }).policy,
+              runId: sourceRunId, replay: "blocked", actionOutcome: "unknown", recordedAt: new Date().toISOString() } } });
+      }
       if (options.personTookHold) await db.update(issueRecoveryActions).set({ ownerType: "user", ownerUserId: "user-reviewer" })
         .where(eq(issueRecoveryActions.id, hold!.id));
     }
@@ -172,8 +184,8 @@ describe("the stale-run gate's cancel of a task's last queued retry (fork)", () 
       expect(await cardsFor(issueId)).toEqual({ interactions: [], approvals: [] });
     }, 120_000);
 
-  it.each(["scheduled", "exhausted", "exhausted-other-refusal"] as const)(
-    "never releases the superseded run's native-workspace hold while its save is %s (pending; exhausted with the fallback still to check; or refused for another reason), and leaves the task to that recovery",
+  it.each(["scheduled", "exhausted", "exhausted-other-refusal", "exhausted-overdue", "exhausted-new-generation", "exhausted-late-receipt"] as const)(
+    "never releases the superseded run's native-workspace hold while it still owes work (%s), and leaves the task to that recovery",
     async workspaceSave => {
       const { issueId, sourceRunId, followingId } = await heldTask({ superseded: true, workspaceSave });
       const [before] = await db.select().from(issueRecoveryActions).where(and(eq(issueRecoveryActions.sourceIssueId, issueId),
