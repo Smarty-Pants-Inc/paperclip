@@ -182,7 +182,7 @@ describe("the opening of a kept native session's next turn", () => {
   // What a run delivered is what its submitted opening carried WHOLE (its receipt), not everything its snapshot held:
   // a comment the bootstrap history clipped is still owed.
   async function keptSessionRuns(issue: Awaited<ReturnType<typeof task>>, posts: Array<{ body: string; atMinute: number }[]>,
-    controlTurns: Record<number, Record<string, unknown>> = {}, options: { sessionEvents?: boolean; warmAttach?: boolean } = {}) {
+    controlTurns: Record<number, Record<string, unknown>> = {}, options: { sessionEvents?: boolean; warmAttach?: boolean; resumedTurns?: number[] } = {}) {
     const sessionId = randomUUID(), providerSessionId = randomUUID();
     const start = Date.now() - 6 * 60 * 60_000;
     let previousRunId: string | null = null;
@@ -231,10 +231,10 @@ describe("the opening of a kept native session's next turn", () => {
           nativeDeliveredContinuationMessages: receipt.delivered, nativeBootstrapDeliveredContinuationMessages: receipt.bootstrap } });
       // Codex records the provider session each run started or resumed (session.started, then session.resumed); Pi none.
       await db.insert(heartbeatRunEvents).values([
-        ...(options.sessionEvents ? [{ eventType: previousRunId ? "session.resumed" : "session.started",
+        ...(options.sessionEvents || options.resumedTurns?.includes(turn) ? [{ eventType: previousRunId ? "session.resumed" : "session.started",
           payload: { prpEvent: { payload: { providerSessionId } } } }] : []),
         // A warm process the run attached to (local Codex): the run.attached event, and no session event.
-        ...(options.warmAttach && previousRunId ? [{ eventType: "run.attached",
+        ...(options.warmAttach && previousRunId && !options.resumedTurns?.includes(turn) ? [{ eventType: "run.attached",
           payload: { prpEvent: { payload: { runId: turnRunId, sameSession: true } } } }] : []),
         { eventType: "turn.started" }, { eventType: "turn.accepted" },
       ].map((event, index) => ({ companyId, agentId, runId: turnRunId, seq: index + 1, ...event })));
@@ -508,4 +508,21 @@ describe("the opening of a kept native session's next turn", () => {
     expect(deltas[1]).not.toContain(long);
     expect(deltas[2]).not.toContain(long);
   }, 120_000);
+
+  // Compact now after the warm process expired resumes the session (session.resumed) for the control only. The run
+  // before it, attached to the warm process, delivered its post: the walk-back past the control credits what that
+  // run's own receipt proves, so the post is not sent again with the next one.
+  it("does not send again a warm-attached run's post after Compact now resumed the session", async () => {
+    const issue = await task();
+    const { deltas, postedIds } = await keptSessionRuns(issue, [
+      [{ body: "First instruction", atMinute: 0 }],
+      [{ body: "Short post B", atMinute: 10 }],
+      [{ body: "Note before the compaction", atMinute: 20 }],
+      [{ body: "Short post C", atMinute: 30 }],
+    ], { 2: { wakeReason: "context_compaction", contextCompactionRequestId: randomUUID() } }, { warmAttach: true, resumedTurns: [2] });
+    const [postB] = postedIds[1]!;
+    expect(deltas[2]).not.toContain(postB);
+    expect(deltas[2]).toContain(postedIds[2]![0]);
+    expect(deltas[2]).toContain(postedIds[3]![0]);
+  }, 60_000);
 });
