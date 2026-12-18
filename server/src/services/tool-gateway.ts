@@ -1941,20 +1941,17 @@ export function createToolGatewayService(
       || input.request.providerType !== "paperclip_plugin" || !agentId) return decision;
     const binding = await legacyPluginToolBinding(input.companyId, agentId, input.request.toolName);
     if (!binding) return decision;
-    // Name selectors compare both names; the legacy name grant cannot stand in for the connector grant.
-    const connectorName = `legacy-plugin-tool:${binding.catalogEntryId}`;
     const restricted = await decideGatewayPolicy({
       ...input,
       consumeRateLimit: false,
       request: {
         ...input.request,
-        toolName: connectorName,
-        upstreamToolName: connectorName,
+        toolName: `legacy-plugin-tool:${binding.catalogEntryId}`,
         applicationId: binding.applicationId,
         connectionId: binding.connectionId,
         catalogEntryId: binding.catalogEntryId,
       },
-    }, { ...decisionOptions, cache: undefined });
+    }, { ...decisionOptions, cache: undefined, requireConnectorProfile: true });
     return restricted.decision === "allow" ? decision : restricted;
   }
 

@@ -210,6 +210,14 @@ type EffectiveProfileState = {
   hasTimeWindowConditions: boolean;
 };
 
+export type ToolAccessDecisionOptions = {
+  cache?: ToolAccessDecisionCache;
+  admittedInvocationId?: string;
+  admittedPreviewHash?: string;
+  sharedRateDecision?: ToolAccessDecision;
+  requireConnectorProfile?: boolean;
+};
+
 type DecisionCacheState = {
   resolved: Map<string, unknown>;
   effectiveProfilesResolved: Map<string, EffectiveProfileState>;
@@ -2603,7 +2611,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
    */
   async function decide(
     input: ToolAccessDecisionInput,
-    options: { cache?: ToolAccessDecisionCache; admittedInvocationId?: string; admittedPreviewHash?: string; sharedRateDecision?: ToolAccessDecision } = {},
+    options: ToolAccessDecisionOptions = {},
   ): Promise<ToolAccessDecision> {
     const consumedRateAdmissions: ConsumedRateAdmission[] = [];
     const result = await decideInternal(input, options, consumedRateAdmissions);
@@ -2614,7 +2622,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
 
   async function decideInternal(
     input: ToolAccessDecisionInput,
-    options: { cache?: ToolAccessDecisionCache; admittedInvocationId?: string; admittedPreviewHash?: string; sharedRateDecision?: ToolAccessDecision },
+    options: ToolAccessDecisionOptions,
     consumedRateAdmissions: ConsumedRateAdmission[],
   ): Promise<ToolAccessDecision> {
     const cache = input.consumeRateLimit === true || options.admittedInvocationId ? undefined : options.cache;
@@ -2695,6 +2703,11 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
       ? []
       : selectPermittingProfiles(profileState.profiles, profileState.entriesByProfile, ctx);
     const permittedByProfile = permittingProfiles.length > 0;
+    // Legacy name grants and approval policies cannot turn an action on in its implicit connector.
+    if (options.requireConnectorProfile && !permittingProfiles.some(profile => isConnectionAccessProfile(profile, ctx.connectionId))) {
+      return decision("deny", "deny_default", "This connector action is not enabled.", effectiveProfileIds, [],
+        { redactionPlan: redaction.redactionPlan });
+    }
     let enabledPolicies: PolicySelectorIndex<EnabledToolPolicy>;
     if (cacheState && cacheState.lastCompanyId === ctx.companyId && cacheState.lastEnabledPolicies !== undefined) {
       enabledPolicies = cacheState.lastEnabledPolicies;
