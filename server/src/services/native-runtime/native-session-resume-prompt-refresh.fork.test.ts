@@ -129,6 +129,41 @@ describe("a kept Pi session across a runtime-context prompt change", () => {
     expect(selected.checkpoint).toBeNull();
   });
 
+  // A skill version bump together with an instructions edit: each rule accepts its own change under its own authority, and the two
+  // together are accepted only when BOTH authorities are present. Nothing else composes with them.
+  const editedInstructions = (parts: Omit<Context, "aggregateDigest">) =>
+    ({ ...parts, instructions: { ...parts.instructions, bundle: { ...parts.instructions.bundle, digest: "e".repeat(64) } } });
+  it("keeps the same session across a skill version bump together with an instructions edit, under both authorities only", () => {
+    const saved = { ...currentParts, skills: skill("version-1", "b") };
+    const both = { ...editedInstructions(saved), skills: skill("version-2", "c") };
+    const accepted = (authority: Authority, next: Omit<Context, "aggregateDigest">) =>
+      select(execution(previousRunId, sealed(saved)), execution(currentRunId, sealed(next)), authority).checkpoint?.sessionId;
+
+    expect(accepted({ allowPiSkillVersionChange: true, allowPiInstructionChange: true }, both)).toBe(thread);
+    // Each authority alone, and neither, still refuses the two together.
+    expect(accepted({ allowPiSkillVersionChange: true }, both)).toBeUndefined();
+    expect(accepted({ allowPiInstructionChange: true }, both)).toBeUndefined();
+    expect(accepted({}, both)).toBeUndefined();
+    // The new run carries the CURRENT context: the new skill lease and the new instructions.
+    const selected = select(execution(previousRunId, sealed(saved)), execution(currentRunId, sealed(both)),
+      { allowPiSkillVersionChange: true, allowPiInstructionChange: true });
+    expect((selected.execution as { runtimeContext?: Context }).runtimeContext).toEqual(sealed(both));
+  });
+
+  it("still refuses, under both authorities, a skill bump and an instructions edit together with anything else", () => {
+    const saved = { ...currentParts, skills: skill("version-1", "b") };
+    const both = { ...editedInstructions(saved), skills: skill("version-2", "c") };
+    const authority = { allowPiSkillVersionChange: true, allowPiInstructionChange: true };
+    const refused = (next: Omit<Context, "aggregateDigest">) =>
+      select(execution(previousRunId, sealed(saved)), execution(currentRunId, sealed(next)), authority).checkpoint;
+    expect(refused({ ...both, mcp: { ...both.mcp, digest: "d".repeat(64) } })).toBeNull(); // the tool set
+    expect(refused({ ...both, connectionInstructions: connection("Use the shared drive.") })).toBeNull(); // a connection
+    expect(refused({ ...both, skills: [...both.skills, { key: "fixture/second", runtimeName: "second", versionId: "version-1", bundle: both.skills[0]!.bundle }] })).toBeNull(); // a skill added
+    expect(refused({ ...both, prompt: previousReleasePrompt(current.prompt) })).toBeNull(); // the prompt never composes with these
+    // A skill whose version is unchanged must keep its exact bytes.
+    expect(refused({ ...both, skills: [{ ...both.skills[0]!, versionId: "version-1", bundle: { ...both.skills[0]!.bundle, digest: "9".repeat(64) } }] })).toBeNull();
+  });
+
   it("refuses a prompt change together with a Pi model change (each alone is accepted)", () => {
     const withModel = (value: ReturnType<typeof execution>, model: string) => { value.provider = { kind: "pi_rpc", model }; return value; };
     expect(select(execution(previousRunId, current), withModel(execution(currentRunId, current), "fixture/other-model")).checkpoint?.sessionId).toBe(thread);
