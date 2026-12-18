@@ -1,5 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { and, eq } from "drizzle-orm";
+import { subscribeDatabaseWork } from "@paperclipai/db/work-signals";
+import { DELIVERY_QUEUES } from "../delivery-work-notifications.js";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { authUsers, companyMemberships, agents, companies, completionContracts, createDb, environments, environmentLeases,
   heartbeatRunEvents, heartbeatRuns, issues, nativeRunFinalizations } from "@paperclipai/db";
@@ -461,8 +463,17 @@ describe("a same-run retry whose preparation fails before provider work", () => 
     const busy = await readOwner();
     // The owner is warm again when the retry is due: it waits on it, and is not routed to restart recovery.
     await ownerHandsOver(false);
-    expect(await claimNativeSessionResumptions({ db, runnerInstanceId: "sweeper-2", runIds: [runId],
-      now: new Date(busy.nextAttemptAt!.getTime() + 1) })).toEqual([]);
+    const requests: unknown[] = [];
+    const unsubscribe = subscribeDatabaseWork(db, DELIVERY_QUEUES.nativeWarmOwnerHandover, (event, hints) => {
+      if (event === "settled") for (const hint of hints ?? []) requests.push(JSON.parse(hint));
+    });
+    try {
+      expect(await claimNativeSessionResumptions({ db, runnerInstanceId: "sweeper-2", runIds: [runId],
+        now: new Date(busy.nextAttemptAt!.getTime() + 1) })).toEqual([]);
+      expect(requests).toEqual([{ ...waitedOn, companyId }]);
+    } finally {
+      unsubscribe();
+    }
     const waiting = await readOwner();
     expect((waiting.failureDetail as Record<string, unknown>).restartOnlyRouting).toBeUndefined();
     expect((waiting.failureDetail as Record<string, unknown>).waitingForOwner).toMatchObject(waitedOn);
