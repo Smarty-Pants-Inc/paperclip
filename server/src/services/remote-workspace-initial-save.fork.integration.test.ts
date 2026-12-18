@@ -457,12 +457,19 @@ describe("first save of a new repository workspace", () => {
     expect(await nativeWorkspaceExportPendingForLease(db, input.lease)).toBe(false);
   }, 120_000);
 
-  it.each([true, false])("recovers the exact source after loss or refuses visibly (old objects available: %s)", async available => {
-    const { input, companyId, issueId, agentId, environmentId, repositories, read, uploading, release } = await fresh(true);
+  it.each(["detached", "missing", "configured branches", "provision fast-forward"] as const)(
+    "recovers the exact source after loss or refuses visibly: %s", async scenario => {
+    const configured = scenario === "configured branches" || scenario === "provision fast-forward";
+    const { input, companyId, issueId, agentId, environmentId, read, uploading, release } = await fresh(true, configured);
     const ownership = await seedContinuation({ companyId, issueId, agentId }, input.runId);
-    const provisionCommand = "printf provisioned > prepared.txt";
-    const before = await Promise.all(source.paths.map(repo => git(repo, "rev-parse", "HEAD")));
+    const provisionCommand = scenario === "provision fast-forward" ? "git merge --ff-only origin/main" : "printf provisioned > prepared.txt";
     const ready = await prepareRemoteWorkspace({ ...input, provisionCommand });
+    const repositories = readRemoteWorkspaceAuthority(ready.workspace.metadata)!.source.repositories!;
+    const checkouts = (root: string) => [root, ...repositories.map(repo => path.join(root, repo.relativePath))];
+    const heads = (root: string) => Promise.all(checkouts(root).map(repo => git(repo, "rev-parse", "HEAD")));
+    const branches = (root: string) => Promise.all(checkouts(root).map(repo => git(repo, "rev-parse", "--abbrev-ref", "HEAD")));
+    const before = await heads(ready.remoteRoot), originalBranches = await branches(ready.remoteRoot);
+    if (configured) expect(originalBranches).toEqual(["task-branch", "main", "main"]);
     const boundary = saveRemoteWorkspace({ ...input, workspace: ready.workspace, assertOwned: async () => {} });
     // The old upload may complete after the epoch has changed. It must not be published over the replacement.
     try {
@@ -471,7 +478,7 @@ describe("first save of a new repository workspace", () => {
       expect(authority.snapshotId).toBeNull();
       const receipt = initialRecipe(await read())!;
       expect(receipt.repositories.map(repo => repo.commit)).toEqual(before);
-      expect(receipt.repositories.map(repo => repo.repositoryId)).toEqual([null, ...repositories.map(r => r.id)]);
+      expect(receipt.repositories.map(repo => repo.repositoryId)).toEqual([input.workspace.projectWorkspaceId, ...repositories.map(r => r.id)]);
       expect(receipt.provisions).toEqual([{ index: 0, digest: expect.stringMatching(/^[a-f0-9]{64}$/), exitCode: 0 }]);
       expect(receipt).toMatchObject({ seedId: null, sealedAt: expect.any(String) });
       await db.update(heartbeatRuns).set({ status: "failed", finishedAt: new Date() }).where(eq(heartbeatRuns.id, input.runId));
@@ -491,7 +498,7 @@ describe("first save of a new repository workspace", () => {
       expect(readRemoteWorkspaceAuthority((await read()).metadata)?.snapshotId).toBeNull();
     }
     for (const repo of source.paths) {
-      if (!available) {
+      if (scenario === "missing") {
         // Fresh unrelated history at the same URL. The listener remains live and can still clone main.
         await fs.rename(repo, `${repo}-old`);
         await fs.mkdir(repo);
@@ -508,14 +515,19 @@ describe("first save of a new repository workspace", () => {
     const lease = row! as EnvironmentLease;
     const target = sandbox(await fs.mkdtemp(path.join(directory, "replacement-")), lease);
     const workspace = await reserveRemoteWorkspace({ db, storage: input.storage, companyId, issueId, agentId, environmentId, runId,
-      projectId: null, projectWorkspaceId: null, existingWorkspaceId: input.workspace.id,
+      projectId: input.workspace.projectId, projectWorkspaceId: input.workspace.projectWorkspaceId, existingWorkspaceId: input.workspace.id,
       source: readRemoteWorkspaceAuthority(input.workspace.metadata)!.source });
     const restore = prepareRemoteWorkspace({ db, storage: input.storage, workspace, runId, lease, target, provisionCommand });
-    if (available) {
-      const { remoteRoot } = await restore;
-      const checkouts = [remoteRoot, ...repositories.map(repo => path.join(remoteRoot, repo.relativePath))];
-      expect.soft(await Promise.all(checkouts.map(repo => git(repo, "rev-parse", "HEAD")))).toEqual(before);
+    if (scenario === "detached" || scenario === "configured branches") {
+      const { remoteRoot, reference } = await restore;
+      expect.soft(await heads(remoteRoot)).toEqual(before);
+      expect.soft(await branches(remoteRoot)).toEqual(originalBranches);
       expect(await fs.readFile(path.join(remoteRoot, "prepared.txt"), "utf8")).toBe("provisioned");
+      const saved = await createSavedWorkspaceLoader(db, input.storage)({ companyId, workspaceId: workspace.id, snapshotId: reference.snapshotId! });
+      try {
+        expect(await heads(saved.root)).toEqual(before);
+        expect(await branches(saved.root)).toEqual(originalBranches);
+      } finally { await saved.cleanup(); }
     } else {
       const refusal = await restore.then(() => "unexpectedly published another source", (error: Error) => error.message);
       expect.soft(refusal).toMatch(/remote_workspace_initial_source_unavailable/);
