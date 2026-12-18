@@ -1,7 +1,7 @@
 import { and, desc, eq, inArray } from "drizzle-orm";
 import { heartbeatRunEvents, issueComments, nativeRunFinalizations, type Db, type heartbeatRuns } from "@paperclipai/db";
 import { queuedCommentIdsFromRunContext } from "../../lib/queued-comment-context.js";
-import { PROVIDER_TURN_EVENT_TYPES } from "./failed-before-provider-turn.js";
+import { PROVIDER_TURN_ACCEPTED_EVENT_TYPES } from "./provider-attempt-outcome.js";
 import { readFirstTurnQueuedInputReceipt } from "./first-turn-queued-input.js";
 
 /**
@@ -47,7 +47,7 @@ async function currentRevisions(db: Pick<Db, "select">, companyId: string, ids: 
 
 /**
  * The notice for a kept-session continuation of the cut run `run`, or null. The notice replaces the WHOLE prompt, so it is used only when the kept conversation provably
- * holds everything the continuation owes: EVERY owed message is one the cut turn received (its provider turn started, and the message was that turn's own input: its wake
+ * holds everything the continuation owes: EVERY owed message is one the cut turn received (its provider accepted a turn, `turn.accepted` or `turn.started` (provider-attempt-outcome.ts), and the message was that turn's own input: its wake
  * comments, its first-turn queued input, or a message its sent prompt delivered whole), unchanged since (not deleted; the revision the cut turn kept equals the message's now,
  * and with none kept the message was last edited before the cut run took its input in). Any other owed message, a message steered while queued and never part of the turn's
  * input, an edit, a deletion, or evidence that cannot be read, gives no notice: the ordinary prompt delivers every message as it is now. A turn that had FINISHED (its latest turn
@@ -60,7 +60,7 @@ export async function interruptionNoticeFor(db: Pick<Db, "select">, input: {
   if (input.owedCommentIds.length === 0) return null;
   const [submitted] = await db.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(
     eq(heartbeatRunEvents.companyId, run.companyId), eq(heartbeatRunEvents.runId, run.id),
-    inArray(heartbeatRunEvents.eventType, PROVIDER_TURN_EVENT_TYPES))).limit(1);
+    inArray(heartbeatRunEvents.eventType, [...PROVIDER_TURN_ACCEPTED_EVENT_TYPES]))).limit(1);
   if (!submitted) return null;
   const context = record(run.contextSnapshot);
   const receipt = readFirstTurnQueuedInputReceipt(run);
