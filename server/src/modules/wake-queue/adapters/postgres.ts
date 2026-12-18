@@ -23,6 +23,7 @@ import { earlierDeclinedOutcomeReply } from "../../../services/chat-interaction-
 import { currentConversationCommentCondition, isConversation, isConversationReset } from "../../../services/agent-conversations.js";
 import { getExecutionBlocker, getExecutionOwnershipBlocker, hasPendingRunCleanup } from "../../../services/execution-blocker.js";
 import { preserveTaskRemoteWorkspaceWriter } from "../../../services/native-runtime/native-failed-workspace-recovery.js";
+import { isSystemHeldProviderCrash } from "../../../services/native-runtime/native-terminal-hold.js";
 import { personStoppedRun, unstartedNativeStatusRetryWhere } from "../../../services/native-runtime/native-status-retry-supersession.js";
 import type { WakeRecoveryAdmissionStore } from "../application/recovery-admission.js";
 import { createWakeRecoveryDeferral } from "../application/recovery-deferral.js";
@@ -1039,7 +1040,8 @@ async function recordNativeTerminalRecoveryIfNeeded(tx: Db, run: ReleaseRun, iss
   }
 
   const existing = await tx
-    .select({ id: issueRecoveryActions.id, evidence: issueRecoveryActions.evidence })
+    .select({ id: issueRecoveryActions.id, evidence: issueRecoveryActions.evidence,
+      cause: issueRecoveryActions.cause, ownerType: issueRecoveryActions.ownerType })
     .from(issueRecoveryActions)
     .where(
       and(
@@ -1052,6 +1054,9 @@ async function recordNativeTerminalRecoveryIfNeeded(tx: Db, run: ReleaseRun, iss
       ),
     )
     .limit(1);
+  // This run's provider crash, held by the system (native-terminal-hold.ts): the system's pass continues the task, and
+  // nobody is asked to act yet, so its status stays.
+  if (existing.some(action => isSystemHeldProviderCrash(action) && action.evidence.runId === run.id)) return true;
   let nativeFailureBlock: { runId: string; statusVersion: number } | undefined;
   if (issue.status !== "blocked") {
     const projected = await issueService(tx).update(issue.id, { status: "blocked" }, tx);

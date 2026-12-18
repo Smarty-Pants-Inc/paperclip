@@ -375,7 +375,7 @@ import { describeOwnFailedAttachment, inspectRemoteWarmSessionRecovery, isSettle
 import { assertNativeWarmIngressRetirement, nativeWarmIngressAllocation, nativeWarmIngressIdentity, type NativeWarmIngressClaim, type NativeWarmIngressOwner } from "./native-warm-ingress-ownership.js";
 import { resolveNativeStagedAttachmentRecovery, type NativeStagedAttachmentRecovery } from "./native-staged-attachment-recovery.js";
 import { emitStartupReuse, environmentStartupReuse } from "@paperclipai/adapter-utils/startup-reuse";
-import { persistActivity, publishActivity } from "../activity-log.js";
+import { persistActivity, publishActivity, type ActivityPublication } from "../activity-log.js";
 import { commitNativeStatusDecision } from "./status-decision-committer.js";
 import { resolvePaperclipInstanceRoot } from "../../home-paths.js";
 import { documentService } from "../documents.js";
@@ -10673,19 +10673,39 @@ export function nativeSessionRecoveryProjection(input: {
   phase: "retryable_failure" | "terminal_failure";
   failureCode: string;
   agentId: string;
+  /**
+   * The run's driver is one whose saved session the continuation keeps (a Pi run: retryKeepsSession). Only then does the
+   * system hold a crash; for any other driver a continuation would start a new conversation, so the crash stays the
+   * board's, as it was.
+   */
+  sessionKeptOnContinuation?: boolean;
+  /**
+   * The run just before this one on its saved session ended with the same crash (`nativeProviderCrashFollowsCrash`):
+   * the system had its one automatic resume of this crash, so this one is the board's, before any replacement.
+   */
+  repeatedCrash?: boolean;
 }) {
   const exhausted = input.phase === "terminal_failure";
+  // The next run on the saved session resumes it (NATIVE_PROVIDER_PROCESS_CRASHED): the run ended, the work did not, and
+  // the system's own pass continues the task. So the hold stays the system's, and nobody is asked, until the same
+  // hand-off as any system-held native terminal hold (native-terminal-hold.ts) gives it to the board.
+  const systemContinues = exhausted && input.failureCode === NATIVE_PROVIDER_PROCESS_CRASHED && input.sessionKeptOnContinuation === true
+    && input.repeatedCrash !== true;
   return {
     exhausted,
     issueStatus:
-      exhausted &&
+      exhausted && !systemContinues &&
       input.failureCode !== NATIVE_ADOPTED_RUNNER_AUTHENTICATION_TIMEOUT
         ? ("blocked" as const)
         : null,
-    recoveryOwner: exhausted
+    recoveryOwner: systemContinues
+      ? { kind: "agent" as const, agentId: input.agentId }
+      : exhausted
       ? { kind: "board" as const }
       : { kind: "agent" as const, agentId: input.agentId },
-    recoveryActionOwnerType: exhausted
+    recoveryActionOwnerType: systemContinues
+      ? ("system" as const)
+      : exhausted
       ? ("board" as const)
       : ("agent" as const),
     recoveryActionOwnerAgentId: exhausted ? null : input.agentId,
@@ -11137,6 +11157,22 @@ const NATIVE_PROVIDER_PROCESS_CRASHED_ACTION =
  * is a provider start failure of any kind (signal, timeout, exit): the kinds
  * share one count, and each run records its own (providerCrash.kind). */
 export const NATIVE_PROVIDER_CRASHES_AFTER_STOP_BEFORE_REPLACEMENT = 2;
+
+/**
+ * The run just before this one on its saved session (by creation) also ended with a provider start crash. The system
+ * continues one crash of a chain by itself; a crash that follows a crash goes to the board, whatever carried the run.
+ */
+export async function nativeProviderCrashFollowsCrash(db: Db, input: { companyId: string; runId: string }): Promise<boolean> {
+  const [run] = await db.select({ sessionId: heartbeatRuns.nativeSessionId }).from(heartbeatRuns)
+    .where(and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.id, input.runId))).limit(1);
+  if (!run?.sessionId) return false;
+  const [previous] = await db.select({ errorCode: heartbeatRuns.errorCode }).from(heartbeatRuns).where(and(
+    eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.nativeSessionId, run.sessionId),
+    sql`(${heartbeatRuns.createdAt}, ${heartbeatRuns.id}) < (select source.created_at, source.id from heartbeat_runs source
+      where source.company_id = ${input.companyId} and source.id = ${input.runId})`))
+    .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1);
+  return previous?.errorCode === NATIVE_PROVIDER_PROCESS_CRASHED;
+}
 
 /** Crashes in a row, newest run first, that the runs before this one on the
  * same saved session recorded for this sandbox. Any other ending, or a crash
@@ -16200,6 +16236,10 @@ async function executePaperclipNativeSessionAttempt(
         phase,
         failureCode,
         agentId: input.execution.binding.agentId,
+        sessionKeptOnContinuation: input.execution.provider.kind === "pi_rpc",
+        repeatedCrash: phase === "terminal_failure" && failureCode === NATIVE_PROVIDER_PROCESS_CRASHED
+          && input.execution.provider.kind === "pi_rpc" && await nativeProviderCrashFollowsCrash(input.db, {
+            companyId: input.execution.binding.companyId, runId: input.execution.binding.runId }),
       });
       const { exhausted } = recoveryProjection;
       const integrityFailure =
@@ -16215,11 +16255,14 @@ async function executePaperclipNativeSessionAttempt(
       // transitions the run into "failed". Read after the transaction
       // commits, so a rolled-back write never reports a false failure.
       let terminalRunToReport: typeof heartbeatRuns.$inferSelect | null = null;
+      // Activity saved in the transaction below, published once it has committed (never for a rolled-back attempt).
+      const failurePublications: ActivityPublication[] = [];
       // A lock timeout rolls this write back whole, so a fresh attempt is safe.
       // Without it a briefly held row strands the run under its dead lease and
       // the task needs reconciliation instead of its recorded recovery.
       await retryTransientLockContention(() => input.db.transaction(async (tx) => {
         terminalRunToReport = null;
+        failurePublications.length = 0;
         await tx.execute(
           sql`select set_config('statement_timeout', '15000', true), set_config('lock_timeout', '1000', true)`,
         );
@@ -16571,7 +16614,16 @@ async function executePaperclipNativeSessionAttempt(
             { status: recoveryProjection.issueStatus },
             tx,
           );
-          if (projected?.status === "blocked") failureBlockStatusVersion = projected.statusVersion;
+          if (projected?.status === "blocked") {
+            failureBlockStatusVersion = projected.statusVersion;
+            // issueService.update logs no row: say that the task was blocked, and who unblocks it.
+            const { publication } = await persistActivity(tx as unknown as Db, {
+              companyId: input.execution.binding.companyId, actorType: "system", actorId: "execution-recovery",
+              action: "issue.updated", entityType: "issue", entityId: input.execution.binding.issueId, runId: input.execution.binding.runId,
+              details: { status: "blocked", previousStatus: failureTask?.status ?? null, reason: failureCode, unblockOwner: "board" },
+            });
+            failurePublications.push(publication);
+          }
         }
         if (
           !ownershipUnverified &&
@@ -16769,6 +16821,7 @@ async function executePaperclipNativeSessionAttempt(
         }
         throw failure;
       });
+      for (const publication of failurePublications) publishActivity(publication);
       if (providerRefusal) logger.warn({ runId, failureCode: sourceFailureCode,
         ...providerRefusal.attributes }, "native run failed on a typed provider failure");
       // Pass the raw error only for closed settlement labels: its text bypasses

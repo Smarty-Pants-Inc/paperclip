@@ -1,4 +1,4 @@
-import { and, eq, sql } from "drizzle-orm";
+import { and, eq, inArray, sql } from "drizzle-orm";
 import { issueRecoveryActions, type Db } from "@paperclipai/db";
 import { HELD_RECOVERY_BOUND_MS } from "../held-recovery-stop-at.js";
 
@@ -9,6 +9,30 @@ import { HELD_RECOVERY_BOUND_MS } from "../held-recovery-stop-at.js";
  * NATIVE_TERMINAL_HOLD_HANDOFF_MS.
  */
 export const NATIVE_TERMINAL_HOLD_CAUSE = "native_continuation_requires_reconciliation";
+
+/**
+ * A provider process crash at start ends its run but leaves the saved session alone, and the next run on it resumes
+ * it. The executor holds it for the system only for a driver whose saved session the continuation keeps (a Pi run);
+ * any other driver's crash is the board's (native-session-executor.ts).
+ */
+export const NATIVE_PROVIDER_CRASH_HOLD_CAUSE = "native_provider_process_crashed";
+
+/** Every cause the system holds in this way. */
+export const NATIVE_TERMINAL_HOLD_CAUSES = [NATIVE_TERMINAL_HOLD_CAUSE, NATIVE_PROVIDER_CRASH_HOLD_CAUSE] as const;
+
+/**
+ * A crash hold the system's pass continues, as it does an interruption: only while the system owns it. A crash the
+ * board holds (another driver's, or one handed off) is never continued by the system; the crash cause is therefore
+ * not a restart-class code (continuation-cause.ts), which every driver's run would share.
+ */
+export function isSystemHeldProviderCrash(hold: { cause: string; ownerType: string }): boolean {
+  return hold.cause === NATIVE_PROVIDER_CRASH_HOLD_CAUSE && hold.ownerType === "system";
+}
+
+/** SQL twin of `isSystemHeldProviderCrash`. */
+export function systemHeldProviderCrashCondition() {
+  return and(eq(issueRecoveryActions.cause, NATIVE_PROVIDER_CRASH_HOLD_CAUSE), eq(issueRecoveryActions.ownerType, "system"))!;
+}
 
 /**
  * The fallback's own longest wait: saved-work recovery that is still advancing keeps this window before the fresh
@@ -25,7 +49,7 @@ export function systemHeldNativeTerminalHoldCondition() {
     eq(issueRecoveryActions.status, "active"),
     eq(issueRecoveryActions.ownerType, "system"),
     eq(issueRecoveryActions.kind, "active_run_watchdog"),
-    eq(issueRecoveryActions.cause, NATIVE_TERMINAL_HOLD_CAUSE),
+    inArray(issueRecoveryActions.cause, [...NATIVE_TERMINAL_HOLD_CAUSES]),
     sql`not (${issueRecoveryActions.evidence} ? 'systemRecovery')`,
   )!;
 }
