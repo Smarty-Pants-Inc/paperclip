@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import { beforeAll, expect, it } from "vitest";
 import { chatActions, chatDeliveries, chatGitHubReviews, heartbeatRuns } from "@paperclipai/db";
 import { githubChatReviewService } from "../../services/chat-github-reviews.js";
@@ -17,7 +17,7 @@ describeEmbeddedPostgres("chat channels: github review started by a label", () =
   const gh = createGitHubHarness(h);
   const rev = createGitHubReviewHarness(h, gh);
 
-  it("admits one review per head: label, then reopen, is one request and one wake", async () => {
+  it.each(["sequential", "concurrent"])("admits one review per head: %s label and reopen give one request and one wake", async timing => {
     const f = await rev.reviewBotFixture();
     const saved = await f.management.configuration(f.endpoint.id, "owner-user");
     await f.management.saveConfiguration(f.endpoint.id, { expectedRevision: saved.revision, configuration: {
@@ -80,16 +80,47 @@ describeEmbeddedPostgres("chat channels: github review started by a label", () =
 
     // The required label on an unassessed head is admitted, as opened.
     pull.labels = [{ name: "native-sample" }];
-    const labeled = randomUUID();
-    expect((await webhook("labeled", labeled, "native-sample")).status).toBe(202);
+    const labeled = randomUUID(), reopened = randomUUID();
+    const label = () => webhook("labeled", labeled, "native-sample");
+    const reopen = () => webhook("reopened", reopened);
+    if (timing === "concurrent") {
+      // Stop only the check insert, not the webhook ingress rows in the same table.
+      // The reopen reaches either its own insert (the race) or the label's head lock.
+      const gate = `check_gate_${randomUUID().replaceAll("-", "")}`;
+      await db.execute(sql.raw(`create function ${gate}() returns trigger language plpgsql as $$ begin
+        perform pg_advisory_xact_lock(hashtextextended('${gate}', 0)); return NEW; end $$`));
+      try {
+        await db.execute(sql.raw(`create trigger ${gate} before insert on chat_actions for each row
+          when (NEW.kind = 'github_review_check' and NEW.endpoint_id = '${f.endpoint.id}') execute function ${gate}()`));
+        const pair = await db.transaction(async tx => {
+          await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${gate}, 0))`);
+          const waiting = async () => (await tx.execute(sql`
+            with writers as (select pid from pg_locks where locktype = 'advisory' and not granted
+              and pg_backend_pid() = any(pg_blocking_pids(pid)))
+            select distinct pid from pg_locks where not granted and
+              (pid in (select pid from writers) or pg_blocking_pids(pid) && array(select pid from writers))`)).length;
+          const first = label();
+          await expect.poll(waiting, { timeout: 10_000 }).toBe(1);
+          const second = reopen();
+          await expect.poll(waiting, { timeout: 10_000 }).toBe(2);
+          return { first, second };
+        });
+        const responses = await Promise.all([pair.first, pair.second]);
+        expect(responses.map(response => response.status)).toEqual([202, 200]);
+      } finally {
+        await db.execute(sql.raw(`drop trigger if exists ${gate} on chat_actions`));
+        await db.execute(sql.raw(`drop function ${gate}()`));
+      }
+    } else {
+      expect((await label()).status).toBe(202);
+    }
     expect(await admitted(labeled)).toEqual([expect.objectContaining({ normalizedEvent: expect.objectContaining({
       githubAutomatic: expect.objectContaining({ context: expect.objectContaining({ event: "opened", addedLabel: "native-sample" }) }) }) })]);
     await expect.poll(async () => (await reviews()).length, { timeout: 10_000 }).toBe(1);
     await expect.poll(async () => (await actions("inbound_wakeup")).length, { timeout: 10_000 }).toBe(1);
 
     // Reopened on the same head before any assessment: no second review, no second wake.
-    const reopened = randomUUID();
-    expect((await webhook("reopened", reopened)).status).toBe(200);
+    if (timing === "sequential") expect((await reopen()).status).toBe(200);
     expect(await admitted(reopened)).toEqual([]);
     expect(await filtered()).toEqual(["label_not_required", "required_label_missing", "review_already_pending"]);
     expect(await reviews()).toEqual([expect.objectContaining({ headSha: headA })]);
