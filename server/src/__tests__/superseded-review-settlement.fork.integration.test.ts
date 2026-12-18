@@ -13,6 +13,9 @@ import { reconcileRetainedWorkspaces, recoverRetainedWorkspace, retainedWorkspac
 import { adoptHistoricalWorkspaceRecoveries } from "../services/workspace-recovery-backfill.js";
 import { executionProjectionsForRuns } from "../services/execution-projection.js";
 import { getExecutionBlocker } from "../services/execution-blocker.js";
+import { recordDeferredChatWakeDecline } from "../services/durable-chat-wakeup.js";
+import { taskInterruptionPresentation } from "../services/task-interruption-presentation.js";
+import { requestTaskRetry } from "../services/task-retry.js";
 import { heartbeatService, shouldAutoCheckoutIssueForWake } from "../services/heartbeat.js";
 import { issueService } from "../services/issues.js";
 import { closeProcessRunAdmission, resetProcessRunAdmissionForTests } from "../services/heartbeat/run-admission.js";
@@ -341,5 +344,38 @@ describe.skipIf(!support.supported)("a superseded review's settlement, through t
     expect({ settled: (await hold(f)).evidence.supersededReviewSettlement !== undefined, route: (await task(f)).unblockDescriptor,
       started: queued.map(run => run.contextSnapshot?.wakeReason) })
       .toEqual({ settled: true, route: null, started: ["issue_assigned"] });
+  }, 90_000);
+
+  // The replacement's wake can still be refused for good after the settlement lifted the block: its conversation moved on,
+  // and the deferred wake's admission settles the decline as skipped (durable-chat-wakeup.ts). The task must not be left with
+  // nothing to run it: the named wait comes back.
+  it("a replacement refused for good after the settlement brings the named wait back", async () => {
+    const f = await seed("superseded_review", { retired: true });
+    await replacementWaiting(f);
+    await sweep();
+    expect((await task(f)).status, "lifted for the waiting replacement").toBe("todo");
+    const [wake] = await db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, f.companyId),
+      eq(agentWakeupRequests.status, "deferred_issue_execution"), sql`${agentWakeupRequests.payload}->>'issueId' = ${f.issueId}`));
+    await recordDeferredChatWakeDecline(db, { companyId: f.companyId, issueId: f.issueId, requestId: wake!.id },
+      { settle: "authority_conversation_binding" });
+    const after = await task(f);
+    expect({ status: after.status, route: after.unblockDescriptor, started: (await runsAndCheckouts(f)).length })
+      .toEqual({ status: "blocked", route: { owner: "board", action: expect.stringMatching(/send a message/i) }, started: 0 });
+  }, 90_000);
+
+  // With no replacement, the settled review is the task's outcome, not a failure to retry: Retry names the stopped review as
+  // its source run, so it would run that review again. The task's view offers no Retry, and a Retry request is refused; a
+  // person's message still continues the task.
+  it("no Retry is offered or admitted for a settled superseded review; the message route stays", async () => {
+    const f = await seed("superseded_review", { retired: true });
+    await sweep();
+    const presentation = await taskInterruptionPresentation(db, await task(f));
+    const retried = await requestTaskRetry({ db, companyId: f.companyId, issueId: f.issueId, actorId: PERSON,
+      idempotencyKey: `retry-${f.runId}`, observedRunId: f.runId }).then(result => ({ accepted: result.accepted, code: null as string | null }),
+      (error: { details?: { code?: string } }) => ({ accepted: false, code: error.details?.code ?? "refused" }));
+    expect({ offered: Boolean(presentation?.canRetry), failed: presentation?.state === "failed", retried,
+      route: (await task(f)).unblockDescriptor })
+      .toEqual({ offered: false, failed: false, retried: { accepted: false, code: "task_retry_superseded_review" },
+        route: { owner: "board", action: expect.stringMatching(/send a message/i) } });
   }, 90_000);
 });
