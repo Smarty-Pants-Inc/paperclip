@@ -3,7 +3,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { and, eq, inArray } from "drizzle-orm";
-import { activityLog, agentApiKeys, approvals, issueAccessGrants, agentWakeupRequests, agents, authUsers, budgetIncidents, budgetPolicies, companies, companyMemberships, decisions, heartbeatRunEvents, heartbeatRuns, issueApprovals, issueComments, issueThreadInteractions, instanceUserRoles, issueWorkProducts, issues, principalPermissionGrants, scheduledBoardPosts, projects, routineRevisions, routineRuns, routines, userCompanyPreferences } from "@paperclipai/db";
+import { activityLog, agentApiKeys, approvals, issueAccessGrants, agentWakeupRequests, agents, authUsers, budgetIncidents, budgetPolicies, channels, companies, companyMemberships, decisions, heartbeatRunEvents, heartbeatRuns, issueApprovals, issueComments, issueThreadInteractions, instanceUserRoles, issueWorkProducts, issues, principalPermissionGrants, scheduledBoardPosts, projects, routineRevisions, routineRuns, routines, userCompanyPreferences } from "@paperclipai/db";
 import { authorizationService } from "../services/authorization.js";
 import { createLocalAgentJwt } from "../agent-auth-jwt.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
@@ -935,9 +935,62 @@ describe.skipIf(!support.supported)("another person's primary agent is read-only
     await post("Not recorded as granted", false);
     await run("local_trusted");
     expect.soft(await commentsIn("Not recorded as granted"), "the id alone grants nothing").toBe(0);
+    // A grant record written by anyone but the author, or a second one, grants nothing, though it says localTrusted.
+    const forged = async (message: string, entries: Array<{ actorType: string; actorId: string }>) => {
+      const [made] = await server.db.insert(scheduledBoardPosts).values({ companyId, target: chatId, issueId: chatId, message,
+        nextRunAt: new Date(Date.now() - 5_000), status: "scheduled", authorUserId: "local-board" }).returning();
+      await server.db.insert(activityLog).values(entries.map(entry => ({ companyId, ...entry, action: "schedule.created",
+        entityType: "scheduled_board_post", entityId: made!.id, details: { target: chatId, localTrusted: true } })));
+    };
+    await forged("Written by a plugin", [{ actorType: "plugin", actorId: "local-board" }]);
+    await forged("Written by another user", [{ actorType: "user", actorId: member }]);
+    await forged("Recorded twice", [{ actorType: "user", actorId: "local-board" }, { actorType: "plugin", actorId: "some-plugin" }]);
+    await run("local_trusted");
+    for (const message of ["Written by a plugin", "Written by another user", "Recorded twice"]) {
+      expect.soft(await commentsIn(message), `${message}: no grant`).toBe(0);
+    }
     await post("Recorded, local deployment", true);
     await run("local_trusted");
     expect(await commentsIn("Recorded, local deployment"), "control: granted by the local deployment mode").toBe(1);
+  });
+
+  it("(3u) a schedule into a channel whose author was purged is decided as nobody: nothing created in a private channel, the series kept; an open channel still receives it", async () => {
+    const helper = await agent(admin);
+    const helperKey = `pcp_${randomUUID()}`;
+    await server.db.insert(agentApiKeys).values({ companyId, agentId: helper, name: "Run-free channel helper", responsibleUserId: member,
+      scopeConfig: { kind: "standard" }, keyHash: createHash("sha256").update(helperKey).digest("hex") });
+    const suffix = randomUUID().slice(0, 8);
+    const paths = [`guard-${suffix}/closed`, `guard-${suffix}/open`];
+    const schedule = async (target: string, message: string) => {
+      const made = await fetch(`${server.apiUrl}/api/companies/${companyId}/schedules`, { method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${helperKey}` },
+        body: JSON.stringify({ target, message, every: "1h", ...(message === "Thread into the open channel" ? {} : { post: true }) }) });
+      expect(made.status, await made.clone().text()).toBe(201);
+      return ((await made.json()) as { id: string }).id;
+    };
+    const closedId = await schedule(paths[0]!, "Thread into the closed channel");
+    const openId = await schedule(paths[1]!, "Thread into the open channel");
+    // The first channel is made private afterwards; the helper is terminated and purged (its id nulled on the schedules).
+    await server.db.update(channels).set({ visibility: "private" }).where(and(eq(channels.companyId, companyId), eq(channels.path, paths[0]!)));
+    await server.db.update(agents).set({ lifecycleState: "terminated", status: "terminated" }).where(eq(agents.id, helper));
+    expect(await status(admin, "DELETE", `/agents/${helper}`), "purge").toBe(200);
+    const [purged] = await server.db.select().from(scheduledBoardPosts).where(eq(scheduledBoardPosts.id, closedId));
+    expect(purged?.authorAgentId ?? null, "the author is gone").toBeNull();
+    expect(purged?.channelId, "a channel target").toBeTruthy();
+    const createdBy = (id: string) => server.db.select({ id: issues.id }).from(issues)
+      .where(and(eq(issues.companyId, companyId), eq(issues.originId, id))).then(rows => rows.length);
+    const wakes: string[] = [];
+    await server.db.update(scheduledBoardPosts).set({ nextRunAt: new Date(Date.now() - 5_000) }).where(inArray(scheduledBoardPosts.id, [closedId, openId]));
+    await createScheduledBoardPostsWorker(server.db, { onWakeAssignee: async (wake) => { wakes.push(wake.scheduleId); } }).runDueScheduledPosts();
+    expect.soft(await createdBy(closedId), "no thread or task in the private channel").toBe(0);
+    expect.soft(wakes, "nothing woken").toHaveLength(0);
+    expect.soft((await server.db.select().from(scheduledBoardPosts).where(eq(scheduledBoardPosts.id, closedId)))[0]?.status, "the series is kept").toBe("scheduled");
+    expect.soft((await server.db.select({ details: activityLog.details }).from(activityLog)
+      .where(and(eq(activityLog.entityId, closedId), eq(activityLog.action, "schedule.occurrence_refused")))).map(r => r.details), "one refusal, a reason code only")
+      .toEqual([{ reason: "author_missing" }]);
+    expect.soft(await server.db.select({ id: activityLog.id }).from(activityLog)
+      .where(and(eq(activityLog.entityId, closedId), eq(activityLog.action, "schedule.failed"))), "no failure").toHaveLength(0);
+    expect(await createdBy(openId), "control: an open channel still receives it").toBe(1);
   });
 
   it("(2c) holds for an agent acting for another person, also in responsible-user shadow mode", async () => {

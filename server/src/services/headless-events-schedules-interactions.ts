@@ -1586,9 +1586,10 @@ async function scheduledPostConversationRefusal(
 async function scheduledPostAuthorAccessRefusal(
   tx: DbOrTx,
   row: typeof scheduledBoardPosts.$inferSelect,
-  issue: typeof issues.$inferSelect,
+  target: { issue: typeof issues.$inferSelect | null; channel: typeof channels.$inferSelect | null },
   deploymentMode: DeploymentMode | undefined,
 ): Promise<string | null> {
+  const { issue } = target;
   let authActor: AuthorizationActor;
   let isAdmin = false;
   let channelActor: HeadlessActorContext;
@@ -1599,10 +1600,15 @@ async function scheduledPostAuthorAccessRefusal(
     authActor = { type: "agent", agentId: row.authorAgentId, companyId: row.companyId, onBehalfOfUserId: null };
     channelActor = { companyId: row.companyId, principalType: "agent", userId: null, agentId: row.authorAgentId, isInstanceAdmin: false } as HeadlessActorContext;
   } else if (row.authorUserId) {
-    const [created] = deploymentMode === "authenticated" ? [] : await tx.select({ details: activityLog.details }).from(activityLog)
+    // The grant is read only from the schedule's own creation record, which createSchedule wrote as the author: exactly
+    // one such entry, by a user whose id is the author's. A plugin can write activity entries (actorType "plugin"), so
+    // an entry by anyone else, a second entry, or none grants nothing: the author is then decided by current access.
+    const created = deploymentMode === "authenticated" ? [] : await tx
+      .select({ actorType: activityLog.actorType, actorId: activityLog.actorId, details: activityLog.details }).from(activityLog)
       .where(and(eq(activityLog.companyId, row.companyId), eq(activityLog.entityType, "scheduled_board_post"),
-        eq(activityLog.entityId, row.id), eq(activityLog.action, "schedule.created"))).limit(1);
-    const localBoard = (created?.details as { localTrusted?: unknown } | null | undefined)?.localTrusted === true;
+        eq(activityLog.entityId, row.id), eq(activityLog.action, "schedule.created"))).limit(2);
+    const localBoard = created.length === 1 && created[0]!.actorType === "user" && created[0]!.actorId === row.authorUserId
+      && (created[0]!.details as { localTrusted?: unknown } | null | undefined)?.localTrusted === true;
     if (localBoard) {
       isAdmin = true;
       authActor = { type: "board", userId: row.authorUserId, source: "local_implicit", isInstanceAdmin: true };
@@ -1619,25 +1625,52 @@ async function scheduledPostAuthorAccessRefusal(
       channelActor = { companyId: row.companyId, principalType: "user", userId: row.authorUserId, agentId: null, isInstanceAdmin: isAdmin } as HeadlessActorContext;
     }
   } else {
-    // Nobody: no grants and no membership, so a private issue or channel is closed to it. (Whether the target is a
-    // person's protected chat is decided by scheduledPostConversationRefusal, which also treats this author as nobody.)
-    if (issue.visibility === "private" || issue.privacyRootIssueId) return SCHEDULE_AUTHOR_MISSING;
-    if (issue.channelId) {
-      const [ch] = await tx.select().from(channels).where(eq(channels.id, issue.channelId)).limit(1);
+    // Nobody: no grants and no membership, so a private issue, channel or project is closed to it. (Whether the target
+    // is a person's protected chat is decided by scheduledPostConversationRefusal, which also treats this author as nobody.)
+    if (issue && (issue.visibility === "private" || issue.privacyRootIssueId)) return SCHEDULE_AUTHOR_MISSING;
+    const channelId = issue ? issue.channelId : target.channel?.id ?? null;
+    if (channelId) {
+      const ch = target.channel ?? (await tx.select().from(channels).where(eq(channels.id, channelId)).limit(1))[0];
       if (ch && ch.visibility === "private") return SCHEDULE_AUTHOR_MISSING;
+      // A post into a channel creates an issue in its default project: a private project makes it private.
+      if (!issue && ch?.defaultProjectId) {
+        const [project] = await tx.select({ visibility: projects.visibility }).from(projects)
+          .where(and(eq(projects.id, ch.defaultProjectId), eq(projects.companyId, row.companyId))).limit(1);
+        if (project?.visibility === "private") return SCHEDULE_AUTHOR_MISSING;
+      }
     }
     return null;
   }
-  try {
-    await assertCanonicalIssueAccessForActor(tx, authActor, issue, "issue:comment");
-  } catch {
-    return SCHEDULE_AUTHOR_ACCESS_LOST;
+  if (issue) {
+    try {
+      await assertCanonicalIssueAccessForActor(tx, authActor, issue, "issue:comment");
+    } catch {
+      return SCHEDULE_AUTHOR_ACCESS_LOST;
+    }
   }
-  if (issue.channelId) {
-    const [ch] = await tx.select().from(channels).where(eq(channels.id, issue.channelId)).limit(1);
+  const channelId = issue ? issue.channelId : target.channel?.id ?? null;
+  if (channelId) {
+    const ch = target.channel ?? (await tx.select().from(channels).where(eq(channels.id, channelId)).limit(1))[0];
     if (ch && !(await canAccessChannel(tx, ch, channelActor))) return SCHEDULE_AUTHOR_ACCESS_LOST;
   }
   return null;
+}
+
+/** Skips this one occurrence: nothing posted or woken, a company-activity record carrying a reason code only, the series kept. */
+async function refuseOccurrence(tx: DbOrTx, row: typeof scheduledBoardPosts.$inferSelect, now: Date, reason: string) {
+  await tx.insert(activityLog).values({
+    companyId: row.companyId,
+    actorType: "system",
+    actorId: "scheduler",
+    agentId: row.authorAgentId ?? null,
+    action: "schedule.occurrence_refused",
+    entityType: "scheduled_board_post",
+    entityId: row.id,
+    // Company activity: a reason code only. The target, whose it is and the explanation stay out of it, since every
+    // member can read company activity and the target may be private.
+    details: { reason },
+  });
+  await advanceSeries(tx, row, now, false);
 }
 
 /**
@@ -1755,22 +1788,10 @@ export function createScheduledBoardPostsWorker(
             // The author's current access is checked first, on every delivery, as creation checks it: a post is never
             // written for someone who can no longer read and comment on its target, whatever refused it before.
             const refusalReason = !issue ? null
-              : await scheduledPostAuthorAccessRefusal(tx, row, issue, opts.deploymentMode)
+              : await scheduledPostAuthorAccessRefusal(tx, row, { issue, channel: null }, opts.deploymentMode)
                 ?? (await scheduledPostConversationRefusal(tx, row, issue) ? SCHEDULE_CONVERSATION_REFUSED : null);
             if (refusalReason) {
-              await tx.insert(activityLog).values({
-                companyId: row.companyId,
-                actorType: "system",
-                actorId: "scheduler",
-                agentId: row.authorAgentId ?? null,
-                action: "schedule.occurrence_refused",
-                entityType: "scheduled_board_post",
-                entityId: row.id,
-                // Company activity: a reason code only. The target chat, whose it is and the explanation stay out of
-                // it, since every member can read company activity and the chat may be private.
-                details: { reason: refusalReason },
-              });
-              await advanceSeries(tx, row, now, false);
+              await refuseOccurrence(tx, row, now, refusalReason);
               continue;
             }
 
@@ -1849,6 +1870,14 @@ export function createScheduledBoardPostsWorker(
               .select()
               .from(channels)
               .where(eq(channels.id, row.channelId));
+
+            // The same recheck for a channel target, which creates a thread or task (or posts) as the author: an author
+            // that is nobody, or whose access to the channel cannot be proven, has only this occurrence refused.
+            const channelRefusal = ch ? await scheduledPostAuthorAccessRefusal(tx, row, { issue: null, channel: ch }, opts.deploymentMode) : null;
+            if (channelRefusal) {
+              await refuseOccurrence(tx, row, now, channelRefusal);
+              continue;
+            }
 
             if (ch) {
               const [maxRow] = await tx
