@@ -1,10 +1,14 @@
 import { randomUUID } from "node:crypto";
+import { readFile } from "node:fs/promises";
+import path from "node:path";
 import { eq } from "drizzle-orm";
 import { describe, expect, it, vi } from "vitest";
 import type { AdapterSandboxExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
 import { heartbeatRuns, issueRecoveryActions, issues } from "@paperclipai/db";
 import { action, db, makeRetryDue, run, seed, useWorkspaceRecoveryFixture } from "./__tests__/workspace-recovery-fixture.js";
+import { heartbeatService } from "./heartbeat.js";
 import { issueRecoveryActionService } from "./issue-recovery-actions.js";
+import { recoveryService } from "./recovery/service.js";
 import { adoptSystemRecovery, handOffExhaustedSystemRecovery, nextWorkspaceRecoveryAt, updateSystemRecovery } from "./system-recovery.js";
 import { failSystemRecovery, readSystemRecovery, reserveSystemRecoveryAttempt, SystemRecoveryFailure } from "./system-recovery-state.js";
 import { recoverRetainedWorkspace, requestWorkspaceRecovery, retainedWorkspaceCandidates } from "./workspace-recovery.js";
@@ -97,6 +101,36 @@ describe("workspace recovery after a hold closes", () => {
     const after = await action(f.actionId);
     expect(readSystemRecovery(after.evidence)?.state).toBe("complete");
     expect(after).toMatchObject({ status: "cancelled", ownerType: "system", nextAction: before.nextAction });
+  });
+
+  it.each(["native_workspace_sync_out_retry_exhausted", "native_continuation_requires_reconciliation"])(
+    "saves a historical workspace exactly once when explicitly requested after task closure: %s", async cause => {
+    const f = await seed();
+    await db.update(issueRecoveryActions).set({ cause })
+      .where(eq(issueRecoveryActions.id, f.actionId));
+    await adoptHistoricalWorkspaceRecoveries(db);
+    const adopted = await action(f.actionId);
+    expect(adopted.evidence.historicalWorkspaceSource).toMatchObject({ runId: f.runId });
+    const initial = readSystemRecovery(adopted.evidence)!;
+    const spent = failSystemRecovery({ ...initial, attempts: 6, retriesUsed: 5 },
+      new SystemRecoveryFailure("export_interrupted", "retry_transient"));
+    expect(await updateSystemRecovery(db, f, initial, spent)).toBe(true);
+    await db.update(issues).set({ status: "done" }).where(eq(issues.id, f.issueId));
+    await recoveryService(db, { enqueueWakeup: heartbeatService(db).wakeup }).reconcileActiveRecoveryActions({ companyId: f.companyId });
+    const closed = await action(f.actionId);
+    expect(closed).toMatchObject({ status: "resolved", outcome: "restored", resolutionNote: "source_terminal" });
+    const candidates = async () => (await retainedWorkspaceCandidates(db)).map(row => row.action.id);
+    expect(await candidates()).not.toContain(f.actionId);
+    const request = { ...f.input, idempotencyKey: randomUUID(), actorId: "board" };
+    expect(await requestWorkspaceRecovery(request)).toEqual({ actionId: f.actionId, status: "queued" });
+    expect(await candidates()).toContain(f.actionId);
+    await recoverRetainedWorkspace(f.input);
+    expect(await requestWorkspaceRecovery(request)).toEqual({ actionId: f.actionId, status: "recovered" });
+    await recoverRetainedWorkspace(f.input);
+    expect(await readFile(path.join(f.host, "saved.txt"), "utf8")).toBe("finished work\n");
+    expect(f.runtime.resumeRunLease).toHaveBeenCalledOnce();
+    expect(await action(f.actionId)).toMatchObject({ status: "resolved", outcome: "restored", ownerType: "system",
+      evidence: { systemRecovery: { state: "complete", attempts: 1 } } });
   });
 
   it("records exhaustion of a files-only obligation without a board prompt", async () => {
