@@ -2,7 +2,7 @@ import { providerInputRedactor } from "../provider-input-redaction.js";
 import { createHash } from "node:crypto";
 import { and, asc, eq, inArray, isNull, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
-import { agentWakeupRequests, heartbeatRunEvents, heartbeatRuns, issueAttachments, issueComments, issues } from "@paperclipai/db";
+import { agentWakeupRequests, chatCompletionDeliveries, heartbeatRunEvents, heartbeatRuns, issueAttachments, issueComments, issues } from "@paperclipai/db";
 import type { SourceTrustMetadata } from "@paperclipai/shared";
 
 import { queuedCommentIdsFromWakePayload } from "../issue-queued-comment-queue.js";
@@ -242,25 +242,43 @@ export function renderFirstTurnQueuedInput(messages: readonly QueuedMessage[]): 
   ].join("\n\n");
 }
 
+type ChatReport = { id: string; contextSnapshot: unknown };
+
+/** A reopen supersedes the completion in the same transaction. One stale delivery bars the entire report's reply. */
+function chatReportCanTakeMessage(companyId: string, run: ChatReport) {
+  const deliveries = record(run.contextSnapshot).chatCompletionDeliveryIds;
+  const ids = stringIds(deliveries);
+  if (!ids.length || !Array.isArray(deliveries) || ids.length !== deliveries.length) return sql`false`;
+  return and(
+    // Queue and Interrupt have their own delivery. An explicit Steer, like a plain Send, has no saved intent.
+    isNull(issueComments.chatDeliveryIntent),
+    sql`(select count(*) from ${chatCompletionDeliveries} where ${and(
+      eq(chatCompletionDeliveries.companyId, companyId), inArray(chatCompletionDeliveries.id, ids),
+      eq(chatCompletionDeliveries.targetRunId, run.id), eq(chatCompletionDeliveries.status, "queued"),
+    )}) = ${ids.length}`,
+  );
+}
+
 /**
  * The one rule for which queued comment a first turn may take: a live, plain
  * comment written directly by the run's responsible user, with no files. The
  * prompt carries text only; a message with files keeps its own delivery, which
  * stages those files for the turn that reads it.
  */
-function firstTurnEligibleComment(input: { companyId: string; issueId: string; responsibleUserId: string }) {
+function firstTurnEligibleComment(input: { companyId: string; issueId: string; responsibleUserId: string; chatReport?: ChatReport }) {
   return and(
     eq(issueComments.companyId, input.companyId), eq(issueComments.issueId, input.issueId),
     eq(issueComments.authorUserId, input.responsibleUserId),
     isNull(issueComments.authorAgentId), isNull(issueComments.createdByRunId), isNull(issueComments.deletedAt),
     sql`btrim(${issueComments.body}) <> '/new'`,
+    input.chatReport && chatReportCanTakeMessage(input.companyId, input.chatReport),
     sql`not exists (select 1 from ${issueAttachments} where ${issueAttachments.companyId} = ${input.companyId}
       and ${issueAttachments.issueCommentId} = ${issueComments.id})`);
 }
 
 async function readQueuedMessages(
   tx: Db,
-  input: { companyId: string; issueId: string; agentId: string; responsibleUserId: string; commentIds: string[]; excludeDelivered: boolean },
+  input: { companyId: string; issueId: string; agentId: string; responsibleUserId: string; commentIds: string[]; excludeDelivered: boolean; chatReport?: ChatReport },
 ): Promise<QueuedMessage[]> {
   if (input.commentIds.length === 0) return [];
   const rows = await tx.select({
@@ -349,7 +367,7 @@ export async function claimFirstTurnQueuedInput(
     const commentIds = [...new Set(joining.flatMap(wake => queuedCommentIdsFromWakePayload(wake.payload)))].filter(id => !ownInput.has(id));
     const pressedAt = nonEmptyString(record(record(run.resultJson).personStopHeld).pressedAt);
     const taken = (await readQueuedMessages(tx as unknown as Db, { ...binding, responsibleUserId: run.responsibleUserId,
-      commentIds, excludeDelivered: true })).filter(message => !pressedAt || message.createdAt.getTime() <= Date.parse(pressedAt));
+      chatReport: issue?.conversationAgentId ? run : undefined, commentIds, excludeDelivered: true })).filter(message => !pressedAt || message.createdAt.getTime() <= Date.parse(pressedAt));
     // Render before sealing: once the receipt commits, nothing can fail
     // between it and the turn input that the receipt describes.
     const selected = await redact(taken);
@@ -487,7 +505,8 @@ export async function firstTurnQueuedCommentIds(
   if (!(await runAcceptsFirstTurnQueuedInput(tx, run))) return [];
   const eligible = await tx.select({ id: issueComments.id }).from(issueComments).where(and(
     inArray(issueComments.id, wakeIds),
-    firstTurnEligibleComment({ companyId: input.companyId, issueId: input.issueId, responsibleUserId: run.responsibleUserId })));
+    firstTurnEligibleComment({ companyId: input.companyId, issueId: input.issueId, responsibleUserId: run.responsibleUserId,
+      chatReport: row.conversationAgentId ? run : undefined })));
   const ids = new Set(eligible.map(row => row.id));
   return wakeIds.filter(id => ids.has(id));
 }
