@@ -168,6 +168,17 @@ export async function maskProviderInputAfterEnvironment<Locals extends Record<st
 
 /** The error a delivery records when a person's input could not be masked (an unreadable registry). */
 export const PROVIDER_INPUT_UNMASKABLE = "provider_input_unmaskable";
+/** The error a delivery records when an answer, once masked, is longer than the provider takes: it is not sent. */
+export const PROVIDER_INPUT_MASKED_TOO_LONG = "provider_input_masked_too_long";
+/** The delivery errors after which the person is told, once, that the answer was not sent. */
+export const PROVIDER_INPUT_NOT_SENT_CODES: readonly string[] = [PROVIDER_INPUT_UNMASKABLE, PROVIDER_INPUT_MASKED_TOO_LONG];
+
+/** A log reason for a failed masking: one of this module's own codes, never an error's message text (it can quote input). */
+export function providerInputFailureCode(error: unknown) {
+  const message = error instanceof Error ? error.message : "";
+  return [PROVIDER_INPUT_ID_HOLDS_VALUE, "provider_input_run_unavailable", "provider_input_scope_unavailable"].includes(message)
+    ? message : "provider_input_mask_failed";
+}
 
 /**
  * Tell the person, once per question, that their answer was saved but not sent: it could not be checked for the task's
@@ -175,17 +186,21 @@ export const PROVIDER_INPUT_UNMASKABLE = "provider_input_unmaskable";
  * one that records the delivery's terminal failure), so the failure and the notice commit together; the caller publishes
  * the returned activity after its commit.
  */
-export async function writeUnmaskableAnswerNotice(tx: Db, input: { companyId: string; issueId: string; interactionId: string },
-  publications: ActivityPublication[]) {
+export async function writeUnmaskableAnswerNotice(tx: Db, input: { companyId: string; issueId: string; interactionId: string;
+  /** Why it was not sent: its values could not be read (the default), or the masked answer was too long. */
+  reason?: string }, publications: ActivityPublication[]) {
   const key = `unmaskable-answer:${input.interactionId}`;
   const [existing] = await tx.select({ id: issueComments.id }).from(issueComments).where(and(
     eq(issueComments.companyId, input.companyId), eq(issueComments.issueId, input.issueId), eq(issueComments.clientRequestId, key),
   )).limit(1);
   if (existing) return;
   const { issueService } = await import("./issues.js");
-  const body = "Your answer was not sent to the agent: this task's record of secret values could not be read, so the " +
-    "answer could not be checked for secrets before sending. It stays on its card. Send your answer again as a message " +
-    "once an admin has repaired the record.";
+  const body = input.reason === PROVIDER_INPUT_MASKED_TOO_LONG
+    ? "Your answer was not sent to the agent: it is too long for the agent to take, once this task's secret values are " +
+      "hidden. It stays on its card. Send a shorter answer as a message."
+    : "Your answer was not sent to the agent: this task's record of secret values could not be read, so the " +
+      "answer could not be checked for secrets before sending. It stays on its card. Send your answer again as a message " +
+      "once an admin has repaired the record.";
   const notice = await issueService(tx).addComment(input.issueId, body, {}, {
     authorType: "system", clientRequestId: key,
     presentation: { kind: "system_notice", tone: "warning", title: "Answer not sent", detailsDefaultOpen: true, density: "compact" },
@@ -193,7 +208,7 @@ export async function writeUnmaskableAnswerNotice(tx: Db, input: { companyId: st
   await logActivity(tx, {
     companyId: input.companyId, actorType: "system", actorId: "question-response-delivery", action: "issue.comment_added",
     entityType: "issue", entityId: input.issueId,
-    details: { commentId: notice.id, source: PROVIDER_INPUT_UNMASKABLE, interactionId: input.interactionId },
+    details: { commentId: notice.id, source: input.reason ?? PROVIDER_INPUT_UNMASKABLE, interactionId: input.interactionId },
   }, publications);
 }
 

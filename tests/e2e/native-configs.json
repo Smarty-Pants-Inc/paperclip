@@ -1,0 +1,49 @@
+{
+  "$comment": "Every tests/e2e/playwright-*.config.ts the e2e shards do not run. scripts/native-e2e.mjs runs them in the e2e native job: strict ones fail the job, report ones only warn. --check fails on an unlisted or missing config. Move a report entry to strict once it passes on fix-line.",
+  "version": 1,
+  "configs": [
+    {
+      "config": "playwright-company-context.config.ts",
+      "mode": "strict"
+    },
+    {
+      "config": "playwright-runner-native.config.ts",
+      "mode": "strict",
+      "native": true
+    },
+    {
+      "config": "playwright-fold-under-reader.config.ts",
+      "mode": "strict"
+    },
+    {
+      "config": "playwright-admin-sets-primary.config.ts",
+      "mode": "strict"
+    },
+    {
+      "config": "playwright-composer-stop.config.ts",
+      "mode": "report",
+      "native": true,
+      "reason": "composer-stop.spec.ts:136 times out on its run predicate (:49) on fix-line 712c573a"
+    },
+    {
+      "config": "playwright-transcript-delivery.config.ts",
+      "mode": "report",
+      "native": true,
+      "reason": "the journey never finds 'Could not load events. Try again.' on fix-line 712c573a"
+    },
+    {
+      "config": "playwright-multiuser.config.ts",
+      "mode": "report",
+      "server": "local_trusted",
+      "port": 3104,
+      "reason": "7 to 9 of 20 fail against a local_trusted server on fix-line 712c573a"
+    },
+    {
+      "config": "playwright-multiuser-authenticated.config.ts",
+      "mode": "report",
+      "server": "authenticated",
+      "port": 3105,
+      "reason": "needs an authenticated-mode server; start-e2e-server.ts only writes local_trusted"
+    }
+  ]
+}

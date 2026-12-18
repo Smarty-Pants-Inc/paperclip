@@ -10,7 +10,6 @@ import type { StorageProvider } from "../storage/types.js";
 import type { ObjectJournalIOPriority } from "./object-byte-journal.js";
 import { createObjectRunLogStore } from "./object-run-log-store.js";
 import { resolveRunEvidenceStorage } from "./run-evidence-storage.js";
-import type { RunLogExcerptReference } from "./run-log-excerpts.js";
 
 export type RunLogStoreType = "local_file" | "s3_segments" | "s3_archive";
 export function isRunLogStoreType(value: unknown): value is RunLogStoreType {
@@ -35,7 +34,6 @@ export interface RunLogReadOptions {
   alignStartToRecord?: boolean;
   signal?: AbortSignal;
   priority?: ObjectJournalIOPriority;
-  requireSealedBytes?: number;
 }
 
 export interface RunLogReadResult {
@@ -54,23 +52,6 @@ export interface RunLogFinalizeSummary {
   bytes: number | null;
   sha256?: string | null;
   compressed: boolean;
-  excerptRef?: RunLogExcerptReference;
-}
-
-export interface RunLogSpanEntry {
-  message: string | null;
-  payload: Record<string, unknown>;
-}
-
-export interface RunLogSpanBatchRange {
-  offset: number;
-  length: number;
-  count: number;
-}
-
-export interface RunLogPublishedSpanBatch extends RunLogSpanBatchRange {
-  ts: string;
-  spanEvents: readonly RunLogSpanEntry[];
 }
 
 export interface RunLogBeginInput {
@@ -85,7 +66,12 @@ export interface RunLogBeginInput {
   assertWriterAuthority?: () => Promise<void>;
   previousStore?: RunLogStoreType;
   signal?: AbortSignal;
-  onSpanBatchesPublished?: (batches: readonly RunLogPublishedSpanBatch[]) => Promise<void>;
+  /**
+   * Set by the execution that owns the handle, never by a repair or a reader. The signal then only refuses NEW writes (Stop, a shutdown
+   * that drains runs first): bytes already admitted are still published. Left off, the signal also cancels publication, so a cancelled
+   * repair gives its queued upload back and cannot leave a prefix behind.
+   */
+  publishAdmittedBytesPastAbort?: boolean;
 }
 
 export interface RunLogStore {
@@ -94,8 +80,7 @@ export interface RunLogStore {
     handle: RunLogHandle,
     event: { stream: "stdout" | "stderr" | "system"; chunk: string; ts: string; seq?: number; sourceCursor?: number;
       /** Caller proved this is ordered canonical output or a non-native diagnostic. */
-      preservesSourceCoverage?: boolean;
-      spanEvents?: readonly RunLogSpanEntry[] },
+      preservesSourceCoverage?: boolean },
   ): Promise<number>;
   enqueue?(
     handle: RunLogHandle,
@@ -104,10 +89,7 @@ export interface RunLogStore {
   flush?(handle: RunLogHandle): Promise<void>;
   /** Record the caller's complete ordered source-prefix proof without changing log bytes. */
   recordVerifiedSourcePrefix?(handle: RunLogHandle, sourceCursor: number): Promise<void>;
-  finalize(handle: RunLogHandle, options?: {
-    computeDigest?: boolean;
-    excerpts?: { stdoutExcerpt: string; stderrExcerpt: string };
-  }): Promise<RunLogFinalizeSummary>;
+  finalize(handle: RunLogHandle, options?: { computeDigest?: boolean }): Promise<RunLogFinalizeSummary>;
   read(handle: RunLogHandle, opts?: RunLogReadOptions): Promise<RunLogReadResult>;
   remove?(handle: RunLogHandle, signal?: AbortSignal): Promise<void>;
   // Optional so existing fakes/fixtures keep compiling: uploads every dirty
@@ -397,7 +379,6 @@ export function createDurableRunLogStore(options: DurableRunLogStoreOptions): Ru
     },
 
     async append(handle, event) {
-      if (event.spanEvents !== undefined) throw new Error("Run log span batches require an object journal writer");
       if (handle.store !== "local_file" || closingHandles.has(handle)) return 0;
       const absPath = resolveWithin(basePath, handle.logRef);
       const line = JSON.stringify({
@@ -619,11 +600,13 @@ export function composeRunLogStore(local: RunLogStore, external: RunLogStore | n
     append: (handle, event) => writable(handle).append(handle, event),
     enqueue: (handle, event) => {
       const store = writable(handle);
-      if (event.spanEvents !== undefined && (handle.store !== "s3_segments" || !store.enqueue))
-        return Promise.reject(new Error("Run log span batches require an object journal writer"));
       return store.enqueue?.(handle, event) ?? Promise.resolve({ committed: store.append(handle, event) });
     },
     flush: async handle => { await writable(handle).flush?.(handle); },
+    // The object store keeps the proof a re-attached writer needs to take an inherited log without re-reading it.
+    recordVerifiedSourcePrefix: async (handle, sourceCursor) => {
+      await writable(handle).recordVerifiedSourcePrefix?.(handle, sourceCursor);
+    },
     finalize: (handle, options) => writable(handle).finalize(handle, options),
     read: (handle, opts) => {
       if (handle.store === "s3_segments" || handle.store === "s3_archive") {
