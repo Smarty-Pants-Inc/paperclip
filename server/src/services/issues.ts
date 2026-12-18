@@ -8092,7 +8092,8 @@ export function issueService(db: Db) {
   // bundled execution lock cols) when the row's checkoutRunId points at a
   // heartbeat run that is terminal or no longer exists. No assignee/status
   // precondition. Explicit retry claims remain owned by queue-first settlement.
-  async function clearCheckoutRunIfTerminal(issueId: string): Promise<boolean> {
+  // A removal may already own execution while checkout still names the crashed editor.
+  async function clearCheckoutRunIfTerminal(issueId: string, preserveExecutionRunId?: string | null): Promise<boolean> {
     return db.transaction(async (tx) => {
       await tx.execute(
         sql`select ${issues.id} from ${issues} where ${issues.id} = ${issueId} for update`,
@@ -8121,10 +8122,9 @@ export function issueService(db: Db) {
       if (isExplicitContinuationRetryClaim(issue, run) || await nativeManualAdmissionHoldsExecution(tx as unknown as Db,
         { companyId: issue.companyId, runId: issue.checkoutRunId, issueId })) return false;
 
-      if (
-        issue.executionRunId &&
-        issue.executionRunId !== issue.checkoutRunId
-      ) {
+      const keepExecution = preserveExecutionRunId != null && issue.executionRunId === preserveExecutionRunId &&
+        issue.executionRunId !== issue.checkoutRunId;
+      if (!keepExecution && issue.executionRunId && issue.executionRunId !== issue.checkoutRunId) {
         await tx.execute(
           sql`select ${heartbeatRuns.id} from ${heartbeatRuns} where ${heartbeatRuns.id} = ${issue.executionRunId} for update`,
         );
@@ -8148,9 +8148,7 @@ export function issueService(db: Db) {
         .update(issues)
         .set({
           checkoutRunId: null,
-          executionRunId: null,
-          executionAgentNameKey: null,
-          executionLockedAt: null,
+          ...(keepExecution ? {} : { executionRunId: null, executionAgentNameKey: null, executionLockedAt: null }),
           updatedAt: new Date(),
         })
         .where(
@@ -13064,8 +13062,8 @@ export function issueService(db: Db) {
         });
       }
 
-      await clearExecutionRunIfTerminal(id);
-      await clearCheckoutRunIfTerminal(id);
+      const clearedTerminalOwner = await clearExecutionRunIfTerminal(id);
+      await clearCheckoutRunIfTerminal(id, options.removal ? checkoutRunId : null);
 
       const dependencyReadiness = await listIssueDependencyReadinessMap(
         db,
@@ -13116,7 +13114,10 @@ export function issueService(db: Db) {
           const [task] = await tx.select({ owner: issues.executionRunId }).from(issues).where(and(
             eq(issues.companyId, issueCompany.companyId), eq(issues.id, id),
           )).for("update");
-          if (task?.owner !== checkoutRunId || !await removalStillCurrent(tx as unknown as Db, options.removal, id)) {
+          // Only this checkout's terminal-owner cleanup can explain a vacant
+          // slot. Never adopt a different run's live claim or a new wait.
+          const canClaim = task?.owner === checkoutRunId || (clearedTerminalOwner && task?.owner === null);
+          if (!canClaim || !await removalStillCurrent(tx as unknown as Db, options.removal, id)) {
             throw conflict("Issue checkout conflict");
           }
         }
