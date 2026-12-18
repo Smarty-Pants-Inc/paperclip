@@ -3,10 +3,10 @@ import { createReadStream } from "node:fs";
 import { mkdtemp, readdir, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { and, eq, inArray, ne, or, sql } from "drizzle-orm";
+import { and, desc, eq, inArray, ne, or, sql } from "drizzle-orm";
 import {
-  agentWakeupRequests, assets, environmentLeases, environments, executionWorkspaces, executionWorkspaceSnapshots, heartbeatRuns,
-  issueAttachments, issueRecoveryActions, issues, nativeRunFinalizations, statusDecisionEffects, toolInvocations, workspaceOperations, type Db,
+  activityLog, agentWakeupRequests, assets, environmentLeases, environments, executionWorkspaces, executionWorkspaceSnapshots, heartbeatRuns,
+  issueAttachments, issueRecoveryActions, issueRelations, issues, nativeRunFinalizations, statusDecisionEffects, toolInvocations, workspaceOperations, type Db,
 } from "@paperclipai/db";
 import { readRemoteWorkspaceAuthority, remoteWorkspaceRunReferenceSchema, type Environment, type EnvironmentLease, type ExecutionReconciliation } from "@paperclipai/shared";
 import { createTarballFromDirectory } from "@paperclipai/adapter-utils/sandbox-managed-runtime";
@@ -25,7 +25,8 @@ import { hasRecoveredCleanupStopReceipt, hasRemoteTerminationReceipt } from "./r
 import { abandonUnverifiedRemoteWorkspaceEpoch } from "./remote-workspace-epoch-abandonment.js";
 import { hasStopOnlyCleanup, prepareHistoricalSandboxStopVerification, prepareSandboxStopAndRetain, restoreSandboxStopAfterFailedRestart, settleStopOnlyCleanup } from "./sandbox-stop-and-retain.js";
 import { holdOwnsBlockedStatus } from "./recovery-hold-blocked-status.js";
-import { isServerSupersededGitHubReview } from "./explicit-native-continuation.js";
+import { isServerSupersededGitHubReview, isServerSupersessionCancellation, supersededReviewPersonStop } from "./explicit-native-continuation.js";
+import { attributeBlock, BLOCK_ATTRIBUTION_WINDOW_MS, blockedStatusDetailsSql } from "./interruption-block-release.js";
 import { isAbandonedPreparedRemoteWorkspace } from "./remote-workspace-abandoned-preparation.js";
 import { promoteDeferredWorkIntents } from "./work-intent-outbox.js";
 import { withNativeWorkspaceFinalizationOwnership } from "./native-runtime/native-workspace-finalization-ownership.js";
@@ -398,13 +399,55 @@ export async function continueFromLastSavedWorkspace(input: Source & {
  * full recovery.
  */
 export async function isPreparedOnlyServerSupersededReview(db: Db, run: typeof heartbeatRuns.$inferSelect): Promise<boolean> {
-  if (!isServerSupersededGitHubReview(run)) return false;
+  return isServerSupersededGitHubReview(run) && await preparedOnlyReviewWorkspace(db, run);
+}
+
+/** Whether the review's workspace never left 'prepared': no sync, and no save of its work at a run boundary ('final'). The
+ * 'initial' seed a first review's preparation writes is not the review's work. */
+async function preparedOnlyReviewWorkspace(db: Db, run: typeof heartbeatRuns.$inferSelect) {
   const reference = remoteWorkspaceRunReferenceSchema.safeParse(run.runnerProfileJson?.remoteWorkspace);
   if (!reference.success || reference.data.state !== "prepared" || run.runnerProfileJson?.nativeWorkspaceSync != null) return false;
   const [saved] = await db.select({ id: workspaceOperations.id }).from(workspaceOperations).where(and(
     eq(workspaceOperations.companyId, run.companyId), eq(workspaceOperations.heartbeatRunId, run.id),
-    eq(workspaceOperations.phase, "remote_workspace_snapshot"), eq(workspaceOperations.status, "succeeded"))).limit(1);
+    eq(workspaceOperations.phase, "remote_workspace_snapshot"), eq(workspaceOperations.status, "succeeded"),
+    sql`${workspaceOperations.metadata}->>'boundary' = 'final'`)).limit(1);
   return !saved;
+}
+
+/** A prepared-only review the server superseded: settle it ("settle"), wait for a person's Pi Stop that is still settling
+ * ("defer"), or neither: a person stopped it, or it saved its work. */
+async function preparedOnlySupersededReviewState(db: Db, run: typeof heartbeatRuns.$inferSelect): Promise<"settle" | "defer" | null> {
+  if (!isServerSupersessionCancellation(run)) return null;
+  const stop = supersededReviewPersonStop(run);
+  if (stop === "stopped" || !await preparedOnlyReviewWorkspace(db, run)) return null;
+  return stop === "settling" ? "defer" : "settle";
+}
+
+/**
+ * Lifts the task's block to todo when the settled hold still owns it (holdOwnsBlockedStatus) and nobody else has made it
+ * theirs since, as interruption-block-release.ts checks: no description of who unblocks it, a block not set by a person, and
+ * no open task blocking it. The update names the status version it read. Otherwise the block, and its description, are kept.
+ */
+async function liftSupersededReviewBlock(tx: Db, hold: typeof issueRecoveryActions.$inferSelect, issue: typeof issues.$inferSelect,
+  run: typeof heartbeatRuns.$inferSelect, now: Date) {
+  if (!holdOwnsBlockedStatus(hold, issue, run) || issue.unblockDescriptor) return false;
+  const blockedAt = issue.blockedTransitionAt?.getTime();
+  const [blockEntry] = blockedAt === undefined ? [] : await tx.select({ actorType: activityLog.actorType, actorId: activityLog.actorId,
+    agentId: activityLog.agentId, details: activityLog.details }).from(activityLog).where(and(
+    eq(activityLog.companyId, issue.companyId), eq(activityLog.entityType, "issue"), eq(activityLog.entityId, issue.id),
+    sql`${activityLog.createdAt} between ${new Date(blockedAt - BLOCK_ATTRIBUTION_WINDOW_MS).toISOString()}::timestamptz
+      and ${new Date(blockedAt + BLOCK_ATTRIBUTION_WINDOW_MS).toISOString()}::timestamptz`,
+    blockedStatusDetailsSql(activityLog.details))).orderBy(desc(activityLog.createdAt)).limit(1);
+  if (attributeBlock(blockEntry, issue.assigneeAgentId) === "user") return false;
+  const [openBlocker] = await tx.select({ id: issueRelations.id }).from(issueRelations)
+    .innerJoin(issues, and(eq(issues.id, issueRelations.issueId), eq(issues.companyId, issueRelations.companyId)))
+    .where(and(eq(issueRelations.companyId, issue.companyId), eq(issueRelations.relatedIssueId, issue.id),
+      eq(issueRelations.type, "blocks"), sql`${issues.status} not in ('done', 'cancelled')`)).limit(1);
+  if (openBlocker) return false;
+  const lifted = await tx.update(issues).set({ status: "todo", unblockDescriptor: null, blockedTransitionAt: null,
+    blockedOwnerNotifiedAt: null, updatedAt: now }).where(and(eq(issues.companyId, issue.companyId), eq(issues.id, issue.id),
+    eq(issues.status, "blocked"), eq(issues.statusVersion, issue.statusVersion))).returning({ id: issues.id });
+  return lifted.length > 0;
 }
 
 /** What a settled hold of a prepared-only superseded review says: there was nothing to keep. */
@@ -417,9 +460,16 @@ const SUPERSEDED_REVIEW_SETTLED_TEXT = "A newer review replaced this one before 
  * (source_unavailable), and the last-save fallback cannot take an epoch the workspace has already left, so the hold would wait for
  * the board. It has nothing to recover: it settles here, by the system, before any attempt. The stopped review is never continued;
  * a block the hold owns is lifted to todo, so a replacement review waiting behind it runs.
- * Returns whether the hold settled.
+ * Returns whether the hold is settled (now or by an earlier pass), or waits for a person's Pi Stop that is still settling: either
+ * way, this pass attempts nothing.
  */
 export async function settleSupersededReviewRetiredHold(db: Db, input: Source): Promise<boolean> {
+  // Already settled by an earlier pass: it stays settled, and nothing is attempted again.
+  const [settledBefore] = await db.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions).where(and(
+    eq(issueRecoveryActions.companyId, input.companyId), eq(issueRecoveryActions.id, input.actionId),
+    eq(issueRecoveryActions.status, "resolved"), eq(issueRecoveryActions.outcome, "cancelled"),
+    sql`${issueRecoveryActions.evidence}->'supersededReviewSettlement'->>'runId' = ${input.runId}`)).limit(1);
+  if (settledBefore) return true;
   const settled = await db.transaction(async raw => {
     const tx = raw as unknown as Db;
     const [issue] = await tx.select().from(issues).where(and(eq(issues.companyId, input.companyId), eq(issues.id, input.issueId))).for("update");
@@ -430,9 +480,12 @@ export async function settleSupersededReviewRetiredHold(db: Db, input: Source): 
     if (!issue || !run || !hold || hold.evidence.runId !== run.id || !isRetainedFileHold(hold) || hold.ownerUserId
       || hold.evidence.retainedSourceFallback || hold.evidence.supersededReviewSettlement
       || !(["active", "escalated"].includes(hold.status) || (hold.status === "resolved" && hold.outcome === "blocked"))) return null;
-    if (!await isPreparedOnlyServerSupersededReview(tx, run) || !await isAbandonedPreparedRemoteWorkspace(tx, run)) return null;
+    if (!await isAbandonedPreparedRemoteWorkspace(tx, run)) return null;
+    // A person's Pi Stop still settling: decided on a later pass, once it settles. Nothing is attempted meanwhile.
+    const state = await preparedOnlySupersededReviewState(tx, run);
+    if (state === "defer") return "deferred" as const;
+    if (state !== "settle") return null;
     const now = new Date();
-    const ownsBlock = holdOwnsBlockedStatus(hold, issue, run);
     const { automaticRecovery, ...evidence } = hold.evidence;
     await tx.update(issueRecoveryActions).set({ status: "resolved", outcome: "cancelled", resolvedAt: now, updatedAt: now,
       ownerType: "system", ownerAgentId: null, ownerUserId: null, returnOwnerAgentId: hold.returnOwnerAgentId ?? run.agentId,
@@ -447,10 +500,8 @@ export async function settleSupersededReviewRetiredHold(db: Db, input: Source): 
     await tx.update(nativeRunFinalizations).set({ failureDetail: sql`coalesce(${nativeRunFinalizations.failureDetail}, '{}'::jsonb)
       || ${JSON.stringify({ replacementDenied: SUPERSEDED_REVIEW_NOTHING_TO_RECOVER })}::jsonb` }).where(and(
       eq(nativeRunFinalizations.companyId, input.companyId), eq(nativeRunFinalizations.runId, run.id)));
-    if (ownsBlock) {
-      await tx.update(issues).set({ status: "todo", unblockDescriptor: null, blockedTransitionAt: null, blockedOwnerNotifiedAt: null, updatedAt: now })
-        .where(eq(issues.id, issue.id));
-    }
+    // Only a block that is still the hold's own is lifted: never one a person described or set since.
+    await liftSupersededReviewBlock(tx, hold, issue, run, now);
     // A waiting replacement review goes through, as after a released lock.
     await promoteDeferredWorkIntents(tx, { companyId: input.companyId, trigger: "lock_released", issueId: issue.id });
     await notifyDeliveryWork(tx, DELIVERY_QUEUES.issueMonitors);
@@ -461,6 +512,7 @@ export async function settleSupersededReviewRetiredHold(db: Db, input: Source): 
       details: { recoveryActionId: hold.id, reason: SUPERSEDED_REVIEW_NOTHING_TO_RECOVER } });
   });
   if (!settled) return false;
+  if (settled === "deferred") return true;
   try { publishActivity(settled.publication); } catch { logger.warn({ runId: input.runId }, "Recovery activity delivery deferred"); }
   logger.info({ runId: input.runId, recoveryActionId: input.actionId }, "Superseded review's workspace hold settled: nothing to recover");
   return true;
