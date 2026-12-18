@@ -134,23 +134,14 @@ describeEmbeddedPostgres("deleting interaction card content stored from a connec
       },
       { companyId: seed.company.id, agentId: seed.agent.id, issueId: issue!.id, status: "succeeded", finishedAt: new Date(Date.now() - 30_000) },
     ]).returning();
-    await db.insert(toolInvocations).values([{
+    await db.insert(toolInvocations).values({
       companyId: seed.company.id,
       connectionId: seed.connection.id,
       runId: interactionOnlyRun!.id,
       toolName: "read_doc",
       status: "succeeded",
       createdAt: new Date(Date.now() - 20_000),
-    }, {
-      // Fork: a deletion clears only the runs that used the connection, so this same-session run
-      // makes a call of its own to stay in scope. A later run without one is kept (the last case).
-      companyId: seed.company.id,
-      connectionId: seed.connection.id,
-      runId: continuationRun!.id,
-      toolName: "read_doc",
-      status: "succeeded",
-      createdAt: new Date(Date.now() - 25_000),
-    }]);
+    });
 
     const mediaUri = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
     const [decisionView, interactionOnlyDecisionView, askQuestions, itemVerdicts, untaintedDecisionView] = await db.insert(issueThreadInteractions).values([
@@ -866,49 +857,69 @@ describeEmbeddedPostgres("deleting interaction card content stored from a connec
     });
   });
 
-  it("keeps a later same-session run with no tool calls of its own: its log, text and cards stay (fork: a deletion clears only the runs that used the connection)", async () => {
+  it("waits for a still-running same-session continuation run with no tool calls of its own and scrubs its late cards once it settles", async () => {
     const runLogs = memoryRunLogs();
     const service = createConnectionContentDeletion(db, { runLogStore: () => runLogs.store });
     const seed = await seedFixture(runLogs);
-    await db.update(heartbeatRuns).set({ sessionIdAfter: "kept-continuation-session" }).where(eq(heartbeatRuns.id, seed.settledRun.id));
-    const [issue] = await db.insert(issues).values({ companyId: seed.company.id, title: "Kept continuation" }).returning();
-    const laterLogRef = `${seed.company.id}/kept-continuation.ndjson`;
-    runLogs.logs.set(laterLogRef, SECRET);
-    const [laterRun] = await db.insert(heartbeatRuns).values({
+    await db.update(heartbeatRuns).set({ sessionIdAfter: "live-continuation-session" }).where(eq(heartbeatRuns.id, seed.settledRun.id));
+    const [issue] = await db.insert(issues).values({ companyId: seed.company.id, title: "Live continuation scrub" }).returning();
+    const [runningContinuation] = await db.insert(heartbeatRuns).values({
       companyId: seed.company.id,
       agentId: seed.agent.id,
       issueId: issue!.id,
-      status: "succeeded",
-      finishedAt: new Date(Date.now() - 10_000),
-      sessionIdBefore: "kept-continuation-session",
-      sessionIdAfter: "kept-continuation-session",
-      logStore: "local_file",
-      logRef: laterLogRef,
-      stdoutExcerpt: SECRET,
-      resultJson: { summary: SECRET },
-    }).returning();
-    const [laterCard] = await db.insert(issueThreadInteractions).values({
-      companyId: seed.company.id,
-      issueId: issue!.id,
-      kind: "request_decision_view",
-      status: "pending",
-      sourceRunId: laterRun!.id,
-      title: `Later ${SECRET}`,
-      payload: { version: 1, prompt: `Later prompt ${SECRET}`, html: `<p>${SECRET}</p>`, requireDraft: true } as never,
+      status: "running",
+      sessionIdBefore: "live-continuation-session",
+      sessionIdAfter: "live-continuation-session",
     }).returning();
 
     const { deletion } = await requestConnectionContentDeletion(db, seed.connection, { actorType: "system", actorId: null }, "access_revoked");
     await service.process(deletion.id, new AbortController().signal);
 
-    const [job] = await db.select().from(toolConnectionContentDeletions).where(eq(toolConnectionContentDeletions.id, deletion.id));
-    expect(job!.status).toBe("completed");
-    const [keptRun] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, laterRun!.id));
-    expect(keptRun!.logRef).toBe(laterLogRef);
-    expect(keptRun!.stdoutExcerpt).toBe(SECRET);
-    expect(JSON.stringify(keptRun!.resultJson)).toContain(SECRET);
-    expect(runLogs.logs.get(laterLogRef)).toBe(SECRET);
-    const [keptCard] = await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.id, laterCard!.id));
-    expect(keptCard!.title).toBe(`Later ${SECRET}`);
-    expect(JSON.stringify(keptCard!.payload)).toContain(SECRET);
+    const [waitingJob] = await db.select().from(toolConnectionContentDeletions).where(eq(toolConnectionContentDeletions.id, deletion.id));
+    expect(waitingJob!.status).toBe("pending");
+    const [afterSessionForget] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runningContinuation!.id));
+    expect(afterSessionForget!.sessionIdBefore).toBeNull();
+    expect(afterSessionForget!.sessionIdAfter).toBeNull();
+    expect((await service.storedContent(seed.connection)).stored).toMatchObject({ runs: 1, runsInProgress: 1 });
+
+    const [chainedContinuation] = await db.insert(heartbeatRuns).values({
+      companyId: seed.company.id,
+      agentId: seed.agent.id,
+      issueId: issue!.id,
+      status: "running",
+      sessionIdBefore: "live-continuation-session-2",
+    }).returning();
+    await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date(), sessionIdAfter: "live-continuation-session-2" }).where(eq(heartbeatRuns.id, runningContinuation!.id));
+    await db.update(toolConnectionContentDeletions).set({ notBefore: new Date(Date.now() - 1_000) }).where(eq(toolConnectionContentDeletions.id, deletion.id));
+
+    const restarted = createConnectionContentDeletion(db, { runLogStore: () => runLogs.store });
+    await restarted.process(deletion.id, new AbortController().signal);
+    await restarted.process(deletion.id, new AbortController().signal);
+
+    const [stillWaitingForChained] = await db.select().from(toolConnectionContentDeletions).where(eq(toolConnectionContentDeletions.id, deletion.id));
+    expect(stillWaitingForChained!.status).toBe("pending");
+
+    const [lateCard] = await db.insert(issueThreadInteractions).values({
+      companyId: seed.company.id,
+      issueId: issue!.id,
+      kind: "request_decision_view",
+      status: "pending",
+      sourceRunId: chainedContinuation!.id,
+      title: `Late ${SECRET}`,
+      payload: { version: 1, prompt: `Late prompt ${SECRET}`, html: `<p>${SECRET}</p>`, requireDraft: true } as never,
+    }).returning();
+
+    await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, chainedContinuation!.id));
+    await db.update(toolConnectionContentDeletions).set({ notBefore: new Date(Date.now() - 1_000) }).where(eq(toolConnectionContentDeletions.id, deletion.id));
+
+    await restarted.process(deletion.id, new AbortController().signal);
+    await restarted.process(deletion.id, new AbortController().signal);
+
+    const [completedJob] = await db.select().from(toolConnectionContentDeletions).where(eq(toolConnectionContentDeletions.id, deletion.id));
+    expect(completedJob!.status).toBe("completed");
+
+    const [scrubbedLateCard] = await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.id, lateCard!.id));
+    expect(scrubbedLateCard!.title).toBeNull();
+    expect(JSON.stringify(scrubbedLateCard!.payload)).not.toContain(SECRET);
   });
 });
