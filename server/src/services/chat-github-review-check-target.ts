@@ -48,13 +48,17 @@ export function githubReviewCheckTarget(
 
 // A terminal check write this action sent without seeing the reply: the run it
 // PATCHed, or the newest listed run (null for none) when it POSTed a new one.
-type UnconfirmedCheckWrite = { method: "POST" | "PATCH"; check: string | null };
+// It also keeps a digest of what it sent and, once recorded, the release
+// ledger attempt that bracketed the send.
+type UnconfirmedCheckWrite = { method: "POST" | "PATCH"; check: string | null; sent?: string; attempt?: string };
 
 function unconfirmedCheckWrite(value: unknown): UnconfirmedCheckWrite | undefined {
   const write = value as Partial<UnconfirmedCheckWrite> | null | undefined;
   return (write?.method === "POST" || write?.method === "PATCH") &&
     (write.check === null || typeof write.check === "string")
-    ? { method: write.method, check: write.check }
+    ? { method: write.method, check: write.check,
+      ...(typeof write.sent === "string" ? { sent: write.sent } : {}),
+      ...(typeof write.attempt === "string" ? { attempt: write.attempt } : {}) }
     : undefined;
 }
 
@@ -82,12 +86,19 @@ export function githubReviewCheckAttempt(
     (pending?.method === "POST" && pending.check !== listedId);
   const check = listed?.status === "completed" && (desired.status !== "completed" || !own)
     ? undefined : listed;
-  const write: UnconfirmedCheckWrite = { method: check ? "PATCH" : "POST", check: listedId };
+  const sent = createHash("sha256").update(JSON.stringify([desired.status, desired.conclusion ?? null,
+    desired.external_id, desired.details_url ?? null, desired.output.title, desired.output.summary])).digest("hex");
+  const write: UnconfirmedCheckWrite = { method: check ? "PATCH" : "POST", check: listedId, sent };
   // Queued and running share a status, but not their output.
   const receipt = check?.html_url && check.external_id === desired.external_id && check.status === desired.status &&
     (check.conclusion ?? null) === (desired.conclusion ?? null) &&
     (!desired.details_url || check.details_url === desired.details_url) &&
     check.output?.title === desired.output.title && check.output.summary === desired.output.summary
     ? { id: check.id, html_url: check.html_url } : undefined;
-  return { check, write, receipt };
+  // The recorded write's own run reads back as exactly what that write sent:
+  // it landed though its reply was lost. Its ledger attempt now has an outcome.
+  const landed = receipt && pending?.attempt && pending.sent === sent &&
+    (pending.method === "PATCH" ? pending.check === listedId : pending.check !== listedId)
+    ? { attempt: pending.attempt, conclusion: check!.conclusion ?? null } : undefined;
+  return { check, write, receipt, landed };
 }

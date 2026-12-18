@@ -1,11 +1,14 @@
-import { randomUUID } from "node:crypto";
-import { and, eq } from "drizzle-orm";
+import { createHash, randomUUID } from "node:crypto";
+import { and, asc, eq } from "drizzle-orm";
 import { expect, it } from "vitest";
 import {
-  chatActions, chatEndpointLeases, chatEndpointResources, chatGitHubReviews, chatMessageLinks, heartbeatRuns,
+  chatActions, chatEndpointLeases, chatEndpointResources, chatEndpoints, chatGitHubReleaseEdges, chatGitHubReleases,
+  chatGitHubReviews, chatMessageLinks, heartbeatRuns,
 } from "@paperclipai/db";
 import { githubReviewCheckService } from "../../services/chat-github-checks.js";
 import { githubChatReviewService } from "../../services/chat-github-reviews.js";
+import { githubReleaseService } from "../../services/chat-channels/github/release-service.js";
+import { stageGitHubReleaseWork } from "../../services/chat-channels/github/release-ledger.js";
 import { createChatChannelHarness } from "./harness.js";
 import { createGitHubHarness } from "./github-harness.js";
 import { createGitHubReviewHarness } from "./github-review-harness.js";
@@ -151,6 +154,194 @@ describeEmbeddedPostgres("GitHub review checks on an unchanged pull request head
     return { first, action, review, webhook, admitted, start, claim, submit, fail, manual, endAutomatic, pass, outagePass, loseReply, schedule,
       pull, writes, calls };
   }
+
+  /**
+   * Pull request 418 in a repository whose review release step is on, with
+   * GitHub held in memory. A check run keeps what was sent to it, as GitHub does.
+   */
+  async function releaseFixture() {
+    const db = h.db;
+    const sha = (seed: string) => createHash("sha1").update(seed).digest("hex");
+    const f = await rev.toolReplyFixture("github:paperclipai/paperclip:418");
+    await db.update(chatEndpoints).set({ status: "active" }).where(eq(chatEndpoints.id, f.endpoint.id));
+    const [endpoint] = await db.select().from(chatEndpoints).where(eq(chatEndpoints.id, f.endpoint.id));
+    const appId = Number(endpoint.botExternalId);
+    const botUserId = 7_000_001;
+    const repo = "https://api.github.com/repos/paperclipai/paperclip";
+    const head = sha("head-1");
+    const policy = { file: ".github/review-release-policy.json", tip: sha("tip-1"), blob: sha("policy-a") };
+    const projection = {
+      format: "review-release-policy/1",
+      source: { path: ".mergify.yml", blobSha: policy.blob },
+      releasers: [{ name: "paperclip", appId, botUserId }],
+      bases: { master: { hold: { labels: ["hold"] },
+        excludedPaths: [{ name: "reviewed-elsewhere", files: ["docs/**"], portable: true }], release: { path: "native-review", label: "native-review",
+        required: ["Paperclip Review"], releaser: { appId, botUserId }, portable: true } } },
+    };
+    const pull = { state: "open", draft: true, labels: ["Native-Review"] };
+    const pullJson = () => ({ number: 418, state: pull.state, draft: pull.draft, node_id: "PR_418", changed_files: 1,
+      head: { sha: head, repo: { full_name: "paperclipai/paperclip" } },
+      base: { ref: "master", sha: sha("base"), repo: { id: 97531, private: false, visibility: "public" } },
+      labels: pull.labels.map(name => ({ name })), user: { id: 42, login: "octocat", type: "User" }, title: "Change", body: "" });
+    type Run = { id: number; name: string; head_sha: string; status: string; [field: string]: unknown };
+    const runs: Run[] = [];
+    const writes: string[] = [];
+    let fault: { method: string; reply: "lost" | "502" } | null = null;
+    let clock = Date.parse("2026-01-01T00:00:00Z");
+    f.setSupplementalProviderFetch(async (input, init) => {
+      const url = String(input);
+      const method = init?.method ?? "GET";
+      const body = init?.body ? JSON.parse(String(init.body)) : undefined;
+      if (url === `https://api.github.com/users/${encodeURIComponent(endpoint.botUsername!)}`)
+        return Response.json({ id: botUserId, type: "Bot", login: endpoint.botUsername });
+      if (!url.startsWith(repo)) return undefined;
+      const path = url.slice(repo.length);
+      let match: RegExpExecArray | null;
+      if (path === "") return Response.json({ default_branch: "master" });
+      if (path === "/branches/master") return Response.json({ commit: { sha: policy.tip } });
+      if (path === `/contents/${policy.file}?ref=${policy.tip}`)
+        return Response.json({ encoding: "base64", content: Buffer.from(JSON.stringify(projection)).toString("base64") });
+      if (path === `/contents/.mergify.yml?ref=${policy.tip}`) return Response.json({ sha: policy.blob });
+      if (path === "/commits?sha=master&path=.mergify.yml&per_page=100") return Response.json([{ sha: policy.tip }]);
+      if (/^\/commits\/[0-9a-f]{40}\/check-suites/.test(path)) return Response.json({ total_count: 3 });
+      if ((match = /^\/commits\/([0-9a-f]{40})\/check-runs\?(?:check_name=([^&]+))?/.exec(path))) {
+        const [, ref, name] = match;
+        return Response.json({ check_runs: runs.filter(run => run.head_sha === ref &&
+          (name === undefined || run.name === decodeURIComponent(name))).reverse() });
+      }
+      if ((path === "/check-runs" && method === "POST") || ((match = /^\/check-runs\/([0-9]+)$/.exec(path)) && method === "PATCH")) {
+        if (fault?.reply === "502" && fault.method === method && body.name === "Paperclip Review") {
+          fault = null;
+          return Response.json({ message: "Bad gateway" }, { status: 502 });
+        }
+        clock += 1000;
+        const run: Run = method === "POST"
+          ? { id: 5001 + runs.length, name: body.name, head_sha: body.head_sha, status: body.status, app: { id: appId },
+            html_url: `https://github.com/checks/${5001 + runs.length}` }
+          : runs.find(item => item.id === Number(match![1]))!;
+        Object.assign(run, body, { conclusion: body.conclusion ?? null,
+          completed_at: body.status === "completed" ? new Date(clock).toISOString() : null });
+        if (method === "POST") runs.push(run);
+        if (run.name !== "Paperclip Review") return Response.json(run, { status: method === "POST" ? 201 : 200 });
+        writes.push(`${method} ${run.id} ${run.status}`);
+        // The write landed, but its reply never arrives.
+        if (fault?.reply === "lost" && fault.method === method) {
+          fault = null;
+          throw new TypeError("fetch failed");
+        }
+        return Response.json(run, { status: method === "POST" ? 201 : 200 });
+      }
+      if (path.startsWith("/pulls?state=open")) return Response.json(pull.state === "open" ? [pullJson()] : []);
+      if (path === "/pulls/418") return Response.json(pullJson());
+      if (path.startsWith("/pulls/418/files?"))
+        return Response.json([{ filename: "src/math.ts", status: "modified", patch: "@@ -1 +1 @@\n-old\n+new" }]);
+      if (path.startsWith("/issues/418/events?")) return Response.json([]);
+      if (path === "/issues/418/labels" && method === "POST") {
+        for (const name of body.labels as string[]) if (!pull.labels.includes(name)) pull.labels.push(name);
+        return Response.json(pull.labels.map(name => ({ name })));
+      }
+      if ((match = /^\/issues\/418\/labels\/(.+)$/.exec(path)) && method === "DELETE") {
+        pull.labels = pull.labels.filter(name => name !== decodeURIComponent(match![1]));
+        return Response.json(pull.labels.map(name => ({ name })));
+      }
+      return undefined;
+    });
+    const config = await f.management.configuration(f.endpoint.id, "owner-user");
+    await f.management.saveConfiguration(f.endpoint.id, { expectedRevision: config.revision, configuration: {
+      ...config.configuration,
+      repositories: { "97531": {
+        reviewDrafts: true, ratingThreshold: 3, events: ["opened", "synchronize", "reopened", "mention", "comment"],
+        release: { mode: "release", policyFile: policy.file, paths: [{ base: "master", path: "native-review" }], readyMarks: false },
+      } },
+    } }, "owner-user");
+    const reviews = githubChatReviewService(db, f.providerFetch);
+    const releases = githubReleaseService(db, f.providerFetch);
+    const checks = githubReviewCheckService(db, f.providerFetch);
+    /** Runs every due release work item until none is due. */
+    const drain = async () => {
+      for (let i = 0; i < 60; i++) if (!(await releases.processPending())) return;
+      throw new Error("release work did not settle");
+    };
+    /** A delivery-like wake of the PR's reconcile. */
+    const wake = () => db.transaction(tx => stageGitHubReleaseWork(tx, { companyId: f.companyId, endpointId: f.endpoint.id,
+      repositoryId: "97531", repository: "paperclipai/paperclip", pullNumber: 418 }, `wh:97531:${randomUUID()}`));
+    const pcrEdges = () => db.select().from(chatGitHubReleaseEdges).where(and(
+      eq(chatGitHubReleaseEdges.endpointId, f.endpoint.id), eq(chatGitHubReleaseEdges.source, "pcr")))
+      .orderBy(asc(chatGitHubReleaseEdges.position));
+    /** Each PCR edge's kind and the last part of its source key. */
+    const edges = async () => (await pcrEdges()).map(edge => `${edge.kind} ${edge.sourceKey.split(":").at(-1)}`);
+    /** The owner's audited resolution of the write whose outcome was unknown, as the release service takes it. */
+    const resolveUnknown = async () => {
+      const unknown = (await pcrEdges()).find(edge => edge.kind === "pcr_unknown")!;
+      const attemptKey = unknown.sourceKey.replace(/:outcome$/, "");
+      return { attemptKey, resolved: await releases.resolvePcrWrite({ companyId: f.companyId, endpointId: f.endpoint.id,
+        repositoryId: "97531", pullNumber: 418, attemptKey, landed: true, actorUserId: "owner-user",
+        note: "the check run shows the write" }) };
+    };
+    const live = async () => (await db.select().from(chatGitHubReleases).where(eq(chatGitHubReleases.endpointId, f.endpoint.id)))
+      .map(row => row.state);
+    // Advance only the check worker's durable deadlines, not its clock.
+    const dispatchChecks = async () => {
+      for (const row of await db.select().from(chatActions).where(and(eq(chatActions.endpointId, f.endpoint.id),
+        eq(chatActions.kind, "github_review_check"))))
+        await db.update(chatActions).set({ result: { ...row.result, retryAt: new Date(0).toISOString() } })
+          .where(eq(chatActions.id, row.id));
+      await checks.processPending();
+    };
+    const endRun = () => db.update(heartbeatRuns).set({ status: "failed" }).where(eq(heartbeatRuns.id, f.session.runId));
+    const begin = () => reviews.execute(f.session, "begin_review", { reviewedCommit: head });
+    const submit = () => reviews.execute(f.session, "submit_review", { reviewedCommit: head, score: 5, complete: true,
+      summary: "Reviewed the change", rationale: "The change is small and covered",
+      coverage: { reviewedPaths: ["src/math.ts"], omittedPaths: [], limitations: [] }, findings: [] }, "pass");
+    return { begin, submit, dispatchChecks, endRun, drain, wake, edges, live, runs, writes, resolveUnknown,
+      failNext: (method: "POST" | "PATCH", reply: "lost" | "502") => { fault = { method, reply }; } };
+  }
+
+  it.each([
+    { write: "POST", reply: "lost", writes: ["POST 5001 completed"],
+      edges: ["pcr_intent intent", "pcr_unknown outcome", "pcr_pass resolved"] },
+    { write: "PATCH", reply: "lost", writes: ["POST 5001 in_progress", "PATCH 5001 completed"],
+      edges: ["pcr_intent intent", "pcr_non_pass outcome", "pcr_intent intent", "pcr_unknown outcome", "pcr_pass resolved"] },
+    // Nothing on GitHub shows the first write: it stays unknown, and only the retry's own write is recorded.
+    { write: "POST", reply: "502", writes: ["POST 5001 completed"],
+      edges: ["pcr_intent intent", "pcr_unknown outcome", "pcr_intent intent", "pcr_pass outcome"] },
+  ] as const)("issues the release check after Paperclip Review's $write gets a $reply reply", async scenario => {
+    const f = await releaseFixture();
+    await f.begin();
+    // PATCH: the review's own check run is in progress when its assessment arrives.
+    if (scenario.write === "PATCH") await f.dispatchChecks();
+    f.failNext(scenario.write, scenario.reply);
+    await expect(f.submit()).resolves.toMatchObject({ status: "processed" });
+    await f.drain();
+    await f.wake();
+    await f.drain();
+    expect({
+      writes: f.writes,
+      edges: await f.edges(),
+      released: f.runs.filter(run => run.name === "review/released").map(run => run.conclusion),
+      live: await f.live(),
+    }).toEqual({ writes: scenario.writes, edges: scenario.edges, released: ["success"], live: ["standing"] });
+    // A write read back has its one resolution; one with no proof is still the owner's to resolve.
+    const { attemptKey, resolved } = await f.resolveUnknown();
+    expect(resolved).toBe(scenario.reply === "lost" ? null : attemptKey);
+  });
+
+  it("records the outcome of the check worker's completed write once its lost reply is read back", async () => {
+    const f = await releaseFixture();
+    await f.begin();
+    await f.dispatchChecks();
+    await f.endRun();
+    f.failNext("PATCH", "lost");
+    await f.dispatchChecks();
+    await f.dispatchChecks();
+    await f.drain();
+    expect({ writes: f.writes, edges: await f.edges(), live: await f.live() }).toEqual({
+      writes: ["POST 5001 in_progress", "PATCH 5001 completed"],
+      edges: ["pcr_intent intent", "pcr_non_pass outcome", "pcr_intent intent", "pcr_unknown outcome", "pcr_non_pass resolved"],
+      live: [],
+    });
+    expect((await f.resolveUnknown()).resolved).toBeNull();
+  });
 
   it.each(["before", "after"])("runs a signed reopen's check %s its review insert", async order => {
     const f = await fixture();

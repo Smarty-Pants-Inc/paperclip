@@ -181,6 +181,22 @@ export function githubReleasePcrEdges(db: Db, scope: ReleaseScope, headSha: stri
         detail: { conclusion } }));
       open = false;
     },
+    /**
+     * An earlier attempt's write whose reply was lost, read back on GitHub as
+     * exactly what it sent: record its outcome without sending it again. It
+     * takes the attempt's one resolution key, the one the owner's resolution
+     * uses, so it is recorded once, and only while the attempt is unresolved.
+     */
+    async readBack(commit: <R>(write: (tx: Transaction) => Promise<R>) => Promise<R>, attempt: string,
+      conclusion: string | null) {
+      await commit(async tx => {
+        const writes = await unresolvedGitHubReleasePcrWrites(tx, { ...scope, headSha });
+        if (!writes.some(write => write.attemptKey === attempt)) return;
+        await appendGitHubReleaseEdge(tx, scope, { headSha, source: "pcr",
+          kind: conclusion === "success" ? "pcr_pass" : "pcr_non_pass", sourceKey: `${attempt}:resolved`,
+          detail: { conclusion, readBack: true } });
+      });
+    },
     /** A failed write: settled when the failure proves it did not land, otherwise unknown. */
     async unknown(commit: <R>(write: (tx: Transaction) => Promise<R>) => Promise<R>, error?: unknown) {
       if (!open) return;

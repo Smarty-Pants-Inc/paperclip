@@ -1819,9 +1819,10 @@ export function githubChatReviewService(
             const guard = await githubReleaseHeadGuard(db, { companyId: action.companyId, endpointId: action.endpointId,
               repositoryId: source.repositoryId, pullNumber: source.number, headSha: review.headSha });
             if (!guard.allowed) throw conflict("github_review_head_owned");
+            const releaseAttempt = `publication:${action.id}:${Number(fresh.result?.attempts ?? 0)}`;
             releaseEdges = githubReleasePcrEdges(db, { companyId: action.companyId, endpointId: action.endpointId,
               repositoryId: source.repositoryId, repository: source.repository, pullNumber: source.number },
-              review.headSha, `publication:${action.id}:${Number(fresh.result?.attempts ?? 0)}`);
+              review.headSha, releaseAttempt);
             await currentHead(review.headSha);
             const assessment = validateGitHubReviewAssessment(
               review.assessment,
@@ -2057,28 +2058,29 @@ export function githubChatReviewService(
                 summary: renderSummary(allowBoardMetadata, !allowBoardMetadata),
               },
             };
-            const { check, write, receipt: recovered } = githubReviewCheckAttempt(
+            const { check, write, receipt: recovered, landed } = githubReviewCheckAttempt(
               listed, review, fresh.result?.unconfirmedWrite, body,
             );
+            // An earlier attempt's write is read back, not sent again.
+            if (landed) await releaseEdges!.readBack(lease.commit, landed.attempt, landed.conclusion);
             let postedCheck = recovered;
             if (!postedCheck) {
               const existingCheckId = check?.id ??
                 (review.checkId && /^[1-9][0-9]*$/.test(review.checkId) ? Number(review.checkId) : null);
-              if (!review.checkId) {
-                // Pin an adopted run before PATCH. For a POST we only know
-                // which run was newest before sending; keep that on the action.
-                await lease.commit(async tx => {
-                  if (check) {
-                    await tx.update(chatGitHubReviews)
-                      .set({ checkId: String(check.id), updatedAt: new Date() })
-                      .where(and(eq(chatGitHubReviews.id, review.id), isNull(chatGitHubReviews.checkId)));
-                  } else {
-                    await tx.update(chatActions).set({
-                      result: sql`coalesce(${chatActions.result}, '{}'::jsonb) || ${JSON.stringify({ unconfirmedWrite: write })}::jsonb`,
-                    }).where(eq(chatActions.id, action.id));
-                  }
-                });
-              }
+              const sending = existingCheckId ? { ...write, method: "PATCH", check: String(existingCheckId) } : write;
+              // Pin an adopted run before PATCH. Keep on the action what is
+              // sent, the newest run before a POST, and its ledger attempt.
+              await lease.commit(async tx => {
+                if (check && !review.checkId) {
+                  await tx.update(chatGitHubReviews)
+                    .set({ checkId: String(check.id), updatedAt: new Date() })
+                    .where(and(eq(chatGitHubReviews.id, review.id), isNull(chatGitHubReviews.checkId)));
+                }
+                await tx.update(chatActions).set({
+                  result: sql`coalesce(${chatActions.result}, '{}'::jsonb) || ${JSON.stringify({
+                    unconfirmedWrite: { ...sending, attempt: releaseAttempt } })}::jsonb`,
+                }).where(eq(chatActions.id, action.id));
+              });
               await releaseEdges!.intent(lease.commit);
               postedCheck = await api.request<{ id: number; html_url: string }>(
                 existingCheckId ? `/check-runs/${existingCheckId}` : "/check-runs",
