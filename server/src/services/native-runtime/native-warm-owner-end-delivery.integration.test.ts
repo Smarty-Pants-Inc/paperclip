@@ -355,6 +355,22 @@ suite("a run whose wait on a warm owner ends at the bound", () => {
     return c;
   }
 
+  it("cleanup reoffers the saved comment when the board has already reopened the task", async () => {
+    const f = await waiterWithMessages("refusal");
+    await recoverPerRun(f.heartbeat);
+    await settleContinuation(f.heartbeat);
+    await slot();
+    await db.update(issues).set({ status: "in_progress" }).where(taskRow(f.issueId));
+    await confirmStop(f.runId);
+    const [source] = await db.select().from(heartbeatRuns).where(runRow(f.runId));
+    await f.heartbeat.resumeRemoteStopComments(source);
+    const queued = await nextRuns(f.issueId, f.runId);
+    expect(queued).toHaveLength(1);
+    expect(queued[0]!.contextSnapshot).toMatchObject({ previousRunId: f.runId, wakeCommentId: f.b.id });
+    expect(shouldResetTaskSessionForWake(queued[0]!.contextSnapshot)).toBe(false);
+    expect((await waitingInput(f.issueId)).flatMap(w => queuedCommentIdsFromWakePayload(w.payload))).toEqual([f.a.id]);
+  }, 30_000);
+
   it.each([
     { when: "before", reset: false }, { when: "before", reset: true },
     { when: "after", reset: false }, { when: "after", reset: true },
@@ -369,7 +385,11 @@ suite("a run whose wait on a warm owner ends at the bound", () => {
     if (when === "before") {
       expect(await nextRuns(f.issueId, f.runId)).toHaveLength(0);
       expect((await dumpState(f)).issue).toEqual({ status: "blocked", executionRunId: null });
-      expect((await waitingInput(f.issueId)).flatMap(w => queuedCommentIdsFromWakePayload(w.payload)).sort()).toEqual([f.a.id, c.id].sort());
+      const saved = await waitingInput(f.issueId);
+      expect(saved.flatMap(w => queuedCommentIdsFromWakePayload(w.payload)).sort()).toEqual([f.a.id, c.id].sort());
+      await f.heartbeat.resumeDeferredExecutionReceipts({ companyId });
+      expect(await nextRuns(f.issueId, f.runId)).toHaveLength(0);
+      expect((await waitingInput(f.issueId)).map(w => w.id).sort()).toEqual(saved.map(w => w.id).sort());
       await db.update(issues).set({ status: "in_progress" }).where(taskRow(f.issueId));
       await promoteDeferredWorkIntentsAfterCommit(db, { companyId, issueId: f.issueId, trigger: "lock_released" });
       await f.heartbeat.resumeDeferredExecutionReceipts({ companyId });

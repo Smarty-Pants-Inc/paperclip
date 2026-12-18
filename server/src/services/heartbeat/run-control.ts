@@ -11,6 +11,7 @@ import { notifyChatInboundWakeNotices } from "../chat-inbound-wake-notice-notifi
 import { resumeDeferredChatWake } from "../durable-chat-wakeup.js";
 import { notifyEnvironmentCleanup } from "../environment-cleanup-notifications.js";
 import { readNativeStopExecutionEvidence } from "./native-stop-evidence-read.js";
+import { NATIVE_WARM_OWNER_HANDOVER_TIMEOUT } from "../native-runtime/native-recovery-wait-codes.js";
 import { LEASE_RELEASE_DEFERRAL_KEY, nativeRunNeverLaunchedRunner, readLeaseReleaseDeferral,
   settleUnchangedNativeWorkspace, wakeStoppingAgentLifecycle, nextLeaseReleaseTriggers, nextLeaseReleaseBootIds, nextLeaseReleaseRetryAt,
   type LeaseReleaseDeferral } from "../environment-lease-release-deferral.js";
@@ -1216,9 +1217,12 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
     if (!issueId) return;
     const currentRun = run.runtimeMode === "native" ? await readNativeStopExecutionEvidence(db, run.companyId, run.id) : null;
     const [coordinator] = currentRun ? await db.select({ phase: nativeRunFinalizations.phase,
+      refused: sql<boolean>`${nativeRunFinalizations.failureDetail} ? 'refusedBy'`,
       resultId: nativeRunFinalizations.resultId, leaseOwner: nativeRunFinalizations.leaseOwner }).from(nativeRunFinalizations).where(and(
       eq(nativeRunFinalizations.companyId, run.companyId), eq(nativeRunFinalizations.runId, run.id),
     )) : [];
+    // The recovery hold can replace the coordinator's failure code; the run keeps the timeout.
+    const refusedWaiter = run.errorCode === NATIVE_WARM_OWNER_HANDOVER_TIMEOUT && coordinator?.refused;
     // A Pi startup Stop can retain its idle session without terminating a
     // process. Once its executor has unwound, the durable admission fence and
     // absence of turn events prove that no input was dispatched. Re-enter
@@ -1297,6 +1301,8 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       if (wake.requestedByActorType !== "user") continue;
       if (readTaskRetryIntent(wake.payload)) { await resumeTaskRetry(wake.companyId, wake.id); continue; }
       let payload = parseObject(wake.payload);
+      // The timed-out opening joins the next permitted turn; it cannot start one itself.
+      if (refusedWaiter && payload.preDispatchInputOnly === true) continue;
       if (payload.queuedCommentInterrupt) {
         await resumeQueuedCommentInterrupt(wake.companyId, wake.id);
         continue;
@@ -1361,7 +1367,10 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         reason, payload, contextSnapshot: context,
         requestedByActorType: "user", requestedByActorId,
         queuedCommentRequestId: wake.id,
-        idempotencyKey: `remote-stop-comment:${run.id}:${wake.id}` }, wake.id);
+        idempotencyKey: `remote-stop-comment:${run.id}:${wake.id}` }, wake.id, undefined,
+        // A stop receipt clears the resource hold, not a board block. Use the same
+        // locked admission check as the resolved-hold worker, even after a cleanup retry.
+        refusedWaiter ? { waiterRunId: run.id } : undefined);
       break;
     }
   }

@@ -5096,8 +5096,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             return deferred;
           };
           // A settled recovery hold is not permission to override a separate board decision.
-          if (admission?.waiterRunId && (!(NATIVE_SESSION_RESUMPTION_ISSUE_STATUSES as readonly string[]).includes(issue.status)
-            || issue.assigneeAgentId !== agentId || issue.executionRunId || issue.checkoutRunId)) return { kind: "deferred" as const };
+          const waiterBlocked = !(NATIVE_SESSION_RESUMPTION_ISSUE_STATUSES as readonly string[]).includes(issue.status)
+            || issue.assigneeAgentId !== agentId || !!issue.executionRunId || !!issue.checkoutRunId;
+          if (admission?.waiterRunId && waiterBlocked) return { kind: "deferred" as const };
           const explicitContinuationRunId = randomUUID();
           const recovery = await prepareRecovery({
             agentId, actorType: taskRetryActorId ? "user" : opts.requestedByActorType, actorId: taskRetryActorId ?? opts.requestedByActorId,
@@ -5117,6 +5118,17 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           const continuationHold = () => executionBlocker ?? {
             recoveryActionId: null, cause: "native_continuation_requires_reconciliation" as const, nextAction: continuationWait.message,
           };
+          // A first comment arriving directly has no replay wrapper. Save it under
+          // the same locked check if this waiter's hold is still blocking admission.
+          if (waiterBlocked && wakeCommentId && opts.requestedByActorType === "user" && executionBlocker?.runId) {
+            const [waiter] = await tx.select({ id: nativeRunFinalizations.runId }).from(nativeRunFinalizations).where(and(
+              eq(nativeRunFinalizations.companyId, issue.companyId), eq(nativeRunFinalizations.issueId, issue.id),
+              eq(nativeRunFinalizations.runId, executionBlocker.runId),
+              sql`${nativeRunFinalizations.failureDetail}->>'originalFailureCode' = ${NATIVE_WARM_OWNER_HANDOVER_TIMEOUT}`,
+              sql`${nativeRunFinalizations.failureDetail} ? 'refusedBy'`,
+            )).limit(1);
+            if (waiter) return executionWaitRequestId ? { kind: "deferred" as const } : deferBlockedExecution(continuationHold());
+          }
           // Only system continuation wakes (sweeps, monitors, timers) reach
           // the fresh-continuation fallback. A person's Retry, message or
           // queued send keeps its own exact admission; the disposition worker
@@ -6278,7 +6290,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           if (explicitContinuation) {
             // A follow-up stopped before any provider work left the session as its
             // predecessor did: no reset is added for it. A reset the wake asked for stays.
-            const keptWaiter = admission?.waiterRunId === explicitContinuation.previousRunId
+            // A new comment may be the first input after unblock, without a queued
+            // wrapper. Check the predecessor explicit admission actually authorized.
+            const keptWaiter = !!explicitContinuation.commentId && !opts.queuedCommentInterruptId
+              && !opts.taskRetryRequestId && !opts.failedRunId && enrichedContextSnapshot.forceFreshSession !== true
               && await (await import("../explicit-native-continuation.js")).canKeepRefusedWaiterSession(tx, {
                 companyId: issue.companyId, issueId: issue.id, agentId, runId: explicitContinuation.previousRunId,
               });
