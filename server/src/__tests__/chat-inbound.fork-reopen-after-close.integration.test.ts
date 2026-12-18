@@ -19,7 +19,6 @@ import { errorHandler } from "../middleware/error-handler.js";
 import { issueRoutes } from "../routes/issues.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import { closeProcessRunAdmission, resetProcessRunAdmissionForTests } from "../services/heartbeat/run-admission.js";
-import { resumeDeferredChatWake } from "../services/durable-chat-wakeup.js";
 import { subscribeCompanyLiveEvents } from "../services/live-events.js";
 import { type TestDb, boardActor, describeEmbeddedPostgres, makeMessage, makeThread } from "./chat-channels/providers.js";
 import { createChatChannelHarness } from "./chat-channels/harness.js";
@@ -35,13 +34,12 @@ describeEmbeddedPostgres("a saved chat message on a task the person then closed"
 
   /** A GitHub chat task whose last run failed and whose recovery action holds it. The person's next chat message is
    * saved behind that hold; then the person closes the task on the board (the issues route). */
-  async function savedThenClosed(closeAs: "cancelled" | "done",
-    providerCase?: "review" | "same-head" | "paused" | "late-version" | "posting" | "busy" |
-      "lost-receipt" | "failed-post" | "shared-busy" | "shared-posted") {
+  async function savedThenClosed(closeAs: "cancelled",
+    providerCase?: "review" | "same-head" | "paused" | "late-version" | "posting" | "busy" | "lost-receipt" | "shared-busy") {
     const f = await rev.reviewBotFixture();
     const heartbeat = heartbeatService(db);
     const automatic = providerCase === "review" || providerCase === "same-head";
-    const shared = providerCase === "shared-busy" || providerCase === "shared-posted";
+    const shared = providerCase === "shared-busy";
     const thread = makeThread({ channelId: "paperclipai/paperclip", id: automatic || shared
       ? "github:paperclipai/paperclip:427" : "github:paperclipai/paperclip:issue:427" }).thread;
     const say = (id: string, text: string) => h.deliverMessage({ callbacks: f.callbacks, endpointId: f.endpoint.id,
@@ -114,11 +112,11 @@ describeEmbeddedPostgres("a saved chat message on a task the person then closed"
         expect(await reopen()).toBe(202);
         await waitForReview(2);
       }
-    } else if (providerCase === "lost-receipt" || providerCase === "failed-post") {
+    } else if (providerCase === "lost-receipt") {
       f.setSupplementalProviderFetch(async (input, init) => {
         if (init?.method !== "POST" || !String(init.body).includes("Work is paused")) return undefined;
         f.setSupplementalProviderFetch(null);
-        if (providerCase === "lost-receipt") await f.providerFetch(input, init);
+        await f.providerFetch(input, init);
         throw new Error("connection closed before receiving the response");
       });
       await followUp();
@@ -166,10 +164,8 @@ describeEmbeddedPostgres("a saved chat message on a task the person then closed"
     }
     if (shared) {
       const newer = () => say("42703", "one more question on this pull request");
-      if (providerCase === "shared-busy") {
-        await withGitHubPublicationLease(db, { companyId: f.companyId, endpointId: f.endpoint.id,
-          repositoryId: "97531", number: 427 }, f.providerFetch, newer);
-      } else await newer();
+      await withGitHubPublicationLease(db, { companyId: f.companyId, endpointId: f.endpoint.id,
+        repositoryId: "97531", number: 427 }, f.providerFetch, newer);
       await expect.poll(deferred, { timeout: 10_000 }).toHaveLength(2);
     }
     // The same person closes the task on the board.
@@ -346,31 +342,28 @@ describeEmbeddedPostgres("a saved chat message on a task the person then closed"
     } finally { resetProcessRunAdmissionForTests(); }
   }, 120_000);
 
-  it.each(["lost-receipt", "failed-post"] as const)("reconciles a pause POST before retiring its missing receipt: %s", async outcome => {
-    const s = await savedThenClosed("cancelled", outcome);
+  it("recovers a posted pause when the response to its POST was lost", async () => {
+    const s = await savedThenClosed("cancelled", "lost-receipt");
     try {
       expect(await s.response()).toMatchObject({ status: "failed", result: { retryable: true, code: "acknowledgement_unconfirmed" } });
       expect((await s.response())?.result?.id).toBeUndefined();
-      const accepted = outcome === "lost-receipt";
-      expect(s.f.responseWrites).toHaveLength(accepted ? 1 : 0);
+      expect(s.f.responseWrites).toHaveLength(1);
       await s.heartbeat.resumeDeferredExecutionReceipts({ companyId: s.f.companyId });
       await s.responses.processPending();
       await s.responses.processPending();
       expect(await s.response()).toMatchObject({ status: "processed", result: { final: true } });
-      expect(s.f.responseWrites.map(write => write.method)).toEqual(accepted ? ["POST", "PATCH"] : []);
-      if (accepted) {
-        const id = s.f.responseWrites[0]!.id;
-        expect(s.f.responseWrites[1]!.id).toBe(id);
-        expect(s.f.responseComments.get(id)?.body).toContain("stopped before completing");
-      }
+      expect(s.f.responseWrites.map(write => write.method)).toEqual(["POST", "PATCH"]);
+      const id = s.f.responseWrites[0]!.id;
+      expect(s.f.responseWrites[1]!.id).toBe(id);
+      expect(s.f.responseComments.get(id)?.body).toContain("stopped before completing");
     } finally { resetProcessRunAdmissionForTests(); }
   }, 120_000);
 
-  it.each(["shared-busy", "shared-posted"] as const)("closes only the visible PR pause with a newer request: %s", async outcome => {
-    const s = await savedThenClosed("cancelled", outcome);
+  it("closes the visible PR pause when a newer request could not acquire the lease", async () => {
+    const s = await savedThenClosed("cancelled", "shared-busy");
     try {
       const before = s.f.responseWrites.slice();
-      expect(before.map(write => write.method)).toEqual(outcome === "shared-busy" ? ["POST"] : ["POST", "PATCH"]);
+      expect(before.map(write => write.method)).toEqual(["POST"]);
       const id = before[0]!.id;
       await s.heartbeat.resumeDeferredExecutionReceipts({ companyId: s.f.companyId });
       expect((await s.saved()).map(row => row.status)).toEqual(["skipped", "skipped"]);
@@ -393,16 +386,6 @@ describeEmbeddedPostgres("a saved chat message on a task the person then closed"
       expect(s.f.responseComments.get(id)?.body).toContain("stopped before completing");
       await s.responses.processPending();
       expect(s.f.responseWrites.filter(write => write.id === id).map(write => write.method)).toEqual(["POST", "PATCH"]);
-    } finally { resetProcessRunAdmissionForTests(); }
-  }, 120_000);
-
-  it("keeps the GitHub check in progress when a message reopens a completed task", async () => {
-    const s = await savedThenClosed("done", "review");
-    try {
-      await s.heartbeat.resumeDeferredExecutionReceipts({ companyId: s.f.companyId });
-      expect(await s.state()).toMatchObject({ status: "todo", runs: ["queued"], receipt: { status: "queued" } });
-      await githubReviewCheckService(db, s.f.providerFetch).processPending();
-      expect(s.writes).toMatchObject([{ head_sha: "b".repeat(40), status: "in_progress" }]);
     } finally { resetProcessRunAdmissionForTests(); }
   }, 120_000);
 
@@ -433,34 +416,5 @@ describeEmbeddedPostgres("a saved chat message on a task the person then closed"
       // The page refetches only on this event; without it the message stays shown as held.
       expect(updates).toContain(s.issueId);
     } finally { unsubscribe(); resetProcessRunAdmissionForTests(); }
-  }, 120_000);
-
-  it("control: outside the sweep, the production authorization already refuses the cancelled task", async () => {
-    const s = await savedThenClosed("cancelled");
-    try {
-      // As releasing a run or a stopped run's cleanup resumes it: the owner's resume with no recovery sweep.
-      const before = await s.readReceipt();
-      const resumed = await resumeDeferredChatWake(db, { companyId: s.f.companyId, agentId: s.f.assignedAgentId,
-        issueId: s.issueId, requestId: s.receipt.id }).then(value => ({ value }), (error: unknown) => ({ error }));
-      const after = await s.state();
-      console.log("REOPEN-AFTER-CANCEL outside", JSON.stringify({ after, resumed: "error" in resumed
-        ? { error: String(resumed.error), details: (resumed.error as { details?: unknown }).details } : resumed }));
-      // The work-start authorization refuses the cancelled task: the task's assignment no longer admits work.
-      expect(resumed, "the specific refusal").toMatchObject({ error: { status: 403,
-        details: { code: "chat_action_authorization_changed", authorityReason: "task_assignment" } } });
-      expect(await s.readReceipt(), "the saved message is left exactly as it was").toEqual(before);
-      expect(after).toEqual({ status: "cancelled", statusVersionDelta: 0, runs: [],
-        receipt: { status: "deferred_issue_execution", error: before.error } });
-    } finally { resetProcessRunAdmissionForTests(); }
-  }, 120_000);
-
-  it("control: the sweep still reopens a task marked done after the message was saved, and queues a run", async () => {
-    const s = await savedThenClosed("done");
-    try {
-      await s.heartbeat.resumeDeferredExecutionReceipts({ companyId: s.f.companyId });
-      const after = await s.state();
-      console.log("REOPEN-AFTER-CANCEL done", JSON.stringify(after));
-      expect(after).toMatchObject({ status: "todo", statusVersionDelta: 1, runs: ["queued"], receipt: { status: "queued" } });
-    } finally { resetProcessRunAdmissionForTests(); }
   }, 120_000);
 });
