@@ -12,10 +12,11 @@ import { decodeDurablePrpCheckpoint, inspectUnclaimedBootstrapCheckpoint } from 
 import { createNativeRunnerUpgradeHeaderMemo, insertMigratedNativeRunnerCheckpoint, loadNativeRunnerCheckpoint,
   loadNativeRunnerCheckpointHeader, loadNativeUnclaimedBootstrapCheckpoint, nativeRunnerCheckpointRemoteBootstrapProof,
   nativeRunnerNeverAuthenticated, restoreNativeRunnerCheckpoint } from "./native-runner-checkpoint.js";
-import { binding, identity, raw } from "./__fixtures__/split-checkpoint.fork.json" with { type: "json" };
+import fixture from "./__fixtures__/split-checkpoint.fork.json" with { type: "json" };
 
 // Synthetic unclaimed bootstrap from baf96805's DurablePrpControlPlane and encryptNativeRunnerCheckpointParts.
 // Keep only its bytes before encryption. Seal them with a new test key, never a saved key or a production journal.
+const { binding, identity, raw } = fixture;
 const key = randomBytes(32);
 const parts = new Map(Object.entries(raw).map(([part, bytes]) => [part, Buffer.from(bytes, "base64")]));
 function seal(bytes: Buffer) {
