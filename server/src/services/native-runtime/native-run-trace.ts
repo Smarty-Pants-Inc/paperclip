@@ -661,9 +661,10 @@ export function createNativeRunTrace(input: {
     runtimeParentScope = state;
   };
 
-  const run = <T>(scope: NativeRunSpanScope, fn: () => T): T => {
-    const state = scopeState(scope);
-    const dynamicContext = new Proxy<Record<PropertyKey, unknown>>(
+  // A pooled socket can keep this proxy as its async parent after the run ends.
+  // Build the handler outside run so it cannot share a closure context with fn.
+  const makeDynamicContext = (state: NativeRunSpanScopeState) =>
+    new Proxy<Record<PropertyKey, unknown>>(
       {},
       {
         get(_target, property) {
@@ -685,6 +686,10 @@ export function createNativeRunTrace(input: {
         },
       },
     );
+
+  const run = <T>(scope: NativeRunSpanScope, fn: () => T): T => {
+    const state = scopeState(scope);
+    const dynamicContext = makeDynamicContext(state);
     return scopeStorage.run(state, () =>
       runWithRuntimeParent(dynamicContext, fn),
     );
