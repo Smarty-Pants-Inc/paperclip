@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { and, eq } from "drizzle-orm";
+import { and, eq, inArray } from "drizzle-orm";
 import express from "express";
 import request from "supertest";
 import { expect, it } from "vitest";
@@ -34,7 +34,13 @@ describeAttentionEmbeddedPostgres("removing the last dependency of a blocked tas
   const userId = "decision-owner";
   const reason = ISSUE_BLOCKERS_RESOLVED_WAKE_REASON;
 
-  async function bindNativeDependency(companyId: string, issueId: string, agentId: string) {
+  const childReport = "The prerequisite passed all twelve checks.";
+
+  async function nativeDecision(companyId: string, issueId: string, agentId: string, disposition: "blocked" | "done") {
+    const done = disposition === "done";
+    const summary = done ? childReport : "Waiting";
+    const [task] = await h.db.select({ statusVersion: issues.statusVersion }).from(issues).where(eq(issues.id, issueId));
+    const priorStatusVersion = task!.statusVersion;
     const runId = randomUUID(), contractId = randomUUID(), resultId = randomUUID(), assessmentId = randomUUID();
     await h.db.insert(completionContracts).values({ id: contractId, companyId, issueId, revision: 1,
       schemaVersion: "paperclip.completion-contract.v1", policyVersion: "test", risk: "standard",
@@ -43,26 +49,26 @@ describeAttentionEmbeddedPostgres("removing the last dependency of a blocked tas
     await h.db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, nativeIssueId: issueId, runtimeMode: "native",
       status: "succeeded", completionContractId: contractId, finishedAt: new Date(), contextSnapshot: { issueId } });
     await h.db.insert(nativeRunResults).values({ id: resultId, companyId, issueId, runId, completionContractId: contractId,
-      serverFingerprint: resultId, schemaStatus: "accepted", resultJson: {}, canonicalSha256: resultId });
+      serverFingerprint: resultId, schemaStatus: "accepted", resultJson: { result: { summary } }, canonicalSha256: resultId });
     await h.db.insert(workAssessments).values({ id: assessmentId, companyId, issueId, runId, contractId, resultId,
-      triggerKind: "turn_finished", triggerActorCompanyId: companyId, priorIssueStatus: "in_progress", priorStatusVersion: 0,
+      triggerKind: "turn_finished", triggerActorCompanyId: companyId, priorIssueStatus: "in_progress", priorStatusVersion,
       policyVersion: "test", assessmentJson: {}, inputDigest: assessmentId });
     await h.db.insert(nativeRunFinalizations).values({ companyId, issueId, runId, phase: "assessing", resultId, assessmentId });
     const decision = arbitrateNativeStatus({ agentId, priorIssueStatus: "in_progress", terminalState: "succeeded",
-      workspaceFinalizeStatus: "succeeded", hasUnresolvedIssueBlockers: true, assessment: {
-        objectiveClaimSatisfied: false, objectiveSatisfied: false, allCriteriaSatisfied: false, verificationPassed: false,
-        hasFailedVerification: false, hasBlockingRemainingWork: true, reportedDisposition: "blocked", summary: "Waiting",
+      workspaceFinalizeStatus: "succeeded", hasUnresolvedIssueBlockers: !done, assessment: {
+        objectiveClaimSatisfied: done, objectiveSatisfied: done, allCriteriaSatisfied: done, verificationPassed: done,
+        hasFailedVerification: false, hasBlockingRemainingWork: !done, reportedDisposition: disposition, summary,
         contractRevisionMatches: true, criterionAssessments: [], verificationAssessments: [], verificationCaveats: [],
         acceptedEvidenceRefs: [], missingRequirements: [], rejectedEvidence: [], unverifiableEvidence: [],
         blocker: null, continuation: null, attentionRequests: [], ignoredAttentionRequests: [],
       } });
-    expect(decision.reasonCode).toBe("durable_dependency_blocker_bound");
-    await commitNativeStatusDecision({ db: h.db, companyId, issueId, runId, assessmentId, priorStatus: "in_progress",
-      priorStatusVersion: 0, priorDecisionId: null, decision });
+    expect(decision.reasonCode).toBe(done ? "completion_contract_satisfied" : "durable_dependency_blocker_bound");
+    return { db: h.db, companyId, issueId, runId, assessmentId, priorStatus: "in_progress",
+      priorStatusVersion, priorDecisionId: null, decision };
   }
 
   async function fixture(origin: "rest" | "native" | "unknown" | "manual" = "rest") {
-    const { companyId, workerId: agentId } = await h.seedCompany("DEP");
+    const { companyId, workerId: agentId, reviewerId } = await h.seedCompany("DEP");
     await h.db.insert(authUsers).values({ id: userId, name: "Decision owner", email: "owner@example.invalid",
       createdAt: new Date(), updatedAt: new Date() }).onConflictDoNothing();
     await h.db.insert(companyMemberships).values({ companyId, principalId: userId, principalType: "user",
@@ -71,7 +77,7 @@ describeAttentionEmbeddedPostgres("removing the last dependency of a blocked tas
       .where(eq(companies.id, companyId));
     await h.db.update(agents).set({ adapterType: "process",
       adapterConfig: { command: process.execPath, args: ["-e", "console.log('dependency-ready')"], cwd: process.cwd() },
-      runtimeConfig: { heartbeat: { wakeOnDemand: true, intervalSec: 0 } } }).where(eq(agents.id, agentId));
+      runtimeConfig: { heartbeat: { wakeOnDemand: true, intervalSec: 0 } } }).where(inArray(agents.id, [agentId, reviewerId]));
     const issueId = await h.insertIssue({ companyId, identifier: "DEP-1", title: "Waiting task",
       status: origin === "native" ? "in_progress" : origin === "unknown" ? "blocked" : "todo", assigneeAgentId: agentId });
     const blockerId = await h.insertIssue({ companyId, identifier: "DEP-2", title: "Prerequisite", status: "todo" });
@@ -102,8 +108,13 @@ describeAttentionEmbeddedPostgres("removing the last dependency of a blocked tas
       return response.body;
     };
     if (origin === "rest") await patch({ status: "blocked", blockedByIssueIds: [blockerId] });
-    if (origin === "native") await bindNativeDependency(companyId, issueId, agentId);
-    return { companyId, agentId, issueId, blockerId, heartbeat, wakes, blockerCards, completeBlocker, patch };
+    if (origin === "native") await commitNativeStatusDecision(await nativeDecision(companyId, issueId, agentId, "blocked"));
+    const childCompletion = async () => {
+      await h.db.update(issues).set({ parentId: issueId, assigneeAgentId: reviewerId, status: "in_progress" })
+        .where(eq(issues.id, blockerId));
+      return nativeDecision(companyId, blockerId, reviewerId, "done");
+    };
+    return { companyId, agentId, reviewerId, issueId, blockerId, heartbeat, wakes, blockerCards, completeBlocker, childCompletion, patch };
   }
 
   it("delivers one continuation after set_dependencies clears the edge during the waiting task's own run", async () => {
@@ -152,6 +163,99 @@ describeAttentionEmbeddedPostgres("removing the last dependency of a blocked tas
     ]);
     expect.soft((await issueService(h.db).getById(issueId))?.status).not.toBe("blocked");
     expect((await blockerCards()).map(item => [item.subject.id, item.audience.reason])).toEqual([]);
+  });
+
+  it.each(["removal", "completion"])("commits concurrent completion and removal without a lock cycle (%s first)", async first => {
+    const { issueId, blockerId, childCompletion } = await fixture();
+    const completion = await childCompletion();
+    const parentLocked = Promise.withResolvers<void>();
+    const childLocked = Promise.withResolvers<void>();
+    // Enter both production transactions at the point each already owns its task.
+    const results = await Promise.allSettled([
+      h.db.transaction(async tx => {
+        if (first === "removal") await parentLocked.promise;
+        await tx.select({ id: issues.id }).from(issues).where(eq(issues.id, blockerId)).for("update");
+        childLocked.resolve();
+        await parentLocked.promise;
+        await commitNativeStatusDecision({ ...completion, db: tx as unknown as Db });
+      }),
+      h.db.transaction(async tx => {
+        if (first === "completion") await childLocked.promise;
+        await tx.select({ id: issues.id }).from(issues).where(eq(issues.id, issueId)).for("update");
+        parentLocked.resolve();
+        await childLocked.promise;
+        await issueService(h.db).update(issueId, { blockedByIssueIds: [], actorUserId: userId }, tx);
+      }),
+    ]);
+    for (const result of results) if (result.status === "rejected") throw result.reason;
+    expect((await issueService(h.db).getById(blockerId))?.status).toBe("done");
+    expect((await issueService(h.db).getRelationSummaries(issueId)).blockedBy).toEqual([]);
+  });
+
+  it("delivers only the assignment when one edit clears and reassigns", async () => {
+    const { companyId, issueId, reviewerId, patch, heartbeat } = await fixture();
+    const assigned = Promise.withResolvers<void>();
+    const unsubscribe = subscribeCompanyLiveEvents(companyId, event => {
+      if (event.type === "heartbeat.run.queued" && event.payload.agentId === reviewerId) assigned.resolve();
+    });
+    try {
+      await patch({ blockedByIssueIds: [], assigneeAgentId: reviewerId });
+      await assigned.promise;
+      await heartbeat.drainActiveRunExecutions();
+      await heartbeat.dispatchPendingNativeStatusWakeups({ companyId });
+      await heartbeat.drainActiveRunExecutions();
+      const runs = await h.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, companyId));
+      const deliveries = runs.filter(run => [reason, "issue_assigned"].includes(String(run.contextSnapshot?.wakeReason)));
+      expect(deliveries).toMatchObject([{ agentId: reviewerId, status: "succeeded",
+        contextSnapshot: { wakeReason: "issue_assigned" }, stdoutExcerpt: expect.stringContaining("dependency-ready") }]);
+      expect(await issueService(h.db).getById(issueId)).toMatchObject({ assigneeAgentId: reviewerId, status: "in_progress" });
+    } finally {
+      unsubscribe();
+    }
+  });
+
+  it("delivers the child's summary when its report follows the removal in one batch", async () => {
+    const { companyId, issueId, blockerId, patch, heartbeat, childCompletion } = await fixture();
+    const completion = await childCompletion();
+    await patch({ blockedByIssueIds: [] });
+    const { decision } = await commitNativeStatusDecision(completion);
+    const intents = await h.db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, companyId))
+      .orderBy(agentWakeupRequests.requestedAt);
+    expect(intents.map(row => row.reason)).toEqual([reason, "issue_children_completed"]);
+    await heartbeat.dispatchPendingNativeStatusWakeups({ companyId });
+    await heartbeat.drainActiveRunExecutions();
+    const runs = await h.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, companyId));
+    const deliveries = runs.filter(run => run.contextSnapshot?.issueId === issueId &&
+      [reason, "issue_children_completed"].includes(String(run.contextSnapshot.wakeReason)));
+    expect(deliveries.map(run => run.contextSnapshot)).toMatchObject([{
+      wakeReason: "issue_children_completed", nativeChildCompletionDecisionId: decision.id,
+      childIssueSummaries: [{ id: blockerId, summary: childReport }],
+    }]);
+  });
+
+  it.each(["backlog", "replacement human block"])("does not restart work after a later %s", async change => {
+    const { companyId, issueId, patch, heartbeat, wakes } = await fixture();
+    await patch({ blockedByIssueIds: [] });
+    expect(await wakes()).toMatchObject([{ status: "queued" }]);
+    const parked = change === "backlog" ? { status: "backlog" } : {
+      status: "blocked", unblockDescriptor: { owner: "board", action: "Wait for signature" },
+    };
+    await patch(parked);
+    await heartbeat.dispatchPendingNativeStatusWakeups({ companyId });
+    await heartbeat.drainActiveRunExecutions();
+    expect.soft((await wakes()).map(wake => wake.status)).toEqual(["skipped"]);
+    expect.soft(await h.db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(eq(heartbeatRuns.companyId, companyId))).toEqual([]);
+    expect(await issueService(h.db).getById(issueId)).toMatchObject(parked);
+  });
+
+  it("preserves a replacement human unblock request in the removal itself", async () => {
+    const { companyId, issueId, patch, heartbeat, wakes } = await fixture();
+    const unblockDescriptor = { owner: "board", action: "Wait for signature" };
+    await patch({ blockedByIssueIds: [], unblockDescriptor });
+    await heartbeat.dispatchPendingNativeStatusWakeups({ companyId });
+    await heartbeat.drainActiveRunExecutions();
+    expect(await wakes()).toEqual([]);
+    expect(await issueService(h.db).getById(issueId)).toMatchObject({ status: "blocked", unblockDescriptor });
   });
 
   it("does not wake after removing just one of two open blockers", async () => {
