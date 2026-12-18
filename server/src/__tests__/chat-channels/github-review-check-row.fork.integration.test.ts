@@ -33,6 +33,7 @@ describeEmbeddedPostgres("GitHub review checks on an unchanged pull request head
     const writes: string[] = [];
     const calls: string[] = [];
     let unavailable = false;
+    let lost = false;
     f.setSupplementalProviderFetch(async (input, init) => {
       const url = String(input);
       calls.push(url);
@@ -45,6 +46,8 @@ describeEmbeddedPostgres("GitHub review checks on an unchanged pull request head
         writes.push(`${init.method} ${id} ${body.status} ${body.output.title}`);
         checks.set(id, { ...checks.get(id), ...body, id, html_url: `https://github.com/checks/${id}`,
           app: { id: Number(f.endpoint.botExternalId) } });
+        // The write landed, but its reply never arrives.
+        if (lost) throw new TypeError("fetch failed");
         return Response.json(checks.get(id));
       }
       return undefined;
@@ -81,6 +84,11 @@ describeEmbeddedPostgres("GitHub review checks on an unchanged pull request head
       await schedule(delivery, true);
       await worker.processPending();
       await schedule(delivery, false);
+    };
+    const loseReply = async (delivery: string) => {
+      lost = true;
+      await pass(delivery);
+      lost = false;
     };
     const first = randomUUID();
     expect((await webhook("opened", first)).status).toBe(202);
@@ -119,7 +127,8 @@ describeEmbeddedPostgres("GitHub review checks on an unchanged pull request head
         : { status: "processed", result: { state: "incomplete" } });
       writes.length = 0;
     };
-    return { first, action, review, webhook, admitted, start, claim, fail, manual, endAutomatic, pass, schedule, pull, writes, calls };
+    return { first, action, review, webhook, admitted, start, claim, fail, manual, endAutomatic, pass, loseReply, schedule,
+      pull, writes, calls };
   }
 
   it.each(["before", "after"])("runs a signed reopen's check %s its review insert", async order => {
@@ -155,6 +164,48 @@ describeEmbeddedPostgres("GitHub review checks on an unchanged pull request head
     await f.start(`pr-event:${delivery}`, "running");
     await f.pass(delivery);
     expect((await f.review(delivery)).state).toBe("running");
+  });
+
+  it("gives a signed reopen that finishes before its first dispatch a new check run", async () => {
+    const f = await fixture();
+    await f.endAutomatic(false);
+    const delivery = randomUUID();
+    expect((await f.webhook("reopened", delivery)).status).toBe(202);
+    await f.admitted(delivery);
+    await f.schedule(delivery, false);
+    // The reopen's run ends without an assessment before its check action runs.
+    await f.start(`pr-event:${delivery}`, "succeeded");
+    expect((await f.action(delivery)).result?.state).toBeUndefined();
+    await f.pass(delivery);
+    expect({ writes: f.writes, review: await f.review(delivery) }).toMatchObject({
+      writes: ["POST 2 completed Agent finished without a complete assessment"],
+      review: { state: "incomplete", checkId: "2" },
+    });
+  });
+
+  it.each(["new", "adopted"])("keeps one %s check run when the reply to its completed write is lost", async target => {
+    const f = await fixture();
+    const adopted = target === "adopted";
+    // Adopted: the automatic review's completing write failed, so check 1 is still in progress.
+    await f.endAutomatic(adopted);
+    let delivery: string = randomUUID();
+    if (adopted) {
+      const manual = await f.manual();
+      await f.fail(manual.runId);
+      delivery = manual.delivery;
+    } else {
+      expect((await f.webhook("reopened", delivery)).status).toBe(202);
+      await f.admitted(delivery);
+      await f.schedule(delivery, false);
+      await f.start(`pr-event:${delivery}`, "succeeded");
+    }
+    await f.loseReply(delivery);
+    expect(await f.action(delivery)).toMatchObject({ status: "failed", result: { retryable: true } });
+    await f.pass(delivery);
+    expect({ writes: f.writes, action: (await f.action(delivery)).status, review: (await f.review(delivery)).checkId })
+      .toEqual({ action: "processed", review: adopted ? "1" : "2", writes: [adopted
+        ? "PATCH 1 completed Review execution did not complete"
+        : "POST 2 completed Agent finished without a complete assessment"] });
   });
 
   it.each(["automatic first", "already settled", "manual first"])("publishes each manual state once: %s", async order => {

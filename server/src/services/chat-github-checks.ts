@@ -46,6 +46,18 @@ type ListedReviewCheck = GitHubReviewCheckRun & {
   output?: { title?: string; summary?: string };
 };
 
+// A terminal check write this action sent without seeing the reply: the run it
+// PATCHed, or the newest listed run (null for none) when it POSTed a new one.
+type UnconfirmedCheckWrite = { method: "POST" | "PATCH"; check: string | null };
+
+function unconfirmedCheckWrite(value: unknown): UnconfirmedCheckWrite | undefined {
+  const write = value as Partial<UnconfirmedCheckWrite> | null | undefined;
+  return (write?.method === "POST" || write?.method === "PATCH") &&
+    (write.check === null || typeof write.check === "string")
+    ? { method: write.method, check: write.check }
+    : undefined;
+}
+
 /** Check status follows the ordinary chat delivery/task/run. This outbox never
  * schedules an agent. Assessments are published by the governed review tool. */
 export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
@@ -129,6 +141,8 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
           .where(eq(chatActions.id, id));
         if (!fresh || ["processed", "cancelled"].includes(fresh.status)) return;
         let attempts = Number(fresh.result?.attempts ?? 0);
+        // Kept through failed dispatches until a later write is confirmed.
+        let unconfirmed = unconfirmedCheckWrite(fresh.result?.unconfirmedWrite);
         // A head claimed by another open PR refuses this PR's check writes.
         const guard = await githubReleaseHeadGuard(db, { companyId: action.companyId, endpointId: action.endpointId,
           repositoryId: event.repositoryId, pullNumber: event.pullNumber, headSha: event.headSha });
@@ -251,9 +265,19 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
             // GitHub retains a completed check's conclusion when PATCHed back to
             // queued/in_progress. A fresh attempt needs a new check run with the
             // same stable name; otherwise a prior success still looks passing.
+            // A completed run also stays the result of the review that wrote it:
+            // a different review of this head (a new request) publishes its own
+            // run, whatever its first state and even with identical output. Its
+            // own runs are the one its row recorded and the target of a terminal
+            // write whose reply was lost. A refused event has no review and keeps
+            // the head's run.
+            const listedId = check ? String(check.id) : undefined;
+            const ownCheck = !review || (!!listedId && (review.checkId === listedId ||
+              (unconfirmed?.method === "PATCH" && unconfirmed.check === listedId) ||
+              (unconfirmed?.method === "POST" && unconfirmed.check !== listedId)));
             const updateCheck =
               check &&
-              !(check.status === "completed" && status !== "completed");
+              (check.status !== "completed" || (status === "completed" && ownCheck));
             const output = {
               title,
               summary: `${title}. ${forkHead ? "Paperclip starts no work for a pull request whose head is in another repository, and a mention of the bot does not start one either." : state === "manual_required" ? "An authorized person can mention the bot to request a review of this head. Automatic review was not authorized by the bot configuration." : "This check follows the assigned Paperclip agent's task execution. Only a validated assessment can produce a passing score."}\n\nCommit: ${event.headSha}`,
@@ -268,6 +292,16 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
                 existing.output?.title === output.title && existing.output.summary === output.summary) {
               posted = { id: existing.id, html_url: existing.html_url };
             } else {
+              if (review && status === "completed") {
+                // Saved before sending, so a retry after a lost reply still
+                // finds this review's own run instead of posting another.
+                const write: UnconfirmedCheckWrite = { method: updateCheck ? "PATCH" : "POST", check: listedId ?? null };
+                await lease.commit(async (tx) => {
+                  await tx.update(chatActions).set({ result: { ...fresh.result, unconfirmedWrite: write } })
+                    .where(eq(chatActions.id, id));
+                });
+                unconfirmed = write;
+              }
               await releaseEdges.intent(lease.commit);
               posted = await request<{ id: number; html_url: string }>(
                 updateCheck ? `/check-runs/${check.id}` : "/check-runs",
@@ -371,6 +405,7 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
                     Date.now() + Math.min(300000, 1000 * 2 ** attempts),
                   ).toISOString(),
                   code: "check_publication_failed",
+                  ...(unconfirmed ? { unconfirmedWrite: unconfirmed } : {}),
                 },
                 updatedAt: new Date(),
               })
