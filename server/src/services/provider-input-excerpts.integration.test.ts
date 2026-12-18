@@ -45,7 +45,9 @@ describeEmbeddedPostgres("provider input excerpts", () => {
         services: { issuesSvc: issueService(db), getPinnedSkillTestContext: preparation.getPinnedSkillTestContext },
       });
       if (late) await f.register(value);
-      const locals = await maskProviderInputAfterEnvironment(db, f.scope, context, prepared);
+      const { paperclipWakePayload, safeWakeComments, safeWakeCommentContext, refreshProviderExcerpts } = prepared;
+      const locals = await maskProviderInputAfterEnvironment(db, f.scope, context,
+        { paperclipWakePayload, safeWakeComments, safeWakeCommentContext }, refreshProviderExcerpts);
       const { requests } = nativeCompletionRequestsWithSources(locals.safeWakeComments);
       const full = (context.paperclipWakeComment as { body: string }).body;
       const preview = String(locals.paperclipWakePayload?.comments[0]?.body);

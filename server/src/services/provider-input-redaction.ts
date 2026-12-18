@@ -106,31 +106,6 @@ function maskProviderText<T>(value: T, values: string[], key?: string): T {
 }
 
 /**
- * A preview cut at a fixed length can end inside a value, leaving fewer of its first characters than the masker can
- * recognise. Drop such a dangling start: up to seven final characters that begin a registered form.
- */
-export function withoutDanglingValueStart(text: string, values: string[]) {
-  const forms = redactionForms(values);
-  for (let length = Math.min(7, text.length); length >= 1; length -= 1) {
-    const tail = text.slice(-length);
-    if (forms.some(form => form.length > length && form.startsWith(tail))) return text.slice(0, -length);
-  }
-  return text;
-}
-
-/** Drop a dangling value start from every clipped comment preview of a wake payload (bodyTruncated), in place. */
-function trimClippedPreviews(wake: unknown, values: string[]) {
-  const comments = wake && typeof wake === "object" ? (wake as { comments?: unknown }).comments : undefined;
-  if (!Array.isArray(comments) || values.length === 0) return;
-  for (const comment of comments) {
-    if (comment && typeof comment === "object" && (comment as { bodyTruncated?: unknown }).bodyTruncated === true
-      && typeof (comment as { body?: unknown }).body === "string") {
-      (comment as { body: string }).body = withoutDanglingValueStart((comment as { body: string }).body, values);
-    }
-  }
-}
-
-/**
  * The fields of a heartbeat context that reach the provider as a person's or the task's text: the wake (its comment
  * previews), the full wake comment (sent whole to a Pi chat when its preview was clipped), the issue, the case, and the
  * task markdown. Masked with providerInputRedactor in place; a field that is absent stays absent.
@@ -141,11 +116,11 @@ export const PROVIDER_CONTEXT_TEXT_KEYS = [
 ] as const;
 
 export async function maskProviderContext(db: Db, scope: { companyId: string; runId?: string | null; issueId?: string | null },
-  context: Record<string, unknown>) {
+  context: Record<string, unknown>, mask?: <T>(value: T) => T) {
   const fields = Object.fromEntries(PROVIDER_CONTEXT_TEXT_KEYS.filter(key => context[key] !== undefined && context[key] !== null)
     .map(key => [key, context[key]]));
   if (Object.keys(fields).length === 0) return;
-  const masked = (await providerInputRedactor(db, scope))(fields);
+  const masked = (mask ?? await providerInputRedactor(db, scope))(fields);
   for (const [key, value] of Object.entries(masked)) context[key] = value;
 }
 
@@ -155,15 +130,12 @@ export async function maskProviderContext(db: Db, scope: { companyId: string; ru
  * runtime-selection.ts). Returns the masked copies.
  */
 export async function maskProviderInputAfterEnvironment<Locals extends Record<string, unknown>>(db: Db,
-  scope: { companyId: string; runId?: string | null; issueId?: string | null }, context: Record<string, unknown>, locals: Locals) {
-  await maskProviderContext(db, scope, context);
+  scope: { companyId: string; runId?: string | null; issueId?: string | null }, context: Record<string, unknown>, locals: Locals,
+  refreshProviderExcerpts: (mask: <T>(value: T) => T) => void) {
   const mask = await providerInputRedactor(db, scope);
-  const masked = mask(locals);
-  // A value new to this run can be cut by a clipped preview: drop its dangling start, so the preview stays a prefix of
-  // the masked full copy and carries none of the value.
-  trimClippedPreviews(context.paperclipWake, mask.values);
-  trimClippedPreviews((masked as { paperclipWakePayload?: unknown }).paperclipWakePayload, mask.values);
-  return masked;
+  refreshProviderExcerpts(mask);
+  await maskProviderContext(db, scope, context, mask);
+  return mask(locals);
 }
 
 /** The error a delivery records when a person's input could not be masked (an unreadable registry). */

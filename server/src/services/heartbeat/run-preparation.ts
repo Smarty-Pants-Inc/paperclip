@@ -2405,6 +2405,8 @@ export async function buildPaperclipWakePayload(input: {
   runId?: string | null;
   contextSnapshot: Record<string, unknown>;
   wakeCommentRows?: Awaited<ReturnType<typeof readHeartbeatWakeComments>>;
+  /** Keep full sources off the wire. The task re-applies these cuts once its environment is known. */
+  providerExcerpts?: Array<(mask: <T>(value: T) => T) => void>;
   onParkedInputOpening?: (opening: { commentIds: string[]; withheldCommentIds: string[]; bodySha256: Record<string, string> }) => void;
   continuationSummary?: {
     key: string;
@@ -2510,6 +2512,7 @@ export async function buildPaperclipWakePayload(input: {
     ? issueDescription.slice(0, maxDescriptionChars)
     : issueDescription;
   const selectedComments: Array<Record<string, unknown>> = [];
+  const commentCuts = new Map<string, (mask: (text: string) => string) => string>();
   let remainingBodyChars = maxTotalCommentChars;
   let truncated = false;
   let missingCommentCount = 0;
@@ -2547,13 +2550,17 @@ export async function buildPaperclipWakePayload(input: {
       deletedAt || input.exposeLowTrustRaw
         ? row
         : sanitizeQuarantinedCommentForHigherTrust(row);
-    const fullBody = deletedAt ? "" : maskForProvider(row.origin === "fast_response" ? `[Paperclip acknowledgement; not agent work] ${safeRow.body}` : safeRow.body);
+    const source = deletedAt ? "" : row.origin === "fast_response" ? `[Paperclip acknowledgement; not agent work] ${safeRow.body}` : safeRow.body;
+    const fullBody = maskForProvider(source);
     const body =
       fullBody.length > allowedBodyChars
         ? fullBody.slice(0, allowedBodyChars)
         : fullBody;
     const bodyTruncated = body.length < fullBody.length;
-    if (bodyTruncated) truncated = true;
+    if (bodyTruncated) {
+      truncated = true;
+      commentCuts.set(row.id, mask => mask(source).slice(0, allowedBodyChars));
+    }
     remainingBodyChars -= body.length;
 
     selectedComments.push({
@@ -2698,14 +2705,20 @@ export async function buildPaperclipWakePayload(input: {
   for (const comment of comments) {
     const row = parkedHeld.includes(String(comment.id)) && !parkedWithheld.includes(String(comment.id)) ? commentsById.get(String(comment.id)) : undefined;
     if (!row) continue;
-    const full = maskForProvider((input.exposeLowTrustRaw ? row : sanitizeQuarantinedCommentForHigherTrust(row)).body);
+    const source = (input.exposeLowTrustRaw ? row : sanitizeQuarantinedCommentForHigherTrust(row)).body;
+    const full = maskForProvider(source);
     const limit = Math.min(16_000, parkedRoom);
     if (full.length > limit && limit < 16_000) {
       parkedWithheld.push(row.id);
       continue;
     }
-    const cut = limit > 0 && /[\uD800-\uDBFF]/.test(full.charAt(limit - 1)) ? limit - 1 : limit;
-    comment.body = full.length > limit ? `${full.slice(0, cut)}\n(Truncated here. Read comment ${row.id} on the task for the rest.)` : full;
+    const excerpt = (text: string) => {
+      const cut = limit > 0 && /[\uD800-\uDBFF]/.test(text.charAt(limit - 1)) ? limit - 1 : limit;
+      return text.length > limit ? `${text.slice(0, cut)}\n(Truncated here. Read comment ${row.id} on the task for the rest.)` : text;
+    };
+    comment.body = excerpt(full);
+    if (full.length > limit) commentCuts.set(row.id, mask => excerpt(mask(source)));
+    else commentCuts.delete(row.id);
     comment.bodyTruncated = full.length > limit;
     parkedRoom -= Math.min(full.length, limit);
   }
@@ -3106,7 +3119,14 @@ export async function buildPaperclipWakePayload(input: {
     fallbackFetchNeeded: payloadTruncated || missingCommentCount > 0,
   };
   // The whole payload once more (annotations and anything not clipped above), with the same values.
-  return maskForProvider(payload);
+  const masked = maskForProvider(payload);
+  if (commentCuts.size) input.providerExcerpts?.push(mask => {
+    for (const comment of masked.comments) {
+      const cut = commentCuts.get(String(comment.id));
+      if (cut) comment.body = cut(mask);
+    }
+  });
+  return masked;
 }
 
 function readNonEmptyString(value: unknown): string | null {

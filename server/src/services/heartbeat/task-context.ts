@@ -185,8 +185,10 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
     : builtExecutionContinuation;
   context.executionContinuation = executionContinuation;
   let parkedWithheld: string[] = [];
+  const providerExcerpts: Array<(mask: <T>(value: T) => T) => void> = [];
   const paperclipWakePayload = await buildPaperclipWakePayload({
     db,
+    providerExcerpts,
     companyId: agent.companyId,
     agentId: agent.id,
     runId: run.id,
@@ -221,7 +223,7 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
   } else {
     delete context[PAPERCLIP_WAKE_PAYLOAD_KEY];
   }
-  const safeWakeComments = (paperclipWakePayload?.comments ?? []).flatMap(
+  const readWakeComments = () => (paperclipWakePayload?.comments ?? []).flatMap(
     (comment) =>
       typeof comment.id === "string" && typeof comment.body === "string"
         ? [
@@ -263,6 +265,7 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
           ]
         : [],
   );
+  const safeWakeComments = readWakeComments();
   // Always replace caller-supplied context with the immutable, company-scoped
   // conversation snapshot. It belongs only to the endpoint's assigned agent.
   const liveVoiceGuidance = issueContext?.chatAssignedAgentId === agent.id && issueContext.chatProvider === "speko"
@@ -563,7 +566,25 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
   }
   const pinnedSkillTest = pinnedSkillTestContext
     ? { key: pinnedSkillTestContext.skillKey, versionId: pinnedSkillTestContext.skillVersionId } : null;
-  if (parkedWithheld.includes(String(safeWakeCommentContext?.id)))
-    return { continuationSummary, executionContinuation, paperclipWakePayload, safeWakeComments, safeWakeCommentContext: null, pinnedSkillTest };
-  return { continuationSummary, executionContinuation, paperclipWakePayload, safeWakeComments, safeWakeCommentContext, pinnedSkillTest };
+  // A comment preview is also embedded inside fenced markdown, not just at a string edge. Rebuild from the
+  // same rows, without fetching a later edit or losing a workspace note appended during environment selection.
+  const original = ["paperclipTaskMarkdown", "paperclipTaskMarkdownCompact"] as const;
+  const rendered = original.map(key => context[key]);
+  const refreshProviderExcerpts = (mask: <T>(value: T) => T) => {
+    if (!providerExcerpts.length || !paperclipWakePayload) return;
+    for (const refresh of providerExcerpts) refresh(mask);
+    // Only the excerpt fields: a withheld answer may already have been removed from executionContinuation.
+    parseObject(context.paperclipWake).comments = paperclipWakePayload.comments;
+    safeWakeComments.splice(0, safeWakeComments.length, ...readWakeComments());
+    original.forEach((key, index) => {
+      const before = rendered[index], current = context[key];
+      if (typeof before !== "string" || typeof current !== "string") return;
+      const prefix = before.trimEnd();
+      if (!current.startsWith(prefix)) throw new Error("provider_input_markdown_changed");
+      const updated = markdown(index === 0 ? {} : { includeDescription: false, includePlanBody: compactPlanBody });
+      context[key] = updated.trimEnd() + current.slice(prefix.length);
+    });
+  };
+  return { continuationSummary, executionContinuation, paperclipWakePayload, safeWakeComments, refreshProviderExcerpts,
+    safeWakeCommentContext: parkedWithheld.includes(String(safeWakeCommentContext?.id)) ? null : safeWakeCommentContext, pinnedSkillTest };
 }
