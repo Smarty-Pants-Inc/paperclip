@@ -1,6 +1,7 @@
 import { and, desc, eq, gt, sql, ne, or, inArray } from "drizzle-orm";
 import { activityLog, heartbeatRuns, toolInvocations, type Db } from "@paperclipai/db";
 import { getSecretProvider } from "../secrets/provider-registry.js";
+import { GITHUB_DURABLE_PUBLICATION_TOOLS } from "./chat-github-tools.js";
 import { recoveryRunAncestry } from "./recovery-run-ancestry.js";
 
 const record = (value: unknown): Record<string, unknown> =>
@@ -50,15 +51,20 @@ async function settleUnknownApiReceipt(db: Db, input: { companyId: string; issue
   return human ? "superseded" : "fenced";
 }
 
+// Publications have their own receipts. Beginning a review is a repeatable preflight.
+const UNFENCED_GITHUB_CHAT_TOOLS = [...GITHUB_DURABLE_PUBLICATION_TOOLS, "begin_review"];
+
 /** Generic upstream tools have no common authoritative result-query protocol.
  * Preserve their uncertain mutation fence across recovery. Exact publication
  * protocols can reconcile through their existing owner instead. No transcript
  * assertion or new call/idempotency key clears an old uncertain operation. */
 export async function unresolvedRecoveryToolInvocation(db: Db, input: {
   companyId: string; issueId: string; runId: string; connectionId: string;
-  toolName: string; risk: string;
+  toolName: string; risk: string; providerType?: string | null; upstreamToolName?: string | null;
 }): Promise<string | null> {
   if (input.risk === "read") return null;
+  if (input.providerType === "paperclip_github_chat"
+    && UNFENCED_GITHUB_CHAT_TOOLS.includes(input.upstreamToolName ?? "")) return null;
   const ancestry = await recoveryRunAncestry({ db, companyId: input.companyId,
     issueId: input.issueId, sourceRunIds: [input.runId] });
   if (!ancestry.some(source => source.id !== input.runId)) return null;
