@@ -75,6 +75,14 @@ async function cleanPreparation(db: Reader, row: SnapshotRow, workspace: Workspa
     eq(workspaceOperations.companyId, row.companyId), eq(workspaceOperations.executionWorkspaceId, row.executionWorkspaceId)));
   if (!save || save.phase !== "remote_workspace_snapshot" || save.status !== "succeeded" || save.metadata?.boundary !== "initial"
     || save.heartbeatRunId !== row.sourceRunId) return null;
+  // The source its files were prepared from, as the initial save recorded it, and the primary repository and ref the
+  // workspace was created with: the workspace's current source must be exactly these. A later reservation of the same
+  // workspace takes the project's current source (an edited repository URL on the same project workspace, say) without
+  // changing its saved files, so the base would otherwise be marked with, and adopted for, a source it does not hold.
+  const savedSource = remoteWorkspaceSourceSchema.safeParse(save.metadata?.source);
+  const primary = authority.source.kind === "git" ? { repoUrl: authority.source.repoUrl, ref: authority.source.ref } : { repoUrl: null, ref: null };
+  if (!savedSource.success || !isDeepStrictEqual(savedSource.data, authority.source)
+    || workspace.repoUrl !== primary.repoUrl || workspace.baseRef !== primary.ref) return null;
   // The environment the initial save was taken in, as its own receipt records it: releasing the run's sandbox (by default it
   // is destroyed) clears the authority's location, so that location cannot name it.
   const savedIn = (save.metadata?.exportCleanup as { environmentId?: unknown } | undefined)?.environmentId;

@@ -40,7 +40,7 @@ async function checkRunOwnGitHubGrant(db: Db, input: { companyId: string; runId:
     responsibleUserId = context.cause === "company_default" ? null : context.responsibleUserId ?? null;
   }
   const selection = await resolveManagedGitHubIdentitySelection(db, input.companyId, { agentId: run.agentId, responsibleUserId,
-    allowStandingDelegation: false, repository, recordsOnly: true });
+    allowStandingDelegation: false, repository, recordsOnly: true, activeListedOnly: true });
   const connection = selection.connection, grant = selection.grant;
   const saved = (connection?.config?.methodConfig as { repositories?: unknown } | undefined)?.repositories;
   if (!selection.configured || selection.error || !grant || !connection || grant.status !== "active"
@@ -65,7 +65,10 @@ async function acquireCheckedGrant(db: Db, input: { companyId: string; runId: st
   const issueId = run.nativeIssueId ?? (typeof run.contextSnapshot?.issueId === "string" ? run.contextSnapshot.issueId : null);
   const managed = await resolveManagedGitHubCredential(db, secretService(db), input.companyId, { agentId: run.agentId,
     heartbeatRunId: input.runId, repository: input.checked.repository, allowStandingDelegation: false, issueId, responsibleUserId,
-    explicitGrantId: input.checked.grantId });
+    explicitGrantId: input.checked.grantId,
+    // The pinned grant is selected again here, before any provider is asked: one revoked or delisted since the check is
+    // not selected, so nothing of it is read.
+    activeListedOnly: true });
   const credential = managed.credential;
   if (!managed.configured || !credential || credential.source !== "managed_connection" || credential.grantId !== input.checked.grantId
     || !credential.token) return null;
@@ -87,19 +90,27 @@ export async function runOwnGitHubGrantsCover(db: Db, input: { companyId: string
 }
 
 /**
- * The run's own grants for every repository of a source, or null when one is missing. Every repository is checked first
- * (records only); a credential is then acquired only from each checked grant, so no key is read and no provider asked
- * unless all are covered.
+ * The credentials of grants already checked for this run (runOwnGitHubGrantsCover), each acquired from its checked grant
+ * alone, or null when any is not. A grant revoked or delisted since its check is refused before anything of it is read.
  */
-export async function resolveRunOwnGitHubGrants(db: Db, input: { companyId: string; runId: string; repoUrls: string[] }) {
-  const checked = await runOwnGitHubGrantsCover(db, input);
-  if (!checked) return null;
+export async function acquireRunOwnGitHubGrants(db: Db, input: { companyId: string; runId: string;
+  checked: NonNullable<Awaited<ReturnType<typeof runOwnGitHubGrantsCover>>> }) {
   const grants: Array<{ repoUrl: string; grant: GitAuthInvocation }> = [];
-  for (const entry of checked) {
+  for (const entry of input.checked) {
     // Provider and secret failures are no grant.
     const grant = await acquireCheckedGrant(db, { companyId: input.companyId, runId: input.runId, checked: entry.checked }).catch(() => null);
     if (!grant) return null;
     grants.push({ repoUrl: entry.repoUrl, grant });
   }
   return grants;
+}
+
+/**
+ * The run's own grants for every repository of a source, or null when one is missing. Every repository is checked first
+ * (records only); a credential is then acquired only from each checked grant, so no key is read and no provider asked
+ * unless all are covered.
+ */
+export async function resolveRunOwnGitHubGrants(db: Db, input: { companyId: string; runId: string; repoUrls: string[] }) {
+  const checked = await runOwnGitHubGrantsCover(db, input);
+  return checked ? acquireRunOwnGitHubGrants(db, { companyId: input.companyId, runId: input.runId, checked }) : null;
 }

@@ -406,6 +406,9 @@ export async function resolveManagedGitHubIdentitySelection(
     repository?: string;
     /** Ours: decide from saved records only, asking no provider anything (no App installation lookup, no key read). */
     recordsOnly?: boolean;
+    /** Ours: only an active GitHub App grant whose connection's saved list names `repository` may be selected, decided
+     * before any provider is asked anything (a workspace base's grant: remote-workspace-base-grant.ts). */
+    activeListedOnly?: boolean;
   },
   // Separate from run context: only the gateway supplies this after matching an operator binding.
   gatewayIssueReadConnectionId?: string,
@@ -463,7 +466,21 @@ export async function resolveManagedGitHubIdentitySelection(
     context.explicitGrantId ? eq(connectionGrants.id, context.explicitGrantId) : undefined,
     or(eq(connectionGrants.kind, "agent"), eq(connectionGrants.kind, "user"), eq(connectionGrants.kind, "organization")),
   ));
-  const grants = installedGrants.filter(grant => connectionsById.has(grant.connectionId));
+  const listedFor = context.repository?.trim().toLowerCase();
+  const savedRepositories = (connection: typeof toolConnections.$inferSelect) => {
+    const saved = (connection.config.methodConfig as Record<string, unknown> | undefined)?.repositories;
+    return typeof saved === "string" ? saved.split(/[,\n]/).map(entry => entry.trim().toLowerCase()).filter(Boolean) : [];
+  };
+  const grants = installedGrants.filter(grant => connectionsById.has(grant.connectionId)).filter(grant => {
+    const connection = connectionsById.get(grant.connectionId)!;
+    // Ours: a GitHub App grant is only ever used through its installation and its private key. One that is not active
+    // (revoked, expired, awaiting reauthorization: its secret references stay) is never selected: it is left out here,
+    // before any installation is looked up or any key read. (A saved list does not bound what an installation of all
+    // repositories serves, so only a caller that asks for it (activeListedOnly) also leaves out unlisted grants.)
+    if (isGitHubAppConnection(connection) && grant.status !== "active") return false;
+    if (!context.activeListedOnly) return true;
+    return grant.status === "active" && isGitHubAppConnection(connection) && !!listedFor && savedRepositories(connection).includes(listedFor);
+  });
   const disabledDedicated = installedGrants.some(grant => grant.kind === "agent" && grant.subjectAgentId === context.agentId && !connectionsById.has(grant.connectionId));
   const ownDedicated = context.agentId
     ? grants.filter((grant) => grant.kind === "agent" && grant.subjectAgentId === context.agentId)
@@ -674,6 +691,8 @@ export async function resolveManagedGitHubCredential(
     allowStandingDelegation?: boolean;
     explicitGrantId?: string;
     repository?: string;
+    /** Ours: see resolveManagedGitHubIdentitySelection. */
+    activeListedOnly?: boolean;
     /** When the broker request arrived (ms since epoch); the launcher's 10 s per request count from here. */
     receivedAt?: number;
   },
@@ -701,6 +720,9 @@ export async function resolveManagedGitHubCredential(
       if (!membership || membership.role === "viewer") return { configured: true, identitySource: selection.identitySource, error: "The managed GitHub identity owner is not an authorized company member" };
     }
     if (selection.connection && isGitHubAppConnection(selection.connection)) {
+      // Ours: never read the key of an App grant that is no longer active.
+      if (grant.status !== "active") return { configured: true, identitySource: selection.identitySource,
+        error: "The managed GitHub identity is not active" };
       const app = await resolveGitHubAppCredential(db, selection.connection, grant);
       // The bot is only the commit author: wait for it at most 3 s, and only while the answer still leaves the
       // launcher's 10 s per broker request, counted from the request's arrival, 2 s for the bridge both ways, the

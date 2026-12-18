@@ -15,7 +15,8 @@ import {
   companies, environmentLeases, executionWorkspaces, executionWorkspaceSnapshots, heartbeatRuns, issues, projectWorkspaces, workspaceOperations, type Db,
 } from "@paperclipai/db";
 import { adoptableRemoteWorkspaceBase, REMOTE_WORKSPACE_BASE_KEY, remoteWorkspaceBaseAdoptionEnabled } from "./remote-workspace-base.js";
-import { resolveRunOwnGitHubGrants } from "./remote-workspace-base-grant.js";
+import { resolveRunOwnGitHubGrants, runOwnGitHubGrantsCover } from "./remote-workspace-base-grant.js";
+import { recoveryRunAncestry } from "./recovery-run-ancestry.js";
 import {
   adapterSupportsRemoteManagedEnvironments, readRemoteWorkspaceAuthority, remoteWorkspaceRunReferenceSchema, remoteWorkspaceSourceSchema,
   type RemoteWorkspaceAuthority, type RemoteWorkspaceRunReference, type RemoteWorkspaceSource,
@@ -488,6 +489,23 @@ export async function prepareRemoteWorkspace(input: {
   // anything is restored or a warm root is used, this run must hold its own grant for every one of those repositories and
   // of the workspace's source, as adoption required of the run that adopted it; otherwise the preparation is refused and
   // every version is kept as it is. Then the provision command runs again, and only its success settles the record.
+  // A base preparation (the board's preparation-only run: heartbeat/workspace-base-preparation.ts) takes its repositories
+  // with ordinary clone credentials, and its version is only ever adopted by a run whose own grant covers every one of
+  // them. Before anything is acquired, its own grant must cover every GitHub repository of the source, decided from
+  // records alone; otherwise it is refused and nothing is read or asked of any host.
+  if (!initial.snapshotId) {
+    const [preparing] = await input.db.select({ context: heartbeatRuns.contextSnapshot }).from(heartbeatRuns)
+      .where(and(eq(heartbeatRuns.companyId, input.workspace.companyId), eq(heartbeatRuns.id, input.runId)));
+    const effective = input.source ?? initial.source;
+    const gitHubUrls = sourceRepositoryUrls(effective).filter(url => {
+      try { const parsed = new URL(url); return parsed.protocol === "https:" && parsed.hostname.toLowerCase() === "github.com"; } catch { return false; }
+    });
+    if (preparing?.context?.workspaceBasePreparation === true && gitHubUrls.length
+      && !await runOwnGitHubGrantsCover(input.db, { companyId: input.workspace.companyId, runId: input.runId, repoUrls: gitHubUrls })) {
+      throw conflict("A project's base is prepared only with a GitHub identity of the preparing agent that covers every one of its "
+        + "repositories (a GitHub App whose saved repositories name them).", { code: "remote_workspace_base_grant_required" });
+    }
+  }
   // The same holds for every recovered copy this workspace holds of another workspace's files while that workspace's
   // adoption is unfinished (assertRunMayReceivePendingBase): the copy is restored, reused warm and published like any file.
   const pendingBase = input.workspace.metadata?.[REMOTE_WORKSPACE_BASE_PROVISION_PENDING_KEY];
@@ -832,7 +850,7 @@ async function pendingAdoptionRepositories(db: Db, workspace: Pick<Workspace, "i
  * A source workspace's obligation ends only when its own adoption is settled (its successful provision); a missing or
  * unreadable source is null.
  */
-async function unsettledBaseRepositories(db: Db, workspace: Pick<Workspace, "id" | "companyId" | "metadata">,
+export async function unsettledBaseRepositories(db: Db, workspace: Pick<Workspace, "id" | "companyId" | "metadata" | "sourceIssueId">,
   source: RemoteWorkspaceSource, seen = new Set<string>()): Promise<string[] | null> {
   seen.add(workspace.id);
   const repositories = new Set<string>();
@@ -848,6 +866,26 @@ async function unsettledBaseRepositories(db: Db, workspace: Pick<Workspace, "id"
     if (!Array.isArray(recorded) || recorded.some(id => typeof id !== "string")) return null;
     (recorded as string[]).forEach(id => sources.add(id));
   }
+  // The durable receipts of where recovered work may have come from, kept outside the workspace's metadata: the runs that
+  // wrote this workspace (each run's own reference) and the source runs its creation named, with every predecessor their
+  // recovery follows (a Retry's, a continuation's). Each such run that saved in another workspace names that workspace, so
+  // a copy whose own records were replaced or dropped is still found.
+  const sourceRuns = workspace.metadata?.remoteWorkspaceRecoverySourceRunIds;
+  if (sourceRuns !== undefined && (!Array.isArray(sourceRuns) || sourceRuns.some(id => typeof id !== "string"))) return null;
+  if (typeof workspace.sourceIssueId === "string") {
+    const writers = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, workspace.companyId),
+      sql`coalesce(${heartbeatRuns.nativeIssueId}::text, ${heartbeatRuns.issueId}::text, ${heartbeatRuns.contextSnapshot}->>'issueId') = ${workspace.sourceIssueId}`,
+      sql`${heartbeatRuns.runnerProfileJson}#>>'{remoteWorkspace,workspaceId}' = ${workspace.id}`));
+    const named = [...new Set([...((sourceRuns as string[] | undefined) ?? []), ...writers.map(run => run.id)])];
+    const ancestry: Array<{ id: string }> = named.length ? await recoveryRunAncestry({ db, companyId: workspace.companyId,
+      issueId: workspace.sourceIssueId, sourceRunIds: named }) : [];
+    const runs = ancestry.length ? await db.select({ profile: heartbeatRuns.runnerProfileJson }).from(heartbeatRuns).where(and(
+      eq(heartbeatRuns.companyId, workspace.companyId), inArray(heartbeatRuns.id, ancestry.map(row => row.id)))) : [];
+    for (const run of runs) {
+      const reference = remoteWorkspaceRunReferenceSchema.safeParse(run.profile?.remoteWorkspace);
+      if (reference.success && reference.data.workspaceId !== workspace.id) sources.add(reference.data.workspaceId);
+    }
+  } else if (Array.isArray(sourceRuns) && sourceRuns.length) return null;
   const copies = workspace.metadata?.remoteWorkspaceRecoveredFiles;
   for (const item of Array.isArray(copies) ? copies : []) {
     const provenance = (item as { provenance?: unknown } | null)?.provenance;
@@ -878,7 +916,7 @@ async function unsettledBaseRepositories(db: Db, workspace: Pick<Workspace, "id"
  * adoption a workspace's files may hold (its own, and its recovered copies'): before they are restored, reused warm, or
  * copied into another workspace as recovered files. A workspace with none passes.
  */
-export async function assertRunMayReceivePendingBase(db: Db, input: { workspace: Pick<Workspace, "id" | "companyId" | "metadata">;
+export async function assertRunMayReceivePendingBase(db: Db, input: { workspace: Pick<Workspace, "id" | "companyId" | "metadata" | "sourceIssueId">;
   runId: string; target: ReturnType<typeof requireRemoteWorkspaceTarget>; source: RemoteWorkspaceSource }) {
   const repoUrls = await unsettledBaseRepositories(db, input.workspace, input.source);
   if (repoUrls && !repoUrls.length) return;
@@ -1178,7 +1216,8 @@ export async function saveRemoteWorkspace(input: {
       && sameExportLocation(current.location, expected.location!);
     const [created] = await tx.insert(workspaceOperations).values({ companyId: workspace.companyId, executionWorkspaceId: workspace.id,
       heartbeatRunId: input.runId, issueId, phase: "remote_workspace_snapshot", status: "running",
-      metadata: { boundary, epoch: current.epoch, parentSnapshotId: current.snapshotId, generation,
+      // Ours: the source the saved files were prepared from, as the save found it: a base is only ever marked with it.
+      metadata: { boundary, epoch: current.epoch, parentSnapshotId: current.snapshotId, generation, source: current.source,
         saveWork: { schema: SAVE_WORK_SCHEMA, activeIds: [invocationId], unknown: false, quiescedAt: null, owners: owner },
         // An elected seed makes no export on the sandbox, so there is nothing to clean.
         exportCleanup: { ...current.location, state: elect ? "cleaned" : "pending" },
