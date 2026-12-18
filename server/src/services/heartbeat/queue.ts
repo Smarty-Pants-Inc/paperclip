@@ -3777,26 +3777,6 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         .where(eq(companies.id, agent.companyId))
         .then((rows) => rows[0] ?? null),
       resolveExplicitResumeSessionOverride(agent, payload, taskKey),
-      initialIssueId
-        ? (() => {
-            const lookupIsUuid = isUuidLike(initialIssueId);
-            const idMatch = lookupIsUuid
-              ? or(
-                  eq(issues.id, initialIssueId),
-                  eq(issues.identifier, initialIssueId.toUpperCase()),
-                )
-              : eq(issues.identifier, initialIssueId.toUpperCase());
-            return db
-              .select({
-                id: issues.id,
-                projectId: issues.projectId,
-                createdAt: issues.createdAt,
-              })
-              .from(issues)
-              .where(and(eq(issues.companyId, agent.companyId), idMatch))
-              .then((rows) => rows[0] ?? null);
-          })()
-        : Promise.resolve(null),
       initialIssueId ? instanceSettings.getExperimental() : Promise.resolve(null),
       // Setup delays execution, but must not discard work accepted by a caller.
       getAgentInvokability(isAgentAwaitingSetup(agent) ? { ...agent, status: "idle" } : agent),
@@ -3819,6 +3799,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     const overlappedWakeReadWave = canOverlapWakeReadWave ? startWakeReadWave() : null;
     overlappedWakeReadWave?.catch(() => {});
 
+    let prefetchedResolvedIssue: Pick<typeof issues.$inferSelect, "id" | "projectId" | "createdAt"> | undefined;
     if (issueId) {
       let deliveryHeld: boolean;
       let preflight: Awaited<ReturnType<typeof wakeQueue.preflightIssueWake>>;
@@ -3849,6 +3830,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         if (overlappedWakeReadWave) await overlappedWakeReadWave.catch(() => {});
         return null;
       }
+      prefetchedResolvedIssue = preflight.placement;
       if (preflight.onboardingCompletion) enrichedContextSnapshot.onboardingCompletion = true;
     }
     if (agent.adapterType === "paperclip_runner") {
@@ -4126,7 +4108,6 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       worktreeExecutionCutoff,
       company,
       explicitResumeSession,
-      prefetchedResolvedIssue,
       prefetchedExperimentalSettings,
       invokability,
       prefetchedPauseHold,
@@ -4248,7 +4229,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     let projectId = readNonEmptyString(enrichedContextSnapshot.projectId);
     if (issueId) {
       const resolvedIssue =
-        issueId === initialIssueId
+        issueId === initialIssueId && prefetchedResolvedIssue
           ? prefetchedResolvedIssue
           : await (() => {
               const lookupIsUuid = isUuidLike(issueId);

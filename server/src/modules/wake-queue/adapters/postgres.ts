@@ -1516,6 +1516,7 @@ export function createWakeAdmissionWriter(rawTx: IssueAdmissionDbTransaction, ad
 export function createIssueWakePreflightReader(db: Db) {
   return async (companyId: string, issueId: string) => {
     const [issue] = await db.select({
+      placement: { id: issues.id, projectId: issues.projectId, createdAt: issues.createdAt },
       conversationAgentId: issues.conversationAgentId,
       conversationUserId: issues.conversationUserId,
       conversationState: issues.conversationState,
