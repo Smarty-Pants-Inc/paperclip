@@ -1,7 +1,7 @@
 import { conversationOwedInputs } from "../conversation-owed-input.js";
 import { stampReadTrackedRun } from "../managed-ai-session-personal-use.js";
 import { runOwingWarmClose } from "../warm-close-owed.js";
-import { assertWorkspaceBasePreparationTaskIdle, isWorkspaceBasePreparationContext, WORKSPACE_BASE_PREPARATION_KEY } from "./workspace-base-preparation.js";
+import { assertWorkspaceBasePreparationInputs, assertWorkspaceBasePreparationTaskIdle, isWorkspaceBasePreparationContext, WORKSPACE_BASE_PREPARATION_KEY } from "./workspace-base-preparation.js";
 import { recoverCommittedNativeChatResponse } from "../native-runtime/native-run-finalizer.js";
 import { wakeWorkspaceWaitersAfterRunEnded } from "../workspace-busy-wake-after-run-end.js";
 import { hasCommittedNativeConversationTurnWait } from "../native-runtime/native-response-wake-wait.js";
@@ -3647,10 +3647,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       if (opts.requestedByActorType !== "user" || !opts.requestedByActorId || opts.failedRunId) {
         throw new HttpError(403, "A workspace base preparation requires an authenticated board user");
       }
-      // It starts its own run: never deferred behind, or merged with, other work on the task. Read here before any work,
-      // and again under the issue lock below, which decides.
-      await assertWorkspaceBasePreparationTaskIdle(db, typeof payload?.issueId === "string" ? payload.issueId
-        : typeof contextSnapshot.issueId === "string" ? contextSnapshot.issueId : null);
+      // It names its task and takes no other work. Whether the task is idle is read only under the task's lock below,
+      // for a task of the agent's company: nothing is read here, before the company's checks.
+      assertWorkspaceBasePreparationInputs(payload, contextSnapshot);
       payload = { ...payload, [WORKSPACE_BASE_PREPARATION_KEY]: true };
       // Its run carries the mark too, so no later wake joins it (isWorkspaceBasePreparationContext).
       contextSnapshot[WORKSPACE_BASE_PREPARATION_KEY] = true;
@@ -4796,6 +4795,13 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             return { kind: "skipped" as const };
           }
 
+          // Ours: a base preparation needs an idle task, read here under this
+          // lock, before any admission or recovery change, so one that lost the
+          // lock to other work is refused (409) before any defer, merge or
+          // delivery (workspace-base-preparation.ts).
+          if (payload?.[WORKSPACE_BASE_PREPARATION_KEY] === true)
+            await assertWorkspaceBasePreparationTaskIdle(tx as unknown as Db, issue);
+
           // Completion can settle the conversation while admission is outside
           // the issue lock. Recheck the current state before persisting a wake.
           if (
@@ -5452,11 +5458,6 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             }
           }
 
-          // Ours: a base preparation needs an idle task under this lock too, so
-          // one that lost the lock to other work is refused (409) here, before
-          // any defer or merge (workspace-base-preparation.ts).
-          if (payload?.[WORKSPACE_BASE_PREPARATION_KEY] === true)
-            await assertWorkspaceBasePreparationTaskIdle(tx as unknown as Db, issue.id);
           // Ours: a base preparation's run does no task work, so nothing joins
           // it: a comment or any other wake behind it waits for its own turn.
           const basePreparationRunActive = Boolean(activeExecutionRun && isWorkspaceBasePreparationContext(activeExecutionRun.contextSnapshot));

@@ -608,7 +608,7 @@ import { prepareEnvironmentPluginWorker } from "./plugin-worker-sync.js";
 import { crossProcessWorkEnabled } from "./cross-process-work.js";
 import { runAttemptOwner, runInRunAttemptScope } from "./run-attempt-owner.js";
 import { environmentRunOrchestrator } from "./environment-run-orchestrator.js";
-import { isWorkspaceBasePreparationRun, saveWorkspaceBasePreparation } from "./heartbeat/workspace-base-preparation.js";
+import { isWorkspaceBasePreparationContext, isWorkspaceBasePreparationRun, saveWorkspaceBasePreparation } from "./heartbeat/workspace-base-preparation.js";
 
 import {
   clearHeartbeatRunRuntimeStatus,
@@ -812,8 +812,9 @@ export function shouldAutoCheckoutIssueForWake(input: {
     return false;
   }
 
-  // A compaction run does no task work, so it never claims a parked task.
-  if (isContextCompactionRun(input.contextSnapshot)) return false;
+  // A compaction run does no task work, so it never claims a parked task; nor does a base preparation (it ends before
+  // any turn, and its task keeps the status it had).
+  if (isContextCompactionRun(input.contextSnapshot) || isWorkspaceBasePreparationContext(input.contextSnapshot)) return false;
   const wakeReason = readNonEmptyString(input.contextSnapshot?.wakeReason);
   if (!wakeReason) return false;
   if (wakeReason === "issue_comment_mentioned") return false;
@@ -3450,13 +3451,18 @@ export function heartbeatService(
       if (await isWorkspaceBasePreparationRun(db, run)) {
         const prepared = await saveWorkspaceBasePreparation(db, { run, workspaceId: persistedExecutionWorkspace?.id,
           target: executionTarget, assertOwned: () => controllerLease.assertOwned() });
-        await setRunStatus(run.id, "succeeded", { finishedAt: new Date(), resultJson: { workspaceBasePreparation: prepared },
-          issueCommentStatus: "not_applicable" });
+        // Only from running, as a normal completion writes it: a Stop that committed during the save keeps the run's end.
+        const ended = await setRunStatusIfRunning(run.id, "succeeded", { finishedAt: new Date(),
+          resultJson: { workspaceBasePreparation: prepared }, issueCommentStatus: "not_applicable" });
+        if (!ended.updated) return;
         await setWakeupStatus(run.wakeupRequestId, "completed", { finishedAt: new Date() });
         await releaseIssueExecutionAndPromote((await getRun(run.id))!, { suppressImmediateRecovery: true });
         await finalizeAgentStatus(agent.id, "succeeded");
         return;
       }
+      // A run that carries a base preparation's mark without being one (a successor that copied its context, say) was
+      // never asked for a turn: it ends here, before any runtime selection, and is never retried (heartbeat/retries.ts).
+      if (isWorkspaceBasePreparationContext(run.contextSnapshot)) throw new Error("workspace_base_preparation_unverified");
       const preparedAgentFilesConfig = selectedEnvironment?.driver === "sandbox" ? parseObject(selectedEnvironment.config) : {};
       const instructionsTarget = executionTarget?.kind === "remote" && executionTarget.transport === "sandbox"
         && typeof preparedAgentFilesConfig.from === "string" && preparedAgentFilesConfig.from.trim()

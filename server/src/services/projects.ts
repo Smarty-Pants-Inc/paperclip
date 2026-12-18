@@ -1,6 +1,7 @@
 import { notifyStatusCardIssueChange } from "./status-card-notifications.js";
 import { markRemoteWorkspaceBase, REMOTE_WORKSPACE_BASE_KEY } from "./remote-workspace-base.js";
 import type { AuthorizationActor } from "./authorization.js";
+
 import { notifyChatInboundWakeNotices } from "./chat-inbound-wake-notice-notifications.js";
 import { withDefaultProjectStorage, type ProjectCreationEnvironment } from "./project-environments.js";
 import { listProjectWorkspaceProviders, resolveProjectWorkspaceProvider } from "./project-workspace-provider.js";
@@ -49,6 +50,12 @@ import { mergeProjectWorkspaceRuntimeConfig, readProjectWorkspaceRuntimeConfig }
 import { resolveManagedProjectWorkspaceDir } from "../home-paths.js";
 import { recordProjectLifecycleEvent, recordResourceCreationEvent } from "./resource-lifecycle-events.js";
 import { hasUnsettledProjectCharges } from "../modules/execution-admission/index.js";
+
+function withoutRemoteWorkspaceBase(metadata: Record<string, unknown> | null) {
+  if (!metadata || !(REMOTE_WORKSPACE_BASE_KEY in metadata)) return metadata;
+  const { [REMOTE_WORKSPACE_BASE_KEY]: _named, ...rest } = metadata;
+  return rest;
+}
 
 type ProjectTransaction = Parameters<Parameters<Db["transaction"]>[0]>[0];
 
@@ -1301,13 +1308,15 @@ export function projectService(db: Db, options: { captureWorkspaceUpdates?: bool
             remoteProvider: readNonEmptyString(data.remoteProvider),
             remoteWorkspaceRef,
             sharedWorkspaceKey: readNonEmptyString(data.sharedWorkspaceKey),
-            metadata:
+            // Ours: a new project workspace names no base: a base is the preparation of a workspace prepared from it, so it
+            // is named only by a later update, which checks it (remote-workspace-base.ts).
+            metadata: withoutRemoteWorkspaceBase(
               data.runtimeConfig !== undefined
                 ? mergeProjectWorkspaceRuntimeConfig(
                     (data.metadata as Record<string, unknown> | null | undefined) ?? null,
                     data.runtimeConfig ?? null,
                   )
-                : (data.metadata as Record<string, unknown> | null | undefined) ?? null,
+                : (data.metadata as Record<string, unknown> | null | undefined) ?? null),
             isPrimary: shouldBePrimary,
           })
           .returning()

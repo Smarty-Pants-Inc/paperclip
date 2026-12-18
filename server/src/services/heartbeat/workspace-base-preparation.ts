@@ -1,7 +1,7 @@
 import { and, eq, inArray, ne, notInArray, or, sql } from "drizzle-orm";
 import type { AdapterExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
-import { agentWakeupRequests, executionWorkspaces, heartbeatRuns, issues, type Db } from "@paperclipai/db";
-import { conflict, notFound, unprocessable } from "../../errors.js";
+import { agentWakeupRequests, executionWorkspaces, executionWorkspaceSnapshots, heartbeatRuns, issueRecoveryActions, type Db } from "@paperclipai/db";
+import { conflict, unprocessable } from "../../errors.js";
 import { readRemoteWorkspaceAuthority } from "@paperclipai/shared";
 import { environmentService } from "../environments.js";
 import { saveRemoteWorkspace } from "../remote-workspaces.js";
@@ -20,11 +20,13 @@ export function isWorkspaceBasePreparationContext(context: unknown) {
 }
 
 /**
- * Whether a run is a base preparation: its OWN wake was asked for by a user, with the flag, and no other wake is bound to
- * the run. A run that took other wakes too (merged or coalesced into it) runs them as usual: it never ends their work early.
+ * Whether a run is a base preparation: its own context carries the mark admission set (never a caller's), its OWN wake was
+ * asked for by a user, with the flag, and no other wake is bound to the run. A run that took other wakes too (merged or
+ * coalesced into it) runs them as usual: it never ends their work early. An ordinary run reads nothing more.
  */
-export async function isWorkspaceBasePreparationRun(db: Db, run: { id: string; companyId: string; wakeupRequestId: string | null }) {
-  if (!run.wakeupRequestId) return false;
+export async function isWorkspaceBasePreparationRun(db: Db, run: { id: string; companyId: string; wakeupRequestId: string | null;
+  contextSnapshot?: unknown }) {
+  if (!run.wakeupRequestId || !isWorkspaceBasePreparationContext(run.contextSnapshot)) return false;
   const [wake] = await db.select({ actorType: agentWakeupRequests.requestedByActorType, payload: agentWakeupRequests.payload })
     .from(agentWakeupRequests).where(and(eq(agentWakeupRequests.id, run.wakeupRequestId), eq(agentWakeupRequests.companyId, run.companyId)));
   if (wake?.actorType !== "user" || wake.payload?.[WORKSPACE_BASE_PREPARATION_KEY] !== true) return false;
@@ -33,25 +35,41 @@ export async function isWorkspaceBasePreparationRun(db: Db, run: { id: string; c
   return !other;
 }
 
+/** The work inputs a base preparation never takes: a comment, an interaction or a resumed session would count as delivered
+ * by a run that gives no turn. */
+const WORK_INPUT_KEYS = ["commentId", "wakeCommentId", "wakeCommentIds", "interactionId", "resumeSessionId", "resumeFromRunId",
+  "taskRetryRequestId", "explicitUserContinuation"];
+export function assertWorkspaceBasePreparationInputs(payload: Record<string, unknown> | null, context: Record<string, unknown>) {
+  if (typeof (payload?.issueId ?? context.issueId) !== "string")
+    throw unprocessable("A workspace base preparation needs a task (payload.issueId).");
+  if (WORK_INPUT_KEYS.some(key => (payload?.[key] ?? context[key]) !== undefined && (payload?.[key] ?? context[key]) !== null)) {
+    throw unprocessable("A workspace base preparation takes no other work: ask for it without a comment or other input.",
+      { code: "workspace_base_preparation_mixed_input" });
+  }
+}
+
 const TERMINAL_RUN_STATUSES = ["succeeded", "failed", "cancelled", "timed_out", "interrupted"];
 const OPEN_WAKE_STATUSES = ["queued", "claimed", "deferred_issue_execution", "retrying", "scheduled_retry"];
 
 /**
- * A base preparation starts its own run on an idle task: one with no run in progress or queued and no wake waiting for it.
- * Otherwise it would be deferred or merged with other work, so it is refused (409) and the board asks again later. Admission
- * reads it again under the issue lock, which decides between competing admissions.
+ * A base preparation starts its own run on an idle task: one with no run in progress or queued, no wake waiting for it and
+ * no continuation the system owes it (a fresh continuation recorded and not yet delivered: a run of the task would take it).
+ * Otherwise it would be deferred, merged with or take other work, so it is refused (409) and the board asks again later.
+ * Read only under the task's lock, for a task of the waking agent's company, before any admission or recovery change.
  */
-export async function assertWorkspaceBasePreparationTaskIdle(db: Db, issueId: string | null) {
-  if (!issueId) throw unprocessable("A workspace base preparation needs a task (payload.issueId).");
-  const [issue] = await db.select({ companyId: issues.companyId, executionRunId: issues.executionRunId }).from(issues).where(eq(issues.id, issueId));
-  if (!issue) throw notFound("Task not found");
+export async function assertWorkspaceBasePreparationTaskIdle(db: Db, issue: { id: string; companyId: string; executionRunId: string | null }) {
+  const issueId = issue.id;
   const [run] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, issue.companyId),
     notInArray(heartbeatRuns.status, TERMINAL_RUN_STATUSES), or(eq(heartbeatRuns.issueId, issueId), eq(heartbeatRuns.nativeIssueId, issueId),
       sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' = ${issueId}`))).limit(1);
   const [wake] = await db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
     eq(agentWakeupRequests.companyId, issue.companyId), inArray(agentWakeupRequests.status, OPEN_WAKE_STATUSES),
     sql`${agentWakeupRequests.payload} ->> 'issueId' = ${issueId}`)).limit(1);
-  if (issue.executionRunId || run || wake) {
+  const [owed] = await db.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions).where(and(
+    eq(issueRecoveryActions.companyId, issue.companyId), eq(issueRecoveryActions.sourceIssueId, issueId),
+    or(inArray(issueRecoveryActions.status, ["active", "escalated"]),
+      sql`${issueRecoveryActions.evidence}->>'continuationDelivery' = 'pending'`))).limit(1);
+  if (issue.executionRunId || run || wake || owed) {
     throw conflict("This task has work in progress or waiting. Ask for a workspace base preparation on a task with none.",
       { code: "workspace_base_preparation_task_busy" });
   }
@@ -77,5 +95,15 @@ export async function saveWorkspaceBasePreparation(db: Db, input: {
   await saveRemoteWorkspace({ db, workspace, runId: input.run.id, lease, target: input.target ?? null,
     assertOwned: input.assertOwned, boundary: "final" });
   const saved = readRemoteWorkspaceAuthority((await read())?.metadata);
-  return { workspaceId: workspace.id, snapshotId: saved?.snapshotId ?? null, unchanged: saved?.snapshotId === authority.snapshotId };
+  // A preparation succeeds only with a version a project workspace can name: this workspace's first, captured by this run
+  // (not adopted from a base) and kept unchanged. A refresh that started from the old base, or a workspace used before,
+  // has none, and fails before any agent turn.
+  const [version] = saved?.snapshotId ? await db.select().from(executionWorkspaceSnapshots).where(and(
+    eq(executionWorkspaceSnapshots.id, saved.snapshotId), eq(executionWorkspaceSnapshots.companyId, input.run.companyId),
+    eq(executionWorkspaceSnapshots.executionWorkspaceId, workspace.id))) : [];
+  if (!version || saved?.snapshotId !== authority.snapshotId || version.generation !== 1 || version.sourceRunId !== input.run.id
+    || version.metadata?.sealedAs !== undefined || version.metadata?.adoptedFrom !== undefined) {
+    throw new Error("workspace_base_preparation_not_nameable");
+  }
+  return { workspaceId: workspace.id, snapshotId: saved.snapshotId, unchanged: true };
 }
