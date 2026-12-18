@@ -10480,6 +10480,18 @@ registry.registerPath({
 });
 
 registry.registerPath({
+  method: "post",
+  path: "/api/environment-custody/{epoch}/waive",
+  tags: ["environments"],
+  summary: "Waive one stopped sandbox custody obligation (instance administrator only)",
+  request: {
+    params: z.object({ epoch: z.string().uuid() }),
+    body: jsonBody(z.object({ approval: z.string().regex(/^[A-Za-z0-9._:-]{1,128}$/) })),
+  },
+  responses: { 200: r.ok(z.object({ status: z.literal("waived") })), 401: r.unauthorized, 403: r.forbidden, 409: r.conflict, 422: r.unprocessable },
+});
+
+registry.registerPath({
   method: "get",
   path: "/api/environment-leases/{leaseId}",
   tags: ["environments"],
