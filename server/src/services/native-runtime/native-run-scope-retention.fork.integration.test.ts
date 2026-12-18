@@ -6,7 +6,7 @@ import { runInNewContext } from "node:vm";
 import { setFlagsFromString } from "node:v8";
 import { describe, expect, it } from "vitest";
 import { createNativeRunTrace } from "./native-run-trace.js";
-import { nativeRunnerRegistrationTrace } from "./native-runner-execution-driver.js";
+import { AsyncLocalStorage } from "node:async_hooks";
 
 async function collect(): Promise<void> {
   setFlagsFromString("--expose-gc");
@@ -28,7 +28,8 @@ describe("what a finished run keeps alive", () => {
     };
     {
       const trace = createNativeRunTrace({ runId, onFinish: retained() });
-      await nativeRunnerRegistrationTrace.run({ runId, trace }, async () => {
+      // A scope that holds its trace strongly, as the run's scope once did: the trace's own cut must hold without the scope's weak reference.
+      await new AsyncLocalStorage<{ runId: string; trace: unknown }>().run({ runId, trace }, async () => {
         // A long-lived handle created inside the run's scope (the lease configuration's age timer is one).
         timer = setTimeout(() => undefined, 600_000);
         timer.unref();
@@ -50,7 +51,7 @@ describe("handles that outlive the run that creates them", () => {
     const { outsideRunScope } = await import("../outside-run-scope.js");
     let held: WeakRef<object> | undefined;
     let timer: NodeJS.Timeout | undefined;
-    await nativeRunnerRegistrationTrace.run(((): { runId: string; trace: never } => {
+    await new AsyncLocalStorage<{ runId: string; trace: never }>().run(((): { runId: string; trace: never } => {
       const scope = { journal: new Array(50_000).fill("committed event") };
       held = new WeakRef(scope);
       return { runId: "run", trace: scope as never };
