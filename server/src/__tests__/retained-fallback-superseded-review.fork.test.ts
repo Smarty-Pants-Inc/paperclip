@@ -267,17 +267,18 @@ describe.skipIf(!support.supported)("the retained-hold fallback for a superseded
     expect(await boardFacing(f)).toEqual({ holdOwner: "system", taskStatus: "todo", route: null });
   }, 60_000);
 
-  // A person described the block after the run (its hold has no receipt of the block): the settlement keeps the block and the
-  // person's description; only the hold settles.
-  it("never-OK: a person's later description of the block is kept: the hold settles, the task stays blocked as the person left it", async () => {
+  // A person described the block after the run (its hold has no receipt of the block): the settlement keeps the block, the
+  // person's description and the hold's fence (it still refuses automatic work); it only records that nothing is left to recover.
+  it("never-OK: a person's later description of the block is kept: the hold keeps its fence, the task stays blocked as the person left it", async () => {
     const f = await seed("superseded_review", { retired: true });
     const described = { owner: { userId: PERSON }, action: "Confirm the reviewer before it runs again" };
     await db.update(issues).set({ unblockDescriptor: described }).where(eq(issues.id, f.issueId));
     await recover(f);
     const [hold] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, f.actionId));
     const [task] = await db.select().from(issues).where(eq(issues.id, f.issueId));
-    expect({ hold: [hold!.status, hold!.outcome], task: task!.status, descriptor: task!.unblockDescriptor })
-      .toEqual({ hold: ["resolved", "cancelled"], task: "blocked", descriptor: described });
+    expect({ receipt: hold!.evidence.supersededReviewSettlement !== undefined,
+      fence: (hold!.evidence.automaticRecovery as { replay?: string } | undefined)?.replay, task: task!.status, descriptor: task!.unblockDescriptor })
+      .toEqual({ receipt: true, fence: "blocked", task: "blocked", descriptor: described });
   }, 60_000);
 
   // A person's Stop pressed in Pi is recorded as personStop, not as the run's cancelling actor. A confirmed (or held) Stop is
