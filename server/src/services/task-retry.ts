@@ -545,7 +545,7 @@ function admitTaskRetry(input: TaskRetryRequest) {
       ...(active && activeIntent?.queuedChatRequestId ? { queuedChatRequestId: activeIntent.queuedChatRequestId } : {}),
       ...(active ? { canonicalIntentId: active.id } : {}),
       ...(modelCorrection ? { modelCorrection } : {}),
-      ...(input.initiatedBy && !active ? { initiatedBy: input.initiatedBy } : {}) };
+      ...(input.initiatedBy ? { initiatedBy: input.initiatedBy } : {}) };
     if (intent.initiatedBy === "restart_recovery" && input.restartCommentIds?.length) {
       intent.wakeCommentIds = input.restartCommentIds;
     }

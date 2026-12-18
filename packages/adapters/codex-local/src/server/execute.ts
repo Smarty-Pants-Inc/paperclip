@@ -1,3 +1,4 @@
+import { readInstructionsFile } from "@paperclipai/adapter-utils/folder-files";
 import { asStringArray } from "@paperclipai/adapter-utils/server-utils";
 import { applyObservabilityEnvironment } from "@paperclipai/adapter-utils/agent-observability";
 import { prepareCodexObservabilityProfile, selectedCodexProfile, replaceCodexProfileArgs, disableCodexObservabilityArgs } from "@paperclipai/adapter-utils/codex-observability-profile";
@@ -1249,7 +1250,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       let instructionsPrefix = "";
       if (instructionsFilePath) {
         try {
-          const instructionsContents = await fs.readFile(instructionsFilePath, "utf8");
+          const instructionsContents = await readInstructionsFile(ctx, instructionsFilePath);
           instructionsPrefix =
             `${instructionsContents}\n\n` +
             `The above agent instructions were loaded from ${instructionsFilePath}. ` +

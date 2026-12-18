@@ -33,6 +33,7 @@ import {
   runnerCommandBytes,
   isPaperclipExternalChatContractTurn,
   isPaperclipExternalChatQuestionResponseTurn,
+  normalizePaperclipWakePayload,
   selectPaperclipPromptSections,
 } from "@paperclipai/adapter-utils/server-utils";
 import type { ExecutionContinuationEnvelope } from "@paperclipai/shared";
@@ -241,12 +242,12 @@ export function buildNativeExecutionInput(input: BuildNativeExecutionInput): Nat
   const interactionResponses = boundInteractionResponsesForRunnerTurn(input.interactionResponses ?? []);
   // The bounded continuation the bootstrap prompt actually renders.
   let renderedContinuation: ExecutionContinuationEnvelope | null = null;
-  const { taskContextNote, wakePrompt } = selectPaperclipPromptSections({
+  const promptContext = {
     paperclipTaskMarkdownAssignment: assignmentPrompt,
     paperclipWake: wakePayload,
     conversationMode: input.conversationMode,
-  }, {
-    resumedSession: false,
+  };
+  const promptOptions = {
     includeCommunicationGuidance: false,
     nativeWakeReaderAvailable: true,
     withheldExternalChatAnswer,
@@ -255,12 +256,11 @@ export function buildNativeExecutionInput(input: BuildNativeExecutionInput): Nat
       maxBytes: Math.max(RUNNER_TURN_HISTORY_MIN_BYTES,
         RUNNER_TURN_PROMPT_MAX_BYTES - Buffer.byteLength(assignmentPrompt, "utf8") - RUNNER_TURN_WAKE_RESERVE_BYTES
           - runnerCommandBytes(interactionResponses)),
-      onBound: (continuation) => { renderedContinuation = continuation; },
+      onBound: (continuation: ExecutionContinuationEnvelope) => { renderedContinuation = continuation; },
     },
-  });
-  const externalChatTurn =
-    isPaperclipExternalChatContractTurn(wakePayload) ||
-    isPaperclipExternalChatQuestionResponseTurn(wakePayload, withheldExternalChatAnswer);
+  };
+  const externalChatContract = isPaperclipExternalChatContractTurn(wakePayload);
+  const externalChatTurn = externalChatContract || isPaperclipExternalChatQuestionResponseTurn(wakePayload, withheldExternalChatAnswer);
   const configuredGitHubSkillKeys = new Set(input.githubInstructionSkillKeys ?? []);
   const configuredGitHubSkills = externalChatTurn && wake?.externalChatProvider === "github"
     ? input.runtimeContext.skills.filter((skill) => configuredGitHubSkillKeys.has(skill.key))
@@ -270,7 +270,7 @@ export function buildNativeExecutionInput(input: BuildNativeExecutionInput): Nat
   const externalChatSkillDescription = configuredGitHubSkills.length > 0
     ? `Configured GitHub instruction skills:\n${configuredGitHubSkills.map((skill) => `/${skill.runtimeName}`).join("\n")}`
     : null;
-  const taskPrompt = [
+  const renderTaskPrompt = ({ taskContextNote, wakePrompt }: ReturnType<typeof selectPaperclipPromptSections>) => [
     wakePrompt,
     // Clarify workspace ownership in the assignment, not in the saved system
     // prompt: changing that prompt invalidates existing session checkpoints.
@@ -287,6 +287,29 @@ export function buildNativeExecutionInput(input: BuildNativeExecutionInput): Nat
   ]
     .filter((section) => section.length > 0)
     .join("\n\n");
+  const taskPrompt = renderTaskPrompt(selectPaperclipPromptSections(promptContext, promptOptions));
+  let resumedTaskPrompt: string | undefined;
+  let resumedContinuation: ExecutionContinuationEnvelope | null = null;
+  const githubReaderResume = input.resumedSession && input.previousTurn && !input.conversationMode &&
+    externalChatContract && wake?.externalChatProvider === "github" && wake.fallbackFetchNeeded === true;
+  const continuation = githubReaderResume ? normalizePaperclipWakePayload(wakePayload)?.executionContinuation : null;
+  // The closed reader still needs its authenticated wake and publication contract.
+  // Use the normal renderer with the verified delta instead of replaying the full history.
+  if (continuation?.resumeDelta && continuation.resumeDelta.baseRunId === input.previousTurn?.runId &&
+      continuation.companyId === input.companyId && continuation.issueId === input.issue.id &&
+      !continuation.interruptedRunId && !continuation.priorWorkspace) {
+    const compactPrompt = renderTaskPrompt(selectPaperclipPromptSections(promptContext, {
+      ...promptOptions,
+      resumedSession: true,
+      boundContinuationForRunnerTurn: {
+        ...promptOptions.boundContinuationForRunnerTurn,
+        onBound: (value) => { resumedContinuation = value; },
+      },
+    }));
+    if (runnerCommandBytes(compactPrompt) < runnerCommandBytes(taskPrompt)) {
+      resumedTaskPrompt = compactPrompt;
+    }
+  }
   const completionSources = !externalChatTurn && !input.conversationMode && input.taskPrompt.trim()
     ? verifiedCompletionSources(input.turnContext, input.completionContract.sources ?? [])
     : [];
@@ -312,6 +335,7 @@ export function buildNativeExecutionInput(input: BuildNativeExecutionInput): Nat
         allowExternalChat: true, issue: input.issue,
       }),
     } : {}),
+    ...(resumedTaskPrompt ? { resumedTaskPrompt } : {}),
     executionMode,
     planningContext: input.planningContext ?? null,
     binding: {
@@ -442,6 +466,8 @@ export function buildNativeExecutionInput(input: BuildNativeExecutionInput): Nat
       } catch {
         delivered = {};
       }
+    } else if (resumedTaskPrompt && resumedContinuation) {
+      delivered = continuationMessageRevisions((resumedContinuation as ExecutionContinuationEnvelope).messages);
     } else {
       delivered = bootstrapDelivered;
     }

@@ -68,7 +68,7 @@ jobs:
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           # 1 reports and passes; 0 refuses. The one switch for both the check and a base without it. The step reads
           # it from the base branch tip's copy of this file, so a pull request cannot switch the check that judges it.
-          REPORT_ONLY: "1"
+          REPORT_ONLY: "0"
         # The check and its switch come from the base branch's tip, so a pull request cannot change the check that
         # judges it; it judges the head's own changes (merge base to head). A tip without the check judges nothing
         # and passes only while report-only. It does not touch FETCH_HEAD, which the preservation step below reads.

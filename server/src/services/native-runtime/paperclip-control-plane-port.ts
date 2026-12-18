@@ -31,6 +31,7 @@ import type {
   ReplayControlPlaneEventsInput,
 } from "../../vendor/paperclip-runner/index.js";
 import {
+  nativeRunnerCheckpointError,
   normalizePrpResultSignals,
   validatePrpEvent,
   validatePrpStructuredRunResult,
@@ -150,6 +151,8 @@ function assertTerminal(value: unknown): asserts value is PrpTerminalState {
 
 /** The coordinator no longer names this checkpoint owner's boot and generation. */
 class CheckpointOwnerTakenError extends Error {
+  // The same code as upstream's nativeRunnerCheckpointError, so its ownership-loss checks read it.
+  readonly code = "native_runner_checkpoint_owner_lost" as const;
   constructor() { super("native_runner_checkpoint_owner_lost"); }
 }
 
@@ -461,6 +464,13 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
       const profile: Record<string, unknown> = {
           ...record(run.runnerProfileJson),
           sessionCheckpoint: structuredClone(snapshot) as unknown as Record<string, unknown>,
+          // The ACP driver publishes its identity only after verifying the session's
+          // effective model. This is a selection, not a response-origin Pi report.
+          ...(run.runnerProfileJson?.quotaAttribution && snapshot.providerIdentity?.kind === "acpx"
+            && snapshot.providerIdentity.effectiveModel ? { quotaAttribution: {
+              ...record(run.runnerProfileJson.quotaAttribution),
+              model: { name: snapshot.providerIdentity.effectiveModel, source: "selected (ACP, verified)" },
+            } } : {}),
           ...(recovery ? { nativeControllerRecovery: createNativeControllerRecovery(snapshot, recovery.compatibility,
             header ? { runId: this.#binding.runId, runnerInstanceId: header.runnerInstanceId,
               normalizedSessionId: header.normalizedSessionId } : null) } : {}),
