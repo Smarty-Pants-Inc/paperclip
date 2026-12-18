@@ -11,7 +11,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 async function collect(): Promise<void> {
   setFlagsFromString("--expose-gc");
   const gc = runInNewContext("gc") as () => void;
-  for (let round = 0; round < 4; round += 1) { gc(); await new Promise(resolveTick => setTimeout(resolveTick, 10)); }
+  for (let round = 0; round < 4; round += 1) { gc(); await new Promise<void>(resolveTick => setImmediate(resolveTick)); }
 }
 
 describe("what a finished run keeps alive", () => {
@@ -56,8 +56,7 @@ describe("handles that outlive the run that creates them", () => {
       held = new WeakRef(scope);
       return { runId: "run", trace: scope as never };
     })(), async () => {
-      timer = outsideRunScope(() => setTimeout(() => undefined, 600_000));
-      timer.unref();
+      outsideRunScope(() => { timer = setTimeout(() => undefined, 600_000); timer.unref(); });
     });
     try {
       await collect();
@@ -109,19 +108,26 @@ describe("a timing measured in a run's scope after the run finished", () => {
     let keep: ReturnType<typeof createNativeRunTrace> | undefined = createNativeRunTrace({ runId, onEvent: sink, onSpanEvent: sink,
       onDeferredSpanEvents: async events => { rows.push(...events.map(event => String(event.message))); } });
     let rowsAtFinish = 0;
+    let open!: () => void;
+    const gate = new Promise<void>(resolveGate => { open = resolveGate; });
+    const ticks = async () => { for (let tick = 0; tick < 20; tick += 1) await new Promise<void>(resolveTick => setImmediate(resolveTick)); };
     const late = new Promise<{ routed: boolean; value: string; rowsAfter: number }>(resolveLate => {
-      // Created inside the run's scope; it fires after the run finished.
+      // Created inside the run's scope; it runs after the run finished (when the gate opens).
       runAsCallingRun(runId, keep!, () => {
-        setTimeout(() => {
-          const routed = callingRun() !== undefined;
-          void measureCallingRunOperation("runner.transport.command_ack", async () => "done")
-            .then(value => new Promise<void>(settle => setTimeout(settle, 30)).then(() => resolveLate({ routed, value, rowsAfter: rows.length })));
-        }, 400).unref();
+        setImmediate(() => {
+          void gate.then(async () => {
+            const routed = callingRun() !== undefined;
+            const value = await measureCallingRunOperation("runner.transport.command_ack", async () => "done");
+            await ticks();
+            resolveLate({ routed, value, rowsAfter: rows.length });
+          });
+        });
       });
     });
     await keep.finish("ok");
     rowsAtFinish = rows.length;
     if (dropTrace) { keep = undefined; await collect(); }
+    open();
     const out = await late;
     void keep;
     return { ...out, rowsAtFinish };
