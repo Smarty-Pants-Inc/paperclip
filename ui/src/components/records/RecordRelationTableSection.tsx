@@ -25,9 +25,11 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { queryKeys } from "@/lib/queryKeys";
 import { Link, useNavigate } from "@/lib/router";
 import { cn } from "@/lib/utils";
+import { recordDatabaseQueryOptions } from "@/pages/records/records-queries";
 import { RecordColumnIcon, RecordHorizontalScrollArea } from "./RecordPrimitives";
 import { RecordTableView } from "./RecordTableView";
 import {
+  buildRecordDatabaseHref,
   normalizeRecordViewSettings,
   resolveVisibleColumnsForView,
 } from "./record-utils";
@@ -118,11 +120,12 @@ export function RecordRelationTableSection({
 
   const canAddMore = cardinality === "many" || items.length === 0;
 
-  const targetDbQuery = useQuery({
-    queryKey: queryKeys.records.database(companyId, targetDbRef),
-    queryFn: () => recordsApi.getDatabase(companyId, targetDbRef),
-    enabled: Boolean(companyId && targetDbRef && !hasOnlyRedactedItems),
-  });
+  const targetDbQuery = useQuery(
+    recordDatabaseQueryOptions(companyId, targetDbRef, {
+      enabled: !hasOnlyRedactedItems && visibleItems.length > 0,
+      staleTime: 5 * 60_000,
+    }),
+  );
   const targetDbQueryView = useQueryView(targetDbQuery);
 
   const targetDb = targetDbQuery.data ?? null;
@@ -186,24 +189,30 @@ export function RecordRelationTableSection({
       sorts: effectiveSorts,
     }),
     initialPageParam: undefined as string | undefined,
-    queryFn: async ({ pageParam }) => {
+    queryFn: async ({ pageParam, signal }) => {
       if (pairedFilterField) {
-        return recordsApi.queryRecords(companyId, targetDbRef, {
-          filters: [
-            {
-              field: pairedFilterField,
-              operator: "contains",
-              value: record.id,
-            },
-          ],
-          sorts: effectiveSorts,
-          limit: 100,
-          cursor: pageParam,
-        });
+        return recordsApi.queryRecords(
+          companyId,
+          targetDbRef,
+          {
+            filters: [
+              {
+                field: pairedFilterField,
+                operator: "contains",
+                value: record.id,
+              },
+            ],
+            sorts: effectiveSorts,
+            limit: 100,
+            cursor: pageParam,
+          },
+          { signal },
+        );
       }
       const list = await recordsApi.listRecords(companyId, targetDbRef, {
         limit: 100,
         cursor: pageParam,
+        signal,
       });
       const idSet = new Set(visibleItems.map((i) => i.id));
       return {
@@ -219,6 +228,8 @@ export function RecordRelationTableSection({
         visibleItems.length > 0 &&
         !collapsed,
     ),
+    staleTime: 30_000,
+    refetchOnWindowFocus: false,
   });
   const linkedRecordsQueryView = useQueryView(linkedRecordsQuery);
 
@@ -227,12 +238,15 @@ export function RecordRelationTableSection({
       q: linkSearch.trim(),
       picker: true,
     }),
-    queryFn: () =>
+    queryFn: ({ signal }) =>
       recordsApi.listRecords(companyId, targetDbRef, {
         q: linkSearch.trim() || undefined,
         limit: 25,
+        signal,
       }),
     enabled: Boolean(linkPopoverOpen && companyId && targetDbRef),
+    staleTime: 30_000,
+    refetchOnWindowFocus: false,
   });
 
   const candidates = useMemo(
@@ -485,6 +499,21 @@ export function RecordRelationTableSection({
   const resolvedTargetPath = targetDb?.path ?? targetDbPath;
   const targetDbLabel =
     targetDb?.name ?? column.relationTargetDatabaseName ?? column.name;
+  const pairedTargetColumn = column.pairedColumnId
+    ? targetActiveColumns.find((c) => c.id === column.pairedColumnId)
+    : null;
+  const urlFilterField =
+    column.pairedColumnKey ?? pairedTargetColumn?.key ?? column.pairedColumnId ?? null;
+  const targetDatabaseHref = resolvedTargetPath
+    ? buildRecordDatabaseHref(resolvedTargetPath, {
+        filters: urlFilterField
+          ? [{ field: urlFilterField, operator: "eq", value: record.id }]
+          : undefined,
+      })
+    : null;
+  const targetDatabaseLinkState = urlFilterField
+    ? { filterValueLabels: { [record.id]: record.title } }
+    : undefined;
 
   const tableView = (
     <RecordTableView
@@ -551,10 +580,15 @@ export function RecordRelationTableSection({
           {visibleItems.length > 0 ? <RecordColumnIcon kind="relation" /> : null}
 
           <h3 className="min-w-0 truncate text-sm font-medium text-foreground">
-            {resolvedTargetPath && !hasOnlyRedactedItems ? (
+            {targetDatabaseHref && !hasOnlyRedactedItems ? (
               <Link
-                to={`/records/${resolvedTargetPath}`}
-                aria-label={`Open ${targetDbLabel} database`}
+                to={targetDatabaseHref}
+                state={targetDatabaseLinkState}
+                aria-label={
+                  urlFilterField
+                    ? `Open ${targetDbLabel} filtered by ${record.title}`
+                    : `Open ${targetDbLabel} database`
+                }
                 className="truncate hover:underline underline-offset-4"
               >
                 {column.name}

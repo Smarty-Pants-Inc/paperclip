@@ -1,5 +1,6 @@
 import { runsHiddenFromSupportSession, withoutAgentErrorForSupportSession, withoutRecoveryTextForSupportSession } from "./cloud-support-session.js";
 import { attachProviderRetryChains, groupProviderLimits, recoveredProviderRuns, providerLimitForHold } from "./attention-provider-limits.js";
+import { shouldInvalidateAttentionSummaryForLiveEvent } from "./attention-live-invalidation.js";
 import { ATTENTION_BUDGET_WARNING_PERCENT, readRunIssueId, requiresReviewAttention, terminalBlockerRequiresAttention } from "./attention-source-eligibility.js";
 import { firstApprovalIssueId } from "./approval-visibility.js";
 import { Param, SQL, StringChunk, and, asc, eq, inArray, isNull, notInArray, or, sql } from "drizzle-orm";
@@ -914,9 +915,11 @@ function pruneCompanySummaryBucket(bucket: CompanySummaryCacheBucket, nowMs: num
 }
 
 subscribeAllCompanyLiveEvents((event) => {
+  if (!shouldInvalidateAttentionSummaryForLiveEvent(event)) return;
   invalidateAttentionSummaryCache(undefined, event.companyId);
 });
-subscribeGlobalLiveEvents(() => {
+subscribeGlobalLiveEvents((event) => {
+  if (!shouldInvalidateAttentionSummaryForLiveEvent(event)) return;
   invalidateAttentionSummaryCache();
 });
 subscribeCompanyResyncSignals("*", (signal) => {
@@ -1541,6 +1544,8 @@ export function interactionLabel(kind: string) {
       return "Suggested tasks need a decision";
     case "request_item_verdicts":
       return "Item verdicts need a decision";
+    case "request_decision_view":
+      return "Interactive review needs a decision";
     default:
       return "Interaction needs a decision";
   }
@@ -1552,6 +1557,16 @@ function interactionVerbs(kind: string, payload: Record<string, unknown>) {
       id: "respond",
       label: "Respond",
       description: "Submit answers to the pending questions.",
+    });
+  }
+  if (kind === "request_decision_view") {
+    const submitLabel = typeof payload.submitLabel === "string" && payload.submitLabel.trim()
+      ? payload.submitLabel.trim()
+      : "Submit decision";
+    return decisionVerbs({
+      id: "decision",
+      label: submitLabel,
+      description: "Submit your structured decision from the interactive review.",
     });
   }
   if (kind === "request_confirmation") {
