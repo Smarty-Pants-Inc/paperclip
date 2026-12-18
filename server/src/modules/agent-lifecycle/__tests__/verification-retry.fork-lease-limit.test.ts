@@ -126,6 +126,20 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(await f.leases()).toHaveLength(1);
   });
 
+  it.each(["repair", "retry"])("honors a %s committed by an older server just before upgrade", async action => {
+    const f = await fixture();
+    // Old servers cleared the error and deadline but kept the outage counter.
+    // An execution edit started a new operation; Retry retained the claim count.
+    await db.update(agents).set({ lifecycleOperation: sql`${agents.lifecycleOperation} ||
+      jsonb_build_object('attempts', ${action === "repair" ? 0 : 79}::int, 'unavailablePasses', 79)` }).where(eq(agents.id, f.id));
+    await f.processOnce();
+    expect(await f.leases()).toEqual([{ run: null, status: "failed" }]);
+    const row = await f.current();
+    expect(row.lifecycleOperation).toMatchObject({ unavailablePasses: 1 });
+    expect(row.lifecycleOperation?.retryRequired).toBeUndefined();
+    expect(Date.parse(row.lifecycleOperation!.retryAt!) - row.updatedAt.getTime()).toBe(60_000);
+  });
+
   it("survives a short outage even with two prior generic failures, and completes the hire", async () => {
     const f = await fixture();
     await db.update(agents).set({ lifecycleOperation: sql`${agents.lifecycleOperation} ||
