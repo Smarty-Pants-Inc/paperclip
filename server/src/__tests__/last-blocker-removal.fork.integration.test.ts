@@ -8,7 +8,8 @@ import express from "express";
 import request from "supertest";
 import { expect, it } from "vitest";
 import {
-  agents, agentWakeupRequests, authUsers, companies, companyMemberships, heartbeatRuns, issueRelations, issues, nativeRunFinalizations, type Db,
+  agents, agentWakeupRequests, authUsers, companies, companyMemberships, completionContracts, heartbeatRuns,
+  issueRelations, issues, nativeRunFinalizations, nativeRunResults, workAssessments, type Db,
 } from "@paperclipai/db";
 import { runningProcesses } from "../adapters/index.js";
 import { errorHandler } from "../middleware/index.js";
@@ -22,7 +23,8 @@ import { subscribeCompanyLiveEvents } from "../services/live-events.js";
 import { initializeRunIdentity } from "../services/run-identity.js";
 import { recoveryService } from "../services/recovery/service.js";
 import { PaperclipRunnerToolAuthority } from "../services/native-runtime/paperclip-runner-tool-authority.js";
-import { enqueueWake } from "../services/native-runtime/status-decision-committer.js";
+import { commitNativeStatusDecision, enqueueWake } from "../services/native-runtime/status-decision-committer.js";
+import { arbitrateNativeStatus } from "../services/native-runtime/status-arbiter.js";
 import { createLocalDiskStorageProvider } from "../storage/local-disk-provider.js";
 import { createStorageService } from "../storage/service.js";
 import { createAttentionServiceHarness, describeAttentionEmbeddedPostgres } from "./helpers/attention-service-harness.js";
@@ -32,7 +34,34 @@ describeAttentionEmbeddedPostgres("removing the last dependency of a blocked tas
   const userId = "decision-owner";
   const reason = ISSUE_BLOCKERS_RESOLVED_WAKE_REASON;
 
-  async function fixture() {
+  async function bindNativeDependency(companyId: string, issueId: string, agentId: string) {
+    const runId = randomUUID(), contractId = randomUUID(), resultId = randomUUID(), assessmentId = randomUUID();
+    await h.db.insert(completionContracts).values({ id: contractId, companyId, issueId, revision: 1,
+      schemaVersion: "paperclip.completion-contract.v1", policyVersion: "test", risk: "standard",
+      completionAuthority: "server_arbiter", incompleteCriteriaPolicy: "preserve_non_terminal",
+      contractJson: {}, canonicalSha256: contractId, createdByActorType: "system", createdByActorId: "test" });
+    await h.db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, nativeIssueId: issueId, runtimeMode: "native",
+      status: "succeeded", completionContractId: contractId, finishedAt: new Date(), contextSnapshot: { issueId } });
+    await h.db.insert(nativeRunResults).values({ id: resultId, companyId, issueId, runId, completionContractId: contractId,
+      serverFingerprint: resultId, schemaStatus: "accepted", resultJson: {}, canonicalSha256: resultId });
+    await h.db.insert(workAssessments).values({ id: assessmentId, companyId, issueId, runId, contractId, resultId,
+      triggerKind: "turn_finished", triggerActorCompanyId: companyId, priorIssueStatus: "in_progress", priorStatusVersion: 0,
+      policyVersion: "test", assessmentJson: {}, inputDigest: assessmentId });
+    await h.db.insert(nativeRunFinalizations).values({ companyId, issueId, runId, phase: "assessing", resultId, assessmentId });
+    const decision = arbitrateNativeStatus({ agentId, priorIssueStatus: "in_progress", terminalState: "succeeded",
+      workspaceFinalizeStatus: "succeeded", hasUnresolvedIssueBlockers: true, assessment: {
+        objectiveClaimSatisfied: false, objectiveSatisfied: false, allCriteriaSatisfied: false, verificationPassed: false,
+        hasFailedVerification: false, hasBlockingRemainingWork: true, reportedDisposition: "blocked", summary: "Waiting",
+        contractRevisionMatches: true, criterionAssessments: [], verificationAssessments: [], verificationCaveats: [],
+        acceptedEvidenceRefs: [], missingRequirements: [], rejectedEvidence: [], unverifiableEvidence: [],
+        blocker: null, continuation: null, attentionRequests: [], ignoredAttentionRequests: [],
+      } });
+    expect(decision.reasonCode).toBe("durable_dependency_blocker_bound");
+    await commitNativeStatusDecision({ db: h.db, companyId, issueId, runId, assessmentId, priorStatus: "in_progress",
+      priorStatusVersion: 0, priorDecisionId: null, decision });
+  }
+
+  async function fixture(origin: "rest" | "native" | "unknown" | "manual" = "rest") {
     const { companyId, workerId: agentId } = await h.seedCompany("DEP");
     await h.db.insert(authUsers).values({ id: userId, name: "Decision owner", email: "owner@example.invalid",
       createdAt: new Date(), updatedAt: new Date() }).onConflictDoNothing();
@@ -43,10 +72,12 @@ describeAttentionEmbeddedPostgres("removing the last dependency of a blocked tas
     await h.db.update(agents).set({ adapterType: "process",
       adapterConfig: { command: process.execPath, args: ["-e", "console.log('dependency-ready')"], cwd: process.cwd() },
       runtimeConfig: { heartbeat: { wakeOnDemand: true, intervalSec: 0 } } }).where(eq(agents.id, agentId));
-    const issueId = await h.insertIssue({ companyId, identifier: "DEP-1", title: "Waiting task", status: "blocked",
-      assigneeAgentId: agentId, blockedTransitionAt: new Date() });
+    const issueId = await h.insertIssue({ companyId, identifier: "DEP-1", title: "Waiting task",
+      status: origin === "native" ? "in_progress" : origin === "unknown" ? "blocked" : "todo", assigneeAgentId: agentId });
     const blockerId = await h.insertIssue({ companyId, identifier: "DEP-2", title: "Prerequisite", status: "todo" });
-    await h.db.insert(issueRelations).values({ companyId, issueId: blockerId, relatedIssueId: issueId, type: "blocks" });
+    if (origin !== "rest") {
+      await h.db.insert(issueRelations).values({ companyId, issueId: blockerId, relatedIssueId: issueId, type: "blocks" });
+    }
     const heartbeat = heartbeatService(h.db);
     const wakes = () => h.db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, companyId),
       eq(agentWakeupRequests.agentId, agentId), eq(agentWakeupRequests.reason, reason)));
@@ -70,11 +101,13 @@ describeAttentionEmbeddedPostgres("removing the last dependency of a blocked tas
       expect(response.status, response.body.error).toBe(200);
       return response.body;
     };
+    if (origin === "rest") await patch({ status: "blocked", blockedByIssueIds: [blockerId] });
+    if (origin === "native") await bindNativeDependency(companyId, issueId, agentId);
     return { companyId, agentId, issueId, blockerId, heartbeat, wakes, blockerCards, completeBlocker, patch };
   }
 
   it("delivers one continuation after set_dependencies clears the edge during the waiting task's own run", async () => {
-    const { companyId, agentId, issueId, blockerId, heartbeat, wakes, blockerCards, completeBlocker } = await fixture();
+    const { companyId, agentId, issueId, blockerId, heartbeat, wakes, blockerCards, completeBlocker } = await fixture("native");
     const runId = randomUUID();
     await h.db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, nativeIssueId: issueId, runtimeMode: "native",
       status: "running", startedAt: new Date(), responsibleUserId: userId, contextSnapshot: { issueId, taskId: issueId } });
@@ -129,6 +162,44 @@ describeAttentionEmbeddedPostgres("removing the last dependency of a blocked tas
     await completeBlocker();
     expect((await issueService(h.db).getRelationSummaries(issueId)).blockedBy.map(row => row.id)).toEqual([other]);
     expect(await wakes()).toEqual([]);
+  });
+
+  it.each(["bare", "unknown", "native", "rest"] as const)("does not infer dependency ownership after a bare or unrecorded block (%s)", async origin => {
+    const { issueId, patch, wakes } = await fixture(origin === "bare" ? "manual" : origin);
+    if (origin !== "unknown") await patch({ status: "blocked" });
+    await patch({ blockedByIssueIds: [] });
+    expect(await wakes()).toEqual([]);
+    expect((await issueService(h.db).getById(issueId))?.status).toBe("blocked");
+  });
+
+  it("does not wake across a malformed cross-company edge or change the foreign task", async () => {
+    const { companyId, issueId, blockerId, wakes } = await fixture();
+    const other = await h.seedCompany("OTHER");
+    const foreignId = await h.insertIssue({ companyId: other.companyId, identifier: "OTHER-1", title: "Foreign task",
+      status: "blocked", assigneeAgentId: other.workerId });
+    const foreign = () => h.db.select().from(issues).where(eq(issues.id, foreignId));
+    const before = await foreign();
+    // The relation table has single-column task references; a bad legacy row is representable.
+    await h.db.update(issueRelations).set({ issueId: foreignId }).where(and(
+      eq(issueRelations.companyId, companyId), eq(issueRelations.issueId, blockerId), eq(issueRelations.relatedIssueId, issueId),
+    ));
+    await issueService(h.db).update(issueId, { blockedByIssueIds: [], actorUserId: userId });
+    expect(await foreign()).toEqual(before);
+    expect(await h.db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, other.companyId))).toEqual([]);
+    expect(await wakes()).toEqual([]);
+  });
+
+  it.each(["board", "agent"])("keeps an independent %s block when its last dependency is removed", async actor => {
+    const { companyId, issueId, agentId, patch, heartbeat, wakes } = await fixture("manual");
+    const unblockDescriptor = { owner: actor === "board" ? "board" as const : { agentId }, action: "Wait for a signed release" };
+    if (actor === "board") await patch({ status: "blocked", unblockDescriptor });
+    else await issueService(h.db).update(issueId, { status: "blocked", unblockDescriptor, actorAgentId: agentId });
+    expect(await wakes()).toEqual([]);
+    await patch({ blockedByIssueIds: [] });
+    expect.soft(await wakes()).toEqual([]);
+    await heartbeat.dispatchPendingNativeStatusWakeups({ companyId });
+    await heartbeat.drainActiveRunExecutions();
+    expect(await issueService(h.db).getById(issueId)).toMatchObject({ status: "blocked", unblockDescriptor });
   });
 
   it("does not add a dependency wake to an explicit manual unblock", async () => {
