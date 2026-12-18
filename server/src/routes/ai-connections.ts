@@ -17,6 +17,7 @@ import {
 } from "@paperclipai/db";
 import {
   createAiConnectionSchema,
+  aiConnectionMetadataSchema,
   updateAiConnectionSettingsSchema,
   aiConnectionLoginIntentSchema,
   localAiConnectionSchema,
@@ -78,6 +79,7 @@ export async function assertAiConnectionCreateAccess(
       .select({
         owner: connectionGrants.subjectUserId,
         creator: toolConnections.createdByUserId,
+        config: toolConnections.config,
       })
       .from(connectionGrants)
       .innerJoin(
@@ -96,6 +98,9 @@ export async function assertAiConnectionCreateAccess(
       throw forbidden(
         "Only the account owner can reconnect this AI connection",
       );
+    if (aiConnectionMetadataSchema.safeParse(grant.config.ai).data?.agyOsUser) {
+      throw unprocessable("Renew this sign-in directly with agy on its execution host.");
+    }
   }
   const membership = (req.actor.type === "agent" ? req.actor.onBehalfOfMemberships : req.actor.memberships)?.find(
     (m) => m.companyId === companyId && m.status === "active",
@@ -383,6 +388,11 @@ export function aiConnectionRoutes(db: Db, options: Parameters<typeof supportsLo
         companyId,
         input,
       );
+      if (input.agyOsUser) {
+        const result = await service.save(companyId, userId, input, "", undefined, new Date(), connectionRequestContext(req));
+        res.status(201).json(result);
+        return;
+      }
       if (input.method !== "api_key")
         throw unprocessable(
           "Use the existing provider sign-in flow to connect a subscription",

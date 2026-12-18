@@ -893,7 +893,8 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
               ...(managedAiRuntime && "accountEmail" in managedAiRuntime && typeof managedAiRuntime.accountEmail === "string"
                 ? { managedAiAccountEmail: managedAiRuntime.accountEmail } : {}),
               managedAiCredentialWriteback: managedAiRuntime?.credentialWriteback,
-              managedAiCredentialHome: resolveManagedAiCredentialHome(managedAiRuntime, nativeExecution.provider),
+              agySignIn: managedAiRuntime?.agySignIn,
+              managedAiCredentialHome: managedAiRuntime?.agySignIn ? undefined : resolveManagedAiCredentialHome(managedAiRuntime, nativeExecution.provider),
               outputSecrets: [...identityRedactor.secretSources, ...observabilitySecretValues(observability)],
               dotWorkspaceRoot: nativeExecution.provider.kind === "openai_dot" && resolvedConfig.dotWorkspaceAccess === true ? executionWorkspace.cwd : undefined,
               runnerEnvironment: nativeRunnerEnvironment = {

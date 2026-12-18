@@ -45,6 +45,7 @@ import {
 } from "@paperclipai/shared";
 import { conflict, forbidden, notFound, unprocessable } from "../errors.js";
 import { aiConnectionConfigurationFailure, aiConnectionCredentialNotSharedFailure } from "./ai-connection-configuration-failure.js";
+import { assertAgySignInAllowed } from "./agy-sign-in.js";
 import { assertCompanyAiBillingPolicyAllowsConnection, getCompanyAiBillingPolicy } from "./ai-billing-policy.js";
 import { quotaCredentialRecovery, quotaCredentialHash } from "./quota-credential-recovery.js";
 import { prepareAntigravityCredentialRecovery } from "./native-runtime/antigravity-runner-credentials.js";
@@ -153,7 +154,9 @@ export function aiConnectionService(db: Db) {
           id: connection.id,
           grantId: grant.id,
           companyId,
-          ...metadata.data,
+          provider: metadata.data.provider,
+          method: metadata.data.method,
+          ...(metadata.data.routing ? { routing: metadata.data.routing } : {}),
           ...(metadata.data.provider === "google" && metadata.data.method === "subscription" && !metadata.data.routing
             ? { usePaidCredits: metadata.data.usePaidCredits !== false }
             : {}),
@@ -596,6 +599,7 @@ export function aiConnectionService(db: Db) {
         code: "incompatible_connection",
       });
     }
+    if (metadata.agyOsUser) throw unprocessable("Only agy can access this sign-in.");
     if (metadata.routing?.auth === "none") return "";
     const ref = row.grant.credentialSecretRefs.find(
       (r) => r.configPath === "ai.credential",
@@ -684,11 +688,20 @@ export function aiConnectionService(db: Db) {
       : undefined;
     const isGoogleSubscription =
       input.provider === "google" && input.method === "subscription" && !routing;
+    const agy = "agyOsUser" in input && input.agyOsUser ? input : undefined;
+    if (agy) {
+      if (!isGoogleSubscription || agy.ownership !== "shared" || !agy.agyAccountEmail || agy.agyEnvironmentId === undefined
+        || verifiedCredential || loginSession || input.connectionId) throw unprocessable("Invalid agy sign-in connection.");
+      assertAgySignInAllowed(companyId, { agyOsUser: agy.agyOsUser!, agyEnvironmentId: agy.agyEnvironmentId, agyPath: agy.agyPath });
+    }
+    if (reconnect && (reconnect.connection.config.ai as AiConnectionMetadata).agyOsUser) {
+      throw unprocessable("Renew this sign-in directly with agy on its execution host.");
+    }
     const existingUsePaidCredits = reconnect
       ? (reconnect.connection.config.ai as AiConnectionMetadata).usePaidCredits
       : undefined;
     const effectiveUsePaidCredits = isGoogleSubscription
-      ? (await getCompanyAiBillingPolicy(db, companyId)) === "subscription_only"
+      ? agy || (await getCompanyAiBillingPolicy(db, companyId)) === "subscription_only"
         ? false
         : existingUsePaidCredits
       : "usePaidCredits" in input
@@ -951,6 +964,7 @@ export function aiConnectionService(db: Db) {
                 provider: input.provider,
                 method: input.method,
                 ...(routing ? { routing } : {}),
+                ...(agy ? { agyOsUser: agy.agyOsUser, agyEnvironmentId: agy.agyEnvironmentId, agyPath: agy.agyPath } : {}),
                 ...(isGoogleSubscription && effectiveUsePaidCredits !== undefined
                   ? { usePaidCredits: effectiveUsePaidCredits }
                   : {}),
@@ -959,8 +973,8 @@ export function aiConnectionService(db: Db) {
             },
             createdByUserId: userId,
           });
-      let accountLabel: string | undefined = input.provider === "google" ? verifiedAccountLabel : undefined;
-      if (input.method === "subscription" && input.provider !== "anthropic") {
+      let accountLabel: string | undefined = input.provider === "google" ? agy?.agyAccountEmail ?? verifiedAccountLabel : undefined;
+      if (!agy && input.method === "subscription" && input.provider !== "anthropic") {
         try {
           const credential = JSON.parse(verifiedCredential);
           const claims = credential.tokens?.id_token
@@ -1402,6 +1416,7 @@ export function aiConnectionService(db: Db) {
       throw unprocessable("Paid credit settings are only available for Google Antigravity sign-in connections");
     }
     if (input.usePaidCredits) {
+      if (metadata.data.agyOsUser) throw unprocessable("Paid credits must stay off for agy-managed sign-in.");
       await assertCompanyAiBillingPolicyAllowsConnection(db, companyId, {
         method: metadata.data.method,
         provider: metadata.data.provider,

@@ -11,6 +11,10 @@ import { openInstalledNativeCommand, type VerifiedAcpxInstallation } from "./ins
 
 export const AGY_OS_USER = "PAPERCLIP_ACPX_ANTIGRAVITY_OS_USER";
 
+function refusal(code: string, message: string): Error {
+  return Object.assign(new Error(`${code}: ${message}`), { code, retryable: false });
+}
+
 /** Resolve on the execution host, never from the controller's HOME or task env. */
 export function agyAccountHome(osUser: string): string {
   const account = userInfo();
@@ -49,10 +53,11 @@ export async function assertAgyCreditsOff(home: string): Promise<void> {
       if (shared?.useAiCredits === undefined || shared.useAiCredits === false) return;
     }
   } catch { /* Never echo account file contents or a parse error. */ }
-  throw new Error("Antigravity requires useG1Credits: false and no enabled AI credit setting. Check the signed-in user's settings.");
+  throw refusal("AGY_CREDITS_NOT_OFF", "Antigravity requires useG1Credits: false and no enabled AI credit setting. Check the signed-in user's settings.");
 }
 
 export interface InstalledAgy {
+  osUser: string;
   home: string;
   path: string;
   sha256: string;
@@ -73,7 +78,7 @@ export async function installedAgy(osUser: string, agyPath?: string): Promise<In
     }
     const digest = createHash("sha256");
     for await (const bytes of file.createReadStream({ autoClose: false, highWaterMark: 1024 * 1024 })) digest.update(bytes);
-    return { home, path, size: info.size, sha256: digest.digest("hex") };
+    return { osUser, home, path, size: info.size, sha256: digest.digest("hex") };
   } finally { await file.close(); }
 }
 
@@ -89,7 +94,7 @@ export function agyInstallation(agy: InstalledAgy, args: () => string[]): Verifi
 }
 
 export async function assertSameAgy(agy: InstalledAgy): Promise<void> {
-  const current = await installedAgy(userInfo().username, agy.path);
+  const current = await installedAgy(agy.osUser, agy.path);
   if (current.sha256 !== agy.sha256 || current.home !== agy.home) {
     throw new AntigravitySavedStateIncompatibleError("agy binary changed: fresh session");
   }
@@ -100,7 +105,7 @@ export async function agyVersion(agy: InstalledAgy, signal?: AbortSignal): Promi
   const parts = /^(\d+)\.(\d+)\.(\d+)$/.exec(version);
   if (!parts || Number(parts[1]) < 1 || (Number(parts[1]) === 1 && (Number(parts[2]) < 5
     || (Number(parts[2]) === 5 && Number(parts[3]) < 31)))) {
-    throw new Error("AGY_VERSION_UNSUPPORTED: install agy 1.5.31 or later on this host.");
+    throw refusal("AGY_VERSION_UNSUPPORTED", "Install agy 1.5.31 or later on this host.");
   }
   return version;
 }
@@ -152,8 +157,9 @@ async function accountCommand(agy: InstalledAgy, command: "status" | "usage" | "
       if (abort.aborted) await retireAntigravityProcess(child, closed);
     } finally { abort.removeEventListener("abort", cancel); }
     if (failed || abort.aborted || child.exitCode !== 0 || size > maxOutput) {
-      if (command === "version") throw new Error("AGY_VERSION_UNAVAILABLE: could not verify the installed agy version.");
-      throw new Error(command === "status" ? "Antigravity sign-in is required on this host." : "Antigravity usage is unavailable.");
+      if (command === "version") throw refusal("AGY_VERSION_UNAVAILABLE", "Could not verify the installed agy version.");
+      if (command === "status") throw refusal("AGY_SIGN_IN_REQUIRED", "Antigravity sign-in is required on this host.");
+      throw new Error("Antigravity usage is unavailable.");
     }
     return Buffer.concat(chunks).toString("utf8");
   } finally { await lease.close(); }
