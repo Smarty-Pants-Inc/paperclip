@@ -1,4 +1,7 @@
 import { notifyStatusCardIssueChange } from "./status-card-notifications.js";
+import { markRemoteWorkspaceBase, REMOTE_WORKSPACE_BASE_KEY } from "./remote-workspace-base.js";
+import type { AuthorizationActor } from "./authorization.js";
+
 import { notifyChatInboundWakeNotices } from "./chat-inbound-wake-notice-notifications.js";
 import { withDefaultProjectStorage, type ProjectCreationEnvironment } from "./project-environments.js";
 import { listProjectWorkspaceProviders, resolveProjectWorkspaceProvider } from "./project-workspace-provider.js";
@@ -47,6 +50,12 @@ import { mergeProjectWorkspaceRuntimeConfig, readProjectWorkspaceRuntimeConfig }
 import { resolveManagedProjectWorkspaceDir } from "../home-paths.js";
 import { recordProjectLifecycleEvent, recordResourceCreationEvent } from "./resource-lifecycle-events.js";
 import { hasUnsettledProjectCharges } from "../modules/execution-admission/index.js";
+
+function withoutRemoteWorkspaceBase(metadata: Record<string, unknown> | null) {
+  if (!metadata || !(REMOTE_WORKSPACE_BASE_KEY in metadata)) return metadata;
+  const { [REMOTE_WORKSPACE_BASE_KEY]: _named, ...rest } = metadata;
+  return rest;
+}
 
 type ProjectTransaction = Parameters<Parameters<Db["transaction"]>[0]>[0];
 
@@ -1270,13 +1279,15 @@ export function projectService(db: Db, options: { captureWorkspaceUpdates?: bool
             remoteProvider: readNonEmptyString(data.remoteProvider),
             remoteWorkspaceRef,
             sharedWorkspaceKey: readNonEmptyString(data.sharedWorkspaceKey),
-            metadata:
+            // Ours: a new project workspace names no base: a base is the preparation of a workspace prepared from it, so it
+            // is named only by a later update, which checks it (remote-workspace-base.ts).
+            metadata: withoutRemoteWorkspaceBase(
               data.runtimeConfig !== undefined
                 ? mergeProjectWorkspaceRuntimeConfig(
                     (data.metadata as Record<string, unknown> | null | undefined) ?? null,
                     data.runtimeConfig ?? null,
                   )
-                : (data.metadata as Record<string, unknown> | null | undefined) ?? null,
+                : (data.metadata as Record<string, unknown> | null | undefined) ?? null),
             isPrimary: shouldBePrimary,
           })
           .returning()
@@ -1295,6 +1306,8 @@ export function projectService(db: Db, options: { captureWorkspaceUpdates?: bool
       projectId: string,
       workspaceId: string,
       data: UpdateWorkspaceInput,
+      // Ours: who asks, for a change that names a workspace base (remote-workspace-base.ts).
+      request: { actor?: AuthorizationActor } = {},
     ): Promise<ProjectWorkspace | null> => db.transaction(async tx => {
       const db = tx as unknown as Db;
       if (!await lockProjectRootMutation(tx, projectId)) return null;
@@ -1368,6 +1381,13 @@ export function projectService(db: Db, options: { captureWorkspaceUpdates?: bool
         await retireRemovedPluginWorkspaceDependents(db, projectId, workspaceId);
       }
       const updated = await db.transaction(async (tx) => {
+        // Ours: a base named for this source is checked and marked here, in the write's transaction (remote-workspace-base.ts).
+        const nextBase = (patch.metadata as Record<string, unknown> | null | undefined)?.[REMOTE_WORKSPACE_BASE_KEY];
+        if (patch.metadata !== undefined && nextBase !== undefined && nextBase !== null
+          && nextBase !== (existing.metadata as Record<string, unknown> | null | undefined)?.[REMOTE_WORKSPACE_BASE_KEY]) {
+          await markRemoteWorkspaceBase(tx as unknown as Db, { companyId: existing.companyId, projectWorkspaceId: workspaceId,
+            snapshotId: typeof nextBase === "string" ? nextBase : "", actor: request.actor ?? null });
+        }
         if (data.isPrimary === true) {
           await tx
             .update(projectWorkspaces)

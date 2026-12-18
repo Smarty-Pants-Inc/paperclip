@@ -123,7 +123,12 @@ export async function proveRemoteWorkspaceUnchanged(tx: Pick<Db, "select">, inpu
     ...(failedBeforeTurn?.technicalCause === STARTUP_REFUSED_SESSION_CAUSE ? [sql`not (${workspaceOperations.phase} = 'remote_workspace_snapshot'
       and ${workspaceOperations.status} = 'succeeded' and ${workspaceOperations.metadata}->>'boundary' = 'initial'
       and ${workspaceOperations.metadata}->>'snapshotId' = ${baseline.snapshotId}
-      and ${workspaceOperations.metadata}->>'epoch' = ${String(baseline.epoch)})`] : []))).limit(1);
+      and ${workspaceOperations.metadata}->>'epoch' = ${String(baseline.epoch)})`] : []),
+    // Ours: adopting a project workspace's base writes no file: it names the baseline version, which the restore then
+    // writes exactly. Only that adoption, of this baseline in this epoch, is neutral (remote-workspaces.ts).
+    sql`not (${workspaceOperations.phase} = 'remote_workspace_base_adoption' and ${workspaceOperations.status} = 'succeeded'
+      and ${workspaceOperations.metadata}->>'snapshotId' = ${baseline.snapshotId}
+      and ${workspaceOperations.metadata}->>'epoch' = ${String(baseline.epoch)})`)).limit(1);
   if (operation) return { proven: false, reason: "workspace_operation_recorded" };
   if (beforeProviderTurn) {
     const [unsettled] = await tx.select({ id: workspaceOperations.id }).from(workspaceOperations).where(and(
