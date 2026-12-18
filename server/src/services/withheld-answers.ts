@@ -96,6 +96,25 @@ function maskEachLeavingOutRefused<T extends Record<string, unknown>>(mask: <V>(
 }
 
 /**
+ * Ours: a run's saved continuation as an agent reads it back (its task-context tool, the full view). It is masked like the
+ * provider input. Every card whose question or choice id holds a registered value is left out, and the marker counts it.
+ * The saved continuation keeps the stored text, as the stored answers do; only what an agent is returned is projected.
+ */
+export async function agentVisibleContinuation(db: Db, continuation: Record<string, unknown>,
+  scope: { companyId: string; issueId: string; runId: string }): Promise<Record<string, unknown>> {
+  const mask = await providerInputRedactor(db, scope);
+  if (mask.values.length === 0) return continuation;
+  const entries = (value: unknown) => Array.isArray(value)
+    ? maskEachLeavingOutRefused(mask, value as Array<Record<string, unknown>>, item => String(item.id)) : null;
+  const human = entries(continuation.humanResponses), outcomes = entries(continuation.interactionOutcomes);
+  const left = (human?.left.length ?? 0) + (outcomes?.left.length ?? 0);
+  const { humanResponses: _human, interactionOutcomes: _outcomes, ...rest } = continuation;
+  const prior = (continuation.withheldAnswers as { count?: number } | undefined)?.count ?? 0;
+  return { ...mask(rest), ...(human ? { humanResponses: human.kept } : {}), ...(outcomes ? { interactionOutcomes: outcomes.kept } : {}),
+    ...(left ? { withheldAnswers: { count: prior + left, note: WITHHELD_ANSWER_NOTE } } : {}) };
+}
+
+/**
  * The answers a run takes as interaction responses (runtime-selection.ts), each masked on its own. One whose question or
  * choice id holds a registered value is left out, as the continuation leaves it out, and its siblings are sent, so the
  * run that carries it starts. The answers this run was carrying to the agent for those cards fail, and the person is told

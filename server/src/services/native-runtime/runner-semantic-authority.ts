@@ -153,7 +153,7 @@ export class PaperclipRunnerSemanticAuthority {
             const taskContext = {
                 ...((input as Record<string, unknown>).view === "full"
                   ? await authorizedRunExecutionContinuation(this.#db, this.#contextAccess(context),
-                    context.run.contextSnapshot, this.#binding.issueId) : {}),
+                    context.run.contextSnapshot, this.#binding.issueId, this.#binding.runId) : {}),
                 company: { id: this.#binding.companyId },
                 actor: {
                   id: context.agent.id, name: context.agent.name, role: context.agent.role,

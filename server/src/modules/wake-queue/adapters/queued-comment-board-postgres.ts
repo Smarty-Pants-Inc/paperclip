@@ -40,7 +40,7 @@ import {
   firstTurnWakePayloadFields,
 } from "../../../services/native-runtime/first-turn-queued-input.js";
 import { closeHeldNativeTurn, getNativeSessionSteeringState, NativeSessionSteeringError } from "../../../services/native-runtime/native-session-executor.js";
-import { INTERACTION_RESPONSE_READ_EVENT, queuedInteractionEntry, queuedInteractionId, readQueuedInteractionResponse, type QueuedInteractionResponse } from "../../../services/queued-interaction-response.js";
+import { INTERACTION_RESPONSE_READ_EVENT, resultRevisionSql, queuedInteractionEntry, queuedInteractionId, readQueuedInteractionResponse, type QueuedInteractionResponse } from "../../../services/queued-interaction-response.js";
 import { projectHumanInteractionResponse } from "../../../services/execution-continuation.js";
 import type { QueuedCommentActor, QueuedCommentSteeringPort, QueuedCommentSteeringTransaction, SteerQueuedCommentInput } from "../application/queued-comment-ports.js";
 import { createSteerQueuedComment, QueuedCommentMutationError, QueuedCommentMutationForbiddenError, readSteeringTarget,
@@ -314,8 +314,10 @@ async function automaticAnswerDisposition(executor: IssueQueueDb, issue: Automat
       eq(issueThreadInteractions.companyId, issue.companyId), eq(issueThreadInteractions.issueId, issue.id),
       sql`date_trunc('milliseconds', ${issueThreadInteractions.updatedAt}) = ${response.comment.updatedAt.toISOString()}::timestamptz`))
     .where(and(runEvents, eq(heartbeatRunEvents.eventType, INTERACTION_RESPONSE_READ_EVENT),
-      sql`${heartbeatRunEvents.payload} = jsonb_build_object('issueId', ${issue.id}::text, 'interactionId', ${id}::text,
-        'status', 'answered', 'resolvedAt', ${answer.resolvedAt}::text, 'result', ${issueThreadInteractions.result})`)).limit(1);
+      sql`(${heartbeatRunEvents.payload} = jsonb_build_object('issueId', ${issue.id}::text, 'interactionId', ${id}::text,
+        'status', 'answered', 'resolvedAt', ${answer.resolvedAt}::text, 'resultSha256', ${resultRevisionSql(sql`${issueThreadInteractions.result}`)})
+        or ${heartbeatRunEvents.payload} = jsonb_build_object('issueId', ${issue.id}::text, 'interactionId', ${id}::text,
+        'status', 'answered', 'resolvedAt', ${answer.resolvedAt}::text, 'result', ${issueThreadInteractions.result}))`)).limit(1);
   if (read) return null;
 
   const [opening, earlier] = await executor.select({ at: heartbeatRunEvents.createdAt,

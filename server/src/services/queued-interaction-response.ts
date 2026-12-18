@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
-import { and, eq, inArray, sql } from "drizzle-orm";
+import { and, eq, inArray, sql, type SQL } from "drizzle-orm";
 import { agentWakeupRequests, heartbeatRunEvents, heartbeatRuns, issueComments, issues, issueThreadInteractions, runIdentityContexts, type Db } from "@paperclipai/db";
 import { appendHeartbeatRunEvent } from "./heartbeat-run-events.js";
 import { queuedCommentIdsFromWakePayload } from "../lib/queued-comment-context.js";
@@ -45,13 +45,21 @@ export async function recordInteractionResponseRead(db: Db, input: {
       seen.set(id, [...(seen.get(id) ?? []), event.payload]);
     }
     for (const row of resolved) {
+      // Ours: the receipt names the answer's stored revision by its digest, never its text, which can hold a value
+      // registered for the task (the agent read it masked). Postgres normalizes the JSON as it does the stored result.
+      const [revision] = await tx.execute<{ digest: string }>(sql`select ${resultRevisionSql(sql`${JSON.stringify(row.result ?? null)}::jsonb`)} as digest`);
       const payload = { issueId: input.issue.id, interactionId: row.id, status: row.status,
-        resolvedAt: new Date(row.resolvedAt!).toISOString(), result: row.result ?? null };
+        resolvedAt: new Date(row.resolvedAt!).toISOString(), resultSha256: revision!.digest };
       if (seen.get(row.id)?.some(previous => isDeepStrictEqual(previous, payload))) continue;
       await appendHeartbeatRunEvent(tx, { companyId: input.companyId, agentId: input.agentId, runId: input.runId,
         eventType: INTERACTION_RESPONSE_READ_EVENT, stream: "system", level: "info", payload });
     }
   });
+}
+
+/** Ours: the digest a read receipt names an answer's stored revision by (its result, as Postgres writes the JSON). */
+export function resultRevisionSql(result: SQL) {
+  return sql<string>`encode(sha256(convert_to(coalesce(${result}, 'null'::jsonb)::text, 'UTF8')), 'hex')`;
 }
 
 /** Interaction receipts keep their typed payload; they never become editable comments. */
@@ -120,7 +128,8 @@ function consumedInteractionResponseExists(companyId: string, issueId: string, r
       AND response_read.payload->>'interactionId' = issue_thread_interactions.id::text
       AND response_read.payload->>'status' = issue_thread_interactions.status
       AND (response_read.payload->>'resolvedAt')::timestamptz = issue_thread_interactions.resolved_at
-      AND response_read.payload->'result' = COALESCE(issue_thread_interactions.result, 'null'::jsonb)
+      AND (response_read.payload->>'resultSha256' = ${resultRevisionSql(sql`issue_thread_interactions.result`)}
+        OR response_read.payload->'result' = COALESCE(issue_thread_interactions.result, 'null'::jsonb))
       AND consuming_run.context_snapshot->>'issueId' = ${issueId}
       AND consuming_run.status = 'succeeded' AND consuming_run.started_at IS NOT NULL
       AND consuming_run.agent_id = consumed_task.assignee_agent_id
