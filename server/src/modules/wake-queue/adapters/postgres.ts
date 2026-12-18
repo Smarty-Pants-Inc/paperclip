@@ -1,4 +1,5 @@
 import { FINISHED_COORDINATOR_PHASES } from "../../../services/system-recovery-state.js";
+import { newRunSnapshot } from "../../../services/admitted-project.js";
 import { projectGitAuthorizationService } from "../../../services/project-git-authorization.js";
 import { notifyStrandedAgentStatus } from "../../../services/live-run-recovery-notifications.js";
 import { retireStoppedNativeStatusRetry } from "../../../services/native-runtime/native-status-retry-supersession.js";
@@ -725,8 +726,7 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
       const holderId = input.payload.quotaQuestionHolderRunId;
       const quotaQuestion = input.payload.mutation === "annotation_reaction" &&
         input.contextSnapshot.annotationReaction === "question" && typeof holderId === "string" && isUuidLike(holderId);
-      const newRun = await tx
-        .insert(heartbeatRuns)
+      const newRun = await tx.insert(heartbeatRuns)
         .values({
           companyId: input.deferredAgent.companyId,
           agentId: input.deferredAgent.id,
@@ -737,7 +737,7 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
           retryOfRunId: input.authorizedFailedChatRetry
             ? readNonEmptyString(input.contextSnapshot.retryOfRunId)
             : null,
-          contextSnapshot: input.contextSnapshot,
+          contextSnapshot: await newRunSnapshot(tx, input.companyId, input.issue.id, input.contextSnapshot),
           ...(quotaQuestion ? { resultJson: sql`(select '{"quotaInputHeld":true}'::jsonb
             from ${agentWakeupRequests} w join ${heartbeatRuns} h on h.id = ${holderId}
             join ${heartbeatRuns} prior on prior.id = h.retry_of_run_id
@@ -896,8 +896,7 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
         .then((rows) => rows[0]);
 
       await notifyRunDispatch(tx, { companyId, issueId: issue.id });
-      const queuedRun = await tx
-        .insert(heartbeatRuns)
+      const queuedRun = await tx.insert(heartbeatRuns)
         .values({
           companyId,
           agentId: recoveryAgent.id,
@@ -905,7 +904,7 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
           triggerDetail: "system",
           status: "queued",
           wakeupRequestId: wakeupRequest.id,
-          contextSnapshot: withRecoveryContext(
+          contextSnapshot: await newRunSnapshot(tx, companyId, issue.id, withRecoveryContext(
             {
               issueId: issue.id,
               taskId: issue.id,
@@ -919,7 +918,7 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
                 "The previous reviewer run ended while this execution-review stage was still pending. Submit the review decision now, or mark the issue blocked with the exact unblock action.",
             },
             "normal_model",
-          ),
+          )),
           sessionIdBefore: sessionBefore,
           retryOfRunId: finishingRun.id,
           updatedAt: now,
@@ -975,8 +974,7 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
         .then((rows) => rows[0]);
 
       await notifyRunDispatch(tx, { companyId, issueId: issue.id });
-      const queuedRun = await tx
-        .insert(heartbeatRuns)
+      const queuedRun = await tx.insert(heartbeatRuns)
         .values({
           companyId,
           agentId: recoveryAgent.id,
@@ -984,7 +982,7 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
           triggerDetail: "system",
           status: "queued",
           wakeupRequestId: wakeupRequest.id,
-          contextSnapshot,
+          contextSnapshot: await newRunSnapshot(tx, companyId, issue.id, contextSnapshot),
           responsibleUserId,
           sessionIdBefore: sessionBefore,
           retryOfRunId: finishingRun.id,
@@ -1518,6 +1516,7 @@ export function createWakeAdmissionWriter(rawTx: IssueAdmissionDbTransaction, ad
 export function createIssueWakePreflightReader(db: Db) {
   return async (companyId: string, issueId: string) => {
     const [issue] = await db.select({
+      placement: { id: issues.id, projectId: issues.projectId, createdAt: issues.createdAt },
       conversationAgentId: issues.conversationAgentId,
       conversationUserId: issues.conversationUserId,
       conversationState: issues.conversationState,

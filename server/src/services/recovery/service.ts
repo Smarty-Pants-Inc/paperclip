@@ -1,4 +1,5 @@
 import { wakeWaitersOfStalledIssues, type BlockerStallWakeup } from "./blocker-stall-wakeups.js";
+import { newRunSnapshot } from "../admitted-project.js";
 import { wakeReadyPoolDependentsForBlocker } from "../headless-task-queue.js";
 import { failedRunWorkspaceHoldRefusesStart } from "../remote-workspace-writer-hold.js";
 import { ANTIGRAVITY_SWARM_UNAVAILABLE } from "../antigravity-swarm-refusal.js";
@@ -3074,8 +3075,7 @@ export function recoveryService(
         })
         .returning()
         .then((rows) => rows[0]!);
-      const scheduledRun = await tx
-        .insert(heartbeatRuns)
+      const scheduledRun = await tx.insert(heartbeatRuns)
         .values({
           companyId: input.issue.companyId,
           agentId: input.agentId,
@@ -3089,7 +3089,7 @@ export function recoveryService(
           scheduledRetryAt: retryAt,
           scheduledRetryAttempt: 1,
           scheduledRetryReason: "provider_quota_recovery",
-          contextSnapshot: withRecoveryContext(
+          contextSnapshot: await newRunSnapshot(tx, input.issue.companyId, input.issue.id, withRecoveryContext(
             {
               issueId: input.issue.id,
               taskId: input.issue.id,
@@ -3098,7 +3098,7 @@ export function recoveryService(
               providerQuotaRetryNotBefore: retryAt.toISOString(),
             },
             "normal_model",
-          ),
+          )),
           updatedAt: now,
         })
         .returning()
@@ -3645,6 +3645,9 @@ export function recoveryService(
           created = Boolean(enqueuedRun);
         } else {
           scheduledRun = await db.transaction(async (tx) => {
+            // Delayed attempts bypass ordinary admission. Lock the task before
+            // the wake and retain that project through the new run's insert.
+            const admittedContext = await newRunSnapshot(tx, input.issue.companyId, input.issue.id, context);
             await notifyScheduledRetryDispatch(tx, { companyId: input.issue.companyId, issueId: input.issue.id });
             const wakeup = await tx
               .insert(agentWakeupRequests)
@@ -3673,8 +3676,7 @@ export function recoveryService(
               })
               .returning()
               .then((rows) => rows[0]!);
-            const run = await tx
-              .insert(heartbeatRuns)
+            const run = await tx.insert(heartbeatRuns)
               .values({
                 companyId: input.issue.companyId,
                 agentId,
@@ -3687,7 +3689,7 @@ export function recoveryService(
                 scheduledRetryAttempt: input.attempt,
                 scheduledRetryReason: ISSUE_DISPOSITION_REPAIR_RETRY_REASON,
                 responsibleUserId: sourceRun?.responsibleUserId ?? null,
-                contextSnapshot: context,
+                contextSnapshot: admittedContext,
                 updatedAt: now,
               })
               .returning()

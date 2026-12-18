@@ -425,7 +425,7 @@ async function findAvailableConnection(db: Db, task: Task, intent: Intent, polic
   const access = await createToolGatewayService(db).summarizeConnectionAccessForAgent({
     companyId: task.companyId, connectionId: connection.id, agentId: payload.requestingAgentId,
     heartbeatRunId: policyRunId === undefined ? intent.sourceRunId ?? null : policyRunId,
-    issueId: task.id, projectId: task.projectId,
+    issueId: task.id,
   });
   return access.allowedCount + access.askFirstCount > 0 ? connection : null;
 }

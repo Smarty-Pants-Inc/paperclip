@@ -144,6 +144,8 @@ import {
   agents,
   agentWakeupRequests,
   approvals,
+  browserUseRuns,
+  browserUseSessions,
   companies,
   companyMemberships,
   companySecrets,
@@ -281,9 +283,9 @@ import {
   REMOTE_URL_SECRET_CONFIG_PATH,
   remoteUrlCredentialMatchesPublicUrl,
 } from "./remote-url-credentials.js";
+import { runAdmittedProjectIdSql, runAdmittedNoProjectSql } from "./admitted-project.js";
 import {
   createToolAccessDecisionCache,
-  runContextSnapshotString,
   toolAccessPolicyService,
   type ToolAccessDecisionCache,
 } from "./tool-access-policy.js";
@@ -1893,10 +1895,10 @@ export function createToolGatewayService(
    * The implicit connector of a legacy plugin tool, when it is installed for
    * this agent: its connection and the catalog entry for this tool.
    */
-  async function legacyPluginToolBinding(companyId: string, agentId: string, toolName: string) {
+  async function legacyPluginToolBinding(database: Db, companyId: string, agentId: string, toolName: string) {
     const separator = toolName.indexOf(":");
     if (separator <= 0) return null;
-    const [row] = await db
+    const [row] = await database
       .select({ connectionId: toolConnections.id, applicationId: toolConnections.applicationId, catalogEntryId: toolCatalogEntries.id })
       .from(toolConnections)
       .innerJoin(toolConnectionInstalls, and(
@@ -1926,31 +1928,35 @@ export function createToolGatewayService(
   /**
    * A legacy plugin tool keeps today's access decision (its name, grants and
    * policies), and the action rules saved on its implicit connector can only
-   * restrict it further: Off hides it and Ask first requires approval. The
-   * connector check uses a name no existing rule can match, so it never
-   * grants anything a legacy rule did not.
+   * restrict it further. Both views share a single set of rate admissions.
    */
   async function decideWithLegacyPluginRules(
     input: ToolAccessDecisionInput,
     decisionOptions: Parameters<typeof decideGatewayPolicy>[1] = {},
+    policy = basePolicyService,
+    database: Db = db,
   ): Promise<ToolAccessDecision> {
-    const decision = await decideGatewayPolicy(input, decisionOptions);
+    const decision = await decideGatewayPolicy(input, decisionOptions, policy, database);
     const agentId = input.actor.agentId;
-    if (decision.decision !== "allow" || input.request.providerType !== "paperclip_plugin" || !agentId) return decision;
-    const binding = await legacyPluginToolBinding(input.companyId, agentId, input.request.toolName);
+    // Review also exposes the tool. Require the connector decision before either listing or asking.
+    if ((decision.decision !== "allow" && decision.decision !== "require_approval")
+      || input.request.providerType !== "paperclip_plugin" || !agentId) return decision;
+    const binding = await legacyPluginToolBinding(database, input.companyId, agentId, input.request.toolName);
     if (!binding) return decision;
     const restricted = await decideGatewayPolicy({
-      ...input,
-      consumeRateLimit: false,
-      request: {
-        ...input.request,
-        toolName: `legacy-plugin-tool:${binding.catalogEntryId}`,
-        applicationId: binding.applicationId,
-        connectionId: binding.connectionId,
-        catalogEntryId: binding.catalogEntryId,
-      },
-    }, { ...decisionOptions, cache: undefined });
-    return restricted.decision === "allow" ? decision : restricted;
+      ...input, request: { ...input.request, ...binding },
+    }, { ...decisionOptions, cache: undefined, legacyName: { decision, request: input.request } }, policy, database);
+    const result = restricted.decision === "allow" ? decision : restricted;
+    if (!input.consumeRateLimit) return result;
+    const policyExplanation = { ...result.policyExplanation };
+    for (const key of ["consumedRateAdmissions", "delegatedCallerConsumedRateAdmissions"]) {
+      const charges = [decision, restricted].flatMap(side => {
+        const values = side.policyExplanation?.[key];
+        return Array.isArray(values) ? values : [];
+      });
+      if (charges.length) policyExplanation[key] = charges;
+    }
+    return { ...result, policyExplanation };
   }
 
   const policyService = {
@@ -1988,26 +1994,78 @@ export function createToolGatewayService(
     "deny_missing_tool",
   ]);
 
+  class RejectedLegacyAdmission extends Error {
+    constructor(readonly decision: ToolAccessDecision) { super(decision.explanation); }
+  }
+
+  async function rejectWithAudit(input: ToolAccessDecisionInput, decision: ToolAccessDecision): Promise<never> {
+    await basePolicyService.writeAudit(input, decision);
+    throw new ToolGatewayHttpError(policyErrorStatus(decision), decision.explanation, decision.reasonCode, {
+      tool: input.request.toolName, decision: decision.decision, matchedPolicyIds: decision.matchedPolicyIds,
+    });
+  }
+
+  // Both plugin entry points and durable publications must recognize a result read before spending.
+  // A failed publication preflight without an outbox record is still a dispatch, not a result read.
+  async function checkDispatch<T>(input: ToolAccessDecisionInput, readPublication?: (id: string) => Promise<T>) {
+    if (input.request.providerType === "paperclip_plugin" && (input.request.idempotencyKey || input.request.sideEffecting)) {
+      // Reserve the scoped key before either policy view can consume a slot. Commit the invocation
+      // and its receipts together, never holding the transaction while waiting for a worker.
+      return db.transaction(async tx => {
+        const database = tx as unknown as Db;
+        const policy = toolAccessPolicyService(tx, { toolActionSigningSecret: options.toolActionSigningSecret });
+        const replayId = await policy.findDispatchedRequest(input, async key => {
+          await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${key}, 0))`);
+        });
+        const access = await decideWithLegacyPluginRules(replayId ? { ...input, consumeRateLimit: false } : input,
+          replayId ? { dispatchedInvocationId: replayId } : {}, policy, database);
+        const opener = input.runContext?.sessionOpenedByUserId;
+        if (opener) access.policyExplanation = { ...access.policyExplanation, sessionOpenedByUserId: opener };
+        if (!access.allowed && (replayId || INVALID_CONTEXT_DENIAL_CODES.has(access.reasonCode))) {
+          throw new RejectedLegacyAdmission(access);
+        }
+        const reserved = await recordToolInvocation(input, access, { replayId }, policy, database);
+        return { access, previousReceipt: null, replayId, reserved };
+      }).catch(error => {
+        // Roll back the reservation and any charges first. The denial must outlive that transaction.
+        if (error instanceof RejectedLegacyAdmission) return rejectWithAudit(input, error.decision);
+        throw error;
+      });
+    }
+    const previousId = readPublication ? await policyService.findDispatchedRequest(input) : null;
+    const previousReceipt = previousId && readPublication ? await readPublication(previousId) : null;
+    const access = !previousId ? await policyService.decide(input)
+      : previousReceipt
+        ? await policyService.decide({ ...input, consumeRateLimit: false }, { dispatchedInvocationId: previousId })
+        // Reuse the admission transaction: a newly applicable limit and its receipt must commit together.
+        : await basePolicyService.admitInvocation(input, previousId, undefined, (policy, request, tx) =>
+          decideGatewayPolicy(request, { retryDispatchId: previousId, requiredGatewayAction: "tools/call" }, policy, tx), true);
+    if (previousId && !access.allowed) {
+      await policyService.writeAudit(input, access);
+      throw new ToolGatewayHttpError(policyErrorStatus(access), access.explanation, access.reasonCode);
+    }
+    return { access, previousReceipt, replayId: previousId, reserved: null };
+  }
+
   async function recordToolInvocation(
     input: ToolAccessDecisionInput,
     decision: ToolAccessDecision,
-    recordOptions?: { claimIdempotencyKey?: boolean },
+    recordOptions?: { claimIdempotencyKey?: boolean; replayId?: string | null },
+    policy = basePolicyService,
+    database: Db = db,
   ) {
     if (!decision.allowed && INVALID_CONTEXT_DENIAL_CODES.has(decision.reasonCode)) {
-      await policyService.writeAudit(input, decision);
-      throw new ToolGatewayHttpError(
-        policyErrorStatus(decision),
-        decision.explanation,
-        decision.reasonCode,
-        {
-          tool: input.request.toolName,
-          decision: decision.decision,
-          matchedPolicyIds: decision.matchedPolicyIds,
-        },
-      );
+      return rejectWithAudit(input, decision);
+    }
+    if (recordOptions?.replayId) {
+      // If the result disappeared mid-check, never insert a new invocation on a read-only decision.
+      const [invocation] = await database.select().from(toolInvocations).where(and(
+        eq(toolInvocations.companyId, input.companyId), eq(toolInvocations.id, recordOptions.replayId)));
+      if (!invocation) throw new ToolGatewayHttpError(409, "The saved operation changed during replay", "replay_changed");
+      return { invocation, replayed: true, actionRequest: null };
     }
     try {
-      return await policyService.recordInvocation(input, decision, recordOptions);
+      return await policy.recordInvocation(input, decision, recordOptions);
     } catch (error) {
       const details = error instanceof HttpError ? asRecord(error.details) : null;
       if (error instanceof HttpError && error.status === 409 && details?.reasonCode === "legacy_tool_idempotency_unverifiable") {
@@ -2736,6 +2794,7 @@ export function createToolGatewayService(
       status: string;
       issueId: string | null;
       projectId: string | null;
+      admittedNoProject: boolean;
     };
   }): Promise<{ issueId: string | null; projectId: string | null }> {
     const scope = matchingToolDiscoveryScope(db, {
@@ -2751,7 +2810,8 @@ export function createToolGatewayService(
           agentId: heartbeatRuns.agentId,
           status: heartbeatRuns.status,
           issueId: boundRunIssueIdSql(),
-          projectId: runContextSnapshotString("projectId"),
+          projectId: runAdmittedProjectIdSql(),
+          admittedNoProject: runAdmittedNoProjectSql(),
         })
         .from(heartbeatRuns)
         .where(eq(heartbeatRuns.id, input.runId))
@@ -2779,9 +2839,8 @@ export function createToolGatewayService(
       const snapshotProjectId = stringValue(run.projectId);
       if (
         (input.issueId && snapshotIssueId && input.issueId !== snapshotIssueId) ||
-        (input.projectId &&
-          snapshotProjectId &&
-          input.projectId !== snapshotProjectId)
+        (input.projectId && (run.admittedNoProject ||
+          (snapshotProjectId && input.projectId !== snapshotProjectId)))
       ) {
         throw new ToolGatewayHttpError(
           403,
@@ -2804,14 +2863,16 @@ export function createToolGatewayService(
             "run_context_mismatch",
           );
         }
-        if (projectId && projectId !== issue.projectId) {
+        // Only the run's own saved task can move. Never accept a mismatch
+        // supplied by the caller. The policy also checks the live restrictions.
+        if (projectId && projectId !== issue.projectId && !(snapshotIssueId && snapshotProjectId)) {
           throw new ToolGatewayHttpError(
             403,
             "Project context does not match issue context",
             "run_context_mismatch",
           );
         }
-        projectId = projectId ?? issue.projectId;
+        if (!run.admittedNoProject) projectId ??= issue.projectId;
       }
       if (projectId) {
         const [project] = await db
@@ -10856,7 +10917,8 @@ export function createToolGatewayService(
           status: heartbeatRuns.status,
           responsibleUserId: heartbeatRuns.responsibleUserId,
           issueId: boundRunIssueIdSql(),
-          projectId: runContextSnapshotString("projectId"),
+          projectId: runAdmittedProjectIdSql(),
+          admittedNoProject: runAdmittedNoProjectSql(),
         })
         .from(heartbeatRuns)
         .where(eq(heartbeatRuns.id, tokenRunId))
@@ -11813,6 +11875,17 @@ export function createToolGatewayService(
     session: ToolGatewaySession,
     identityContextId: string | undefined,
   ) {
+    // Both the confirmation and its later dispatch rebuild this session. The
+    // issuing run may have finished, so restore its binding without requiring
+    // an active session. The policy rechecks the live task's restrictions.
+    if (session.runId && session.issueId) {
+      const [origin] = await db.select({ issueId: boundRunIssueIdSql(), projectId: runAdmittedProjectIdSql(),
+        admittedNoProject: runAdmittedNoProjectSql() }).from(heartbeatRuns)
+        .where(and(eq(heartbeatRuns.companyId, session.companyId), eq(heartbeatRuns.id, session.runId)));
+      if (origin?.issueId === session.issueId && (origin.projectId || origin.admittedNoProject)) {
+        session.projectId = origin.projectId;
+      }
+    }
     if (session.gatewayTokenId && session.gatewayId) {
       const [token] = await db.select({ subjectType: toolMcpGatewayTokens.subjectType, issuer: toolMcpGatewayTokens.createdByAgentId, userId: toolMcpGatewayTokens.responsibleUserId })
         .from(toolMcpGatewayTokens).where(and(eq(toolMcpGatewayTokens.id, session.gatewayTokenId), eq(toolMcpGatewayTokens.companyId, session.companyId), eq(toolMcpGatewayTokens.gatewayId, session.gatewayId)));
@@ -13249,16 +13322,33 @@ export function createToolGatewayService(
 
     async browserUseSessionAuthorized(binding: { companyId: string; agentId: string; runId: string; issueId: string; connectionId: string; grantId: string; invocationId: string }) {
       const [connection] = await db.select().from(toolConnections).where(and(eq(toolConnections.companyId, binding.companyId), eq(toolConnections.id, binding.connectionId)));
-      const [invocation] = await db.select().from(toolInvocations).where(and(eq(toolInvocations.companyId, binding.companyId), eq(toolInvocations.id, binding.invocationId)));
-      if (!connection || !invocation || !connection.enabled || connection.status !== "active") return false;
-      const [issue] = await db.select({ projectId: issues.projectId }).from(issues).where(and(eq(issues.companyId, binding.companyId), eq(issues.id, binding.issueId)));
-      const session: ToolGatewaySession = { ...binding, id: randomUUID(), token: "", projectId: issue?.projectId ?? null, createdAt: new Date(), expiresAt: new Date(Date.now() + 60000) };
+      // Monitoring has no copy of the private task arguments. Only the browser work bound to this exact
+      // invocation and grant can supply its stored identity. A later status call can adopt the monitor.
+      const [invocation] = await db.select({ runId: toolInvocations.runId, gatewayId: toolInvocations.gatewayId,
+        monitorRunId: browserUseRuns.heartbeatRunId, toolName: toolInvocations.toolName,
+        argumentsHash: toolInvocations.argumentsHash }).from(toolInvocations)
+        .innerJoin(browserUseRuns, eq(browserUseRuns.invocationId, toolInvocations.id))
+        .innerJoin(browserUseSessions, eq(browserUseSessions.id, browserUseRuns.sessionId))
+        .where(and(eq(toolInvocations.companyId, binding.companyId), eq(toolInvocations.id, binding.invocationId),
+          eq(toolInvocations.issueId, binding.issueId), eq(toolInvocations.agentId, binding.agentId),
+          eq(toolInvocations.connectionId, binding.connectionId), eq(browserUseRuns.companyId, binding.companyId),
+          // The one-time adoption may have committed since reconcile sampled the original parent.
+          or(eq(browserUseRuns.heartbeatRunId, binding.runId), and(eq(toolInvocations.runId, binding.runId),
+            eq(toolInvocations.approvalState, "approved"), isNull(browserUseRuns.detachedUntil))),
+          eq(browserUseSessions.companyId, binding.companyId),
+          eq(browserUseSessions.issueId, binding.issueId), eq(browserUseSessions.agentId, binding.agentId),
+          eq(browserUseSessions.connectionId, binding.connectionId), eq(browserUseSessions.grantId, binding.grantId)));
+      if (!connection || !invocation?.runId || !connection.enabled || connection.status !== "active") return false;
+      const session: ToolGatewaySession = { ...binding, runId: invocation.monitorRunId, id: randomUUID(), token: "",
+        projectId: null, createdAt: new Date(), expiresAt: new Date(Date.now() + 60000) };
       try {
         const grant = await resolveConnectionGrant(session, connection, false);
         if (grant.id !== binding.grantId) return false;
         const tool = (await connectedMcpToolsForConnection(binding.companyId, binding.connectionId)).find(t => t.name === invocation.toolName);
         if (!tool) return false;
-        const decision = await policyService.decide(policyInputForTool({ session, tool, consumeRateLimit: false }));
+        const decision = await policyService.decide(policyInputForTool({
+          session: { ...session, runId: invocation.runId, gatewayId: invocation.gatewayId }, tool, consumeRateLimit: false,
+        }), { dispatchedInvocationId: binding.invocationId, admittedPreviewHash: invocation.argumentsHash ?? undefined });
         return decision.allowed || decision.decision === "require_approval";
       } catch { return false; }
     },
@@ -14651,7 +14741,8 @@ export function createToolGatewayService(
         if (replay?.matched) {
           let replayResult: unknown = replay.result;
           if (tool.providerType === "paperclip_github_chat" && (GITHUB_DURABLE_PUBLICATION_TOOLS as readonly string[]).includes(tool.upstreamToolName ?? "")) {
-            const access = await policyService.decide(policyInputForTool({ session, tool, parameters: effectiveParameters, consumeRateLimit: false }));
+            const access = await policyService.decide(policyInputForTool({ session, tool, parameters: effectiveParameters,
+              consumeRateLimit: false }), { dispatchedInvocationId: replay.invocationId });
             if (!access.allowed && access.decision !== "require_approval")
               throw new ToolGatewayHttpError(policyErrorStatus(access), access.explanation, access.reasonCode);
             const receipt = await githubChatReviewService(db).readPublicationReceipt(session, tool.upstreamToolName ?? "", effectiveParameters, replay.invocationId);
@@ -15062,7 +15153,19 @@ export function createToolGatewayService(
           idempotencyKey: input.idempotencyKey,
           consumeRateLimit: true,
         });
-        let accessDecision = await policyService.decide(decisionInput);
+        const durablePublication = tool.providerType === "paperclip_github_chat"
+          && (GITHUB_DURABLE_PUBLICATION_TOOLS as readonly string[]).includes(tool.upstreamToolName ?? "");
+        const readPublication = async (id: string) => {
+          try {
+            return await githubChatReviewService(db).readPublicationReceipt(session, tool.upstreamToolName!, effectiveParameters, id);
+          } catch (error) {
+            if (error instanceof HttpError && error.status === 409)
+              throw new ToolGatewayHttpError(409, error.message, "github_idempotency_conflict");
+            throw error;
+          }
+        };
+        const { access, replayId, previousReceipt, reserved } = await checkDispatch(decisionInput, durablePublication ? readPublication : undefined);
+        let accessDecision = access;
         if (session.createdByUserId) {
           accessDecision = { ...accessDecision, policyExplanation: { ...accessDecision.policyExplanation, sessionOpenedByUserId: session.createdByUserId } };
         }
@@ -15082,12 +15185,10 @@ export function createToolGatewayService(
           };
         }
         if (accessDecision.decision === "require_approval") reviewableApprovalTarget(tool, effectiveParameters);
-        const recorded = await recordToolInvocation(
+        const recorded = reserved ?? await recordToolInvocation(
           decisionInput,
           accessDecision,
-          accessDecision.reasonCode === "github_repo_outside_app_installations"
-            ? { claimIdempotencyKey: false }
-            : undefined,
+          { replayId, claimIdempotencyKey: accessDecision.reasonCode !== "github_repo_outside_app_installations" },
         );
         await policyService.writeAudit(decisionInput, accessDecision);
         invocationId = recorded.invocation.id;
@@ -15132,16 +15233,7 @@ export function createToolGatewayService(
         if (retryingGitHubPublication) {
           // Invocation hashes describe shortened audit previews. The durable
           // publication checks the complete saved request and current authority.
-          let receipt;
-          try {
-            receipt = await githubChatReviewService(db).readPublicationReceipt(
-              session, tool.upstreamToolName!, effectiveParameters, invocationId,
-            );
-          } catch (error) {
-            if (error instanceof HttpError && error.status === 409)
-              throw new ToolGatewayHttpError(409, error.message, "github_idempotency_conflict");
-            throw error;
-          }
+          const receipt = previousReceipt ?? await readPublication(invocationId);
           if (receipt) {
             recoveredGitHubPublication = { content: JSON.stringify(receipt), data: receipt };
           } else {
@@ -15680,12 +15772,9 @@ export function createToolGatewayService(
         parameters: requestedParameters,
         consumeRateLimit: true,
       });
-      const accessDecision = await policyService.decide(decisionInput);
+      const { access: accessDecision, replayId, reserved } = await checkDispatch(decisionInput);
       if (accessDecision.decision === "require_approval") reviewableApprovalTarget(tool, requestedParameters);
-      const recorded = await recordToolInvocation(
-        decisionInput,
-        accessDecision,
-      );
+      const recorded = reserved ?? await recordToolInvocation(decisionInput, accessDecision, { replayId });
       await policyService.writeAudit(decisionInput, accessDecision);
       invocationId = recorded.invocation.id;
 

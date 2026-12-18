@@ -7,6 +7,7 @@ import { agents, agentApiKeys, heartbeatRuns, runIdentityContexts, issues, proje
 import { forbidden } from "../errors.js";
 import { authorizationService, authorizationDeniedDetails, canActorReadIssuePrivacy, canActorReadProjectPrivacy, type AuthorizationActor, type AuthorizationDecision } from "./authorization.js";
 import { captureRunIdentity, runIdentityTaskFields, type RunIdentityCapture } from "./run-identity.js";
+import { runAdmittedNoProjectSql, runAdmittedProjectIdSql } from "./admitted-project.js";
 import type { LogActivityInput } from "./activity-log.js";
 import type { ConnectionManagementAction, ConnectionManagementResource } from "./connection-management-policy.js";
 
@@ -111,8 +112,14 @@ export function connectionManagementService(db: Db) {
         if ((context?.responsibleUserId ?? run.responsibleUserId) !== responsibleUserId) throw forbidden("Run responsible-user authority has changed");
         const snapshot = run.contextSnapshot ?? {};
         const issueId = run.issueId ?? (typeof snapshot.issueId === "string" ? snapshot.issueId : typeof snapshot.taskId === "string" ? snapshot.taskId : null);
-        const [issue] = issueId ? await db.select().from(issues).where(and(eq(issues.id, issueId), eq(issues.companyId, resource.companyId))) : [];
-        workContext = { runId: run.id, issueId, projectId: issue?.projectId ?? null };
+        // Test calls and setup messages inherit the run's authority, even on a later recheck.
+        // Keep eligibility and the resource's management checks on the live task.
+        const [issue] = issueId ? await db.select({ assigneeAgentId: issues.assigneeAgentId, status: issues.status,
+          workMode: issues.workMode, projectId: issues.projectId, admission: runAdmittedProjectIdSql(),
+          unscoped: runAdmittedNoProjectSql() }).from(issues).innerJoin(heartbeatRuns, and(
+          eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, issues.companyId), eq(heartbeatRuns.agentId, actor.agentId)))
+          .where(and(eq(issues.id, issueId), eq(issues.companyId, resource.companyId))) : [];
+        workContext = { runId: run.id, issueId, projectId: issue?.unscoped ? null : issue?.admission ?? issue?.projectId ?? null };
         if (issueId && (!issue || issue.assigneeAgentId !== actor.agentId || ["cancelled", "done"].includes(issue.status))) throw forbidden("Run no longer owns an eligible task");
         if (snapshot.paperclipSkillTest || issue?.workMode === "skill_test") throw forbidden("Skill tests cannot administer connections");
         if ((options.mutation ?? action !== "connections:read") && issue && issue.workMode !== "standard") throw forbidden("Connection changes are unavailable in Ask and Plan modes");

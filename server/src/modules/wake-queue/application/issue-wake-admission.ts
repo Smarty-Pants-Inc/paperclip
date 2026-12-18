@@ -2,6 +2,7 @@ import { canActorRetryConversation, isConversation, isConversationExecutionWake,
 import type { RunSummary } from "./types.js";
 
 type ConversationWakeIssue = {
+  placement?: { id: string; projectId: string | null; createdAt: Date };
   conversationAgentId: string | null;
   conversationUserId: string | null;
   conversationState: string | null;
@@ -22,7 +23,7 @@ export function createIssueWakePreflight(readIssue: (companyId: string, issueId:
     hasIndependentConversationWakeCause: boolean;
     annotationQuestionReaction?: boolean;
   }): Promise<
-    | { kind: "eligible"; onboardingCompletion: boolean }
+    | { kind: "eligible"; onboardingCompletion: boolean; placement?: ConversationWakeIssue["placement"] }
     | { kind: "skipped" }
     | { kind: "conversation_owner_required"; action: "start" | "retry" }
   > {
@@ -46,7 +47,7 @@ export function createIssueWakePreflight(readIssue: (companyId: string, issueId:
         return { kind: "skipped" };
       }
     }
-    return { kind: "eligible", onboardingCompletion };
+    return { kind: "eligible", onboardingCompletion, placement: issue?.placement };
   };
 }
 

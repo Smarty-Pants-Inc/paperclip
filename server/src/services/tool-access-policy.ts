@@ -55,6 +55,7 @@ import {
 } from "./tool-profile-binding-precedence.js";
 import { recordToolRuntimeAuditWriteFailure } from "./tool-runtime-metrics.js";
 import { createRunSecretRedactionRegistry } from "./run-secret-redaction.js";
+import { runAdmittedProjectIdSql, runAdmittedNoProjectSql } from "./admitted-project.js";
 import { canonicalToolArguments, maskProviderSecrets, priorToolRequestIdentityHash, readSignedToolArgumentsPayload, toolRequestIdentityHash,
   WITHHELD_SHAPE_DIGEST, withheldProviderShapeDigest } from "./tool-content-guards.js";
 import {
@@ -84,6 +85,8 @@ export type ToolAccessContext = {
   heartbeatRunId: string | null;
   issueId: string | null;
   projectId: string | null;
+  /** Only restrictions, never grants, come from the task's new project. */
+  movedToProjectId?: string | null;
   routineId: string | null;
   gatewayId: string | null;
   applicationId: string | null;
@@ -207,6 +210,19 @@ type EffectiveProfileState = {
   hasTimeWindowConditions: boolean;
 };
 
+export type ToolAccessDecisionOptions = {
+  cache?: ToolAccessDecisionCache;
+  admittedInvocationId?: string;
+  /** Read-only checks of work already handed to an outbox or provider, including after its gateway call settled. */
+  dispatchedInvocationId?: string;
+  /** A prior admission without an outbox result still needs a real preflight for dispatch. */
+  retryDispatchId?: string;
+  admittedPreviewHash?: string;
+  sharedRateDecision?: ToolAccessDecision;
+  /** The name-side decision for the same legacy call. Only the connector can restrict it further. */
+  legacyName?: { decision: ToolAccessDecision; request: ToolAccessDecisionInput["request"] };
+};
+
 type DecisionCacheState = {
   resolved: Map<string, unknown>;
   effectiveProfilesResolved: Map<string, EffectiveProfileState>;
@@ -233,6 +249,7 @@ type DecisionCacheState = {
     agentId: string;
     issueId: string | null;
     projectId: string | null;
+    admittedNoProject: boolean;
     routineId: string | null;
   }> | undefined;
   lastIssueId: string | null;
@@ -427,6 +444,11 @@ function sha256(value: unknown): string {
 const EMPTY_OBJECT_SHA256 = sha256({});
 
 type ConsumedRateAdmission = { policyId: string; versionHash: string; bucketKey?: string };
+
+function hasRateReceipt(receipts: unknown, policyId: string, versionHash: string, bucketKey: string) {
+  return Array.isArray(receipts) && receipts.some(item => isRecord(item) && item.policyId === policyId
+    && item.versionHash === versionHash && item.bucketKey === bucketKey);
+}
 function ratePolicyVersionHash(policy: typeof toolPolicies.$inferSelect): string {
   return sha256({ ...policy, createdAt: policy.createdAt.toISOString(), updatedAt: policy.updatedAt.toISOString() });
 }
@@ -551,6 +573,12 @@ function sideEffectIdempotencyKey(ctx: ToolAccessContext, argumentsHash: string,
   })}`;
 }
 
+function scopedInvocationKey(input: ToolAccessDecisionInput, ctx: ToolAccessContext, argumentsHash: string) {
+  const opener = input.runContext?.sessionOpenedByUserId;
+  const key = input.request.idempotencyKey ?? (input.request.sideEffecting ? sideEffectIdempotencyKey(ctx, argumentsHash) : null);
+  return { unscopedIdempotencyKey: key, idempotencyKey: key && opener ? `${key}:opened_by:${sha256(opener)}` : key };
+}
+
 function auditOutcome(accessDecision: ToolAccessDecision): "pending" | "success" | "denied" | "timeout" {
   if (accessDecision.decision === "allow") return "success";
   if (accessDecision.decision === "require_approval") return "pending";
@@ -672,6 +700,11 @@ function requireApproval(
   matchedPolicyIds: string[],
   extra: Partial<ToolAccessDecision> = {},
 ): ToolAccessDecision {
+  // A moved legacy action has no bound execute-on-approve path outside its originating run.
+  if (ctx.providerType === "paperclip_plugin" && ctx.movedToProjectId !== undefined) {
+    return decision("deny", "deny_policy_block", "This plugin action cannot be approved after a project move.",
+      effectiveProfileIds, matchedPolicyIds, extra);
+  }
   return ctx.connectionTransport === "rest_api" && ONEPASSWORD_VALUE_READS.has(ctx.upstreamToolName ?? "")
     ? decision("deny", "deny_ask_first_secret_read", "Reads of 1Password values cannot use Ask first; allow or deny this action.",
       effectiveProfileIds, matchedPolicyIds, extra)
@@ -1799,15 +1832,11 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
     if (originatingAgentId && (input.actor.actorType !== "agent" || input.actor.actorId !== originatingAgentId)) {
       return { ok: false, redaction, decision: decision("deny", "deny_run_context_mismatch", "Run origin does not match the authenticated actor.", [], [], { redactionPlan: redaction.redactionPlan }) };
     }
+    let keepAdmission = false;
+    let movedToProjectId: string | null | undefined;
     if (heartbeatRunId) {
       const runId = heartbeatRunId;
-      let runRows: Array<{
-        companyId: string;
-        agentId: string;
-        issueId: string | null;
-        projectId: string | null;
-        routineId: string | null;
-      }>;
+      let runRows: NonNullable<DecisionCacheState["lastRunRows"]>;
       if (cacheState && cacheState.lastRunId === runId && cacheState.lastRunRows !== undefined) {
         runRows = cacheState.lastRunRows;
       } else {
@@ -1821,7 +1850,8 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
                   companyId: heartbeatRuns.companyId,
                   agentId: heartbeatRuns.agentId,
                   issueId: boundRunIssueIdSql(),
-                  projectId: runContextSnapshotString("projectId"),
+                  projectId: runAdmittedProjectIdSql(),
+                  admittedNoProject: runAdmittedNoProjectSql(),
                   routineId: runContextSnapshotString("routineId"),
                 })
                 .from(heartbeatRuns)
@@ -1840,10 +1870,11 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
       const runProjectId = nonBlankString(run.projectId);
       const runRoutineId = nonBlankString(run.routineId);
       if ((issueId && runIssueId && issueId !== runIssueId)
-        || (projectId && runProjectId && projectId !== runProjectId)
+        || (projectId && (run.admittedNoProject || (runProjectId && projectId !== runProjectId)))
         || (routineId && runRoutineId && routineId !== runRoutineId)) {
         return { ok: false, redaction, decision: decision("deny", "deny_run_context_mismatch", "Supplied run context does not match the stored heartbeat context.", [], [], { redactionPlan: redaction.redactionPlan }) };
       }
+      keepAdmission = Boolean(runIssueId && (runProjectId || run.admittedNoProject));
       issueId = runIssueId ?? issueId;
       projectId = runProjectId ?? projectId;
       routineId = runRoutineId ?? routineId;
@@ -1870,10 +1901,11 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
       if (!issue || issue.companyId !== input.companyId) {
         return { ok: false, redaction, decision: decision("deny", "deny_company_boundary", "Issue context is outside the company.", [], [], { redactionPlan: redaction.redactionPlan }) };
       }
-      if (projectId && projectId !== issue.projectId) {
+      if (keepAdmission) {
+        if (projectId !== issue.projectId) movedToProjectId = issue.projectId;
+      } else if (projectId && projectId !== issue.projectId) {
         return { ok: false, redaction, decision: decision("deny", "deny_run_context_mismatch", "Project context does not match the issue context.", [], [], { redactionPlan: redaction.redactionPlan }) };
-      }
-      projectId = projectId ?? issue.projectId;
+      } else projectId ??= issue.projectId;
     }
     if (projectId) {
       const contextProjectId = projectId;
@@ -2116,6 +2148,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
         heartbeatRunId,
         issueId,
         projectId,
+        ...(movedToProjectId !== undefined ? { movedToProjectId } : {}),
         routineId,
         gatewayId,
         applicationId,
@@ -2131,7 +2164,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
         upstreamToolName,
         toolName: input.request.toolName,
         riskLevel,
-        argumentsHash: input.request.sideEffecting
+        argumentsHash: input.request.sideEffecting || (providerType === "paperclip_plugin" && input.request.idempotencyKey)
           ? toolRequestIdentityHash(input.request.arguments, options.toolActionSigningSecret)
           : redaction.summary.sha256 ?? sha256(input.request.arguments ?? {}),
         arguments: input.request.arguments ?? {},
@@ -2489,8 +2522,11 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
     });
   }
 
-  async function admittedRateLimitAdmissions(ctx: ToolAccessContext, invocationId: string, previewHash?: string): Promise<ConsumedRateAdmission[] | null> {
+  async function boundInvocationReceipt(ctx: ToolAccessContext, ref: { id: string } | { key: string }, previewHash?: string,
+    dispatched = false) {
+    if ("id" in ref && !CANONICAL_UUID_RE.test(ref.id)) return null;
     const [invocation] = await db.select({
+      id: toolInvocations.id,
       actorType: toolInvocations.actorType, actorId: toolInvocations.actorId, agentId: toolInvocations.agentId,
       runId: toolInvocations.runId, issueId: toolInvocations.issueId, gatewayId: toolInvocations.gatewayId,
       applicationId: toolInvocations.applicationId, connectionId: toolInvocations.connectionId,
@@ -2499,7 +2535,8 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
       upstreamToolName: toolInvocations.upstreamToolName, argumentsHash: toolInvocations.argumentsHash,
       status: toolInvocations.status, policyDecision: toolInvocations.policyDecision, approvalState: toolInvocations.approvalState,
       policyExplanation: toolInvocations.policyExplanation,
-    }).from(toolInvocations).where(and(eq(toolInvocations.companyId, ctx.companyId), eq(toolInvocations.id, invocationId)));
+    }).from(toolInvocations).where(and(eq(toolInvocations.companyId, ctx.companyId),
+      "id" in ref ? eq(toolInvocations.id, ref.id) : eq(toolInvocations.idempotencyKey, ref.key)));
     // A parked request already spent its slot before asking for review. Reusing
     // that admission only skips the same rate rule; current policy and the
     // gateway's approval/claim owners still decide whether it may execute.
@@ -2508,8 +2545,10 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
     const isDelegatedCaller = invocation?.actorType === "agent" && invocation.actorId === ctx.agentId
       && (delegated?.agentId === ctx.agentId || gatewayIssuer === ctx.agentId) && invocation.agentId !== ctx.agentId;
     const authorized = invocation && (
-      (invocation.status === "executing" && (invocation.policyDecision === "allow" || (invocation.policyDecision === "require_approval" && invocation.approvalState === "approved")))
-      || (invocation.status === "awaiting_approval" && invocation.policyDecision === "require_approval" && ["pending", "approved"].includes(invocation.approvalState))
+      ((invocation.status === "executing" || (dispatched && (["succeeded", "failed", "timed_out", "completed"].includes(invocation.status)
+        || (ctx.providerType === "paperclip_plugin" && invocation.status === "authorized"))))
+        && (invocation.policyDecision === "allow" || (invocation.policyDecision === "require_approval" && invocation.approvalState === "approved")))
+      || (!dispatched && invocation.status === "awaiting_approval" && invocation.policyDecision === "require_approval" && ["pending", "approved"].includes(invocation.approvalState))
     )
       && invocation.actorType === ctx.actorType && invocation.actorId === ctx.actorId && (invocation.agentId === ctx.agentId || isDelegatedCaller)
       && invocation.runId === ctx.heartbeatRunId && invocation.issueId === ctx.issueId && invocation.gatewayId === ctx.gatewayId
@@ -2518,11 +2557,29 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
       && invocation.providerType === ctx.providerType && invocation.applicationKey === ctx.applicationKey
       && invocation.upstreamToolName === ctx.upstreamToolName
       && (invocation.argumentsHash === ctx.argumentsHash || invocation.argumentsHash === previewHash);
-    if (!authorized) return null;
+    if (!authorized) {
+      if (invocation && "key" in ref && ctx.providerType === "paperclip_plugin") {
+        throw conflict("This key is already bound to a different or unavailable plugin invocation.");
+      }
+      return null;
+    }
     const stored = invocation.policyExplanation?.[isDelegatedCaller ? "delegatedCallerConsumedRateAdmissions" : "consumedRateAdmissions"];
-    return Array.isArray(stored) ? stored.filter((item): item is ConsumedRateAdmission => isRecord(item)
+    const rates = Array.isArray(stored) ? stored.filter((item): item is ConsumedRateAdmission => isRecord(item)
       && typeof item.policyId === "string" && CANONICAL_UUID_RE.test(item.policyId)
       && typeof item.versionHash === "string" && /^[a-f0-9]{64}$/.test(item.versionHash)) : [];
+    return { id: invocation.id, rates };
+  }
+
+  // A caller key alone never proves a replay. Resolve the exact operation before spending a new slot.
+  async function findDispatchedRequest(input: ToolAccessDecisionInput, reserve?: (key: string) => Promise<void>) {
+    if (!input.request.sideEffecting && !input.request.idempotencyKey) return null;
+    const loaded = await loadContext(input);
+    if (!loaded.ok) return null;
+    const { ctx } = loaded;
+    const key = scopedInvocationKey(input, ctx, ctx.argumentsHash).idempotencyKey;
+    if (!key) return null;
+    await reserve?.(sha256([input.companyId, key]));
+    return (await boundInvocationReceipt(ctx, { key }, undefined, true))?.id ?? null;
   }
 
   /** Revalidate claimed work and persist new rate charges before provider dispatch. */
@@ -2535,6 +2592,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
       input: ToolAccessDecisionInput,
       transaction: Db,
     ) => Promise<ToolAccessDecision>,
+    unstagedPublication = false,
   ): Promise<ToolAccessDecision> {
     try {
       return await db.transaction(async tx => {
@@ -2553,8 +2611,11 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
           )).for("update");
           ownsClaim = request?.status === "executing" && request.updatedAt.getTime() === claim.claimedAt.getTime();
         }
+        const retryable = unstagedPublication && !claim && invocation?.providerType === "paperclip_github_chat"
+          && invocation.policyDecision === "allow" && invocation.approvalState === "not_required"
+          && ["failed", "timed_out"].includes(invocation.status) && !invocation.resultHash;
         if (!invocation || (claim && !ownsClaim)
-          || !(invocation.status === "executing" && invocation.policyDecision === "allow"
+          || !(retryable || invocation.status === "executing" && invocation.policyDecision === "allow"
             || ["awaiting_approval", "executing"].includes(invocation.status)
               && invocation.policyDecision === "require_approval" && invocation.approvalState === "approved"
             || invocation.status === "awaiting_approval" && invocation.policyDecision === "require_approval"
@@ -2568,7 +2629,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
         const result = evaluate
           ? await evaluate(admissionPolicy, admissionInput, tx as unknown as Db)
           : await admissionPolicy.decide(admissionInput, { admittedInvocationId: invocationId });
-        if (!result.allowed && result.decision !== "require_approval") {
+        if (!result.allowed && (unstagedPublication || result.decision !== "require_approval")) {
           // A later policy can reject after an earlier rate rule spent a slot.
           // Roll back both the new charges and their receipt on any rejection.
           throw new RejectedInvocationAdmission(result);
@@ -2599,10 +2660,17 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
    */
   async function decide(
     input: ToolAccessDecisionInput,
-    options: { cache?: ToolAccessDecisionCache; admittedInvocationId?: string; admittedPreviewHash?: string; sharedRateDecision?: ToolAccessDecision } = {},
+    options: ToolAccessDecisionOptions = {},
   ): Promise<ToolAccessDecision> {
     const consumedRateAdmissions: ConsumedRateAdmission[] = [];
     const result = await decideInternal(input, options, consumedRateAdmissions);
+    if (options.dispatchedInvocationId && !input.consumeRateLimit && input.runContext?.gatewayId
+      && (result.allowed || result.decision === "require_approval")) {
+      // The frozen Runner assignment can restrict a dispatch, but cannot keep a revoked connector alive.
+      // Require the current agent-side authority too, retaining the actual gateway for receipt identity.
+      const live = await decideInternal(input, options, [], true);
+      if (!live.allowed) return live;
+    }
     return consumedRateAdmissions.length ? { ...result,
       policyExplanation: { ...result.policyExplanation, consumedRateAdmissions },
     } : result;
@@ -2610,20 +2678,29 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
 
   async function decideInternal(
     input: ToolAccessDecisionInput,
-    options: { cache?: ToolAccessDecisionCache; admittedInvocationId?: string; admittedPreviewHash?: string; sharedRateDecision?: ToolAccessDecision },
+    options: ToolAccessDecisionOptions,
     consumedRateAdmissions: ConsumedRateAdmission[],
+    liveAuthority = false,
   ): Promise<ToolAccessDecision> {
-    const cache = input.consumeRateLimit === true || options.admittedInvocationId ? undefined : options.cache;
+    const cache = input.consumeRateLimit === true || options.admittedInvocationId || options.dispatchedInvocationId ? undefined : options.cache;
     const cacheState = getDecisionCacheState(cache);
     const loaded = await loadContext(input, cache, cacheState);
     if (!loaded.ok) return loaded.decision;
-    const { ctx, redaction } = loaded;
-    const admittedRates = options.admittedInvocationId
-      ? await admittedRateLimitAdmissions(ctx, options.admittedInvocationId, input.consumeRateLimit === true ? undefined : options.admittedPreviewHash) : [];
-    if (options.admittedInvocationId && input.consumeRateLimit === true && admittedRates === null) {
+    const { redaction } = loaded;
+    const ctx = liveAuthority ? { ...loaded.ctx, gatewayId: null } : loaded.ctx;
+    const dispatched = !input.consumeRateLimit ? options.dispatchedInvocationId : undefined;
+    const receiptId = options.admittedInvocationId ?? dispatched ?? options.retryDispatchId;
+    // Both views of a legacy action share the invocation recorded under its public name, without connector IDs.
+    const name = options.legacyName?.request;
+    const nameScope = name ? { ...loaded.ctx, applicationId: name.applicationId ?? null, connectionId: name.connectionId ?? null,
+      catalogEntryId: name.catalogEntryId ?? null, applicationKey: name.applicationKey ?? null } : null;
+    const receipt = receiptId ? await boundInvocationReceipt(nameScope ?? loaded.ctx, { id: receiptId },
+      input.consumeRateLimit ? undefined : options.admittedPreviewHash, !!(dispatched || options.retryDispatchId)) : null;
+    const admittedRates = receipt?.rates ?? [];
+    if (receiptId && input.consumeRateLimit === true && !receipt) {
       return decision("deny", "deny_policy_block", "Tool invocation no longer matches this admission.", [], []);
     }
-    if (input.consumeRateLimit === true) consumedRateAdmissions.push(...(admittedRates ?? []));
+    if (input.consumeRateLimit === true) consumedRateAdmissions.push(...admittedRates);
     let connectionBoundary: ConnectionAccessBoundary | null;
     if (ctx.actorType !== "agent" || !ctx.connectionId) {
       connectionBoundary = null;
@@ -2691,6 +2768,17 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
       ? []
       : selectPermittingProfiles(profileState.profiles, profileState.entriesByProfile, ctx);
     const permittedByProfile = permittingProfiles.length > 0;
+    // Legacy name grants and approval policies cannot turn an action on in its implicit connector.
+    if (options.legacyName) {
+      // A gateway-only assignment is a ceiling, not evidence that the gallery action is still On.
+      const live = ctx.gatewayId ? { ...ctx, gatewayId: null } : ctx;
+      const current = live === ctx ? profileState : await effectiveProfiles(live);
+      if (!permittedByProfile || !current.profiles.some(profile => isConnectionAccessProfile(profile, ctx.connectionId)
+        && profilePermitsTool(profile, current.entriesByProfile.get(profile.id), live))) {
+        return decision("deny", "deny_default", "This connector action is not enabled.", effectiveProfileIds, [],
+          { redactionPlan: redaction.redactionPlan });
+      }
+    }
     let enabledPolicies: PolicySelectorIndex<EnabledToolPolicy>;
     if (cacheState && cacheState.lastCompanyId === ctx.companyId && cacheState.lastEnabledPolicies !== undefined) {
       enabledPolicies = cacheState.lastEnabledPolicies;
@@ -2729,7 +2817,45 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
         },
       );
     }
-    const matchingPolicies = policyMatch.matching;
+    let matchingPolicies = policyMatch.matching;
+    let movedApproval: ToolAccessDecision | undefined;
+    if (ctx.movedToProjectId !== undefined) {
+      const moved = { ...ctx, projectId: ctx.movedToProjectId };
+      const current = matchEnabledToolPolicies(enabledPolicies, moved);
+      if ("unsupportedConditions" in current) {
+        return decision("deny", "deny_policy_block", "Tool access denied because a matching policy uses unsupported runtime conditions.",
+          effectiveProfileIds, [current.unsupportedConditions.policy.id], { redactionPlan: redaction.redactionPlan });
+      }
+      // The ordinary policy loop takes the first match. On a move, a grant of
+      // either priority must not override a block in either project. Never
+      // expose a policy's private description in the refusal.
+      const blocks = [...matchingPolicies, ...current.matching].filter(({ policy }) => policy.policyType === "block");
+      const first = blocks[0];
+      if (first) return decision("deny", "deny_policy_block", "Tool access is blocked by policy.",
+        effectiveProfileIds, [...new Set(blocks.map(({ policy }) => policy.id))], { redactionPlan: redaction.redactionPlan,
+          policyExplanation: { policyId: first.policy.id, policyType: "block", selectorMatched: true,
+            conditionsMatched: first.conditionEvaluation.matchedGroups } });
+      // Keep the admission side's grant semantics. Limits in either project
+      // restrict execution even before approval, once per distinct policy.
+      const rates = new Map([...matchingPolicies, ...current.matching]
+        .filter(({ policy }) => policy.policyType === "rate_limit").map(match => [match.policy.id, match]));
+      matchingPolicies = [...rates.values(), ...matchingPolicies.filter(({ policy }) => !rates.has(policy.id))];
+      // An approval is not itself a grant: only replace an otherwise allowed
+      // decision. In particular a default denial stays invisible in discovery.
+      const approval = current.matching.find(({ policy }) => policy.policyType === "require_approval"
+        || (policy.policyType === "trust_rule" && trustRuleIsActive(policy) && trustRuleNeedsReview(policy, moved)
+          && argumentFiltersMatch(trustRuleConfig(policy)?.argumentFilters, moved)));
+      if (approval) movedApproval = requireApproval(ctx,
+        approval.policy.policyType === "trust_rule" ? "requires_review_changed_tool" : "requires_approval_policy",
+        "Tool access requires approval.", effectiveProfileIds, [approval.policy.id], { redactionPlan: redaction.redactionPlan,
+          policyExplanation: { policyId: approval.policy.id, policyType: approval.policy.policyType, selectorMatched: true,
+            conditionsMatched: approval.conditionEvaluation.matchedGroups } });
+      const movedProfiles = await effectiveProfiles(moved, cache, cacheState);
+      if (movedProfiles.entries.some(entry => entry.effect === "exclude" && profileEntryMatches(entry, moved))) {
+        return decision("deny", "deny_policy_block", "Tool access is excluded by a profile of the project the task moved to.",
+          effectiveProfileIds, [], { redactionPlan: redaction.redactionPlan });
+      }
+    }
     if (matchingPolicies.length > 0) {
       const explicitBlock = matchingPolicies.find(({ policy }) => policy.policyType === "block");
       for (const { policy, conditionEvaluation } of matchingPolicies) {
@@ -2753,7 +2879,8 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
           return decision("deny", "deny_policy_block", policy.description ?? "Tool access is blocked by policy.", effectiveProfileIds, [policy.id], { redactionPlan: redaction.redactionPlan, policyExplanation });
         }
         if (policy.policyType === "rate_limit") {
-          if (!rateLimitRule(policy)) {
+          const rule = rateLimitRule(policy);
+          if (!rule) {
             return decision(
               "deny",
               "deny_policy_block",
@@ -2764,11 +2891,17 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
             );
           }
           const versionHash = ratePolicyVersionHash(policy);
-          if (admittedRates?.some(admission => admission.policyId === policy.id && admission.versionHash === versionHash)) continue;
+          // Retain the original bucket for overlapping name rules. Different issuer/target buckets still pay separately.
+          if (nameScope) {
+            const nameKey = `${policy.id}:${rateBucket(rule, nameScope)}`;
+            const first = options.legacyName?.decision.policyExplanation;
+            if ([first?.consumedRateAdmissions, first?.delegatedCallerConsumedRateAdmissions, admittedRates]
+              .some(receipts => hasRateReceipt(receipts, policy.id, versionHash, nameKey))) continue;
+          }
+          const bucketKey = `${policy.id}:${rateBucket(rule, ctx)}`;
+          if (hasRateReceipt(admittedRates, policy.id, versionHash, bucketKey)) continue;
           const shared = options.sharedRateDecision?.policyExplanation?.consumedRateAdmissions;
-          const bucketKey = `${policy.id}:${rateBucket(rateLimitRule(policy)!, ctx)}`;
-          if (input.consumeRateLimit === true && Array.isArray(shared) && shared.some(item => isRecord(item)
-            && item.policyId === policy.id && item.versionHash === versionHash && item.bucketKey === bucketKey)) {
+          if (input.consumeRateLimit === true && hasRateReceipt(shared, policy.id, versionHash, bucketKey)) {
             consumedRateAdmissions.push({ policyId: policy.id, versionHash, bucketKey });
             continue;
           }
@@ -2796,6 +2929,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
               { redactionPlan: redaction.redactionPlan, policyExplanation },
             );
           }
+          if (movedApproval) return movedApproval;
           if (input.consumeRateLimit === true && !options.admittedInvocationId) {
             await recordTrustRuleHit(policy, ctx, redaction, input.request.arguments);
           }
@@ -2830,7 +2964,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
           return requireApproval(ctx, "requires_approval_policy", policy.description ?? "Tool access requires approval.", effectiveProfileIds, [policy.id], { redactionPlan: redaction.redactionPlan, policyExplanation });
         }
         if (policy.policyType === "allow") {
-          return decision("allow", "allow_policy", "Tool access allowed by policy.", effectiveProfileIds, [policy.id], { redactionPlan: redaction.redactionPlan, policyExplanation });
+          return movedApproval ?? decision("allow", "allow_policy", "Tool access allowed by policy.", effectiveProfileIds, [policy.id], { redactionPlan: redaction.redactionPlan, policyExplanation });
         }
       }
     }
@@ -2877,7 +3011,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
       }
     }
     if (grantedExplicitly) {
-      return decision("allow", "allow_explicit_grant", "Tool access allowed by explicit grant.", effectiveProfileIds, [], { redactionPlan: redaction.redactionPlan });
+      return movedApproval ?? decision("allow", "allow_explicit_grant", "Tool access allowed by explicit grant.", effectiveProfileIds, [], { redactionPlan: redaction.redactionPlan });
     }
     if (blockedByConnectionInstall) {
       return decision("deny", "deny_connection_not_installed",
@@ -2888,7 +3022,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
       ? selectPermittingProfiles(profileState.profiles, profileState.entriesByProfile, ctx).length > 0
       : permittedByProfile;
     if (allowedByProfile) {
-      return decision("allow", "allow_profile", "Tool access allowed by effective profile.", effectiveProfileIds, [], { redactionPlan: redaction.redactionPlan });
+      return movedApproval ?? decision("allow", "allow_profile", "Tool access allowed by effective profile.", effectiveProfileIds, [], { redactionPlan: redaction.redactionPlan });
     }
 
     return decision("deny", "deny_default", "No effective tool profile, grant, or allow policy permits this call.", effectiveProfileIds, [], { redactionPlan: redaction.redactionPlan });
@@ -3002,11 +3136,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
       : null;
     const argumentsHash = input.request.sideEffecting ? requestIdentityHash! : ctx.argumentsHash;
     const sessionOpener = input.runContext?.sessionOpenedByUserId ?? null;
-    const unscopedIdempotencyKey = input.request.idempotencyKey
-      ?? (input.request.sideEffecting ? sideEffectIdempotencyKey(ctx, requestIdentityHash!) : null);
-    const idempotencyKey = unscopedIdempotencyKey && sessionOpener
-      ? `${unscopedIdempotencyKey}:opened_by:${sha256(sessionOpener)}`
-      : unscopedIdempotencyKey;
+    const { unscopedIdempotencyKey, idempotencyKey } = scopedInvocationKey(input, ctx, argumentsHash);
     if (idempotencyKey) {
       const [existing] = await db.select().from(toolInvocations).where(and(
         eq(toolInvocations.companyId, input.companyId),
@@ -3149,6 +3279,29 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
     return { invocation, replayed: false, actionRequest };
   }
 
+  // A one-shot approval can follow its run across a move. A durable permission
+  // (and every approval counted towards it) needs the same project on both sides.
+  async function reviewedInvocations(companyId: string, ids: string[]) {
+    const rows = await db.select({
+      invocation: toolInvocations,
+      issueId: issues.id,
+      projectId: issues.projectId,
+      runId: heartbeatRuns.id,
+      runIssueId: boundRunIssueIdSql(),
+      admitted: runAdmittedProjectIdSql(),
+      unscoped: runAdmittedNoProjectSql(),
+    }).from(toolInvocations)
+      .leftJoin(issues, and(eq(issues.id, toolInvocations.issueId), eq(issues.companyId, companyId)))
+      .leftJoin(heartbeatRuns, and(eq(heartbeatRuns.id, toolInvocations.runId), eq(heartbeatRuns.companyId, companyId)))
+      .where(and(eq(toolInvocations.companyId, companyId), inArray(toolInvocations.id, ids)));
+    return rows.map(({ invocation, issueId, projectId, runId, runIssueId, admitted, unscoped }) => ({
+      invocation, projectId,
+      sameScope: invocation.issueId === issueId && invocation.runId === runId
+        && (!runIssueId || runIssueId === issueId)
+        && (admitted === null && !unscoped || admitted === projectId),
+    }));
+  }
+
   async function matchingApprovedActionRequestCount(input: {
     companyId: string;
     invocation: typeof toolInvocations.$inferSelect;
@@ -3161,27 +3314,17 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
       .where(and(eq(toolActionRequests.companyId, input.companyId), inArray(toolActionRequests.status, ["approved", "executed"])));
     if (rows.length === 0) return 0;
     const invocationIds = rows.map((row) => row.invocationId);
-    const invocations = await db
-      .select()
-      .from(toolInvocations)
-      .where(and(eq(toolInvocations.companyId, input.companyId), inArray(toolInvocations.id, invocationIds)));
-    const byId = new Map(invocations.map((row) => [row.id, row]));
-    const issueIds = [...new Set(invocations.map((row) => row.issueId).filter((id): id is string => Boolean(id)))];
-    const issueRows = issueIds.length > 0
-      ? await db
-        .select({ id: issues.id, projectId: issues.projectId })
-        .from(issues)
-        .where(and(eq(issues.companyId, input.companyId), inArray(issues.id, issueIds)))
-      : [];
-    const issueProjectById = new Map(issueRows.map((row) => [row.id, row.projectId]));
+    const invocations = await reviewedInvocations(input.companyId, invocationIds);
+    const byId = new Map(invocations.map((row) => [row.invocation.id, row]));
     const allowedHashes = new Set([
       ...(input.filters.allowedHashes ?? []),
       ...(input.filters.exactHash ? [input.filters.exactHash] : []),
       ...(input.invocation.argumentsHash ? [input.invocation.argumentsHash] : []),
     ]);
     return rows.filter((row) => {
-      const invocation = byId.get(row.invocationId);
-      if (!invocation) return false;
+      const reviewed = byId.get(row.invocationId);
+      if (!reviewed?.sameScope) return false;
+      const { invocation, projectId } = reviewed;
       if (invocation.toolName !== input.invocation.toolName) return false;
       if (invocation.applicationId !== input.invocation.applicationId) return false;
       if (invocation.connectionId !== input.invocation.connectionId) return false;
@@ -3195,7 +3338,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
         agentId: invocation.agentId,
         heartbeatRunId: invocation.runId,
         issueId: invocation.issueId,
-        projectId: invocation.issueId ? issueProjectById.get(invocation.issueId) ?? null : null,
+        projectId,
         routineId: null,
         gatewayId: null,
         connectionTransport: null,
@@ -3341,12 +3484,10 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
     if (actionRequest.status !== "approved" && actionRequest.status !== "executed") {
       throw unprocessable("Trust rules can only be created from approved or executed action requests");
     }
-    const [invocation] = await db
-      .select()
-      .from(toolInvocations)
-      .where(and(eq(toolInvocations.id, actionRequest.invocationId), eq(toolInvocations.companyId, input.companyId)))
-      .limit(1);
-    if (!invocation) throw notFound("Tool invocation not found");
+    const [reviewed] = await reviewedInvocations(input.companyId, [actionRequest.invocationId]);
+    if (!reviewed) throw notFound("Tool invocation not found");
+    if (!reviewed.sameScope) throw unprocessable("Cannot remember a permission across a project change. Approve once instead.");
+    const { invocation, projectId: issueProjectId } = reviewed;
     if (invocation.policyDecision !== "require_approval") {
       throw unprocessable("Trust rules must be promoted from approval-required tool actions");
     }
@@ -3354,20 +3495,10 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
       throw unprocessable("Trust rule promotion requires a reviewed tool catalog version on the source action request");
     }
 
-    const [issue] = invocation.issueId
-      ? await db
-        .select({ projectId: issues.projectId })
-        .from(issues)
-        .where(and(eq(issues.id, invocation.issueId), eq(issues.companyId, input.companyId)))
-        .limit(1)
-      : [null];
-    const reviewedSelectors = reviewedTrustRuleSelectorValues({
-      invocation,
-      issueProjectId: issue?.projectId ?? null,
-    });
+    const reviewedSelectors = reviewedTrustRuleSelectorValues({ invocation, issueProjectId });
     const selectors = trustRuleSelectors({
       invocation,
-      issueProjectId: issue?.projectId ?? null,
+      issueProjectId,
       selectors: input.body.selectors,
       scope: input.body.scope,
     });
@@ -3681,6 +3812,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
     admitInvocation,
     writeAudit,
     recordInvocation,
+    findDispatchedRequest,
     summarizeAndRedact,
     listPolicies,
     reorderPolicies,
