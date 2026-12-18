@@ -1,9 +1,11 @@
 import { randomUUID } from "node:crypto";
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import express from "express";
 import request from "supertest";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { agents, companies, createDb, heartbeatRuns, issueRecoveryActions, issues } from "@paperclipai/db";
+import { agents, companies, completionContracts, createDb, heartbeatRuns, issueComments, issueRecoveryActions, issues,
+  nativeRunFinalizations, nativeRunResults, statusDecisions, workAssessments } from "@paperclipai/db";
+import { hasCommittedNativeResponseWakeWait } from "../services/native-runtime/native-response-wake-wait.js";
 import { errorHandler } from "../middleware/index.js";
 import { issueRoutes } from "../routes/issues.js";
 import { heartbeatService } from "../services/heartbeat.js";
@@ -24,7 +26,7 @@ describe("a stranded task waiting for a shared workspace", () => {
   }, 30_000);
   afterAll(async () => { await db?.$client.end(); await temporary?.cleanup(); });
 
-  async function sweep(scenario: "live" | "no retry" | "earlier row" | "own stale" | "other stale" | "not stale" | "secret" | "retry" | "spent" | "refused" | "stopped") {
+  async function seed(scenario: "live" | "no retry" | "earlier row" | "own stale" | "other stale" | "not stale" | "secret" | "retry" | "spent" | "refused" | "stopped") {
     const companyId = randomUUID(), agentId = randomUUID(), issueId = randomUUID();
     const holderId = randomUUID(), retryId = randomUUID();
     const holderIssueId = scenario === "other stale" ? randomUUID() : issueId;
@@ -54,6 +56,11 @@ describe("a stranded task waiting for a shared workspace", () => {
         finishedAt: at(later ? "06:55:31" : "06:54:21"), errorCode: "configuration_incomplete", resultJson: { configurationIncomplete,
           ...(scenario === "stopped" ? { personStop: { userId: "board", requestedAt: at("06:55:31").toISOString() } } : {}) } });
     }
+    return { companyId, agentId, issueId, holderId, retryId, checkAt };
+  }
+
+  async function sweep(scenario: Parameters<typeof seed>[0]) {
+    const { companyId, issueId, holderId, retryId, checkAt } = await seed(scenario);
     let selected: string | null = null;
     const heartbeat = heartbeatService(db);
     if (checkAt) {
@@ -88,6 +95,61 @@ describe("a stranded task waiting for a shared workspace", () => {
     expect(retries).toHaveLength(1);
     expect(retries[0]).toMatchObject({ status: "scheduled_retry", scheduledRetryReason: "transient_failure" });
     expect(f.actions).toHaveLength(0);
+  });
+
+  it.each(["holder read", "scheduler lock"] as const)("honors a monitor committed after the %s", async point => {
+    const f = await seed("retry");
+    const heartbeat = heartbeatService(db);
+    const monitor = new Date(Date.now() + 60 * 60_000);
+    if (point === "holder read") {
+      await db.update(heartbeatRuns).set({ status: "running", finishedAt: null }).where(eq(heartbeatRuns.id, f.holderId));
+    }
+    let pass: Promise<unknown> | undefined;
+    try {
+      await db.transaction(async tx => {
+        // Pause the real sweep at the agent read after it saw the live holder,
+        // or at the scheduler's issue lock after all initial wait checks.
+        if (point === "holder read") await tx.execute(sql`lock table agents in access exclusive mode`);
+        else await tx.select({ id: issues.id }).from(issues).where(eq(issues.id, f.issueId)).for("update");
+        const [{ pid }] = await tx.execute<{ pid: number }>(sql`select pg_backend_pid() as pid`);
+        pass = heartbeat.reconcileStrandedAssignedIssues({ companyId: f.companyId, issueId: f.issueId, skipRelatedRecovery: true });
+        await expect.poll(async () => {
+          const [waiting] = await db.execute<{ query: string }>(sql`select query from pg_stat_activity
+            where datname = current_database() and ${pid} = any(pg_blocking_pids(pid))`);
+          return waiting?.query;
+        }, { timeout: 5_000 }).toMatch(point === "holder read" ? /lifecycle_holds.*from "agents"/i : /from issues .*for update/i);
+        await tx.update(issues).set({ monitorNextCheckAt: monitor, updatedAt: new Date() }).where(eq(issues.id, f.issueId));
+        await tx.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, f.holderId));
+      });
+    } finally { await pass; }
+    expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, f.retryId))).toHaveLength(0);
+    expect(await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, f.issueId))).toHaveLength(0);
+    const [current] = await db.select().from(issues).where(eq(issues.id, f.issueId));
+    expect(current).toMatchObject({ status: "in_progress", monitorNextCheckAt: monitor });
+  }, 15_000);
+
+  it.each([false, true])("checks the holder's committed response wait even if the retry failed last (new input: %s)", async newInput => {
+    const { companyId, agentId, issueId, holderId: runId, retryId } = await seed("retry");
+    const contractId = randomUUID(), resultId = randomUUID(), assessmentId = randomUUID(), decisionId = randomUUID();
+    await db.insert(completionContracts).values({ id: contractId, companyId, issueId, revision: 1, schemaVersion: "paperclip.completion-contract.v1",
+      policyVersion: "fixture", risk: "low", completionAuthority: "agent", incompleteCriteriaPolicy: "block", contractJson: {},
+      canonicalSha256: contractId, createdByActorType: "system", createdByActorId: "fixture" });
+    await db.update(heartbeatRuns).set({ completionContractId: contractId, completionContractSha256: contractId }).where(eq(heartbeatRuns.id, runId));
+    await db.insert(nativeRunResults).values({ id: resultId, companyId, issueId, runId, completionContractId: contractId,
+      serverFingerprint: resultId, schemaStatus: "accepted", resultJson: {}, canonicalSha256: resultId });
+    await db.insert(workAssessments).values({ id: assessmentId, companyId, issueId, runId, contractId, resultId,
+      triggerKind: "native_result", triggerActorCompanyId: companyId, priorIssueStatus: "in_progress", priorStatusVersion: 1,
+      policyVersion: "fixture", assessmentJson: {}, inputDigest: assessmentId });
+    await db.insert(statusDecisions).values({ id: decisionId, companyId, issueId, runId, assessmentId, decisionVersion: 1,
+      policyVersion: "fixture", fromStatus: "in_progress", toStatus: "in_progress", reasonCode: "response_wake_waiting_for_input",
+      decisionJson: {}, decisionDigest: decisionId, applicationState: "applied" });
+    await db.insert(nativeRunFinalizations).values({ companyId, issueId, runId, phase: "committed", resultId, assessmentId, decisionId });
+    await db.update(issues).set({ lastStatusDecisionId: decisionId }).where(eq(issues.id, issueId));
+    if (newInput) await db.insert(issueComments).values({ companyId, issueId, authorType: "user", authorUserId: "board", body: "Continue" });
+    expect(await hasCommittedNativeResponseWakeWait(db, { companyId, issueId, runId, agentId })).toBe(!newInput);
+    await heartbeatService(db).reconcileStrandedAssignedIssues({ companyId, issueId });
+    expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, retryId))).toHaveLength(newInput ? 1 : 0);
+    expect(await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, issueId))).toHaveLength(0);
   });
 
   it.each(["refused", "stopped"] as const)("does not strand a refused retry or override a person's Stop: %s", async scenario => {
