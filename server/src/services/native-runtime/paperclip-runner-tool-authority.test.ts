@@ -302,7 +302,7 @@ describe("PaperclipRunnerToolAuthority", () => {
         callId: "reader-without-bound-wake",
         arguments: {},
       }),
-    ).rejects.toThrow("paperclip_runner_tool_not_advertised");
+    ).rejects.toThrow("paperclip_runner_current_wake_comments_unavailable");
     await expect(
       authority.execute({
         tool: READ_CHAT_ATTACHMENT_TOOL_NAME,

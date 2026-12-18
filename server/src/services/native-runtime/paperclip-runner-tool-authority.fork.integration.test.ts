@@ -1,7 +1,7 @@
-// Fork guard: upstream's "advertises only real bindings and reads
-// the bound task" ends with the chat-attachment read scope refusal, but it now stops earlier,
-// at its assertion for the unbound current-wake reader, which the fork gives its own named
-// refusal. That last assertion is kept here, unchanged, on the same real database rows.
+// Fork guard: the fork gives the unbound current-wake reader its own named refusal, and
+// upstream's "advertises only real bindings and reads the bound task" expects that refusal
+// at its assertion for the reader. Its last assertion, the chat-attachment read scope
+// refusal, is also kept here, unchanged, on the same real database rows.
 // The fork's refusal for the unbound reader is checked here too, on real rows, for the two
 // turns that have no binding: an ordinary task run, and an external-chat turn whose message
 // came in full in the wake.
