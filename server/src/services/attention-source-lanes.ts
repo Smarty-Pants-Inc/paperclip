@@ -50,7 +50,7 @@ import { loadSharedAttentionLivenessFacts, type InteractionFact } from "./issue-
 import { canonicalizeStoredResolverPolicy } from "./issue-thread-interaction-resolution.js";
 import { addresseeRefusedCardIds } from "./addressed-interaction-card.js";
 import { BLOCKER_ATTENTION_MAX_NODES, issueService, type PreloadedBlockerAttentionFacts } from "./issues.js";
-import { systemHeldNativeTerminalHoldCondition } from "./native-runtime/native-terminal-hold.js";
+import { recoveryCoversBlock } from "./issue-blocker-attention-probe.js";
 
 const EXCLUDED_FEED_INTERACTION_KINDS: ReadonlySet<string> = new Set([
   "suggest_routine",
@@ -289,7 +289,7 @@ async function loadRecoveryLane(options: AttentionSourceLaneOptions) {
       ownerAgentId: issueRecoveryActions.ownerAgentId,
       ownerUserId: issueRecoveryActions.ownerUserId,
       // The blocker reader needs this fact even when the Inbox omits system-owned evidence.
-      systemHeld: sql<boolean>`coalesce(${systemHeldNativeTerminalHoldCondition()}, false)`,
+      systemHeld: sql<boolean>`coalesce(${recoveryCoversBlock()}, false)`,
       cause: issueRecoveryActions.cause,
       fingerprint: issueRecoveryActions.fingerprint,
       evidence: summaryOnly

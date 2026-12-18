@@ -38,16 +38,16 @@ describe("assignment refused at the low-trust boundary", () => {
     await temporary?.cleanup();
   });
 
-  async function recover(maker: Maker, errorCode: string, blockedOrigin = false, oldRun = false) {
+  async function recover(maker: Maker, errorCode: string, blockedOrigin = false, oldRun = false, privateBoundary = false) {
     const companyId = randomUUID(), creator = randomUUID(), reviewer = randomUUID(), userId = randomUUID();
     const makerId = maker === "assigner" ? randomUUID() : creator;
-    let issueId = randomUUID() as string;
+    let issueId: string = randomUUID();
     const parentId = randomUUID(), originId = randomUUID(), originRunId = randomUUID(), runId = randomUUID();
     const inside = randomUUID(), outside = randomUUID(), now = new Date(), earlier = new Date(Date.now() - 20 * 60_000);
     await db.insert(authUsers).values({ id: userId, name: "Owner", email: `${userId}@example.test`, createdAt: now, updatedAt: now });
     await db.insert(companies).values({ id: companyId, name: "Assignment", issuePrefix: `T${companyId.slice(0, 7)}`, defaultResponsibleUserId: userId });
     await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: userId, membershipRole: "owner", status: "active" });
-    await db.insert(projects).values([{ id: inside, companyId, name: "Allowed", status: "in_progress" },
+    await db.insert(projects).values([{ id: inside, companyId, name: "Allowed", status: "in_progress", visibility: privateBoundary ? "private" : "open" },
       { id: outside, companyId, name: "Elsewhere", status: "in_progress" }]);
     const [agent] = await db.insert(agents).values({ id: reviewer, companyId, name: "Reviewer", role: "engineer", status: "idle",
       adapterType: "paperclip_runner", permissions: { trustPreset: "low_trust_review", authorizationPolicy: {
@@ -114,10 +114,13 @@ describe("assignment refused at the low-trust boundary", () => {
     expect(current?.assigneeAgentId).toBe(reviewer);
     const comments = await db.select().from(issueComments).where(eq(issueComments.issueId, issueId));
     const wakes = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, companyId));
-    const cards = (await attentionService(db).list(companyId, { userId })).items.filter(item => JSON.stringify(item).includes(issueId));
+    const aboutTask = async (view: "mine" | "company") => (await attentionService(db).list(companyId, { userId, view })).items
+      .filter(item => JSON.stringify(item).includes(issueId));
+    const cards = await aboutTask("company");
+    const mine = await aboutTask("mine");
     const presentation = await taskInterruptionPresentation(db, current!);
     const attention = (await issueService(db).listBlockerAttention(companyId, [current!])).get(issueId);
-    return { companyId, issueId, reviewer, makerId, originId, action: actions[0]!, comments, wakes, cards, presentation, attention, sweep };
+    return { companyId, issueId, reviewer, makerId, originId, action: actions[0]!, comments, wakes, cards, mine, presentation, attention, sweep };
   }
 
   it.each([
@@ -127,7 +130,7 @@ describe("assignment refused at the low-trust boundary", () => {
     expect.soft(f.action).toMatchObject({ kind: "stranded_assigned_issue", cause: code, ownerType: "agent", ownerAgentId: f.makerId, status: "active" });
     expect.soft(f.action.nextAction).toMatch(/Reviewer may work only in .*Allowed.*outside.*reassign.*cancel/is);
     expect.soft(f.action.nextAction).not.toMatch(/retry/i);
-    expect.soft(f.cards.map(c => c.sourceKind)).toEqual([]);
+    expect.soft([...f.cards, ...f.mine].map(c => c.sourceKind)).toEqual([]);
     expect.soft(f.attention?.state).toBe("covered");
     expect.soft(f.comments.map(c => c.body).join(" ")).not.toMatch(/tried to (start|continue)|press retry/i);
     expect.soft(f.presentation?.canRetry).not.toBe(true);
@@ -142,7 +145,7 @@ describe("assignment refused at the low-trust boundary", () => {
     const prompt = renderPaperclipWakePrompt(await buildPaperclipWakePayload({ db, companyId: f.companyId,
       agentId: f.makerId, runId: run!.id, contextSnapshot: context! }));
     expect(prompt).toContain(f.action.nextAction);
-    expect(prompt).not.toMatch(/needs user input|next action for a user|its Retry/i);
+    expect(prompt).not.toMatch(/needs user input|next action for a user|its Retry|hand it back to|fix the underlying problem/i);
   });
 
   it.each(["terminated", "none", "closed", "person assigned"] as const)("gives a final explanation without Retry when maker is %s", async maker => {
@@ -151,9 +154,16 @@ describe("assignment refused at the low-trust boundary", () => {
     expect.soft(f.action.nextAction).toMatch(/refused again.*reassign.*cancel/is);
     expect.soft(f.action.nextAction).not.toMatch(/retry/i);
     expect.soft(f.comments.map(c => c.body).join(" ")).toContain("refused again");
+    expect(f.comments).toMatchObject([{ metadata: { recoveryResponsibility: "user" } }]);
     expect.soft(f.cards.map(c => c.sourceKind)).toEqual(["recovery_action"]);
     expect.soft(f.presentation?.canRetry).not.toBe(true);
     expect(f.wakes).toHaveLength(0);
+  });
+
+  it("does not expose private boundary project names in task notices or wakes", async () => {
+    const f = await recover("creator", mismatch, false, false, true);
+    expect(f.action.ownerAgentId).toBe(f.makerId);
+    expect(JSON.stringify([f.action.nextAction, f.comments, f.wakes])).not.toContain("Allowed");
   });
 
   it("settles the refusal when another agent takes the task", async () => {

@@ -1,3 +1,5 @@
+import { isAssignmentRefusal, REFUSED_ASSIGNMENT_POLICY, type AssignmentRefusal } from "../project-access-denial.js";
+import { recheckRefusedAssignment, refusedAssignmentRoute } from "./assignment-refusal.js";
 import { wakeWaitersOfStalledIssues, type BlockerStallWakeup } from "./blocker-stall-wakeups.js";
 import { wakeReadyPoolDependentsForBlocker } from "../headless-task-queue.js";
 import { failedRunWorkspaceHoldRefusesStart } from "../remote-workspace-writer-hold.js";
@@ -372,6 +374,7 @@ type SuccessfulLatestIssueRun = NonNullable<LatestIssueRun> & {
 };
 
 export type StrandedRecoveryCause =
+  | AssignmentRefusal
   | "stranded_assigned_issue"
   | "deliberate_wait_without_target"
   | "process_lost"
@@ -538,6 +541,8 @@ function resolveStrandedRecoveryCause(
   latestRun: LatestIssueRun,
   explicitCause?: StrandedRecoveryCause,
 ): StrandedRecoveryCause {
+  if ((!explicitCause || explicitCause === "stranded_assigned_issue") && latestRun?.status === "failed" &&
+    isAssignmentRefusal(latestRun.errorCode)) return latestRun.errorCode;
   if (explicitCause) return explicitCause;
   if (isClaudeCodeVersionFailure(latestRun)) return "configuration_incomplete";
   if (isProviderQuotaRecovery(latestRun)) return "provider_quota";
@@ -2912,6 +2917,8 @@ export function recoveryService(
       issue: input.issue,
       latestRun: input.latestRun,
     });
+    const refusal = isAssignmentRefusal(recoveryCause) && input.latestRun?.agentId === input.issue.assigneeAgentId
+      ? await refusedAssignmentRoute(database as Db, input.issue) : null;
     const isProviderQuotaWait = recoveryCause === "provider_quota";
     const isEnvironmentProviderWait = recoveryCause === ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE;
     const now = new Date();
@@ -2926,8 +2933,8 @@ export function recoveryService(
       supersedeOnIdentityChange: recoveryCause === "configuration_incomplete",
       preserveExistingOwner: true,
       kind: strandedRecoveryActionKind(recoveryCause),
-      ownerType: isProviderQuotaWait || isEnvironmentProviderWait ? "system" : "board",
-      ownerAgentId: null,
+      ownerType: refusal?.maker ? "agent" : isProviderQuotaWait || isEnvironmentProviderWait ? "system" : "board",
+      ownerAgentId: refusal?.maker?.agentId ?? null,
       ownerUserId: null,
       previousOwnerAgentId: input.issue.assigneeAgentId,
       returnOwnerAgentId: routing.returnOwnerAgentId,
@@ -2948,11 +2955,11 @@ export function recoveryService(
         failureSummary:
           summarizeRunFailureForIssueComment(input.latestRun)?.trim() ?? null,
       },
-      evidenceOnCreate: isProviderQuotaWait || isEnvironmentProviderWait
-        ? {}
-        : { routingPolicy: STRANDED_BOARD_ESCALATION_POLICY },
-      nextAction:
-        isClaudeCodeVersionFailure(input.latestRun)
+      evidenceOnCreate: refusal
+        ? { routingPolicy: REFUSED_ASSIGNMENT_POLICY, makerIssueId: refusal.maker?.issueId ?? null }
+        : isProviderQuotaWait || isEnvironmentProviderWait ? {} : { routingPolicy: STRANDED_BOARD_ESCALATION_POLICY },
+      nextAction: refusal ? refusal.nextAction
+        : isClaudeCodeVersionFailure(input.latestRun)
           ? describeClaudeCodeVersionFailure(input.latestRun)
           : recoveryCause === SUCCESSFUL_RUN_MISSING_STATE_REASON
           ? "The agent finished without saying whether the task is done. Mark the task done if it is, or press Retry to let the agent continue from the saved work."
@@ -2980,7 +2987,9 @@ export function recoveryService(
                     : recoveryCause === "execution_review_participant_recovery"
                       ? "The reviewer did not finish the review. Choose a reviewer, or press Retry to ask the same reviewer again."
                       : RETRY_FROM_SAVED_WORK_NEXT_ACTION,
-      wakePolicy: isProviderQuotaWait
+      wakePolicy: refusal
+        ? { type: refusal.maker ? "bounded_recovery_owner" : "board_escalation", reason: recoveryCause, preservesSourceAssignee: true }
+        : isProviderQuotaWait
         ? {
             type: "monitor_only",
             reason: recoveryCause,
@@ -3905,6 +3914,13 @@ export function recoveryService(
         }
         continue;
       }
+      if (isAssignmentRefusal(action.cause) && action.evidence.routingPolicy === REFUSED_ASSIGNMENT_POLICY &&
+          (action.ownerType === "agent" || action.returnOwnerAgentId !== issue.assigneeAgentId) &&
+          await recheckRefusedAssignment(db, action)) {
+        result.resolved += 1;
+        result.issueIds.push(issue.id);
+        continue;
+      }
       if (disposition.kind === "ignore") {
         continue;
       }
@@ -4483,7 +4499,8 @@ export function recoveryService(
       successfulRunHandoffEvidence: input.successfulRunHandoffEvidence,
     }, tx);
     const executionBlocker = await getExecutionBlocker(tx as unknown as Db, input.issue.companyId, input.issue.id);
-    const retryOffered = !(executionBlocker && executionBlocker.canRetry === false);
+    const refused = isAssignmentRefusal(recoveryAction.cause);
+    const retryOffered = !refused && !(executionBlocker && executionBlocker.canRetry === false);
     if (!retryOffered && /\bretry\b/i.test(recoveryAction.nextAction ?? "")) {
       recoveryAction.nextAction = withoutRetryInstruction(recoveryAction.nextAction!);
       await tx.update(issueRecoveryActions).set({ nextAction: recoveryAction.nextAction })
@@ -4572,7 +4589,9 @@ export function recoveryService(
       ? await readRunFailureStage(tx, input.issue.companyId, input.latestRun.id) : undefined;
     const versionFailure = isClaudeCodeVersionFailure(input.latestRun) ? describeClaudeCodeVersionFailure(input.latestRun) : null;
     const escalationNotice = buildStrandedRecoveryEscalationNotice({
-      seed: versionFailure
+      seed: refused
+        ? { title: "Assignment refused", tone: "danger", body: recoveryAction.nextAction, nextAction: recoveryAction.nextAction }
+        : versionFailure
         ? { title: "Claude Code version is incompatible", tone: "danger", body: versionFailure, nextAction: versionFailure }
         : input.notice ?? (recoveryCause === "configuration_incomplete"
           ? buildConfigurationIncompleteRecoveryNoticeSeed(readConfigurationIncompletePayload(input.latestRun))
@@ -4704,7 +4723,7 @@ export function recoveryService(
                     "execution_review_participant_recovery"
                   ? "recovery.reconcile_execution_review_participant"
                   : "recovery.reconcile_stranded_assigned_issue",
-        recoveryCause: input.recoveryCause ?? "stranded_assigned_issue",
+        recoveryCause: refused ? recoveryAction.cause : input.recoveryCause ?? "stranded_assigned_issue",
         latestRunId: input.latestRun?.id ?? null,
         latestRunStatus: input.latestRun?.status ?? null,
         latestRunErrorCode: input.latestRun?.errorCode ?? null,

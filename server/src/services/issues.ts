@@ -35,7 +35,6 @@ import { retryDeadlockVictim, retryTransientLockContention } from "./transient-l
 import { measureRunTransaction } from "./execution-transaction-timing.js";
 import { readNativeMonitorSource } from "./native-runtime/native-monitor-delivery.js";
 import { readNativeContinuationSource } from "./native-runtime/native-continuation-delivery.js";
-import { systemHeldNativeTerminalHoldCondition } from "./native-runtime/native-terminal-hold.js";
 import { measureRunPhase } from "./execution-preparation-timing.js";
 import { automaticReadRecoveryCleanupCondition, directHumanCommentCondition, humanCreatedIssueCondition, pendingUserRequestCondition, pendingUserRequestRowCondition, touchedByUserCondition, userParticipationActivityCondition } from "./issue-participation.js";
 import { ISSUE_LOCAL_INBOX_ACTIVITY_ACTIONS, inboxArchiveReactivatedCondition } from "./issue-participation-candidates.js";
@@ -85,6 +84,7 @@ import {
   explicitBlockerCandidateCondition,
   openChildBlockerCondition,
   probeBlockedRootsFastPath,
+  recoveryCoversBlock,
 } from "./issue-blocker-attention-probe.js";
 import { parseTaskSearch, taskSearchCtes, taskSearchScore } from "./task-search.js";
 import { resolveActorSourceTrustForIssue } from "./source-trust.js";
@@ -5302,7 +5302,7 @@ async function readIssueBlockerAttentionBatch(
                   ownerType: issueRecoveryActions.ownerType,
                   ownerAgentId: issueRecoveryActions.ownerAgentId,
                   ownerUserId: issueRecoveryActions.ownerUserId,
-                  systemHeld: sql<boolean>`coalesce(${systemHeldNativeTerminalHoldCondition()}, false)`,
+                  systemHeld: sql<boolean>`coalesce(${recoveryCoversBlock()}, false)`,
                 })
                 .from(issueRecoveryActions)
                 .where(

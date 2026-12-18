@@ -1,7 +1,18 @@
-import { sql } from "drizzle-orm";
+import { and, eq, inArray, or, sql } from "drizzle-orm";
+import { ASSIGNMENT_REFUSALS, REFUSED_ASSIGNMENT_POLICY } from "./project-access-denial.js";
 import { agentWakeupRequests, heartbeatRuns, issueRecoveryActions, issueRelations, issues } from "@paperclipai/db";
 import { systemHeldNativeTerminalHoldCondition } from "./native-runtime/native-terminal-hold.js";
 import { boundRunIssueIdSql } from "./run-task-binding.js";
+
+/** An assignment refusal already has its own route: a maker wake or one final
+ * recovery card. Do not add a second request to unblock the same task. */
+export function recoveryCoversBlock() {
+  return or(systemHeldNativeTerminalHoldCondition(), and(
+    eq(issueRecoveryActions.kind, "stranded_assigned_issue"), eq(issueRecoveryActions.status, "active"),
+    inArray(issueRecoveryActions.cause, [...ASSIGNMENT_REFUSALS]),
+    sql`${issueRecoveryActions.evidence}->>'routingPolicy' = ${REFUSED_ASSIGNMENT_POLICY}`,
+  ));
+}
 
 export type BlockedRootProbeRow = {
   id: string;
@@ -42,7 +53,7 @@ export function blockerAttentionActiveWakeStatusCondition() {
  * `done` blocker with an execution workspace that may still be pending
  * finalize) or an open non-hidden child task. Roots with no edges only depend
  * on whether the root has a live run, an active wake or a system-held native
- * recovery. Only a stopped native run can need the batched hold lookup.
+ * recovery or assignment refusal. Limit the hold lookup to matching failures.
  */
 export async function probeBlockedRootsFastPath(
   dbOrTx: { execute: <T>(query: ReturnType<typeof sql>) => Promise<T[]> },
@@ -52,7 +63,7 @@ export async function probeBlockedRootsFastPath(
   if (roots.length === 0) return new Map();
   const rootIds = roots.map((root) => root.id);
   const executionRunIds = roots.map((root) => root.executionRunId ?? "");
-  const rows = await dbOrTx.execute<BlockedRootProbeRow & { native_terminal: boolean }>(sql`
+  const rows = await dbOrTx.execute<BlockedRootProbeRow & { possible_hold: boolean }>(sql`
     with blocked_roots as (
       select
         root.id,
@@ -119,19 +130,19 @@ export async function probeBlockedRootsFastPath(
         select 1 from ${heartbeatRuns}
         where ${heartbeatRuns.companyId} = ${companyId}
           and ${boundRunIssueIdSql()} = p.id::text
-          and ${heartbeatRuns.runtimeMode} = 'native'
+          and (${heartbeatRuns.runtimeMode} = 'native' or ${inArray(heartbeatRuns.errorCode, [...ASSIGNMENT_REFUSALS])})
           and ${heartbeatRuns.status} in ('failed', 'timed_out', 'interrupted', 'cancelled')
-      ) as native_terminal
+      ) as possible_hold
     from probed p
   `);
-  const candidates = rows.filter(row => row.native_terminal && !row.has_active_work).map(row => row.id);
+  const candidates = rows.filter(row => row.possible_hold && !row.has_active_work).map(row => row.id);
   const byId = new Map(rows.map(row => [row.id, row]));
   if (candidates.length) {
     const held = await dbOrTx.execute<{ id: string }>(sql`
       select ${issueRecoveryActions.sourceIssueId} as id from ${issueRecoveryActions}
       where ${issueRecoveryActions.companyId} = ${companyId}
         and ${issueRecoveryActions.sourceIssueId} = any(${sql.param(candidates)}::uuid[])
-        and ${systemHeldNativeTerminalHoldCondition()}
+        and ${recoveryCoversBlock()}
     `);
     for (const row of held) byId.get(row.id)!.has_active_work = true;
   }
