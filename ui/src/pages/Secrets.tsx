@@ -525,6 +525,10 @@ export function getCreateProviderBlockReason(
   if (mode === "external" && provider.supportsExternalReferences === false) {
     return `${provider.label} does not support linked external references.`;
   }
+  // A link-only provider (1Password) stores nothing of its own: a link always names one of its vaults.
+  if (isLinkOnlyProvider(provider) && providerConfig?.provider !== provider.id) {
+    return `A ${provider.label} link names one of its vaults, and this company has none that is ready. Add one under Vaults.`;
+  }
   const selectedProviderConfigBlockReason = providerConfig?.provider === provider.id
     ? getProviderConfigBlockReason(providerConfig)
     : null;

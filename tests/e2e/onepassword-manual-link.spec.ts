@@ -10,18 +10,20 @@ import {
  * which has a 1Password vault. 1Password links fields that already exist and never stores a value, so choosing its
  * vault, or the link offered beside the value field, opens the link form instead of falling back to the default store.
  *
- * A linked pointer has nothing to re-point or replace, so neither its row menu nor its details offer it. A link's key
- * is built by the server from the field's ids, so the form neither asks for one nor sends one.
+ * A link always names one of the company's 1Password vaults, so with none that is ready nothing offers one. A linked
+ * pointer has nothing to re-point or replace, so neither its row menu nor its details offer it. A link's key is built
+ * by the server from the field's ids, so the form neither asks for one nor sends one.
  *
- * The vault is set up straight in the database: the server these specs share has no 1Password settings, so its API
- * refuses to add one. For the same reason the server refuses the link itself with its fixed "not ready" error: the link
- * reached the server with 1Password's vault and a reference made of ids.
+ * The server these specs share has 1Password set up, but maps no company they create to a vault. So the vault is set
+ * up straight in the database, as the server's API refuses to add one, and the server refuses the link itself with its
+ * fixed "not mapped" error, before any call to 1Password: the link reached the server with 1Password's vault and a
+ * reference made of ids.
  */
 
 const VAULT_NAME = "Team 1Password";
 const VAULT_OPTION = `${VAULT_NAME} · 1Password`;
 const REFERENCE = `op://${"v".repeat(26)}/${"i".repeat(26)}/credential`;
-const NOT_READY = "The 1Password provider is not ready on this server.";
+const NOT_MAPPED = "This company is not mapped to that 1Password vault on this server.";
 
 async function withDatabase<T>(run: (db: ReturnType<typeof createDb>) => Promise<T>): Promise<T> {
   const config = JSON.parse(await readFile(process.env.PAPERCLIP_E2E_SERVER_CONFIG!, "utf8"));
@@ -87,8 +89,8 @@ async function linkAndExpectServerRefusal(page: Page, dialog: Locator, company: 
     provider: "onepassword", providerConfigId: company.vaultId, managedMode: "external_reference", externalRef: REFERENCE,
   });
   // The server's own refusal, made before any call to 1Password.
-  expect(reply.status()).toBe(503);
-  expect(await reply.json()).toMatchObject({ error: NOT_READY, details: { code: "provider_unavailable", provider: "onepassword" } });
+  expect(reply.status()).toBe(403);
+  expect(await reply.json()).toMatchObject({ error: NOT_MAPPED, details: { code: "access_denied", provider: "onepassword" } });
   await expect(dialog.getByTestId("secret-create-error")).toBeVisible();
   await expect(field).toHaveValue(REFERENCE);
 }
@@ -110,6 +112,19 @@ test("the value form offers linking a 1Password field on its own", async ({ page
   await expect(dialog.getByLabel("Value", { exact: true })).toBeVisible();
   await dialog.getByRole("button", { name: `Link a field that already exists in ${VAULT_OPTION} instead` }).click();
   await linkAndExpectServerRefusal(page, dialog, company);
+});
+
+test("with no 1Password vault, nothing offers a 1Password link, which could only be refused", async ({ page }) => {
+  const res = await page.request.post("/api/companies", { data: { name: "1Password without a vault" } });
+  expect(res.ok(), `create company failed ${res.status()}: ${await res.text()}`).toBe(true);
+  const company = await res.json();
+  await page.goto(`/${company.issuePrefix}/company/settings/secrets`);
+  await page.getByRole("button", { name: "New secret" }).first().click();
+  const dialog = page.getByRole("dialog", { name: "New secret" });
+  await expect(dialog.getByLabel("Value", { exact: true })).toBeVisible();
+  // 1Password is set up on the server, but a link names one of the company's vaults and this company has none.
+  await expect(dialog.getByRole("button", { name: /^Link a field that already exists in .* instead$/ })).toHaveCount(0);
+  await expect(dialog.locator('option[value^="onepassword:"]')).toHaveCount(0);
 });
 
 test("a 1Password pointer offers no reference change, in its row menu or its details", async ({ page }) => {
