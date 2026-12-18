@@ -6,7 +6,7 @@ import { agents, companies, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, environ
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { environmentRuntimeService } from "../services/environment-runtime.js";
 import { environmentService } from "../services/environments.js";
-import { pendingPiEpoch, reservePiResume } from "../services/pi-custody-debts.js";
+import { checkPiCustody, pendingPiEpoch, reservePiResume } from "../services/pi-custody-debts.js";
 import { sweepPiCustody } from "../services/pi-custody-worker.js";
 import { pluginIdleManifestGeneration } from "../services/plugin-idle-catalog.js";
 import type { PluginWorkerManager } from "../services/plugin-worker-manager.js";
@@ -62,14 +62,27 @@ describe.skipIf(!support.supported)("Pi custody across real lease acquisition", 
         return { providerLeaseId: box, metadata: { remoteCwd: "/home/user/paperclip-workspace", resumedFromState: scenario } };
       },
     } as unknown as PluginWorkerManager });
-    const acquire = (heartbeatRunId: string) => runtime.acquireRunLease({ companyId, issueId, agentId, environment,
+    const acquire = (heartbeatRunId: string | null) => runtime.acquireRunLease({ companyId, issueId, agentId, environment,
       heartbeatRunId, adapterType: "paperclip_runner", persistedExecutionWorkspace: null });
-    const { lease } = await acquire(runId);
-    expect(lease.leasePolicy).toBe("reuse_by_environment");
+    const runless = scenario === "probe";
+    const { lease } = await acquire(runless ? null : runId);
+    expect(lease.leasePolicy).toBe(runless ? "ephemeral" : "reuse_by_environment");
     await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, runId));
-    await environmentService(db).releaseLease(lease.id, "retained", { cleanupStatus: "success" });
+    if (!runless) await environmentService(db).releaseLease(lease.id, "retained", { cleanupStatus: "success" });
     return { calls, resume, debt, next: () => acquire(successor), lease, successor, box, companyId };
   }
+
+  it("never-OK: a never-bound probe stays disposable; losing a run reference does not make a Pi box a probe", async () => {
+    const probe = await retained("probe");
+    expect(probe.lease.heartbeatRunId).toBeNull();
+    expect(await checkPiCustody(db, probe.lease)).toBe(false);
+    expect(await probe.debt()).toBeUndefined();
+    const bound = await retained("running");
+    const [lost] = await db.update(environmentLeases).set({ heartbeatRunId: null, metadata: { creationHeartbeatRunId: null } })
+      .where(eq(environmentLeases.id, bound.lease.id)).returning();
+    expect(await checkPiCustody(db, lost!)).toBe(true);
+    expect(await bound.debt()).toMatchObject({ status: "open" });
+  });
 
   it.each(["active", "stopped", "unknown"] as const)("never-OK: recover a provisional marker left before the provider call: %s", async state => {
     const f = await retained("running");

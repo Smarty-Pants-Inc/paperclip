@@ -118,6 +118,30 @@ describe.skipIf(!support.supported)("a stopped box keeps the only copy of Pi his
     expect(await f.read()).toMatchObject({ status: "pending_cleanup", failureReason: "retained_orphan_sandbox_released" });
   });
 
+  it.each([["codex_app_server", "codex"], ["opencode_server", "opencode"], ["acpx_runtime", "acpx"],
+    ["cursor_cloud_api", "cursor_cloud"], ["claude_managed_agents_api", "claude_managed"], ["aws_agentcore_harness_api", "aws_agentcore"],
+    ["openai_dot_mcp", "openai_dot"], ["grok_bot_mcp", "grok_bot"], ["muse_external", "muse"]])(
+    "never-OK: a positively identified %s box is not left behind", async (driverKind, kind) => {
+      const f = await stoppedBox("not_pi");
+      await db.update(heartbeatRuns).set({ driverKind, runnerProfileJson: { nativeExecutionInput: { provider: { kind } } } })
+        .where(eq(heartbeatRuns.id, f.runId));
+      expect((await f.settle()).settled).toBe(true);
+      expect(await f.debt()).toBeUndefined();
+    });
+
+  it.each(["unknown", "mixed"])("never-OK: a non-Pi last owner cannot clear an %s box", async scenario => {
+    const f = await stoppedBox("not_pi");
+    const id = randomUUID();
+    await db.insert(heartbeatRuns).values({ id, companyId: f.companyId, agentId: f.agentId, issueId: f.issueId,
+      runtimeMode: "native", nativeSessionId: randomUUID(), status: "succeeded", finishedAt: new Date(),
+      driverKind: scenario === "mixed" ? "pi_rpc" : "codex_app_server",
+      runnerProfileJson: { nativeExecutionInput: { provider: { kind: scenario === "mixed" ? "pi_rpc" : "unknown" } } } });
+    await db.insert(environmentLeases).values({ companyId: f.companyId, environmentId: f.environmentId, heartbeatRunId: id,
+      provider: "boat", providerLeaseId: f.box, status: "expired", acquiredAt: new Date(f.finishedAt.getTime() - 120_000) });
+    expect((await f.settle()).settled).toBe(false);
+    expect(await f.debt()).toMatchObject({ status: "open", evidence: scenario === "mixed" ? { runIds: [id] } : { unknown: true } });
+  });
+
   it("never-OK: a failed close admits only an immediate stop and no late attempt can attach a stop", async () => {
     const f = await stoppedBox("unknown", true);
     await db.update(environmentLeases).set({ status: "active", cleanupStatus: null, releasedAt: null,
