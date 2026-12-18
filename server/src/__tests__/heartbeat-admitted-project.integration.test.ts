@@ -11,37 +11,22 @@
  * snapshot. Move the task at the executor's entrance, after its claim and before preparation.
  */
 import { randomUUID } from "node:crypto";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { agentWakeupRequests, agents, authUsers, companies, companyMemberships, createDb, heartbeatRuns, issues, projects, toolApplications, toolConnectionInstalls,
-  toolConnections, toolMcpGateways, toolPolicies, toolProfileEntries, toolProfiles } from "@paperclipai/db";
+  toolConnections, toolMcpGateways, toolMcpGatewayTokens, toolPolicies, toolProfileEntries, toolProfiles } from "@paperclipai/db";
 import { LOW_TRUST_REVIEW_PRESET } from "@paperclipai/shared";
-import type { PluginToolDispatcher } from "../services/plugin-tool-dispatcher.js";
-import { registerServerAdapter, unregisterServerAdapter, type AdapterExecutionContext } from "../adapters/index.js";
+import { secretService } from "../services/secrets.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import { registerAssignedMcpGateway } from "../services/native-runtime/assigned-mcp-tools.js";
-import { createPostgresWakeQueueAdapter } from "../modules/wake-queue/adapters/postgres.js";
-import { grantLegacyPluginTools } from "./helpers/legacy-plugin-tools.js";
 import { recoveryPostgresSupport, startRecoveryPostgres } from "./helpers/recovery-postgres.js";
 import { createRemoteMcpToolFixture, createTestToolGatewayService } from "./helpers/tool-gateway-service-harness.js";
 import { toolAccessService } from "../services/tool-access.js";
 
-const beforePreparation = new Map<string, () => Promise<void>>();
-
-function fixtureDispatcher(): PluginToolDispatcher {
-  return {
-    initialize: async () => {}, teardown: () => {},
-    listToolsForAgent: () => [{ name: "fixture:read_status", displayName: "Read status", description: "Returns status.",
-      parametersSchema: { type: "object" }, pluginId: "fixture-plugin" }],
-    getTool: () => null,
-    executeTool: async () => ({ pluginId: "fixture-plugin", toolName: "read_status", result: { data: { ok: true } } }),
-    registerPluginTools: () => {}, unregisterPluginTools: () => {}, toolCount: () => 1,
-    getRegistry: () => ({}) as never,
-  } as unknown as PluginToolDispatcher;
-}
+const beforePreparation = new Map<string, (runId: string) => Promise<void>>();
 
 const describePostgres = recoveryPostgresSupport.supported ? describe : describe.skip;
 
@@ -49,12 +34,12 @@ describePostgres("a run keeps its admitted project through heartbeat preparation
   let temporary: Awaited<ReturnType<typeof startRecoveryPostgres>>;
   let db: ReturnType<typeof createDb>;
   let heartbeat: ReturnType<typeof heartbeatService>;
-  const adapterType = "codex_local";
+  const adapterType = "process";
   const oldHome = process.env.PAPERCLIP_HOME;
   const oldApiUrl = process.env.PAPERCLIP_API_URL;
   let home: string;
-  const during = new Map<string, (input: AdapterExecutionContext) => Promise<void>>();
-  const seen = new Map<string, AdapterExecutionContext>();
+  const during = new Map<string, (input: { runId: string }) => Promise<void>>();
+  const readReceipt = async (runId: string) => JSON.parse(await readFile(path.join(home, runId), "utf8"));
 
   beforeAll(async () => {
     temporary = await startRecoveryPostgres("heartbeat-admitted-project-");
@@ -65,22 +50,13 @@ describePostgres("a run keeps its admitted project through heartbeat preparation
     registerAssignedMcpGateway(db, createTestToolGatewayService(db));
     heartbeat = heartbeatService(db, { beforeRunAttempt: async runId => {
       const [run] = await db.select({ issueId: heartbeatRuns.issueId }).from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
-      if (run?.issueId) await beforePreparation.get(run.issueId)?.();
+      if (run?.issueId) await beforePreparation.get(run.issueId)?.(runId);
+    }, beforeChatControlRecoveryCheck: async ({ runId, issueId, stage }) => {
+      if (stage === "dispatch") await during.get(issueId)?.({ runId });
     } });
-    registerServerAdapter({
-      type: adapterType, supportsLocalAgentJwt: false,
-      execute: async input => {
-        seen.set(input.runId, input);
-        await during.get(input.agent.id)?.(input);
-        await db.update(issues).set({ status: "in_review" }).where(eq(issues.id, String(input.context.issueId)));
-        return { exitCode: 0, signal: null, timedOut: false, resultJson: {} };
-      },
-      testEnvironment: async () => ({ adapterType, status: "pass", checks: [], testedAt: new Date().toISOString() }),
-    });
   }, 60_000);
   afterAll(async () => {
     await heartbeat?.drainActiveRunExecutions();
-    unregisterServerAdapter(adapterType);
     await db?.$client.end({ timeout: 0 });
     await temporary?.cleanup();
     if (oldHome === undefined) delete process.env.PAPERCLIP_HOME; else process.env.PAPERCLIP_HOME = oldHome;
@@ -101,8 +77,12 @@ describePostgres("a run keeps its admitted project through heartbeat preparation
       { id: p1, companyId, name: "Admitted project", env: { ADMITTED_ONLY: "admitted", SHARED_VALUE: "admitted" } },
       { id: p2, companyId, name: "Moved-to project", env: { MOVED_TO_ONLY: "moved-to", SHARED_VALUE: "moved-to" } },
     ]);
+    // The real process adapter records only which fixture inputs arrived, never their values.
+    const probe = `const env = process.env; require('node:fs').writeFileSync(require('node:path').join(${JSON.stringify(home)}, env.PAPERCLIP_RUN_ID),
+      JSON.stringify({ admitted: env.ADMITTED_ONLY === 'admitted', moved: !!env.MOVED_TO_ONLY,
+        original: env.SHARED_VALUE === 'admitted', oldBinding: !!env.FIXTURE_OLD, newBinding: !!env.FIXTURE_NEW }));`;
     await db.insert(agents).values({ id: agentId, companyId, name: "Admitted project reader", adapterType, status: "idle",
-      adapterConfig: { model: "agent-model" }, runtimeConfig: {} });
+      adapterConfig: { command: process.execPath, args: ["-e", probe], cwd: home }, runtimeConfig: {} });
     await db.insert(issues).values({ id: issueId, companyId, projectId: p1, title: "Admitted project fixture", status: "todo",
       assigneeAgentId: agentId, responsibleUserId: userId, issueNumber: 1 });
     const moveTask = () => db.update(issues).set({ projectId: p2 }).where(eq(issues.id, issueId));
@@ -118,10 +98,10 @@ describePostgres("a run keeps its admitted project through heartbeat preparation
     expect(run).not.toBeNull();
     await heartbeat.drainActiveRunExecutions();
     expect(await snapshotOf(run!.id)).toMatchObject({ admittedProjectId: f.p1 });
-    expect(seen.get(run!.id)?.config).toMatchObject({ env: { ADMITTED_ONLY: "admitted", SHARED_VALUE: "admitted" } });
+    expect(await readReceipt(run!.id)).toMatchObject({ admitted: true, original: true, moved: false });
   });
 
-  it("keeps the admitted project's environment, snapshot and tool decisions after the task moved before preparation", async () => {
+  it.each(["new", "legacy"])("keeps the %s run's environment, secret bindings and tool decisions after a move", async generation => {
     const f = await seed();
     // A real connection with standing instructions makes the setup read resolve this run's project.
     const { connection, catalogEntry } = await createRemoteMcpToolFixture(db, f.companyId);
@@ -130,32 +110,42 @@ describePostgres("a run keeps its admitted project through heartbeat preparation
     await access.finishGalleryAppConnection(f.companyId, connection.id, {
       enabledCatalogEntryIds: [catalogEntry.id], askFirstCatalogEntryIds: [], access: { agentIds: [f.agentId] },
     });
-    await grantLegacyPluginTools(db, f.companyId, "fixture");
+    const secrets = secretService(db);
+    for (const [id, key] of [[f.p1, "FIXTURE_OLD"], [f.p2, "FIXTURE_NEW"]] as const) {
+      const secret = await secrets.create(f.companyId, { name: key, key, provider: "local_encrypted", value: randomUUID() });
+      const [project] = await db.select({ env: projects.env }).from(projects).where(eq(projects.id, id));
+      const env = { ...project!.env, [key]: { type: "secret_ref" as const, secretId: secret.id, version: "latest" as const } };
+      await db.update(projects).set({ env }).where(eq(projects.id, id));
+      await secrets.syncEnvBindingsForTarget(f.companyId, { targetType: "project", targetId: id }, env);
+    }
     await db.insert(toolPolicies).values([
-      { companyId: f.companyId, name: "Allow read fixture", policyType: "allow", selectors: { toolName: "fixture:read_status" } },
+      { companyId: f.companyId, name: "Allow read fixture", policyType: "allow", selectors: { toolName: "mcp-remote-fixture:echo" } },
       { companyId: f.companyId, name: "Blocked in the admitted project", policyType: "block", priority: 0,
-        selectors: { toolName: "fixture:read_status", projectIds: [f.p1] } },
+        selectors: { toolName: "mcp-remote-fixture:echo", projectIds: [f.p1] } },
     ]);
-    const gateway = createTestToolGatewayService(db, { pluginToolDispatcher: fixtureDispatcher() });
+    const gateway = createTestToolGatewayService(db);
     let moved = false;
-    beforePreparation.set(f.issueId, async () => {
+    beforePreparation.set(f.issueId, async id => {
       if (moved) return;
+      if (generation === "legacy") await db.update(heartbeatRuns).set({
+        contextSnapshot: sql`${heartbeatRuns.contextSnapshot} - 'admittedProjectId'`,
+      }).where(eq(heartbeatRuns.id, id));
       moved = true; await f.moveTask();
     });
     let decision: unknown, snapshotDuringRun: Record<string, unknown> = {};
     // Only the admitted run: the task's follow-up run is admitted after the move, under the moved-to project.
-    during.set(f.agentId, async input => {
+    during.set(f.issueId, async input => {
       if (decision !== undefined) return;
       snapshotDuringRun = await snapshotOf(input.runId);
-      decision = await gateway.executePluginTool({ actor: { type: "agent", companyId: f.companyId, agentId: f.agentId, runId: input.runId },
-        tool: "fixture:read_status", parameters: {},
-        runContext: { companyId: f.companyId, agentId: f.agentId, runId: input.runId, projectId: "" } }).catch((error: unknown) => error);
+      const session = await gateway.createSession({ companyId: f.companyId, agentId: f.agentId, runId: input.runId });
+      decision = await gateway.executeTool({ sessionToken: session.token, tool: "mcp-remote-fixture:echo",
+        parameters: { message: "fixture" } }).catch((error: unknown) => error);
     });
-    const run = await heartbeat.wakeup(f.agentId, { source: "on_demand", triggerDetail: "manual", reason: "manual",
+    const run = await heartbeat.wakeup(f.agentId, { source: "automation", triggerDetail: "system", reason: "issue_assigned",
       payload: { issueId: f.issueId }, contextSnapshot: { issueId: f.issueId } });
     expect(run).not.toBeNull();
     await heartbeat.drainActiveRunExecutions();
-    beforePreparation.delete(f.issueId); during.delete(f.agentId);
+    beforePreparation.delete(f.issueId); during.delete(f.issueId);
 
     expect(moved, "the task moved at preparation").toBe(true);
     const [finished] = await db.select({ errorCode: heartbeatRuns.errorCode, error: heartbeatRuns.error })
@@ -165,44 +155,44 @@ describePostgres("a run keeps its admitted project through heartbeat preparation
     expect(snapshotDuringRun).toMatchObject({ projectId: f.p2, admittedProjectId: f.p1 });
     expect(await snapshotOf(run!.id)).toMatchObject({ projectId: f.p2, admittedProjectId: f.p1 });
     // Environment and secrets follow the admitted project.
-    const env = (seen.get(run!.id)?.config as { env?: Record<string, unknown> } | undefined)?.env ?? {};
-    expect(env).toMatchObject({ ADMITTED_ONLY: "admitted", SHARED_VALUE: "admitted" });
-    expect(env).not.toHaveProperty("MOVED_TO_ONLY");
+    expect(await readReceipt(run!.id)).toEqual({ admitted: true, original: true, moved: false, oldBinding: true, newBinding: false });
     // The tool gateway decides on the persisted snapshot: the admitted project's block still holds.
     expect(decision).toMatchObject({ status: 403, reasonCode: "deny_policy_block" });
   }, 60_000);
 
-  it("is not changed by a later wake that coalesces into the running run after the task moved", async () => {
+  it.each(["new", "legacy"])("keeps the %s run's project when a later wake coalesces after a move", async generation => {
     const f = await seed();
     let second: Awaited<ReturnType<typeof heartbeat.wakeup>> | undefined;
-    during.set(f.agentId, async input => {
+    during.set(f.issueId, async input => {
+      if (generation === "legacy") await db.update(heartbeatRuns).set({
+        contextSnapshot: sql`${heartbeatRuns.contextSnapshot} - 'admittedProjectId'`,
+      }).where(eq(heartbeatRuns.id, input.runId));
       await f.moveTask();
       second = await heartbeat.wakeup(f.agentId, { source: "automation", triggerDetail: "system", reason: "issue_commented",
         payload: { issueId: f.issueId }, contextSnapshot: { issueId: f.issueId, projectId: f.p2 } });
       expect(second?.id, "the second wake joined the running run").toBe(input.runId);
     });
-    const run = await heartbeat.wakeup(f.agentId, { source: "on_demand", triggerDetail: "manual", reason: "manual",
+    const run = await heartbeat.wakeup(f.agentId, { source: "automation", triggerDetail: "system", reason: "issue_assigned",
       payload: { issueId: f.issueId }, contextSnapshot: { issueId: f.issueId } });
     await heartbeat.drainActiveRunExecutions();
-    during.delete(f.agentId);
+    during.delete(f.issueId);
     expect(second).toBeDefined();
     expect(await snapshotOf(run!.id)).toMatchObject({ admittedProjectId: f.p1 });
   }, 60_000);
 
   /** Move the admitted task to P2 as its executor starts. */
-  async function runMovedAtPreparation(f: Awaited<ReturnType<typeof seed>>, onRun?: (input: AdapterExecutionContext) => Promise<void>) {
+  async function runMovedAtPreparation(f: Awaited<ReturnType<typeof seed>>) {
     let moved = false;
     beforePreparation.set(f.issueId, async () => {
       if (moved) return;
       moved = true; await f.moveTask();
     });
-    let first = true;
-    during.set(f.agentId, async input => { if (!first) return; first = false; await onRun?.(input); });
+
     const run = await heartbeat.wakeup(f.agentId, { source: "on_demand", triggerDetail: "manual", reason: "manual",
       payload: { issueId: f.issueId }, contextSnapshot: { issueId: f.issueId } });
     expect(run).not.toBeNull();
     await heartbeat.drainActiveRunExecutions();
-    beforePreparation.delete(f.issueId); during.delete(f.agentId);
+    beforePreparation.delete(f.issueId);
     expect(moved, "the task moved at preparation").toBe(true);
     return run!;
   }
@@ -225,29 +215,20 @@ describePostgres("a run keeps its admitted project through heartbeat preparation
 
   it("admits a deferred wake that is promoted into a new run under the task's CURRENT project, not the one it was saved with", async () => {
     const f = await seed();
-    const [{ id: userId }] = await db.select({ id: authUsers.id }).from(authUsers).limit(1);
     const finishedId = randomUUID(), wakeId = randomUUID();
     const now = new Date();
     await db.insert(heartbeatRuns).values({ id: finishedId, companyId: f.companyId, agentId: f.agentId, invocationSource: "assignment", status: "succeeded",
       finishedAt: now, contextSnapshot: { issueId: f.issueId, projectId: f.p1, admittedProjectId: f.p1 } });
     // The wake was saved while the task was in P1, so it carries P1; the task has moved to P2 since.
-    const saved = { issueId: f.issueId, projectId: f.p1, admittedProjectId: f.p1, wakeReason: "issue_commented" };
-    await db.insert(agentWakeupRequests).values({ id: wakeId, companyId: f.companyId, agentId: f.agentId, source: "automation", reason: "issue_commented",
-      status: "deferred_issue_execution", payload: { issueId: f.issueId } });
+    const saved = { issueId: f.issueId, projectId: f.p1, admittedProjectId: f.p1, wakeReason: "issue_assigned" };
+    await db.insert(agentWakeupRequests).values({ id: wakeId, companyId: f.companyId, agentId: f.agentId, source: "assignment", reason: "issue_assigned",
+      status: "deferred_issue_execution", payload: { issueId: f.issueId, _paperclipWakeContext: saved } });
     await f.moveTask();
-    const adapter = createPostgresWakeQueueAdapter(db, { resolveResponsibleUserId: async () => userId!, getRoutineEnv: async () => ({ routineId: null, env: null, responsibleUserId: null }),
-      resolveSessionBeforeForWakeup: async () => null });
-    const promoted = await adapter.withIssueExecutionLock({ companyId: f.companyId, runId: finishedId, now }, async (locked, { transaction }) => {
-      const claimed = await transaction.claimDeferredWakeForPromotion?.({ companyId: f.companyId, wakeId, now });
-      expect(claimed, "the deferred wake was claimed for promotion").toBe(true);
-      const [agent] = await db.select().from(agents).where(eq(agents.id, f.agentId));
-      const run = await transaction.finalizePromotedWake({ companyId: f.companyId, wakeId, issue: locked.primaryIssue, finishingRun: locked.run,
-        deferredAgent: { id: agent!.id, companyId: f.companyId, name: agent!.name } as never, contextSnapshot: saved, reason: "issue_commented",
-        source: "automation", triggerDetail: "system", payload: { issueId: f.issueId }, responsibleUserId: userId!, sessionBefore: null, now });
-      return { outcome: { kind: "promoted", run }, postCommitEffects: [] } as never;
-    });
-    const newRunId = (promoted as unknown as { outcome: { run: { id: string } } }).outcome.run.id;
-    expect(await snapshotOf(newRunId)).toMatchObject({ admittedProjectId: f.p2 });
+    await heartbeat.resumeDeferredExecutionReceipts({ companyId: f.companyId, requestId: wakeId });
+    await heartbeat.drainActiveRunExecutions();
+    const [wake] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, wakeId));
+    expect(wake?.runId).toBeTruthy();
+    expect(await snapshotOf(wake!.runId!)).toMatchObject({ admittedProjectId: f.p2 });
   }, 60_000);
 
   it("mints the admission project from the task row it locks, not from a read taken before the lock", async () => {
@@ -287,6 +268,18 @@ describePostgres("a run keeps its admitted project through heartbeat preparation
     expect(await snapshotOf(run.id)).toMatchObject({ executionPolicy: { trustPreset: LOW_TRUST_REVIEW_PRESET } });
   }, 60_000);
 
+  it("does not borrow the admitted scope for an unscoped low-trust destination", async () => {
+    const f = await seed();
+    await db.update(projects).set({ executionWorkspacePolicy: { authorizationPolicy: { trustPreset: LOW_TRUST_REVIEW_PRESET,
+      trustBoundary: { mode: LOW_TRUST_REVIEW_PRESET, companyId: f.companyId, rootIssueId: f.issueId } } } }).where(eq(projects.id, f.p1));
+    await db.update(projects).set({ executionWorkspacePolicy: { authorizationPolicy: { trustPreset: LOW_TRUST_REVIEW_PRESET } } })
+      .where(eq(projects.id, f.p2));
+    const run = await runMovedAtPreparation(f);
+    const [finished] = await db.select({ errorCode: heartbeatRuns.errorCode }).from(heartbeatRuns).where(eq(heartbeatRuns.id, run.id));
+    expect(finished?.errorCode).toBe("missing_low_trust_boundary_scope");
+    expect((await snapshotOf(run.id)).executionPolicy).toBeUndefined();
+  });
+
   it("admits a run under NO project when its task has none, whatever stale project the wake's caller sent: no project environment", async () => {
     const f = await seed();
     await db.update(issues).set({ projectId: null }).where(eq(issues.id, f.issueId));
@@ -298,9 +291,7 @@ describePostgres("a run keeps its admitted project through heartbeat preparation
     const snapshot = await snapshotOf(run!.id);
     expect(snapshot).toHaveProperty("admittedProjectId", null);
     expect(snapshot.projectId ?? null).toBeNull();
-    const env = (seen.get(run!.id)?.config as { env?: Record<string, unknown> } | undefined)?.env ?? {};
-    expect(env).not.toHaveProperty("ADMITTED_ONLY");
-    expect(env).not.toHaveProperty("SHARED_VALUE");
+    expect(await readReceipt(run!.id)).toMatchObject({ admitted: false, original: false, moved: false });
   }, 60_000);
 
   it("admits a scheduled retry under NO project once the task's project was cleared, not under the project the failed run named", async () => {
@@ -370,9 +361,13 @@ describePostgres("a run keeps its admitted project through heartbeat preparation
       name: `Gateway ${index}`, slug: `gateway-${index}-${randomUUID().slice(0, 8)}`, profileId: profiles[index]!.id, status: "active" as const, projectId }))).returning();
     await db.insert(toolConnectionInstalls).values(connections.map(connection => ({ companyId: f.companyId, connectionId: connection.id,
       targetType: "agent" as const, targetId: f.agentId })));
-    let managed: { gateways?: Array<{ id: string }> } | undefined;
-    await runMovedAtPreparation(f, async input => { managed = (input.context as { paperclipManagedMcp?: typeof managed }).paperclipManagedMcp; });
-    expect(managed?.gateways?.map(gateway => gateway.id)).toEqual([admittedGateway!.id]);
-    expect(managed?.gateways?.some(gateway => gateway.id === movedToGateway!.id)).toBe(false);
+    // Managed MCP is available on the local Codex adapter. Stop at the CLI boundary.
+    await db.update(agents).set({ adapterType: "codex_local", adapterConfig: { cwd: home, command: "/bin/true" } }).where(eq(agents.id, f.agentId));
+    const run = await runMovedAtPreparation(f);
+    const minted = await db.select({ id: toolMcpGatewayTokens.gatewayId }).from(toolMcpGatewayTokens)
+      .where(eq(toolMcpGatewayTokens.subjectId, run.id));
+    const selected = minted.map(token => token.id);
+    expect(selected).toContain(admittedGateway!.id);
+    expect(selected).not.toContain(movedToGateway!.id);
   }, 60_000);
 });
