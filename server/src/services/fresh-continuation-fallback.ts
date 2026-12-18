@@ -1,4 +1,5 @@
 import { HELD_RECOVERY_BOUND_MS } from "./held-recovery-stop-at.js";
+import { failedOnUnprovenPredecessorRetirement, unprovenPredecessorRunnersStopped } from "./native-runtime/unproven-predecessor-retirement.js";
 import { and, asc, desc, eq, gt, inArray, isNull, or, sql } from "drizzle-orm";
 import {
   agentWakeupRequests, agents, approvals, companies, documentRevisions, documents, executionWorkspaces, heartbeatRuns, issueApprovals,
@@ -778,6 +779,12 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
     || (!remoteSource && !(writer === "ended" && !pastBound() && !refused && !workspaceBindingInvalidated)))) {
     return { kind: "not_applicable", reason: "controller_continues" };
   }
+  // A run that failed on an unproven predecessor retirement: an earlier Runner may still write into the epoch this would
+  // abandon, and the next turn would get the older save. Whatever the wait bound, the epoch is kept until each
+  // predecessor's Runner stop is recorded, or workspace recovery saves the files (which completes the hold).
+  if (remoteSource && await failedOnUnprovenPredecessorRetirement(tx, run) && !await unprovenPredecessorRunnersStopped(tx, run))
+    return { kind: "exact_recovery_pending", reason: "predecessor_runner_unproven", progressAt, savedWorkSignature,
+      retryAt: new Date(now.getTime() + step) };
   const fenced = await fenceSourceWorkspace(tx, run);
   // Never claim a stop that was not proven: record what isolates the successor.
   // Only a workspace binding mismatch forces a fresh isolated workspace; other

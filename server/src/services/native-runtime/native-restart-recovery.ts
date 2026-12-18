@@ -16,7 +16,7 @@ import { notifyUnsafeWorkspaceExportRunChange } from "../unsafe-workspace-export
 import { notifyCancelledWorkspacePreservation } from "../cancelled-workspace-preservation-notifications.js";
 import { notifyInstructionCollection } from "../instruction-collection-notifications.js";
 import { notifyExecutionRunWork } from "../execution-control-notifications.js";
-import { failedWorkspacePreservationOutcome, preserveNativeFailedWorkspace } from "./native-failed-workspace-recovery.js";
+import { failedWorkspacePreservationOutcome, hasUnreadableWorkspaceClaim, preserveNativeFailedWorkspace } from "./native-failed-workspace-recovery.js";
 import { hasNativeRunnerCheckpoint, loadNativeRunnerCheckpointHeader,
   nativeRunnerCheckpointRemoteBootstrapProof } from "./native-runner-checkpoint.js";
 import { resolveNativeStagedAttachmentRecovery, type NativeStagedAttachmentRecovery } from "./native-staged-attachment-recovery.js";
@@ -1331,7 +1331,8 @@ async function settleLockMovedFailedObservedRun(tx: Db, row: {
     || coordinator.companyId !== run.companyId || coordinator.issueId !== run.nativeIssueId || coordinator.runId !== run.id
     || run.processPid !== null || run.processGroupId !== null || run.processStartedAt !== null
     || run.sessionIdAfter !== null || run.resultJson?.nativeCancellation != null || run.resultJson?.personStop != null
-    || run.resultJson?.personStopHeld != null || run.resultJson?.startupCancellation != null) return false;
+    || run.resultJson?.personStopHeld != null || run.resultJson?.startupCancellation != null
+    || hasUnreadableWorkspaceClaim(run.runnerProfileJson)) return false;
   const owner = coordinator.leaseOwner;
   // An owner with no expiry is not an absent owner: the takeover proof reads that as unowned.
   if (owner && !coordinator.leaseExpiresAt) return false;

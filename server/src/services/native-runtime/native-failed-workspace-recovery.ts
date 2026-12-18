@@ -47,6 +47,11 @@ function workspaceRecoveryReference(profile: Record<string, unknown> | null | un
   return readNativeWorkspaceSyncReference(profile?.nativeWorkspaceSync) ?? (remote.success ? remote.data : null);
 }
 
+/** A run holds a workspace claim (remote or host-synced) that cannot be read: nothing can be preserved for it, and nothing may drop its hold. */
+export function hasUnreadableWorkspaceClaim(profile: Record<string, unknown> | null | undefined): boolean {
+  return (profile?.remoteWorkspace != null || profile?.nativeWorkspaceSync != null) && workspaceRecoveryReference(profile) === null;
+}
+
 export async function preserveTaskRemoteWorkspaceWriter(db: Db, companyId: string, issueId: string) {
   const [bound] = await db.select({ id: executionWorkspaces.id, metadata: executionWorkspaces.metadata }).from(issues)
     .innerJoin(executionWorkspaces, and(eq(executionWorkspaces.id, issues.executionWorkspaceId),
@@ -107,6 +112,7 @@ async function provedFailedCopyBack(tx: Db, run: Pick<typeof heartbeatRuns.$infe
 export async function failedWorkspacePreservationOutcome(db: Db, runId: string, companyId: string): Promise<"released" | "held" | "not_applicable" | null> {
   const [run] = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.companyId, companyId)));
   if (!run) return null;
+  if (hasUnreadableWorkspaceClaim(run.runnerProfileJson)) return null;
   const reference = workspaceRecoveryReference(run.runnerProfileJson);
   if (!reference || reference.state !== "prepared" || nativeRunHasNoWorkspaceAccess(run)) return "not_applicable";
   if (hasRequiredWorkspaceRecovery(run.resultJson)) return "held";
