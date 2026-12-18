@@ -8,7 +8,7 @@ import { startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embed
 import { buildPaperclipWakePayload } from "../heartbeat/run-preparation.js";
 import { buildPaperclipTaskMarkdown } from "../heartbeat/task-markdown.js";
 import { prepareHeartbeatTaskContext } from "../heartbeat/task-context.js";
-import { nativeAssignmentDigest, nativeAssignmentDigestToRecord, nativeTaskDocumentRevisions, nativeRunSubmittedTurn, previousNativeTurn } from "../heartbeat/runtime-selection.js";
+import { nativeAssignmentDigest, nativeAssignmentDigestToRecord, nativeRunSubmittedTurn, previousNativeTurn } from "../heartbeat/runtime-selection.js";
 import { buildNativeExecutionInput } from "./native-execution-input.js";
 import { findNativeSessionResumeRun } from "./native-session-resume.js";
 import { nativeRuntimeContextFixture } from "./runtime-context.test-fixture.js";
@@ -476,10 +476,8 @@ describe("the opening of a kept native session's next turn", () => {
         completionContract: { id: randomUUID(), sha256: `sha256:${"a".repeat(64)}`, schemaVersion: "paperclip.run-result.v1",
           contract: { revision: "1", objective: "Keep the bridge running.", criteria: [{ id: "objective", requirement: "Answer the wake" }] } },
         ...extra });
-    // As runtime selection records it: the brief, the task's own fields and decisions on the wake, the documents' revisions.
     const digestOf = async (turnRunId: string, prepared: Awaited<ReturnType<typeof prepare>>) => nativeAssignmentDigest({
       brief: prepared.paperclipTaskBriefSha256, sections: "",
-      documentRevisions: await nativeTaskDocumentRevisions(db, { companyId, issueId: issue.id }),
       wakeIssue: (await buildPaperclipWakePayload({ db, companyId, agentId, runId: turnRunId, contextSnapshot: prepared }) as { issue?: unknown }).issue });
     let previous: { run: { runnerProfileJson: unknown }; submitted: boolean } | null = null;
     for (const run of runs) {
@@ -617,9 +615,10 @@ describe("the opening of a kept native session's next turn", () => {
     expect(deltas[2]).toContain(postedIds[3]![0]);
   }, 60_000);
 
-  // A task with a Plan or other documents: a person's comment wake carries a plan or document review context. With no
-  // open thread, no annotation change and no plan interaction it names only the documents, which the kept session
-  // already holds: the next turn is compact. Any change to a document (a new revision) takes the full framing.
+  // A task with a Plan: a person's comment wake carries a plan review context. With no open thread, no annotation change
+  // and no plan interaction it brings nothing the kept session lacks (the Plan is in its brief): the next turn is
+  // compact. A Plan edit changes the brief and takes the full framing; another document without a thread is not part
+  // of either framing.
   async function documentedTask() {
     const issue = await task();
     const [plan] = await db.insert(documents).values({ companyId, title: "Plan", format: "markdown", latestBody: "" } as never).returning();
@@ -639,11 +638,12 @@ describe("the opening of a kept native session's next turn", () => {
     expect(input.continuationPrompt).toContain("Short follow-up on the bridge.");
   }, 60_000);
 
-  it("keeps the full framing for a comment's wake after a person edited a document between the turns", async () => {
-    const { issue, notesId } = await documentedTask();
-    const { input } = await preparedRunsThen(issue, [{}], () => writePlan(notesId, "Bridge notes: the east span is open again."),
-      { comment: "Short follow-up on the bridge." });
+  it("keeps the full framing for a comment's wake after a person edited the Plan between the turns", async () => {
+    const { issue, planId } = await documentedTask();
+    const { input } = await preparedRunsThen(issue, [{}],
+      () => writePlan(planId, "Plan\n\nAcceptance criteria: draft only, do not publish"), { comment: "Short follow-up on the bridge." });
     expect(input.continuationPrompt ?? null, "the full framing").toBeNull();
+    expect(input.task.prompt).toContain("draft only, do not publish");
   }, 60_000);
 
   // An open thread on the Plan is the person's review: the comment's wake keeps the full framing that renders it.
