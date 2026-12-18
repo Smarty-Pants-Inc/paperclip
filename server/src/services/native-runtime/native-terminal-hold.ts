@@ -39,7 +39,9 @@ export function runOnlyCancellationCondition(db: Db) {
     eq(nativeRunResults.issueId, nativeRunFinalizations.issueId),
     eq(nativeRunResults.id, nativeRunFinalizations.resultId),
     eq(nativeRunResults.schemaStatus, "accepted"),
+    // An interrupted turn also ends the run as cancelled, but keeps ordinary queue recovery.
     eq(nativeEffectiveRunTerminalStateSql(nativeRunResults.resultJson), "cancelled"),
+    eq(nativeEffectiveRunTerminalStateSql(nativeRunResults.resultJson, "turnTerminalState"), "cancelled"),
     notExists(db.select({ id: statusDecisions.id }).from(statusDecisions).where(and(
       eq(statusDecisions.id, nativeRunFinalizations.decisionId),
       eq(statusDecisions.applicationState, "applied"),
