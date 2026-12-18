@@ -833,6 +833,31 @@ export function primaryAgentRuleAlwaysAllows(actor: AuthorizationActor): boolean
   return !actor.ignoreInstanceAdmin && actor.source !== "mcp_oauth" && actor.isInstanceAdmin === true;
 }
 
+/**
+ * Whether `managerAgentId` is in `agentId`'s reportsTo chain (its manager, its manager's manager, ...), in one
+ * company. Bounded, and safe against a cycle.
+ */
+export async function agentReportsUpTo(db: Db | DbTransaction, companyId: string, agentId: string, managerAgentId: string) {
+  const seen = new Set<string>([agentId]);
+  let current: string | null = agentId;
+  for (let depth = 0; current && depth < 32; depth++) {
+    const [row]: Array<{ reportsTo: string | null }> = await db.select({ reportsTo: agents.reportsTo }).from(agents)
+      .where(and(eq(agents.id, current), eq(agents.companyId, companyId))).limit(1);
+    const next: string | null = row?.reportsTo ?? null;
+    if (!next || seen.has(next)) return false;
+    if (next === managerAgentId) return true;
+    seen.add(next);
+    current = next;
+  }
+  return false;
+}
+
+/**
+ * The task-creation scope flag a create route sets for a NEW task the acting agent itself creates: the one case in
+ * which an agent may assign work to its own manager when that manager is a person's primary agent.
+ */
+export const NEW_TASK_CREATED_BY_ACTOR = "newTaskCreatedByActor";
+
 /** "Maya Chen's" for one owner with a display name (never an email address), else "another person's". */
 function primaryAgentOwnerPossessive(owners: Array<{ name: string | null }>) {
   const name = owners.length === 1 ? owners[0]!.name?.trim() : null;
@@ -1074,6 +1099,8 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
     action: AuthorizationAction;
     companyId: string;
     agentId: string;
+    /** What only the owner may do, for the denial's text. */
+    ownerOnly?: string;
   }): Promise<AuthorizationDecision | null> {
     if (input.actor.type === "none") return null;
     if (input.actor.type === "agent" && input.actor.agentId === input.agentId) return null;
@@ -1085,8 +1112,37 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
     return deny({
       action: input.action,
       reason: "deny_primary_agent_owner",
-      explanation: `This is ${primaryAgentOwnerPossessive(owners)} primary agent. Only its owner or an instance admin can change, pause, wake or assign work to it.`,
+      explanation: `This is ${primaryAgentOwnerPossessive(owners)} primary agent. Only its owner or an instance admin can ${input.ownerOnly ?? "change, pause, wake or assign work to it"}.`,
     });
+  }
+
+  /**
+   * An agent may hand new work to its own manager even when that manager is a person's primary agent, so naming a
+   * person's primary agent as an agent's manager is that person's or an instance admin's choice. Returns the denial,
+   * or null.
+   */
+  async function decidePrimaryAgentManager(input: { actor: AuthorizationActor; companyId: string; managerAgentId: string }) {
+    return decidePrimaryAgentControl({
+      actor: input.actor, action: "agent_config:update", companyId: input.companyId, agentId: input.managerAgentId,
+      ownerOnly: "make another agent report to it",
+    });
+  }
+
+  /**
+   * A NEW task the acting agent itself creates and assigns to its own manager, or to a manager further up its
+   * reportsTo chain: the one assignment the primary-agent owner veto does not refuse. The create routes mark such a
+   * task in the decision's scope; reassigning an existing task, routines and every other action are never this.
+   */
+  async function isNewTaskForOwnManager(input: {
+    actor: AuthorizationActor;
+    action: AuthorizationAction;
+    resource: AuthorizationResource;
+    scope?: Record<string, unknown> | null;
+  }) {
+    return input.actor.type === "agent" && !!input.actor.agentId && input.action === "tasks:assign"
+      && input.resource.type === "issue" && !input.resource.issueId && !!input.resource.assigneeAgentId
+      && input.scope?.[NEW_TASK_CREATED_BY_ACTOR] === true
+      && await agentReportsUpTo(db, input.resource.companyId, input.actor.agentId, input.resource.assigneeAgentId);
   }
 
   /**
@@ -2061,6 +2117,8 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
     action: AuthorizationAction;
     resource: AuthorizationResource;
     scope?: Record<string, unknown> | null;
+    /** Skip only the primary-agent owner veto; every other part of the decision still applies. */
+    waivePrimaryAgentOwnerVeto?: boolean;
   }): Promise<AuthorizationDecision> {
     const permissionKey = permissionForAction(input.action);
     const companyId = companyIdForResource(input.resource);
@@ -2313,10 +2371,11 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
           explanation: "Allowed because the actor is an instance admin.",
         });
       }
-      const primaryAgentId = primaryAgentControlTarget(input.action, input.resource);
+      const primaryAgentId = input.waivePrimaryAgentOwnerVeto ? null : primaryAgentControlTarget(input.action, input.resource);
       if (primaryAgentId) {
         const denial = await decidePrimaryAgentControl({ actor: input.actor, action: input.action, companyId, agentId: primaryAgentId });
-        if (denial) return denial;
+        // Only the owner veto is skipped for a new task handed to the agent's own manager; the rest is decided below.
+        if (denial && !(await isNewTaskForOwnManager(input))) return denial;
       }
       if (input.action === "attention:route") {
         const membership = await getActiveMembership(companyId, "user", input.actor.userId ?? "");
@@ -3067,19 +3126,19 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
       return agentDecision;
     }
 
-    const userDecision = snapshot.userExists && snapshot.activeMembership
-      ? await decideBase({
-          ...input,
-          actor: {
-            type: "board",
-            userId: responsibleUserId,
-            companyIds: [companyId],
-            memberships: [snapshot.activeMembership],
-            isInstanceAdmin: false,
-            ignoreInstanceAdmin: true,
-            source: "session",
-          },
-        })
+    const personActor: AuthorizationActor | null = snapshot.userExists && snapshot.activeMembership
+      ? {
+          type: "board",
+          userId: responsibleUserId,
+          companyIds: [companyId],
+          memberships: [snapshot.activeMembership],
+          isInstanceAdmin: false,
+          ignoreInstanceAdmin: true,
+          source: "session",
+        }
+      : null;
+    let userDecision = personActor
+      ? await decideBase({ ...input, actor: personActor })
       : deny({
           action: input.action,
           reason: "deny_missing_membership",
@@ -3092,6 +3151,14 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
       activeResponsibleUserCanAuthorizeIssueAction(input.action, snapshot.activeMembership)
     ) {
       return agentDecision;
+    }
+
+    // The person's own decision refuses another person's primary agent. One exception: a NEW task the agent itself
+    // creates and assigns to its own manager (or a manager further up its reportsTo chain). Only the owner veto is
+    // waived, and the person's decision is then made in full, as for any other assignment. Reassigning an existing
+    // task, routines and every other action keep the veto.
+    if (personActor && userDecision.reason === "deny_primary_agent_owner" && await isNewTaskForOwnManager(input)) {
+      userDecision = await decideBase({ ...input, actor: personActor, waivePrimaryAgentOwnerVeto: true });
     }
 
     if (userDecision.allowed) return agentDecision;
@@ -3318,6 +3385,7 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
     projectDiscoveryCandidateIds,
     decidePrincipalGrant,
     decidePrimaryAgentControl,
+    decidePrimaryAgentManager,
     decidePrimaryAgentChoice,
     decidePrimaryConversationWrite,
   };

@@ -71,7 +71,7 @@ import { isCloudManagedInstance } from "../services/cloud-instance.js";
 import { getHiddenSettings } from "../services/settings-visibility.js";
 import type { StorageService } from "../storage/types.js";
 import { assertBoard, assertCompanyAccess, assertInstanceAdmin, getActorInfo, hasCompanyAccess } from "./authz.js";
-import { assertMayControlPrimaryAgent, primaryAgentRuleAlwaysAllows } from "./primary-agent-gates.js";
+import { assertMayControlPrimaryAgent, primaryAgentManagerRefusal, primaryAgentRuleAlwaysAllows } from "./primary-agent-gates.js";
 import { COMPANY_IMPORT_ROUTE_PATH } from "./company-import-paths.js";
 
 // A company import can arrive one of two ways on the import + preview routes:
@@ -631,6 +631,7 @@ export function companyRoutes(db: Db, storage?: StorageService, options?: Compan
         const activity = importedCompanyActivityContext(actor, importBody.include ?? null);
         const result = await portability.importBundle(importBody, boardUserId, {
           pauseAutomations: importBody.pauseAutomations === true,
+          managerRefusal: primaryAgentManagerRefusal(db, req),
           // Only a replace overwrites existing agents: not another person's primary agent. (Asked only when the
           // rule could refuse this actor; the rule always lets the others through.)
           ...(importBody.collisionStrategy === "replace" && !primaryAgentRuleAlwaysAllows(req.actor) ? {
@@ -1194,6 +1195,7 @@ export function companyRoutes(db: Db, storage?: StorageService, options?: Compan
       actorAgentCompanyId: req.actor.type === "agent" ? req.actor.companyId : null,
       sourceCompanyId: companyId,
       pauseAutomations: body.pauseAutomations === true,
+      managerRefusal: primaryAgentManagerRefusal(db, req),
       // An agent importing new agents is hiring, so it needs agents:create
       // like the hire routes: the CEO role does not override a denial.
       ...(req.actor.type === "agent" ? { assertCanCreateAgents: async () => {

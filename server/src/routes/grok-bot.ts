@@ -13,6 +13,7 @@ import { dotInvitationService } from "../services/dot-invitations.js";
 import { grokRoutineService } from "../services/grok-bot/routine.js";
 import { McpOAuthError } from "../services/public-mcp/oauth.js";
 import { canConfigureAgentConnection } from "../modules/agent-lifecycle/index.js";
+import { assertMayReportToPrimaryAgent } from "./primary-agent-gates.js";
 import { resolveLiveOrigin, type LiveOrigin } from "../services/live-origin.js";
 
 export function grokBotRoutes(db: Db, resource: LiveOrigin) {
@@ -41,7 +42,7 @@ export function grokBotRoutes(db: Db, resource: LiveOrigin) {
   router.post("/companies/:companyId/grok-invitations", async (req, res) => {
     const { companyId, operatorId } = await companyScope(req, true);
     const details = createGrokInvitationSchema.parse(req.body);
-    if (details.reportsTo) { const manager = await agentService(db).getById(details.reportsTo); if (!manager || manager.companyId !== companyId || manager.status === "terminated") throw notFound("Manager not found"); }
+    if (details.reportsTo) { const manager = await agentService(db).getById(details.reportsTo); if (!manager || manager.companyId !== companyId || manager.status === "terminated") throw notFound("Manager not found"); await assertMayReportToPrimaryAgent(db, req.actor, { companyId, managerAgentId: details.reportsTo }); }
     res.set("Cache-Control", "no-store").status(201).json(await invitations.create(companyId, operatorId, details));
   });
   router.get(path, async (req, res) => {
