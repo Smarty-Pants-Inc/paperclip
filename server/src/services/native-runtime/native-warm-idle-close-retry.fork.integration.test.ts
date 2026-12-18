@@ -210,7 +210,25 @@ describeEmbeddedPostgres("a warm owner whose idle close failed", () => {
           const closed = await readOwner();
           expect(closed.failureDetail?.warmSessionClosed).toMatchObject({ controllerBootId: before.controllerBootId });
           expect(await pending()).toBe(false);
-          await db.update(nativeRunFinalizations).set({ failureDetail: { ...closed.failureDetail, retry: true } })
+          const { controllerBootId, controllerGeneration } = closed;
+          const legacy = { controllerBootId, at: new Date().toISOString() };
+          const saved = { ...legacy, controllerGeneration };
+          const ended = { ...saved, disposition: "ended_not_saved" };
+          const checkDetail = async (failureDetail: Record<string, unknown>, work: boolean) => {
+            await db.update(nativeRunFinalizations).set({ failureDetail }).where(eq(nativeRunFinalizations.runId, runId));
+            expect(await pending(), JSON.stringify(failureDetail)).toBe(work);
+          };
+          await checkDetail({ warmSessionClosed: legacy }, false);
+          await checkDetail({ warmSessionEnded: ended }, false);
+          for (const detail of [
+            { warmSessionClosed: saved, retry: true }, { warmSessionEnded: ended, retry: true },
+            { warmSessionClosed: { ...saved, retry: true } }, { warmSessionEnded: { ...ended, disposition: "pending" } },
+            { warmSessionClosed: { ...legacy, controllerBootId: randomUUID() } },
+            { warmSessionEnded: { ...ended, controllerGeneration: controllerGeneration + 1 } },
+            { warmSessionClosed: { ...saved, at: "not a timestamp" } }, { warmSessionClosed: { ...saved, at: "2026-02-31T00:00:00.000Z" } },
+            { warmSessionEnded: legacy }, { warmSessionClosed: null }, {},
+          ]) await checkDetail(detail, true);
+          await db.update(nativeRunFinalizations).set({ failureDetail: closed.failureDetail, nextAttemptAt: new Date() })
             .where(eq(nativeRunFinalizations.runId, runId));
           expect(await pending()).toBe(true);
           return;
