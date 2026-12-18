@@ -2,7 +2,10 @@ import { eq } from "drizzle-orm";
 import { expect, it } from "vitest";
 import { heartbeatRuns, issues, projects, toolActionRequests, toolInvocations, toolPolicies, toolRateLimitCounters } from "@paperclipai/db";
 import { initializeRunIdentity } from "../services/run-identity.js";
-import { createRunFixture, createTestToolGatewayService, createToolGatewayDbHarness, describeToolGatewayEmbeddedPostgres,
+import { commitToolActionReview } from "../services/tool-action-review.js";
+import { toolAccessPolicyService } from "../services/tool-access-policy.js";
+import { grantLegacyPluginTools } from "./helpers/legacy-plugin-tools.js";
+import { createRemoteMcpToolFixture, createRunFixture, createTestToolGatewayService, createToolGatewayDbHarness, describeToolGatewayEmbeddedPostgres,
   runSessionInput } from "./helpers/tool-gateway-service-harness.js";
 
 // Exercise the shipped gateway's local fixture tools. No outside service or adapter is required.
@@ -28,6 +31,55 @@ describeToolGatewayEmbeddedPostgres("tool review after a project move", () => {
     const call = (message: string) => gateway.executeTool({ sessionToken: session.token, tool: read, parameters: { message } });
     return { gateway, companyId, issue, rule, call, a: a!.id, b: b!.id, session };
   }
+
+  // Stop at the real review transaction. No connected action is sent outside the test.
+  async function connectedReview() {
+    const db = h.db;
+    const { company, agent, issue } = await createRunFixture(db);
+    const companyId = company.id, issueId = issue.id;
+    const [a, b] = await db.insert(projects).values([{ companyId, name: "First" }, { companyId, name: "Next" }]).returning();
+    await grantLegacyPluginTools(db, companyId, "fixture");
+    const { connection, catalogEntry } = await createRemoteMcpToolFixture(db, companyId);
+    await db.insert(toolPolicies).values({ companyId, name: "Ask about reads", policyType: "require_approval",
+      selectors: { connectionId: connection.id } });
+    const gateway = createTestToolGatewayService(db);
+    const policy = toolAccessPolicyService(db);
+    async function request(admitted: string | null, live: string | null) {
+      await db.update(issues).set({ projectId: admitted }).where(eq(issues.id, issueId));
+      const [run] = await db.insert(heartbeatRuns).values({ companyId, agentId: agent.id, issueId, invocationSource: "assignment",
+        status: "running", contextSnapshot: { issueId, projectId: admitted, admittedProjectId: admitted } }).returning();
+      await db.update(issues).set({ projectId: live }).where(eq(issues.id, issueId));
+      const session = await gateway.createSession(runSessionInput(company, agent, run!));
+      const input = { companyId, actor: { actorType: "agent" as const, actorId: agent.id, agentId: agent.id },
+        runContext: { heartbeatRunId: run!.id, issueId, projectId: session.projectId },
+        request: { connectionId: connection.id, catalogEntryId: catalogEntry.id, toolName: catalogEntry.toolName!, arguments: { limit: 10 } } };
+      const decision = await policy.decide(input);
+      expect(decision.decision).toBe("require_approval");
+      const { actionRequest } = await policy.recordInvocation(input, decision);
+      return { companyId, actionRequestId: actionRequest!.id, actor: { userId: "reviewer" }, decision: "approved" as const };
+    }
+    return { request, a: a!.id, b: b!.id };
+  }
+
+  it.each(["removed", "changed", "added"])("refuses to remember across a project move but still permits one approval: %s", async move => {
+    const f = await connectedReview();
+    const review = await f.request(move === "added" ? null : f.a, move === "removed" ? null : f.b);
+    await expect(commitToolActionReview(h.db, { ...review, rememberAction: true })).rejects.toThrow(/project/i);
+    expect(await h.db.select().from(toolPolicies).where(eq(toolPolicies.policyType, "trust_rule"))).toHaveLength(0);
+    await expect(commitToolActionReview(h.db, review)).resolves.toMatchObject({ status: "approved" });
+  });
+
+  it("does not count a moved approval towards the next project's permission", async () => {
+    const f = await connectedReview();
+    await commitToolActionReview(h.db, await f.request(f.a, f.b));
+    const current = await f.request(f.b, f.b);
+    await commitToolActionReview(h.db, current);
+    const promote = (approvalThreshold: number) => toolAccessPolicyService(h.db).createTrustRuleFromActionRequest({
+      ...current, body: { argumentMode: "action", approvalThreshold },
+    });
+    await expect(promote(2)).rejects.toThrow(/found 1/);
+    await expect(promote(1)).resolves.toMatchObject({ selectors: { projectId: f.b }, config: { trustRule: { sourceApprovalCount: 1 } } });
+  });
 
   it("a move to no project still applies the old block before a global allow", async () => {
     const f = await prepare("project", true);
