@@ -99,7 +99,7 @@ describeEmbeddedPostgres("connector access after a project move", () => {
     expect(await gateway.browserUseSessionAuthorized(scope)).toBe(false);
   });
 
-  it.each(["tool", "project", "explicit grant"])("keeps a disabled legacy connector hidden under destination approval: %s", async scope => {
+  it.each(["tool", "project", "explicit grant", "quota"])("preserves legacy connector restrictions after a move: %s", async scope => {
     const db = h.db;
     const { company, agent, issue, run } = await createRunFixture(db);
     const companyId = company.id, toolName = "example.legacy:read-status";
@@ -126,8 +126,8 @@ describeEmbeddedPostgres("connector access after a project move", () => {
       await db.insert(toolProfileBindings).values({ companyId, profileId: profile!.id, targetType: "agent", targetId: agent.id });
       await db.insert(toolProfileEntries).values({ companyId, profileId: profile!.id, selectorType: "tool_name", effect: "include", toolName });
     }
-    await db.insert(toolPolicies).values({ companyId, name: "Review in destination", policyType: "require_approval",
-      selectors: { ...(scope === "project" ? {} : { toolName }), projectId: b!.id } });
+    const [review] = await db.insert(toolPolicies).values({ companyId, name: "Review in destination", policyType: "require_approval",
+      selectors: { ...(scope === "project" ? {} : { toolName }), projectId: b!.id }, enabled: scope !== "quota" }).returning();
     const gateway = createTestToolGatewayService(db, { pluginToolDispatcher });
     const session = await gateway.createSession(runSessionInput(company, agent, run));
     const tools = async () => (await gateway.listToolsForSession(session.token)).filter(tool => tool.name === toolName);
@@ -141,7 +141,30 @@ describeEmbeddedPostgres("connector access after a project move", () => {
     await expect(gateway.executeTool({ sessionToken: session.token, tool: toolName, parameters: {} })).rejects.toMatchObject({ status: 403 });
     expect(await db.select().from(toolActionRequests).where(eq(toolActionRequests.companyId, companyId))).toHaveLength(0);
     await setEnabled(true);
-    expect((await tools())[0]?.description).toContain("Requires human approval");
+    const call = () => gateway.executeTool({ sessionToken: session.token, tool: toolName, parameters: {}, idempotencyKey: randomUUID() });
+    if (scope === "quota") {
+      const [common, specific] = await db.insert(toolPolicies).values([
+        { companyId, name: "Common limit", policyType: "rate_limit", selectors: { toolName },
+          config: { limit: 2, windowSeconds: 3600, keyBy: ["agent"] } },
+        { companyId, name: "Connector limit", policyType: "rate_limit", selectors: { connectionId: connection.id, projectId: b!.id },
+          config: { limit: 1, windowSeconds: 3600 } },
+      ]).returning();
+      // A real registry with no worker: stop after authorization and before external execution.
+      await expect(call()).rejects.toThrow(/no worker manager/i);
+      const charges = await db.select().from(toolRateLimitCounters).where(eq(toolRateLimitCounters.companyId, companyId));
+      expect.soft(charges.map(row => [row.policyId, row.remaining]).sort()).toEqual([[common!.id, 1], [specific!.id, 0]].sort());
+      const charged = (await db.select().from(toolInvocations).where(eq(toolInvocations.companyId, companyId)))
+        .find(row => row.policyDecision === "allow");
+      expect.soft(charged?.policyExplanation?.consumedRateAdmissions).toHaveLength(2);
+      await expect(call()).rejects.toMatchObject({ reasonCode: "rate_limited" });
+      return;
+    }
+    // The legacy worker cannot execute outside the originating run: never offer a dead confirmation.
+    expect.soft(await tools()).toHaveLength(0);
+    await expect.soft(call()).rejects.toMatchObject({ status: 403 });
+    expect.soft(await db.select().from(toolActionRequests).where(eq(toolActionRequests.companyId, companyId))).toHaveLength(0);
+    await db.update(toolPolicies).set({ enabled: false }).where(eq(toolPolicies.id, review!.id));
+    expect(await tools()).toHaveLength(1);
     // A rule scoped to both the connection and the legacy name is visible only to the second decision.
     await db.insert(toolPolicies).values({ companyId, name: "Block this connector action", policyType: "block",
       selectors: { connectionId: connection.id, toolName } });
