@@ -461,11 +461,11 @@ export async function persistUsageReceipt(db: Db, raw: UsageReceiptEnvelope) {
   // Late evidence is committed as run-level debt that accounting resolves or
   // surfaces. It never fails the delivering session or an unrelated later run.
   // The run row lock protects every mutable receipt/accounting read below.
-  // It is the transaction's first statement (`lean`: no company read, no
-  // isolation statement, the database's default READ COMMITTED), so it sees the
-  // current row even if a run-log append changed it after the transaction began.
+  // The transaction runs at the database's default READ COMMITTED with no
+  // isolation statement, so the lock sees the current row even if a run-log
+  // append changed it after the company was checked.
   await withOperationAccountingTransaction(db, envelope.companyId,
-    tx => persistUsageReceiptInTransaction(tx, envelope), { lean: true });
+    tx => persistUsageReceiptInTransaction(tx, envelope), { databaseDefaultIsolation: true });
 }
 
 export async function replayUsageReceipts(db: Db, directory = usageReceiptSpoolPath(), limit = 100) {

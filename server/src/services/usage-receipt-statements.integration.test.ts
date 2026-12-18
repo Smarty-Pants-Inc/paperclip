@@ -38,7 +38,7 @@ describe("database statements of a usage report", () => {
   const statements = async (work: () => Promise<unknown>) => { const before = databaseStatementCount(); await work(); return databaseStatementCount() - before; };
   const run = (runId: string) => db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId)).then(rows => rows[0]!);
 
-  it("persists an event of a live run in at most three statements when its cost did not change", async () => {
+  it("persists an event of a live run in at most four statements when its cost did not change", async () => {
     const input = await seed();
     const delivery = await createNativeUsageDelivery(db, input);
     await delivery.capture(event(input, 1, "usage.reported", 0.25));
@@ -46,16 +46,16 @@ describe("database statements of a usage report", () => {
     const started = await statements(() => delivery.capture(event(input, 2, "turn.started")));
     const again = await statements(() => delivery.capture(event(input, 3, "usage.reported", 0.25)));
     expect({ started, again }).toEqual({ started: expect.any(Number), again: expect.any(Number) });
-    expect(Math.max(started, again)).toBeLessThanOrEqual(3);
+    expect(Math.max(started, again)).toBeLessThanOrEqual(4);
   });
 
-  it("persists a report that changes the run's cost in at most four statements", async () => {
+  it("persists a report that changes the run's cost in at most five statements", async () => {
     const input = await seed();
     const delivery = await createNativeUsageDelivery(db, input);
     await delivery.capture(event(input, 1, "usage.reported", 0.25));
     const counts: number[] = [];
     for (const [index, cost] of [0.5, 0.75, 1].entries()) counts.push(await statements(() => delivery.capture(event(input, index + 2, "usage.reported", cost))));
-    expect(Math.max(...counts)).toBeLessThanOrEqual(4);
+    expect(Math.max(...counts)).toBeLessThanOrEqual(5);
   });
 
   // The money guards: what the statements may never cost.
@@ -148,5 +148,25 @@ describe("database statements of a usage report", () => {
     await expect(persistUsageReceipt(db, { ...envelope(input, sourceId, 1, 0.25), companyId: randomUUID() })).rejects.toMatchObject({ status: 404 });
     await expect(persistUsageReceipt(db, { ...envelope(input, sourceId, 1, 0.25), runId: randomUUID() })).rejects.toMatchObject({ status: 404 });
     expect(await receipts(input)).toHaveLength(0);
+  });
+
+  it("stops the company at exactly the budget, with two runs of the company reporting", async () => {
+    // Two agents of one company, a run each, and a company budget of 100 cents: 60 + 39 is below it, 60 + 40 is exactly it.
+    const first = await seed();
+    const secondAgentId = randomUUID(), secondRunId = randomUUID(), secondRunner = randomUUID();
+    await db.insert(agents).values({ id: secondAgentId, companyId: first.companyId, name: "Second producer", adapterType: "paperclip_runner" });
+    await db.insert(heartbeatRuns).values({ id: secondRunId, companyId: first.companyId, agentId: secondAgentId, invocationSource: "on_demand", status: "running",
+      runtimeMode: "native", costAccountingPending: true, runnerInstanceId: secondRunner });
+    const second = { ...first, agentId: secondAgentId, runId: secondRunId, runnerInstanceId: secondRunner };
+    const deliveryA = await createNativeUsageDelivery(db, first), deliveryB = await createNativeUsageDelivery(db, second);
+    await db.insert(budgetPolicies).values({ companyId: first.companyId, scopeType: "company", scopeId: first.companyId,
+      metric: "billed_cents", windowKind: "lifetime", amount: 100, notifyEnabled: false });
+    const held = async () => (await db.select().from(companies).where(eq(companies.id, first.companyId)))[0]!.pauseReason === "budget";
+    await Promise.all([deliveryA.capture(event(first, 1, "usage.reported", 0.6)), deliveryB.capture(event(second, 1, "usage.reported", 0.39))]);
+    await flushBudgetEvaluationWork(db, { companyId: first.companyId });
+    expect(await held()).toBe(false);
+    await deliveryB.capture(event(second, 2, "usage.reported", 0.4));
+    await flushBudgetEvaluationWork(db, { companyId: first.companyId });
+    expect(await held()).toBe(true);
   });
 });
