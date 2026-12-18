@@ -8,7 +8,9 @@ import type { PluginEvent } from "@paperclipai/plugin-sdk";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { setPluginEventBus } from "../services/activity-log.js";
 import { handOffAgedNativeTerminalHolds, settleUnrecoverableExecutions } from "../services/execution-recovery-resolution.js";
+import { recordFreshContinuationCheck } from "../services/fresh-continuation-fallback.js";
 import { heartbeatService } from "../services/heartbeat.js";
+import { NATIVE_TERMINAL_HOLD_HANDOFF_MS } from "../services/native-runtime/native-terminal-hold.js";
 import { issueRecoveryActionService } from "../services/issue-recovery-actions.js";
 import { subscribeCompanyLiveEvents } from "../services/live-events.js";
 import { claimNativeSessionResumptions } from "../services/native-runtime/native-finalization-reconciler.js";
@@ -105,6 +107,24 @@ const handedOff = "issue.execution_recovery_handed_off";
     expect(await rows(issueId, handedOff)).toHaveLength(1);
     expect(received(issueId, assigned)).toMatchObject([{ payload: { ownerType: "board", recoveryActionId: hold!.id,
       reason: mode === "timed" ? "recovery_time_bound" : "recovery_refused" } }]);
+  });
+
+  it.each(["cancelled", "done", "reassigned"] as const)("retires a backed-off hold when the task is %s just before handoff", async change => {
+    const { companyId, issueId, runId } = await nativeRun("observed");
+    await heartbeatService(db).cancelRun(runId, "The controller stopped", { errorCode: "process_lost", suppressImmediateRecovery: true });
+    const [held] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, issueId));
+    expect(held).toMatchObject({ status: "active", ownerType: "system" });
+    const due = held!.createdAt.getTime() + NATIVE_TERMINAL_HOLD_HANDOFF_MS;
+    await recordFreshContinuationCheck(db, { companyId, actionId: held!.id }, { kind: "backoff", retryAt: new Date(due + 60_000) });
+    await settleUnrecoverableExecutions(db, new Date(due - 1));
+    expect(received(issueId, assigned)).toEqual([]);
+    await db.update(issues).set(change === "reassigned" ? { assigneeAgentId: null, assigneeUserId: "recipient" } : { status: change })
+      .where(eq(issues.id, issueId));
+    await settleUnrecoverableExecutions(db, new Date(due));
+    expect(received(issueId, assigned)).toEqual([]);
+    expect(await rows(issueId, handedOff)).toEqual([]);
+    const [retired] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, held!.id));
+    expect(retired).toMatchObject({ status: "resolved", outcome: "cancelled", ownerType: "system" });
   });
 
   it("does not announce a retired hold when the task no longer needs a person", async () => {
