@@ -3,7 +3,7 @@ import { and, eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   agentWakeupRequests, agents, authUsers, companies, companyMemberships, createDb, heartbeatRunEvents, heartbeatRuns, issueComments, issueRecoveryActions, issues,
-  nativeRunFinalizations, environmentLeases, environments,
+  nativeRunFinalizations, environmentLeases, environments, agentTaskSessions,
 } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
 import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../execution-recovery-resolution.js";
@@ -13,6 +13,7 @@ import { prepareConversationTurn } from "../agent-conversations.js";
 import { claimFirstTurnQueuedInput } from "./first-turn-queued-input.js";
 import { prepareHeartbeatTaskContext } from "../heartbeat/task-context.js";
 import { createHeartbeatRunPreparation } from "../heartbeat/run-preparation.js";
+import { createHeartbeatRunState, shouldResetTaskSessionForWake } from "../heartbeat/run-state.js";
 import { issueService } from "../issues.js";
 import { promoteDeferredWorkIntentsAfterCommit } from "../work-intent-outbox.js";
 import { queuedCommentIdsFromRunContext, queuedCommentIdsFromWakePayload } from "../issue-queued-comment-queue.js";
@@ -60,13 +61,16 @@ suite("a run whose wait on a warm owner ends at the bound", () => {
   const taskHold = (id: string) => and(eq(issueRecoveryActions.companyId, companyId), eq(issueRecoveryActions.sourceIssueId, id));
 
   /** Waiter A holds the task; its message A is its owed input; message B is saved behind it. */
-  async function waiterWithMessages(mode: "executor" | "refusal", options: { leaseLive?: boolean; otherRunHoldsLock?: boolean } = {}) {
+  async function waiterWithMessages(mode: "executor" | "refusal", options: { leaseLive?: boolean; otherRunHoldsLock?: boolean; reset?: boolean } = {}) {
     const issueId = randomUUID(), runId = randomUUID(), ownerRunId = randomUUID(), ownerBootId = randomUUID(), ownBootId = randomUUID();
     await db.insert(issues).values({ id: issueId, companyId, title: "Chat", status: mode === "refusal" && !options.otherRunHoldsLock ? "blocked" : "in_progress", assigneeAgentId: agentId,
       conversationUserId: userId, conversationAgentId: agentId, conversationState: "active" } as typeof issues.$inferInsert);
     const say = async (body: string) => (await db.insert(issueComments).values({ companyId, issueId, authorType: "user",
       authorUserId: userId, body } as typeof issueComments.$inferInsert).returning())[0]!;
     const a = await say("Reply with A");
+    const sessionId = randomUUID();
+    await db.insert(agentTaskSessions).values({ companyId, agentId, adapterType: "paperclip_runner", taskKey: issueId,
+      sessionDisplayId: "kept-provider-session", sessionParamsJson: { sessionId } });
     await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, invocationSource: "on_demand", issueId, nativeIssueId: issueId,
       runtimeMode: "native", status: "running", startedAt: new Date(), responsibleUserId: userId,
       contextSnapshot: { issueId, conversationSessionGeneration: 0, wakeReason: "issue_commented", wakeCommentId: a.id, wakeCommentIds: [a.id] },
@@ -104,8 +108,9 @@ suite("a run whose wait on a warm owner ends at the bound", () => {
     const heartbeat = heartbeatService(db);
     await heartbeat.wakeup(agentId, { source: "automation", triggerDetail: "system", reason: "issue_commented",
       payload: { issueId, commentId: b.id, mutation: "comment" }, requestedByActorType: "user", requestedByActorId: userId,
-      contextSnapshot: { issueId, taskId: issueId, commentId: b.id, wakeCommentId: b.id, source: "issue.comment", wakeReason: "issue_commented" } });
-    return { issueId, runId, ownerRunId, ownerBootId, otherRunId, a, b, heartbeat };
+      contextSnapshot: { issueId, taskId: issueId, commentId: b.id, wakeCommentId: b.id, source: "issue.comment", wakeReason: "issue_commented",
+        ...(options.reset ? { forceFreshSession: true } : {}) } });
+    return { issueId, runId, ownerRunId, ownerBootId, otherRunId, sessionId, a, b, heartbeat, reset: options.reset === true };
   }
 
   const nextRuns = (issueId: string, sourceRunId: string) => db.select().from(heartbeatRuns).where(and(
@@ -188,9 +193,13 @@ suite("a run whose wait on a warm owner ends at the bound", () => {
     const released = await settleStopOnlyCleanup(db, lease, { attemptId: String(lease.metadata?.pendingCleanupAttemptId),
       receipt: { providerLeaseId: lease.providerLeaseId, state: "stopped" } });
     expect(released && hasConfirmedSandboxStopAndRetain(released)).toBe(true);
-    // Let the other holder finish or the board unblock. Keep the agent slot occupied so
-    // we can inspect the durable admission before a provider consumes the messages.
-    await db.insert(heartbeatRuns).values({ companyId, agentId, invocationSource: "on_demand", status: "running", startedAt: new Date() });
+    // The real worker claims the queued runs. Stop at executor entry to exercise the
+    // production opening, prompt and seal without launching a provider in the test.
+    const slot = async () => (await db.insert(heartbeatRuns).values({ companyId, agentId, invocationSource: "on_demand",
+      status: "running", startedAt: new Date() }).returning({ id: heartbeatRuns.id }))[0]!;
+    let occupied = await slot();
+    await f.heartbeat.resumeDeferredExecutionReceipts({ companyId });
+    expect((await nextRuns(f.issueId, f.runId)).filter(run => run.status === "queued")).toHaveLength(0);
     const [issueWasHeld] = await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date(), scheduledRetryAt: null })
       .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, f.otherRunId))).returning({ id: heartbeatRuns.id });
     if (issueWasHeld) await db.insert(nativeRunFinalizations).values({ companyId, issueId: f.issueId, runId: f.otherRunId, phase: "committed" });
@@ -206,21 +215,26 @@ suite("a run whose wait on a warm owner ends at the bound", () => {
     const preparation = createHeartbeatRunPreparation(db);
     const [agent] = await db.select().from(agents).where(and(eq(agents.companyId, companyId), eq(agents.id, agentId)));
     const delivered: string[] = [];
-    for (const expected of [[f.a.id, later[0]], [later[1]]]) {
-      const queued = (await nextRuns(f.issueId, f.runId)).filter(run => run.status === "queued");
-      expect(queued).toHaveLength(1);
-      const [next] = await db.update(heartbeatRuns).set({ status: "running", runtimeMode: "native", nativeIssueId: f.issueId })
-        .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, queued[0]!.id))).returning();
-      await db.update(issues).set({ executionRunId: next.id }).where(and(eq(issues.companyId, companyId), eq(issues.id, f.issueId)));
+    const resetDecisions: boolean[] = [];
+    const enter = async (id: string, expected: string[]) => {
+      const [claimed] = await db.select().from(heartbeatRuns).where(runRow(id));
+      expect(claimed.status).toBe("running");
+      expect(claimed.startedAt).not.toBeNull();
+      const [next] = await db.update(heartbeatRuns).set({ runtimeMode: "native", nativeIssueId: f.issueId }).where(runRow(id)).returning();
       const { context } = await prepareConversationTurn(db, next);
       expect(queuedCommentIdsFromRunContext(context)).toEqual(expected);
-      expect(context.forceFreshSession).not.toBe(true);
+      // Explicit continuation runs get sessionIdBefore at execution, not at claim.
+      const reset = shouldResetTaskSessionForWake(context);
+      expect(reset).toBe(f.reset && expected.includes(f.b.id));
+      resetDecisions.push(reset);
+      const taskSession = await createHeartbeatRunState(db).getTaskSession(companyId, agentId, agent.adapterType, f.issueId);
+      expect(taskSession).toMatchObject({ sessionDisplayId: "kept-provider-session", sessionParamsJson: { sessionId: f.sessionId } });
       const issue = await preparation.getIssueExecutionContext(companyId, f.issueId);
       const { paperclipWakePayload } = await prepareHeartbeatTaskContext(db, { run: next, agent,
-        task: { issueRef: issue, issueContext: issue, context, taskSession: null },
+        task: { issueRef: issue, issueContext: issue, context, taskSession },
         policy: { trustPreset: { kind: "standard" }, experimentalInstanceSettings: {} },
         services: { issuesSvc: issueService(db), getPinnedSkillTestContext: preparation.getPinnedSkillTestContext } });
-      const ids = paperclipWakePayload?.comments.map(comment => comment.id) ?? [];
+      const ids = paperclipWakePayload?.comments.map(comment => String(comment.id)) ?? [];
       expect(ids).toEqual(expected);
       delivered.push(...ids);
       await db.update(heartbeatRuns).set({ contextSnapshot: context }).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, next.id)));
@@ -230,11 +244,36 @@ suite("a run whose wait on a warm owner ends at the bound", () => {
       const [completed] = await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() })
         .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, next.id))).returning();
       await requeueNativePreDispatchInput(db, completed);
-      await db.update(issues).set({ executionRunId: null }).where(and(eq(issues.companyId, companyId), eq(issues.id, f.issueId)));
+      await db.update(issues).set({ executionRunId: null }).where(and(taskRow(f.issueId), eq(issues.executionRunId, id)));
+    };
+    for (const expected of [[f.a.id, later[0]!], [later[1]!]]) {
+      const queued = (await nextRuns(f.issueId, f.runId)).filter(run => run.status === "queued");
+      expect(queued).toHaveLength(1);
+      const id = queued[0]!.id;
+      let release!: () => void;
+      const gate = new Promise<void>(resolve => { release = resolve; });
+      const attempts: string[] = [];
+      const worker = heartbeatService(db, { beforeRunAttempt: async runId => { attempts.push(runId); await gate; } });
+      await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(runRow(occupied.id));
+      try {
+        await worker.resumeQueuedRunsForAgent(companyId, agentId);
+        expect(attempts).toEqual([id]);
+        await enter(id, expected);
+      } finally {
+        const [current] = await db.select({ status: heartbeatRuns.status }).from(heartbeatRuns).where(runRow(id));
+        if (current.status === "running") await worker.cancelRun(id, "Test stopped before provider launch");
+        release();
+        await worker.drainActiveRunExecutions();
+      }
+      occupied = await slot();
       await f.heartbeat.resumeDeferredExecutionReceipts({ companyId });
     }
     expect(delivered).toEqual([f.a.id, ...later]);
-    expect(await waitingInput(f.issueId)).toHaveLength(0);
+    const remaining = await waitingInput(f.issueId);
+    expect(remaining).toHaveLength(0);
+    console.info("warm-owner-delivery-proof", JSON.stringify({ after: issueWasHeld ? "lock transfer" : "unblock",
+      countsABC: [f.a.id, ...later].map(id => delivered.filter(item => item === id).length), resetDecisions,
+      pending: remaining.length, retained: released && hasConfirmedSandboxStopAndRetain(released) }));
   }
 
   const dumpState = async (f: Awaited<ReturnType<typeof waiterWithMessages>>) => ({
@@ -254,8 +293,8 @@ suite("a run whose wait on a warm owner ends at the bound", () => {
     return c;
   }
 
-  it("refusal end, task blocked by another decision: the lock is freed, the hold is recorded, and A, B and a later C stay saved", async () => {
-    const f = await waiterWithMessages("refusal");
+  it.each([false, true])("refusal end, task blocked by another decision: the saved A, B, C reach the openings once after unblock (reset: %s)", async reset => {
+    const f = await waiterWithMessages("refusal", { reset });
     await f.heartbeat.reapOrphanedRuns({ staleThresholdMs: 0 });
     const c = await sendLaterMessage(f);
     await settleContinuation(f.heartbeat);

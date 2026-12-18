@@ -6278,7 +6278,11 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           if (explicitContinuation) {
             // A follow-up stopped before any provider work left the session as its
             // predecessor did: no reset is added for it. A reset the wake asked for stays.
-            if (!await stoppedFollowerDidNoProviderWork(tx as unknown as Db,
+            const keptWaiter = admission?.waiterRunId === explicitContinuation.previousRunId
+              && await (await import("../explicit-native-continuation.js")).canKeepRefusedWaiterSession(tx, {
+                companyId: issue.companyId, issueId: issue.id, agentId, runId: explicitContinuation.previousRunId,
+              });
+            if (!keptWaiter && !await stoppedFollowerDidNoProviderWork(tx as unknown as Db,
               { companyId: issue.companyId, runId: explicitContinuation.previousRunId })) enrichedContextSnapshot.forceFreshSession = true;
             enrichedContextSnapshot.previousRunId = explicitContinuation.previousRunId;
             enrichedContextSnapshot.explicitUserContinuation = explicitContinuation;
