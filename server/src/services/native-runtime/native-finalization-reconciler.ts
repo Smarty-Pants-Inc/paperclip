@@ -125,7 +125,7 @@ export async function dispatchNativeSessionResumptions(input: {
  * this run's), its session checkpoint is not touched, so the task's next run resumes the session.
  * A run with a live lease or a process, or one past the bound that cannot end here, is left as it is.
  */
-async function refuseWarmOwnerWaiter(tx: Db, input: {
+export async function refuseWarmOwnerWaiter(tx: Db, input: {
   run: typeof heartbeatRuns.$inferSelect; coordinator: typeof nativeRunFinalizations.$inferSelect;
   issue: typeof issues.$inferSelect; now: Date; reason: string;
 }): Promise<{ waiting: boolean; ended: typeof heartbeatRuns.$inferSelect | null }> {
@@ -135,6 +135,9 @@ async function refuseWarmOwnerWaiter(tx: Db, input: {
   const since = Date.parse(String(wait.since ?? ""));
   if (coordinator.failureCode !== NATIVE_RETAINED_OWNER_WAIT || typeof wait.runId !== "string"
     || typeof wait.controllerBootId !== "string" || !Number.isFinite(since)) return { waiting: false, ended: null };
+  // A Runner whose ownership the run holds is not proven gone: nothing here re-arms or ends the run
+  // (the claim's own eligibility check is the same test, but a refusal can come before it).
+  if (isNativeRunnerOwnershipHeld(run)) return { waiting: false, ended: null };
   const waitedMs = now.getTime() - since;
   if (waitedMs < WARM_OWNER_HANDOVER_TIMEOUT_MS) return { waiting: true, ended: null };
   if (run.runtimeMode !== "native" || run.status !== "running" || run.processPid !== null || run.processGroupId !== null

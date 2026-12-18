@@ -6,7 +6,8 @@ import { agents, authUsers, companies, companyMemberships, createDb, environment
 import { heartbeatService } from "../heartbeat.js";
 import { createIsolatedTestHome } from "../../__tests__/helpers/isolated-test-home.js";
 import { startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
-import { claimNativeSessionResumptions } from "./native-finalization-reconciler.js";
+import { claimNativeSessionResumptions, refuseWarmOwnerWaiter } from "./native-finalization-reconciler.js";
+import { NATIVE_ADOPTED_RUNNER_AUTHENTICATION_TIMEOUT, NATIVE_OWNERSHIP_UNVERIFIED_ERROR_CODE } from "./native-runner-ownership.js";
 import { WARM_OWNER_HANDOVER_TIMEOUT_MS } from "./native-controller-recovery.js";
 import { NATIVE_RETAINED_OWNER_WAIT, NATIVE_WARM_OWNER_HANDOVER_TIMEOUT } from "./native-recovery-wait-codes.js";
 
@@ -145,6 +146,33 @@ describe("a waiter for a warm owner whose resume claim is refused", () => {
     expect(claims.map(claim => claim.runId)).toEqual([seeded.runId]);
     expect((await read(seeded.runId, seeded.issueId)).run.status).toBe("running");
   }, 30_000);
+
+  // The runner ownership a run holds (its Runner is not proven gone) is never ended by a refusal, whichever way the
+  // claim reaches the refusal: the claim's own candidate query leaves such a run out, and the refusal itself re-checks
+  // under the row locks.
+  for (const held of [
+    { name: "ownership unverified", errorCode: NATIVE_OWNERSHIP_UNVERIFIED_ERROR_CODE, nativePhase: "terminal_failure" },
+    { name: "adopted Runner authentication timeout", errorCode: NATIVE_ADOPTED_RUNNER_AUTHENTICATION_TIMEOUT, nativePhase: "observed" },
+  ]) {
+    it(`leaves a refused waiter past the bound untouched while its Runner ownership is held (${held.name})`, async () => {
+      const seeded = await waiter({ status: "blocked", waitedMs: WARM_OWNER_HANDOVER_TIMEOUT_MS + 60_000 });
+      await db.update(heartbeatRuns).set({ errorCode: held.errorCode, nativePhase: held.nativePhase }).where(eq(heartbeatRuns.id, seeded.runId));
+      const before = await read(seeded.runId, seeded.issueId);
+      expect(await recheck(seeded.runId)).toEqual([]);
+      const afterClaim = await read(seeded.runId, seeded.issueId);
+      expect(afterClaim.run.status).toBe("running");
+      expect(afterClaim.coordinator).toEqual(before.coordinator);
+      expect(afterClaim.issue.executionRunId).toBe(seeded.runId);
+      // The refusal on its own, as the claim reaches it under the locks.
+      const refused = await db.transaction(tx => refuseWarmOwnerWaiter(tx as unknown as typeof db, { run: afterClaim.run,
+        coordinator: afterClaim.coordinator, issue: afterClaim.issue, now: new Date(), reason: "task_status_blocked" }));
+      expect(refused).toEqual({ waiting: false, ended: null });
+      const after = await read(seeded.runId, seeded.issueId);
+      expect(after.run.status).toBe("running");
+      expect(after.coordinator).toEqual(before.coordinator);
+      expect(after.issue.executionRunId).toBe(seeded.runId);
+    }, 30_000);
+  }
 
   it("never touches a waiter whose resume lease is live", async () => {
     const seeded = await waiter({ status: "blocked", waitedMs: WARM_OWNER_HANDOVER_TIMEOUT_MS + 60_000, leaseLive: true });
