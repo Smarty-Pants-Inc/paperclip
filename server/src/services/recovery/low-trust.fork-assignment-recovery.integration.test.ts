@@ -9,7 +9,10 @@ import {
 import { startRecoveryPostgres } from "../../__tests__/helpers/recovery-postgres.js";
 import { attentionService } from "../attention.js";
 import { heartbeatService } from "../heartbeat.js";
+import { buildPaperclipWakePayload } from "../heartbeat/run-preparation.js";
+import { issueService } from "../issues.js";
 import { assertLowTrustWorkspaceIsolation } from "../low-trust-runtime-containment.js";
+import { PaperclipRunnerToolAuthority } from "../native-runtime/paperclip-runner-tool-authority.js";
 import { ProjectAccessDeniedError } from "../project-access-denial.js";
 import { assertTaskWorkspaceSourceProjectAccess } from "../task-workspace-access.js";
 import { taskInterruptionPresentation } from "../task-interruption-presentation.js";
@@ -38,7 +41,8 @@ describe("assignment refused at the low-trust boundary", () => {
   async function recover(maker: Maker, errorCode: string, blockedOrigin = false, oldRun = false) {
     const companyId = randomUUID(), creator = randomUUID(), reviewer = randomUUID(), userId = randomUUID();
     const makerId = maker === "assigner" ? randomUUID() : creator;
-    const issueId = randomUUID(), parentId = randomUUID(), originId = randomUUID(), originRunId = randomUUID(), runId = randomUUID();
+    let issueId = randomUUID() as string;
+    const parentId = randomUUID(), originId = randomUUID(), originRunId = randomUUID(), runId = randomUUID();
     const inside = randomUUID(), outside = randomUUID(), now = new Date(), earlier = new Date(Date.now() - 20 * 60_000);
     await db.insert(authUsers).values({ id: userId, name: "Owner", email: `${userId}@example.test`, createdAt: now, updatedAt: now });
     await db.insert(companies).values({ id: companyId, name: "Assignment", issuePrefix: `T${companyId.slice(0, 7)}`, defaultResponsibleUserId: userId });
@@ -60,10 +64,29 @@ describe("assignment refused at the low-trust boundary", () => {
       responsibleUserId: userId, contextSnapshot: { issueId: originId }, createdAt: earlier, finishedAt: earlier });
     // Keep the recovery wake queued for inspection without executing a provider.
     if (maker !== "terminated") await db.insert(heartbeatRuns).values({ companyId, agentId: makerId, status: "running", startedAt: now });
-    const [task] = await db.insert(issues).values({ id: issueId, companyId, projectId: outside, title: "Outside review", status: "in_progress",
-      identifier: `T${companyId.slice(0, 7)}-2`, issueNumber: 2, assigneeAgentId: reviewer, responsibleUserId: userId,
-      createdByAgentId: maker === "none" ? null : creator, parentId,
-      originRunId: maker === "none" || maker === "assigner" ? null : originRunId, createdAt: earlier, updatedAt: earlier }).returning();
+    if (errorCode === denied && maker === "creator") {
+      // The assignment was valid before the project grant changed. Use the runner's real creation receipt.
+      await db.update(agents).set({ permissions: {} }).where(eq(agents.id, reviewer));
+      await db.update(heartbeatRuns).set({ status: "running", runtimeMode: "native", nativeIssueId: originId, finishedAt: null })
+        .where(eq(heartbeatRuns.id, originRunId));
+      await db.update(issues).set({ executionRunId: originRunId }).where(eq(issues.id, originId));
+      const tools = new PaperclipRunnerToolAuthority(db, { companyId, agentId: makerId, issueId: originId, runId: originRunId,
+        enqueueWakeup: heartbeat.wakeup });
+      const receipt = await tools.execute({ tool: "create_task", callId: randomUUID(), arguments: {
+        title: "Outside review", assigneeActorId: reviewer, projectId: outside, status: "backlog", idempotencyKey: "review" } });
+      expect(receipt).toMatchObject({ disposition: "applied" });
+      issueId = (receipt as { task: { id: string } }).task.id;
+      await db.update(agents).set({ permissions: agent!.permissions }).where(eq(agents.id, reviewer));
+      await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: earlier }).where(eq(heartbeatRuns.id, originRunId));
+      await db.update(issues).set({ executionRunId: null }).where(eq(issues.id, originId));
+      await db.update(issues).set({ status: "in_progress", createdAt: earlier, updatedAt: earlier }).where(eq(issues.id, issueId));
+    } else {
+      await db.insert(issues).values({ id: issueId, companyId, projectId: outside, title: "Outside review", status: "in_progress",
+        identifier: `T${companyId.slice(0, 7)}-2`, issueNumber: 2, assigneeAgentId: reviewer, responsibleUserId: userId,
+        createdByAgentId: maker === "none" ? null : creator, parentId,
+        originRunId: maker === "none" || maker === "assigner" ? null : originRunId, createdAt: earlier, updatedAt: earlier });
+    }
+    const [task] = await db.select().from(issues).where(eq(issues.id, issueId));
     if (blockedOrigin) await db.insert(issueRelations).values({ companyId, issueId, relatedIssueId: originId, type: "blocks" });
     if (maker === "assigner" || maker === "person assigned") await db.insert(activityLog).values({ companyId,
       ...(maker === "assigner" ? { actorType: "agent", actorId: makerId, agentId: makerId, runId: originRunId }
@@ -93,7 +116,8 @@ describe("assignment refused at the low-trust boundary", () => {
     const wakes = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, companyId));
     const cards = (await attentionService(db).list(companyId, { userId })).items.filter(item => JSON.stringify(item).includes(issueId));
     const presentation = await taskInterruptionPresentation(db, current!);
-    return { companyId, issueId, reviewer, makerId, originId, action: actions[0]!, comments, wakes, cards, presentation };
+    const attention = (await issueService(db).listBlockerAttention(companyId, [current!])).get(issueId);
+    return { companyId, issueId, reviewer, makerId, originId, action: actions[0]!, comments, wakes, cards, presentation, attention, sweep };
   }
 
   it.each([
@@ -104,6 +128,7 @@ describe("assignment refused at the low-trust boundary", () => {
     expect.soft(f.action.nextAction).toMatch(/Reviewer may work only in .*Allowed.*outside.*reassign.*cancel/is);
     expect.soft(f.action.nextAction).not.toMatch(/retry/i);
     expect.soft(f.cards.map(c => c.sourceKind)).toEqual([]);
+    expect.soft(f.attention?.state).toBe("covered");
     expect.soft(f.comments.map(c => c.body).join(" ")).not.toMatch(/tried to (start|continue)|press retry/i);
     expect.soft(f.presentation?.canRetry).not.toBe(true);
     expect(f.wakes).toMatchObject([{ agentId: f.makerId, reason: "issue_blocker_stalled", status: "queued",
@@ -114,7 +139,8 @@ describe("assignment refused at the low-trust boundary", () => {
       requestedByActorType: "system", contextSnapshot: context })).toBe(true);
     expect(await verifyBlockerStallWake(db, { companyId: f.companyId, issueId: randomUUID(),
       requestedByActorType: "system", contextSnapshot: context })).toBe(false);
-    const prompt = renderPaperclipWakePrompt(context);
+    const prompt = renderPaperclipWakePrompt(await buildPaperclipWakePayload({ db, companyId: f.companyId,
+      agentId: f.makerId, runId: run!.id, contextSnapshot: context! }));
     expect(prompt).toContain(f.action.nextAction);
     expect(prompt).not.toMatch(/needs user input|next action for a user|its Retry/i);
   });
@@ -128,6 +154,23 @@ describe("assignment refused at the low-trust boundary", () => {
     expect.soft(f.cards.map(c => c.sourceKind)).toEqual(["recovery_action"]);
     expect.soft(f.presentation?.canRetry).not.toBe(true);
     expect(f.wakes).toHaveLength(0);
+  });
+
+  it("settles the refusal when another agent takes the task", async () => {
+    const f = await recover("creator", mismatch);
+    await db.update(issues).set({ assigneeAgentId: f.makerId }).where(eq(issues.id, f.issueId));
+    await f.sweep();
+    const [action] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, f.action.id));
+    expect(action?.status).toBe("resolved");
+  });
+
+  it("does not leave the work on a maker whose originating task has closed", async () => {
+    const f = await recover("creator", mismatch);
+    await db.update(issues).set({ status: "done" }).where(eq(issues.id, f.originId));
+    await f.sweep();
+    const [action] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, f.action.id));
+    expect(action).toMatchObject({ status: "active", ownerType: "board", ownerAgentId: null });
+    expect(action?.nextAction).toMatch(/refused again.*reassign.*cancel/is);
   });
 
   it("keeps the existing secret binding refusal", async () => {
