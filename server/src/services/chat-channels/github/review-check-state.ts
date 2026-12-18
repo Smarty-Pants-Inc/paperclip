@@ -66,6 +66,20 @@ export async function publishedGitHubAssessmentForHead(
   return null;
 }
 
+// Automatic admission enqueues the check before task preparation inserts the
+// review. Order by that admission, not by which task transaction finished last.
+// Rows without a check action (including manual claims before enqueue) use
+// their own creation time. Projection repair must use the same total order.
+export function githubReviewRequestOrder(alias: "chat_github_reviews" | "newer") {
+  const row = sql.identifier(alias);
+  return sql`(coalesce((
+    select a.created_at from ${chatActions} a
+    where a.company_id = ${row}.company_id and a.endpoint_id = ${row}.endpoint_id
+      and a.provider_action_id = 'github-check:' || (${row}.event->>'deliveryId')
+      and a.kind = 'github_review_check'
+  ), ${row}.created_at), ${row}.created_at, ${row}.id)`;
+}
+
 export async function githubReviewCheckState(db: Db, action: typeof chatActions.$inferSelect) {
   const event = action.payload.event as GitHubReviewEventContext;
   const [source] = await db
@@ -105,31 +119,62 @@ export async function githubReviewCheckState(db: Db, action: typeof chatActions.
   ) {
     return { disposition: "connection_changed" as const };
   }
-  const [review] = await db
-    .select()
+  const [delivery] = await db
+    .select({ state: chatDeliveries.state })
+    .from(chatDeliveries)
+    .where(
+      and(
+        eq(chatDeliveries.companyId, action.companyId),
+        eq(chatDeliveries.endpointId, action.endpointId),
+        sql`${chatDeliveries.normalizedEvent}->'githubAutomatic'->'context'->>'deliveryId' = ${event.deliveryId}`,
+      ),
+    )
+    .limit(1);
+  // Resolve the delivery and the head owner in one snapshot. The delivery_id
+  // column is a local receipt or run key, not the event's delivery identity.
+  const [head] = await db
+    .select({
+      latest: chatGitHubReviews,
+      hasOwn: sql<boolean>`bool_or(${chatGitHubReviews.event}->>'deliveryId' = ${event.deliveryId}) over ()`,
+    })
     .from(chatGitHubReviews)
     .where(
       and(
+        eq(chatGitHubReviews.companyId, action.companyId),
         eq(chatGitHubReviews.endpointId, action.endpointId),
         eq(chatGitHubReviews.repositoryId, event.repositoryId),
         eq(chatGitHubReviews.pullNumber, event.pullNumber),
         eq(chatGitHubReviews.headSha, event.headSha),
       ),
     )
-    .orderBy(desc(chatGitHubReviews.createdAt))
+    .orderBy(desc(githubReviewRequestOrder("chat_github_reviews")))
     .limit(1);
+  const review = head?.latest.event.deliveryId === event.deliveryId ? head.latest : undefined;
+  if (!review && head?.hasOwn) return { disposition: "superseded" as const };
+  const admissionEnded =
+    !review &&
+    (delivery?.state === "filtered" || delivery?.state === "failed");
+  // A refused event has no row and must not overwrite a real review.
+  if (!review && head && (!action.payload.admitted || admissionEnded)) {
+    return head.latest.assessment
+      ? { disposition: "assessment_owns_check" as const, reviewId: head.latest.id }
+      : { disposition: "superseded" as const };
+  }
   if (review?.assessment) return { disposition: "assessment_owns_check" as const, reviewId: review.id };
-  const isDiscussionCorrection =
-    review && (review.event.event === "mention" || review.event.event === "comment");
-  if (isDiscussionCorrection) {
+  // An untyped, already processed delivery may only have a wake link.
+  // Preserve its discussion score and follow only that delivery's wake;
+  // never infer a run or an assessment from the head while admission is pending.
+  const wakeOnly = !review && !event.event && delivery?.state === "processed";
+  const correction = wakeOnly ? head?.latest : review;
+  if (correction && (correction.event.event === "mention" || correction.event.event === "comment")) {
     const published = await publishedGitHubAssessmentForHead(db, {
       companyId: action.companyId,
       endpointId: action.endpointId,
       repositoryId: event.repositoryId,
       pullNumber: event.pullNumber,
       headSha: event.headSha,
-      issueId: review.issueId,
-      excludeRunId: review.runId ?? undefined,
+      issueId: correction.issueId,
+      excludeRunId: correction.runId ?? undefined,
     });
     if (published) return { disposition: "assessment_owns_check" as const, reviewId: published.id };
   }
@@ -141,7 +186,7 @@ export async function githubReviewCheckState(db: Db, action: typeof chatActions.
           .where(eq(heartbeatRuns.id, review.runId))
       )[0]
     : undefined;
-  if (review && !run) {
+  if (!run && (review || wakeOnly)) {
     // Read the delivery's few comments first. A join lets the planner walk
     // the agent's whole run history by creation time; a known comment list
     // uses the wake-comment index, and no comment means no run to find.
@@ -154,6 +199,7 @@ export async function githubReviewCheckState(db: Db, action: typeof chatActions.
       )
       .where(
         and(
+          eq(chatDeliveries.companyId, action.companyId),
           eq(chatDeliveries.endpointId, action.endpointId),
           sql`${chatDeliveries.normalizedEvent}->'githubAutomatic'->'context'->>'deliveryId' = ${event.deliveryId}`,
           isNotNull(chatMessageLinks.commentId),
@@ -174,19 +220,6 @@ export async function githubReviewCheckState(db: Db, action: typeof chatActions.
         .limit(1);
     }
   }
-  const [delivery] = await db
-    .select({ state: chatDeliveries.state })
-    .from(chatDeliveries)
-    .where(
-      and(
-        eq(chatDeliveries.endpointId, action.endpointId),
-        sql`${chatDeliveries.normalizedEvent}->'githubAutomatic'->'context'->>'deliveryId' = ${event.deliveryId}`,
-      ),
-    )
-    .limit(1);
-  const admissionEnded =
-    !review &&
-    (delivery?.state === "filtered" || delivery?.state === "failed");
   const terminal =
     !!run &&
     [

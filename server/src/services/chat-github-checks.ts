@@ -39,6 +39,13 @@ export const GITHUB_REVIEW_CHECK_HEAD_POLL_MS = 5_000;
 export const GITHUB_REVIEW_CHECK_MAX_HEAD_POLL_MS = 300_000;
 const UNCHANGED_HEAD_POLL_LIMIT = Math.ceil(Math.log2(GITHUB_REVIEW_CHECK_MAX_HEAD_POLL_MS / GITHUB_REVIEW_CHECK_HEAD_POLL_MS));
 
+type ListedReviewCheck = GitHubReviewCheckRun & {
+  html_url?: string;
+  details_url?: string;
+  conclusion?: string | null;
+  output?: { title?: string; summary?: string };
+};
+
 /** Check status follows the ordinary chat delivery/task/run. This outbox never
  * schedules an agent. Assessments are published by the governed review tool. */
 export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
@@ -141,7 +148,7 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
           if (currentState.disposition !== "publish") {
             await lease.commit(async tx => {
               await tx.update(chatActions).set({
-                status: currentState.disposition === "connection_changed" ? "cancelled" : "processed",
+                status: currentState.disposition === "assessment_owns_check" ? "processed" : "cancelled",
                 result: { code: currentState.disposition,
                   ...(currentState.disposition === "assessment_owns_check" ? { reviewId: currentState.reviewId } : {}) },
                 updatedAt: new Date(),
@@ -217,8 +224,10 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
             return;
           }
           let postedCheckId = typeof fresh.result?.checkId === "string" ? fresh.result.checkId : undefined;
-          if (fresh.result?.state !== state) {
-            const checks = await request<{ check_runs: GitHubReviewCheckRun[] }>(
+          // Until task preparation commits, keep the queued deadline below
+          // without publishing for a different delivery or recording a check ID.
+          if ((review || state === "manual_required") && (fresh.result?.state !== state || !postedCheckId)) {
+            const checks = await request<{ check_runs: ListedReviewCheck[] }>(
               `/commits/${event.headSha}/check-runs?check_name=${encodeURIComponent(checkName)}&per_page=100`,
             );
             const allowBoardMetadata = githubReviewAllowsBoardMetadata(current, event.repositoryId);
@@ -245,28 +254,38 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
             const updateCheck =
               check &&
               !(check.status === "completed" && status !== "completed");
-            await releaseEdges.intent(lease.commit);
-            const posted = await request<{ id: number; html_url: string }>(
-              updateCheck ? `/check-runs/${check.id}` : "/check-runs",
-              {
-                method: updateCheck ? "PATCH" : "POST",
-                body: {
-                  name: checkName,
-                  head_sha: event.headSha,
-                  external_id: externalId,
-                  ...(detailsUrl ? { details_url: detailsUrl } : {}),
-                  status,
-                  ...(status === "completed"
-                    ? { conclusion }
-                    : {}),
-                  output: {
-                    title,
-                    summary: `${title}. ${forkHead ? "Paperclip starts no work for a pull request whose head is in another repository, and a mention of the bot does not start one either." : state === "manual_required" ? "An authorized person can mention the bot to request a review of this head. Automatic review was not authorized by the bot configuration." : "This check follows the assigned Paperclip agent's task execution. Only a validated assessment can produce a passing score."}\n\nCommit: ${event.headSha}`,
+            const output = {
+              title,
+              summary: `${title}. ${forkHead ? "Paperclip starts no work for a pull request whose head is in another repository, and a mention of the bot does not start one either." : state === "manual_required" ? "An authorized person can mention the bot to request a review of this head. Automatic review was not authorized by the bot configuration." : "This check follows the assigned Paperclip agent's task execution. Only a validated assessment can produce a passing score."}\n\nCommit: ${event.headSha}`,
+            };
+            // A different action (or a write whose reply was lost) may already
+            // have published this exact output. Queued and running share a status.
+            const existing: ListedReviewCheck | undefined = updateCheck ? check : undefined;
+            let posted: { id: number; html_url: string };
+            if (existing?.html_url && existing.external_id === externalId && existing.status === status &&
+                (existing.conclusion ?? null) === (status === "completed" ? conclusion : null) &&
+                (!detailsUrl || existing.details_url === detailsUrl) &&
+                existing.output?.title === output.title && existing.output.summary === output.summary) {
+              posted = { id: existing.id, html_url: existing.html_url };
+            } else {
+              await releaseEdges.intent(lease.commit);
+              posted = await request<{ id: number; html_url: string }>(
+                updateCheck ? `/check-runs/${check.id}` : "/check-runs",
+                {
+                  method: updateCheck ? "PATCH" : "POST",
+                  body: {
+                    name: checkName,
+                    head_sha: event.headSha,
+                    external_id: externalId,
+                    ...(detailsUrl ? { details_url: detailsUrl } : {}),
+                    status,
+                    ...(status === "completed" ? { conclusion } : {}),
+                    output,
                   },
                 },
-              },
-            );
-            await releaseEdges.outcome(lease.commit, status === "completed" ? conclusion : null);
+              );
+              await releaseEdges.outcome(lease.commit, status === "completed" ? conclusion : null);
+            }
             postedCheckId = String(posted.id);
             if (review)
               await lease.commit(async (tx) => {
@@ -317,6 +336,7 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
                   state,
                   checkName,
                   ...(postedCheckId ? { checkId: postedCheckId } : {}),
+                  ...(!review && state === "queued" ? { waitingForReview: true } : {}),
                   attempts: 0,
                   retryable: true,
                   unchangedPolls,
