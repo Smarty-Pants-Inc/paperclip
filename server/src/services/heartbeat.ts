@@ -595,7 +595,7 @@ import {
 
 import { createRunOutputSecretStore, createRunSecretRedactionRegistry, runContextWithRedactionHistory } from "./run-secret-redaction.js";
 import { maskProviderInputAfterEnvironment } from "./provider-input-redaction.js";
-import { withholdAfterEnvironment } from "./withheld-answers.js";
+import { preparedContextSnapshot, withholdAfterEnvironment } from "./withheld-answers.js";
 import { registerStoredRunProtectedText } from "./run-protected-text.js";
 
 
@@ -3933,6 +3933,7 @@ export function heartbeatService(
       } = { current: null };
       try {
         const startedAt = run.startedAt ?? new Date();
+        const startContext = await preparedContextSnapshot(db, context, { companyId: agent.companyId, issueId, runId: run.id });
         // Overlap run-row start persistence with the Pause Durability conditional agent gate
         // (atomic UPDATE on agents; 0 rows => abort). Settle both before throwing or cancelling
         // so cleanup never races an in-flight write.
@@ -3944,7 +3945,7 @@ export function heartbeatService(
                 startedAt,
                 sessionIdBefore:
                   runtimeForAdapter.sessionDisplayId ?? runtimeForAdapter.sessionId,
-                contextSnapshot: runContextWithRedactionHistory(context),
+                contextSnapshot: runContextWithRedactionHistory(startContext),
                 updatedAt: new Date(),
               })
               .where(eq(heartbeatRuns.id, run.id))

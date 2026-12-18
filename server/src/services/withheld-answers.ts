@@ -27,28 +27,17 @@ export async function withholdUnsendableAnswers(db: Db, continuation: ExecutionC
   if (!continuation || (!continuation.humanResponses?.length && !continuation.interactionOutcomes?.length)) return continuation;
   const mask = await providerInputRedactor(db, scope);
   if (mask.values.length === 0) return continuation;
-  const withheld = new Set<string>();
-  let left = 0;
-  const sendable = (entry: { id: string }) => {
-    try {
-      mask(entry);
-      return true;
-    } catch (error) {
-      if (!(error instanceof Error) || error.message !== PROVIDER_INPUT_ID_HOLDS_VALUE) throw error;
-      withheld.add(entry.id);
-      left += 1;
-      return false;
-    }
-  };
-  const humanResponses = continuation.humanResponses?.filter(sendable);
-  const interactionOutcomes = continuation.interactionOutcomes.filter(sendable);
-  if (left === 0) return continuation;
+  // Keep the masked siblings even when no id was refused. Preparation can be saved before native selection.
+  const human = continuation.humanResponses && maskEachLeavingOutRefused(mask, continuation.humanResponses, row => row.id);
+  const outcomes = maskEachLeavingOutRefused(mask, continuation.interactionOutcomes, row => row.id);
+  const kept = { ...continuation, ...(human ? { humanResponses: human.kept } : {}), interactionOutcomes: outcomes.kept };
+  const interactionIds = [...new Set([...(human?.left ?? []), ...outcomes.left])];
+  if (!interactionIds.length) return kept;
   await failRefusedWakeAnswers(db, { companyId: scope.companyId, runId: scope.runId,
-    errorCode: PROVIDER_INPUT_ID_HOLDS_VALUE, interactionIds: [...withheld] });
-  await tellWithheld(db, { companyId: scope.companyId, issueId: scope.issueId, interactionIds: [...withheld] });
-  // The marker counts every answer the run's continuation left out: one left out before its environment resolved keeps its count.
-  return { ...continuation, ...(humanResponses ? { humanResponses } : {}), interactionOutcomes,
-    withheldAnswers: { count: (continuation.withheldAnswers?.count ?? 0) + withheld.size, note: WITHHELD_ANSWER_NOTE } };
+    errorCode: PROVIDER_INPUT_ID_HOLDS_VALUE, interactionIds });
+  await tellWithheld(db, { companyId: scope.companyId, issueId: scope.issueId, interactionIds });
+  return { ...kept, withheldAnswers: { count: (continuation.withheldAnswers?.count ?? 0) + interactionIds.length,
+    note: WITHHELD_ANSWER_NOTE } };
 }
 
 /**
@@ -181,41 +170,68 @@ export const STORED_REVISIONS_KEY = "storedRevisions";
  * projection (maskedProjection: the task's runs and the reading run, both registries), never the stored answers and
  * messages as they are. A card whose ids hold a registered value is left out whole. The digest of each message's stored
  * body is kept apart (STORED_REVISIONS_KEY), so a later run that compares what this one delivered (execution-continuation.ts)
- * still tells an unchanged message from a changed one without the text. When the projection cannot be made (the run or
- * its task cannot be read), no continuation is kept or returned.
+ * still tells an unchanged message from a changed one without the text. A failed projection must abort the write, not
+ * replace the last good snapshot with null.
  */
-export async function storedContinuationProjection(db: Db, continuation: unknown,
-  scope: { companyId: string; issueId: string | null; runId: string }): Promise<Record<string, unknown> | null> {
-  if (!continuation || typeof continuation !== "object" || Array.isArray(continuation)) return null;
+function projectContinuation(projection: Awaited<ReturnType<typeof maskedProjection>>, continuation: unknown) {
+  if (continuation == null) return null;
+  if (typeof continuation !== "object" || Array.isArray(continuation)) throw new Error("invalid_execution_continuation");
   const envelope = continuation as Record<string, unknown>;
-  try {
-    const projection = await maskedProjection(db, scope);
-    const list = (value: unknown) => Array.isArray(value) ? value as Array<Record<string, unknown>> : null;
-    const messages = list(envelope.messages), human = list(envelope.humanResponses), outcomes = list(envelope.interactionOutcomes);
-    const projectedMessages = messages && projection.items(messages, item => String(item.id), item => item.body);
-    const projectedHuman = human && projection.items(human, item => String(item.id));
-    const projectedOutcomes = outcomes && projection.items(outcomes, item => String(item.id));
-    const { messages: _m, humanResponses: _h, interactionOutcomes: _o, [STORED_REVISIONS_KEY]: _r, ...rest } = envelope;
-    return { ...projection.value(rest), ...(projectedMessages ? { messages: projectedMessages.kept } : {}),
-      ...(projectedHuman ? { humanResponses: projectedHuman.kept } : {}),
-      ...(projectedOutcomes ? { interactionOutcomes: projectedOutcomes.kept } : {}),
-      [STORED_REVISIONS_KEY]: { messages: projectedMessages?.revisions ?? {} } };
-  } catch {
-    return null;
-  }
+  const list = (value: unknown) => Array.isArray(value) ? value as Array<Record<string, unknown>> : null;
+  const messages = list(envelope.messages), human = list(envelope.humanResponses), outcomes = list(envelope.interactionOutcomes);
+  const projectedMessages = messages && projection.items(messages, item => String(item.id), item => item.body);
+  const projectedHuman = human && projection.items(human, item => String(item.id));
+  const projectedOutcomes = outcomes && projection.items(outcomes, item => String(item.id));
+  const { messages: _m, humanResponses: _h, interactionOutcomes: _o, [STORED_REVISIONS_KEY]: _r, ...rest } = envelope;
+  return { ...projection.value(rest), ...(projectedMessages ? { messages: projectedMessages.kept } : {}),
+    ...(projectedHuman ? { humanResponses: projectedHuman.kept } : {}),
+    ...(projectedOutcomes ? { interactionOutcomes: projectedOutcomes.kept } : {}),
+    [STORED_REVISIONS_KEY]: { messages: projectedMessages?.revisions ?? {} } };
 }
 
-/** A run row as a run read returns it: its context snapshot's continuation replaced by its masked projection
- * (storedContinuationProjection), whenever and however it was saved. */
+type RunScope = { companyId: string; issueId: string | null; runId: string };
+
+export async function storedContinuationProjection(db: Db, continuation: unknown, scope: RunScope) {
+  return continuation == null ? null : projectContinuation(await maskedProjection(db, scope), continuation);
+}
+
+function record(value: unknown) {
+  return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null;
+}
+
+/** Project a fresh copy for each whole-context write. The live envelope still owns the original message revisions. */
+export async function preparedContextSnapshot(db: Db, context: Record<string, unknown>, scope: RunScope) {
+  const wake = record(context.paperclipWake);
+  if (!context.executionContinuation && !wake?.executionContinuation) return context;
+  const projection = await maskedProjection(db, scope);
+  return { ...context,
+    ...(context.executionContinuation ? { executionContinuation: projectContinuation(projection, context.executionContinuation) } : {}),
+    ...(wake ? { paperclipWake: projection.value(wake) } : {}),
+  };
+}
+
+/** Recheck all served copies against registrations made since admission. Never rewrite the runner's recovery input. */
 export async function withStoredContinuationProjection<T extends { companyId: string; id: string; contextSnapshot?: unknown;
-  nativeIssueId?: string | null; issueId?: string | null }>(db: Db, run: T): Promise<T> {
-  const context = run.contextSnapshot && typeof run.contextSnapshot === "object" && !Array.isArray(run.contextSnapshot)
-    ? run.contextSnapshot as Record<string, unknown> : null;
-  if (!context || !("executionContinuation" in context) || !context.executionContinuation) return run;
-  const issueId = run.nativeIssueId ?? run.issueId ?? (typeof context.issueId === "string" ? context.issueId : null);
-  const executionContinuation = await storedContinuationProjection(db, context.executionContinuation,
-    { companyId: run.companyId, issueId, runId: run.id });
-  return { ...run, contextSnapshot: { ...context, executionContinuation } };
+  runnerProfileJson?: unknown; nativeIssueId?: string | null; issueId?: string | null }>(db: Db, run: T): Promise<T> {
+  const context = record(run.contextSnapshot), profile = record(run.runnerProfileJson);
+  if (!context?.executionContinuation && !context?.paperclipWake && !profile?.nativeExecutionInput) return run;
+  const issueId = run.nativeIssueId ?? run.issueId ?? (typeof context?.issueId === "string" ? context.issueId : null);
+  const projection = await maskedProjection(db, { companyId: run.companyId, issueId, runId: run.id });
+  // A late registration can cover a protocol id. Omit that served copy rather than rewriting an id or returning it raw.
+  const served = (value: unknown) => {
+    try { return projection.value(value); }
+    catch (error) {
+      if (error instanceof Error && error.message === PROVIDER_INPUT_ID_HOLDS_VALUE) return null;
+      throw error;
+    }
+  };
+  return { ...run,
+    ...(context ? { contextSnapshot: { ...context,
+      ...(context.executionContinuation ? { executionContinuation: projectContinuation(projection, context.executionContinuation) } : {}),
+      ...(context.paperclipWake ? { paperclipWake: served(context.paperclipWake) } : {}),
+    } } : {}),
+    ...(profile?.nativeExecutionInput ? { runnerProfileJson: { ...profile, nativeExecutionInput: served(profile.nativeExecutionInput) } } : {}),
+  };
 }
 
 /**
