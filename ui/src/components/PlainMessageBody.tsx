@@ -1,4 +1,4 @@
-import { Fragment } from "react";
+import { Fragment, type ReactNode } from "react";
 import { cn } from "../lib/utils";
 import { parseMentionChipHref } from "../lib/mention-chips";
 import { imageSyntax, mentionSyntax, plainTextLines, plainTextLinks } from "../lib/plain-text-syntax";
@@ -11,19 +11,33 @@ import { MentionChipLink } from "./MarkdownBody";
  * drawn as the plain-text composer draws them (both read the text with
  * `plainTextLines`).
  */
-export function PlainMessageBody({ children: text, className, imageClassName, onImageClick }: {
+export function PlainMessageBody({ children: text, className, renderThumbnails, onImageClick }: {
   children: string;
   className?: string;
-  /** Size of a drawn image (a compact preview draws thumbnails). */
-  imageClassName?: string;
+  /** A queued preview shows local images outside the text clamp and leaves other image syntax literal. */
+  renderThumbnails?: (images: { url: string; name: string }[]) => ReactNode;
   onImageClick?: (src: string, image: HTMLImageElement) => void;
 }) {
-  return (
+  let lines = plainTextLines(text);
+  const thumbnails = renderThumbnails ? new Map<string, string>() : null;
+  if (thumbnails) {
+    lines = lines.map(line => line.filter(segment => {
+      if (segment.kind !== "image") return true;
+      // A navigable address isn't necessarily safe to fetch just by showing the queue.
+      const url = safeNavigableUrl(segment.src);
+      if (!url || typeof window === "undefined" || new URL(url, document.baseURI).origin !== window.location.origin) return true;
+      thumbnails.set(url, segment.alt);
+      return false;
+    }));
+    // The composer separates the attached files from the message by a blank line.
+    while (thumbnails.size && lines.length && !lines.at(-1)?.length) lines.pop();
+  }
+  const body = (
     <div
       data-body-format="plain"
       className={cn("paperclip-markdown min-w-0 max-w-full whitespace-pre-wrap break-words", className)}
     >
-      {plainTextLines(text).map((segments, lineIndex) => (
+      {lines.map((segments, lineIndex) => (
         <Fragment key={lineIndex}>
           {lineIndex > 0 ? "\n" : null}
           {segments.map((segment, index) => {
@@ -34,7 +48,7 @@ export function PlainMessageBody({ children: text, className, imageClassName, on
                 : <Fragment key={index}>{mentionSyntax(segment.label, segment.href)}</Fragment>;
             }
             if (segment.kind === "image") {
-              const src = safeNavigableUrl(segment.src);
+              const src = renderThumbnails ? null : safeNavigableUrl(segment.src);
               if (!src) return <Fragment key={index}>{imageSyntax(segment.alt, segment.src, segment.title)}</Fragment>;
               return (
                 <img
@@ -42,7 +56,7 @@ export function PlainMessageBody({ children: text, className, imageClassName, on
                   src={src}
                   alt={segment.alt}
                   title={segment.title}
-                  className={cn("inline-block max-w-full align-bottom", imageClassName, onImageClick && "cursor-pointer")}
+                  className={cn("inline-block max-w-full align-bottom", onImageClick && "cursor-pointer")}
                   role={onImageClick ? "button" : undefined}
                   tabIndex={onImageClick ? 0 : undefined}
                   aria-label={onImageClick ? `Open image: ${segment.alt || "Untitled image"}` : undefined}
@@ -68,4 +82,6 @@ export function PlainMessageBody({ children: text, className, imageClassName, on
       ))}
     </div>
   );
+  if (!renderThumbnails || !thumbnails?.size) return body;
+  return <>{lines.length ? body : null}{renderThumbnails(Array.from(thumbnails, ([url, name]) => ({ url, name })))}</>;
 }

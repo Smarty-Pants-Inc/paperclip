@@ -232,6 +232,19 @@ export interface TaskChatQueuedMessagesProps {
   autoSteerCommentIds?: ReadonlySet<string>;
 }
 
+function queuedThumbnails(images: { url: string; name: string }[]) {
+  if (!images.length) return null;
+  return (
+    <div className="flex min-w-0 max-w-full flex-wrap items-center gap-1" role="group" aria-label="Queued images">
+      {images.slice(0, 3).map(image => <img
+        key={image.url} src={image.url} alt={image.name} loading="lazy"
+        className="size-8 shrink-0 rounded-md border border-border object-cover"
+      />)}
+      {images.length > 3 ? <span className="text-xs text-muted-foreground">+{images.length - 3}</span> : null}
+    </div>
+  );
+}
+
 function SortableQueuedMessage({
   agentStarting, stopPending, waitingForRun, joinsLiveReply,
   conversationMode,
@@ -368,10 +381,11 @@ function SortableQueuedMessage({
         className="h-3.5 w-3.5 shrink-0 text-muted-foreground"
         aria-hidden
       />
-      <div className="flex min-w-24 max-w-full flex-1 flex-col items-start gap-1 overflow-hidden px-1 sm:flex-row sm:items-center sm:gap-2" title={name || undefined}>
+      <div className={cn("flex min-w-24 max-w-full flex-1 flex-col items-start gap-1 overflow-hidden px-1",
+        !plain && "sm:flex-row sm:items-center sm:gap-2")} title={name || undefined}>
         {label && plain ? <PlainMessageBody
-          className="w-full min-w-0 line-clamp-2 sm:w-auto sm:flex-1 sm:line-clamp-1"
-          imageClassName="size-8 rounded-md border border-border object-cover"
+          className="w-full min-w-0 line-clamp-2 sm:line-clamp-1"
+          renderThumbnails={queuedThumbnails}
         >{label}</PlainMessageBody> : label ? <MarkdownBody
           replayContent="work"
           className="w-full min-w-0 line-clamp-2 sm:w-auto sm:flex-1 sm:line-clamp-1 [&_p]:m-0!"
@@ -379,13 +393,7 @@ function SortableQueuedMessage({
           invisibleConstructs={false}
           mediaMode="omit"
         >{label}</MarkdownBody> : null}
-        {images.length ? <div className="flex min-w-0 max-w-full flex-wrap items-center gap-1" role="group" aria-label="Queued images">
-          {images.slice(0, 3).map(image => <img
-            key={image.url} src={image.url} alt={image.name} loading="lazy"
-            className="size-8 shrink-0 rounded-md border border-border object-cover"
-          />)}
-          {images.length > 3 ? <span className="text-xs text-muted-foreground">+{images.length - 3}</span> : null}
-        </div> : null}
+        {!plain && queuedThumbnails(images)}
       </div>
 
       {sender ? (

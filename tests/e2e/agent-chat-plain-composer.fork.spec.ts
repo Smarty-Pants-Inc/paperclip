@@ -65,3 +65,49 @@ test("a plain composer message shows as typed to the sender and another viewer, 
     expect(taskComments.map((c: any) => c.metadata?.bodyFormat ?? null).sort()).toEqual([null, "plain"]);
   } finally { await viewerContext.close(); await f.restore(); }
 });
+
+test("a queued plain message keeps external images literal and shows its screenshot below the text", async ({ page, request }, testInfo) => {
+  const f = await setup(request);
+  try {
+    // Keep the task running so the next comment waits in the real queue.
+    await json(await request.patch(`/api/agents/${f.agent.id}`, { data: {
+      adapterConfig: { command: process.execPath, args: ["-e", "setInterval(() => console.log('Working'), 250)"], graceSec: 1 },
+      replaceAdapterConfig: true,
+    } }));
+    const task = await json(await request.post(`/api/companies/${f.company.id}/issues`, { data: {
+      title: "Queued screenshot", status: "todo", assigneeAgentId: f.agent.id,
+    } }));
+    const requests: string[] = [];
+    await page.context().route(/^https?:\/\/example\.test\//, route => {
+      requests.push(route.request().url());
+      return route.abort();
+    });
+    await page.goto(`/${f.company.issuePrefix}/issues/${task.identifier}`);
+    await expect(page.getByTestId("task-chat-composer-stop").last()).toBeVisible({ timeout: 30_000 });
+    const screenshot = await json(await request.post(`/api/companies/${f.company.id}/issues/${task.id}/attachments`, {
+      multipart: { file: { name: "screen.png", mimeType: "image/png", buffer: await page.screenshot() } },
+    }));
+    const literal = "![x](https://example.test/a.png)\n![y](http://example.test/b.png)\n![z](//example.test/c.png)";
+    const body = `${literal}\n\n![screen.png](${screenshot.contentPath})\n![local](/favicon-32x32.png)`;
+    const comment = await json(await request.post(`/api/issues/${task.id}/comments`, { data: {
+      body, bodyFormat: "plain", attachmentIds: [screenshot.id], clientRequestId: crypto.randomUUID(),
+    } }));
+    const row = page.getByTestId(`task-chat-queued-message-${comment.id}`);
+    const text = row.locator('[data-body-format="plain"]');
+    await expect(text).toBeVisible({ timeout: 30_000 });
+    const image = row.getByRole("img", { name: "screen.png" });
+    for (const name of ["screen.png", "local"]) {
+      await expect.poll(() => row.getByRole("img", { name }).evaluate((img: HTMLImageElement) => img.naturalWidth)).toBeGreaterThan(0);
+    }
+    expect.soft(requests).toEqual([]);
+    expect.soft(await text.textContent()).toBe(literal);
+    for (const width of [1280, 390]) {
+      await page.setViewportSize({ width, height: 844 });
+      await expect(image).toBeInViewport({ ratio: 1 });
+      const bounds = await text.boundingBox();
+      expect((await image.boundingBox())!.y).toBeGreaterThanOrEqual(bounds!.y + bounds!.height);
+      await row.screenshot({ path: testInfo.outputPath(`queued-${width}.png`) });
+    }
+    expect(requests).toEqual([]);
+  } finally { await f.restore(); }
+});
