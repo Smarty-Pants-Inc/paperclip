@@ -314,7 +314,7 @@ describe("the opening of a kept native session's next turn", () => {
   async function monitorAfter(issue: Awaited<ReturnType<typeof task>>,
     runs: Array<{ assignment: string; brief?: string; control?: boolean; noDigest?: boolean; unsubmitted?: boolean; startedOnly?: boolean }>, current: string,
     issueEdit: Partial<{ status: string; priority: string }> = {}, currentBrief = current,
-    between: { rejection?: string } = {}) {
+    between: { rejection?: string; itemRejection?: string } = {}) {
     // The brief's digest as task-context records it (paperclipTaskBriefSha256): the assignment without the wake's comments.
     const briefSha = (brief: string) => createHash("sha256").update(brief).digest("hex");
     const sessionId = randomUUID(), providerSessionId = randomUUID();
@@ -352,6 +352,13 @@ describe("the opening of a kept native session's next turn", () => {
     if (between.rejection) await db.insert(issueThreadInteractions).values({ companyId, issueId: issue.id, kind: "request_confirmation",
       status: "rejected", continuationPolicy: "none", payload: { version: 1, prompt: "Publish the report now?" } as never,
       result: { version: 1, outcome: "rejected", reason: between.rejection } as never, resolvedByUserId: owner, resolvedAt: new Date() });
+    // A person's completed item verdicts with no continuation: an item rejected with its reason. It wakes no one either.
+    if (between.itemRejection) await db.insert(issueThreadInteractions).values({ companyId, issueId: issue.id, kind: "request_item_verdicts",
+      status: "answered", continuationPolicy: "none",
+      payload: { version: 1, prompt: "Review the release items", items: [{ id: "notes", label: "Release notes" }], verdicts: ["approve", "reject"] } as never,
+      result: { version: 1, outcome: "resolved", complete: true,
+        items: [{ id: "notes", verdict: "reject", reason: between.itemRejection, resolvedByUserId: owner }] } as never,
+      resolvedByUserId: owner, resolvedAt: new Date() });
     const runId = randomUUID();
     const previousRun = await findNativeSessionResumeRun(db, { companyId, agentId, issueId: issue.id, normalizedSessionId: sessionId,
       currentRunId: runId, beforeCreatedAt: new Date() });
@@ -359,17 +366,17 @@ describe("the opening of a kept native session's next turn", () => {
     // The server's envelope for the wake (its decisions read from the task's rows); nothing new in the thread since the
     // previous run, so its delta is empty (these runs saved no snapshot of their own to measure it against).
     const resumeDelta = { baseRunId: previousRun!.id, messages: [] };
-    const envelope = between.rejection
+    const envelope = between.rejection || between.itemRejection
       ? { ...await buildExecutionContinuation({ db, companyId, issueId: issue.id, agentId, context: monitorContext,
         previousContextRunId: previousRun!.id, nativeSessionId: sessionId, nativeProviderSessionId: providerSessionId, runId,
         summary: null, exposeLowTrustRaw: false }), resumeDelta }
       : { version: 1, objective: "Keep the bridge running.", messages: [], resumeDelta };
     const wake = await buildPaperclipWakePayload({ db, companyId, agentId, runId, contextSnapshot: monitorContext,
       executionContinuationPromise: Promise.resolve(envelope as never) });
-    const wakeContinuation = (wake as { executionContinuation?: { humanResponses?: unknown } }).executionContinuation;
+    const wakeContinuation = (wake as { executionContinuation?: { humanResponses?: unknown; interactionOutcomes?: unknown } }).executionContinuation;
     const previousTurn = previousNativeTurn(previousRun!, { issueId: issue.id, currentExternalChat: false,
       assignmentDigest: nativeAssignmentDigest({ brief: briefSha(currentBrief), sections: "", wakeIssue: (wake as { issue?: unknown }).issue,
-        wakeDecisions: wakeContinuation?.humanResponses } as Parameters<typeof nativeAssignmentDigest>[0]),
+        wakeDecisions: wakeContinuation?.humanResponses, wakeOutcomes: wakeContinuation?.interactionOutcomes } as Parameters<typeof nativeAssignmentDigest>[0]),
       previousSubmitted: await nativeRunSubmittedTurn(db, previousRun!) });
     return inputFor(runId, current, { resumedSession: true, previousTurn, wakePayload: wake });
   }
@@ -438,6 +445,17 @@ describe("the opening of a kept native session's next turn", () => {
     const input = await monitorAfter(issue, [{ assignment: unchanged }], unchanged, {}, unchanged,
       { rejection: "Not this week: the numbers are wrong" });
     expect(input.continuationPrompt ?? null, "the full framing").toBeNull();
+  }, 60_000);
+
+  // A person's completed item verdicts between two turns (an item rejected, no continuation) wake no one and are not
+  // a verified human response: only the full framing renders the card's outcome, so the next monitor wake takes it.
+  it("keeps the full framing for a monitor wake after a person rejected an item between the turns", async () => {
+    const issue = await task();
+    const unchanged = assignment(issue);
+    const input = await monitorAfter(issue, [{ assignment: unchanged }], unchanged, {}, unchanged,
+      { itemRejection: "The notes still name the old version" });
+    expect(input.continuationPrompt ?? null, "the full framing").toBeNull();
+    expect(JSON.stringify(input)).toContain("The notes still name the old version");
   }, 60_000);
 
   // A compact turn is model-facing: an agent comment's internal run id is hidden from it, as the full framing hides it.
