@@ -351,6 +351,24 @@ function waitsForCarriedOpening(run: Pick<IssueQueueRun, "id" | "contextSnapshot
   return opening.size > 1;
 }
 
+/** A chat run already holds a steered message that nothing has answered yet (no reply receipt names it), or a steer of
+ * another message that is still being sent. The Pi driver drains every steered id it holds into its next final, whatever
+ * the final's prose answers, so a second steer would let one reply retire both. The next message waits for its own turn
+ * (the release drain takes it after this run). */
+function holdsUnansweredSteer(run: Pick<IssueQueueRun, "resultJson">, commentId: string) {
+  const result = parseObject(run.resultJson);
+  const answered = new Set(Object.values(parseObject(result.continuousReplies)).flatMap(receipt => {
+    const ids = parseObject(receipt).questionCommentIds;
+    return Array.isArray(ids) ? ids.filter((id): id is string => typeof id === "string") : [];
+  }));
+  if (Object.entries(parseObject(result.queuedSteeringAcknowledgements)).some(([id, ack]) =>
+    id !== commentId && parseObject(ack).status === "acknowledged" && !answered.has(id))) return true;
+  if (automaticSteeringSends(result).some(send => send.state === "pending" && send.commentId !== commentId)) return true;
+  const routed = Array.isArray(result.nativeSteeringCommands) ? result.nativeSteeringCommands as NativeSteeringCommand[] : [];
+  if (routed.some(command => command.state === "pending" && command.input?.commentId !== commentId)) return true;
+  return Object.keys(parseObject(result.queuedSteeringReservations)).some(id => id !== commentId);
+}
+
 /** In a chat, the time before which a later message is held from this run rather than steered in: the run's
  * creation. A message saved after the run was created is steered into its first turn (the hold until the run's first
  * reply is removed); the opening's own messages were saved before it. */
@@ -363,7 +381,7 @@ async function chatSteeringBoundary(_executor: IssueQueueDb, _issue: Pick<Automa
  * Marks the queued chat entries automatic delivery will not send into the live reply (findAutomaticSteeringHead),
  * so a plain Send is not shown as joining it: one saved before the run was created or behind a multi-input opening, and every entry
  * queued behind it (nothing overtakes a held person message). A person's Steer is still offered except
- * during a carried opening batch, which must finish on its own.
+ * during a carried opening batch, which must finish on its own, and while a steered message in the run is unanswered.
  */
 export async function markAutomaticHolds(executor: IssueQueueDb, issue: Pick<AutomaticSteeringIssue, "id" | "companyId"
   | "assigneeAgentId" | "conversationAgentId">, activeRunId: string, wake: Pick<IssueQueueWake, "payload"> | null,
@@ -376,10 +394,12 @@ export async function markAutomaticHolds(executor: IssueQueueDb, issue: Pick<Aut
       .where(and(eq(issues.id, issue.id), eq(issues.companyId, issue.companyId))).then(rows => rows[0]?.conversationAgentId ?? null);
   if (!conversationAgentId) return;
   const [run] = await executor.select({ id: heartbeatRuns.id, agentId: heartbeatRuns.agentId, status: heartbeatRuns.status,
-    createdAt: heartbeatRuns.createdAt, contextSnapshot: heartbeatRuns.contextSnapshot }).from(heartbeatRuns)
+    createdAt: heartbeatRuns.createdAt, contextSnapshot: heartbeatRuns.contextSnapshot, resultJson: heartbeatRuns.resultJson }).from(heartbeatRuns)
     .where(and(eq(heartbeatRuns.id, activeRunId), eq(heartbeatRuns.companyId, issue.companyId)));
   if (!run || run.status !== "running") return;
-  const separate = waitsForCarriedOpening(run, wake);
+  // While a steered message in the run is unanswered, nothing more is steered (findAutomaticSteeringHead holds it and a person's Steer is refused):
+  // the queue shows the next message held for its own turn and offers no Steer, as for a carried opening.
+  const separate = waitsForCarriedOpening(run, wake) || holdsUnansweredSteer(run, "");
   if (separate) queue.steeringDisposition = "unsupported";
   const boundary = separate ? Infinity : await chatSteeringBoundary(executor, issue, run);
   if (boundary <= run.createdAt.getTime()) return;
@@ -442,6 +462,7 @@ export async function findAutomaticSteeringHead(
     // run's opening has no such route (the drain skips it), so it keeps its steer; parked input never holds the queue.
     const parked = wake.payload?.preDispatchInputOnly === true;
     if (issue.conversationAgentId && waitsForCarriedOpening(activeRun, wake)) return null;
+    if (issue.conversationAgentId && !parked && ordered.some(comment => holdsUnansweredSteer(activeRun, comment.id))) return null;
     if (issue.conversationAgentId && chatBoundary === undefined) chatBoundary = mode === "manual"
       ? activeRun.createdAt.getTime() : await chatSteeringBoundary(executor, issue, activeRun);
     if (pauseSaved(wake) || (!parked && issue.conversationAgentId && ordered.some(comment =>
@@ -892,6 +913,10 @@ export function createQueuedCommentSteeringAdapter(db: Db, options: SteeringQueu
             if (issue.conversationAgentId && run && wake && waitsForCarriedOpening(run, wake)) {
               throw new QueuedCommentMutationError("queued_response_requires_fresh_session",
                 "The agent is answering a batch of messages. This message stays queued for the next turn.");
+            }
+            if (issue.conversationAgentId && run?.status === "running" && wake?.payload?.preDispatchInputOnly !== true && holdsUnansweredSteer(run, commentId)) {
+              throw new QueuedCommentMutationError("queued_response_requires_fresh_session",
+                "The agent is still answering an earlier message. This message stays queued for its own turn.");
             }
             // Admission also takes this issue lock. Recheck the global FIFO
             // after locking, not just the optimistic snapshot: a concurrent
