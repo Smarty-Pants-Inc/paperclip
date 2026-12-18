@@ -1184,18 +1184,7 @@ export function recoveryService(
     return (await listExternalReviewWaits(db, issue.companyId, [issue.id])).length > 0;
   }
 
-  // A deferred retry has a row before it runs. Follow the last execution
-  // event, not insertion order, including for a review participant's runs.
-  const latestIssueRunOrder = [
-    desc(sql`coalesce(${heartbeatRuns.finishedAt}, ${heartbeatRuns.startedAt}, ${heartbeatRuns.createdAt})`),
-    sql`${heartbeatRuns.startedAt} desc nulls last`,
-    desc(heartbeatRuns.id),
-  ];
-
-  async function getLatestIssueRun(
-    companyId: string,
-    issueId: string,
-  ): Promise<LatestIssueRun> {
+  function recoveryRunQuery() {
     return db
       .select({
         id: heartbeatRuns.id,
@@ -1216,14 +1205,21 @@ export function recoveryService(
         runtimeMode: heartbeatRuns.runtimeMode,
         controllerBootId: heartbeatRuns.controllerBootId,
       })
-      .from(heartbeatRuns)
+      .from(heartbeatRuns);
+  }
+
+  async function getLatestIssueRun(
+    companyId: string,
+    issueId: string,
+  ): Promise<LatestIssueRun> {
+    return recoveryRunQuery()
       .where(
         and(
           eq(heartbeatRuns.companyId, companyId),
           sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' = ${issueId}`,
         ),
       )
-      .orderBy(...latestIssueRunOrder)
+      .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id))
       .limit(1)
       .then((rows) => rows[0] ?? null);
   }
@@ -1245,6 +1241,7 @@ export function recoveryService(
         livenessState: heartbeatRuns.livenessState,
         resultJson: recoveryRunResultColumn,
         startedAt: heartbeatRuns.startedAt,
+        finishedAt: heartbeatRuns.finishedAt,
         createdAt: heartbeatRuns.createdAt,
       })
       .from(heartbeatRuns)
@@ -1255,7 +1252,7 @@ export function recoveryService(
           sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' = ${issueId}`,
         ),
       )
-      .orderBy(...latestIssueRunOrder)
+      .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id))
       .limit(1)
       .then((rows) => rows[0] ?? null);
   }
@@ -2253,7 +2250,7 @@ export function recoveryService(
           ),
         ),
       )
-      .orderBy(...latestIssueRunOrder)
+      .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id))
       .limit(1)
       .then((rows) => rows[0] ?? null);
   }
@@ -5023,19 +5020,28 @@ export function recoveryService(
     return handled;
   }
 
-  async function waitedForOwnWorkspace(issue: RecoveryIssue, run: NonNullable<LatestIssueRun>) {
+  async function strandedWorkspaceRun(issue: RecoveryIssue, run: LatestIssueRun, participantId?: string) {
+    const ordinary = { latest: run, ownWait: false };
+    if (run?.status !== "failed" || run.errorCode !== "configuration_incomplete") return ordinary;
     const gap = readConfigurationIncompletePayload(run);
-    if (gap?.reason !== "shared_realization_unsupported" || gap.holderStale !== true) return false;
+    if (gap?.reason !== "shared_realization_unsupported" || gap.holderStale !== true) return ordinary;
     const holderId = readNonEmptyString(gap.holderRunId);
-    if (!holderId || !isUuidLike(holderId) || holderId === run.id) return false;
+    if (!holderId || !isUuidLike(holderId) || holderId === run.id) return ordinary;
     // The failure's issueId identifies the waiter, not the holder. A child
     // sharing its parent's workspace still needs the normal configuration step.
-    const [holder] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+    const [holder] = await recoveryRunQuery().where(and(
       eq(heartbeatRuns.companyId, issue.companyId), eq(heartbeatRuns.id, holderId),
       sql`coalesce(${heartbeatRuns.issueId}::text, ${heartbeatRuns.nativeIssueId}::text,
         ${heartbeatRuns.contextSnapshot}->>'issueId', ${heartbeatRuns.contextSnapshot}->>'taskId') = ${issue.id}`,
     ));
-    return Boolean(holder);
+    if (!holder) return ordinary;
+    // The retry row was created at deferral. Compare execution times only for
+    // this pair, without replacing a review participant with a different agent.
+    const lastEvent = (r: NonNullable<LatestIssueRun>) => (r.finishedAt ?? r.startedAt ?? r.createdAt).getTime();
+    if ((!participantId || holder.agentId === participantId) && lastEvent(holder) > lastEvent(run)) {
+      return { latest: holder, ownWait: false };
+    }
+    return { latest: run, ownWait: true };
   }
 
   async function reconcileStrandedAssignedIssues(opts?: {
@@ -5212,7 +5218,8 @@ export function recoveryService(
         continue;
       }
 
-      let latestRun = await getLatestIssueRun(issue.companyId, issue.id);
+      const stranded = await strandedWorkspaceRun(issue, await getLatestIssueRun(issue.companyId, issue.id));
+      let latestRun = stranded.latest;
       await deps.afterStrandedLatestRunRead?.({ issueId: issue.id, runId: latestRun?.id ?? null });
       // The run's own executor still settles it: it schedules the bounded retry
       // and releases the claim itself. Escalating in that window clears the
@@ -5447,14 +5454,10 @@ export function recoveryService(
         continue;
       }
 
-      const participantLatestRunForRecovery =
-        issue.status === "in_review" && participantAgentId
-          ? await getLatestIssueRunForAgent(
-              issue.companyId,
-              issue.id,
-              participantAgentId,
-            )
-          : null;
+      const participant = issue.status === "in_review" && participantAgentId
+        ? await strandedWorkspaceRun(issue, await getLatestIssueRunForAgent(issue.companyId, issue.id, participantAgentId), participantAgentId)
+        : null;
+      const participantLatestRunForRecovery = participant?.latest ?? null;
       const executionRecoverySource =
         issue.status === "in_review"
           ? participantLatestRunForRecovery
@@ -5635,9 +5638,7 @@ export function recoveryService(
       // Environment selection stopped before provider work. Waiting on our
       // own run needs no configuration change. Honor an existing wait first;
       // otherwise use the same bounded scheduler and predecessor claim.
-      if (executionRecoverySource?.agentId === agentId && executionRecoverySource.status === "failed" &&
-          executionRecoverySource.errorCode === "configuration_incomplete" &&
-          await waitedForOwnWorkspace(issue, executionRecoverySource)) {
+      if (executionRecoverySource?.agentId === agentId && (participant ?? stranded).ownWait) {
         if (await hasPersistedDurableWaitPath(issue, latestRun, pass)) {
           result.skipped += 1;
           continue;
