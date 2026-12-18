@@ -10,6 +10,7 @@ import { startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embed
 import {
   CONTROL_PLANE_CONFORMANCE_OPEN, CONTROL_PLANE_CONFORMANCE_RESULT, CONTROL_PLANE_CONFORMANCE_TERMINAL,
 } from "../../vendor/paperclip-runner/testing.js";
+import type { PrpEvent } from "../../vendor/paperclip-runner/index.js";
 import { createHeartbeatRunState } from "../heartbeat/run-state.js";
 import { applyRunnerGoalPrpEvent } from "../runner-goals.js";
 import { finalizeNativeRun } from "./native-run-finalizer.js";
@@ -71,23 +72,49 @@ describe("fresh native comment turn after a previous goal source", () => {
     await db.update(issues).set({ executionRunId: runId }).where(eq(issues.id, issueId));
     const project = (eventType: string, sourceSeq: number, payload: Record<string, unknown> = {}) =>
       applyRunnerGoalPrpEvent(db, { ...task, adapterType }, { eventType, sourceRunId: runId, sourceInstanceId: runner, sourceSeq, payload });
-    return { ...task, adapterType, session, offered, project, priorRunId, runner, contract, identity: { ...task, runId, sessionId } };
-  }
-
-  it.each([ ["blocked", false], ["blocked", true], ["todo", false], ["in_progress", true] ] as const)(
-    "offers the successful turn to the next wake: %s, intervening failed restore: %s", async (status, failedRestore) => {
-      const { companyId, issueId, identity, adapterType, session, offered, project, runner, contract } = await seed(status, failedRestore);
-      const { runId, sessionId } = identity;
+    const identity = { ...task, runId, sessionId };
+    async function open() {
       const owner = { companyId, issueId, runId, authorityRunId: runId, bootId: randomUUID(), generation: 1, leaseOwner: randomUUID() };
       await db.insert(nativeRunFinalizations).values({ companyId, issueId, runId, phase: "observed", controllerBootId: owner.bootId,
         controllerGeneration: 1, leaseOwner: owner.leaseOwner, leaseExpiresAt: new Date(Date.now() + 60_000) });
       const binding = { ...identity, ...contract, sourceInstanceId: runner, controlPlaneSourceInstanceId: randomUUID() };
+      const observe = async (event: PrpEvent) => { await project(event.eventType, event.sourceSeq, event.payload); };
       const port = new PaperclipControlPlanePort(db, binding, { taskSessionPublicationOwner: owner,
-        taskSessionPublication: { adapterType, taskKey: issueId, sessionParamsJson: null } });
+        taskSessionPublication: { adapterType, taskKey: issueId, sessionParamsJson: null },
+        onCommittedEvent: observe, onDuplicateEvent: observe });
       await port.openRun({ ...CONTROL_PLANE_CONFORMANCE_OPEN, identity, sourceInstanceId: runner });
-      await project("turn.started", 1);
+      const append = (sourceSeq: number, eventType: PrpEvent["eventType"], payload: Record<string, unknown>) =>
+        port.appendEvent({ schema: "paperclip.prp.event.v2", schemaVersion: 2, sourceEventId: `${runner}:${sourceSeq}`,
+          sourceInstanceId: runner, sourceSeq, sourceKind: "runner", runId, normalizedSessionId: sessionId,
+          turnId: "turn", eventType, priority: 0, emittedAt: new Date().toISOString(), payload });
+      return { port, append };
+    }
+    return { ...task, session, offered, project, priorRunId, runner, identity, open };
+  }
+
+  it.each(["session.goal.updated", "session.goal.snapshot"] as const)(
+    "keeps a refused %s fenced across the provider's turn boundary", async eventType => {
+      const { session, open } = await seed("blocked");
+      const before = await session();
+      const { append } = await open();
+      const goal = { objective: "Provider goal", status: "active", tokenBudget: null, tokensUsed: 0, elapsedSeconds: 0,
+        iterations: 1, lastReason: null, createdAt: null, updatedAt: null, completedAt: null, workingNow: true };
+      await append(1, eventType, { goal });
+      expect(await session()).toEqual(before);
+      await append(2, "turn.completed", { status: "completed" });
+      await append(3, "session.goal.snapshot", { goal });
+      expect(await session()).toEqual(before);
+    });
+
+  it.each([ ["blocked", false], ["blocked", true], ["todo", false], ["in_progress", true] ] as const)(
+    "offers the successful turn to the next wake: %s, intervening failed restore: %s", async (status, failedRestore) => {
+      const { companyId, issueId, identity, session, offered, open, runner } = await seed(status, failedRestore);
+      const { runId, sessionId } = identity;
+      const { port, append } = await open();
+      await append(1, "session.goal.snapshot", { goal: null });
+      await append(2, "turn.started", {});
       if (status !== "in_progress") expect(await session()).toMatchObject({ goalSourceCursor: 100, goalJson: null });
-      await project("turn.completed", 2, { status: "completed" });
+      await append(3, "turn.completed", { status: "completed" });
       await port.completeRun({ result: CONTROL_PLANE_CONFORMANCE_RESULT, terminal: CONTROL_PLANE_CONFORMANCE_TERMINAL, turnId: "turn" });
       await port.checkpointSession({ backendKind: "mock", identity, sessionId, providerSessionId: "next-provider-session",
         activeTurnId: null, pendingRuntimeRequests: [], goal: null,
@@ -104,7 +131,7 @@ describe("fresh native comment turn after a previous goal source", () => {
       }
       expect(run!.runnerProfileJson?.nativeTaskSessionPublication).toMatchObject({ outcome: "published" });
       const pointer = await session();
-      expect(pointer).toMatchObject({ goalSourceId: `${runner}:${runId}`, goalSourceCursor: 2, goalRevision: 0,
+      expect(pointer).toMatchObject({ goalSourceId: `${runner}:${runId}`, goalSourceCursor: 3, goalRevision: 0,
         goalJson: null, goalDesiredState: null, lastRunId: runId, lastError: null, sessionParamsJson: { sessionId } });
       expect(await offered()).toBe("next-provider-session");
       await expect(findNativeSessionResumeRun(db, { companyId, agentId: identity.agentId, issueId,
