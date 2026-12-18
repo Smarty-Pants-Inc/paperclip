@@ -48,6 +48,13 @@ export async function lockPiBox(tx: Db, box: Resource) {
     .orderBy(desc(piCustodyDebts.createdAt), desc(piCustodyDebts.epoch)).for("update");
 }
 
+// Native execution input binds a driver and provider together. A known driver with a different provider is not proof.
+const nonPiDrivers = new Map([
+  ["codex", "codex"], ["codex_app_server", "codex"], ["opencode_server", "opencode"], ["acpx_runtime", "acpx"],
+  ["cursor_cloud_api", "cursor_cloud"], ["claude_managed_agents_api", "claude_managed"], ["aws_agentcore_harness_api", "aws_agentcore"],
+  ["muse_external", "muse"], ["openai_dot_mcp", "openai_dot"], ["grok_bot_mcp", "grok_bot"],
+]);
+
 /** The run binding comes only from server rows, not from a plugin's last-run hint. Include predecessors: a
  * replacement can leave a runless lease pointing to a box that already has Pi files. Unknown bindings fail closed. */
 export async function piBoxFacts(tx: Db, lease: CustodyLease) {
@@ -56,8 +63,12 @@ export async function piBoxFacts(tx: Db, lease: CustodyLease) {
     provider: sql<string | null>`${heartbeatRuns.runnerProfileJson}#>>'{nativeExecutionInput,provider,kind}'`,
     session: heartbeatRuns.nativeSessionId, after: heartbeatRuns.sessionIdAfter, before: heartbeatRuns.sessionIdBefore,
     workspace: sql<string | null>`${environmentLeases.metadata}->>'remoteCwd'`,
-    failedCreate: sql<boolean>`exists (select 1 from sandbox_creation_operations op where op.lease_id = ${environmentLeases.id}
-      and op.company_id = ${environmentLeases.companyId} and op.state = 'cleanup_pending')`,
+    // The lease FK also becomes null on run deletion. Only the server's original creation operation can
+    // distinguish a probe, login or upload from a lost run reference. Lease metadata cannot assert this.
+    neverEntered: sql<boolean>`exists (select 1 from sandbox_creation_operations op where op.lease_id = ${environmentLeases.id}
+      and op.company_id = ${environmentLeases.companyId} and op.provider = ${environmentLeases.provider}
+      and (op.state = 'cleanup_pending' or (${environmentLeases.heartbeatRunId} is null
+        and op.metadata->'creationHeartbeatRunId' = 'null'::jsonb)))`,
     lastTurn: sql<string | null>`(select max(${heartbeatRunEvents.createdAt}) from ${heartbeatRunEvents}
       where ${heartbeatRunEvents.companyId} = ${environmentLeases.companyId} and ${heartbeatRunEvents.runId} = ${environmentLeases.heartbeatRunId}
         and ${heartbeatRunEvents.eventType} in ('turn.accepted', 'turn.started'))`,
@@ -69,9 +80,10 @@ export async function piBoxFacts(tx: Db, lease: CustodyLease) {
   const runs = new Map<string, { runId: string; agentId: string; normalizedSessionId: string; sessionIds: string[];
     workspace?: string; lastTurnAt?: string; supervisionUnconfirmed: boolean }>();
   for (const row of rows) {
-    if (row.failedCreate) continue; // creation cleanup, never attached to a runner
+    if (row.neverEntered) continue;
     if (row.driver !== "pi_rpc" && row.provider !== "pi_rpc") {
-      if (row.mode === "legacy" && !row.driver || row.driver && ["codex", "codex_app_server", "cursor_cloud_api", "claude_code"].includes(row.driver)) continue;
+      if (row.mode === "legacy" && !row.driver && !row.provider) continue;
+      if (row.driver && (nonPiDrivers.get(row.driver) === row.provider || row.driver === "codex" && row.provider === null)) continue;
       unknown = true;
       continue;
     }
