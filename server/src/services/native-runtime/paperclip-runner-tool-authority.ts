@@ -4471,6 +4471,16 @@ export class PaperclipRunnerToolAuthority {
       issue: typeof issues.$inferSelect;
       actor: typeof agents.$inferSelect;
     }, requireAcceptedReplay = false) => {
+        const addresseeUserId = input.addresseeUserId === undefined ? undefined : requiredString(input.addresseeUserId);
+        if (addresseeUserId) {
+          await this.#assertCompanyPerson(tx, addresseeUserId);
+          // Check Inbox visibility before interaction creation can grant task access.
+          const [readableTask] = await tx.select({ id: issues.id }).from(issues).where(and(
+            eq(issues.companyId, this.binding.companyId), eq(issues.id, context.issue.id),
+            await issueReadSqlCondition(tx, { type: "board", userId: addresseeUserId }),
+          ));
+          if (!readableTask) throw unprocessable("This person cannot access the task.");
+        }
         const suppliedPayload = interactionKind === "project_git_authorization"
           ? { projectGitAuthorization: { version: 1, projectId: requiredString(record(input.payload).projectId) } }
           : record(input.payload);
@@ -4524,6 +4534,7 @@ export class PaperclipRunnerToolAuthority {
         const interaction = await issueThreadInteractionService(tx).create(context.issue, {
           kind,
           idempotencyKey,
+          ...(addresseeUserId ? { addresseeUserId } : {}),
           sourceRunId: this.binding.runId,
           ...(kind === "ask_user_questions" ? { sourceCommentId: await nativeQuestionSourceCommentId(tx, this.binding) } : {}),
           title: requiredString(input.title),
@@ -4562,6 +4573,7 @@ export class PaperclipRunnerToolAuthority {
             interactionId: interaction.id,
             interactionKind: interaction.kind,
             interactionStatus: interaction.status,
+            ...(addresseeUserId ? { addresseeUserId } : {}),
             continuationPolicy: interaction.continuationPolicy,
             source: "paperclip_runner_protocol",
           },
