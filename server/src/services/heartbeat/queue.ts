@@ -201,6 +201,7 @@ import {
   isDependencyResolvedWakePayload,
   dependencyResolvedWakePayloadSql,
 } from "../issue-dependency-wakeups.js";
+import { removalOwnsDependencyWake } from "../last-blocker-removal.fork.js";
 import { resumeIfPauseAlreadyReleased } from "../issue-tree-resume.js";
 import {
   ISSUE_PAUSED_ERROR_CODE,
@@ -5181,6 +5182,12 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           const dependencyReadiness = await issuesSvc
             .listDependencyReadiness(issue.companyId, [issue.id], tx)
             .then((rows) => rows.get(issue.id) ?? null);
+
+          if (reason === ISSUE_BLOCKERS_RESOLVED_WAKE_REASON && dependencyReadiness?.blockerIssueIds.length === 0 &&
+              opts.idempotencyKey && !enrichedContextSnapshot.nativeStatusWakeIntentId &&
+              await removalOwnsDependencyWake(tx, issue.companyId, opts.idempotencyKey)) {
+            return { kind: "skipped" as const };
+          }
 
           // Blocked descendants should stay idle until the final blocker resolves.
           // Human comment/mention wakes are the exception: they may run in a

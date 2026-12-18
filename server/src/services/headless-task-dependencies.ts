@@ -29,6 +29,7 @@ import {
   type HeadlessActorContext,
 } from "./headless-common.js";
 import { extractClaimToken, verifyClaimToken } from "./headless-task-queue.js";
+import { wakeAfterLastBlockerRemoval } from "./last-blocker-removal.fork.js";
 
 function activityActorFields(actor: HeadlessActorContext) {
   return {
@@ -432,7 +433,7 @@ export async function mutateTaskDependencies(
       if (issue.channelId) {
         await notifyDeliveryWork(tx, DELIVERY_QUEUES.managedChannelPools, issue.channelId);
       }
-      await tx
+      const removed = await tx
         .delete(issueRelations)
         .where(
           and(
@@ -441,7 +442,9 @@ export async function mutateTaskDependencies(
             eq(issueRelations.type, "blocks"),
             inArray(issueRelations.issueId, removeIds),
           ),
-        );
+        )
+        .returning({ id: issueRelations.issueId });
+      await wakeAfterLastBlockerRemoval(tx as unknown as Db, issue, removed.map(row => row.id));
     }
 
     let currentIssue = issue;

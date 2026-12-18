@@ -67,6 +67,7 @@ import { externalConversationStateSql, nonIdleSlackIssueCondition, resumeSlackCo
 import { documentService } from "./documents.js";
 import { emitArtifactCreatedAfterCommit, emitTaskCreatedAfterCommit, emitTaskStatusTransitionAfterCommit, emitChatStartedIfFirstOwnerTurn } from "./product-telemetry.js";
 import { hasUnfinishedBlockers } from "./issue-dependency-wakeups.js";
+import { wakeAfterLastBlockerRemoval } from "./last-blocker-removal.fork.js";
 import { parseTaskSearch, taskSearchCtes, taskSearchScore } from "./task-search.js";
 import { resolveActorSourceTrustForIssue } from "./source-trust.js";
 import { createdFromIssueCondition } from "./issue-creation-origin.js";
@@ -12703,6 +12704,9 @@ export function issueService(db: Db) {
             },
             tx,
           );
+          if (receiptExisting.status === "blocked" && blockedByIssueIds.length === 0) {
+            await wakeAfterLastBlockerRemoval(tx, updated, (previousRelationSummaries.get(id)?.blockedBy ?? []).map(row => row.id));
+          }
         }
         const enteredBlocked = updated.status === "blocked" && receiptExisting.status !== "blocked";
         emitTaskStatusTransitionAfterCommit({
