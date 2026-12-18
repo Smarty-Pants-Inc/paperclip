@@ -1493,6 +1493,7 @@ function semanticInputCommandId(
 function commandEvictionPlan(
   state: StoredCoreState,
   targetLength: number,
+  bestEffort = false,
 ): {
   commandIndices: number[];
   eventIndices: number[];
@@ -1506,7 +1507,7 @@ function commandEvictionPlan(
     (command) => command.status === "pending",
   );
   const scanLimit = firstPending < 0 ? state.commands.length : firstPending;
-  if (scanLimit < needed) return null;
+  if (scanLimit < needed && !bestEffort) return null;
 
   const latestRunPrepare = state.commands.findLast(
     (command) => command.type === "run.prepare",
@@ -1580,7 +1581,7 @@ function commandEvictionPlan(
     }
   }
 
-  if (commandIndices.length < needed) return null;
+  if (commandIndices.length < needed && !bestEffort) return null;
   return {
     commandIndices,
     eventIndices: [...eventIndexSet].sort((left, right) => right - left),
@@ -3797,6 +3798,44 @@ export class DurablePrpControlPlane {
     return this.#eventCommittedAt;
   }
 
+  #applyCommandEviction(plan: NonNullable<ReturnType<typeof commandEvictionPlan>>): { evictedEvents: boolean; mutatedHeader: boolean } {
+    let evictedEvents = false;
+    let mutatedHeader = false;
+    for (let index = plan.commandIndices.length - 1; index >= 0; index -= 1) {
+      const [evicted] = this.#store.state.commands.splice(plan.commandIndices[index]!, 1);
+      if (evicted) {
+        delete this.#store.state.commandDeliveryCounts[evicted.commandId];
+        mutatedHeader = true;
+      }
+    }
+    if (plan.eventIndices.length > 0) {
+      evictedEvents = true;
+      for (const eventIndex of plan.eventIndices) {
+        this.#store.state.committedEvents.splice(eventIndex, 1);
+      }
+    }
+    if (plan.highestEvictedSeq > 0) {
+      this.#store.state.compactedThroughControllerSeq = Math.max(
+        this.#store.state.compactedThroughControllerSeq ?? 0,
+        plan.highestEvictedSeq,
+      );
+      mutatedHeader = true;
+    }
+    return { evictedEvents, mutatedHeader };
+  }
+
+  /**
+   * A finished run no longer needs its settled tool answers to answer the
+   * runner. Drop everything a full journal would drop, now, so a run that waits
+   * in a warm session does not hold them for its idle window.
+   */
+  #evictSettledCommandsOfFinishedRun(): void {
+    const plan = commandEvictionPlan(this.#store.state, 0, true);
+    if (plan === null || plan.commandIndices.length === 0) return;
+    const { evictedEvents, mutatedHeader } = this.#applyCommandEviction(plan);
+    this.#store.save({ eventsUnchanged: !evictedEvents, headerUnchanged: !mutatedHeader });
+  }
+
   withdrawUndeliveredTerminalCommands(): string[] {
     if (this.#store.state.warmTransition) return [];
     const commands = this.#store.state.commands;
@@ -4177,26 +4216,7 @@ export class DurablePrpControlPlane {
       if (plan === null) {
         throw new CommandJournalLimitError("command_journal_full");
       }
-      for (let index = plan.commandIndices.length - 1; index >= 0; index -= 1) {
-        const [evicted] = this.#store.state.commands.splice(plan.commandIndices[index]!, 1);
-        if (evicted) {
-          delete this.#store.state.commandDeliveryCounts[evicted.commandId];
-          mutatedHeader = true;
-        }
-      }
-      if (plan.eventIndices.length > 0) {
-        evictedEvents = true;
-        for (const eventIndex of plan.eventIndices) {
-          this.#store.state.committedEvents.splice(eventIndex, 1);
-        }
-      }
-      if (plan.highestEvictedSeq > 0) {
-        this.#store.state.compactedThroughControllerSeq = Math.max(
-          this.#store.state.compactedThroughControllerSeq ?? 0,
-          plan.highestEvictedSeq,
-        );
-        mutatedHeader = true;
-      }
+      ({ evictedEvents, mutatedHeader } = this.#applyCommandEviction(plan));
     }
     this.#store.state.commands.push(command);
     if (staged && !retireStaged && type === "run.attach") {
@@ -5508,6 +5528,20 @@ export class DurablePrpControlPlane {
     if (!this.#isTerminalLifecycleCommand(command) || connection.terminalLifecycleCommandId === null) {
       this.#sendNextCommand(connection);
     }
+    // A tool answer that settles after its run finished is released as soon as it settles.
+    if (command.type === "semantic_tool.result" && this.#runFinished()) {
+      try { this.#evictSettledCommandsOfFinishedRun(); } catch { /* kept until the next save */ }
+    }
+  }
+
+  /** The run's terminal is committed and no turn has started since. */
+  #runFinished(): boolean {
+    let finished = false;
+    for (const event of this.#store.state.committedEvents) {
+      if (event.eventType === "turn.started") finished = false;
+      else if (event.eventType === "run.terminal") finished = true;
+    }
+    return finished;
   }
 
   /**
@@ -5959,6 +5993,11 @@ export class DurablePrpControlPlane {
           },
         ),
       );
+      if (eventType === "run.terminal") {
+        // Releasing settled answers is an optimization: a failed write leaves
+        // them for the next save and never fails the committed event.
+        try { this.#evictSettledCommandsOfFinishedRun(); } catch { /* kept until the next save */ }
+      }
     } finally {
       if (ownsLiveDispatch && !dispatched) this.#pendingSemanticCalls.delete(liveCommandId!);
     }
