@@ -1,5 +1,5 @@
 import { notifyLiveRunRecovery } from "./live-run-recovery-notifications.js";
-import { and, eq, gt, isNull, lte, sql, type SQL } from "drizzle-orm";
+import { and, eq, gt, isNull, lte, ne, sql, type SQL } from "drizzle-orm";
 import { controllerLeaseDb, heartbeatRuns, type Db } from "@paperclipai/db";
 import type { LegacyControllerLeaseLossCause, LegacyControllerLeaseLossTiming } from "./run-cancellation.js";
 import { randomUUID } from "node:crypto";
@@ -170,6 +170,17 @@ export async function liveLegacyControllerExpiresAt(db: Db, run: Run): Promise<D
     gt(heartbeatRuns.controllerLeaseExpiresAt, sql`clock_timestamp()`),
   ));
   return owner?.expiresAt ?? null;
+}
+
+/** Whether this controller (its boot) still holds a running legacy run's controller lease, by the database clock. */
+export async function legacyControllerLeaseHeldByThisController(db: Pick<Db, "select">, run: { companyId: string; runId: string }): Promise<boolean> {
+  const [held] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+    eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.id, run.runId),
+    eq(heartbeatRuns.status, "running"), ne(heartbeatRuns.runtimeMode, "native"),
+    eq(heartbeatRuns.controllerBootId, currentControllerBootId()),
+    gt(heartbeatRuns.controllerLeaseExpiresAt, sql`clock_timestamp()`),
+  )).limit(1);
+  return Boolean(held);
 }
 
 export async function hasLiveLegacyController(db: Db, run: Run): Promise<boolean> {

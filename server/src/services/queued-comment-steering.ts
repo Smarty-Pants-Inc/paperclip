@@ -1,5 +1,7 @@
-import { and, eq } from "drizzle-orm";
-import { heartbeatRuns, nativeRunFinalizations, type Db } from "@paperclipai/db";
+import { and, eq, inArray, isNull, or, sql } from "drizzle-orm";
+import { heartbeatRuns, issueAttachments, issueComments, issues, nativeRunFinalizations, type Db } from "@paperclipai/db";
+import { providerInputRedactor } from "./provider-input-redaction.js";
+import { readFirstTurnQueuedInputReceipt } from "./native-runtime/first-turn-queued-input.js";
 import { currentControllerBootId } from "./controller-process-identity.js";
 import { reconcileSteeredIdentity, storedSteeringAcknowledgement, type RunIdentityContext } from "./run-identity.js";
 import {
@@ -159,6 +161,81 @@ export async function getSteerableSessionDisposition(
   return local;
 }
 
+/**
+ * A chat message steered into a run's first turn joins a turn that was opened by earlier message(s) the run has not
+ * replied to yet. The run's one reply is credited to what it received, and the chat then looks only at the newest
+ * message, so a reply that answered only the steered one would leave the opening unanswered.
+ * This note, appended to the steered text at the last hop, says that the opening is unanswered and asks for both
+ * answers. It never copies the opening's text: the model already holds it, and a stored comment is not masked the
+ * way the wake's own copy is. It is null for a task, for a run that already replied (its reply answered the
+ * opening), and when nothing opened the turn.
+ */
+export async function steeredOpeningNote(executor: Pick<Db, "select">, input: {
+  companyId: string; runId: string; messageId: string;
+}): Promise<string | null> {
+  return (await steeredOpeningInstruction(executor, input))?.text ?? null;
+}
+
+export async function steeredOpeningInstruction(executor: Pick<Db, "select">, input: {
+  companyId: string; runId: string; messageId: string;
+}) {
+  const [run] = await executor.select({ context: heartbeatRuns.contextSnapshot }).from(heartbeatRuns)
+    .where(and(eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId)));
+  const context = (run?.context ?? {}) as Record<string, unknown>;
+  const issueId = typeof context.issueId === "string" ? context.issueId : typeof context.taskId === "string" ? context.taskId : null;
+  if (!issueId) return null;
+  const opening = [...new Set([
+    ...(Array.isArray(context.wakeCommentIds) ? context.wakeCommentIds : []), context.wakeCommentId,
+    ...(readFirstTurnQueuedInputReceipt({ id: input.runId, contextSnapshot: context })?.commentIds ?? []),
+  ].filter((id): id is string => typeof id === "string" && id.length > 0 && id !== input.messageId))];
+  if (!opening.length) return null;
+  const [issue] = await executor.select({ conversationAgentId: issues.conversationAgentId })
+    .from(issues).where(and(eq(issues.id, issueId), eq(issues.companyId, input.companyId)));
+  if (!issue?.conversationAgentId) return null;
+  const [replied] = await executor.select({ id: issueComments.id }).from(issueComments).where(and(
+    eq(issueComments.companyId, input.companyId), eq(issueComments.issueId, issueId), isNull(issueComments.deletedAt),
+    eq(issueComments.authorAgentId, issue.conversationAgentId),
+    or(eq(issueComments.createdByRunId, input.runId), eq(issueComments.derivedCreatedByRunId, input.runId)),
+    sql`btrim(${issueComments.body}) <> ''`,
+    // A progress note (the report_progress receipt names it) is a status line, not a reply to the opening.
+    sql`not exists (select 1 from ${heartbeatRuns} progress_run
+      cross join lateral jsonb_each(case when jsonb_typeof(progress_run.result_json->'semanticToolReceipts') = 'object'
+        then progress_run.result_json->'semanticToolReceipts' else '{}'::jsonb end) receipt
+      where progress_run.id = ${input.runId} and progress_run.company_id = ${input.companyId}
+        and receipt.value->>'operationId' = 'report_progress' and receipt.value#>>'{result,commentId}' = ${issueComments.id}::text)`)).limit(1);
+  if (replied) return null;
+  const earlier = await executor.select({ id: issueComments.id }).from(issueComments).where(and(
+    eq(issueComments.companyId, input.companyId), eq(issueComments.issueId, issueId), inArray(issueComments.id, opening),
+    isNull(issueComments.deletedAt), isNull(issueComments.authorAgentId)));
+  if (!earlier.length) return null;
+  const many = earlier.length > 1;
+  return {
+    text: `\n\n[Paperclip note, not from the person: this turn was opened by ${many ? `${earlier.length} earlier messages` : "an earlier message"} you have not replied to yet. Answer ${many ? "them" : "it"} too, in the same reply, together with the message above.]`,
+    combinedOpeningId: opening.length === 1 ? earlier[0]!.id : undefined,
+  };
+}
+
+/** Steering is text only. Keep the wake for the normal file handoff, or if either registry cannot be read. */
+async function steerableCopy(executor: Pick<Db, "select">, input: {
+  companyId: string; runId: string; messageId: string; message: string;
+}): Promise<string> {
+  try {
+    const [file] = await executor.select({ id: issueAttachments.id }).from(issueAttachments).where(and(
+      eq(issueAttachments.companyId, input.companyId), eq(issueAttachments.issueCommentId, input.messageId),
+    )).limit(1);
+    if (file) {
+      throw new NativeSessionSteeringError("steering_unsupported", "A message with files is sent with the next turn, not into this one.");
+    }
+    // Use the caller's transaction for every read, including the issue and live run registries.
+    const mask = await providerInputRedactor(executor as Db, { companyId: input.companyId, runId: input.runId });
+    return mask(input.message);
+  } catch (error) {
+    if (error instanceof NativeSessionSteeringError) throw error;
+    throw new NativeSessionSteeringError("steering_temporarily_unavailable",
+      "Your message stays queued for this turn's next chance or the next turn.");
+  }
+}
+
 export async function deliverSteeredMessage(db: Db, input: {
   executor?: Pick<Db, "select">;
   companyId: string;
@@ -170,21 +247,30 @@ export async function deliverSteeredMessage(db: Db, input: {
   onAcknowledged?: () => Promise<void>;
   peerIpc?: PeerIpcService;
   localBootId?: string;
-}) {
+  openingInstruction?: Awaited<ReturnType<typeof steeredOpeningInstruction>>;
+}): Promise<{ turnId: string; combinedOpeningId?: string; afterEventSeq?: number }> {
   const existing = await storedSteeringAcknowledgement(input.executor ?? db, input.identity ?? {
     companyId: input.companyId, runId: input.runId, messageId: input.messageId,
   }, input.expectedTurnId);
   if (existing) return existing;
 
+  // Only the delivered copy changes. The stored comment, digests and receipts keep the person's words.
+  const copy = await steerableCopy(input.executor ?? db, input);
+  const note = input.openingInstruction === undefined
+    ? await steeredOpeningInstruction(input.executor ?? db, input).catch(() => null) : input.openingInstruction;
+  const message = note ? copy + note.text : copy;
+  const attribution = note?.combinedOpeningId ? { combinedOpeningId: note.combinedOpeningId } : {};
+
   const onAcknowledged = input.onAcknowledged ?? (input.identity ? () => reconcileSteeredIdentity(db, input.identity!) : undefined);
   try {
-    return await steerNativeSession({
+    const result = await steerNativeSession({
       runId: input.runId,
       correlationId: input.messageId,
-      message: input.message,
+      message,
       expectedTurnId: input.expectedTurnId,
       onAcknowledged,
     });
+    return { ...result, ...attribution };
   } catch (error) {
     const peerEnabled = input.peerIpc ? input.peerIpc.isConfigured() : peerIpcConfigured();
     if (
@@ -221,7 +307,7 @@ export async function deliverSteeredMessage(db: Db, input: {
         runId: input.runId,
         companyId: input.companyId,
         messageId: input.messageId,
-        message: input.message,
+        message,
       },
     );
     if (!sent.ok) {
@@ -229,7 +315,7 @@ export async function deliverSteeredMessage(db: Db, input: {
     }
     if (sent.result?.delivered && sent.result.steeredTurnId) {
       if (onAcknowledged) void Promise.resolve().then(onAcknowledged).catch(() => undefined);
-      return { turnId: sent.result.steeredTurnId };
+      return { turnId: sent.result.steeredTurnId, ...attribution };
     }
     throw toPeerSteeringError(sent.result?.ignoredReason);
   }

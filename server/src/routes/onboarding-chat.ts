@@ -6,6 +6,7 @@ import { instanceSettingsService } from "../services/instance-settings.js";
 import { issueService } from "../services/issues.js";
 import { ensureOnboardingChat, prepareOnboardingGreeting } from "../services/onboarding-chat.js";
 import { assertCompanyAccess } from "./authz.js";
+import { assertMayControlPrimaryAgent } from "./primary-agent-gates.js";
 
 export function onboardingChatRoutes(db: Db) {
   const router = Router();
@@ -17,6 +18,8 @@ export function onboardingChatRoutes(db: Db) {
     const resolved = await agentService(db).resolveByReference(companyId, req.params.agentRef as string);
     if (!resolved.agent || resolved.ambiguous) throw notFound("Agent not found");
     const agent = resolved.agent;
+    // An onboarding chat opens a conversation with the agent and wakes it: not with another person's primary agent.
+    await assertMayControlPrimaryAgent(db, req, { companyId, agentId: agent.id }, "agent:wake");
     const userId = req.actor.userId;
     if (!greeting) {
       res.json(await ensureOnboardingChat(db, { companyId, agentId: agent.id, agentName: agent.name, userId }));

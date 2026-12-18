@@ -13,6 +13,7 @@ All environment variables that Paperclip uses for server configuration.
 | `PAPERCLIP_SERVER_ROLE` | (unset) | Only read when cross-process work is enabled. `api` serves HTTP and WebSockets without claiming runs or running controller queues. `controller` owns runs and runs background queues. Unset preserves the combined server. When cross-process work is enabled, other values fail startup. See [Split server processes](#split-server-processes). |
 | `PAPERCLIP_CROSS_PROCESS_WORK` | (unset) | Set to `true` on all processes of a shared instance. Run-owning processes need a current dispatch lease to claim queued runs. They do not yield to the newest process. Every process, `api` included, also needs the controller instance lease, which lets peers recover a stopped process's runs and claims: with `PAPERCLIP_CONTROLLER_INSTANCE_LEASE=off`, startup fails. For a persistent instance directory, this also enables PostgreSQL work notifications. |
 | `PAPERCLIP_CROSS_PROCESS_DIRECT_DATABASE_ENDPOINTS` | (unset) | Read only when `PAPERCLIP_CROSS_PROCESS_WORK=true`, and then required. Comma-separated `host:port` or `host:port/database` entries naming every database endpoint the server connects to. Each listed endpoint must reach PostgreSQL directly, with no transaction or session pooler. Startup fails when the list is missing or does not name an endpoint in use. On Supabase, list `db.<project-ref>.supabase.co:5432`, never a `*.pooler.supabase.com` host or port 6543. |
+| `PAPERCLIP_CONNECTION_CONTENT_DELETION` | (on) | Set to `off` on every API and controller and restart them all to refuse manual Delete data requests and pause the connection, task-content and stored-object deletion queues. Revoking access and removing tasks still work and record cleanup for later. Google technical information retention continues. Starting any controller without `off` can process the backlog, including deleting run logs. |
 | `PAPERCLIP_SERVER_MAX_OWNED_RUNNING_RUNS` | (unlimited) | Optional positive integer. Ignored unless `PAPERCLIP_CROSS_PROCESS_WORK=true`. Limits new queued-run claims based on how many running runs this process owns. It does not change an agent's run limit or stop a run already in progress. It requires the heartbeat scheduler, the same rule as `PAPERCLIP_SERVER_MAX_RUNNING_RUNS`: a run-owning process with `HEARTBEAT_SCHEDULER_ENABLED=false` refuses to start. |
 | `PAPERCLIP_BIND` | `loopback` | Reachability preset: `loopback`, `lan`, `tailnet`, or `custom` |
 | `PAPERCLIP_BIND_HOST` | (unset) | Required when `PAPERCLIP_BIND=custom` |
@@ -73,7 +74,16 @@ to the `api` process. Keep the `controller` port private (for example, bind it
 with `PAPERCLIP_BIND=loopback`); the controller still serves local Runner
 callbacks on that port. Keep the heartbeat scheduler enabled on controllers. A
 controller does not defer a queued run to a warm peer until its dispatch worker
-can wake it again at the end of the preference window.
+can wake it again at the end of the preference window. For an ordinary
+follow-up, peers give the controller holding the saved warm session up to 12
+seconds after the later of enqueue or the previous run's finish. This lets it
+finish cleanup and claim the follow-up. A closed or idle-expired session or a
+controller no longer dispatching gets no preference. A full owner retains the
+original five-second grace for ordinary work because the previous run may still
+be releasing its environment. The grace does not prove cleanup completed. Use the
+same `PAPERCLIP_SERVER_MAX_OWNED_RUNNING_RUNS` on all controllers so peers
+estimate room consistently. A member's primary agent and personal chat retain
+their capacity bypass and can still resume on a full owner.
 The role does not override bind settings or Cloud HTTP and WebSocket admission.
 Without `PAPERCLIP_CROSS_PROCESS_WORK=true`, the role setting is ignored.
 

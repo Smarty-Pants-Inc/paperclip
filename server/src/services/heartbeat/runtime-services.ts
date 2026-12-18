@@ -9,6 +9,7 @@ import {
   type RealizedExecutionWorkspace, type RuntimeServiceRef,
 } from "../workspace-runtime.js";
 import { runContextWithRedactionHistory } from "../run-secret-redaction.js";
+import { preparedContextSnapshot } from "../withheld-answers.js";
 import { clearPendingFolderNotice, postUnusedSettingNotice, readPendingFolderNotice, servicesNotStartedNotice, unusedFolderNotice, type UnusedSettingNotice } from "./unused-saved-settings.js";
 
 function readNonEmptyString(value: unknown): string | null {
@@ -144,7 +145,8 @@ export async function startHeartbeatRuntimeServices(db: Db, input: RuntimeServic
     await db
       .update(heartbeatRuns)
       .set({
-        contextSnapshot: runContextWithRedactionHistory(context),
+        contextSnapshot: runContextWithRedactionHistory(await preparedContextSnapshot(db, context,
+          { companyId: agent.companyId, issueId, runId: run.id })),
         updatedAt: new Date(),
       })
       .where(eq(heartbeatRuns.id, run.id));
@@ -207,7 +209,8 @@ export async function recordHeartbeatAdapterRuntimeServices(db: Db, input: Runti
     await db
       .update(heartbeatRuns)
       .set({
-        contextSnapshot: runContextWithRedactionHistory(context),
+        contextSnapshot: runContextWithRedactionHistory(await preparedContextSnapshot(db, context,
+          { companyId: agent.companyId, issueId, runId: run.id })),
         updatedAt: new Date(),
       })
       .where(eq(heartbeatRuns.id, run.id));
