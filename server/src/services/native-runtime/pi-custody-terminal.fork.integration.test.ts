@@ -8,7 +8,8 @@ import type { NativeExecutionInputV1 } from "@paperclipai/paperclip-runner";
 import { heartbeatService, type HeartbeatEnvironmentRuntime } from "../heartbeat.js";
 import { hasStopOnlyCleanup } from "../sandbox-stop-and-retain.js";
 import { describeEmbeddedPostgres, nativeRestartFixture } from "../../__tests__/helpers/native-restart.js";
-import { createNativeSessionBackend, NativeProviderTerminalFailure } from "../../vendor/paperclip-runner/index.js";
+import { completingBackend } from "../../__tests__/helpers/completing-native-backend.js";
+import { createNativeSessionBackend, NativeProviderTerminalFailure, NativeSessionCloseUnrecoverableError } from "../../vendor/paperclip-runner/index.js";
 import { executePaperclipNativeSession, scopedRunnerdStateRoot } from "./native-session-executor.js";
 import { piCustodyBlocksCleanupSql } from "../pi-custody-debts.js";
 
@@ -21,7 +22,7 @@ const { FakeCodexTransport } = await import(new URL("../../../../packages/paperc
 // sweep. Do not replace cancel or close: a protocol failure is already terminal before the server sees it.
 describeEmbeddedPostgres("Pi supervision lost before a result", () => {
   const environment = nativeRestartFixture();
-  it.each(["unconfirmed", "runner exit", "warm successor", "rebound box", "stop refused"])("contains only the permanent owner after quarantine: %s", async cause => {
+  it.each(["unconfirmed", "runner exit", "warm successor", "rebound box", "stop refused", "answered then close failed"])("contains only the permanent owner after quarantine: %s", async cause => {
     const warm = cause === "warm successor" || cause === "rebound box";
     const { db, runId, issueId, native, preparedProfile } = await environment.seedRun(`pi-stop-${randomUUID()}`);
     const { companyId, agentId, runtimeRoot } = environment.current;
@@ -60,6 +61,26 @@ describeEmbeddedPostgres("Pi supervision lost before a result", () => {
       await mkdir(runner, { recursive: true, mode: 0o700 });
       await writeFile(join(runner, "runner-state.json"), JSON.stringify({ schema: "paperclip.runner.durable.state.v1",
         ...identity, lifecycle: "suspended", nextSourceSeq: 2, ackedSourceSeq: 1, outbox: [] }));
+    }
+    if (cause === "answered then close failed") {
+      // Separate success path: the existing completion fixture commits a real result before the close fails.
+      const backend = completingBackend(db, { finishesTask: true })(execution), open = backend.openSession.bind(backend);
+      let turns = 0, closes = 0;
+      backend.openSession = async input => {
+        const session = await open(input), start = session.startTurn.bind(session);
+        session.startTurn = async request => { turns++; return start(request); };
+        session.close = async () => { closes++; throw new NativeSessionCloseUnrecoverableError(); };
+        return session;
+      };
+      const outcome = await executePaperclipNativeSession({ db, execution, runnerInstanceId: native.runnerInstanceId, backend,
+        runnerExecutionTarget: { kind: "remote", transport: "sandbox", remoteCwd: runtimeRoot, environmentId, leaseId,
+          providerKey: "boat", sandboxLeaseAcquisition: { outcome: "created", providerLeaseId } } as never });
+      expect(outcome).toMatchObject({ exitCode: 0, resultJson: { nativeTerminal: { runTerminalState: "succeeded" } } });
+      expect({ turns, closes }).toEqual({ turns: 1, closes: 1 });
+      const [owner] = await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, runId));
+      expect(owner?.resultId).toBeTruthy();
+      expect(owner?.phase).not.toBe("retryable_failure");
+      return;
     }
     const transport = new FakeCodexTransport(), request = transport.request.bind(transport);
     const backend = createNativeSessionBackend(execution, { runnerInstanceId: native.runnerInstanceId,

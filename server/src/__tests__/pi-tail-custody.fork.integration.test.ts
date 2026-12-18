@@ -129,6 +129,15 @@ describe.skipIf(!support.supported)("a stopped box keeps the only copy of Pi his
       expect(await f.debt()).toBeUndefined();
     });
 
+  it.each(["pi", "claude"])("never-OK: the ACPX agent determines whether it can carry Pi history: %s", async agent => {
+    const f = await stoppedBox("not_pi");
+    await db.update(heartbeatRuns).set({ driverKind: "acpx_runtime", runnerProfileJson: {
+      nativeExecutionInput: { provider: { kind: "acpx", agent } } } }).where(eq(heartbeatRuns.id, f.runId));
+    expect((await f.settle()).settled).toBe(agent !== "pi");
+    if (agent === "pi") expect(await f.debt()).toMatchObject({ status: "open", evidence: { unknown: true } });
+    else expect(await f.debt()).toBeUndefined();
+  });
+
   it.each(["unknown", "mixed"])("never-OK: a non-Pi last owner cannot clear an %s box", async scenario => {
     const f = await stoppedBox("not_pi");
     const id = randomUUID();
@@ -171,6 +180,14 @@ describe.skipIf(!support.supported)("a stopped box keeps the only copy of Pi his
     expect(refusal.message).toContain("recovery needs a frozen copy");
     const [maintenance] = await db.select().from(piCustodyDebts).where(eq(piCustodyDebts.epoch, pendingPiEpoch(refusal)!));
     expect(maintenance).toMatchObject({ status: "open", evidence: { reason: "custody_workspace_frozen_copy_required" } });
+    // Waiving retention is not permission to start the suspended writer. A subsequent explicit recovery needs
+    // a new visible wait on an open epoch, not a plain conflict or the cleared epoch.
+    expect(await waivePiCustody(db, maintenance!.epoch, "test-admin", "test-waiver", f.companyId)).toBe(true);
+    const retryEpoch = await reservePiResume(db, stopped).then(() => undefined, pendingPiEpoch);
+    expect(retryEpoch).toBeTruthy();
+    expect(retryEpoch).not.toBe(maintenance!.epoch);
+    const [wait] = await db.select().from(piCustodyDebts).where(eq(piCustodyDebts.epoch, retryEpoch!));
+    expect(wait).toMatchObject({ status: "open", evidence: { unquiesced_at_stop: true } });
     expect(await environmentService(db).listLeases(f.environmentId, { reusableForRunId: randomUUID() })).toHaveLength(0);
   });
 
