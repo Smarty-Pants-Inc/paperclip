@@ -26,6 +26,8 @@ import { recoveryPostgresSupport, startRecoveryPostgres } from "../../__tests__/
 import { currentControllerProcess } from "../controller-process-identity.js";
 import { readProcessStartedAt } from "../hot-restart.js";
 import { registerControllerInstanceDb, resetControllerInstanceLeaseForTests } from "../controller-instance-lease.js";
+import { readRemoteWorkspaceWriterHold, remoteWorkspaceHoldRefusesStart } from "../remote-workspace-writer-hold.js";
+import { WORKSPACE_BUSY_HOLDER_STALE_AFTER_MS } from "../../modules/run-dispatch/index.js";
 import { claimNativeRestartRecoveries } from "./native-restart-recovery.js";
 
 const exec = promisify(execFile);
@@ -131,6 +133,10 @@ suite("a failed native run whose finalization is still observed while the task's
     checkpointProvider?: boolean; sessionIdAfter?: string; startedProcess?: boolean; result?: boolean;
     /** A save of the workspace was recorded for this run: its files may have changed. */
     snapshotOperation?: boolean;
+    /** The setup refreshed the workspace configuration (an operation that is not file-neutral), as on the live row. */
+    configRefresh?: boolean;
+    /** How long ago the run failed (the workspace-busy cutoff is an hour). */
+    endedAgoMs?: number;
   } = {}) {
     const reserved = await reserveRemoteWorkspace({ db, storage, companyId: ids.company, issueId: ids.issue, runId: ids.run,
       agentId: ids.agent, environmentId: ids.environment, projectId: null, projectWorkspaceId: null, existingWorkspaceId: null,
@@ -179,7 +185,7 @@ suite("a failed native run whose finalization is still observed while the task's
       controllerPid: otherSpace ? 7 : owner.startsWith("live") ? process.pid : 2_000_000_004,
       controllerProcessStartedAt: owner.startsWith("live") ? ownerStart : new Date("2026-09-04T10:00:00.000Z"),
     };
-    const [failed] = await db.update(heartbeatRuns).set({ status: options.status ?? "failed", finishedAt: new Date(),
+    const [failed] = await db.update(heartbeatRuns).set({ status: options.status ?? "failed", finishedAt: new Date(Date.now() - (options.endedAgoMs ?? 0)),
       errorCode: "adapter_failed", error: "The previous run's session on this sandbox could not be retired (runner_port_holder_owner_not_settled).",
       ...(options.sessionIdAfter ? { sessionIdAfter: options.sessionIdAfter } : {}),
       ...(options.startedProcess ? { processPid: 4242, processStartedAt: new Date() } : {}),
@@ -192,6 +198,9 @@ suite("a failed native run whose finalization is still observed while the task's
     // Its workspace finalization failed before any save: a receipt that wraps a save, not a file change.
     await db.insert(workspaceOperations).values({ companyId: ids.company, heartbeatRunId: runId, executionWorkspaceId: reserved.id,
       phase: "workspace_finalize", status: "failed", startedAt: new Date(), finishedAt: new Date() } as never);
+    if (options.configRefresh) await db.insert(workspaceOperations).values({ companyId: ids.company, heartbeatRunId: runId,
+      executionWorkspaceId: reserved.id, phase: "workspace_config_freshness", status: "succeeded", startedAt: new Date(),
+      finishedAt: new Date() } as never);
     if (options.snapshotOperation) await db.insert(workspaceOperations).values({ companyId: ids.company, heartbeatRunId: runId,
       executionWorkspaceId: reserved.id, phase: "remote_workspace_snapshot", status: "running", startedAt: new Date() } as never);
     let otherRunId: string | null = null;
@@ -227,11 +236,14 @@ suite("a failed native run whose finalization is still observed while the task's
   const finalization = async (runId: string) =>
     (await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, runId)))[0]!;
   const run = async (runId: string) => (await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId)))[0]!;
+  /** What workspace reservation reads for the task's next run: whether the writer's hold refuses it outright. */
+  const nextRunRefused = async (workspaceId: string) => remoteWorkspaceHoldRefusesStart(await readRemoteWorkspaceWriterHold(db, {
+    companyId: ids.company, authority: (await writer(workspaceId))!, runId: randomUUID() }));
   const writer = async (workspaceId: string) => readRemoteWorkspaceAuthority((await workspace(workspaceId)).metadata);
 
   it.each([
     ["other_run", "stopped_boot_expired"], ["none", "stopped_boot_expired"], ["other_run", "dead_expired"], ["other_run", "none"],
-  ] as const)("settles it to terminal_failure and hands the workspace on when the lock names %s and the owner is %s, and the next run can prepare", async (lockHeldBy, owner) => {
+  ] as const)("settles it to terminal_failure and hands an unchanged workspace on when the lock names %s and the owner is %s, and the next run can prepare", async (lockHeldBy, owner) => {
     const f = await failedObservedRun({ lockHeldBy, owner });
     // Before: the writer hold is held by the failed run and a new run is refused.
     expect(await writer(f.workspaceId)).toMatchObject({ dirty: true, writerRunId: f.runId });
@@ -246,6 +258,29 @@ suite("a failed native run whose finalization is still observed while the task's
     expect((await db.select().from(issues).where(eq(issues.id, ids.issue)))[0]!.executionRunId).toBe(f.otherRunId);
     // A new run on the task is no longer refused for an unfinished writer.
     expect((await nextRunReserves(f.workspaceId)).remoteRoot).toBeTruthy();
+  }, 90_000);
+
+  // The live shape: the failed run's setup refreshed the workspace configuration, so its files cannot be proven
+  // unchanged. The run settles, the system records its own save of the files (nothing handed on, nothing dropped),
+  // and the task's next run waits for that save instead of failing setup.
+  it.each(["other_run", "none"] as const)("settles it and records the system-owned save of its files when the lock names %s (the live shape)", async lockHeldBy => {
+    const f = await failedObservedRun({ lockHeldBy, owner: "stopped_boot_expired", configRefresh: true,
+      endedAgoMs: WORKSPACE_BUSY_HOLDER_STALE_AFTER_MS + 60_000 });
+    expect(await nextRunRefused(f.workspaceId)).toBe(true);
+    await recover(f.runId);
+    expect(await finalization(f.runId)).toMatchObject({ phase: "terminal_failure", leaseOwner: null, leaseExpiresAt: null, resultId: null });
+    expect(await run(f.runId)).toMatchObject({ status: "failed", nativePhase: "terminal_failure",
+      resultJson: expect.objectContaining({ workspaceRestoreFailure: "restore_failed" }) });
+    const holds = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, ids.issue));
+    expect(holds).toHaveLength(1);
+    expect(holds[0]).toMatchObject({ ownerType: "system", fingerprint: `native-workspace:${f.runId}` });
+    // The files are kept: the writer still holds its dirty epoch until its save runs.
+    expect(await writer(f.workspaceId)).toMatchObject({ dirty: true, writerRunId: f.runId });
+    expect(await fs.readFile(path.join(f.remoteRoot, "notes.txt"), "utf8")).toBe("step 1\n");
+    expect(await nextRunRefused(f.workspaceId)).toBe(false);
+    // Nothing is recorded twice.
+    await recover(f.runId);
+    expect(await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, ids.issue))).toHaveLength(1);
   }, 90_000);
 
   // NEVER OK: files that may have changed are never handed on as unchanged and never deleted: the run settles, its
