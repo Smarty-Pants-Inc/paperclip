@@ -99,6 +99,28 @@ function readModelNextAction(row: IssueRecoveryActionRow): string {
     ? exhaustedSystemRecoveryAction(system, row.evidence) : row.nextAction;
 }
 
+// Older saves copied the refusal into both the structured failure and the
+// compatibility message. Project only those fields; preserve the recorded row.
+function readModelEvidence(evidence: IssueRecoveryActionRow["evidence"]) {
+  const system = evidence.systemRecovery as { failure?: { refusal?: unknown } } | undefined;
+  const workspace = evidence.workspaceRecovery as { message?: unknown } | undefined;
+  const refusal = system?.failure?.refusal;
+  const message = workspace?.message;
+  if (typeof refusal === "string" && refusal.includes("repoHash=")) {
+    const failure = { ...system?.failure };
+    delete failure.refusal;
+    evidence = { ...evidence, systemRecovery: { ...system, failure } };
+  }
+  if (typeof message === "string" && message.includes("repoHash=")) {
+    evidence = { ...evidence, workspaceRecovery: { ...workspace, message: hideLegacyRepository(message) } };
+  }
+  return evidence;
+}
+
+function hideLegacyRepository(text: string) {
+  return text.replace(/repoHash=[a-f0-9]{12}/g, "(repository path hidden)");
+}
+
 function toReadModel(row: IssueRecoveryActionRow): IssueRecoveryAction {
   return {
     id: row.id,
@@ -114,8 +136,8 @@ function toReadModel(row: IssueRecoveryActionRow): IssueRecoveryAction {
     returnOwnerAgentId: row.returnOwnerAgentId,
     cause: row.cause,
     fingerprint: row.fingerprint,
-    evidence: row.evidence,
-    nextAction: readModelNextAction(row),
+    evidence: readModelEvidence(row.evidence),
+    nextAction: hideLegacyRepository(readModelNextAction(row)),
     wakePolicy: row.wakePolicy,
     monitorPolicy: row.monitorPolicy,
     attemptCount: row.attemptCount,
@@ -243,12 +265,8 @@ export function issueRecoveryActionService(db: DbOrTransaction) {
     }
   }
 
-  async function getActiveForIssue(
-    companyId: string,
-    sourceIssueId: string,
-    dbOrTx: DbOrTransaction = db,
-  ): Promise<IssueRecoveryAction | null> {
-    const row = await dbOrTx
+  function activeRow(companyId: string, sourceIssueId: string, dbOrTx: DbOrTransaction = db) {
+    return dbOrTx
       .select()
       .from(issueRecoveryActions)
       .where(
@@ -261,10 +279,17 @@ export function issueRecoveryActionService(db: DbOrTransaction) {
       .orderBy(desc(issueRecoveryActions.updatedAt))
       .limit(1)
       .then((rows) => rows[0] ?? null);
-    if (!row) return null;
+  }
+
+  async function activeReadModel(row: IssueRecoveryActionRow, dbOrTx: DbOrTransaction = db) {
     const action = toReadModel(row);
-    await projectNativeRunActivity(companyId, [action], dbOrTx);
+    await projectNativeRunActivity(row.companyId, [action], dbOrTx);
     return action;
+  }
+
+  async function getActiveForIssue(companyId: string, sourceIssueId: string, dbOrTx: DbOrTransaction = db) {
+    const row = await activeRow(companyId, sourceIssueId, dbOrTx);
+    return row ? activeReadModel(row, dbOrTx) : null;
   }
 
   async function listActiveForIssues(companyId: string, sourceIssueIds: string[]) {
@@ -390,9 +415,10 @@ export function issueRecoveryActionService(db: DbOrTransaction) {
     input: UpsertIssueRecoveryActionInput,
     retryCount = 0,
   ): Promise<IssueRecoveryAction> {
-    const existing = await getActiveForIssue(input.companyId, input.sourceIssueId);
+    // Merge writes against stored evidence, never its display projection.
+    const existing = await activeRow(input.companyId, input.sourceIssueId);
     const now = new Date();
-    if (existing && input.createOnly) return existing;
+    if (existing && input.createOnly) return activeReadModel(existing);
     if (!existing) {
       const [source] = await db.select({ status: issues.status }).from(issues)
         .where(and(eq(issues.companyId, input.companyId), eq(issues.id, input.sourceIssueId))).limit(1);
@@ -446,7 +472,7 @@ export function issueRecoveryActionService(db: DbOrTransaction) {
           }, { companyId: input.companyId, issueId: input.sourceIssueId });
           if (updated) return toReadModel(updated);
         }
-        return existing;
+        return activeReadModel(existing);
       }
       const nextAttemptCount =
         input.attemptCount ?? existing.attemptCount + 1;
