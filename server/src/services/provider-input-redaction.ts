@@ -83,8 +83,9 @@ const MINTED_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}
 /** A fixed protocol field name (a schema key, a wake key): written by the code, never data, so never checked. An agent that
  * registers a value equal to one cannot block input. */
 const FIELD_NAME = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
-/** Objects keyed by data: a question response's answers, keyed by question id. */
-const DATA_KEYED = new Set(["answers"]);
+/** Data maps use IDs or caller names as keys, even when those names look like schema fields. Stored metadata
+ * may include nested provider-specific maps. An array of option records, by contrast, has fixed record fields. */
+const DATA_KEYED = new Set(["answers", "options", "optionsById", "optionMap", "kvLabels", "previousGenerations"]);
 
 /** Whether an id or a data key that is never rewritten holds a registered value the ordinary masker would mask in text,
  * whatever its length. */
@@ -105,20 +106,20 @@ const PROTOCOL_KEY = /^(?:id|ids|identifier|kind|type|schema|status|mode|role|so
  * shape are kept exactly (an answer keyed by its question's id keeps that key and its answer). The registry redaction's
  * own object handling (dropped registry keys, a reset credentialAccess) is for stored run data, not for provider input.
  */
-function maskProviderText<T>(value: T, values: string[], key?: string): T {
+function maskProviderText<T>(value: T, values: string[], key?: string, inMetadata = false): T {
   if (typeof value === "string") {
     if (key === undefined || !PROTOCOL_KEY.test(key)) return redactRegisteredSecretValues(value, values);
     // An id is kept as it is, so one that holds a registered value (a free-text question id, say) is refused instead.
     if (ID_KEY.test(key) ? dataHoldsRegisteredValue(value, values) : holdsRegisteredValue(value, values)) throw new Error(PROVIDER_INPUT_ID_HOLDS_VALUE);
     return value;
   }
-  if (Array.isArray(value)) return value.map(item => maskProviderText(item, values, key)) as T;
+  if (Array.isArray(value)) return value.map(item => maskProviderText(item, values,
+    key === "options" ? undefined : key, inMetadata)) as T;
   if (value === null || typeof value !== "object" || value instanceof Date) return value;
   return Object.fromEntries(Object.entries(value).map(([entryKey, entry]) => {
-    // A key that carries data (an answer's question id, or any key that is not a field name) is checked like an id.
-    if ((DATA_KEYED.has(key ?? "") || !FIELD_NAME.test(entryKey)) && dataHoldsRegisteredValue(entryKey, values))
+    if ((inMetadata || DATA_KEYED.has(key ?? "") || !FIELD_NAME.test(entryKey)) && dataHoldsRegisteredValue(entryKey, values))
       throw new Error(PROVIDER_INPUT_ID_HOLDS_VALUE);
-    return [entryKey, maskProviderText(entry, values, entryKey)];
+    return [entryKey, maskProviderText(entry, values, entryKey, inMetadata || entryKey === "metadata")];
   })) as T;
 }
 
