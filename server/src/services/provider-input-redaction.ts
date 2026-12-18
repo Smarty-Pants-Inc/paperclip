@@ -6,7 +6,8 @@ import { redactionForms, redactRegisteredSecretValues, registeredSecretValuesFor
 type ProviderInputScope = { companyId: string; runId?: string | null; issueId?: string | null };
 type RegistryHistory = Map<string, { version: string; values: string[] }>;
 
-/** Private to one heartbeat preparation, never stored on the run or shared with a later turn.
+/** Decrypted values from prior runs stay in memory for one preparation of one run
+ * in one company. This cache is never persisted or shared with a later turn.
  * Rediscover membership and row versions at each boundary. Only unchanged historical rows
  * can skip the large context read; the live run may have just registered its environment. */
 export function createPreparationRedactor(db: Db, companyId: string, runId: string) {
