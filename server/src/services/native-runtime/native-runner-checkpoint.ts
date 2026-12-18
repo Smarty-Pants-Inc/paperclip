@@ -11,7 +11,8 @@ import { createLocalEncryptedCipher, deriveLocalEncryptedInstanceSecret } from "
 import { legacyControllerBootId } from "../legacy-controller-lease.js";
 import { assertNativeSourceCheckpointConsumer, lockSourceRecoveryCoordinators } from "./native-source-recovery-ownership.js";
 import { runnerdStateHasNoProviderTurn, runnerdStateIsIncompleteBootstrap } from "./native-bootstrap-proof.js";
-import { NATIVE_RETAINED_OWNER_WAIT } from "./native-recovery-wait-codes.js";
+import { NATIVE_AGENT_DIRECTORY_BUSY_WAIT, NATIVE_RESUME_PREPARATION_FAILED, NATIVE_RETAINED_OWNER_WAIT } from "./native-recovery-wait-codes.js";
+import { NATIVE_SESSION_PROVIDER_EVENT_TYPES } from "./native-session-provider-events.js";
 import { OWN_PROCESS_START_EVENT_TYPES } from "../native-process-start-events.js";
 import { SAME_RUN_RESUME_DISPOSITION } from "./same-run-resume-disposition.js";
 
@@ -295,8 +296,18 @@ async function unstartedSuccessorOfOwner(tx: CheckpointTransaction, owner: Nativ
   const preparing = and(isNull(nativeRunFinalizations.runId), eq(heartbeatRuns.runtimeMode, "legacy"),
     eq(heartbeatRuns.issueId, owner.issueId), eq(heartbeatRuns.executionStage, "preparing"), isNotNull(heartbeatRuns.controllerBootId),
     gt(heartbeatRuns.controllerLeaseExpiresAt, sql`clock_timestamp()`), noProcess);
+  const namesOwner = (waiting: SQL) => sql`(${waiting}->>'runId' = ${owner.runId} and ${waiting}->>'controllerBootId' = ${owner.bootId})`;
+  // A same-run retry past its first provider attempt that did no provider work of its own carries this owner's session
+  // untouched; unleased and waiting on exactly this owner (its run and boot), it is this owner's successor too.
+  const untouchedRetryPastFirstAttempt = and(sql`${nativeRunFinalizations.attempt} > 0`,
+    eq(nativeRunFinalizations.phase, "retryable_failure"), isNull(nativeRunFinalizations.leaseOwner),
+    inArray(nativeRunFinalizations.failureCode, [NATIVE_RESUME_PREPARATION_FAILED, NATIVE_AGENT_DIRECTORY_BUSY_WAIT]),
+    namesOwner(sql`${nativeRunFinalizations.failureDetail}->'waitingForOwner'`),
+    notExists(tx.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(
+      eq(heartbeatRunEvents.companyId, owner.companyId), eq(heartbeatRunEvents.runId, successorRunId),
+      inArray(heartbeatRunEvents.eventType, [...NATIVE_SESSION_PROVIDER_EVENT_TYPES])))));
   const admitted = and(eq(nativeRunFinalizations.companyId, owner.companyId), eq(nativeRunFinalizations.issueId, owner.issueId),
-    eq(nativeRunFinalizations.attempt, 0), isNull(nativeRunFinalizations.resultId),
+    or(eq(nativeRunFinalizations.attempt, 0), untouchedRetryPastFirstAttempt), isNull(nativeRunFinalizations.resultId),
     eq(heartbeatRuns.runtimeMode, "native"), eq(heartbeatRuns.nativeIssueId, owner.issueId),
     sql`${heartbeatRuns.nativeSessionId} = (select source.native_session_id from heartbeat_runs source
       where source.id = ${owner.runId} and source.company_id = ${owner.companyId})`,
@@ -308,6 +319,13 @@ async function unstartedSuccessorOfOwner(tx: CheckpointTransaction, owner: Nativ
       and(eq(nativeRunFinalizations.phase, "retryable_failure"),
         eq(nativeRunFinalizations.failureCode, NATIVE_RETAINED_OWNER_WAIT), isNull(nativeRunFinalizations.leaseOwner),
         waitsOnlyForOwner(sql`${nativeRunFinalizations.failureDetail}->'waitingForOwner'`)),
+      // A same-run retry handed back after its preparation failed, or deferred by a busy agent directory, before
+      // provider work: it has not started either.
+      and(eq(nativeRunFinalizations.phase, "retryable_failure"),
+        inArray(nativeRunFinalizations.failureCode, [NATIVE_RESUME_PREPARATION_FAILED, NATIVE_AGENT_DIRECTORY_BUSY_WAIT]),
+        isNull(nativeRunFinalizations.leaseOwner),
+        waitsOnlyForOwner(sql`${nativeRunFinalizations.failureDetail}->'waitingForOwner'`)),
+      untouchedRetryPastFirstAttempt,
       and(eq(nativeRunFinalizations.phase, "observed"), isNotNull(nativeRunFinalizations.leaseOwner),
         gt(nativeRunFinalizations.leaseExpiresAt, sql`clock_timestamp()`),
         sql`${resumeClaim}->>'disposition' = ${SAME_RUN_RESUME_DISPOSITION}`,
@@ -553,6 +571,13 @@ export async function registerNativeRunnerCheckpoint(input: {
       const writer = boundWriters.get(snapshot.runId);
       if (!writer) throw nativeRunnerCheckpointError("native_runner_checkpoint_owner_lost");
       await writer.write(snapshot);
+    }, {
+      // The control plane keeps an acknowledged tool answer as a digest in memory and rewrites the whole record from here.
+      loadRecord: async (runId, part) => {
+        const writer = boundWriters.get(runId);
+        if (!writer) throw new Error("native_runner_checkpoint_owner_lost");
+        return loadNativeRunnerCheckpointPart(input.db, { companyId: writer.owner.companyId, issueId: writer.owner.issueId, runId }, part);
+      },
     });
     authorities.set(input.authority, writers);
   }
@@ -571,6 +596,15 @@ export async function registerNativeRunnerCheckpoint(input: {
     } });
   }
   await input.authority.flushCheckpoint();
+}
+
+/** One stored record of a run's checkpoint, decrypted; null when the run holds none under that part. */
+export async function loadNativeRunnerCheckpointPart(db: Pick<Db, "select">, binding: Binding, part: string): Promise<string | null> {
+  const [row] = await db.select({ material: nativeRunnerCheckpoints.material }).from(nativeRunnerCheckpoints).where(and(
+    eq(nativeRunnerCheckpoints.companyId, binding.companyId), eq(nativeRunnerCheckpoints.issueId, binding.issueId),
+    eq(nativeRunnerCheckpoints.runId, binding.runId), eq(nativeRunnerCheckpoints.part, part))).limit(1);
+  if (!row) return null;
+  return decryptNativeRunnerCheckpointPart(createLocalEncryptedCipher("read"), binding, part, row.material);
 }
 
 /** Exact-run bounded metadata read; never loads command/event payload records. */

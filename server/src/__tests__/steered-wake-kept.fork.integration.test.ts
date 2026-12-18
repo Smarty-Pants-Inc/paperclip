@@ -5,6 +5,7 @@ import {
   agents, agentWakeupRequests, agentTaskSessions, companies, createDb, heartbeatRunEvents, heartbeatRuns, issueComments, issues, nativeRunFinalizations,
 } from "@paperclipai/db";
 import { createWakeQueue } from "../modules/wake-queue/index.js";
+import { unansweredHandedInputs } from "../services/conversation-owed-input.js";
 import { settleConversationTurn } from "../services/agent-conversations.js";
 import { mergeCoalescedContextSnapshot } from "../services/heartbeat/run-preparation.js";
 import { shouldDeferFollowupWakeForSameIssue, shouldQueueFollowupForRunningIssueWake } from "../services/heartbeat/queue.js";
@@ -29,6 +30,7 @@ const support = await getEmbeddedPostgresTestSupport();
    * `reply` when (if at all) the run saved a reply relative to the ACK.
    */
   async function ended(input: { status: "succeeded" | "failed" | "cancelled"; reply?: "after_ack" | "before_ack" | "none"; waiting?: boolean;
+    duringTool?: boolean; secondFinal?: boolean; receipt?: boolean; batch?: boolean; noNote?: boolean; laterTurn?: boolean;
     attribution?: "omitted" | "empty" | "malformed" | "opening" | "progress" | "other_turn" | "early_final" | "wrong_source" | "no_entry" | "steer_only" }) {
     const companyId = randomUUID(), agentId = randomUUID(), userId = "local-board", runId = randomUUID();
     const t0 = new Date(Date.now() - 600_000);
@@ -43,10 +45,25 @@ const support = await getEmbeddedPostgresTestSupport();
     const ackAt = at(60);
     await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, status: input.status, runtimeMode: "native", nativeIssueId: issue!.id,
       invocationSource: "on_demand", createdAt: t0, startedAt: t0, finishedAt: at(120),
-      contextSnapshot: { issueId: issue!.id, taskId: issue!.id, wakeCommentId: alphaId, wakeCommentIds: [alphaId], conversationSessionGeneration: issue!.conversationSessionGeneration },
+      contextSnapshot: { issueId: issue!.id, taskId: issue!.id, wakeCommentId: alphaId, wakeCommentIds: input.batch ? [alphaId, randomUUID()] : [alphaId], conversationSessionGeneration: issue!.conversationSessionGeneration },
       resultJson: {} });
     await db.update(issues).set({ executionRunId: runId }).where(eq(issues.id, issue!.id));
     await db.insert(nativeRunFinalizations).values({ runId, companyId, issueId: issue!.id, phase: "committed" });
+    if (input.duringTool) {
+      const event = { companyId, runId, agentId };
+      if (input.laterTurn) await db.insert(heartbeatRunEvents).values({ ...event, seq: 0, eventType: "turn.started",
+        createdAt: t0, payload: { prpEvent: { turnId: "prior-turn" } } });
+      const tool = { turnId: "turn-1", itemId: "call-1", payload: { kind: "builtinToolCall" } };
+      await db.insert(heartbeatRunEvents).values([
+        { ...event, seq: 1, eventType: "turn.started", createdAt: at(1), payload: { prpEvent: { turnId: "turn-1" } } },
+        { ...event, seq: 2, eventType: "item.started", createdAt: at(2), payload: { prpEvent: {
+          turnId: "turn-1", itemId: "turn-1:input:opening", payload: { kind: "userMessage" } } } },
+        { ...event, seq: 3, eventType: "item.started", createdAt: at(5), payload: { prpEvent: tool } },
+        { ...event, seq: 90, eventType: "item.completed", createdAt: at(55), payload: { prpEvent: tool } },
+        { ...event, seq: 91, eventType: "item.completed", createdAt: ackAt, sourceEventId: `${runId}:ack`, payload: { prpEvent: {
+          turnId: "turn-1", itemId: `turn-1:steer:${kiwiId}`, payload: { kind: "steering_acknowledgement" } } } },
+      ]);
+    }
     // KIWI's own wake, as the ACK leaves it.
     const [wake] = await db.insert(agentWakeupRequests).values({ companyId, agentId, source: "on_demand", triggerDetail: "manual", reason: "issue_commented",
       status: "cancelled", requestedByActorType: "user", requestedByActorId: userId, requestedAt: at(30), finishedAt: ackAt,
@@ -54,10 +71,11 @@ const support = await getEmbeddedPostgresTestSupport();
       payload: { issueId: issue!.id, commentId: kiwiId, _paperclipWakeContext: { issueId: issue!.id, taskId: issue!.id, source: "issue.comment",
         wakeReason: "issue_commented", commentId: kiwiId, wakeCommentId: kiwiId, wakeCommentIds: [kiwiId] } } }).returning();
     await db.update(heartbeatRuns).set({ resultJson: { queuedSteeringAcknowledgements: { [kiwiId]: { status: "acknowledged", queueId: wake!.id, turnId: "turn-1",
-      acknowledgedAt: ackAt.toISOString(), afterEventSeq: 91 } } } }).where(eq(heartbeatRuns.id, runId));
+      acknowledgedAt: ackAt.toISOString(), afterEventSeq: 91,
+      ...(input.duringTool && !input.noNote ? { combinedOpeningId: alphaId } : {}) } } } }).where(eq(heartbeatRuns.id, runId));
     if (input.reply && input.reply !== "none") {
       const [reply] = await db.insert(issueComments).values({ companyId, issueId: issue!.id, authorType: "agent", authorAgentId: agentId, createdByRunId: runId,
-        body: input.attribution === "progress" ? "Still working" : "an answer", createdAt: input.reply === "after_ack" ? at(90) : at(45) }).returning();
+        body: input.attribution === "progress" ? "Still working" : input.duringTool ? "ALPHA and KIWI" : "an answer", createdAt: input.reply === "after_ack" ? at(90) : at(45) }).returning();
       const shape = input.attribution;
       const answers = shape === "omitted" ? undefined : shape === "empty" ? [] : shape === "malformed" ? kiwiId
         : shape === "opening" ? [alphaId] : shape === "steer_only" ? [kiwiId] : [alphaId, kiwiId];
@@ -69,7 +87,11 @@ const support = await getEmbeddedPostgresTestSupport();
         eventType: "item.completed", sourceEventId, createdAt: at(62),
         payload: { prpEvent: { turnId: shape === "other_turn" ? "turn-2" : "turn-1", itemId: "turn-1:final",
           payload: { kind: "agentMessage", channel: "final", answers } } } });
-      const evidence = { presentationDecision: { chosenSource: "final_agent_message", commentId: reply!.id,
+      if (input.secondFinal) await db.insert(heartbeatRunEvents).values({ companyId, runId, agentId, seq: 89,
+        eventType: "item.completed", sourceEventId: `${runId}:earlier`, createdAt: at(54), payload: { prpEvent: {
+          turnId: "turn-1", itemId: "turn-1:earlier", payload: { kind: "agentMessage", channel: "final", answers: [] } } } });
+      const evidence = { ...(input.receipt ? { continuousReplies: { final: { commentId: reply!.id, questionCommentIds: [kiwiId] } } } : {}),
+        presentationDecision: { chosenSource: "final_agent_message", commentId: reply!.id,
         sourceEventId: shape === "wrong_source" ? `${runId}:other` : sourceEventId },
         ...(shape === "progress" ? { semanticToolReceipts: { r: { operationId: "report_progress", result: { commentId: reply!.id } } } } : {}) };
       await db.update(heartbeatRuns).set({ resultJson: sql`${heartbeatRuns.resultJson} || ${JSON.stringify(evidence)}::jsonb` })
@@ -152,7 +174,28 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(owners(await f.deliveries())).toBe(1);
   }, 60_000);
 
-  it("a final naming only KIWI leaves the opening ALPHA actionable and does not redeliver KIWI", async () => {
+  it("does not replay ALPHA when KIWI arrives during a tool and the one combined final lists the steer", async () => {
+    const f = await ended({ status: "succeeded", reply: "after_ack", attribution: "steer_only", duringTool: true });
+    const state = await f.settle();
+    const owed = await unansweredHandedInputs(db, f.companyId, f.issueId, [f.alphaId, f.kiwiId]);
+    await f.end();
+    await f.end();
+    expect({ state, alpha: owners(await f.deliveries(f.alphaId)), kiwi: owners(await f.deliveries()), owed }).toEqual({
+      state: { status: "in_review", conversationState: "waiting" }, alpha: 0, kiwi: 0, owed: [],
+    });
+  }, 60_000);
+
+  it.each(["two finals", "exact receipt", "batch", "no combined instruction", "later turn", "failed", "cancelled"] as const)(
+    "does not extend KIWI's credit to ALPHA for %s", async shape => {
+    const f = await ended({ status: shape === "failed" || shape === "cancelled" ? shape : "succeeded",
+      reply: "after_ack", attribution: "steer_only", duringTool: true, noNote: shape === "no combined instruction",
+      laterTurn: shape === "later turn", secondFinal: shape === "two finals", receipt: shape === "exact receipt", batch: shape === "batch" });
+    expect(await unansweredHandedInputs(db, f.companyId, f.issueId, [f.alphaId, f.kiwiId])).toEqual([f.alphaId]);
+    await f.end();
+    expect([owners(await f.deliveries(f.alphaId)), owners(await f.deliveries())]).toEqual([1, 0]);
+  }, 60_000);
+
+  it("a final naming only KIWI without an opening entry leaves the opening ALPHA actionable and does not redeliver KIWI", async () => {
     const f = await ended({ status: "succeeded", reply: "after_ack", attribution: "steer_only" });
     const state = await f.settle();
     await f.end();

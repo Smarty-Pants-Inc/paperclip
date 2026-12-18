@@ -3,7 +3,8 @@ import { and, eq } from "drizzle-orm";
 import { z } from "zod";
 import { issueComments, type Db } from "@paperclipai/db";
 import { logger } from "../middleware/logger.js";
-import { accessService, activityService, issueService } from "../services/index.js";
+import { activityService } from "../services/activity.js";
+import { accessService, issueService } from "../services/index.js";
 import { assertBoard, assertCompanyAccess, getAccessibleResource, getActorInfo } from "./authz.js";
 
 import { chatPinnedMessageBeaconSchema, type ChatPinnedMessageBeacon } from "./chat-pinned-message-beacon-schema.js";

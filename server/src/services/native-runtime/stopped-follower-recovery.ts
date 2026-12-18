@@ -44,7 +44,7 @@ function onlyRestoredSessionAttach(journal: DurablePrpCheckpoint): boolean {
  */
 export async function importStoppedFollowerRecovery(db: Db, input: {
   companyId: string; agentId: string; issueId: string; normalizedSessionId: string; currentRunId: string;
-  configDigestOf: (admittedInput: unknown) => string | null;
+  configDigestOf: (admittedInput: unknown, recordedToolContractFingerprint?: unknown) => string | null;
 }): Promise<boolean> {
   try {
     const [current] = await db.select({ createdAt: heartbeatRuns.createdAt }).from(heartbeatRuns).where(and(
@@ -81,7 +81,7 @@ export async function importStoppedFollowerRecovery(db: Db, input: {
         || identity.issueId !== input.issueId || identity.sessionId !== input.normalizedSessionId
         || typeof snapshot.providerSessionId !== "string"
         || snapshot.providerSessionId !== object(priorProfile.sessionCheckpoint).providerSessionId) return false;
-      if (input.configDigestOf(profile.nativeExecutionInput) !== priorRecord.configDigest) return false;
+      if (input.configDigestOf(profile.nativeExecutionInput, profile.nativeToolContractFingerprint) !== priorRecord.configDigest) return false;
       const record = createNativeControllerRecovery(snapshot as unknown as PersistedNativeSession, {
         configDigest: priorRecord.configDigest, processConfigDigest: priorRecord.processConfigDigest ?? null,
       }, { runId: run.id, runnerInstanceId: journal.recoveryEvidence.runnerInstanceId, normalizedSessionId: input.normalizedSessionId });

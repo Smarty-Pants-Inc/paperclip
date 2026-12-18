@@ -4,6 +4,12 @@ import { isCloudSupportSession } from "../services/cloud-support-session.js";
 import { runsThatUsedGoogleWorkspace } from "../services/tool-access/connections/google-content-retention.js";
 import { localAgentProcessBoundary } from "../middleware/local-agent-process-boundary.js";
 import { localOperatorCredential } from "../middleware/local-operator-credential.js";
+import { agentApiKeyAuthenticationQuery } from "../middleware/auth.js";
+import {
+  reloadStartupOriginConfigFile,
+  trustedWebSocketUpgradeOrigin,
+  type TrustProxyPolicy,
+} from "../middleware/board-mutation-guard.js";
 import { LOCAL_OPERATOR_SOCKET_PARAM } from "@paperclipai/shared/local-operator-credential";
 import { skillAccessService } from "../services/skill-access.js";
 import { createHash } from "node:crypto";
@@ -14,6 +20,7 @@ import { and, eq, isNull, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
   agentApiKeys,
+  agents,
   companyMemberships,
   heartbeatRuns,
   instanceUserRoles,
@@ -87,10 +94,40 @@ const liveEventsActiveApiKeyStatement = preparedStatement((db: Db) =>
   db
     .select({ id: agentApiKeys.id })
     .from(agentApiKeys)
-    .where(and(eq(agentApiKeys.id, sql.placeholder("apiKeyId")), isNull(agentApiKeys.revokedAt)))
+    .innerJoin(
+      agents,
+      and(eq(agents.id, agentApiKeys.agentId), eq(agents.companyId, agentApiKeys.companyId)),
+    )
+    .where(
+      and(
+        eq(agentApiKeys.id, sql.placeholder("apiKeyId")),
+        isNull(agentApiKeys.revokedAt),
+        sql`(${agentApiKeys.expiresAt} is null or ${agentApiKeys.expiresAt} > now())`,
+        sql`coalesce(btrim(${agentApiKeys.responsibleUserId}), '') <> ''`,
+        sql`${agents.status} not in ('terminated', 'pending_approval')`,
+        sql`not (coalesce(${agents.lifecycleHolds}, '[]'::jsonb) @> '["setup"]'::jsonb)`,
+      ),
+    )
     .limit(1)
     .prepare("live_events_ws_active_api_key"),
 );
+
+function isAgentRecordAuthenticable(
+  agentRecord:
+    | {
+        companyId: string;
+        status: string;
+        lifecycleHolds?: string[] | null;
+      }
+    | null
+    | undefined,
+  companyId: string,
+): boolean {
+  if (!agentRecord || agentRecord.companyId !== companyId) return false;
+  if (agentRecord.status === "terminated" || agentRecord.status === "pending_approval") return false;
+  if (Array.isArray(agentRecord.lifecycleHolds) && agentRecord.lifecycleHolds.includes("setup")) return false;
+  return true;
+}
 
 const liveEventsActiveMembershipStatement = preparedStatement((db: Db) =>
   db
@@ -236,6 +273,8 @@ export async function authorizeUpgrade(
   companyId: string,
   opts: {
     deploymentMode: DeploymentMode;
+    allowedHostnames?: readonly string[];
+    trustProxy?: TrustProxyPolicy;
     resolveSessionFromHeaders?: (headers: Headers) => Promise<BetterAuthSessionResult | null>;
     resolveCloudActor?: (req: IncomingMessage) => Promise<CloudUpgradeActor | null>;
   },
@@ -282,9 +321,24 @@ export async function authorizeUpgrade(
       return null;
     }
 
+    const originCheckOpts = {
+      allowedHostnames: opts.allowedHostnames,
+      trustProxy: opts.trustProxy,
+    };
+    if (
+      req.headers.origin !== undefined
+      && !trustedWebSocketUpgradeOrigin(req, originCheckOpts)
+    ) {
+      return null;
+    }
+
     const session = await opts.resolveSessionFromHeaders(headersFromIncomingMessage(req));
     const userId = session?.user?.id;
     if (!userId) return null;
+
+    if (!trustedWebSocketUpgradeOrigin(req, originCheckOpts)) {
+      return null;
+    }
 
     const [roleRow, memberships] = await Promise.all([
       db
@@ -316,13 +370,18 @@ export async function authorizeUpgrade(
   }
 
   const tokenHash = hashToken(token);
-  const key = await db
-    .select()
-    .from(agentApiKeys)
-    .where(and(eq(agentApiKeys.keyHash, tokenHash), isNull(agentApiKeys.revokedAt)))
+  const key = await agentApiKeyAuthenticationQuery(db, tokenHash)
     .then((rows) => rows[0] ?? null);
 
-  if (!key || key.companyId !== companyId || key.scopeConfig) {
+  const responsibleUserId = typeof key?.responsibleUserId === "string" ? key.responsibleUserId.trim() : "";
+  if (
+    !key
+    || key.companyId !== companyId
+    || key.scopeConfig
+    || !responsibleUserId
+    || (key.expiresAt && key.expiresAt.getTime() <= Date.now())
+    || !isAgentRecordAuthenticable(key.agentRecord, companyId)
+  ) {
     return null;
   }
 
@@ -336,7 +395,7 @@ export async function authorizeUpgrade(
     actorType: "agent",
     actorId: key.agentId,
     apiKeyId: key.id,
-    actor: { type: "agent", agentId: key.agentId, companyId, source: "agent_key", onBehalfOfUserId: key.responsibleUserId },
+    actor: { type: "agent", agentId: key.agentId, companyId, source: "agent_key", onBehalfOfUserId: responsibleUserId },
   };
 }
 
@@ -345,6 +404,8 @@ export function setupLiveEventsWebSocketServer(
   db: Db,
   opts: {
     deploymentMode: DeploymentMode;
+    allowedHostnames?: readonly string[];
+    trustProxy?: TrustProxyPolicy;
     subscribeInvalidation?: (companyId: string, resync: () => void) => () => void;
     subscribeLiveEvents?: (companyId: string, listener: (event: LiveEvent) => void, resync: () => void) => () => void;
     resolveSessionFromHeaders?: (headers: Headers) => Promise<BetterAuthSessionResult | null>;
@@ -357,6 +418,7 @@ export function setupLiveEventsWebSocketServer(
   },
 ) {
   const wss = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024 });
+  reloadStartupOriginConfigFile();
   const redactRunEvent = createLiveRunEventRedactor(db);
   const readActivityIdentity = createActivityToastIdentity(db);
   // Reads for one event, shared by the sockets delivering it and dropped after
@@ -367,18 +429,40 @@ export function setupLiveEventsWebSocketServer(
   // later makes its own read. A joined read is not kept for that socket's later events.
   // A failed read is not handed on either: each joining socket then makes its own read.
   const eventReads = new Map<number | string, LiveDeliveryReads>();
+  // The reads every socket delivering this event shares, or null for an event without a publisher mark.
+  function eventSharedReads(event: LiveEvent): LiveDeliveryReads | null {
+    // With cross-process live events another publisher's event can carry the same id: key by publisher and id.
+    const eventKey = opts.subscribeLiveEvents ? crossProcessLiveEventKey(event) : event.id;
+    if (eventKey === null) return null;
+    const opened = eventReads.get(eventKey);
+    if (opened) return opened;
+    const shared = new Map() as LiveDeliveryReads;
+    eventReads.set(eventKey, shared);
+    setTimeout(() => eventReads.delete(eventKey), 250).unref();
+    return shared;
+  }
+  // A socket's own reads for its queued events, joined with the reads every socket delivering this event shares.
+  // For reads that do not depend on the viewer: a read either set holds is used, and a new read enters both.
+  function socketAndEventReads(reads: LiveDeliveryReads, event: LiveEvent): LiveDeliveryReads {
+    const shared = eventSharedReads(event);
+    if (!shared) return reads;
+    const joined = {
+      get: (key: string) => reads.get(key) ?? shared.get(key),
+      set: (key: string, value: Promise<unknown>) => { reads.set(key, value); shared.set(key, value); return joined; },
+      delete: (key: string) => {
+        const value = joined.get(key);
+        if (reads.get(key) === value) reads.delete(key);
+        if (shared.get(key) === value) shared.delete(key);
+        return value !== undefined;
+      },
+    };
+    return joined as unknown as LiveDeliveryReads;
+  }
   function sharedEventRead<T>(reads: LiveDeliveryReads, event: LiveEvent, viewer: string | null, key: string, read: () => Promise<T>) {
     const own = reads.get(key) as Promise<T> | undefined;
     if (own) return own;
-    // With cross-process live events another publisher's event can carry the same id: key by publisher and id.
-    const eventKey = opts.subscribeLiveEvents ? crossProcessLiveEventKey(event) : event.id;
-    if (eventKey === null) return sharedDeliveryRead(reads, key, read);
-    const opened = eventReads.get(eventKey);
-    const shared = opened ?? new Map() as LiveDeliveryReads;
-    if (!opened) {
-      eventReads.set(eventKey, shared);
-      setTimeout(() => eventReads.delete(eventKey), 250).unref();
-    }
+    const shared = eventSharedReads(event);
+    if (!shared) return sharedDeliveryRead(reads, key, read);
     const sharedKey = viewer ? `${viewer}:${key}` : key;
     let started = false as boolean;
     const pending = sharedDeliveryRead(shared, sharedKey, () => {
@@ -412,12 +496,12 @@ export function setupLiveEventsWebSocketServer(
 
     const access = authorizationService(db);
     const viewer = JSON.stringify([context.actor, context.apiKeyId, context.companyId]);
-    // Only a signed-in page outside privacy shadow mode shares reads with the
-    // person's other pages. Agent-key, delegated, cloud-header and shadow-mode
-    // sockets keep their own reads.
-    const sharesEventReads = context.actor.source === "session";
+    // Signed-in pages share event reads. Cloud pages and agent keys share only run events;
+    // other notifications keep their per-socket principal check.
+    const sharesEventReads = (event: LiveEvent) => (context.actor.source === "session" ||
+      (context.actor.source !== "local_implicit" && event.type.startsWith("heartbeat.run."))) && issuePrivacyMode() !== "shadow";
     const eventRead = <T,>(reads: LiveDeliveryReads, event: LiveEvent, sharedAs: string | null, key: string, read: () => Promise<T>) =>
-      sharesEventReads && issuePrivacyMode() !== "shadow"
+      sharesEventReads(event)
         ? sharedEventRead(reads, event, sharedAs, key, read)
         : sharedDeliveryRead(reads, key, read);
     const canReadCompany = async (companyId: string) => (await access.decide({
@@ -447,6 +531,7 @@ export function setupLiveEventsWebSocketServer(
         if (!viewerId || details.userId !== viewerId) return null;
         return { ...event, payload: {
           action: event.payload.action, entityType: event.payload.entityType, entityId: event.payload.entityId,
+          ...(typeof details.clientMutationId === "string" ? { clientMutationId: details.clientMutationId } : {}),
         } };
       }
       if (context!.actor.source === "local_implicit" && !issueIdOnlyNotice) {
@@ -495,11 +580,38 @@ export function setupLiveEventsWebSocketServer(
       const principalActive = folded || await eventRead(reads, event, viewer, "principal", async () => {
         if (useSessionReads || context!.actor.source === "local_implicit") return canReadCompany(event.companyId);
         if (context!.apiKeyId) {
-          const active = usePrepared
-            ? await liveEventsActiveApiKeyStatement(db).execute({ apiKeyId: context!.apiKeyId })
-            : await db.select({ id: agentApiKeys.id }).from(agentApiKeys)
-              .where(and(eq(agentApiKeys.id, context!.apiKeyId), isNull(agentApiKeys.revokedAt))).limit(1);
-          return active.length > 0;
+          if (usePrepared) {
+            const active = await liveEventsActiveApiKeyStatement(db).execute({ apiKeyId: context!.apiKeyId });
+            return active.length > 0;
+          }
+          const [activeKey] = await db
+            .select({
+              id: agentApiKeys.id,
+              agentId: agentApiKeys.agentId,
+              companyId: agentApiKeys.companyId,
+              responsibleUserId: agentApiKeys.responsibleUserId,
+              expiresAt: agentApiKeys.expiresAt,
+            })
+            .from(agentApiKeys)
+            .where(and(eq(agentApiKeys.id, context!.apiKeyId), isNull(agentApiKeys.revokedAt)))
+            .limit(1);
+          if (
+            !activeKey
+            || !activeKey.responsibleUserId?.trim()
+            || (activeKey.expiresAt && activeKey.expiresAt.getTime() <= Date.now())
+          ) {
+            return false;
+          }
+          const [activeAgent] = await db
+            .select({
+              companyId: agents.companyId,
+              status: agents.status,
+              lifecycleHolds: agents.lifecycleHolds,
+            })
+            .from(agents)
+            .where(eq(agents.id, activeKey.agentId))
+            .limit(1);
+          return isAgentRecordAuthenticable(activeAgent, activeKey.companyId);
         }
         const membership = await readCachedActiveMembership(
           db,
@@ -525,7 +637,7 @@ export function setupLiveEventsWebSocketServer(
         verifiedCompanyScopeRead = true;
         if (isCloudSupportSession(context!.actor)) {
           if (!runId) return null;
-          const usedGoogle = await sharedDeliveryRead(reads, `support-google:${runId}`, async () =>
+          const usedGoogle = await eventRead(reads, event, viewer, `support-google:${runId}`, async () =>
             (await runsThatUsedGoogleWorkspace(db, event.companyId, [runId])).has(runId));
           if (usedGoogle) return null;
         }
@@ -549,7 +661,7 @@ export function setupLiveEventsWebSocketServer(
       if (runId && !folded) {
         const needsParentId = event.type === "heartbeat.run.status" || event.type === "heartbeat.run.queued";
         if (needsParentId) {
-          const run = await sharedDeliveryRead(reads, `run:${runId}:parent`, () => readRunBinding(runId));
+          const run = await eventRead(reads, event, viewer, `run:${runId}:parent`, () => readRunBinding(runId));
           if (!run) return null;
           readBindings.push(run);
           if (run.issueId) navigationTask = { id: run.issueId, parentId: run.parentId };
@@ -561,7 +673,7 @@ export function setupLiveEventsWebSocketServer(
             runCache.delete(runCacheKey);
             runCache.set(runCacheKey, run);
           } else {
-            run = await sharedDeliveryRead(reads, `run:${runId}`, async () => (usePrepared
+            run = await eventRead(reads, event, viewer, `run:${runId}`, async () => (usePrepared
               ? await liveEventsRunBindingStatement(db).execute({ runId, companyId: event.companyId })
               : await db.select({
                 companyId: heartbeatRuns.companyId,
@@ -659,7 +771,8 @@ export function setupLiveEventsWebSocketServer(
       if (!visible || visible.type !== "heartbeat.run.event") return visible;
       const payload = visible.payload.payload;
       if (!payload || typeof payload !== "object" || Array.isArray(payload) || !("prpEvent" in payload)) return visible;
-      return redactRunEvent(visible, reads);
+      // The run's redactions do not depend on the viewer: every socket delivering this event shares them.
+      return redactRunEvent(visible, socketAndEventReads(reads, event));
     },
       decorate: async visible => {
         let toastEligible = false;
@@ -740,6 +853,8 @@ export function setupLiveEventsWebSocketServer(
     // socket close must not make its accepted database writes disappear.
     void trackIdleWork(authorizeUpgrade(db, req, companyId, {
       deploymentMode: opts.deploymentMode,
+      allowedHostnames: opts.allowedHostnames,
+      trustProxy: opts.trustProxy,
       resolveSessionFromHeaders: opts.resolveSessionFromHeaders,
       resolveCloudActor: opts.resolveCloudActor,
     })

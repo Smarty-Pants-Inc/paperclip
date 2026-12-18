@@ -1,6 +1,7 @@
 import { NATIVE_REMOTE_RECOVERY_LEASE_MISMATCH, remoteRecoveryLeaseMismatch, remoteRecoveryAllocationTerminated } from "../native-runtime/remote-recovery-lease-mismatch.js";
 import { recordRetiredRunnerSandboxTerminated } from "../native-runtime/native-runner-retirement.js";
 import { currentControllerBootId } from "../controller-process-identity.js";
+import { collectRepositoryNotices } from "../task-repository-preparation.js";
 import { readInheritedRunnerRetainedSandbox } from "../native-runtime/native-inherited-runner-retry.js";
 import { resolveProviderApiPlacement } from "../native-runtime/provider-api-placement.js";
 import { assertEphemeralWorkspaceExecution, isRetiredExecutionWorkspaceStatus, readRemoteWorkspaceAuthority, RemoteWorkspaceWriterActiveError, reserveRemoteWorkspace, shouldUseRemoteWorkspaces, supportsRemoteWorkspaceExecution } from "../remote-workspaces.js";
@@ -233,6 +234,13 @@ async function finishPredecessorStopDeferral<T>(db: Db, prepared: T): Promise<Ex
 }
 
 export async function prepareHeartbeatWorkspace(db: Db, input: HeartbeatWorkspacePreparationInput) {
+  const notices: string[] = [];
+  const prepared = await collectRepositoryNotices(notices, () => prepareHeartbeatWorkspaceWithLocks(db, input));
+  prepared.resolvedWorkspace.warnings.push(...notices);
+  return prepared;
+}
+
+async function prepareHeartbeatWorkspaceWithLocks(db: Db, input: HeartbeatWorkspacePreparationInput) {
   const sourceIssueId = input.reuse.reusableExistingExecutionWorkspace?.sourceIssueId
     ?? input.reuse.existingExecutionWorkspace?.sourceIssueId ?? input.task.issueId;
   // Outside a source scope preparation never defers (no plan without a held scope).
@@ -2004,20 +2012,24 @@ async function prepareHeartbeatWorkspaceLocked(
       }
       // A same-run resume whose inherited runner identity was retired keeps the
       // run's own retained sandbox, so its workspace and allocation carry over.
-      // A same-run bootstrap restart likewise returns to the sandbox that holds
-      // this run's own unsaved remote workspace copy. A new sandbox could not
-      // take over that copy until a separate recovery saved it.
-      const ownUnsavedAllocation = runOptions.nativeRestartRecovery?.kind === "bootstrap_incomplete"
-        && runOptions.nativeRestartRecovery.runId === run.id && remoteAuthority && !pluginRecovery
+      // Any other same-run retry (a bootstrap restart after a server restart, or
+      // a resume claim after the sandbox transport dropped during bootstrap)
+      // likewise returns to the sandbox that holds this run's own unsaved remote
+      // workspace copy. A new sandbox could not take over that copy until a
+      // separate recovery saved it.
+      const sameRunResume = Boolean(runOptions.nativeLeaseOwner) && !runOptions.nativeRestartRecovery;
+      const sameRunRetry = sameRunResume || (runOptions.nativeRestartRecovery?.kind === "bootstrap_incomplete"
+        && runOptions.nativeRestartRecovery.runId === run.id);
+      const ownUnsavedAllocation = sameRunRetry && remoteAuthority && !pluginRecovery
         && selectedEnvironmentForConfig?.driver === "sandbox"
         ? readRemoteWorkspaceAuthority(persistedExecutionWorkspace?.metadata) : null;
-      const retainedSandbox = runOptions.nativeLeaseOwner && !runOptions.nativeRestartRecovery
-        ? readInheritedRunnerRetainedSandbox(parseObject(run.runnerProfileJson))
-        : ownUnsavedAllocation?.dirty && ownUnsavedAllocation.writerRunId === run.id && ownUnsavedAllocation.location
-          && ownUnsavedAllocation.location.environmentId === selectedEnvironmentForConfig?.id
-          ? { leaseId: ownUnsavedAllocation.location.leaseId, providerLeaseId: ownUnsavedAllocation.location.providerLeaseId,
-            remoteCwd: ownUnsavedAllocation.location.remoteCwd }
-          : null;
+      const ownUnsavedSandbox = ownUnsavedAllocation?.dirty && ownUnsavedAllocation.writerRunId === run.id
+        && ownUnsavedAllocation.location && ownUnsavedAllocation.location.environmentId === selectedEnvironmentForConfig?.id
+        ? { leaseId: ownUnsavedAllocation.location.leaseId, providerLeaseId: ownUnsavedAllocation.location.providerLeaseId,
+          remoteCwd: ownUnsavedAllocation.location.remoteCwd }
+        : null;
+      const retainedSandbox = (sameRunResume ? readInheritedRunnerRetainedSandbox(parseObject(run.runnerProfileJson)) : null)
+        ?? ownUnsavedSandbox;
       const acquireRetainedOrNew = async (input: Parameters<typeof envOrchestrator.acquireForRun>[0]) => {
         if (!retainedSandbox) return envOrchestrator.acquireForRun(input);
         try {

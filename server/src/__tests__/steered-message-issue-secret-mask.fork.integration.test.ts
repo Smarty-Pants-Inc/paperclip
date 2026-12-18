@@ -77,7 +77,7 @@ const support = await getEmbeddedPostgresTestSupport();
   beforeEach(() => { sent.length = 0; });
 
   /** A chat run that already replied, a value registered for its issue, and a follow-up carrying it, saved mid-turn. */
-  async function chat(input: { file?: boolean } = {}) {
+  async function chat(input: { file?: boolean; beforeReply?: boolean } = {}) {
     const companyId = randomUUID(), agentId = randomUUID(), userId = "local-board", runId = randomUUID();
     const runCreatedAt = new Date(Date.now() - 300_000);
     const at = (ms: number) => new Date(runCreatedAt.getTime() + ms);
@@ -97,8 +97,7 @@ const support = await getEmbeddedPostgresTestSupport();
       controllerBootId: currentControllerBootId(), controllerGeneration: 0, leaseExpiresAt: new Date(Date.now() + 600_000) });
     await db.insert(heartbeatRunEvents).values({ companyId, runId, agentId, seq: 1, eventType: "turn.started",
       payload: { prpEvent: { turnId: "turn-1" } } });
-    // The run already replied, so the follow-up is steered with or without a first-reply hold.
-    await db.insert(issueComments).values({ companyId, issueId: issue!.id, authorType: "agent", authorAgentId: agentId,
+    if (!input.beforeReply) await db.insert(issueComments).values({ companyId, issueId: issue!.id, authorType: "agent", authorAgentId: agentId,
       createdByRunId: runId, body: "Looking at it.", createdAt: at(10_000) });
     await createRunSecretRedactionRegistry(db).register(companyId, runId, SECRET);
     await db.insert(issueComments).values({ id: followUpId, companyId, issueId: issue!.id, authorType: "user",
@@ -119,6 +118,17 @@ const support = await getEmbeddedPostgresTestSupport();
   }
   const attempt = (scope: { companyId: string; issueId: string; agentId: string }) =>
     steerCommittedQueuedComment(db, scope).then(() => "ok", (error: { code?: string }) => error.code ?? String(error));
+
+  it("sends the combined instruction before the first reply, but a refusal credits neither message", async () => {
+    const f = await chat({ beforeReply: true });
+    expect(await attempt(f.scope)).toBe("steering_temporarily_unavailable");
+    expect(sent).toHaveLength(1);
+    expect(sent[0]).toContain("Answer it too, in the same reply");
+    expect(sent[0]).not.toContain(SECRET);
+    const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId));
+    expect(run!.resultJson?.queuedSteeringAcknowledgements).toBeUndefined();
+    expect(await f.wakeStatus()).toBe("deferred_issue_execution");
+  });
 
   it("automatic steer: masks the registered value in the steered copy; the stored message is unchanged", async () => {
     const f = await chat();

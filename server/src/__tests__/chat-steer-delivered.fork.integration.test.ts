@@ -13,6 +13,7 @@ const { steerCommittedQueuedComment } = await import("../modules/wake-queue/inde
 const { readBoardQueuedComments } = await import("../modules/wake-queue/adapters/queued-comment-board-postgres.js");
 const { currentControllerBootId } = await import("../services/controller-process-identity.js");
 const { releaseUncoveredSteeredWakes } = await import("../services/steered-wake-release.js");
+const { steeredInputDeliveryRecords } = await import("../services/queued-comment-delivery.js");
 const { queuedCommentIdsFromWakePayload } = await import("../lib/queued-comment-context.js");
 const { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } = await import("./helpers/embedded-postgres.js");
 
@@ -101,6 +102,38 @@ const support = await getEmbeddedPostgresTestSupport();
     const [run] = await db.select({ resultJson: heartbeatRuns.resultJson }).from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
     return (run!.resultJson as { queuedSteeringAcknowledgements?: Record<string, { status?: string }> } | null)?.queuedSteeringAcknowledgements?.[id]?.status;
   };
+
+  it.each(["single", "merged", "active", "wrong turn", "missing"])("settles only a pending automatic send's own late ACK (%s)", async scenario => {
+    const f = await seedMessages({ separateWakes: scenario !== "merged", reserveFirst: false });
+    const [wake] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, f.scope.companyId))
+      .orderBy(agentWakeupRequests.requestedAt);
+    const attempt = { attemptId: randomUUID(), queueId: wake!.id, commentId: f.first, ownerBootId: currentControllerBootId(),
+      ownerGeneration: 0, turnId: scenario === "wrong turn" ? "turn-0" : "turn-1", state: "pending", recordedAt: new Date().toISOString() };
+    await db.update(heartbeatRuns).set({ resultJson: { automaticSteeringSends: [attempt] } }).where(eq(heartbeatRuns.id, f.runId));
+    if (scenario !== "missing") await providerTook(f, f.first, 2);
+    // Once the turn ends there is no fresh-send capability. The ACK is still the receiver's proof.
+    if (scenario !== "active") await db.insert(heartbeatRunEvents).values({ companyId: f.scope.companyId, runId: f.runId, agentId: f.scope.agentId,
+      seq: 4, eventType: "turn.completed", payload: { prpEvent: { turnId: "turn-1" } } });
+    await drain(f.scope);
+    await drain(f.scope);
+    const [saved] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId));
+    const [left] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, wake!.id));
+    const matches = scenario === "single" || scenario === "merged" || scenario === "active";
+    expect(await acknowledged(f.runId, f.first)).toBe(matches ? "acknowledged" : undefined);
+    expect(saved!.resultJson?.automaticSteeringSends).toEqual([{ ...attempt, state: matches ? "acknowledged" : "pending" }]);
+    expect(left!.status).toBe(matches && scenario !== "merged" ? "cancelled" : "deferred_issue_execution");
+    if (scenario === "merged") expect(queuedCommentIdsFromWakePayload(left!.payload)).toEqual([f.second]);
+    expect(await acknowledged(f.runId, f.second)).toBeUndefined();
+    if (!matches) return;
+    // A successful run can still leave this input unanswered. The entry by itself must not retire the released wake.
+    await db.insert(heartbeatRunEvents).values({ companyId: f.scope.companyId, runId: f.runId, agentId: f.scope.agentId,
+      seq: 3, sourceEventId: `${f.runId}:input`, eventType: "item.started", payload: { prpEvent: {
+        turnId: "turn-1", itemId: `turn-1:input:${f.first}`, payload: { kind: "userMessage" } } } });
+    await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, f.runId));
+    expect(await releaseUncoveredSteeredWakes(db, { companyId: f.scope.companyId, runId: f.runId })).toEqual([f.first]);
+    expect(await steeredInputDeliveryRecords(db, { ...f.scope, commentIds: [f.first] })).toEqual([]);
+    expect((await wakeRow(wake!.id)).status).toBe("deferred_issue_execution");
+  }, 60_000);
 
   it.each([["one merged wake", false], ["two wakes", true]])("a message behind one the turn cannot take is still sent into it (%s)", async (_shape, separateWakes) => {
     const f = await seedMessages({ separateWakes });

@@ -685,12 +685,14 @@ function createDbClient(url: string, resolved: DatabaseClientOptions, owner?: ob
     : undefined;
   if (preparedState) installPreparedQueries(sql, preparedState);
   const key = hostPortKeyOrNull(url);
-  if (key) registerClient(key, sql);
   // A disconnect can lose the response after a statement has committed.
   // postgres.js calls that error "write CONNECTION_CLOSED" too, so the
   // message cannot establish that replay is safe. Leave retries to callers
   // that know the complete operation is idempotent.
-  const db = installDatabaseWorkSignals(drizzleWithLazyTransactionQueries(sql, schema), owner);
+  const control = () => postgres(url, postgresJsOptions({ ...resolved, maxConnections: 1,
+    connectTimeoutSeconds: 2, statementTimeoutMs: 2_000 }));
+  const db = installDatabaseWorkSignals(drizzleWithLazyTransactionQueries(sql, schema, control), owner);
+  if (key) registerClient(key, db.$client);
   installDatabaseResponseCapture(db, schema);
   markOpenTransactions(db);
   if (preparedState) preparedQueryStates.set(db, preparedState);
@@ -1043,10 +1045,11 @@ const MIGRATIONS_WITH_TOP_LEVEL_STATEMENTS = new Set([
   "0552_opposite_sabretooth.sql",
   "0554_conscious_zaran.sql",
   "0555_jazzy_carnage.sql",
-  "0559_useful_justice.sql",
-  "0560_repair_fork_run_indexes.sql",
-  "0569_github_review_return_indexes.sql",
-  "0572_run_compaction_index.sql",
+  "0557_tearful_star_brand.sql",
+  "0560_useful_justice.sql",
+  "0561_repair_fork_run_indexes.sql",
+  "0570_github_review_return_indexes.sql",
+  "0573_run_compaction_index.sql",
 ]);
 
 async function applyPendingMigrationsManually(

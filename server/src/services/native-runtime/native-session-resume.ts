@@ -4,6 +4,7 @@ import { logger } from "../../middleware/logger.js";
 import { connectionInstructionsWithUnavailableNotice, type ConnectionInstructionOmission } from "../connection-instructions.js";
 import { readNativeStartupCleanup } from "./native-startup-cleanup-marker.js";
 import { OWN_PROCESS_START_EVENT_TYPES } from "../native-process-start-events.js";
+import { NATIVE_SESSION_PROVIDER_EVENT_TYPES } from "./native-session-provider-events.js";
 import { and, desc, eq, exists, inArray, isNotNull, ne, not, notInArray, or, sql } from "drizzle-orm";
 import {
   heartbeatRunEvents, heartbeatRuns, nativeRunFinalizations, nativeRunnerCheckpoints, nativeRunResults, type Db,
@@ -22,6 +23,8 @@ import { hasNativeExecutionStartEvidence } from "./native-execution-start-eviden
 import { runPaperclipScriptEnabled } from "./run-paperclip-script-switch.js";
 import { nativeRunNeverOpened } from "./native-never-opened-run.js";
 import { FRESH_CONTINUATION_SUPERSEDED_KEY } from "../../agent-run-cancellation.js";
+import { failedOnlyOnControllerLease } from "../continuation-cause.js";
+import { readProviderAttemptOutcome } from "./provider-attempt-outcome.js";
 import { RUNNER_REVISION_MISMATCH_CODE } from "../runner-revision-mismatch.js";
 import { NATIVE_PRE_DISPATCH_FAILURE_CODE } from "../heartbeat/run-failure-cause.js";
 import { WORKSPACE_PROVIDER_FAILED_CODE, WORKSPACE_STORAGE_RETRY_CODES } from "../workspace-provider-failure.js";
@@ -75,12 +78,18 @@ export function nativeRuntimeContractForProvider(
 export function nativeToolContractFingerprintForTarget(
   executionTargetKind: NativeToolExecutionTargetKind,
   providerKind?: NativeExecutionInput["provider"]["kind"],
+  options?: { codeModeEnabled?: boolean },
 ): string {
+  // Ours: the deployment switch is the outer gate. While it is off (the default)
+  // the served contract is exactly the earlier v20 one, whatever the instance's
+  // Code Mode setting says, so a kept provider session resumes across builds.
+  // While it is on, upstream's Code Mode setting decides (v22).
   const scriptTool = runPaperclipScriptEnabled();
+  const codeModeEnabled = scriptTool && options?.codeModeEnabled === true;
   return `sha256:${createHash("sha256")
     .update(
       JSON.stringify({
-        schema: scriptTool ? "paperclip.native-tool-contract.v21" : "paperclip.native-tool-contract.v20",
+        schema: scriptTool ? "paperclip.native-tool-contract.v22" : "paperclip.native-tool-contract.v20",
         executionTargetKind,
         advertisementPolicy: {
           // Direct provider threads retain declarations from thread/start.
@@ -97,7 +106,7 @@ export function nativeToolContractFingerprintForTarget(
           structuredHumanInput:
             "always_advertised_run_issue_agent_binding_gated_current_task_description.v2",
           semanticCompletion: "finish_accessible_deliverable_evidence.v4",
-          ...(scriptTool ? { runPaperclipScript: "always_advertised_standard_planning_ask.v1" } : {}),
+          ...(scriptTool ? { runPaperclipScript: "experimental_enable_code_mode_gated.v1", codeModeEnabled } : {}),
           ...(providerKind === "opencode"
             ? { opencodeAssignedMcpTools: "server_gateway_prp_on_demand_exact_names.v2" }
             : {}),
@@ -131,7 +140,7 @@ export function nativeToolContractFingerprintForTarget(
             version: 1,
           },
           { name: "request_human_input", version: 1 },
-          ...(scriptTool ? [{ name: "run_paperclip_script", version: 1 }] : []),
+          ...(codeModeEnabled ? [{ name: "run_paperclip_script", version: 1 }] : []),
         ],
       }),
     )
@@ -141,6 +150,103 @@ export function nativeToolContractFingerprintForTarget(
 /** Default local-target fingerprint retained for callers and test fixtures. */
 export const NATIVE_TOOL_CONTRACT_FINGERPRINT =
   nativeToolContractFingerprintForTarget("local");
+
+/**
+ * Previous-release Codex tool contract fingerprint (`v21`) retained for
+ * cleanup, stopped-session replacement verification, and mid-run recovery
+ * when an already-started run locked `v21` in `runnerProfileJson` prior to deploy
+ * while new turns rotate onto `v22`.
+ */
+export function legacyV21CodexToolContractFingerprintForTarget(
+  executionTargetKind: NativeToolExecutionTargetKind,
+): string {
+  return `sha256:${createHash("sha256")
+    .update(
+      JSON.stringify({
+        schema: "paperclip.native-tool-contract.v21",
+        executionTargetKind,
+        advertisementPolicy: {
+          readCurrentWakeComments: "always_advertised_binding_gated.v2",
+          historicalChatAttachments:
+            "always_advertised_conversation_binding_gated.v1",
+          registerDeliverable: "verified_local_or_remote_workspace.v2",
+          generateImage: "codex_openai_api_key_connection_server_key.v1",
+          readChatAttachment: "always_advertised_run_scope_local_staging.v2",
+          structuredHumanInput:
+            "always_advertised_run_issue_agent_binding_gated_current_task_description.v2",
+          semanticCompletion: "finish_accessible_deliverable_evidence.v4",
+          runPaperclipScript: "always_advertised_standard_planning_ask.v1",
+          connectorTools: "assigned_resources_and_pinned_skill_bundle.v1",
+          chatTaskTools: "durable_task_binding_and_accepted_origin.v1",
+          githubResponses: "bound_working_comment_progress_and_final.v1",
+          githubInstructionSkills: "trusted_configuration_native_selection.v1",
+          assignedMcpTools: "codex_server_gateway_prp_relay.v1",
+        },
+        tools: [
+          { name: "register_deliverable", version: 2 },
+          { name: "generate_image", semanticContract: "paperclip.server-openai-image-generation.v1", version: 1 },
+          {
+            name: "read_current_wake_comments",
+            semanticContract: "paperclip.server-current-wake-comments.v1",
+            version: 1,
+          },
+          {
+            name: "list_chat_attachments",
+            semanticContract: "paperclip.server-chat-attachment-reuse.v1",
+            version: 1,
+          },
+          {
+            name: "reuse_chat_attachment",
+            semanticContract: "paperclip.server-chat-attachment-reuse.v1",
+            version: 1,
+          },
+          {
+            name: "read_chat_attachment",
+            semanticContract: "paperclip.server-chat-attachment-read.v1",
+            version: 1,
+          },
+          { name: "request_human_input", version: 1 },
+          { name: "run_paperclip_script", version: 1 },
+        ],
+      }),
+    )
+    .digest("hex")}`;
+}
+
+export const LEGACY_V21_LOCAL_CODEX_TOOL_CONTRACT_FINGERPRINT =
+  legacyV21CodexToolContractFingerprintForTarget("local");
+
+export const LEGACY_V21_REMOTE_CODEX_TOOL_CONTRACT_FINGERPRINT =
+  legacyV21CodexToolContractFingerprintForTarget("remote");
+
+/**
+ * Returns `lockedFingerprint` when it is one of the server's valid native
+ * tool-contract fingerprints for `(executionTargetKind, providerKind)` — either
+ * `v22` (`codeModeEnabled: false | true`) or, for Codex, the previous-release
+ * `v21` contract. Rejects unrecognized, foreign-target, or foreign-provider
+ * fingerprints by returning `undefined`.
+ */
+export function resolveValidLockedToolContractFingerprint(input: {
+  executionTargetKind: NativeToolExecutionTargetKind;
+  providerKind: NativeExecutionInput["provider"]["kind"];
+  lockedFingerprint: unknown;
+}): string | undefined {
+  if (typeof input.lockedFingerprint !== "string" || input.lockedFingerprint.length === 0) {
+    return undefined;
+  }
+  const allowed = new Set<string>([
+    nativeToolContractFingerprintForTarget(input.executionTargetKind, input.providerKind, {
+      codeModeEnabled: false,
+    }),
+    nativeToolContractFingerprintForTarget(input.executionTargetKind, input.providerKind, {
+      codeModeEnabled: true,
+    }),
+  ]);
+  if (input.providerKind === "codex") {
+    allowed.add(legacyV21CodexToolContractFingerprintForTarget(input.executionTargetKind));
+  }
+  return allowed.has(input.lockedFingerprint) ? input.lockedFingerprint : undefined;
+}
 
 /** The runner proved that this run's saved provider session cannot be
  * restored by the current runner build. Its checkpoint is not resumable. */
@@ -301,15 +407,7 @@ export function selectNativeSessionResumeRun<
   return null;
 }
 
-export const NATIVE_SESSION_PROVIDER_EVENT_TYPES = [
-  "harness.ready",
-  "session.started",
-  "session.resumed",
-  "session.updated",
-  "turn.started",
-  "provider.event",
-  "provider.rpc_result",
-];
+export { NATIVE_SESSION_PROVIDER_EVENT_TYPES };
 
 export async function nativeSessionProviderEvidence(
   db: Pick<Db, "select">,
@@ -355,16 +453,21 @@ export async function findNativeSessionResumeRun(db: Db, input: NativeSessionRes
   // A failed follow-up may have started a process/controller without a turn.
   // Select its inherited source only when every skipped run has no own
   // checkpoint, result or provider progress and inherited that exact session.
+  // A run that failed only on a controller's lease before any provider work ran nothing in the session either,
+  // whatever checkpoint it staged: it is passed over whatever its staged cursor or copied terminal.
   const skipped: NonNullable<typeof barrier>[] = [];
+  const untouched = new Set<string>();
   let selected = barrier;
-  while (selected && skipped.length < NATIVE_RESUME_CANDIDATE_WINDOW &&
-      await isUnstartedInheritedFollowUp(db, input, selected)) {
+  while (selected && skipped.length < NATIVE_RESUME_CANDIDATE_WINDOW) {
+    if (await isUntouchedControllerLeaseFailure(db, input, selected)) untouched.add(selected.id);
+    else if (!await isUnstartedInheritedFollowUp(db, input, selected)) break;
     skipped.push(selected);
     selected = await selectNativeSessionResumeBarrier(db, input, skipped.map(run => run.id));
   }
   if (!skipped.length) return selected;
   const source = record(selected?.runnerProfileJson.sessionCheckpoint);
   const inherited = selected !== null && typeof source.sessionId === "string" && skipped.every(run => {
+    if (untouched.has(run.id)) return true;
     const checkpoint = record(run.runnerProfileJson.sessionCheckpoint);
     return INHERITED_CHECKPOINT_SOURCE_FIELDS.every(field => checkpoint[field] === source[field]) &&
       // A staged follower may inherit a non-null committed cursor. It is not
@@ -381,6 +484,55 @@ const PRE_TURN_UNSTARTED_FAILURE_CODES = new Set<string>([
   WORKSPACE_PROVIDER_FAILED_CODE,
   ...WORKSPACE_STORAGE_RETRY_CODES,
 ]);
+
+/**
+ * A later run of the session that failed only because a controller's lease or hand-over did not complete
+ * (`failedOnlyOnControllerLease`), settled, and did no provider work: no process of its own, no turn, no provider
+ * event, no result, no controller checkpoint of its own. A controller may have claimed it and its dispatch may have
+ * been handed off; the checkpoint it staged (a copy of its source's, with a cursor of its own) is not work. A
+ * person's Stop of it, any provider work, or an unsettled outcome is not passed over.
+ */
+async function isUntouchedControllerLeaseFailure(db: Db, input: NativeSessionResumeSelection,
+  run: { id: string; runtimeMode: string | null; status: string; errorCode: string | null }): Promise<boolean> {
+  if (run.runtimeMode !== "native" || run.status !== "failed" || run.errorCode === NATIVE_PROVIDER_TERMINAL_FAILED) return false;
+  const [evidence] = await db.select({
+    errorCode: heartbeatRuns.errorCode, error: heartbeatRuns.error, contextSnapshot: heartbeatRuns.contextSnapshot,
+    sessionIdAfter: heartbeatRuns.sessionIdAfter, processPid: heartbeatRuns.processPid, processGroupId: heartbeatRuns.processGroupId,
+    processStartedAt: heartbeatRuns.processStartedAt, profile: heartbeatRuns.runnerProfileJson,
+    providerWorkStarted: sql<unknown>`${heartbeatRuns.resultJson}#>'{executionRecovery,providerWorkStarted}'`,
+    personStop: sql<boolean | null>`${heartbeatRuns.resultJson}->>'cancelledByActorType' = 'user' or
+      (${heartbeatRuns.resultJson}#>>'{cancellation,source}' = 'operator' and ${heartbeatRuns.resultJson}#>>'{cancellation,initiator,type}' = 'user')`,
+    phase: nativeRunFinalizations.phase, failureCode: nativeRunFinalizations.failureCode,
+    resultId: nativeRunFinalizations.resultId, leaseOwner: nativeRunFinalizations.leaseOwner,
+    processStart: sql<boolean>`exists (select 1 from ${heartbeatRunEvents}
+      where ${heartbeatRunEvents.companyId} = ${heartbeatRuns.companyId} and ${heartbeatRunEvents.runId} = ${heartbeatRuns.id}
+        and ${heartbeatRunEvents.eventType} in (${sql.join(OWN_PROCESS_START_EVENT_TYPES.map(type => sql`${type}`), sql`, `)}))`,
+    committedTurn: sql<boolean>`exists (select 1 from ${heartbeatRunEvents}
+      where ${heartbeatRunEvents.companyId} = ${heartbeatRuns.companyId} and ${heartbeatRunEvents.runId} = ${heartbeatRuns.id}
+        and (${heartbeatRunEvents.eventType} in ('turn.accepted', 'turn.started', 'turn.completed') or ${heartbeatRunEvents.eventType} like 'item.%'
+          or ${heartbeatRunEvents.eventType} like 'tool.%'))`,
+    controllerCheckpoint: sql<boolean>`exists (select 1 from ${nativeRunnerCheckpoints}
+      where ${nativeRunnerCheckpoints.companyId} = ${heartbeatRuns.companyId} and ${nativeRunnerCheckpoints.runId} = ${heartbeatRuns.id})`,
+    result: sql<boolean>`exists (select 1 from ${nativeRunResults}
+      where ${nativeRunResults.companyId} = ${heartbeatRuns.companyId} and ${nativeRunResults.runId} = ${heartbeatRuns.id})`,
+  }).from(heartbeatRuns).leftJoin(nativeRunFinalizations, and(
+    eq(nativeRunFinalizations.runId, heartbeatRuns.id), eq(nativeRunFinalizations.companyId, heartbeatRuns.companyId),
+    eq(nativeRunFinalizations.issueId, input.issueId),
+  )).where(and(eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.agentId, input.agentId),
+    eq(heartbeatRuns.nativeIssueId, input.issueId), eq(heartbeatRuns.nativeSessionId, input.normalizedSessionId))).limit(1);
+  if (!evidence || !failedOnlyOnControllerLease(evidence)) return false;
+  const checkpoint = record(evidence.profile?.sessionCheckpoint);
+  if (evidence.personStop || evidence.sessionIdAfter !== null || evidence.processPid !== null || evidence.processGroupId !== null
+    || evidence.processStartedAt !== null || evidence.processStart || evidence.committedTurn || evidence.controllerCheckpoint
+    || evidence.result || evidence.resultId !== null || evidence.providerWorkStarted === true
+    || evidence.phase !== "terminal_failure" || evidence.leaseOwner !== null
+    || evidence.failureCode === NATIVE_PROVIDER_TERMINAL_FAILED
+    || record(evidence.profile?.nativeControllerRecovery).schema === "paperclip.native-controller-recovery.v1"
+    || checkpoint.activeTurnId != null
+    || (Array.isArray(checkpoint.pendingRuntimeRequests) && checkpoint.pendingRuntimeRequests.length > 0)) return false;
+  if (await readProviderAttemptOutcome(db, { runId: run.id, sinceSeq: 0 }) !== "provider_not_started") return false;
+  return !(await nativeSessionProviderEvidence(db, [run.id])).has(run.id);
+}
 
 /** Ordinary inherited followers can start a process/controller without a turn. */
 async function isUnstartedInheritedFollowUp(
@@ -796,6 +948,7 @@ export function buildNativeExecutionWithCheckpoint(input: {
   /** Resume only this exact session: a refused resume is reported, never answered by archiving it and opening a
    * replacement. A blocker continuation that kept its task session (no fresh-session request) sets this. */
   requireSameSession?: boolean;
+  codeModeEnabled?: boolean;
   buildExecution: (options: {
     normalizedSessionId: string;
     resumedSession: boolean;
@@ -828,6 +981,7 @@ export function buildNativeExecutionWithCheckpoint(input: {
         allowPiInstructionChange: input.allowPiInstructionChange,
         allowPiConnectionNotice: input.allowPiConnectionNotice,
         requireSameSession: input.requireSameSession,
+        codeModeEnabled: input.codeModeEnabled,
       });
       if (retainedCheckpoint) return { execution: retainedFormat, checkpoint: retainedCheckpoint, normalizedSessionId: input.normalizedSessionId };
     }
@@ -844,6 +998,7 @@ export function buildNativeExecutionWithCheckpoint(input: {
         allowPiInstructionChange: input.allowPiInstructionChange,
         allowPiConnectionNotice: input.allowPiConnectionNotice,
         requireSameSession: input.requireSameSession,
+        codeModeEnabled: input.codeModeEnabled,
       })
     : null;
   if (checkpoint)
@@ -892,25 +1047,48 @@ export function piSkillVersionsOnlyChanged(
   current: NativeRuntimeContextSnapshot,
   toolRefreshOnResume?: boolean,
 ): boolean {
-  if (previous.skills.length !== current.skills.length) return false;
+  const replayed = replayedSkillVersions(previous, current);
+  return replayed !== null && replayed.changed && canonicalNativeRuntimeContextDigest({
+    ...previous, skills: replayed.skills, ...(toolRefreshOnResume === true ? { mcp: current.mcp } : {}),
+  }) === current.aggregateDigest;
+}
+
+/** The saved skills with the current version of each one whose version changed; null when anything else about the skills differs. */
+function replayedSkillVersions(previous: NativeRuntimeContextSnapshot, current: NativeRuntimeContextSnapshot) {
+  if (previous.skills.length !== current.skills.length) return null;
   const currentByKey = new Map(current.skills.map(skill => [skill.key, skill]));
   let changed = false;
   const skills: NativeRuntimeContextSnapshot["skills"] = [];
   for (const skill of previous.skills) {
     const next = currentByKey.get(skill.key);
-    if (!next || next.runtimeName !== skill.runtimeName || (skill.versionId === null) !== (next.versionId === null)) return false;
+    if (!next || next.runtimeName !== skill.runtimeName || (skill.versionId === null) !== (next.versionId === null)) return null;
     if (skill.versionId === null) { skills.push(skill); continue; }
     // An unchanged immutable version must keep its exact bytes.
     if (next.versionId === skill.versionId) {
-      if (next.bundle.digest !== skill.bundle.digest) return false;
+      if (next.bundle.digest !== skill.bundle.digest) return null;
       skills.push(skill);
       continue;
     }
     changed = true;
     skills.push(next);
   }
-  return changed && canonicalNativeRuntimeContextDigest({
-    ...previous, skills, ...(toolRefreshOnResume === true ? { mcp: current.mcp } : {}),
+  return { changed, skills };
+}
+
+/**
+ * Fork (pi_rpc): a skill version bump together with an edit of the agent's instructions. Each reaches a resumed Pi session at its next
+ * launch (the skill lease, the instructions text), and each is accepted alone under its own authority. Together they are accepted when
+ * both changed and everything else about the runtime context still matches. The caller applies it only under both authorities.
+ */
+export function piSkillVersionsAndInstructionsChanged(
+  previous: NativeRuntimeContextSnapshot,
+  current: NativeRuntimeContextSnapshot,
+  toolRefreshOnResume?: boolean,
+): boolean {
+  if (JSON.stringify(previous.instructions) === JSON.stringify(current.instructions)) return false;
+  const replayed = replayedSkillVersions(previous, current);
+  return replayed !== null && replayed.changed && canonicalNativeRuntimeContextDigest({
+    ...previous, skills: replayed.skills, instructions: current.instructions, ...(toolRefreshOnResume === true ? { mcp: current.mcp } : {}),
   }) === current.aggregateDigest;
 }
 
@@ -981,6 +1159,8 @@ function rebindRuntimeContextsMatch(previous: NativeExecutionInput, current: Nat
       piSkillVersionsOnlyChanged(saved.runtimeContext, current.runtimeContext, toolRefreshOnResume)) ||
     (allowPiInstructionChange === true && pi &&
       piInstructionsOnlyChanged(saved.runtimeContext, current.runtimeContext, toolRefreshOnResume)) ||
+    (allowPiSkillVersionChange === true && allowPiInstructionChange === true && pi &&
+      piSkillVersionsAndInstructionsChanged(saved.runtimeContext, current.runtimeContext, toolRefreshOnResume)) ||
     piRuntimePromptOnlyChanged(saved, current);
   if (matches(previous)) return true;
   // The previous composition of this run's connection instructions, then every other rule on the rest as before.
@@ -1019,6 +1199,8 @@ export function rebindNativeSessionCheckpoint(input: {
   /** Resume only this exact session: a refused resume is reported, never answered by archiving it and opening a
    * replacement. A blocker continuation that kept its task session (no fresh-session request) sets this. */
   requireSameSession?: boolean;
+  codeModeEnabled?: boolean;
+  lockedCurrentToolContractFingerprint?: unknown;
 }): PersistedNativeSession | null {
   // TEST build only (smarty-dev#4605): diagnostic helper never returns a rejection.
   const warnRefusal = (check: string, expected: unknown, found: unknown): void => {
@@ -1064,14 +1246,22 @@ export function rebindNativeSessionCheckpoint(input: {
     try { warnRefusal("provider_state_unsaved", false, true); } catch { /* measuring only */ }
     return null;
   }
-  if (
-    previousProfile.nativeToolContractFingerprint !==
-    nativeToolContractFingerprintForTarget(input.executionTargetKind ?? "local", input.currentExecution.provider.kind)
-  ) {
+  const executionTargetKind = input.executionTargetKind ?? "local";
+  const expectedToolContractFingerprint =
+    resolveValidLockedToolContractFingerprint({
+      executionTargetKind,
+      providerKind: input.currentExecution.provider.kind,
+      lockedFingerprint: input.lockedCurrentToolContractFingerprint,
+    }) ??
+    nativeToolContractFingerprintForTarget(
+      executionTargetKind,
+      input.currentExecution.provider.kind,
+      { codeModeEnabled: input.codeModeEnabled === true },
+    );
+  if (previousProfile.nativeToolContractFingerprint !== expectedToolContractFingerprint) {
     // TEST build only (smarty-dev#4605).
     try {
-      warnRefusal("tool_contract_fingerprint",
-        nativeToolContractFingerprintForTarget(input.executionTargetKind ?? "local", input.currentExecution.provider.kind), previousProfile.nativeToolContractFingerprint);
+      warnRefusal("tool_contract_fingerprint", expectedToolContractFingerprint, previousProfile.nativeToolContractFingerprint);
     } catch { /* measuring only */ }
     return null;
   }
