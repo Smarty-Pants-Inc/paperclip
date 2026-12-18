@@ -229,7 +229,8 @@ suite("a native run's terminal hold while the system can still recover it", () =
   }, 60_000);
 
   /** The run's result as the coordinator store accepts it, with the finalization moved to `phase`. */
-  async function commitResult(companyId: string, issueId: string, runId: string, phase: string) {
+  async function commitResult(companyId: string, issueId: string, runId: string, phase: string,
+    resultJson: Record<string, unknown> = { summary: "Done for now" }) {
     const [contract] = await db.insert(completionContracts).values({ companyId, issueId, revision: 1,
       schemaVersion: NATIVE_COMPLETION_CONTRACT_SCHEMA, policyVersion: "test", risk: "standard",
       completionAuthority: "server_arbiter", incompleteCriteriaPolicy: "preserve_non_terminal",
@@ -237,7 +238,7 @@ suite("a native run's terminal hold while the system can still recover it", () =
       createdByActorId: "test" }).returning({ id: completionContracts.id });
     await db.update(heartbeatRuns).set({ completionContractId: contract!.id }).where(eq(heartbeatRuns.id, runId));
     const [result] = await db.insert(nativeRunResults).values({ companyId, issueId, runId, completionContractId: contract!.id,
-      serverFingerprint: "native-hold-test", schemaStatus: "accepted", resultJson: { summary: "Done for now" },
+      serverFingerprint: "native-hold-test", schemaStatus: "accepted", resultJson,
       canonicalSha256: randomUUID().replace(/-/g, "") }).returning({ id: nativeRunResults.id });
     await db.update(nativeRunFinalizations).set({ phase, resultId: result!.id })
       .where(eq(nativeRunFinalizations.runId, runId));
@@ -277,6 +278,20 @@ suite("a native run's terminal hold while the system can still recover it", () =
     const [task] = await db.select({ status: issues.status }).from(issues).where(eq(issues.id, run.issueId));
     expect(task?.status, "the committed decision keeps the task where it was").toBe("in_progress");
     expect(await inboxItemsAbout(companyId, run.issueId)).toEqual([]);
+  }, 60_000);
+
+  it("keeps the board hold through settlement when the committed terminal only records a cancellation", async () => {
+    const { companyId, workerId } = await company();
+    const run = await runningRun(companyId, workerId);
+    await commitResult(companyId, run.issueId, run.runId, "committed", {
+      terminal: { runTerminalState: "cancelled", turnTerminalState: "cancelled" },
+    });
+    await stop(run.runId);
+    expect.soft(await holdOf(run.issueId)).toMatchObject({ status: "active", ownerType: "board" });
+    await settleUnrecoverableExecutions(db, new Date());
+    expect(await holdOf(run.issueId)).toMatchObject({ status: "active", ownerType: "board" });
+    const [task] = await db.select({ status: issues.status }).from(issues).where(eq(issues.id, run.issueId));
+    expect(task?.status).toBe("blocked");
   }, 60_000);
 
   it("settles the hold and releases the task once the stopped run's result is committed after it", async () => {
