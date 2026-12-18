@@ -5,15 +5,18 @@ import type { createDeliveryWorkCoordinator } from "./delivery-work-coordinator.
 import { registerIdleLocalWorkProbe } from "./idle-local-work.js";
 import { getRunLogStore } from "./run-log-store.js";
 import { createConnectionContentDeletion } from "./tool-access/connections/content-deletion.js";
+import { createContentDeletionCaseDelivery } from "./tool-access/connections/content-deletion-case.js";
 import { connectionContentDeletionDisabled } from "./tool-access/connections/content-deletion-policy.js";
 
+// While deletion is switched off (the default), this worker only writes the tasks of owed deletion cases and deletes
+// nothing: no deletion service is even created. Switched on, it writes any owed cases and then processes deletions.
 export function registerToolConnectionContentDeletionWork(
   db: Db,
   coordinator: ReturnType<typeof createDeliveryWorkCoordinator>,
   canRun: () => boolean,
 ) {
-  if (connectionContentDeletionDisabled()) return null;
-  const deletions = createConnectionContentDeletion(db, { runLogStore: getRunLogStore });
+  const cases = createContentDeletionCaseDelivery(db);
+  const deletions = connectionContentDeletionDisabled() ? null : createConnectionContentDeletion(db, { runLogStore: getRunLogStore });
   let deadline: number | null | undefined;
   const unregister = registerIdleLocalWorkProbe(() => {
     if (deadline === undefined) return "unknown";
@@ -26,9 +29,15 @@ export function registerToolConnectionContentDeletionWork(
     onSettled: () => {
       deadline = undefined;
     },
-    run: (signal) => signal.aborted ? Promise.resolve() : deletions.processPending(signal),
+    run: async (signal) => {
+      if (signal.aborted) return;
+      await cases.deliverPending(signal);
+      if (deletions && !signal.aborted) await deletions.processPending(signal);
+    },
     next: async () => {
-      deadline = await deletions.nextDeadline();
+      const owed = await cases.nextDeadline();
+      const pending = deletions ? await deletions.nextDeadline() : null;
+      deadline = owed === null ? pending : pending === null ? owed : Math.min(owed, pending);
       return deadline;
     },
   });

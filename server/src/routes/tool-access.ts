@@ -99,6 +99,8 @@ import { authorizationService } from "../services/authorization.js";
 import { mcpAppViewsService } from "../services/mcp-app-views.js";
 import { createConnectionContentDeletion } from "../services/tool-access/connections/content-deletion.js";
 import { connectionContentDeletionDisabled } from "../services/tool-access/connections/content-deletion-policy.js";
+import { recordContentDeletionCase } from "../services/tool-access/connections/content-deletion-case.js";
+import { contentDeletionActor } from "../services/tool-access/connections/google-content-retention.js";
 import { revokeGoogleAccessForRemovedInstance } from "../services/tool-access/connections/google-pending-revocation.js";
 import { secretService } from "../services/secrets.js";
 import { logger } from "../middleware/logger.js";
@@ -2966,7 +2968,7 @@ function connectorEnrollmentPrincipal(req: Request): string {
     const deleteStoredContent = req.query.deleteStoredContent === "true";
     if (deleteStoredContent) {
       assertBoard(req);
-      assertContentDeletionEnabled();
+      await assertContentDeletionEnabled(req, existing);
     }
     const pluginKeyBeforeArchive = await aiProviderPlugins.readConnectionPluginKey(existing.companyId, existing.id);
     const { connection, removal } = await svc.archiveConnection(
@@ -3044,9 +3046,15 @@ function connectorEnrollmentPrincipal(req: Request): string {
     res.json({ abandoned: true, connection: result.connection });
   });
 
-  function assertContentDeletionEnabled() {
+  // Switched off (the default): refuse, delete nothing, and record the request as an owed case; the deletion queue's
+  // worker writes its task. See content-deletion-policy.ts.
+  async function assertContentDeletionEnabled(req: Request, connection: { id: string; companyId: string }) {
     if (connectionContentDeletionDisabled()) {
-      throw forbidden("Deletion is switched off on this server; nothing was removed.");
+      const actor = contentDeletionActor(getActorInfo(req));
+      await db.transaction(async (tx) => {
+        await recordContentDeletionCase(tx as unknown as Db, connection, "requested", actor);
+      });
+      throw forbidden("Deletion is switched off on this server; nothing was removed. The request was raised for a decision.");
     }
   }
 
@@ -3083,7 +3091,7 @@ function connectorEnrollmentPrincipal(req: Request): string {
     const existing = await getAccessibleResource(req, res, svc.getConnection(req.params.connectionId as string), "Tool connection not found");
     if (!existing) return;
     await assertToolConnectionConfigureAccess(req, existing);
-    assertContentDeletionEnabled();
+    await assertContentDeletionEnabled(req, existing);
     res.status(202).json({ deletion: await requestStoredContentDeletion(req, existing) });
   });
 
