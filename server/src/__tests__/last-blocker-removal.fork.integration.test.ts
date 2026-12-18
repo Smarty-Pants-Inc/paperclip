@@ -8,8 +8,8 @@ import express from "express";
 import request from "supertest";
 import { expect, it } from "vitest";
 import {
-  agents, agentWakeupRequests, authUsers, companies, companyMemberships, completionContracts, heartbeatRuns,
-  issueComments, issueRelations, issues, nativeRunFinalizations, nativeRunResults, workAssessments, type Db,
+  agents, agentWakeupRequests, approvals, authUsers, companies, companyMemberships, completionContracts, heartbeatRuns,
+  issueApprovals, issueComments, issueRelations, issues, nativeRunFinalizations, nativeRunResults, workAssessments, type Db,
 } from "@paperclipai/db";
 import { runningProcesses } from "../adapters/index.js";
 import { errorHandler } from "../middleware/index.js";
@@ -434,6 +434,55 @@ describeAttentionEmbeddedPostgres("removing the last dependency of a blocked tas
     } else {
       expect.soft(await wakes()).toHaveLength(0);
       expect((await issueService(h.db).getById(issueId))?.status).toBe("blocked");
+    }
+  });
+
+  it("delivers the queued human answer rather than a bare removal wake", async () => {
+    const { companyId, issueId, agentId, heartbeat, patch, wakes } = await fixture("native");
+    const interactions = issueThreadInteractionService(h.db);
+    const task = { id: issueId, companyId, goalId: null, projectId: null };
+    const question = await interactions.create(task, {
+      kind: "ask_user_questions", continuationPolicy: "wake_assignee",
+      payload: { version: 1, questions: [{ id: "region", prompt: "Which region?", selectionMode: "single",
+        options: [{ id: "west", label: "West" }, { id: "east", label: "East" }] }] },
+    }, { agentId });
+    await interactions.answerQuestions(task, question.id, { answers: [{ questionId: "region", optionIds: ["west"] }] }, { userId });
+    // The task has already run. Hold the agent's one dispatch slot until the last edge is gone.
+    await h.db.update(issues).set({ startedAt: new Date() }).where(eq(issues.id, issueId));
+    const [busy] = await h.db.insert(heartbeatRuns).values({ companyId, agentId, status: "running", startedAt: new Date() }).returning();
+    const context = { issueId, mutation: "interaction", interactionId: question.id, interactionKind: question.kind,
+      interactionStatus: "answered", wakeReason: "issue_commented" };
+    const answer = await heartbeat.wakeup(agentId, { source: "automation", triggerDetail: "system", reason: "issue_commented",
+      requestedByActorType: "user", requestedByActorId: userId, payload: context, contextSnapshot: context });
+    expect(answer).toMatchObject({ status: "queued", contextSnapshot: { ...context, dependencyBlockedInteraction: true } });
+    await patch({ blockedByIssueIds: [] });
+    await heartbeat.dispatchPendingNativeStatusWakeups({ companyId });
+    await h.db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, busy!.id));
+    await heartbeat.resumeQueuedRunsForAgent(companyId, agentId);
+    await heartbeat.drainActiveRunExecutions();
+    const runs = await h.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, companyId));
+    expect.soft(runs.filter(run => run.contextSnapshot?.interactionId === question.id)).toMatchObject([{
+      id: answer!.id, status: "succeeded", contextSnapshot: context, stdoutExcerpt: expect.stringContaining("dependency-ready"),
+    }]);
+    expect(await wakes()).toHaveLength(0);
+  });
+
+  it.each(["pending", "revision_requested", "approved"])("respects a linked approval on final removal: %s", async status => {
+    const { companyId, issueId, heartbeat, patch, wakes } = await fixture("native");
+    const [approval] = await h.db.insert(approvals).values({ companyId, type: "hire_agent", status, payload: {} }).returning();
+    await h.db.insert(issueApprovals).values({ companyId, issueId, approvalId: approval!.id });
+    await patch({ blockedByIssueIds: [] });
+    await heartbeat.dispatchPendingNativeStatusWakeups({ companyId });
+    await heartbeat.drainActiveRunExecutions();
+    const task = await issueService(h.db).getById(issueId);
+    const runs = await h.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, companyId));
+    const deliveries = runs.filter(run => run.contextSnapshot?.wakeReason === reason);
+    if (status === "approved") {
+      expect(deliveries.map(run => run.status)).toEqual(["succeeded"]);
+    } else {
+      expect.soft(task?.status).toBe("blocked");
+      expect.soft(deliveries).toHaveLength(0);
+      expect(await wakes()).toHaveLength(0);
     }
   });
 
