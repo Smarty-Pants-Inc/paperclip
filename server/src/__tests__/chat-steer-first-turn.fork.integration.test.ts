@@ -86,8 +86,14 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(await attempt(f.scope)).toBe("steering_temporarily_unavailable");
   }, 60_000);
 
-  it.each(["omitted", "empty", "opening", "follow-up"])("after an opening reply, final attribution: %s", async attribution => {
+  it.each(["omitted", "empty", "opening", "follow-up", "follow-up with receipt", "follow-up after progress"])("after an opening reply, final attribution: %s", async attribution => {
     const f = await seed({ reply: true });
+    const progress = attribution === "follow-up after progress";
+    if (progress) {
+      const [note] = await db.select().from(issueComments).where(eq(issueComments.createdByRunId, f.runId));
+      await db.update(heartbeatRuns).set({ resultJson: { semanticToolReceipts: {
+        note: { operationId: "report_progress", result: { commentId: note!.id } } } } }).where(eq(heartbeatRuns.id, f.runId));
+    }
     // Substitute only the attached transport. The worker reserves the input and writes the ACK and wake cancellation.
     const transport = vi.spyOn(native, "steerNativeSession").mockResolvedValue({ turnId: "turn-1" });
     try {
@@ -96,7 +102,7 @@ const support = await getEmbeddedPostgresTestSupport();
     const wakeStatus = async () => (await db.select().from(agentWakeupRequests)
       .where(eq(agentWakeupRequests.companyId, f.companyId)))[0]!.status;
     expect(await wakeStatus()).toBe("cancelled");
-    const named = attribution === "follow-up";
+    const named = attribution.startsWith("follow-up");
     const answers = attribution === "omitted" ? undefined : attribution === "empty" ? [] : [named ? f.kiwiId : f.alphaId];
     const sourceEventId = `${f.runId}:3`;
     const event = { companyId: f.companyId, runId: f.runId, agentId: f.agentId };
@@ -112,12 +118,20 @@ const support = await getEmbeddedPostgresTestSupport();
     await recordRunPresentationDecision(db, { companyId: f.companyId, runId: f.runId, issueId: f.issueId,
       decision: { schema: "paperclip.run_presentation_decision.v1", resolverVersion: "1", chosenSource: "final_agent_message",
         sourceEventId, commentAction: "create", commentId: reply!.id, activityDisposition: "collapse", reasonCodes: [] } });
+    if (attribution === "follow-up with receipt") {
+      await db.update(heartbeatRuns).set({ resultJson: sql`${heartbeatRuns.resultJson} || ${JSON.stringify({ continuousReplies: {
+        final: { commentId: reply!.id, questionCommentIds: [f.kiwiId] } } })}::jsonb` }).where(eq(heartbeatRuns.id, f.runId));
+    }
     await settleConversationTurn(db, run!);
     const work = steeredWakeReleaseWork(db);
     const { rows } = await work.load({ companyId: f.companyId, runId: f.runId });
     await work.check(rows[0]!);
     const [issue] = await db.select().from(issues).where(eq(issues.id, f.issueId));
     const owed = (await conversationOwedInputs(db, f.companyId, [f.issueId])).get(f.issueId);
+    // KIWI's later presentation must not replace ALPHA's earlier answer. A progress note isn't an answer.
+    const pending = progress ? [f.alphaId] : named ? [] : [f.kiwiId];
+    expect(owed?.commentId).toBe(pending.at(-1));
+    expect(await unansweredHandedInputs(db, f.companyId, f.issueId, [f.alphaId, f.kiwiId])).toEqual(pending);
     expect({ state: issue!.conversationState, wake: await wakeStatus(), owed: owed?.commentId === f.kiwiId && owed.deliveryOwner })
       .toEqual(named ? { state: "waiting", wake: "cancelled", owed: false } : { state: "active", wake: "deferred_issue_execution", owed: true });
   }, 60_000);
