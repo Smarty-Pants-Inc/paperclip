@@ -89,6 +89,9 @@ describeEmbeddedPostgres("Pi supervision lost before a result", () => {
       expect(transport.queue.closed).toBe(true);
       expect(transport.calls.some(call => call.method === "turn/interrupt")).toBe(false);
       expect(await stop()).toEqual({ status: "pending_cleanup", blocked: false });
+      const terminal = async () => (await db.select({ result: heartbeatRuns.resultJson }).from(heartbeatRuns)
+        .where(eq(heartbeatRuns.id, runId)))[0]?.result;
+      const before = await terminal();
       const dispatched: string[] = [];
       await heartbeatService(db, { environmentRuntime: { retryPendingSandboxTeardown: async ({ lease }: { lease: typeof environmentLeases.$inferSelect }) => {
         if (lease.id !== leaseId || !hasStopOnlyCleanup(lease) || !transport.queue.closed) throw new Error("unsafe_teardown");
@@ -97,6 +100,7 @@ describeEmbeddedPostgres("Pi supervision lost before a result", () => {
         return { providerLeaseId, state: "stopped" };
       } } as unknown as HeartbeatEnvironmentRuntime }).sweepPendingCleanupLeases({ backoffMs: 300_000 });
       expect(dispatched).toEqual([leaseId]);
+      expect(await terminal()).toEqual(before);
       if (cause === "stop refused") {
         const [held] = await db.select().from(piCustodyDebts).where(eq(piCustodyDebts.leaseId, leaseId));
         const [kept] = await db.select().from(environmentLeases).where(eq(environmentLeases.id, leaseId));

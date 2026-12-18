@@ -182,6 +182,52 @@ describe.skipIf(!support.supported)("a stopped box keeps the only copy of Pi his
     expect(await f.debt()).toMatchObject({ status: "open", evidence: { reason: "custody_provider_unsupported" } });
   });
 
+  it.each(["stale", "wrong company", "untrusted reason", "exhausted", "current"])(
+    "never-OK: only current scoped pin evidence can advance a debt: %s", async scenario => {
+      const f = await stoppedBox("older"), { companyId, runId, agentId, box, leaseId, runIds } = f;
+      const turn = f.finishedAt.getTime() - 1000;
+      await db.insert(heartbeatRunEvents).values({ companyId, agentId, runId, seq: 1, eventType: "turn.started",
+        sourceEventId: `${runId}:turn`, createdAt: new Date(turn) });
+      await f.settle();
+      const initial = (await f.debt())!, generation = initial.epoch, serviceKey = randomUUID();
+      const foreign = randomUUID(), stopOperationId = `stop_${randomUUID()}`;
+      const time = (delta: number) => new Date(turn + delta).toISOString();
+      const pin = { sandboxId: box, stopOperationId, generation: 1, snapshotId: randomUUID(), requestedAt: time(-500),
+        completedAt: time(scenario === "stale" ? -100 : 500), stoppedAt: time(543) };
+      const debtId = createHash("sha256").update(JSON.stringify([companyId, box, leaseId, generation])).digest("hex");
+      const scope = { companyId, box, leaseId, runIds, generation, debtId };
+      await db.update(piCustodyDebts).set({ evidence: { ...initial.evidence, stopOperationId, dispatchedAt: time(-600) },
+        ...(scenario === "exhausted" ? { createdAt: new Date(Date.now() - 2 * 86400_000) } : {}) })
+        .where(eq(piCustodyDebts.epoch, generation));
+      const endpoint = createServer((request, response) => {
+        request.resume();
+        const result = request.method === "POST" ? { generation, debtId } : scenario === "untrusted reason" || scenario === "exhausted"
+          ? { ...scope, state: "held", reason: scenario === "untrusted reason" ? "arbitrary_remote_value" : "custody_beyond_eof" }
+          : { ...scope, state: "pinned", pin, ...(scenario === "wrong company" ? { companyId: foreign } : {}) };
+        response.writeHead(request.method === "POST" ? 202 : 200, { "content-type": "application/json" }).end(JSON.stringify(result));
+      });
+      endpoint.listen(0, "127.0.0.1"); await once(endpoint, "listening");
+      const oldUrl = process.env.PAPERCLIP_PI_CUSTODY_URL, oldKeys = process.env.PAPERCLIP_PI_CUSTODY_KEYS;
+      process.env.PAPERCLIP_PI_CUSTODY_URL = `http://127.0.0.1:${(endpoint.address() as { port: number }).port}/v1/pi-custody`;
+      process.env.PAPERCLIP_PI_CUSTODY_KEYS = JSON.stringify({ [companyId]: { kid: "fixture", key: serviceKey } });
+      try {
+        await sweepPiCustody(db);
+        const debt = (await f.debt())!;
+        expect(debt.status).toBe("open");
+        if (scenario === "current") expect(debt.evidence.pin).toEqual(pin);
+        else expect(debt.evidence.pin).toBeUndefined();
+        if (scenario === "untrusted reason") expect(debt.evidence.reason).toBe("custody_held");
+        if (scenario === "exhausted") {
+          expect(debt.evidence).toMatchObject({ needsPerson: true, paged: true, reason: "custody_beyond_eof" });
+          expect(debt.dueAt!.getTime() - Date.now()).toBeGreaterThan(3600_000);
+        }
+      } finally {
+        if (oldUrl === undefined) delete process.env.PAPERCLIP_PI_CUSTODY_URL; else process.env.PAPERCLIP_PI_CUSTODY_URL = oldUrl;
+        if (oldKeys === undefined) delete process.env.PAPERCLIP_PI_CUSTODY_KEYS; else process.env.PAPERCLIP_PI_CUSTODY_KEYS = oldKeys;
+        endpoint.close();
+      }
+    });
+
   it("never-OK: an absent dispatch stays local; a History 400 cannot clear a real debt or expose the key", async () => {
     const f = await stoppedBox("unknown"), serviceKey = randomUUID();
     await f.settle();
@@ -238,8 +284,9 @@ describe.skipIf(!support.supported)("a stopped box keeps the only copy of Pi his
     expect(await queue().claimQueuedRun(waiting!)).toBeNull();
     const [saved] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, wake!.id));
     expect(saved).toMatchObject({ status: "queued", error: "pi_custody_pending", payload, runId: owned!.id });
-    expect(await waivePiCustody(db, f.generation, "test-admin", "fixture-approval")).toBe(true);
-    expect(await waivePiCustody(db, f.generation, "test-admin", "fixture-approval")).toBe(false);
+    expect(await waivePiCustody(db, f.generation, "test-admin", "fixture-approval", randomUUID())).toBe(false);
+    expect(await waivePiCustody(db, f.generation, "test-admin", "fixture-approval", companyId)).toBe(true);
+    expect(await waivePiCustody(db, f.generation, "test-admin", "fixture-approval", companyId)).toBe(false);
     const rows = await db.select().from(activityLog).where(and(eq(activityLog.companyId, companyId),
       eq(activityLog.entityId, f.generation), eq(activityLog.action, "environment_custody.waived")));
     expect(rows).toHaveLength(1);
