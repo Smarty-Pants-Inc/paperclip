@@ -17,10 +17,14 @@ import path from "node:path";
 import { eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { agentWakeupRequests, agents, authUsers, companies, companyMemberships, createDb, heartbeatRuns, issues, projects, toolApplications, toolConnectionInstalls,
-  toolConnections, toolMcpGateways, toolMcpGatewayTokens, toolPolicies, toolProfileEntries, toolProfiles } from "@paperclipai/db";
+  toolConnections, toolMcpGateways, toolMcpGatewayTokens, toolPolicies, toolProfileBindings, toolProfileEntries, toolProfiles } from "@paperclipai/db";
 import { LOW_TRUST_REVIEW_PRESET } from "@paperclipai/shared";
 import { secretService } from "../services/secrets.js";
 import { heartbeatService } from "../services/heartbeat.js";
+import { companySkillService } from "../services/company-skills.js";
+import { instanceSettingsService } from "../services/instance-settings.js";
+import { prepareHeartbeatExecutionConfiguration } from "../services/heartbeat/execution-configuration.js";
+import { WarmTurnPrepareCache } from "../services/heartbeat/warm-turn-prepare-cache.js";
 import { registerAssignedMcpGateway } from "../services/native-runtime/assigned-mcp-tools.js";
 import { recoveryPostgresSupport, startRecoveryPostgres } from "./helpers/recovery-postgres.js";
 import { createRemoteMcpToolFixture, createTestToolGatewayService } from "./helpers/tool-gateway-service-harness.js";
@@ -86,7 +90,7 @@ describePostgres("a run keeps its admitted project through heartbeat preparation
     await db.insert(issues).values({ id: issueId, companyId, projectId: p1, title: "Admitted project fixture", status: "todo",
       assigneeAgentId: agentId, responsibleUserId: userId, issueNumber: 1 });
     const moveTask = () => db.update(issues).set({ projectId: p2 }).where(eq(issues.id, issueId));
-    return { companyId, agentId, issueId, p1, p2, moveTask };
+    return { companyId, agentId, issueId, p1, p2, moveTask, userId };
   }
   const snapshotOf = async (runId: string) =>
     ((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId)))[0]!.contextSnapshot ?? {}) as Record<string, unknown>;
@@ -159,6 +163,56 @@ describePostgres("a run keeps its admitted project through heartbeat preparation
     // The tool gateway decides on the persisted snapshot: the admitted project's block still holds.
     expect(decision).toMatchObject({ status: 403, reasonCode: "deny_policy_block" });
   }, 60_000);
+
+  it("isolates warm connection instructions by admission even when project environments are identical", async () => {
+    const f = await seed();
+    const { companyId, agentId, issueId } = f;
+    await db.update(projects).set({ env: null }).where(eq(projects.companyId, companyId));
+    const { connection, catalogEntry } = await createRemoteMcpToolFixture(db, companyId);
+    const access = toolAccessService(db);
+    const text = "Use the first project's review checklist.";
+    await access.updateConnection(connection.id, { agentInstructions: { enabled: true, text } });
+    const app = await access.finishGalleryAppConnection(companyId, connection.id, {
+      enabledCatalogEntryIds: [catalogEntry.id], askFirstCatalogEntryIds: [], access: { agentIds: [agentId] },
+    });
+    await db.update(toolProfileBindings).set({ targetType: "project", targetId: f.p1 })
+      .where(eq(toolProfileBindings.profileId, app.profile.id));
+    const [agent] = await db.select().from(agents).where(eq(agents.id, agentId));
+    const companySkills = companySkillService(db);
+    await companySkills.refreshInventory(companyId); // First-use inventory writes invalidate a cold snapshot.
+    const warmPrepareCache = new WarmTurnPrepareCache();
+    await f.moveTask(); // The live issue, workspace and responsible person stay identical across all preparations.
+    async function prepare(admittedProjectId: string | null) {
+      const context: Record<string, unknown> = { issueId, projectId: f.p2, admittedProjectId };
+      const [run] = await db.insert(heartbeatRuns).values({ companyId, agentId, issueId, scopeKind: "issue",
+        status: "running", contextSnapshot: context }).returning();
+      const prepared = await prepareHeartbeatExecutionConfiguration(db, {
+        run: run!, agent: agent!,
+        task: { issueId, context, responsibleUserId: f.userId, acceptedPlanContinuationWake: false,
+          acceptedPlanWakeRoutingDecision: null, taskProjectContext: admittedProjectId ? { id: admittedProjectId, env: null } : null,
+          routineEnvContext: { routineId: null, env: null, responsibleUserId: null } },
+        config: { sourceWorkspaceConfig: agent!.adapterConfig, aiBinding: undefined },
+        policy: { trustPreset: { kind: "standard", preset: "standard", boundary: null, sourcePresets: {} },
+          useIsolatedTaskDirectory: false, requestedExecutionWorkspaceMode: "agent_default", explicitTaskDirectory: false },
+        environment: { selectedEnvironmentId: null, selectedEnvironmentForConfig: null, persistedNativeExecutionInput: null,
+          resolvedInstanceSettings: await instanceSettingsService(db).get() },
+        services: { secretsSvc: secretService(db), companySkills, warmPrepareCache,
+          appendRunEvent: async () => {}, finalizeAiConnectionBusyDeferral: async () => { throw new Error("unexpected deferral"); } },
+        onFailureSecretsResolved: () => {}, onManagedAiRuntimeAcquired: () => { throw new Error("unexpected AI connection"); },
+        onIdentityRedactorPrepared: () => {},
+      });
+      if (!prepared.prepared) throw new Error("expected a prepared run");
+      const lookup = prepared.nativeRunnerPreparationSpans.find(span => span.name === "warm_prepare_cache");
+      const instructions = context.connectionInstructions as { text: string } | null;
+      return { outcome: lookup?.attributes?.outcome, firstOnly: instructions?.text.includes(text) ?? false };
+    }
+    expect(await prepare(f.p1)).toEqual({ outcome: "miss", firstOnly: true });
+    expect(await prepare(f.p1)).toEqual({ outcome: "hit", firstOnly: true });
+    expect(await prepare(f.p2)).toEqual({ outcome: "miss", firstOnly: false });
+    expect(await prepare(f.p2)).toEqual({ outcome: "hit", firstOnly: false });
+    expect(await prepare(null)).toEqual({ outcome: "miss", firstOnly: false });
+    expect(await prepare(null)).toEqual({ outcome: "hit", firstOnly: false });
+  });
 
   it.each(["new", "legacy"])("keeps the %s run's project when a later wake coalesces after a move", async generation => {
     const f = await seed();
