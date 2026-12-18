@@ -4,12 +4,13 @@ import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { agents, companies, createDb, environmentLeases, environments, plugins, type Db } from "@paperclipai/db";
-import manifest from "../../../../../packages/plugins/paperclip-plugin-fake-sandbox/src/manifest.js";
+import type { PaperclipPluginManifestV1 } from "@paperclipai/shared";
 import { eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../../../__tests__/helpers/embedded-postgres.js";
 import { createAgentLifecycle, configureAgentLifecycle, startAgentLifecycle } from "../../../services/agent-lifecycle.js";
 import { createLifecycleDriver } from "../../../services/agent-lifecycle-driver.js";
+import { agentService } from "../../../services/agents.js";
 import { createPluginWorkerManager } from "../../../services/plugin-worker-manager.js";
 
 const support = await getEmbeddedPostgresTestSupport();
@@ -22,10 +23,12 @@ const support = await getEmbeddedPostgresTestSupport();
     database = await startEmbeddedPostgresTestDatabase("paperclip-verification-leases-");
     db = createDb(database.connectionString);
     await db.insert(companies).values({ id: companyId, name: "Verification", issuePrefix: "VER" });
+    const source = new URL("../../../../../packages/plugins/paperclip-plugin-fake-sandbox/src/", import.meta.url);
+    const { default: manifest }: { default: PaperclipPluginManifestV1 } = await import(new URL("manifest.ts", source).href);
     await db.insert(plugins).values({ id: pluginId, pluginKey: manifest.id, packageName: "paperclip-plugin-fake-sandbox",
       version: manifest.version, status: "ready", manifestJson: manifest });
     await manager.startWorker(pluginId, {
-      entrypointPath: fileURLToPath(new URL("../../../../../packages/plugins/paperclip-plugin-fake-sandbox/src/worker.ts", import.meta.url)),
+      entrypointPath: fileURLToPath(new URL("worker.ts", source)),
       manifest, config: {}, instanceInfo: { instanceId: randomUUID(), hostVersion: "1.0.0" }, apiVersion: 1,
       hostHandlers: {}, execArgv: ["--import", createRequire(import.meta.url).resolve("tsx")], env: { TMPDIR: tmpdir() },
     });
@@ -87,6 +90,7 @@ const support = await getEmbeddedPostgresTestSupport();
       await f.processOnce();
       const row = await f.current();
       expect(Date.parse(row.lifecycleOperation!.retryAt!) - row.updatedAt.getTime()).toBe(minutes * 60_000);
+      expect(await agentService(db).getById(f.id)).toHaveProperty("lifecycleEnvironmentRetryAt", row.lifecycleOperation!.retryAt);
       await f.processOnce();
       expect((await f.current()).lifecycleOperation).toEqual(row.lifecycleOperation);
       await f.due();
@@ -98,8 +102,11 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(await f.leases()).toEqual(Array(6).fill({ run: null, status: "failed" }));
     expect(held.lifecycleOperation).toMatchObject({ retryRequired: true, failureCode: "test_environment_unavailable" });
     expect(held.lifecycleOperation).not.toHaveProperty("retryAt");
-    expect(held.lifecycleError).toContain("Retry now");
-    expect(held.lifecycleError).not.toContain("retry automatically");
+    const detail = await agentService(db).getById(f.id);
+    expect(detail?.lifecycleError).toContain("Retry now");
+    expect(detail?.lifecycleError).not.toContain("retry automatically");
+    expect(detail).not.toHaveProperty("lifecycleEnvironmentRetryAt");
+    expect(detail).not.toHaveProperty("lifecycleOperation");
     await createAgentLifecycle(db).retry(f.id);
     await f.processOnce();
     expect(await f.leases()).toHaveLength(7);
@@ -141,6 +148,7 @@ const support = await getEmbeddedPostgresTestSupport();
     await db.update(environments).set({ config: { provider: "fake", image: "local" } }).where(eq(environments.id, f.environmentId));
     for (let attempt = 0; attempt < 6; attempt++) {
       await f.processOnce();
+      expect(await agentService(db).getById(f.id)).not.toHaveProperty("lifecycleEnvironmentRetryAt");
       await f.due();
     }
     await f.processOnce();

@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { LifecycleDriver, LifecycleStore, LifecycleFailure } from "./ports.js";
 import { isLifecycleWorkPending } from "../domain/policy.js";
-import { lifecycleFailureCode, lifecycleFailureMessage, lifecycleFailureReason, lifecycleVerificationNeedsRetry } from "./failure.js";
+import { lifecycleFailureCode, lifecycleFailureMessage, lifecycleFailureReason, lifecycleVerificationNeedsRetry, MAX_UNAVAILABLE_PASSES } from "./failure.js";
 
 /** Database leases protect each attempt across server processes. */
 export function createLifecycleWorker(store: LifecycleStore, driver: LifecycleDriver, reportFailure: (context: LifecycleFailure, error: unknown) => void, canRun = () => true) {
@@ -33,6 +33,15 @@ export function createLifecycleWorker(store: LifecycleStore, driver: LifecycleDr
       renewal.unref?.();
       try {
         const operation = agent.lifecycleOperation!;
+        // Older workers backed off indefinitely. Their saved outage count is
+        // evidence of failed tests; raw claims (attempts) are not.
+        if (agent.lifecycleState === "verifying" && !operation.hostComplete
+          && (operation.unavailablePasses ?? 0) >= MAX_UNAVAILABLE_PASSES) {
+          const failureCode = "test_environment_unavailable";
+          const message = lifecycleFailureMessage({ ...failureContext, unavailablePasses: operation.unavailablePasses }, { code: failureCode });
+          if (!await runStep("defer", () => store.defer(agent, owner, message, new Date(), { retryRequired: true, failureCode }))) continue;
+          return;
+        }
         const saved = agent.lifecycleRequiredPluginIds;
         const selecting = saved === null || (["preparing", "resuming"].includes(agent.lifecycleState)
           && !operation.hostComplete && operation.completedPluginIds.length === 0);
@@ -84,16 +93,20 @@ export function createLifecycleWorker(store: LifecycleStore, driver: LifecycleDr
       } catch (error) {
         // Claims can defer before runHost. Only a failed host test spends this budget.
         const failureCode = lifecycleFailureCode(error);
-        const verificationFailures = failureContext.stage === "host" && agent.lifecycleState === "verifying"
-          && failureCode === "harness_test_failed"
+        const verifying = failureContext.stage === "host" && agent.lifecycleState === "verifying";
+        const verificationFailures = verifying && failureCode === "harness_test_failed"
           ? (agent.lifecycleOperation?.verificationFailures ?? 0) + 1 : undefined;
-        failureContext = { ...failureContext, verificationFailures };
+        const unavailablePasses = verifying && verificationFailures === undefined && failureCode !== "runner_revision_mismatch"
+          && !lifecycleVerificationNeedsRetry(failureContext, error)
+          ? (agent.lifecycleOperation?.unavailablePasses ?? 0) + 1 : undefined;
+        failureContext = { ...failureContext, verificationFailures, unavailablePasses };
         const message = lifecycleFailureMessage(failureContext, error);
         const retryRequired = lifecycleVerificationNeedsRetry(failureContext, error);
         const failureReason = lifecycleFailureReason(error);
-        const environmentUnavailable = failureCode === "test_environment_unavailable";
-        if (!await runStep("defer", () => retryRequired || verificationFailures !== undefined || failureReason || environmentUnavailable
-          ? store.defer(agent, owner, message, new Date(), { retryRequired, ...(retryRequired && failureCode ? { failureCode } : {}), ...(failureReason ? { failureReason } : {}), ...(verificationFailures !== undefined ? { verificationFailures } : {}), ...(environmentUnavailable ? { environmentUnavailable } : {}) })
+        if (!await runStep("defer", () => retryRequired || verifying || failureReason
+          ? store.defer(agent, owner, message, new Date(), {
+            retryRequired, failureCode: failureCode ?? "unclassified", failureReason, verificationFailures, unavailablePasses,
+          })
           : store.defer(agent, owner, message, new Date()))) continue;
         return;
       } finally {

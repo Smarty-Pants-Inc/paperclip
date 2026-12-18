@@ -23,6 +23,8 @@ export interface AgentLifecycleOperation {
   retryRequired?: boolean;
   /** Failed generic host verification tests for this saved configuration. */
   verificationFailures?: number;
+  /** Failed host checks that could not verify this configuration, separate from generic test failures. */
+  unavailablePasses?: number;
   /** Pre-redacted, single-line native setup diagnostic, at most 300 code points; not public action copy. */
   failureReason?: string;
   attempts: number;
