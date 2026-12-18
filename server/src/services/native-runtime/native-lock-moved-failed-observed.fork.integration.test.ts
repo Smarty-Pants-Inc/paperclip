@@ -135,6 +135,10 @@ suite("a failed native run whose finalization is still observed while the task's
     snapshotOperation?: boolean;
     /** The setup refreshed the workspace configuration (an operation that is not file-neutral), as on the live row. */
     configRefresh?: boolean;
+    /** Other run events: a warm attachment can submit a turn with no session event, and a turn is accepted before it starts. */
+    events?: readonly string[];
+    /** The run's own record says provider work started, or its checkpoint holds an active turn. */
+    providerWorkStarted?: boolean; activeTurn?: boolean;
     /** How long ago the run failed (the workspace-busy cutoff is an hour). */
     endedAgoMs?: number;
   } = {}) {
@@ -162,10 +166,14 @@ suite("a failed native run whose finalization is still observed while the task's
     const prepared = await prepareRemoteWorkspace({ db, storage, workspace: claimed, runId,
       lease: followUpLease as EnvironmentLease, target: { ...box, leaseId } });
     expect(prepared.remoteRoot).toBe(first.remoteRoot);
+    for (const eventType of options.events ?? []) await appendHeartbeatRunEvent(db, { companyId: ids.company, runId, agentId: ids.agent,
+      eventType, stream: "system" });
     if (options.providerEvent) await appendHeartbeatRunEvent(db, { companyId: ids.company, runId, agentId: ids.agent,
       eventType: "session.started", stream: "system" });
     const [running] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
     const profile = { ...running!.runnerProfileJson,
+      ...(options.activeTurn ? { sessionCheckpoint: { identity: { runId, companyId: ids.company, issueId: ids.issue,
+        agentId: ids.agent, sessionId: running!.nativeSessionId }, activeTurnId: "turn-1", pendingRuntimeRequests: [] } } : {}),
       ...(options.checkpointProvider ? { sessionCheckpoint: { identity: { runId, companyId: ids.company, issueId: ids.issue,
         agentId: ids.agent, sessionId: running!.nativeSessionId }, providerSessionId: "pi-session-own", activeTurnId: null,
         pendingRuntimeRequests: [], terminalTurns: [], terminal: null, semanticResult: null } } : {}) };
@@ -190,7 +198,8 @@ suite("a failed native run whose finalization is still observed while the task's
       ...(options.sessionIdAfter ? { sessionIdAfter: options.sessionIdAfter } : {}),
       ...(options.startedProcess ? { processPid: 4242, processStartedAt: new Date() } : {}),
       // The live row shape: the setup failure's cause is kept in the result.
-      resultJson: { failureCause: "native_predecessor_retirement_unproven", stopReason: "adapter_failed" },
+      resultJson: { failureCause: "native_predecessor_retirement_unproven", stopReason: "adapter_failed",
+        ...(options.providerWorkStarted ? { executionRecovery: { kind: "bootstrap", providerWorkStarted: true } } : {}) },
       runnerProfileJson: profile,
     }).where(eq(heartbeatRuns.id, runId)).returning();
     await db.insert(nativeRunFinalizations).values({ companyId: ids.company, runId, issueId: ids.issue, phase: "observed",
@@ -303,6 +312,10 @@ suite("a failed native run whose finalization is still observed while the task's
     ["a checkpoint names a provider session", { checkpointProvider: true }],
     ["the run recorded a provider session", { sessionIdAfter: "pi-session-own" }],
     ["the run recorded a process", { startedProcess: true }],
+    ["a warm attachment and an accepted turn were recorded, with no turn.started", { events: ["run.attached", "turn.accepted"] }],
+    ["a tool event was recorded", { events: ["tool.execution.completed"] }],
+    ["the run's own record says provider work started", { providerWorkStarted: true }],
+    ["its checkpoint holds an active turn", { activeTurn: true }],
     ["the controller that ran it is alive and its lease expired", { owner: "live_expired" }],
     ["the controller that ran it is alive and its lease holds", { owner: "live_unexpired" }],
     ["the lease holds although its controller is gone", { owner: "dead_unexpired" }],
