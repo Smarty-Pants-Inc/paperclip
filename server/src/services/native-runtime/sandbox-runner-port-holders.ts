@@ -9,21 +9,23 @@ import { REMOTE_RECOVERY_PROCESS_CHECK_SCRIPT } from "./remote-runner-recovery-d
 
 export const SANDBOX_RUNNER_HOLDER_LIST_SCRIPT = [
   "set -eu",
-  'root=$1; own=$2; shift 2',
-  'if test -d "$root/sessions" && test ! -L "$root/sessions"; then',
-  'for session in "$root"/sessions/*; do',
-  '  test -d "$session" && test ! -L "$session" || continue',
-  '  case "${session##*/}" in *.*) continue;; esac',
-  '  test "$session" = "$own" && continue',
-  '  identity="$session/runner/runner-process.identity"',
-  '  test -f "$identity" && test ! -L "$identity" || continue',
-  '  set -- "$@" "$identity"',
-  "done",
-  "fi",
   // One Node process; the holder check and session inspection already require Node in the sandbox.
+  // Every directory and file is read here, so an I/O failure (permission, not absence) is a row that cannot
+  // parse: it is counted and hashed like any other, and the caller sees listed rows it could not turn into holders.
   "exec node -e '",
   'const fs=require("fs"),path=require("path"),hash=require("crypto").createHash("sha256");let count=0;',
-  'for(const identity of process.argv.slice(1)){',
+  'const root=process.argv[1],own=process.argv[2];',
+  'const emit=row=>{hash.update(row);process.stdout.write(row);count++};',
+  'const unreadable=p=>emit(p+"\\t\\t\\n");',
+  'const lstat=p=>{try{return fs.lstatSync(p)}catch(e){if(e.code!=="ENOENT"&&e.code!=="ENOTDIR")unreadable(p);return null}};',
+  'const identities=[];const sessions=path.join(root,"sessions");const top=lstat(sessions);',
+  'if(top&&top.isDirectory()&&!top.isSymbolicLink()){let names=[];try{names=fs.readdirSync(sessions).sort()}catch{unreadable(sessions)}',
+  'for(const name of names){if(name.includes("."))continue;const session=path.join(sessions,name);if(session===own)continue;',
+  'const st=lstat(session);if(!st||!st.isDirectory()||st.isSymbolicLink())continue;',
+  'const identity=path.join(session,"runner","runner-process.identity");const f=lstat(identity);',
+  'if(f&&f.isFile()&&!f.isSymbolicLink())identities.push(identity)}}',
+  'else if(top&&!top.isDirectory()&&!top.isSymbolicLink())unreadable(sessions);',
+  'for(const identity of identities){',
   'let encodedIdentity="";try{encodedIdentity=fs.readFileSync(identity).toString("base64")}catch{}',
   'const statePath=path.join(path.dirname(identity),"runner-state.json");let raw,state=null;',
   'try{if(fs.lstatSync(statePath).isFile())raw=fs.readFileSync(statePath)}catch{}',
@@ -34,7 +36,7 @@ export const SANDBOX_RUNNER_HOLDER_LIST_SCRIPT = [
   'pendingTerminalDelivery:state.pendingTerminalDelivery===null?null:true,',
   'pendingProviderCleanup:state.pendingProviderCleanup==null?undefined:true,warmTransition:state.warmTransition==null?undefined:true};',
   'const encodedState=compact?Buffer.from(JSON.stringify(compact)).toString("base64"):"";',
-  'const row=identity+"\\t"+encodedIdentity+"\\t"+encodedState+"\\n";hash.update(row);process.stdout.write(row);count++;',
+  'emit(identity+"\\t"+encodedIdentity+"\\t"+encodedState+"\\n");',
   '}',
   'process.stdout.write("END\\t"+count+"\\t"+hash.digest("hex")+"\\n");',
   "' -- \"$@\"",
@@ -148,17 +150,32 @@ async function listSandboxRunnerHolders(runner: CommandManagedRuntimeRunner, run
     bypassSession: true,
     timeoutMs: 15_000,
   }).catch(() => null);
-  if (!listed || listed.exitCode !== 0 || listed.timedOut) return { listed, holders: null };
+  if (!listed || listed.exitCode !== 0 || listed.timedOut) return { listed, holders: null, listedCount: null as number | null };
   const endIndex = listed.stdout.lastIndexOf("\n", listed.stdout.length - 2) + 1;
   const rows = listed.stdout.slice(0, endIndex);
   const end = /^END\t(0|[1-9][0-9]*)\t([0-9a-f]{64})\n$/.exec(listed.stdout.slice(endIndex));
   const complete = end !== null && Number(end[1]) === (rows.match(/\n/g)?.length ?? 0)
     && createHash("sha256").update(rows).digest("hex") === end[2];
-  return { listed, holders: complete ? parseSandboxRunnerHolders(rows) : null };
+  return { listed, holders: complete ? parseSandboxRunnerHolders(rows) : null, listedCount: complete ? Number(end![1]) : null };
 }
 
 function holderSessionDirectory(holder: SandboxRunnerHolder): string {
   return posix.basename(posix.dirname(posix.dirname(holder.identityPath)));
+}
+
+/**
+ * Read-only: every Runner recorded on this allocation is proven gone. A stopped box can bring running programs back
+ * when it resumes, so a recovery that reopens an allocation whose earlier Runner was never proven stopped asks this
+ * before it captures files. An incomplete inventory, a holder that is alive and a holder that cannot be verified all
+ * answer false. Nothing is signalled.
+ */
+export async function sandboxRunnerHoldersGone(input: { runner: CommandManagedRuntimeRunner; runtimeRoot: string }): Promise<boolean> {
+  const { holders, listedCount } = await listSandboxRunnerHolders(input.runner, input.runtimeRoot, "");
+  // A listed identity that could not be read or parsed is dropped by the parser: it is an unverifiable holder, not an
+  // absent one, so every listed row must be a parsed holder.
+  if (!holders || holders.length !== listedCount) return false;
+  const probes = await probeHolders(input.runner, holders);
+  return probes !== null && probes.every(probe => probe === "gone");
 }
 
 export async function sandboxSessionRunnerExited(input: {

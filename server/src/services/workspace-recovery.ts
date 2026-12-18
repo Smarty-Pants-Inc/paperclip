@@ -36,6 +36,9 @@ import { SYSTEM_RECOVERY_MAX_RETRIES, createSystemRecovery, failSystemRecovery, 
 import { inspectWorkspaceRecoverySource, workspaceRecoverySourceEligible, workspaceSourceBindingFailure } from "./workspace-recovery-source.js";
 import { preserveWorkspaceSnapshot } from "./workspace-recovery-snapshot.js";
 import { adoptHistoricalWorkspaceRecoveries } from "./workspace-recovery-backfill.js";
+import { failedOnUnprovenPredecessorRetirement } from "./native-runtime/unproven-predecessor-retirement.js";
+import { sandboxRunnerHoldersGone } from "./native-runtime/sandbox-runner-port-holders.js";
+import { posix } from "node:path";
 import { canAdoptNativeSourceRetention, retainNativeRecoverySource, settleRecoveredNativeSourceRetention } from "./native-runtime/native-source-retention.js";
 import { saveRemoteWorkspace } from "./remote-workspaces.js";
 import { continueFromLastSavedWorkspace, isUnverifiableSourceFailure, recordRetainedSourceFallbackDeferral, settleExhaustedRetainedHold, settleSiblingRecoveredHold } from "./workspace-recovery-fallback.js";
@@ -386,6 +389,14 @@ export async function recoverRetainedWorkspace(input: Source & { db: Db; environ
           if (opened?.providerLeaseId !== lease.providerLeaseId) throw workspaceSourceBindingFailure("reopened_allocation_mismatch");
           if (opened.metadata?.remoteCwd !== remoteCwd) throw workspaceSourceBindingFailure("reopened_cwd_mismatch");
           await inspectWorkspaceRecoverySource(db, input);
+          // A run that failed because its predecessor's Runner could not be retired may have left that Runner alive here,
+          // and a stopped box brings running programs back on resume. Recovery checks database ownership, not process
+          // exit: nothing is captured, or attributed to this run, until no earlier Runner is left on the reopened
+          // allocation. The dirty hold and this action stay and retry.
+          const unprovenPredecessor = await failedOnUnprovenPredecessorRetirement(db, inspected.run);
+          if (unprovenPredecessor
+            && !await sandboxRunnerHoldersGone({ runner: target.runner, runtimeRoot: posix.join(remoteCwd, ".paperclip-runtime", "paperclip-runner") }))
+            throw new SystemRecoveryFailure("agent_stop_unconfirmed", "recheck_evidence");
           await progress({ phase: "preserve_files" });
           let operationId: string;
           if (source.remoteReference && source.remoteWorkspace) {
@@ -394,7 +405,9 @@ export async function recoverRetainedWorkspace(input: Source & { db: Db; environ
             ));
             if (!workspace) throw workspaceSourceBindingFailure("workspace_reference_mismatch");
             const save = () => saveRemoteWorkspace({ db, workspace, runId: input.runId,
-              lease: cleanupLease as EnvironmentLease, target, assertOwned: ownership.assertHeld });
+              lease: cleanupLease as EnvironmentLease, target, assertOwned: ownership.assertHeld,
+              // An earlier Runner's edits before it exited are invisible to the failed run's own rows: capture, never certify.
+              allowUnchangedRelease: !unprovenPredecessor });
             let saved: Awaited<ReturnType<typeof save>>;
             try { saved = await save(); }
             catch (error) {

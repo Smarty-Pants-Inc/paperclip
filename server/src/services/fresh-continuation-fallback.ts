@@ -1,4 +1,5 @@
 import { HELD_RECOVERY_BOUND_MS } from "./held-recovery-stop-at.js";
+import { failedOnUnprovenPredecessorRetirement, unprovenPredecessorRunnersStopped } from "./native-runtime/unproven-predecessor-retirement.js";
 import { and, asc, desc, eq, gt, inArray, isNull, or, sql } from "drizzle-orm";
 import {
   agentWakeupRequests, agents, approvals, companies, documentRevisions, documents, executionWorkspaces, heartbeatRuns, issueApprovals,
@@ -353,6 +354,18 @@ export function freshContinuationNote(input: { runId: string; unverified: string
 
 const USER_TEXT = "The previous run was cut off. Paperclip continues the task in a fresh run from its last saved work.";
 
+
+/** The run still holds its remote workspace epoch dirty and unsaved: no recovery has saved its files or released its writer. */
+async function sourceEpochHeldByRun(tx: Db, run: typeof heartbeatRuns.$inferSelect): Promise<boolean> {
+  const parsed = remoteWorkspaceRunReferenceSchema.safeParse(object(run.runnerProfileJson).remoteWorkspace);
+  if (!parsed.success || parsed.data.state !== "prepared") return false;
+  const [workspace] = await tx.select({ metadata: executionWorkspaces.metadata }).from(executionWorkspaces).where(and(
+    eq(executionWorkspaces.companyId, run.companyId), eq(executionWorkspaces.id, parsed.data.workspaceId)));
+  try {
+    const authority = readRemoteWorkspaceAuthority(workspace?.metadata);
+    return Boolean(authority?.location) && authority!.writerRunId === run.id && authority!.epoch === parsed.data.epoch;
+  } catch { return true; }
+}
 
 /** Abandons the source run's remote workspace epoch when it still owns it. */
 async function fenceSourceWorkspace(tx: Db, run: typeof heartbeatRuns.$inferSelect) {
@@ -778,6 +791,14 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
     || (!remoteSource && !(writer === "ended" && !pastBound() && !refused && !workspaceBindingInvalidated)))) {
     return { kind: "not_applicable", reason: "controller_continues" };
   }
+  // A run that failed on an unproven predecessor retirement: an earlier Runner may still write into the epoch this would
+  // abandon, and the next turn would get the older save. Whatever the wait bound, the epoch is kept while it is still held
+  // dirty and unsaved by this run, until each predecessor's Runner stop is recorded. Once workspace recovery has saved the
+  // files the run no longer holds it and there is nothing left to protect.
+  if (remoteSource && await sourceEpochHeldByRun(tx, run) && await failedOnUnprovenPredecessorRetirement(tx, run)
+    && !await unprovenPredecessorRunnersStopped(tx, run))
+    return { kind: "exact_recovery_pending", reason: "predecessor_runner_unproven", progressAt, savedWorkSignature,
+      retryAt: new Date(now.getTime() + step) };
   const fenced = await fenceSourceWorkspace(tx, run);
   // Never claim a stop that was not proven: record what isolates the successor.
   // Only a workspace binding mismatch forces a fresh isolated workspace; other

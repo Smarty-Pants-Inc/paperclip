@@ -16,7 +16,7 @@ import { notifyUnsafeWorkspaceExportRunChange } from "../unsafe-workspace-export
 import { notifyCancelledWorkspacePreservation } from "../cancelled-workspace-preservation-notifications.js";
 import { notifyInstructionCollection } from "../instruction-collection-notifications.js";
 import { notifyExecutionRunWork } from "../execution-control-notifications.js";
-import { preserveNativeFailedWorkspace } from "./native-failed-workspace-recovery.js";
+import { failedWorkspacePreservationOutcome, hasUnreadableWorkspaceClaim, preserveNativeFailedWorkspace } from "./native-failed-workspace-recovery.js";
 import { hasNativeRunnerCheckpoint, loadNativeRunnerCheckpointHeader,
   nativeRunnerCheckpointRemoteBootstrapProof } from "./native-runner-checkpoint.js";
 import { resolveNativeStagedAttachmentRecovery, type NativeStagedAttachmentRecovery } from "./native-staged-attachment-recovery.js";
@@ -44,6 +44,9 @@ import {
   nativeRunnerCheckpoints,
 } from "@paperclipai/db";
 import { REMOTE_CONTROLLER_LEASE_MS } from "./native-runner-recovery-contract.js";
+import { OWN_PROCESS_START_EVENT_TYPES } from "../native-process-start-events.js";
+import { provesNoRunProviderWorkInRows } from "./native-run-provider-work.js";
+import { failedOnUnprovenPredecessorRetirement } from "./unproven-predecessor-retirement.js";
 import { PROVIDER_ATTEMPT_CREDIT_GENERATION_LIMIT, providerAttemptChargesBudget, providerAttemptWindowStart, readProviderAttemptOutcome } from "./provider-attempt-outcome.js";
 import { readProcessStartedAt } from "../hot-restart.js";
 import { currentProcessProbe, proveOwnerGone, type ProcessProbe } from "../owner-proof.js";
@@ -1302,6 +1305,109 @@ async function endNamespaceUnverifiedRun(tx: Db, rootDb: Db, row: {
   return updatedRun;
 }
 
+/**
+ * A FAILED run whose finalization still reads `observed` while the task's execution lock names another run (or none)
+ * was returned as blocked with no write, so it never settled: its workspace writer hold stayed and every later run on
+ * the task failed setup. It is settled to `terminal_failure` (state root preserved, fail closed), and the existing
+ * failed-workspace path then hands the workspace on, only when ALL of these hold:
+ * - the run is failed, finished, has no result and no recorded process or provider session;
+ * - nothing shows provider work: no provider checkpoint identity, no provider process event, no runner checkpoint
+ *   (the controller writes one before every runner command);
+ * - no executor of this process drives it, and its owner is absent or proven gone (the same takeover proof the
+ *   resumption path uses). A finalizer or cleanup owner keeps its own settlement.
+ * The task's lock, the workspace files and every session are left as they are.
+ */
+async function settleLockMovedFailedObservedRun(tx: Db, row: {
+  run: typeof heartbeatRuns.$inferSelect; coordinator: typeof nativeRunFinalizations.$inferSelect;
+}, input: {
+  now: Date; controller: NativeControllerIdentity; controllerHostHash: string; restartKind: NativeRestartKind;
+  requestId: string | null; coordinatedPreviousController: { pid: number; processStartedAt: Date | null } | null;
+  executorRunning: boolean;
+}): Promise<boolean> {
+  const { run, coordinator } = row;
+  const { now } = input;
+  if (run.runtimeMode !== "native" || run.status !== "failed" || !run.finishedAt || input.executorRunning
+    || coordinator.phase !== "observed" || coordinator.resultId !== null
+    || coordinator.companyId !== run.companyId || coordinator.issueId !== run.nativeIssueId || coordinator.runId !== run.id
+    || run.processPid !== null || run.processGroupId !== null || run.processStartedAt !== null
+    || run.sessionIdAfter !== null || run.resultJson?.nativeCancellation != null || run.resultJson?.personStop != null
+    || run.resultJson?.personStopHeld != null || run.resultJson?.startupCancellation != null
+    || hasUnreadableWorkspaceClaim(run.runnerProfileJson)) return false;
+  const owner = coordinator.leaseOwner;
+  // An owner with no expiry is not an absent owner: the takeover proof reads that as unowned.
+  if (owner && !coordinator.leaseExpiresAt) return false;
+  if (owner?.startsWith("native-finalizer:") || owner?.startsWith("native-cleanup:")) return false;
+  // A lease that still holds keeps its owner, whatever a probe says: the run is settled once the lease has lapsed.
+  if (owner && coordinator.leaseExpiresAt && coordinator.leaseExpiresAt > now) return false;
+  const checkpoint = run.runnerProfileJson?.sessionCheckpoint as Record<string, unknown> | null | undefined;
+  const providerIdentity = checkpoint?.providerIdentity as Record<string, unknown> | null | undefined;
+  if (typeof checkpoint?.providerSessionId === "string" && checkpoint.providerSessionId.length > 0) return false;
+  if (providerIdentity && typeof providerIdentity === "object" && Object.keys(providerIdentity).length > 0) return false;
+  if (checkpoint?.activeTurnId != null
+    || (Array.isArray(checkpoint?.pendingRuntimeRequests) && checkpoint.pendingRuntimeRequests.length > 0)) return false;
+  const recovery = run.resultJson?.executionRecovery as { providerWorkStarted?: unknown } | null | undefined;
+  if (recovery?.providerWorkStarted === true) return false;
+  // The shared durable-row proof (provider, source-sequenced or tool event, tool invocation, result), and the signs it
+  // does not read: a process requested, a warm attachment, a session reconciliation.
+  if (!await provesNoRunProviderWorkInRows(tx, { companyId: run.companyId, runId: run.id })) return false;
+  const [extraEvent] = await tx.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(
+    eq(heartbeatRunEvents.companyId, run.companyId), eq(heartbeatRunEvents.runId, run.id),
+    inArray(heartbeatRunEvents.eventType, [...OWN_PROCESS_START_EVENT_TYPES, "run.attached", "session.reconciled"]))).limit(1);
+  if (extraEvent) return false;
+  if (await readProviderAttemptOutcome(tx, { runId: run.id, sinceSeq: 0 }) !== "provider_not_started") return false;
+  if (await hasNativeRunnerCheckpoint(tx, { companyId: run.companyId, issueId: coordinator.issueId, runId: run.id })) return false;
+  const processSpaceUnverified = Boolean(owner && coordinator.leaseExpiresAt)
+    && !isCurrentNativeControllerProcess(coordinator)
+    && (input.controllerHostHash === "unknown" || coordinator.controllerHostHash !== input.controllerHostHash);
+  const takeover = await evaluateNativeControllerTakeover({ owner: coordinator, now,
+    requireRecordedProcessSpace: processSpaceUnverified, remoteLeaseFenced: false,
+    coordinatedPreviousController: input.coordinatedPreviousController });
+  if (!takeover.allowed) return false;
+
+  // The writes run in a savepoint: a preservation that records no save, no hold and no release leaves the run as it was.
+  try {
+    return await tx.transaction(async savepoint => writeLockMovedSettlement(savepoint as unknown as Db, { run, coordinator, now, input }));
+  } catch (error) {
+    if (error instanceof LockMovedWorkspaceUnprotected) return false;
+    throw error;
+  }
+}
+
+class LockMovedWorkspaceUnprotected extends Error {}
+
+async function writeLockMovedSettlement(tx: Db, { run, coordinator, now, input }: {
+  run: typeof heartbeatRuns.$inferSelect; coordinator: typeof nativeRunFinalizations.$inferSelect; now: Date;
+  input: { restartKind: NativeRestartKind; controller: NativeControllerIdentity; requestId: string | null };
+}): Promise<boolean> {
+  const reason = "issue_execution_lock_changed";
+  const [settled] = await tx.update(nativeRunFinalizations).set({ phase: "terminal_failure", leaseOwner: null,
+    leaseExpiresAt: null, nextAttemptAt: null, controlDeadlineAt: null, recoveryState: "blocked",
+    failureDetail: { ...coordinator.failureDetail, reason, settledByRestartRecovery: true },
+    recoveryRequestId: input.requestId, updatedAt: now,
+    recoveryHistory: appendBoundedRecoveryHistory(historyEntry({ now, restartKind: input.restartKind, controller: input.controller,
+      generation: coordinator.controllerGeneration, disposition: "blocked", reason, requestId: input.requestId,
+      providerAttempt: coordinator.attempt, processPid: null, processStartedAt: null, hasCheckpoint: false,
+      hasProviderEvidence: false, stderrTail: null })),
+  }).where(and(eq(nativeRunFinalizations.runId, run.id), eq(nativeRunFinalizations.companyId, run.companyId),
+    eq(nativeRunFinalizations.attempt, coordinator.attempt), eq(nativeRunFinalizations.phase, "observed"),
+    isNull(nativeRunFinalizations.resultId))).returning({ runId: nativeRunFinalizations.runId });
+  if (!settled) throw new Error("native_restart_blocked_coordinator_changed");
+  const [projected] = await tx.update(heartbeatRuns).set({ nativePhase: "terminal_failure", nativePhaseUpdatedAt: now, updatedAt: now })
+    .where(and(eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.status, "failed")))
+    .returning();
+  await notifyExecutionRunWork(tx, { companyId: run.companyId, runId: run.id });
+  await notifyExternalAgentSettlement(tx, { companyId: run.companyId, runId: run.id });
+  await notifyNativeEnvironmentSettlement(tx, { companyId: run.companyId, runId: run.id });
+  await notifyInstructionCollection(tx, { companyId: run.companyId, runId: run.id });
+  await notifyCancelledWorkspacePreservation(tx, { companyId: run.companyId, runId: run.id });
+  await notifyNativeStatusReassessment(tx, { companyId: run.companyId, issueId: coordinator.issueId });
+  // An earlier Runner that was never proven stopped may still write: nothing is handed on as unchanged, and its capture
+  // waits for the allocation fence in recovery.
+  await preserveNativeFailedWorkspace(tx, projected ?? run, { unchangedRelease: !await failedOnUnprovenPredecessorRetirement(tx, run) });
+    if (await failedWorkspacePreservationOutcome(tx, run.id, run.companyId) === null) throw new LockMovedWorkspaceUnprotected();
+  return true;
+}
+
 export function settledNativeControllerNamespaceAttention(owner: {
   companyId: SQLWrapper | string; issueId: SQLWrapper | string; runId: SQLWrapper | string; leaseExpiresAt: SQLWrapper | string;
 }) {
@@ -1630,6 +1736,13 @@ export async function claimNativeRestartRecoveries(input: {
       const handedOff = row.issueExecutionRunId === null && nativeRunHandedOffTask(row.run.resultJson, issue);
       if (row.issueExecutionRunId !== row.run.id && !(stopCleanup && row.issueExecutionRunId === null) && !releasedRemoteRetry
         && !admission.exhausted && !handedOff) {
+        // A run that already failed, never reached a provider and has no owner left would stay observed for ever:
+        // its writer hold would block every later run on the task. Settle it without touching the task's lock.
+        if (await settleLockMovedFailedObservedRun(tx as unknown as Db, row, {
+          now, controller, controllerHostHash, restartKind: input.restartKind, requestId: input.recoveryRequestId ?? null,
+          coordinatedPreviousController: input.coordinatedPreviousController ?? null,
+          executorRunning: Boolean(input.liveRunExecutions?.has(row.run.id)) || activeNativeExecutionRunIds.has(row.run.id),
+        })) return { kind: "blocked", runId: row.run.id, reason: "issue_execution_lock_changed" } as const;
         return {
           kind: "blocked",
           runId: row.run.id,

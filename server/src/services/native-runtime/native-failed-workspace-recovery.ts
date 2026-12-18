@@ -47,6 +47,11 @@ function workspaceRecoveryReference(profile: Record<string, unknown> | null | un
   return readNativeWorkspaceSyncReference(profile?.nativeWorkspaceSync) ?? (remote.success ? remote.data : null);
 }
 
+/** A run holds a workspace claim (remote or host-synced) that cannot be read: nothing can be preserved for it, and nothing may drop its hold. */
+export function hasUnreadableWorkspaceClaim(profile: Record<string, unknown> | null | undefined): boolean {
+  return (profile?.remoteWorkspace != null || profile?.nativeWorkspaceSync != null) && workspaceRecoveryReference(profile) === null;
+}
+
 export async function preserveTaskRemoteWorkspaceWriter(db: Db, companyId: string, issueId: string) {
   const [bound] = await db.select({ id: executionWorkspaces.id, metadata: executionWorkspaces.metadata }).from(issues)
     .innerJoin(executionWorkspaces, and(eq(executionWorkspaces.id, issues.executionWorkspaceId),
@@ -99,9 +104,29 @@ async function provedFailedCopyBack(tx: Db, run: Pick<typeof heartbeatRuns.$infe
   return Boolean(failed);
 }
 
+/**
+ * What the workspace preservation left for a failed run, read after it ran: its writer hold released at the saved
+ * version, the files held for system recovery, or nothing to keep (no prepared workspace, no workspace access).
+ * Null: it recorded nothing, so the files are owed and unprotected.
+ */
+export async function failedWorkspacePreservationOutcome(db: Db, runId: string, companyId: string): Promise<"released" | "held" | "not_applicable" | null> {
+  const [run] = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.companyId, companyId)));
+  if (!run) return null;
+  if (hasUnreadableWorkspaceClaim(run.runnerProfileJson)) return null;
+  const reference = workspaceRecoveryReference(run.runnerProfileJson);
+  if (!reference || reference.state !== "prepared" || nativeRunHasNoWorkspaceAccess(run)) return "not_applicable";
+  if (hasRequiredWorkspaceRecovery(run.resultJson)) return "held";
+  const [workspace] = await db.select({ metadata: executionWorkspaces.metadata }).from(executionWorkspaces).where(and(
+    eq(executionWorkspaces.id, reference.workspaceId), eq(executionWorkspaces.companyId, companyId)));
+  const authority = readRemoteWorkspaceAuthority(workspace?.metadata);
+  return authority && !(authority.dirty && authority.writerRunId === runId) ? "released" : null;
+}
+
 export async function preserveNativeFailedWorkspace(db: Db, selected: Pick<typeof heartbeatRuns.$inferSelect,
   "id" | "companyId" | "nativeIssueId" | "issueId" | "contextSnapshot" | "runnerProfileJson">,
-  options: { allowPreterminal?: boolean; requireCancelledStop?: boolean; restartRecovery?: NativeRestartRecoveryClaim } = {}) {
+  options: { allowPreterminal?: boolean; requireCancelledStop?: boolean; restartRecovery?: NativeRestartRecoveryClaim;
+    /** False when an earlier Runner on the box may still write: nothing is handed on as unchanged. */
+    unchangedRelease?: boolean } = {}) {
   if (workspaceRecoveryReference(selected.runnerProfileJson)?.state !== "prepared") return;
   const issueId = selected.nativeIssueId ?? selected.issueId ?? selected.contextSnapshot?.issueId;
   if (typeof issueId !== "string") return;
@@ -173,7 +198,7 @@ export async function preserveNativeFailedWorkspace(db: Db, selected: Pick<typeo
     if (!exhaustedAcceptedCopyback && !coordinator.resultId && coordinator.phase === "terminal_failure"
       && run.runnerProfileJson?.nativeWorkspaceSync == null) run = await recordRefusedTurnBeforeProviderTurn(tx, run);
     if (!exhaustedAcceptedCopyback && !coordinator.resultId && coordinator.phase === "terminal_failure"
-      && run.runnerProfileJson?.nativeWorkspaceSync == null
+      && run.runnerProfileJson?.nativeWorkspaceSync == null && options.unchangedRelease !== false
       && await releaseUnchangedRemoteWorkspaceWriterById(tx, { companyId: run.companyId,
         workspaceId: currentReference.workspaceId, runId: run.id })) return;
     // A host-synced workspace whose run the provider refused before any session opened
