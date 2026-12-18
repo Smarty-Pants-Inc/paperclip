@@ -6,7 +6,7 @@ export const REQUEST_HUMAN_INPUT_PROMPT_MAX_LENGTH = 1000;
 export const humanInputAddresseeSchema = {
   type: "string",
   minLength: 1,
-  description: "To send this card to a specific person’s Inbox, use their exact user ID including any prefix. They must be an active company member with access to the task. Omit for default routing or questions in Agent Chat.",
+  description: "To ask a specific person to answer, use their exact user ID including any prefix. They must be an active company member with access to the task. In Agent Chat only the chat owner can answer. Omit for default routing.",
 } as const;
 
 export const requestHumanInputExamples = {
