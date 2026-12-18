@@ -63,6 +63,9 @@ async function cleanPreparation(db: Reader, row: SnapshotRow, workspace: Workspa
     || !authority || authority.snapshotId !== row.id || authority.dirty || authority.writerRunId !== null) return null;
   const recovered = workspace.metadata?.remoteWorkspaceRecoveredFiles, recoverySources = workspace.metadata?.remoteWorkspaceRecoverySourceRunIds;
   if ((Array.isArray(recovered) && recovered.length) || (Array.isArray(recoverySources) && recoverySources.length)) return null;
+  // A workspace that ever took a recovered copy from another (recorded before each copy, kept through every save) may hold
+  // that workspace's files whatever its copy records now say: never a base.
+  if (workspace.metadata?.remoteWorkspaceRecoverySourceWorkspaces !== undefined) return null;
   // Every committed save records the repositories it saved: each must be one of the source's (none a task's own).
   const receipt = workspace.metadata?.remoteWorkspaceSnapshotRepositories as { snapshotId?: unknown; repositories?: unknown } | undefined;
   const sourceRepositories = authority.source.repositories ?? [];

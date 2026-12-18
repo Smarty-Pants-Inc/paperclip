@@ -995,7 +995,12 @@ suite("a new task's workspace and its project workspace's base, with real Postgr
     const next = await task("next");
     expect(next.first.metadata?.adoptedFrom).toBe(made.first.id);
     const exists = async () => (await storage.headObject(ids.company, made.first.objectKey!)).exists;
-    const retention = () => remoteWorkspaceSnapshotRetentionService(db, { storage, now: () => new Date(Date.now() + 8 * 86_400_000) }).tick();
+    // One pass of retention over every due version: a tick handles a batch and says when it left more (truncated), as
+    // this file's other tests leave versions of their own in the same database.
+    const retention = async () => {
+      const service = remoteWorkspaceSnapshotRetentionService(db, { storage, now: () => new Date(Date.now() + 8 * 86_400_000) });
+      for (let pass = 0; pass < 100 && (await service.tick()).truncated; pass += 1) { /* next batch */ }
+    };
     // The task saves new work: its adopted first version is superseded, and retention removes that version's record.
     await fs.writeFile(path.join(next.prepared.remoteRoot, "work.txt"), "the task's work\n");
     const [nextWorkspace] = await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, next.workspaceId));
