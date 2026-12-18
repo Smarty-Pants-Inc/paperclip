@@ -161,6 +161,19 @@ function holderSessionDirectory(holder: SandboxRunnerHolder): string {
   return posix.basename(posix.dirname(posix.dirname(holder.identityPath)));
 }
 
+/**
+ * Read-only: every Runner recorded on this allocation is proven gone. A stopped box can bring running programs back
+ * when it resumes, so a recovery that reopens an allocation whose earlier Runner was never proven stopped asks this
+ * before it captures files. An incomplete inventory, a holder that is alive and a holder that cannot be verified all
+ * answer false. Nothing is signalled.
+ */
+export async function sandboxRunnerHoldersGone(input: { runner: CommandManagedRuntimeRunner; runtimeRoot: string }): Promise<boolean> {
+  const { holders } = await listSandboxRunnerHolders(input.runner, input.runtimeRoot, "");
+  if (!holders) return false;
+  const probes = await probeHolders(input.runner, holders);
+  return probes !== null && probes.every(probe => probe === "gone");
+}
+
 export async function sandboxSessionRunnerExited(input: {
   runner: CommandManagedRuntimeRunner;
   runtimeRoot: string;
