@@ -230,16 +230,18 @@ export async function parkRefusedWaiterInput(tx: Parameters<Parameters<Db["trans
   const [agent] = await tx.select({ provider: sql<string>`${agents.adapterConfig}->>'provider'` }).from(agents)
     .where(and(eq(agents.companyId, run.companyId), eq(agents.id, run.agentId))).limit(1);
   if (agent?.provider !== "pi_rpc") return false;
-  // An answer can be the only input, or accompany comments. A comment receipt
-  // cannot carry it, and the answer outbox treats a queued fallback as terminal.
+  // A passive receipt carries only comments. A typed opening can also have
+  // comments: keep its own run even if those comments could be handed back.
   const typed = (value: Record<string, unknown>) => value.mutation === "interaction" || value.interactionId != null
-    || value.interactionKind != null || value.interactionStatus != null;
-  if (typed(parseObject(run.contextSnapshot)) || readFirstTurnQueuedInputReceipt(run)?.interactionIds?.length) return false;
-  if (run.wakeupRequestId) {
-    const [wake] = await tx.select({ payload: agentWakeupRequests.payload }).from(agentWakeupRequests).where(and(
-      eq(agentWakeupRequests.companyId, run.companyId), eq(agentWakeupRequests.id, run.wakeupRequestId))).limit(1);
-    if (!wake || typed(parseObject(wake.payload)) || typed(parseObject(wake.payload?._paperclipWakeContext))) return false;
-  }
+    || value.interactionKind != null || value.interactionStatus != null
+    || value.mutation === "annotation_reaction" || value.annotationCommentId != null || value.annotationReaction != null
+    || value.chatCompletionDeliveryIds != null || value.chatCompletionUpdates != null;
+  if (!run.wakeupRequestId || typed(parseObject(run.contextSnapshot)) || readFirstTurnQueuedInputReceipt(run)?.interactionIds?.length) return false;
+  const [wake] = await tx.select({ payload: agentWakeupRequests.payload }).from(agentWakeupRequests).where(and(
+    eq(agentWakeupRequests.companyId, run.companyId), eq(agentWakeupRequests.agentId, run.agentId),
+    eq(agentWakeupRequests.id, run.wakeupRequestId), eq(agentWakeupRequests.runId, run.id),
+    eq(agentWakeupRequests.reason, "issue_commented"))).limit(1);
+  if (!wake || typed(parseObject(wake.payload)) || typed(parseObject(wake.payload?._paperclipWakeContext))) return false;
   const [answer] = await tx.select({ id: issueQuestionResponseDeliveries.id }).from(issueQuestionResponseDeliveries).where(and(
     eq(issueQuestionResponseDeliveries.companyId, run.companyId), eq(issueQuestionResponseDeliveries.issueId, issue.id),
     eq(issueQuestionResponseDeliveries.targetRunId, run.id))).limit(1);
@@ -257,10 +259,11 @@ async function parkUnansweredInput(tx: Parameters<Parameters<Db["transaction"]>[
         generation !== issue.conversationSessionGeneration)) return false;
     // Nothing self-starts after a person's Stop (0260): whatever was not taken went back to their input box.
     if (parseObject(result.personStop).requestedAt !== undefined) return false;
-    // One handback per stopped run: its receipt's key is the record (this run's row lock serializes the check).
+    // Only a new, pending receipt proves this handback. A prior key prevents
+    // duplicate release but cannot prove an opening is still owed.
     if ((await tx.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
       eq(agentWakeupRequests.companyId, scope.companyId),
-      eq(agentWakeupRequests.idempotencyKey, `continuous-unanswered:${scope.id}`))).limit(1)).length) return true;
+      eq(agentWakeupRequests.idempotencyKey, `continuous-unanswered:${scope.id}`))).limit(1)).length) return false;
     const answered = new Set(Object.values(parseObject(result.continuousReplies)).flatMap(value => {
       const ids = parseObject(value).questionCommentIds;
       return Array.isArray(ids) ? ids : [];
@@ -321,7 +324,9 @@ async function parkUnansweredInput(tx: Parameters<Parameters<Db["transaction"]>[
     ids = comments.map(comment => comment.id).filter(id => !owned.has(id) && !delivered.has(id));
     // A refused waiter can still resume. Do not end it if any owed input cannot be parked.
     if (row.run.status === "running" && ids.length !== owed.length) return false;
-    if (!ids.length) return true;
+    // The admission guard uses this pending receipt to find a refusal even
+    // after a board edit clears both run pointers. Without one, re-arm.
+    if (!ids.length) return false;
     const context = withQueuedCommentIdsInRunContext({ issueId: issue.id, source: "issue.comment",
       wakeReason: "issue_commented", forceFreshSession: false,
       ...(issue.conversationAgentId ? { conversationSessionGeneration: issue.conversationSessionGeneration } : {}),
