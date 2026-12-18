@@ -582,7 +582,7 @@ replaceConnectionGrantMembers: async (
       const releasedWaitPublications: ActivityPublication[] = [];
       const grant = await db.transaction(async (tx) => {
         await notifyGitHubCredentialChange(tx, connection);
-        const [lockedGrant] = await tx.select({ id: connectionGrants.id, kind: connectionGrants.kind }).from(connectionGrants)
+        const [lockedGrant] = await tx.select({ id: connectionGrants.id, kind: connectionGrants.kind, status: connectionGrants.status }).from(connectionGrants)
           .where(and(eq(connectionGrants.id, grantId), eq(connectionGrants.companyId, connection.companyId), eq(connectionGrants.connectionId, connection.id)))
           .for("update");
         if (!lockedGrant) throw notFound("Connection grant not found");
@@ -617,7 +617,10 @@ replaceConnectionGrantMembers: async (
           )
           .returning();
         if (!updated) throw notFound("Connection grant not found");
-        await deleteGoogleContentWhenAccessEnds(tx as unknown as Db, connection, "access_revoked", contentDeletionActor(actor));
+        // Revoking a grant that was already revoked ends no access: nothing is started again.
+        if (lockedGrant.status !== "revoked") {
+          await deleteGoogleContentWhenAccessEnds(tx as unknown as Db, connection, "access_revoked", contentDeletionActor(actor));
+        }
         if (removedDelegations.length > 0) {
           await tx.insert(toolAccessAuditEvents).values(
             removedDelegations.map((delegation) => ({

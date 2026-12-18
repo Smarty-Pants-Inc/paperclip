@@ -99,7 +99,7 @@ import { authorizationService } from "../services/authorization.js";
 import { mcpAppViewsService } from "../services/mcp-app-views.js";
 import { createConnectionContentDeletion } from "../services/tool-access/connections/content-deletion.js";
 import { connectionContentDeletionDisabled } from "../services/tool-access/connections/content-deletion-policy.js";
-import { recordContentDeletionCase } from "../services/tool-access/connections/content-deletion-case.js";
+import { recordRequestedContentDeletionCase } from "../services/tool-access/connections/content-deletion-case.js";
 import { contentDeletionActor } from "../services/tool-access/connections/google-content-retention.js";
 import { revokeGoogleAccessForRemovedInstance } from "../services/tool-access/connections/google-pending-revocation.js";
 import { secretService } from "../services/secrets.js";
@@ -3051,9 +3051,7 @@ function connectorEnrollmentPrincipal(req: Request): string {
   async function assertContentDeletionEnabled(req: Request, connection: { id: string; companyId: string }) {
     if (connectionContentDeletionDisabled()) {
       const actor = contentDeletionActor(getActorInfo(req));
-      await db.transaction(async (tx) => {
-        await recordContentDeletionCase(tx as unknown as Db, connection, "requested", actor);
-      });
+      await recordRequestedContentDeletionCase(db, connection, actor);
       throw forbidden("Deletion is switched off on this server; nothing was removed. The request was raised for a decision.");
     }
   }

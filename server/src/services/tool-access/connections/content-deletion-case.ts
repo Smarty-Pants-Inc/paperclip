@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
-import { and, asc, eq, inArray, ne, notExists, notInArray, sql } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, ne, notExists, notInArray, sql } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
-import { activityLog, afterTransactionCommit, agents, toolConnections, type Db } from "@paperclipai/db";
+import { activityLog, afterTransactionCommit, agents, issues, type Db } from "@paperclipai/db";
 import type { ToolConnectionContentDeletionReason } from "@paperclipai/shared";
 import { logger } from "../../../middleware/logger.js";
 import { logActivity, publishActivity, type ActivityPublication } from "../../activity-log.js";
@@ -16,11 +16,20 @@ import {
 // instead as one task per event, for the agent named in the setting, who takes the case to the product owner the same
 // hour. The task and its wake are how the case is handed on; they do not by themselves guarantee the hour.
 //
+// One case per connection and start while it is open. A start that repeats for a connection (Delete data asked
+// again, another grant revoked, the enrollment page reloaded after Paperclip Cloud reported this instance removed)
+// raises no second task while the first case is owed or its task is still open; it is recorded on the connection as
+// repeated, with the open case's task. instance_removed happens once for an instance, so it is raised once for each
+// connection, ever. Once a case's task is closed, a new event of that start raises a new task.
+//
+// The task names the connection only by the first 8 characters of its id: the task is visible to the whole company,
+// and a connection's name and full id are not (a draft connection is shown only to those who manage it).
+//
 // Two steps keep the case durable:
 // 1. recordContentDeletionCase adds one "owed" activity row, and a notification of this queue, to the access change's
-//    own transaction. It takes no lock of its own, but it is part of that transaction: if either write fails, the
-//    access change fails with it and its caller reports the error. Nothing is caught, so no access change commits
-//    without its owed case.
+//    own transaction. It takes a transaction lock on the connection and start, so that two access changes at once
+//    record one case. It is part of that transaction: if a write fails, the access change fails with it and its
+//    caller reports the error. Nothing is caught, so no access change commits without its owed case.
 // 2. The connection content deletion queue's worker (tool-connection-content-deletion-work.ts) turns each owed row
 //    into its task, in a transaction of its own, and records it as raised. Each pass walks every owed row once, in
 //    order. A write that fails, or that waits on a lock longer than LOCK_TIMEOUT, ends with an error; that case is
@@ -29,6 +38,7 @@ import {
 
 export const CONTENT_DELETION_CASE_OWED = "tool_connection.content_deletion_case_owed";
 export const CONTENT_DELETION_CASE_RAISED = "tool_connection.content_deletion_case_raised";
+export const CONTENT_DELETION_CASE_REPEATED = "tool_connection.content_deletion_case_repeated";
 const RETRY_MS = 30_000;
 const LOCK_TIMEOUT = "10s";
 const BATCH = 25;
@@ -53,15 +63,63 @@ type OwedCase = {
   details: { reason?: unknown; caseKey?: unknown; requestedByActorType?: unknown; requestedByActorId?: unknown } | null;
 };
 
-/** Records one owed case inside the caller's transaction and wakes its delivery when that transaction commits. */
+/** The open case of this connection and start, if any: owed, or raised with its task not closed (any, for instance_removed). */
+async function openCase(tx: Db, connection: { id: string; companyId: string }, start: ToolConnectionContentDeletionReason) {
+  const raised = alias(activityLog, "content_deletion_case_raised");
+  const [open] = await tx.select({
+    caseKey: sql<string>`${activityLog.details} ->> 'caseKey'`,
+    issueId: sql<string | null>`${raised.details} ->> 'issueId'`,
+  }).from(activityLog)
+    .leftJoin(raised, and(
+      eq(raised.companyId, activityLog.companyId),
+      eq(raised.entityType, "tool_connection"),
+      eq(raised.entityId, activityLog.entityId),
+      eq(raised.action, CONTENT_DELETION_CASE_RAISED),
+      sql`${raised.details} ->> 'caseKey' = ${activityLog.details} ->> 'caseKey'`,
+    ))
+    .leftJoin(issues, and(eq(issues.companyId, activityLog.companyId), sql`${issues.id}::text = ${raised.details} ->> 'issueId'`))
+    .where(and(
+      eq(activityLog.companyId, connection.companyId),
+      eq(activityLog.entityType, "tool_connection"),
+      eq(activityLog.entityId, connection.id),
+      eq(activityLog.action, CONTENT_DELETION_CASE_OWED),
+      sql`${activityLog.details} ->> 'reason' = ${start}`,
+      start === "instance_removed"
+        ? undefined
+        : sql`(${raised.id} is null or (${issues.id} is not null and ${issues.hiddenAt} is null and ${issues.status} not in ('done', 'cancelled')))`,
+    ))
+    .orderBy(desc(activityLog.createdAt))
+    .limit(1);
+  return open ?? null;
+}
+
+/**
+ * Records one owed case inside the caller's transaction and wakes its delivery when that transaction commits. If this
+ * connection already has an open case of this start, records the event as repeated on that case instead.
+ */
 export async function recordContentDeletionCase(
   tx: Db,
   connection: { id: string; companyId: string },
   start: ToolConnectionContentDeletionReason,
   actor: ContentDeletionActor,
 ): Promise<string> {
-  const caseKey = randomUUID();
+  await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`connection-content-deletion-start:${connection.companyId}:${connection.id}:${start}`}, 0))`);
   const publications: ActivityPublication[] = [];
+  const open = await openCase(tx, connection, start);
+  if (open) {
+    await logActivity(tx, {
+      companyId: connection.companyId,
+      actorType: actor.actorType,
+      actorId: actor.actorId ?? "connection-content-deletion",
+      action: CONTENT_DELETION_CASE_REPEATED,
+      entityType: "tool_connection",
+      entityId: connection.id,
+      details: { reason: start, caseKey: open.caseKey, issueId: open.issueId, requestedByActorType: actor.actorType, requestedByActorId: actor.actorId },
+    }, publications);
+    afterTransactionCommit(() => { for (const publication of publications) publishActivity(publication); });
+    return open.caseKey;
+  }
+  const caseKey = randomUUID();
   await logActivity(tx, {
     companyId: connection.companyId,
     actorType: actor.actorType,
@@ -76,24 +134,50 @@ export async function recordContentDeletionCase(
   return caseKey;
 }
 
-function caseTitle(connection: { id: string; name: string }, start: ToolConnectionContentDeletionReason) {
-  const named = `"${connection.name}" (${connection.id.slice(0, 8)})`;
-  return start === "requested"
-    ? `Delete data is off: a deletion was asked for ${named}`
-    : `Delete data is off: access ended for ${named}, ${start}`;
+/** Records a refused Delete data request as a case, in a transaction of its own. */
+export async function recordRequestedContentDeletionCase(db: Db, connection: { id: string; companyId: string }, actor: ContentDeletionActor) {
+  return db.transaction(async (tx) => recordContentDeletionCase(asDb(tx), connection, "requested", actor));
 }
 
-function caseDescription(connection: { id: string; name: string }, start: ToolConnectionContentDeletionReason, at: Date) {
+// The connection's id prefix only; see the note on disclosure at the top.
+const connectionRef = (connectionId: string) => `connection ${connectionId.slice(0, 8)}`;
+
+function caseTitle(connectionId: string, start: ToolConnectionContentDeletionReason) {
+  return start === "requested"
+    ? `Delete data is off: a deletion was asked for ${connectionRef(connectionId)}`
+    : `Delete data is off: access ended for ${connectionRef(connectionId)}, ${start}`;
+}
+
+function caseDescription(connectionId: string, start: ToolConnectionContentDeletionReason, at: Date) {
   return [
     `Deletion of what agents read through connections is switched off on this server (\`${CONNECTION_CONTENT_DELETION_VARIABLE}\`), so nothing was deleted and no deletion was queued.`,
     "",
-    `- Connection: ${connection.name} (\`${connection.id}\`)`,
+    `- Connection: the one whose id starts \`${connectionId.slice(0, 8)}\` (those who manage connections can open it)`,
     `- Start: \`${start}\`: ${START_TEXT[start]}`,
     `- At: ${at.toISOString()}`,
     "",
     "What was read through this connection stays in the run transcripts, tool results and records until the product owner decides.",
     "This case goes to the product owner the same hour. Do not turn deletion on, and do not remove or revoke the connection, without the product owner's word.",
   ].join("\n");
+}
+
+/** A transaction handle as the services' Db type, which a transaction provides. */
+function asDb(tx: object): Db {
+  return tx as Db;
+}
+
+/** An error's class and database code, never its message or query. */
+function boundedError(error: unknown) {
+  const cause = error instanceof Error && error.cause instanceof Error ? error.cause : null;
+  const code = (value: unknown) => {
+    const found = value && typeof value === "object" && "code" in value ? value.code : undefined;
+    return typeof found === "string" && /^[0-9A-Z]{5}$/.test(found) ? found : undefined;
+  };
+  return {
+    errorName: error instanceof Error ? error.name : typeof error,
+    causeName: cause?.name,
+    sqlState: code(error) ?? code(cause),
+  };
 }
 
 function isStart(value: unknown): value is ToolConnectionContentDeletionReason {
@@ -131,7 +215,7 @@ export function createContentDeletionCaseDelivery(db: Db) {
     const { caseKey } = row;
     const start = isStart(row.details?.reason) ? row.details.reason : "requested";
     return db.transaction(async (rawTx) => {
-      const tx = rawTx as unknown as Db;
+      const tx = asDb(rawTx);
       // A write held up by a lock fails after LOCK_TIMEOUT rather than holding up the pass.
       await tx.execute(sql.raw(`set local lock_timeout = '${LOCK_TIMEOUT}'`));
       // One writer per case across processes; the re-check makes a retry after a commit a no-op.
@@ -141,21 +225,18 @@ export function createContentDeletionCaseDelivery(db: Db) {
         eq(activityLog.action, CONTENT_DELETION_CASE_RAISED), sql`${activityLog.details} ->> 'caseKey' = ${caseKey}`,
       )).limit(1);
       if (done) return null;
-      const [connection] = await tx.select({ id: toolConnections.id, name: toolConnections.name }).from(toolConnections)
-        .where(and(eq(toolConnections.id, row.connectionId), eq(toolConnections.companyId, row.companyId)));
       // The first agent named in the setting that belongs to this company and is not terminated, in the setting's order.
       const caseAgentIds = contentDeletionCaseAgentIds();
       const candidates = caseAgentIds.length === 0 ? [] : await tx.select({ id: agents.id }).from(agents)
         .where(and(eq(agents.companyId, row.companyId), inArray(agents.id, caseAgentIds), ne(agents.status, "terminated")));
       const agent = caseAgentIds.map((id) => candidates.find((candidate) => candidate.id === id)).find(Boolean) ?? null;
-      const named = { id: row.connectionId, name: connection?.name ?? row.connectionId };
       const requestedBy = row.details?.requestedByActorType;
       const requestedById = typeof row.details?.requestedByActorId === "string" ? row.details.requestedByActorId : null;
       // Loaded here, not at module load: the task service's import graph reaches the access services that record cases.
       const { issueService } = await import("../../issues.js");
       const issue = await issueService(tx).create(row.companyId, {
-        title: caseTitle(named, start),
-        description: caseDescription(named, start, row.createdAt),
+        title: caseTitle(row.connectionId, start),
+        description: caseDescription(row.connectionId, start, row.createdAt),
         status: "todo",
         priority: "high",
         assigneeAgentId: agent?.id ?? null,
@@ -202,7 +283,8 @@ export function createContentDeletionCaseDelivery(db: Db) {
     const now = Date.now();
     for (const [id, at] of retryAt) if (at <= now) retryAt.delete(id);
     // The pass's bound, read from the database's clock, which stamps the owed rows.
-    const [{ until }] = await db.execute(sql`select clock_timestamp()::text as until`) as unknown as Array<{ until: string }>;
+    const [bound] = await db.execute<{ until: string }>(sql`select clock_timestamp()::text as until`);
+    const until = bound!.until;
     let cursor: { at: string; id: string } | null = null;
     for (;;) {
       const page = await owedPage(cursor, until);
@@ -214,7 +296,8 @@ export function createContentDeletionCaseDelivery(db: Db) {
           await raise(row);
         } catch (error) {
           retryAt.set(row.id, Date.now() + RETRY_MS);
-          logger.error({ err: error, companyId: row.companyId, connectionId: row.connectionId, caseKey: row.caseKey },
+          // Bounded fields only: a failed query's message carries its parameters, the task's own text among them.
+          logger.error({ ...boundedError(error), companyId: row.companyId, connectionId: row.connectionId, caseKey: row.caseKey },
             "Could not write the connection content deletion case; it stays owed and is retried");
         }
       }
