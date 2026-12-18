@@ -63,6 +63,8 @@ export function settledRetryPredecessorPredicate() {
           and coalesce(${issueRecoveryActions.evidence}->>'runId', ${issueRecoveryActions.evidence}->>'sourceRunId')
             = ${heartbeatRuns.retryOfRunId}::text
           and (${effectiveReconciliationHoldPredicate()}
+            -- A superseded review's hold, settled for the work that follows it, still refuses a retry of that review.
+            or ${issueRecoveryActions.evidence}->'automaticRecovery'->>'replay' = 'superseded'
             -- A newer hold superseded this one; the predecessor's obligation was not settled.
             or (${inArray(issueRecoveryActions.cause, [...EXECUTION_RECONCILIATION_CAUSES])}
               and ${issueRecoveryActions.status} = 'cancelled' and ${issueRecoveryActions.outcome} = 'cancelled')))

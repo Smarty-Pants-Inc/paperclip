@@ -16,6 +16,9 @@ import { readClaimedNativeStopRecovery } from "../../../services/native-runtime/
 import { hasConversationContinuationPolicy } from "../../../services/conversation-continuation.js";
 import { recordedUserStop, userStopBoundaryAt } from "../../../services/run-cancellation.js";
 import { getExecutionBlocker } from "../../../services/execution-blocker.js";
+import { settleSupersededReviewHold, supersededReviewHoldFor } from "../../../services/superseded-review-hold.js";
+import { persistActivity } from "../../../services/activity-log.js";
+import { emitSystemTaskBlockedAfterCommit } from "../../../services/product-telemetry.js";
 import { continueFreshInTransaction, recordFreshContinuationCheck } from "../../../services/fresh-continuation-fallback.js";
 import { validateReconstructedWorkspaceDispatch } from "../../../services/native-runtime/native-workspace-reconstruction.js";
 import { getNativeReviewAssignment } from "../../../services/native-runtime/native-review-participant.js";
@@ -1386,11 +1389,12 @@ export function createPostgresRunDispatchAdapter(
     }
     // A native run's own scheduled resume is not a hold against that run: the
     // same-run attempt is how its saved state (e.g. a governed wait) settles.
-    const [recovery, facts] = await Promise.all([
-      getExecutionBlocker(tx, run.companyId, issueId, {
-        conversationResetCommentId: deriveCommentId(contextSnapshot),
-        resumingNativeRunId: run.runtimeMode === "native" ? run.id : null,
-      }),
+    const blockerFor = () => getExecutionBlocker(tx, run.companyId, issueId, {
+      conversationResetCommentId: deriveCommentId(contextSnapshot),
+      resumingNativeRunId: run.runtimeMode === "native" ? run.id : null,
+    });
+    let [recovery, facts] = await Promise.all([
+      blockerFor(),
       loadStalenessFacts(
         {
           runId: run.id,
@@ -1406,6 +1410,21 @@ export function createPostgresRunDispatchAdapter(
         tx,
       ),
     ]);
+    // Fork: a superseded GitHub review's no-replay hold does not hold the work that follows it (this run), unless
+    // this run retries the superseded run itself. Bounded: each pass settles a distinct hold or stops.
+    for (let pass = 0; pass < 4 && recovery?.recoveryActionId && recovery.runId && run.retryOfRunId !== recovery.runId; pass += 1) {
+      if (!await settleSupersededReviewHold(tx, { companyId: run.companyId, issueId, recoveryActionId: recovery.recoveryActionId,
+        sourceRunId: recovery.runId, followingRunId: run.id, now })) break;
+      recovery = await blockerFor();
+    }
+    // A retry of the superseded review itself would deliver the old review: its settled hold still refuses it.
+    const supersededSource = !recovery && run.retryOfRunId ? await supersededReviewHoldFor(tx, {
+      companyId: run.companyId, issueId, sourceRunId: run.retryOfRunId }) : null;
+    if (supersededSource) return { issueId, facts: null, executionBlocker: null, decision: { stale: true as const,
+      errorCode: "execution_reconciliation_required" as const,
+      reason: "A newer review superseded the review this run retries. The newer review continues the task.",
+      details: { issueId, recoveryActionId: supersededSource.id },
+    } };
     if (recovery) return { issueId, facts: null, executionBlocker: recovery, decision: { stale: true as const,
       errorCode: "execution_reconciliation_required" as const, reason: recovery.nextAction,
       details: { issueId, recoveryActionId: recovery.recoveryActionId },
@@ -1475,6 +1494,72 @@ export function createPostgresRunDispatchAdapter(
     return { outcome: "deferred" as const, postCommitEffects: [statusEffect(waiting, run.status)] };
   }
 
+  /**
+   * Fork: a gate cancel of a task's LAST driver. The run was cancelled because the task holds an execution recovery
+   * that still blocks it (execution_reconciliation_required). When no live run (queued, running or a scheduled
+   * retry) and no unfinished wake (queued, claimed or deferred behind the execution) is left for the task, nothing
+   * acts on it again: it sat in todo, invisible, while a recovery sweep queued a run that this gate cancelled, about
+   * every ten minutes, until a person happened to continue it (Fork Reviewer tasks, Dec 17). The task then shows the
+   * wait the recovery already records, as itself: blocked, its unblock owner being the recovery's owner (the person
+   * it names, else the board), and the recovery's next action as what to do. Blocked takes it out of that sweep, so
+   * the loop stops. A receipt on the recovery records this run and the status it moved from.
+   *
+   * Left as it was: a task another run or wake still drives; one already blocked, in review or closed; a recovery
+   * still under way (open, saving work, continuing or due a recheck), which drives the task itself; and a recovery
+   * that no person owns (system or agent).
+   */
+  async function holdUndrivenTaskAfterGateCancel(tx: Db, run: HeartbeatRun, issueId: string,
+    decision: Extract<ReturnType<typeof decideQueuedRunStaleness>, { stale: true }>, now: Date) {
+    if (decision.errorCode !== "execution_reconciliation_required") return;
+    const recoveryActionId = readNonEmptyString(parseObject(decision.details).recoveryActionId);
+    if (!recoveryActionId) return;
+    const [hold] = await tx.select({ status: issueRecoveryActions.status, evidence: issueRecoveryActions.evidence,
+      ownerType: issueRecoveryActions.ownerType, ownerUserId: issueRecoveryActions.ownerUserId,
+      nextAction: issueRecoveryActions.nextAction }).from(issueRecoveryActions)
+      .where(and(eq(issueRecoveryActions.id, recoveryActionId), eq(issueRecoveryActions.companyId, run.companyId),
+        eq(issueRecoveryActions.sourceIssueId, issueId)));
+    const owner = hold?.ownerUserId ? { userId: hold.ownerUserId } : hold?.ownerType === "board" ? "board" as const : null;
+    if (!hold || !owner) return;
+    // Only a recovery that has finished its own work waits for its owner: settled under the no-replay policy, with no
+    // saved-work recovery, continuation or recheck still under way. An open recovery is its own driver.
+    const evidence = parseObject(hold.evidence);
+    const check = parseObject(evidence.freshContinuationCheck);
+    if (hold.status !== "resolved" || parseObject(evidence.automaticRecovery).replay !== "blocked"
+      || evidence.freshContinuation || ["exact_recovery_pending", "backoff"].includes(String(check.kind))
+      || ["scheduled", "running", "awaiting_evidence"].includes(String(parseObject(evidence.systemRecovery).state))) return;
+    const [liveRun] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+      eq(heartbeatRuns.companyId, run.companyId),
+      sql`${heartbeatRuns.id} <> ${run.id}`,
+      inArray(heartbeatRuns.status, ["queued", "running", "scheduled_retry"]),
+      or(eq(heartbeatRuns.nativeIssueId, issueId), eq(heartbeatRuns.issueId, issueId),
+        sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issueId}`),
+    )).limit(1);
+    if (liveRun) return;
+    const [liveWake] = await tx.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
+      eq(agentWakeupRequests.companyId, run.companyId),
+      inArray(agentWakeupRequests.status, ["queued", "claimed", "deferred_issue_execution"]),
+      sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`,
+    )).limit(1);
+    if (liveWake) return;
+    const [issue] = await tx.select({ status: issues.status }).from(issues)
+      .where(and(eq(issues.id, issueId), eq(issues.companyId, run.companyId)));
+    if (!issue || !["todo", "in_progress", "backlog"].includes(issue.status)) return;
+    const action = hold.nextAction?.trim() || decision.reason;
+    const projected = await issueService(tx).update(issueId, { status: "blocked", unblockDescriptor: { owner, action } }, tx);
+    if (!projected) return;
+    await emitSystemTaskBlockedAfterCommit(tx, projected, issue.status);
+    const gateCancelBlock = { runId: run.id, statusVersion: projected.statusVersion, previousStatus: issue.status, at: now.toISOString() };
+    await tx.update(issueRecoveryActions).set({
+      evidence: sql`coalesce(${issueRecoveryActions.evidence}, '{}'::jsonb) || ${JSON.stringify({ gateCancelBlock })}::jsonb`,
+      updatedAt: now,
+    }).where(and(eq(issueRecoveryActions.id, recoveryActionId), eq(issueRecoveryActions.companyId, run.companyId)));
+    await persistActivity(tx, { companyId: run.companyId, actorType: "system", actorId: "run-dispatch",
+      action: "issue.updated", entityType: "issue", entityId: issueId, runId: run.id,
+      details: { status: "blocked", previousStatus: issue.status, reason: "execution_reconciliation_required", recoveryActionId,
+        unblockOwner: owner },
+    });
+  }
+
   async function settleOlderRunHold(tx: Db, run: HeartbeatRun, issueId: string,
     blocker: NonNullable<Awaited<ReturnType<typeof getExecutionBlocker>>>, now: Date) {
     if (!blocker.recoveryActionId || !blocker.runId || blocker.runId === run.id) return;
@@ -1515,6 +1600,7 @@ export function createPostgresRunDispatchAdapter(
       }
       const cancelled = await cancelStaleRunInTx(tx, run, issueId, decision, input.expectedStatus, input.now);
       if (cancelled.outcome === "cancelled" && executionBlocker) await settleOlderRunHold(tx, run, issueId, executionBlocker, input.now);
+      if (cancelled.outcome === "cancelled") await holdUndrivenTaskAfterGateCancel(tx, run, issueId, decision, input.now);
       return cancelled;
     };
 
@@ -1579,6 +1665,7 @@ export function createPostgresRunDispatchAdapter(
             input.now,
             true, // This locked gate has not handed off to the provider callback.
           );
+          if (cancellation.outcome === "cancelled") await holdUndrivenTaskAfterGateCancel(tx, run, issueId, decision, input.now);
           return { dispatched: false as const, cancellation };
         }
       }
