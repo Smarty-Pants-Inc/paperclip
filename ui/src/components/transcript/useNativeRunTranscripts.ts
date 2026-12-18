@@ -7,7 +7,7 @@ import type { HeartbeatRunEvent } from "@paperclipai/shared";
 import type { TranscriptEntry } from "@/adapters";
 import { errorCodes } from "@/api/errors";
 import { heartbeatsApi } from "@/api/heartbeats";
-import { nativeRunActivityLabel, nativeRunEventsToTranscript } from "./native-run-events";
+import { nativeEnvironmentReused, nativeRunActivityLabel, nativeRunEventsToTranscript } from "./native-run-events";
 import { piStopReturnedCommentIds } from "./run-log-only-events";
 import { readTranscriptRequest } from "./read-transcript-request";
 
@@ -85,7 +85,7 @@ export function useNativeRunTranscripts(runs: readonly NativeRunTranscriptSource
   const [hydratedStatusByRun, setHydratedStatusByRun] = useState(new Map<string, { status: string; full: boolean }>());
   const [retryGeneration, setRetryGeneration] = useState(0);
   const retry = useCallback(() => setRetryGeneration((value) => value + 1), []);
-  const projectionCacheRef = useRef(new Map<string, { events: HeartbeatRunEvent[]; transcript: TranscriptEntry[]; activityLabel?: string; stopReturned?: string[] }>());
+  const projectionCacheRef = useRef(new Map<string, { events: HeartbeatRunEvent[]; transcript: TranscriptEntry[]; activityLabel?: string; stopReturned?: string[]; environmentReused: boolean }>());
   const cursorByRunRef = useRef(new Map<string, number>());
   const conversationOnlyByRunRef = useRef(new Map<string, boolean>());
 
@@ -408,9 +408,11 @@ export function useNativeRunTranscripts(runs: readonly NativeRunTranscriptSource
     }
   }, [nativeRuns, retryGeneration, options.enabled, options.companyId, stream.healthy, stream.epoch, queryClient, savedHistory]);
 
-  const { transcriptByRun, activityLabelByRun, stopReturnedByRun } = useMemo(() => {
+  const { transcriptByRun, activityLabelByRun, stopReturnedByRun, environmentReusedRunIds } = useMemo(() => {
     const transcripts = new Map<string, TranscriptEntry[]>();
     const labels = new Map<string, string>();
+    // Runs whose startup receipt says the computer was reused, so the line never names a computer starting.
+    const environmentReused = new Set<string>();
     // Pi's Stop receipt (the comments it handed back) is not drawn, but it is on
     // the page as soon as it is recorded, long before the stopped run ends.
     const stopReturned = new Map<string, string[]>();
@@ -427,17 +429,18 @@ export function useNativeRunTranscripts(runs: readonly NativeRunTranscriptSource
             ? piStopReturnedCommentIds(event.eventType, payload as Record<string, unknown>) ?? [] : [];
         });
         cached = { events, transcript: nativeRunEventsToTranscript(events), activityLabel: nativeRunActivityLabel(events),
-          stopReturned: returned.length ? [...new Set(returned)] : undefined };
+          stopReturned: returned.length ? [...new Set(returned)] : undefined, environmentReused: nativeEnvironmentReused(events) };
         projectionCacheRef.current.set(run.id, cached);
       }
       transcripts.set(run.id, cached.transcript);
       if (cached.activityLabel) labels.set(run.id, cached.activityLabel);
       if (cached.stopReturned) stopReturned.set(run.id, cached.stopReturned);
+      if (cached.environmentReused) environmentReused.add(run.id);
     }
     for (const id of projectionCacheRef.current.keys()) {
       if (!transcripts.has(id)) projectionCacheRef.current.delete(id);
     }
-    return { transcriptByRun: transcripts, activityLabelByRun: labels, stopReturnedByRun: stopReturned };
+    return { transcriptByRun: transcripts, activityLabelByRun: labels, stopReturnedByRun: stopReturned, environmentReusedRunIds: environmentReused as ReadonlySet<string> };
   }, [eventsByRun, nativeRuns, savedHistory]);
 
   const terminalHydratedRunIds = useMemo(() => new Set(nativeRuns
@@ -454,7 +457,7 @@ export function useNativeRunTranscripts(runs: readonly NativeRunTranscriptSource
   ).map(run => run.id)), [nativeRuns, savedHistory, hydratedStatusByRun]);
   return {
     terminalFullRunIds,
-    transcriptByRun, activityLabelByRun, stopReturnedByRun, errorsByRun, catchingUpRunIds, hydratedRunIds: availableRunIds, terminalHydratedRunIds: availableTerminalRunIds, retry,
+    transcriptByRun, activityLabelByRun, stopReturnedByRun, environmentReusedRunIds, errorsByRun, catchingUpRunIds, hydratedRunIds: availableRunIds, terminalHydratedRunIds: availableTerminalRunIds, retry,
     isInitialHydrating: nativeRuns.some((run) => !availableRunIds.has(run.id)),
   };
 }
