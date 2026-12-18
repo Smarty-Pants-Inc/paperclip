@@ -12,7 +12,8 @@ import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt, waitForC
 import { buildNativeExecutionInput } from "./native-execution-input.js";
 import { buildNativeCompletionContract } from "./completion-contracts.js";
 import {
-  closeIdleWarmNativeSessionsForRestart, executePaperclipNativeSession, idleWarmNativeSessionOwners, scopedRunnerdStateRoot,
+  closeIdleWarmNativeSessionsForRestart, closeWarmNativeSessionsForEnvironment, executePaperclipNativeSession,
+  idleWarmNativeSessionOwners, scopedRunnerdStateRoot,
   WARM_IDLE_CLOSE_MAX_RETRIES, warmIdleCloseRetryTiming, warmNativeSessionHeldOnSandbox,
 } from "./native-session-executor.js";
 import { materializeAsset } from "./runtime-context.js";
@@ -29,8 +30,8 @@ describeEmbeddedPostgres("a warm owner whose idle close failed", () => {
     vi.restoreAllMocks();
   });
 
-  realProcessIt.each(["first write commits", "first write refused", "late refusal", "late commit", "retained runner"])(
-    "one durable warning and a restorable journal after failed idle close: %s", async scenario => {
+  realProcessIt.each(["first write commits", "first write refused", "late refusal", "late commit", "retained runner", "expiry then idle"])(
+    "one warning per close reason and a restorable journal after failed idle close: %s", async scenario => {
     // Keep the real schedule's shape, only shorter: fast retries, then a backoff.
     Object.assign(warmIdleCloseRetryTiming, { retryMs: 200, backoffStartMs: 500, backoffMaxMs: 2_000 });
     const { companyId, agentId, runtimeRoot } = environment.current;
@@ -69,6 +70,8 @@ describeEmbeddedPostgres("a warm owner whose idle close failed", () => {
     const root = scopedRunnerdStateRoot(execution);
     const journalDirectory = join(root, "control-plane");
     const retained = scenario === "retained runner";
+    const expiry = scenario === "expiry then idle";
+    const sandbox = retained || expiry;
     const stateDirectory = join(workspace, ".paperclip-runtime", "paperclip-runner", "sessions",
       createHash("sha256").update(fixture.native.normalizedSessionId).digest("hex"), "runner");
     const children: ChildProcess[] = [];
@@ -95,7 +98,7 @@ describeEmbeddedPostgres("a warm owner whose idle close failed", () => {
         return { pid: result.pid, startedAt, exitCode: result.status, signal: result.signal, timedOut: false,
           stdout: result.stdout, stderr: result.stderr };
       } } };
-    if (retained) {
+    if (sandbox) {
       await db.insert(environments).values({ id: environmentId, name: `Box ${fixture.runId}`, driver: "sandbox" });
       await db.insert(environmentLeases).values({ id: leaseId, companyId, environmentId, heartbeatRunId: fixture.runId,
         issueId, provider: "fixture", providerLeaseId, leasePolicy: "reuse_by_environment" });
@@ -144,7 +147,7 @@ describeEmbeddedPostgres("a warm owner whose idle close failed", () => {
         create trigger intercept_warm_close_event before insert on heartbeat_run_events
           for each row execute function intercept_warm_close_event();`));
       const running = executePaperclipNativeSession({ db, execution, backend, useRunnerd: true,
-        runnerExecutionTarget: retained ? target : undefined, runnerIngressAuthorized: retained,
+        runnerExecutionTarget: sandbox ? target : undefined, runnerIngressAuthorized: sandbox,
         instructionWorkingCopy: { hasChanges: async () => false, collectStopped: async () => {}, retirementFailed: async () => { attempts++; } },
         runnerInstanceId: fixture.native.runnerInstanceId, turnTimeoutMs: 30_000 });
       await expect(running).resolves.toMatchObject({ exitCode: 0, timedOut: false });
@@ -168,10 +171,20 @@ describeEmbeddedPostgres("a warm owner whose idle close failed", () => {
       // saves no controller checkpoint.)
       const stored = await readStoredTaskRecords(db, { companyId, issueId });
       expect(stored.results).toMatchObject([{ runId: fixture.runId, schemaStatus: "accepted" }]);
+      if (scenario === "first write commits") {
+        const unrelated = await readStoredTaskRecords(db, { companyId: randomUUID(), issueId });
+        for (const [table, rows] of Object.entries(unrelated)) expect(rows, table).toHaveLength(0);
+      }
 
       const owned = () => idleWarmNativeSessionOwners().some(owner => owner.runId === fixture.runId);
       const exhausted = () => waitForCondition("all three fast checks completed", () => attempts === WARM_IDLE_CLOSE_MAX_RETRIES + 1 && owned(), 20_000);
-      if (delayed) {
+      if (expiry) {
+        // The expiry sweep and the timer it arms are distinct causes, even on the same owner.
+        const sweep = await closeWarmNativeSessionsForEnvironment({ db, environmentId, providerLeaseId,
+          ownerRunId: fixture.runId, reason: "warm window ended", forceStopUnsettled: false, retryIdleCloseOnFailure: true });
+        expect(sweep).toMatchObject({ closed: 0, busy: 0, failed: 1 });
+        await exhausted();
+      } else if (delayed) {
         // Block only this insert, not the other pool connections. The trigger has taken the sequence value,
         // but the first transaction is still open when the last bounded retirement check ends.
         await db.transaction(async tx => {
@@ -189,7 +202,12 @@ describeEmbeddedPostgres("a warm owner whose idle close failed", () => {
         expect(attempts).toBe(3);
         expect(inventories).toBeGreaterThanOrEqual(3);
       } else await exhausted();
-      await vi.waitFor(async () => expect(await failureEvents()).toHaveLength(1), { timeout: 5_000, interval: 100 });
+      await vi.waitFor(async () => {
+        const events = await failureEvents();
+        if (expiry) {
+          expect(events.map(row => row.payload?.reason).sort()).toEqual(["warm native session idle timeout", "warm window ended"]);
+        } else expect(events).toHaveLength(1);
+      }, { timeout: 5_000, interval: 100 });
       if (intercept) {
         const [writes] = await db.execute(sql`select last_value from warm_close_event_attempts`);
         expect(Number(writes?.last_value)).toBe(refuse ? 2 : 1);
