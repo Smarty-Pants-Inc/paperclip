@@ -1,0 +1,154 @@
+import { and, eq } from "drizzle-orm";
+import { expect, it } from "vitest";
+import { chatActions, heartbeatRuns } from "@paperclipai/db";
+import { githubChatReviewService } from "../../services/chat-github-reviews.js";
+import { githubResponseCommentService } from "../../services/chat-github-response-comments.js";
+import { describeEmbeddedPostgres, makeMessage, makeThread } from "./providers.js";
+import { createChatChannelHarness } from "./harness.js";
+import { createGitHubHarness } from "./github-harness.js";
+import { createGitHubReviewHarness } from "./github-review-harness.js";
+
+describeEmbeddedPostgres("GitHub review response head", () => {
+  const h = createChatChannelHarness();
+  const reviews = createGitHubReviewHarness(h, createGitHubHarness(h));
+  const progress = { body: "Reading the changes", idempotencyKey: "progress" };
+  const answer = { body: "Finished reading", idempotencyKey: "answer" };
+
+  async function automatic(expireOnWrite = false) {
+    const f = await reviews.reviewProjectionFixture(false);
+    const review = await f.admit();
+    const issueId = review.issueId!;
+    const [run] = await h.db.insert(heartbeatRuns).values({
+      companyId: f.companyId, agentId: f.assignedAgentId, status: "running", runtimeMode: "native",
+      contextSnapshot: await h.chatWakeContext({
+        endpointId: f.endpoint.id, issueId, provider: "github", providerMessageId: `pr-event:${f.event.deliveryId}`,
+      }),
+    }).returning();
+    const session = { companyId: f.companyId, agentId: f.assignedAgentId, issueId, runId: run.id };
+    let head = review.headSha;
+    let moveOnLookup = false;
+    let reads = 0;
+    let attempts = 0;
+    const advance = () => { head = "d".repeat(40); };
+    f.setSupplementalProviderFetch(async (input, init) => {
+      const url = new URL(String(input));
+      if (expireOnWrite && url.pathname.endsWith("/access_tokens")) {
+        return Response.json({ token: "fixture", expires_at: new Date(Date.now() + 3_600_000).toISOString() });
+      }
+      if (expireOnWrite && init?.method === "POST" && url.pathname.endsWith("/comments") && ++attempts === 1) {
+        advance();
+        return Response.json({ message: "Expired" }, { status: 401 });
+      }
+      if (url.pathname.endsWith(`/pulls/${review.pullNumber}`)) {
+        reads++;
+        return Response.json({ state: "open", head: { sha: head } });
+      }
+      if (moveOnLookup && (init?.method ?? "GET") === "GET" && url.pathname.includes("/comments")) advance();
+      return undefined;
+    });
+    const service = githubChatReviewService(h.db, f.providerFetch);
+    return {
+      ...f, run, review, advance, reads: () => reads, attempts: () => attempts,
+      moveDuringLookup: () => { moveOnLookup = true; },
+      execute: (operation: string, input: typeof progress) => service.execute(session, operation, input),
+    };
+  }
+
+  it.each(["comment", "update_comment"])("refuses %s if the head changes during response lookup", async operation => {
+    const f = await automatic();
+    if (operation === "update_comment") {
+      expect(await f.execute("update_comment", progress)).toMatchObject({ status: "processed" });
+      expect(f.responseWrites.map(write => write.method)).toEqual(["POST"]);
+    }
+    const reads = f.reads();
+    f.moveDuringLookup();
+    const result = await f.execute(operation, answer);
+    expect(f.responseWrites).toHaveLength(operation === "comment" ? 0 : 1);
+    expect(result).toMatchObject({ status: "cancelled", receipt: { code: "stale_head", retryable: false } });
+    expect(result.receipt).not.toHaveProperty("replyWriteStarted");
+    expect(f.reads() - reads).toBe(2);
+  });
+
+  it("refuses an already stale automatic response before staging a publication", async () => {
+    const f = await automatic();
+    f.advance();
+    await expect(f.execute("comment", answer)).rejects.toMatchObject({
+      details: { reasonCode: "github_review_superseded" },
+    });
+    expect(await h.db.select().from(chatActions).where(and(
+      eq(chatActions.endpointId, f.endpoint.id), eq(chatActions.kind, "github_review_publication"),
+    ))).toHaveLength(0);
+    expect(f.responseWrites).toHaveLength(0);
+    expect(f.reads()).toBe(1);
+  });
+
+  it("rechecks the head before resending a response rejected with a cached credential", async () => {
+    const f = await automatic(true);
+    const result = await f.execute("comment", answer);
+    expect(f.attempts()).toBe(1);
+    expect(f.responseWrites).toHaveLength(0);
+    expect(result).toMatchObject({ status: "cancelled", receipt: { code: "stale_head", retryable: false } });
+    expect(result.receipt).not.toHaveProperty("replyWriteStarted");
+    expect(f.reads()).toBe(3);
+  });
+
+  it("settles a stale terminal notice without retrying maintenance", async () => {
+    const f = await automatic();
+    await h.db.update(heartbeatRuns).set({ status: "failed" }).where(eq(heartbeatRuns.id, f.run.id));
+    f.moveDuringLookup();
+    const responses = githubResponseCommentService(h.db, f.providerFetch);
+    await responses.tryAcknowledge(f.review.deliveryId);
+    expect(f.responseWrites).toHaveLength(0);
+    const [response] = await h.db.select().from(chatActions).where(and(
+      eq(chatActions.deliveryId, f.review.deliveryId), eq(chatActions.kind, "github_response_comment"),
+    ));
+    expect(response).toMatchObject({ status: "cancelled", result: { code: "stale_head", final: true, retryable: false } });
+    expect(f.reads()).toBe(1);
+  });
+
+  it("keeps a manual answer without retiring a stale coalesced review's legacy placeholder", async () => {
+    const f = await automatic();
+    await f.execute("update_comment", progress);
+    const [main] = [...f.responseComments.values()];
+    // The old per-request receipt points at a different comment than the shared target.
+    const old = { ...main, id: main.id + 10 };
+    f.responseComments.set(old.id, old);
+    await h.db.update(chatActions).set({ result: { id: String(old.id), final: false } }).where(and(
+      eq(chatActions.deliveryId, f.review.deliveryId), eq(chatActions.kind, "github_response_comment"),
+    ));
+    const [conversation] = await h.readChatConversationsByEndpointId(f.endpoint.id);
+    const thread = makeThread({ channelId: f.event.repository, id: conversation.externalThreadId }).thread;
+    await h.deliverMessage({
+      callbacks: f.callbacks, endpointId: f.endpoint.id, provider: "github", thread, trigger: "mention",
+      message: makeMessage({ id: "8202", text: "Please respond", userId: f.event.author.id, userName: f.event.author.login, mentioned: true }),
+    });
+    const manual = await h.chatWakeContext({
+      endpointId: f.endpoint.id, issueId: conversation.issueId, provider: "github", providerMessageId: "8202",
+    });
+    await h.db.update(heartbeatRuns).set({ contextSnapshot: {
+      ...manual, wakeCommentIds: [f.run.contextSnapshot?.wakeCommentId, manual.wakeCommentId],
+    } }).where(eq(heartbeatRuns.id, f.run.id));
+    f.advance();
+    const reads = f.reads();
+    expect(await f.execute("comment", answer)).toMatchObject({ status: "processed" });
+    expect(f.responseWrites.map(write => write.id)).toEqual([main.id, main.id]);
+    expect(main.body).toContain(answer.body);
+    expect(old.body).toContain(progress.body);
+    const [sibling] = await h.db.select().from(chatActions).where(and(
+      eq(chatActions.deliveryId, f.review.deliveryId), eq(chatActions.kind, "github_response_comment"),
+    ));
+    expect(sibling).toMatchObject({ status: "cancelled", result: { code: "stale_head", final: true, retryable: false } });
+    expect(f.reads() - reads).toBe(1);
+  });
+
+  it("still posts progress and edits it with the final answer for a manual pull request", async () => {
+    const f = await reviews.publicationRetryFixture();
+    // A manual request needs no pull read to publish a response.
+    f.setSupplementalProviderFetch(null);
+    await f.service.execute(f.session, "update_comment", progress);
+    await f.service.execute(f.session, "comment", answer);
+    expect(f.responseWrites.map(write => write.method)).toEqual(["POST", "PATCH"]);
+    expect(f.responseWrites[1].id).toBe(f.responseWrites[0].id);
+    expect(f.responseWrites[1].body).toContain(answer.body);
+  });
+});

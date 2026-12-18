@@ -464,9 +464,13 @@ export async function githubBotRepositoryToken(
   ).token;
 }
 
+type RepositoryRequestOptions = Parameters<typeof githubBotRequest>[3] & {
+  recheckResponse?: () => Promise<void>;
+};
+
 export type GitHubBotRepositoryRequest = <T>(
   path: string,
-  options?: Parameters<typeof githubBotRequest>[3],
+  options?: RepositoryRequestOptions,
 ) => Promise<T>;
 
 function githubUnauthorized(error: unknown) {
@@ -494,7 +498,7 @@ export async function githubBotRepositoryClient(
   let current = Promise.resolve(
     await githubBotRepositoryTokenFor(db, companyId, endpointId, repositoryId, fetchImpl, { traceRetryWait }),
   );
-  return async <T>(path: string, options?: Parameters<typeof githubBotRequest>[3]) => {
+  return async <T>(path: string, options?: RepositoryRequestOptions) => {
     const used = current;
     const issued = await used;
     try {
@@ -513,7 +517,10 @@ export async function githubBotRepositoryClient(
           { refresh: true, traceRetryWait },
         );
       }
-      return githubBotRequest<T>(fetchImpl, (await current).token, path, options, traceRetryWait);
+      const refreshed = await current;
+      // A rejected write did not land, but the pull may have advanced during refresh.
+      await options?.recheckResponse?.();
+      return githubBotRequest<T>(fetchImpl, refreshed.token, path, options, traceRetryWait);
     }
   };
 }
