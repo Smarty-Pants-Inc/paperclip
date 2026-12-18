@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { agents, assets, companies, createDb, heartbeatRunEvents, heartbeatRuns, issueAttachments, issueComments, issues } from "@paperclipai/db";
-import { caseFactsFingerprint, type CaseExecutionContext } from "../case-context.js";
+import { caseExecutionMarkdown, caseFactsFingerprint, type CaseExecutionContext } from "../case-context.js";
 import { buildExecutionContinuation } from "../execution-continuation.js";
 import { startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
 import { buildPaperclipWakePayload } from "../heartbeat/run-preparation.js";
@@ -304,7 +304,7 @@ describe("the opening of a kept native session's next turn", () => {
   /** Runs over one kept session, each with its assignment, then a monitor wake's native input under the last one. */
   async function monitorAfter(issue: Awaited<ReturnType<typeof task>>,
     runs: Array<{ assignment: string; brief?: string; control?: boolean; noDigest?: boolean; unsubmitted?: boolean; startedOnly?: boolean }>, current: string,
-    issueEdit: Partial<{ status: string; priority: string }> = {}, currentBrief = current) {
+    issueEdit: Partial<{ status: string; priority: string }> = {}, currentBrief = current, caseRun = false) {
     // The brief's digest as task-context records it (paperclipTaskBriefSha256): the assignment without the wake's comments.
     const briefSha = (brief: string) => createHash("sha256").update(brief).digest("hex");
     const sessionId = randomUUID(), providerSessionId = randomUUID();
@@ -348,7 +348,7 @@ describe("the opening of a kept native session's next turn", () => {
           resumeDelta: { baseRunId: previousRun!.id, messages: [] } } } });
     const previousTurn = previousNativeTurn(previousRun!, { issueId: issue.id, currentExternalChat: false,
       assignmentDigest: nativeAssignmentDigest({ brief: briefSha(currentBrief), sections: "", wakeIssue: (wake as { issue?: unknown }).issue }),
-      previousSubmitted: await nativeRunSubmittedTurn(db, previousRun!) });
+      previousSubmitted: await nativeRunSubmittedTurn(db, previousRun!), ...(caseRun ? { caseGoverned: true } : {}) } as Parameters<typeof previousNativeTurn>[1]);
     return inputFor(runId, current, { resumedSession: true, previousTurn, wakePayload: wake });
   }
 
@@ -404,6 +404,31 @@ describe("the opening of a kept native session's next turn", () => {
     const brief = assignment(issue);
     const input = await monitorAfter(issue, [{ assignment: assignment(issue, { wakeCommentIds: [randomUUID()] }), brief }],
       assignment(issue, { wakeCommentIds: [randomUUID()] }), {}, brief);
+    expect(input.continuationPrompt, "the compact continuation").toEqual(expect.any(String));
+  }, 60_000);
+
+  // A workflow case's run renders the case section before the task's assignment. The case projection delivers case
+  // changes (facts, hand-overs, phase); the rest of the brief (the plan among it) is the digest's, as for any task.
+  const caseSection = (issue: Awaited<ReturnType<typeof task>>, phase: string) => {
+    const facts = { summary: "Bridge case", fields: {}, documents: [], relatedTasks: [], workProducts: [] };
+    return caseExecutionMarkdown({ id: "case", identifier: "KPT-C1", title: issue.title, phase, handoffVersion: phase === "triage" ? 1 : 2,
+      taskId: issue.id, issueStatusVersion: 1, factsSha256: caseFactsFingerprint(facts), data: JSON.stringify(facts),
+      incomingHandoff: null, omitted: false, readPath: "/api/cases/case" } as unknown as CaseExecutionContext);
+  };
+  it.each([false, true])("keeps the full framing for a case run's monitor wake after its plan changed (Compact now between: %s)", async (control) => {
+    const issue = await task();
+    const before = assignment(issue), after = assignment(issue, { criteria: "draft only, do not publish" });
+    const input = await monitorAfter(issue, [{ assignment: caseSection(issue, "triage") + before, brief: before },
+      ...(control ? [{ assignment: caseSection(issue, "triage") + after, brief: after, control }] : [])],
+    caseSection(issue, "triage") + after, {}, after, true);
+    expect(input.continuationPrompt ?? null, "the full framing").toBeNull();
+  }, 60_000);
+
+  it("opens a case run compact when only the case section changed", async () => {
+    const issue = await task();
+    const brief = assignment(issue);
+    const input = await monitorAfter(issue, [{ assignment: caseSection(issue, "triage") + brief, brief }],
+      caseSection(issue, "verification") + brief, {}, brief, true);
     expect(input.continuationPrompt, "the compact continuation").toEqual(expect.any(String));
   }, 60_000);
 });
