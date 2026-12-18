@@ -3,6 +3,8 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { eq } from "drizzle-orm";
+import { subscribeDatabaseWork } from "@paperclipai/db/work-signals";
+import { DELIVERY_QUEUES, notifyDeliveryWork } from "../delivery-work-notifications.js";
 import { afterAll, beforeAll, expect, it, vi } from "vitest";
 import { completionContracts, environmentLeases, environments, heartbeatRunEvents, heartbeatRuns, issues, nativeRunFinalizations } from "@paperclipai/db";
 import type { NativeExecutionInputV1 } from "@paperclipai/paperclip-runner";
@@ -145,7 +147,7 @@ describeEmbeddedPostgres("idle warm owner whose session another controller's run
       await closeWarmNativeSessionsForEnvironment({ environmentId, reason: "fixture cleanup" });
     };
     return {
-      closeFailures, release, waiting: {
+      closeFailures, release, db: fixture.db, ownerRunId: fixture.runId, waiting: {
         ownerBootId: finalized.controllerBootId!,
         // The holder's run row as the waiting controller reads it: from another process, so the holder's own
         // controller identity is not its own. Its live-owner wait decides from this row.
@@ -189,6 +191,28 @@ describeEmbeddedPostgres("idle warm owner whose session another controller's run
       await owner.release();
     }
     expect(readNativeSessionIdleWork()).toBe("none");
+  }, 45_000);
+
+  it("only arms a hand-over for the owner's company and includes that company in the wait signal", async () => {
+    const owner = await idleOwnerWithWaitingSuccessor("WARM-WAITING-COMPANY", 900_000);
+    const target = { runId: owner.ownerRunId, controllerBootId: owner.waiting.ownerBootId };
+    const armed = vi.spyOn(logger, "info");
+    const requests: unknown[] = [];
+    const unsubscribe = subscribeDatabaseWork(owner.db, DELIVERY_QUEUES.nativeWarmOwnerHandover, (event, hints) => {
+      if (event === "settled") for (const hint of hints ?? []) requests.push(JSON.parse(hint));
+    });
+    try {
+      await owner.db.transaction(tx => notifyDeliveryWork(tx, DELIVERY_QUEUES.nativeWarmOwnerHandover,
+        JSON.stringify({ ...target, companyId: randomUUID() })));
+      expect.soft(armed.mock.calls.some(([fields]) => (fields as { armOrigin?: unknown })?.armOrigin === "handover")).toBe(false);
+      await owner.waiting.waitOnOwner(target.controllerBootId);
+      expect(requests.at(-1)).toEqual({ ...target, companyId: environment.current.companyId });
+      await vi.waitFor(() => expect(readNativeSessionIdleWork()).toBe("none"), { timeout: 10_000, interval: 100 });
+    } finally {
+      unsubscribe();
+      armed.mockRestore();
+      await owner.release();
+    }
   }, 45_000);
 
   // One controller (cross-process work off, as here): a run's wait can only name another controller after a restart, and
