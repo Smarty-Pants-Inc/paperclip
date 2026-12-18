@@ -2,13 +2,11 @@ import { randomUUID } from "node:crypto";
 import { and, eq } from "drizzle-orm";
 import { expect, it } from "vitest";
 import { agentWakeupRequests, chatActions, completionContracts, environmentLeases, heartbeatRuns, issueRecoveryActions, issues,
-  nativeRunFinalizations, nativeRunResults } from "@paperclipai/db";
+  nativeRunFinalizations, nativeRunResults, workspaceOperations } from "@paperclipai/db";
 import { heartbeatService } from "../../services/heartbeat.js";
-import { finalizeNativeRun } from "../../services/native-runtime/native-run-finalizer.js";
+import { createDeliveryWorkCoordinator } from "../../services/delivery-work-coordinator.js";
 import { cancellationResultJson, requestedRunCancellation } from "../../services/run-cancellation.js";
 import { remoteTerminationReceipt } from "../../services/remote-execution-termination.js";
-import { createPostgresWakeQueueAdapter } from "../../modules/wake-queue/adapters/postgres.js";
-import { createReleaseIssueExecution } from "../../modules/wake-queue/application/use-cases.js";
 import { describeEmbeddedPostgres, makeMessage } from "./providers.js";
 import { createChatChannelHarness } from "./harness.js";
 import { createGitHubHarness } from "./github-harness.js";
@@ -55,13 +53,23 @@ describeEmbeddedPostgres("GitHub input after a restart", () => {
       const drain = await heartbeat.drainRunningRunsForShutdown("SIGTERM", new Date(), [runId]);
       expect(drain.restartSuspendedRunIds).toEqual([runId]);
     }
-    await finalizeNativeRun({ db, runId, workspaceFinalizeStatus: "succeeded", projectRunStatus: true });
     if (mode === "recorded") {
-      const [ended] = await h.readHeartbeatRunsById(runId);
-      await db.update(heartbeatRuns).set({ resultJson: cancellationResultJson(ended, "cancelled",
-        { ...ended.resultJson, prpRunTerminalState: "cancelled" }, "cancelled", "Native session cancelled") })
+      const [source] = await h.readHeartbeatRunsById(runId);
+      await db.update(heartbeatRuns).set({ resultJson: cancellationResultJson(source, "cancelled",
+        { ...source.resultJson, prpRunTerminalState: "cancelled" }, "cancelled", "Native session cancelled") })
         .where(eq(heartbeatRuns.id, runId));
     }
+    // The next server's result worker owns both finalization and release of the task.
+    await db.insert(workspaceOperations).values({ companyId, issueId, heartbeatRunId: runId,
+      phase: "workspace_finalize", status: "succeeded" });
+    const errors: unknown[] = [];
+    const delivery = createDeliveryWorkCoordinator({ owner: db, canRun: () => true, onError: error => errors.push(error) });
+    try {
+      await heartbeatService(db).registerNativeResultCommitWork(delivery, () => true).ready;
+    } finally {
+      await delivery.stop();
+    }
+    expect(errors).toEqual([]);
     const [run] = await h.readHeartbeatRunsById(runId);
     const [coord] = await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, runId));
     expect(run.status).toBe("cancelled");
@@ -70,14 +78,6 @@ describeEmbeddedPostgres("GitHub input after a restart", () => {
     });
     if (mode === "drain" || mode === "cleanup") expect(run.resultJson?.cancellation).toBeUndefined();
     expect(coord).toMatchObject({ phase: "committed", resultId, leaseOwner: null });
-    await createReleaseIssueExecution({
-      issueLock: createPostgresWakeQueueAdapter(db, {
-        resolveResponsibleUserId: async () => "owner-user",
-        getRoutineEnv: async () => ({ routineId: null, env: null, responsibleUserId: null }),
-        resolveSessionBeforeForWakeup: async () => null,
-      }),
-      recovery: { escalateStrandedAssignedIssue: async () => {}, escalateStrandedRecoveryIssueInPlace: async () => {} },
-    })({ companyId, runId, now: new Date(), suppressImmediateRecovery: true });
     const readHold = async () => (await db.select().from(issueRecoveryActions)
       .where(eq(issueRecoveryActions.sourceIssueId, issueId)))[0];
     const hold = await readHold();
