@@ -81,7 +81,9 @@ describe("a first native provider process crash", () => {
     const found: string[] = [];
     for (const view of ["mine", "company", "unassigned", "all"] as const) {
       const feed = await attentionService(db).list(f.companyId, { userId: f.boardUserId, view });
-      for (const item of feed.items) if (item.subject.id === f.issueId) found.push(`${view}:${item.dedupKey}`);
+      // A task's own card, or a recovery card on its hold.
+      for (const item of feed.items) if (item.subject.id === f.issueId
+        || (item.subject.metadata as { sourceIssueId?: unknown } | undefined)?.sourceIssueId === f.issueId) found.push(`${view}:${item.dedupKey}`);
     }
     return found;
   }
@@ -106,28 +108,71 @@ describe("a first native provider process crash", () => {
     expect((await db.select().from(issues).where(eq(issues.id, f.issueId)))[0]!.status).not.toBe("blocked");
   }, 120_000);
 
-  it("continues a Pi run's crash on the SAME saved session, not a new one", async () => {
+  it("continues a Pi run's first crash on the SAME saved session: the system holds it, nothing blocks the task", async () => {
+    // A resume that got no answer inside the start bound fails the run with this code, held as a watchdog hold.
     const f = await crashedRun();
     const [crashed] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId));
+    const held = await holdOf(f.issueId);
+    const [task] = await db.select().from(issues).where(eq(issues.id, f.issueId));
     await settleUnrecoverableExecutions(db, new Date());
     await deliverReconciledExecutions(db, heartbeatService(db).wakeup);
     const next = (await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, f.companyId), eq(heartbeatRuns.agentId, f.agentId))))
       .filter(run => run.id !== f.runId);
-    expect(next, "a next run exists for the task").toHaveLength(1);
-    expect(next[0]!.contextSnapshot).not.toMatchObject({ forceFreshSession: true });
-    expect(next[0]!.sessionIdBefore, "the next run starts from the crashed run's saved session").toBe(crashed!.nativeSessionId);
+    const snapshot = next[0]?.contextSnapshot as Record<string, unknown> | undefined;
+    expect({
+      hold: { kind: held?.kind, cause: held?.cause, ownerType: held?.ownerType },
+      taskAfterCrash: task!.status,
+      continuations: next.length,
+      sessionContinued: next[0]?.sessionIdBefore ?? null,
+      freshSession: snapshot?.forceFreshSession === true,
+      keptSession: snapshot?.keepSessionContinuation === true,
+    }).toEqual({
+      hold: { kind: "active_run_watchdog", cause: "native_provider_process_crashed", ownerType: "system" },
+      taskAfterCrash: "in_progress",
+      continuations: 1,
+      // Session before the crash = session the continuation runs on.
+      sessionContinued: crashed!.nativeSessionId,
+      freshSession: false,
+      keptSession: true,
+    });
   }, 120_000);
 
-  it("leaves a driver whose session this continuation cannot keep with the board, as before (guard)", async () => {
+  const blockedRows = (issueId: string) => db.select().from(activityLog).where(and(eq(activityLog.entityId, issueId),
+    eq(activityLog.action, "issue.updated"), sql`${activityLog.details}->>'status' = 'blocked'`));
+
+  it("leaves a driver whose session this continuation cannot keep with the board, blocked with its activity row (guard)", async () => {
     const f = await crashedRun(undefined, { pi: false });
     expect((await db.select().from(issues).where(eq(issues.id, f.issueId)))[0]!.status).toBe("blocked");
     expect(await holdOf(f.issueId)).toMatchObject({ ownerType: "board", status: "active" });
+    expect((await blockedRows(f.issueId)).map(row => row.details)).toEqual([expect.objectContaining({
+      status: "blocked", previousStatus: "in_progress", reason: "native_provider_process_crashed", unblockOwner: "board" })]);
+    await settleUnrecoverableExecutions(db, new Date());
+    await deliverReconciledExecutions(db, heartbeatService(db).wakeup);
+    const next = (await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, f.companyId), eq(heartbeatRuns.agentId, f.agentId))))
+      .filter(run => run.id !== f.runId);
+    expect(next, "the system continues nothing the board holds").toEqual([]);
   }, 120_000);
 
-  it("hands the hold to the board once it is older than the hand-off bound", async () => {
+  it("keeps a Pi run's other terminal failure with the board, blocked with its activity row (guard)", async () => {
+    const f = await crashedRun(new NativeProviderTerminalFailure("provider_failed", false), { pi: true });
+    expect((await db.select().from(issues).where(eq(issues.id, f.issueId)))[0]!.status).toBe("blocked");
+    expect(await holdOf(f.issueId)).toMatchObject({ ownerType: "board", status: "active" });
+    expect(await blockedRows(f.issueId)).toHaveLength(1);
+  }, 120_000);
+
+  it("hands a crash hold the system has not continued to the board once it is older than the hand-off bound", async () => {
     const f = await crashedRun();
     await handOffAgedNativeTerminalHolds(db, new Date(Date.now() + NATIVE_TERMINAL_HOLD_HANDOFF_MS + 1_000));
-    expect(await holdOf(f.issueId)).toMatchObject({ ownerType: "board" });
+    expect(await holdOf(f.issueId)).toMatchObject({ ownerType: "board", status: "active", cause: "native_provider_process_crashed" });
+    expect(await db.select().from(activityLog).where(and(eq(activityLog.entityId, f.issueId),
+      eq(activityLog.action, "issue.execution_recovery_handed_off")))).toHaveLength(1);
+    expect(await boardCards(f), "the handed-off hold is a person's card").not.toEqual([]);
+    await settleUnrecoverableExecutions(db, new Date());
+    await deliverReconciledExecutions(db, heartbeatService(db).wakeup);
+    const next = (await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, f.companyId), eq(heartbeatRuns.agentId, f.agentId))))
+      .filter(run => run.id !== f.runId);
+    expect(next, "the system continues nothing it handed to the board").toEqual([]);
+    expect(await holdOf(f.issueId)).toMatchObject({ ownerType: "board", status: "active" });
   }, 120_000);
 
   it("keeps a person-owned stop of the same shape with the board (guard)", async () => {
