@@ -19,9 +19,9 @@ export const WITHHELD_ANSWER_NOTE = "An answer was withheld: one of its question
  * was sent earlier and whose id holds a value registered since is only left out: it was sent.
  */
 export async function withholdUnsendableAnswers(db: Db, continuation: ExecutionContinuationEnvelope | null,
-  scope: { companyId: string; issueId: string; runId: string }): Promise<ExecutionContinuationEnvelope | null> {
+  scope: { companyId: string; issueId: string; runId: string }, readMask = providerInputRedactor): Promise<ExecutionContinuationEnvelope | null> {
   if (!continuation || (!continuation.humanResponses?.length && !continuation.interactionOutcomes?.length)) return continuation;
-  const mask = await providerInputRedactor(db, scope);
+  const mask = await readMask(db, scope);
   if (mask.values.length === 0) return continuation;
   const withheld = new Set<string>();
   let left = 0;

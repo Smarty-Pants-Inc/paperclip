@@ -6,13 +6,44 @@ import { agents, authUsers, heartbeatRuns, issueComments, issues } from "@paperc
 import { eq, sql } from "drizzle-orm";
 import { expect, it } from "vitest";
 import { heartbeatService } from "../services/heartbeat.js";
-import { providerInputRedactor } from "../services/provider-input-redaction.js";
+import { createPreparationRedactor, providerInputRedactor } from "../services/provider-input-redaction.js";
 import { createRunOutputSecretStore, createRunSecretRedactionRegistry } from "../services/run-secret-redaction.js";
 import { secretService } from "../services/secrets.js";
 import { describeEmbeddedPostgres, seedCompanyWithBoardAccess, useEmbeddedPostgres } from "./helpers/route-test-harness.js";
 
 describeEmbeddedPostgres("follow-up preparation on a long task", () => {
   const ctx = useEmbeddedPostgres("paperclip-follow-up-mask-");
+
+  it("sees changed and newly linked rows, and refuses a registry that becomes unreadable", async () => {
+    const db = ctx.db;
+    const { companyId } = await seedCompanyWithBoardAccess(db, "Registry changes");
+    const agentId = randomUUID(), issueId = randomUUID(), runId = randomUUID(), priorId = randomUUID(), addedId = randomUUID();
+    await db.insert(agents).values({ id: agentId, companyId, name: "Assistant" });
+    await db.insert(issues).values({ id: issueId, companyId, title: "Task" });
+    await db.insert(heartbeatRuns).values([
+      { id: runId, companyId, agentId, issueId, status: "running" },
+      { id: priorId, companyId, agentId, issueId, status: "succeeded" },
+      { id: addedId, companyId, agentId, status: "succeeded" },
+    ]);
+    const scope = { companyId, issueId, runId };
+    const read = createPreparationRedactor(db, companyId, runId);
+    const registry = createRunSecretRedactionRegistry(db);
+    await registry.register(companyId, addedId, "silver-cactus");
+    await registry.register(companyId, priorId, "silver-forest");
+    const input = { body: "silver-cactus silver-forest violet-meadow silver-forest-path", id: issueId };
+    const initial = await read(db, scope);
+    expect(initial(input)).toEqual((await providerInputRedactor(db, scope))(input));
+    await db.update(heartbeatRuns).set({ issueId }).where(eq(heartbeatRuns.id, addedId));
+    await createRunOutputSecretStore(db).registerAll(companyId, priorId, ["violet-meadow"]);
+    await registry.register(companyId, runId, "silver-forest-path");
+    const updated = await read(db, scope), fresh = await providerInputRedactor(db, scope);
+    expect(updated.values).toEqual(fresh.values);
+    expect(JSON.stringify(updated(input))).toBe(JSON.stringify(fresh(input)));
+    expect(updated(input)).not.toEqual(initial(input));
+    await db.update(heartbeatRuns).set({ contextSnapshot: { paperclipOutputSecretRedactions: null } })
+      .where(eq(heartbeatRuns.id, priorId));
+    await expect(read(db, scope)).rejects.toThrow("run_secret_registry_unreadable");
+  });
 
   it("reads unchanged registries once and masks the wake like a fresh read after environment registration", async () => {
     const db = ctx.db;
