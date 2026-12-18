@@ -1623,10 +1623,12 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
 export function resumeAuthorizationsFor(selection: {
   allowPiConnectionNotice?: ReadonlyArray<{ id: string; name: string; reason: string }>;
   allowPiInstructionChange?: boolean;
+  allowPiConnectionGuidanceChange?: boolean;
 }) {
   return {
     allowPiConnectionNotice: selection.allowPiConnectionNotice,
     allowPiInstructionChange: selection.allowPiInstructionChange,
+    allowPiConnectionGuidanceChange: selection.allowPiConnectionGuidanceChange,
   };
 }
 

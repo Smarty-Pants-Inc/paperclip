@@ -563,7 +563,9 @@ describe("the selection's resume authorizations reach the runtime handoff (fork)
     expect(resumeAuthorizationsFor({ allowPiConnectionNotice: omissions, allowPiInstructionChange: true })).toEqual({
       allowPiConnectionNotice: omissions, allowPiInstructionChange: true });
     expect(resumeAuthorizationsFor({ allowPiInstructionChange: true })).toEqual({ allowPiConnectionNotice: undefined, allowPiInstructionChange: true });
-    expect(resumeAuthorizationsFor({})).toEqual({ allowPiConnectionNotice: undefined, allowPiInstructionChange: undefined });
+    expect(resumeAuthorizationsFor({})).toEqual({ allowPiConnectionNotice: undefined, allowPiInstructionChange: undefined,
+      allowPiConnectionGuidanceChange: undefined });
+    expect(resumeAuthorizationsFor({ allowPiConnectionGuidanceChange: true })).toMatchObject({ allowPiConnectionGuidanceChange: true });
   });
 
   it("is the one place the heartbeat takes them from: no field of the selection is copied by hand", () => {
