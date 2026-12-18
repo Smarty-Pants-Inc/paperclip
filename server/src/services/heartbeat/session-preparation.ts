@@ -17,7 +17,7 @@ import {
   truncateDisplayId, type createHeartbeatRunState, type getAdapterSessionCodec,
 } from "./run-state.js";
 import {
-  buildEffectiveRunSessionConfigMetadata, holdSavedSessionConfigMetadata, readConfigFingerprintFromSessionParams,
+  buildEffectiveRunSessionConfigMetadata, readConfigFingerprintFromSessionParams, readSessionNoticeOwed, type SessionNoticeOwedCategory,
   readConfiguredModelFromAdapterConfig, readConfiguredModelFromSessionParams, resolveTaskSessionConfigFreshness,
   stripPaperclipSessionMetadataFromSessionParams, type EffectiveRunSessionConfigMetadata,
 } from "./workspaces.js";
@@ -378,7 +378,9 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
   const skillVersionsReplayed = !resetTaskSession && keptBySkillVersionReplay ? skillVersionChanges ?? [] : [];
   // Only a candidate, as for skills: the native layer must still prove a cold resume.
   // A freshness decision without the fork's kept list (upstream's shape) keeps nothing.
-  const instructionsReplayed = !resetTaskSession && (sessionConfigFreshness.keptChangedCategories ?? []).includes("instructions");
+  const owedBefore = !resetTaskSession && piSession && taskSession ? readSessionNoticeOwed(taskSession.sessionParamsJson) : [];
+  const instructionsReplayed = !resetTaskSession && ((sessionConfigFreshness.keptChangedCategories ?? []).includes("instructions")
+    || owedBefore.includes("instructions"));
   // Only a candidate, as for skills: the native layer resumes only this exact saved session under it.
   const connectionNoticeReplayed = !resetTaskSession && keptByPriorConnectionComposition ? [...omissions] : [];
   /**
@@ -472,13 +474,13 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
     const handoff = await getFreshSessionHandoff();
     if (handoff) context.paperclipFreshSessionHandoffMarkdown = handoff;
   }
-  // A Compact now run is an empty maintenance turn: it cannot deliver the notice for a carried instructions edit, so it saves the row as it
-  // was and leaves the edit owed to the next task turn. Only an instructions edit alone: a skill version replay and a moved connection
-  // notice are read back from the saved run's own record (the pinned versions, the verified omissions), which the compaction run replaces,
-  // so holding the old fingerprint for them would reset the next turn instead.
-  if (isContextCompactionRun(context) && instructionsReplayed && skillVersionsReplayed.length === 0 && connectionNoticeReplayed.length === 0
-    && taskSession && storedFingerprintDiffers) {
-    holdSavedSessionConfigMetadata(sessionConfigMetadata, storedConfig);
+  // A Compact now run is an empty maintenance turn: it cannot tell the conversation about a carried instructions edit, yet it saves the row
+  // (and its native checkpoint) under the current configuration. The row says what is owed, and the next task turn delivers it; any other
+  // run's save clears it. The fingerprints stay the current ones, so they always describe the checkpoint the compaction saved.
+  if (isContextCompactionRun(context) && piSession) {
+    const owedNow: SessionNoticeOwedCategory[] = [];
+    if (instructionsReplayed) owedNow.push("instructions");
+    if (owedNow.length > 0) sessionConfigMetadata.noticeOwed = owedNow;
   }
   return { sessionConfigMetadata, configuredModel, sessionConfigFreshness, resetTaskSession, sessionResetReason, sessionResetReasons, taskSessionForRun,
     skillVersionsReplayed, instructionsReplayed, connectionNoticeReplayed, authorizeSavedContext, taskSessionCredentialCompatible, credentialIdentityResetRunId, taskResumeSessionId, getFreshSessionHandoff, previousSessionParams };

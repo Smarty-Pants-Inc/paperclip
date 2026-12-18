@@ -228,6 +228,20 @@ describePostgres("a saved Pi task session, a skill version bump and an instructi
     expect(next.session.instructionsReplayed).toBe(true);
   }, 90_000);
 
+  it("two Compact now turns in a row keep the edit owed, and the first task turn after them delivers it once", async () => {
+    const f = await seed();
+    await prepareRun(f);
+    await prepareRun(f);
+    await editInstructions(f);
+    await prepareRun(f, { context: { contextCompactionRequestId: randomUUID() } });
+    const second = await prepareRun(f, { context: { contextCompactionRequestId: randomUUID() } });
+    expect(second.session.resetTaskSession, String(second.session.sessionResetReason)).toBe(false);
+    expect(second.session.instructionsReplayed).toBe(true);
+    const next = await prepareRun(f);
+    expect(next.session.instructionsReplayed).toBe(true);
+    expect((await prepareRun(f)).session.instructionsReplayed).toBe(false);
+  }, 90_000);
+
   it("a Compact now turn with nothing changed leaves nothing owed", async () => {
     const f = await seed();
     await prepareRun(f);
