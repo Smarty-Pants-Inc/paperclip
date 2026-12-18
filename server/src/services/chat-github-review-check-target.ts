@@ -20,6 +20,11 @@ export type GitHubReviewCheckRun = {
   status?: string;
   external_id?: string;
   app?: { id?: number };
+  name?: string;
+  html_url?: string;
+  details_url?: string;
+  conclusion?: string | null;
+  output?: { title?: string; summary?: string };
 };
 
 /** Callers list runs for the exact head in the bound repository. */
@@ -39,4 +44,50 @@ export function githubReviewCheckTarget(
     (allowBoardMetadata ? undefined : checks.find(item =>
       (item.status === "queued" || item.status === "in_progress") && matches(item, legacyId)));
   return { check, externalId, nonPrivateDetailsUrl: GITHUB_REVIEW_SETUP_GUIDE_URL };
+}
+
+// A terminal check write this action sent without seeing the reply: the run it
+// PATCHed, or the newest listed run (null for none) when it POSTed a new one.
+type UnconfirmedCheckWrite = { method: "POST" | "PATCH"; check: string | null };
+
+function unconfirmedCheckWrite(value: unknown): UnconfirmedCheckWrite | undefined {
+  const write = value as Partial<UnconfirmedCheckWrite> | null | undefined;
+  return (write?.method === "POST" || write?.method === "PATCH") &&
+    (write.check === null || typeof write.check === "string")
+    ? { method: write.method, check: write.check }
+    : undefined;
+}
+
+// A completed run stays with the review that wrote it, even if a new
+// review starts with identical output. After a lost reply the action knows
+// its PATCH target, or which run was newest just before its POST.
+export function githubReviewCheckAttempt(
+  listed: GitHubReviewCheckRun | undefined,
+  review: { checkId: string | null } | undefined,
+  unconfirmedWrite: unknown,
+  desired: {
+    status: string;
+    external_id: string;
+    details_url?: string;
+    conclusion?: string;
+    output: { title: string; summary: string };
+  },
+) {
+  const pending = unconfirmedCheckWrite(unconfirmedWrite);
+  const listedId = listed ? String(listed.id) : null;
+  // A refused event has no review and keeps the head's run. GitHub retains
+  // the conclusion on a PATCH back to in_progress, so always POST then.
+  const own = !review || review.checkId === listedId ||
+    (pending?.method === "PATCH" && pending.check === listedId) ||
+    (pending?.method === "POST" && pending.check !== listedId);
+  const check = listed?.status === "completed" && (desired.status !== "completed" || !own)
+    ? undefined : listed;
+  const write: UnconfirmedCheckWrite = { method: check ? "PATCH" : "POST", check: listedId };
+  // Queued and running share a status, but not their output.
+  const receipt = check?.html_url && check.external_id === desired.external_id && check.status === desired.status &&
+    (check.conclusion ?? null) === (desired.conclusion ?? null) &&
+    (!desired.details_url || check.details_url === desired.details_url) &&
+    check.output?.title === desired.output.title && check.output.summary === desired.output.summary
+    ? { id: check.id, html_url: check.html_url } : undefined;
+  return { check, write, receipt };
 }

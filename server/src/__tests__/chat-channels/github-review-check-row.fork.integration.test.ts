@@ -38,6 +38,9 @@ describeEmbeddedPostgres("GitHub review checks on an unchanged pull request head
       const url = String(input);
       calls.push(url);
       if (url.endsWith("/pulls/418")) return Response.json(pull);
+      if (url.includes("/pulls/418/files?")) {
+        return Response.json([{ filename: "src/math.ts", status: "modified", patch: "@@ -1 +1 @@\n-old\n+new" }]);
+      }
       if (url.includes("/check-runs?")) return Response.json({ check_runs: [...checks.values()].reverse() });
       if (url.includes("/check-runs") && (init?.method === "POST" || init?.method === "PATCH")) {
         if (unavailable) return Response.json({ message: "Service unavailable" }, { status: 503 });
@@ -47,7 +50,10 @@ describeEmbeddedPostgres("GitHub review checks on an unchanged pull request head
         checks.set(id, { ...checks.get(id), ...body, id, html_url: `https://github.com/checks/${id}`,
           app: { id: Number(f.endpoint.botExternalId) } });
         // The write landed, but its reply never arrives.
-        if (lost) throw new TypeError("fetch failed");
+        if (lost) {
+          lost = false;
+          throw new TypeError("fetch failed");
+        }
         return Response.json(checks.get(id));
       }
       return undefined;
@@ -100,6 +106,22 @@ describeEmbeddedPostgres("GitHub review checks on an unchanged pull request head
     const claim = async (runId: string) => githubChatReviewService(db, f.providerFetch).execute({
       companyId: f.companyId, agentId: f.assignedAgentId, issueId, runId,
     }, "begin_review", { reviewedCommit: pull.head.sha });
+    const submit = async (runId: string, loseResponse = false) => {
+      lost = loseResponse;
+      const result = await githubChatReviewService(db, f.providerFetch).execute({
+        companyId: f.companyId, agentId: f.assignedAgentId, issueId, runId,
+      }, "submit_review", {
+        reviewedCommit: pull.head.sha, score: 5, complete: true, summary: "Ready", rationale: "Reviewed the change",
+        coverage: { reviewedPaths: ["src/math.ts"], omittedPaths: [], limitations: [] }, findings: [],
+      });
+      expect(result).toMatchObject({ status: "processed", score: 5 });
+    };
+    const outagePass = async (delivery: string) => {
+      unavailable = true;
+      await pass(delivery);
+      unavailable = false;
+      expect(await action(delivery)).toMatchObject({ status: "failed", result: { retryable: true } });
+    };
     const fail = async (runId: string) => {
       await db.update(heartbeatRuns).set({ status: "failed" }).where(eq(heartbeatRuns.id, runId));
     };
@@ -119,15 +141,14 @@ describeEmbeddedPostgres("GitHub review checks on an unchanged pull request head
     expect(writes).toEqual(["POST 1 in_progress Queued for agent"]);
     const endAutomatic = async (outage: boolean) => {
       await start(`pr-event:${first}`, "succeeded");
-      unavailable = outage;
-      await pass(first);
-      unavailable = false;
-      expect(await action(first)).toMatchObject(outage
-        ? { status: "failed", result: { retryable: true } }
-        : { status: "processed", result: { state: "incomplete" } });
+      if (outage) await outagePass(first);
+      else {
+        await pass(first);
+        expect(await action(first)).toMatchObject({ status: "processed", result: { state: "incomplete" } });
+      }
       writes.length = 0;
     };
-    return { first, action, review, webhook, admitted, start, claim, fail, manual, endAutomatic, pass, loseReply, schedule,
+    return { first, action, review, webhook, admitted, start, claim, submit, fail, manual, endAutomatic, pass, outagePass, loseReply, schedule,
       pull, writes, calls };
   }
 
@@ -182,6 +203,33 @@ describeEmbeddedPostgres("GitHub review checks on an unchanged pull request head
       review: { state: "incomplete", checkId: "2" },
     });
   });
+
+  it.each(["before dispatch", "after a 503", "lost POST reply", "lost PATCH reply"])(
+    "publishes a scored reopen on its own check: %s", async scenario => {
+      const f = await fixture();
+      await f.endAutomatic(false);
+      expect(await f.review(f.first)).toMatchObject({ checkId: "1", state: "incomplete" });
+      const delivery = randomUUID();
+      expect((await f.webhook("reopened", delivery)).status).toBe(202);
+      await f.admitted(delivery);
+      await f.schedule(delivery, false);
+      if (scenario === "after a 503") await f.outagePass(delivery);
+      if (scenario === "lost PATCH reply") await f.pass(delivery);
+      const run = await f.start(`pr-event:${delivery}`, "running");
+      await f.claim(run.id);
+      await f.submit(run.id, scenario.startsWith("lost"));
+      await f.pass(delivery);
+      const review = await f.review(delivery);
+      expect(await f.action(delivery)).toMatchObject({
+        status: "processed", result: { code: "assessment_owns_check", reviewId: review.id },
+      });
+      expect({ first: (await f.review(f.first)).checkId, second: review.checkId, writes: f.writes }).toEqual({
+        first: "1", second: "2", writes: scenario === "lost PATCH reply"
+          ? ["POST 2 in_progress Queued for agent", "PATCH 2 completed 5/5"]
+          : ["POST 2 completed 5/5"],
+      });
+    },
+  );
 
   it.each(["new", "adopted"])("keeps one %s check run when the reply to its completed write is lost", async target => {
     const f = await fixture();

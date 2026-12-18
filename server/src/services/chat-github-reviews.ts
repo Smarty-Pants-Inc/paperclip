@@ -15,6 +15,7 @@ import { projectSafeChatPublicationText } from "./chat-publication-projection.js
 import { githubReviewCheckService } from "./chat-github-checks.js";
 import {
   githubReviewAllowsBoardMetadata,
+  githubReviewCheckAttempt,
   githubReviewCheckTarget,
   type GitHubReviewCheckRun,
   type GitHubReviewPullHead,
@@ -1211,7 +1212,7 @@ export function githubChatReviewService(
       };
     }
     if (name === "submit_review") {
-      const { review, policySnapshot } = await tracePreflight("review", async () => {
+      const { review, policySnapshot, correctionCheckId } = await tracePreflight("review", async () => {
         // A correction can be submitted directly. Keep the prior check visible
         // and defer creating a review row until the corrected assessment passes
         // validation and is staged atomically with its publication action.
@@ -1220,12 +1221,14 @@ export function githubChatReviewService(
           const existing = await existingReviewForRun(source, pull);
           return {
             review: existing,
+            correctionCheckId: published.checkId,
             policySnapshot: existing?.policySnapshot ?? reviewRowMetadata(source, pull).policySnapshot,
           };
         }
         const active = await reviewForHead(source, pull);
         return {
           review: active,
+          correctionCheckId: null,
           policySnapshot: active.policySnapshot,
         };
       });
@@ -1325,6 +1328,8 @@ export function githubChatReviewService(
               configurationRevision: meta.configurationRevision,
               policySnapshot: meta.policySnapshot,
               event: meta.event,
+              // A correction revises the published assessment, not a new attempt.
+              checkId: correctionCheckId,
               assessment,
               conclusion,
               state: nextState,
@@ -2017,7 +2022,6 @@ export function githubChatReviewService(
             const checkName = resolveGitHubReviewCheckName(
               review.policySnapshot.checkName,
             );
-            type NamedCheckRun = GitHubReviewCheckRun & { name?: string };
             const checkBinding = {
               repositoryId: source.repositoryId,
               endpointId: source.endpoint.id,
@@ -2025,71 +2029,63 @@ export function githubChatReviewService(
               headSha: review.headSha,
               appId: source.endpoint.botExternalId,
             };
-            const checks = await api.request<{ check_runs: NamedCheckRun[] }>(
+            const checks = await api.request<{ check_runs: GitHubReviewCheckRun[] }>(
               `/commits/${review.headSha}/check-runs?check_name=${encodeURIComponent(checkName)}&per_page=100`,
             );
             const { allowBoardMetadata } = await currentHead(review.headSha);
             const target = githubReviewCheckTarget(checkBinding, allowBoardMetadata, checks.check_runs);
             const { externalId, nonPrivateDetailsUrl } = target;
-            let check: NamedCheckRun | undefined = target.check;
-            // If checkName was changed after an in_progress check was already
-            // posted (and before review.checkId was saved), locate that exact
-            // unfinished check run by external_id so it is completed rather
-            // than orphaned. Ignore already-completed checks from prior
-            // attempts so a repeat review publishes under the new checkName.
-            if (!check && !review.checkId) {
-              const allChecks = await api.request<{ check_runs: NamedCheckRun[] }>(
+            let listed = target.check;
+            // A renamed check may still be unfinished, or it may already
+            // have completed on a PATCH whose response we lost.
+            if (!listed) {
+              const allChecks = await api.request<{ check_runs: GitHubReviewCheckRun[] }>(
                 `/commits/${review.headSha}/check-runs?per_page=100`,
               );
-              check = githubReviewCheckTarget(checkBinding, allowBoardMetadata,
-                allChecks.check_runs.filter((item) => item.status !== "completed")).check;
-            }
-            const existingCheckId =
-              check?.id ??
-              (review.checkId && /^[1-9][0-9]*$/.test(review.checkId)
-                ? Number(review.checkId)
-                : null);
-            const effectiveCheckName = check?.name ?? checkName;
-            // Persist a recovered check's ID before sending the completion
-            // PATCH so a lost response on retry still targets this exact check
-            // instead of skipping it once completed and creating a duplicate.
-            if (check && !review.checkId) {
-              const recoveredCheckId = String(check.id);
-              await lease.commit(async (tx) => {
-                await tx
-                  .update(chatGitHubReviews)
-                  .set({ checkId: recoveredCheckId, updatedAt: new Date() })
-                  .where(
-                    and(
-                      eq(chatGitHubReviews.id, review.id),
-                      isNull(chatGitHubReviews.checkId),
-                    ),
-                  );
-              });
+              listed = githubReviewCheckTarget(checkBinding, allowBoardMetadata, allChecks.check_runs.filter(item =>
+                review.checkId ? String(item.id) === review.checkId : item.status !== "completed")).check;
             }
             const detailsUrl = allowBoardMetadata ? (board ? `${board}/issues/${source.issue.id}` : null) : nonPrivateDetailsUrl;
-            await releaseEdges!.intent(lease.commit);
-            const postedCheck = await api.request<{
-              id: number;
-              html_url: string;
-            }>(existingCheckId ? `/check-runs/${existingCheckId}` : "/check-runs", {
-              method: existingCheckId ? "PATCH" : "POST",
-              body: {
-                name: effectiveCheckName,
-                head_sha: review.headSha,
-                external_id: externalId,
-                ...(detailsUrl ? { details_url: detailsUrl } : {}),
-                status: "completed",
-                conclusion,
-                output: {
-                  title: assessment.complete
-                    ? `${assessment.score}/5`
-                    : "Incomplete review",
-                  summary: renderSummary(allowBoardMetadata, !allowBoardMetadata),
-                },
+            const body = {
+              head_sha: review.headSha,
+              external_id: externalId,
+              ...(detailsUrl ? { details_url: detailsUrl } : {}),
+              status: "completed",
+              conclusion,
+              output: {
+                title: assessment.complete ? `${assessment.score}/5` : "Incomplete review",
+                summary: renderSummary(allowBoardMetadata, !allowBoardMetadata),
               },
-            });
-            await releaseEdges!.outcome(lease.commit, conclusion);
+            };
+            const { check, write, receipt: recovered } = githubReviewCheckAttempt(
+              listed, review, fresh.result?.unconfirmedWrite, body,
+            );
+            let postedCheck = recovered;
+            if (!postedCheck) {
+              const existingCheckId = check?.id ??
+                (review.checkId && /^[1-9][0-9]*$/.test(review.checkId) ? Number(review.checkId) : null);
+              if (!review.checkId) {
+                // Pin an adopted run before PATCH. For a POST we only know
+                // which run was newest before sending; keep that on the action.
+                await lease.commit(async tx => {
+                  if (check) {
+                    await tx.update(chatGitHubReviews)
+                      .set({ checkId: String(check.id), updatedAt: new Date() })
+                      .where(and(eq(chatGitHubReviews.id, review.id), isNull(chatGitHubReviews.checkId)));
+                  } else {
+                    await tx.update(chatActions).set({
+                      result: sql`coalesce(${chatActions.result}, '{}'::jsonb) || ${JSON.stringify({ unconfirmedWrite: write })}::jsonb`,
+                    }).where(eq(chatActions.id, action.id));
+                  }
+                });
+              }
+              await releaseEdges!.intent(lease.commit);
+              postedCheck = await api.request<{ id: number; html_url: string }>(
+                existingCheckId ? `/check-runs/${existingCheckId}` : "/check-runs",
+                { method: existingCheckId ? "PATCH" : "POST", body: { ...body, name: check?.name ?? checkName } },
+              );
+              await releaseEdges!.outcome(lease.commit, conclusion);
+            }
             await lease.commit(async (tx) => {
               await tx
                 .update(chatGitHubReviews)

@@ -25,6 +25,7 @@ import {
 } from "./chat-github-client.js";
 import {
   githubReviewAllowsBoardMetadata,
+  githubReviewCheckAttempt,
   githubReviewCheckTarget,
   type GitHubReviewCheckRun,
   type GitHubReviewPullHead,
@@ -38,25 +39,6 @@ import {
 export const GITHUB_REVIEW_CHECK_HEAD_POLL_MS = 5_000;
 export const GITHUB_REVIEW_CHECK_MAX_HEAD_POLL_MS = 300_000;
 const UNCHANGED_HEAD_POLL_LIMIT = Math.ceil(Math.log2(GITHUB_REVIEW_CHECK_MAX_HEAD_POLL_MS / GITHUB_REVIEW_CHECK_HEAD_POLL_MS));
-
-type ListedReviewCheck = GitHubReviewCheckRun & {
-  html_url?: string;
-  details_url?: string;
-  conclusion?: string | null;
-  output?: { title?: string; summary?: string };
-};
-
-// A terminal check write this action sent without seeing the reply: the run it
-// PATCHed, or the newest listed run (null for none) when it POSTed a new one.
-type UnconfirmedCheckWrite = { method: "POST" | "PATCH"; check: string | null };
-
-function unconfirmedCheckWrite(value: unknown): UnconfirmedCheckWrite | undefined {
-  const write = value as Partial<UnconfirmedCheckWrite> | null | undefined;
-  return (write?.method === "POST" || write?.method === "PATCH") &&
-    (write.check === null || typeof write.check === "string")
-    ? { method: write.method, check: write.check }
-    : undefined;
-}
 
 /** Check status follows the ordinary chat delivery/task/run. This outbox never
  * schedules an agent. Assessments are published by the governed review tool. */
@@ -142,7 +124,7 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
         if (!fresh || ["processed", "cancelled"].includes(fresh.status)) return;
         let attempts = Number(fresh.result?.attempts ?? 0);
         // Kept through failed dispatches until a later write is confirmed.
-        let unconfirmed = unconfirmedCheckWrite(fresh.result?.unconfirmedWrite);
+        let unconfirmed = fresh.result?.unconfirmedWrite;
         // A head claimed by another open PR refuses this PR's check writes.
         const guard = await githubReleaseHeadGuard(db, { companyId: action.companyId, endpointId: action.endpointId,
           repositoryId: event.repositoryId, pullNumber: event.pullNumber, headSha: event.headSha });
@@ -241,11 +223,11 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
           // Until task preparation commits, keep the queued deadline below
           // without publishing for a different delivery or recording a check ID.
           if ((review || state === "manual_required") && (fresh.result?.state !== state || !postedCheckId)) {
-            const checks = await request<{ check_runs: ListedReviewCheck[] }>(
+            const checks = await request<{ check_runs: GitHubReviewCheckRun[] }>(
               `/commits/${event.headSha}/check-runs?check_name=${encodeURIComponent(checkName)}&per_page=100`,
             );
             const allowBoardMetadata = githubReviewAllowsBoardMetadata(current, event.repositoryId);
-            const { check, externalId, nonPrivateDetailsUrl } = githubReviewCheckTarget({
+            const { check: listed, externalId, nonPrivateDetailsUrl } = githubReviewCheckTarget({
               repositoryId: event.repositoryId,
               endpointId: action.endpointId,
               number: event.pullNumber,
@@ -262,40 +244,24 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
                 ? `${origin}/${encodeURIComponent(source.companyPrefix)}/${detailsPath}`
                 : null;
             }
-            // GitHub retains a completed check's conclusion when PATCHed back to
-            // queued/in_progress. A fresh attempt needs a new check run with the
-            // same stable name; otherwise a prior success still looks passing.
-            // A completed run also stays the result of the review that wrote it:
-            // a different review of this head (a new request) publishes its own
-            // run, whatever its first state and even with identical output. Its
-            // own runs are the one its row recorded and the target of a terminal
-            // write whose reply was lost. A refused event has no review and keeps
-            // the head's run.
-            const listedId = check ? String(check.id) : undefined;
-            const ownCheck = !review || (!!listedId && (review.checkId === listedId ||
-              (unconfirmed?.method === "PATCH" && unconfirmed.check === listedId) ||
-              (unconfirmed?.method === "POST" && unconfirmed.check !== listedId)));
-            const updateCheck =
-              check &&
-              (check.status !== "completed" || (status === "completed" && ownCheck));
             const output = {
               title,
               summary: `${title}. ${forkHead ? "Paperclip starts no work for a pull request whose head is in another repository, and a mention of the bot does not start one either." : state === "manual_required" ? "An authorized person can mention the bot to request a review of this head. Automatic review was not authorized by the bot configuration." : "This check follows the assigned Paperclip agent's task execution. Only a validated assessment can produce a passing score."}\n\nCommit: ${event.headSha}`,
             };
-            // A different action (or a write whose reply was lost) may already
-            // have published this exact output. Queued and running share a status.
-            const existing: ListedReviewCheck | undefined = updateCheck ? check : undefined;
-            let posted: { id: number; html_url: string };
-            if (existing?.html_url && existing.external_id === externalId && existing.status === status &&
-                (existing.conclusion ?? null) === (status === "completed" ? conclusion : null) &&
-                (!detailsUrl || existing.details_url === detailsUrl) &&
-                existing.output?.title === output.title && existing.output.summary === output.summary) {
-              posted = { id: existing.id, html_url: existing.html_url };
-            } else {
+            const body = {
+              name: checkName,
+              head_sha: event.headSha,
+              external_id: externalId,
+              ...(detailsUrl ? { details_url: detailsUrl } : {}),
+              status,
+              ...(status === "completed" ? { conclusion } : {}),
+              output,
+            };
+            const { check, write, receipt } = githubReviewCheckAttempt(listed, review, unconfirmed, body);
+            let posted = receipt;
+            if (!posted) {
               if (review && status === "completed") {
-                // Saved before sending, so a retry after a lost reply still
-                // finds this review's own run instead of posting another.
-                const write: UnconfirmedCheckWrite = { method: updateCheck ? "PATCH" : "POST", check: listedId ?? null };
+                // Keep the attempt binding even if the reply never arrives.
                 await lease.commit(async (tx) => {
                   await tx.update(chatActions).set({ result: { ...fresh.result, unconfirmedWrite: write } })
                     .where(eq(chatActions.id, id));
@@ -304,19 +270,8 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
               }
               await releaseEdges.intent(lease.commit);
               posted = await request<{ id: number; html_url: string }>(
-                updateCheck ? `/check-runs/${check.id}` : "/check-runs",
-                {
-                  method: updateCheck ? "PATCH" : "POST",
-                  body: {
-                    name: checkName,
-                    head_sha: event.headSha,
-                    external_id: externalId,
-                    ...(detailsUrl ? { details_url: detailsUrl } : {}),
-                    status,
-                    ...(status === "completed" ? { conclusion } : {}),
-                    output,
-                  },
-                },
+                check ? `/check-runs/${check.id}` : "/check-runs",
+                { method: write.method, body },
               );
               await releaseEdges.outcome(lease.commit, status === "completed" ? conclusion : null);
             }
