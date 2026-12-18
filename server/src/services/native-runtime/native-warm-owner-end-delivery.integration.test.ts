@@ -3,7 +3,7 @@ import { and, eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   agentWakeupRequests, agents, authUsers, companies, companyMemberships, createDb, heartbeatRunEvents, heartbeatRuns, issueComments, issueRecoveryActions, issues,
-  nativeRunFinalizations,
+  nativeRunFinalizations, environmentLeases, environments,
 } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
 import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../execution-recovery-resolution.js";
@@ -12,6 +12,7 @@ import { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
 import { prepareConversationTurn } from "../agent-conversations.js";
 import { queuedCommentIdsFromRunContext, queuedCommentIdsFromWakePayload } from "../issue-queued-comment-queue.js";
 import { requeueNativePreDispatchInput } from "./native-predispatch-input.js";
+import { readStopOnlyCleanup } from "../sandbox-stop-and-retain.js";
 import { heartbeatService } from "../heartbeat.js";
 import { appendHeartbeatRunEvent } from "../heartbeat-run-events.js";
 import { deferNativeControllerRecovery, WARM_OWNER_HANDOVER_TIMEOUT_MS } from "./native-controller-recovery.js";
@@ -262,6 +263,23 @@ suite("a run whose wait on a warm owner ends at the bound", () => {
     await expectNextOpening(f, [f.b.id]);
     await expectSavedSource(f);
   }, 90_000);
+
+  it("keeps the reusable warm sandbox under stop-only cleanup if its plugin is unavailable", async () => {
+    const f = await waiterWithMessages("refusal");
+    const provider = "test-unavailable", pluginId = randomUUID(), providerLeaseId = randomUUID();
+    const [environment] = await db.insert(environments).values({ name: "Warm", driver: "sandbox", config: { provider } }).returning();
+    const [lease] = await db.insert(environmentLeases).values({ companyId, issueId: f.issueId, heartbeatRunId: f.runId,
+      environmentId: environment.id, provider, providerLeaseId, status: "active", leasePolicy: "reuse_by_environment",
+      metadata: { driver: "sandbox", provider, pluginId, sandboxProviderPlugin: true,
+        reusableSandboxLease: { adapterType: "paperclip_runner" }, sandboxLeaseAcquisition: { outcome: "acquired" } } }).returning();
+    await recoverPerRun(f.heartbeat);
+    expect((await dumpState(f)).run.errorCode).toBe("native_warm_owner_handover_timeout");
+    const [after] = await db.select().from(environmentLeases).where(eq(environmentLeases.id, lease.id));
+    // No provider is registered here. An unavailable stop must leave a durable stop-and-retain
+    // intent for this exact allocation, never the ordinary release/destroy path.
+    expect(readStopOnlyCleanup(after)).toMatchObject({ leaseId: lease.id, runId: f.runId, providerLeaseId, pluginId });
+    expect(after.status).toBe("pending_cleanup");
+  }, 30_000);
 
   it("never ends a waiter whose resume lease is live, whatever the task says", async () => {
     const f = await waiterWithMessages("refusal", { leaseLive: true });
