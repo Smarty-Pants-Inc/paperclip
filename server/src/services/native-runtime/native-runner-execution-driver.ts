@@ -66,14 +66,21 @@ export function callingRun(): { runId: string; trace: NativeRunTrace } | undefin
   const trace = active?.trace.deref();
   return active && trace && !trace.finished ? { runId: active.runId, trace } : undefined;
 }
+
+// A late callback still belongs to its caller. Losing the trace must not
+// redirect its registration timings to the run that created the driver.
+function callingRunId(): string | undefined {
+  return nativeRunnerRegistrationTrace.getStore()?.runId;
+}
+
 const deferredRegistrationRows = new Set([
   "runner.checkpoint.register", "runner.transport.connect", "runner.artifact.prepare", "runner.ingress.acquire",
   "runner.transport.selected", "runner.transport.activation", "runner.ingress.wait_for_process", "runner.transport.ready", "runner.prp.authenticate",
 ]);
 function registrationTiming(input: NativeRunnerExecutionDriverInput, identity: RunnerIdentity) {
-  const active = callingRun();
-  const retained = active !== undefined && active.runId === identity?.runId && active.runId !== input.binding.runId;
-  const trace = retained ? active.trace : input.trace;
+  const caller = callingRunId();
+  const retained = caller !== undefined && caller === identity?.runId && caller !== input.binding.runId;
+  const trace = retained ? callingRun()?.trace : input.trace;
   return { attachesHeldRunner: retained,
     measure<T>(name: string, work: () => Promise<T>, options: { parentName?: string } = {}) {
       return trace ? trace.measure(name, work, { ...options, deferRunLog: retained && deferredRegistrationRows.has(name) }) : work();
