@@ -159,13 +159,10 @@ export async function nativeRunSubmittedTurn(db: Db, run: { id: string; companyI
  */
 export function previousNativeTurn(
   previousNativeRun: NonNullable<Awaited<ReturnType<typeof findNativeSessionResumeRun>>>,
-  input: { issueId: string; currentExternalChat: boolean; assignmentDigest: string; previousSubmitted: boolean; caseGoverned?: boolean },
+  input: { issueId: string; currentExternalChat: boolean; assignmentDigest: string; previousSubmitted: boolean },
 ) {
-  // A workflow case's run renders the case as its brief and its compact turn carries the case's own projection
-  // (changed facts, hand-overs, phase; native-continuation.ts refuses the compact turn without it), so the case
-  // projection, not the assignment digest, governs it.
   const recordedDigest = readNonEmptyString(parseObject(previousNativeRun.runnerProfileJson).nativeDeliveredAssignmentDigest);
-  if (!input.caseGoverned && (!input.previousSubmitted || !recordedDigest || recordedDigest !== input.assignmentDigest)) return null;
+  if (!input.previousSubmitted || !recordedDigest || recordedDigest !== input.assignmentDigest) return null;
   try {
     const previousInput = parseNativeExecutionInput(parseObject(previousNativeRun.runnerProfileJson).nativeExecutionInput);
     const previousWake = normalizePaperclipWakePayload(parseObject(previousNativeRun.contextSnapshot).paperclipWake);
@@ -179,10 +176,11 @@ export function previousNativeTurn(
       if (savedIssue.id !== input.issueId || typeof savedIssue.title !== "string" ||
         (savedIssue.description !== null && typeof savedIssue.description !== "string")) return null;
       return { runId: previousNativeRun.id, task: { title: savedIssue.title, description: savedIssue.description as string | null },
-        githubReviewConfigurationKeys, nativeExecutionInput: previousInput, deliveredNoBrief };
+        githubReviewConfigurationKeys, ...(deliveredNoBrief ? {} : { nativeExecutionInput: previousInput }), deliveredNoBrief };
     }
-    return { runId: previousNativeRun.id, task: previousInput.task, githubReviewConfigurationKeys, nativeExecutionInput: previousInput,
-      deliveredNoBrief };
+    // A session control run's prepared input is no baseline for a workflow case's projection either: it submitted none.
+    return { runId: previousNativeRun.id, task: previousInput.task, githubReviewConfigurationKeys,
+      ...(deliveredNoBrief ? {} : { nativeExecutionInput: previousInput }), deliveredNoBrief };
   } catch {
     // An invalid prior snapshot must use the fresh bootstrap.
     return null;
@@ -1064,7 +1062,6 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
               previousTurn: !previousNativeRun || nativeReviewRequest ? null : previousNativeTurn(previousNativeRun, {
                 issueId: issueRef.id, currentExternalChat: !!paperclipWakePayload?.externalChatProvider,
                 assignmentDigest, previousSubmitted: previousTurnSubmitted,
-                caseGoverned: !!context.paperclipCase,
               }),
               conversationMode: context.conversationMode === true,
               agentId: agent.id,

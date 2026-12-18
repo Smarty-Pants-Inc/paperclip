@@ -492,8 +492,13 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
   const taskMarkdownAssignmentCompact = markdown({ includeDescription: false, includePlanBody: compactPlanBody, includeWakeComments: false });
   // The task's brief as a kept native session holds it: the assignment without this wake's comments (their ids, bodies
   // and files belong to the wake). Runtime selection compares its digest with the last delivered one.
+  // A workflow case's section is left out: the compact turn's case projection delivers case changes (facts, hand-overs,
+  // phase); the rest of the brief, the plan among it, is the digest's.
   const taskBriefSha256 = taskMarkdownAssignment
-    ? createHash("sha256").update(markdown({ includeWakeComments: false, wakeComment: null, wakeComments: [], attachmentOmissions: [] })).digest("hex")
+    ? createHash("sha256").update(liveVoiceTaskPrefix
+      + [buildPaperclipTaskMarkdown({ ...taskMarkdownInput, taskPlan, includeWakeComments: false, wakeComment: null, wakeComments: [], attachmentOmissions: [] }),
+        heldElsewhere, standingChecks].filter(Boolean).join("\n\n")
+      + chatCompletionInstruction(context)).digest("hex")
     : null;
   if (issueRef) {
     context.paperclipIssue = {

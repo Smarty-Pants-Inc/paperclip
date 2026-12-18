@@ -304,7 +304,7 @@ describe("the opening of a kept native session's next turn", () => {
   /** Runs over one kept session, each with its assignment, then a monitor wake's native input under the last one. */
   async function monitorAfter(issue: Awaited<ReturnType<typeof task>>,
     runs: Array<{ assignment: string; brief?: string; control?: boolean; noDigest?: boolean; unsubmitted?: boolean; startedOnly?: boolean }>, current: string,
-    issueEdit: Partial<{ status: string; priority: string }> = {}, currentBrief = current, caseRun = false) {
+    issueEdit: Partial<{ status: string; priority: string }> = {}, currentBrief = current, _caseRun = false) {
     // The brief's digest as task-context records it (paperclipTaskBriefSha256): the assignment without the wake's comments.
     const briefSha = (brief: string) => createHash("sha256").update(brief).digest("hex");
     const sessionId = randomUUID(), providerSessionId = randomUUID();
@@ -348,7 +348,7 @@ describe("the opening of a kept native session's next turn", () => {
           resumeDelta: { baseRunId: previousRun!.id, messages: [] } } } });
     const previousTurn = previousNativeTurn(previousRun!, { issueId: issue.id, currentExternalChat: false,
       assignmentDigest: nativeAssignmentDigest({ brief: briefSha(currentBrief), sections: "", wakeIssue: (wake as { issue?: unknown }).issue }),
-      previousSubmitted: await nativeRunSubmittedTurn(db, previousRun!), ...(caseRun ? { caseGoverned: true } : {}) } as Parameters<typeof previousNativeTurn>[1]);
+      previousSubmitted: await nativeRunSubmittedTurn(db, previousRun!) });
     return inputFor(runId, current, { resumedSession: true, previousTurn, wakePayload: wake });
   }
 
