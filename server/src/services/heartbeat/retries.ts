@@ -638,7 +638,13 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
     );
     const consumedAttempts = serverRestartLane
       ? serverRestartAttemptCount(run, now) : executionRetryAttemptCount(run, retryReason);
-    const nextAttempt = consumedAttempts + 1;
+    // An exhausted undated quota wait still owns its task and exact input.
+    // Keep the native retry receipt but give it no dispatch deadline: only
+    // Retry Now, an account change or a person's reply can make it due.
+    const quotaWait = retryReason === PROVIDER_LIMIT_WAIT_RETRY_REASON && run.errorCode === "provider_limit_wait"
+      ? parseObject(run.resultJson?.providerLimitWait) : null;
+    const parkQuota = quotaWait?.parked === true;
+    const nextAttempt = quotaWait?.episodeRunId ? 1 : consumedAttempts + 1;
     // An interrupted preparation never spends failures, but it never revives
     // a chain whose real failures already spent the failure budget either.
     const failureBudgetSpent = interruptedPreparationLane && opts?.maxAttempts == null
@@ -850,6 +856,7 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
       Object.keys(workspaceValidationRetryPayload).length > 0;
     const retryContextSnapshot: Record<string, unknown> = withRecoveryContext(
       {
+        ...(parkQuota ? parseObject(quotaWait.recoveredInput) : {}),
         ...contextSnapshot,
         executionRetryAccounting: accountingForScheduledRetry(run, retryReason, schedule.attempt, now),
         retryOfRunId: run.id,
@@ -891,7 +898,7 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
           ? { errorFamily: transientRecovery.errorFamily }
           : {}),
         scheduledRetryAttempt: schedule.attempt,
-        scheduledRetryAt: schedule.dueAt.toISOString(),
+        scheduledRetryAt: parkQuota ? null : schedule.dueAt.toISOString(),
         ...(transientRetryNotBefore
           ? { transientRetryNotBefore: transientRetryNotBefore.toISOString() }
           : {}),
@@ -1295,7 +1302,7 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
                   ? { errorFamily: transientRecovery.errorFamily }
                   : {}),
                 scheduledRetryAttempt: schedule.attempt,
-                scheduledRetryAt: schedule.dueAt.toISOString(),
+                scheduledRetryAt: parkQuota ? null : schedule.dueAt.toISOString(),
                 ...(transientRetryNotBefore
                   ? {
                       transientRetryNotBefore:
@@ -1342,7 +1349,7 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
             responsibleUserId,
             sessionIdBefore: sessionBefore,
             retryOfRunId: run.id,
-            scheduledRetryAt: schedule.dueAt,
+            scheduledRetryAt: parkQuota ? null : schedule.dueAt,
             scheduledRetryAttempt: schedule.attempt,
             scheduledRetryReason: retryReason,
             continuationAttempt: readContinuationAttempt(
@@ -1514,6 +1521,9 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
     }
 
     const retryRun = scheduleResult.run;
+    if (parkQuota && retryRun.status === "scheduled_retry" && !retryRun.scheduledRetryAt) {
+      return { outcome: "parked" as const, run: retryRun };
+    }
     const dueAt = retryRun.scheduledRetryAt
       ? new Date(retryRun.scheduledRetryAt)
       : schedule.dueAt;

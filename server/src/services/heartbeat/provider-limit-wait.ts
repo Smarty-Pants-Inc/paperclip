@@ -1,4 +1,4 @@
-import { and, eq, gt, inArray, sql } from "drizzle-orm";
+import { and, eq, gt, inArray, isNull, or, sql } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
 import type { Db } from "@paperclipai/db";
 import { agents, agentWakeupRequests, heartbeatRuns } from "@paperclipai/db";
@@ -40,7 +40,7 @@ export interface ProviderLimitWaitDependencies {
   scheduleBoundedRetryForRun: (run: HeartbeatRun, agent: Agent, opts: {
     now: Date; retryReason: string; wakeReason: string; maxAttempts: number; delayMs: number;
   }) => Promise<{ outcome: string }>;
-  releaseIssueExecutionAndPromote: (run: HeartbeatRun) => Promise<unknown>;
+  releaseIssueExecutionAndPromote: (run: HeartbeatRun, options?: { suppressImmediateRecovery: boolean }) => Promise<unknown>;
   finalizeAgentStatus: (agentId: string, outcome: "cancelled") => Promise<unknown>;
   /**
    * How the run's SSH environment signs the harness in, as run admission
@@ -87,6 +87,35 @@ async function probeGeminiQuota(db: Db, agent: Agent, run: HeartbeatRun, binding
   if (!wait || !grant.providerTenant?.name) return null;
   const { antigravityAccountDigest } = await import("../native-runtime/antigravity-runner-credentials.js");
   return { ...wait, accountSha256: antigravityAccountDigest(grant.providerTenant.name) };
+}
+
+/** A generic recovery may change the retry reason and counter. Follow the
+ * durable predecessor instead, and never charge a new account for the old one. */
+export async function undatedQuotaEpisode(db: Db, run: HeartbeatRun, grantId: string) {
+  const input = sql`(coalesce(${heartbeatRuns.resultJson}#>'{providerLimitWait,recoveredInput}', '{}'::jsonb)
+    || coalesce(${heartbeatRuns.contextSnapshot}, '{}'::jsonb))`;
+  const [previous] = run.retryOfRunId && run.issueId ? await db.select({ id: heartbeatRuns.id,
+    episode: sql<string | null>`${heartbeatRuns.resultJson}#>>'{providerLimitWait,episodeRunId}'`,
+    input: sql<Record<string, unknown>>`(select jsonb_strip_nulls(jsonb_build_object(
+      'wakeCommentIds', ctx->'wakeCommentIds', 'wakeCommentId', ctx->'wakeCommentId', 'commentId', ctx->'commentId',
+      'annotationCommentId', ctx->'annotationCommentId', 'annotationThreadId', ctx->'annotationThreadId',
+      'annotationReaction', ctx->'annotationReaction', 'annotationReactionUserId', ctx->'annotationReactionUserId'))
+      from (select ${input} as ctx offset 0) prior)`,
+  }).from(heartbeatRuns).where(and(eq(heartbeatRuns.id, run.retryOfRunId), eq(heartbeatRuns.companyId, run.companyId),
+    eq(heartbeatRuns.agentId, run.agentId), eq(heartbeatRuns.issueId, run.issueId),
+    eq(heartbeatRuns.status, "cancelled"), eq(heartbeatRuns.errorCode, "provider_limit_wait"),
+    sql`${heartbeatRuns.resultJson}#>>'{providerLimitWait,grantId}' = ${grantId}`,
+    sql`${heartbeatRuns.resultJson}#>>'{providerLimitWait,category}' = 'quota_exhausted'`,
+    sql`${heartbeatRuns.responsibleUserId} is not distinct from ${run.responsibleUserId}`,
+    sql`${heartbeatRuns.resultJson}#>'{providerLimitWait,resetReported}' = 'false'::jsonb`,
+    sql`${heartbeatRuns.resultJson}#>'{executionRecovery,providerWorkStarted}' = 'false'::jsonb`,
+    sql`${heartbeatRuns.resultJson}->'personStop' is null`)) : [];
+  // A crash between cancellation and scheduling can leave an immediate
+  // recovery with a blank input envelope. Carry only the predecessor's input
+  // references, never its session, credentials or other execution settings.
+  const recovery = run.contextSnapshot?.source === "issue.assignment_recovery" || run.contextSnapshot?.source === "issue.continuation_recovery";
+  return { episodeRunId: previous?.episode ?? previous?.id ?? run.id, parked: Boolean(previous),
+    ...(previous && recovery ? { recoveredInput: previous.input } : {}) };
 }
 
 /** Holds new work while the agent's provider account is out of allowance. */
@@ -165,6 +194,8 @@ export function createProviderLimitWait(db: Db, deps: ProviderLimitWaitDependenc
         googleQuota = { resetAt: cooldown.resetReported ? cooldown.resetAt : null, accountSha256: cooldown.accountSha256 };
       }
     }
+    const episode = googleQuota && !cooldown.resetReported && cooldown.grantId
+      ? await undatedQuotaEpisode(db, run, cooldown.grantId) : null;
     const message = googleQuota ? "Antigravity quota exhausted before dispatch. See the task for the next step." : quotaScope !== null
       // A limit on a separate quota (such as Google's Antigravity CLI for swarms) holds only that kind of work.
       ? `${quotaScopeLabel(quotaScope)} are out of quota for now. Paperclip will try again after ${resetAt}; other work on this agent continues.`
@@ -176,7 +207,7 @@ export function createProviderLimitWait(db: Db, deps: ProviderLimitWaitDependenc
       resultJson: {
         executionRecovery: { kind: "ai_connection_wait", providerWorkStarted: false },
         providerLimitWait: {
-          resetAt, resetReported: cooldown.resetReported, category: cooldown.category,
+          ...episode, resetAt: episode?.parked ? null : resetAt, resetReported: cooldown.resetReported, category: cooldown.category,
           sourceRunId: cooldown.sourceRunId, grantId: cooldown.grantId, actionUrl: `/agents/${agent.id}/runtime`,
           ...(quotaScope !== null ? { quotaScope } : {}),
         },
@@ -184,7 +215,7 @@ export function createProviderLimitWait(db: Db, deps: ProviderLimitWaitDependenc
           source: "control_plane", expected: true, initiator: { type: "system" },
           reason: "Waiting for the agent's provider usage limit to reset", recordedAt: now.toISOString(),
         },
-        retryAt: resetAt,
+        ...(!episode?.parked ? { retryAt: resetAt } : {}),
       },
     });
     if (!cancelled.updated) return true;
@@ -192,6 +223,7 @@ export function createProviderLimitWait(db: Db, deps: ProviderLimitWaitDependenc
     // The cancellation is committed. From here the wake must either gain its
     // retry or release its task lock; diagnostics never decide that.
     let scheduled = false;
+    let parked = false;
     try {
       if (googleQuota && typeof issueId === "string") {
         let reassigned: boolean;
@@ -215,7 +247,7 @@ export function createProviderLimitWait(db: Db, deps: ProviderLimitWaitDependenc
         }
       }
       // Scheduling is idempotent per source run, so one more attempt is safe.
-      for (let attempt = 1; attempt <= 2 && !scheduled; attempt += 1) {
+      for (let attempt = 1; attempt <= 2; attempt += 1) {
         try {
           // Each wait is one retry at the reset; evidence expires within a day.
           const retry = await scheduleBoundedRetryForRun(deferred, agent, {
@@ -223,24 +255,29 @@ export function createProviderLimitWait(db: Db, deps: ProviderLimitWaitDependenc
             maxAttempts: cooldown.maxAttempts ?? (run.scheduledRetryAttempt ?? 0) + 1,
             delayMs: Math.max(1000, cooldown.resetAt.getTime() - now.getTime() + 1000),
           });
+          parked = retry.outcome === "parked";
           scheduled = retry.outcome === "scheduled";
-          if (!scheduled) break;
+          break;
         } catch (err) {
-          logger.warn({ err, runId: run.id, attempt }, "failed to schedule the provider limit retry");
+          logger.warn({ ...boundedErrorFields(err), runId: run.id, attempt }, "failed to schedule the provider limit retry");
         }
       }
       await appendRunEvent(deferred, {
         eventType: "lifecycle", stream: "system", level: scheduled ? "info" : "warn",
-        message: scheduled
-          ? `Waiting to recheck the provider usage limit after ${resetAt} before starting work`
+        message: parked
+          ? "Google has not reported a quota reset. The task is saved for its agent. Retry or reply to recheck."
+          : scheduled ? `Waiting to recheck the provider usage limit after ${resetAt} before starting work`
           : "Waiting for provider availability; this wake could not schedule its recheck and released the task",
-        payload: { resetAt, resetReported: cooldown.resetReported, category: cooldown.category, sourceRunId: cooldown.sourceRunId, retryScheduled: scheduled },
+        payload: { ...(episode ? { episodeRunId: episode.episodeRunId, parked } : {}),
+          resetAt: parked ? null : resetAt, resetReported: cooldown.resetReported, category: cooldown.category,
+          sourceRunId: cooldown.sourceRunId, retryScheduled: scheduled },
       }).catch((err: unknown) => logger.warn({ err, runId: run.id }, "failed to record the provider limit wait"));
       await setWakeupStatus(run.wakeupRequestId, "cancelled", { finishedAt: now, error: message })
         .catch((err: unknown) => logger.warn({ err, runId: run.id }, "failed to settle the provider limit wakeup"));
     } finally {
       try {
-        if (!scheduled) await releaseIssueExecutionAndPromote(deferred);
+        if (!scheduled && !parked) await releaseIssueExecutionAndPromote(deferred,
+          episode ? { suppressImmediateRecovery: true } : undefined);
       } finally {
         await finalizeAgentStatus(run.agentId, "cancelled");
       }
@@ -310,6 +347,8 @@ export async function releaseProviderLimitWaits(db: Db, input: {
   if (input.grantIds && input.grantIds.length === 0) return [];
   const now = input.now ?? new Date();
   const waitRun = alias(heartbeatRuns, "provider_limit_wait_run");
+  const waiting = or(gt(heartbeatRuns.scheduledRetryAt, now), and(isNull(heartbeatRuns.scheduledRetryAt),
+    eq(heartbeatRuns.scheduledRetryReason, PROVIDER_LIMIT_WAIT_RETRY_REASON)));
   const candidates = await db
     .select({
       id: heartbeatRuns.id,
@@ -324,7 +363,7 @@ export async function releaseProviderLimitWaits(db: Db, input: {
       eq(heartbeatRuns.companyId, input.companyId),
       eq(heartbeatRuns.status, "scheduled_retry"),
       inArray(heartbeatRuns.scheduledRetryReason, [PROVIDER_LIMIT_WAIT_RETRY_REASON, AI_CONNECTION_POOL_WAIT_RETRY_REASON]),
-      gt(heartbeatRuns.scheduledRetryAt, now),
+      waiting,
       ...(input.agentId ? [eq(heartbeatRuns.agentId, input.agentId)] : []),
       ...(input.runId ? [eq(heartbeatRuns.id, input.runId)] : []),
       // A pool wait rechecks only on a reply; an account change cannot free a pool.
@@ -367,7 +406,7 @@ export async function releaseProviderLimitWaits(db: Db, input: {
         eq(heartbeatRuns.companyId, input.companyId),
         inArray(heartbeatRuns.id, released.map(row => row.id)),
         eq(heartbeatRuns.status, "scheduled_retry"),
-        gt(heartbeatRuns.scheduledRetryAt, now),
+        waiting,
       ))
       .returning({ id: heartbeatRuns.id });
     if (updated.length === 0) return [];

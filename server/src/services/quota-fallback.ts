@@ -57,7 +57,14 @@ async function hasUndeliveredInput(db: Db, issueId: string, run: typeof heartbea
     or(eq(agentWakeupRequests.runId, run.id), and(isNull(agentWakeupRequests.runId),
       inArray(agentWakeupRequests.status, ["deferred_issue_execution", "coalesced"]),
       sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`))));
+  // An annotation question is a typed input, not an issue comment. Its
+  // original wake carries the thread, reaction and person needed for delivery.
+  const question = (value: Record<string, unknown> | null | undefined) =>
+    value?.annotationReaction === "question" && typeof value.annotationCommentId === "string";
+  const recovered = (run.resultJson?.providerLimitWait as { recoveredInput?: Record<string, unknown> } | undefined)?.recoveredInput;
+  if (question(context) || question(recovered) || wakes.some(({ payload }) => question(payload))) return true;
   const ids = [context?.commentId, context?.wakeCommentId, ...queuedCommentIdsFromRunContext(context),
+    recovered?.commentId, recovered?.wakeCommentId, ...queuedCommentIdsFromRunContext(recovered),
     ...wakes.flatMap(({ payload }) => [payload?.commentId, payload?.wakeCommentId, ...queuedCommentIdsFromWakePayload(payload)])]
     .filter((id): id is string => typeof id === "string" && isUuidLike(id));
   if (!ids.length) return false;
@@ -134,8 +141,9 @@ export async function continueAfterQuota(db: Db, input: {
       : "The configured quota fallback agent is unavailable or invalid. The task remains on hold.";
     const svc = issueService(db);
     const key = `quota-fallback:${runId}`;
-    const episode = run.scheduledRetryReason === PROVIDER_LIMIT_WAIT_RETRY_REASON && run.retryOfRunId
-      ? run.retryOfRunId : runId;
+    const wait = run.resultJson?.providerLimitWait as { episodeRunId?: string } | undefined;
+    const episode = wait?.episodeRunId ?? (run.scheduledRetryReason === PROVIDER_LIMIT_WAIT_RETRY_REASON && run.retryOfRunId
+      ? run.retryOfRunId : runId);
     const clientRequestId = target ? key : `quota-fallback:${episode}:held`;
     // A hold can be read again on restart. Only user comments deduplicate automatically.
     if (!target && (await tx.select({ id: issueComments.id }).from(issueComments).where(and(

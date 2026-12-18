@@ -84,7 +84,9 @@ Set `runtimeConfig.quotaFallbackAgentId` on the Antigravity agent to the UUID of
 
 Paperclip checks the agent when you save and again before reassignment. If Gemini quota is exhausted before dispatch or Google ends a turn with a quota refusal, Paperclip comments on the task, names the new agent and its configured model, and reports Google's reset time if available. The new agent starts a fresh session from the task thread. Paperclip does not switch accounts mid-turn or transfer the previous agent's session or model overrides.
 
-Omit the field or set it to `null` to skip the pre-dispatch usage probe and keep the normal quota hold. If the configured agent is no longer eligible, a task comment explains why the task is waiting. Chats, disabled quota windows, `/swarm` limits, and temporary rate limits do not trigger reassignment. If a person's message is still awaiting delivery or a Retry is pending, Paperclip keeps that request with the original agent.
+Omit the field or set it to `null` to skip the pre-dispatch usage probe and keep the normal quota hold. If the configured agent is no longer eligible, a task comment explains why the task is waiting. Chats, disabled quota windows, `/swarm` limits, and temporary rate limits do not trigger reassignment. If a person's message or annotation question is still awaiting delivery, or a Retry is pending, Paperclip keeps that request with the original agent.
+
+If Google reports no reset time and the task cannot transfer, Paperclip rechecks the quota once. If the account is still empty, the original agent keeps the task and its pending input without another automatic retry. Use **Retry** or reply to the task to recheck. Changing the account also triggers a recheck.
 
 ### Model IDs and thinking levels
 
