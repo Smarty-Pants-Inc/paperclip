@@ -2,7 +2,7 @@ import { classifyWorkspaceRestoreFailure } from "@paperclipai/adapter-utils/work
 import { createHash } from "node:crypto";
 import { posix } from "node:path";
 import { NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE } from "./native-runtime/predecessor-retirement.js";
-import { sandboxRunnersEndedByNewBoot } from "./native-runtime/sandbox-runner-port-holders.js";
+import { sandboxRunnerLineageEnded } from "./native-runtime/sandbox-runner-port-holders.js";
 import { adapterExecutionControls } from "./adapter-execution-control.js";
 import { isAcknowledgedNativeStop } from "./acknowledged-native-stop.js";
 import { notifyNativeResultCommit } from "./native-result-commit-notifications.js";
@@ -391,10 +391,13 @@ export async function recoverRetainedWorkspace(input: Source & { db: Db; environ
           const reopened = await inspectWorkspaceRecoverySource(db, input);
           // A run that failed because an earlier Runner on this sandbox could not be retired shares these
           // files with that Runner, and a reopened sandbox can bring a stopped Runner back. Its files are
-          // read only when this allocation proves a new boot since every Runner on it started; otherwise
-          // the hold stays, the sandbox is stopped again below, and the save is tried again later.
+          // read only when this allocation shows every Runner on it and every process they started gone: a
+          // new boot since they started, or, for Runners of ended runs, each one stopped and the lineage its
+          // journal recorded reaped. Otherwise the hold stays, the sandbox is stopped again below, and the
+          // save is tried again later.
           if (reopened.run.resultJson?.failureCause === NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE
-            && !await sandboxRunnersEndedByNewBoot(target.runner, posix.join(remoteCwd, ".paperclip-runtime", "paperclip-runner")))
+            && !await sandboxRunnerLineageEnded({ db, companyId: input.companyId, runner: target.runner,
+              runtimeRoot: posix.join(remoteCwd, ".paperclip-runtime", "paperclip-runner") }))
             throw new SystemRecoveryFailure("agent_stop_unconfirmed", "recheck_evidence");
           await progress({ phase: "preserve_files" });
           let operationId: string;

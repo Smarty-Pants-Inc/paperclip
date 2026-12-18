@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { posix } from "node:path";
-import { and, eq } from "drizzle-orm";
+import { and, eq, inArray } from "drizzle-orm";
 import { heartbeatRuns, type Db } from "@paperclipai/db";
 import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/command-managed-runtime";
 import { persistActivity } from "../activity-log.js";
@@ -159,37 +159,98 @@ async function listSandboxRunnerHolders(runner: CommandManagedRuntimeRunner, run
 
 const BOOT_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
+type RunnerStart = { holder: SandboxRunnerHolder; boot: string; ticks: bigint };
+
 /**
- * Whether this sandbox has booted again since every Runner recorded under `runtimeRoot` started. A new
- * boot ends each of those Runners and every process they or their tools started, whatever a resume
- * brings back. Each Runner's identity names the boot it started on (`linux:<boot id>:<start ticks>`).
- * False when the record cannot be read whole, names no Runner, or names one without a boot or on the
- * current boot: then a Runner, or a tool it started, may still be writing the files.
+ * Every Runner recorded under `runtimeRoot` with the boot and clock tick it started on
+ * (`linux:<boot id>:<start ticks>` in its identity), and the sandbox's current boot. Null when the
+ * record cannot be read whole, names no Runner, or names one whose start it does not carry.
  */
-export async function sandboxRunnersEndedByNewBoot(runner: CommandManagedRuntimeRunner, runtimeRoot: string): Promise<boolean> {
+async function readRunnerStarts(runner: CommandManagedRuntimeRunner, runtimeRoot: string): Promise<{ starts: RunnerStart[]; current: string } | null> {
   const listed = await runner.execute({
     command: "sh",
     args: ["-c", SANDBOX_RUNNER_HOLDER_LIST_SCRIPT, "paperclip-runner-boot-proof", runtimeRoot, ""],
     bypassSession: true,
     timeoutMs: 15_000,
   }).catch(() => null);
-  if (!listed || listed.exitCode !== 0 || listed.timedOut) return false;
+  if (!listed || listed.exitCode !== 0 || listed.timedOut) return null;
   const endIndex = listed.stdout.lastIndexOf("\n", listed.stdout.length - 2) + 1;
   const rows = listed.stdout.slice(0, endIndex);
   const end = /^END\t(0|[1-9][0-9]*)\t([0-9a-f]{64})\n$/.exec(listed.stdout.slice(endIndex));
   const count = rows.match(/\n/g)?.length ?? 0;
-  if (!end || Number(end[1]) !== count || createHash("sha256").update(rows).digest("hex") !== end[2]) return false;
+  if (!end || Number(end[1]) !== count || createHash("sha256").update(rows).digest("hex") !== end[2]) return null;
   // A row that does not parse is a Runner whose start this cannot read: it proves nothing.
   const holders = parseSandboxRunnerHolders(rows);
-  if (holders.length === 0 || holders.length !== count) return false;
+  if (holders.length === 0 || holders.length !== count) return null;
   const boot = await runner.execute({ command: "cat", args: ["/proc/sys/kernel/random/boot_id"], bypassSession: true, timeoutMs: 10_000 })
     .catch(() => null);
   const current = boot && !boot.timedOut && boot.exitCode === 0 ? boot.stdout.trim().toLowerCase() : "";
-  if (!BOOT_ID_PATTERN.test(current)) return false;
-  return holders.every(holder => {
-    const started = /^linux:([^:]+):[0-9]+$/.exec(holder.processStartFingerprint ?? "")?.[1]?.toLowerCase() ?? "";
-    return BOOT_ID_PATTERN.test(started) && started !== current;
-  });
+  if (!BOOT_ID_PATTERN.test(current)) return null;
+  const starts: RunnerStart[] = [];
+  for (const holder of holders) {
+    const started = /^linux:([^:]+):([0-9]+)$/.exec(holder.processStartFingerprint ?? "");
+    const bootId = started?.[1]?.toLowerCase() ?? "";
+    if (!started || !BOOT_ID_PATTERN.test(bootId)) return null;
+    starts.push({ holder, boot: bootId, ticks: BigInt(started[2]!) });
+  }
+  return { starts, current };
+}
+
+/**
+ * Whether this sandbox has booted again since every Runner recorded under `runtimeRoot` started. A new
+ * boot ends each of those Runners and every process they or their tools started, whatever a resume
+ * brings back. False when the record cannot be read whole, names no Runner, or names one without a boot
+ * or on the current boot: then a Runner, or a tool it started, may still be writing the files.
+ */
+export async function sandboxRunnersEndedByNewBoot(runner: CommandManagedRuntimeRunner, runtimeRoot: string): Promise<boolean> {
+  const read = await readRunnerStarts(runner, runtimeRoot);
+  return read !== null && read.starts.every(start => start.boot !== read.current);
+}
+
+const ENDED_RUN_STATUSES = ["succeeded", "failed", "cancelled", "timed_out", "interrupted"];
+
+/**
+ * Whether every Runner recorded under `runtimeRoot`, and every process it or its tools started, has ended
+ * on this sandbox. A new boot since each Runner started proves it. Otherwise, when every Runner started on
+ * the current boot belongs to a run of this company that has ended, each is stopped by its exact identity
+ * (TERM, then KILL), as predecessor retirement stops one, and `paperclip-runnerd reap-lineage` stops every
+ * process its journal recorded, detached tools included, and proves them gone. False whenever that is not
+ * shown for every Runner: nothing else on the sandbox is stopped.
+ */
+export async function sandboxRunnerLineageEnded(input: { db: Db; companyId: string; runner: CommandManagedRuntimeRunner;
+  runtimeRoot: string }): Promise<boolean> {
+  const read = await readRunnerStarts(input.runner, input.runtimeRoot);
+  if (!read) return false;
+  const live = read.starts.filter(start => start.boot === read.current).map(start => start.holder);
+  if (!live.length) return true;
+  // Never stop the Runner of a run that has not ended.
+  const runIds = [...new Set(live.map(holder => holder.runId))];
+  if (runIds.some(runId => !runId || !RUN_ID_PATTERN.test(runId))) return false;
+  const ended = await input.db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, input.companyId),
+    inArray(heartbeatRuns.id, runIds as string[]), inArray(heartbeatRuns.status, ENDED_RUN_STATUSES)));
+  if (ended.length !== runIds.length) return false;
+  const binary = posix.join(input.runtimeRoot, "bin", "paperclip-runnerd");
+  for (const holder of live) {
+    let probe = await probeHolder(input.runner, holder, "TERM");
+    if (probe === "alive") probe = await waitUntilGone(input.runner, holder, 10_000, 500);
+    if (probe === "alive") {
+      probe = await probeHolder(input.runner, holder, "KILL");
+      if (probe === "alive") probe = await waitUntilGone(input.runner, holder, 10_000, 500);
+    }
+    if (probe !== "gone") return false;
+    const reaped = await input.runner.execute({
+      command: "sh",
+      args: ["-c", 'exec "$1" reap-lineage --state-dir "$2" --runner-pid "$3" --grace-ms 1000 --deadline-ms 5000',
+        "paperclip-runner-lineage-reap", binary, posix.dirname(holder.identityPath), String(holder.pid)],
+      bypassSession: true,
+      timeoutMs: 15_000,
+    }).catch(() => null);
+    if (!reaped || reaped.timedOut || reaped.exitCode !== 0) return false;
+    let report: unknown = null;
+    try { report = JSON.parse(reaped.stdout.trim().split("\n").pop() ?? ""); } catch { return false; }
+    if ((report as { verified?: unknown } | null)?.verified !== true) return false;
+  }
+  return true;
 }
 
 function holderSessionDirectory(holder: SandboxRunnerHolder): string {

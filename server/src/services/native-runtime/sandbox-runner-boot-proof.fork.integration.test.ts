@@ -5,13 +5,22 @@
 // remote sandbox uses, and a real writer process that keeps writing while the proof is asked.
 import { execFile, spawn, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { createInterface } from "node:readline";
 import { promisify } from "node:util";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { sql } from "drizzle-orm";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/command-managed-runtime";
-import { sandboxRunnersEndedByNewBoot } from "./sandbox-runner-port-holders.js";
+import { agents, companies, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, heartbeatRuns } from "@paperclipai/db";
+import { startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
+import { defaultCapabilityRunnerdBinary } from "../../vendor/paperclip-runner/index.js";
+import { sandboxRunnerLineageEnded, sandboxRunnersEndedByNewBoot } from "./sandbox-runner-port-holders.js";
+
+// The reap runs the built runnerd, as the existing fork suite for the relaunch-to-save proof does.
+const describeWithRunnerd = process.platform === "linux" && existsSync(defaultCapabilityRunnerdBinary()) ? describe : describe.skip;
 
 const exec = promisify(execFile);
 
@@ -54,14 +63,14 @@ describe("a reopened sandbox proves its Runners ended before their files are sav
     return stat.slice(stat.lastIndexOf(") ") + 2).trim().split(/\s+/)[19]!;
   };
   /** A session's Runner identity, as the Runner writes it: nonce, pid, start time, Runner id, boot fingerprint. */
-  async function recordRunner(input: { pid: number; fingerprint: string | null; session?: string }) {
+  async function recordRunner(input: { pid: number; fingerprint: string | null; session?: string; runId?: string; runnerInstanceId?: string }) {
     const directory = path.join(runtimeRoot, "sessions", input.session ?? randomUUID().replaceAll("-", ""), "runner");
     await fs.mkdir(directory, { recursive: true });
-    const runnerInstanceId = randomUUID();
+    const runnerInstanceId = input.runnerInstanceId ?? randomUUID();
     await fs.writeFile(path.join(directory, "runner-process.identity"),
       [`nonce${randomUUID().replaceAll("-", "")}`, String(input.pid), new Date().toISOString(), runnerInstanceId,
         ...(input.fingerprint ? [input.fingerprint] : [])].join("\n") + "\n");
-    await fs.writeFile(path.join(directory, "runner-state.json"), JSON.stringify({ runId: randomUUID(), runnerInstanceId,
+    await fs.writeFile(path.join(directory, "runner-state.json"), JSON.stringify({ runId: input.runId ?? randomUUID(), runnerInstanceId,
       outbox: [], pendingTerminalDelivery: null }));
   }
   /** A real process that keeps writing into the workspace, as the predecessor's Runner or one of its tools.
@@ -132,5 +141,175 @@ describe("a reopened sandbox proves its Runners ended before their files are sav
     expect(await sandboxRunnersEndedByNewBoot(runner, runtimeRoot)).toBe(false);
     await fs.rm(path.join(runtimeRoot, "sessions"), { recursive: true });
     expect(await sandboxRunnersEndedByNewBoot(runner, runtimeRoot)).toBe(false);
+  });
+
+  // Boat's stop and resume keeps the boot, so a resumed sandbox never shows a new boot by itself. Without one,
+  // each Runner of an ended run is stopped by its exact identity, and runnerd's own `reap-lineage` stops what its
+  // journal recorded and proves it gone. Each sandbox is a real process tree under an init that adopts its
+  // orphans, as a sandbox's init does; the reap runs the built runnerd, as the remote sandbox does.
+  describeWithRunnerd("without a new boot, an ended run's Runner is stopped and its recorded lineage reaped first", () => {
+    let db: ReturnType<typeof createDb>;
+    let database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>> | undefined;
+    const inits: number[] = [];
+    beforeAll(async () => {
+      database = await startEmbeddedPostgresTestDatabase("sandbox-runner-lineage-");
+      db = createDb(database.connectionString);
+    }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
+    beforeEach(async () => {
+      await fs.mkdir(path.join(runtimeRoot, "bin"), { recursive: true });
+      await fs.copyFile(defaultCapabilityRunnerdBinary(), path.join(runtimeRoot, "bin", "paperclip-runnerd"));
+    });
+    afterEach(async () => {
+      for (const init of inits.splice(0)) for (const pid of [...tree(init), init]) {
+        try { process.kill(pid, "SIGKILL"); } catch { /* already gone */ }
+      }
+      await db.transaction(async tx => {
+        await tx.execute(sql`set local client_min_messages = warning`);
+        await tx.execute(sql`truncate companies cascade`);
+      });
+    });
+    afterAll(async () => { await db?.$client.end({ timeout: 5 }); await database?.cleanup(); });
+
+    const statOf = (pid: number) => {
+      try {
+        const text = readFileSync(`/proc/${pid}/stat`, "utf8");
+        const fields = text.slice(text.lastIndexOf(") ") + 2).split(" ");
+        return { state: fields[0]!, ppid: Number(fields[1]) };
+      } catch { return null; }
+    };
+    const alive = (pid: number) => { const stat = statOf(pid); return stat !== null && stat.state !== "Z" && stat.state !== "X"; };
+    /** Every process under `root`, read from the process table. */
+    function tree(root: number) {
+      const parents = new Map<number, number>();
+      for (const name of readdirSync("/proc")) {
+        if (!/^[1-9][0-9]*$/.test(name)) continue;
+        const stat = statOf(Number(name));
+        if (stat) parents.set(Number(name), stat.ppid);
+      }
+      return [...parents.keys()].filter(pid => {
+        for (let at = parents.get(pid); at !== undefined && at > 1; at = parents.get(at)) if (at === root) return true;
+        return false;
+      });
+    }
+
+    // The sandbox's init: it adopts every orphan under it (a child subreaper) and reaps it.
+    const INIT = [
+      "import ctypes, os, subprocess, sys, time",
+      "ctypes.CDLL(None, use_errno=True).prctl(36, 1, 0, 0, 0)",
+      "subprocess.Popen(sys.argv[1:])",
+      "while True:",
+      "    try: os.wait()",
+      "    except ChildProcessError: time.sleep(0.05)",
+    ].join("\n");
+    // The Runner reports its pid and start tick. `tool` starts a detached tool (its own session) that appends to
+    // the workspace and reports its pid and start tick; `tool_then_exit` also exits, so the init adopts the tool.
+    const RUNNER = String.raw`
+const {spawn}=require("child_process"),fs=require("fs");const [mode,file]=process.argv.slice(1);
+const ticks=pid=>{const s=fs.readFileSync("/proc/"+pid+"/stat","utf8");return s.slice(s.lastIndexOf(") ")+2).split(" ")[19]};
+const say=line=>process.stdout.write(line+"\n");
+say("runner "+process.pid+" "+ticks(process.pid));
+if(mode!=="idle"){const w=spawn(process.execPath,["-e","setInterval(()=>require('fs').appendFileSync(process.argv[1],'line\\n'),20)",file],
+{detached:true,stdio:"ignore"});w.unref();say("tool "+w.pid+" "+ticks(w.pid))}
+if(mode==="tool_then_exit")process.exit(0);setInterval(()=>{},1000)`;
+    async function sandbox(mode: "idle" | "tool" | "tool_then_exit") {
+      // Like runnerd, the Runner carries its instance id on its command line: the exact-identity stop checks it.
+      const runnerInstanceId = randomUUID();
+      const init = spawn("python3", ["-c", INIT, process.execPath, "-e", RUNNER, mode, path.join(root, "notes.txt"),
+        "--runner-id", runnerInstanceId],
+        { stdio: ["ignore", "pipe", "inherit"] });
+      inits.push(init.pid!);
+      const lines = createInterface({ input: init.stdout! })[Symbol.asyncIterator]();
+      const [, pid, ticks] = (await lines.next()).value!.split(" ");
+      const tool = mode === "idle" ? null : (await lines.next()).value!.split(" ");
+      return { init: init.pid!, runnerInstanceId, runner: { pid: Number(pid), started: Number(ticks) },
+        tool: tool ? { pid: Number(tool[1]), started: Number(tool[2]) } : null };
+    }
+    async function run(status: string) {
+      const companyId = randomUUID(), agentId = randomUUID(), runId = randomUUID();
+      await db.insert(companies).values({ id: companyId, name: "Sandbox", issuePrefix: `S${companyId.replaceAll("-", "").slice(0, 7)}` });
+      await db.insert(agents).values({ id: agentId, companyId, name: "Worker", adapterType: "paperclip_runner", status: "idle" });
+      await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, status });
+      return { companyId, runId };
+    }
+    /** The Runner's identity, as `recordRunner` writes it, and its lineage journal, as durable runnerd writes it:
+     * a writer marker naming the Runner, and one record naming each tool with the session it leads. */
+    async function recordRunnerWithJournal(box: Awaited<ReturnType<typeof sandbox>>, runId: string, journal = true) {
+      const session = randomUUID().replaceAll("-", "");
+      await recordRunner({ pid: box.runner.pid, fingerprint: `linux:${await currentBoot()}:${box.runner.started}`, session, runId,
+        runnerInstanceId: box.runnerInstanceId });
+      if (!journal) return;
+      const directory = path.join(runtimeRoot, "sessions", session, "runner", "process-lineage");
+      await fs.mkdir(directory, { recursive: true });
+      const writer = { pid: box.runner.pid, started: box.runner.started };
+      await fs.writeFile(path.join(directory, `writer-${writer.pid}.json`),
+        JSON.stringify({ schema: `paperclip.runner.process-lineage-writer.v${JOURNAL_VERSION}`, writer }));
+      const tools = box.tool ? [[box.tool.pid, box.tool.started]] : [];
+      await fs.writeFile(path.join(directory, "lineage-1.json"), JSON.stringify({ schema: `paperclip.runner.process-lineage.v${JOURNAL_VERSION}`,
+        writer, root: null, members: tools, groups: tools, sessions: tools,
+        sampled_through: Math.max(box.runner.started, box.tool?.started ?? 0) }));
+    }
+    /** The version of runnerd's lineage journal and writer marker schemas. */
+    const JOURNAL_VERSION = 1;
+    const lineageEnded = (companyId: string) => sandboxRunnerLineageEnded({ db, companyId, runner, runtimeRoot });
+
+    it("stops an ended run's idle Runner that the resume brought back, and nothing it did not record", async () => {
+      const box = await sandbox("idle");
+      const { companyId, runId } = await run("succeeded");
+      await recordRunnerWithJournal(box, runId);
+      // A process started after the Runner that is not in its lineage: the sandbox's own, or the host's.
+      const unrecorded = spawn("sleep", ["60"], { stdio: "ignore" });
+      writers.push(unrecorded);
+      expect(await lineageEnded(companyId)).toBe(true);
+      expect(alive(box.runner.pid)).toBe(false);
+      expect(alive(box.init)).toBe(true);
+      expect(alive(unrecorded.pid!)).toBe(true);
+    });
+
+    it.each([
+      ["while its Runner still runs", "tool", "cancelled"],
+      ["after its Runner exited and the sandbox's init adopted it", "tool_then_exit", "failed"],
+    ] as const)("stops a detached tool that keeps writing the files, %s", async (_label, mode, status) => {
+      const box = await sandbox(mode);
+      const { companyId, runId } = await run(status);
+      await recordRunnerWithJournal(box, runId);
+      expect(alive(box.tool!.pid)).toBe(true);
+      expect(await lineageEnded(companyId)).toBe(true);
+      expect(alive(box.tool!.pid)).toBe(false);
+      expect(alive(box.runner.pid)).toBe(false);
+    });
+
+    it("keeps the hold when the Runner kept no lineage journal: its tools cannot be accounted for", async () => {
+      const box = await sandbox("tool");
+      const { companyId, runId } = await run("succeeded");
+      await recordRunnerWithJournal(box, runId, false);
+      expect(await lineageEnded(companyId)).toBe(false);
+      expect(alive(box.tool!.pid)).toBe(true);
+    });
+
+    it.each(["running", "queued"])("stops nothing when the Runner's run is %s", async status => {
+      const box = await sandbox("tool");
+      const { companyId, runId } = await run(status);
+      await recordRunnerWithJournal(box, runId);
+      expect(await lineageEnded(companyId)).toBe(false);
+      expect(alive(box.runner.pid)).toBe(true);
+      expect(alive(box.tool!.pid)).toBe(true);
+    });
+
+    it("stops nothing when the Runner's run belongs to another company", async () => {
+      const box = await sandbox("idle");
+      const { runId } = await run("succeeded");
+      const other = await run("succeeded");
+      await recordRunnerWithJournal(box, runId);
+      expect(await lineageEnded(other.companyId)).toBe(false);
+      expect(alive(box.runner.pid)).toBe(true);
+    });
+
+    it("stops nothing when every Runner started on an earlier boot", async () => {
+      const box = await sandbox("idle");
+      const { companyId, runId } = await run("running");
+      await recordRunner({ pid: box.runner.pid, fingerprint: `linux:${otherBoot(await currentBoot())}:${box.runner.started}`, runId });
+      expect(await lineageEnded(companyId)).toBe(true);
+      expect(alive(box.runner.pid)).toBe(true);
+    });
   });
 });
