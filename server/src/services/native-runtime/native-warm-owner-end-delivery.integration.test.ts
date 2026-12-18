@@ -4,7 +4,7 @@ import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest
 import {
   agentWakeupRequests, agents, authUsers, companies, companyMemberships, createDb, heartbeatRunEvents, heartbeatRuns, issueComments, issueRecoveryActions, issues,
   nativeRunFinalizations, environmentLeases, environments, agentTaskSessions,
-  issueRelations, issueThreadInteractions, issueQuestionResponseDeliveries, controllerInstances,
+  issueRelations, issueThreadInteractions, issueQuestionResponseDeliveries, controllerInstances, chatCompletionDeliveries, chatTaskHandoffs,
 } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
 import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../execution-recovery-resolution.js";
@@ -17,7 +17,10 @@ import { claimNativeSessionResumptions } from "./native-finalization-reconciler.
 import { recordWarmSessionOwnerClosed } from "./native-restart-recovery.js";
 import { materializeNativeInteractionResponses } from "./native-interaction-bridge.js";
 import { prepareHeartbeatTaskContext } from "../heartbeat/task-context.js";
-import { createHeartbeatRunPreparation } from "../heartbeat/run-preparation.js";
+import { buildPaperclipWakePayload, createHeartbeatRunPreparation } from "../heartbeat/run-preparation.js";
+import { documentAnnotationService } from "../document-annotations.js";
+import { documentService } from "../documents.js";
+import { chatCompletionDeliveryService, prepareChatCompletionTurn } from "../chat-completion-delivery.js";
 import { createHeartbeatRunState, shouldResetTaskSessionForWake } from "../heartbeat/run-state.js";
 import { issueService } from "../issues.js";
 import { isVerifiedDependencyInteractionResponse } from "../queued-interaction-response.js";
@@ -346,7 +349,7 @@ suite("a run whose wait on a warm owner ends at the bound", () => {
     next: (await nextRuns(f.issueId, f.runId)).map(r => ({ s: r.status, ids: (r.contextSnapshot as { wakeCommentIds?: string[] }).wakeCommentIds })),
   });
 
-  async function sendLaterMessage(f: Awaited<ReturnType<typeof prepareWaiter>>, reset = false) {
+  async function sendLaterMessage(f: Pick<Awaited<ReturnType<typeof prepareWaiter>>, "issueId" | "heartbeat">, reset = false) {
     const [c] = await db.insert(issueComments).values({ companyId, issueId: f.issueId, authorType: "user",
       authorUserId: userId, body: "Reply with C" } as typeof issueComments.$inferInsert).returning();
     await f.heartbeat.wakeup(agentId, { source: "automation", triggerDetail: "system", reason: "issue_commented",
@@ -648,6 +651,105 @@ suite("a run whose wait on a warm owner ends at the bound", () => {
     await expectNextOpening(f, [f.b.id, c.id]);
     await expectSavedSource(f);
   }, 90_000);
+
+  async function waitingChat() {
+    const [chat] = await db.insert(issues).values({ companyId, title: "Waiting chat", status: "in_review", assigneeAgentId: agentId,
+      responsibleUserId: userId, conversationUserId: userId, conversationAgentId: agentId, conversationState: "waiting" }).returning();
+    return { issueId: chat.id, occupied: await slot(), heartbeat: heartbeatService(db) };
+  }
+
+  // Start with the actual queued wake and put its run at the refused owner wait.
+  async function blockOpening(chat: Awaited<ReturnType<typeof waitingChat>>, id: string) {
+    const issueId = chat.issueId;
+    await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(runRow(chat.occupied.id));
+    const [run] = await db.update(heartbeatRuns).set({ status: "running", startedAt: new Date(), nativeIssueId: issueId,
+      runtimeMode: "native", nativeSessionId: randomUUID(), runnerProfileJson: { nativeExecutionInput: { schema: "paperclip.native-execution-input.v1" },
+        sessionCheckpoint: { providerSessionId: "kept-provider-session" } } }).where(and(runRow(id), eq(heartbeatRuns.status, "queued"))).returning();
+    await db.update(agentWakeupRequests).set({ status: "claimed" }).where(and(eq(agentWakeupRequests.companyId, companyId),
+      eq(agentWakeupRequests.id, run.wakeupRequestId!)));
+    const prepared = await prepareChatCompletionTurn(db, run);
+    const { context } = await prepareConversationTurn(db, prepared);
+    expect(context.conversationSessionGeneration).toBe(0);
+    await db.insert(nativeRunFinalizations).values({ companyId, runId: id, issueId, phase: "retryable_failure", controllerBootId: randomUUID(),
+      recoveryState: "resuming_session", failureCode: "native_controller_recovery_waiting_for_owner", nextAttemptAt: new Date(0),
+      failureDetail: { recoveryMode: "same_session_resume", providerSessionEstablished: false, providerEventsExist: false,
+        waitingForOwner: { runId: randomUUID(), controllerBootId: randomUUID(), since: new Date(Date.now() - WARM_OWNER_HANDOVER_TIMEOUT_MS - 1000).toISOString() } } });
+    await boardBlock(issueId, "Wait for approval");
+    return run;
+  }
+
+  async function reopenAndClaim(issueId: string, runId: string) {
+    const [co] = await db.select().from(nativeRunFinalizations).where(and(eq(nativeRunFinalizations.companyId, companyId),
+      eq(nativeRunFinalizations.runId, runId)));
+    expect(co.phase).toBe("retryable_failure");
+    expect(co.nextAttemptAt!.getTime()).toBeGreaterThan(Date.now());
+    await issueService(db).update(issueId, { status: "in_progress", actorUserId: userId });
+    const claim = () => claimNativeSessionResumptions({ db, runnerInstanceId: "worker", runIds: [runId], now: co.nextAttemptAt! });
+    expect((await claim()).map(c => c.runId)).toEqual([runId]);
+    expect(await claim()).toEqual([]);
+    return (await db.select().from(heartbeatRuns).where(runRow(runId)))[0]!;
+  }
+
+  it.each([false, true])("keeps an annotation question on its own run until reopen (also text: %s)", async mixed => {
+    const chat = await waitingChat();
+    const { issueId, heartbeat } = chat;
+    const { document } = await documentService(db).upsertIssueDocument({ issueId, key: "plan", title: "Plan", format: "markdown", body: "One step" });
+    const annotations = documentAnnotationService(db);
+    const thread = await annotations.createThread(issueId, "plan", {
+      baseRevisionId: document.latestRevisionId!, baseRevisionNumber: document.latestRevisionNumber,
+      selector: { quote: { exact: "step", prefix: "One ", suffix: "" },
+        position: { normalizedStart: 4, normalizedEnd: 8, markdownStart: 4, markdownEnd: 8 } }, body: "Check this step",
+    }, { actorType: "agent", actorId: agentId, agentId });
+    const annotation = thread.comments[0]!;
+    const ask = () => annotations.setCommentReaction({ target: { kind: "issue", issueId, key: "plan" }, threadId: thread.id,
+      commentId: annotation.id, reaction: "question", present: true, actor: { actorType: "user", actorId: userId, userId } });
+    const request = await ask();
+    expect(request.questionWakeRequestId).toBeTruthy();
+    await heartbeat.resumeDeferredExecutionReceipts({ companyId, requestId: request.questionWakeRequestId! });
+    const [receipt] = await db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, companyId),
+      eq(agentWakeupRequests.id, request.questionWakeRequestId!)));
+    expect(receipt.status).toBe("coalesced");
+    const run = await blockOpening(chat, receipt.runId!);
+    if (mixed) {
+      const [text] = await db.insert(issueComments).values({ companyId, issueId, authorType: "user", authorUserId: userId, body: "More context" }).returning();
+      await db.update(heartbeatRuns).set({ contextSnapshot: sql`${heartbeatRuns.contextSnapshot} || jsonb_build_object('wakeCommentId', ${text.id}::text)` })
+        .where(runRow(run.id));
+    }
+    await recoverPerRun(heartbeat);
+    const resumed = await reopenAndClaim(issueId, run.id);
+    const wake = await buildPaperclipWakePayload({ db, companyId, agentId, runId: run.id, contextSnapshot: resumed.contextSnapshot! });
+    expect(wake?.annotationDeltas).toMatchObject([{ id: annotation.id, threadId: thread.id,
+      reaction: { name: "question", author: { type: "user", id: userId } } }]);
+    expect((await ask()).questionWakeRequestId).toBeNull();
+    expect(await waitingInput(issueId)).toHaveLength(0);
+  }, 30_000);
+
+  it("keeps a completion report with no comments resumable and a new reply behind the board block", async () => {
+    const chat = await waitingChat();
+    const { issueId, heartbeat } = chat;
+    const [task] = await db.insert(issues).values({ companyId, title: "Completed handoff", status: "done", statusVersion: 2 }).returning();
+    await db.insert(chatTaskHandoffs).values({ companyId, taskId: task.id, conversationId: issueId, agentId, sessionGeneration: 0 });
+    const [delivery] = await db.insert(chatCompletionDeliveries).values({ companyId, taskId: task.id, statusVersion: task.statusVersion,
+      status: "pending", nextAttemptAt: new Date(0) }).returning();
+    await chatCompletionDeliveryService(db, heartbeat).deliver(delivery.id);
+    const [queued] = await db.select().from(chatCompletionDeliveries).where(and(eq(chatCompletionDeliveries.companyId, companyId),
+      eq(chatCompletionDeliveries.id, delivery.id)));
+    expect(queued.status).toBe("queued");
+    const run = await blockOpening(chat, queued.targetRunId!);
+    const occupied = await slot();
+    const reply = () => sendLaterMessage({ issueId, heartbeat });
+    let later: Awaited<ReturnType<typeof reply>> | undefined;
+    // Send at the first post-commit opportunity, before cleanup can create a hold.
+    await claimNativeSessionResumptions({ db, runIds: [run.id], runnerInstanceId: "worker", onEnded: async () => { later = await reply(); } });
+    later ??= await reply();
+    expect(await nextRuns(issueId, run.id)).toHaveLength(0);
+    expect((await waitingInput(issueId)).flatMap(w => queuedCommentIdsFromWakePayload(w.payload))).toEqual([later.id]);
+    const [blocked] = await db.select().from(issues).where(taskRow(issueId));
+    expect(blocked).toMatchObject({ status: "blocked", unblockDescriptor: { owner: "board", action: "Wait for approval" } });
+    await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(runRow(occupied.id));
+    const resumed = await reopenAndClaim(issueId, run.id);
+    expect(resumed.contextSnapshot?.chatCompletionDeliveryIds).toEqual([delivery.id]);
+  }, 30_000);
 
   it("a verified card answer waiting behind a dependency keeps its original delivery path", async () => {
     const f = await waiterWithMessages("refusal");
