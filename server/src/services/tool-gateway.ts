@@ -11818,6 +11818,17 @@ export function createToolGatewayService(
     session: ToolGatewaySession,
     identityContextId: string | undefined,
   ) {
+    // Both the confirmation and its later dispatch rebuild this session. The
+    // issuing run may have finished, so restore its binding without requiring
+    // an active session. The policy rechecks the live task's restrictions.
+    if (session.runId && session.issueId) {
+      const [origin] = await db.select({ issueId: boundRunIssueIdSql(), projectId: runAdmittedProjectIdSql(),
+        admittedNoProject: runAdmittedNoProjectSql() }).from(heartbeatRuns)
+        .where(and(eq(heartbeatRuns.companyId, session.companyId), eq(heartbeatRuns.id, session.runId)));
+      if (origin?.issueId === session.issueId && (origin.projectId || origin.admittedNoProject)) {
+        session.projectId = origin.projectId;
+      }
+    }
     if (session.gatewayTokenId && session.gatewayId) {
       const [token] = await db.select({ subjectType: toolMcpGatewayTokens.subjectType, issuer: toolMcpGatewayTokens.createdByAgentId, userId: toolMcpGatewayTokens.responsibleUserId })
         .from(toolMcpGatewayTokens).where(and(eq(toolMcpGatewayTokens.id, session.gatewayTokenId), eq(toolMcpGatewayTokens.companyId, session.companyId), eq(toolMcpGatewayTokens.gatewayId, session.gatewayId)));

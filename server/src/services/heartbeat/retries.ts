@@ -1,5 +1,5 @@
 import { hasPendingRunCleanup } from "../execution-blocker.js";
-import { insertHeartbeatRun } from "../admitted-project.js";
+import { newRunSnapshot } from "../admitted-project.js";
 import { failedRunWorkspaceHoldRefusesStart, REMOTE_WORKSPACE_WRITER_PENDING_CODE, REMOTE_WORKSPACE_WRITER_PENDING_MESSAGE,
   runOwnerFenceHeldSql } from "../remote-workspace-writer-hold.js";
 import { AGENT_DIRECTORY_BUSY_ERROR_CODE, AGENT_DIRECTORY_BUSY_MAX_DEFERRALS, AGENT_DIRECTORY_BUSY_RETRY_REASON, AGENT_DIRECTORY_BUSY_RETRY_WAKE_REASON, agentDirectoryBusyRetryDelayMs, type AgentDirectoryPreparationDeferral } from "./agent-directory-busy.js";
@@ -1332,7 +1332,7 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
           .returning()
           .then((rows) => rows[0]);
 
-        const scheduledRun = await insertHeartbeatRun(tx)
+        const scheduledRun = await tx.insert(heartbeatRuns)
           .values({
             id: scheduledRunId,
             companyId: run.companyId,
@@ -1343,7 +1343,7 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
             triggerDetail: "system",
             status: "scheduled_retry",
             wakeupRequestId: wakeupRequest.id,
-            contextSnapshot: retryContextSnapshot,
+            contextSnapshot: await newRunSnapshot(tx, run.companyId, issueId, retryContextSnapshot),
             // Keep the receipt through a reply, even after a first reply has
             // made it due. Incoming wake context cannot mint this marker.
             ...(quotaWait?.episodeRunId

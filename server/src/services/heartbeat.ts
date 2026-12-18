@@ -594,7 +594,7 @@ import {
 
 
 import { createRunOutputSecretStore, createRunSecretRedactionRegistry, runContextWithRedactionHistory } from "./run-secret-redaction.js";
-import { admittedProjectOf } from "./admitted-project.js";
+import { ADMITTED_PROJECT_ID_KEY, admittedProjectOf } from "./admitted-project.js";
 import { maskProviderInputAfterEnvironment } from "./provider-input-redaction.js";
 import { preparedContextSnapshot, withholdAfterEnvironment } from "./withheld-answers.js";
 import { registerStoredRunProtectedText } from "./run-protected-text.js";
@@ -2956,6 +2956,10 @@ export function heartbeatService(
       ]);
       // Placement follows the live task; its run keeps its admission project for
       // environment and gateway authority. Explicit null means no project.
+      // Upgrade pre-key runs before overwriting projectId with the live value.
+      if (issueContext && admittedProjectOf(context) === undefined && contextProjectId) {
+        context[ADMITTED_PROJECT_ID_KEY] = contextProjectId;
+      }
       const admittedProject = admittedProjectOf(context);
       const admittedProjectContext = admittedProject === undefined || admittedProject === taskProjectId
         ? taskProjectContext : await loadProjectContext(admittedProject);

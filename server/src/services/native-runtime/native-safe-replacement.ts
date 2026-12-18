@@ -1,5 +1,5 @@
 import { notifyScheduledRetryDispatch } from "../run-dispatch-notifications.js";
-import { insertHeartbeatRun } from "../admitted-project.js";
+import { newRunSnapshot } from "../admitted-project.js";
 import { notifyNativeStatusReassessment } from "../native-status-reassessment-notifications.js";
 import { notifyUnsafeWorkspaceExportRecovery } from "../unsafe-workspace-export-notifications.js";
 import { notifyExecutionRunWork } from "../execution-control-notifications.js";
@@ -812,7 +812,7 @@ export async function reconcileSafeNativeReplacements(
           .returning();
         await notifyExecutionRunWork(tx, { companyId: run.companyId, runId: run.id });
         await notifyScheduledRetryDispatch(tx, { companyId: run.companyId, runId: run.id });
-        await insertHeartbeatRun(tx).values({
+        await tx.insert(heartbeatRuns).values({
           id: successorRunId,
           companyId: run.companyId,
           agentId: run.agentId,
@@ -822,7 +822,7 @@ export async function reconcileSafeNativeReplacements(
           executionStatusDeliveryId: randomUUID(),
           wakeupRequestId: wake!.id,
           responsibleUserId: run.responsibleUserId,
-          contextSnapshot: context,
+          contextSnapshot: await newRunSnapshot(tx, run.companyId, task.id, context),
           retryOfRunId: run.id,
           scheduledRetryAt: dueAt,
           scheduledRetryAttempt: preClaim ? 1 : current.attempt,

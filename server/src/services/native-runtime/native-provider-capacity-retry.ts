@@ -1,5 +1,5 @@
 import { notifyIssueAttentionRetentionWork } from "../retention-work-notifications.js";
-import { insertHeartbeatRun } from "../admitted-project.js";
+import { newRunSnapshot } from "../admitted-project.js";
 import { notifyScheduledRetryDispatch } from "../run-dispatch-notifications.js";
 import { randomUUID } from "node:crypto";
 import { and, eq, inArray, sql } from "drizzle-orm";
@@ -189,14 +189,14 @@ async function materializeNativeFreshSessionRetry(input: NativeRetryTarget, lane
     requestedByActorType: "system", requestedByActorId: "native_finalizer",
     payload: contextSnapshot,
   }).returning({ id: agentWakeupRequests.id });
-  await insertHeartbeatRun(input.tx).values({
+  await input.tx.insert(heartbeatRuns).values({
     id: retryId, companyId: run.companyId, agentId: run.agentId,
     invocationSource: "automation", triggerDetail: "system", status: "scheduled_retry",
     responsibleUserId: run.responsibleUserId, wakeupRequestId: wake.id,
     retryOfRunId: run.id, scheduledRetryReason: lane.reason,
     scheduledRetryAttempt: attempt, scheduledRetryAt: dueAt,
     error: lane.message, errorCode: lane.reason,
-    contextSnapshot,
+    contextSnapshot: await newRunSnapshot(input.tx, run.companyId, input.issueId, contextSnapshot),
   });
   return retryId;
 }

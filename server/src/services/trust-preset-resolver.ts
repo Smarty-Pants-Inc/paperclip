@@ -405,6 +405,11 @@ export function resolveCoreTrustPreset(input: ResolveCoreTrustPresetInput): Trus
   if (admittedSide) {
     const admitted = mergeSide(admittedSide);
     if (admitted && isTrustPresetResolution(admitted)) return admitted;
+    // One side must never supply scope for an independently invalid low-trust side.
+    if ((sources.some(source => source.impliesLowTrust) && (!live || !hasBoundaryScope(live))) ||
+        (admittedSide.some(source => source.impliesLowTrust) && (!admitted || !hasBoundaryScope(admitted)))) {
+      return deny("missing_low_trust_boundary_scope", null, MISSING_LOW_TRUST_BOUNDARY_SCOPE_DETAIL, sourcePresets);
+    }
     const both = combineBoundariesStrictly(live as (LowTrustBoundary & { companyId: string }) | null,
       admitted as (LowTrustBoundary & { companyId: string }) | null, sourcePresets);
     if (both && isTrustPresetResolution(both)) return both;

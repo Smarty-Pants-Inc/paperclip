@@ -257,7 +257,7 @@ import { crashPoint } from "@paperclipai/shared/crash-points";
 import { emitSystemTaskBlockedAfterCommit } from "../product-telemetry.js";
 import { readSystemRecovery, SYSTEM_RECOVERY_WINDOW_MS } from "../system-recovery-state.js";
 import { runContextWithRedactionHistory } from "../run-secret-redaction.js";
-import { ADMITTED_PROJECT_ID_KEY } from "../admitted-project.js";
+import { ADMITTED_PROJECT_ID_KEY, admissionSnapshot } from "../admitted-project.js";
 
 type HeartbeatRun = typeof heartbeatRuns.$inferSelect;
 type QueuedRunCandidate = Pick<HeartbeatRun, "id" | "companyId" | "agentId" | "status" | "invocationSource" | "createdAt"
@@ -3777,7 +3777,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         .where(eq(companies.id, agent.companyId))
         .then((rows) => rows[0] ?? null),
       resolveExplicitResumeSessionOverride(agent, payload, taskKey),
-      !initialProjectId && initialIssueId
+      initialIssueId
         ? (() => {
             const lookupIsUuid = isUuidLike(initialIssueId);
             const idMatch = lookupIsUuid
@@ -4246,9 +4246,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     // Minted below from the stored task and nowhere else (admitted-project.ts); nothing a caller sent is trusted.
     delete enrichedContextSnapshot[ADMITTED_PROJECT_ID_KEY];
     let projectId = readNonEmptyString(enrichedContextSnapshot.projectId);
-    if (!projectId && issueId) {
+    if (issueId) {
       const resolvedIssue =
-        issueId === initialIssueId && !initialProjectId
+        issueId === initialIssueId
           ? prefetchedResolvedIssue
           : await (() => {
               const lookupIsUuid = isUuidLike(issueId);
@@ -4294,28 +4294,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         }
       }
     }
-    // Propagate projectId into context so resolveWorkspaceForRun can bind the
-    // project workspace even when context.projectId wasn't set by the caller.
-    if (projectId && !readNonEmptyString(enrichedContextSnapshot.projectId)) {
-      enrichedContextSnapshot.projectId = projectId;
-    }
-    // The admission project. A task's own project is what its run is admitted under, even when the caller sent a
-    // different projectId in the wake context, and a task with no project is admitted under NO project (an explicit
-    // null, with the caller's project name dropped); a run with no task has only what its caller sent.
-    let admittedProjectId = projectId;
-    let storedTask = false;
-    if (issueId && isUuidLike(issueId)) {
-      const [stored] = await db
-        .select({ projectId: issues.projectId })
-        .from(issues)
-        .where(and(eq(issues.companyId, agent.companyId), eq(issues.id, issueId)));
-      if (stored) { admittedProjectId = stored.projectId ?? null; storedTask = true; }
-    }
-    if (storedTask) {
-      enrichedContextSnapshot[ADMITTED_PROJECT_ID_KEY] = admittedProjectId;
-      if (admittedProjectId) enrichedContextSnapshot.projectId = admittedProjectId;
-      else delete enrichedContextSnapshot.projectId;
-    } else if (admittedProjectId) enrichedContextSnapshot[ADMITTED_PROJECT_ID_KEY] = admittedProjectId;
+    // This early sample only feeds preflight. Fresh admission below uses the
+    // locked issue, which may have moved or lost its project since this read.
+    if (projectId) enrichedContextSnapshot.projectId = projectId;
+    else delete enrichedContextSnapshot.projectId;
     const experimentalSettings = issueId
       ? initialIssueId
         ? prefetchedExperimentalSettings
@@ -6399,7 +6381,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             retryOfRunId: failedChatRetry
               ? durableRequest!.failedRunRetry!.failedRunId
               : opts.failedRunId ?? automaticParentRunId,
-            contextSnapshot: enrichedContextSnapshot,
+            contextSnapshot: admissionSnapshot(enrichedContextSnapshot, issue.projectId),
             resolveSessionIdBefore: () => resolveSessionBefore(tx),
             continuationAttempt,
             reconciledSourceRunId,

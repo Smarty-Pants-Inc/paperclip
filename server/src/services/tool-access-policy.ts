@@ -2746,6 +2746,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
       );
     }
     let matchingPolicies = policyMatch.matching;
+    let movedApproval: ToolAccessDecision | undefined;
     if (ctx.movedToProjectId !== undefined) {
       const moved = { ...ctx, projectId: ctx.movedToProjectId };
       const current = matchEnabledToolPolicies(enabledPolicies, moved);
@@ -2762,11 +2763,18 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
         effectiveProfileIds, [...new Set(blocks.map(({ policy }) => policy.id))], { redactionPlan: redaction.redactionPlan,
           policyExplanation: { policyId: first.policy.id, policyType: "block", selectorMatched: true,
             conditionsMatched: first.conditionEvaluation.matchedGroups } });
-      const approvals = current.matching.filter(({ policy }) => policy.policyType === "require_approval");
-      if (approvals.length) {
-        const ids = new Set(approvals.map(({ policy }) => policy.id));
-        matchingPolicies = [...approvals, ...matchingPolicies.filter(({ policy }) => !ids.has(policy.id))];
-      }
+      // Keep the admission side's grant semantics. Limits in either project
+      // restrict execution even before approval, once per distinct policy.
+      const rates = new Map([...matchingPolicies, ...current.matching]
+        .filter(({ policy }) => policy.policyType === "rate_limit").map(match => [match.policy.id, match]));
+      matchingPolicies = [...rates.values(), ...matchingPolicies.filter(({ policy }) => !rates.has(policy.id))];
+      // An approval is not itself a grant: only replace an otherwise allowed
+      // decision. In particular a default denial stays invisible in discovery.
+      const approval = current.matching.find(({ policy }) => policy.policyType === "require_approval");
+      if (approval) movedApproval = requireApproval(ctx, "requires_approval_policy", "Tool access requires approval.",
+        effectiveProfileIds, [approval.policy.id], { redactionPlan: redaction.redactionPlan,
+          policyExplanation: { policyId: approval.policy.id, policyType: "require_approval", selectorMatched: true,
+            conditionsMatched: approval.conditionEvaluation.matchedGroups } });
       const movedProfiles = await effectiveProfiles(moved, cache, cacheState);
       if (movedProfiles.entries.some(entry => entry.effect === "exclude" && profileEntryMatches(entry, moved))) {
         return decision("deny", "deny_policy_block", "Tool access is excluded by a profile of the project the task moved to.",
@@ -2839,6 +2847,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
               { redactionPlan: redaction.redactionPlan, policyExplanation },
             );
           }
+          if (movedApproval) return movedApproval;
           if (input.consumeRateLimit === true && !options.admittedInvocationId) {
             await recordTrustRuleHit(policy, ctx, redaction, input.request.arguments);
           }
@@ -2873,7 +2882,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
           return requireApproval(ctx, "requires_approval_policy", policy.description ?? "Tool access requires approval.", effectiveProfileIds, [policy.id], { redactionPlan: redaction.redactionPlan, policyExplanation });
         }
         if (policy.policyType === "allow") {
-          return decision("allow", "allow_policy", "Tool access allowed by policy.", effectiveProfileIds, [policy.id], { redactionPlan: redaction.redactionPlan, policyExplanation });
+          return movedApproval ?? decision("allow", "allow_policy", "Tool access allowed by policy.", effectiveProfileIds, [policy.id], { redactionPlan: redaction.redactionPlan, policyExplanation });
         }
       }
     }
@@ -2920,7 +2929,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
       }
     }
     if (grantedExplicitly) {
-      return decision("allow", "allow_explicit_grant", "Tool access allowed by explicit grant.", effectiveProfileIds, [], { redactionPlan: redaction.redactionPlan });
+      return movedApproval ?? decision("allow", "allow_explicit_grant", "Tool access allowed by explicit grant.", effectiveProfileIds, [], { redactionPlan: redaction.redactionPlan });
     }
     if (blockedByConnectionInstall) {
       return decision("deny", "deny_connection_not_installed",
@@ -2931,7 +2940,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
       ? selectPermittingProfiles(profileState.profiles, profileState.entriesByProfile, ctx).length > 0
       : permittedByProfile;
     if (allowedByProfile) {
-      return decision("allow", "allow_profile", "Tool access allowed by effective profile.", effectiveProfileIds, [], { redactionPlan: redaction.redactionPlan });
+      return movedApproval ?? decision("allow", "allow_profile", "Tool access allowed by effective profile.", effectiveProfileIds, [], { redactionPlan: redaction.redactionPlan });
     }
 
     return decision("deny", "deny_default", "No effective tool profile, grant, or allow policy permits this call.", effectiveProfileIds, [], { redactionPlan: redaction.redactionPlan });

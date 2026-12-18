@@ -164,6 +164,9 @@ describePostgres("a run keeps its admitted project through heartbeat preparation
     const f = await seed();
     let second: Awaited<ReturnType<typeof heartbeat.wakeup>> | undefined;
     during.set(f.issueId, async input => {
+      // A move during dispatch can make the configuration fence re-prepare the
+      // same run. Do not simulate a second downgrade on the new attempt.
+      if (second) return;
       if (generation === "legacy") await db.update(heartbeatRuns).set({
         contextSnapshot: sql`${heartbeatRuns.contextSnapshot} - 'admittedProjectId'`,
       }).where(eq(heartbeatRuns.id, input.runId));
@@ -176,7 +179,8 @@ describePostgres("a run keeps its admitted project through heartbeat preparation
       payload: { issueId: f.issueId }, contextSnapshot: { issueId: f.issueId } });
     await heartbeat.drainActiveRunExecutions();
     during.delete(f.issueId);
-    expect(second).toBeDefined();
+    expect(second?.id).toBe(run!.id);
+    expect(second?.contextSnapshot).toMatchObject({ admittedProjectId: f.p1 });
     expect(await snapshotOf(run!.id)).toMatchObject({ admittedProjectId: f.p1 });
   }, 60_000);
 
