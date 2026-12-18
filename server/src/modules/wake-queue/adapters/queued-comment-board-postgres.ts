@@ -715,8 +715,8 @@ export async function readBoardQueuedComments(input: {
       : queueState?.state === "deferred"
         ? activeRun?.runtimeMode != null
         : false;
-  // A chat needs the delivery default even when the run already names its protocol; an empty queue needs no agent.
-  const assignedAgent = comments.length && (input.issue.conversationAgentId || (queueState && !hasPersistedRuntimeMode))
+  // A chat needs the delivery default even when the run already names its protocol.
+  const assignedAgent = input.issue.conversationAgentId || (queueState && comments.length && !hasPersistedRuntimeMode)
     ? await readChatDeliveryAgent(input.executor, input.issue.companyId, input.issue.assigneeAgentId)
     : null;
   const steering = decideQueuedCommentQueueSteering({
