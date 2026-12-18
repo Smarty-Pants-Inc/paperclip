@@ -1,0 +1,160 @@
+import { randomUUID } from "node:crypto";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { and, eq } from "drizzle-orm";
+import express from "express";
+import request from "supertest";
+import { expect, it } from "vitest";
+import {
+  agents, agentWakeupRequests, authUsers, companies, companyMemberships, heartbeatRuns, issueRelations, issues, nativeRunFinalizations,
+} from "@paperclipai/db";
+import { errorHandler } from "../middleware/index.js";
+import { issueRoutes } from "../routes/issues.js";
+import { attentionService } from "../services/attention.js";
+import { heartbeatService } from "../services/heartbeat.js";
+import { mutateTaskDependencies } from "../services/headless-task-dependencies.js";
+import { ISSUE_BLOCKERS_RESOLVED_WAKE_REASON } from "../services/issue-dependency-wakeups.js";
+import { issueService } from "../services/issues.js";
+import { initializeRunIdentity } from "../services/run-identity.js";
+import { PaperclipRunnerToolAuthority } from "../services/native-runtime/paperclip-runner-tool-authority.js";
+import { createLocalDiskStorageProvider } from "../storage/local-disk-provider.js";
+import { createStorageService } from "../storage/service.js";
+import { createAttentionServiceHarness, describeAttentionEmbeddedPostgres } from "./helpers/attention-service-harness.js";
+
+describeAttentionEmbeddedPostgres("removing the last dependency of a blocked task", () => {
+  const h = createAttentionServiceHarness();
+  const userId = "decision-owner";
+  const reason = ISSUE_BLOCKERS_RESOLVED_WAKE_REASON;
+
+  async function fixture() {
+    const { companyId, workerId: agentId } = await h.seedCompany("DEP");
+    await h.db.insert(authUsers).values({ id: userId, name: "Decision owner", email: "owner@example.invalid",
+      createdAt: new Date(), updatedAt: new Date() }).onConflictDoNothing();
+    await h.db.insert(companyMemberships).values({ companyId, principalId: userId, principalType: "user",
+      status: "active", membershipRole: "owner" });
+    await h.db.update(companies).set({ defaultResponsibleUserId: userId, defaultDecisionOwnerUserId: userId })
+      .where(eq(companies.id, companyId));
+    await h.db.update(agents).set({ adapterType: "process",
+      adapterConfig: { command: process.execPath, args: ["-e", "console.log('dependency-ready')"], cwd: process.cwd() },
+      runtimeConfig: { heartbeat: { wakeOnDemand: true, intervalSec: 0 } } }).where(eq(agents.id, agentId));
+    const issueId = await h.insertIssue({ companyId, identifier: "DEP-1", title: "Waiting task", status: "blocked",
+      assigneeAgentId: agentId, blockedTransitionAt: new Date() });
+    const blockerId = await h.insertIssue({ companyId, identifier: "DEP-2", title: "Prerequisite", status: "todo" });
+    await h.db.insert(issueRelations).values({ companyId, issueId: blockerId, relatedIssueId: issueId, type: "blocks" });
+    const heartbeat = heartbeatService(h.db);
+    const wakes = () => h.db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, companyId),
+      eq(agentWakeupRequests.agentId, agentId), eq(agentWakeupRequests.reason, reason)));
+    const blockerCards = async () => (await attentionService(h.db).list(companyId, { userId, view: "mine" }))
+      .items.filter(item => item.sourceKind === "blocker_attention");
+    const completeBlocker = async () => {
+      await issueService(h.db).update(blockerId, { status: "done" });
+      return heartbeat.reconcileResolvedDependencyWakes({ companyId, blockerIssueId: blockerId });
+    };
+    const patch = async (body: Record<string, unknown>) => {
+      const app = express();
+      app.use(express.json());
+      app.use((req, _res, next) => {
+        req.actor = { type: "board", source: "session", userId, companyIds: [companyId], isInstanceAdmin: false,
+          memberships: [{ companyId, membershipRole: "owner", status: "active" }] };
+        next();
+      });
+      app.use("/api", issueRoutes(h.db, createStorageService(createLocalDiskStorageProvider(join(tmpdir(), companyId)))));
+      app.use(errorHandler);
+      const response = await request(app).patch(`/api/issues/${issueId}`).send(body);
+      expect(response.status, response.body.error).toBe(200);
+      return response.body;
+    };
+    return { companyId, agentId, issueId, blockerId, heartbeat, wakes, blockerCards, completeBlocker, patch };
+  }
+
+  it("delivers one continuation after set_dependencies clears the edge during the waiting task's own run", async () => {
+    const { companyId, agentId, issueId, blockerId, heartbeat, wakes, blockerCards, completeBlocker } = await fixture();
+    const runId = randomUUID();
+    await h.db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, nativeIssueId: issueId, runtimeMode: "native",
+      status: "running", startedAt: new Date(), responsibleUserId: userId, contextSnapshot: { issueId, taskId: issueId } });
+    await h.db.update(issues).set({ executionRunId: runId, executionLockedAt: new Date() }).where(eq(issues.id, issueId));
+    await initializeRunIdentity(h.db, { companyId, runId, issueId, responsibleUserId: userId, cause: "instruction" });
+    const authority = new PaperclipRunnerToolAuthority(h.db, { companyId, agentId, issueId, runId });
+    const call = { tool: "set_dependencies", callId: randomUUID(), arguments: { idempotencyKey: randomUUID(), blockedByTaskIds: [] } };
+    await expect(authority.execute(call)).resolves.toMatchObject({ disposition: "applied" });
+    await authority.execute(call);
+    expect((await issueService(h.db).getRelationSummaries(issueId)).blockedBy).toEqual([]);
+    expect.soft(await wakes()).toMatchObject([{ status: "queued", payload: { issueId, resolvedBlockerIssueId: blockerId } }]);
+    await heartbeat.dispatchPendingNativeStatusWakeups({ companyId });
+    await completeBlocker();
+
+    // The source finishes still blocked. Resume the saved follow-up through the release drain.
+    await h.db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, runId));
+    await h.db.insert(nativeRunFinalizations).values({ runId, companyId, issueId, phase: "committed" });
+    await h.db.update(issues).set({ executionRunId: null, executionLockedAt: null }).where(eq(issues.id, issueId));
+    await heartbeat.resumeDeferredExecutionReceipts({ companyId });
+    await heartbeat.reconcileResolvedDependencyWakes({ companyId, issueId });
+    await heartbeat.dispatchPendingNativeStatusWakeups({ companyId });
+    await heartbeat.drainActiveRunExecutions();
+    const runs = await h.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, companyId));
+    expect.soft(runs.filter(run => run.contextSnapshot?.wakeReason === reason)).toMatchObject([
+      { agentId, status: "succeeded", stdoutExcerpt: expect.stringContaining("dependency-ready") },
+    ]);
+    expect.soft((await issueService(h.db).getById(issueId))?.status).not.toBe("blocked");
+    expect((await blockerCards()).map(item => [item.subject.id, item.audience.reason])).toEqual([]);
+  });
+
+  it("does not wake after removing just one of two open blockers", async () => {
+    const { companyId, issueId, patch, wakes, completeBlocker } = await fixture();
+    const other = await h.insertIssue({ companyId, identifier: "DEP-3", title: "Remaining work", status: "todo" });
+    await h.db.insert(issueRelations).values({ companyId, issueId: other, relatedIssueId: issueId, type: "blocks" });
+    await patch({ blockedByIssueIds: [other] });
+    await completeBlocker();
+    expect((await issueService(h.db).getRelationSummaries(issueId)).blockedBy.map(row => row.id)).toEqual([other]);
+    expect(await wakes()).toEqual([]);
+  });
+
+  it("does not add a dependency wake to an explicit manual unblock", async () => {
+    const { issueId, wakes } = await fixture();
+    const updated = await issueService(h.db).update(issueId, { status: "todo", blockedByIssueIds: [], actorUserId: userId });
+    expect(updated?.status).toBe("todo");
+    expect(await wakes()).toEqual([]);
+  });
+
+  it("does not duplicate the completion wake when the relation is removed afterward", async () => {
+    const { issueId, heartbeat, completeBlocker, wakes } = await fixture();
+    expect((await completeBlocker()).healed).toBe(1);
+    await heartbeat.drainActiveRunExecutions();
+    const delivered = await wakes();
+    expect(delivered).toHaveLength(1);
+    await issueService(h.db).update(issueId, { blockedByIssueIds: [], actorUserId: userId });
+    expect((await wakes()).map(row => row.id)).toEqual([delivered[0]!.id]);
+  });
+
+  it("respects the dependency wake breaker after a recent failure", async () => {
+    const { companyId, agentId, issueId, patch, wakes } = await fixture();
+    const finishedAt = new Date();
+    await h.db.update(issueRelations).set({ createdAt: new Date(finishedAt.getTime() - 120_000) })
+      .where(eq(issueRelations.relatedIssueId, issueId));
+    await h.db.insert(heartbeatRuns).values({ companyId, agentId, issueId, status: "failed", finishedAt,
+      contextSnapshot: { issueId, wakeReason: reason } });
+    await patch({ blockedByIssueIds: [] });
+    expect(await wakes()).toEqual([]);
+  });
+
+  it("queues on the headless dependency writer only when it really removes the final edge", async () => {
+    const { companyId, issueId, blockerId, wakes } = await fixture();
+    const remove = () => mutateTaskDependencies(h.db, issueId, {
+      companyId, companyName: "DEP Co", companyPrefix: "DEP", agentIdentityPolicy: "strict_agent_keys",
+      principalType: "user", userId, agentId: null, agentName: null, agentRole: null, actorProfile: null,
+      scopes: null, isInstanceAdmin: false, responsibleUserId: userId,
+    }, { remove: [blockerId] });
+    await remove();
+    await remove();
+    expect(await wakes()).toMatchObject([{ status: "queued", payload: { issueId } }]);
+  });
+
+  it("queues once on a board PATCH, not on a repeated empty edit or later completion", async () => {
+    const { patch, wakes, blockerCards, issueId, completeBlocker } = await fixture();
+    await patch({ blockedByIssueIds: [] });
+    await patch({ blockedByIssueIds: [] });
+    await completeBlocker();
+    expect.soft(await wakes()).toMatchObject([{ status: "queued", payload: { issueId } }]);
+    expect((await blockerCards()).map(item => [item.subject.id, item.audience.reason])).toEqual([]);
+  });
+});
