@@ -264,6 +264,7 @@ import {
   resolveBundledPluginInstalls,
   resolveManagedBundledPluginKeys,
 } from "./services/bundled-plugins.js";
+import { managedPluginAutoApproval } from "./services/managed-plugin-auto-approve.js";
 import { resolveManagedPluginUninstallKeys, uninstallManagedPlugins } from "./services/managed-plugin-uninstall.js";
 import { createBundledPluginPackageResolver } from "./services/bundled-plugin-package.js";
 import { readDistributionPluginCatalog, distributionPluginActivationGuard } from "./services/distribution-plugin-catalog.js";
@@ -1635,8 +1636,8 @@ export async function createApp(
     {
       reinstallUninstalled: managedAutoInstallKeys !== null,
       preservePackagePath: managedAutoInstallKeys !== null,
-      autoApproveDistributionCapabilities: managedAutoInstallKeys !== null,
-      recoverUpgradePendingDistributionPlugins: operatorManagedPlugins,
+      // Fork: capability auto-approval only on the operator's explicit opt-in (managed-plugin-auto-approve.ts).
+      ...managedPluginAutoApproval({ managed: managedAutoInstallKeys !== null, operatorManagedPlugins }),
     },
   ));
   app.locals.bundledPluginManifestsReady = trackIdleWork(bundledPluginManifestsReady);
