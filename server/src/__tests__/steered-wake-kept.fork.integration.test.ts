@@ -195,28 +195,44 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(await read()).toMatchObject({ firstCode: "lock_timeout", count: 2, settledAt: expect.any(String) });
   }, 60_000);
 
-  // The scheduler's work retries a failing release a bounded number of times, then records that it gave up (no endless storage retries).
-  it("a release that keeps failing is given up after a bounded number of tries, recorded, and leaves the work's load", async () => {
-    const f = await ended({ status: "failed", reply: "none" });
-    let failNext = false;
-    const failing = new Proxy(db, { get(target, property, receiver) {
-      if (property !== "transaction") return Reflect.get(target, property, receiver);
-      return (...args: Parameters<typeof db.transaction>) => {
-        if (failNext) { failNext = false; return Promise.reject(new Error("connection_reset")); }
-        return target.transaction(...args);
-      };
-    } });
+  // A sequence survives rollback. Count the actual wake writes and give each one a distinct SQLSTATE.
+  async function failRelease(f: Awaited<ReturnType<typeof ended>>) {
+    const name = `fail_${f.wakeId.replaceAll("-", "")}`;
+    await db.execute(sql.raw(`create sequence ${name}`));
+    await db.execute(sql.raw(`create function ${name}() returns trigger language plpgsql as $$
+      begin raise exception 'release failed' using errcode = 'P' || lpad(nextval('${name}')::text, 4, '0'); end $$`));
+    await db.execute(sql.raw(`create trigger ${name} before update on agent_wakeup_requests for each row
+        when (new.id = '${f.wakeId}' and new.status = 'deferred_issue_execution') execute function ${name}()`));
+    return async () => Number((await db.execute(sql.raw(`select last_value from ${name}`)))[0]!.last_value);
+  }
+
+  async function passes(f: Awaited<ReturnType<typeof ended>>) {
     const outcomes: string[] = [];
-    for (let attempt = 0; attempt < 8; attempt += 1) {
-      const entry = await entryFor(f.runId);
-      if (!entry) { outcomes.push("gone"); continue; }
-      failNext = true;
-      outcomes.push(await steeredWakeReleaseWork(failing as typeof db).check(entry).then(next => (next ? "kept" : "dropped"), () => "threw"));
+    for (let attempt = 0; attempt < 8; attempt++) {
+      // A new worker each time, as after a restart.
+      const worker = work();
+      const { rows } = await worker.load({ companyId: f.companyId, runId: f.runId });
+      outcomes.push(!rows.length ? "gone" : await worker.check(rows[0]!).then(next => next ? "kept" : "dropped", () => "threw"));
     }
-    const [run] = await db.select({ resultJson: heartbeatRuns.resultJson }).from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId));
-    const failure = (run!.resultJson as { steeredWakeReleaseFailure?: Record<string, unknown> }).steeredWakeReleaseFailure;
-    expect({ outcomes, count: failure?.count, gaveUp: typeof failure?.gaveUpAt === "string", delivered: owners(await f.deliveries()) })
-      .toEqual({ outcomes: ["threw", "threw", "threw", "threw", "dropped", "gone", "gone", "gone"], count: 5, gaveUp: true, delivered: 0 });
+    const notices = await db.select().from(issueComments).where(and(eq(issueComments.companyId, f.companyId),
+      eq(issueComments.issueId, f.issueId), eq(issueComments.authorType, "system")));
+    return { outcomes, notices: notices.map(n => ({ kind: n.presentation?.kind, body: n.body })) };
+  }
+
+  const stopped = {
+    outcomes: ["threw", "threw", "threw", "threw", "dropped", "gone", "gone", "gone"],
+    notices: [{ kind: "system_notice", body: expect.stringMatching(/follow-up.*send it again/i) }],
+  };
+
+  it("five failed releases leave one chat notice and preserve every failure", async () => {
+    const f = await ended({ status: "failed", reply: "none" });
+    const writes = await failRelease(f);
+    const result = await passes(f);
+    const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId));
+    expect({ ...result, writes: await writes(), failure: run!.resultJson?.steeredWakeReleaseFailure }).toMatchObject({
+      ...stopped, writes: 5, failure: { count: 5, gaveUpAt: expect.any(String),
+        history: [1, 2, 3, 4, 5].map(n => ({ code: `sqlstate_P000${n}`, at: expect.any(String) })) },
+    });
   }, 60_000);
 
   // The work's unscoped reload reads one company at a time: no query of it returns two companies' runs.
