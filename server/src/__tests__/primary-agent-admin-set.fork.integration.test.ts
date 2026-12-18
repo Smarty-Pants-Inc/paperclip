@@ -3,7 +3,7 @@ import express from "express";
 import request from "supertest";
 import { and, eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { activityLog, agentMemberships, agents, issues, authUsers, companies, companyMemberships, createDb, principalPermissionGrants, userCompanyPreferences } from "@paperclipai/db";
+import { activityLog, agentMemberships, agents, issues, authUsers, companies, companyMemberships, createDb, instanceUserRoles, principalPermissionGrants, userCompanyPreferences } from "@paperclipai/db";
 import { primaryAgentService } from "../services/primary-agent.js";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -13,6 +13,7 @@ import { createLocalDiskStorageProvider } from "../storage/local-disk-provider.j
 import { createStorageService } from "../storage/service.js";
 import { errorHandler } from "../middleware/index.js";
 import { primaryAgentRoutes } from "../routes/primary-agent.js";
+import { accessRoutes } from "../routes/access.js";
 import { requestAttribution } from "../lib/request-attribution.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 
@@ -253,6 +254,90 @@ if (!support.supported) console.warn(`Primary agent admin-set tests unavailable:
     const refused = await selfPick(actor(c, "person-l"), c, made.id);
     expect(refused.status, JSON.stringify(refused.body)).toBe(403);
     expect(await owners(c, made.id)).toEqual(["person-k"]);
+  });
+
+  // A person who comes back (restored through the real access routes) must not bring a second owner with them.
+  describe("a member who is marked pending or archived and later restored", () => {
+    const appWithAccess = (identity: Express.Request["actor"]) => {
+      const result = express(); result.use(express.json());
+      result.use((req, _res, next) => { req.actor = identity; next(); });
+      result.use(requestAttribution());
+      result.use("/api", primaryAgentRoutes(db));
+      result.use("/api", accessRoutes(db, { deploymentMode: "authenticated", deploymentExposure: "private", bindHost: "127.0.0.1", allowedHostnames: [] }));
+      result.use(errorHandler);
+      return result;
+    };
+    // The access routes read the instance role from the database, as in production.
+    beforeAll(async () => {
+      await db.insert(authUsers).values({ id: "root-r", name: "Person Root", email: "root-r@example.test", createdAt: now, updatedAt: now }).onConflictDoNothing();
+      await db.insert(instanceUserRoles).values({ userId: "root-r", role: "instance_admin" }).onConflictDoNothing();
+    });
+    const memberId = async (companyId: string, userId: string) => (await db.select().from(companyMemberships)
+      .where(and(eq(companyMemberships.companyId, companyId), eq(companyMemberships.principalId, userId))))[0]!.id;
+    const activeOwners = async (companyId: string, agentId: string) => (await db.select({ userId: userCompanyPreferences.userId }).from(userCompanyPreferences)
+      .innerJoin(companyMemberships, and(eq(companyMemberships.companyId, userCompanyPreferences.companyId),
+        eq(companyMemberships.principalId, userCompanyPreferences.userId), eq(companyMemberships.status, "active")))
+      .where(and(eq(userCompanyPreferences.companyId, companyId), eq(userCompanyPreferences.primaryAgentId, agentId)))).map(row => row.userId);
+    const archive = async (companyId: string, userId: string) => {
+      const response = await request(appWithAccess(admin(companyId))).post(`/api/companies/${companyId}/members/${await memberId(companyId, userId)}/archive`).send({});
+      expect(response.status, JSON.stringify(response.body)).toBe(200);
+    };
+    const restore = async (companyId: string, userId: string) => {
+      // The route sets the person's whole list: keep their other companies as they are.
+      const others = (await db.select({ id: companyMemberships.companyId }).from(companyMemberships)
+        .where(and(eq(companyMemberships.principalId, userId), eq(companyMemberships.status, "active")))).map(row => row.id);
+      const response = await request(appWithAccess(admin(companyId))).put(`/api/admin/users/${userId}/company-access`).send({ companyIds: [...new Set([...others, companyId])] });
+      expect(response.status, JSON.stringify(response.body)).toBe(200);
+    };
+    const holdsX = async (companyId: string, userId: string, creator: string) => {
+      // Company admins cannot be archived: the people here are plain members.
+      await db.update(companyMemberships).set({ membershipRole: "operator" }).where(eq(companyMemberships.companyId, companyId));
+      const x = await agentOf(companyId, "X", { createdByUserId: creator });
+      await db.insert(userCompanyPreferences).values({ companyId, userId, primaryAgentId: x.id, primaryAgentInitialized: true });
+      return x;
+    };
+
+    it("still holds the agent while pending: an assignment is refused and one owner remains", async () => {
+      const [k, l] = [`k-${randomUUID().slice(0, 8)}`, `l-${randomUUID().slice(0, 8)}`];
+      const c = await company([k, l]);
+      await person(k, "Person K"); await person(l, "Person L"); await person("root-r", "Person Root");
+      const x = await holdsX(c, k, l);
+      const marked = await request(appWithAccess(admin(c))).patch(`/api/companies/${c}/members/${await memberId(c, k)}`).send({ status: "pending" });
+      expect(marked.status, JSON.stringify(marked.body)).toBe(200);
+      const refused = await put(admin(c), c, l, x.id);
+      expect(refused.status, JSON.stringify(refused.body)).toBe(409);
+      expect((await selfPick(actor(c, l), c, x.id)).status).toBe(403);
+      expect(await owners(c, x.id)).toEqual([k]);
+    });
+
+    it("retires an archived member's binding with the transfer: restored later, exactly one active owner and an empty preference", async () => {
+      const [k, l] = [`k-${randomUUID().slice(0, 8)}`, `l-${randomUUID().slice(0, 8)}`];
+      const c = await company([k, l]);
+      await person(k, "Person K"); await person(l, "Person L"); await person("root-r", "Person Root");
+      const x = await holdsX(c, k, l);
+      await archive(c, k);
+      const moved = await put(admin(c), c, l, x.id);
+      expect(moved.status, JSON.stringify(moved.body)).toBe(200);
+      await restore(c, k);
+      expect(await activeOwners(c, x.id)).toEqual([l]);
+      expect(await primaryOf(c, k)).toBeNull();
+      const [entry] = await db.select().from(activityLog).where(and(eq(activityLog.companyId, c), eq(activityLog.action, "primary_agent.binding_retired")));
+      expect(entry).toMatchObject({ actorType: "user", actorId: "root-r", entityId: k });
+      expect(entry!.details).toMatchObject({ newUserId: l });
+      expect(JSON.stringify(entry)).not.toContain(x.id);
+    });
+
+    it("retires an archived member's binding when the creator picks the agent for themselves", async () => {
+      const [k, l] = [`k-${randomUUID().slice(0, 8)}`, `l-${randomUUID().slice(0, 8)}`];
+      const c = await company([k, l]);
+      await person(k, "Person K"); await person(l, "Person L");
+      const x = await holdsX(c, k, l);
+      await archive(c, k);
+      expect((await selfPick(actor(c, l), c, x.id)).status).toBe(200);
+      await restore(c, k);
+      expect(await activeOwners(c, x.id)).toEqual([l]);
+      expect(await primaryOf(c, k)).toBeNull();
+    });
   });
 
   it("keeps the person's own choice rule: /me still refuses an agent the person did not create", async () => {

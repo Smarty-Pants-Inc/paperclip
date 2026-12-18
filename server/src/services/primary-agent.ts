@@ -1,4 +1,4 @@
-import { and, eq } from "drizzle-orm";
+import { and, eq, ne } from "drizzle-orm";
 import { agentMemberships, agents, companyMemberships, userCompanyPreferences, type Db } from "@paperclipai/db";
 import type { PrimaryAgentPreference } from "@paperclipai/shared";
 import { conflict, forbidden, notFound, unprocessable } from "../errors.js";
@@ -43,6 +43,26 @@ export async function clearPrimaryAgent(db: Db, companyId: string, agentId: stri
   });
 }
 
+/**
+ * Under the agent's row lock, when the agent goes to a new person: retire the binding of every other person (only archived members
+ * are left once the ownership check has passed). A person restored later has no binding, so no second owner appears. One activity
+ * record per retirement names the actor and the person whose binding ended, and the new person as a detail; it carries no agent.
+ */
+async function retireOtherBindings(tx: Db, companyId: string, agentId: string, newUserId: string, actorType: "user" | "system", actorId: string) {
+  const retired = await tx.update(userCompanyPreferences).set({ primaryAgentId: null, updatedAt: new Date() }).where(and(
+    eq(userCompanyPreferences.companyId, companyId), eq(userCompanyPreferences.primaryAgentId, agentId),
+    ne(userCompanyPreferences.userId, newUserId))).returning();
+  const publications = [];
+  for (const row of retired) {
+    const { publication } = await persistActivity(tx, {
+      companyId, actorType, actorId, action: "primary_agent.binding_retired",
+      entityType: "user_preference", entityId: row.userId, details: { newUserId },
+    });
+    publications.push(publication);
+  }
+  return publications;
+}
+
 export function primaryAgentService(db: Db) {
   async function get(companyId: string, userId: string): Promise<PrimaryAgentPreference> {
     const row = await db.query.userCompanyPreferences.findFirst({ where: preferenceWhere(companyId, userId) });
@@ -65,8 +85,8 @@ export function primaryAgentService(db: Db) {
         if (agent.status === "terminated" || agent.status === "pending_approval" || agent.lifecycleHolds.includes("setup")) {
           throw unprocessable("Choose an active, approved agent that is not still being set up.");
         }
-        // A suspended member is restored with their preference, so they count as an owner too.
-        if (await agentHasActivePrimaryOwner(txDb, companyId, agentId, userId, { includeSuspended: true })) {
+        // A suspended or pending member is restored with their preference, so they count as an owner too.
+        if (await agentHasActivePrimaryOwner(txDb, companyId, agentId, userId, { includeInactive: true })) {
           throw conflict("That agent is already another person's primary agent. One agent belongs to one person.");
         }
         await tx.insert(userCompanyPreferences).values({ companyId, userId }).onConflictDoNothing();
@@ -79,6 +99,7 @@ export function primaryAgentService(db: Db) {
           eq(companyMemberships.companyId, companyId), eq(companyMemberships.principalType, "user"),
           eq(companyMemberships.principalId, userId), eq(companyMemberships.status, "active"))).limit(1);
         if (!member) throw unprocessable("That person is not an active member of this company.");
+        const retirements = await retireOtherBindings(txDb, companyId, agentId, userId, "user", adminUserId);
         // The person now follows the agent (as when they choose it themselves).
         await tx.insert(agentMemberships).values({ companyId, agentId, userId, state: "joined", updatedAt: new Date() })
           .onConflictDoUpdate({
@@ -95,9 +116,10 @@ export function primaryAgentService(db: Db) {
           companyId, actorType: "user", actorId: adminUserId, action: "primary_agent.set_by_admin",
           entityType: "user_preference", entityId: userId,
         });
-        return { preference: await primaryAgentService(txDb).get(companyId, userId), publication };
+        return { preference: await primaryAgentService(txDb).get(companyId, userId), publication, retirements };
       });
       publishActivity(result.publication);
+      for (const publication of result.retirements) publishActivity(publication);
       return result.preference;
     },
     /**
@@ -116,7 +138,7 @@ export function primaryAgentService(db: Db) {
         if (agent.status === "terminated" || agent.status === "pending_approval" || agent.lifecycleHolds.includes("setup")) {
           throw unprocessable("Choose an active, approved agent as your primary.");
         }
-        if (options.exclusive && await agentHasActivePrimaryOwner(txDb, companyId, agentId, userId, { includeSuspended: true })) {
+        if (options.exclusive && await agentHasActivePrimaryOwner(txDb, companyId, agentId, userId, { includeInactive: true })) {
           throw forbidden("That is another person's primary agent. Choose an agent of your own as your primary.");
         }
         await resourceMembershipService(txDb).updateAgent({ companyId, userId, agentId, state: "joined", actor });
@@ -126,6 +148,8 @@ export function primaryAgentService(db: Db) {
         if (options.whileCurrent !== undefined && (locked?.primaryAgentId ?? null) !== options.whileCurrent) {
           throw conflict("Your primary agent changed meanwhile. Reload and choose again.");
         }
+        // Only archived members' bindings are left here (the check above refused the rest): they end with this choice.
+        const retirements = options.exclusive ? await retireOtherBindings(txDb, companyId, agentId, userId, "user", userId) : [];
         await tx.insert(userCompanyPreferences).values({
           companyId, userId, primaryAgentId: agentId, primaryAgentInitialized: true,
         }).onConflictDoUpdate({
@@ -138,9 +162,10 @@ export function primaryAgentService(db: Db) {
           // without disclosing the user's private agent selection.
           entityType: "user_preference", entityId: userId,
         });
-        return { preference: await primaryAgentService(txDb).get(companyId, userId), publication };
+        return { preference: await primaryAgentService(txDb).get(companyId, userId), publication, retirements };
       });
       publishActivity(result.publication);
+      for (const publication of result.retirements) publishActivity(publication);
       return result.preference;
     },
   };
