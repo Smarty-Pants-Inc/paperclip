@@ -20924,6 +20924,9 @@ export async function retiredAttachDirectoryMatches(input: {
   const visit = async (current: string, relative: string): Promise<void> => {
     for (const entry of await readdir(current, { withFileTypes: true })) {
       const path = resolve(current, entry.name), rel = `${relative}/${entry.name}`;
+      // The full manifest was verified before comparison. Mirror find's exact './path' pruning here:
+      // older saves can include Pi's launch-time model route, which is not retained session state.
+      if (directory.excludeEntries.includes(rel.slice(2))) continue;
       if (entry.isDirectory()) await visit(path, rel);
       else if (entry.isSymbolicLink()) expected.push(`link ${rel} ${await readlink(path)}`);
       else if (entry.isFile()) {
