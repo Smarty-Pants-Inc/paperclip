@@ -96,6 +96,17 @@ describe("a waiter for a warm owner whose resume claim is refused", () => {
     expect(after.run.status).toBe("running");
   });
 
+  it("keeps the next check when the worker's clock reaches the deadline before the database", async () => {
+    const f = await waiter({ status: "blocked", waitedMs: 2 * 60_000 });
+    const nextAttemptAt = new Date(Date.now() + 20_000);
+    await db.update(nativeRunFinalizations).set({ nextAttemptAt }).where(eq(nativeRunFinalizations.runId, f.runId));
+    const deferred: string[] = [];
+    expect(await claimNativeSessionResumptions({ db, runnerInstanceId: "fast-worker", runIds: [f.runId],
+      deferIneligible: false, now: new Date(Date.now() + 60_000), onDeferred: id => deferred.push(id) })).toEqual([]);
+    expect(deferred).toEqual([f.runId]);
+    expect((await read(f.runId, f.issueId)).coordinator.nextAttemptAt).toEqual(nextAttemptAt);
+  });
+
   it("resumes the same session at the next re-check once the task is open again", async () => {
     const seeded = await waiter({ status: "blocked", waitedMs: 2 * 60_000 });
     expect(await recheck(seeded.runId)).toEqual([]);
