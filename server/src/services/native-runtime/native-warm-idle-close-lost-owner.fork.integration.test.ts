@@ -239,12 +239,11 @@ describeEmbeddedPostgres("idle warm owner whose ownership moved to a successor",
         await expect(owner.assertOwner()).rejects.toThrow("native_runner_checkpoint_owner_lost");
         expect(await owner.successorRun()).toMatchObject([{ status: "running" }]);
         expect(await owner.successorLease()).toMatchObject([{ status: "active" }]);
-        // Each failed close records its own failure on the owner run. No other stored record is deleted or
-        // rewritten, and a restart restores the successor's checkpoint exactly as it was saved.
+        // The failed close records its failure on the owner run once; its retries add nothing. No other stored record
+        // is deleted or rewritten, and a restart restores the successor's checkpoint exactly as it was saved.
         const retried = await owner.storedRecords();
-        expect(warmCloseFailureEvents(retried, owner.ownerRunId).length).toBeGreaterThanOrEqual(1 + WARM_IDLE_CLOSE_MAX_RETRIES);
-        expect(warmCloseFailureEvents(retried, owner.ownerRunId).every(event =>
-          (event.payload as { failureCode?: unknown }).failureCode === "native_runner_checkpoint_owner_lost")).toBe(true);
+        expect(warmCloseFailureEvents(retried, owner.ownerRunId)).toMatchObject([{ payload: {
+          closeAttempt: 1, failureCode: "native_runner_checkpoint_owner_lost" } }]);
         expect(withoutWarmCloseFailureRecords(retried, owner.ownerRunId))
           .toEqual(withoutWarmCloseFailureRecords(stored, owner.ownerRunId));
         expect(await owner.replaySuccessor()).toEqual(replayed);
