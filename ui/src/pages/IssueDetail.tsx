@@ -13,6 +13,7 @@ import { taskChatHashAnchor } from "@/components/task-chat/scroll-navigation";
 import { AgentChatReadProvider } from "@/hooks/useAgentChatRead";
 import { useCoordinatorWorkspaceEnabled } from "@/hooks/useCoordinatorWorkspaceEnabled";
 import { agentChatOwnerId, useAgentChatViewer, type AgentChatViewer } from "@/hooks/useAgentChatOwnership";
+import { ownerLabel, useReadOnlyPrimaryConversation } from "@/components/SidebarPrimaryAgents";
 import { TaskDecisionRecord } from "@/components/TaskDecisionRecord";
 import { useAccountBoundMutation } from "@/hooks/useAccountBoundMutation";
 import { bindAccount } from "@/lib/account-scope";
@@ -428,6 +429,7 @@ import {
   Check,
   ChevronRight,
   Copy,
+  Eye,
   EyeOff,
   ScanEye,
   Flag,
@@ -1645,10 +1647,17 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
   externalReferences,
 }: IssueDetailChatTabProps) {
   const canReadConversationDetails = chatViewer === "owner";
+  // Another person's conversation with their Smarty (the sidebar opens it): readable, never writable, unless
+  // the viewer is an instance admin (one server-backed answer, shared with the page's controls).
+  const { entry: viewedPrimaryConversation } = useReadOnlyPrimaryConversation(chatViewer === "other"
+    ? { id: issueId, companyId, conversationAgentId: conversationMode ? issueAssigneeAgentId : null, conversationUserId } : null,
+  currentUserId);
   const conversationReadOnlyNotice = chatViewer === "checking"
     ? "Checking access to this chat…"
     : chatViewer === "other"
-      ? `${userLabelMap?.get(conversationUserId!) ?? "Another member"}’s chat. Ask your own Smarty to message them.`
+      ? viewedPrimaryConversation
+        ? `${ownerLabel(viewedPrimaryConversation.userName)}. You can read, not write.`
+        : `${userLabelMap?.get(conversationUserId!) ?? "Another member"}’s chat. Ask your own Smarty to message them.`
       : null;
   const welcome = useContext(OnboardingWelcomeContext);
   const welcomeChoice = welcome ? interactions.find(isOnboardingWelcomeChoice) : undefined;
@@ -1677,6 +1686,12 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
   const ThreadComponent = classicTaskInterfaceEnabled
     ? IssueChatThread
     : TaskChatThread;
+  // On another person's Smarty conversation the line sits at the top of the thread; the classic thread keeps it where the composer would be.
+  const readOnlyLine = viewedPrimaryConversation && !classicTaskInterfaceEnabled && conversationReadOnlyNotice
+    ? <p role="note" className="flex items-center gap-1.5 py-2 text-sm text-muted-foreground">
+        <Eye className="size-3.5 shrink-0" aria-hidden />{conversationReadOnlyNotice}
+      </p>
+    : null;
   const designSandbox = useDesignSandbox();
   const queryClient = useQueryClient();
   const issueQueryRef = queryIssueId ?? issueId;
@@ -3194,7 +3209,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
                 </>
               ) : null
             }
-            pinnedThreadHeader={classicTaskInterfaceEnabled ? undefined : pinnedThreadHeader}
+            pinnedThreadHeader={classicTaskInterfaceEnabled ? undefined : readOnlyLine ? <>{readOnlyLine}{pinnedThreadHeader}</> : pinnedThreadHeader}
             issueBrief={issueBrief}
             comments={classicTaskInterfaceEnabled ? commentsForThread.filter(comment => !hiddenThreadCommentIds.has(comment.id)) : commentsForThread}
             interactions={presentedInteractions}
@@ -3262,9 +3277,9 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
             mentions={mentions}
             composerPause={composerPause}
             showComposer={!composerPausePending && !conversationReadOnlyNotice && (!composerAvailability || composerAvailability.available === true)}
-            composerDisabledReason={conversationReadOnlyNotice ?? composerAvailability?.reason ?? composerDisabledReason}
+            composerDisabledReason={readOnlyLine ? null : conversationReadOnlyNotice ?? composerAvailability?.reason ?? composerDisabledReason}
             composerHint={composerHint}
-            onVote={onVote}
+            onVote={viewedPrimaryConversation ? undefined : onVote}
             onAdd={onAdd}
             imageUploadHandler={onImageUpload}
             onAttachImage={onAttachImage}
@@ -3308,16 +3323,17 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
             stoppingRunLabel={grokWork ? "Stopping Paperclip work…" : "Pausing..."}
             stopRunVariant={grokWork ? "stop" : "pause"}
             runFinalizationActions={runFinalizationActions}
-            onAcceptInteraction={onAcceptInteraction}
-            onRejectInteraction={onRejectInteraction}
-            onSubmitInteractionAnswers={(interaction, answers) =>
+            // On another person's Smarty conversation the cards stay readable; their buttons are off.
+            onAcceptInteraction={viewedPrimaryConversation ? undefined : onAcceptInteraction}
+            onRejectInteraction={viewedPrimaryConversation ? undefined : onRejectInteraction}
+            onSubmitInteractionAnswers={viewedPrimaryConversation ? undefined : (interaction, answers) =>
               onSubmitInteractionAnswers(interaction, answers)
             }
-            onCancelInteraction={onCancelInteraction}
-            onSkipInteraction={onSkipInteraction}
-            onDismissInteraction={onDismissInteraction}
-            onSubmitInteractionVerdicts={onSubmitInteractionVerdicts}
-            onSubmitInteractionDecision={onSubmitInteractionDecision}
+            onCancelInteraction={viewedPrimaryConversation ? undefined : onCancelInteraction}
+            onSkipInteraction={viewedPrimaryConversation ? undefined : onSkipInteraction}
+            onDismissInteraction={viewedPrimaryConversation ? undefined : onDismissInteraction}
+            onSubmitInteractionVerdicts={viewedPrimaryConversation ? undefined : onSubmitInteractionVerdicts}
+            onSubmitInteractionDecision={viewedPrimaryConversation ? undefined : onSubmitInteractionDecision}
             issueWorkMode={issueWorkMode}
             onWorkModeChange={onWorkModeChange}
             stopPending={grokWork ? stopGrokWork.isPending : stopResponsePending}
@@ -4514,9 +4530,11 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     queryFn: () => accessApi.getCurrentBoardAccess(),
     enabled: !!session?.user?.id,
   });
+  // Another person's conversation with their Smarty is read only (an instance admin's is not): no Stop, pause or resume there.
+  const viewingOthersPrimaryConversation = useReadOnlyPrimaryConversation(chatViewer === "other" ? issue : null, currentUserId).readOnly;
   const canManageTreeControl = Boolean(
     selectedCompanyId && boardAccess?.companyIds?.includes(selectedCompanyId),
-  );
+  ) && !viewingOthersPrimaryConversation;
   const canResolveBoardRecoveryAction = canBoardResolveRecoveryAction(
     selectedCompanyId,
     boardAccess,
@@ -10197,14 +10215,14 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
                   onSubmitInteractionDecision={handleSubmitInteractionDecision}
                   assigneeUserId={issue.assigneeUserId ?? null}
                   onResumeFromBacklog={
-                    canResumeFromBacklog ? handleResumeFromBacklog : undefined
+                    canResumeFromBacklog && !viewingOthersPrimaryConversation ? handleResumeFromBacklog : undefined
                   }
                   resumeFromBacklogPending={
                     updateIssue.isPending &&
                     updateIssue.variables?.status === "todo"
                   }
                   onResumeAssignee={
-                    issue.assigneeAgentId ? handleResumeAssignee : undefined
+                    issue.assigneeAgentId && !viewingOthersPrimaryConversation ? handleResumeAssignee : undefined
                   }
                   resumeAssigneePending={resumeAssigneeAgent.isPending}
                   onTryAgainNoLiveExecutionPath={
