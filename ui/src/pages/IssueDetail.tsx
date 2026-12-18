@@ -90,7 +90,6 @@ import {
   useMutation,
   useQueryClient,
   type InfiniteData,
-  type QueryClient,
 } from "@tanstack/react-query";
 import {
   usePublishSharedQueryData,
@@ -397,7 +396,6 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
-import { Textarea } from "@/components/ui/textarea";
 import { formatIssueActivityAction } from "@/lib/activity-format";
 import { copyTextToClipboard } from "../lib/clipboard";
 import { buildIssuePropertiesPanelKey } from "../lib/issue-properties-panel-key";
@@ -482,7 +480,6 @@ import { agentQueueWaitOf, isWaitingToStart } from "@/lib/agent-queue-wait";
 import { taskStatusIconProps } from "@/lib/task-status-presentation";
 import { openSafeUrl } from "@/lib/safe-url";
 
-const CONNECTED_ACTIVE_RUN_REFETCH_MS = 15_000;
 
 const LazyIssuesList = lazy(() =>
   import("../components/IssuesList").then((m) => ({ default: m.IssuesList })),
@@ -4635,8 +4632,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
   const { data: treeControlState, error: treeControlStateError } = useQuery({
     queryKey: ["issues", "tree-control-state", issueId ?? "pending"],
     queryFn: () => issuesApi.getTreeControlState(issueId!),
-    // Not deferred to post-paint: the composer waits for the pause state
-    // (composerPausePending below), so this read starts with the page.
+    // Not deferred to post-paint: the composer stays inert until this answers.
     enabled: !!issueId,
   });
   const { data: activeRootPauseHolds = [] } = useQuery({
