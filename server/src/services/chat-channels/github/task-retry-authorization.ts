@@ -8,6 +8,7 @@ import { chatWakeAuthorityDenied } from "../inbound/wakeup-authorization-error.j
 import type { DbOrTransaction, EndpointRow, LifecycleRuntimeFence } from "../runtime-types.js";
 import { credentialFingerprint } from "../credential-fingerprint.js";
 import { readTaskChatRetryIntent } from "../task-retry-authority.js";
+import { invalidatedRetryDeliveryIds } from "../task-retry-input.js";
 
 export type TaskRetryWakeAuthority = {
   intentId: string;
@@ -103,8 +104,9 @@ export async function githubBoardRetryOrigin(db: Db, input: {
     activeIdentityContextId: heartbeatRuns.activeIdentityContextId, responsibleUserId: heartbeatRuns.responsibleUserId,
   }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, input.companyId),
     eq(heartbeatRuns.id, input.sourceRunId), eq(heartbeatRuns.agentId, input.agentId),
-    eq(boundRunIssueIdSql(), input.issueId), eq(heartbeatRuns.responsibleUserId, input.actorId)));
-  if (!source?.activeIdentityContextId) return unavailable;
+    eq(boundRunIssueIdSql(), input.issueId)));
+  if (!source?.activeIdentityContextId || !source.responsibleUserId) return unavailable;
+  if (source.responsibleUserId !== input.actorId) return { kind: "requester_mismatch" as const };
   const commentId = await chatRunSourceMessageId(db, source, { provider: "github" }).catch(error => {
     if (error instanceof HttpError && error.status === 403) return null;
     throw error;
@@ -125,6 +127,9 @@ export async function githubBoardRetryOrigin(db: Db, input: {
       binding.endpoint.assignedAgentId !== input.agentId || binding.endpoint.id !== receipt.delivery.endpointId ||
       !githubTaskRetryDestinationMatches(receipt.delivery, binding.conversation, binding.resource) ||
       !await githubTaskRetryAppAuthorized(db, binding.endpoint, receipt.delivery, receipt.response ?? undefined)) return unavailable;
+  const invalidated = await invalidatedRetryDeliveryIds(db, { companyId: input.companyId, endpointId: binding.endpoint.id,
+    conversationId: binding.conversation.id, deliveries: [receipt.delivery] });
+  if (invalidated.has(receipt.delivery.id)) return unavailable;
   return { kind: "linked" as const, identityContextId: source.activeIdentityContextId };
 }
 
