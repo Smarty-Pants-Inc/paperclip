@@ -1,10 +1,10 @@
 import { randomUUID } from "node:crypto";
-import { and, asc, desc, eq, inArray, ne, notExists, notInArray, sql } from "drizzle-orm";
+import { and, asc, desc, eq, notExists, notInArray, sql } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
 import { activityLog, afterTransactionCommit, agents, issues, type Db } from "@paperclipai/db";
-import type { ToolConnectionContentDeletionReason } from "@paperclipai/shared";
+import { getAgentWorkEligibility, type ToolConnectionContentDeletionReason } from "@paperclipai/shared";
 import { logger } from "../../../middleware/logger.js";
-import { logActivity, publishActivity, type ActivityPublication } from "../../activity-log.js";
+import { logActivity, type ActivityPublication } from "../../activity-log.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../../delivery-work-notifications.js";
 import { notifyIssueRecovery } from "../../issue-recovery-notifications.js";
 import type { ContentDeletionActor } from "./content-deletion-request.js";
@@ -38,6 +38,10 @@ import {
 //    retried after RETRY_MS and the pass goes on, so it never holds back the cases after it. A server that stopped
 //    before a task was written writes it when it starts again.
 
+// The case rows are keyed by the connection's id but are not connection activity: their own entity type keeps them,
+// with the id they carry and the task they link to, out of the company activity feed and the agents' activity
+// summaries (activity.ts, agent-activity-summary.ts), and they are never published live.
+export const CONTENT_DELETION_CASE_ENTITY = "connection_content_deletion_case";
 export const CONTENT_DELETION_CASE_OWED = "tool_connection.content_deletion_case_owed";
 export const CONTENT_DELETION_CASE_RAISED = "tool_connection.content_deletion_case_raised";
 export const CONTENT_DELETION_CASE_REPEATED = "tool_connection.content_deletion_case_repeated";
@@ -70,19 +74,18 @@ async function openCase(tx: Db, connection: { id: string; companyId: string }, s
   const raised = alias(activityLog, "content_deletion_case_raised");
   const [open] = await tx.select({
     caseKey: sql<string>`${activityLog.details} ->> 'caseKey'`,
-    issueId: sql<string | null>`${raised.details} ->> 'issueId'`,
   }).from(activityLog)
     .leftJoin(raised, and(
       eq(raised.companyId, activityLog.companyId),
-      eq(raised.entityType, "tool_connection"),
+      eq(raised.entityType, CONTENT_DELETION_CASE_ENTITY),
       eq(raised.entityId, activityLog.entityId),
       eq(raised.action, CONTENT_DELETION_CASE_RAISED),
       sql`${raised.details} ->> 'caseKey' = ${activityLog.details} ->> 'caseKey'`,
     ))
-    .leftJoin(issues, and(eq(issues.companyId, activityLog.companyId), sql`${issues.id}::text = ${raised.details} ->> 'issueId'`))
+    .leftJoin(issues, and(eq(issues.companyId, activityLog.companyId), sql`${issues.id}::text = ${raised.details} ->> 'caseTaskId'`))
     .where(and(
       eq(activityLog.companyId, connection.companyId),
-      eq(activityLog.entityType, "tool_connection"),
+      eq(activityLog.entityType, CONTENT_DELETION_CASE_ENTITY),
       eq(activityLog.entityId, connection.id),
       eq(activityLog.action, CONTENT_DELETION_CASE_OWED),
       sql`${activityLog.details} ->> 'reason' = ${start}`,
@@ -114,11 +117,10 @@ export async function recordContentDeletionCase(
       actorType: actor.actorType,
       actorId: actor.actorId ?? "connection-content-deletion",
       action: CONTENT_DELETION_CASE_REPEATED,
-      entityType: "tool_connection",
+      entityType: CONTENT_DELETION_CASE_ENTITY,
       entityId: connection.id,
       details: { reason: start, caseKey: open.caseKey, requestedByActorType: actor.actorType, requestedByActorId: actor.actorId },
     }, publications);
-    afterTransactionCommit(() => { for (const publication of publications) publishActivity(publication); });
     return open.caseKey;
   }
   const caseKey = randomUUID();
@@ -127,11 +129,10 @@ export async function recordContentDeletionCase(
     actorType: actor.actorType,
     actorId: actor.actorId ?? "connection-content-deletion",
     action: CONTENT_DELETION_CASE_OWED,
-    entityType: "tool_connection",
+    entityType: CONTENT_DELETION_CASE_ENTITY,
     entityId: connection.id,
     details: { reason: start, caseKey, requestedByActorType: actor.actorType, requestedByActorId: actor.actorId },
   }, publications);
-  afterTransactionCommit(() => { for (const publication of publications) publishActivity(publication); });
   await notifyDeliveryWork(tx, DELIVERY_QUEUES.toolConnectionContentDeletion);
   return caseKey;
 }
@@ -193,12 +194,12 @@ export function createContentDeletionCaseDelivery(db: Db) {
   const raised = alias(activityLog, "content_deletion_case_raised");
   const notRaised = notExists(db.select({ one: sql`1` }).from(raised).where(and(
     eq(raised.companyId, activityLog.companyId),
-    eq(raised.entityType, "tool_connection"),
+    eq(raised.entityType, CONTENT_DELETION_CASE_ENTITY),
     eq(raised.entityId, activityLog.entityId),
     eq(raised.action, CONTENT_DELETION_CASE_RAISED),
     sql`${raised.details} ->> 'caseKey' = ${owedKey}`,
   )));
-  const owedWhere = and(eq(activityLog.entityType, "tool_connection"), eq(activityLog.action, CONTENT_DELETION_CASE_OWED), notRaised);
+  const owedWhere = and(eq(activityLog.entityType, CONTENT_DELETION_CASE_ENTITY), eq(activityLog.action, CONTENT_DELETION_CASE_OWED), notRaised);
 
   /** One page of owed rows after the cursor, in (createdAt, id) order, committed no later than the pass began. */
   async function owedPage(after: { at: string; id: string } | null, until: string): Promise<OwedCase[]> {
@@ -223,15 +224,20 @@ export function createContentDeletionCaseDelivery(db: Db) {
       // One writer per case across processes; the re-check makes a retry after a commit a no-op.
       await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`connection-content-deletion-case:${caseKey}`}, 0))`);
       const [done] = await tx.select({ id: activityLog.id }).from(activityLog).where(and(
-        eq(activityLog.companyId, row.companyId), eq(activityLog.entityType, "tool_connection"), eq(activityLog.entityId, row.connectionId),
+        eq(activityLog.companyId, row.companyId), eq(activityLog.entityType, CONTENT_DELETION_CASE_ENTITY), eq(activityLog.entityId, row.connectionId),
         eq(activityLog.action, CONTENT_DELETION_CASE_RAISED), sql`${activityLog.details} ->> 'caseKey' = ${caseKey}`,
       )).limit(1);
       if (done) return null;
-      // The first agent named in the setting that belongs to this company and is not terminated, in the setting's order.
+      // The first agent named in the setting that belongs to this company and can be assigned work now (not
+      // terminated, not pending approval, with a sound reporting chain), in the setting's order. A named agent that
+      // cannot is skipped with a warning; the task is never held back by it.
       const caseAgentIds = contentDeletionCaseAgentIds();
-      const candidates = caseAgentIds.length === 0 ? [] : await tx.select({ id: agents.id }).from(agents)
-        .where(and(eq(agents.companyId, row.companyId), inArray(agents.id, caseAgentIds), ne(agents.status, "terminated")));
-      const agent = caseAgentIds.map((id) => candidates.find((candidate) => candidate.id === id)).find(Boolean) ?? null;
+      const companyAgents = caseAgentIds.length === 0 ? [] : await tx.select({
+        id: agents.id, companyId: agents.companyId, name: agents.name, status: agents.status, reportsTo: agents.reportsTo,
+      }).from(agents).where(eq(agents.companyId, row.companyId));
+      const candidates = caseAgentIds.map((id) => companyAgents.find((candidate) => candidate.id === id)).filter((found) => found !== undefined);
+      const unassignable = candidates.filter((candidate) => !getAgentWorkEligibility({ agent: candidate, agents: companyAgents }).assignable);
+      const agent = candidates.find((candidate) => !unassignable.includes(candidate)) ?? null;
       const requestedBy = row.details?.requestedByActorType;
       const requestedById = typeof row.details?.requestedByActorId === "string" ? row.details.requestedByActorId : null;
       // Loaded here, not at module load: the task service's import graph reaches the access services that record cases.
@@ -255,18 +261,22 @@ export function createContentDeletionCaseDelivery(db: Db) {
         actorType: "system",
         actorId: "connection-content-deletion",
         action: CONTENT_DELETION_CASE_RAISED,
-        entityType: "tool_connection",
+        entityType: CONTENT_DELETION_CASE_ENTITY,
         entityId: row.connectionId,
-        details: { reason: start, caseKey, issueId: issue.id, assigneeAgentId: agent?.id ?? null },
+        // "caseTaskId", not "issueId": the task's own wake diagnostics read activity rows by details.issueId.
+        details: { reason: start, caseKey, caseTaskId: issue.id, assigneeAgentId: agent?.id ?? null },
       }, publications);
       afterTransactionCommit(() => {
-        for (const publication of publications) publishActivity(publication);
         logger.info({ companyId: row.companyId, connectionId: row.connectionId, caseKey, issueId: issue.id, start },
           "Connection content deletion case raised");
       });
       if (candidates.length > 1) {
         logger.warn({ companyId: row.companyId, connectionId: row.connectionId, caseKey },
           `More than one agent of this company is named in ${CONNECTION_CONTENT_DELETION_CASE_AGENTS_VARIABLE}; the case went to the first named`);
+      }
+      if (unassignable.length > 0) {
+        logger.warn({ companyId: row.companyId, connectionId: row.connectionId, caseKey, skippedAgentIds: unassignable.map((skipped) => skipped.id) },
+          `An agent named in ${CONNECTION_CONTENT_DELETION_CASE_AGENTS_VARIABLE} cannot be assigned work now; it was skipped`);
       }
       if (!agent) {
         logger.warn({ companyId: row.companyId, connectionId: row.connectionId, caseKey, issueId: issue.id, start },
