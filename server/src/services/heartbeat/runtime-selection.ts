@@ -765,9 +765,7 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
     } else {
       const interactionId = readNonEmptyString(context.interactionId);
       // Ours: each answer masked on its own; one whose ids hold a registered value is left out (withheld-answers.ts).
-      const interactionResponses = await sendableInteractionResponses(db, maskForProvider, context[
-        EXTERNAL_CHAT_QUESTION_RESPONSE_KEY
-      ]
+      const verifiedResponses = context[EXTERNAL_CHAT_QUESTION_RESPONSE_KEY]
         ? await measureRunPhase("runtime_selection.interactions", () => materializeExternalChatQuestionResponseInput({
             db,
             binding: {
@@ -796,7 +794,13 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
               : interactionId
                 ? [interactionId]
                 : [],
-          })), { companyId: agent.companyId, issueId: issueRef.id, runId: run.id });
+          }));
+      const interactionResponses = await sendableInteractionResponses(db, maskForProvider, verifiedResponses,
+        { companyId: agent.companyId, issueId: issueRef.id, runId: run.id });
+      const latest = verifiedResponses.at(-1);
+      const withheldExternalChatAnswer = Boolean(context[EXTERNAL_CHAT_QUESTION_RESPONSE_KEY] && interactionId
+        && latest?.interactionId === interactionId && latest.kind === "ask_user_questions" && latest.response.status === "answered"
+        && !interactionResponses.some(response => response.interactionId === interactionId));
       const runnerAdapterConfig = parseObject(agent.adapterConfig);
       const managedProfile =
         nativeRuntimeResolution.profile.backend ===
@@ -1032,6 +1036,7 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
               ...(antigravitySwarm ? { antigravitySwarmRequest: antigravitySwarm.request } : {}),
               lifecyclePolicy: effectiveLifecyclePolicy,
               interactionResponses,
+              withheldExternalChatAnswer,
               completionContract: {
                 id: completionContract.row.id,
                 sha256: completionContract.row.canonicalSha256,

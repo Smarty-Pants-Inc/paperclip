@@ -20256,7 +20256,8 @@ export function issueRoutes(
           : null,
       });
 
-      res.json(continuationInteraction);
+      // Ours: an agent is returned the card as it may read it (agentVisibleCard), never a registered value.
+      res.json(await agentVisibleCard(req, continuationInteraction));
     },
   );
 
@@ -20375,7 +20376,7 @@ export function issueRoutes(
         source: "issue.interaction.reject",
       });
 
-      res.json(interaction);
+      res.json(await agentVisibleCard(req, interaction));
     },
   );
 
@@ -20468,7 +20469,7 @@ export function issueRoutes(
         );
       });
 
-      res.json(interaction);
+      res.json(await agentVisibleCard(req, interaction));
     },
   );
 
@@ -20571,7 +20572,7 @@ export function issueRoutes(
         });
       }
 
-      res.json(interaction);
+      res.json(await agentVisibleCard(req, interaction));
     },
   );
 
