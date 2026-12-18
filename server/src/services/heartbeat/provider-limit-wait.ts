@@ -1,7 +1,7 @@
 import { and, eq, gt, inArray, sql } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
 import type { Db } from "@paperclipai/db";
-import { agents, heartbeatRuns } from "@paperclipai/db";
+import { agents, agentWakeupRequests, heartbeatRuns } from "@paperclipai/db";
 import { logger } from "../../middleware/logger.js";
 import { AI_CONNECTION_POOL_WAIT_RETRY_REASON, PROVIDER_LIMIT_WAIT_RETRY_REASON } from "../../modules/run-dispatch/index.js";
 import { aiRuntimeConnectionBindingSchema, isAntigravityAgent, readProviderFailure, type AiConnectionUsage } from "@paperclipai/shared";
@@ -180,10 +180,22 @@ export function createProviderLimitWait(db: Db, deps: ProviderLimitWaitDependenc
     let scheduled = false;
     try {
       if (googleQuota && typeof issueId === "string") {
-        const { continueAfterQuota } = await import("../quota-fallback.js");
-        const handoff = await continueAfterQuota(db, { companyId: run.companyId, issueId, agentId: agent.id, runId: run.id,
-          resetAt: googleQuota.resetAt });
-        if (handoff?.requestId) {
+        let reassigned: boolean;
+        try {
+          const { continueAfterQuota } = await import("../quota-fallback.js");
+          const handoff = await continueAfterQuota(db, { companyId: run.companyId, issueId, agentId: agent.id, runId: run.id,
+            resetAt: googleQuota.resetAt });
+          reassigned = Boolean(handoff?.requestId);
+        } catch (err) {
+          // Cancellation already committed. A failed handoff still needs the
+          // normal reset retry, unless the assignment committed before the error.
+          const [receipt] = await db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
+            eq(agentWakeupRequests.companyId, run.companyId), eq(agentWakeupRequests.idempotencyKey, `quota-fallback:${run.id}`),
+            eq(agentWakeupRequests.requestedByActorId, "quota-fallback"))).limit(1);
+          reassigned = Boolean(receipt);
+          logger.warn({ err, runId: run.id, reassigned }, "provider limit handoff failed; checked assignment receipt");
+        }
+        if (reassigned) {
           await setWakeupStatus(run.wakeupRequestId, "cancelled", { finishedAt: now, error: "Quota exhausted; reassigned before dispatch." });
           return true;
         }

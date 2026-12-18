@@ -1,6 +1,6 @@
-import { and, desc, eq, inArray, or, sql } from "drizzle-orm";
+import { and, desc, eq, inArray, isNull, ne, or, sql } from "drizzle-orm";
 import {
-  agents, agentWakeupRequests, heartbeatRuns, issueComments, issueRecoveryActions, issues, nativeRunFinalizations, type Db,
+  agents, agentWakeupRequests, chatConversations, heartbeatRuns, issueComments, issueRecoveryActions, issues, nativeRunFinalizations, type Db,
 } from "@paperclipai/db";
 import { isAntigravityAgent, isUuidLike } from "@paperclipai/shared";
 import { HttpError, unprocessable } from "../errors.js";
@@ -57,6 +57,19 @@ export async function continueAfterQuota(db: Db, input: {
         (task.executionRunId && task.executionRunId !== runId) || (task.checkoutRunId && task.checkoutRunId !== runId) ||
         (actionId ? task.status !== "blocked" : !["todo", "in_progress"].includes(task.status)) ||
         await readTaskRetryHold(store, task)) return null;
+    const [binding] = await tx.select({ id: chatConversations.id }).from(chatConversations)
+      .where(and(eq(chatConversations.companyId, companyId), eq(chatConversations.issueId, issueId))).limit(1);
+    if (binding) return null;
+    // Assignment invalidates outstanding person requests. A board Retry can
+    // already own the next turn even though it has not created a run yet.
+    const [person] = await tx.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
+      eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.requestedByActorType, "user"),
+      inArray(agentWakeupRequests.status, ["queued", "deferred_issue_execution", "claimed"]),
+      or(isNull(agentWakeupRequests.runId), ne(agentWakeupRequests.runId, runId)),
+      sql`coalesce(${agentWakeupRequests.payload}->>'issueId', ${agentWakeupRequests.payload}->>'taskId',
+        ${agentWakeupRequests.payload}#>>'{_paperclipWakeContext,issueId}',
+        ${agentWakeupRequests.payload}#>>'{_paperclipWakeContext,taskId}') = ${issueId}`)).limit(1);
+    if (person) return null;
     const [run] = await tx.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId),
       or(eq(heartbeatRuns.issueId, issueId), eq(heartbeatRuns.nativeIssueId, issueId),
         sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issueId}`), taskAttemptCondition()))
