@@ -65,10 +65,21 @@ describeEmbeddedPostgres("a live held Pi turn that is asked to close at its next
     return { db, runId, issueId, steered, calls, running, release: () => release() };
   }
 
+  /** The real state, not the fake's constant answer: the executor has asked the provider to start the turn (so its first-turn admission is over and takes no message saved after this) and reports it live. */
+  async function turnIsLive(f: { runId: string; calls: string[] }) {
+    await expect.poll(() => f.calls.includes("startTurn"), { timeout: 30_000 }).toBe(true);
+    await expect.poll(async () => (await getNativeSessionSteeringState(f.runId)).activeTurnId, { timeout: 30_000 }).toBe("turn-1");
+  }
+
+  /** The turn takes steering now (the product's own gate): a drain that finds nothing to send before this would say nothing about the case. */
+  async function steeringIsAvailable(f: { runId: string }) {
+    await expect.poll(async () => (await getNativeSessionSteeringState(f.runId)).disposition, { timeout: 30_000 }).toBe("available");
+  }
+
   /** The live turn is working, then something saved for the next run (a card answer) asks the held turn to close at its next idle: the real close request, as the answer's route makes it. */
   async function liveWorkingTurnAskedToClose(label: string) {
     const f = await startLiveTurn(label);
-    await expect.poll(async () => (await getNativeSessionSteeringState(f.runId)).activeTurnId, { timeout: 15_000 }).toBe("turn-1");
+    await turnIsLive(f);
     // The answer is saved as a deferred wake of the chat; its route then asks the held turn to close (agent-conversations.ts, after the answer is delivered).
     const interactionId = randomUUID();
     await f.db.update(issues).set({ executionRunId: f.runId }).where(eq(issues.id, f.issueId));
@@ -89,7 +100,7 @@ describeEmbeddedPostgres("a live held Pi turn that is asked to close at its next
   /** A card answered by the person while the live turn works: the full saved answer (interaction, delivery row, the turn's opening events) and its deferred wake. */
   async function saveCardAnswer(f: Awaited<ReturnType<typeof startLiveTurn>>, userId: string) {
     const { companyId } = environment.current;
-    await expect.poll(async () => (await getNativeSessionSteeringState(f.runId)).activeTurnId, { timeout: 15_000 }).toBe("turn-1");
+    await turnIsLive(f);
     const [run] = await f.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId));
     const at = (seconds: number) => new Date(run!.createdAt.getTime() + seconds * 1000);
     const sourceRunId = randomUUID(), questionCommentId = randomUUID(), interactionId = randomUUID();
@@ -163,6 +174,7 @@ describeEmbeddedPostgres("a live held Pi turn that is asked to close at its next
       const { companyId, at } = await saveCardAnswer(f, userId);
       // The answer's route asks the held turn to close at its next idle, then the worker looks at what to steer.
       await closeConversationResetHold(f.db, { companyId, issueId: f.issueId });
+      await steeringIsAvailable(f);
       const answerOnly = await steerCommittedQueuedComment(f.db, { companyId, issueId: f.issueId, agentId: piAgentId }).then(v => v === undefined ? "none" : "sent", (e: { code?: string }) => `threw:${e.code ?? String(e)}`);
       expect({ answerOnly, steered: f.steered }).toEqual({ answerOnly: "none", steered: [] });
       const messageId = randomUUID();
@@ -171,8 +183,11 @@ describeEmbeddedPostgres("a live held Pi turn that is asked to close at its next
         status: "deferred_issue_execution", requestedByActorType: "user", requestedByActorId: userId, requestedAt: at(3), idempotencyKey: `conversation-comment:${messageId}`,
         payload: { issueId: f.issueId, commentId: messageId, _paperclipWakeContext: { issueId: f.issueId, taskId: f.issueId, source: "issue.comment", wakeReason: "issue_commented",
           commentId: messageId, wakeCommentId: messageId, wakeCommentIds: [messageId] } } });
+      await steeringIsAvailable(f);
       const withMessage = await steerCommittedQueuedComment(f.db, { companyId, issueId: f.issueId, agentId: piAgentId }).then(v => v === undefined ? "none" : "sent", (e: { code?: string }) => `threw:${e.code ?? String(e)}`);
-      expect({ withMessage, steered: f.steered }).toEqual({ withMessage: "sent", steered: [expect.stringContaining("a message behind the answer")] });
+      // The state is part of the comparison so that a failure says what the turn reported, not only that nothing was sent.
+      expect({ withMessage, steered: f.steered, state: await getNativeSessionSteeringState(f.runId) })
+        .toEqual({ withMessage: "sent", steered: [expect.stringContaining("a message behind the answer")], state: { disposition: "available", activeTurnId: "turn-1" } });
     } finally {
       if (before === undefined) delete process.env.PAPERCLIP_CROSS_PROCESS_WORK; else process.env.PAPERCLIP_CROSS_PROCESS_WORK = before;
       await finish(f);
@@ -233,7 +248,7 @@ describeEmbeddedPostgres("a live held Pi turn that is asked to close at its next
   it("still refuses a message while a close request is being made (the fence of a close that is really under way)", async () => {
     const f = await startLiveTurn("held-closing");
     try {
-      await expect.poll(async () => (await getNativeSessionSteeringState(f.runId)).activeTurnId, { timeout: 15_000 }).toBe("turn-1");
+      await turnIsLive(f);
       // A close that is under way: its fence is up for as long as the request is being made.
       const closing = closeHeldNativeTurn(f.runId);
       await expect(steerNativeSession({ runId: f.runId, message: "too late", correlationId: randomUUID() })).rejects.toMatchObject({ code: "steering_stale_turn" });
