@@ -1433,7 +1433,6 @@ type IssueDetailChatTabProps = {
   chatViewer: AgentChatViewer;
   onboardingAnalyticsUserId?: string;
   composerPause?: TaskComposerPause | null;
-  /** The pause state is not known yet: hold the composer, not the conversation. */
   composerPausePending?: boolean;
   composerAvailability?: { available: boolean; reason?: string };
   composerDisabledReason: string | null;
@@ -3261,8 +3260,9 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
             suggestedAssigneeValue={suggestedAssigneeValue}
             mentions={mentions}
             composerPause={composerPause}
-            showComposer={!composerPausePending && !conversationReadOnlyNotice && (!composerAvailability || composerAvailability.available === true)}
-            composerDisabledReason={conversationReadOnlyNotice ?? composerAvailability?.reason ?? composerDisabledReason}
+            composerInactive={composerPausePending}
+            showComposer={!conversationReadOnlyNotice && (!composerAvailability || composerAvailability.available === true)}
+            composerDisabledReason={conversationReadOnlyNotice ?? composerAvailability?.reason ?? composerDisabledReason ?? (composerPausePending ? "Checking whether this task is paused…" : null)}
             composerHint={composerHint}
             onVote={onVote}
             onAdd={onAdd}
@@ -3766,7 +3766,6 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
   const issueId = conversation ? conversation.issue?.id : routeIssueId;
   const isAgentChatRoute = Boolean(conversation);
   const persistedAgentChat = Boolean(conversation?.issue);
-  const [openedUnsavedChat] = useState(() => Boolean(conversation && !conversation.issue));
   const [loadingTitleIssueId, setLoadingTitleIssueId] = useState<string | null>(null);
   useEffect(() => setLoadingTitleIssueId(null), [issueId, companyPrefix]);
   const [draftWorkMode, setDraftWorkMode] = useState<IssueWorkMode>("standard");
@@ -10098,9 +10097,8 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
                   chatViewer={chatViewer}
                   onboardingAnalyticsUserId={conversation && session?.browserAnalytics && issue.originKind === "onboarding_chat"
                     && issue.conversationUserId === session.session.userId ? session.session.userId : undefined}
-                  // The composer waits for the pause read (its answer picks the composer or "Task is paused."); a preloaded
-                  // conversation draws at once. A chat its own first message saved cannot be paused: its composer stays.
-                  composerPausePending={!openedUnsavedChat && !!issueId && treeControlState === undefined && !treeControlStateError}
+                  // Until the pause read answers (composer or "Task is paused.") the dock is drawn at once but inert.
+                  composerPausePending={!!issueId && treeControlState === undefined && !treeControlStateError}
                   composerPause={activePauseHold ? {
                     scope: activePauseHold.isRoot && childIssues.length === 0 ? "leaf" : "subtree",
                     pending: executeTreeControl.isPending && executeTreeControl.variables?.mode === "resume",
