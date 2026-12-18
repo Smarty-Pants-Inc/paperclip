@@ -21,8 +21,8 @@ type LeaseRow = typeof environmentLeases.$inferSelect;
 
 /** A retained orphan: the ownership settle stopped and kept its sandbox, and
  * the stop is confirmed. Or an abandoned warm sandbox (see below). */
-export function retainedOrphanSandboxCondition() {
-  return or(orphanedRunSandboxCondition(), abandonedWarmSandboxCondition(), supersededRunningWarmSandboxCondition());
+export function retainedOrphanSandboxCondition(lockTerminal = false) {
+  return or(orphanedRunSandboxCondition(), abandonedWarmSandboxCondition(lockTerminal), supersededRunningWarmSandboxCondition());
 }
 
 /** The newest lease row for its sandbox: an older row was handed on. */
@@ -64,15 +64,22 @@ export function supersededRunningWarmSandboxCondition() {
 /**
  * A warm sandbox no turn can resume: a reuse_by_environment lease whose
  * sandbox the provider confirmed stopped and kept, on the newest row for that
- * sandbox, where either
- * - the row is `failed`, which reuse never resumes; or
- * - the row is `released` (stopped, kept for reuse) but bound to a workspace the
- *   task no longer runs in: a Retry on a remote task keeps a fresh workspace,
- *   and reuse matches only the same workspace.
- * Releases before this change wrote exactly these rows, so the condition reads
- * existing columns only. A row without a confirmed stop is never listed.
+ * sandbox. Either the lease failed, its task moved to a different workspace,
+ * or a terminal destroy deferred for custody is now eligible for that same
+ * issue version. A row without a confirmed stop is never listed.
  */
-export function abandonedWarmSandboxCondition() {
+export function abandonedWarmSandboxCondition(lockTerminal = false) {
+  // A hold may have deferred the original terminal destroy. Re-judge the exact request after coverage or
+  // waiver. The locked settlement takes a share lock on the still-terminal issue, so a prior reopen wins.
+  const clearedTerminalDestroy = sql`exists (select 1 from pi_custody_debts debt join issues task
+    on task.company_id = debt.company_id and task.id = ${environmentLeases.issueId}
+    where debt.company_id = ${environmentLeases.companyId} and debt.provider = ${environmentLeases.provider}
+      and debt.provider_lease_id = ${environmentLeases.providerLeaseId} and debt.lease_id = ${environmentLeases.id}
+      and debt.status in ('covered', 'waived') and not (debt.evidence ? 'consumed')
+      and debt.evidence#>>'{terminalDestroy,runId}' = ${environmentLeases.heartbeatRunId}::text
+      and debt.evidence#>>'{terminalDestroy,issueId}' = task.id::text
+      and debt.evidence#>>'{terminalDestroy,statusVersion}' = task.status_version::text
+      and task.status in ('done', 'cancelled') ${lockTerminal ? sql`for share of task` : sql``})`;
   return and(eq(environmentLeases.leasePolicy, "reuse_by_environment"), eq(environmentLeases.cleanupStatus, "success"),
     sql`${environmentLeases.heartbeatRunId} is not null`, sql`${environmentLeases.provider} is not null`,
     sql`${environmentLeases.providerLeaseId} is not null`,
@@ -80,7 +87,8 @@ export function abandonedWarmSandboxCondition() {
     sql`${environmentLeases.metadata}#>>'{remoteExecutionTermination,leaseId}' = ${environmentLeases.id}::text`,
     sql`${environmentLeases.metadata}#>>'{remoteExecutionTermination,runId}' = ${environmentLeases.heartbeatRunId}::text`,
     newestRowForSandbox(),
-    or(eq(environmentLeases.status, "failed"), and(eq(environmentLeases.status, "released"), taskMovedToAnotherWorkspace())));
+    or(eq(environmentLeases.status, "failed"), and(eq(environmentLeases.status, "released"),
+      or(taskMovedToAnotherWorkspace(), clearedTerminalDestroy))));
 }
 
 function orphanedRunSandboxCondition() {
@@ -215,7 +223,7 @@ export async function settleRetainedOrphanSandbox(db: Db, record: InProgressReco
     const tx = transaction as unknown as Db;
     // Re-judge the row under its lock with the same listing predicate.
     const [lease] = await tx.select().from(environmentLeases).where(and(eq(environmentLeases.id, record.recordId),
-      eq(environmentLeases.heartbeatRunId, runId), retainedOrphanSandboxCondition())).for("update");
+      eq(environmentLeases.heartbeatRunId, runId), retainedOrphanSandboxCondition(true))).for("update");
     if (!lease || !lease.provider || !lease.providerLeaseId) return { settled: false, reason: "no_longer_a_retained_orphan" };
     const held = await heldBy(tx, lease, runId, context.now);
     if (held) return { settled: false, reason: held };

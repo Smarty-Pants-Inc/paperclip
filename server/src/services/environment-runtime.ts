@@ -4759,9 +4759,10 @@ export function environmentRuntimeService(
     releasesKeptSandbox?: boolean;
     /** An operator consented to discard this sandbox (environment delete): the unsaved-session guard does not apply. */
     operatorDiscard?: boolean;
+    terminalIssueId?: string | null;
   }): Promise<EnvironmentLease | null> {
     if (await nativeWorkspaceExportPendingForLease(db, input.leaseRow)) return null;
-    if (await checkPiCustody(db, input.leaseRow)) return null;
+    if (await checkPiCustody(db, input.leaseRow, { terminalIssueId: input.terminalIssueId })) return null;
     if (!input.operatorDiscard
       && await keepSandboxForUnsavedWarmSession(db, input.leaseRow, input.failureReason, { condition: input.scopeCondition })) return null;
     if (!(await allowLegacyShutdownWorkspaceCleanup(db, input.leaseRow))) return null;
@@ -5620,6 +5621,7 @@ export function environmentRuntimeService(
           environment,
           leaseRow,
           scopeCondition: and(...scopeConditions, stillTerminal),
+          terminalIssueId: input.issueId,
           failureReason: input.failureReason ?? "reusable_lease_destroyed",
         });
         if (!lease) continue;

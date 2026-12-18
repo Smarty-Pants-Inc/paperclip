@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { and, asc, desc, eq, sql } from "drizzle-orm";
-import { companies, environmentLeases, heartbeatRunEvents, heartbeatRuns, piCustodyDebts, type Db } from "@paperclipai/db";
+import { companies, environmentLeases, heartbeatRunEvents, heartbeatRuns, issues, piCustodyDebts, type Db } from "@paperclipai/db";
 import { HttpError } from "../errors.js";
 import { appendHeartbeatRunEvent } from "./heartbeat-run-events.js";
 import { logActivity, publishActivity, type ActivityPublication } from "./activity-log.js";
@@ -192,7 +192,9 @@ export async function recordFailedPiStop(db: Db, selected: Identity, attempt: st
 }
 
 /** Never use the caller's stale lease metadata for classification or to open a debt. */
-export async function checkPiCustody(db: Db, selected: Identity, options: Parameters<typeof holdPiCustody>[2] = {}) {
+export async function checkPiCustody(db: Db, selected: Identity, options: Parameters<typeof holdPiCustody>[2] & {
+  terminalIssueId?: string | null;
+} = {}) {
   if (!isBoatBox(selected)) return false;
   return db.transaction(async transaction => {
     const tx = transaction as unknown as Db;
@@ -200,7 +202,23 @@ export async function checkPiCustody(db: Db, selected: Identity, options: Parame
       eq(environmentLeases.companyId, selected.companyId), eq(environmentLeases.provider, selected.provider!),
       eq(environmentLeases.providerLeaseId, selected.providerLeaseId!))).for("update");
     if (!lease || lease.heartbeatRunId !== selected.heartbeatRunId) return true;
-    return holdPiCustody(tx, lease, options);
+    const held = await holdPiCustody(tx, lease, options);
+    // A terminal issue's destroy request is one-shot. Keep its version on the locked debt, never on
+    // caller-replaceable lease metadata. Clearance wakes the existing retained-orphan reconciler.
+    if (held && options.terminalIssueId && lease.issueId === options.terminalIssueId && lease.heartbeatRunId &&
+        lease.leasePolicy === "reuse_by_environment") {
+      const [task] = await tx.select({ statusVersion: issues.statusVersion }).from(issues).where(and(
+        eq(issues.id, lease.issueId), eq(issues.companyId, lease.companyId), sql`${issues.status} in ('done', 'cancelled')`));
+      if (task) {
+        const request = { issueId: lease.issueId, runId: lease.heartbeatRunId, statusVersion: task.statusVersion };
+        await tx.update(piCustodyDebts).set({ updatedAt: new Date(),
+          evidence: sql`${piCustodyDebts.evidence} || ${JSON.stringify({ terminalDestroy: request })}::jsonb` })
+          .where(and(eq(piCustodyDebts.companyId, lease.companyId), eq(piCustodyDebts.leaseId, lease.id),
+            eq(piCustodyDebts.provider, lease.provider!), eq(piCustodyDebts.providerLeaseId, lease.providerLeaseId!),
+            eq(piCustodyDebts.status, "open")));
+      }
+    }
+    return held;
   });
 }
 
