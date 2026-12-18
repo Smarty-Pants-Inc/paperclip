@@ -48,6 +48,7 @@ import {
   installLocalOperatorWebSocket,
   startLocalOperatorReadCookieRefresh,
 } from "./lib/local-operator";
+import { browserBuildCommit } from "./lib/build-commit";
 import "@mdxeditor/editor/style.css";
 import "./index.css";
 
@@ -110,7 +111,7 @@ applyRootShellQueryDefaults(queryClient);
 // live queries refresh once when the server answers again.
 bindConnectivity(queryClient, connectivity);
 startPersistedQueryCache(queryClient, {
-  buildId: typeof __PAPERCLIP_BUILD_COMMIT__ === "string" ? __PAPERCLIP_BUILD_COMMIT__ : null,
+  buildId: browserBuildCommit(),
 });
 // Drafts, staged files and saved pages are cleared when the server reports
 // another account, or none, than the one that saved them.

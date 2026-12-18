@@ -194,6 +194,8 @@ import { adapterSettingsService } from "../services/adapter-settings.js";
 import { skillVersionSelectionMap } from "../services/runtime-skill-selections.js";
 import { isFixedClaudeOAuthBinding, secretService } from "../services/secrets.js";
 import { authorizationDeniedDetails, issueReadSqlCondition } from "../services/authorization.js";
+import { skillAccessService } from "../services/skill-access.js";
+import { agentActivitySummaryQuerySchema, countAgentActivitySince } from "../services/agent-activity-summary.js";
 import { providerTraceStore } from "../services/provider-trace-store.js";
 import { AGENT_TERMINATED_STOP_REASON } from "../services/governance-pause-stop.js";
 import {
@@ -342,7 +344,9 @@ import {
   canActorReadHeartbeatRun,
   getHeartbeatRunReadDecisions,
   canActorReadWorkspaceOperation,
+  filterReadableWorkspaceOperations,
   redactHeartbeatRunListRow,
+  type HeartbeatRunReadOptions,
 } from "../services/heartbeat-run-privacy.js";
 import {
   PaperclipRunnerProviderProfileError,
@@ -921,8 +925,12 @@ function inlineAgentFileMimeType(filename: string): string | null {
   const instanceSettings = instanceSettingsService(db);
   const strictSecretsMode = process.env.PAPERCLIP_SECRETS_STRICT_MODE === "true";
 
-  async function actorCanReadRun(req: Request, run: RunReadBinding) {
-    return canActorReadHeartbeatRun(db, access, req.actor, run);
+  async function actorCanReadRun(
+    req: Request,
+    run: RunReadBinding,
+    options?: HeartbeatRunReadOptions,
+  ) {
+    return canActorReadHeartbeatRun(db, access, req.actor, run, options);
   }
 
   async function assertRunReadAllowed(
@@ -930,8 +938,9 @@ function inlineAgentFileMimeType(filename: string): string | null {
     res: Response,
     run: RunReadBinding,
     notFoundMessage = "Heartbeat run not found",
+    options?: HeartbeatRunReadOptions,
   ) {
-    if (await actorCanReadRun(req, run)) return true;
+    if (await actorCanReadRun(req, run, options)) return true;
     res.status(404).json({ error: notFoundMessage });
     return false;
   }
@@ -942,6 +951,26 @@ function inlineAgentFileMimeType(filename: string): string | null {
    */
   async function assertRunContentReadAllowed(req: Request, runId: string, run: { companyId: string }) {
     await assertSupportSessionMayReadRun(db, req.actor, { id: runId, companyId: run.companyId });
+  }
+
+  async function assertRunReadAndContentAllowed(
+    req: Request,
+    res: Response,
+    runId: string,
+    run: RunReadBinding & { companyId: string },
+    options?: HeartbeatRunReadOptions,
+  ) {
+    const [canReadResult, contentResult] = await Promise.allSettled([
+      actorCanReadRun(req, run, options),
+      assertRunContentReadAllowed(req, runId, run),
+    ]);
+    if (canReadResult.status === "rejected") throw canReadResult.reason;
+    if (!canReadResult.value) {
+      res.status(404).json({ error: "Heartbeat run not found" });
+      return false;
+    }
+    if (contentResult.status === "rejected") throw contentResult.reason;
+    return true;
   }
 
   // The company-scoped adapter login-session service. It runs the device-login
@@ -1417,10 +1446,11 @@ function inlineAgentFileMimeType(filename: string): string | null {
   }
 
   async function buildAgentAccessState(agent: NonNullable<Awaited<ReturnType<typeof svc.getById>>>) {
-    const membership = await access.getMembership(agent.companyId, "agent", agent.id);
-    const grants = membership
-      ? await access.listPrincipalGrants(agent.companyId, "agent", agent.id)
-      : [];
+    const [membership, rawGrants] = await Promise.all([
+      access.getMembership(agent.companyId, "agent", agent.id),
+      access.listPrincipalGrants(agent.companyId, "agent", agent.id),
+    ]);
+    const grants = membership ? rawGrants : [];
     const hasExplicitTaskAssignGrant = grants.some((grant) => grant.permissionKey === "tasks:assign");
 
     if (agent.role === "ceo") {
@@ -2232,6 +2262,8 @@ function inlineAgentFileMimeType(filename: string): string | null {
     return null;
   }
 
+  const resolvedAgentScopeByRequest = new WeakMap<Request, { id: string; companyId: string }>();
+
   async function normalizeAgentReference(req: Request, rawId: string): Promise<string> {
     const raw = rawId.trim();
     if (isUuidLike(raw)) return raw;
@@ -2248,6 +2280,10 @@ function inlineAgentFileMimeType(filename: string): string | null {
     if (!resolved.agent) {
       throw notFound("Agent not found");
     }
+    resolvedAgentScopeByRequest.set(req, {
+      id: resolved.agent.id,
+      companyId: resolved.agent.companyId,
+    });
     return resolved.agent.id;
   }
 
@@ -3675,7 +3711,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
         agentId: hasSavedAgent ? agentId : undefined, environmentId: testEnvironmentId });
       try {
         if (!target.executionTarget && target.fallbackChecks.length > 0) throw unprocessable("The agent environment is not available for adoption");
-        await withManagedAiProbe(db, { companyId, agentId, responsibleUserId: userId, adapterType, binding, config, allowUninstalledPersonal: newAgent, allowUninstalledShared, allowLegacyValidation: true }, async managed => {
+        await withManagedAiProbe(db, { companyId, agentId, responsibleUserId: userId, adapterType, binding, config, allowUninstalledPersonal: newAgent, allowUninstalledShared, allowLegacyValidation: true, pluginWorkerManager: options.pluginWorkerManager }, async managed => {
         const managedAiCredentialHome = adapterType === "paperclip_runner" && (asRecord(managed.config)?.provider === "codex"
           || (asRecord(managed.config)?.provider === "acpx" && asRecord(managed.config)?.acpxAgent === "antigravity")) && managed.home
           ? path.join(managed.home, "provider") : undefined;
@@ -3985,7 +4021,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
           }
         }
         effectiveAdapterConfig = await permittedWorkingFolderConfig(effectiveAdapterConfig, { companyId, agentId: savedAgentId });
-        const result = aiBinding ? await withManagedAiProbe(db, { companyId, agentId: req.body.agentId ?? "", responsibleUserId: responsibleUserForAiRequest(req), adapterType: type, binding: aiBinding, config: effectiveAdapterConfig, allowUninstalledPersonal: !savedAgentId || testingSetup, allowUninstalledShared: (!savedAgentId || testingSetup) && await canInstallSharedAiConnectionForNewAgent(db, req, companyId, aiBinding) }, async managed => {
+        const result = aiBinding ? await withManagedAiProbe(db, { companyId, agentId: req.body.agentId ?? "", responsibleUserId: responsibleUserForAiRequest(req), adapterType: type, binding: aiBinding, config: effectiveAdapterConfig, allowUninstalledPersonal: !savedAgentId || testingSetup, allowUninstalledShared: (!savedAgentId || testingSetup) && await canInstallSharedAiConnectionForNewAgent(db, req, companyId, aiBinding), pluginWorkerManager: options.pluginWorkerManager }, async managed => {
           const managedAiCredentialHome = type === "paperclip_runner" && (asRecord(managed.config)?.provider === "codex"
             || (asRecord(managed.config)?.provider === "acpx" && asRecord(managed.config)?.acpxAgent === "antigravity")) && managed.home
             ? path.join(managed.home, "provider") : undefined;
@@ -4843,6 +4879,56 @@ function inlineAgentFileMimeType(filename: string): string | null {
     res.json(await agentIdentityService(db).getPublicIdentity(agent.companyId, agent.id));
   });
 
+  router.get("/agents/:id/activity-summary", async (req, res) => {
+    assertAuthenticated(req);
+    const id = req.params.id as string;
+    const cachedScope = resolvedAgentScopeByRequest.get(req);
+    const scopePromise = cachedScope && cachedScope.id === id
+      ? Promise.resolve(cachedScope)
+      : typeof svc.getScopeById === "function"
+        ? svc.getScopeById(id)
+        : svc.getById(id);
+    const agent = await getAccessibleResource(req, res, scopePromise, "Agent not found");
+    if (!agent) return;
+
+    const parsedQuery = agentActivitySummaryQuerySchema.safeParse({
+      since: req.query.since,
+      cap: req.query.cap,
+    });
+    const [readDecision, scopeDecision, readCondition, skillCondition] = await Promise.all([
+      decideAgentRead(req, agent),
+      access.decide({
+        actor: req.actor,
+        action: "company_scope:read",
+        resource: { type: "company", companyId: agent.companyId },
+      }),
+      parsedQuery.success ? issueReadSqlCondition(db, req.actor) : Promise.resolve(undefined),
+      parsedQuery.success ? skillAccessService(db).activityCondition(agent.companyId) : Promise.resolve(undefined),
+    ]);
+    if (!readDecision.allowed) {
+      res.status(403).json({ error: "Agent is outside this actor's authorization boundary" });
+      return;
+    }
+    if (!scopeDecision.allowed) {
+      res.status(403).json({ error: "Activity is outside this actor's authorization boundary" });
+      return;
+    }
+    if (!parsedQuery.success) {
+      throw badRequest("Invalid activity summary query", parsedQuery.error.issues);
+    }
+
+    const summary = await countAgentActivitySince(db, {
+      companyId: agent.companyId,
+      agentId: agent.id,
+      since: new Date(parsedQuery.data.since),
+      cap: parsedQuery.data.cap,
+      readCondition,
+      skillCondition,
+      dashboardUserId: req.actor.type === "board" ? req.actor.userId : null,
+    });
+    res.json(summary);
+  });
+
   router.get("/agents/:id", async (req, res) => {
     const id = req.params.id as string;
     const stored = await getAccessibleResource(req, res, svc.getById(id), "Agent not found");
@@ -5012,7 +5098,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
     if (!agent) return;
     await assertBoardCanManageAgentsForCompany(req, agent.companyId);
 
-    const state = await heartbeat.getRuntimeState(id);
+    const state = await heartbeat.getRuntimeState(id, { preloadedAgent: agent });
     res.json(state && withoutSavedRunTextForSupportSession(req.actor, state));
   });
 
@@ -5997,7 +6083,10 @@ function inlineAgentFileMimeType(filename: string): string | null {
       await pipelineToResponse(download.stream, res); return;
     }
     if (agentInstructionsBundleMode(existing) !== "external" && instructionPath(relativePath) === deriveBundleState(existing).entryFile) {
-      const snapshot = await instructionRevisions.readCurrent({ companyId: existing.companyId, agentId: existing.id }, req.actor);
+      const snapshot = await instructionRevisions.readCurrentAuthorized(
+        { companyId: existing.companyId, agentId: existing.id },
+        req.actor,
+      );
       if (snapshot) { res.json(await instructionFileDetail(existing, snapshot)); return; }
     }
     res.json(await instructions.readFile(existing, relativePath));
@@ -8017,13 +8106,15 @@ function inlineAgentFileMimeType(filename: string): string | null {
       : { summary, offset };
     const recentRuns = await heartbeat.list(companyId, agentId, limit, listOptions);
     const runs = latestFailuresOnly ? latestFailedRunsByAgent(recentRuns) : recentRuns;
-    const readDecisions = await getHeartbeatRunReadDecisions(db, access, req.actor, runs, {
-      verifiedCompanyScopeReadId: companyId,
-    });
     const preloadedRegistries = readPreloadedHeartbeatRunRedactions(runs);
     // A Paperclip support session gets the unreadable shape for runs that
     // used the owner's Google Workspace connections.
-    const googleRuns = await runsHiddenFromSupportSession(db, req.actor, companyId, runs.map((run) => run.id));
+    const [readDecisions, googleRuns] = await Promise.all([
+      getHeartbeatRunReadDecisions(db, access, req.actor, runs, {
+        verifiedCompanyScopeReadId: companyId,
+      }),
+      runsHiddenFromSupportSession(db, req.actor, companyId, runs.map((run) => run.id)),
+    ]);
     const payload = runs.map((run, index) =>
       (readDecisions[index] && !googleRuns.has(run.id) ? run : redactHeartbeatRunListRow(run)));
     const viewerUserId = req.actor.type === "board" ? getActorInfo(req).actorId : null;
@@ -8128,9 +8219,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
     const run = await getAccessibleResource(req, res, heartbeat.getRun(runId), "Heartbeat run not found");
     if (!run) return;
     if (!(await assertRunTelemetryReadAllowed(req, res, run.companyId))) return;
-    if (!(await assertRunReadAllowed(req, res, run))) return;
-    await assertRunContentReadAllowed(req, runId, run);
-    const retryExhaustedReason = await heartbeat.getRetryExhaustedReason(runId);
+    if (!(await assertRunReadAndContentAllowed(req, res, runId, run, { verifiedCompanyScopeReadId: run.companyId }))) return;
     const { logExcerptRef, ...responseRun } = run;
     let excerpts: { stdoutExcerpt: string | null; stderrExcerpt: string | null } | null = null;
     if (logExcerptRef != null) {
@@ -8152,12 +8241,25 @@ function inlineAgentFileMimeType(filename: string): string | null {
       }
     }
     const decoratedRun = heartbeat.decorateActiveRunStatus({ ...responseRun, ...excerpts });
+    const [
+      retryExhaustedReason,
+      execution,
+      identityHistory,
+      outputSilence,
+      currentUserRedactionOptions,
+    ] = await Promise.all([
+      heartbeat.getRetryExhaustedReason(runId),
+      executionProjectionForRun(db, run.companyId, run.id),
+      listRunIdentityContexts(db, run.companyId, run.id),
+      heartbeat.buildRunOutputSilence(run),
+      getCurrentUserRedactionOptions(),
+    ]);
     res.json(await runRedactions.redactForRun(
       run.companyId,
       run.id,
       redactCurrentUserValue(
-        { ...withoutRunLogBookkeeping(decoratedRun), execution: await executionProjectionForRun(db, run.companyId, run.id), identityHistory: await listRunIdentityContexts(db, run.companyId, run.id), retryExhaustedReason, outputSilence: await heartbeat.buildRunOutputSilence(run) },
-        await getCurrentUserRedactionOptions(),
+        { ...withoutRunLogBookkeeping(decoratedRun), execution, identityHistory, retryExhaustedReason, outputSilence },
+        currentUserRedactionOptions,
       ),
       req.actor.type === "board" ? getActorInfo(req).actorId : null,
     ));
@@ -8825,12 +8927,14 @@ function inlineAgentFileMimeType(filename: string): string | null {
     const run = await getAccessibleResource(req, res, heartbeat.getRunReadAccess(runId), "Heartbeat run not found");
     if (!run) return;
     if (!(await assertRunTelemetryReadAllowed(req, res, run.companyId))) return;
-    if (!(await assertRunReadAllowed(req, res, run))) return;
-    await assertRunContentReadAllowed(req, runId, run);
+    if (!(await assertRunReadAndContentAllowed(req, res, runId, run, { verifiedCompanyScopeReadId: run.companyId }))) return;
 
     if (req.query.view === "plugin-panels") {
-      const options = await getCurrentUserRedactionOptions();
-      const panels = redactCurrentUserValue(await readTaskPanelActivations(db, run.companyId, run.id), options);
+      const [rawPanels, options] = await Promise.all([
+        readTaskPanelActivations(db, run.companyId, run.id),
+        getCurrentUserRedactionOptions(),
+      ]);
+      const panels = redactCurrentUserValue(rawPanels, options);
       res.json(await runRedactions.redactForRun(run.companyId, run.id, panels.map(panel => redactEventPayload({ ...panel }))));
       return;
     }
@@ -8840,9 +8944,11 @@ function inlineAgentFileMimeType(filename: string): string | null {
     const cursor = Number.isFinite(afterSeq) ? afterSeq : 0;
     const pageLimit = Number.isFinite(limit) ? limit : 200;
     const view = req.query.view;
-    const events = await heartbeat.listEvents(runId, cursor, pageLimit,
-      view === "conversation" || view === "reasoning" ? view : undefined);
-    const currentUserRedactionOptions = await getCurrentUserRedactionOptions();
+    const [events, currentUserRedactionOptions] = await Promise.all([
+      heartbeat.listEvents(runId, cursor, pageLimit,
+        view === "conversation" || view === "reasoning" ? view : undefined),
+      getCurrentUserRedactionOptions(),
+    ]);
     const redactedEvents = events.map((event) =>
       redactCurrentUserValue({
         ...event,
@@ -8857,8 +8963,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
     const run = await getAccessibleResource(req, res, heartbeat.getRunLogAccess(runId), "Heartbeat run not found");
     if (!run) return;
     if (!(await assertRunTelemetryReadAllowed(req, res, run.companyId))) return;
-    if (!(await assertRunReadAllowed(req, res, run))) return;
-    await assertRunContentReadAllowed(req, runId, run);
+    if (!(await assertRunReadAndContentAllowed(req, res, runId, run, { verifiedCompanyScopeReadId: run.companyId }))) return;
 
     const offset = Number(req.query.offset ?? 0);
     const limitBytes = readRunLogLimitBytes(req.query.limitBytes);
@@ -8885,16 +8990,19 @@ function inlineAgentFileMimeType(filename: string): string | null {
     const run = await getAccessibleResource(req, res, heartbeat.getRunWorkspaceAccess(runId), "Heartbeat run not found");
     if (!run) return;
     if (!(await assertRunTelemetryReadAllowed(req, res, run.companyId))) return;
-    if (!(await assertRunReadAllowed(req, res, run))) return;
+    if (!(await assertRunReadAllowed(req, res, run, "Heartbeat run not found", { verifiedCompanyScopeReadId: run.companyId }))) return;
 
     const executionWorkspaceId = asNonEmptyString(run.executionWorkspaceId);
-    const operations = await workspaceOperations.listForRun(runId, executionWorkspaceId, run.companyId);
-    const visibleOperations = [];
-    for (const operation of operations) {
-      if (await canActorReadWorkspaceOperation(db, access, req.actor, operation)) visibleOperations.push(operation);
-    }
+    const [operations, currentUserRedactionOptions] = await Promise.all([
+      workspaceOperations.listForRun(runId, executionWorkspaceId, run.companyId),
+      getCurrentUserRedactionOptions(),
+    ]);
+    const visibleOperations = await filterReadableWorkspaceOperations(db, access, req.actor, operations, {
+      verifiedRun: run,
+      verifiedCompanyScopeReadId: run.companyId,
+    });
     const shown = await withoutGoogleOperationsForSupportSession(db, req.actor, run.companyId, visibleOperations);
-    res.json(redactCurrentUserValue(shown, await getCurrentUserRedactionOptions()));
+    res.json(redactCurrentUserValue(shown, currentUserRedactionOptions));
   });
 
   router.get("/workspace-operations/:operationId/log", async (req, res) => {

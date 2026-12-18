@@ -3,6 +3,7 @@ import type { RunnerAttachmentDownloadGrant } from "../contracts/harness-driver.
 import type { FromSchema } from "json-schema-to-ts";
 import type { usageSchema } from "../protocol/generated/schema-bundle.js";
 import { readProviderFailure } from "../contracts/provider-failure.generated.js";
+import { providerFailureFromError } from "../drivers/provider-failure.js";
 import { isSandboxDiskFullFailure } from "../contracts/sandbox-disk-full.js";
 import { confirmAntigravityProbeNativeRetirement } from "../drivers/acpx/antigravity-probe-retirement.js";
 import { resolveGrokDisableWebSearch, admittedGrokWebSearchPolicy } from "../drivers/acpx/grok-web-search.js";
@@ -901,11 +902,14 @@ async function awaitProviderDrainBarrier(input: {
   queueDrain: (commandId: string) => void;
   pump: () => void;
   deadline: number;
+  /** True once the Runner has ended on its own and can answer nothing more. */
+  runnerGone?: () => boolean;
   pollIntervalMs?: number;
 }): Promise<boolean> {
   let receiptConfirmed = false;
   while (Date.now() < input.deadline) {
     input.pump();
+    if (input.runnerGone?.()) return false;
     // A callback is not part of the provider FIFO until its result is durably
     // queued and completed. Never certify a temporarily empty prefix while
     // that admitted old-authority result is still being produced.
@@ -949,6 +953,7 @@ async function awaitProviderDrainBarrier(input: {
         break;
       }
       if (command !== undefined && command.status !== "pending") return false;
+      if (input.runnerGone?.()) return false;
       await new Promise((resolveWait) =>
         setTimeout(resolveWait, input.pollIntervalMs ?? 5),
       );
@@ -1138,6 +1143,13 @@ type RunnerdStoppedTurnCommand = Pick<DurableRecoveryCoreCommand, "type" | "stat
   controllerSeq?: number;
 };
 
+function confirmedStopTurnId(command: RunnerdStoppedTurnCommand): string | null {
+  if (command.type !== "turn.stop" || command.status !== "completed") return null;
+  const result = record(record(command.result).result);
+  return result.status === "stopped" && result.providerExitConfirmed === true
+    && typeof result.providerTurnId === "string" && result.providerTurnId.length > 0 ? result.providerTurnId : null;
+}
+
 function runnerdTurnHasProposedResult(
   events: readonly Pick<DurableRecoveryCommittedEvent, "eventType" | "envelope">[],
   turnId: string,
@@ -1181,14 +1193,7 @@ function runnerdStoppedTurnTerminal(
   let stopped = false;
   for (const command of commands) {
     if (command.type === "turn.stop" && command.status === "completed") {
-      const result = record(record(command.result).result);
-      if (
-        result.status === "stopped" &&
-        result.providerTurnId === turnId &&
-        result.providerExitConfirmed === true
-      ) {
-        stopped = true;
-      }
+      if (confirmedStopTurnId(command) === turnId) stopped = true;
       continue;
     }
     if (
@@ -1212,6 +1217,36 @@ function runnerdStoppedTurnTerminal(
       message: "The runner stopped this turn before suspension without a recorded terminal.",
     },
   };
+}
+
+export function runnerdTurnOutcome(
+  state: {
+    commands: readonly RunnerdStoppedTurnCommand[];
+    committedEvents: readonly Pick<DurableRecoveryCommittedEvent, "eventType" | "envelope">[];
+    identity: { runId: string };
+  },
+  turnId: string,
+): { terminal: RunnerdRecoveredTurnTerminal; recorded: boolean } | null {
+  const recorded = runnerdRecoveredTurnTerminal(state.committedEvents, turnId);
+  if (recorded !== null) return { terminal: recorded, recorded: true };
+  const stopped = runnerdStoppedTurnTerminal(state.commands, turnId, state.committedEvents, state.identity.runId);
+  return stopped === null ? null : { terminal: stopped, recorded: false };
+}
+
+export function runnerdRestoredStopTerminal(
+  state: Parameters<typeof runnerdTurnOutcome>[0],
+  turnId: string,
+  options: { restoredThroughControllerSeq: number; nextTurnStarts: boolean },
+): RunnerdRecoveredTurnTerminal | null {
+  const { commands, committedEvents } = state;
+  const stopAt = commands.findLastIndex(command => confirmedStopTurnId(command) === turnId
+    && (command.controllerSeq ?? Infinity) <= options.restoredThroughControllerSeq);
+  if (stopAt < 0 || commands.slice(stopAt + 1).some(command => command.type === "turn.start" && command.status === "completed")) return null;
+  const outcome = runnerdTurnOutcome(state, turnId);
+  if (outcome === null || outcome.recorded) return null;
+  if (options.nextTurnStarts) return outcome.terminal;
+  const startedAt = committedEvents.findLastIndex(event => event.eventType === "turn.started");
+  return committedEvents.slice(startedAt + 1).some(event => event.eventType === "session.resumed") ? outcome.terminal : null;
 }
 
 /** The provider turn a durable terminal names, when it names one explicitly. */
@@ -1369,6 +1404,8 @@ async function releaseRunnerProcessOwnership(input: {
 const MAX_RUNNER_SUSPEND_ATTEMPTS = 3;
 const RUNNER_SUSPEND_RETRY_DELAY_MS = 250;
 
+const RUNNER_GONE_SETTLE_MS = 500;
+
 async function awaitRunnerSuspensionBarrier(input: {
   commands: () => readonly {
     commandId: string;
@@ -1389,6 +1426,8 @@ async function awaitRunnerSuspensionBarrier(input: {
   proofWindowMs?: number;
   proofSettleMs?: number;
   onProofRefutation?: (refutation: RunnerSuspensionProofRefutation | null) => void;
+  /** True once the Runner has ended on its own and can answer nothing more. */
+  runnerGone?: () => boolean;
   pollIntervalMs?: number;
 }): Promise<boolean> {
   let proofDeadline: number | null = null;
@@ -1478,6 +1517,8 @@ async function awaitRunnerSuspensionBarrier(input: {
       .find((candidate) => candidate.commandId === commandId);
     if (command?.status === "completed") commitExit();
     if (Date.now() >= deadline()) break;
+    // Only a completed suspend can be proven from the saved state.
+    if (command?.status !== "completed" && input.runnerGone?.()) return false;
     if (
       command !== undefined &&
       command.status !== "pending" &&
@@ -2199,6 +2240,8 @@ export interface CapabilityRunnerdCodexTransport {
   detachControllerForRestart(): Promise<void>;
   /** Setup-only retained cleanup; joins original work and proves physical retirement. */
   retireProbeResources?(timeoutMs?: number): Promise<void>;
+  /** Whether the Runner process ended on its own, before this session stopped or released it. */
+  runnerEndedEarly?(): boolean;
 }
 
 export type RunnerdCodexTransport = CapabilityRunnerdCodexTransport;
@@ -4550,6 +4593,9 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
   #handle: RunnerProcessHandle | null = null;
   /** The runnerd handle that exited on its own while the session was open. */
   #lostRunnerHandle: RunnerProcessHandle | null = null;
+  /** The same loss, observed after close began but before close released the Runner. */
+  #lostWhileClosing: { handle: RunnerProcessHandle; at: number } | null = null;
+  #closeReleasedRunner = false;
   #adoptedRunnerMonitor: NodeJS.Timeout | null = null;
   #adoptedRunnerAuthenticated = false;
   /** The Runner reported a completed suspend or shutdown; it exits once that is acknowledged. */
@@ -4699,6 +4745,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
   } | null = null;
   #checkpointProviderIdentityConfirmed = false;
   #turnId = "";
+  readonly #settledStoppedTurns = new Set<string>();
   readonly #deliveredProviderTurnStarts = new Set<string>();
   #turnStartResponsePending = false;
   #turnStartResponseSettled: Promise<void> = Promise.resolve();
@@ -5201,19 +5248,12 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         while (Date.now() < recoveryDeadline) {
           this.#throwIfFailed();
           this.#pumpEvents();
-          const committedEvents = this.#core?.store.state.committedEvents ?? [];
-          terminal =
-            runnerdRecoveredTurnTerminal(committedEvents, this.#turnId) ??
-            runnerdStoppedTurnTerminal(
-              this.#core?.store.state.commands ?? [],
-              this.#turnId,
-              committedEvents,
-              this.#core?.store.state.identity.runId,
-            );
+          terminal = this.#core ? runnerdTurnOutcome(this.#core.store.state, this.#turnId)?.terminal ?? null : null;
           if (terminal !== null) break;
           await new Promise((resolveWait) => setTimeout(resolveWait, 10));
         }
         if (terminal !== null) {
+          if (this.#recoveryTurnBindingPending) this.#settledStoppedTurns.add(this.#turnId);
           recoveredTurns.push({ id: this.#turnId, ...terminal });
           endedProviderTurnId = this.#turnId;
         }
@@ -6244,6 +6284,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         },
         pump: () => this.#pumpEventsSafely(),
         deadline: Date.now() + timeoutMs,
+        runnerGone: () => this.#runnerGoneWhileClosing(),
       });
       if (drained) return true;
     } catch {
@@ -6305,6 +6346,22 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     if (!this.#shutdownSettled || this.#controllerDetachedForRestart || this.#core !== core
       || !recoveryIdentityMatches(core.store.state.identity, identity)) return null;
     return { runId: identity.runId, normalizedSessionId: identity.normalizedSessionId, turnId: input.turnId };
+  }
+
+  /** Whether the Runner process ended on its own, before this session stopped or released it. */
+  runnerEndedEarly(): boolean {
+    if (this.#handle === null) return false;
+    if (this.#lostRunnerHandle === this.#handle) return true;
+    // A Runner that still answered one of the close's own commands was alive when the session stopped it.
+    return this.#lostWhileClosing?.handle === this.#handle && !this.#core?.store.state.commands.some(
+      command => command.commandId.startsWith("command_close_") && command.status !== "pending");
+  }
+
+  // Its last messages may still be in transit, so allow them a moment after the exit.
+  #runnerGoneWhileClosing(): boolean {
+    const lost = this.#lostWhileClosing;
+    return lost !== null && lost.handle === this.#handle && Date.now() - lost.at >= RUNNER_GONE_SETTLE_MS
+      && this.#core?.activeRunnerConnectionCount() === 0;
   }
 
   retireProbeResources(timeoutMs?: number): Promise<void> {
@@ -6640,8 +6697,10 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       // A runnerd lost while the session was open can never answer. A queued
       // suspend would stay pending in the saved control-plane state and reach
       // the next runnerd on this root as a stale terminal command.
-      const lostLocalRunner = this.#handle !== null && this.#lostRunnerHandle === this.#handle
-        && !this.options.runnerProcessLauncher && !adoptedRunner;
+      // A remote Runner that already completed a suspend may still prove it from its saved state.
+      const lostRunner = this.#handle !== null && this.#lostRunnerHandle === this.#handle && !adoptedRunner
+        && !(this.options.runnerProcessLauncher && this.#core.store.state.commands.some(
+          command => command.type === "runner.suspend" && command.status === "completed"));
       // Quiesce before the authority acknowledges a completed suspend: the
       // Runner exits on that acknowledgement, possibly while the barrier is
       // still reading durable state, and a Core-dialed route would otherwise
@@ -6649,7 +6708,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       const stopObservingExit = this.#core.onRunnerExitCommitted(() => this.#quiesceControlPlaneRoutes());
       const suspendStartedAt = Date.now();
       try {
-        runnerSuspended = !lostLocalRunner && await awaitRunnerSuspensionBarrier({
+        runnerSuspended = !lostRunner && await awaitRunnerSuspensionBarrier({
           commands: () => this.#core?.store.state.commands ?? [],
           queueSuspend: (commandId) => {
             timings.suspendQueuedAfterMs ??= Date.now() - closeStartedAt;
@@ -6681,6 +6740,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
           proofWindowMs: this.options.closeProofReadMs ?? RUNNER_SUSPENSION_PROOF_READ_MS,
           proofSettleMs: this.options.closeProofSettleMs ?? RUNNER_SUSPENSION_PROOF_SETTLE_MS,
           onProofRefutation: (observed) => { suspensionProofRefutation = observed; },
+          runnerGone: () => this.#runnerGoneWhileClosing(),
         });
       } catch (error) {
         if (!preStartupConnectedFailure) throw error;
@@ -6699,7 +6759,13 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         );
         // Reuse the barrier's last observation. Diagnostic reads must not
         // extend the close deadline or depend on a now-unreachable remote root.
-        const state = lastSuspensionState as Record<string, unknown> | null;
+        let state = lastSuspensionState as Record<string, unknown> | null;
+        if (lostRunner) {
+          // The barrier was skipped, so nothing read this Runner's saved state.
+          const read = await closeStepWithin(timings, "lateProofRead", () => this.#readDurableRunnerState().catch(() => null),
+            Math.min(closeDeadline, Date.now() + RUNNER_CLOSE_EXIT_PROBE_SLICE_MS));
+          if (read.answered) state = read.value;
+        }
         suspensionState = {
           commandStatus: command?.status ?? null,
           runnerLifecycle: state !== null && [
@@ -6710,7 +6776,14 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
               && recoveryIdentityMatches(state, this.#core.store.state.identity),
         };
         this.#diagnostic(
-          "runner did not prove durable suspension before checkpoint",
+          `runner did not prove durable suspension before checkpoint: ${JSON.stringify({
+            ...suspensionState, providerDrained, proofWindowEnd, connections: this.#core.activeRunnerConnectionCount(),
+            // A Runner that ended on its own explains a suspend nobody answered.
+            runnerExited: this.#evidence.runnerExited, runnerExitCode: this.#evidence.runnerExitCode, runnerSignal: this.#evidence.runnerSignal,
+            failureCode: /^[a-z]+(?:_[a-z0-9]+)+(?=:|$)/.exec(this.#failure?.message ?? "")?.[0] ?? null,
+            runnerNotes: Array.isArray(state?.diagnostics) ? state.diagnostics.slice(-4) : [],
+            timings: { ...timings, totalMs: Date.now() - closeStartedAt },
+          })}`,
         );
         runnerRetained = remoteRunnerRetainable && !runnerLost
           && !(await this.#runnerExitObservedWithin(Date.now() + RUNNER_CLOSE_EXIT_PROBE_SLICE_MS, "retainProbe"));
@@ -6875,6 +6948,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     let releaseFailed = false;
     let processStopFailed = false;
     let retirementFailed = false;
+    this.#closeReleasedRunner = true;
     try {
       await releaseRunnerProcessOwnership({
         runnerSettled,
@@ -9560,7 +9634,9 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         firstCommittedEventAfter(events, this.#eventSourceSeq);
       if (event === undefined) {
         this.#eventSourceSeq = Math.max(this.#eventSourceSeq, core.recoveredSourceSeq);
-        return this.#deferredTurnStartEvents.length > 0 ? "held" : "none";
+        if (this.#deferredTurnStartEvents.length > 0) return "held";
+        this.#settleRestoredStoppedTurn(core, null);
+        return "none";
       }
       if (this.#heldAfterSourceSeqs.size > 0 && event.sourceSeq > Math.min(...this.#heldAfterSourceSeqs)) return "held";
       const fromDeferredQueue = deferredEvent !== undefined;
@@ -9668,7 +9744,8 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         this.#applyProviderIdentityEvent(event);
         continue;
       }
-      if (this.#providerStartedTurns() && event.eventType !== "turn.started") this.#deliverProviderTurnStart(events, event.sourceSeq);
+      if (event.eventType === "turn.started") this.#settleRestoredStoppedTurn(core, event);
+      else if (this.#providerStartedTurns()) this.#deliverProviderTurnStart(events, event.sourceSeq);
       if (event.eventType === "session.capabilities.updated" && this.options.provider === "acpx") {
         const capabilities = record(record(event.envelope.payload).payload);
         if (capabilities.turnControls !== undefined) {
@@ -9978,6 +10055,25 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         return "next_task";
       }
     }
+  }
+
+  #settleRestoredStoppedTurn(core: DurablePrpControlPlane, nextStart: DurableRecoveryCommittedEvent | null): void {
+    const { state } = core.store;
+    const restoredThroughControllerSeq = this.#carriedCommandCount ?? 0;
+    if (this.#recoveryTurnBindingPending || this.#turnStartResponsePending
+      || !state.commands.some(command => command.type === "turn.stop" && command.controllerSeq <= restoredThroughControllerSeq)) return;
+    const boundary = nextStart?.sourceSeq ?? this.#eventSourceSeq + 1;
+    const earlier = state.committedEvents.filter(event => event.sourceSeq < boundary);
+    const turnId = (this.#providerStartedTurns() ? providerTurnStartBefore(earlier, boundary)?.turnId : null) ?? this.#turnId;
+    const next = nextStart === null ? null : record(record(nextStart.envelope.payload).payload);
+    if (this.#settledStoppedTurns.has(turnId) || next?.providerTurnId === turnId) return;
+    const terminal = runnerdRestoredStopTerminal(state, turnId, { restoredThroughControllerSeq, nextTurnStarts: nextStart !== null });
+    if (terminal === null) return;
+    if (this.#providerStartedTurns()) this.#deliverProviderTurnStart(earlier, boundary);
+    this.#settledStoppedTurns.add(turnId);
+    this.#queue.push({ method: "turn/completed", params: {
+      threadId: this.#threadId, turnId, turn: { id: turnId, items: [], ...terminal },
+    } });
   }
 
   #applyProviderIdentityEvent(event: DurableRecoveryCommittedEvent): void {
@@ -10402,9 +10498,11 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         // runnerd exited on its own while the session was still open, without
         // a clean suspend: it was lost (killed or crashed). Close may reap its
         // journalled lineage. An exit during close is never treated as loss.
-        if (!this.#closed && exitConfirmed && !(result.code === 0 &&
-          this.#core?.store.state.committedEvents.some((event) => event.eventType === "runner.suspending")))
-          this.#lostRunnerHandle = handle;
+        if (exitConfirmed && !(result.code === 0 &&
+          this.#core?.store.state.committedEvents.some((event) => event.eventType === "runner.suspending"))) {
+          if (!this.#closed) this.#lostRunnerHandle = handle;
+          else if (!this.#closeReleasedRunner) this.#lostWhileClosing = { handle, at: Date.now() };
+        }
         if (this.#closed || this.#failure !== null || this.#handle !== handle || (this.#releaseEpisode && !this.#releaseEpisode.claimed))
           return;
         if (await carriedSuspendExit) {
@@ -10757,6 +10855,7 @@ export function createCapabilityRunnerdCodexTransport(
     evidence: () => transport.evidence(),
     detachControllerForRestart: () => transport.detachControllerForRestart(),
     retireProbeResources: timeoutMs => transport.retireProbeResources(timeoutMs),
+    runnerEndedEarly: () => transport.runnerEndedEarly(),
   };
 }
 
@@ -10795,6 +10894,15 @@ export class NativeEnvironmentProbeCleanupError extends AggregateError {
     const errors = [...(operationError === undefined ? [] : [operationError]), ...cleanupErrors];
     super(errors, errors.map(error => error instanceof Error ? error.message : "Native probe cleanup failed.").join("; "), { cause: operationError ?? cleanupErrors[0] });
     this.name = "NativeEnvironmentProbeCleanupError";
+  }
+}
+
+/** The test stopped because its Runner process ended, so it says nothing about the account. */
+export class NativeEnvironmentProbeInterruptedError extends Error {
+  readonly code = "NATIVE_ENVIRONMENT_PROBE_INTERRUPTED";
+  constructor(cause: unknown) {
+    super("The Runner ended before the native environment probe finished.", { cause });
+    this.name = "NativeEnvironmentProbeInterruptedError";
   }
 }
 
@@ -10939,6 +11047,9 @@ export async function probeNativeRunnerEnvironment(options: {
   }, Math.max(1, Math.min(options.timeoutMs ?? 45_000, 120_000)));
   let session: HarnessSession | undefined;
   let completed = false;
+  // The runtime answered and the test refused the answer. A Runner that ends afterwards does not change that.
+  let refused = false;
+  const refuse = (message: string): never => { refused = true; throw new Error(message); };
   let effectiveModel: string | undefined;
   let failure: unknown;
   const operation = (async () => {
@@ -10948,18 +11059,18 @@ export async function probeNativeRunnerEnvironment(options: {
     const ids = session.ids();
     const expectedDriver = { codex: "codex_app_server", opencode: "opencode_server", acpx: "acpx_runtime", pi_rpc: "pi_rpc" }[options.provider];
     if (!ids.driverSessionId || !ids.providerSessionId || bundle.evidence().providerDriver !== expectedDriver) {
-      throw new Error(`The native environment probe returned no matching provider identity (${bundle.evidence().providerDriver ?? "missing driver"}).`);
+      refuse(`The native environment probe returned no matching provider identity (${bundle.evidence().providerDriver ?? "missing driver"}).`);
     }
     const events = session.events()[Symbol.asyncIterator]();
     const first = await events.next();
     const context = record(first.value?.payload.context);
     const expectedPermission = options.provider === "pi_rpc" ? CODEX_SKILLLESS_PERMISSION_PROFILE : CODEX_PLANNING_PERMISSION_PROFILE;
     if (first.value?.eventType !== "session.started" || !context.model || record(record(context.sandbox).permissionProfile).id !== expectedPermission) {
-      throw new Error("The native environment probe returned no observed model or matching runtime permission identity.");
+      refuse("The native environment probe returned no observed model or matching runtime permission identity.");
     }
     {
       effectiveModel = typeof context.model === "string" && context.model.trim() && context.model !== "unknown" ? context.model : undefined;
-      if (!effectiveModel || (options.model !== null && effectiveModel !== options.model)) throw new Error("The selected native runtime returned a missing or mismatched provider model.");
+      if (!effectiveModel || (options.model !== null && effectiveModel !== options.model)) refuse("The selected native runtime returned a missing or mismatched provider model.");
     }
     controller.signal.throwIfAborted();
     if (options.admissionOnly) { completed = true; return; }
@@ -10975,7 +11086,7 @@ export async function probeNativeRunnerEnvironment(options: {
         responseObserved = true;
       }
       if (event.eventType === "turn.completed") {
-        if (!responseObserved || !effectiveModel) throw new Error("The native provider hello probe returned no response or observed model.");
+        if (!responseObserved || !effectiveModel) refuse("The native provider hello probe returned no response or observed model.");
         completed = true;
         return;
       }
@@ -11051,10 +11162,15 @@ export async function probeNativeRunnerEnvironment(options: {
         if (!registrationCleanupConfirmed) throw new Error("Native probe authority release remains unconfirmed");
         await awaitProbeCleanup(confirmCleanup(retry), deadline, "confirming credential handoff");
       });
-      throw new NativeEnvironmentProbeCleanupError(retained.retired, failure, teardownErrors, retained.retryCleanup);
+      // A Runner that ended on its own cannot suspend, so its close always fails.
+      // Once cleanup is confirmed, the test's own outcome is the useful answer.
+      const confirmed = Date.now() < teardownDeadline
+        && await awaitTeardown(retained.retired, "confirming retained cleanup").then(() => true, () => false);
+      if (!confirmed) throw new NativeEnvironmentProbeCleanupError(retained.retired, failure, teardownErrors, retained.retryCleanup);
     }
   }
-  if (failure !== undefined) throw failure;
+  // The same exit can surface as a rejected request, a failed turn or a timeout. The process state names it.
+  if (failure !== undefined) throw !refused && !providerFailureFromError(failure) && bundle.runnerEndedEarly?.() ? new NativeEnvironmentProbeInterruptedError(failure) : failure;
   if (!completed) throw new Error("The native provider hello probe did not complete.");
   return Object.freeze({ provider: options.provider, providerDriver: bundle.evidence().providerDriver!, effectiveModel: effectiveModel!,
     ...(options.admissionOnly ? { helloProbePassed: false, admissionOnly: true as const, sessionAdmissionPassed: true as const } : { helloProbePassed: true }) });
