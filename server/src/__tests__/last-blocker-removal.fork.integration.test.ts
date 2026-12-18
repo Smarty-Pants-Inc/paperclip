@@ -301,6 +301,41 @@ describeAttentionEmbeddedPostgres("removing the last dependency of a blocked tas
     }]);
   });
 
+  it.each(["crashed editor", "stale at checkout", "live successor"])("respects execution ownership: %s", async state => {
+    const { companyId, issueId, agentId, patch } = await fixture();
+    const ownerId = randomUUID();
+    const lease = { executionRunId: ownerId, checkoutRunId: ownerId, executionLockedAt: new Date() };
+    const setOwner = async () => {
+      const live = state === "live successor";
+      await h.db.insert(heartbeatRuns).values({ id: ownerId, companyId, agentId, status: live ? "running" : "failed",
+        startedAt: new Date(), finishedAt: live ? null : new Date(), contextSnapshot: { issueId } });
+      await h.db.update(issues).set(lease).where(eq(issues.id, issueId));
+    };
+    if (state === "crashed editor") await setOwner();
+    await patch({ blockedByIssueIds: [] });
+    let entry: { execution: string | null; checkout: string | null } | undefined;
+    const heartbeat = heartbeatService(h.db, { beforeRunAttempt: async () => {
+      if (entry) return;
+      if (state !== "crashed editor") await setOwner();
+      [entry] = await h.db.select({ execution: issues.executionRunId, checkout: issues.checkoutRunId })
+        .from(issues).where(eq(issues.id, issueId));
+    } });
+    await heartbeat.dispatchPendingNativeStatusWakeups({ companyId });
+    await heartbeat.drainActiveRunExecutions();
+    const runs = await h.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, companyId));
+    const resumes = runs.filter(run => run.contextSnapshot?.wakeReason === reason);
+    expect(entry).toEqual({ execution: state === "crashed editor" ? resumes[0]!.id : ownerId, checkout: ownerId });
+    const [task] = await h.db.select().from(issues).where(eq(issues.id, issueId));
+    if (state === "live successor") {
+      expect(resumes.map(run => run.status)).toEqual(["cancelled"]);
+      expect(task).toMatchObject(lease);
+    } else {
+      expect.soft(resumes.map(run => run.status)).toEqual(["succeeded"]);
+      expect.soft(resumes[0]?.stdoutExcerpt ?? "").toContain("dependency-ready");
+      expect(task?.status).toBe("in_progress");
+    }
+  });
+
   it.each(["claim", "checkout", "dispatch"])("honors a board park before %s after admitting the removal", async boundary => {
     const { companyId, issueId, patch } = await fixture("native");
     await patch({ blockedByIssueIds: [] });
@@ -390,7 +425,12 @@ describeAttentionEmbeddedPostgres("removing the last dependency of a blocked tas
     await heartbeat.dispatchPendingNativeStatusWakeups({ companyId });
     await heartbeat.drainActiveRunExecutions();
     if (policy === "accepted") {
-      expect((await wakes()).some(wake => wake.runId)).toBe(true);
+      const runs = await h.db.select().from(heartbeatRuns).where(and(
+        eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, agentId),
+      ));
+      const deliveries = runs.filter(run => run.contextSnapshot?.issueId === issueId && run.contextSnapshot.wakeReason === reason);
+      expect(deliveries.map(run => run.status)).toEqual(["succeeded"]);
+      expect(new Set((await wakes()).flatMap(wake => wake.runId ? [wake.runId] : []))).toEqual(new Set([deliveries[0]!.id]));
     } else {
       expect.soft(await wakes()).toHaveLength(0);
       expect((await issueService(h.db).getById(issueId))?.status).toBe("blocked");
