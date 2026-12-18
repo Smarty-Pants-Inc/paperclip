@@ -457,4 +457,3 @@ function stringLiterals(source: string): string[] {
   scanCode();
   return out;
 }
-

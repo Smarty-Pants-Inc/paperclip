@@ -30,8 +30,7 @@ export type IngestOptions = {
   onWarning?: (warning: Notice) => void;
   /** The company's registered secret values, as a verified export (registered-values.ts): a passage holding one is
    * refused, and so is a passage of another company or of a run the export does not list. REQUIRED for a write: an
-   * ingest that would write without it throws before reading its input. The rest of this comment: 
-   * a passage of a run the export does not list. */
+   * ingest that would write without it throws before reading its input. */
   registered?: RegisteredExport;
 };
 
@@ -253,4 +252,3 @@ export async function ingestPassagesAllOrNothing(
   }
   return ingestPass(open(), options);
 }
-
