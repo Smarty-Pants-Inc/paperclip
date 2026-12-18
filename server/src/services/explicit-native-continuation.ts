@@ -493,6 +493,11 @@ export async function admitExplicitNativeContinuation(input: {
     let [run] = await db.select({ ...continuationRunFields, runnerProfileJson: preflightProfile }).from(heartbeatRuns).where(and(
       eq(heartbeatRuns.companyId, companyId), sql`${heartbeatRuns.id}::text = ${runId}`,
     ));
+    // Ours: a person's board comment never continues a GitHub review the server stopped as superseded (with no person's
+    // Stop). Continuing it would carry the old review (its sources and its GitHub delivery) to an old head. The comment
+    // runs as ordinary work of its own instead, once the review's hold is settled. Chat requests keep their own
+    // admission, unchanged: the newer push's saved replacement, and the refusal of chat input saved before the stop.
+    if (run && commentId && !input.durableChatRequest && isServerSupersededGitHubReview(run)) return null;
     if (!run || run.agentId !== agentId || !terminal.includes(run.status) ||
         (run.nativeIssueId ?? run.issueId ?? run.contextSnapshot?.issueId) !== issueId ||
         !run.finishedAt) return blocked("source_unavailable", "The previous execution has not finished or its owner changed. Your message is saved.");

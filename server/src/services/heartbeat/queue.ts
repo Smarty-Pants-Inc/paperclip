@@ -1,4 +1,5 @@
 import { conversationOwedInputs } from "../conversation-owed-input.js";
+import { settleSupersededHoldForPersonsMessage } from "../superseded-review-hold.js";
 import { stampReadTrackedRun } from "../managed-ai-session-personal-use.js";
 import { runOwingWarmClose } from "../warm-close-owed.js";
 import { recoverCommittedNativeChatResponse } from "../native-runtime/native-run-finalizer.js";
@@ -5048,6 +5049,16 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             executionBlocker: Pick<NonNullable<Awaited<ReturnType<typeof getExecutionBlocker>>>, "recoveryActionId" | "cause" | "nextAction">,
           ) => {
             opts.issueStateGuard?.onExecutionDeferred?.(executionBlocker.cause, executionBlocker.recoveryActionId ?? null);
+            // Ours: a person's own comment blocked by the hold of a GitHub review the server stopped as superseded is the
+            // work that follows it: the hold is settled for it (the shared guard decides), and the saved comment is then
+            // admitted as work of its own on the next receipt pass. Never a chat request (its inbound owner releases it).
+            const settledForPerson = opts.requestedByActorType === "user" && wakeCommentId && !durableRequest && !taskRetryActorId
+              && !opts.failedRunId && executionBlocker.recoveryActionId
+              && recovery.blocker?.recoveryActionId === executionBlocker.recoveryActionId
+              ? await settleSupersededHoldForPersonsMessage(tx as unknown as Db, { companyId: issue.companyId, issueId: issue.id,
+                recoveryActionId: executionBlocker.recoveryActionId, sourceRunId: recovery.blocker.runId ?? null,
+                commentId: wakeCommentId, wakeId: executionWaitRequestId ?? null, actorId: opts.requestedByActorId ?? null, now: new Date() })
+              : false;
             const deferred = await recovery.defer({
               existingRequestId: executionWaitRequestId,
               commentId: wakeCommentId,
@@ -5063,6 +5074,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                 idempotencyKey: opts.idempotencyKey ?? null,
               },
             });
+            if (settledForPerson) await notifyDeferredExecutionWork(tx, { companyId: issue.companyId, immediate: true });
             // The hourly back-off paces only Paperclip's own attempts: once the
             // person's own message or Retry is saved, its backed-off task continues now.
             if (opts.requestedByActorType === "user") {

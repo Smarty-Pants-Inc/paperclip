@@ -259,7 +259,7 @@ describe("the stale-run gate's cancel of a task's last queued retry (fork)", () 
       expect(await cardsFor(issueId)).toEqual({ interactions: [], approvals: [] });
     }, 120_000);
 
-  it("leaves the superseded run's native-workspace hold to the recovery worker while a person's comment waits behind it",
+  it("settles the superseded run's native-workspace hold past a person's waiting comment, which stays saved for its own run",
     async () => {
       const { issueId, sourceRunId, followingId } = await heldTask({ superseded: true, workspaceSave: "exhausted-refused", waitingInput: true });
       const [workspace] = await db.select().from(issueRecoveryActions).where(and(eq(issueRecoveryActions.sourceIssueId, issueId),
@@ -274,18 +274,20 @@ describe("the stale-run gate's cancel of a task's last queued retry (fork)", () 
         }
         return false;
       };
-      // The recovery worker selects the hold for the waiting input (its obligation), before and after the gate.
+      // The recovery worker selects the hold for the waiting input, but it resumes input only by continuing the stopped
+      // run, which a superseded review never is: it could never deliver it. The following work settles the hold, and the
+      // worker leaves it.
       expect(await workerHas()).toBe(true);
-      expect(await gate(followingId)).toMatchObject({ outcome: "cancelled", errorCode: "execution_reconciliation_required" });
-      expect(await workerHas()).toBe(true);
+      expect(await gate(followingId)).toMatchObject({ outcome: "not_stale" });
+      expect(await workerHas()).toBe(false);
       const [after] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, workspace!.id));
-      expect(after!.evidence).toMatchObject({ automaticRecovery: { replay: "blocked" } });
-      expect(after!.evidence.supersededReview).toBeUndefined();
-      // One answer waits for the person (their saved comment), and no run of the old review exists or was queued.
+      expect(after!.evidence).toMatchObject({ automaticRecovery: { replay: "superseded" } });
+      // The person's comment stays saved for ordinary admission, which runs it as work of its own (never a continuation
+      // of the stopped review: superseded-review-input-handoff), and no run of the old review exists or was queued.
       const waiting = await db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, companyId),
         eq(agentWakeupRequests.status, "deferred_issue_execution"), sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`));
       expect(waiting).toHaveLength(1);
-      expect((await leftFor(issueId)).runs).toEqual([]);
+      expect((await leftFor(issueId)).runs.map(run => run.id)).toEqual([followingId]);
       const carryOn = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId),
         or(eq(heartbeatRuns.retryOfRunId, sourceRunId), sql`${heartbeatRuns.contextSnapshot}::text like ${`%${sourceRunId}%`}`)));
       expect(carryOn).toEqual([]);

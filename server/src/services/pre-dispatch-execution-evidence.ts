@@ -87,7 +87,10 @@ export function effectiveReconciliationHoldPredicate() {
  * the settlement is: the settled hold blocks automatic work again, so the replacement waits behind it and its admission
  * or checkout never erases the block or its description. A person's own message still continues the task. */
 export function supersededReviewReplacementVetoSql() {
+  // Ours (#2621's rule): the veto's owner's own later message settles the hold for itself (a `supersededReview` receipt,
+  // superseded-review-hold.ts), and that lifts this veto as it lifts one made before the settlement.
   return sql`(${issueRecoveryActions.evidence}#>>'{supersededReviewSettlement,replacement}' = 'waiting'
+    and not (${issueRecoveryActions.evidence} ? 'supersededReview')
     and exists (select 1 from issues vetoed where vetoed.company_id = ${issueRecoveryActions.companyId}
       and vetoed.id = ${issueRecoveryActions.sourceIssueId} and vetoed.status = 'blocked'
       and coalesce(vetoed.blocked_transition_at, vetoed.updated_at)
