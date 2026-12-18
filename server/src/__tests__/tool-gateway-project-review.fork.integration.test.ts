@@ -1,4 +1,8 @@
 import { randomUUID } from "node:crypto";
+import { fileURLToPath } from "node:url";
+import type { PaperclipPluginManifestV1 } from "@paperclipai/shared";
+import { companyService } from "../services/companies.js";
+import { createPluginWorkerManager } from "../services/plugin-worker-manager.js";
 import { eq } from "drizzle-orm";
 import { expect, it, onTestFinished, vi } from "vitest";
 import { browserUseService } from "../services/browser-use.js";
@@ -183,12 +187,28 @@ describeEmbeddedPostgres("connector access after a project move", () => {
     await db.update(issues).set({ projectId: a!.id }).where(eq(issues.id, issue.id));
     await db.update(heartbeatRuns).set({ contextSnapshot: { issueId: issue.id, projectId: a!.id, admittedProjectId: a!.id } })
       .where(eq(heartbeatRuns.id, run.id));
-    const pluginToolDispatcher = createPluginToolDispatcher({ db });
-    pluginToolDispatcher.registerPluginTools("example.legacy", {
+    const workerManager = ["last slot", "concurrent"].includes(scope) ? createPluginWorkerManager() : undefined;
+    const pluginToolDispatcher = createPluginToolDispatcher({ db, workerManager });
+    const pluginId = randomUUID();
+    const manifest: PaperclipPluginManifestV1 = {
       id: "example.legacy", apiVersion: 1, version: "1.0.0", displayName: "Legacy", description: "Legacy tools", author: "Tests",
-      categories: ["connector"], capabilities: ["agent.tools.register"], entrypoints: { worker: "worker.js" },
+      categories: ["connector"], capabilities: ["agent.tools.register", "companies.read"], entrypoints: { worker: "worker.js" },
       tools: [{ name: action, displayName: "Status", description: "Status", parametersSchema: { type: "object" } }],
-    }, randomUUID());
+    };
+    pluginToolDispatcher.registerPluginTools("example.legacy", manifest, pluginId);
+    let calls = 0;
+    if (workerManager) {
+      onTestFinished(() => workerManager.stopAll());
+      await workerManager.startWorker(pluginId, {
+        entrypointPath: fileURLToPath(new URL("./fixtures/plugin-worker-invocation-scope.cjs", import.meta.url)),
+        manifest, config: {}, instanceInfo: { instanceId: randomUUID(), hostVersion: "1.0.0" }, apiVersion: 1,
+        hostHandlers: { "companies.get": async ({ companyId: requested }) => {
+          if (requested !== companyId) throw new Error("Wrong company");
+          calls++;
+          return companyService(db).getById(requested);
+        } },
+      });
+    }
     const connection = await grantLegacyPluginTools(db, companyId, "example.legacy");
     const [entry] = await db.insert(toolCatalogEntries).values({ companyId, applicationId: connection.applicationId,
       connectionId: connection.id, name: action, toolName: action, status: "active", riskLevel: scope === "plugin route" ? "write" : "read",
@@ -246,23 +266,28 @@ describeEmbeddedPostgres("connector access after a project move", () => {
       const [limit] = await db.insert(toolPolicies).values({ companyId, name: "Distinct calls", policyType: "rate_limit",
         selectors: { connectionId: connection.id }, config: { limit: scope === "last slot" ? 1 : 2, windowSeconds: 3600 } }).returning();
       const invoke = (idempotencyKey: string, query = "first") => gateway.executeTool({ sessionToken: session.token,
-        tool: toolName, parameters: { query }, idempotencyKey });
+        tool: toolName, parameters: { query, mode: "echo", requestedCompanyId: companyId }, idempotencyKey });
       const remaining = async () => (await db.select().from(toolRateLimitCounters)
         .where(eq(toolRateLimitCounters.policyId, limit!.id))).map(row => row.remaining);
       if (scope === "concurrent") {
-        const concurrent = await Promise.allSettled([invoke("K"), invoke("K")]);
-        expect.soft(concurrent.filter(result => result.status === "fulfilled" && result.value.status === "replayed")).toHaveLength(1);
-        expect.soft(await remaining()).toEqual([1]);
-        await expect(invoke("K2", "second")).rejects.toThrow(/no worker manager/i);
+        const concurrent = await Promise.all([invoke("K"), invoke("K")]);
+        expect(concurrent.map(result => result.status).sort()).toEqual(["completed", "replayed"]);
+        expect(concurrent[0]!.invocationId).toBe(concurrent[1]!.invocationId);
+        expect(calls).toBe(1);
+        expect(await remaining()).toEqual([1]);
+        await expect(invoke("K2", "second")).resolves.toMatchObject({ status: "completed" });
+        expect(calls).toBe(2);
         return;
       }
-      await expect(invoke("K")).rejects.toThrow(/no worker manager/i);
       if (scope === "last slot") {
+        await expect(invoke("K")).resolves.toMatchObject({ status: "completed" });
         expect(await remaining()).toEqual([0]);
         await expect(invoke("K")).resolves.toMatchObject({ status: "replayed" });
         await expect(invoke("K2", "second")).rejects.toMatchObject({ reasonCode: "rate_limited" });
+        expect(calls).toBe(1);
         return;
       }
+      await expect(invoke("K")).rejects.toThrow(/no worker manager/i);
       await expect(invoke("K")).resolves.toMatchObject({ status: "replayed" });
       expect.soft(await remaining()).toEqual([1]);
       await expect(invoke("K2", "second")).rejects.toThrow(/no worker manager/i);
