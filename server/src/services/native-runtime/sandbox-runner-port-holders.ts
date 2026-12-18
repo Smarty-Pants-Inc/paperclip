@@ -210,6 +210,37 @@ export async function sandboxRunnersEndedByNewBoot(runner: CommandManagedRuntime
 const ENDED_RUN_STATUSES = ["succeeded", "failed", "cancelled", "timed_out", "interrupted"];
 const LINEAGE_REAPED_ACTION = "native.runner_lineage_reaped";
 
+// A verified reap removes the journal it read. The journal is first copied beside it, so the proof can be shown
+// again when the reap's reply is lost; a copy that cannot be made stops the reap (exit 97).
+const LINEAGE_REAP_SCRIPT = [
+  'binary=$1 state=$2 pid=$3 kept=$4',
+  'if [ -f "$state/process-lineage/writer-$pid.json" ]; then',
+  '  rm -rf "$kept.tmp" && mkdir -p "$kept.tmp" && cp -Rp "$state/process-lineage" "$kept.tmp/" && rm -rf "$kept" && mv "$kept.tmp" "$kept" || exit 97',
+  'fi',
+  'exec "$binary" reap-lineage --state-dir "$state" --runner-pid "$pid" --grace-ms 1000 --deadline-ms 5000',
+].join("\n");
+// The same reap on a fresh copy of the kept journal: it reads the process table again and stops any recorded
+// process still there, so it proves the lineage gone now. The kept copy itself is never consumed.
+const LINEAGE_REPLAY_SCRIPT = [
+  'binary=$1 kept=$2 pid=$3',
+  '[ -f "$kept/process-lineage/writer-$pid.json" ] || exit 98',
+  'rm -rf "$kept.replay" && mkdir -p "$kept.replay" && cp -Rp "$kept/process-lineage" "$kept.replay/" || exit 97',
+  'exec "$binary" reap-lineage --state-dir "$kept.replay" --runner-pid "$pid" --grace-ms 1000 --deadline-ms 5000',
+].join("\n");
+
+type LineageReap = { verified: boolean; reason: unknown; journals: unknown; signalled: unknown };
+
+async function reapLineage(runner: CommandManagedRuntimeRunner, script: string, args: string[]): Promise<LineageReap | null> {
+  const reaped = await runner.execute({ command: "sh", args: ["-c", script, "paperclip-runner-lineage-reap", ...args],
+    bypassSession: true, timeoutMs: 15_000 }).catch(() => null);
+  if (!reaped || reaped.timedOut) return null;
+  // A refusal exits non-zero but still prints its report.
+  let report: { verified?: unknown; reason?: unknown; journals?: unknown; signalled?: unknown } | null = null;
+  try { report = JSON.parse(reaped.stdout.trim().split("\n").pop() ?? ""); } catch { return null; }
+  return report && typeof report === "object" ? { verified: reaped.exitCode === 0 && report.verified === true, reason: report.reason,
+    journals: report.journals, signalled: report.signalled } : null;
+}
+
 /**
  * Whether every Runner recorded under `runtimeRoot`, and every process it or its tools started, has ended
  * on this sandbox. A new boot since each Runner started proves it. Otherwise, when every Runner started on
@@ -217,8 +248,9 @@ const LINEAGE_REAPED_ACTION = "native.runner_lineage_reaped";
  * (TERM, then KILL), as predecessor retirement stops one, and `paperclip-runnerd reap-lineage` stops every
  * process its journal recorded, detached tools included, and proves them gone. Each verified reap is kept
  * as a receipt, because the reap removes the journal it read: a later proof on the same boot accepts that
- * same Runner, gone, on the receipt. False whenever that is not shown for every Runner: nothing else on
- * the sandbox is stopped.
+ * same Runner, gone, on the receipt. The journal is copied beside it before the reap, so when the reply of a
+ * reap is lost (no receipt), the same reap runs again on that copy and proves the lineage gone again.
+ * False whenever that is not shown for every Runner: nothing else on the sandbox is stopped.
  */
 export async function sandboxRunnerLineageEnded(input: { db: Db; companyId: string; runner: CommandManagedRuntimeRunner;
   runtimeRoot: string }): Promise<boolean> {
@@ -226,6 +258,7 @@ export async function sandboxRunnerLineageEnded(input: { db: Db; companyId: stri
   if (!read) return false;
   const live = read.starts.filter(start => start.boot === read.current).map(start => start.holder);
   if (!live.length) return true;
+  const ticksOf = new Map(read.starts.map(start => [start.holder, start.ticks]));
   // Never stop the Runner of a run that has not ended.
   const runIds = [...new Set(live.map(holder => holder.runId))];
   if (runIds.some(runId => !runId || !RUN_ID_PATTERN.test(runId))) return false;
@@ -241,35 +274,36 @@ export async function sandboxRunnerLineageEnded(input: { db: Db; companyId: stri
       if (probe === "alive") probe = await waitUntilGone(input.runner, holder, 10_000, 500);
     }
     if (probe !== "gone") return false;
-    const reaped = await input.runner.execute({
-      command: "sh",
-      args: ["-c", 'exec "$1" reap-lineage --state-dir "$2" --runner-pid "$3" --grace-ms 1000 --deadline-ms 5000',
-        "paperclip-runner-lineage-reap", binary, posix.dirname(holder.identityPath), String(holder.pid)],
-      bypassSession: true,
-      timeoutMs: 15_000,
-    }).catch(() => null);
-    if (!reaped || reaped.timedOut) return false;
-    // A refusal exits non-zero but still prints its report.
-    let report: { verified?: unknown; reason?: unknown; journals?: unknown; signalled?: unknown } | null = null;
-    try { report = JSON.parse(reaped.stdout.trim().split("\n").pop() ?? ""); } catch { return false; }
+    const state = posix.dirname(holder.identityPath);
     const receipt = { runnerPid: String(holder.pid), runnerInstanceId: holder.runnerInstanceId,
       runnerStartFingerprint: holder.processStartFingerprint };
-    if (reaped.exitCode === 0 && report?.verified === true) {
-      // A verified reap removes the Runner's journal, so a later proof on this boot finds none: keep the receipt.
-      await persistActivity(input.db, { companyId: input.companyId, actorType: "system", actorId: "workspace-recovery",
-        action: LINEAGE_REAPED_ACTION, entityType: "heartbeat_run", entityId: holder.runId!, runId: holder.runId!,
-        details: { ...receipt, journals: report.journals, signalled: report.signalled } });
+    // The journal's copy is named for this exact Runner: its pid, instance and start on this boot.
+    const kept = posix.join(state, "process-lineage-reaped", createHash("sha256")
+      .update(`${holder.pid}\n${holder.runnerInstanceId}\n${read.current}\n${ticksOf.get(holder)}`).digest("hex").slice(0, 32));
+    // A verified reap removes the Runner's journal, so a later proof on this boot finds none: keep the receipt.
+    const recordReceipt = (reap: LineageReap, replayed: boolean) => persistActivity(input.db, { companyId: input.companyId,
+      actorType: "system", actorId: "workspace-recovery", action: LINEAGE_REAPED_ACTION, entityType: "heartbeat_run",
+      entityId: holder.runId!, runId: holder.runId!,
+      details: { ...receipt, journals: reap.journals, signalled: reap.signalled, ...(replayed ? { replayed: true } : {}) } });
+    const reaped = await reapLineage(input.runner, LINEAGE_REAP_SCRIPT, [binary, state, String(holder.pid), kept]);
+    if (!reaped) return false;
+    if (reaped.verified) {
+      await recordReceipt(reaped, false);
       continue;
     }
     // The same Runner, gone on the same boot, whose lineage an earlier reap already proved gone.
-    if (report?.reason !== "journal_unavailable") return false;
+    if (reaped.reason !== "journal_unavailable") return false;
     const [earlier] = await input.db.select({ id: activityLog.id }).from(activityLog).where(and(
       eq(activityLog.companyId, input.companyId), eq(activityLog.action, LINEAGE_REAPED_ACTION),
       eq(activityLog.entityType, "heartbeat_run"), eq(activityLog.entityId, holder.runId!),
       sql`${activityLog.details}->>'runnerPid' = ${receipt.runnerPid}`,
       sql`${activityLog.details}->>'runnerInstanceId' = ${receipt.runnerInstanceId}`,
       sql`${activityLog.details}->>'runnerStartFingerprint' = ${receipt.runnerStartFingerprint}`)).limit(1);
-    if (!earlier) return false;
+    if (earlier) continue;
+    // No receipt: that reap's reply may have been lost after it removed the journal. Show the proof again on its copy.
+    const replayed = await reapLineage(input.runner, LINEAGE_REPLAY_SCRIPT, [binary, kept, String(holder.pid)]);
+    if (!replayed?.verified) return false;
+    await recordReceipt(replayed, true);
   }
   return true;
 }

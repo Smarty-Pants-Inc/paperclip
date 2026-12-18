@@ -294,6 +294,35 @@ if(mode==="tool_then_exit")process.exit(0);setInterval(()=>{},1000)`;
       expect(await lineageEnded(companyId)).toBe(true);
     });
 
+    it("shows the proof again when a verified reap's reply was lost: the reap runs once more on the journal's kept copy", async () => {
+      const box = await sandbox("tool");
+      const { companyId, runId } = await run("succeeded");
+      await recordRunnerWithJournal(box, runId);
+      // The reap runs to its end in the sandbox, but its reply never comes back.
+      let lost = 0;
+      const lossy: CommandManagedRuntimeRunner = { execute: async input => {
+        const result = await runner.execute(input);
+        if (input.args?.[2] === "paperclip-runner-lineage-reap" && lost++ === 0) throw new Error("transport closed");
+        return result;
+      } };
+      expect(await sandboxRunnerLineageEnded({ db, companyId, runner: lossy, runtimeRoot })).toBe(false);
+      expect(lost).toBe(1);
+      // That reap stopped the tool and removed the journal; no receipt was kept, so nothing was proven yet.
+      expect(alive(box.tool!.pid)).toBe(false);
+      const receipts = () => db.select({ details: activityLog.details }).from(activityLog).where(and(
+        eq(activityLog.companyId, companyId), eq(activityLog.action, "native.runner_lineage_reaped"), eq(activityLog.entityId, runId)));
+      expect(await receipts()).toEqual([]);
+
+      // A later recovery of the same run asks again on the same boot.
+      expect(await sandboxRunnerLineageEnded({ db, companyId, runner: lossy, runtimeRoot })).toBe(true);
+      expect((await receipts()).map(row => row.details)).toEqual([expect.objectContaining({ runnerPid: String(box.runner.pid),
+        runnerInstanceId: box.runnerInstanceId, replayed: true })]);
+      // The kept copy is evidence: it still names the Runner's lineage after the proof.
+      const kept = readdirSync(path.join(runtimeRoot, "sessions"), { recursive: true, encoding: "utf8" })
+        .filter(entry => /process-lineage-reaped\/[0-9a-f]{32}\/process-lineage\/writer-[0-9]+\.json$/.test(entry));
+      expect(kept).toEqual([expect.stringMatching(new RegExp(`/writer-${box.runner.pid}\\.json$`))]);
+    });
+
     it("keeps the hold when the receipt names another Runner identity", async () => {
       const box = await sandbox("idle");
       const { companyId, runId } = await run("succeeded");
