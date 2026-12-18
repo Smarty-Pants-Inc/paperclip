@@ -27,7 +27,7 @@ import { abandonUnverifiedRemoteWorkspaceEpoch } from "./remote-workspace-epoch-
 import { initialSaveDispatch, joinInitialSave } from "./remote-workspace-initial-save.js";
 import { initialRecipe, newInitialRecipe, pinnedInitialSource } from "./remote-workspace-initial-recipe.js";
 import { reusableSandboxReplacementPlan } from "./reusable-sandbox-resume-replacement.js";
-import { prepareRemoteWorkspace, readRemoteWorkspaceAuthority, reserveRemoteWorkspace, saveRemoteWorkspace } from "./remote-workspaces.js";
+import { createSavedWorkspaceLoader, prepareRemoteWorkspace, readRemoteWorkspaceAuthority, reserveRemoteWorkspace, saveRemoteWorkspace } from "./remote-workspaces.js";
 
 const exec = promisify(execFile);
 function gate() {
@@ -239,6 +239,59 @@ describe("first save of a new repository workspace", () => {
     expect(workspace.metadata?.remoteWorkspaceInitialRecipe).toMatchObject({ runId: input.runId, clearedAt: expect.any(String),
       publication: { state: mode === "native" ? "first_boundary" : "pre_turn" } });
     expect(readRemoteWorkspaceAuthority(workspace.metadata)).toMatchObject({ snapshotId: final.snapshotId, dirty: false });
+  }, 120_000);
+
+  it.each(["warm", "replacement"] as const)("keeps the first edit offline and out of the session directory: %s", async mode => {
+    const { input, companyId, agentId, issueId, environmentId, repositories, read, release } = await fresh(true);
+    const ready = await prepareRemoteWorkspace(input);
+    const receipt = initialRecipe(ready.workspace)!;
+    expect(await initialSaveDispatch(db, ready.workspace, input.runId, "native", async () => {
+      throw new Error("unexpected pre-turn save");
+    })).toBe("overlap");
+    const nested = repositories[0]!.relativePath;
+    // The external spool is outside the task root. Only the root runtime path is reserved;
+    // a user's directory with the same basename lower in the tree must survive.
+    const session = "a".repeat(64);
+    const spool = path.join(directory, ".paperclip-pi-spool", session);
+    const runtime = path.join(ready.remoteRoot, ".paperclip-runtime", "paperclip-runner", "sessions", session,
+      "runner", "pi-sessions", session);
+    for (const folder of [spool, runtime]) {
+      await fs.mkdir(folder, { recursive: true });
+      await fs.writeFile(path.join(folder, "not-a-session.txt"), "runtime fixture");
+    }
+    await fs.mkdir(path.join(ready.remoteRoot, "notes", ".paperclip-pi-spool"), { recursive: true });
+    for (const file of ["notes/.paperclip-pi-spool/ready", `${nested}/first-edit`]) {
+      await fs.writeFile(path.join(ready.remoteRoot, file), "first turn");
+    }
+    release.resolve();
+    const final = await saveRemoteWorkspace({ ...input, workspace: await read(), assertOwned: async () => {} });
+    const snapshot = await createSavedWorkspaceLoader(db, input.storage)({ companyId, workspaceId: input.workspace.id, snapshotId: final.snapshotId });
+    try {
+      const top = await fs.readdir(snapshot.root);
+      expect(top).not.toContain(".paperclip-runtime");
+      expect(top).not.toContain(".paperclip-pi-spool");
+      expect(await fs.readFile(path.join(snapshot.root, "notes/.paperclip-pi-spool/ready"), "utf8")).toBe("first turn");
+      expect(await fs.readFile(path.join(snapshot.root, nested, "first-edit"), "utf8")).toBe("first turn");
+    } finally { await snapshot.cleanup(); }
+    const stopped = once(source.daemon, "exit");
+    source.daemon.kill();
+    await stopped;
+    await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, input.runId));
+    const runId = randomUUID();
+    await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, nativeIssueId: issueId, runtimeMode: "native", status: "running" });
+    const [row] = await db.insert(environmentLeases).values({ companyId, environmentId, heartbeatRunId: runId, issueId,
+      provider: "boat", providerLeaseId: mode === "warm" ? input.lease.providerLeaseId : `test-${runId}`, status: "active" }).returning();
+    const lease = row! as EnvironmentLease;
+    const target = sandbox(mode === "warm" ? ready.remoteRoot : await fs.mkdtemp(path.join(directory, "replacement-")), lease);
+    const workspace = await reserveRemoteWorkspace({ db, storage: input.storage, companyId, issueId, agentId, environmentId, runId,
+      projectId: null, projectWorkspaceId: null, existingWorkspaceId: input.workspace.id,
+      source: readRemoteWorkspaceAuthority(input.workspace.metadata)!.source });
+    const second = await prepareRemoteWorkspace({ db, storage: input.storage, runId, workspace, target, lease, deferInitialSave: true });
+    expect(second.remoteRoot === ready.remoteRoot).toBe(mode === "warm");
+    expect(await fs.readFile(path.join(second.remoteRoot, nested, "first-edit"), "utf8")).toBe("first turn");
+    expect(initialRecipe(second.workspace)).toMatchObject({ operationId: receipt.operationId,
+      publication: { state: "first_boundary", snapshotId: final.snapshotId } });
+    expect(await db.select().from(executionWorkspaceSnapshots).where(eq(executionWorkspaceSnapshots.executionWorkspaceId, workspace.id))).toHaveLength(1);
   }, 120_000);
 
   it("writes and reads the native control checkpoint while the workspace's first put is outstanding", async () => {
