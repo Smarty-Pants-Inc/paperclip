@@ -1,6 +1,6 @@
 import { isDeepStrictEqual } from "node:util";
 import { and, desc, eq, inArray, isNull, sql } from "drizzle-orm";
-import { activityLog, agentWakeupRequests, heartbeatRuns, issueRelations, issues, statusDecisions, type Db } from "@paperclipai/db";
+import { activityLog, agentWakeupRequests, approvals, heartbeatRuns, issueApprovals, issueRelations, issues, statusDecisions, type Db } from "@paperclipai/db";
 import { redactNativeResultText } from "../redaction.js";
 import {
   buildIssueBlockersResolvedWakeStateKey,
@@ -26,13 +26,39 @@ async function latestBlock(tx: Db, companyId: string, issueId: string) {
   return block;
 }
 
+async function hasIndependentWait(db: Db, companyId: string, issueId: string) {
+  const { hasPendingWakeInteraction } = await import("./recovery/service.js");
+  if (await hasPendingWakeInteraction(db, companyId, issueId)) return true;
+  const [approval] = await db.select({ id: approvals.id }).from(issueApprovals)
+    .innerJoin(approvals, eq(approvals.id, issueApprovals.approvalId)).where(and(
+      eq(issueApprovals.companyId, companyId), eq(issueApprovals.issueId, issueId),
+      eq(approvals.companyId, companyId), inArray(approvals.status, ["pending", "revision_requested"]),
+    )).limit(1);
+  return Boolean(approval);
+}
+
 async function dependencyBlockActivity(tx: Db, issue: BlockedTask) {
   const [remaining] = await tx.select({ id: issueRelations.issueId }).from(issueRelations).where(and(
     eq(issueRelations.companyId, issue.companyId), eq(issueRelations.relatedIssueId, issue.id), eq(issueRelations.type, "blocks"),
   )).limit(1);
-  if (remaining) return null;
-  const { hasPendingWakeInteraction } = await import("./recovery/service.js");
-  if (await hasPendingWakeInteraction(tx, issue.companyId, issue.id)) return null;
+  if (remaining || await hasIndependentWait(tx, issue.companyId, issue.id)) return null;
+  // A saved answer owns the next turn. Moving a started task to todo would
+  // invalidate its typed continuation before the assignee can read it.
+  const { hasQueuedInteractionResponse, isVerifiedDependencyInteractionResponse } = await import("./queued-interaction-response.js");
+  if (await hasQueuedInteractionResponse(tx, issue.companyId, issue.id, issue.assigneeAgentId)) return null;
+  // A claimed receipt can still be waiting for the agent's dispatch slot.
+  if (issue.assigneeAgentId) {
+    const responses = await tx.select({ context: heartbeatRuns.contextSnapshot }).from(heartbeatRuns).where(and(
+      eq(heartbeatRuns.companyId, issue.companyId), eq(heartbeatRuns.issueId, issue.id),
+      eq(heartbeatRuns.agentId, issue.assigneeAgentId), inArray(heartbeatRuns.status, ["queued", "running", "scheduled_retry"]),
+      sql`${heartbeatRuns.contextSnapshot}->>'dependencyBlockedInteraction' = 'true'`,
+    ));
+    for (const { context } of responses) {
+      if (await isVerifiedDependencyInteractionResponse(tx, {
+        companyId: issue.companyId, issueId: issue.id, agentId: issue.assigneeAgentId, context,
+      })) return null;
+    }
+  }
   const block = await latestBlock(tx, issue.companyId, issue.id);
   const decision = block?.details;
   if (!decision) return null;
@@ -129,10 +155,9 @@ export async function removalStillCurrent(db: Db, intent: Intent, issueId: strin
   ));
   // The scheduler dispatches one request ID at a time. Leave a pending
   // child report its own turn with its authorized summary, not a bare wake.
-  const { hasPendingWakeInteraction } = await import("./recovery/service.js");
   const { hasUnstartedChildReport } = await import("./native-runtime/native-child-completion-delivery.js");
   return Boolean(task) && (await latestBlock(db, intent.companyId, issueId))?.id === blockActivityId &&
-    !await hasPendingWakeInteraction(db, intent.companyId, issueId) &&
+    !await hasIndependentWait(db, intent.companyId, issueId) &&
     !await hasUnstartedChildReport(db, { companyId: intent.companyId, issueId, agentId: intent.agentId });
 }
 

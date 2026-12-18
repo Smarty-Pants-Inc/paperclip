@@ -455,7 +455,8 @@ describeAttentionEmbeddedPostgres("removing the last dependency of a blocked tas
     const answer = await heartbeat.wakeup(agentId, { source: "automation", triggerDetail: "system", reason: "issue_commented",
       requestedByActorType: "user", requestedByActorId: userId, payload: context, contextSnapshot: context });
     expect(answer).toMatchObject({ status: "queued", contextSnapshot: { ...context, dependencyBlockedInteraction: true } });
-    await patch({ blockedByIssueIds: [] });
+    const edited = await patch({ blockedByIssueIds: [] });
+    expect.soft(edited.status).toBe("blocked");
     await heartbeat.dispatchPendingNativeStatusWakeups({ companyId });
     await h.db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, busy!.id));
     await heartbeat.resumeQueuedRunsForAgent(companyId, agentId);
