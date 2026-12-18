@@ -59,7 +59,7 @@ import { parseObject } from "../adapters/utils.js";
 import { queuedCommentIdsFromRunContext, withQueuedCommentIdsInRunContext, withQueuedCommentIdsInWakePayload } from "../lib/queued-comment-context.js";
 import { readFirstTurnQueuedInputReceipt } from "./native-runtime/first-turn-queued-input.js";
 import { notifyIssueGraphRecovery } from "./issue-recovery-notifications.js";
-import { NATIVE_TERMINAL_HOLD_CAUSE, NATIVE_TERMINAL_HOLD_HANDOFF_MS, systemHeldNativeTerminalHoldCondition }
+import { NATIVE_TERMINAL_HOLD_CAUSE, NATIVE_TERMINAL_HOLD_HANDOFF_MS, runOnlyCancellationCondition, systemHeldNativeTerminalHoldCondition }
   from "./native-runtime/native-terminal-hold.js";
 import { holdOwnsBlockedStatus } from "./recovery-hold-blocked-status.js";
 
@@ -860,9 +860,10 @@ export function committedResultNativeTerminalHolds(db: Db, limit: number) {
       inArray(issueRecoveryActions.status, ["active", "escalated"]),
       eq(issueRecoveryActions.kind, "active_run_watchdog"),
       eq(issueRecoveryActions.cause, NATIVE_TERMINAL_HOLD_CAUSE),
-      // A settled finalization, as workspace expiry reads it.
+      // A settled task decision, not just a committed record of the cancellation.
       eq(nativeRunFinalizations.phase, "committed"),
       isNull(nativeRunFinalizations.leaseOwner),
+      not(runOnlyCancellationCondition(db)),
     ))
     .limit(limit);
 }
@@ -881,7 +882,8 @@ export async function settleCommittedResultNativeTerminalHolds(db: Db, now: Date
       const [task] = await tx.select().from(issues).where(and(eq(issues.companyId, action.companyId),
         eq(issues.id, action.sourceIssueId))).for("update");
       const [coordinator] = await tx.select().from(nativeRunFinalizations).where(and(
-        eq(nativeRunFinalizations.companyId, action.companyId), eq(nativeRunFinalizations.runId, action.evidence.runId)))
+        eq(nativeRunFinalizations.companyId, action.companyId), eq(nativeRunFinalizations.runId, action.evidence.runId),
+        not(runOnlyCancellationCondition(tx as unknown as Db))))
         .for("update");
       const [run] = await tx.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, action.companyId),
         eq(heartbeatRuns.id, action.evidence.runId))).for("update");

@@ -1,5 +1,6 @@
-import { and, eq, sql } from "drizzle-orm";
-import { issueRecoveryActions, type Db } from "@paperclipai/db";
+import { and, eq, exists, ne, notExists, sql } from "drizzle-orm";
+import { issueRecoveryActions, nativeRunFinalizations, nativeRunResults, statusDecisions, type Db } from "@paperclipai/db";
+import { nativeEffectiveRunTerminalStateSql } from "./native-accepted-outcome.js";
 import { HELD_RECOVERY_BOUND_MS } from "../held-recovery-stop-at.js";
 
 /**
@@ -28,6 +29,23 @@ export function systemHeldNativeTerminalHoldCondition() {
     eq(issueRecoveryActions.cause, NATIVE_TERMINAL_HOLD_CAUSE),
     sql`not (${issueRecoveryActions.evidence} ? 'systemRecovery')`,
   )!;
+}
+
+/** A committed cancellation can just release run resources. It gives the task no new direction. */
+export function runOnlyCancellationCondition(db: Db) {
+  return exists(db.select({ id: nativeRunResults.id }).from(nativeRunResults).where(and(
+    eq(nativeRunResults.companyId, nativeRunFinalizations.companyId),
+    eq(nativeRunResults.runId, nativeRunFinalizations.runId),
+    eq(nativeRunResults.issueId, nativeRunFinalizations.issueId),
+    eq(nativeRunResults.id, nativeRunFinalizations.resultId),
+    eq(nativeRunResults.schemaStatus, "accepted"),
+    eq(nativeEffectiveRunTerminalStateSql(nativeRunResults.resultJson), "cancelled"),
+    notExists(db.select({ id: statusDecisions.id }).from(statusDecisions).where(and(
+      eq(statusDecisions.id, nativeRunFinalizations.decisionId),
+      eq(statusDecisions.applicationState, "applied"),
+      ne(statusDecisions.reasonCode, "cancellation_run_only"),
+    ))),
+  )));
 }
 
 /** When the oldest system-held native terminal hold is due for its board handoff (epoch ms), if any. */

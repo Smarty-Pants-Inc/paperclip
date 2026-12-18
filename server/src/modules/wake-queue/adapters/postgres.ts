@@ -28,6 +28,7 @@ import type { WakeRecoveryAdmissionStore } from "../application/recovery-admissi
 import { createWakeRecoveryDeferral } from "../application/recovery-deferral.js";
 import { nativeManualAdmissionHoldsExecution } from "../../../services/native-runtime/native-runner-ownership.js";
 import { hasActiveAcceptedNativeSuccessResult } from "../../../services/native-runtime/native-workspace-finalization-state.js";
+import { runOnlyCancellationCondition } from "../../../services/native-runtime/native-terminal-hold.js";
 import { and, asc, eq, inArray, isNotNull, isNull, ne, notInArray, or, sql, type SQL } from "drizzle-orm";
 import { readReleaseRun, type ReleaseRun } from "./release-run-read.js";
 import { isGovernancePauseStop } from "../../../services/governance-pause-stop.js";
@@ -1025,10 +1026,11 @@ async function recordNativeTerminalRecoveryIfNeeded(tx: Db, run: ReleaseRun, iss
     issue.assigneeAgentId === run.agentId &&
     !["done", "cancelled"].includes(issue.status);
   if (!applies || isAcknowledgedNativeStop(run) || isAcknowledgedNativeReassignmentStop(run)) return false;
-  // The finalizer already committed this run's status decision: that decision owns the task.
-  const [finalization] = await tx.select({ phase: nativeRunFinalizations.phase }).from(nativeRunFinalizations)
-    .where(and(eq(nativeRunFinalizations.companyId, issue.companyId), eq(nativeRunFinalizations.runId, run.id)));
-  if (finalization?.phase === "committed") return false;
+  // A committed task decision stands. A cancellation receipt alone still needs explicit new input.
+  const [committed] = await tx.select({ runOnly: runOnlyCancellationCondition(tx) }).from(nativeRunFinalizations)
+    .where(and(eq(nativeRunFinalizations.companyId, issue.companyId), eq(nativeRunFinalizations.runId, run.id),
+      eq(nativeRunFinalizations.phase, "committed")));
+  if (committed && !committed.runOnly) return false;
   // A pause's stop is intentional: the task keeps its status and resuming
   // continues it. It is never a reconciliation incident with no control. A
   // termination that replaced the pause shares its stop reason, so the agent
@@ -1102,8 +1104,8 @@ async function recordNativeTerminalRecoveryIfNeeded(tx: Db, run: ReleaseRun, iss
       companyId: issue.companyId,
       sourceIssueId: issue.id,
       kind: "active_run_watchdog",
-      // The system continues the task in a fresh run; it hands the hold to the board when it cannot.
-      ownerType: "system",
+      // Only the uncommitted turn is still eligible for the system's fresh continuation.
+      ownerType: committed ? "board" : "system",
       returnOwnerAgentId: run.agentId,
       cause: "native_continuation_requires_reconciliation",
       fingerprint: `native-continuation:${run.id}`,
