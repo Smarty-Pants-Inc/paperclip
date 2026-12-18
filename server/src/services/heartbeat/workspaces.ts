@@ -2179,6 +2179,11 @@ export type EffectiveRunSessionConfigMetadata = {
    * and read back by the next run, which then tells the conversation (see attachPaperclipSessionMetadataToSessionParams).
    */
   noticeOwed?: ReadonlyArray<SessionNoticeOwedCategory>;
+  /**
+   * The carried categories this run's turn is to tell the conversation about (a kept instructions edit, owed ones included). Never saved
+   * by a run that delivers them; a Compact now run saves them as owed, and so does a run that fails (see sessionConfigMetadataOwingNotice).
+   */
+  noticeCarried?: ReadonlyArray<SessionNoticeOwedCategory>;
 };
 export type SessionNoticeOwedCategory = "instructions" | "connectionInstructions";
 
@@ -2516,6 +2521,10 @@ export function readConfigFingerprintFromSessionParams(
  * could not tell the conversation what changed, yet it saved the row (and its native checkpoint) under the current configuration. The row
  * therefore says so explicitly, and the next task turn tells the conversation, whichever way the configuration has moved since.
  */
+export function sessionConfigMetadataOwingNotice(metadata: EffectiveRunSessionConfigMetadata): EffectiveRunSessionConfigMetadata {
+  return { ...metadata, noticeOwed: metadata.noticeCarried };
+}
+
 export function readSessionNoticeOwed(
   sessionParams: Record<string, unknown> | null | undefined,
 ): SessionNoticeOwedCategory[] {
