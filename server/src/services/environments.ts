@@ -1580,7 +1580,7 @@ export function environmentService(db: Db) {
        * bound to a company other than `companyId`, the insert throws the 403
        * `environment_company_mismatch` and no lease row is created (fail
        * closed). An unbound (instance-global) environment stays open to every
-       * member. All other callers keep the plain, non-transactional insert.
+       * member. Other callers skip the binding check, not the lock order.
        */
       assertCompanyBinding?: boolean;
     }): Promise<EnvironmentLease> => {
@@ -1631,18 +1631,24 @@ export function environmentService(db: Db) {
           "A reusable lease cannot be replaced and reacquired in the same operation.",
         );
       }
+      const prepareLeaseWrite = async (tx: DbTransaction) => {
+        if (input.heartbeatRunId) await notifyNativeEnvironmentSettlement(tx, {
+          companyId: input.companyId, runId: input.heartbeatRunId,
+        });
+        if (input.assertCompanyBinding) {
+          await assertEnvironmentCompanyBinding(tx as unknown as Db, input.environmentId, input.companyId);
+        } else if (values.provider && values.providerLeaseId) {
+          // Take the FK's key share before the allocation. Cleanup and bound attachment already hold
+          // the environment FOR UPDATE; taking these in reverse deadlocks at the insert.
+          await tx.select({ id: environments.id }).from(environments)
+            .where(eq(environments.id, input.environmentId)).for("key share");
+        }
+        await lockLeaseAllocation(tx, values);
+      };
       const row =
-        input.assertCompanyBinding ||
-        input.replacesReusableLeaseId ||
-        input.reusesReusableLeaseId
+        input.replacesReusableLeaseId || input.reusesReusableLeaseId
           ? await db.transaction(async (tx) => {
-              if (input.heartbeatRunId) await notifyNativeEnvironmentSettlement(tx, {
-                companyId: input.companyId, runId: input.heartbeatRunId,
-              });
-              if (input.assertCompanyBinding) {
-                await assertEnvironmentCompanyBinding(tx as unknown as Db, input.environmentId, input.companyId);
-              }
-              await lockLeaseAllocation(tx, values);
+              await prepareLeaseWrite(tx);
               if (input.replacesReusableLeaseId) {
                 await notifyChatInboundWakeNotices(tx, { companyId: input.companyId });
                 const retired = await tx
@@ -1755,10 +1761,7 @@ export function environmentService(db: Db) {
                 .then((rows) => rows[0] ?? null);
             })
           : await db.transaction(async tx => {
-              if (input.heartbeatRunId) await notifyNativeEnvironmentSettlement(tx, {
-                companyId: input.companyId, runId: input.heartbeatRunId,
-              });
-              await lockLeaseAllocation(tx, values);
+              await prepareLeaseWrite(tx);
               return tx.insert(environmentLeases).values(values).returning().then(rows => rows[0] ?? null);
             });
       if (!row) {
