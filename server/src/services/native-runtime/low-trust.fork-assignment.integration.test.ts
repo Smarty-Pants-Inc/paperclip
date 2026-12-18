@@ -16,6 +16,7 @@ import { headlessQueuesEventsRoutes } from "../../routes/headless-queues-events.
 import { createStorageService } from "../../storage/service.js";
 import { createLocalDiskStorageProvider } from "../../storage/local-disk-provider.js";
 import { heartbeatService } from "../heartbeat.js";
+import { createReassignmentStop } from "../heartbeat/runtime-execution.js";
 import { instanceSettingsService } from "../instance-settings.js";
 import { authorizationService } from "../authorization.js";
 import { canActorReadCase } from "../case-access.js";
@@ -65,11 +66,7 @@ describe("the assignee's low-trust boundary at assignment", () => {
     await db.update(issues).set({ executionRunId: runId }).where(eq(issues.id, issueId));
     const heartbeat = heartbeatService(db);
     const authority = new PaperclipRunnerToolAuthority(db, { companyId, agentId, issueId, runId, casesEnabled: true, enqueueWakeup: heartbeat.wakeup,
-      stopTaskForReassignment: async target => {
-        if (target.runId) await heartbeat.cancelRun(target.runId, "Cancelled for task reassignment", {
-          errorCode: "issue_reassigned", suppressImmediateRecovery: true, resultJson: { reassignmentStopConfirmed: true },
-        });
-      } });
+      stopTaskForReassignment: createReassignmentStop(db, { getRun: heartbeat.getRun, cancelRunInternal: heartbeat.cancelRun }) });
     const create = (projectId?: string) => authority.execute({ tool: "create_task", callId: randomUUID(),
       arguments: { title: "Review this", assigneeActorId: reviewer, ...(projectId ? { projectId } : {}), idempotencyKey: "create" } });
     const reassign = (expectedStatusVersion = 0) => authority.execute({ tool: "reassign_task", callId: randomUUID(), arguments: { taskId: targetId,
@@ -111,6 +108,16 @@ describe("the assignee's low-trust boundary at assignment", () => {
     expect.soft(await db.select().from(issueComments).where(eq(issueComments.issueId, f.targetId))).toHaveLength(0);
     expect.soft(await f.wakes()).toHaveLength(0);
     expect(await db.select().from(activityLog).where(and(eq(activityLog.entityId, f.targetId), eq(activityLog.action, "issue.reassigned")))).toHaveLength(0);
+  });
+
+  it("reassigns an allowed task with no active target run", async () => {
+    const f = await fixture();
+    await db.update(agents).set({ permissions: f.permissions(f.outside) }).where(eq(agents.id, f.reviewer));
+    await expect(f.reassign()).resolves.toMatchObject({ disposition: "applied" });
+    const [target] = await db.select().from(issues).where(eq(issues.id, f.targetId));
+    expect(target?.assigneeAgentId).toBe(f.reviewer);
+    expect(await f.wakes()).toMatchObject([{ status: "queued", payload: { issueId: f.targetId } }]);
+    expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId)))[0]?.status).toBe("running");
   });
 
   it("leaves the old run alone on refusal, then stops it for an allowed reassignment", async () => {
