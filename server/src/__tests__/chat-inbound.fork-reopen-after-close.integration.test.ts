@@ -35,11 +35,11 @@ describeEmbeddedPostgres("a saved chat message on a task the person then closed"
   /** A GitHub chat task whose last run failed and whose recovery action holds it. The person's next chat message is
    * saved behind that hold; then the person closes the task on the board (the issues route). */
   async function savedThenClosed(closeAs: "cancelled",
-    providerCase?: "review" | "same-head" | "paused" | "late-version" | "posting" | "busy" | "lost-receipt" | "shared-busy") {
+    providerCase?: "review" | "same-head" | "paused" | "late-version" | "posting" | "busy" | "lost-receipt" | "shared-busy" | "shared-lost") {
     const f = await rev.reviewBotFixture();
     const heartbeat = heartbeatService(db);
     const automatic = providerCase === "review" || providerCase === "same-head";
-    const shared = providerCase === "shared-busy";
+    const shared = providerCase === "shared-busy" || providerCase === "shared-lost";
     const thread = makeThread({ channelId: "paperclipai/paperclip", id: automatic || shared
       ? "github:paperclipai/paperclip:427" : "github:paperclipai/paperclip:issue:427" }).thread;
     const say = (id: string, text: string) => h.deliverMessage({ callbacks: f.callbacks, endpointId: f.endpoint.id,
@@ -112,7 +112,7 @@ describeEmbeddedPostgres("a saved chat message on a task the person then closed"
         expect(await reopen()).toBe(202);
         await waitForReview(2);
       }
-    } else if (providerCase === "lost-receipt") {
+    } else if (providerCase === "lost-receipt" || providerCase === "shared-lost") {
       f.setSupplementalProviderFetch(async (input, init) => {
         if (init?.method !== "POST" || !String(init.body).includes("Work is paused")) return undefined;
         f.setSupplementalProviderFetch(null);
@@ -156,7 +156,7 @@ describeEmbeddedPostgres("a saved chat message on a task the person then closed"
     const responses = githubResponseCommentService(db, f.providerFetch);
     const response = async () => (await db.select().from(chatActions).where(and(eq(chatActions.companyId, f.companyId),
       eq(chatActions.deliveryId, source!.deliveryId!), eq(chatActions.kind, "github_response_comment"))))[0];
-    if (shared || providerCase === "paused" || providerCase === "late-version") {
+    if (providerCase === "shared-busy" || providerCase === "paused" || providerCase === "late-version") {
       await responses.tryAcknowledge(source!.deliveryId!);
       const ack = await response();
       expect(ack?.result?.final).toBe(false);
@@ -167,6 +167,12 @@ describeEmbeddedPostgres("a saved chat message on a task the person then closed"
       await withGitHubPublicationLease(db, { companyId: f.companyId, endpointId: f.endpoint.id,
         repositoryId: "97531", number: 427 }, f.providerFetch, newer);
       await expect.poll(deferred, { timeout: 10_000 }).toHaveLength(2);
+      if (providerCase === "shared-lost") {
+        // Retry A while still blocked. B has staged an acknowledgement but never acquired the lease.
+        expect(await response()).toMatchObject({ status: "failed", result: { code: "acknowledgement_unconfirmed" } });
+        expect((await response())?.result?.id).toBeUndefined();
+        await responses.tryAcknowledge(source!.deliveryId!);
+      }
     }
     // The same person closes the task on the board.
     const board = express(); board.use(express.json());
@@ -359,8 +365,8 @@ describeEmbeddedPostgres("a saved chat message on a task the person then closed"
     } finally { resetProcessRunAdmissionForTests(); }
   }, 120_000);
 
-  it("closes the visible PR pause when a newer request could not acquire the lease", async () => {
-    const s = await savedThenClosed("cancelled", "shared-busy");
+  it.each(["shared-busy", "shared-lost"] as const)("closes the visible PR pause when a newer request could not acquire the lease: %s", async order => {
+    const s = await savedThenClosed("cancelled", order);
     try {
       const before = s.f.responseWrites.slice();
       expect(before.map(write => write.method)).toEqual(["POST"]);
@@ -371,7 +377,8 @@ describeEmbeddedPostgres("a saved chat message on a task the person then closed"
       await s.responses.processPending();
       expect(s.f.responseComments.get(id)?.body).toContain("stopped before completing");
       expect(s.f.responseWrites.slice(before.length)).toMatchObject([{ method: "PATCH", id }]);
-      expect(await s.response()).toMatchObject({ status: "processed", result: { final: true } });
+      expect(await s.response()).toMatchObject({ status: "processed", result: { id: String(id), final: true } });
+      expect(await s.state()).toMatchObject({ status: "cancelled", runs: [] });
     } finally { resetProcessRunAdmissionForTests(); }
   }, 120_000);
 
