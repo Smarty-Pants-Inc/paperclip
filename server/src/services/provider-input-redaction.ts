@@ -62,13 +62,14 @@ async function readProviderInputRedactor(db: Db, input: ProviderInputScope, hist
   const fresh = await registeredSecretValuesForRuns(db, input.companyId,
     [...(input.runId ? [input.runId] : []), ...changed.map(row => row.id)]);
   // A prior run can register another value between discovery and the registry SELECT.
-  // Reuse only rows unchanged across that statement's snapshot. If one moved or
-  // disappeared, take the ordinary uncached path once, with its strict registry read.
+  // Reuse only rows unchanged across that statement's snapshot. A changed row can
+  // be read afresh, but rediscovery after removal would silently drop its protection.
   if (history && changed.length < prior.length) {
     const reusedIds = prior.filter(row => !fresh.has(row.id)).map(row => row.id);
     const checked = await executor.select({ id: heartbeatRuns.id, version }).from(heartbeatRuns)
       .where(and(eq(heartbeatRuns.companyId, input.companyId), inArray(heartbeatRuns.id, reusedIds)));
-    if (checked.length !== reusedIds.length || checked.some(row => row.version !== history.get(row.id)?.version)) {
+    if (checked.length !== reusedIds.length) throw new Error("run_secret_registry_unreadable");
+    if (checked.some(row => row.version !== history.get(row.id)?.version)) {
       return providerInputRedactor(db, input);
     }
   }
