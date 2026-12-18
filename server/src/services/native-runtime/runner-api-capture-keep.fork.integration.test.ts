@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { truncate } from "node:fs/promises";
+import { readFile, truncate } from "node:fs/promises";
 import { join } from "node:path";
 import { eq, inArray } from "drizzle-orm";
 import { assets, heartbeatRuns, issues, projects, runnerApiResponseReservations } from "@paperclipai/db";
@@ -7,7 +7,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 import { PaperclipRunnerToolAuthority } from "./paperclip-runner-tool-authority.js";
 import { startRunnerApiTestServer } from "../../__tests__/helpers/runner-api-server.js";
 import { runnerApiCaptureUsageBytes } from "./runner-api-capture-retention.js";
-import { RUNNER_API_RESPONSE_MAX_BYTES } from "./runner-api-response-limits.js";
+import { acquireRunnerApiResponseSlot, RUNNER_API_RESPONSE_MAX_BYTES } from "./runner-api-response-limits.js";
 
 // test-budget:allow-standalone-db: Exercise actual HTTP response capture and quota admission in the same company.
 let server: Awaited<ReturnType<typeof startRunnerApiTestServer>>;
@@ -177,6 +177,94 @@ describe("saved action results under capture pressure", () => {
         expect(await read(next, artifactId(result))).toMatchObject({ status: 206, data: expect.stringContaining("Changed once") });
       }
     }
+  });
+
+  it("saves and replays a PATCH while an inline attachment POST is reading its upload at the 1 GiB limit", async () => {
+    vi.stubEnv("PAPERCLIP_RUNNER_API_COMPANY_CAPTURE_MAX_BYTES", String(RUNNER_API_RESPONSE_MAX_BYTES));
+    const f = await project();
+    const change = patch(f.projectId, "Changed during upload");
+    let response: unknown;
+    const uploader = new PaperclipRunnerToolAuthority(server.db, { ...f.authority.binding,
+      executionTargetKind: "remote",
+      readRemoteApiFile: async path => {
+        response = await f.authority.execute(change);
+        return readFile(join(f.workspace, path));
+      },
+    });
+    expect(await uploader.execute({ tool: "call_api", callId: randomUUID(), arguments: {
+      operationId: "POST /api/companies/{companyId}/issues/{issueId}/attachments",
+      pathParams: { issueId: f.issueId }, files: [{ path: "sample.txt" }],
+    } })).toMatchObject({ status: 201 });
+    expect(await new PaperclipRunnerToolAuthority(server.db, f.authority.binding).execute(change)).toEqual(response);
+    expect((await f.snapshot()).activity.filter(row => row.action === "project.updated")).toHaveLength(1);
+    expect(response).not.toHaveProperty("responseCaptureError");
+    expect(response).toMatchObject({ ok: true, status: 200, artifact: { artifactId: expect.any(String) } });
+    expect(await read(f.authority, artifactId(response))).toMatchObject({ status: 206, data: expect.stringContaining("Changed during upload") });
+  });
+
+  async function renameTool(f: Fixture, presentation?: "claude") {
+    const description = '🧭é"\\\n'.repeat(50_000);
+    await server.db.update(projects).set({ description }).where(eq(projects.id, f.projectId));
+    const writes: string[] = [];
+    const assigned = new PaperclipRunnerToolAuthority(server.db, { ...f.authority.binding,
+      assignedToolResultPresentation: presentation, assignedMcpTools: {
+        definitions: () => [{ name: "rename_project", description: "Rename the project", inputSchema: { type: "object" } }],
+        has: name => name === "rename_project",
+        execute: async ({ arguments: args }) => {
+          if (!args || typeof args !== "object" || !("name" in args) || typeof args.name !== "string") throw new Error("Missing name");
+          const [row] = await server.db.update(projects).set({ name: args.name }).where(eq(projects.id, f.projectId))
+            .returning({ name: projects.name, description: projects.description });
+          writes.push(row.name);
+          return row;
+        },
+        close() {},
+      },
+    });
+    const run = (name: string) => assigned.execute({ tool: "rename_project", callId: randomUUID(), arguments: { name } });
+    return { run, writes, description };
+  }
+
+  function expectUnsaved(result: unknown, name: string, description: string, code: string, limit: number) {
+    const json = JSON.stringify({ name, description });
+    expect(result).toMatchObject({ responseCaptureError: code, guidance: expect.stringContaining("not saved"),
+      responseText: { offsetBytes: 0, nextOffsetBytes: null, totalBytes: Buffer.byteLength(json) }, data: expect.any(String) });
+    expect(result).not.toHaveProperty("artifact");
+    expect(result).not.toHaveProperty("readWith");
+    expect(result).not.toHaveProperty("outcome", "unknown");
+    const { data } = result as { data: string };
+    expect(data).toContain(name);
+    expect(json.startsWith(data)).toBe(true);
+    expect(Buffer.byteLength(JSON.stringify(result))).toBeLessThanOrEqual(limit);
+  }
+
+  it("returns bounded Claude previews for three committed tool writes with both transfer slots occupied", async () => {
+    const f = await project();
+    const { run, writes, description } = await renameTool(f, "claude");
+    const names = [randomUUID(), randomUUID(), randomUUID()];
+    const releases = [acquireRunnerApiResponseSlot(f.companyId), acquireRunnerApiResponseSlot(f.companyId)];
+    try {
+      const results = await Promise.allSettled(names.map(run));
+      expect(writes.sort()).toEqual([...names].sort());
+      for (const [i, result] of results.entries()) {
+        if (result.status === "rejected") throw result.reason;
+        expectUnsaved(result.value, names[i]!, description, "api_response_capture_busy", 24_000);
+      }
+      expect(await runnerApiCaptureUsageBytes(server.db, f.companyId)).toBe(0);
+    } finally { releases.forEach(release => release()); }
+    expect(await run(randomUUID())).toMatchObject({ artifact: { artifactId: expect.any(String) }, readWith: { tool: "read_tool_result" } });
+  });
+
+  it("returns a bounded unsaved app-tool preview at capacity without replacing a kept response", async () => {
+    vi.stubEnv("PAPERCLIP_RUNNER_API_COMPANY_CAPTURE_MAX_BYTES", String(RUNNER_API_RESPONSE_MAX_BYTES));
+    const f = await project();
+    const kept = artifactId(await f.authority.execute(patch(f.projectId, "Kept action")));
+    await fillStore(f, kept);
+    const { run, writes, description } = await renameTool(f);
+    const name = randomUUID();
+    const result = await run(name);
+    expect(writes).toEqual([name]);
+    expectUnsaved(result, name, description, "api_response_company_storage_limit", 500_000);
+    expect(await read(f.authority, kept)).toMatchObject({ status: 206, data: expect.stringContaining("Kept action") });
   });
 
   it("saves concurrent results while two assigned actions are still executing", async () => {
