@@ -37,11 +37,17 @@ fn qualified_artifact(path: &std::path::Path) -> QualifiedLaunchArtifact {
 fn opencode_test_profile(directory: &std::path::Path, proxy_source: &str) -> OpenCodeLaunchProfile {
     let proxy = directory.join("opencode-proxy.cjs");
     let executable = directory.join("opencode-bin");
+    // The launch guard refuses a group- or world-writable command, and a host's own node binary can be
+    // either (some CI runner images install it group-writable). Launch a private copy with a fixed mode.
+    let command = directory.join("node");
+    fs::copy(node_binary(), &command).unwrap();
+    fs::set_permissions(&command, fs::Permissions::from_mode(0o755)).unwrap();
     fs::write(&proxy, proxy_source).unwrap();
+    fs::set_permissions(&proxy, fs::Permissions::from_mode(0o644)).unwrap();
     fs::write(&executable, b"#!/bin/sh\nexit 0\n").unwrap();
     fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
     OpenCodeLaunchProfile {
-        command: qualified_artifact(&node_binary()),
+        command: qualified_artifact(&command),
         proxy_script: qualified_artifact(&proxy),
         executable: qualified_artifact(&executable),
     }
