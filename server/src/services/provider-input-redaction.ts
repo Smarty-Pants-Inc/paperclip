@@ -34,12 +34,15 @@ async function readProviderInputRedactor(db: Db, input: ProviderInputScope, hist
   // on the locks it holds.
   const executor = db;
   let issueId = input.issueId ?? null;
+  let liveId = input.runId;
   if (input.runId) {
-    const [run] = await executor.select({ contextSnapshot: heartbeatRuns.contextSnapshot, nativeIssueId: heartbeatRuns.nativeIssueId,
+    const [run] = await executor.select({ id: heartbeatRuns.id, contextSnapshot: heartbeatRuns.contextSnapshot, nativeIssueId: heartbeatRuns.nativeIssueId,
       issueId: heartbeatRuns.issueId }).from(heartbeatRuns)
       .where(and(eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId)));
     // A run that is not (or no longer) there leaves the issue's runs; with no issue either, nothing can be masked.
     if (!run && !issueId) throw new Error("provider_input_run_unavailable");
+    // Registry rows use PostgreSQL's UUID spelling, even for an uppercase caller id.
+    liveId = run?.id ?? input.runId;
     const context = (run?.contextSnapshot ?? {}) as Record<string, unknown>;
     issueId ??= typeof context.issueId === "string" ? context.issueId
       : typeof context.taskId === "string" ? context.taskId : run?.nativeIssueId ?? run?.issueId ?? null;
@@ -58,28 +61,42 @@ async function readProviderInputRedactor(db: Db, input: ProviderInputScope, hist
       sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' = ${issueId}`, sql`${heartbeatRuns.contextSnapshot} ->> 'taskId' = ${issueId}`,
       sql`${heartbeatRuns.contextSnapshot} -> 'paperclipIssue' ->> 'id' = ${issueId}`),
   )) : [];
-  const prior = issueRuns.filter(row => row.id !== input.runId);
+  const prior = issueRuns.filter(row => row.id !== liveId);
   const changed = prior.filter(row => !row.version || history?.get(row.id)?.version !== row.version);
   const fresh = await registeredSecretValuesForRuns(db, input.companyId,
-    [...(input.runId ? [input.runId] : []), ...changed.map(row => row.id)]);
+    [...(liveId ? [liveId] : []), ...changed.map(row => row.id)]);
   // A prior run can register another value between discovery and the registry SELECT.
   // Reuse only rows unchanged across that statement's snapshot. A changed row can
   // be read afresh, but rediscovery after removal would silently drop its protection.
   if (history && changed.length < prior.length) {
     const reusedIds = prior.filter(row => !fresh.has(row.id)).map(row => row.id);
-    const checked = await executor.select({ id: heartbeatRuns.id, version }).from(heartbeatRuns)
-      .where(and(eq(heartbeatRuns.companyId, input.companyId), inArray(heartbeatRuns.id, reusedIds)));
-    if (checked.length !== reusedIds.length) throw new Error("run_secret_registry_unreadable");
-    if (checked.some(row => row.version !== history.get(row.id)?.version)) {
-      return providerInputRedactor(db, input);
+    const checkVersions = async (ids: string[]) => {
+      const rows = await executor.select({ id: heartbeatRuns.id, version }).from(heartbeatRuns)
+        .where(and(eq(heartbeatRuns.companyId, input.companyId), inArray(heartbeatRuns.id, ids)));
+      if (rows.length !== ids.length) throw new Error("run_secret_registry_unreadable");
+      return rows;
+    };
+    const checked = await checkVersions(reusedIds);
+    const moved = checked.filter(row => row.version !== history.get(row.id)?.version);
+    if (moved.length) {
+      // Keep the original membership. A purge between the mismatch and a new
+      // discovery would otherwise drop the vanished row from both reads.
+      const ids = moved.map(row => row.id);
+      const refreshed = await registeredSecretValuesForRuns(db, input.companyId, ids);
+      const versions = new Map(moved.map(row => [row.id, row.version]));
+      for (const row of await checkVersions(ids)) {
+        const values = refreshed.get(row.id);
+        if (!values || row.version !== versions.get(row.id)) throw new Error("run_secret_registry_unreadable");
+        history.set(row.id, { version: row.version, values });
+      }
     }
   }
   // Reassemble in discovery order, live run first, including ties in the longest-first sort.
-  const ordered = new Set(input.runId ? fresh.get(input.runId) : []);
+  const ordered = new Set(liveId ? fresh.get(liveId) : []);
   for (const row of prior) {
     const entries = fresh.get(row.id) ?? history?.get(row.id)?.values;
     if (!entries) throw new Error("run_secret_registry_unreadable");
-    if (row.version) history?.set(row.id, { version: row.version, values: entries });
+    if (row.version && fresh.has(row.id)) history?.set(row.id, { version: row.version, values: entries });
     for (const value of entries) ordered.add(value);
   }
   const values = [...ordered].sort((left, right) => right.length - left.length);
