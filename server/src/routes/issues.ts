@@ -116,7 +116,8 @@ import { hasQueuedInteractionResponse } from "../services/queued-interaction-res
 import { deliverConversationComments, heldConversationComments, isConversation, isConversationReset } from "../services/agent-conversations.js";
 import { assertOnboardingFirstTaskDependenciesAllowed } from "../services/onboarding-first-task-admission.js";
 import { resolveChatTaskAssignment } from "../services/chat-task-assignment.js";
-import { issueRecoveryActionReadModel } from "../services/issue-recovery-actions.js";
+import { issueRecoveryActionReadModel, issueRecoveryActionSummary } from "../services/issue-recovery-actions.js";
+import { companyRecoveryActionsQuerySchema } from "./company-recovery-actions-query.js";
 import { inspectWorkspaceSource } from "../services/workspace-source-inspection.js";
 import { getExecutionBlocker } from "../services/execution-blocker.js";
 import { EXECUTION_RECONCILIATION_CAUSES, requiresExecutionReconciliation } from "@paperclipai/shared";
@@ -129,7 +130,7 @@ import { isDeepStrictEqual } from "node:util";
 import { Router, type Request, type Response } from "express";
 import multer from "multer";
 import { z } from "zod";
-import { and, asc, desc, eq, inArray, isNull, lt, notInArray, or, sql, type SQL } from "drizzle-orm";
+import { and, asc, count, desc, eq, gte, inArray, isNull, lt, notInArray, or, sql, type SQL } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import type { ChatChannelService } from "../services/chat-channels.js";
 import { ANTIGRAVITY_SWARM_COMMAND, ANTIGRAVITY_SWARM_UNAVAILABLE, antigravitySwarmCommentRefusal, antigravitySwarmRequestFromComment, antigravitySwarmRequestRefusal, applyAntigravitySwarmMarkers, loadAntigravitySwarmCommentMarkers, loadAntigravitySwarmCommentMarkersForIssues, recordAntigravitySwarmRequest, withAntigravitySwarmMarkers } from "../services/antigravity-swarm.js";
@@ -11477,6 +11478,51 @@ export function issueRoutes(
     }
     await queueTaskWatchdogEvaluation(issue, actor.runId);
     res.json({ ok: true });
+  });
+
+  router.get("/companies/:companyId/recovery-actions", async (req, res) => {
+    const companyId = req.params.companyId as string;
+    assertCompanyAccess(req, companyId);
+    if (req.actor.type !== "agent" || !req.actor.agentId || (req.actor.keyScope && req.actor.keyScope.kind !== "standard")) {
+      throw forbidden("Company recovery actions require a standard agent credential");
+    }
+    const query = companyRecoveryActionsQuerySchema.safeParse(req.query);
+    if (!query.success) throw badRequest("Invalid recovery action filters or pagination");
+    const { status, since, limit, offset } = query.data;
+    const a = issueRecoveryActions;
+    const source = and(eq(issueRows.id, a.sourceIssueId), eq(issueRows.companyId, a.companyId));
+    const matches = and(
+      eq(a.companyId, companyId),
+      status === "open" ? inArray(a.status, ["active", "escalated"]) : and(
+        inArray(a.status, ["resolved", "cancelled"]),
+        gte(a.resolvedAt, new Date(Date.now() - 24 * 60 * 60 * 1000)),
+      ),
+      since ? gte(a.updatedAt, new Date(since)) : undefined,
+    );
+
+    // Run the same issue:read decision as the individual route, once per source.
+    // Count actions, not issues, and never page over a denied row or revalidate a hold.
+    const sources = await db.select({
+      id: issueRows.id, companyId: issueRows.companyId, projectId: issueRows.projectId,
+      parentId: issueRows.parentId, status: issueRows.status, assigneeAgentId: issueRows.assigneeAgentId,
+      assigneeUserId: issueRows.assigneeUserId, actionCount: count(),
+    }).from(a).innerJoin(issueRows, source).where(matches).groupBy(issueRows.id);
+    const readable = await filterIssuesForActor(req, sources);
+    const total = (rows: typeof sources) => rows.reduce((sum, row) => sum + row.actionCount, 0);
+    const visibleCount = total(readable);
+    const rows = offset >= visibleCount ? [] : await db.select({
+      id: a.id, issueId: a.sourceIssueId, issueIdentifier: issueRows.identifier,
+      kind: a.kind, cause: a.cause, status: a.status, ownerType: a.ownerType,
+      createdAt: a.createdAt, updatedAt: a.updatedAt, resolvedAt: a.resolvedAt,
+    }).from(a).innerJoin(issueRows, source).where(and(
+      matches, sql`${a.sourceIssueId} = any(${sql.param(readable.map(row => row.id))}::uuid[])`,
+    )).orderBy(desc(a.updatedAt), desc(a.id)).limit(limit).offset(offset);
+    res.setHeader("Cache-Control", "private, no-store");
+    res.json({
+      actions: rows.map(({ issueId, issueIdentifier, ...row }) => ({ issueId, issueIdentifier, ...issueRecoveryActionSummary(row) })),
+      hiddenCount: total(sources) - visibleCount,
+      nextOffset: offset + limit < visibleCount ? offset + limit : null,
+    });
   });
 
   router.get("/issues/:id/recovery-actions", async (req, res) => {
