@@ -5,7 +5,7 @@ import {
   agents, agentWakeupRequests, companies, createDb, heartbeatRunEvents, heartbeatRuns, issueComments, issues,
   nativeRunFinalizations,
 } from "@paperclipai/db";
-import { steerCommittedQueuedComment } from "../modules/wake-queue/index.js";
+import { readBoardQueuedComments, steerCommittedQueuedComment } from "../modules/wake-queue/index.js";
 import { conversationOwedInputs } from "../services/conversation-owed-input.js";
 import { currentControllerBootId } from "../services/controller-process-identity.js";
 import { steeredOpeningNote } from "../services/queued-comment-steering.js";
@@ -164,6 +164,17 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(two).not.toContain(marker);
   }, 60_000);
 
+  // A progress note is a status line, not a reply: it does not answer the opening, so the steered message still carries the reminder.
+  it("still tells the agent the opening is unanswered after the run posted only a progress note", async () => {
+    const f = await seed();
+    const [note] = await db.insert(issueComments).values({ companyId: f.companyId, issueId: f.issueId, authorType: "agent",
+      authorAgentId: f.agentId, createdByRunId: f.runId, body: "Still looking into it.", createdAt: new Date() }).returning();
+    await db.update(heartbeatRuns).set({ resultJson: { semanticToolReceipts: { r1: { operationId: "report_progress", result: { commentId: note!.id } } } } })
+      .where(eq(heartbeatRuns.id, f.runId));
+    const text = await steeredOpeningNote(db, { companyId: f.companyId, runId: f.runId, messageId: f.kiwiId });
+    expect(text).toContain("an earlier message");
+  }, 60_000);
+
   it("adds no note when the run already replied, for a task, or when nothing but the message itself opened the turn", async () => {
     const replied = await seed({ reply: true });
     expect(await steeredOpeningNote(db, { companyId: replied.companyId, runId: replied.runId, messageId: replied.kiwiId })).toBeNull();
@@ -189,6 +200,22 @@ const support = await getEmbeddedPostgresTestSupport();
     process.stdout.write(`SHAPE2_OWED ${JSON.stringify({ before: owedBefore.get(f.issueId)?.commentId === f.kiwiId, after: owedAfter.size })}\n`);
     expect(owedAfter.size).toBe(0);
   }, 60_000);
+
+  // The board offers what the locked action takes: while a steered message in the run is unanswered, a second message is not steered (the worker holds
+  // it, and a person's Steer is refused), so the queue marks it for its own turn and offers no Steer.
+  it("marks a message held behind an unanswered steered one for its own turn, and offers no Steer", async () => {
+    const f = await seed();
+    await db.update(heartbeatRuns).set({ resultJson: { queuedSteeringAcknowledgements: {
+      [randomUUID()]: { status: "acknowledged", turnId: "turn-1", queueId: randomUUID(), acknowledgedAt: new Date().toISOString(), afterEventSeq: 2 } } } })
+      .where(eq(heartbeatRuns.id, f.runId));
+    const [issue] = await db.select().from(issues).where(eq(issues.id, f.issueId));
+    const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId));
+    const queue = await readBoardQueuedComments({ executor: db, issue: issue as never, activeRun: run as never,
+      actor: { actorType: "user", actorId: f.userId, userId: f.userId } as never });
+    const kiwi = queue.entries.find(entry => entry.comment.id === f.kiwiId);
+    expect({ hold: kiwi?.automaticHold ?? null, steer: queue.steeringDisposition }).toEqual({ hold: "next_run", steer: "unsupported" });
+  }, 60_000);
+
 });
 
 // The tool boundary the steering retry waits for, on the event names the Runner really emits. Pi's Runner reports every tool call it ends (Bash, its builtins, Paperclip's dynamic tools and
