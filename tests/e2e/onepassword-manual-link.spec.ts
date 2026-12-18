@@ -11,8 +11,8 @@ import {
  * vault, or the link offered beside the value field, opens the link form instead of falling back to the default store.
  *
  * A link always names one of the company's 1Password vaults, so with none that is ready nothing offers one. A linked
- * pointer has nothing to re-point or replace, so neither its row menu nor its details offer it. A link's key is built
- * by the server from the field's ids, so the form neither asks for one nor sends one.
+ * pointer has nothing to re-point or replace, so neither its row menu nor its details offer it. A link's name and key
+ * are built by the server from the field's ids, so the form asks for neither, offers no folder, and sends no key.
  *
  * The server these specs share has 1Password set up, but maps no company they create to a vault. So the vault is set
  * up straight in the database, as the server's API refuses to add one, and the server refuses the link itself with its
@@ -158,4 +158,27 @@ test("a 1Password link asks for no key and sends none: Paperclip builds it from 
   const sent = (await response).request().postDataJSON();
   expect(sent).toMatchObject({ provider: "onepassword", managedMode: "external_reference", externalRef: REFERENCE });
   expect(sent).not.toHaveProperty("key");
+});
+
+test("a 1Password link asks for no name and offers no folder: Paperclip names it from the field's ids", async ({ page }) => {
+  const company = await companyWithOnePasswordVault(page, "1Password link without a name");
+  await page.goto(`/${company.prefix}/company/settings/secrets?path=staging`);
+  await page.getByRole("button", { name: "New secret" }).first().click();
+  const dialog = page.getByRole("dialog", { name: "New secret" });
+  // A value stored in Paperclip from inside a folder is named in that folder ...
+  await expect(dialog.getByRole("button", { name: "Remove folder prefix" })).toBeVisible();
+  await dialog.getByLabel("Name", { exact: true }).fill("a-name-the-server-would-discard");
+  // ... but a 1Password link is named by the server from the field's ids: no name is asked and no folder offered.
+  await dialog.getByLabel("Stored in", { exact: true }).selectOption(`onepassword:${company.vaultId}`);
+  await expect(dialog.getByLabel("Name", { exact: true })).toHaveCount(0);
+  await expect(dialog.getByRole("button", { name: "Remove folder prefix" })).toHaveCount(0);
+  await expect(dialog.getByTestId("new-secret-name-from-ids")).toContainText("from its vault, item and field ids");
+  await dialog.getByLabel(`Existing secret in ${VAULT_OPTION}`).fill(REFERENCE);
+  const response = page.waitForResponse((candidate) =>
+    candidate.request().method() === "POST" && new URL(candidate.url()).pathname === `/api/companies/${company.id}/secrets`);
+  await dialog.getByRole("button", { name: "Link secret" }).click();
+  // The API needs a name, so the link sends the field's ids; the server names the pointer from the ids it verifies.
+  expect((await response).request().postDataJSON()).toMatchObject({
+    provider: "onepassword", providerConfigId: company.vaultId, externalRef: REFERENCE, name: REFERENCE,
+  });
 });

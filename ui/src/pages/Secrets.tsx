@@ -1020,12 +1020,18 @@ export function Secrets() {
       providerConfigId: option.providerConfigId,
     }));
   }
+  // A 1Password link's name and key are built by the server from the field's ids, so the form asks for neither and
+  // offers no folder. The API still needs a name: the link sends the field's ids, which the server replaces with the
+  // name it builds from the ids it verified.
+  const createIdentityFromIds =
+    secretValueProvider === "company" && createMode === "external" && createForm.provider === "onepassword";
+  const createSecretName = createIdentityFromIds ? createForm.externalRef.trim() : createForm.name.trim();
   const createLeafName = createNamePrefix ? createForm.name.slice(createNamePrefix.length) : createForm.name;
   // What an agent given access now will read: the user secret's own key, or
   // the company secret's name as an environment variable.
   const createEnvKey =
-    secretValueProvider === "user" ? createForm.key.trim() : envKeyFromSecretName(secretLeafName(createForm.name));
-  const createNameError = !createLeafName.trim() ? "Give the secret a name." : null;
+    secretValueProvider === "user" ? createForm.key.trim() : envKeyFromSecretName(secretLeafName(createSecretName));
+  const createNameError = !createIdentityFromIds && !createLeafName.trim() ? "Give the secret a name." : null;
   const createValueError =
     secretValueProvider !== "company"
       ? null
@@ -1038,16 +1044,15 @@ export function Secrets() {
           : createForm.provider === "onepassword"
             ? "Paste the field's ids: op://<vaultId>/<itemId>/<fieldId>."
             : "Paste the secret's ARN or path.";
-  // A 1Password link's key is built by the server from the field's ids, so the form neither asks for one nor sends one.
-  const createKeyFromIds =
-    secretValueProvider === "company" && createMode === "external" && createForm.provider === "onepassword";
   const createKeyError =
     secretValueProvider === "user" && !editingDefinition && !createForm.key.trim()
       ? "Add the environment variable name agents will read."
       : null;
   const createAccessError =
     createAgentIds.size > 0 && !ENV_KEY_PATTERN.test(createEnvKey)
-      ? "Agents can only read names made of letters, digits and underscores that don't start with a digit. Rename the secret, or remove the agents and give access later."
+      ? createIdentityFromIds
+        ? "Agents can only read names made of letters, digits and underscores that don't start with a digit. Remove the agents, and give access from the secret once it is linked, under a name you choose."
+        : "Agents can only read names made of letters, digits and underscores that don't start with a digit. Rename the secret, or remove the agents and give access later."
       : null;
   const createBlocked = Boolean(
     createNameError ||
@@ -1354,13 +1359,13 @@ export function Secrets() {
       }
 
       const input: CreateSecretInput = {
-        name: createForm.name.trim(),
+        name: createSecretName,
         provider: createForm.provider,
         providerConfigId: createForm.providerConfigId || null,
         managedMode: createMode === "external" ? "external_reference" : "paperclip_managed",
         description: createForm.description.trim() || null,
       };
-      if (createForm.key.trim() && !createKeyFromIds) input.key = createForm.key.trim();
+      if (createForm.key.trim() && !createIdentityFromIds) input.key = createForm.key.trim();
       if (createMode === "managed") {
         input.value = createForm.value;
       } else {
@@ -2933,6 +2938,19 @@ export function Secrets() {
               submitCreate();
             }}
           >
+            {createIdentityFromIds ? (
+            <div className="flex flex-col gap-1.5" data-testid="new-secret-name-from-ids">
+              <span className="text-sm font-medium">Name</span>
+              <p className="text-xs text-muted-foreground">
+                Paperclip names a 1Password secret from its vault, item and field ids, so it needs no name or folder here.
+                {createAgentIds.size > 0 && createEnvKey ? (
+                  <>
+                    {" "}Agents read it as <code className="font-mono text-foreground">{createEnvKey}</code>.
+                  </>
+                ) : null}
+              </p>
+            </div>
+            ) : (
             <div className="flex flex-col gap-1.5">
               <label className="text-sm font-medium" htmlFor="new-secret-name">Name</label>
               <div className="flex items-center gap-2">
@@ -2984,6 +3002,7 @@ export function Secrets() {
                 )}
               </p>
             </div>
+            )}
 
             {!editingDefinition ? (
               <div className="flex flex-col gap-1.5">
@@ -3290,7 +3309,7 @@ export function Secrets() {
                       placeholder="What it is for"
                     />
                   </div>
-                  {createKeyFromIds ? (
+                  {createIdentityFromIds ? (
                     <div className="flex flex-col gap-1.5" data-testid="new-secret-key-from-ids">
                       <span className="text-sm font-medium">Key</span>
                       <p className="text-xs text-muted-foreground">
