@@ -2,9 +2,6 @@ import { isDeepStrictEqual } from "node:util";
 import { and, desc, eq, inArray, isNull, sql } from "drizzle-orm";
 import { activityLog, agentWakeupRequests, heartbeatRuns, issueRelations, issues, statusDecisions, type Db } from "@paperclipai/db";
 import { redactNativeResultText } from "../redaction.js";
-import { hasPendingWakeInteraction } from "./recovery/service.js";
-import { hasUnstartedChildReport } from "./native-runtime/native-child-completion-delivery.js";
-import { blockedStatusDetailsSql } from "./interruption-block-release.js";
 import {
   buildIssueBlockersResolvedWakeStateKey,
   findExistingIssueBlockersResolvedWakeForReadyState,
@@ -15,7 +12,10 @@ import { NATIVE_STATUS_COMMITTER_ACTOR_ID } from "./issue-rewake-throttle.js";
 type BlockedTask = Pick<typeof issues.$inferSelect, "id" | "companyId" | "status" | "assigneeAgentId" |
   "conversationAgentId" | "blockedTransitionAt" | "lastStatusDecisionId" | "unblockDescriptor">;
 
+// Dispatch adapters import this module during server initialization. Load the
+// services that depend on dispatch only when checking a particular removal.
 async function latestBlock(tx: Db, companyId: string, issueId: string) {
+  const { blockedStatusDetailsSql } = await import("./interruption-block-release.js");
   // A bare re-block can supersede a native decision without clearing its ID.
   // Read the latest block, not the latest block that happens to name dependencies.
   const [block] = await tx.select({ id: activityLog.id, actorType: activityLog.actorType, actorId: activityLog.actorId,
@@ -30,7 +30,9 @@ async function dependencyBlockActivity(tx: Db, issue: BlockedTask) {
   const [remaining] = await tx.select({ id: issueRelations.issueId }).from(issueRelations).where(and(
     eq(issueRelations.companyId, issue.companyId), eq(issueRelations.relatedIssueId, issue.id), eq(issueRelations.type, "blocks"),
   )).limit(1);
-  if (remaining || await hasPendingWakeInteraction(tx, issue.companyId, issue.id)) return null;
+  if (remaining) return null;
+  const { hasPendingWakeInteraction } = await import("./recovery/service.js");
+  if (await hasPendingWakeInteraction(tx, issue.companyId, issue.id)) return null;
   const block = await latestBlock(tx, issue.companyId, issue.id);
   const decision = block?.details;
   if (!decision) return null;
@@ -127,6 +129,8 @@ export async function removalStillCurrent(db: Db, intent: Intent, issueId: strin
   ));
   // The scheduler dispatches one request ID at a time. Leave a pending
   // child report its own turn with its authorized summary, not a bare wake.
+  const { hasPendingWakeInteraction } = await import("./recovery/service.js");
+  const { hasUnstartedChildReport } = await import("./native-runtime/native-child-completion-delivery.js");
   return Boolean(task) && (await latestBlock(db, intent.companyId, issueId))?.id === blockActivityId &&
     !await hasPendingWakeInteraction(db, intent.companyId, issueId) &&
     !await hasUnstartedChildReport(db, { companyId: intent.companyId, issueId, agentId: intent.agentId });
