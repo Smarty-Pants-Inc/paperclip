@@ -133,7 +133,7 @@ describe("a stall wake's run that waits for a warm owner", () => {
     expect((await coordinator(runId)).phase).toBe("retryable_failure");
   });
 
-  it.each(["before claim", "after claim", "parked after claim"] as const)("keeps the board decision through execution when the stalled child stops blocking the parent: %s", async when => {
+  it.each(["before claim", "after claim", "parked after claim", "child finished"] as const)("checks the parent's decision before dispatch when the stalled child stops blocking it: %s", async when => {
     const { issueId, stalledId, runId } = await waiter({ status: "blocked", wake: "stall" });
     await db.update(issues).set({ parentId: issueId }).where(eq(issues.id, stalledId));
     const blockedTransitionAt = new Date(Date.now() - 60_000), blockedOwnerNotifiedAt = new Date();
@@ -144,7 +144,8 @@ describe("a stall wake's run that waits for a warm owner", () => {
     if (when === "before claim") await boardEdit();
     const attempts: string[] = [];
     const heartbeat = heartbeatService(db, { runtimeEnv: {}, beforeRunAttempt: async id => {
-      if (when !== "before claim") await boardEdit();
+      if (when === "child finished") await db.update(issues).set({ status: "done" }).where(eq(issues.id, stalledId));
+      else if (when !== "before claim") await boardEdit();
       attempts.push(id);
     } });
     const due = new Date();
@@ -157,14 +158,24 @@ describe("a stall wake's run that waits for a warm owner", () => {
       await heartbeat.drainActiveRunExecutions();
     }
     const [parent] = await db.select().from(issues).where(eq(issues.id, issueId));
-    expect((await issueService(db).getDependencyReadiness(issueId)).blockerIssueIds).toEqual([]);
+    expect((await issueService(db).getDependencyReadiness(issueId)).unresolvedBlockerIssueIds).toEqual([]);
     expect(parent).toMatchObject({ startedAt: null, checkoutRunId: null, ...(when === "parked after claim"
-      ? { status: "backlog" } : { status: "blocked", unblockDescriptor, blockedTransitionAt, blockedOwnerNotifiedAt }) });
+      ? { status: "backlog" } : { status: "blocked", unblockDescriptor: when === "child finished" ? null : unblockDescriptor,
+        blockedTransitionAt, blockedOwnerNotifiedAt }) });
     expect(attempts).toEqual(when === "before claim" ? [] : [runId]);
     if (when !== "before claim") {
-      // The executor really passed checkout; a setup failure before it would not prove the guard.
       const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
-      expect(run.resultJson).toMatchObject({ failureCause: "lease_acquire_failed" });
+      if (when === "child finished") {
+        // No edit to the parent: a checkout conflict alone must not retire the stall wake.
+        expect(run.resultJson).toMatchObject({ failureCause: "lease_acquire_failed" });
+        return;
+      }
+      // A superseded attempt stops before even acquiring the sandbox, not at the provider boundary.
+      expect(run.status).toBe("cancelled");
+      expect(run.resultJson?.failureCause).toBeUndefined();
+      expect(run.usageJson?.budgetDispatch).toBeUndefined();
+      expect(parent.executionRunId).toBeNull();
+      expect((await coordinator(runId)).leaseOwner).toBeNull();
       expect(await db.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions)
         .where(eq(issueRecoveryActions.sourceIssueId, issueId))).toEqual([]);
     }
