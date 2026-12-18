@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import { afterEach, describe, expect, it } from "vitest";
-import { readRemoteWorkspaceSaveCheck, remoteWorkspaceCaptureFailureMessage, workspaceArchive } from "./remote-workspace-snapshot-archive.js";
+import { readRemoteWorkspaceSaveCheck, remoteWorkspaceCaptureFailureMessage, remoteWorkspaceCheckScript, workspaceArchive } from "./remote-workspace-snapshot-archive.js";
 import { recoveryRefusalSchema } from "./system-recovery-state.js";
 import { workspaceSaveCheckFeedback } from "./native-runtime/native-workspace-save-check.js";
 
@@ -46,6 +46,24 @@ describe("a workspace save's refusal never names a path by a hash of it", () => 
       refusal: "remote_workspace_archive_unsupported_git_setting: repo=#2 of 3 key=remote.origin.partialclonefilter reason=filter_without_promisor",
       repository: "repo=#2 of 3", hash: false, keptForTheBoard: true, read: "repo=#2 of 3", feedback: true });
   }, 60_000);
+
+  it.each(["stale worktree", "missing objects", "printable"])("refuses unreadable history before repository discovery finishes: %s", async fault => {
+    const workspace = await fs.mkdtemp(path.join(os.tmpdir(), "refusal-names-"));
+    made.push(workspace);
+    const repo = path.join(workspace, fault === "printable" ? "source" : "private checkout");
+    await fs.mkdir(repo);
+    if (fault === "missing objects") {
+      await git(repo, "init", "-q");
+      await fs.rename(path.join(repo, ".git/objects"), path.join(repo, ".git/missing"));
+    } else await fs.writeFile(path.join(repo, ".git"), "gitdir: ../removed/worktrees/source\n");
+    // Check the wire as well as the agent's feedback: the reader already rejects a zero ordinal.
+    const { stdout } = await run(process.execPath, ["-e", remoteWorkspaceCheckScript(), workspace]);
+    expect(JSON.parse(stdout)).toMatchObject({ refusal: "remote_workspace_archive_invalid_git_repository",
+      repository: fault === "printable" ? "repo=source" : null });
+    const feedback = workspaceSaveCheckFeedback(readRemoteWorkspaceSaveCheck(stdout)!);
+    expect(feedback).toContain("history could not be read");
+    expect(feedback).not.toMatch(/private checkout|#0 of|remove the directory/);
+  });
 
   it("RED: a changed file's refusal names the check and the key, and the allowlist never passes a path hash", async () => {
     const legacy = "remote_workspace_archive_changed: check=file_read key=size pathHash=0123456789ab";
