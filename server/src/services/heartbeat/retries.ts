@@ -864,6 +864,8 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
         ...contextSnapshot,
         executionRetryAccounting: accountingForScheduledRetry(run, retryReason, schedule.attempt, now),
         retryOfRunId: run.id,
+        // The normal transient backoff must not outlive a newly linked approval.
+        ...(opts?.workspaceWait ? { workspaceWaitIssueId: opts.workspaceWait.issueId } : {}),
         ...(opts?.preserveWakeContext
           ? { preparationWait: { kind: retryReason, attempt: schedule.attempt, nextAttemptAt: schedule.dueAt.toISOString() } }
           : { wakeReason, retryReason }),

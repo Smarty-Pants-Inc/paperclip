@@ -164,6 +164,7 @@ import type { StagedRunEvent } from "../heartbeat/run-lifecycle.js";
 import { emitAgentTaskRun } from "../agent-task-run-telemetry.js";
 import { budgetService, budgetServiceInTransaction } from "../budgets.js";
 import { issueRunColumns, readWorkspaceWait } from "./workspace-wait.js";
+import { hasPendingLinkedApproval } from "../issue-approvals.js";
 import { pendingParkedInputCondition } from "../native-runtime/native-predispatch-input.js";
 import { isBoardOwnedBudgetBlock } from "../budget-block-ownership.js";
 import { unadmittedChatWakeupCondition } from "../durable-chat-wakeup.js";
@@ -1747,18 +1748,7 @@ export function recoveryService(
     }
     // The participant may own the current review stage, but cannot act on
     // a separate approval linked to the task. Recheck it at admission too.
-    const [pendingApproval] = await reader
-      .select({ id: approvals.id })
-      .from(issueApprovals)
-      .innerJoin(approvals, eq(approvals.id, issueApprovals.approvalId))
-      .where(and(
-        eq(issueApprovals.companyId, issue.companyId),
-        eq(issueApprovals.issueId, issue.id),
-        eq(approvals.companyId, issue.companyId),
-        inArray(approvals.status, ["pending", "revision_requested"]),
-      ))
-      .limit(1);
-    if (pendingApproval) return true;
+    if (await hasPendingLinkedApproval(reader, issue.companyId, issue.id)) return true;
 
     return reader
       .select({ id: issueRelations.issueId })
