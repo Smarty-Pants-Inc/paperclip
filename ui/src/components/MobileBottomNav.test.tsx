@@ -7,6 +7,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { MobileBottomNav } from "./MobileBottomNav";
+import { CoordinatorOpenSidebarButton } from "./coordinator/OpenSidebarButton";
 
 const flags = vi.hoisted(() => ({ agentChat: false, coordinator: true }));
 
@@ -72,6 +73,7 @@ describe("MobileBottomNav", () => {
       root!.render(
         <QueryClientProvider client={client}>
           <MemoryRouter initialEntries={["/PAP/issues"]}>
+            {flags.coordinator && <CoordinatorOpenSidebarButton companyId="company-1" onClick={() => {}} />}
             <MobileBottomNav visible />
           </MemoryRouter>
         </QueryClientProvider>,
@@ -79,7 +81,16 @@ describe("MobileBottomNav", () => {
     });
   }
 
-  it.each(["coordinator", "classic"])("tracks cached unread conversations on the %s Chat tab", async (workspace) => {
+  function unreadControl() {
+    const chat = container.querySelector('a[href$="/chats"]');
+    if (flags.coordinator) {
+      expect(chat).toBeNull();
+      return container.querySelector('button[aria-label^="Open sidebar"]')!;
+    }
+    return chat!;
+  }
+
+  it.each(["coordinator", "classic"])("tracks cached unread conversations in %s navigation", async (workspace) => {
     flags.coordinator = workspace === "coordinator";
     flags.agentChat = !flags.coordinator;
     const key = queryKeys.agentChats.list("company-1", "viewer");
@@ -90,15 +101,15 @@ describe("MobileBottomNav", () => {
     ]);
     renderNav();
 
-    const chat = container.querySelector('a[href$="/chats"]')!;
-    const badge = () => chat.querySelector('[data-slot="mobile-nav-badge"]');
+    const control = unreadControl();
+    const badge = () => control.querySelector(flags.coordinator ? '[data-slot="sidebar-unread-badge"]' : '[data-slot="mobile-nav-badge"]');
     expect(badge()?.textContent).toBe("1");
     client.setQueryData(key, Array.from({ length: 103 }, () => ({ isUnreadForMe: true })));
     await vi.waitFor(() => expect(badge()?.textContent).toBe("99+"));
-    expect(chat.getAttribute("aria-label")).toBe("Chat, 103 unread conversations");
+    expect(control.getAttribute("aria-label")).toBe(flags.coordinator ? "Open sidebar, 103 unread chats" : "Chat, 103 unread conversations");
     client.setQueryData(key, []);
     await vi.waitFor(() => expect(badge()).toBeNull());
-    expect(chat.getAttribute("aria-label")).toBeNull();
+    expect(control.getAttribute("aria-label")).toBe(flags.coordinator ? "Open sidebar" : null);
   });
 
   it("leaves fetching to the existing navigation when the chat list is missing or stale", async () => {
@@ -129,8 +140,7 @@ describe("MobileBottomNav", () => {
 
     renderNav();
 
-    const chat = container.querySelector('a[href$="/chats"]');
-    expect(chat?.getAttribute("aria-label")).toBe("Chat, 500 unread conversations");
+    expect(unreadControl().getAttribute("aria-label")).toBe(flags.coordinator ? "Open sidebar, 500 unread chats" : "Chat, 500 unread conversations");
     expect(reads).toBeLessThanOrEqual(size);
   });
 
