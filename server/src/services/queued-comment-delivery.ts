@@ -187,6 +187,8 @@ export async function steeredInputDeliveryRecords(tx: Pick<Db, "select">, input:
       sql`${heartbeatRunEvents.payload}->'prpEvent'->'payload'->>'kind' = 'userMessage'`,
       sql`${heartbeatRunEvents.payload}->'prpEvent'->>'itemId' like '%:input:' || ${issueComments.id}::text`,
       sql`${heartbeatRunEvents.createdAt} >= date_trunc('milliseconds', ${issueComments.updatedAt})`,
+      // A message the run took but ended without a covering reply was given its wake back (steered-wake-release.ts): that run did not answer it.
+      sql`not (coalesce(${heartbeatRuns.resultJson}->'steeredWakeReleases', '{}'::jsonb) ? ${issueComments.id}::text)`,
     )).orderBy(issueComments.id, heartbeatRunEvents.createdAt, heartbeatRuns.id);
 }
 
@@ -200,7 +202,9 @@ function steeredInputDeliveredSql(companyId: string, issueId: string, agentId: s
       and entered.event_type = 'item.started' and entered.source_event_id is not null
       and entered.payload->'prpEvent'->'payload'->>'kind' = 'userMessage'
       and entered.payload->'prpEvent'->>'itemId' like '%:input:' || ${issueComments.id}::text
-      and entered.created_at >= date_trunc('milliseconds', ${issueComments.updatedAt}))`;
+      and entered.created_at >= date_trunc('milliseconds', ${issueComments.updatedAt})
+      /* A message the run took but the run ended without a reply covering it was given its wake back (steered-wake-release.ts): that run did not answer it. */
+      and not (coalesce(steered_run.result_json->'steeredWakeReleases', '{}'::jsonb) ? ${issueComments.id}::text))`;
 }
 
 export const TASK_HISTORY_READ_EVENT = "task_history.read";
