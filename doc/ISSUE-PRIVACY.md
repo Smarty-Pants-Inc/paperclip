@@ -213,6 +213,7 @@ it protects:
 | Blocker and mention identifier-only stubs | `issue-access-grants-routes.test.ts` |
 | Attachment content | `issue-attachment-routes.test.ts` |
 | Private-project list and direct read | `projects-list-archived-routes.test.ts` |
+| Project task count (full list, summary view, `list_projects`) | `project-task-count-privacy.fork.integration.test.ts` |
 | Plugin issue reads (list, get, comments, attachments, orchestration, subtree, relations, interactions, documents) | `plugin-orchestration-apis.test.ts` |
 
 Adding a new task-derived read surface requires a non-member fixture in this
