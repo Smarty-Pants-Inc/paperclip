@@ -1,6 +1,9 @@
-import { and, eq, inArray, or, sql } from "drizzle-orm";
+import { and, desc, eq, inArray, or, sql } from "drizzle-orm";
+import { readRunCancellation } from "./run-cancellation.js";
+import { attributeBlock, BLOCK_ATTRIBUTION_WINDOW_MS, blockedStatusDetailsSql } from "./interruption-block-release.js";
+import { personStopOutcome } from "./person-stop-result.js";
 import type { Db } from "@paperclipai/db";
-import { agentWakeupRequests, chatActions, heartbeatRuns, issueRecoveryActions, issues, nativeRunFinalizations, runIdentityContexts,
+import { activityLog, agentWakeupRequests, chatActions, heartbeatRuns, issueRecoveryActions, issueRelations, issues, nativeRunFinalizations, runIdentityContexts,
   statusDecisionEffects } from "@paperclipai/db";
 import { uncertainExternalAction } from "./workspace-recovery-fallback.js";
 import { EXECUTION_RECONCILIATION_CAUSES } from "@paperclipai/shared";
@@ -67,9 +70,16 @@ export async function settleSupersededReviewHold(tx: Db, input: {
 }): Promise<boolean> {
   const { companyId, issueId, recoveryActionId, sourceRunId, followingRunId, now } = input;
   if (sourceRunId === followingRunId) return false;
-  const [source] = await tx.select({ status: heartbeatRuns.status, errorCode: heartbeatRuns.errorCode })
+  const [source] = await tx.select({ status: heartbeatRuns.status, errorCode: heartbeatRuns.errorCode,
+    runtimeMode: heartbeatRuns.runtimeMode, resultJson: heartbeatRuns.resultJson })
     .from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, sourceRunId)));
-  if (source?.status !== "cancelled" || source.errorCode !== "github_review_superseded") return false;
+  // Only the server's own expected supersession, with no person's Pi Stop (confirmed, held or still settling): a
+  // person's Stop is theirs to decide, and keeps the board route.
+  if (!source || !isServerSupersessionWithoutPersonStop(source)) return false;
+  // A person's veto on the task (a block they described or set, or an open task blocking it) stands: only that person's
+  // own message continues it, as today.
+  if (await personVetoStands(tx, { companyId, issueId }) && !await runIsPersonsMessage(tx, { companyId, runId: followingRunId }))
+    return false;
   const [hold] = await tx.select().from(issueRecoveryActions).where(and(
     eq(issueRecoveryActions.companyId, companyId), eq(issueRecoveryActions.id, recoveryActionId),
     eq(issueRecoveryActions.sourceIssueId, issueId))).for("update");
@@ -78,13 +88,14 @@ export async function settleSupersededReviewHold(tx: Db, input: {
   // (legacy-execution-recovery.ts, resolved as blocked, fingerprint `native-workspace:<run>`). Never a person's hold
   // or decision, and never a hold that still owes recovery work (holdOwesRecoveryWork).
   const systemWrite = hold?.outcome === "cancelled" || (hold?.outcome === "blocked" && hold.fingerprint === `native-workspace:${sourceRunId}`);
-  if (!hold || hold.status !== "resolved" || !systemWrite || isHumanGate(hold)
+  if (!hold || hold.status !== "resolved" || !systemWrite || isHumanGate(hold) || hold.ownerUserId
     || !(EXECUTION_RECONCILIATION_CAUSES as readonly string[]).includes(hold.cause)) return false;
   const evidence = hold.evidence as Record<string, unknown>;
   const automatic = evidence.automaticRecovery as Record<string, unknown> | undefined;
   if (evidence.runId !== sourceRunId || !automatic || automatic.replay !== "blocked" || automatic.actionOutcome !== "unknown"
     || typeof automatic.policy !== "string" || !automatic.policy.startsWith("preserve_without_replay_") || automatic.runId !== sourceRunId
     || evidence.explicitUserContinuation || evidence.executionReconciliation || evidence.ownerGoneAttestation
+    || evidence.supersededReviewSettlement
     || holdOwesRecoveryWork(evidence, { supersededSource: true })) return false;
   // The recovery worker's own discovery predicates, read under the hold's row lock: a fallback check still pending
   // (any next check, a changed generation, or lease evidence after the last check) or a re-arm still pending.
@@ -121,7 +132,7 @@ export async function settleSupersededReviewHold(tx: Db, input: {
       .limit(1);
     if (effect) return false;
   }
-  const supersededReview = { sourceRunId, followingRunId, settledAt: now.toISOString() };
+  const supersededReview = { sourceRunId, followingRunId, by: followingRunId, settledAt: now.toISOString() };
   await tx.update(issueRecoveryActions).set({
     // An orphaned fresh-continuation recheck is retired with the hold, without replay; the receipt keeps it.
     evidence: sql`(${issueRecoveryActions.evidence} - 'freshContinuationCheck') || ${JSON.stringify({
@@ -321,4 +332,51 @@ export async function runCarriesChatMessage(tx: Db, input: { companyId: string; 
     eq(chatActions.companyId, input.companyId), eq(chatActions.kind, "inbound_wakeup"),
     sql`${chatActions.payload}->>'issueId' = ${input.issueId}`, inArray(sql<string>`${chatActions.payload}->>'commentId'`, ids))).limit(1);
   return Boolean(action);
+}
+
+/**
+ * The server's own expected cancellation of a superseded GitHub review (native, cancelled, github_review_superseded, from
+ * the control plane, by the system, no cancelling actor), with no person's Pi Stop recorded: confirmed, held, or a
+ * press still settling. Same reading as the retained-hold fallback's superseded-review guard.
+ */
+export function isServerSupersessionWithoutPersonStop(run: { status: string; errorCode: string | null; runtimeMode: string | null;
+  resultJson: Record<string, unknown> | null }) {
+  if (run.runtimeMode !== "native" || run.status !== "cancelled" || run.errorCode !== "github_review_superseded") return false;
+  const cancellation = readRunCancellation(run.resultJson);
+  const result = run.resultJson ?? {};
+  if (!cancellation?.expected || cancellation.source !== "control_plane" || cancellation.initiator.type !== "system"
+    || result.cancelledByActorType != null || result.cancelledByUserId != null) return false;
+  return result.personStopHeld == null && personStopOutcome(result) === null;
+}
+
+/**
+ * A person's veto on a blocked task: a block a person described (unblockDescriptor) or set (attributeBlock), or an open
+ * task blocking it. The same reading as interruption-block-release.ts.
+ */
+export async function personVetoStands(tx: Db, input: { companyId: string; issueId: string }) {
+  const [task] = await tx.select().from(issues).where(and(eq(issues.companyId, input.companyId), eq(issues.id, input.issueId)));
+  if (!task || task.status !== "blocked") return false;
+  if (task.unblockDescriptor) return true;
+  const blockedAt = task.blockedTransitionAt?.getTime();
+  const [blockEntry] = blockedAt === undefined ? [] : await tx.select({ actorType: activityLog.actorType, actorId: activityLog.actorId,
+    agentId: activityLog.agentId, details: activityLog.details }).from(activityLog).where(and(
+    eq(activityLog.companyId, task.companyId), eq(activityLog.entityType, "issue"), eq(activityLog.entityId, task.id),
+    sql`${activityLog.createdAt} between ${new Date(blockedAt - BLOCK_ATTRIBUTION_WINDOW_MS).toISOString()}::timestamptz
+      and ${new Date(blockedAt + BLOCK_ATTRIBUTION_WINDOW_MS).toISOString()}::timestamptz`,
+    blockedStatusDetailsSql(activityLog.details))).orderBy(desc(activityLog.createdAt)).limit(1);
+  if (attributeBlock(blockEntry, task.assigneeAgentId) === "user") return true;
+  const [openBlocker] = await tx.select({ id: issueRelations.id }).from(issueRelations)
+    .innerJoin(issues, and(eq(issues.id, issueRelations.issueId), eq(issues.companyId, issueRelations.companyId)))
+    .where(and(eq(issueRelations.companyId, task.companyId), eq(issueRelations.relatedIssueId, task.id),
+      eq(issueRelations.type, "blocks"), sql`${issues.status} not in ('done', 'cancelled')`)).limit(1);
+  return Boolean(openBlocker);
+}
+
+/** Whether the run delivers a person's own message: its wake was requested by a person and carries a comment. */
+async function runIsPersonsMessage(tx: Db, input: { companyId: string; runId: string }) {
+  const [row] = await tx.select({ actorType: agentWakeupRequests.requestedByActorType, context: heartbeatRuns.contextSnapshot })
+    .from(heartbeatRuns).innerJoin(agentWakeupRequests, and(eq(agentWakeupRequests.id, heartbeatRuns.wakeupRequestId),
+      eq(agentWakeupRequests.companyId, heartbeatRuns.companyId)))
+    .where(and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.id, input.runId)));
+  return row?.actorType === "user" && commentIdsOf((row.context ?? {}) as Record<string, unknown>).length > 0;
 }

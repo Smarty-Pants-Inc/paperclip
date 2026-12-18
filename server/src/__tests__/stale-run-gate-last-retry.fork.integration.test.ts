@@ -9,7 +9,7 @@
 import { randomUUID } from "node:crypto";
 import { and, eq, inArray, or, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { activityLog, agentWakeupRequests, agents, approvals, chatActions, chatEndpoints, companies, createDb, toolApplications, toolConnections, environmentLeases, heartbeatRuns, runIdentityContexts, issueApprovals, issueRecoveryActions,
+import { activityLog, agentWakeupRequests, agents, approvals, chatActions, issueRelations, chatEndpoints, companies, createDb, toolApplications, toolConnections, environmentLeases, heartbeatRuns, runIdentityContexts, issueApprovals, issueRecoveryActions,
   issueThreadInteractions, issues } from "@paperclipai/db";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { createRunDispatch } from "../modules/run-dispatch/index.js";
@@ -59,13 +59,20 @@ describe("the stale-run gate's cancel of a task's last queued retry (fork)", () 
   async function heldTask(options: { superseded?: boolean; ownerType?: "board" | "user"; retryOfSource?: boolean;
     continuationOfSource?: boolean; personTookHold?: boolean; waitingInput?: boolean; uncertainWrite?: boolean;
     newerReview?: "user" | "system"; commentless?: boolean;
-    orphanCheck?: boolean; workspaceSave?: WorkspaceSave; otherQueuedRun?: boolean } = {}) {
+    orphanCheck?: boolean; workspaceSave?: WorkspaceSave; otherQueuedRun?: boolean;
+    personStop?: "held" | "settling" | "confirmed" } = {}) {
     const issueId = randomUUID(), sourceRunId = randomUUID(), followingId = randomUUID(), followerComment = randomUUID();
     await db.insert(issues).values({ id: issueId, companyId, title: "Review pull request", status: "todo", assigneeAgentId: agentId });
     await db.insert(heartbeatRuns).values({ id: sourceRunId, companyId, agentId: options.superseded ? agentId : previousAgentId,
       status: options.superseded ? "cancelled" : "failed",
       runtimeMode: "native", nativeIssueId: issueId, errorCode: options.superseded ? "github_review_superseded" : "process_lost",
-      finishedAt: new Date(Date.now() - 60_000), contextSnapshot: { issueId, wakeReason: "issue_assigned" } });
+      finishedAt: new Date(Date.now() - 60_000), contextSnapshot: { issueId, wakeReason: "issue_assigned" },
+      // As cancelRun records the server's stop of a superseded review (app.ts stopSupersededGitHubReviewRun).
+      resultJson: options.superseded ? { cancellation: { source: "control_plane", expected: true, initiator: { type: "system" },
+        reason: "A replacement GitHub review is queued for the current head", recordedAt: new Date().toISOString() },
+        ...(options.personStop === "held" ? { personStopHeld: { pressedAt: new Date().toISOString(), userId: "user-reviewer" } }
+          : options.personStop === "settling" ? { personStop: { pending: [randomUUID()] } }
+          : options.personStop === "confirmed" ? { personStop: {} } : {}) } : null });
     const ownerType = options.ownerType ?? "board";
     const [hold] = await db.insert(issueRecoveryActions).values({ companyId, sourceIssueId: issueId, kind: "active_run_watchdog",
       status: options.superseded ? "active" : "resolved", outcome: options.superseded ? null : "cancelled", ownerType,
@@ -441,6 +448,51 @@ describe("the stale-run gate's cancel of a task's last queued retry (fork)", () 
       supersededReview: { followingRunId: followingId, retiredCheck: { kind: "exact_recovery_pending" } } });
     expect(workspace!.evidence.freshContinuation).toBeUndefined();
   }, 120_000);
+
+  it.each(["descriptor", "blocker"] as const)(
+    "never settles a superseded review's holds over a person's veto on the task (%s), unless the run is that person's message",
+    async veto => {
+      const { issueId, followingId } = await heldTask({ superseded: true, workspaceSave: "exhausted-refused", commentless: true });
+      await db.update(issues).set({ status: "blocked", blockedTransitionAt: new Date(),
+        ...(veto === "descriptor" ? { unblockDescriptor: { owner: { userId: "user-reviewer" }, action: "Check the new head first" } } : {}) })
+        .where(eq(issues.id, issueId));
+      if (veto === "blocker") {
+        const blockerId = randomUUID();
+        await db.insert(issues).values({ id: blockerId, companyId, title: "Fix the build first", status: "todo" });
+        await db.insert(issueRelations).values({ companyId, issueId: blockerId, relatedIssueId: issueId, type: "blocks" });
+      }
+      expect(await gate(followingId)).toMatchObject({ outcome: "cancelled", errorCode: "execution_reconciliation_required" });
+      const holds = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, issueId));
+      expect(holds.map(hold => (hold.evidence.automaticRecovery as { replay?: string }).replay)).toEqual(["blocked", "blocked"]);
+      // The veto, and its description, stand.
+      const [task] = await db.select().from(issues).where(eq(issues.id, issueId));
+      expect(task).toMatchObject({ status: "blocked" });
+      if (veto === "descriptor") expect(task!.unblockDescriptor).toMatchObject({ action: "Check the new head first" });
+      // That person's own message settles the holds (whether it then runs is the inherited-delivery check's).
+      const own = randomUUID(), comment = randomUUID();
+      const [wake] = await db.insert(agentWakeupRequests).values({ companyId, agentId, source: "on_demand", triggerDetail: "manual",
+        reason: "issue_commented", status: "claimed", requestedByActorType: "user", requestedByActorId: "user-reviewer",
+        runId: own, payload: { issueId, commentId: comment } }).returning();
+      await db.insert(heartbeatRuns).values({ id: own, companyId, agentId, status: "queued", wakeupRequestId: wake!.id,
+        contextSnapshot: { issueId, wakeReason: "issue_commented", wakeCommentId: comment, wakeCommentIds: [comment] } });
+      await db.update(issues).set({ executionRunId: own }).where(eq(issues.id, issueId));
+      await gate(own);
+      const after = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, issueId));
+      expect(after.map(hold => (hold.evidence.automaticRecovery as { replay?: string }).replay)).toEqual(["superseded", "superseded"]);
+      expect((await db.select().from(issues).where(eq(issues.id, issueId)))[0]).toMatchObject({ status: "blocked" });
+    }, 120_000);
+
+  it.each(["held", "settling", "confirmed"] as const)(
+    "never settles a superseded review's holds when a person pressed Stop in Pi (%s): the board route stays", async personStop => {
+      const { issueId, sourceRunId, followingId } = await heldTask({ superseded: true, workspaceSave: "exhausted-refused", personStop });
+      expect(await gate(followingId)).toMatchObject({ outcome: "cancelled", errorCode: "execution_reconciliation_required" });
+      const holds = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, issueId));
+      expect(holds.map(hold => (hold.evidence.automaticRecovery as { replay?: string }).replay)).toEqual(["blocked", "blocked"]);
+      expect(holds.every(hold => hold.evidence.supersededReview === undefined)).toBe(true);
+      const carryOn = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId),
+        eq(heartbeatRuns.retryOfRunId, sourceRunId)));
+      expect(carryOn).toEqual([]);
+    }, 120_000);
 
   it("never settles a superseded review's hold that a person took", async () => {
     const { followingId, holdId } = await heldTask({ superseded: true, personTookHold: true });
