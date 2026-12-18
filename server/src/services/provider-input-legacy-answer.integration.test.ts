@@ -127,32 +127,33 @@ emit({type:'turn.completed',usage:{input_tokens:1,output_tokens:1}});
 
   // An Agent Chat user on a direct adapter confirms a checkbox card. The wake carries the selection beside the card, and a chat
   // has no continuation: the selection is the only copy of the answer the run is sent. One chosen option's id holds a value
-  // registered for the task before the run (early), or one the run's own environment resolves to (late). The run starts
-  // without that option and keeps the safe one, and the person is told once, across a retry of the same answer.
-  it.each(["early", "late"] as const)("RED: a chat's checkbox confirmation with a refused option (%s): the safe choice is kept, the refused id is never sent, and the person is told once", async (when) => {
+  // registered for the task before the run (early), or one the run's own environment resolves to (late); it is chosen with a
+  // safe one (partial) or alone (only). The rest of the selection would read as the person's complete answer (or as no
+  // choice), so the run starts without the selection, and the person is told once, across a retry of the same answer.
+  it.each([["early", "partial"], ["late", "partial"], ["early", "only"], ["late", "only"]] as const)("RED: a chat's checkbox confirmation with a refused option (%s, %s): the selection is left out whole, the refused id is never sent, and the person is told once", async (when, chosen) => {
     const { root, db } = fixture;
     vi.stubEnv("PAPERCLIP_EPHEMERAL_SERVER", "true");
     vi.stubEnv("PAPERCLIP_STORAGE_PROVIDER", "s3");
     vi.stubEnv("PAPERCLIP_AGENT_JWT_SECRET", "synthetic-legacy-checkbox-jwt-secret");
     vi.stubEnv("AWS_EC2_METADATA_DISABLED", "true");
-    const storage = { ...createStorageService(createLocalDiskStorageProvider(path.join(root, `objects-${when}`))), provider: "s3" as const };
+    const storage = { ...createStorageService(createLocalDiskStorageProvider(path.join(root, `objects-${when}-${chosen}`))), provider: "s3" as const };
     vi.spyOn(storageModule, "getStorageService").mockReturnValue(storage);
     vi.spyOn(runLogModule, "getRunLogStore").mockReturnValue(objectLogFixture());
     const companyId = randomUUID(), agentId = randomUUID(), issueId = randomUUID(), sourceRunId = randomUUID(), userId = `checkbox-user-${randomUUID()}`;
-    const value = when === "early" ? "EARLYCHECKBOXKEYQWRTZPLMN" : "LATECHECKBOXKEYQWRTZPLMNB";
+    const value = `${when === "early" ? "EARLY" : "LATE"}${chosen === "partial" ? "PART" : "ONLY"}CHECKBOXKEYQWRTZPLMN`;
     await db.insert(authUsers).values({ id: userId, name: "Chat user", email: `${userId}@example.test`, createdAt: new Date(), updatedAt: new Date() });
-    await db.insert(companies).values({ id: companyId, name: `Checkbox ${when}`, issuePrefix: when === "early" ? "CBEA" : "CBLA",
+    await db.insert(companies).values({ id: companyId, name: `Checkbox ${when}`, issuePrefix: `CB${when === "early" ? "E" : "L"}${chosen === "partial" ? "P" : "O"}`,
       defaultResponsibleUserId: userId });
     await db.insert(companyMemberships).values({ companyId, principalId: userId, principalType: "user", status: "active", membershipRole: "owner" });
     const account = await aiConnectionService(db).save(companyId, userId, { provider: "openai", method: "api_key", ownership: "personal",
       name: "Selected test account", apiKey: "synthetic-selected-ssh-key", agentIds: [], allAgents: true }, "synthetic-selected-ssh-key");
     const config = await buildSshEnvLabFixtureConfig(fixture.sshd!);
-    const storedConfig = await normalizeEnvironmentConfigForPersistence({ db, companyId, environmentName: `Checkbox SSH ${when}`,
+    const storedConfig = await normalizeEnvironmentConfigForPersistence({ db, companyId, environmentName: `Checkbox SSH ${when} ${chosen}`,
       driver: "ssh", secretProvider: "local_encrypted", config: { ...config, useHostAuth: false } });
-    const [environment] = await db.insert(environments).values({ driver: "ssh", name: `Checkbox SSH ${when}`, config: storedConfig }).returning();
+    const [environment] = await db.insert(environments).values({ driver: "ssh", name: `Checkbox SSH ${when} ${chosen}`, config: storedConfig }).returning();
     await secretService(db).replaceSecretRefsForInstanceTarget({ targetType: "environment", targetId: environment.id },
       await collectEnvironmentSecretRefs({ db, environment: { id: environment.id, driver: "ssh", config: storedConfig } }));
-    const promptFile = path.join(root, `prompt-checkbox-${when}.txt`), command = path.join(root, `agent-checkbox-${when}`);
+    const promptFile = path.join(root, `prompt-checkbox-${when}-${chosen}.txt`), command = path.join(root, `agent-checkbox-${when}-${chosen}`);
     await fs.writeFile(promptFile, "");
     await fs.writeFile(command, `#!${process.execPath}
 if (process.argv.includes('--version')) { console.log('2.1.0'); process.exit(0); }
@@ -179,13 +180,14 @@ emit({type:'turn.completed',usage:{input_tokens:1,output_tokens:1}});
     // Early: the value is registered for the task's earlier run.
     if (when === "early") await createRunSecretRedactionRegistry(db).register(companyId, sourceRunId, value);
     const options = [{ id: `key-${value}`, label: "The first key" }, { id: "key-safe", label: "Safe choice" }];
+    const selected = chosen === "partial" ? options : options.slice(0, 1);
     const [card] = await db.insert(issueThreadInteractions).values({ companyId, issueId, kind: "request_checkbox_confirmation",
       sourceRunId, status: "accepted", continuationPolicy: "wake_assignee", createdByAgentId: agentId, resolvedByUserId: userId,
       resolvedAt: new Date(), payload: { version: 1, prompt: "Which keys may it use?", options },
-      result: { version: 1, outcome: "accepted", selectedOptionIds: options.map(option => option.id) } }).returning();
+      result: { version: 1, outcome: "accepted", selectedOptionIds: selected.map(option => option.id) } }).returning();
     // The wake a confirmed checkbox card sends (issues.ts), with the selection beside the card.
-    const checkboxSelection = { prompt: "Which keys may it use?", selectedOptionIds: options.map(option => option.id),
-      selectedOptions: options.map(option => ({ ...option, description: null })) };
+    const checkboxSelection = { prompt: "Which keys may it use?", selectedOptionIds: selected.map(option => option.id),
+      selectedOptions: selected.map(option => ({ ...option, description: null })) };
     const heartbeat = heartbeatService(db);
     const confirmation = async (attempt: number) => {
       await heartbeat.wakeup(agentId, { source: "automation", triggerDetail: "system", reason: "issue_commented",
@@ -211,8 +213,8 @@ emit({type:'turn.completed',usage:{input_tokens:1,output_tokens:1}});
       const notices = (await db.select().from(issueComments).where(eq(issueComments.issueId, issueId)))
         .filter(comment => ["Answer not sent", "Answer not passed to the agent"].includes((comment.presentation as { title?: string } | null)?.title ?? ""));
       expect({ runs: runs.map(run => run.status), prompts: prompts.length, refusedIdSent: prompts.some(prompt => prompt.includes(value)),
-        safeKept: prompts.length > 0 && prompts.every(prompt => prompt.includes("key-safe") && prompt.includes("Safe choice")), notices: notices.length })
-        .toEqual({ runs: ["succeeded", "succeeded"], prompts: 2, refusedIdSent: false, safeKept: true, notices: 1 });
+        selectionSent: prompts.some(prompt => prompt.includes("checkbox selection ids")), notices: notices.length })
+        .toEqual({ runs: ["succeeded", "succeeded"], prompts: 2, refusedIdSent: false, selectionSent: false, notices: 1 });
     } finally {
       await heartbeat.drainActiveRunExecutions();
     }
