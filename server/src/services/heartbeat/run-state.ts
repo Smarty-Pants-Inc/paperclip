@@ -591,6 +591,7 @@ const heartbeatRunReadAccessColumns = {
   companyId: heartbeatRuns.companyId,
   scopeKind: heartbeatRuns.scopeKind,
   issueId: heartbeatRuns.issueId,
+  status: heartbeatRuns.status,
 } as const;
 
 const heartbeatRunLogAccessColumns = {
@@ -598,7 +599,6 @@ const heartbeatRunLogAccessColumns = {
   logStore: heartbeatRuns.logStore,
   logRef: heartbeatRuns.logRef,
   runtimeMode: heartbeatRuns.runtimeMode,
-  status: heartbeatRuns.status,
   logBytes: heartbeatRuns.logBytes,
 } as const;
 

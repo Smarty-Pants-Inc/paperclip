@@ -4170,6 +4170,7 @@ export function heartbeatService(
             issueAssigneeOverrides,
             resolvedConfig,
             managedAiRuntime,
+            codeModeEnabled: context.paperclipCodeModeEnabled === true,
           },
           recovery: runOptions,
           trace: { providerTraceRequested, providerTraceCapture },
