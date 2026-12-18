@@ -351,6 +351,7 @@ import {
 import { PaperclipControlPlanePort } from "./paperclip-control-plane-port.js";
 import { assertNativeRetainedSandboxBinding, deferNativeControllerRecovery, NATIVE_RETAINED_OWNER_WAIT, NativeControllerRecoveryWaitingError, readNativeControllerRecovery, readWarmOwnerHandoverHint, resolveNativeControllerRecovery } from "./native-controller-recovery.js";
 import { databaseWorkScopeKey, subscribeDatabaseWork } from "@paperclipai/db/work-signals";
+import { boundedErrorFields } from "../../lib/bounded-log.js";
 import { importStoppedFollowerRecovery } from "./stopped-follower-recovery.js";
 import { dispatchVerifiedIdleTurn, hasWorkSinceIdleSave, idleTurnCheck, type IdleTurnCut, type IdleTurnLaunchFence, type SavedPiTurn } from "./native-idle-turn-launch.js";
 import { savedPiHistory } from "./native-harness-session-export.js";
@@ -1541,7 +1542,7 @@ async function recordProvenWarmOwnerClose(entry: WarmNativeSession) {
   if (!entry.sandboxLeaseDb) return;
   await recordWarmSessionOwnerClosed(entry.sandboxLeaseDb, { companyId: entry.companyId, runId: entry.runId,
     controllerBootId: currentControllerBootId() }).catch(error => {
-    logger.warn({ err: error, runId: entry.runId }, "could not record that the warm native session closed");
+    logger.warn({ ...boundedErrorFields(error), runId: entry.runId }, "could not record that the warm native session closed");
   });
 }
 
@@ -1730,10 +1731,12 @@ subscribeRunStartHandoverChanges(() => {
  * the SAME session within seconds instead of waiting out the idle timeout. A busy owner is
  * left alone: the waiting run asks again at its next re-check. Returns how many sessions were handed over.
  */
-export function handOverIdleWarmNativeSessions(ownerRunIds: ReadonlySet<string>): number {
+function handOverIdleWarmNativeSessions(scope: object, owners: readonly { companyId: string; runId: string }[]): number {
+  const targets = new Set(owners.map(owner => `${owner.companyId}:${owner.runId}`));
   let handedOver = 0;
   for (const [sessionId, entry] of warmNativeSessions) {
-    if (!ownerRunIds.has(entry.runId) || entry.busy || entry.idleTimer === null) continue;
+    if (!entry.sandboxLeaseDb || databaseWorkScopeKey(entry.sandboxLeaseDb) !== scope
+      || !targets.has(`${entry.companyId}:${entry.runId}`) || entry.busy || entry.idleTimer === null) continue;
     if (entry.idleTimer !== entry.handoverTimer) {
       clearTimeout(entry.idleTimer);
       armWarmNativeSessionIdleTimer(sessionId, entry, WARM_HANDOFF_CLOSE_DELAY_MS, "handover");
@@ -1746,15 +1749,22 @@ export function handOverIdleWarmNativeSessions(ownerRunIds: ReadonlySet<string>)
 
 /** The owner runs of this process's warm sessions that a waiting run names, read from the wait rows. Used when a
  * notification carried no hint (a reconnect), so a request is not lost with it. */
-async function warmOwnerRunsWaitedOn(db: Db): Promise<Set<string>> {
-  const ownerRunIds = [...new Set([...warmNativeSessions.values()].map(entry => entry.runId))];
-  if (ownerRunIds.length === 0) return new Set();
-  const rows = await db.select({ runId: sql<string>`${nativeRunFinalizations.failureDetail}->'waitingForOwner'->>'runId'` })
+async function warmOwnerRunsWaitedOn(db: Db) {
+  const scope = databaseWorkScopeKey(db);
+  const owners = new Map<string, string[]>();
+  for (const entry of warmNativeSessions.values()) {
+    if (!entry.sandboxLeaseDb || databaseWorkScopeKey(entry.sandboxLeaseDb) !== scope) continue;
+    const runs = owners.get(entry.companyId) ?? [];
+    runs.push(entry.runId);
+    owners.set(entry.companyId, runs);
+  }
+  if (!owners.size) return [];
+  const runId = sql<string>`${nativeRunFinalizations.failureDetail}->'waitingForOwner'->>'runId'`;
+  return db.select({ companyId: nativeRunFinalizations.companyId, runId })
     .from(nativeRunFinalizations).where(and(
       eq(nativeRunFinalizations.phase, "retryable_failure"), eq(nativeRunFinalizations.failureCode, NATIVE_RETAINED_OWNER_WAIT),
       sql`${nativeRunFinalizations.failureDetail}->'waitingForOwner'->>'controllerBootId' = ${currentControllerBootId()}`,
-      inArray(sql<string>`${nativeRunFinalizations.failureDetail}->'waitingForOwner'->>'runId'`, ownerRunIds)));
-  return new Set(rows.map(row => row.runId));
+      or(...Array.from(owners, ([companyId, runs]) => and(eq(nativeRunFinalizations.companyId, companyId), inArray(runId, runs))))));
 }
 
 const warmOwnerHandoverScopes = new WeakSet<object>();
@@ -1767,15 +1777,15 @@ function listenForWarmOwnerHandover(db: Db): void {
     subscribeDatabaseWork(db, DELIVERY_QUEUES.nativeWarmOwnerHandover, (event, hints) => {
       if (event !== "settled") return;
       const bootId = currentControllerBootId();
-      const named = new Set<string>();
+      const named = [];
       for (const hint of hints ?? []) {
         const owner = readWarmOwnerHandoverHint(hint);
-        if (owner?.controllerBootId === bootId) named.add(owner.runId);
+        if (owner?.controllerBootId === bootId) named.push(owner);
       }
-      if (named.size > 0) handOverIdleWarmNativeSessions(named);
+      if (named.length > 0) handOverIdleWarmNativeSessions(scope, named);
       else if (hints === undefined) {
-        void warmOwnerRunsWaitedOn(db).then(handOverIdleWarmNativeSessions).catch(error => {
-          logger.warn({ err: error }, "could not read the runs waiting on this controller's warm sessions");
+        void warmOwnerRunsWaitedOn(db).then(owners => handOverIdleWarmNativeSessions(scope, owners)).catch(error => {
+          logger.warn(boundedErrorFields(error), "could not read the runs waiting on this controller's warm sessions");
         });
       }
     });

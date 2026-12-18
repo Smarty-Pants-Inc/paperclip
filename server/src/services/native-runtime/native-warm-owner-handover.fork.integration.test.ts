@@ -3,6 +3,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { eq } from "drizzle-orm";
+import { subscribeDatabaseWork } from "@paperclipai/db/work-signals";
 import { afterAll, beforeAll, expect, it, vi } from "vitest";
 import { completionContracts, environmentLeases, environments, heartbeatRunEvents, heartbeatRuns, issues, nativeRunFinalizations } from "@paperclipai/db";
 import type { NativeExecutionInputV1 } from "@paperclipai/paperclip-runner";
@@ -234,11 +235,49 @@ describeEmbeddedPostgres("idle warm owner whose session another controller's run
       expect(await waiting.waitFromOtherController()).toBeInstanceOf(Date);
       // The hand-over request the retry's claim sends when it defers it (native-finalization-reconciler.ts).
       await waiting.db.transaction(tx => notifyDeliveryWork(tx, DELIVERY_QUEUES.nativeWarmOwnerHandover,
-        warmOwnerHandoverHint({ runId: waiting.ownerRunId, controllerBootId: waiting.ownerBootId })));
+        warmOwnerHandoverHint({ companyId: environment.current.companyId, runId: waiting.ownerRunId, controllerBootId: waiting.ownerBootId })));
       await vi.waitFor(() => expect(readNativeSessionIdleWork()).toBe("none"), { timeout: 10_000, interval: 100 });
       expect(owner.closeFailures).toEqual([]);
       // The retry's next re-check finds nothing left to wait for, though the owner's process is still alive.
       await vi.waitFor(async () => expect(await waiting.waitFromOtherController()).toBeNull(), { timeout: 5_000, interval: 100 });
+    } finally {
+      await owner.release();
+    }
+  }, 45_000);
+
+  it("only arms a hand-over for the owner's company and includes that company in the wait signal", async () => {
+    const owner = await idleOwnerWithWaitingSuccessor("WARM-WAITING-COMPANY", 900_000);
+    const target = { runId: owner.waiting.ownerRunId, controllerBootId: owner.waiting.ownerBootId };
+    const armed = vi.spyOn(logger, "info");
+    const requests: unknown[] = [];
+    const unsubscribe = subscribeDatabaseWork(owner.waiting.db, DELIVERY_QUEUES.nativeWarmOwnerHandover, (event, hints) => {
+      if (event === "settled") for (const hint of hints ?? []) requests.push(JSON.parse(hint));
+    });
+    try {
+      await owner.waiting.db.transaction(tx => notifyDeliveryWork(tx, DELIVERY_QUEUES.nativeWarmOwnerHandover,
+        JSON.stringify({ ...target, companyId: randomUUID() })));
+      expect.soft(armed.mock.calls.some(([fields]) => (fields as { armOrigin?: unknown })?.armOrigin === "handover")).toBe(false);
+      await owner.waiting.waitOnOwner(target.controllerBootId);
+      expect(requests.at(-1)).toEqual({ ...target, companyId: environment.current.companyId });
+      await vi.waitFor(() => expect(readNativeSessionIdleWork()).toBe("none"), { timeout: 10_000, interval: 100 });
+    } finally {
+      unsubscribe();
+      armed.mockRestore();
+      await owner.release();
+    }
+  }, 45_000);
+
+  it("recovers a matching company wait from the database after a notification was missed", async () => {
+    const owner = await idleOwnerWithWaitingSuccessor("WARM-WAITING-RECONNECT", 900_000);
+    try {
+      // No signal reached this boot. On reconnect only the committed wait is available.
+      await owner.waiting.waitOnOwner(randomUUID());
+      await owner.waiting.db.update(nativeRunFinalizations).set({ failureDetail: { waitingForOwner: {
+        runId: owner.waiting.ownerRunId, controllerBootId: owner.waiting.ownerBootId,
+      } } }).where(eq(nativeRunFinalizations.runId, owner.waiting.successorRunId));
+      await owner.waiting.db.transaction(tx => notifyDeliveryWork(tx, DELIVERY_QUEUES.nativeWarmOwnerHandover));
+      await vi.waitFor(async () => expect(await owner.waiting.waitFromOtherController()).toBeNull(), { timeout: 10_000, interval: 100 });
+      expect(owner.closeFailures).toEqual([]);
     } finally {
       await owner.release();
     }
