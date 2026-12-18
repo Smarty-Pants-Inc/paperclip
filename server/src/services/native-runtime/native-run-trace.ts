@@ -905,6 +905,8 @@ export function createNativeRunTrace(input: {
     measure,
     defer,
     finish,
+    /** Deferred timing rows are closed. Finishing open spans can still use the regular sinks. */
+    get finished(): boolean { return ended; },
   };
 }
 

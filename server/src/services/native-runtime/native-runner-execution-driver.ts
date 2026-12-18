@@ -73,11 +73,14 @@ export function runAsCallingRun<T>(runId: string, trace: NativeRunTrace, work: (
   return nativeRunnerRegistrationTrace.run({ runId, trace: new WeakRef(trace) }, work);
 }
 
-/** The run whose scope this is, with its trace while that run still holds it. */
+/**
+ * Return the caller's trace while it accepts deferred rows. Callbacks can run in this scope after finish,
+ * so late timings must not depend on when the garbage collector releases the trace.
+ */
 export function callingRun(): { runId: string; trace: NativeRunTrace } | undefined {
   const active = nativeRunnerRegistrationTrace.getStore();
   const trace = active?.trace.deref();
-  return active && trace ? { runId: active.runId, trace } : undefined;
+  return active && trace && !trace.finished ? { runId: active.runId, trace } : undefined;
 }
 
 // A late callback still belongs to its caller, not the session's next owner.
