@@ -11,7 +11,7 @@ import { pipeline } from "node:stream/promises";
 import { pipeline as streamPipeline, Readable, Transform } from "node:stream";
 import { isDeepStrictEqual } from "node:util";
 import { and, eq, sql } from "drizzle-orm";
-import { executionWorkspaceSnapshots, type Db } from "@paperclipai/db";
+import { executionWorkspaceSnapshots, workspaceOperations, type Db } from "@paperclipai/db";
 import { localEncryptedProvider } from "../secrets/local-encrypted-provider.js";
 import type { StoredSecretVersionMaterial } from "../secrets/types.js";
 import type { StorageService } from "../storage/types.js";
@@ -371,6 +371,11 @@ async function uploadVerifiedWorkspaceSnapshot(input: WorkspaceSnapshotUpload, v
       // Pin before an upload can become durable. The base lock serializes this check with retention's claim.
       const base = input.gitObjectBase;
       if (base) {
+        // Never put a compatibility tag on a migration's worktree inventory.
+        const [owner] = await tx.select({ phase: workspaceOperations.phase }).from(workspaceOperations).where(and(
+          eq(workspaceOperations.companyId, current.companyId), eq(workspaceOperations.executionWorkspaceId, current.executionWorkspaceId),
+          eq(workspaceOperations.id, current.sourceOperationId)));
+        if (owner?.phase !== "remote_workspace_snapshot") failure("git_base_invalid");
         const [held] = await tx.select({ status: executionWorkspaceSnapshots.status, generation: executionWorkspaceSnapshots.generation,
           digest: executionWorkspaceSnapshots.manifestDigest, metadata: executionWorkspaceSnapshots.metadata })
           .from(executionWorkspaceSnapshots).where(scope({ ...input, snapshotId: base.id })).for("update");
@@ -378,7 +383,11 @@ async function uploadVerifiedWorkspaceSnapshot(input: WorkspaceSnapshotUpload, v
           || held.digest !== base.digest || held.metadata?.gitObjectBaseId) failure("git_base_invalid");
       }
       await tx.update(executionWorkspaceSnapshots).set({ metadata: { ...current.metadata, uploads: [...previous, attempt],
-        ...(base ? { gitObjectBaseId: base.id, gitObjectBytes: base.bytes } : {}) }, updatedAt: new Date() }).where(scope(input));
+        // The prior retention worker only recognizes the workspace/snapshot pair in this array.
+        // A fresh full row never inherits it. Both readers release the pin when this row is deleted.
+        ...(base ? { gitObjectBaseId: base.id, gitObjectBytes: base.bytes,
+          importedWorkspaceChildren: [{ kind: "git_object_base", workspaceId: current.executionWorkspaceId, snapshotId: base.id }],
+        } : {}) }, updatedAt: new Date() }).where(scope(input));
       return true;
     });
     if (!recorded) {

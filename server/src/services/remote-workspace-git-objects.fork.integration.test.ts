@@ -19,6 +19,7 @@ import { startEmbeddedPostgresTestDatabase } from "../__tests__/helpers/embedded
 import { createLocalDiskStorageProvider } from "../storage/local-disk-provider.js";
 import { createStorageService } from "../storage/service.js";
 import { managedProjectCheckoutName } from "./managed-project-checkout-name.js";
+import { inspectImportedWorkspaceSourcePaths, prepareNestedWorkspaceImports } from "./remote-workspace-migration-tree.js";
 import { attachPreservedRemoteWorkspaceSnapshots } from "./remote-workspace-recovery-attachments.js";
 import { createSavedWorkspaceArchiveOpener } from "./saved-workspace-archive.js";
 import { captureRemoteWorkspaceDirectory, restoreRemoteWorkspaceArchive } from "./remote-workspace-snapshot-archive.js";
@@ -293,6 +294,61 @@ describe("registered project repository saves (fork)", () => {
     expect(await fs.readdir(path.join(missing, ".paperclip-recovered"))).toEqual([]);
   }, 90_000);
 
+  it("never treats a tagged ordinary save as a nested migration, alongside a real worktree import", async () => {
+    const f = await fixture(); await edit(f.repo);
+    const saved = await f.save(), delta = await f.snapshot(saved.snapshotId), base = await f.snapshot(f.baseId);
+    expect(delta.metadata?.importedWorkspaceChildren).toEqual([{ kind: "git_object_base", workspaceId: f.workspaceId, snapshotId: f.baseId }]);
+    const parent = { ...f.workspace, id: randomUUID(), cwd: path.join(root, "parent") };
+    const worktrees = path.join(parent.cwd, ".paperclip", "worktrees");
+    await fs.mkdir(worktrees, { recursive: true });
+    // Give both operations real eligible paths and matching digests. Only the phase distinguishes them.
+    for (const [row, name, phase] of [[base, "import", "remote_workspace_migration"], [delta, "save", "remote_workspace_snapshot"]] as const) {
+      const cwd = path.join(worktrees, name);
+      await git(f.repo, "worktree", "add", "--detach", cwd);
+      await db.update(workspaceOperations).set({ cwd, phase, metadata: { snapshotId: row.id, manifestDigest: row.manifestDigest } })
+        .where(eq(workspaceOperations.id, row.sourceOperationId!));
+    }
+    expect(await inspectImportedWorkspaceSourcePaths(db, parent)).toMatchObject([{ snapshotId: base.id }]);
+    expect(await prepareNestedWorkspaceImports({ db, storage: f.storage, workspace: parent, scratch: root }))
+      .toMatchObject([{ snapshotId: base.id, relativePath: ".paperclip/worktrees/import" }]);
+  }, 90_000);
+
+  it("does not propagate the legacy tag on renewal and releases the old base after the last retained delta", async () => {
+    const f = await fixture(); await edit(f.repo);
+    const old = await f.save("old");
+    await git(f.repo, "repack", "-ad");
+    const renewed = await f.save("renew"), fresh = await f.snapshot(renewed.snapshotId);
+    expect(fresh.metadata?.gitObjectBaseId).toBeUndefined();
+    expect(fresh.metadata?.importedWorkspaceChildren).toBeUndefined();
+    await fs.appendFile(path.join(f.repo, "note"), "next\n");
+    const latest = await f.save();
+    const tag = (snapshotId: string) => [{ kind: "git_object_base", workspaceId: f.workspaceId, snapshotId }];
+    expect((await f.snapshot(latest.snapshotId)).metadata?.importedWorkspaceChildren).toEqual(tag(fresh.id));
+    expect(await f.snapshot(old.snapshotId)).toMatchObject({ status: "superseded", metadata: { importedWorkspaceChildren: tag(f.baseId) } });
+    await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, f.runId));
+    const excludedCompanyIds = (await db.select({ id: companies.id }).from(companies)).map(row => row.id).filter(id => id !== f.companyId);
+    const retention = remoteWorkspaceSnapshotRetentionService(db, { storage: f.storage, mode: "dry-run", excludedCompanyIds,
+      now: () => new Date(Date.now() + 9 * 86_400_000) });
+    // The workspace and both bases are pinned, never twice for the same generation.
+    expect(await retention.tick()).toMatchObject({ checked: 4, pinned: 3, deleted: 0, failed: 0 });
+    await db.update(executionWorkspaceSnapshots).set({ status: "deleted" }).where(eq(executionWorkspaceSnapshots.id, old.snapshotId));
+    expect(await retention.tick()).toMatchObject({ checked: 3, pinned: 2, deleted: 0, failed: 0 });
+  }, 90_000);
+
+  it("honours the dedicated dependency without any compatibility tag", async () => {
+    const f = await fixture(); await edit(f.repo);
+    const saved = await f.save(), row = await f.snapshot(saved.snapshotId);
+    const { importedWorkspaceChildren, ...metadata } = row.metadata!;
+    expect(importedWorkspaceChildren).toHaveLength(1);
+    expect(metadata.gitObjectBaseId).toBe(f.baseId);
+    await db.update(executionWorkspaceSnapshots).set({ metadata, deleteAfter: null }).where(eq(executionWorkspaceSnapshots.id, row.id));
+    await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, f.runId));
+    const excludedCompanyIds = (await db.select({ id: companies.id }).from(companies)).map(row => row.id).filter(id => id !== f.companyId);
+    const retention = remoteWorkspaceSnapshotRetentionService(db, { storage: f.storage, mode: "dry-run", excludedCompanyIds,
+      now: () => new Date(Date.now() + 9 * 86_400_000) });
+    expect(await retention.tick()).toMatchObject({ checked: 1, pinned: 1, deleted: 0, failed: 0 });
+  }, 90_000);
+
   it("pins the same full generation for both a superseded and committed delta in retention's dry run", async () => {
     const f = await fixture();
     await edit(f.repo);
@@ -301,6 +357,9 @@ describe("registered project repository saves (fork)", () => {
     const two = await f.save();
     for (const id of [one.snapshotId, two.snapshotId]) {
       expect.soft((await f.snapshot(id)).metadata?.gitObjectBaseId).toBe(f.baseId);
+      expect.soft((await f.snapshot(id)).metadata?.importedWorkspaceChildren).toEqual([
+        { kind: "git_object_base", workspaceId: f.workspaceId, snapshotId: f.baseId },
+      ]);
       expect.soft((await f.inspect(id)).gitObjectBase?.snapshotId).toBe(f.baseId);
     }
     await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, f.runId));

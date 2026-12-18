@@ -536,7 +536,12 @@ files. A missing or mismatched base fails with
 The upload journal records `metadata.gitObjectBaseId` and `gitObjectBytes`
 under a lock on the full snapshot before the delta upload starts. Every such
 row pins that base until the dependent row is deleted, including superseded and
-unfinished uploads. Older readers reject the v2 manifest before extraction.
+unfinished uploads. Each dependent also records a `git_object_base` pair in
+`metadata.importedWorkspaceChildren` for the previous retention worker. This
+compatibility pin exists only on `remote_workspace_snapshot` operations, never
+on a migration. It has no worktree path. A renewed full save does not inherit
+it, and the next delta pins only its new base. Both workers disregard deleted
+dependents. Older readers still reject the v2 manifest before extraction.
 
 The current snapshot and active run/restore/recovery/unfinished-operation
 references pin saved data. Unreferenced superseded versions receive a seven-day

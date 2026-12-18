@@ -102,6 +102,8 @@ function correlatedPinRow(source: PinSourceColumns): PinRow {
 
 const importPin = (row: PinRow) => and(sql`${pinSource.companyId} = ${row.companyId}`, ne(pinSource.status, "deleted"),
   sql`${pinSource.metadata} ? 'importedWorkspaceChildren'`,
+  // A compatibility tag for an older controller is a childPin here, not a worktree import.
+  sql`(${pinSource.metadata}->>'gitObjectBaseId') is distinct from ${row.id}::text`,
   sql`${pinSource.metadata}->'importedWorkspaceChildren' @> ${row.importedChild}`);
 
 const operationPin = (row: PinRow) => and(sql`${workspaceOperations.companyId} = ${row.companyId}`,
