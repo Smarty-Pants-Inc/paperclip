@@ -1,8 +1,11 @@
 import { randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
 import { beforeAll, expect, it } from "vitest";
-import { agents, agentWakeupRequests, completionContracts, createDb, heartbeatRunEvents, heartbeatRuns, issueComments, issues } from "@paperclipai/db";
+import { agents, agentWakeupRequests, completionContracts, createDb, heartbeatRunEvents, heartbeatRuns, issueComments, issueQuestionResponseDeliveries, issueThreadInteractions, issues } from "@paperclipai/db";
 import { steerCommittedQueuedComment } from "../../modules/wake-queue/index.js";
+import { deliveredQueuedCommentIds } from "../queued-comment-delivery.js";
+import { releaseUncoveredSteeredWakes } from "../steered-wake-release.js";
+import { queuedCommentIdsFromWakePayload } from "../../lib/queued-comment-context.js";
 import { closeConversationResetHold } from "../../modules/wake-queue/index.js";
 import type { NativeExecutionInputV1, NativeSessionBackend } from "@paperclipai/paperclip-runner";
 import { describeEmbeddedPostgres, nativeRestartFixture } from "../../__tests__/helpers/native-restart.js";
@@ -116,6 +119,87 @@ describeEmbeddedPostgres("a live held Pi turn that is asked to close at its next
       if (before === undefined) delete process.env.PAPERCLIP_CROSS_PROCESS_WORK; else process.env.PAPERCLIP_CROSS_PROCESS_WORK = before;
       await finish(f);
     }
+  }, 60_000);
+
+  // Single-process chat (cross-process work off), a card answered while the NEXT reply is streaming. The answer is a saved wake whose receipt is the card, not a stored comment: steering it into the
+  // working turn would let the turn's opening reply be lost behind a final that names the card. It waits for its own turn; a person's message saved behind it still steers.
+  it("single-process chat: an answer saved while the reply streams is not steered into it, and the message behind it is", async () => {
+    const before = process.env.PAPERCLIP_CROSS_PROCESS_WORK;
+    process.env.PAPERCLIP_CROSS_PROCESS_WORK = "false";
+    const f = await startLiveTurn("held-answer-off");
+    try {
+      const { companyId } = environment.current;
+      await expect.poll(async () => (await getNativeSessionSteeringState(f.runId)).activeTurnId, { timeout: 15_000 }).toBe("turn-1");
+      const [run] = await f.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId));
+      const at = (seconds: number) => new Date(run!.createdAt.getTime() + seconds * 1000);
+      const sourceRunId = randomUUID(), questionCommentId = randomUUID(), interactionId = randomUUID(), userId = "person-held-answer-off";
+      await f.db.insert(heartbeatRuns).values({ id: sourceRunId, companyId, agentId: piAgentId, status: "succeeded", runtimeMode: "native", nativeIssueId: f.issueId,
+        invocationSource: "on_demand", createdAt: at(-600), startedAt: at(-600), finishedAt: at(-540), contextSnapshot: { issueId: f.issueId, taskId: f.issueId } });
+      await f.db.insert(issueComments).values({ id: questionCommentId, companyId, issueId: f.issueId, authorType: "agent", authorAgentId: piAgentId, createdByRunId: sourceRunId,
+        body: "Which one?", createdAt: at(-550) });
+      await f.db.insert(issueThreadInteractions).values({ id: interactionId, companyId, issueId: f.issueId, kind: "ask_user_questions", status: "answered",
+        continuationPolicy: "wake_assignee", sourceCommentId: questionCommentId, sourceRunId, createdByAgentId: piAgentId, resolvedByUserId: userId, resolvedAt: at(2),
+        payload: { version: 1, questions: [{ id: "q1", prompt: "Which one?", selectionMode: "single", required: true, options: [{ id: "a", label: "A" }, { id: "b", label: "B" }] }] },
+        result: { version: 1, answers: [{ questionId: "q1", optionIds: ["a"] }] }, createdAt: at(-550), updatedAt: at(2) } as never);
+      await f.db.insert(issueQuestionResponseDeliveries).values({ companyId, issueId: f.issueId, interactionId, sourceRunId, correlationId: `question-response:${interactionId}`,
+        payloadSha256: "x", status: "fallback_queued", deliveryMode: "wake_fallback" });
+      const runnerInstanceId = randomUUID(), sessionId = randomUUID();
+      await f.db.update(heartbeatRuns).set({ runnerInstanceId, nativeSessionId: sessionId }).where(eq(heartbeatRuns.id, f.runId));
+      await f.db.update(issues).set({ executionRunId: f.runId }).where(eq(issues.id, f.issueId));
+      const prp = (extra: Record<string, unknown>) => ({ prpEvent: { sourceKind: "runner", runId: f.runId, normalizedSessionId: sessionId, turnId: "turn-1", ...extra } });
+      await f.db.insert(heartbeatRunEvents).values({ companyId, runId: f.runId, agentId: piAgentId, seq: 1_001, eventType: "turn.submitted", sourceEventId: `${f.runId}:1`, sourceSeq: 1,
+        sourceInstanceId: runnerInstanceId, createdAt: at(1), payload: prp({ payload: { text: "the opening" } }) } as never);
+      await f.db.insert(heartbeatRunEvents).values({ companyId, runId: f.runId, agentId: piAgentId, seq: 1_002, eventType: "turn.started", createdAt: at(1), payload: { prpEvent: { turnId: "turn-1" } } });
+      await f.db.insert(agentWakeupRequests).values({ id: randomUUID(), companyId, agentId: piAgentId, source: "automation", triggerDetail: "system", reason: "issue_commented",
+        status: "deferred_issue_execution", requestedByActorType: "user", requestedByActorId: userId, requestedAt: at(2), idempotencyKey: `question-response:${interactionId}`,
+        payload: { issueId: f.issueId, interactionId, interactionKind: "ask_user_questions", interactionStatus: "answered", sourceCommentId: questionCommentId, sourceRunId,
+          wakeCommentId: questionCommentId, wakeCommentIds: [questionCommentId], mutation: "interaction",
+          _paperclipWakeContext: { issueId: f.issueId, taskId: f.issueId, interactionId, interactionKind: "ask_user_questions", interactionStatus: "answered", mutation: "interaction",
+            sourceCommentId: questionCommentId, sourceRunId, wakeCommentId: questionCommentId, wakeCommentIds: [questionCommentId], wakeReason: "issue_commented", source: "issue.interaction.respond" } } });
+      // The answer's route asks the held turn to close at its next idle, then the worker looks at what to steer.
+      await closeConversationResetHold(f.db, { companyId, issueId: f.issueId });
+      const answerOnly = await steerCommittedQueuedComment(f.db, { companyId, issueId: f.issueId, agentId: piAgentId }).then(v => v === undefined ? "none" : "sent", (e: { code?: string }) => `threw:${e.code ?? String(e)}`);
+      expect({ answerOnly, steered: f.steered }).toEqual({ answerOnly: "none", steered: [] });
+      const messageId = randomUUID();
+      await f.db.insert(issueComments).values({ id: messageId, companyId, issueId: f.issueId, authorType: "user", authorUserId: userId, body: "a message behind the answer", createdAt: at(3), updatedAt: at(3) });
+      await f.db.insert(agentWakeupRequests).values({ id: randomUUID(), companyId, agentId: piAgentId, source: "on_demand", triggerDetail: "manual", reason: "issue_commented",
+        status: "deferred_issue_execution", requestedByActorType: "user", requestedByActorId: userId, requestedAt: at(3), idempotencyKey: `conversation-comment:${messageId}`,
+        payload: { issueId: f.issueId, commentId: messageId, _paperclipWakeContext: { issueId: f.issueId, taskId: f.issueId, source: "issue.comment", wakeReason: "issue_commented",
+          commentId: messageId, wakeCommentId: messageId, wakeCommentIds: [messageId] } } });
+      const withMessage = await steerCommittedQueuedComment(f.db, { companyId, issueId: f.issueId, agentId: piAgentId }).then(v => v === undefined ? "none" : "sent", (e: { code?: string }) => `threw:${e.code ?? String(e)}`);
+      expect({ withMessage, steered: f.steered }).toEqual({ withMessage: "sent", steered: [expect.stringContaining("a message behind the answer")] });
+    } finally {
+      if (before === undefined) delete process.env.PAPERCLIP_CROSS_PROCESS_WORK; else process.env.PAPERCLIP_CROSS_PROCESS_WORK = before;
+      await finish(f);
+    }
+  }, 60_000);
+
+  // The provider took the steered message into the turn (its userMessage item started) and the turn then finished on its own question without replying to it. The release gives the message its wake
+  // back; the delivery check that runs at promotion must not count the message as delivered by that run, or the restored wake is dropped as empty and the message is never answered.
+  it("a steered message the turn took but never replied to is not counted as delivered, and its wake stays", async () => {
+    const f = await liveWorkingTurnAskedToClose("held-take-no-reply");
+    try {
+      const { companyId } = environment.current;
+      const [run] = await f.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId));
+      const messageId = randomUUID(), at = new Date(run!.createdAt.getTime() + 5), wakeId = randomUUID();
+      await f.db.insert(issueComments).values({ id: messageId, companyId, issueId: f.issueId, authorType: "user", authorUserId: "person-held-take-no-reply", body: "a message the turn takes", createdAt: at, updatedAt: at });
+      await f.db.insert(agentWakeupRequests).values({ id: wakeId, companyId, agentId: piAgentId, source: "on_demand", triggerDetail: "manual", reason: "issue_commented",
+        status: "deferred_issue_execution", requestedByActorType: "user", requestedByActorId: "person-held-take-no-reply", requestedAt: at, idempotencyKey: `conversation-comment:${messageId}`,
+        payload: { issueId: f.issueId, commentId: messageId, _paperclipWakeContext: { issueId: f.issueId, taskId: f.issueId, source: "issue.comment", wakeReason: "issue_commented",
+          commentId: messageId, wakeCommentId: messageId, wakeCommentIds: [messageId] } } });
+      await f.db.insert(heartbeatRunEvents).values({ companyId, runId: f.runId, agentId: piAgentId, seq: 1_000, eventType: "turn.started", payload: { prpEvent: { turnId: "turn-1" } } });
+      expect(await steerCommittedQueuedComment(f.db, { companyId, issueId: f.issueId, agentId: piAgentId })).toBeDefined();
+      expect(f.steered).toHaveLength(1);
+      // The provider's own record that the turn took it, then the turn ends successfully with no reply to it.
+      await new Promise(resolve => setTimeout(resolve, 20));
+      await f.db.insert(heartbeatRunEvents).values({ companyId, runId: f.runId, agentId: piAgentId, seq: 1_001, eventType: "item.started", sourceEventId: `${f.runId}:input`,
+        payload: { prpEvent: { turnId: "turn-1", itemId: `${f.runId}:input:${messageId}`, payload: { kind: "userMessage" } } } });
+      await f.db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, f.runId));
+      expect(await releaseUncoveredSteeredWakes(f.db, { companyId, runId: f.runId })).toEqual([messageId]);
+      const [wake] = await f.db.select({ status: agentWakeupRequests.status, payload: agentWakeupRequests.payload }).from(agentWakeupRequests).where(eq(agentWakeupRequests.id, wakeId));
+      expect({ status: wake!.status, ids: queuedCommentIdsFromWakePayload(wake!.payload) }).toEqual({ status: "deferred_issue_execution", ids: [messageId] });
+      expect([...await deliveredQueuedCommentIds(f.db, { companyId, issueId: f.issueId, agentId: piAgentId, commentIds: [messageId] })]).toEqual([]);
+    } finally { await finish(f); }
   }, 60_000);
 
   it("still refuses a message while a close request is being made (the fence of a close that is really under way)", async () => {
