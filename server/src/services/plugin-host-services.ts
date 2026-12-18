@@ -1,6 +1,7 @@
 import { assertAgentInteraction } from "./agent-interaction-policy.js";
 import { INBOX_READ_DROPPED_WARNING, retireInboxReadWhenRestrictionLifted, stripInboxReadFromDefaults } from "./inbox-read-grant-scope.js";
 import { currentPluginActingUser, currentPluginInteractionOrigin } from "./plugin-interaction-context.js";
+import type { PluginHostCallPolicyRefusal } from "@paperclipai/plugin-sdk";
 import { projectGitAuthorizationService } from "./project-git-authorization.js";
 import { createLiveEventDelivery } from "../realtime/live-event-delivery.js";
 import { createLiveRunEventRedactor } from "./live-run-event-redaction.js";
@@ -1051,6 +1052,11 @@ export function buildHostServices(
    * instance admin. A plugin acting on its own, with neither, keeps today's behaviour, as an agent under its own
    * grants does.
    */
+  /** A refusal by the primary-agent rule, typed so the plugin and the bridge can tell it from a fault. */
+  const primaryAgentRefusal = (denial: { explanation: string; reason: string }) =>
+    Object.assign(new HttpError(403, denial.explanation, { reason: denial.reason }), {
+      hostCallPolicyRefusal: "primary_agent_owner" satisfies PluginHostCallPolicyRefusal,
+    });
   const pluginCallActors = async (companyId: string, actorUserId?: string | null): Promise<AuthorizationActor[]> => {
     const actors: AuthorizationActor[] = [];
     // A write the plugin makes as a named person (actorUserId) is decided as that person's.
@@ -1079,7 +1085,7 @@ export function buildHostServices(
     if (!agentId) return;
     for (const actor of await pluginCallActors(companyId, actorUserId)) {
       const denial = await authorization.decidePrimaryAgentControl({ actor, action, companyId, agentId });
-      if (denial) throw new HttpError(403, denial.explanation, { reason: denial.reason });
+      if (denial) throw primaryAgentRefusal(denial);
     }
   };
   /**
@@ -1096,7 +1102,7 @@ export function buildHostServices(
       const denial = await authorization.decidePrimaryConversationWrite(actor, issue)
         ?? await authorization.decidePrimaryAgentControl({ actor, action: "issue:comment",
           companyId: issue.companyId, agentId: issue.conversationAgentId });
-      if (denial) throw new HttpError(403, denial.explanation, { reason: denial.reason });
+      if (denial) throw primaryAgentRefusal(denial);
     }
   };
 
