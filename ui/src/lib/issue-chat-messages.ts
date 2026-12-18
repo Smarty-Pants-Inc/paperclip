@@ -47,6 +47,8 @@ export interface IssueChatComment extends IssueComment {
   steeredIntoRunId?: string | null;
   /** Client only: a send the server is steering into the live reply, not yet acknowledged. */
   deliveryPreview?: "steer";
+  /** Client only: the delivery an unsaved send asked for (Steer, Queue or Interrupt). */
+  chatDeliveryPreview?: "steer" | "queue" | "interrupt";
   conversationAnchorAt?: Date | string | null;
   conversationAnchorSequence?: number;
 }

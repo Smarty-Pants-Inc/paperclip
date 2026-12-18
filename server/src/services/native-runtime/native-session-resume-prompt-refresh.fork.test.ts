@@ -129,6 +129,10 @@ describe("a kept Pi session across a runtime-context prompt change", () => {
     expect(selected.checkpoint).toBeNull();
   });
 
+  // A skill version bump together with an instructions edit: each rule accepts its own change under its own authority, and the two
+  // together are accepted only when BOTH authorities are present. Nothing else composes with them.
+  const editedInstructions = (parts: Omit<Context, "aggregateDigest">) =>
+    ({ ...parts, instructions: { ...parts.instructions, bundle: { ...parts.instructions.bundle, digest: "e".repeat(64) } } });
   it("refuses a prompt change together with a Pi model change (each alone is accepted)", () => {
     const withModel = (value: ReturnType<typeof execution>, model: string) => { value.provider = { kind: "pi_rpc", model }; return value; };
     expect(select(execution(previousRunId, current), withModel(execution(currentRunId, current), "fixture/other-model")).checkpoint?.sessionId).toBe(thread);

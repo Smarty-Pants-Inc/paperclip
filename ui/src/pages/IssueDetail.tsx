@@ -3,6 +3,7 @@ import { createUuid } from "@/lib/uuid";
 import { invalidateAfterInFlightRead, useRereadAfterJoinedInvalidation } from "@/lib/reread-after-joined-invalidation";
 import { invalidateInteractionRecordViews } from "@/lib/attention-record-views";
 import { companyProjectsQuery } from "@/lib/company-projects-query";
+import { mentionPoolIndexQuery } from "@/lib/mention-pool-query";
 import { IssueRecoveryActionCard, NativeControllerContainmentRecovery } from "../components/IssueRecoveryActionCard";
 import { boardContinuationHold, ContinuationHoldNotice } from "../components/ContinuationHoldNotice";
 import { useIssueIdBatches } from "@/hooks/useIssueIdBatches";
@@ -13,6 +14,7 @@ import { taskChatHashAnchor } from "@/components/task-chat/scroll-navigation";
 import { AgentChatReadProvider } from "@/hooks/useAgentChatRead";
 import { useCoordinatorWorkspaceEnabled } from "@/hooks/useCoordinatorWorkspaceEnabled";
 import { agentChatOwnerId, useAgentChatViewer, type AgentChatViewer } from "@/hooks/useAgentChatOwnership";
+import { ownerLabel, useReadOnlyPrimaryConversation } from "@/components/SidebarPrimaryAgents";
 import { TaskDecisionRecord } from "@/components/TaskDecisionRecord";
 import { useAccountBoundMutation } from "@/hooks/useAccountBoundMutation";
 import { bindAccount } from "@/lib/account-scope";
@@ -38,7 +40,7 @@ import { isPreviousServerStopCause, WorkspaceExportRecovery } from "../component
 import { DispositionRecoveryProvider } from "../components/DispositionRecoveryNotice";
 import { AgentAvatar } from "@/components/AgentAvatar";
 import { mergeComposerRunSettings, type ComposerRunSettings } from "@/components/task-chat/composer-run-settings";
-import { loadDraftSubmission, type ChatSendDelivery } from "@/lib/composer-draft";
+import { loadDraftSubmission, postedChatDelivery, type ChatSendDelivery } from "@/lib/composer-draft";
 import { AgentIdentity } from "@/components/AgentIdentity";
 import { clearLegacyChatMessageRequests } from "@/lib/chat-message-request";
 import { isOnboardingWelcomeChoice, OnboardingWelcomeContext, type WelcomeAnimation } from "@/lib/onboarding-chat";
@@ -427,6 +429,7 @@ import {
   Check,
   ChevronRight,
   Copy,
+  Eye,
   EyeOff,
   ScanEye,
   Flag,
@@ -542,7 +545,8 @@ type ActionableIssueThreadInteraction =
   | RequestCheckboxConfirmationInteraction;
 type ResolveRecoveryActionOutcome =
   "restored" | "false_positive" | "blocked" | "cancelled";
-type OptimisticChatComment = OptimisticIssueComment & { chatDeliveryPreview?: "steer" | "interrupt" };
+/** chatDeliveryPreview: the delivery the send asked for (Steer, Queue or Interrupt), until the server answers. */
+type OptimisticChatComment = OptimisticIssueComment & { chatDeliveryPreview?: "steer" | "queue" | "interrupt" };
 type IssueDetailComment = (IssueComment | OptimisticChatComment) & {
   serverCreatedAt?: Date | string;
   questionReceipt?: AskUserQuestionsInteraction;
@@ -1642,10 +1646,17 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
   externalReferences,
 }: IssueDetailChatTabProps) {
   const canReadConversationDetails = chatViewer === "owner";
+  // Another person's conversation with their Smarty (the sidebar opens it): readable, never writable, unless
+  // the viewer is an instance admin (one server-backed answer, shared with the page's controls).
+  const { entry: viewedPrimaryConversation } = useReadOnlyPrimaryConversation(chatViewer === "other"
+    ? { id: issueId, companyId, conversationAgentId: conversationMode ? issueAssigneeAgentId : null, conversationUserId } : null,
+  currentUserId);
   const conversationReadOnlyNotice = chatViewer === "checking"
     ? "Checking access to this chat…"
     : chatViewer === "other"
-      ? `${userLabelMap?.get(conversationUserId!) ?? "Another member"}’s chat. Ask your own Smarty to message them.`
+      ? viewedPrimaryConversation
+        ? `${ownerLabel(viewedPrimaryConversation.userName)}. You can read, not write.`
+        : `${userLabelMap?.get(conversationUserId!) ?? "Another member"}’s chat. Ask your own Smarty to message them.`
       : null;
   const welcome = useContext(OnboardingWelcomeContext);
   const welcomeChoice = welcome ? interactions.find(isOnboardingWelcomeChoice) : undefined;
@@ -1674,6 +1685,12 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
   const ThreadComponent = classicTaskInterfaceEnabled
     ? IssueChatThread
     : TaskChatThread;
+  // On another person's Smarty conversation the line sits at the top of the thread; the classic thread keeps it where the composer would be.
+  const readOnlyLine = viewedPrimaryConversation && !classicTaskInterfaceEnabled && conversationReadOnlyNotice
+    ? <p role="note" className="flex items-center gap-1.5 py-2 text-sm text-muted-foreground">
+        <Eye className="size-3.5 shrink-0" aria-hidden />{conversationReadOnlyNotice}
+      </p>
+    : null;
   const designSandbox = useDesignSandbox();
   const queryClient = useQueryClient();
   const issueQueryRef = queryIssueId ?? issueId;
@@ -3199,7 +3216,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
                 </>
               ) : null
             }
-            pinnedThreadHeader={classicTaskInterfaceEnabled ? undefined : pinnedThreadHeader}
+            pinnedThreadHeader={classicTaskInterfaceEnabled ? undefined : readOnlyLine ? <>{readOnlyLine}{pinnedThreadHeader}</> : pinnedThreadHeader}
             issueBrief={issueBrief}
             comments={classicTaskInterfaceEnabled ? commentsForThread.filter(comment => !hiddenThreadCommentIds.has(comment.id)) : commentsForThread}
             interactions={presentedInteractions}
@@ -3268,15 +3285,17 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
             composerPause={composerPause}
             composerInactive={composerPausePending}
             showComposer={!conversationReadOnlyNotice && (!composerAvailability || composerAvailability.available === true)}
-            composerDisabledReason={conversationReadOnlyNotice ?? composerAvailability?.reason ?? composerDisabledReason ?? (composerPausePending ? "Checking whether this task is paused…" : null)}
+            composerDisabledReason={readOnlyLine ? null : conversationReadOnlyNotice ?? composerAvailability?.reason ?? composerDisabledReason ?? (composerPausePending ? "Checking whether this task is paused…" : null)}
             composerHint={composerHint}
-            onVote={onVote}
+            onVote={viewedPrimaryConversation ? undefined : onVote}
             onAdd={onAdd}
             imageUploadHandler={onImageUpload}
             onAttachImage={onAttachImage}
             onInterruptQueued={interruptQueuedComments}
             queuedCommentQueue={visibleQueuedCommentQueue}
             chatSteeringDisposition={authoritativeQueuedCommentQueue?.steeringDisposition}
+            chatDeliveryHeld={Boolean(authoritativeQueuedCommentQueue?.queueId || authoritativeQueuedCommentQueue?.executionWait ||
+              authoritativeQueuedCommentQueue?.entries.some(entry => entry.automaticHold))}
             sentCommentIds={sentCommentIds}
             hiddenThreadCommentIds={hiddenThreadCommentIds}
             hiddenQueuedCommentIds={hiddenQueuedCommentIds}
@@ -3314,16 +3333,17 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
             stoppingRunLabel={grokWork ? "Stopping Paperclip work…" : "Pausing..."}
             stopRunVariant={grokWork ? "stop" : "pause"}
             runFinalizationActions={runFinalizationActions}
-            onAcceptInteraction={onAcceptInteraction}
-            onRejectInteraction={onRejectInteraction}
-            onSubmitInteractionAnswers={(interaction, answers) =>
+            // On another person's Smarty conversation the cards stay readable; their buttons are off.
+            onAcceptInteraction={viewedPrimaryConversation ? undefined : onAcceptInteraction}
+            onRejectInteraction={viewedPrimaryConversation ? undefined : onRejectInteraction}
+            onSubmitInteractionAnswers={viewedPrimaryConversation ? undefined : (interaction, answers) =>
               onSubmitInteractionAnswers(interaction, answers)
             }
-            onCancelInteraction={onCancelInteraction}
-            onSkipInteraction={onSkipInteraction}
-            onDismissInteraction={onDismissInteraction}
-            onSubmitInteractionVerdicts={onSubmitInteractionVerdicts}
-            onSubmitInteractionDecision={onSubmitInteractionDecision}
+            onCancelInteraction={viewedPrimaryConversation ? undefined : onCancelInteraction}
+            onSkipInteraction={viewedPrimaryConversation ? undefined : onSkipInteraction}
+            onDismissInteraction={viewedPrimaryConversation ? undefined : onDismissInteraction}
+            onSubmitInteractionVerdicts={viewedPrimaryConversation ? undefined : onSubmitInteractionVerdicts}
+            onSubmitInteractionDecision={viewedPrimaryConversation ? undefined : onSubmitInteractionDecision}
             issueWorkMode={issueWorkMode}
             onWorkModeChange={onWorkModeChange}
             stopPending={grokWork ? stopGrokWork.isPending : stopResponsePending}
@@ -4440,18 +4460,8 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
   // picker before that starts it at once.
   const { open: taskPickerOpen, setStatus: setTaskPickerStatus } = useTaskMentionPicker();
   const { data: mentionIssues = EMPTY_COMPACT_ISSUES, isPending: mentionIssuesPending, isError: mentionIssuesError } = useQuery({
-    queryKey: resolvedCompanyId
-      ? queryKeys.issues.mentionPoolIndex(resolvedCompanyId)
-      : ["issues", "mention-pool-index", "pending"],
-    queryFn: () =>
-      issuesApi.listCompact(resolvedCompanyId!, {
-        projection: "index",
-        limit: 100,
-        sortField: "updated",
-        sortDir: "desc",
-      }),
+    ...mentionPoolIndexQuery(resolvedCompanyId),
     enabled: !!resolvedCompanyId && (mentionPoolReady || taskPickerOpen),
-    staleTime: 60_000,
   });
   useEffect(() => {
     setTaskPickerStatus(mentionIssuesPending ? "pending" : mentionIssuesError ? "error" : "ready");
@@ -4498,9 +4508,11 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     queryFn: () => accessApi.getCurrentBoardAccess(),
     enabled: !!session?.user?.id,
   });
+  // Another person's conversation with their Smarty is read only (an instance admin's is not): no Stop, pause or resume there.
+  const viewingOthersPrimaryConversation = useReadOnlyPrimaryConversation(chatViewer === "other" ? issue : null, currentUserId).readOnly;
   const canManageTreeControl = Boolean(
     selectedCompanyId && boardAccess?.companyIds?.includes(selectedCompanyId),
-  );
+  ) && !viewingOthersPrimaryConversation;
   const canResolveBoardRecoveryAction = canBoardResolveRecoveryAction(
     selectedCompanyId,
     boardAccess,
@@ -6008,9 +6020,8 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
         assertCurrentAccount();
         queryClient.setQueryData(queryKeys.issues.detail(writableIssueId), updated);
       }
-      const explicitDelivery = chatDelivery && chatDelivery.mode !== "steer"
-        ? { mode: chatDelivery.mode, runId: chatDelivery.runId }
-        : undefined;
+      // Only a person's pick is posted; with none, the server applies the agent's own default.
+      const explicitDelivery = postedChatDelivery(chatDelivery);
       // The composer sends the person's exact text; the server must not decode a
       // literal `\n` in it (a single-line command or a Windows path).
       return issuesApi.addComment(writableIssueId, body, reopen, interrupt, attachmentIds, clientRequestId ?? createUuid(), nativeCommand, explicitDelivery, true, resubmitted);
@@ -6047,8 +6058,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
 
       if (optimisticComment) {
         commentSubmissionTimes.current.set(optimisticComment.clientId, optimisticComment.createdAt);
-        const preview = chatDelivery?.mode === "queue" ? undefined : chatDelivery?.mode;
-        setOptimisticComments((current) => [...current, { ...optimisticComment, clientRequestId, chatDeliveryPreview: preview }]);
+        setOptimisticComments((current) => [...current, { ...optimisticComment, clientRequestId, chatDeliveryPreview: chatDelivery?.mode }]);
       }
       if (previousIssue) {
         queryClient.setQueryData(
@@ -10170,14 +10180,14 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
                   onSubmitInteractionDecision={handleSubmitInteractionDecision}
                   assigneeUserId={issue.assigneeUserId ?? null}
                   onResumeFromBacklog={
-                    canResumeFromBacklog ? handleResumeFromBacklog : undefined
+                    canResumeFromBacklog && !viewingOthersPrimaryConversation ? handleResumeFromBacklog : undefined
                   }
                   resumeFromBacklogPending={
                     updateIssue.isPending &&
                     updateIssue.variables?.status === "todo"
                   }
                   onResumeAssignee={
-                    issue.assigneeAgentId ? handleResumeAssignee : undefined
+                    issue.assigneeAgentId && !viewingOthersPrimaryConversation ? handleResumeAssignee : undefined
                   }
                   resumeAssigneePending={resumeAssigneeAgent.isPending}
                   onTryAgainNoLiveExecutionPath={
