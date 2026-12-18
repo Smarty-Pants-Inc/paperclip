@@ -22,6 +22,8 @@ const SETTLED_FINALIZATION_PHASES = ["committed", "terminal_failure"] as const;
 export type NativeRunnerCheckpointCompactionOptions = {
   maxRuns?: number;
   afterRunId?: string;
+  // Fork: a maintenance pass may only rewrite the exact journal it fenced and budgeted.
+  runId?: string;
   minHeaderBytes?: number;
   signal?: AbortSignal;
 };
@@ -83,6 +85,7 @@ export async function compactSettledNativeRunnerCheckpoints(
     .where(and(
       sql`${nativeRunnerCheckpoints.part} = 'header'`,
       options.afterRunId ? gt(nativeRunnerCheckpoints.runId, options.afterRunId) : undefined,
+      options.runId !== undefined ? eq(nativeRunnerCheckpoints.runId, options.runId) : undefined,
       sql`pg_column_size(${nativeRunnerCheckpoints.material}) > ${minHeaderBytes}`,
       sql`coalesce(${nativeRunnerCheckpoints.material}->>'schema', '') not like 'paperclip.native-runner-checkpoint-retirement.%'`,
       sql`not (coalesce(${heartbeatRuns.runnerProfileJson}, '{}'::jsonb) ? 'nativeHarnessFilesystemIndependence')`,
