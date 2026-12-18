@@ -586,7 +586,7 @@ export async function loadNativeRunnerCheckpointPart(db: Pick<Db, "select">, bin
     eq(nativeRunnerCheckpoints.companyId, binding.companyId), eq(nativeRunnerCheckpoints.issueId, binding.issueId),
     eq(nativeRunnerCheckpoints.runId, binding.runId), eq(nativeRunnerCheckpoints.part, part))).limit(1);
   if (!row) return null;
-  return decryptPart(createLocalEncryptedCipher("read"), binding, part, row.material);
+  return decryptNativeRunnerCheckpointPart(createLocalEncryptedCipher("read"), binding, part, row.material);
 }
 
 /** Exact-run bounded metadata read; never loads command/event payload records. */
