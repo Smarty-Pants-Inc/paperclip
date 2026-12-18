@@ -187,6 +187,16 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
             path: string,
             options?: Parameters<typeof githubBotRequest>[3],
           ) => github<T>(`${prefix}${path}`, options);
+          // Read the pull last: it can close while we look up the check.
+          // A failed lookup must not prevent settling a stale or closed pull.
+          const checks = fresh.result?.state !== state
+            ? await request<{ check_runs: GitHubReviewCheckRun[] }>(
+                `/commits/${event.headSha}/check-runs?check_name=${encodeURIComponent(checkName)}&per_page=100`,
+              ).then(({ check_runs }) => ({ runs: check_runs })).catch((error: unknown) => {
+                if (error instanceof GitHubPublicationLeaseLost) throw error;
+                return { error };
+              })
+            : null;
           const current = await request<GitHubReviewPullHead>(
             `/pulls/${event.pullNumber}`,
           );
@@ -216,11 +226,20 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
             });
             return;
           }
+          if (current.state === "closed" || current.merged) {
+            // Only cancel this check. An unchanged head can still receive an assessment.
+            await lease.commit(async (tx) => {
+              await tx.update(chatActions).set({
+                status: "cancelled",
+                result: { code: "pull_closed" },
+                updatedAt: new Date(),
+              }).where(eq(chatActions.id, id));
+            });
+            return;
+          }
           let postedCheckId = typeof fresh.result?.checkId === "string" ? fresh.result.checkId : undefined;
-          if (fresh.result?.state !== state) {
-            const checks = await request<{ check_runs: GitHubReviewCheckRun[] }>(
-              `/commits/${event.headSha}/check-runs?check_name=${encodeURIComponent(checkName)}&per_page=100`,
-            );
+          if (checks) {
+            if ("error" in checks) throw checks.error;
             const allowBoardMetadata = githubReviewAllowsBoardMetadata(current, event.repositoryId);
             const { check, externalId, nonPrivateDetailsUrl } = githubReviewCheckTarget({
               repositoryId: event.repositoryId,
@@ -228,7 +247,7 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
               number: event.pullNumber,
               headSha: event.headSha,
               appId: source.endpoint.botExternalId,
-            }, allowBoardMetadata, checks.check_runs);
+            }, allowBoardMetadata, checks.runs);
             let detailsUrl: string | null = nonPrivateDetailsUrl;
             if (allowBoardMetadata) {
               const origin = runtimePublicOrigin();
