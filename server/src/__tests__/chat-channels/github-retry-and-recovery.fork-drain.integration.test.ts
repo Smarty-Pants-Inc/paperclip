@@ -3,14 +3,13 @@ import { and, eq } from "drizzle-orm";
 import { expect, it } from "vitest";
 import {
   agents, agentWakeupRequests, chatActions, completionContracts, heartbeatRuns, issueRecoveryActions, issues,
-  nativeRunFinalizations, nativeRunResults,
+  nativeRunFinalizations, nativeRunResults, workspaceOperations,
 } from "@paperclipai/db";
-import { createPostgresWakeQueueAdapter } from "../../modules/wake-queue/adapters/postgres.js";
-import { createReleaseIssueExecution } from "../../modules/wake-queue/application/use-cases.js";
+import { createDeliveryWorkCoordinator } from "../../services/delivery-work-coordinator.js";
+import { getExecutionBlocker } from "../../services/execution-blocker.js";
 import { settleUnrecoverableExecutions } from "../../services/execution-recovery-resolution.js";
 import { heartbeatService } from "../../services/heartbeat.js";
 import { issueService } from "../../services/issues.js";
-import { finalizeNativeRun } from "../../services/native-runtime/native-run-finalizer.js";
 import { cancellationResultJson, requestedRunCancellation } from "../../services/run-cancellation.js";
 import { createGitHubHarness } from "./github-harness.js";
 import { createChatChannelHarness } from "./harness.js";
@@ -22,7 +21,7 @@ describeEmbeddedPostgres("GitHub input after a restart", () => {
   const fixtures = createRetryFixtures(h, createGitHubHarness(h));
   type Cancellation = "no receipt" | "unrequested" | "person" | "pause" | "operator";
 
-  async function drainReview(mode: Cancellation) {
+  async function drainReview(mode: Cancellation, priorHold = false) {
     const db = h.db;
     const f = await fixtures.currentGitHubTaskRetryFixture();
     const { runId, issue: { id: issueId }, fixture: { companyId, assignedAgentId: agentId } } = f;
@@ -52,14 +51,34 @@ describeEmbeddedPostgres("GitHub input after a restart", () => {
     await db.update(nativeRunFinalizations).set({ phase: "observed", attempt: 1, resultId }).where(eq(nativeRunFinalizations.runId, runId));
     const drain = await heartbeat.drainRunningRunsForShutdown("SIGTERM", new Date(), [runId]);
     expect(drain.restartSuspendedRunIds).toEqual([runId]);
-    await finalizeNativeRun({ db, runId, workspaceFinalizeStatus: "succeeded", projectRunStatus: true });
     // The executor sometimes records the cancellation too. The finalizer alone does not.
     if (mode === "unrequested") {
-      const [ended] = await h.readHeartbeatRunsById(runId);
-      await db.update(heartbeatRuns).set({ resultJson: cancellationResultJson(ended, "cancelled",
-        { ...ended.resultJson, prpRunTerminalState: "cancelled" }, "cancelled", "Native session cancelled") })
+      const [source] = await h.readHeartbeatRunsById(runId);
+      await db.update(heartbeatRuns).set({ resultJson: cancellationResultJson(source, "cancelled",
+        { ...source.resultJson, prpRunTerminalState: "cancelled" }, "cancelled", "Native session cancelled") })
         .where(eq(heartbeatRuns.id, runId));
     }
+    if (priorHold) {
+      // An earlier server already blocked the task. The next server finds
+      // this watchdog record when it finishes the accepted result.
+      const blocked = await issueService(db).update(issueId, { status: "blocked" });
+      await db.insert(issueRecoveryActions).values({ companyId, sourceIssueId: issueId, status: "active",
+        kind: "active_run_watchdog", ownerType: "board", returnOwnerAgentId: agentId,
+        cause: "native_continuation_requires_reconciliation", fingerprint: `native-continuation:${runId}`,
+        evidence: { runId, nativeFailureBlock: { runId, statusVersion: Number(blocked!.statusVersion) } },
+        nextAction: "The run stopped before it finished.", maxAttempts: 3 });
+    }
+    // The next server's result worker owns both finalization and release of the task.
+    await db.insert(workspaceOperations).values({ companyId, issueId, heartbeatRunId: runId,
+      phase: "workspace_finalize", status: "succeeded" });
+    const errors: unknown[] = [];
+    const delivery = createDeliveryWorkCoordinator({ owner: db, canRun: () => true, onError: error => errors.push(error) });
+    try {
+      await heartbeatService(db).registerNativeResultCommitWork(delivery, () => true).ready;
+    } finally {
+      await delivery.stop();
+    }
+    expect(errors).toEqual([]);
     const [run] = await h.readHeartbeatRunsById(runId);
     const [coord] = await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, runId));
     expect(run.status).toBe("cancelled");
@@ -68,15 +87,12 @@ describeEmbeddedPostgres("GitHub input after a restart", () => {
     });
     if (mode === "no receipt") expect(run.resultJson?.cancellation).toBeUndefined();
     expect(coord).toMatchObject({ phase: "committed", resultId, leaseOwner: null });
-    await createReleaseIssueExecution({
-      issueLock: createPostgresWakeQueueAdapter(db, {
-        resolveResponsibleUserId: async () => "owner-user",
-        getRoutineEnv: async () => ({ routineId: null, env: null, responsibleUserId: null }),
-        resolveSessionBeforeForWakeup: async () => null,
-      }),
-      recovery: { escalateStrandedAssignedIssue: async () => {}, escalateStrandedRecoveryIssueInPlace: async () => {} },
-    })({ companyId, runId, now: new Date(), suppressImmediateRecovery: true });
-    const holds = () => db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, issueId));
+    expect((await h.readIssuesById(issueId))[0].executionRunId).toBeNull();
+    // An idle assigned task can also have a stranded-work notice. Check the
+    // native watchdog here; the run assertions below prove actual delivery.
+    const holds = () => db.select().from(issueRecoveryActions).where(and(
+      eq(issueRecoveryActions.sourceIssueId, issueId), eq(issueRecoveryActions.kind, "active_run_watchdog"),
+    ));
     const successors = async () => (await h.readHeartbeatRunsByCompanyId(companyId))
       .filter(row => row.contextSnapshot?.issueId === issueId && row.id !== runId);
     async function sweep() {
@@ -108,7 +124,8 @@ describeEmbeddedPostgres("GitHub input after a restart", () => {
       await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() })
         .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.status, "running")));
     }
-    expect(await holds()).toEqual([]);
+    if (priorHold) expect(await holds()).toMatchObject([{ status: "active", ownerType: "board", evidence: { runId } }]);
+    else expect(await holds()).toEqual([]);
     await expectStopped();
     return { companyId, agentId, issueId, runId, heartbeat, holds, successors, sweep, sendComment,
       expectStopped, expectHistory, freeSlot };
@@ -121,14 +138,7 @@ describeEmbeddedPostgres("GitHub input after a restart", () => {
   });
 
   it.each(cases)("settles an older board hold and starts its waiting review once: %s", async mode => {
-    const f = await drainReview(mode);
-    // Earlier releases blocked this task even though its finalizer already committed.
-    const blocked = await issueService(h.db).update(f.issueId, { status: "blocked" });
-    await h.db.insert(issueRecoveryActions).values({ companyId: f.companyId, sourceIssueId: f.issueId, status: "active",
-      kind: "active_run_watchdog", ownerType: "board", returnOwnerAgentId: f.agentId,
-      cause: "native_continuation_requires_reconciliation", fingerprint: `native-continuation:${f.runId}`,
-      evidence: { runId: f.runId, nativeFailureBlock: { runId: f.runId, statusVersion: Number(blocked!.statusVersion) } },
-      nextAction: "The run stopped before it finished.", maxAttempts: 3 });
+    const f = await drainReview(mode, true);
     const inbound = await f.sendComment();
     expect((await h.readAgentWakeupRequestsById(inbound.id))[0]).toMatchObject({ status: "deferred_issue_execution", runId: null });
     await f.expectStopped();
@@ -158,8 +168,8 @@ describeEmbeddedPostgres("GitHub input after a restart", () => {
   async function expectOneRun(f: Awaited<ReturnType<typeof drainReview>>, inbound: typeof chatActions.$inferSelect) {
     await f.sweep();
     await f.sweep();
-    expect((await h.readIssuesById(f.issueId))[0].status).not.toBe("blocked");
     const runs = await f.successors();
+    expect(await getExecutionBlocker(h.db, f.companyId, f.issueId)).toBeNull();
     expect(runs).toHaveLength(1);
     expect((await h.readAgentWakeupRequestsById(inbound.id))[0].runId).toBe(runs[0].id);
     expect(runs[0]).toMatchObject({ status: "queued", retryOfRunId: null,
