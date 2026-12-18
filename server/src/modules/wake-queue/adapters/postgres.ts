@@ -686,6 +686,12 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
       await notifyChatRunMilestones(tx, { companyId: input.companyId, issueId: input.issue.id });
       await bindSavedInputContinuation(tx, { companyId: input.companyId, issueId: input.issue.id, agentId: input.deferredAgent.id,
         wakeId: input.wakeId, context: input.contextSnapshot });
+      // The promoted question is a new turn, not another retry. Keep the
+      // author boundary from its saved quota receipt without inheriting the
+      // holder's retry chain or trusting a flag in the incoming context.
+      const holderId = input.payload.quotaQuestionHolderRunId;
+      const quotaQuestion = input.payload.mutation === "annotation_reaction" &&
+        input.contextSnapshot.annotationReaction === "question" && typeof holderId === "string" && isUuidLike(holderId);
       const newRun = await tx
         .insert(heartbeatRuns)
         .values({
@@ -699,6 +705,15 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
             ? readNonEmptyString(input.contextSnapshot.retryOfRunId)
             : null,
           contextSnapshot: input.contextSnapshot,
+          ...(quotaQuestion ? { resultJson: sql`(select '{"quotaInputHeld":true}'::jsonb
+            from ${agentWakeupRequests} w join ${heartbeatRuns} h on h.id = ${holderId}
+            join ${heartbeatRuns} prior on prior.id = h.retry_of_run_id
+            where w.id = ${input.wakeId} and w.company_id = ${input.companyId} and w.agent_id = ${input.deferredAgent.id}
+              and w.idempotency_key like 'annotation-question-reaction:%' and w.payload->>'quotaQuestionHolderRunId' = h.id::text
+              and h.company_id = w.company_id and h.agent_id = w.agent_id and h.issue_id = ${input.issue.id}
+              and h.scheduled_retry_reason = ${PROVIDER_LIMIT_WAIT_RETRY_REASON}
+              and prior.company_id = h.company_id and prior.agent_id = h.agent_id and prior.issue_id = h.issue_id
+              and prior.result_json#>>'{providerLimitWait,episodeRunId}' is not null)` } : {}),
           responsibleUserId: input.responsibleUserId,
           sessionIdBefore: input.sessionBefore,
           continuationAttempt: readContinuationAttempt(input.contextSnapshot.livenessContinuationAttempt),
