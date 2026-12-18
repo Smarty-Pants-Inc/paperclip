@@ -9,6 +9,8 @@ import { terminalWorkspaceRunStates, workspaceExportCauses } from "./workspace-r
 export async function adoptHistoricalWorkspaceRecoveries(db: Db) {
   const rows = await db.select().from(issueRecoveryActions).where(and(
     sql`not (${issueRecoveryActions.evidence} ? 'systemRecovery')`,
+    // Ours: a superseded review's settled hold is never adopted (adoptSystemRecovery refuses it), so it is not selected.
+    sql`not ${settledSupersededReviewHoldSql()}`,
     sql`${issueRecoveryActions.evidence}->>'runId' ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'`,
     sql`(${issueRecoveryActions.evidence}->'workspaceRestoreRecovery'->>'schema' = 'paperclip.workspace-restore-recovery.v1'
       or ${inArray(issueRecoveryActions.cause, workspaceExportCauses)})`,
