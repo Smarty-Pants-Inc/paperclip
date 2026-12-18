@@ -124,12 +124,18 @@ function pendingRetirement(previous: CustodyDebt | undefined, lease: CustodyLeas
   return { terminalDestroy: request };
 }
 
+export type PiResume = { token: string; epoch: string; requireLive: boolean };
+type CustodyDecision = "held" | "clear" | PiResume;
+type StopEvidence = { receipt?: unknown; stopIntent?: boolean; runnerClose?: "settled" | "failed" | "unconfirmed" };
+
 /** Caller owns the exact lease FOR UPDATE. A missing receipt (including an already stopped box) is never authority.
  * Opening the hold commits even when the requested retirement or handoff is refused. */
-export async function holdPiCustody(tx: Db, lease: CustodyLease, options: {
-  receipt?: unknown; stopIntent?: boolean; runnerClose?: "settled" | "failed" | "unconfirmed"; resume?: boolean; reserve?: string;
-} = {}): Promise<boolean> {
-  if (!isBoatBox(lease)) return false;
+export async function holdPiCustody(tx: Db, lease: CustodyLease, options: StopEvidence = {}) {
+  return await decidePiCustody(tx, lease, options) === "held";
+}
+
+async function decidePiCustody(tx: Db, lease: CustodyLease, options: StopEvidence & { reserve?: string }): Promise<CustodyDecision> {
+  if (!isBoatBox(lease)) return "clear";
   const debts = await lockPiBox(tx, lease);
   const reserved = debts.find(d => d.evidence.reservation);
   const existing = debts.find(d => d.status === "open");
@@ -138,7 +144,7 @@ export async function holdPiCustody(tx: Db, lease: CustodyLease, options: {
   // when settling an intent written by an older controller. A cold reservation may have sent a restart.
   if (reserved && (reserved !== existing || reserved !== debts[0] || reserved.leaseId !== lease.id ||
       reserved.evidence.provisional !== true || reserved.evidence.acquiredAt !== lease.acquiredAt.toISOString() ||
-      !(options.stopIntent || proof))) return true;
+      !(options.stopIntent || proof))) return "held";
   const supervision = options.runnerClose ? { unquiesced_at_stop: true, runnerClose: options.runnerClose } : {};
   if (existing) {
     if (existing.leaseId === lease.id && (proof || options.runnerClose || reserved)) {
@@ -150,18 +156,18 @@ export async function holdPiCustody(tx: Db, lease: CustodyLease, options: {
         delete evidence.attempt;
       }
       // Never rebind a queued proof to a different stop, even if a late callback reports success.
-      if (proof && evidence.stopOperationId && evidence.stopOperationId !== proof.stopOperationId) return true;
+      if (proof && evidence.stopOperationId && evidence.stopOperationId !== proof.stopOperationId) return "held";
       await tx.update(piCustodyDebts).set({ evidence: { ...evidence, ...proof, ...supervision }, dueAt: new Date(), updatedAt: new Date() })
         .where(eq(piCustodyDebts.epoch, existing.epoch));
       await notifyEnvironmentCleanup(tx, { companyId: lease.companyId, leaseId: lease.id });
     }
-    return true;
+    return "held";
   }
   const latest = debts[0];
-  if (options.resume && (latest?.evidence.unquiesced_at_stop || lease.metadata?.pendingCleanupInFlight === true &&
-      !lease.metadata?.nativeWorkspaceExportResume && !lease.metadata?.sandboxStopAndRetain)) return true;
+  if (options.reserve && (latest?.evidence.unquiesced_at_stop || lease.metadata?.pendingCleanupInFlight === true &&
+      !lease.metadata?.nativeWorkspaceExportResume && !lease.metadata?.sandboxStopAndRetain)) return "held";
   const facts = await piBoxFacts(tx, lease);
-  if (!facts.unknown && !facts.runs.length && !options.runnerClose) return false;
+  if (!facts.unknown && !facts.runs.length && !options.runnerClose) return "clear";
   const same = latest && latest.leaseId === lease.id && !latest.evidence.consumed &&
     (!latest.evidence.acquiredAt || latest.evidence.acquiredAt === facts.acquiredAt) &&
     JSON.stringify(latest.evidence.runIds) === JSON.stringify(facts.runIds);
@@ -173,20 +179,22 @@ export async function holdPiCustody(tx: Db, lease: CustodyLease, options: {
         evidence: { ...latest.evidence, reservation: options.reserve, priorStatus: latest.status }, updatedAt: new Date() })
         .where(eq(piCustodyDebts.epoch, latest.epoch));
       await notifyEnvironmentCleanup(tx, { companyId: lease.companyId, leaseId: lease.id });
+      return { token: options.reserve, epoch: latest.epoch, requireLive: false };
     }
-    return false;
+    return "clear";
   }
   // Retention describes the controller's intent. A provider auto-stop can already have frozen the disk.
   // Reserve even the live path until the exact read and the ownership CAS agree. A crash leaves a due check.
-  const provisional = options.resume && options.reserve && !facts.unknown && (lease.status === "active" || lease.status === "retained") &&
-    !lease.metadata?.remoteExecutionTermination && !lease.metadata?.sandboxStopAndRetain;
   const epoch = randomUUID();
+  const provisional = options.reserve && !facts.unknown && (lease.status === "active" || lease.status === "retained") &&
+    !lease.metadata?.remoteExecutionTermination && !lease.metadata?.sandboxStopAndRetain
+    ? { token: options.reserve, epoch, requireLive: true } : null;
   await tx.insert(piCustodyDebts).values({ companyId: lease.companyId, provider: lease.provider!, providerLeaseId: lease.providerLeaseId!,
     leaseId: lease.id, epoch, ...(provisional ? { dueAt: new Date(Date.now() + 5 * 60_000) } : {}),
     evidence: { ...facts, ...proof, ...supervision, ...pendingRetirement(latest, lease),
       ...(provisional ? { provisional: true, reservation: options.reserve } : {}) } });
   await notifyEnvironmentCleanup(tx, { companyId: lease.companyId, leaseId: lease.id, runId: lease.heartbeatRunId ?? undefined });
-  return !provisional;
+  return provisional ?? "held";
 }
 
 /** A failed save is not a stop. Preserve the retry intent and name the failure without copying provider text. */
@@ -214,20 +222,24 @@ export async function recordFailedPiStop(db: Db, selected: Identity, attempt: st
 }
 
 /** Never use the caller's stale lease metadata for classification or to open a debt. */
-export async function checkPiCustody(db: Db, selected: Identity, options: Parameters<typeof holdPiCustody>[2] & {
-  terminalIssueId?: string | null;
-} = {}) {
-  if (!isBoatBox(selected)) return false;
+export async function checkPiCustody(db: Db, selected: Identity, options: StopEvidence & { terminalIssueId?: string | null } = {}) {
+  return await decideForLease(db, selected, options) === "held";
+}
+
+async function decideForLease(db: Db, selected: Identity, options: StopEvidence & {
+  terminalIssueId?: string | null; reserve?: string;
+}): Promise<CustodyDecision> {
+  if (!isBoatBox(selected)) return "clear";
   return db.transaction(async transaction => {
     const tx = transaction as unknown as Db;
     const [lease] = await tx.select().from(environmentLeases).where(and(eq(environmentLeases.id, selected.id),
       eq(environmentLeases.companyId, selected.companyId), eq(environmentLeases.provider, selected.provider!),
       eq(environmentLeases.providerLeaseId, selected.providerLeaseId!))).for("update");
-    if (!lease || lease.heartbeatRunId !== selected.heartbeatRunId) return true;
-    const held = await holdPiCustody(tx, lease, options);
+    if (!lease || lease.heartbeatRunId !== selected.heartbeatRunId) return "held";
+    const decision = await decidePiCustody(tx, lease, options);
     // A terminal issue's destroy request is one-shot. Keep its version on the locked debt, never on
     // caller-replaceable lease metadata. Clearance wakes the existing retained-orphan reconciler.
-    if (held && options.terminalIssueId && lease.issueId === options.terminalIssueId && lease.heartbeatRunId &&
+    if (decision === "held" && options.terminalIssueId && lease.issueId === options.terminalIssueId && lease.heartbeatRunId &&
         lease.leasePolicy === "reuse_by_environment") {
       const [task] = await tx.select({ statusVersion: issues.statusVersion }).from(issues).where(and(
         eq(issues.id, lease.issueId), eq(issues.companyId, lease.companyId), sql`${issues.status} in ('done', 'cancelled')`));
@@ -240,7 +252,7 @@ export async function checkPiCustody(db: Db, selected: Identity, options: Parame
             eq(piCustodyDebts.status, "open")));
       }
     }
-    return held;
+    return decision;
   });
 }
 
@@ -316,18 +328,13 @@ export async function waitForPiCustody(db: Db, box: Resource): Promise<never> {
     : undefined);
 }
 
-/** Reserve before the resume RPC. Only its matching handoff may consume the proof, even for same-id reacquisition. */
+/** Return the dispatch restriction from the transaction that wrote the token. A later stop may revoke the
+ * handoff, but cannot turn a live-only request into a non-Pi exemption by removing the token. */
 export async function reservePiResume(db: Db, lease: Identity) {
-  if (!isBoatBox(lease)) return undefined;
-  const reserve = randomUUID();
-  if (await checkPiCustody(db, lease, { resume: true, reserve })) return waitForPiCustody(db, lease);
-  const [debt] = await db.select({ epoch: piCustodyDebts.epoch, evidence: piCustodyDebts.evidence }).from(piCustodyDebts).where(and(
-    eq(piCustodyDebts.companyId, lease.companyId), eq(piCustodyDebts.leaseId, lease.id),
-    sql`${piCustodyDebts.evidence}->>'reservation' = ${reserve}`));
-  return debt ? { token: reserve, epoch: debt.epoch, requireLive: debt.evidence.provisional === true } : undefined;
+  const decision = await decideForLease(db, lease, { reserve: randomUUID() });
+  if (decision === "held") return waitForPiCustody(db, lease);
+  return decision === "clear" ? undefined : decision;
 }
-
-export type PiResume = { token: string; epoch: string; requireLive: boolean };
 
 /** A rejected live-only call never starts the disk. Keep the exact generation and wake the worker. No caller
  * metadata can create or complete a reservation. Silence on the wire is not evidence of a safe cold start. */
