@@ -1,9 +1,11 @@
 import { alias, QueryBuilder } from "drizzle-orm/pg-core";
 import { nativeSuccessfulTerminalCondition } from "./native-accepted-outcome.js";
 import { and, asc, eq, exists, gt, isNotNull, isNull, notExists, or, sql, type SQL } from "drizzle-orm";
-import { chatActions, heartbeatRunEvents, heartbeatRuns, issues, nativeRunFinalizations, nativeRunResults, statusDecisions, statusDecisionEffects, type Db } from "@paperclipai/db";
+import { chatActions, heartbeatRunEvents, heartbeatRuns, issues, nativeRunFinalizations as finalizations, nativeRunResults, statusDecisions, statusDecisionEffects, type Db } from "@paperclipai/db";
 import type { NativeResponsePresentationScope } from "../native-response-presentation-notifications.js";
 
+// Keep the scoped evidence query within the prepared-statement text budget.
+const nativeRunFinalizations = alias(finalizations, "coord");
 const decision = alias(statusDecisions, "decision");
 const laterDecisions = alias(statusDecisions, "later_decision");
 export const laterTurns = alias(heartbeatRuns, "later_conversation_turns");
@@ -93,6 +95,9 @@ function candidateQuery(scope?: NativeResponsePresentationScope, after?: string)
   return db.select({ id: heartbeatRuns.id, companyId: heartbeatRuns.companyId,
     issueId: nativeRunFinalizations.issueId, agentId: heartbeatRuns.agentId, nextAttemptAt: nativeRunFinalizations.nextAttemptAt,
     endpointId: chatActions.endpointId, principalId: chatActions.principalId,
+    finishedAt: heartbeatRuns.finishedAt,
+    monitorOwner: sql<string | null>`case when ${result.disposition} = 'yielded' and ${result.continuation}->>'kind' = 'monitor'
+      then ${nativeRunFinalizations.controllerBootId} end`.as("monitor_owner"),
     // Durable publication retry schedule for an ordinary final task reply.
     publicationNextAttemptAt: sql<string | null>`${heartbeatRuns.resultJson} #>> '{responsePublication,nextAttemptAt}'`.as("publication_next_attempt_at"),
     // Agent Chat conversations keep their completion outbox as the bounded owner.

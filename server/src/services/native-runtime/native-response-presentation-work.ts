@@ -8,6 +8,11 @@ import { registerScopedDeadlineWork } from "../scoped-deadline-work.js";
 import { recoverCommittedNativeChatResponse } from "./native-run-finalizer.js";
 import { measureRunPhase, withRunResponsePresentationTiming } from "../execution-preparation-timing.js";
 import { recordNativeResponsePublicationAttempt } from "./native-response-publication-receipt.js";
+import { currentControllerBootId } from "../controller-process-identity.js";
+import { proveControllerInstance } from "../controller-instance-lease.js";
+import { crossProcessWorkEnabled } from "../cross-process-work.js";
+
+const MONITOR_OWNER_GRACE_MS = 12_000;
 
 export function registerNativeResponsePresentationWork(db: Db,
   coordinator: ReturnType<typeof createDeliveryWorkCoordinator>, canRun: () => boolean) {
@@ -49,6 +54,14 @@ export function nativeResponsePresentationWork(db: Db) {
     const [current] = await measureRunPhase("response.resolve", () => nativeResponsePresentationCandidates(db, scope));
     if (!current) return null;
     if (dueAt(current) > Date.now()) return { ...entry, dueAt: dueAt(current) };
+    // A committed monitor result can still be on its way through live completion.
+    // Leave that controller the first attempt without hiding the pending reply.
+    if (crossProcessWorkEnabled() && current.monitorOwner && current.finishedAt && current.monitorOwner !== currentControllerBootId()) {
+      const deadline = current.finishedAt.getTime() + MONITOR_OWNER_GRACE_MS;
+      if (deadline > Date.now() && await proveControllerInstance(db, current.monitorOwner, null, { readOnly: true }) === "live") {
+        return { ...entry, dueAt: deadline };
+      }
+    }
     if (signal?.aborted) throw new Error("Native response presentation recovery stopped");
     const recoveryStartedAt = Date.now();
     let failure: unknown = null;
