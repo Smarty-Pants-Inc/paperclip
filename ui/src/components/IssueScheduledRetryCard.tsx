@@ -78,7 +78,8 @@ export function IssueScheduledRetryCard({
       ? scheduledRetry.scheduledRetryAttempt
       : null;
 
-  const badgeLabel = continuation ? "Continuation scheduled" : "Retry scheduled";
+  const manualQuotaWait = reasonCode === "provider_limit_wait" && !dueAtIso;
+  const badgeLabel = manualQuotaWait ? "Retry paused" : continuation ? "Continuation scheduled" : "Retry scheduled";
   const titleAction = continuation ? "Automatic continuation" : "Automatic retry";
   let titleSuffix: string;
   if (relative === "now") {
@@ -88,9 +89,9 @@ export function IssueScheduledRetryCard({
   } else {
     titleSuffix = "pending schedule";
   }
-  const title = `${titleAction} ${titleSuffix}`;
+  const title = manualQuotaWait ? "No reset time reported. Retry now or reply to check again." : `${titleAction} ${titleSuffix}`;
 
-  const helperIdle = continuation
+  const helperIdle = manualQuotaWait ? "Checks available quota" : continuation
     ? "Pulls continuation forward immediately"
     : "Pulls retry forward immediately";
   const isError = retryNow.isError || retryNow.lastError !== null;
@@ -136,7 +137,7 @@ export function IssueScheduledRetryCard({
           ) : null}
           {scheduledRetry.error ? (
             <div className="mt-1 text-xs text-muted-foreground">
-              <span>Paperclip will retry automatically.</span>
+              {!manualQuotaWait && <span>Paperclip will retry automatically.</span>}
               {" "}
               <button
                 type="button"
@@ -192,7 +193,7 @@ export function IssueScheduledRetryCard({
           </Button>
           <span className="text-right text-xs text-muted-foreground sm:max-w-(--sz-12rem)">
             {retryNow.isPending
-              ? "Promoting scheduled retry"
+              ? manualQuotaWait ? "Checking quota" : "Promoting scheduled retry"
               : isSuccessTransient
                 ? retryNow.data?.outcome === "already_promoted"
                   ? "Already promoted — run starting"

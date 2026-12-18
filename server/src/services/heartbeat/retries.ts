@@ -1344,8 +1344,12 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
             status: "scheduled_retry",
             wakeupRequestId: wakeupRequest.id,
             contextSnapshot: retryContextSnapshot,
-            ...(hasConversationContinuationPolicy(run.resultJson)
-              ? { resultJson: { conversationContinuation: CONVERSATION_CONTINUATION_POLICY } } : {}),
+            // Keep the receipt through a reply, even after a first reply has
+            // made it due. Incoming wake context cannot mint this marker.
+            ...(quotaWait?.episodeRunId
+              ? { resultJson: { quotaInputHeld: true } }
+              : hasConversationContinuationPolicy(run.resultJson)
+                ? { resultJson: { conversationContinuation: CONVERSATION_CONTINUATION_POLICY } } : {}),
             responsibleUserId,
             sessionIdBefore: sessionBefore,
             retryOfRunId: run.id,
