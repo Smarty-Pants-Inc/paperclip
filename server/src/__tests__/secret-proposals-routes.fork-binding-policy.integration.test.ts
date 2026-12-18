@@ -32,12 +32,15 @@ import {
 } from "@paperclipai/db";
 import { errorHandler } from "../middleware/error-handler.js";
 import { activityRoutes } from "../routes/activity.js";
+import { issueRoutes } from "../routes/issues.js";
 import { secretRoutes } from "../routes/secrets.js";
 import { agentService } from "../services/agents.js";
 import { companyService } from "../services/companies.js";
 import { subscribeCompanyLiveEvents } from "../services/live-events.js";
 import { createSecretProposalsService } from "../services/secret-proposals.js";
 import { secretService } from "../services/secrets.js";
+import { createLocalDiskStorageProvider } from "../storage/local-disk-provider.js";
+import { createStorageService } from "../storage/service.js";
 import { resolveExternalTestDatabaseUrl } from "./helpers/external-test-database.js";
 import {
   getEmbeddedPostgresTestSupport,
@@ -262,6 +265,30 @@ describe("agent secret binding policy", () => {
     app.use(errorHandler);
     return app;
   }
+  /** The same person on the task thread: the card's accept button posts to the issue routes. */
+  function threadApp(fixture: Fixture) {
+    const app = express();
+    app.use(express.json());
+    app.use((req, _res, next) => {
+      req.actor = { type: "board", userId: "board-user", companyIds: [fixture.companyId], source: "local_implicit" };
+      next();
+    });
+    app.use("/api", issueRoutes(db, createStorageService(createLocalDiskStorageProvider(path.join(secretsTmpDir, "storage")))));
+    app.use(errorHandler);
+    return app;
+  }
+  const acceptCard = (fixture: Fixture, cardId: string) => request(threadApp(fixture))
+    .post(`/api/issues/${fixture.issueId}/interactions/${cardId}/accept`).send({});
+  /** The backends waiting for a lock that `pid`'s transaction holds, read from the server's lock table; no timer. */
+  const blockedBy = async (pid: number) => {
+    for (let check = 0; check < 100_000; check += 1) {
+      const rows = await db.execute<{ pid: number }>(sql`
+        select pid from pg_stat_activity where datname = current_database() and ${pid} = any(pg_blocking_pids(pid))
+      `);
+      if (rows.length > 0) return rows.map((row) => row.pid);
+    }
+    throw new Error(`No backend waited for backend ${pid}`);
+  };
   const actions = async (fixture: Fixture) => (await db.select().from(activityLog)
     .where(eq(activityLog.companyId, fixture.companyId))).map((row) => row.action);
   // The proposer names its own binding: the only source the policy applies at once.
@@ -589,16 +616,6 @@ describe("agent secret binding policy", () => {
 
   it("applies a secret named by its id while a person's approval writes the proposer's own bindings, and neither fails", async () => {
     const fixture = await seed();
-    /** The backends waiting for a lock that `pid`'s transaction holds, read from the server's lock table; no timer. */
-    const blockedBy = async (pid: number) => {
-      for (let check = 0; check < 100_000; check += 1) {
-        const rows = await db.execute<{ pid: number }>(sql`
-          select pid from pg_stat_activity where datname = current_database() and ${pid} = any(pg_blocking_pids(pid))
-        `);
-        if (rows.length > 0) return rows.map((row) => row.pid);
-      }
-      throw new Error(`No backend waited for backend ${pid}`);
-    };
     // A card onto the lead itself: the vendor key existed at the install and is not sorted yet.
     await existedAtInstall(fixture, fixture.notHeldSecretId);
     const card = await propose(fixture, {
@@ -810,6 +827,92 @@ describe("agent secret binding policy", () => {
     });
     const [card] = await cards(fixture);
     expect(card).toMatchObject({ status: "accepted" });
+  });
+
+  it("refuses a person's acceptance of a card that waited, on the task thread, while its target is still busy (409); the card and its request stay pending", async () => {
+    const fixture = await seed();
+    const taskId = await keepConversation(fixture, fixture.reportId);
+    const waiting = await proposeOwn(fixture);
+    await db.update(companies).set({ agentSecretBindingPolicy: "approval" }).where(eq(companies.id, fixture.companyId));
+    expect(await createSecretProposalsService(db).settleWaitingBindings(fixture.companyId)).toMatchObject({ card: 1 });
+    const [card] = await cards(fixture);
+    const [before] = await db.select().from(companySecretProposals).where(eq(companySecretProposals.id, waiting.body.id));
+    const actionsBefore = await actions(fixture);
+    const commentsBefore = await db.select().from(issueComments).where(eq(issueComments.issueId, fixture.issueId));
+
+    const early = await acceptCard(fixture, card!.id);
+    expect(early.status).toBe(409);
+    expect(early.body.details).toMatchObject({ code: "secret_binding_target_busy" });
+    expect(await db.select().from(companySecretProposals).where(eq(companySecretProposals.id, waiting.body.id)))
+      .toEqual([before]);
+    expect(await cards(fixture)).toEqual([card]);
+    expect(await agentEnv(fixture.reportId)).toEqual({});
+    expect(await actions(fixture)).toEqual(actionsBefore);
+    expect(await db.select().from(issueComments).where(eq(issueComments.issueId, fixture.issueId))).toEqual(commentsBefore);
+
+    // Once the target is free, the same card applies the binding.
+    await db.update(issues).set({ status: "done" }).where(eq(issues.id, taskId));
+    const accepted = await acceptCard(fixture, card!.id);
+    expect(accepted.status).toBe(200);
+    expect(accepted.body).toMatchObject({ status: "accepted", result: { secretProposal: { status: "executed" } } });
+    expect(await db.select().from(companySecretProposals).where(eq(companySecretProposals.id, waiting.body.id)))
+      .toMatchObject([{ status: "approved", approvalWaitsFor: null, appliedBindingConfigPath: "env.DEPLOY_TOKEN" }]);
+    expect(await agentEnv(fixture.reportId)).toEqual({
+      DEPLOY_TOKEN: expect.objectContaining({ type: "secret_ref", secretId: fixture.secretId }),
+    });
+  });
+
+  it("keeps a card's request pending, not rejected, when its target becomes busy while the card is being accepted", async () => {
+    const fixture = await seed();
+    const taskId = await keepConversation(fixture, fixture.reportId);
+    const waiting = await proposeOwn(fixture);
+    await db.update(companies).set({ agentSecretBindingPolicy: "approval" }).where(eq(companies.id, fixture.companyId));
+    expect(await createSecretProposalsService(db).settleWaitingBindings(fixture.companyId)).toMatchObject({ card: 1 });
+    const [card] = await cards(fixture);
+    await db.update(issues).set({ status: "done" }).where(eq(issues.id, taskId));
+
+    // The target is free when the person accepts. A run of the target is
+    // queued meanwhile: its transaction holds the target's row for share, so
+    // the approval stops at the company's agent rows until the run is saved.
+    const runId = randomUUID();
+    const queuerPid = Promise.withResolvers<number>();
+    const releaseQueuer = Promise.withResolvers<void>();
+    const queuer = db.transaction(async (tx) => {
+      await tx.select({ id: agents.id }).from(agents).where(eq(agents.id, fixture.reportId)).for("share");
+      await tx.insert(heartbeatRuns).values({ id: runId, companyId: fixture.companyId, agentId: fixture.reportId, status: "queued" });
+      const [backend] = await tx.execute<{ pid: number }>(sql`select pg_backend_pid() as pid`);
+      queuerPid.resolve(backend!.pid);
+      await releaseQueuer.promise;
+    });
+    const heldBy = await Promise.race([queuerPid.promise, queuer.then(() => { throw new Error("The queued run was saved early"); })]);
+    const accepted = acceptCard(fixture, card!.id).then((response) => response);
+    try {
+      await blockedBy(heldBy);
+    } finally {
+      releaseQueuer.resolve();
+      await queuer;
+    }
+    const response = await accepted;
+
+    // The approval saw the busy target in the transaction that writes, so it
+    // wrote no binding; the request stays pending, not rejected.
+    expect(response.status).toBe(200);
+    expect(response.body).toMatchObject({
+      status: "accepted", result: { secretProposal: { status: "failed", errorCode: "secret_binding_target_busy" } },
+    });
+    expect(await db.select().from(companySecretProposals).where(eq(companySecretProposals.id, waiting.body.id)))
+      .toMatchObject([{ status: "pending", approvalWaitsFor: "target_conversations", resolvedAt: null }]);
+    expect(await agentEnv(fixture.reportId)).toEqual({});
+
+    // Once that run ends, a person approves the request in Requests.
+    await db.update(heartbeatRuns).set({ status: "succeeded" }).where(eq(heartbeatRuns.id, runId));
+    const approved = await request(personApp(fixture))
+      .post(`/api/companies/${fixture.companyId}/secret-proposals/${waiting.body.id}/approve`)
+      .send({});
+    expect(approved.status).toBe(200);
+    expect(await agentEnv(fixture.reportId)).toEqual({
+      DEPLOY_TOKEN: expect.objectContaining({ type: "secret_ref", secretId: fixture.secretId }),
+    });
   });
 
   it("keeps the person's card when the target is a person's own main agent", async () => {

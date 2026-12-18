@@ -5254,7 +5254,11 @@ export function issueThreadInteractionService(
         const executionStatus = proposalAlreadyExecuted
           ? "executed"
           : execution.status;
-        if (executionStatus === "failed" && proposal.status === "pending") {
+        // A binding whose card waited for its target, refused because the
+        // target is busy, stays pending: a person approves it once the target
+        // is free, so this attempt does not reject it.
+        const heldForTarget = execution.errorCode === "secret_binding_target_busy";
+        if (executionStatus === "failed" && proposal.status === "pending" && !heldForTarget) {
           const resolutionReason = `Interaction acceptance failed: ${execution.errorCode ?? "secret_proposal_execution_failed"}`;
           await notifyDeliveryWork(tx, DELIVERY_QUEUES.secretProposalExpiry, proposal.companyId);
           await tx

@@ -20993,6 +20993,20 @@ export function issueRoutes(
         throw unprocessable(
           "Remembered permission is only supported for tool reviews",
         );
+      // A binding card that waited for its target keeps that hold here too,
+      // as on the approve route: refused before the card is accepted.
+      const pendingSecretProposalId =
+        current.kind === "request_confirmation"
+          ? readNonEmptyString(
+              readObject(readObject(current.payload).secretProposal).proposalId,
+            )
+          : null;
+      if (pendingSecretProposalId) {
+        await secretProposals.assertCardHoldReleased(
+          issue.companyId,
+          pendingSecretProposalId,
+        );
+      }
       // Who the card was for, read before the answer (PAP-749 plan §6).
       const handledFor = await attentionHandledFor(
         db,

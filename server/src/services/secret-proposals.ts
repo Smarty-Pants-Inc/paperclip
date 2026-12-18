@@ -1747,5 +1747,28 @@ export function createSecretProposalsService(db: Db) {
     return after;
   }
 
-  return { getById, view: enrich, createSecret, createBinding, listForAgent, listForBoard, assertBindingSnapshotCurrent, approve, transition, rejectPendingBindingsForSecret, sweepExpired, sweepExpiredForCompany, expiryDeadlines, nextExpiryAt, getBindingPolicy, updateBindingPolicy, settleWaitingBindings };
+  /**
+   * Refuses, before a person's card is accepted, a binding whose card waited
+   * for its target while that target still holds a kept conversation or an
+   * unfinished run: the same 409 the approval gives, before anything is
+   * written, so the card and its request stay pending. The approval checks it
+   * again in the transaction that writes the binding.
+   */
+  async function assertCardHoldReleased(companyId: string, proposalId: string) {
+    const proposal = await getById(companyId, proposalId);
+    if (
+      proposal?.kind === "binding"
+      && proposal.status === "pending"
+      && proposal.approvalWaitsFor === WAITS_FOR_TARGET_CONVERSATIONS
+      && proposal.targetId
+      && (await targetConversationHold(db, companyId, proposal.targetId)).total > 0
+    ) {
+      throw conflict(
+        "This binding waited for its target's open conversations and unfinished runs, which have not ended; it can be approved once they have",
+        { code: "secret_binding_target_busy" },
+      );
+    }
+  }
+
+  return { getById, view: enrich, createSecret, createBinding, listForAgent, listForBoard, assertBindingSnapshotCurrent, approve, assertCardHoldReleased, transition, rejectPendingBindingsForSecret, sweepExpired, sweepExpiredForCompany, expiryDeadlines, nextExpiryAt, getBindingPolicy, updateBindingPolicy, settleWaitingBindings };
 }
