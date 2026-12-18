@@ -623,6 +623,26 @@ suite("a new task's workspace and its project workspace's base, with real Postgr
     }
   }, 120_000);
 
+  it("RED: a shared App whose saved list is narrowed between the check and the acquisition: its key is never read", async () => {
+    const app = await sharedAppGrant("active", "example-org/private-base");
+    const repoUrl = "https://github.com/example-org/private-base.git";
+    const run = randomUUID(), issue = randomUUID();
+    await db.insert(issues).values({ id: issue, companyId: ids.company, title: "next", status: "in_progress", assigneeAgentId: ids.agent });
+    await db.insert(heartbeatRuns).values({ id: run, companyId: ids.company, agentId: ids.agent, nativeIssueId: issue, runtimeMode: "native", status: "running" });
+    const checked = await runOwnGitHubGrantsCover(db, { companyId: ids.company, runId: run, repoUrls: [repoUrl] });
+    expect(checked?.length ?? 0).toBe(1);
+    // A manager narrows the App's saved repositories: the checked repository is no longer one of them.
+    const [grant] = await db.select().from(connectionGrants).where(eq(connectionGrants.id, checked![0]!.checked.grantId));
+    const [connection] = await db.select().from(toolConnections).where(eq(toolConnections.id, grant!.connectionId));
+    await db.update(toolConnections).set({ config: { ...connection!.config, methodConfig: {
+      ...(connection!.config.methodConfig as Record<string, unknown>), repositories: "example-org/other" } } })
+      .where(eq(toolConnections.id, connection!.id));
+    const acquired = await acquireRunOwnGitHubGrants(db, { companyId: ids.company, runId: run, checked: checked! });
+    const observed = { acquired: acquired !== null, keyReads: await app.keyReads() };
+    process.stdout.write(`BASE_DELISTED_RACE ${JSON.stringify(observed)}\n`);
+    expect(observed).toEqual({ acquired: false, keyReads: 0 });
+  }, 120_000);
+
   it("guard: a grant covering every repository of the source is the one whose key is read (the witness sees a read)", async () => {
     const app = await sharedAppGrant("active", "example-org/private-base");
     const outcome = await adoptionAttempt({ kind: "git", repoUrl: "https://github.com/example-org/private-base.git", ref: null });
