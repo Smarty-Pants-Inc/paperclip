@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { agents, authUsers, heartbeatRuns, issueComments, issues } from "@paperclipai/db";
 import { eq, sql } from "drizzle-orm";
+import { drizzle } from "drizzle-orm/pg-proxy";
 import { expect, it } from "vitest";
 import { heartbeatService } from "../services/heartbeat.js";
 import { createPreparationRedactor, providerInputRedactor } from "../services/provider-input-redaction.js";
@@ -13,6 +14,38 @@ import { describeEmbeddedPostgres, seedCompanyWithBoardAccess, useEmbeddedPostgr
 
 describeEmbeddedPostgres("follow-up preparation on a long task", () => {
   const ctx = useEmbeddedPostgres("paperclip-follow-up-mask-");
+
+  it("masks a historical registration committed between version discovery and reading the live registry", async () => {
+    const db = ctx.db;
+    const { companyId } = await seedCompanyWithBoardAccess(db, "Concurrent registration");
+    const agentId = randomUUID(), issueId = randomUUID(), runId = randomUUID(), priorId = randomUUID();
+    await db.insert(agents).values({ id: agentId, companyId, name: "Assistant" });
+    await db.insert(issues).values({ id: issueId, companyId, title: "Follow up" });
+    await db.insert(heartbeatRuns).values([
+      { id: runId, companyId, agentId, issueId, status: "running" },
+      { id: priorId, companyId, agentId, issueId, status: "succeeded" },
+    ]);
+    const scope = { companyId, issueId, runId };
+    const late = "marigold-woodland";
+    let armed = false, registered = false;
+    // Forward every query to PostgreSQL. Commit the proposal's registration after the
+    // membership read but before the next registry statement takes its snapshot.
+    const reader = drizzle(async (query, params) => {
+      if (armed && !registered && query.includes("paperclipOutputSecretRedactions")) {
+        await createRunSecretRedactionRegistry(db).register(companyId, priorId, late);
+        registered = true;
+      }
+      return { rows: await db.$client.unsafe(query, params).values() };
+    }) as unknown as typeof db;
+    const read = createPreparationRedactor(reader, companyId, runId);
+    await read(reader, scope);
+    armed = true;
+    const prepared = await read(reader, scope);
+    expect(registered).toBe(true);
+    const fresh = await providerInputRedactor(db, scope);
+    expect(prepared(`Review ${late}`)).toBe(fresh(`Review ${late}`));
+    expect(prepared(`Review ${late}`)).not.toContain(late);
+  });
 
   it("sees changed and newly linked rows, and refuses a registry that becomes unreadable", async () => {
     const db = ctx.db;
