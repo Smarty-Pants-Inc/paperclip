@@ -8,6 +8,7 @@ import {
   activityLog,
   chatPublications,
   heartbeatRuns,
+  heartbeatRunEvents,
   issueComments,
   issueQuestionResponseDeliveries,
   issues,
@@ -19,6 +20,7 @@ import type {
 } from "@paperclipai/shared";
 import type { PaperclipQuestionResponse } from "../vendor/paperclip-runner/index.js";
 import { isUniqueViolation } from "../db-errors.js";
+import { isConversation } from "../lib/conversation-wake-policy.js";
 import { getTelemetryClient } from "../telemetry.js";
 import { logger } from "../middleware/logger.js";
 import { logActivity, publishActivity, type ActivityPublication } from "./activity-log.js";
@@ -445,19 +447,29 @@ function actorForInteraction(interaction: QuestionInteractionRow) {
  * Returns how many it failed.
  */
 /**
- * The deliveries a run carries to its agent: a wake-fallback delivery that names the run, one that names no run whose
- * wake (question-response:ID) the run took when it was promoted, and one coalesced into the run while it was queued.
- * A coalesced row names the run it was coalesced into; when the answer's own wake was bound to another run since, that
- * run carries it, not this one.
+ * The answer's committed wake wins over a stale coalescing target. Admission can start preparation before
+ * wakeup returns to the claimant: only that exact wake can identify a still-delivering fallback.
  */
 function carriedByRunCondition(runId: string) {
   const d = issueQuestionResponseDeliveries, w = agentWakeupRequests;
   const answerWake = sql`${w.companyId} = ${d.companyId} and ${w.idempotencyKey} = 'question-response:' || ${d.interactionId}::text`;
-  return or(
-    and(eq(d.status, "fallback_queued"), eq(d.deliveryMode, "wake_fallback"), or(eq(d.targetRunId, runId),
-      and(isNull(d.targetRunId), sql`exists (select 1 from ${w} where ${answerWake} and ${w.runId} = ${runId})`))),
-    and(eq(d.status, "delivered"), eq(d.deliveryMode, "coalesced"), eq(d.targetRunId, runId),
-      sql`not exists (select 1 from ${w} where ${answerWake} and ${w.runId} is not null and ${w.runId} <> ${runId})`));
+  const boundHere = sql`exists (select 1 from ${w} where ${answerWake} and ${w.runId} = ${runId})`;
+  const target = or(boundHere, and(eq(d.targetRunId, runId),
+    sql`not exists (select 1 from ${w} where ${answerWake} and ${w.runId} is not null and ${w.runId} <> ${runId})`));
+  return and(or(
+    and(eq(d.status, "delivering"), isNull(d.deliveryMode), boundHere),
+    and(eq(d.status, "fallback_queued"), eq(d.deliveryMode, "wake_fallback"), target),
+    and(eq(d.status, "delivered"), eq(d.deliveryMode, "coalesced"), target)),
+    // Reattachment rebuilds today's continuation but reuses the original native input. A later
+    // refusal cannot undo an admitted answer or assert non-delivery after a provider turn began.
+    sql`exists (select 1 from ${heartbeatRuns} r where r.id = ${runId} and r.company_id = ${d.companyId}
+      and not coalesce(r.runner_profile_json #> '{nativeOpeningHumanResponses,bootstrap}' ? ${d.interactionId}::text, false)
+      and not coalesce(r.runner_profile_json #> '{nativeOpeningHumanResponses,resume}' ? ${d.interactionId}::text, false)
+      and not coalesce(r.runner_profile_json #> '{nativeExecutionInput,interactionResponses}'
+        @> jsonb_build_array(jsonb_build_object('interactionId', ${d.interactionId}::text)), false)
+      and not exists (select 1 from ${heartbeatRunEvents} e where e.company_id = r.company_id and e.run_id = r.id
+        and e.agent_id = r.agent_id and e.source_event_id is not null
+        and e.event_type in ('turn.submitted', 'turn.started', 'turn.accepted', 'turn.completed')))`);
 }
 
 /** The cards whose answers a run carries (carriedByRunCondition). */
@@ -477,7 +489,7 @@ export async function failRefusedWakeAnswers(db: Db, input: { companyId: string;
   const carriedByRun = carriedByRunCondition(input.runId);
   const cards = input.interactionIds ? inArray(d.interactionId, input.interactionIds) : undefined;
   const failed = await db.transaction(async (tx) => {
-    const candidates = await tx.select({ id: d.id, issueId: d.issueId }).from(d)
+    const candidates = await tx.select({ id: d.id, issueId: d.issueId, status: d.status }).from(d)
       .where(and(eq(d.companyId, input.companyId), carriedByRun, cards));
     if (candidates.length === 0) return 0;
     // The notice writes a comment, which locks the issue: take it first, as recordTerminal does.
@@ -485,7 +497,12 @@ export async function failRefusedWakeAnswers(db: Db, input: { companyId: string;
       await tx.select({ id: issues.id }).from(issues)
         .where(and(eq(issues.id, issueId), eq(issues.companyId, input.companyId))).for("update");
     }
+    // A failed claim is terminal too: the claimant's status/generation fence will read back this result.
+    for (const issueId of new Set(candidates.filter(row => row.status === "delivering").map(row => row.issueId))) {
+      await notifyChatRunMilestones(tx, { companyId: input.companyId, issueId });
+    }
     const rows = await tx.update(d).set({ status: "failed", targetRunId: input.runId, lastErrorCode: input.errorCode,
+      deliveryMode: sql`case when ${d.status} = 'delivering' or ${d.targetRunId} <> ${input.runId} then 'wake_fallback' else ${d.deliveryMode} end`,
       acknowledgedAt: null, errorCount: sql`${d.errorCount} + 1`, updatedAt: at })
       .where(and(eq(d.companyId, input.companyId), inArray(d.id, candidates.map(row => row.id)), carriedByRun, cards))
       .returning();
@@ -1116,7 +1133,9 @@ export function questionResponseDeliveryService(
             run.status === "running" && run.id !== interaction.sourceRunId,
         ) ??
       null;
-    const queuedSuccessor =
+    // Conversation admission never coalesces. A deferred answer belongs to its own future run,
+    // including when a concurrent claimant already saved its wake.
+    const queuedSuccessor = isConversation(issue) ? null :
       issueRuns.find(
         (run) =>
           (run.status === "queued" || run.status === "scheduled_retry") &&

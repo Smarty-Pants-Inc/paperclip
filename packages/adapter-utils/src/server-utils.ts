@@ -2168,6 +2168,7 @@ function isNormalizedPaperclipExternalChatReaderTurn(
 
 function isNormalizedPaperclipExternalChatQuestionResponseTurn(
   normalized: PaperclipWakePayload | null,
+  withheldExternalChatAnswer = false,
 ): normalized is PaperclipWakePayload & {
   externalChatProvider: PaperclipExternalChatProvider;
   externalChatQuestionResponse: PaperclipWakeExternalChatQuestionResponse;
@@ -2188,8 +2189,9 @@ function isNormalizedPaperclipExternalChatQuestionResponseTurn(
     normalized.interactionKind !== "ask_user_questions" ||
     normalized.interactionStatus !== "answered" ||
     !normalized.externalInteractionContinuation ||
-    normalized.questionResponse?.interactionId !== marker.interactionId ||
-    normalized.questionResponse.truncated
+    (withheldExternalChatAnswer
+      ? normalized.questionResponse !== null
+      : normalized.questionResponse?.interactionId !== marker.interactionId || normalized.questionResponse.truncated)
   )
     return false;
   return !(
@@ -2227,9 +2229,10 @@ function isNormalizedPaperclipExternalChatQuestionResponseTurn(
  */
 export function isPaperclipExternalChatQuestionResponseTurn(
   value: unknown,
+  withheldExternalChatAnswer = false,
 ): boolean {
   return isNormalizedPaperclipExternalChatQuestionResponseTurn(
-    normalizePaperclipWakePayload(value),
+    normalizePaperclipWakePayload(value), withheldExternalChatAnswer,
   );
 }
 
@@ -2358,6 +2361,8 @@ export function selectPaperclipPromptSections(
     /** @deprecated Generic execution instructions are no longer injected. */
     includeExecutionContract?: boolean;
     nativeWakeReaderAvailable?: boolean;
+    /** Set only by the server after verifying and withholding the current external answer. Never read from the wake. */
+    withheldExternalChatAnswer?: boolean;
     /** The assignment section of an already-rendered prompt, when the caller
      * re-renders only its wake. Defaults to this call's own task Markdown. */
     assignmentMarkdown?: string;
@@ -2374,6 +2379,7 @@ export function selectPaperclipPromptSections(
       resumedSession: options.resumedSession,
       includeExecutionContract: options.includeExecutionContract,
       nativeWakeReaderAvailable: options.nativeWakeReaderAvailable,
+      withheldExternalChatAnswer: options.withheldExternalChatAnswer,
       boundContinuationForRunnerTurn: options.boundContinuationForRunnerTurn,
       conversationMode: context?.conversationMode === true,
       suppressIssueDescription: taskContextNote.length > 0,
@@ -2453,6 +2459,7 @@ function renderPaperclipWakePromptBody(
     // task disposition and child-delegation instructions conflict with it.
     conversationMode?: boolean;
     nativeWakeReaderAvailable?: boolean;
+    withheldExternalChatAnswer?: boolean;
     // Set by adapters whose prompt already carries the task-context markdown
     // (the authoritative, uncapped brief) so the description is not delivered
     // twice in one prompt.
@@ -2475,7 +2482,8 @@ function renderPaperclipWakePromptBody(
     options.nativeWakeReaderAvailable === true &&
     isNormalizedPaperclipExternalChatReaderTurn(normalized);
   const externalChatQuestionResponseTurn =
-    isNormalizedPaperclipExternalChatQuestionResponseTurn(normalized);
+    isNormalizedPaperclipExternalChatQuestionResponseTurn(normalized, options.withheldExternalChatAnswer);
+  const withheldAnswer = externalChatQuestionResponseTurn && options.withheldExternalChatAnswer === true;
   const externalChatContract =
     externalChatTurn ||
     externalChatReaderTurn ||
@@ -2589,7 +2597,9 @@ function renderPaperclipWakePromptBody(
           ? "## External chat answered-question contract"
           : "## External chat response contract",
         "",
-        externalChatQuestionResponseTurn
+        withheldAnswer
+          ? `Paperclip verified this ${normalized.externalChatProvider} conversation and execution binding. The answer was withheld. Do not infer the selection or treat it as approval.`
+          : externalChatQuestionResponseTurn
           ? `This is a server-authenticated ${normalized.externalChatProvider} answer to the exact question in this task. Paperclip verified its source run, accepted answer delivery, provider conversation and this agent's current execution binding.`
           : normalized.checkedOutByHarness
             ? `This is a server-authenticated ${normalized.externalChatProvider} chat turn. Paperclip already authorized and bound the provider message, assigned this immutable agent, and checked out the issue for this run.`
@@ -2613,7 +2623,7 @@ function renderPaperclipWakePromptBody(
             ]
           : []),
         "In a normal successful answer, omit routine file-preparation, unconfirmed-delivery, and waiting-for-next-message status; end after the requested content or a neutral file label. Report a genuine failure or required user action plainly, without claiming a delivery that has not been confirmed.",
-        ...(externalChatQuestionResponseTurn
+        ...(externalChatQuestionResponseTurn && !withheldAnswer
           ? [
               "Use the authoritative answer below to complete the original request; do not repeat or re-ask the resolved question. Preserve the original request's exact-output constraints literally. Put the requested result, including the chosen value, in the semantic completion summary—not an acknowledgment that the answer was received or that the task was updated.",
               "This answer resolves only the named question, not a separate approval or completion review. Report the work disposition truthfully in the semantic control fields; do not change task status, clear a review, or manufacture a new wait or monitor to force a reply. Paperclip independently preserves genuine pending review gates.",
@@ -3502,11 +3512,11 @@ function renderPaperclipWakePromptBody(
     const sourceCommentId =
       normalized.externalChatQuestionResponse?.sourceCommentId;
     appendComments(
-      "Original request for context (only the answered questions listed above are resolved):",
+      withheldAnswer ? "Original request for context:" : "Original request for context (only the answered questions listed above are resolved):",
       comments.filter(({ comment }) => comment.id === sourceCommentId),
     );
     appendComments(
-      "Other new comments in order (not resolved by the answer above):",
+      withheldAnswer ? "Other new comments in order:" : "Other new comments in order (not resolved by the answer above):",
       comments.filter(({ comment }) => comment.id !== sourceCommentId),
     );
   } else {
