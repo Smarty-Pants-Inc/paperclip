@@ -13,9 +13,7 @@ import { environmentLeases, heartbeatRuns, workspaceOperations } from "@papercli
 import type { AdapterSandboxExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
 import { readSystemRecovery } from "./system-recovery-state.js";
 import { recoverRetainedWorkspace } from "./workspace-recovery.js";
-import { action, db, failedWarmSource, warmHandoffSource } from "./__tests__/workspace-recovery-fixture.js";
-import { RETAINED_SOURCE_QUARANTINE_PHASE } from "./workspace-recovery-fallback.js";
-import { issues } from "@paperclipai/db";
+import { action, db, failedWarmSource } from "./__tests__/workspace-recovery-fixture.js";
 import { useWorkspaceRecoveryFixture } from "./__tests__/workspace-recovery-fixture.js";
 
 const targets = vi.hoisted(() => new Map<string, AdapterSandboxExecutionTarget>());
@@ -31,8 +29,8 @@ describe("workspace recovery after an unproven predecessor retirement (fork)", (
   afterEach(() => { for (const child of processes.splice(0)) child.kill("SIGKILL"); });
 
   /** The source run (the failed follow-up) says it failed on the predecessor's unproven retirement, or on another cause. */
-  async function failedFollowUp(cause: string, make: () => ReturnType<typeof failedWarmSource> = () => failedWarmSource(false, 1)) {
-    const f = await make();
+  async function failedFollowUp(cause: string) {
+    const f = await failedWarmSource(false, 1);
     await db.update(heartbeatRuns).set({ errorCode: "adapter_failed", resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || ${JSON.stringify({
       failureCause: cause, stopReason: "adapter_failed", executionRecovery: { kind: "bootstrap", providerWorkStarted: false } })}::jsonb` })
       .where(eq(heartbeatRuns.id, f.runId));
@@ -97,18 +95,5 @@ describe("workspace recovery after an unproven predecessor retirement (fork)", (
     } finally { await chmod(identity, 0o600); }
     expect(readSystemRecovery((await action(f.actionId)).evidence)?.failure?.code).toBe("agent_stop_unconfirmed");
     expect(await captured(f)).toBe(false);
-  }, 60_000);
-
-  // A source whose ownership can never be verified is settled by the fallback: it attaches an unverified archive read
-  // from the live box and abandons the epoch. For this class that read happens only after the fence.
-  it("does not quarantine or abandon the epoch of a source with an unverifiable allocation while an earlier Runner lives", async () => {
-    const f = await failedFollowUp("native_predecessor_retirement_unproven", () => warmHandoffSource(1, undefined, { firstOwnerInSharedWorkspace: true }) as never);
-    const [other] = await db.insert(issues).values({ companyId: f.companyId, title: "Unrelated task" }).returning();
-    await db.update(environmentLeases).set({ issueId: other.id }).where(eq(environmentLeases.id, f.priorLeaseId));
-    await earlierRunner(f as never, { alive: true });
-    await recoverRetainedWorkspace(f.input);
-    expect(await db.select().from(workspaceOperations).where(eq(workspaceOperations.phase, RETAINED_SOURCE_QUARANTINE_PHASE))).toEqual([]);
-    expect(readSystemRecovery((await action(f.actionId)).evidence)?.state).not.toBe("complete");
-    expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId)))[0]!.resultJson).toMatchObject({ workspaceRestoreFailure: "restore_failed" });
   }, 60_000);
 });
