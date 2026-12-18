@@ -124,9 +124,9 @@ export async function inspectInitialRepositories(target: RemoteWorkspaceTarget, 
 
 // Provisioning can generate files, but it must not select a different checkout. Verify every
 // HEAD, branch and origin again after the last command, not only when the clone was clean.
-export async function matchesProvisionedCheckout(recipe: InitialRecipe, target: RemoteWorkspaceTarget, root: string,
+export async function provisionedCheckoutMismatch(recipe: InitialRecipe, target: RemoteWorkspaceTarget, root: string,
   source: RemoteWorkspaceSource, primaryId: string | null) {
-  return matchesInitialCheckout(recipe, await inspectRepositories(target, root, source, primaryId, "provisioned"));
+  return checkoutMismatch(recipe, await inspectRepositories(target, root, source, primaryId, "provisioned"));
 }
 
 export function newInitialRecipe(workspace: Workspace, issueId: string, authority: RemoteWorkspaceAuthority,
@@ -209,8 +209,12 @@ export function pinnedInitialSource(recipe: InitialRecipe, source: RemoteWorkspa
     : { ...source, repositories: nested };
 }
 
-export function matchesInitialCheckout(recipe: InitialRecipe, checked: Awaited<ReturnType<typeof inspectRepositories>>) {
-  return checked !== null && checked.length === recipe.repositories.length && checked.every(repo => recipe.repositories.some(pin =>
-    pin.repositoryId === repo.repositoryId && pin.path === repo.path && pin.repoUrl === recipeOrigin(repo.repoUrl)
-      && pin.commit === repo.commit && pin.branch === repo.branch));
+export function checkoutMismatch(recipe: InitialRecipe, checked: Awaited<ReturnType<typeof inspectRepositories>>) {
+  if (!checked || checked.length !== recipe.repositories.length) return { path: null, moved: false };
+  for (const pin of recipe.repositories) {
+    const repo = checked.find(repo => pin.repositoryId === repo.repositoryId && pin.path === repo.path);
+    if (!repo || pin.repoUrl !== recipeOrigin(repo.repoUrl)) return { path: pin.path, moved: false };
+    if (pin.commit !== repo.commit || pin.branch !== repo.branch) return { path: pin.path, moved: true };
+  }
+  return null;
 }
