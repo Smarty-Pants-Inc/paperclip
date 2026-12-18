@@ -86,14 +86,14 @@ const support = await getEmbeddedPostgresTestSupport();
       recovery: { escalateStrandedAssignedIssue: async () => undefined, escalateStrandedRecoveryIssueInPlace: async () => undefined },
     } as never).releaseIssueExecution;
     const end = () => release({ companyId, runId, now: new Date(), suppressImmediateRecovery: true });
-    /** What owns KIWI now: a live (not cancelled/skipped/failed) wake that names it, or a run that was started for it. */
-    const deliveries = async () => {
+    /** What owns this question now: its live wake or a run started for it. */
+    const deliveries = async (id = kiwiId) => {
       const wakes = await db.select({ id: agentWakeupRequests.id, status: agentWakeupRequests.status }).from(agentWakeupRequests)
         .where(and(eq(agentWakeupRequests.companyId, companyId), sql`${agentWakeupRequests.payload}->>'issueId' = ${issue!.id}`,
-          sql`(${agentWakeupRequests.payload}->>'commentId' = ${kiwiId} or ${agentWakeupRequests.payload}->'_paperclipWakeContext'->'wakeCommentIds' ? ${kiwiId})`));
-      const live = wakes.filter(row => !["cancelled", "skipped", "failed"].includes(row.status));
+          sql`(${agentWakeupRequests.payload}->>'commentId' = ${id} or ${agentWakeupRequests.payload}->'_paperclipWakeContext'->'wakeCommentIds' ? ${id})`));
+      const live = wakes.filter(row => ["queued", "deferred_issue_execution", "claimed"].includes(row.status));
       const startedRuns = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId),
-        sql`${heartbeatRuns.id} <> ${runId}`, sql`${heartbeatRuns.contextSnapshot}->'wakeCommentIds' ? ${kiwiId} or ${heartbeatRuns.contextSnapshot}->>'wakeCommentId' = ${kiwiId}`));
+        sql`${heartbeatRuns.id} <> ${runId}`, sql`(${heartbeatRuns.contextSnapshot}->'wakeCommentIds' ? ${id} or ${heartbeatRuns.contextSnapshot}->>'wakeCommentId' = ${id})`));
       return { live: live.length, runs: startedRuns.length, all: wakes.length, wakeId: wake!.id };
     };
     /** The chat's own settlement of the turn (what the run's end does for the conversation state). */
@@ -104,7 +104,7 @@ const support = await getEmbeddedPostgresTestSupport();
       const [state] = await db.select({ status: issues.status, conversationState: issues.conversationState }).from(issues).where(eq(issues.id, issue!.id));
       return state!;
     };
-    return { end, deliveries, settle, kiwiId, runId, companyId, issueId: issue!.id };
+    return { end, deliveries, settle, alphaId, kiwiId, runId, companyId, issueId: issue!.id };
   }
 
   // A promoted wake is consumed into the run started for it: count the run when there is one, else the live wake.
@@ -154,14 +154,19 @@ const support = await getEmbeddedPostgresTestSupport();
 
   it("a final naming only KIWI leaves the opening ALPHA actionable and does not redeliver KIWI", async () => {
     const f = await ended({ status: "succeeded", reply: "after_ack", attribution: "steer_only" });
-    expect(await f.settle()).toMatchObject({ status: "in_progress", conversationState: "active" });
+    const state = await f.settle();
     await f.end();
-    expect(owners(await f.deliveries())).toBe(0);
+    await f.end();
+    expect({ state, alpha: owners(await f.deliveries(f.alphaId)), kiwi: owners(await f.deliveries()) }).toEqual({
+      state: { status: "in_progress", conversationState: "active" }, alpha: 1, kiwi: 0,
+    });
   }, 60_000);
 
   it("a final naming ALPHA and KIWI settles the chat to waiting", async () => {
     const f = await ended({ status: "succeeded", reply: "after_ack" });
     expect(await f.settle()).toMatchObject({ status: "in_review", conversationState: "waiting" });
+    await f.end();
+    expect(owners(await f.deliveries(f.alphaId))).toBe(0);
   }, 60_000);
 
   it("a reply saved before the acknowledgement leaves the steered message pending: the chat keeps working", async () => {
