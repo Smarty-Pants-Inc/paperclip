@@ -160,7 +160,7 @@ export function aiConnectionService(db: Db) {
           ...(metadata.data.provider === "google" && metadata.data.method === "subscription" && !metadata.data.routing
             ? { usePaidCredits: metadata.data.usePaidCredits !== false }
             : {}),
-          usageProbeSupported: supportsAiConnectionUsage(metadata.data.provider, metadata.data.method),
+          usageProbeSupported: supportsAiConnectionUsage(metadata.data.provider, metadata.data.method, metadata.data.agyOsUser),
           name: connection.name,
           accountLabel: grant.providerTenant?.name,
           ...(needsReconnect ? { unavailableReason: "Reconnect with a separate sign-in to protect your existing terminal login." } : {}),
@@ -251,14 +251,14 @@ export function aiConnectionService(db: Db) {
   /** On-demand account observation for either runner; never probes ambient CLI auth. */
   async function probeUsage(companyId: string, userId: string, connectionId: string, grantId?: string): Promise<AiConnectionUsage> {
     const { row, metadata } = await readableAccount(companyId, userId, connectionId, grantId);
-    const identity = { connectionId: row.connection.id, grantId: row.grant.id, ...metadata };
+    const identity = { connectionId: row.connection.id, grantId: row.grant.id, provider: metadata.provider, method: metadata.method };
     const empty = { ...identity, checkedAt: new Date().toISOString(), source: null, planType: null, limits: [], overage: null };
     if (row.grant.status !== "active" || !row.connection.enabled || row.connection.status !== "active" ||
       row.connection.healthStatus !== "ok" || aiSubscriptionNeedsIsolatedLogin(row.connection.config)) {
       return { ...empty, status: "unavailable", errorCode: "connection_unavailable", message: "Reconnect or enable this AI connection before checking usage." };
     }
-    if (!supportsAiConnectionUsage(metadata.provider, metadata.method)) {
-      return { ...identity, ...await probeAiConnectionUsage(metadata, "") };
+    if (metadata.provider === "google" || !supportsAiConnectionUsage(metadata.provider, metadata.method)) {
+      return { ...identity, ...await probeAiConnectionUsage(metadata, "", { db, companyId }) };
     }
     const value = await credential(row);
     return { ...identity, ...await probeAiConnectionUsage(metadata, value) };
