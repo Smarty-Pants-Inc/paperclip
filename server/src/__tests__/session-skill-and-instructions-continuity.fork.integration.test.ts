@@ -179,6 +179,9 @@ describePostgres("a saved Pi task session, a skill version bump and an instructi
     expect(instructionsOnly.session.sessionConfigFreshness.keptChangedCategories).toEqual(["instructions"]);
     expect(instructionsOnly.session.instructionsReplayed).toBe(true);
     expect(instructionsOnly.session.skillVersionsReplayed).toEqual([]);
+    // The turn is to tell the conversation (a failed run would then keep it owed); a run that delivers it saves nothing owed.
+    expect(instructionsOnly.session.sessionConfigMetadata.noticeCarried).toEqual(["instructions"]);
+    expect(instructionsOnly.session.sessionConfigMetadata.noticeOwed).toBeUndefined();
   }, 90_000);
 
   it("a Compact now turn, which sends no text, leaves an instructions edit owed: the next task turn is still told", async () => {
@@ -189,6 +192,7 @@ describePostgres("a saved Pi task session, a skill version bump and an instructi
     const compaction = await prepareRun(f, { context: { contextCompactionRequestId: randomUUID() } });
     expect(compaction.session.resetTaskSession, String(compaction.session.sessionResetReason)).toBe(false); // the conversation is compacted, not reset
     expect(compaction.session.instructionsReplayed).toBe(true);
+    expect(compaction.session.sessionConfigMetadata.noticeOwed).toEqual(["instructions"]);
     const next = await prepareRun(f);
     expect(next.session.resetTaskSession, String(next.session.sessionResetReason)).toBe(false);
     expect(next.session.instructionsReplayed).toBe(true);
@@ -252,6 +256,25 @@ describePostgres("a saved Pi task session, a skill version bump and an instructi
     expect(next.session.resetTaskSession).toBe(false);
     expect(next.session.instructionsReplayed).toBe(false);
     expect(next.session.skillVersionsReplayed).toEqual([]);
+  }, 90_000);
+
+  it("a session that is not Pi never carries an instructions edit, with or without a skill bump", async () => {
+    const f = await seed();
+    const [agent] = await db.select().from(agents).where(eq(agents.id, f.agentId));
+    await db.update(agents).set({ adapterConfig: { ...agent!.adapterConfig, provider: "codex", model: "gpt-5.6-sol" } }).where(eq(agents.id, f.agentId));
+    await prepareRun(f);
+    expect((await prepareRun(f)).session.resetTaskSession).toBe(false);
+    await editInstructions(f);
+    const edited = await prepareRun(f);
+    expect(edited.session.resetTaskSession).toBe(true);
+    expect(edited.session.instructionsReplayed).toBe(false);
+    await prepareRun(f);
+    await bumpSkill(f);
+    await editInstructions(f);
+    const both = await prepareRun(f);
+    expect(both.session.resetTaskSession).toBe(true);
+    expect(both.session.instructionsReplayed).toBe(false);
+    expect(both.session.skillVersionsReplayed).toEqual([]);
   }, 90_000);
 
   it("a skill version bump together with an instructions edit keeps the session, replaying both", async () => {
@@ -842,14 +865,12 @@ describe("the freshness decision compares every compatibility candidate with the
     expect(decision.keptCandidateIndex).toBe(0);
   });
 
-  it("never keeps when no candidate is within the instructions, or the session is not Pi", () => {
+  it("never keeps when no candidate is within the instructions", () => {
     const current = metadata("now", { instructions: "edited", adapterConfig: "changed" });
     expect(decide(current, [metadata("c1", { instructions: "edited", adapterConfig: "changed" })]).reset).toBe(true);
     expect(decide(current, [metadata("c2", { instructions: "edited", runtimeSkills: "added" })]).reset).toBe(true);
     expect(decide(current, [metadata("c3", { adapterConfig: "x" })]).reset).toBe(true);
     expect(decide(current, [metadata("c3b", { instructions: "edited", secrets: "other" })]).reset).toBe(true);
-    expect(decide(current, [metadata("c4", { instructions: "edited" })], false).reset).toBe(true);
-    expect(decide(current, []).reset).toBe(true);
   });
 
   it("does not use a candidate of another fingerprint version", () => {
