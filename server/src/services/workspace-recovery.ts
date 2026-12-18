@@ -38,7 +38,7 @@ import { preserveWorkspaceSnapshot } from "./workspace-recovery-snapshot.js";
 import { adoptHistoricalWorkspaceRecoveries } from "./workspace-recovery-backfill.js";
 import { canAdoptNativeSourceRetention, retainNativeRecoverySource, settleRecoveredNativeSourceRetention } from "./native-runtime/native-source-retention.js";
 import { saveRemoteWorkspace } from "./remote-workspaces.js";
-import { continueFromLastSavedWorkspace, isUnverifiableSourceFailure, recordRetainedSourceFallbackDeferral, settleExhaustedRetainedHold, settleSiblingRecoveredHold, settleSupersededReviewRetiredHold } from "./workspace-recovery-fallback.js";
+import { continueFromLastSavedWorkspace, isUnverifiableSourceFailure, reconcileSupersededReviewReplacements, recordRetainedSourceFallbackDeferral, settleExhaustedRetainedHold, settleSiblingRecoveredHold, settleSupersededReviewRetiredHold } from "./workspace-recovery-fallback.js";
 import { capturePolicyRearmDueCondition, retainedSourceFallbackDueCondition, stopProofRearmDueCondition } from "./workspace-recovery-fallback-discovery.js";
 import { rearmExhaustedCapturePolicy } from "./workspace-recovery-capture-policy.js";
 import { rearmExhaustedStopProof } from "./workspace-recovery-stop-proof.js";
@@ -771,6 +771,8 @@ export async function reconcileRetainedWorkspaces(db: Db, runtime: EnvironmentRu
   onRecovered: (run: typeof heartbeatRuns.$inferSelect) => Promise<void>, obligationsOnly = false,
   onFinished?: (continueSweep: boolean) => void, passiveSweep?: PassiveSweep) {
   await adoptHistoricalWorkspaceRecoveries(db);
+  // Ours: a superseded review's recorded replacement that ended without a run (any writer, or a crash between commits).
+  await reconcileSupersededReviewReplacements(db);
   let pending = workInFlight.get(db);
   if (!pending) { pending = new Set(); workInFlight.set(db, pending); }
   if (pending.size >= 2) return;

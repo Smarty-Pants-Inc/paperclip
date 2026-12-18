@@ -3,7 +3,7 @@ import { createReadStream } from "node:fs";
 import { mkdtemp, readdir, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { and, desc, eq, inArray, isNull, ne, or, sql } from "drizzle-orm";
+import { and, eq, inArray, isNull, ne, or, sql } from "drizzle-orm";
 import {
   agentWakeupRequests, assets, environmentLeases, environments, executionWorkspaces, executionWorkspaceSnapshots, heartbeatRuns,
   issueAttachments, issueRecoveryActions, issues, nativeRunFinalizations, statusDecisionEffects, workspaceOperations, type Db,
@@ -397,9 +397,9 @@ const SUPERSEDED_REVIEW_NO_REPLACEMENT_ROUTE =
   "Send a message to continue this task. A newer review replaced the stopped one, and none is waiting now, so nothing continues it by itself.";
 
 /** The replacements waiting behind the task's hold: deferred work for the task that a released lock promotes, each read
- * under its row lock, so an admission deciding it now (a refusal settles it as skipped) is seen. Without one, lifting a
- * superseded review's block would leave the task with nothing to run it. The settlement names them, so a replacement
- * refused for good later brings the named wait back (restoreSupersededReviewWait). */
+ * under its row lock, so an admission deciding it now is seen. Without one, lifting a superseded review's block would
+ * leave the task with nothing to run it. The settlement names them (replacementWakeIds) and marks them waiting, so every
+ * way they can end is reconciled (reconcileSupersededReviewReplacements). */
 async function lockedSupersededReviewReplacements(tx: Db, issue: typeof issues.$inferSelect) {
   return (await tx.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
     eq(agentWakeupRequests.companyId, issue.companyId), eq(agentWakeupRequests.status, "deferred_issue_execution"),
@@ -407,46 +407,75 @@ async function lockedSupersededReviewReplacements(tx: Db, issue: typeof issues.$
     sql`${agentWakeupRequests.payload}->>'issueId' = ${issue.id}`)).orderBy(agentWakeupRequests.id).for("update")).map(row => row.id);
 }
 
+/** A settlement's recorded replacements: waiting until reconciled; then ran, restored (the named wait came back), closed
+ * (the task closed: that stays terminal) or moved (someone else moved the task first). */
+const SUPERSEDED_REVIEW_REPLACEMENT_WAITING = "waiting";
+type SupersededReviewReplacementOutcome = "ran" | "restored" | "closed" | "moved";
+const settlementReplacementWaitingSql = sql`${issueRecoveryActions.evidence}#>>'{supersededReviewSettlement,replacement}' = ${SUPERSEDED_REVIEW_REPLACEMENT_WAITING}`;
+
 /**
- * Ours: the last replacement a superseded review's settlement lifted the block for was refused for good (its admission
- * settled it as skipped). With nothing else to run the task (no other waiting work, no run), the named wait comes back:
- * the task is blocked again with the message route, and the settlement says so. Runs after the refusal commits, in a
- * transaction of its own that takes the task first, as the settlement does.
+ * Ours: reconciles every way a superseded review's recorded replacement can end. A replacement that ran (or holds a run)
+ * is done. One that ended without a run (refused, cancelled by a pause or budget stop, failed or skipped by the wake
+ * queue, or left by a crash between those writes and this one) leaves the task with nothing to run it: with no other
+ * work for the task (a queued or claimed wake, a waiting replacement a released lock promotes, a live run), the named
+ * wait comes back, the task blocked again with the message route. A task closed meanwhile stays closed, and a task
+ * someone else moved keeps their move. Each pass takes the task first, then the hold, as the settlement does; the
+ * worker's sweep runs it, and a refusal runs it at once for its task.
  */
-export async function restoreSupersededReviewWait(db: Db, scope: { companyId: string; issueId: string; requestId: string }) {
+export async function reconcileSupersededReviewReplacements(db: Db, scope?: { companyId: string; issueId: string }) {
+  const pending = await db.select({ id: issueRecoveryActions.id, companyId: issueRecoveryActions.companyId,
+    issueId: issueRecoveryActions.sourceIssueId }).from(issueRecoveryActions).where(and(
+    scope ? eq(issueRecoveryActions.companyId, scope.companyId) : undefined,
+    scope ? eq(issueRecoveryActions.sourceIssueId, scope.issueId) : undefined,
+    eq(issueRecoveryActions.status, "resolved"), settlementReplacementWaitingSql)).orderBy(issueRecoveryActions.updatedAt, issueRecoveryActions.id).limit(25);
+  const outcomes: (SupersededReviewReplacementOutcome | null)[] = [];
+  for (const hold of pending) outcomes.push(await reconcileSupersededReviewReplacement(db, hold));
+  return outcomes;
+}
+
+async function reconcileSupersededReviewReplacement(db: Db, ref: { id: string; companyId: string; issueId: string }) {
   return db.transaction(async raw => {
     const tx = raw as unknown as Db;
-    const [issue] = await tx.select().from(issues).where(and(eq(issues.companyId, scope.companyId), eq(issues.id, scope.issueId)))
+    const [issue] = await tx.select().from(issues).where(and(eq(issues.companyId, ref.companyId), eq(issues.id, ref.issueId)))
       .for("update");
-    if (!issue || issue.status !== "todo" || issue.executionRunId) return false;
-    const [hold] = await tx.select().from(issueRecoveryActions).where(and(eq(issueRecoveryActions.companyId, scope.companyId),
-      eq(issueRecoveryActions.sourceIssueId, issue.id),
-      sql`${issueRecoveryActions.evidence}->'supersededReviewSettlement'->'replacementWakeIds' ? ${scope.requestId}`))
-      .orderBy(desc(issueRecoveryActions.updatedAt)).limit(1).for("update");
-    const [refused] = await tx.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
-      eq(agentWakeupRequests.companyId, scope.companyId), eq(agentWakeupRequests.id, scope.requestId),
-      eq(agentWakeupRequests.status, "skipped")));
-    if (!hold || !refused) return false;
+    const [hold] = await tx.select().from(issueRecoveryActions).where(and(eq(issueRecoveryActions.companyId, ref.companyId),
+      eq(issueRecoveryActions.id, ref.id), settlementReplacementWaitingSql)).for("update");
+    if (!hold) return null;
+    const settlement = hold.evidence.supersededReviewSettlement as { replacementWakeIds?: unknown; recordedAt?: unknown };
+    const ids = Array.isArray(settlement.replacementWakeIds) ? settlement.replacementWakeIds.filter((id): id is string => typeof id === "string") : [];
+    const recorded = ids.length ? await tx.select({ status: agentWakeupRequests.status, runId: agentWakeupRequests.runId })
+      .from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, ref.companyId), inArray(agentWakeupRequests.id, ids)))
+      .for("update") : [];
+    const now = new Date();
+    const settle = async (outcome: SupersededReviewReplacementOutcome, text?: string) => {
+      await tx.update(issueRecoveryActions).set({ updatedAt: now, ...(text ? { nextAction: text } : {}),
+        evidence: sql`jsonb_set(${text ? sql`jsonb_set(${issueRecoveryActions.evidence}, '{workspaceRecovery,message}', ${JSON.stringify(text)}::jsonb, false)`
+          : issueRecoveryActions.evidence}, '{supersededReviewSettlement,replacement}', ${JSON.stringify(outcome)}::jsonb, false)` })
+        .where(eq(issueRecoveryActions.id, hold.id));
+      return outcome;
+    };
+    if (recorded.some(wake => wake.runId)) return settle("ran");
+    if (recorded.some(wake => ["deferred_issue_execution", "queued", "claimed"].includes(wake.status))) return null;
+    if (!issue || ["done", "cancelled"].includes(issue.status)) return settle("closed");
+    const settledAt = typeof settlement.recordedAt === "string" ? new Date(settlement.recordedAt) : null;
+    if (issue.status !== "todo" || issue.executionRunId || (settledAt && issue.startedAt && issue.startedAt > settledAt)) return settle("moved");
     const [other] = await tx.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
-      eq(agentWakeupRequests.companyId, scope.companyId), sql`${agentWakeupRequests.payload}->>'issueId' = ${issue.id}`,
-      inArray(agentWakeupRequests.status, ["deferred_issue_execution", "queued", "claimed"]))).limit(1);
+      eq(agentWakeupRequests.companyId, ref.companyId), sql`${agentWakeupRequests.payload}->>'issueId' = ${issue.id}`,
+      or(inArray(agentWakeupRequests.status, ["queued", "claimed"]), and(eq(agentWakeupRequests.status, "deferred_issue_execution"),
+        isNull(agentWakeupRequests.runId), sql`${agentWakeupRequests.payload}->'executionWait' is not null`)))).limit(1);
     const [live] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
-      eq(heartbeatRuns.companyId, scope.companyId), inArray(heartbeatRuns.status, ["queued", "running", "scheduled_retry"]),
+      eq(heartbeatRuns.companyId, ref.companyId), inArray(heartbeatRuns.status, ["queued", "running", "scheduled_retry"]),
       or(eq(heartbeatRuns.issueId, issue.id), eq(heartbeatRuns.nativeIssueId, issue.id),
         sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issue.id}`))).limit(1);
-    if (other || live) return false;
-    const now = new Date();
+    // Other work runs the task; it is checked again once that work is decided.
+    if (other || live) return null;
     const blocked = await tx.update(issues).set({ status: "blocked", unblockDescriptor: { owner: "board", action: SUPERSEDED_REVIEW_NO_REPLACEMENT_ROUTE },
       blockedTransitionAt: now, updatedAt: now }).where(and(eq(issues.companyId, issue.companyId), eq(issues.id, issue.id),
       eq(issues.status, "todo"), eq(issues.statusVersion, issue.statusVersion))).returning({ id: issues.id });
-    if (!blocked.length) return false;
-    const text = `${SUPERSEDED_REVIEW_SETTLED_TEXT} ${SUPERSEDED_REVIEW_NO_REPLACEMENT_TEXT}`;
-    await tx.update(issueRecoveryActions).set({ nextAction: text, updatedAt: now,
-      evidence: sql`jsonb_set(${issueRecoveryActions.evidence}, '{workspaceRecovery,message}', ${JSON.stringify(text)}::jsonb, false)` })
-      .where(eq(issueRecoveryActions.id, hold.id));
-    await notifyStatusCardIssueChange(tx, scope.companyId);
-    await notifyRoutineExecutionStatus(tx, issue.id, scope.companyId);
-    return true;
+    if (!blocked.length) return null;
+    await notifyStatusCardIssueChange(tx, ref.companyId);
+    await notifyRoutineExecutionStatus(tx, issue.id, ref.companyId);
+    return settle("restored", `${SUPERSEDED_REVIEW_SETTLED_TEXT} ${SUPERSEDED_REVIEW_NO_REPLACEMENT_TEXT}`);
   });
 }
 
@@ -525,7 +554,8 @@ export async function settleSupersededReviewRetiredHold(db: Db, input: Source): 
         ...(automatic ? { automaticRecovery: { ...automatic, replay: veto ? "blocked" : SUPERSEDED_REVIEW_REPLAY } } : {}),
         continuationDelivery: "not_requested",
         supersededReviewSettlement: { schema: "paperclip.superseded-review-settlement.v1", runId: run.id, outcome: SUPERSEDED_REVIEW_NOTHING_TO_RECOVER,
-          personVeto: veto, ...(replacements.length ? { replacementWakeIds: replacements } : {}), recordedAt: now.toISOString() },
+          personVeto: veto, ...(replacements.length ? { replacementWakeIds: replacements, replacement: SUPERSEDED_REVIEW_REPLACEMENT_WAITING } : {}),
+          recordedAt: now.toISOString() },
         // Ended, not recovered: the queued progress adoption wrote never finishes, and no save is claimed.
         workspaceRecovery: { ...(readWorkspaceRecovery(hold.evidence) ?? {}), status: "blocked", message: text, retryable: false } },
     }).where(and(eq(issueRecoveryActions.companyId, input.companyId), eq(issueRecoveryActions.id, hold.id)));
