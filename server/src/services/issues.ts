@@ -36,6 +36,7 @@ import { measureRunTransaction } from "./execution-transaction-timing.js";
 import { readNativeMonitorSource } from "./native-runtime/native-monitor-delivery.js";
 import { readNativeContinuationSource } from "./native-runtime/native-continuation-delivery.js";
 import { systemHeldNativeTerminalHoldCondition } from "./native-runtime/native-terminal-hold.js";
+import { providerHoldRuns } from "./attention-provider-limits.js";
 import { assertNoCaseHandoffMutation, bindTerminalCaseHandoffToReviewEntry, cancelCaseHandoffsForIssue, completeTerminalCaseHandoffsForIssue } from "./heartbeat/case-handoff-lifecycle.js";
 import { measureRunPhase } from "./execution-preparation-timing.js";
 import { automaticReadRecoveryCleanupCondition, directHumanCommentCondition, humanCreatedIssueCondition, pendingUserRequestCondition, pendingUserRequestRowCondition, touchedByUserCondition, userParticipationActivityCondition } from "./issue-participation.js";
@@ -4318,7 +4319,8 @@ async function readIssueBlockerAttentionBatch(
                 eq(agentWakeupRequests.companyId, companyId),
                 blockerAttentionActiveWakeStatusCondition(),
                 or(
-                  sql`${agentWakeupRequests.runId} is null`,
+                  // A deferred receipt saves input, but its own blocker can still prevent dispatch.
+                  and(isNull(agentWakeupRequests.runId), eq(agentWakeupRequests.status, "queued")),
                   inArray(heartbeatRuns.status, BLOCKER_ATTENTION_ACTIVE_RUN_STATUSES),
                 ),
                 inArray(
@@ -4413,6 +4415,7 @@ async function readIssueBlockerAttentionBatch(
         ownerType: string;
         ownerAgentId: string | null;
         ownerUserId: string | null;
+        providerRunId: string | null;
         systemHeld: boolean;
       }> = [];
       for (const chunk of chunkList(
@@ -4428,6 +4431,8 @@ async function readIssueBlockerAttentionBatch(
               ownerType: issueRecoveryActions.ownerType,
               ownerAgentId: issueRecoveryActions.ownerAgentId,
               ownerUserId: issueRecoveryActions.ownerUserId,
+              providerRunId: sql<string | null>`case when ${issueRecoveryActions.cause} = 'native_provider_usage_limit'
+                then ${issueRecoveryActions.evidence}->>'runId' end`,
               // The system is still continuing a stopped native run: nobody is asked to act yet.
               systemHeld: sql<boolean>`coalesce(${systemHeldNativeTerminalHoldCondition()}, false)`,
             })
@@ -4548,7 +4553,14 @@ async function readIssueBlockerAttentionBatch(
         }
       }
     }
+    // Use the feed's same-task resume check. A successful run can finish
+    // between recovery passes, leaving the old hold open but no longer shown.
+    const providerRuns = await providerHoldRuns(dbOrTx, companyId, recoveryActionRows.flatMap(row =>
+      row.providerRunId && CANONICAL_UUID_PATTERN.test(row.providerRunId) ? [row.providerRunId] : [],
+    ));
     for (const row of recoveryActionRows) {
+      const run = row.providerRunId ? providerRuns.get(row.providerRunId) : undefined;
+      if (run?.resumed && run.taskId === row.sourceIssueId) continue;
       // A human-owned hold has its own recovery card. Don't raise the same
       // blocker again through the held task or a task waiting on it.
       const coveredByHold = row.systemHeld || row.ownerType === "board" ||
