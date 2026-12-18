@@ -1992,10 +1992,27 @@ export function createToolGatewayService(
     "deny_missing_tool",
   ]);
 
+  // Both plugin entry points and durable publications must recognize a result read before spending.
+  // A failed publication preflight without an outbox record is still a dispatch, not a result read.
+  async function checkDispatch<T>(input: ToolAccessDecisionInput, readPublication?: (id: string) => Promise<T>) {
+    const legacy = input.request.providerType === "paperclip_plugin";
+    const previousId = legacy || readPublication ? await policyService.findDispatchedRequest(input) : null;
+    const previousReceipt = previousId && readPublication ? await readPublication(previousId) : null;
+    const replayId = previousReceipt || legacy ? previousId : null;
+    const access = replayId
+      ? await policyService.decide({ ...input, consumeRateLimit: false }, { dispatchedInvocationId: replayId })
+      : await policyService.decide(input, { retryDispatchId: previousId ?? undefined });
+    if (replayId && !access.allowed) {
+      await policyService.writeAudit(input, access);
+      throw new ToolGatewayHttpError(policyErrorStatus(access), access.explanation, access.reasonCode);
+    }
+    return { access, previousReceipt, replayId };
+  }
+
   async function recordToolInvocation(
     input: ToolAccessDecisionInput,
     decision: ToolAccessDecision,
-    recordOptions?: { claimIdempotencyKey?: boolean },
+    recordOptions?: { claimIdempotencyKey?: boolean; replayId?: string | null },
   ) {
     if (!decision.allowed && INVALID_CONTEXT_DENIAL_CODES.has(decision.reasonCode)) {
       await policyService.writeAudit(input, decision);
@@ -2009,6 +2026,13 @@ export function createToolGatewayService(
           matchedPolicyIds: decision.matchedPolicyIds,
         },
       );
+    }
+    if (recordOptions?.replayId) {
+      // If the result disappeared mid-check, never insert a new invocation on a read-only decision.
+      const [invocation] = await db.select().from(toolInvocations).where(and(
+        eq(toolInvocations.companyId, input.companyId), eq(toolInvocations.id, recordOptions.replayId)));
+      if (!invocation) throw new ToolGatewayHttpError(409, "The saved operation changed during replay", "replay_changed");
+      return { invocation, replayed: true, actionRequest: null };
     }
     try {
       return await policyService.recordInvocation(input, decision, recordOptions);
@@ -15101,8 +15125,6 @@ export function createToolGatewayService(
         });
         const durablePublication = tool.providerType === "paperclip_github_chat"
           && (GITHUB_DURABLE_PUBLICATION_TOOLS as readonly string[]).includes(tool.upstreamToolName ?? "");
-        const previousId = durablePublication || tool.providerType === "paperclip_plugin"
-          ? await policyService.findDispatchedRequest(decisionInput) : null;
         const readPublication = async (id: string) => {
           try {
             return await githubChatReviewService(db).readPublicationReceipt(session, tool.upstreamToolName!, effectiveParameters, id);
@@ -15112,13 +15134,8 @@ export function createToolGatewayService(
             throw error;
           }
         };
-        // An exact legacy replay or an existing outbox result is a read, never a new dispatch.
-        // Still recheck current policy; a failed preflight with no durable result is not a read.
-        const previousReceipt = previousId && durablePublication ? await readPublication(previousId) : null;
-        const reading = previousId && (previousReceipt || tool.providerType === "paperclip_plugin");
-        if (reading) decisionInput.consumeRateLimit = false;
-        let accessDecision = await policyService.decide(decisionInput, reading
-          ? { dispatchedInvocationId: previousId! } : { retryDispatchId: previousId ?? undefined });
+        const { access, replayId, previousReceipt } = await checkDispatch(decisionInput, durablePublication ? readPublication : undefined);
+        let accessDecision = access;
         if (session.createdByUserId) {
           accessDecision = { ...accessDecision, policyExplanation: { ...accessDecision.policyExplanation, sessionOpenedByUserId: session.createdByUserId } };
         }
@@ -15141,21 +15158,13 @@ export function createToolGatewayService(
         const recorded = await recordToolInvocation(
           decisionInput,
           accessDecision,
-          accessDecision.reasonCode === "github_repo_outside_app_installations"
-            ? { claimIdempotencyKey: false }
-            : undefined,
+          { replayId, claimIdempotencyKey: accessDecision.reasonCode !== "github_repo_outside_app_installations" },
         );
         await policyService.writeAudit(decisionInput, accessDecision);
         invocationId = recorded.invocation.id;
         const retryingSlackRateLimit = recorded.replayed && accessDecision.allowed && tool.providerType === "paperclip_slack_chat" && session.agentId && session.runId && session.issueId
           ? await claimSlackRateLimitRetry(db, { companyId: session.companyId, agentId: session.agentId, runId: session.runId, issueId: session.issueId, endpointId: String(asRecord(tool.providerMetadata)?.endpointId ?? ""), identityContextId: session.identityContextId }, invocationId)
           : false;
-        if (reading && (!recorded.replayed || invocationId !== previousId)) {
-          throw new ToolGatewayHttpError(409, "The saved operation changed during replay", "replay_changed");
-        }
-        if (recorded.replayed && tool.providerType === "paperclip_plugin" && !accessDecision.allowed) {
-          throw new ToolGatewayHttpError(policyErrorStatus(accessDecision), accessDecision.explanation, accessDecision.reasonCode);
-        }
         const gitHubPublicationReplay = recorded.replayed &&
           tool.providerType === "paperclip_github_chat" &&
           (tool.upstreamToolName === "begin_review" ||
@@ -15733,12 +15742,9 @@ export function createToolGatewayService(
         parameters: requestedParameters,
         consumeRateLimit: true,
       });
-      const accessDecision = await policyService.decide(decisionInput);
+      const { access: accessDecision, replayId } = await checkDispatch(decisionInput);
       if (accessDecision.decision === "require_approval") reviewableApprovalTarget(tool, requestedParameters);
-      const recorded = await recordToolInvocation(
-        decisionInput,
-        accessDecision,
-      );
+      const recorded = await recordToolInvocation(decisionInput, accessDecision, { replayId });
       await policyService.writeAudit(decisionInput, accessDecision);
       invocationId = recorded.invocation.id;
 
