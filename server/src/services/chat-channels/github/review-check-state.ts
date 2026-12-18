@@ -118,7 +118,7 @@ export async function githubReviewCheckState(db: Db, action: typeof chatActions.
         eq(chatGitHubReviews.headSha, event.headSha),
       ),
     )
-    .orderBy(desc(chatGitHubReviews.createdAt))
+    .orderBy(desc(chatGitHubReviews.createdAt), desc(chatGitHubReviews.id))
     .limit(1);
   if (review?.assessment) return { disposition: "assessment_owns_check" as const, reviewId: review.id };
   const isDiscussionCorrection =
@@ -188,9 +188,14 @@ export async function githubReviewCheckState(db: Db, action: typeof chatActions.
       ),
     )
     .limit(1);
-  const skipped = !run && review && delivery && review.deliveryId === delivery.id && source.endpoint.assignedAgentId
+  // The newest review owns the head's single check. An older skipped delivery
+  // finishes its own action without publishing over that check, even when the
+  // newest review already has a run. Match the projection worker's tie-break.
+  const currentDelivery = review?.deliveryId === delivery?.id;
+  const skipped = review && delivery && (!run || !currentDelivery) && source.endpoint.assignedAgentId
     && await closedBeforeRun(db, { companyId: action.companyId, endpointId: action.endpointId,
       issueId: review.issueId, deliveryId: delivery.id, agentId: source.endpoint.assignedAgentId });
+  if (skipped && !currentDelivery) return { disposition: "superseded" as const };
   const admissionEnded =
     !review &&
     (delivery?.state === "filtered" || delivery?.state === "failed");
