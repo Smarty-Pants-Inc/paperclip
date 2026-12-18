@@ -2531,7 +2531,7 @@ function invalidateActivityQueries(
       actorId === currentActor.agentId);
 
   if (action?.startsWith("ai_connection.") || action?.startsWith("connection_grant.")) {
-    queryClient.invalidateQueries({ queryKey: ["ai-connections", companyId] });
+    queryClient.invalidateQueries({ queryKey: queryKeys.aiConnections.all(companyId) });
   }
 
   if (isReplayWorkContentSourceChange(action)) {
