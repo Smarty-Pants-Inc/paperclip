@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
-  agents, agentWakeupRequests, agentTaskSessions, companies, createDb, heartbeatRuns, issueComments, issues, nativeRunFinalizations,
+  agents, agentWakeupRequests, agentTaskSessions, companies, createDb, heartbeatRunEvents, heartbeatRuns, issueComments, issues, nativeRunFinalizations,
 } from "@paperclipai/db";
 import { createWakeQueue } from "../modules/wake-queue/index.js";
 import { settleConversationTurn } from "../services/agent-conversations.js";
@@ -28,7 +28,8 @@ const support = await getEmbeddedPostgresTestSupport();
    * A chat run that opened on ALPHA, with KIWI steered into its turn: the ACK is recorded on the run and KIWI's wake is cancelled, as the ACK leaves them. `end` says how the run ended and
    * `reply` when (if at all) the run saved a reply relative to the ACK.
    */
-  async function ended(input: { status: "succeeded" | "failed" | "cancelled"; reply?: "after_ack" | "before_ack" | "none"; waiting?: boolean }) {
+  async function ended(input: { status: "succeeded" | "failed" | "cancelled"; reply?: "after_ack" | "before_ack" | "none"; waiting?: boolean;
+    attribution?: "omitted" | "empty" | "malformed" | "opening" | "progress" | "other_turn" | "early_final" | "wrong_source" | "no_entry" | "steer_only" }) {
     const companyId = randomUUID(), agentId = randomUUID(), userId = "local-board", runId = randomUUID();
     const t0 = new Date(Date.now() - 600_000);
     const at = (seconds: number) => new Date(t0.getTime() + seconds * 1000);
@@ -55,8 +56,24 @@ const support = await getEmbeddedPostgresTestSupport();
     await db.update(heartbeatRuns).set({ resultJson: { queuedSteeringAcknowledgements: { [kiwiId]: { status: "acknowledged", queueId: wake!.id, turnId: "turn-1",
       acknowledgedAt: ackAt.toISOString(), afterEventSeq: 91 } } } }).where(eq(heartbeatRuns.id, runId));
     if (input.reply && input.reply !== "none") {
-      await db.insert(issueComments).values({ companyId, issueId: issue!.id, authorType: "agent", authorAgentId: agentId, createdByRunId: runId,
-        body: "an answer", createdAt: input.reply === "after_ack" ? at(90) : at(45) });
+      const [reply] = await db.insert(issueComments).values({ companyId, issueId: issue!.id, authorType: "agent", authorAgentId: agentId, createdByRunId: runId,
+        body: input.attribution === "progress" ? "Still working" : "an answer", createdAt: input.reply === "after_ack" ? at(90) : at(45) }).returning();
+      const shape = input.attribution;
+      const answers = shape === "omitted" ? undefined : shape === "empty" ? [] : shape === "malformed" ? kiwiId
+        : shape === "opening" ? [alphaId] : shape === "steer_only" ? [kiwiId] : [alphaId, kiwiId];
+      const sourceEventId = `${runId}:final`;
+      if (shape !== "no_entry") await db.insert(heartbeatRunEvents).values({ companyId, runId, agentId, seq: 92,
+        eventType: "item.started", sourceEventId: `${runId}:input`, createdAt: at(61),
+        payload: { prpEvent: { turnId: "turn-1", itemId: `turn-1:input:${kiwiId}`, payload: { kind: "userMessage" } } } });
+      await db.insert(heartbeatRunEvents).values({ companyId, runId, agentId, seq: shape === "early_final" ? 90 : 93,
+        eventType: "item.completed", sourceEventId, createdAt: at(62),
+        payload: { prpEvent: { turnId: shape === "other_turn" ? "turn-2" : "turn-1", itemId: "turn-1:final",
+          payload: { kind: "agentMessage", channel: "final", answers } } } });
+      const evidence = { presentationDecision: { chosenSource: "final_agent_message", commentId: reply!.id,
+        sourceEventId: shape === "wrong_source" ? `${runId}:other` : sourceEventId },
+        ...(shape === "progress" ? { semanticToolReceipts: { r: { operationId: "report_progress", result: { commentId: reply!.id } } } } : {}) };
+      await db.update(heartbeatRuns).set({ resultJson: sql`${heartbeatRuns.resultJson} || ${JSON.stringify(evidence)}::jsonb` })
+        .where(eq(heartbeatRuns.id, runId));
     }
     // The run ended 'waiting' on a card it made: the chat is parked, as the product leaves it.
     if (input.waiting) await db.update(issues).set({ status: "in_review", conversationState: "waiting" }).where(eq(issues.id, issue!.id));
@@ -69,14 +86,14 @@ const support = await getEmbeddedPostgresTestSupport();
       recovery: { escalateStrandedAssignedIssue: async () => undefined, escalateStrandedRecoveryIssueInPlace: async () => undefined },
     } as never).releaseIssueExecution;
     const end = () => release({ companyId, runId, now: new Date(), suppressImmediateRecovery: true });
-    /** What owns KIWI now: a live (not cancelled/skipped/failed) wake that names it, or a run that was started for it. */
-    const deliveries = async () => {
+    /** What owns this question now: its live wake or a run started for it. */
+    const deliveries = async (id = kiwiId) => {
       const wakes = await db.select({ id: agentWakeupRequests.id, status: agentWakeupRequests.status }).from(agentWakeupRequests)
         .where(and(eq(agentWakeupRequests.companyId, companyId), sql`${agentWakeupRequests.payload}->>'issueId' = ${issue!.id}`,
-          sql`(${agentWakeupRequests.payload}->>'commentId' = ${kiwiId} or ${agentWakeupRequests.payload}->'_paperclipWakeContext'->'wakeCommentIds' ? ${kiwiId})`));
-      const live = wakes.filter(row => !["cancelled", "skipped", "failed"].includes(row.status));
+          sql`(${agentWakeupRequests.payload}->>'commentId' = ${id} or ${agentWakeupRequests.payload}->'_paperclipWakeContext'->'wakeCommentIds' ? ${id})`));
+      const live = wakes.filter(row => ["queued", "deferred_issue_execution", "claimed"].includes(row.status));
       const startedRuns = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId),
-        sql`${heartbeatRuns.id} <> ${runId}`, sql`${heartbeatRuns.contextSnapshot}->'wakeCommentIds' ? ${kiwiId} or ${heartbeatRuns.contextSnapshot}->>'wakeCommentId' = ${kiwiId}`));
+        sql`${heartbeatRuns.id} <> ${runId}`, sql`(${heartbeatRuns.contextSnapshot}->'wakeCommentIds' ? ${id} or ${heartbeatRuns.contextSnapshot}->>'wakeCommentId' = ${id})`));
       return { live: live.length, runs: startedRuns.length, all: wakes.length, wakeId: wake!.id };
     };
     /** The chat's own settlement of the turn (what the run's end does for the conversation state). */
@@ -87,7 +104,7 @@ const support = await getEmbeddedPostgresTestSupport();
       const [state] = await db.select({ status: issues.status, conversationState: issues.conversationState }).from(issues).where(eq(issues.id, issue!.id));
       return state!;
     };
-    return { end, deliveries, settle, kiwiId, runId, companyId, issueId: issue!.id };
+    return { end, deliveries, settle, alphaId, kiwiId, runId, companyId, issueId: issue!.id };
   }
 
   // A promoted wake is consumed into the run started for it: count the run when there is one, else the live wake.
@@ -111,7 +128,18 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(owners(await f.deliveries())).toBe(1);
   }, 60_000);
 
-  it("a reply saved AFTER the acknowledgement covers it: no second delivery (never answered twice)", async () => {
+  it.each(["omitted", "empty", "malformed", "opening", "progress", "other_turn", "early_final", "wrong_source", "no_entry"] as const)(
+    "a later comment without exact final attribution (%s) leaves KIWI pending with one wake", async attribution => {
+      const f = await ended({ status: "succeeded", reply: "after_ack", attribution });
+      const state = await f.settle();
+      await f.end();
+      await f.end();
+      expect({ state, owners: owners(await f.deliveries()) }).toMatchObject({
+        state: { status: "in_progress", conversationState: "active" }, owners: 1,
+      });
+    }, 60_000);
+
+  it("a presented final that names KIWI after its entry covers it without a second delivery", async () => {
     const f = await ended({ status: "succeeded", reply: "after_ack" });
     await f.end();
     expect(owners(await f.deliveries())).toBe(0);
@@ -124,11 +152,21 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(owners(await f.deliveries())).toBe(1);
   }, 60_000);
 
-  // The chat's state after the turn: a later message stays 'pending' (the chat keeps working) unless the run saved an exact reply to it. One reply saved AFTER the acknowledgement answers every
-  // message acknowledged before it, so the chat waits for the person; a reply saved BEFORE the acknowledgement answers nothing new.
-  it("one reply saved after the acknowledgement settles the chat to waiting: the steered message is not left pending", async () => {
+  it("a final naming only KIWI leaves the opening ALPHA actionable and does not redeliver KIWI", async () => {
+    const f = await ended({ status: "succeeded", reply: "after_ack", attribution: "steer_only" });
+    const state = await f.settle();
+    await f.end();
+    await f.end();
+    expect({ state, alpha: owners(await f.deliveries(f.alphaId)), kiwi: owners(await f.deliveries()) }).toEqual({
+      state: { status: "in_progress", conversationState: "active" }, alpha: 1, kiwi: 0,
+    });
+  }, 60_000);
+
+  it("a final naming ALPHA and KIWI settles the chat to waiting", async () => {
     const f = await ended({ status: "succeeded", reply: "after_ack" });
     expect(await f.settle()).toMatchObject({ status: "in_review", conversationState: "waiting" });
+    await f.end();
+    expect(owners(await f.deliveries(f.alphaId))).toBe(0);
   }, 60_000);
 
   it("a reply saved before the acknowledgement leaves the steered message pending: the chat keeps working", async () => {
