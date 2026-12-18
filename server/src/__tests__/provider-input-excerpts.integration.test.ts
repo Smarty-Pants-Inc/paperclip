@@ -53,7 +53,9 @@ describeEmbeddedPostgres("provider input excerpts", () => {
     await f.register("metadata");
     const read = async (key: string) => {
       const [comment] = await ctx.db.insert(issueComments).values({ companyId: f.companyId, issueId: f.issueId,
-        authorUserId: f.userId, body: "Plain message", metadata: { version: 1, [key]: "plain" } }).returning();
+        authorUserId: f.userId, body: "Plain message",
+        // Historical JSON can carry keys outside the current write schema.
+        metadata: sql`${JSON.stringify({ version: 1, [key]: "plain" })}::jsonb` }).returning();
       return buildPaperclipWakePayload({ db: ctx.db, companyId: f.companyId, runId: f.runId,
         contextSnapshot: { issueId: f.issueId, wakeCommentIds: [comment!.id] } })
         .then(wake => JSON.stringify(wake).includes(value) ? "exposed" : wake?.comments[0]?.body,
