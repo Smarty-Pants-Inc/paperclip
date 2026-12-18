@@ -1,13 +1,14 @@
 import { randomUUID } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { agentTaskSessions, agentWakeupRequests, agents, authUsers, companies, companyMemberships, createDb, heartbeatRuns,
+import { agentTaskSessions, agentWakeupRequests, agents, authUsers, companies, companyMemberships, createDb, heartbeatRunEvents, heartbeatRuns,
   issueComments, issueRecoveryActions, issues, nativeRunFinalizations } from "@paperclipai/db";
 import { requestInterruptedNativeTurnRetry } from "../heartbeat/restart-interrupted-turn.js";
 import { startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
 import { deliverReconciledExecutions } from "../execution-recovery-resolution.js";
 import { ensureFreshContinuation } from "../fresh-continuation-fallback.js";
 import { heartbeatService } from "../heartbeat.js";
+import { NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE } from "./predecessor-retirement.js";
 
 const NO_REPLAY = "native_continuation_requires_reconciliation";
 
@@ -104,6 +105,26 @@ describe("a run that ended on a controller lease before any provider turn", () =
     const [pointer] = await db.select().from(agentTaskSessions).where(and(eq(agentTaskSessions.companyId, companyId),
       eq(agentTaskSessions.agentId, agentId), eq(agentTaskSessions.taskKey, issueId)));
     expect(pointer?.sessionDisplayId).toBe(sessionId);
+  }, 60_000);
+
+  it.each([
+    { turnStarted: false, session: "kept" },
+    { turnStarted: true, session: "fresh" },
+  ])("unproven predecessor retirement: $session continuation (turn started: $turnStarted)", async ({ turnStarted }) => {
+    const { runId, sessionId } = await leaseFailedTask({ code: NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE,
+      error: "Could not prove the previous Runner stopped" });
+    if (turnStarted) await db.insert(heartbeatRunEvents).values({ companyId, agentId, runId, seq: 1,
+      eventType: "turn.started", payload: { prpEvent: { turnId: randomUUID() } } });
+    expect(await ensureFreshContinuation(db, { companyId, runId, trigger: "held_recovery" }))
+      .toMatchObject({ kind: "continued", delivery: "recorded" });
+    const heartbeat = noProviderWork();
+    await deliverReconciledExecutions(db, heartbeat.wakeup);
+    await heartbeat.drainActiveRunExecutions();
+    const next = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId),
+      sql`${heartbeatRuns.contextSnapshot}->>'previousRunId' = ${runId}`));
+    expect(next).toHaveLength(1);
+    expect(next[0]!.contextSnapshot?.forceFreshSession ?? false).toBe(turnStarted);
+    expect(next[0]!.sessionIdBefore).toBe(turnStarted ? null : sessionId);
   }, 60_000);
 
   // The run's own failure write: an attempt that ended on a controller lease before any provider turn ran nothing in
