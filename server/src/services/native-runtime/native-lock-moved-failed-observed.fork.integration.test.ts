@@ -13,6 +13,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 import { and, eq, sql } from "drizzle-orm";
 import { createSystemRecovery, failSystemRecovery, readSystemRecovery, SystemRecoveryFailure } from "../system-recovery-state.js";
 import { continueFromLastSavedWorkspace } from "../workspace-recovery-fallback.js";
+import { ensureFreshContinuation } from "../fresh-continuation-fallback.js";
 import { activityLog, agents, applyPendingMigrations, closeRegisteredClients, companies, createDb, environmentLeases, environments,
   executionWorkspaces, executionWorkspaceSnapshots, heartbeatRunEvents, heartbeatRuns, issueRecoveryActions, issues,
   nativeRunFinalizations, nativeRunnerCheckpoints, workspaceOperations, controllerInstances } from "@paperclipai/db";
@@ -146,6 +147,8 @@ suite("a failed native run whose finalization is still observed while the task's
     endedAgoMs?: number;
     /** Other facts the run's own record holds: a person's Stop, a startup cancellation. */
     resultExtra?: Record<string, unknown>;
+    /** The run holds a remote workspace claim that cannot be read (present, incomplete). */
+    badRemoteClaim?: boolean;
     /** The workspace preservation cannot bind the run's lease to the prepared directory. */
     leaseCwdMismatch?: boolean;
     /** What the run's own record says it failed on. The live row failed on its predecessor's unproven retirement. */
@@ -175,6 +178,8 @@ suite("a failed native run whose finalization is still observed while the task's
     const prepared = await prepareRemoteWorkspace({ db, storage, workspace: claimed, runId,
       lease: followUpLease as EnvironmentLease, target: { ...box, leaseId } });
     expect(prepared.remoteRoot).toBe(first.remoteRoot);
+    if (options.badRemoteClaim) await db.update(heartbeatRuns).set({ runnerProfileJson: sql`jsonb_set(${heartbeatRuns.runnerProfileJson}, '{remoteWorkspace}', '{"state":"prepared"}'::jsonb)` })
+      .where(eq(heartbeatRuns.id, runId));
     if (options.leaseCwdMismatch) await db.update(environmentLeases).set({ metadata: sql`coalesce(${environmentLeases.metadata}, '{}'::jsonb) || '{"remoteCwd":"/another/directory"}'::jsonb` })
       .where(eq(environmentLeases.id, leaseId));
     for (const eventType of options.events ?? []) await appendHeartbeatRunEvent(db, { companyId: ids.company, runId, agentId: ids.agent,
@@ -355,6 +360,27 @@ suite("a failed native run whose finalization is still observed while the task's
     expect(await writer(f.workspaceId)).toMatchObject({ dirty: true, writerRunId: f.runId });
   }, 90_000);
 
+  // The same hold is also picked up by the fresh continuation, which abandons the dirty epoch (the next turn would get the
+  // older snapshot) and marks the hold restored. After its wait bound, with the predecessor's bytes changed on the box and
+  // no recorded Runner exit, it must not abandon.
+  it("a fresh continuation past its wait bound does not abandon the epoch while the predecessor's exit is not recorded", async () => {
+    const f = await failedObservedRun({ lockHeldBy: "none", owner: "stopped_boot_expired", cause: "native_predecessor_retirement_unproven" });
+    await recover(f.runId);
+    await db.update(issues).set({ status: "in_progress" }).where(eq(issues.id, ids.issue));
+    await fs.writeFile(path.join(f.remoteRoot, "notes.txt"), "step 1\nlate edit of the earlier Runner\n");
+    const [hold] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, ids.issue));
+    const exhausted = failSystemRecovery(readSystemRecovery(hold!.evidence) ?? createSystemRecovery(f.runId),
+      new SystemRecoveryFailure("allocation_ownership_ambiguous", "service_required"), {});
+    await db.update(issueRecoveryActions).set({ evidence: { ...hold!.evidence, systemRecovery: exhausted } }).where(eq(issueRecoveryActions.id, hold!.id));
+    await db.update(issueRecoveryActions).set({ createdAt: new Date(Date.now() - 3 * 3_600_000) }).where(eq(issueRecoveryActions.id, hold!.id));
+    const result = await ensureFreshContinuation(db, { companyId: ids.company, runId: f.runId, trigger: "held_recovery", now: new Date(Date.now() + 3 * 3_600_000) });
+    expect(result.kind).not.toBe("continued");
+    expect(await writer(f.workspaceId)).toMatchObject({ dirty: true, writerRunId: f.runId });
+    expect(await fs.readFile(path.join(f.remoteRoot, "notes.txt"), "utf8")).toContain("late edit");
+    expect((await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, hold!.id)))[0]!.outcome).not.toBe("restored");
+    expect((await workspace(f.workspaceId)).metadata?.remoteWorkspaceAbandonedEpochs ?? []).toEqual([]);
+  }, 90_000);
+
   it("does not hand the workspace on as unchanged when the run failed on an unproven predecessor retirement", async () => {
     const f = await failedObservedRun({ owner: "stopped_boot_expired", cause: "native_predecessor_retirement_unproven" });
     await recover(f.runId);
@@ -402,6 +428,7 @@ suite("a failed native run whose finalization is still observed while the task's
     ["a person's Stop is held", { resultExtra: { personStopHeld: { pressedAt: "2026-12-18T08:00:00.000Z", userId: "u" } } }],
     ["a startup cancellation was requested", { resultExtra: { startupCancellation: { requestedAt: "2026-12-18T08:00:00.000Z" } } }],
     ["its owner holds a lease with no expiry", { owner: "dead_no_expiry" }],
+    ["it holds a remote workspace claim that cannot be read", { badRemoteClaim: true }],
     ["the preservation cannot bind the lease to the prepared directory and records nothing", { leaseCwdMismatch: true }],
   ] as const)("stays blocked, with no write, when %s", async (_label, options) => {
     const f = await failedObservedRun(options as Parameters<typeof failedObservedRun>[0]);

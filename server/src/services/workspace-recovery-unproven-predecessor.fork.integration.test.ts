@@ -55,7 +55,7 @@ describe("workspace recovery after an unproven predecessor retirement (fork)", (
       [nonce, String(pid), new Date().toISOString(), runnerInstanceId, `linux:${bootId}:${ticks}`].join("\n") + "\n");
     await writeFile(path.join(session, "runner", "runner-state.json"), JSON.stringify({
       runId: "priorRunId" in f ? f.priorRunId : f.runId, runnerInstanceId, outbox: [], pendingTerminalDelivery: null }));
-    return { pid, identity };
+    return { pid, identity, session };
   }
 
   const captured = (f: { host: string }) => readFile(path.join(f.host, "after-warm-stop.txt"), "utf8").then(() => true, () => false);
@@ -93,6 +93,17 @@ describe("workspace recovery after an unproven predecessor retirement (fork)", (
     try {
       await recoverRetainedWorkspace(f.input);
     } finally { await chmod(identity, 0o600); }
+    expect(readSystemRecovery((await action(f.actionId)).evidence)?.failure?.code).toBe("agent_stop_unconfirmed");
+    expect(await captured(f)).toBe(false);
+  }, 60_000);
+
+  it("does not capture when an earlier session's directory cannot be read: a failed enumeration is unknown, not empty", async () => {
+    const f = await failedFollowUp("native_predecessor_retirement_unproven");
+    const { session } = await earlierRunner(f, { alive: false });
+    await chmod(session, 0o000);
+    try {
+      await recoverRetainedWorkspace(f.input);
+    } finally { await chmod(session, 0o700); }
     expect(readSystemRecovery((await action(f.actionId)).evidence)?.failure?.code).toBe("agent_stop_unconfirmed");
     expect(await captured(f)).toBe(false);
   }, 60_000);
