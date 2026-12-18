@@ -11,7 +11,7 @@ import { createOwnershipReportState, runOwnershipReconciliationPass } from "../s
 import { resolveEnvironmentExecutionTarget } from "../services/environment-execution-target.js";
 import { readRemoteRunnerState } from "../services/native-runtime/native-session-executor.js";
 import { environmentService } from "../services/environments.js";
-import { assertPiCommandOwner, checkPiCustody, pendingPiEpoch, reservePiResume, waitForPiCustody, waivePiCustody } from "../services/pi-custody-debts.js";
+import { assertPiCommandOwner, checkPiCustody, pendingPiEpoch, reservePiResume, settlePiResumeFailure, waitForPiCustody, waivePiCustody } from "../services/pi-custody-debts.js";
 import { sweepPiCustody } from "../services/pi-custody-worker.js";
 import { stopWarmSandboxesPastWindow } from "../services/warm-sandbox-expiry.js";
 import { pluginIdleManifestGeneration } from "../services/plugin-idle-catalog.js";
@@ -157,16 +157,18 @@ describe.skipIf(!support.supported)("Pi custody across real lease acquisition", 
     expect(f.calls.filter(c => c === "environmentDestroyLease")).toHaveLength(scenario === "done" ? 1 : 0);
   });
 
-  it.each(["terminal", "reopened", "handed off"])("never-OK: a warm reservation is not a handoff until committed (%s)", async scenario => {
+  it.each(["terminal", "reopened", "handed off", "expiry first"])("never-OK: a warm reservation is not a handoff until committed (%s)", async scenario => {
     const f = await retained("running"), { companyId, issueId, lease, runId, box } = f;
     const reservation = await reservePiResume(db, lease);
     expect(reservation?.requireLive).toBe(true);
     await db.update(issues).set({ status: "done" }).where(eq(issues.id, issueId));
     await f.runtime.destroyReusableSandboxLeases({ companyId, issueId, failureReason: "issue_done" });
     expect((await f.debt())?.evidence.terminalDestroy).toMatchObject({ issueId, runId });
-    await db.update(piCustodyDebts).set({ dueAt: new Date() }).where(eq(piCustodyDebts.epoch, reservation!.epoch));
-    await sweepPiCustody(db, async () => ({ state: "active", providerLeaseId: box }));
-    expect((await f.debt())?.evidence.consumed).toBe(true);
+    if (scenario !== "expiry first") {
+      await db.update(piCustodyDebts).set({ dueAt: new Date() }).where(eq(piCustodyDebts.epoch, reservation!.epoch));
+      await sweepPiCustody(db, async () => ({ state: "active", providerLeaseId: box }));
+      expect((await f.debt())?.evidence.consumed).toBe(true);
+    }
     let current = lease;
     if (scenario === "handed off") current = (await f.next()).lease;
     await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, f.successor));
@@ -181,12 +183,20 @@ describe.skipIf(!support.supported)("Pi custody across real lease acquisition", 
     await recover();
     const [fresh] = await db.select().from(piCustodyDebts).where(and(eq(piCustodyDebts.companyId, companyId), eq(piCustodyDebts.status, "open")));
     expect(fresh?.leaseId).toBe(current.id);
-    expect(fresh!.epoch).not.toBe(reservation!.epoch);
+    if (scenario === "expiry first") {
+      // A real stop won before the live check was due. Even a late non-dispatch callback cannot undo it.
+      expect(fresh).toMatchObject({ epoch: reservation!.epoch, status: "open", evidence: {
+        stopOperationId: `stop_${box}`, dispatchedAt: expect.any(String), terminalDestroy: { issueId, runId } } });
+      expect(fresh!.evidence).not.toHaveProperty("reservation");
+      expect(fresh!.evidence).not.toHaveProperty("provisional");
+      await settlePiResumeFailure(db, lease.id, reservation!, true);
+      expect(await f.debt()).toMatchObject({ status: "open", evidence: { stopOperationId: `stop_${box}` } });
+    } else expect(fresh!.epoch).not.toBe(reservation!.epoch);
     expect(f.stoppedBoxes).toEqual([box]);
     expect(f.calls).not.toContain("environmentDestroyLease");
     await db.update(piCustodyDebts).set({ status: "covered", dueAt: null }).where(eq(piCustodyDebts.epoch, fresh!.epoch));
     await recover(); await recover();
-    expect(f.calls.filter(c => c === "environmentDestroyLease")).toHaveLength(scenario === "terminal" ? 1 : 0);
+    expect(f.calls.filter(c => c === "environmentDestroyLease")).toHaveLength(scenario === "terminal" || scenario === "expiry first" ? 1 : 0);
   });
 
   it.each(["first read", "independent successor", "released successor", "uncleared successor"])("never-OK: inherited stop fences only its own box (%s)", async scenario => {
