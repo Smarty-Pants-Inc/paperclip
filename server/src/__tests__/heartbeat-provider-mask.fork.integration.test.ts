@@ -15,7 +15,7 @@ import { describeEmbeddedPostgres, seedCompanyWithBoardAccess, useEmbeddedPostgr
 describeEmbeddedPostgres("follow-up preparation on a long task", () => {
   const ctx = useEmbeddedPostgres("paperclip-follow-up-mask-");
 
-  it("masks a historical registration committed between version discovery and reading the live registry", async () => {
+  it.each(["registration before", "removal after"] as const)("guards a historical %s the live registry read", async change => {
     const db = ctx.db;
     const { companyId } = await seedCompanyWithBoardAccess(db, "Concurrent registration");
     const agentId = randomUUID(), issueId = randomUUID(), runId = randomUUID(), priorId = randomUUID();
@@ -27,21 +27,31 @@ describeEmbeddedPostgres("follow-up preparation on a long task", () => {
     ]);
     const scope = { companyId, issueId, runId };
     const late = "marigold-woodland";
-    let armed = false, registered = false;
-    // Forward every query to PostgreSQL. Commit the proposal's registration after the
-    // membership read but before the next registry statement takes its snapshot.
+    const registry = createRunSecretRedactionRegistry(db);
+    const remove = change === "removal after";
+    if (remove) await registry.register(companyId, priorId, late);
+    let armed = false, changed = false;
+    // Forward every query to PostgreSQL. Commit a registration just before the
+    // registry statement, or remove this fixture's historical row just after it.
     const reader = drizzle(async (query, params) => {
-      if (armed && !registered && query.includes("paperclipOutputSecretRedactions")) {
-        await createRunSecretRedactionRegistry(db).register(companyId, priorId, late);
-        registered = true;
-      }
-      return { rows: await db.$client.unsafe(query, params).values() };
+      const intercept = armed && !changed && query.includes("paperclipOutputSecretRedactions");
+      if (intercept && !remove) await registry.register(companyId, priorId, late);
+      const rows = await db.$client.unsafe(query, params).values();
+      if (intercept && remove) await db.delete(heartbeatRuns).where(eq(heartbeatRuns.id, priorId));
+      if (intercept) changed = true;
+      return { rows };
     }) as unknown as typeof db;
     const read = createPreparationRedactor(reader, companyId, runId);
-    await read(reader, scope);
+    const first = await read(reader, scope);
     armed = true;
+    if (remove) {
+      expect(first(`Review ${late}`)).not.toContain(late);
+      await expect(read(reader, scope)).rejects.toThrow("run_secret_registry_unreadable");
+      expect(changed).toBe(true);
+      return;
+    }
     const prepared = await read(reader, scope);
-    expect(registered).toBe(true);
+    expect(changed).toBe(true);
     const fresh = await providerInputRedactor(db, scope);
     expect(prepared(`Review ${late}`)).toBe(fresh(`Review ${late}`));
     expect(prepared(`Review ${late}`)).not.toContain(late);
