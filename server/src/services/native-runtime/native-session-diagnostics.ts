@@ -95,6 +95,24 @@ export class NativeSessionDiagnostics {
     return closeContext.run({ channel: this, origin, reason }, close);
   }
 
+  private closeTimingsSeen: Readonly<Record<string, number>> | undefined;
+
+  /** The Runner's own step durations for a close that settled: names and whole milliseconds only, bounded, never transport text. */
+  closeTimings(timings: Readonly<Record<string, number>>): void {
+    const kept: Record<string, number> = {};
+    for (const [name, value] of Object.entries(timings).slice(0, 32)) {
+      if (/^[A-Za-z]{1,40}$/.test(name) && Number.isFinite(value) && value >= 0) kept[name] = Math.round(value);
+    }
+    this.closeTimingsSeen = kept;
+  }
+
+  /** The timings of the last settled close, once. */
+  takeCloseTimings(): Readonly<Record<string, number>> | undefined {
+    const seen = this.closeTimingsSeen;
+    this.closeTimingsSeen = undefined;
+    return seen;
+  }
+
   /** The transport closed for a reason no owner gave (it lost its Runner), so its session is no longer live. */
   transportClosedItself(): boolean {
     return this.selfClosed;

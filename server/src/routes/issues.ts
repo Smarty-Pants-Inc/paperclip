@@ -22,7 +22,7 @@ import { interactionsCarryingGoogleWorkspaceAction } from "../services/tool-acce
 import { recordTaskContentWithdrawn } from "../services/managed-ai-session-personal-use.js";
 import { isAppQuestionCardKey } from "../services/mcp-elicitation.js";
 import { listStalledDependencies } from "../services/recovery/blocker-stall-wakeups.js";
-import { confirmMcpAttachmentCleanup, recordMcpAttachmentCleanup, type McpAttachmentCleanup } from "../services/public-mcp/upload-cleanup.js";
+import { confirmMcpAttachmentCleanup, recordMcpAttachmentCleanup } from "../services/public-mcp/upload-cleanup.js";
 import { notifyDeferredExecutionWork } from "../services/deferred-execution-notifications.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../services/delivery-work-notifications.js";
 import { notifyNativeRecoveryNotices } from "../services/native-recovery-notice-notifications.js";
@@ -148,6 +148,7 @@ import {
   documents,
   executionWorkspaces,
   heartbeatRuns,
+  storedObjectDeletions,
   issueApprovals,
   issueAccessGrants,
   issueComments,
@@ -462,10 +463,12 @@ import {
 import { isCloudManagedInstance } from "../services/cloud-instance.js";
 import {
   authorizationDeniedDetails,
+  authorizationService,
   issueReadSqlCondition,
   readInstanceAdmin,
   projectReadSqlCondition,
 } from "../services/authorization.js";
+import { assertMayWriteConversation } from "./primary-agent-gates.js";
 import { stalledReviewDecisionService } from "../services/stalled-review-decisions.js";
 import { environmentService } from "../services/environments.js";
 import { environmentRuntimeService } from "../services/environment-runtime.js";
@@ -4214,6 +4217,9 @@ export function issueRoutes(
     }
     next();
   });
+
+  // Writes under /issues/:id to a person's conversation with their primary agent are gated before every router:
+  // see primaryConversationWriteGate (routes/primary-agent-gates.ts), mounted in app.ts.
 
   const taskWatchdogFactory: TaskWatchdogServiceFactory | undefined =
     Object.prototype.hasOwnProperty.call(serviceIndex, "taskWatchdogService")
@@ -14243,6 +14249,7 @@ export function issueRoutes(
         return;
       }
       if (!(await assertAgentIssueMutationAllowed(req, res, issue))) return;
+      await assertMayWriteConversation(db, req, issue);
       if (
         !(await assertDeliverableMutationAllowedByRunContext(req, res, issue))
       )
@@ -14338,6 +14345,7 @@ export function issueRoutes(
       return;
     }
     if (!(await assertAgentIssueMutationAllowed(req, res, issue))) return;
+    await assertMayWriteConversation(db, req, issue);
     if (!(await assertDeliverableMutationAllowedByRunContext(req, res, issue)))
       return;
     const removed = await workProductsSvc.remove(id, req.actor.type === "agent" ? req.actor.agentId : null);
@@ -17076,6 +17084,7 @@ export function issueRoutes(
           : null;
       let shouldResumeInProgressScheduledRetry =
         scheduledRetryForHumanComment?.status === "scheduled_retry" &&
+        !scheduledRetryForHumanComment.quotaInputHeld &&
         scheduledRetryForHumanComment.agentId === requestedAssigneeAgentId;
       const assigneeSelfCommentOnTerminal =
         isAssigneeSelfCommentOnTerminalIssue({
@@ -19980,6 +19989,26 @@ export function issueRoutes(
     actor: ReturnType<typeof getActorInfo>;
     target: { commentId: string; revision: string; targetRunId: string | null };
   };
+  type LockedCommentQueue = Awaited<ReturnType<typeof queuedCommentQueue.lockBoardQueue>>;
+  type StartupInterrupt = { firstTurnRunId: string } | { queued: LockedCommentQueue["queue"] };
+
+  // Both Interrupt routes hold the task, wake and run locks here. If the
+  // message cannot join a quota-held opening, cancelling before dispatch
+  // would discard the opening. Leave both original receipts in place.
+  async function planStartupInterrupt(tx: IssueQueueDb, issue: QueuedInterruptContext["issue"], locked: LockedCommentQueue): Promise<StartupInterrupt | null> {
+    const run = locked.activeRun;
+    if (!run || issue.conversationAgentId || run.status !== "running") return null;
+    if (issue.executionRunId === run.id && deferredWakeJoinsFirstTurn(locked.wake, run) &&
+        await firstTurnTakesAllQueuedComments(tx, { companyId: issue.companyId, issueId: issue.id,
+          responsibleUserId: run.responsibleUserId, commentIds: queuedCommentIdsFromWakePayload(locked.wake.payload) }) &&
+        await runAcceptsFirstTurnQueuedInput(tx, run)) return { firstTurnRunId: run.id };
+    if (run.resultJson?.quotaInputHeld === true && run.resultJson.firstTurnDispatchCommitted !== true) {
+      return { queued: { ...locked.queue, executionWait: { reason: "quota_input_pending",
+        message: "The agent is starting an earlier request. Your message is queued separately." } } };
+    }
+    return null;
+  }
+
   type QueuedInterruptPlan = { queueId: string } & (
     { firstTurnRunId: string } | { target: QueuedInterruptContext["target"] }
   );
@@ -19995,7 +20024,7 @@ export function issueRoutes(
     { fromSavedIntent: true; deliveryRefused: boolean } | { fromSavedIntent?: false; queueId: string; queueRevision: string }
   )) {
     return runQueuedCommentMutation(() => db.transaction(async (tx): Promise<{
-      plan?: QueuedInterruptPlan; submissionIntent?: ChatDeliveryIntent; refusal?: ChatCommentPostCommitRefusal;
+      plan?: QueuedInterruptPlan; queued?: LockedCommentQueue["queue"]; submissionIntent?: ChatDeliveryIntent; refusal?: ChatCommentPostCommitRefusal;
     }> => {
       const scope = and(eq(issueComments.id, input.target.commentId), eq(issueComments.companyId, input.issue.companyId),
         eq(issueComments.issueId, input.issue.id), isNull(issueComments.deletedAt));
@@ -20100,6 +20129,8 @@ export function issueRoutes(
       if (priorIntent?.mode === "interrupt" && priorIntent.runId !== input.target.targetRunId && !rebindStaleInterrupt) {
         return refuse(new QueuedCommentMutationError("queued_comment_stale_target", "The Interrupt target changed before handoff"));
       }
+      const startup = await planStartupInterrupt(tx, input.issue, locked);
+      if (startup && "queued" in startup) return startup;
       const intent: ChatDeliveryIntent = (!rebindStaleInterrupt && pendingInterrupt) || {
         ...priorIntent, mode: "interrupt", runId: input.target.targetRunId,
         revision: rebindStaleInterrupt ? randomUUID() : priorIntent?.revision ?? randomUUID(), state: "pending",
@@ -20110,14 +20141,7 @@ export function issueRoutes(
         // A matching explicit handoff can win the race with the saved attempt.
         savedIntent = pendingInterrupt;
       }
-      if (locked.activeRun && !input.issue.conversationAgentId && input.issue.executionRunId === locked.activeRun.id &&
-          deferredWakeJoinsFirstTurn(locked.wake, locked.activeRun) &&
-          await firstTurnTakesAllQueuedComments(tx, { companyId: input.issue.companyId, issueId: input.issue.id,
-            responsibleUserId: locked.activeRun.responsibleUserId,
-            commentIds: queuedCommentIdsFromWakePayload(locked.wake.payload) }) &&
-          await runAcceptsFirstTurnQueuedInput(tx, locked.activeRun)) {
-        return { plan: { queueId, firstTurnRunId: locked.activeRun.id } };
-      }
+      if (startup) return { plan: { queueId, firstTurnRunId: startup.firstTurnRunId } };
       const older = input.issue.conversationAgentId ? await tx.select().from(agentWakeupRequests).where(and(
         eq(agentWakeupRequests.companyId, input.issue.companyId), eq(agentWakeupRequests.agentId, locked.wake.agentId),
         eq(agentWakeupRequests.status, "deferred_issue_execution"), isNull(agentWakeupRequests.runId),
@@ -20176,7 +20200,8 @@ export function issueRoutes(
   }
 
   async function performQueuedCommentInterrupt(input: QueuedInterruptContext & { queueId: string; queueRevision: string }) {
-    const { plan } = await planQueuedCommentInterrupt(input);
+    const { plan, queued } = await planQueuedCommentInterrupt(input);
+    if (queued) return queued;
     if (!plan) return null;
     await dispatchQueuedCommentInterrupt(input, plan);
     const firstTurnRunId = "firstTurnRunId" in plan ? plan.firstTurnRunId : null;
@@ -20327,7 +20352,7 @@ export function issueRoutes(
         res.json(await runRedactions.redactForIssue(issue.companyId, issue.id, queue));
         return;
       }
-      const interruptPlan = await runQueuedCommentMutation(() => db.transaction(async (tx): Promise<{ firstTurnRunId: string } | { runToInterrupt: string | null }> => {
+      const interruptPlan = await runQueuedCommentMutation(() => db.transaction(async (tx): Promise<StartupInterrupt | { runToInterrupt: string | null }> => {
         const locked = await queuedCommentQueue.lockBoardQueue({
           tx, issue, actor, queueId: req.body.queueId, targetRunId: req.body.targetRunId ?? undefined,
           revision: req.body.revision, allowStoppedTarget: true,
@@ -20344,14 +20369,8 @@ export function issueRoutes(
         if (priorInterruptTarget) {
           throw conflict("A targeted interrupt is already in progress", { code: "queued_comment_already_dispatching" });
         }
-        if (locked.activeRun && !issue.conversationAgentId && issue.executionRunId === locked.activeRun.id &&
-            deferredWakeJoinsFirstTurn(locked.wake, locked.activeRun) &&
-            await firstTurnTakesAllQueuedComments(tx, { companyId: issue.companyId, issueId: issue.id,
-              responsibleUserId: locked.activeRun.responsibleUserId,
-              commentIds: queuedCommentIdsFromWakePayload(locked.wake.payload) }) &&
-            await runAcceptsFirstTurnQueuedInput(tx, locked.activeRun)) {
-          return { firstTurnRunId: locked.activeRun.id };
-        }
+        const startup = await planStartupInterrupt(tx, issue, locked);
+        if (startup) return startup;
         await notifyDeferredExecutionWork(tx, { companyId: issue.companyId, requestId: locked.wake.id });
         await tx.update(agentWakeupRequests).set({
           payload: { ...readObject(locked.wake.payload), queuedCommentInterrupt: {
@@ -20363,6 +20382,10 @@ export function issueRoutes(
         }).where(eq(agentWakeupRequests.id, locked.wake.id));
         return { runToInterrupt: locked.activeRun?.status === "running" ? locked.activeRun.id : null };
       }));
+      if ("queued" in interruptPlan) {
+        res.json(await runRedactions.redactForIssue(issue.companyId, issue.id, interruptPlan.queued));
+        return;
+      }
       const firstTurnRunId = "firstTurnRunId" in interruptPlan ? interruptPlan.firstTurnRunId : null;
       const runToInterrupt = "runToInterrupt" in interruptPlan ? interruptPlan.runToInterrupt : null;
       const options = operatorInterruptCancelOptions({ issueId: issue.id, actor });
@@ -22317,6 +22340,9 @@ export function issueRoutes(
         res.json(conversation);
         return;
       }
+      // A new chat would let its messages wake the agent: not for another person's primary agent.
+      const denial = await authorizationService(db).decidePrimaryAgentControl({ actor: req.actor, action: "agent:wake", companyId, agentId: agent.id });
+      if (denial) throw forbidden(denial.explanation, authorizationDeniedDetails(denial));
       const issue = await svc.create(companyId, {
         title: `Chat with ${agent.name}`, generateConversationTitle: true, assigneeAgentId: agent.id,
         conversationAgentId: agent.id, conversationUserId: req.actor.userId,
@@ -22638,6 +22664,7 @@ export function issueRoutes(
           : null;
       let shouldResumeInProgressScheduledRetry =
         scheduledRetryForHumanComment?.status === "scheduled_retry" &&
+        !scheduledRetryForHumanComment.quotaInputHeld &&
         scheduledRetryForHumanComment.agentId === issue.assigneeAgentId;
       const assigneeSelfCommentOnTerminal =
         isAssigneeSelfCommentOnTerminalIssue({
@@ -24058,27 +24085,25 @@ export function issueRoutes(
       return;
     }
     if (!(await assertAgentIssueMutationAllowed(req, res, issue))) return;
+    await assertMayWriteConversation(db, req, issue);
     if (!(await assertDeliverableMutationAllowedByRunContext(req, res, issue)))
       return;
 
-    let mcpCleanup: McpAttachmentCleanup | null = null;
-    // Ours (a shared AI connection): removing the file withdraws it from the task. Recorded before its bytes are deleted, which cannot be undone,
-    // so a failure after that (the row kept) still leaves the withdrawal: a conversation on the task never continues for another person.
+    // Withdraw shared task content before removal. The service commits the unlink and durable cleanup together.
     await recordTaskContentWithdrawn(db, { companyId: attachment.companyId, issueIds: [attachment.issueId] });
-    try {
-      await storage.deleteObject(attachment.companyId, attachment.objectKey);
-      mcpCleanup = await confirmMcpAttachmentCleanup(db, storage, attachment);
-    } catch (err) {
-      logger.warn(
-        { err, attachmentId },
-        "storage delete failed while removing attachment",
-      );
-    }
-
-    const removed = await svc.removeAttachment(attachmentId, { mcpCleanup, actorAgentId: req.actor.type === "agent" ? req.actor.agentId : null });
+    const removed = await svc.removeAttachment(attachmentId, { actorAgentId: req.actor.type === "agent" ? req.actor.agentId : null });
     if (!removed) {
       res.status(404).json({ error: "Attachment not found" });
       return;
+    }
+
+    try {
+      await storage.deleteObject(removed.companyId, removed.objectKey);
+      await recordMcpAttachmentCleanup(db, await confirmMcpAttachmentCleanup(db, storage, removed));
+      await db.delete(storedObjectDeletions).where(and(eq(storedObjectDeletions.companyId, removed.companyId),
+        eq(storedObjectDeletions.id, removed.cleanupId)));
+    } catch {
+      logger.warn({ attachmentId }, "attachment cleanup left to the stored-object worker");
     }
 
     const actor = getActorInfo(req);
