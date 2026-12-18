@@ -10,7 +10,7 @@ import { redactCurrentUserValue } from "../../log-redaction.js";
 import { redactEventPayload } from "../../redaction.js";
 import { logger } from "../../middleware/logger.js";
 import { productWouldRedact } from "./trace-search-redaction.js";
-import { encodedValueForms, holdsEncodedValue, type EncodedForms } from "./trace-search-encoded-forms.js";
+import { encodedValueForms, holdsEncodedValue, percentDecodedViews, type EncodedForms } from "./trace-search-encoded-forms.js";
 
 type TraceSearch = typeof TraceSearchPackage;
 
@@ -72,9 +72,16 @@ export function traceSearchDefinition(companyId: string): Record<string, unknown
   return traceSearch.SEARCH_TRACES_DEFINITION;
 }
 
-/** What the failure log may say of an error: its name, and its code only when it is one of this tool's own. */
-const LOGGED_ERROR_NAME = /^[A-Za-z_$][A-Za-z0-9_$]{0,63}$/;
-const LOGGED_ERROR_CODE = /^(?:(?:trace_search|search_traces)_[a-z0-9_]+|run_secret_registry_unreadable)$/;
+/** What the failure log may say of an error: a name from this fixed set (else "other"), and a code from this fixed set. */
+const LOGGED_ERROR_NAMES = new Set(["Error", "TypeError", "RangeError", "AbortError", "TimeoutError", "AccessDeniedException",
+  "ValidationException", "ThrottlingException", "ServiceUnavailableException", "InternalServerException",
+  "ResourceNotFoundException", "NotFoundException", "ConflictException", "ServiceQuotaExceededException",
+  "TooManyRequestsException", "KmsDisabledException", "CredentialsProviderError"]);
+const LOGGED_ERROR_CODES = new Set(["trace_search_assume_role_empty", "trace_search_client_required",
+  "trace_search_company_id_invalid", "trace_search_embedder_required", "trace_search_exclude_run_ids_too_many",
+  "trace_search_mode_invalid", "trace_search_queries_invalid", "trace_search_top_k_invalid",
+  "trace_search_secret_tool_catalog_invalid", "trace_search_secret_tool_catalog_unavailable",
+  "search_traces_unavailable", "run_secret_registry_unreadable"]);
 
 const UNAVAILABLE = { outcome: "failed", code: "search_traces_unavailable", message: "Trace search failed. Try again later." } as const;
 
@@ -201,8 +208,10 @@ function holdsRegisteredValue(hit: { text: string; role: string | null; ts: stri
   const body = hit.text.startsWith("[seq ") && hit.text.includes("\n") ? hit.text.slice(hit.text.indexOf("\n") + 1) : null;
   // The product's masking knows a value as it is, trimmed, per line and JSON-escaped; the encoded forms (base64 at any
   // alignment, percent-encoded) are found by trace-search-encoded-forms.ts. Either withholds the hit.
+  // Each field is also read percent-decoded (form or URL spelling, any case), so a value in a query string is found too.
   return [hit.text, body, hit.role, hit.ts].some(field => typeof field === "string"
-    && (redactRegisteredSecretValues(field, values) !== field || holdsEncodedValue(field, encoded)));
+    && [field, ...percentDecodedViews(field)].some(view =>
+      redactRegisteredSecretValues(view, values) !== view || holdsEncodedValue(view, encoded)));
 }
 
 /**
@@ -290,8 +299,8 @@ export async function callSearchTraces(db: Db, binding: { companyId: string; run
     if (Object.hasOwn(AGENT_REFUSALS, code)) return { outcome: "failed", code, message: AGENT_REFUSALS[code] };
     // Bounded: the error's name and, only for this package's own codes, its code. Never its message, stack or fields:
     // the service's error text can quote the request, and a query may hold a registered secret value.
-    const errorName = error instanceof Error && LOGGED_ERROR_NAME.test(error.name) ? error.name : "Error";
-    logger.warn({ runId: binding.runId, errorName, ...(LOGGED_ERROR_CODE.test(code) ? { code } : {}) }, "search_traces failed");
+    const errorName = error instanceof Error && LOGGED_ERROR_NAMES.has(error.name) ? error.name : "other";
+    logger.warn({ runId: binding.runId, errorName, ...(LOGGED_ERROR_CODES.has(code) ? { code } : {}) }, "search_traces failed");
     return UNAVAILABLE;
   }
 }
