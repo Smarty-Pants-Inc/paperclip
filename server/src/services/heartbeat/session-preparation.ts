@@ -308,13 +308,13 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
   const compatibleConfigMetadata: EffectiveRunSessionConfigMetadata[] = await Promise.all(
     compatibleCandidateInputs.map(candidate => buildEffectiveRunSessionConfigMetadata(candidate)),
   );
-  const keptBySkillVersionReplay = Boolean(skillVersionChanges && storedConfig && compatibleCandidateInputs.some((candidate, index) =>
+  const keptByExactSkillVersionReplay = Boolean(skillVersionChanges && storedConfig && compatibleCandidateInputs.some((candidate, index) =>
     candidate.previousSkillVersions && compatibleConfigMetadata[index]!.version === storedConfig.version
       && compatibleConfigMetadata[index]!.fingerprint === storedConfig.fingerprint));
   // The saved session matched only under the previous connection-instruction composition (its digest differs from this run's).
   const instructionsDigest = (candidate: SessionMetadataInput) =>
     (candidate.effectiveAdapterConfig.paperclipConnectionInstructions as ConnectionInstructionsSnapshot | null | undefined)?.digest ?? null;
-  const keptByPriorConnectionComposition = Boolean(omissions.length && storedConfig && compatibleCandidateInputs.some((candidate, index) =>
+  const keptByExactPriorConnectionComposition = Boolean(omissions.length && storedConfig && compatibleCandidateInputs.some((candidate, index) =>
     instructionsDigest(candidate) !== instructionsDigest(sessionConfigMetadataInput)
       && compatibleConfigMetadata[index]!.version === storedConfig.version
       && compatibleConfigMetadata[index]!.fingerprint === storedConfig.fingerprint));
@@ -343,7 +343,18 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
     // saved conversation at its next turn. The native layer resumes it cold: a warm
     // process holding the old text is never reattached (its config digest differs).
     compatibleChangedCategories: piSession ? PI_SESSION_CARRIED_CATEGORIES : undefined,
+    // Every compatible candidate (a skill replay, an earlier hashing, an imported managed bundle, any combination) is also
+    // compared with the saved session's categories: one that differs in the allowed category alone keeps it.
+    candidateConfigMetadata: compatibleConfigMetadata,
   });
+  // What each authorization needs is decided by the candidate that kept the session: the skill versions are nominated when it
+  // replays the saved versions, the notice is told when it composes the previous connection instructions. Both can hold at once
+  // (and with an instructions edit); neither is nominated by a candidate that did not build it.
+  const keptCandidate = sessionConfigFreshness.keptCandidateIndex !== undefined
+    ? compatibleCandidateInputs[sessionConfigFreshness.keptCandidateIndex]! : null;
+  const keptBySkillVersionReplay = keptByExactSkillVersionReplay || (keptCandidate?.previousSkillVersions !== undefined && keptCandidate !== null);
+  const keptByPriorConnectionComposition = keptByExactPriorConnectionComposition
+    || (omissions.length > 0 && keptCandidate !== null && instructionsDigest(keptCandidate) !== instructionsDigest(sessionConfigMetadataInput));
   const workspaceSelectionChanged = context.workspaceSelectionChanged === true;
   const resetForWake = shouldResetTaskSessionForWake(context);
   let resetTaskSession = workspaceSelectionChanged || resetForWake || sessionConfigFreshness.reset;

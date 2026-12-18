@@ -2198,6 +2198,11 @@ type TaskSessionConfigFreshnessDecision = {
   changedCategories: EffectiveRunSessionConfigCategory[];
   /** Changed categories the caller allowed the saved session to carry forward. */
   keptChangedCategories: EffectiveRunSessionConfigCategory[];
+  /**
+   * When the session was kept only by comparing it with a compatibility candidate (see `candidateConfigMetadata`), the
+   * index of that candidate; otherwise absent.
+   */
+  keptCandidateIndex?: number;
   storedFingerprint: string | null;
   nextFingerprint: string | null;
 };
@@ -3324,6 +3329,14 @@ export function resolveTaskSessionConfigFreshness(input: {
    * recorded a fingerprint for every category, so the change is known exactly.
    */
   compatibleChangedCategories?: readonly EffectiveRunSessionConfigCategory[];
+  /**
+   * Every compatibility candidate (the current inputs with an equivalence put back: the saved run's skill versions, an
+   * earlier hashing, a retained managed bundle path, in any combination). Used only with `compatibleChangedCategories`:
+   * when the current inputs differ from the saved session in more than the allowed categories, the session is still
+   * kept if some candidate differs from it in the allowed categories alone. A candidate that differs from the saved
+   * session in any other category never keeps it.
+   */
+  candidateConfigMetadata?: readonly EffectiveRunSessionConfigMetadata[];
 }): TaskSessionConfigFreshnessDecision {
   if (!input.hasTaskSession) {
     return {
@@ -3355,6 +3368,7 @@ export function resolveTaskSessionConfigFreshness(input: {
 
   let changedCategories: EffectiveRunSessionConfigCategory[] = [];
   let keptChangedCategories: EffectiveRunSessionConfigCategory[] = [];
+  let keptCandidateIndex: number | undefined;
   if (input.configMetadata) {
     if (!storedConfig && !input.preserveLegacySessionWithoutConfigMetadata) {
       changedCategories = [...input.configMetadata.categories];
@@ -3391,9 +3405,29 @@ export function resolveTaskSessionConfigFreshness(input: {
       ) {
         keptChangedCategories = changedCategories;
       } else {
-        reasons.push(
-          `effective run configuration changed: ${describeEffectiveRunConfigCategories(changedCategories)}`,
-        );
+        // Fork: a compatibility candidate together with an allowed change (an instructions edit), for instance a skill
+        // version bump: the candidate already carries the saved equivalence, so against it only the allowed category differs.
+        const replayed = allowed.length > 0 && storedEveryCategory
+          ? (input.candidateConfigMetadata ?? []).map((candidate, index) => ({
+              index,
+              categories: candidate.version === storedConfig.version
+                ? changedEffectiveRunSessionConfigCategories({
+                    previous: storedConfig.categoryFingerprints,
+                    next: candidate.categoryFingerprints,
+                  })
+                : [],
+            })).find(({ categories }) => categories.length > 0
+              && categories.length < EFFECTIVE_RUN_SESSION_CONFIG_CATEGORIES.length
+              && categories.every((category) => allowed.includes(category)))
+          : undefined;
+        if (replayed) {
+          keptChangedCategories = replayed.categories;
+          keptCandidateIndex = replayed.index;
+        } else {
+          reasons.push(
+            `effective run configuration changed: ${describeEffectiveRunConfigCategories(changedCategories)}`,
+          );
+        }
       }
     }
   }
@@ -3405,6 +3439,7 @@ export function resolveTaskSessionConfigFreshness(input: {
     reasons,
     changedCategories,
     keptChangedCategories,
+    ...(keptCandidateIndex !== undefined ? { keptCandidateIndex } : {}),
     storedFingerprint: storedConfig?.fingerprint ?? null,
     nextFingerprint: input.configMetadata?.fingerprint ?? null,
   };
