@@ -8,12 +8,13 @@ import { randomUUID } from "node:crypto";
 import express from "express";
 import request from "supertest";
 import { and, eq, ne, sql } from "drizzle-orm";
-import { beforeAll, expect, it } from "vitest";
+import { beforeAll, expect, it, onTestFinished } from "vitest";
+import { withGitHubPublicationLease } from "../services/chat-github-publication-lease.js";
 import { githubReviewCheckService } from "../services/chat-github-checks.js";
 import { githubReviewCheckState } from "../services/chat-channels/github/review-check-state.js";
 import { closedBeforeRun } from "../services/chat-channels/github/response-run-state.js";
 import { githubResponseCommentService } from "../services/chat-github-response-comments.js";
-import { agentWakeupRequests, chatActions, chatEndpointLeases, heartbeatRuns, issueRecoveryActions, issues } from "@paperclipai/db";
+import { agentWakeupRequests, chatActions, chatEndpointLeases, chatIdentityLinks, heartbeatRuns, issueRecoveryActions, issues } from "@paperclipai/db";
 import { errorHandler } from "../middleware/error-handler.js";
 import { issueRoutes } from "../routes/issues.js";
 import { heartbeatService } from "../services/heartbeat.js";
@@ -34,7 +35,8 @@ describeEmbeddedPostgres("a saved chat message on a task the person then closed"
 
   /** A GitHub chat task whose last run failed and whose recovery action holds it. The person's next chat message is
    * saved behind that hold; then the person closes the task on the board (the issues route). */
-  async function savedThenClosed(closeAs: "cancelled" | "done", providerCase?: "review" | "same-head" | "paused") {
+  async function savedThenClosed(closeAs: "cancelled" | "done",
+    providerCase?: "review" | "same-head" | "paused" | "late-version" | "posting" | "busy") {
     const f = await rev.reviewBotFixture();
     const heartbeat = heartbeatService(db);
     const automatic = providerCase === "review" || providerCase === "same-head";
@@ -80,6 +82,9 @@ describeEmbeddedPostgres("a saved chat message on a task the person then closed"
         return settled && leases.length === 0;
       }, { timeout: 10_000 }).toBe(true);
     };
+    let reopen: (() => Promise<number>) | undefined;
+    let finishPost: (() => Promise<void>) | undefined;
+    const followUp = () => say("42702", "please also check the migration");
     if (automatic) {
       const pull = { number: 427, title: "Review", body: "", state: "open", draft: false,
         base: { sha: "a".repeat(40), ref: "master" }, head: { sha: "b".repeat(40) }, user: { id: 42, login: "octocat" }, labels: [] };
@@ -98,16 +103,40 @@ describeEmbeddedPostgres("a saved chat message on a task the person then closed"
           payload: { action, installation: { id: 2468 },
             repository: { id: 97531, full_name: "paperclipai/paperclip", name: "paperclip", owner: { id: 1357, login: "paperclipai" } },
             sender: { id: 42, login: "octocat" }, pull_request: pull } });
-        expect((await f.service.handleWebhook(f.endpoint.publicId, "github", delivery)).status).toBe(202);
+        return (await f.service.handleWebhook(f.endpoint.publicId, "github", delivery)).status;
       };
-      await send("synchronize");
+      reopen = () => send("reopened");
+      expect(await send("synchronize")).toBe(202);
       await waitForReview(1);
       if (providerCase === "same-head") {
-        await send("reopened");
+        expect(await reopen()).toBe(202);
         await waitForReview(2);
       }
+    } else if (providerCase === "posting") {
+      const posting = Promise.withResolvers<void>();
+      const release = Promise.withResolvers<void>();
+      onTestFinished(() => release.resolve());
+      f.setSupplementalProviderFetch(async (_, init) => {
+        if (init?.method === "POST" && String(init.body).includes("Work is paused")) {
+          posting.resolve();
+          await release.promise;
+        }
+        return undefined;
+      });
+      const sent = followUp();
+      await posting.promise;
+      finishPost = async () => { release.resolve(); await sent; };
+    } else if (providerCase === "busy") {
+      await withGitHubPublicationLease(db, { companyId: f.companyId, endpointId: f.endpoint.id,
+        repositoryId: "97531", number: 427 }, f.providerFetch, followUp);
     } else {
-      await say("42702", "please also check the migration");
+      if (providerCase === "late-version") {
+        f.wakeup.mockImplementation(async (agentId, options) => {
+          await db.update(heartbeatRuns).set({ updatedAt: new Date() }).where(eq(heartbeatRuns.id, failed!.id));
+          return heartbeat.wakeup(agentId, { ...options, allowRunCoalescing: false });
+        });
+      }
+      await followUp();
     }
     await expect.poll(deferred, { timeout: 10_000 }).toHaveLength(providerCase === "same-head" ? 2 : 1);
     const receipt = (await deferred())[0]!;
@@ -115,7 +144,7 @@ describeEmbeddedPostgres("a saved chat message on a task the person then closed"
     const responses = githubResponseCommentService(db, f.providerFetch);
     const response = async () => (await db.select().from(chatActions).where(and(eq(chatActions.companyId, f.companyId),
       eq(chatActions.deliveryId, source!.deliveryId!), eq(chatActions.kind, "github_response_comment"))))[0];
-    if (providerCase === "paused") {
+    if (providerCase === "paused" || providerCase === "late-version") {
       await responses.tryAcknowledge(source!.deliveryId!);
       const ack = await response();
       expect(ack?.result?.final).toBe(false);
@@ -148,7 +177,7 @@ describeEmbeddedPostgres("a saved chat message on a task the person then closed"
     const checkActions = () => db.select().from(chatActions).where(and(eq(chatActions.companyId, f.companyId),
       eq(chatActions.endpointId, f.endpoint.id), eq(chatActions.kind, "github_review_check"))).orderBy(chatActions.createdAt);
     return { f, heartbeat, issueId, receipt, readReceipt, state, commentId, queuedCommentIds, board, writes, responses, response,
-      saved, checkActions, deliveryId: source!.deliveryId! };
+      saved, checkActions, deliveryId: source!.deliveryId!, reopen, finishPost };
   }
 
   it("completes the check for a cancelled automatic review without starting the review", async () => {
@@ -203,6 +232,80 @@ describeEmbeddedPostgres("a saved chat message on a task the person then closed"
       expect(await b.readReceipt()).toEqual(otherReceipt);
       expect(await b.checkActions()).toEqual(other);
       expect(b.writes).toHaveLength(0);
+    } finally { resetProcessRunAdmissionForTests(); }
+  }, 120_000);
+
+  it("leaves a pause older than a day silent on settlement and later publication passes", async () => {
+    const s = await savedThenClosed("cancelled", "paused");
+    try {
+      const before = await s.response();
+      const writes = s.f.responseWrites.length;
+      await db.update(agentWakeupRequests).set({ createdAt: new Date(Date.now() - 25 * 3600_000) })
+        .where(eq(agentWakeupRequests.id, s.receipt.id));
+      await s.heartbeat.resumeDeferredExecutionReceipts({ companyId: s.f.companyId });
+      expect(await s.readReceipt()).toMatchObject({ status: "skipped", payload: { silentSettlement: true } });
+      await s.responses.processPending();
+      expect(s.f.responseWrites).toHaveLength(writes);
+      expect(await s.response()).toEqual(before);
+      expect(await closedBeforeRun(db, { companyId: s.f.companyId, endpointId: s.f.endpoint.id,
+        agentId: s.f.assignedAgentId, issueId: s.issueId, deliveryId: s.deliveryId })).toBe(false);
+    } finally { resetProcessRunAdmissionForTests(); }
+  }, 120_000);
+
+  it("uses the pause's later run version for the closing edit", async () => {
+    const s = await savedThenClosed("cancelled", "late-version");
+    try {
+      const before = (await s.response())!.result!;
+      expect(Date.parse(String(before.versionAt))).toBeGreaterThan(s.receipt.requestedAt.getTime());
+      await s.heartbeat.resumeDeferredExecutionReceipts({ companyId: s.f.companyId });
+      await s.responses.processPending();
+      expect(await s.response()).toMatchObject({ status: "processed", result: { id: before.id, versionAt: before.versionAt, final: true } });
+    } finally { resetProcessRunAdmissionForTests(); }
+  }, 120_000);
+
+  it("settles a pause whose provider write finishes after the sweep", async () => {
+    const s = await savedThenClosed("cancelled", "posting");
+    try {
+      await s.heartbeat.resumeDeferredExecutionReceipts({ companyId: s.f.companyId });
+      expect(await s.readReceipt()).toMatchObject({ status: "skipped", error: "task_closed" });
+      await s.finishPost!();
+      await expect.poll(async () => (await s.response())?.result?.id).toBeTruthy();
+      await s.responses.processPending();
+      const ack = await s.response();
+      expect(ack?.result?.final).toBe(true);
+      expect(s.f.responseComments.get(Number(ack!.result!.id))?.body).toContain("stopped before completing");
+    } finally { resetProcessRunAdmissionForTests(); }
+  }, 120_000);
+
+  it("retires the exact eyes reaction without posting a reply when the acknowledgement lease was busy", async () => {
+    const s = await savedThenClosed("cancelled", "busy");
+    try {
+      expect((await s.response())?.result?.id).toBeUndefined();
+      const writes = s.f.responseWrites.length;
+      await s.heartbeat.resumeDeferredExecutionReceipts({ companyId: s.f.companyId });
+      await s.responses.processPending();
+      expect((await s.response())?.result?.final).toBe(true);
+      const removals = await db.select().from(chatActions).where(and(eq(chatActions.companyId, s.f.companyId),
+        eq(chatActions.endpointId, s.f.endpoint.id), eq(chatActions.providerActionId, `receipt_reaction_remove:${s.deliveryId}`)));
+      expect(removals).toHaveLength(1);
+      expect(s.f.responseWrites).toHaveLength(writes);
+    } finally { resetProcessRunAdmissionForTests(); }
+  }, 120_000);
+
+  it("does not reopen a completed check when a same-head reopen is denied", async () => {
+    const s = await savedThenClosed("cancelled", "review");
+    try {
+      await s.heartbeat.resumeDeferredExecutionReceipts({ companyId: s.f.companyId });
+      const checks = githubReviewCheckService(db, s.f.providerFetch);
+      await checks.processPending();
+      expect(s.writes).toMatchObject([{ status: "completed", conclusion: "action_required" }]);
+      await db.update(chatIdentityLinks).set({ status: "revoked", revokedAt: new Date() }).where(eq(chatIdentityLinks.endpointId, s.f.endpoint.id));
+      expect(await s.reopen!()).toBe(200);
+      await checks.processPending();
+      const actions = await s.checkActions();
+      expect(actions).toHaveLength(2);
+      expect(actions[1]).toMatchObject({ status: "processed", payload: { admitted: false, reason: "identity_revoked" } });
+      expect(s.writes).toHaveLength(1);
     } finally { resetProcessRunAdmissionForTests(); }
   }, 120_000);
 
