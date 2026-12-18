@@ -106,7 +106,7 @@ const NATIVE_PENDING_RECOVERY_STATES = ["awaiting_evidence", "awaiting_runner_re
 const PROVIDER_LIMIT_CAUSES = ["provider_quota", "native_provider_usage_limit"];
 
 type IssueRow = Pick<typeof issues.$inferSelect, "id" | "companyId" | "status" | "assigneeAgentId" | "assigneeUserId" | "hiddenAt"
-  | "blockedTransitionAt" | "updatedAt" | "unblockDescriptor" | "monitorNextCheckAt" | "conversationAgentId" | "originKind"
+  | "blockedTransitionAt" | "updatedAt" | "unblockDescriptor" | "monitorNextCheckAt" | "conversationAgentId" | "conversationSessionGeneration" | "originKind"
   | "projectId" | "statusVersion" | "executionState" | "identifier" | "createdAt" | "blockedOwnerNotifiedAt">;
 
 /** TS twin of `latestRunFailedBeforeProviderWork` for the loaded facts. */
@@ -602,7 +602,8 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
     id: issues.id, companyId: issues.companyId, status: issues.status, assigneeAgentId: issues.assigneeAgentId,
     assigneeUserId: issues.assigneeUserId, hiddenAt: issues.hiddenAt, blockedTransitionAt: issues.blockedTransitionAt,
     updatedAt: issues.updatedAt, unblockDescriptor: issues.unblockDescriptor, monitorNextCheckAt: issues.monitorNextCheckAt,
-    conversationAgentId: issues.conversationAgentId, originKind: issues.originKind, projectId: issues.projectId,
+    conversationAgentId: issues.conversationAgentId, conversationSessionGeneration: issues.conversationSessionGeneration,
+    originKind: issues.originKind, projectId: issues.projectId,
     statusVersion: issues.statusVersion, executionState: issues.executionState, identifier: issues.identifier,
     createdAt: issues.createdAt, blockedOwnerNotifiedAt: issues.blockedOwnerNotifiedAt,
   };

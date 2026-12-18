@@ -8,7 +8,7 @@ import { agents, agentWakeupRequests, approvals, companies, completionContracts,
   nativeRunFinalizations, nativeRunResults, statusDecisions, workAssessments } from "@paperclipai/db";
 import { hasCommittedNativeResponseWakeWait } from "../services/native-runtime/native-response-wake-wait.js";
 import { hasCommittedNativeBoardResponseWait, readNativeBoardResponseWaitOrigin } from "../services/native-runtime/native-board-response-wait.js";
-import { requeueNativePreDispatchInput } from "../services/native-runtime/native-predispatch-input.js";
+import { requeueNativePreDispatchInput, takeParkedInputIntoOpening } from "../services/native-runtime/native-predispatch-input.js";
 import { errorHandler } from "../middleware/index.js";
 import { issueRoutes } from "../routes/issues.js";
 import { heartbeatService } from "../services/heartbeat.js";
@@ -388,8 +388,10 @@ describe("a stranded task waiting for a shared workspace", () => {
     if (scenario === "during claim") expect(result?.outcome).toBe("changed");
   }, 15_000);
 
-  it.each(["none", "parked", "monitored", "receipt only", "older opening", "older receipt only"] as const)("does not lose independent Pi input behind an older superseded board response: %s", async input => {
+  it.each(["none", "parked", "monitored", "receipt only", "older opening", "older receipt only", "older with live wake", "older with wrong source"] as const)("does not lose independent Pi input behind an older superseded board response: %s", async input => {
     const parked = input !== "none";
+    const otherOwner = input === "older with live wake" || input === "older with wrong source";
+    let expectedMessage: string | undefined;
     const f = await responseWait(false);
     const { companyId, issueId, agentId, holderId: runId, retryId, decisionId } = f;
     const binding = { companyId, issueId, agentId, runId };
@@ -412,6 +414,7 @@ describe("a stranded task waiting for a shared workspace", () => {
     if (parked) {
       const [message] = await db.insert(issueComments).values({ companyId, issueId, authorType: "user", authorUserId: "board",
         body: "Now check the changes", createdAt: new Date(input.endsWith("receipt only") ? "2026-12-17T05:42:31Z" : "2026-12-17T05:43:25Z") }).returning();
+      expectedMessage = message.id;
       if (input === "monitored") await db.update(issues).set({ monitorNextCheckAt: new Date(Date.now() + 60_000) }).where(eq(issues.id, issueId));
       await db.update(heartbeatRuns).set({ responsibleUserId: "board",
         contextSnapshot: sql`${heartbeatRuns.contextSnapshot} || ${JSON.stringify({ wakeCommentId: message.id, wakeCommentIds: [message.id] })}::jsonb`,
@@ -433,16 +436,31 @@ describe("a stranded task waiting for a shared workspace", () => {
         await requeueNativePreDispatchInput(db, { companyId, id: later.id });
         expect(await db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
           eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.status, "deferred_issue_execution")))).toEqual([{ id: receipt.id }]);
+        if (input === "older with live wake") await db.insert(agentWakeupRequests).values({ companyId, agentId, status: "deferred_issue_execution",
+          createdAt: receipt.createdAt, source: "assignment", reason: "issue_assigned", payload: { issueId } });
+        if (input === "older with wrong source") {
+          const [other] = await db.insert(issues).values({ companyId, title: "Different task", status: "done" }).returning();
+          const [foreign] = await db.insert(heartbeatRuns).values({ companyId, agentId, issueId: other.id, nativeIssueId: other.id,
+            scopeKind: "issue", status: "failed", runtimeMode: "native", contextSnapshot: { issueId: other.id } }).returning();
+          await db.update(agentWakeupRequests).set({ idempotencyKey: `continuous-unanswered:${foreign.id}`,
+            payload: { ...receipt.payload, preDispatchSourceRunId: foreign.id } }).where(eq(agentWakeupRequests.id, receipt.id));
+        }
       }
     }
     expect(await hasCommittedNativeBoardResponseWait(db, binding)).toBe(true);
     const heartbeat = heartbeatService(db);
     await heartbeat.reconcileStrandedAssignedIssues({ companyId, issueId });
     const backstop = await heartbeat.checkAssignedWorkInvariant({ companyId, issueId });
-    if (parked && input !== "monitored") expect(backstop?.outcome).toBe("repaired");
+    if (parked && !otherOwner && input !== "monitored") expect(backstop?.outcome).toBe("repaired");
     const work = await db.select({ status: heartbeatRuns.status }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId),
       sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issueId}`, inArray(heartbeatRuns.status, ["scheduled_retry", "queued", "running"])));
-    expect(work).toEqual(parked ? [{ status: input === "monitored" ? "scheduled_retry" : "queued" }] : []);
+    expect(work).toEqual(parked && !otherOwner ? [{ status: input === "monitored" ? "scheduled_retry" : "queued" }] : []);
+    if (input === "older opening" || input === "older receipt only") {
+      const [successor] = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.status, "queued")));
+      const [current] = await db.update(issues).set({ executionRunId: successor.id }).where(eq(issues.id, issueId)).returning();
+      const opening = await db.transaction(tx => takeParkedInputIntoOpening(tx, current, successor, successor.contextSnapshot ?? {}));
+      expect(opening?.parkedInputTaken).toMatchObject({ runId: successor.id, commentIds: [expectedMessage] });
+    }
   });
 
   it.each(["refused", "stopped"] as const)("does not strand a refused retry or override a person's Stop: %s", async scenario => {

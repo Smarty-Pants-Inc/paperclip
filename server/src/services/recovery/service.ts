@@ -162,7 +162,8 @@ import {
 import { appendHeartbeatRunEvent } from "../heartbeat-run-events.js";
 import { emitAgentTaskRun } from "../agent-task-run-telemetry.js";
 import { budgetService, budgetServiceInTransaction } from "../budgets.js";
-import { issueRunColumns, parkedWorkspaceInput, readWorkspaceWait } from "./workspace-wait.js";
+import { issueRunColumns, readWorkspaceWait } from "./workspace-wait.js";
+import { pendingParkedInputCondition } from "../native-runtime/native-predispatch-input.js";
 import { isBoardOwnedBudgetBlock } from "../budget-block-ownership.js";
 import { unadmittedChatWakeupCondition } from "../durable-chat-wakeup.js";
 import { issueRecoveryActionService, SOURCE_TERMINAL_RESOLUTION } from "../issue-recovery-actions.js";
@@ -1332,7 +1333,7 @@ export function recoveryService(
     companyId: string,
     issueId: string,
     agentId?: string | null,
-    waiterId?: string,
+    parkedInput?: ReturnType<typeof pendingParkedInputCondition>,
     reader = db,
   ) {
     const [run, deferredWake, nativeRecovery] = await Promise.all([
@@ -1357,9 +1358,9 @@ export function recoveryService(
         .where(
           and(
             eq(agentWakeupRequests.companyId, companyId),
-            waiterId ? sql`(${parkedWorkspaceInput(waiterId)}) is not true` : undefined,
+            parkedInput ? sql`(${parkedInput}) is not true` : undefined,
             or(
-              waiterId ? eq(agentWakeupRequests.status, "queued") : undefined,
+              parkedInput ? eq(agentWakeupRequests.status, "queued") : undefined,
               eq(agentWakeupRequests.status, "deferred_issue_execution"),
               and(
                 eq(agentWakeupRequests.requestedByActorType, "system"),
@@ -5012,7 +5013,8 @@ export function recoveryService(
           || !runs.some(r => r.id === run.id && r.version === run.rowVersion) || !isTerminalIssueRun(holder)) return false;
         // Both versions are fenced. Stop on either run beats even new input;
         // a parked receipt needs an opener, not a second execution owner.
-        if (stopped || await hasActiveExecutionPath(issue.companyId, issue.id, null, run.id, tx)
+        const parkedInput = pendingParkedInputCondition(current, { companyId: issue.companyId, agentId: run.agentId });
+        if (stopped || await hasActiveExecutionPath(issue.companyId, issue.id, null, parkedInput, tx)
           || await hasPendingWakeInteraction(tx, issue.companyId, issue.id)
           || (await recoveryActionsSvc.getActiveForIssue(issue.companyId, issue.id, tx))?.ownerType === "board"
           || await isAutomaticRecoverySuppressedByPauseHold(tx, issue.companyId, issue.id)
@@ -5400,7 +5402,8 @@ export function recoveryService(
           issue.status === "in_review" ? agentId : null,
           // Assigned work takes parked input after its grace period, except
           // for reviews and monitored tasks that its scan does not visit.
-          stranded.owed && (issue.monitorNextCheckAt || issue.status === "in_review") ? latestRun?.id : undefined,
+          stranded.owed && (issue.monitorNextCheckAt || issue.status === "in_review")
+            ? pendingParkedInputCondition(issue, { companyId: issue.companyId, agentId }) : undefined,
         )
       ) {
         result.skipped += 1;
@@ -5644,7 +5647,8 @@ export function recoveryService(
         }
         // A stale observation cannot authorize escalation either. Other
         // refusals, like exhaustion, still need the normal workspace step.
-        if (outcome.personStopped || outcome.workspaceWaitChanged || await hasActiveExecutionPath(issue.companyId, issue.id, null, executionRecoverySource.id)) {
+        if (outcome.personStopped || outcome.workspaceWaitChanged || await hasActiveExecutionPath(issue.companyId, issue.id, null,
+          pendingParkedInputCondition(issue, { companyId: issue.companyId, agentId }))) {
           result.skipped += 1;
           continue;
         }
