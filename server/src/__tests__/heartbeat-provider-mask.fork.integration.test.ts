@@ -15,7 +15,7 @@ import { describeEmbeddedPostgres, seedCompanyWithBoardAccess, useEmbeddedPostgr
 describeEmbeddedPostgres("follow-up preparation on a long task", () => {
   const ctx = useEmbeddedPostgres("paperclip-follow-up-mask-");
 
-  it.each(["registration before", "removal after"] as const)("guards a historical %s the live registry read", async change => {
+  it.each(["registration before", "removal after", "update then removal after"] as const)("guards a historical %s the live registry read", async change => {
     const db = ctx.db;
     const { companyId } = await seedCompanyWithBoardAccess(db, "Concurrent registration");
     const agentId = randomUUID(), issueId = randomUUID(), runId = randomUUID(), priorId = randomUUID();
@@ -28,17 +28,25 @@ describeEmbeddedPostgres("follow-up preparation on a long task", () => {
     const scope = { companyId, issueId, runId };
     const late = "marigold-woodland";
     const registry = createRunSecretRedactionRegistry(db);
-    const remove = change === "removal after";
+    const remove = change !== "registration before";
     if (remove) await registry.register(companyId, priorId, late);
-    let armed = false, changed = false;
+    let armed = false, changed = false, updated = false;
     // Forward every query to PostgreSQL. Commit a registration just before the
     // registry statement, or remove this fixture's historical row just after it.
     const reader = drizzle(async (query, params) => {
       const intercept = armed && !changed && query.includes("paperclipOutputSecretRedactions");
       if (intercept && !remove) await registry.register(companyId, priorId, late);
       const rows = await db.$client.unsafe(query, params).values();
-      if (intercept && remove) await db.delete(heartbeatRuns).where(eq(heartbeatRuns.id, priorId));
-      if (intercept) changed = true;
+      if (intercept && change === "update then removal after") {
+        // An acknowledgement changes the version without changing the registry.
+        await db.update(heartbeatRuns).set({ updatedAt: new Date() }).where(eq(heartbeatRuns.id, priorId));
+        updated = true;
+      } else if (intercept || updated) {
+        // In the two-step case the version recheck has now observed the update.
+        if (remove) await db.delete(heartbeatRuns).where(eq(heartbeatRuns.id, priorId));
+        changed = true;
+        updated = false;
+      }
       return { rows };
     }) as unknown as typeof db;
     const read = createPreparationRedactor(reader, companyId, runId);
