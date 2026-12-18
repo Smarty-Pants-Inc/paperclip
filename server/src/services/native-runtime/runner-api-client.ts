@@ -57,7 +57,8 @@ export interface RunnerApiIo {
   /** Reserve before spilling. Settle completed bytes; failed captures retain their reservation. */
   reserveResponseCapture?(wait?: RunnerApiCaptureWait): Promise<(completedBytes?: number, cleanupSucceeded?: boolean) => Promise<void>>;
   readFile(file: RunnerApiFile): Promise<{ bytes: Buffer; filename: string; contentType: string }>;
-  saveResponse(bytes: RunnerApiResponseBody, contentType: string): Promise<Record<string, unknown>>;
+  /** Retain evidence of an action that already happened, even under storage pressure. */
+  saveResponse(bytes: RunnerApiResponseBody, contentType: string, options?: { retain?: boolean }): Promise<Record<string, unknown>>;
 }
 
 export function validateRunnerApiCall(value: unknown, context: RunnerApiContext): { input: RunnerApiCall; operation: RunnerApiOperation } {
@@ -339,8 +340,11 @@ export async function executeRunnerApi(input: RunnerApiCall, context: RunnerApiC
   const controller = new AbortController();
   const reserveCapture = () => io.reserveResponseCapture?.(!mutation && response?.ok === true
     ? { signal: controller.signal, checkAuthority: io.beforeDispatch } : undefined);
+  // The transport's own error code (ECONNREFUSED, UND_ERR_SOCKET) tells a refused connection from a cut one.
   const failure = (error: unknown) => {
-    if (mutation) return { outcome: "unknown", guidance: "Inspect current state before retrying a mutation; it may already have succeeded." };
+    const code = (error as { cause?: { code?: unknown } } | null)?.cause?.code;
+    if (mutation) return { outcome: "unknown", guidance: "Inspect current state before retrying a mutation; it may already have succeeded.",
+      ...(typeof code === "string" && /^[A-Z][A-Z0-9_]{1,63}$/.test(code) ? { transportError: code } : {}) };
     if (error instanceof RunnerApiResponseLimitError && error.code === RUNNER_API_CAPTURE_BUSY) {
       return { outcome: "read_failed", retryAfter: RUNNER_API_CAPTURE_RETRY_AFTER_SECONDS, guidance: "Retry this read after the indicated delay or narrow the request." };
     }
@@ -354,7 +358,7 @@ export async function executeRunnerApi(input: RunnerApiCall, context: RunnerApiC
   const saveResponse = async (body: RunnerApiResponseBody, type: string) => {
     // Small binary responses also create assets and need storage admission.
     settleCapture ??= await reserveCapture();
-    return io.saveResponse(body, type);
+    return io.saveResponse(body, type, operation.method === "GET" ? undefined : { retain: true });
   };
   await io.beforeDispatch?.();
   // Bound connection setup and stalled body reads, not the total download time.

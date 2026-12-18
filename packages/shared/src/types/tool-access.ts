@@ -176,6 +176,7 @@ export interface ToolApplication {
 }
 
 export interface ToolConnection {
+  contentDeletionDisabled?: boolean;
   agentInstructions?: import("../connection-instructions.js").ConnectionAgentInstructions | null;
   id: string;
   companyId: string;
@@ -216,6 +217,42 @@ export interface ToolConnection {
   installs?: ToolConnectionInstall[];
   grants?: ConnectionGrant[];
 }
+
+/**
+ * Narrow `config`/`transportConfig` projection returned by
+ * `GET /api/companies/:companyId/tools/connections?view=permissions`.
+ */
+export interface ToolConnectionPermissionsViewConfig {
+  sourceTemplateKey?: string;
+}
+
+/**
+ * Narrow projection of `ToolConnection` returned by
+ * `GET /api/companies/:companyId/tools/connections?view=permissions`.
+ */
+export type ToolConnectionPermissionsView = Pick<
+  ToolConnection,
+  | "id"
+  | "companyId"
+  | "applicationId"
+  | "name"
+  | "uid"
+  | "connectionKind"
+  | "connectionPurpose"
+  | "ownership"
+  | "transport"
+  | "authKind"
+  | "credentialSource"
+  | "credentialPolicy"
+  | "status"
+  | "enabled"
+  | "healthStatus"
+  | "createdByUserId"
+  | "installs"
+> & {
+  config?: ToolConnectionPermissionsViewConfig;
+  transportConfig: ToolConnectionPermissionsViewConfig;
+};
 
 export interface ConnectionGrant {
   id: string;
@@ -519,6 +556,7 @@ export interface ToolConnectionContentDeletion {
 }
 
 export interface ToolConnectionStoredContent {
+  contentDeletionDisabled?: boolean;
   stored: ToolConnectionStoredContentCounts;
   deletion: ToolConnectionContentDeletion | null;
 }

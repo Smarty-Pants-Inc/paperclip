@@ -103,6 +103,7 @@ import { isPinnedPluginWorkspaceBranch } from "../native-runtime/native-plugin-w
 import { configuredSecretGuidance } from "../native-runtime/configured-secret-guidance.js";
 import { providerInputRedactor } from "../provider-input-redaction.js";
 import { nominateKeptSkillVersions } from "./skill-version-continuity.js";
+import { authorizationsForSelectedSource } from "./saved-context-authorization.fork.js";
 
 type Run = typeof heartbeatRuns.$inferSelect;
 type Agent = typeof agents.$inferSelect;
@@ -139,6 +140,13 @@ export interface HeartbeatRuntimeSelectionInput {
     skillVersionsReplayed?: ReadonlyArray<{ key: string; from: string; to: string }>;
     /** The fingerprint kept the saved session across an instructions edit. */
     instructionsReplayed?: boolean;
+    /** The fingerprint kept the saved session under its previous connection-instruction composition: this run's omissions. */
+    connectionNoticeReplayed?: ReadonlyArray<{ id: string; name: string; reason: string }>;
+    /** Fork: the authorizations for a saved native context whose digest differs from this run's (session-preparation.ts). */
+    authorizeSavedContext?: (digests: { saved: string | null | undefined; current: string | null | undefined; savedRunId: string | null | undefined }) => Promise<{
+      connectionNoticeReplayed: ReadonlyArray<{ id: string; name: string; reason: string }>;
+      skillVersionsReplayed: ReadonlyArray<{ key: string; from: string; to: string }>;
+    }>;
     isFailedChatRunRetry: boolean;
     getFreshSessionHandoff: (() => Promise<string | null>) | undefined;
   };
@@ -167,6 +175,7 @@ export interface HeartbeatRuntimeSelectionInput {
     issueAssigneeOverrides: { adapterConfig: Record<string, unknown> | null } | null;
     resolvedConfig: Record<string, unknown>;
     managedAiRuntime: Awaited<ReturnType<typeof prepareManagedAiRuntime>> | undefined;
+    codeModeEnabled?: boolean;
     preparedInstructionsPromise?: Promise<Pick<HeartbeatRuntimeSelectionInput["config"], "runtimeConfig" | "instructionCopy">>;
   };
   recovery: { nativeLeaseOwner?: string; nativeRestartRecovery?: NativeRestartRecoveryClaim; onNativeExecutionLeaseAcquired?: () => Promise<void> };
@@ -188,6 +197,8 @@ export type HeartbeatRuntimeSelectionResult = { selected: false } | {
   nativeRunnerInstanceId: string | null;
   pluginTaskDescription?: PluginTaskDescription;
   toolRefreshOnResume?: boolean;
+  /** The checkpoint selection's authorization for a session saved with this run's availability notice (verified omissions). */
+  allowPiConnectionNotice?: ReadonlyArray<{ id: string; name: string; reason: string }>;
   getNativeFreshSessionHandoff: (() => Promise<string | null>) | undefined;
   nativeWorkspaceSync: Awaited<ReturnType<typeof prepareNativeWorkspaceSync>>;
 };
@@ -435,6 +446,7 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
   const deliveredContinuationByPrompt = new Map<string, { delivered: Record<string, string>; bootstrap: Record<string, string> }>();
   const openingResponsesByPrompt = new Map<string, Record<"bootstrap" | "resume", Record<string, string>>>();
   let toolRefreshOnResume: boolean | undefined;
+  let allowPiConnectionNotice: ReadonlyArray<{ id: string; name: string; reason: string }> | undefined;
   let getNativeFreshSessionHandoff: (() => Promise<string | null>) | undefined;
   let nativeRunnerInstanceId: string | null = null;
   let pluginTaskDescription = activeEnvironmentLease?.pluginTaskDescription;
@@ -919,6 +931,8 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
           previousRun: previousNativeRun,
           currentExecution: nativeExecution,
           executionTargetKind: executionTarget?.kind ?? "local",
+          codeModeEnabled: input.config.codeModeEnabled === true,
+          lockedCurrentToolContractFingerprint: persistedProfile.nativeToolContractFingerprint,
         });
       }
       if (nativeExecution.provider.kind === "claude_managed") {
@@ -1180,7 +1194,11 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
       // The native skill-version exception needs the fingerprint's own authorization:
       // replayed skills for exactly the saved task session. A legacy retry source or a
       // preassigned native id never receives it.
-      const replayed = input.session.skillVersionsReplayed ?? [];
+      // A run live across an install can leave a row the fingerprint accepts and a checkpoint it does not account for: when the saved
+      // native context's digest differs from this run's, the authorizations it needs are read for the source this run selected.
+      const authorized = await authorizationsForSelectedSource(input.session, previousNativeRun, nativeRuntimeContext.aggregateDigest);
+      const replayed = authorized.skillVersionsReplayed;
+      const noticeReplayed = authorized.connectionNoticeReplayed;
       const allowPiSkillVersionChange = replayed.length > 0 && taskResumeSessionId !== null
         && requestedNativeSessionId === taskResumeSessionId;
       // The same authority for an instructions edit. The saved conversation holds the
@@ -1191,6 +1209,9 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
         ? await readAgentInstructionsUpdateNotice(db, agent, runtimeConfig, nativeRuntimeContext.instructions.workingCopy?.rootPath ?? null)
         : null;
       const allowPiInstructionChange = instructionsUpdateNotice !== null;
+      // The same authority for a session saved while this run's availability notice was in its connection instructions.
+      allowPiConnectionNotice = (noticeReplayed?.length ?? 0) > 0 && taskResumeSessionId !== null
+        && requestedNativeSessionId === taskResumeSessionId ? noticeReplayed : undefined;
       // A Pi blocker continuation keeps its task session (native-provider-capacity-retry.ts keepTaskSession): it may
       // resume only that exact session. A refused resume is reported and continued fresh by the resume-refused lane,
       // never answered by archiving the session and opening a replacement.
@@ -1200,6 +1221,7 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
       const nativeExecutionWithCheckpoint = buildNativeExecutionWithCheckpoint({
         allowPiSkillVersionChange,
         allowPiInstructionChange,
+        allowPiConnectionNotice,
         previousRun: previousNativeRun,
         normalizedSessionId: nativeSessionId,
         executionTargetKind: executionTarget?.kind ?? "local",
@@ -1207,6 +1229,7 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
         toolRefreshOnResume,
         refreshTools: context.refreshTools === true,
         requireSameSession: keptSessionBlockerContinuation,
+        codeModeEnabled: input.config.codeModeEnabled === true,
         buildExecution,
       });
       let selectedNativeExecution = nativeExecutionWithCheckpoint;
@@ -1228,6 +1251,7 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
         selectedNativeExecution = buildNativeExecutionWithCheckpoint({
           allowPiSkillVersionChange,
           allowPiInstructionChange,
+          allowPiConnectionNotice,
           previousRun: previousNativeRun,
           normalizedSessionId: nativeSessionId,
           executionTargetKind: executionTarget?.kind ?? "local",
@@ -1442,10 +1466,14 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
                   : {}),
               nativeResourceDisposition: providerResourceDispositionForRun,
               nativeToolContractFingerprint:
-                nativeToolContractFingerprintForTarget(
-                  executionTarget?.kind ?? "local",
-                  nativeExecution!.provider.kind,
-                ),
+                lockedProfile.nativeExecutionInput &&
+                typeof lockedProfile.nativeToolContractFingerprint === "string"
+                  ? lockedProfile.nativeToolContractFingerprint
+                  : nativeToolContractFingerprintForTarget(
+                      executionTarget?.kind ?? "local",
+                      nativeExecution!.provider.kind,
+                      { codeModeEnabled: input.config.codeModeEnabled === true },
+                    ),
               ...(lockedProfile.sessionCheckpoint != null
                 ? { sessionCheckpoint: lockedProfile.sessionCheckpoint }
                 : nativeResumeCheckpoint
@@ -1573,7 +1601,8 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
       })
       .where(eq(heartbeatRuns.id, run.id)));
   }
-  return { selected: true, nativeExecution, nativeRunnerInstanceId, pluginTaskDescription, toolRefreshOnResume, getNativeFreshSessionHandoff, nativeWorkspaceSync };
+  return { selected: true, nativeExecution, nativeRunnerInstanceId, pluginTaskDescription, toolRefreshOnResume, allowPiConnectionNotice,
+    getNativeFreshSessionHandoff, nativeWorkspaceSync };
 }
 
 /**

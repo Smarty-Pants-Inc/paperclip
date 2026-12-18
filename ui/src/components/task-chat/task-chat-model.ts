@@ -15,6 +15,8 @@
 import type { TaskChatMcpStartupFailure } from "./TaskChatRunHealthBanner";
 import type { RunWorkMark } from "@/api/activity";
 import type { NativeRunReasoningSource } from "@/components/transcript/useNativeRunReasoning";
+import type { TaskChatRecordActivityItem } from "./record-activity-items";
+export type { TaskChatRecordActivityItem };
 import type {
   Issue,
   TaskBrowser,
@@ -681,6 +683,8 @@ export type TaskChatTurnChildItem =
 export interface TaskChatTurnItem {
   id: string;
   kind: "turn";
+  /** Heartbeat run that produced this turn, when known. */
+  sourceRunId?: string;
   items: TaskChatTurnChildItem[];
   settled: boolean;
   /** Superseded execution status is omitted; activity remains inspectable. */
@@ -779,6 +783,7 @@ export type TaskChatItem =
   | TaskChatTaskCreatedItem
   | TaskChatProjectCreatedItem
   | TaskChatSkillCreatedItem
+  | TaskChatRecordActivityItem
   | TaskChatMessageItem
   | TaskChatThinkingItem
   | TaskChatToolItem

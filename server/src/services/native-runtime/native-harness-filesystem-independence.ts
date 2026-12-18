@@ -504,7 +504,12 @@ function validWebBinding(facts: Awaited<ReturnType<typeof databaseFacts>>, web: 
     // of its save is checked against the profile it was written under (the same directories, no exclusions).
     const beforePiExclusions = resolveNativeHarnessPersistenceProfile(facts.execution).providerKind === "pi_rpc"
       ? profiles.map(profile => profile.name === "runner" ? { ...profile, excludeEntries: [] } : profile) : null;
-    if (beforePiExclusions && web.profileDigest === digest(beforePiExclusions)) profiles = beforePiExclusions;
+    // A receipt written before Pi's models.json was excluded (the same lists less that last entry)
+    // is checked against the profile it was written under. Where the list has no such entry this is the current profile.
+    const beforePiModels = profiles.map(profile => ({ ...profile,
+      excludeEntries: profile.excludeEntries.filter(entry => !/(?:^|\/)pi-home\/(?:agent\/)?models\.json$/u.test(entry)) }));
+    if (web.profileDigest !== digest(profiles) && web.profileDigest === digest(beforePiModels)) profiles = beforePiModels;
+    else if (beforePiExclusions && web.profileDigest === digest(beforePiExclusions)) profiles = beforePiExclusions;
     const profileDigest = digest(profiles);
     if (web.profileDigest !== profileDigest && !(resolveNativeHarnessPersistenceProfile(facts.execution).providerKind === "codex"
       && profileDigest === CODEX_WEB_PROFILE_WITH_AUTH_REFRESH

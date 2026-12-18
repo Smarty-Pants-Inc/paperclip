@@ -37,7 +37,7 @@ const listRoutinesQuerySchema = z.object({
   responsibleUserId: z.string().trim().min(1).max(200).optional(),
   responsibilityId: z.string().guid().optional(),
   unfiled: z.enum(["true", "false"]).optional(),
-  view: z.enum(["autocomplete"]).optional(),
+  view: z.enum(["autocomplete", "list"]).optional(),
 });
 
 export function routineRoutes(
@@ -222,7 +222,7 @@ export function routineRoutes(
       res.json(result);
       return;
     }
-    const result = await svc.list(companyId, listFilters);
+    const result = await svc.list(companyId, { ...listFilters, ...(view ? { view } : {}) });
     res.json(result);
   });
 
@@ -267,7 +267,18 @@ export function routineRoutes(
   });
 
   router.get("/routines/:id", async (req, res) => {
-    const detail = await getAccessibleResource(req, res, svc.getDetail(req.params.id as string), "Routine not found");
+    const id = req.params.id as string;
+    if (typeof svc.hydrateDetail === "function") {
+      const routine = await getAccessibleResource(req, res, svc.get(id), "Routine not found");
+      if (!routine) return;
+      const [detail, allowedToChangeResponsibleUser] = await Promise.all([
+        svc.hydrateDetail(routine),
+        canChangeResponsibleUser(req, routine.companyId),
+      ]);
+      res.json({ ...detail, canChangeResponsibleUser: allowedToChangeResponsibleUser });
+      return;
+    }
+    const detail = await getAccessibleResource(req, res, svc.getDetail(id), "Routine not found");
     if (!detail) return;
     res.json({ ...detail, canChangeResponsibleUser: await canChangeResponsibleUser(req, detail.companyId) });
   });

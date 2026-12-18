@@ -63,7 +63,7 @@ import {
   readFetchWrapperState,
   startFetchRejectionDiagnostics,
 } from "./fetch-rejection-origin";
-import { readChunkLoadRecoveryOutcome } from "./chunk-load-recovery";
+import { readChunkLoadRecoveryOutcome, readChunkLoadRecoveryPriorOutcome } from "./chunk-load-recovery";
 import { isIntentionalAbortReason } from "./intentional-abort";
 import { readPluginModuleOrigin } from "./plugin-module-origins";
 import { browserBuildCommit } from "./build-commit";
@@ -392,6 +392,8 @@ export function buildBrowserSentryInitOptions(
         // which recovery step gave up, so a report shows why it still surfaced.
         const chunkReload = readChunkLoadRecoveryOutcome(hint.originalException);
         if (chunkReload) event.tags.browser_chunk_reload = chunkReload;
+        const priorChunkReload = readChunkLoadRecoveryPriorOutcome(hint.originalException);
+        if (priorChunkReload) event.tags.browser_chunk_reload_prior = priorChunkReload;
         if (isGlobalOnError(event)) {
           event.tags.browser_thrown_kind = classifyThrownValue(hint.originalException);
         }

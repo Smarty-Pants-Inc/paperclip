@@ -2,9 +2,10 @@ import { notifyPluginAvailability } from "./delivery-work-notifications.js";
 import { notifyExternalObjectRefresh } from "./external-object-refresh-notifications.js";
 import { isDeepStrictEqual } from "node:util";
 import { writePluginJobChange } from "./plugin-job-work-notifications.js";
-import { asc, eq, isNull, ne, sql, and } from "drizzle-orm";
+import { asc, eq, inArray, isNull, ne, sql, and } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
+  activityLog,
   plugins,
   pluginConfig,
   pluginCompanySettings,
@@ -321,6 +322,22 @@ export function pluginRegistryService(db: Db) {
         .then((rows) => cancelUnstartedJobRuns(database, rows[0] ?? null)));
     },
 
+    wasOperatorDisabled: async (pluginId: string): Promise<boolean> => {
+      const [disabled] = await db
+        .select({ id: activityLog.id })
+        .from(activityLog)
+        .where(
+          and(
+            eq(activityLog.entityType, "plugin"),
+            eq(activityLog.entityId, pluginId),
+            eq(activityLog.action, "plugin.disabled"),
+            inArray(activityLog.actorType, ["user", "system"]),
+          ),
+        )
+        .limit(1);
+      return Boolean(disabled);
+    },
+
     // ----- Uninstall / Remove --------------------------------------------
 
     /**
@@ -401,6 +418,7 @@ export function pluginRegistryService(db: Db) {
         const db = tx as unknown as Db;
         if (crossProcessWorkEnabled()) await notifyPluginWorkerSync(tx, pluginId, companyId);
         await notifyDeliveryWork(db, DELIVERY_QUEUES.pluginLifecycle);
+        await notifyPluginAvailability(db);
         await notifyExternalObjectRefresh(db, companyId);
         const plugin = await getById(pluginId, db);
         if (!plugin) throw notFound("Plugin not found");
@@ -444,6 +462,7 @@ export function pluginRegistryService(db: Db) {
       return db.transaction(async tx => {
         const db = tx as unknown as Db;
         await notifyDeliveryWork(db, DELIVERY_QUEUES.pluginLifecycle);
+        await notifyPluginAvailability(db);
         await notifyExternalObjectRefresh(db, companyId);
         const plugin = await getById(pluginId, db);
         if (!plugin) throw notFound("Plugin not found");

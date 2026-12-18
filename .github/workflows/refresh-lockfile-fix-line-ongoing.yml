@@ -27,6 +27,9 @@ on:
     paths:
       - "**/package.json"
       - "**/pnpm-workspace.yaml"
+      # The same lock inputs the drift check below compares: a patch or .npmrc change alone also moves the lock.
+      - "patches/**"
+      - ".npmrc"
 
 concurrency:
   group: refresh-lockfile-fix-line-ongoing
