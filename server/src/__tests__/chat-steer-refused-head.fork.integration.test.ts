@@ -99,7 +99,7 @@ const support = await getEmbeddedPostgresTestSupport();
         const f = await seed({ separateWakes });
         const [issue] = await db.select().from(issues).where(eq(issues.id, f.scope.issueId));
         const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId));
-        const head = (skip?: ReadonlySet<string>) => findAutomaticSteeringHead(db, issue!, run! as never, flag === "false", "automatic", undefined, skip).then(value => value?.commentId ?? null);
+        const head = (skip?: ReadonlySet<string>) => findAutomaticSteeringHead(db, issue!, run! as never, flag === "false", "automatic", skip).then(value => value?.commentId ?? null);
         expect(await head()).toBe(f.first);
         expect(await head(new Set([f.first]))).toBe(f.second);
         expect(await head(new Set([f.first, f.second]))).toBeNull();

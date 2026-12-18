@@ -192,6 +192,8 @@ export type SteerQueuedCommentInput = {
   targetRunId: string;
   revision: string;
   automatic?: true;
+  /** Automatic only: messages the drain pass already found the live turn cannot take; the locked head recheck does not count them. */
+  skipCommentIds?: ReadonlySet<string>;
 };
 
 export interface QueuedCommentSteeringTransaction<Identity> {
