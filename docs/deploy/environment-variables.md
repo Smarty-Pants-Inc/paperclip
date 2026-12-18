@@ -76,8 +76,10 @@ controller does not defer a queued run to a warm peer until its dispatch worker
 can wake it again at the end of the preference window. For an ordinary
 follow-up, peers give the controller holding the saved warm session up to 12
 seconds after the later of enqueue or the previous run's finish. This lets it
-finish cleanup and claim the follow-up. A closed or idle-expired session, a
-controller no longer dispatching, or a full owner gets no preference. Use the
+finish cleanup and claim the follow-up. A closed or idle-expired session or a
+controller no longer dispatching gets no preference. A full owner retains the
+original five-second grace for ordinary work because the previous run may still
+be releasing its environment. The grace does not prove cleanup completed. Use the
 same `PAPERCLIP_SERVER_MAX_OWNED_RUNNING_RUNS` on all controllers so peers
 estimate room consistently. A member's primary agent and personal chat retain
 their capacity bypass and can still resume on a full owner.
