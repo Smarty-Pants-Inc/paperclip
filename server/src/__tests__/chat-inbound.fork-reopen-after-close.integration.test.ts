@@ -8,7 +8,9 @@ import { randomUUID } from "node:crypto";
 import express from "express";
 import request from "supertest";
 import { and, eq, ne, sql } from "drizzle-orm";
-import { beforeAll, describe, expect, it } from "vitest";
+import { beforeAll, expect, it } from "vitest";
+import { githubReviewCheckService } from "../services/chat-github-checks.js";
+import { githubResponseCommentService } from "../services/chat-github-response-comments.js";
 import { agentWakeupRequests, chatActions, heartbeatRuns, issueRecoveryActions, issues } from "@paperclipai/db";
 import { errorHandler } from "../middleware/error-handler.js";
 import { issueRoutes } from "../routes/issues.js";
@@ -30,10 +32,11 @@ describeEmbeddedPostgres("a saved chat message on a task the person then closed"
 
   /** A GitHub chat task whose last run failed and whose recovery action holds it. The person's next chat message is
    * saved behind that hold; then the person closes the task on the board (the issues route). */
-  async function savedThenClosed(closeAs: "cancelled" | "done") {
+  async function savedThenClosed(closeAs: "cancelled" | "done", providerCase?: "review" | "paused") {
     const f = await rev.reviewBotFixture();
     const heartbeat = heartbeatService(db);
-    const thread = makeThread({ channelId: "paperclipai/paperclip", id: "github:paperclipai/paperclip:issue:427" }).thread;
+    const thread = makeThread({ channelId: "paperclipai/paperclip", id: providerCase === "review"
+      ? "github:paperclipai/paperclip:427" : "github:paperclipai/paperclip:issue:427" }).thread;
     const say = (id: string, text: string) => h.deliverMessage({ callbacks: f.callbacks, endpointId: f.endpoint.id,
       provider: "github", thread, trigger: "mention",
       message: makeMessage({ id, text: `@${f.endpoint.botUsername} ${text}`, userId: "42", userName: "octocat", mentioned: true }) });
@@ -55,12 +58,43 @@ describeEmbeddedPostgres("a saved chat message on a task the person then closed"
     closeProcessRunAdmission();
     const before = new Set((await db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests)
       .where(eq(agentWakeupRequests.companyId, f.companyId))).map(row => row.id));
-    await say("42702", "please also check the migration");
+    const writes: { head_sha: string; status: string; conclusion?: string }[] = [];
+    if (providerCase === "review") {
+      const pull = { number: 427, title: "Review", body: "", state: "open", draft: false,
+        base: { sha: "a".repeat(40), ref: "master" }, head: { sha: "b".repeat(40) }, user: { id: 42, login: "octocat" }, labels: [] };
+      f.setSupplementalProviderFetch(async (input, init) => {
+        const url = String(input);
+        if (url.endsWith("/pulls/427")) return Response.json(pull);
+        if (url.includes("/check-runs?")) return Response.json({ check_runs: [] });
+        if (url.endsWith("/check-runs") && init?.method === "POST") {
+          writes.push(JSON.parse(String(init.body)));
+          return Response.json({ id: 427, html_url: "https://github.com/checks/427" });
+        }
+        return undefined;
+      });
+      const delivery = gh.signedGitHubWebhookRequest({ event: "pull_request", delivery: randomUUID(), webhookSecret: f.webhookSecret,
+        payload: { action: "synchronize", installation: { id: 2468 },
+          repository: { id: 97531, full_name: "paperclipai/paperclip", name: "paperclip", owner: { id: 1357, login: "paperclipai" } },
+          sender: { id: 42, login: "octocat" }, pull_request: pull } });
+      expect((await f.service.handleWebhook(f.endpoint.publicId, "github", delivery)).status).toBe(202);
+    } else {
+      await say("42702", "please also check the migration");
+    }
     const saved = async () => (await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, f.companyId)))
       .filter(row => !before.has(row.id));
     await expect.poll(async () => (await saved()).map(row => row.status), { timeout: 10_000 })
       .toContain("deferred_issue_execution");
     const receipt = (await saved()).find(row => row.status === "deferred_issue_execution")!;
+    const [source] = await db.select().from(chatActions).where(eq(chatActions.id, receipt.id));
+    const responses = githubResponseCommentService(db, f.providerFetch);
+    const response = async () => (await db.select().from(chatActions).where(and(eq(chatActions.companyId, f.companyId),
+      eq(chatActions.deliveryId, source!.deliveryId!), eq(chatActions.kind, "github_response_comment"))))[0];
+    if (providerCase === "paused") {
+      await responses.tryAcknowledge(source!.deliveryId!);
+      const ack = await response();
+      expect(ack?.result?.final).toBe(false);
+      expect(f.responseComments.get(Number(ack!.result!.id))?.body).toContain("Work is paused");
+    }
     // The same person closes the task on the board.
     const board = express(); board.use(express.json());
     board.use((req, _res, next) => { req.actor = boardActor(f.companyId); next(); });
@@ -78,7 +112,6 @@ describeEmbeddedPostgres("a saved chat message on a task the person then closed"
       return { status: task!.status, statusVersionDelta: task!.statusVersion - closed!.statusVersion,
         runs: (await runsAfter()).map(run => run.status), receipt: { status: wake.status, error: wake.error } };
     };
-    const [source] = await db.select({ payload: chatActions.payload }).from(chatActions).where(eq(chatActions.id, receipt.id));
     const commentId = String(source!.payload.commentId);
     /** What the open task page lists as queued for this task, through the board's own route. */
     const queuedCommentIds = async () => {
@@ -86,8 +119,30 @@ describeEmbeddedPostgres("a saved chat message on a task the person then closed"
       expect(response.status).toBe(200);
       return (response.body.entries as { comment: { id: string } }[]).map(entry => entry.comment.id);
     };
-    return { f, heartbeat, issueId, receipt, readReceipt, state, commentId, queuedCommentIds, board };
+    return { f, heartbeat, issueId, receipt, readReceipt, state, commentId, queuedCommentIds, board, writes, responses, response };
   }
+
+  it("completes the check for a cancelled automatic review without starting the review", async () => {
+    const s = await savedThenClosed("cancelled", "review");
+    try {
+      await s.heartbeat.resumeDeferredExecutionReceipts({ companyId: s.f.companyId });
+      expect(await s.state()).toMatchObject({ status: "cancelled", runs: [], receipt: { status: "skipped", error: "task_closed" } });
+      await githubReviewCheckService(db, s.f.providerFetch).processPending();
+      expect(s.writes).toMatchObject([{ head_sha: "b".repeat(40), status: "completed", conclusion: "action_required" }]);
+    } finally { resetProcessRunAdmissionForTests(); }
+  }, 120_000);
+
+  it("settles the paused GitHub reply for the cancelled message without starting work", async () => {
+    const s = await savedThenClosed("cancelled", "paused");
+    try {
+      const id = Number((await s.response())!.result!.id);
+      await s.heartbeat.resumeDeferredExecutionReceipts({ companyId: s.f.companyId });
+      expect(await s.state()).toMatchObject({ status: "cancelled", runs: [], receipt: { status: "skipped", error: "task_closed" } });
+      await s.responses.processPending();
+      expect((await s.response())?.result).toMatchObject({ final: true, id: String(id) });
+      expect(s.f.responseComments.get(id)?.body).not.toContain("Work is paused");
+    } finally { resetProcessRunAdmissionForTests(); }
+  }, 120_000);
 
   it("the recovery sweep leaves the task cancelled when the message was saved before the person cancelled it", async () => {
     const s = await savedThenClosed("cancelled");
