@@ -119,6 +119,8 @@ async function cutPiTurn(options: { pendingToolCall?: boolean; heldResult?: bool
     },
   };
   const closable: Bundle[] = [];
+  // The cut run's own controller: never closed during the case (a close would journal a stop and a suspend), closed at teardown.
+  const cutControllers: Bundle[] = [];
   const open = (run: string, label: string, extra: Partial<CapabilityRunnerdCodexTransportOptions> = {}) => {
     const bundle = createCapabilityRunnerdCodexTransport({
       onAccountingEvent: async (event: PrpEvent) => { (accounting[`${label}:run`] ??= []).push(event.eventType); },
@@ -130,12 +132,15 @@ async function cutPiTurn(options: { pendingToolCall?: boolean; heldResult?: bool
       ...(options.heldResult || options.completionContract ? { resumeCompletionContract: COMPLETION_CONTRACT } : {}),
       prpIdentity: identity(run), ...external, ...extra,
     });
-    if (label !== "cut") closable.push(bundle);
+    (label === "cut" ? cutControllers : closable).push(bundle);
     return bundle;
   };
   const cleanup = async () => {
-    await Promise.allSettled(closable.map(bundle => withTimeout(bundle.transport.close(), 5_000)));
+    // Every controller that wrote this root is closed, and its close is awaited, before the root is removed: a close left running (or a controller never closed) can still write
+    // its journal into the directory while it is being removed, which fails the removal (ENOTEMPTY) at random. A close that does not finish leaves the root in place and says so.
+    const closed = await Promise.all([...closable, ...cutControllers].map(bundle => withTimeout(bundle.transport.close().then(() => "closed" as const, () => "closed" as const), 30_000)));
     loseTheBox(root);
+    if (closed.includes("timeout")) throw new Error(`a controller did not finish closing; ${root} is left in place`);
     await rm(root, { recursive: true, force: true });
   };
   try {
