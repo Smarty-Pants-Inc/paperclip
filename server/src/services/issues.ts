@@ -4262,7 +4262,7 @@ export type PreloadedBlockerAttentionFacts = {
     ownerType: string;
     ownerAgentId: string | null;
     ownerUserId: string | null;
-    systemHeld?: boolean;
+    systemHeld: boolean;
   }[];
   agents?: readonly IssueBlockerAttentionAgentRow[];
 };
