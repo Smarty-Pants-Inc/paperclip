@@ -28,6 +28,8 @@ const STAYS = "What was read through this connection stays in the run transcript
 const SAME_HOUR = "This case goes to the product owner the same hour.";
 const RAISED_LOG = "Connection content deletion case raised";
 const FAILED_LOG = "Could not write the connection content deletion case; it stays owed and is retried";
+const SKIPPED_LOG = "An agent named in PAPERCLIP_CONNECTION_CONTENT_DELETION_CASE_AGENTS could not be assigned work and was skipped";
+const MANY_LOG = "More than one assignable agent of this company is named in PAPERCLIP_CONNECTION_CONTENT_DELETION_CASE_AGENTS; the case went to the first of them in the setting's order";
 const REPEATED = "tool_connection.content_deletion_case_repeated";
 const OWED = "tool_connection.content_deletion_case_owed";
 // Every connection the tests make has this display name. A task is visible to the whole company; a connection's name
@@ -151,7 +153,7 @@ describe.skipIf(!support.supported)("connection content deletion, left at its de
   let home: string;
   let server: Awaited<ReturnType<typeof startServerProcess>>;
   // The agents named in the setting: one per company the tests make, fixed before the server starts.
-  const caseAgentIds = Array.from({ length: 24 }, () => randomUUID());
+  const caseAgentIds = Array.from({ length: 32 }, () => randomUUID());
   let nextCaseAgent = 0;
   // One agent is named in the setting in capital letters; the database keeps every id in lowercase.
   const capitalizedCaseAgentId = randomUUID();
@@ -534,6 +536,33 @@ describe.skipIf(!support.supported)("connection content deletion, left at its de
     const [first] = await server.waitForLines((line) => line.connectionId === f.connectionId && (line.msg === RAISED_LOG || line.msg === FAILED_LOG));
     expect(first!.msg).toBe(RAISED_LOG);
     await expectCases(f, "requested", 1);
+    // The warning names the pending agent as skipped and the agent the task actually went to; nothing claims the
+    // case went to the first named agent.
+    const [skipped] = await server.waitForLines((line) => line.msg === SKIPPED_LOG && line.connectionId === f.connectionId);
+    expect(skipped).toMatchObject({ skippedAgentIds: [pendingId], assigneeAgentId: nextId });
+    expect(server.lines.filter((line) => line.connectionId === f.connectionId && typeof line.msg === "string"
+      && (line.msg === MANY_LOG || line.msg.includes("first named")))).toEqual([]);
+    await expectNothingDeleted(f);
+  }, 120_000);
+
+  it("raises the case unassigned, with a warning, when the only named agent cannot be assigned work now", async () => {
+    const pendingId = caseAgentIds[nextCaseAgent++]!;
+    const companyId = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "Deletion default", issuePrefix: `DD${companyId.slice(0, 6).toUpperCase()}` });
+    const [, reader] = await db.insert(agents).values([
+      { id: pendingId, companyId, name: "Case owner, pending", role: "general", status: "pending_approval", adapterType: "process", adapterConfig: {}, runtimeConfig: {} },
+      { companyId, name: "Reader", role: "engineer", status: "idle", adapterType: "process", adapterConfig: {}, runtimeConfig: {} },
+    ]).returning();
+    const f = { companyId, reader: reader!, ...(await googleConnection(companyId, reader!.id)) };
+    expect((await server.api("POST", `${f.url}/stored-content/deletion`)).status).toBe(403);
+    const [first] = await server.waitForLines((line) => line.connectionId === f.connectionId && (line.msg === RAISED_LOG || line.msg === FAILED_LOG));
+    expect(first).toMatchObject({ msg: RAISED_LOG, assigneeAgentId: null });
+    const [task] = (await tasksOf(companyId)).filter((candidate) => candidate.id === first!.issueId);
+    expect(task).toMatchObject({ assigneeAgentId: null, priority: "high" });
+    const [skipped] = await server.waitForLines((line) => line.msg === SKIPPED_LOG && line.connectionId === f.connectionId);
+    expect(skipped).toMatchObject({ skippedAgentIds: [pendingId], assigneeAgentId: null });
+    await server.waitForLines((line) => line.connectionId === f.connectionId && typeof line.msg === "string"
+      && line.msg.startsWith("Connection content deletion case raised with no assignee"));
     await expectNothingDeleted(f);
   }, 120_000);
 
@@ -668,6 +697,8 @@ describe.skipIf(!support.supported)("connection content deletion, left at its de
     const savedResponse = await put(`${companyId}/runner-api-responses/response.json`);
     // A runner API response known only by its object key's namespace, as the asset-content access check knows it.
     const namespacedResponse = await put(`${companyId}/runner-api/namespaced.json`);
+    // The same, in the namespace's other key form.
+    const nestedResponse = await put(`${companyId}/assets/runner-api/nested.json`);
     const [run] = await db.insert(heartbeatRuns).values({
       companyId, agentId: reader.id, status: "succeeded", finishedAt: new Date(), logStore: "local_file", logRef: `${companyId}/run.ndjson`, logBytes: 64,
     }).returning();
@@ -675,6 +706,7 @@ describe.skipIf(!support.supported)("connection content deletion, left at its de
       { companyId, provider: "local_disk", objectKey: uploaded, contentType: "text/plain", byteSize: READ.length, sha256: "uploaded" },
       { companyId, provider: "local_disk", objectKey: savedResponse, contentType: "application/json", byteSize: READ.length, sha256: "saved" },
       { companyId, provider: "local_disk", objectKey: namespacedResponse, contentType: "application/json", byteSize: READ.length, sha256: "namespaced" },
+      { companyId, provider: "local_disk", objectKey: nestedResponse, contentType: "application/json", byteSize: READ.length, sha256: "nested" },
     ]).returning();
     await db.insert(runnerApiResponseReservations).values({ companyId, runId: run!.id, assetId: saved!.id, reservedBytes: READ.length });
 
@@ -692,8 +724,9 @@ describe.skipIf(!support.supported)("connection content deletion, left at its de
       "the uploaded file and its queue row deleted");
     const left = await queued();
     // The run log and the saved response stay queued, and the saved response's file stays.
-    expect(left.map((row) => row.objectKey).sort()).toEqual([`${companyId}/run.ndjson`, savedResponse, namespacedResponse].sort());
+    expect(left.map((row) => row.objectKey).sort()).toEqual([`${companyId}/run.ndjson`, savedResponse, namespacedResponse, nestedResponse].sort());
     expect(await exists(namespacedResponse)).toBe(true);
+    expect(await exists(nestedResponse)).toBe(true);
     expect(await exists(savedResponse)).toBe(true);
     // The earlier, ambiguous row stays queued and its object stays.
     expect((await db.select().from(storedObjectDeletions).where(eq(storedObjectDeletions.companyId, goneCompanyId)))
