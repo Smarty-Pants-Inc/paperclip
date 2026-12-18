@@ -61,7 +61,7 @@ import { type RunSessionOutcome, resolveNextSessionState, normalizeUsageTotals, 
 import { nativeSessionUntouchedByRun } from "../fresh-continuation-fallback.js";
 import { readGitConnectionFailure } from "../git-connection-failure.js";
 import { CONFIGURATION_INCOMPLETE_FAILURE_CODE, ConfigurationIncompleteFailure } from "./run-preparation.js";
-import { isWorkspaceValidationFailedRun, isWorkspaceValidationFailure, attachPaperclipSessionMetadataToSessionParams, sessionConfigMetadataOwingNotice } from "./workspaces.js";
+import { isWorkspaceValidationFailedRun, isWorkspaceValidationFailure, attachPaperclipSessionMetadataToSessionParams } from "./workspaces.js";
 import { preserveWorkspaceRestoreRecoveryMetadataSql } from "../legacy-workspace-restore-recovery.js";
 import { cancellationResultJson, controllerLeaseLossCancellation, readRunCancellation } from "../run-cancellation.js";
 import { CONTROLLER_LEASE_LOST_FAILURE_CODE, LegacyControllerLeaseLostError } from "../legacy-controller-lease.js";
@@ -2087,8 +2087,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
             sessionParamsJson: attachPaperclipSessionMetadataToSessionParams(
               goalCheckpointSession.current?.params ?? previousSessionParams,
               configuredModel,
-              // A run that fails may not have told the conversation what it carried: that stays owed.
-              sessionConfigMetadataOwingNotice(sessionConfigMetadata),
+              sessionConfigMetadata,
               // Only for this run's own conversation: a session the run did not continue gets no record from it.
               sessionConfigMetadata.sharedAudience && (goalCheckpointSession.current || sessionConfigMetadata.sharedAudience.continued)
                 ? await sharedAudienceForSaveOrNone(db, { companyId: agent.companyId, runId: failedRun.id,
