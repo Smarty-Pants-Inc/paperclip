@@ -78,6 +78,9 @@ export function buildNativeContinuationPrompt(input: {
   const onlyClippedBodies = wake.cutCount === 0 && wake.missingCount === 0 && !wake.issue?.descriptionTruncated &&
     clippedBodies.length > 0 && clippedBodies.every((comment) => delta.messages.some((message) => message.id === comment.id));
   if ((wake.fallbackFetchNeeded || wake.truncated) && !onlyClippedBodies) return null;
+  // A comment wake includes the Plan even with no feedback. Other documents only appear for open threads.
+  const plan = wake.planReviewContext;
+  if (plan && (plan.threads.length || plan.totals.openThreadCount || plan.interaction || plan.truncated)) return null;
   if (rawWake.chatCompletionUpdates || (wake.externalChatProvider && !externalChat) ||
     (!['issue_commented', 'issue_children_completed'].includes(wake.reason ?? '') && !caseHandoff && !framedWake &&
       !(externalChat && wake.reason === "External chat message received")) ||
@@ -85,7 +88,7 @@ export function buildNativeContinuationPrompt(input: {
     (wake.externalChatExecutionBound && !externalChat) || wake.externalChatQuestionResponse ||
     wake.taskWatchdog || wake.livenessContinuation || wake.activeTreeHold ||
     wake.skillTest || wake.executionStage || wake.agentMessage ||
-    wake.documentReviewContext || wake.planReviewContext || wake.annotationDeltas.length > 0
+    wake.documentReviewContext || wake.annotationDeltas.length > 0
   ) return null;
   const taskChanges = Object.fromEntries(
     (["title", "description"] as const)
@@ -100,6 +103,11 @@ export function buildNativeContinuationPrompt(input: {
   const connectionNotices = asString(parseObject(rawWake.connectionInstructions).text, "").trim();
   const events = {
     ...(connectionNotices ? { connectionNotices } : {}),
+    // Resolving the last thread need not change the Plan revision or the assignment digest.
+    ...(plan ? { reviewState: { plan: {
+      latestRevisionId: plan.latestRevisionId, latestRevisionNumber: plan.latestRevisionNumber,
+      openThreadCount: plan.totals.openThreadCount,
+    } } } : {}),
     ...(wake.githubReviewConfigurations.some((config) => !input.previousGitHubReviewConfigurationKeys?.includes(config.key))
       ? { reviewConfigurations: wake.githubReviewConfigurations.filter((config) => !input.previousGitHubReviewConfigurationKeys?.includes(config.key)) }
       : {}),
