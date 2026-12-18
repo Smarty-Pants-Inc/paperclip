@@ -11,6 +11,8 @@ import { agents, applyPendingMigrations, closeRegisteredClients, companies, crea
   executionWorkspaceRepositories, executionWorkspaces, executionWorkspaceSnapshots, heartbeatRuns, issues, projects, projectWorkspaces,
   connectionGrants, issueRecoveryActions, secretAccessEvents, toolApplications, toolConnectionInstalls, toolConnections, workspaceOperations } from "@paperclipai/db";
 import { secretService } from "./secrets.js";
+import { resolveManagedGitHubCredential } from "./git-credentials.js";
+import { acquireRunOwnGitHubGrants, runOwnGitHubGrantsCover } from "./remote-workspace-base-grant.js";
 import { initializeRunIdentity } from "./run-identity.js";
 import type { AdapterExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
 import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/command-managed-runtime";
@@ -18,7 +20,7 @@ import { readRemoteWorkspaceAuthority, type EnvironmentLease, type RemoteWorkspa
 import { createStorageService } from "../storage/service.js";
 import { createLocalDiskStorageProvider } from "../storage/local-disk-provider.js";
 import type { StorageService } from "../storage/types.js";
-import { prepareRemoteWorkspace, reserveRemoteWorkspace, saveRemoteWorkspace } from "./remote-workspaces.js";
+import { prepareRemoteWorkspace, reserveRemoteWorkspace, saveRemoteWorkspace, unsettledBaseRepositories } from "./remote-workspaces.js";
 import { remoteWorkspaceSnapshotRetentionService } from "./remote-workspace-snapshot-retention.js";
 import { retiredRecoveryAttachments } from "./remote-workspace-recovery-attachments.js";
 import { clearRemoteWorkspaceLocationForReleasedLease } from "./remote-workspace-snapshot-retention.js";
@@ -26,6 +28,7 @@ import { proveRemoteWorkspaceUnchanged } from "./remote-workspace-unchanged-proo
 import { FAILED_BEFORE_PROVIDER_TURN_KEY, FAILED_BEFORE_PROVIDER_TURN_SCHEMA, NATIVE_FAILED_BEFORE_PROVIDER_TURN_CODE,
   STARTUP_REFUSED_SESSION_CAUSE } from "./native-runtime/failed-before-provider-turn.js";
 import { projectService } from "./projects.js";
+import { executionWorkspaceService } from "./execution-workspaces.js";
 import type { AuthorizationActor } from "./authorization.js";
 import { recoveryPostgresSupport, startRecoveryPostgres } from "../__tests__/helpers/recovery-postgres.js";
 
@@ -259,8 +262,8 @@ suite("a new task's workspace and its project workspace's base, with real Postgr
   }, 120_000);
 
   /** A Git repository the sandbox reaches by path, as a host reaches a repository URL: removing it is a refused read. */
-  async function repository() {
-    const work = path.join(root, "repository-work"), bare = path.join(root, "repository.git");
+  async function repository(name = "repository") {
+    const work = path.join(root, `${name}-work`), bare = path.join(root, `${name}.git`);
     await fs.mkdir(work);
     const git = (...args: string[]) => exec("git", args, { cwd: work, env: { ...process.env, GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@example.invalid",
       GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@example.invalid" } });
@@ -278,15 +281,31 @@ suite("a new task's workspace and its project workspace's base, with real Postgr
     expect({ captures: next.captures, adopted: next.first.metadata?.adoptedFrom ?? null }).toEqual({ captures: 1, adopted: null });
   }, 120_000);
 
+  it("RED: a base whose workspace was reserved again with another source (an edited repository URL) is not marked with it", async () => {
+    // The base: a clean preparation of repository A (a private clone, reached by path), not yet named.
+    const a = await repository(), b = await repository("other-repository");
+    const made = await task("base", { source: a.source });
+    await end(made);
+    // The project workspace's repository URL is edited (the same project workspace). A later run reserving the base's
+    // workspace writes the project's new source into its authority, its saved files unchanged (reserveRemoteWorkspace:
+    // { ...authority, source }); that run then ends with the same version, as an unchanged writer is released.
+    await projectService(db).updateWorkspace(ids.project, ids.source, { repoUrl: (b.source as { repoUrl: string }).repoUrl }, { actor: BOARD });
+    await db.update(executionWorkspaces).set({ metadata: sql`jsonb_set(${executionWorkspaces.metadata}, '{remoteWorkspace,source}', ${JSON.stringify(b.source)}::jsonb)` })
+      .where(eq(executionWorkspaces.id, made.workspaceId));
+    const outcome = await mark(made.first.id);
+    process.stdout.write(`BASE_SOURCE_EDIT ${JSON.stringify({ mark: outcome })}\n`);
+    // A's files under B's name: never a base (for B, or anyone).
+    expect(outcome).toBe(422);
+  }, 120_000);
+
   it("RED: a run with no grant of its own never reaches a base's private repository through the server's credential", async () => {
     // The server holds a GitHub token of its own (ambient access); the run has no managed identity or grant.
     vi.stubEnv("GITHUB_TOKEN", "server-ambient-token-value");
     const source: RemoteWorkspaceSource = { kind: "git", repoUrl: "https://github.com/example-org/private-source.git", ref: null };
-    // The base: a clean preparation whose source is that private repository.
+    // The base: a clean preparation, named.
     const made = await task("base");
     await end(made);
-    await db.update(executionWorkspaces).set({ metadata: sql`jsonb_set(${executionWorkspaces.metadata}, '{remoteWorkspace,source}', ${JSON.stringify(source)}::jsonb)` })
-      .where(eq(executionWorkspaces.id, made.workspaceId));
+    // The base's own source need not be the task's: the grant is decided before any base is matched.
     expect(await mark(made.first.id)).toBe("accepted");
     // The repository host, reached from the sandbox: it lets any request carrying the server's token read the repository.
     const hostReads: Array<{ serverToken: boolean }> = [];
@@ -316,8 +335,7 @@ suite("a new task's workspace and its project workspace's base, with real Postgr
     const source: RemoteWorkspaceSource = { kind: "git", repoUrl: "https://github.com/example-org/public-source.git", ref: null };
     const made = await task("base");
     await end(made);
-    await db.update(executionWorkspaces).set({ metadata: sql`jsonb_set(${executionWorkspaces.metadata}, '{remoteWorkspace,source}', ${JSON.stringify(source)}::jsonb)` })
-      .where(eq(executionWorkspaces.id, made.workspaceId));
+    // The base's own source need not be the task's: the grant is decided before any base is matched.
     expect(await mark(made.first.id)).toBe("accepted");
     // The repository host, reached from the sandbox: the repository is public, so any request may list its refs.
     const hostReads: string[] = [];
@@ -360,8 +378,7 @@ suite("a new task's workspace and its project workspace's base, with real Postgr
     const source: RemoteWorkspaceSource = { kind: "git", repoUrl: "https://github.com/example-org-b/public-source.git", ref: null };
     const made = await task("base");
     await end(made);
-    await db.update(executionWorkspaces).set({ metadata: sql`jsonb_set(${executionWorkspaces.metadata}, '{remoteWorkspace,source}', ${JSON.stringify(source)}::jsonb)` })
-      .where(eq(executionWorkspaces.id, made.workspaceId));
+    // The base's own source need not be the task's: the grant is decided before any base is matched.
     expect(await mark(made.first.id)).toBe("accepted");
     // The repository host, reached from the sandbox: the repository is public, so any request may list its refs.
     const hostReads: string[] = [];
@@ -427,6 +444,67 @@ suite("a new task's workspace and its project workspace's base, with real Postgr
     expect(observed).toEqual({ outcome: { adopted: null }, keyReads: 0 });
   }, 120_000);
 
+  it("RED: a task's ordinary clone never selects a revoked shared App grant: its key is not read", async () => {
+    const app = await sharedAppGrant("revoked", "example-org/private-base");
+    // No base: the task's preparation probes its folder (run in the sandbox as is), finds a clone required, and asks for
+    // the clone's credential (the ordinary clone path); a request reaching GitHub would be answered here (refused).
+    const commands = { probes: 0, hostRequests: 0 };
+    intercept = input => {
+      const args = (input.args ?? []).join(" ");
+      if (args.includes('"probeOnly":true')) { commands.probes += 1; return undefined; }
+      if (!args.includes("github.com/")) return undefined;
+      commands.hostRequests += 1;
+      return { exitCode: 1, stdout: "", stderr: "remote_workspace_prepare_failed: stage=clone" };
+    };
+    const outcome = await task("next", { source: { kind: "git", repoUrl: "https://github.com/example-org/private-base.git", ref: null } })
+      .then(() => "prepared", () => "refused");
+    const observed = { outcome, probed: commands.probes > 0, keyReads: await app.keyReads() };
+    process.stdout.write(`BASE_CLONE_REVOKED_APP ${JSON.stringify({ ...observed, hostRequests: commands.hostRequests })}\n`);
+    // The clone was required (the probe ran and found no folder); its credential never came from the revoked grant.
+    expect(observed).toEqual({ outcome: "refused", probed: true, keyReads: 0 });
+  }, 120_000);
+
+  it("guard: a board base preparation whose grant covers only some of its GitHub repositories is refused before any key is read", async () => {
+    const app = await sharedAppGrant("active", "example-org/private-base");
+    const hostCommands: string[] = [];
+    intercept = input => {
+      if (!(input.args ?? []).join(" ").includes("github.com/")) return undefined;
+      hostCommands.push("host");
+      return { exitCode: 1, stdout: "", stderr: "remote_workspace_prepare_failed: stage=clone" };
+    };
+    const outcome = await task("base", { basePreparation: true, source: { kind: "git", repoUrl: "https://github.com/example-org/private-base.git", ref: null,
+      repositories: [{ id: "other", relativePath: "other", repoUrl: "https://github.com/example-org/not-covered.git", ref: null }] } })
+      .then(() => "prepared", (error: { details?: { code?: string } }) => error.details?.code ?? "failed");
+    const observed = { outcome, hostCommands: hostCommands.length, keyReads: await app.keyReads() };
+    process.stdout.write(`BASE_PREPARATION_PREFLIGHT ${JSON.stringify(observed)}\n`);
+    expect(observed).toEqual({ outcome: "remote_workspace_base_grant_required", hostCommands: 0, keyReads: 0 });
+  }, 120_000);
+
+  it("RED: a grant revoked between its check and its acquisition is not selected again: its key is not read", async () => {
+    const app = await sharedAppGrant("active", "example-org/private-base");
+    const repoUrl = "https://github.com/example-org/private-base.git";
+    const run = randomUUID(), issue = randomUUID();
+    await db.insert(issues).values({ id: issue, companyId: ids.company, title: "next", status: "in_progress", assigneeAgentId: ids.agent });
+    await db.insert(heartbeatRuns).values({ id: run, companyId: ids.company, agentId: ids.agent, nativeIssueId: issue, runtimeMode: "native", status: "running" });
+    // Stage 1: every repository is checked from records (no read).
+    const checked = await runOwnGitHubGrantsCover(db, { companyId: ids.company, runId: run, repoUrls: [repoUrl] });
+    expect({ checked: checked?.length ?? 0, keyReads: await app.keyReads() }).toEqual({ checked: 1, keyReads: 0 });
+    // The grant is revoked now (its secret references stay).
+    await db.update(connectionGrants).set({ status: "revoked" }).where(eq(connectionGrants.id, checked![0]!.checked.grantId));
+    // Stage 2: the acquisition selects the checked grant again, pinned, exactly as the base grant's acquisition asks.
+    const pinned = await resolveManagedGitHubCredential(db, secretService(db), ids.company, { agentId: ids.agent, heartbeatRunId: run,
+      repository: checked![0]!.checked.repository, allowStandingDelegation: false, issueId: issue, responsibleUserId: null,
+      explicitGrantId: checked![0]!.checked.grantId, activeListedOnly: true } as Parameters<typeof resolveManagedGitHubCredential>[3]).catch(() => null);
+    const observed = { credential: Boolean(pinned?.credential), keyReads: await app.keyReads() };
+    process.stdout.write(`BASE_REVOKED_RACE ${JSON.stringify(observed)}\n`);
+    expect(observed).toEqual({ credential: false, keyReads: 0 });
+    // And the base grant's own acquisition of the checked set gives nothing.
+    if (typeof acquireRunOwnGitHubGrants === "function") {
+      expect(await acquireRunOwnGitHubGrants(db, { companyId: ids.company, runId: run, checked: checked! })).toBeNull();
+      expect(await app.keyReads()).toBe(0);
+    }
+  }, 120_000);
+
   it("guard: a grant covering every repository of the source is the one whose key is read (the witness sees a read)", async () => {
     const app = await sharedAppGrant("active", "example-org/private-base");
     const outcome = await adoptionAttempt({ kind: "git", repoUrl: "https://github.com/example-org/private-base.git", ref: null });
@@ -486,8 +564,8 @@ suite("a new task's workspace and its project workspace's base, with real Postgr
    * file, so the marker stayed, and saved-work recovery published S2 (clean, released, S1 superseded) and recorded the
    * recovery's receipt on the run. The state is written as those steps write it; S2 names the same stored archive.
    */
-  async function unfinishedAdoptionAfterRecoverySave() {
-    const repo = await repository();
+  async function unfinishedAdoptionAfterRecoverySave(name = "repository") {
+    const repo = await repository(name);
     const made = await base({ source: repo.source });
     const first = randomUUID(), issueId = randomUUID(), firstLease = randomUUID();
     await db.insert(issues).values({ id: issueId, companyId: ids.company, title: "next", status: "in_progress", assigneeAgentId: ids.agent });
@@ -533,13 +611,16 @@ suite("a new task's workspace and its project workspace's base, with real Postgr
   /** A run of the task, prepared the way the run orchestrator prepares it, in the sandbox `name` (an allocation of its own,
    * or `resume`'s, which it takes over as that allocation's next lease). */
   async function runOn(state: Awaited<ReturnType<typeof unfinishedAdoptionAfterRecoverySave>>, name: string,
-    workspace: { existingWorkspaceId: string | null; recoverySourceRunIds?: string[]; fresh?: true }, resume?: { providerLeaseId: string }) {
+    workspace: { existingWorkspaceId: string | null; recoverySourceRunIds?: string[]; fresh?: true }, resume?: { providerLeaseId: string },
+    retryOf?: string) {
     const run = randomUUID(), leaseId = randomUUID();
     // A fresh workspace (the task's Retry in a new isolated workspace) replaces the task's bound one, as the Retry asks.
     const [bound] = await db.select().from(issues).where(eq(issues.id, state.issueId));
     const fresh = workspace.fresh ? { attemptId: randomUUID(), previousWorkspaceId: bound!.executionWorkspaceId,
       expectedBindingRevision: bound!.workspaceBindingRevision } : undefined;
-    await db.insert(heartbeatRuns).values({ id: run, companyId: ids.company, agentId: ids.agent, nativeIssueId: state.issueId, runtimeMode: "native", status: "running" });
+    await db.insert(heartbeatRuns).values({ id: run, companyId: ids.company, agentId: ids.agent, nativeIssueId: state.issueId, runtimeMode: "native", status: "running",
+      // A task Retry of an earlier run: its recovery follows that run (recovery-run-ancestry.ts).
+      ...(retryOf ? { retryOfRunId: retryOf, contextSnapshot: { issueId: state.issueId, taskRetryRequestId: randomUUID() } } : {}) });
     await db.insert(environmentLeases).values({ id: leaseId, companyId: ids.company, environmentId: ids.environment, heartbeatRunId: run,
       issueId: state.issueId, provider: "daytona", providerLeaseId: resume?.providerLeaseId ?? `allocation-${leaseId}`, status: "active" });
     const taken = await reserveRemoteWorkspace({ db, storage, companyId: ids.company, issueId: state.issueId, runId: run, agentId: ids.agent,
@@ -554,7 +635,8 @@ suite("a new task's workspace and its project workspace's base, with real Postgr
     const files = (await exec("find", [sandbox.remoteCwd, "-name", "README.md"]).catch(() => ({ stdout: "" }))).stdout.trim().split("\n").filter(Boolean);
     const readable = await Promise.all(files.map(async file => ({ file, text: await fs.readFile(file, "utf8").catch(() => "") })));
     const delivered = readable.filter(entry => entry.text.includes("private source"));
-    return { run, lease: lease as EnvironmentLease, sandbox, workspaceId: taken.id, outcome: outcome.prepared ? { prepared: true } : outcome,
+    return { run, lease: lease as EnvironmentLease, sandbox, workspaceId: taken.id, root: outcome.prepared ? outcome.root : null,
+      outcome: outcome.prepared ? { prepared: true } : outcome,
       delivered: delivered.length,
       // The base's files as a recovered copy (a fresh workspace's own clone of a repository this run may read is not one).
       copied: delivered.filter(entry => entry.file.includes(`${path.sep}.paperclip-recovered${path.sep}`)).length };
@@ -591,6 +673,65 @@ suite("a new task's workspace and its project workspace's base, with real Postgr
     expect(copies.length).toBe(1);
     return { state, permitted, workspaceId: permitted.workspaceId };
   }
+
+  it("guard: two workspaces holding copies of each other (a cycle) require both sources' grants, and refuse a run with neither", async () => {
+    const s = await unfinishedAdoptionAfterRecoverySave("repository-s");
+    const b = await unfinishedAdoptionAfterRecoverySave("repository-b");
+    // Each took a recovered copy of the other (as recordRecoverySourceWorkspace records it before copying).
+    for (const [from, to] of [[s.workspaceId, b.workspaceId], [b.workspaceId, s.workspaceId]] as const) {
+      await db.update(executionWorkspaces).set({ metadata: sql`${executionWorkspaces.metadata} || ${JSON.stringify({ remoteWorkspaceRecoverySourceWorkspaces: [to] })}::jsonb` })
+        .where(eq(executionWorkspaces.id, from));
+    }
+    const required = async (id: string) => {
+      const [row] = await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, id));
+      return ((await unsettledBaseRepositories(db, row!, readRemoteWorkspaceAuthority(row!.metadata)!.source)) ?? []).sort();
+    };
+    const both = [(s.repo.source as { repoUrl: string }).repoUrl, (b.repo.source as { repoUrl: string }).repoUrl].sort();
+    const next = await anotherRun(s, "cycle", { existingWorkspaceId: s.workspaceId });
+    const observed = { fromS: await required(s.workspaceId), fromB: await required(b.workspaceId), next: next.outcome };
+    process.stdout.write(`BASE_CYCLE ${JSON.stringify(observed)}\n`);
+    expect(observed).toEqual({ fromS: both, fromB: both, next: { prepared: false, code: "remote_workspace_base_grant_required" } });
+  }, 180_000);
+
+  it("RED: a recovered copy whose records were dropped and replaced still requires its source's grant", async () => {
+    const state = await unfinishedAdoptionAfterRecoverySave();
+    const [s] = await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, state.workspaceId));
+    const withoutRecord = sql`${executionWorkspaces.metadata} - 'remoteWorkspaceBaseProvisionPending'`;
+    // A permitted task Retry of the first run (its grant stood in for by S's record being absent while it is prepared)
+    // recovers the first run's work into a new isolated workspace B. Its turn moves the recovered folder, saves, and fails.
+    await db.update(executionWorkspaces).set({ metadata: withoutRecord }).where(eq(executionWorkspaces.id, state.workspaceId));
+    const retry = await runOn(state, "moved", { existingWorkspaceId: null, fresh: true }, undefined, state.first);
+    expect(retry.outcome).toEqual({ prepared: true });
+    const [imported] = await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, retry.workspaceId));
+    expect(((imported!.metadata?.remoteWorkspaceRecoveredFiles as unknown[] | undefined) ?? []).length).toBe(1);
+    await fs.rename(path.join(retry.root!, ".paperclip-recovered"), path.join(retry.root!, "kept-notes"));
+    const [b] = await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, retry.workspaceId));
+    await saveRemoteWorkspace({ db, storage, workspace: b!, runId: retry.run, lease: retry.lease, target: retry.sandbox,
+      assertOwned: async () => undefined, boundary: "final" });
+    await db.update(heartbeatRuns).set({ status: "failed", finishedAt: new Date(), errorCode: "adapter_failed" }).where(eq(heartbeatRuns.id, retry.run));
+    await db.update(environmentLeases).set({ status: "released", heartbeatRunId: null }).where(eq(environmentLeases.id, retry.lease.id));
+    // The next permitted run on the same allocation finds the copy gone from its place: its record is dropped.
+    const again = await runOn(state, "moved", { existingWorkspaceId: retry.workspaceId }, { providerLeaseId: retry.lease.providerLeaseId! });
+    expect(again.outcome).toEqual({ prepared: true });
+    const [held] = await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, retry.workspaceId));
+    await saveRemoteWorkspace({ db, storage, workspace: held!, runId: again.run, lease: again.lease, target: again.sandbox,
+      assertOwned: async () => undefined, boundary: "final" });
+    await db.update(heartbeatRuns).set({ status: "failed", finishedAt: new Date(), errorCode: "adapter_failed" }).where(eq(heartbeatRuns.id, again.run));
+    await db.update(environmentLeases).set({ status: "released", heartbeatRunId: null }).where(eq(environmentLeases.id, again.lease.id));
+    await db.update(executionWorkspaces).set({ metadata: s!.metadata }).where(eq(executionWorkspaces.id, state.workspaceId));
+    // A runtime manager replaces B's metadata with what it knows (the update path of PATCH /execution-workspaces/:id).
+    const [current] = await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, retry.workspaceId));
+    const { remoteWorkspaceRecoverySourceWorkspaces: _dropped, ...replacement } = (current!.metadata ?? {}) as Record<string, unknown>;
+    await executionWorkspaceService(db).update(retry.workspaceId, { metadata: replacement });
+    // The next run, with no grant of its own, on the same allocation: S's base files sit in its folder (moved, kept).
+    const next = await runOn(state, "moved", { existingWorkspaceId: retry.workspaceId }, { providerLeaseId: retry.lease.providerLeaseId! });
+    const [after] = await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, retry.workspaceId));
+    const observed = { recordsLeft: ((current!.metadata?.remoteWorkspaceRecoveredFiles as unknown[] | undefined) ?? []).length,
+      outcome: next.outcome, sourceKept: after!.metadata?.remoteWorkspaceRecoverySourceWorkspaces ?? null };
+    process.stdout.write(`BASE_LINEAGE_REPLACED ${JSON.stringify(observed)}\n`);
+    expect(observed).toEqual({ recordsLeft: 0, outcome: { prepared: false, code: "remote_workspace_base_grant_required" },
+      sourceKept: [state.workspaceId] });
+  }, 180_000);
 
   it("RED: a retained recovered copy of an unfinished adoption is not reused warm by a later run without its own grant", async () => {
     const { state, permitted, workspaceId } = await retainedCopyOfUnfinishedAdoption();
