@@ -8,7 +8,7 @@ import { acknowledgeChatCompletionReply } from "../services/chat-completion-deli
 import { issueService } from "../services/issues.js";
 import { appendHeartbeatRunEvent } from "../services/heartbeat-run-events.js";
 import { claimFirstTurnQueuedInput, readFirstTurnQueuedInputReceipt } from "../services/native-runtime/first-turn-queued-input.js";
-import { deliveredQueuedCommentIds } from "../services/queued-comment-delivery.js";
+import { deliveredQueuedCommentIds, recordTaskHistoryRead } from "../services/queued-comment-delivery.js";
 import { conversationOwedInputs } from "../services/conversation-owed-input.js";
 import { createWakeQueue } from "../modules/wake-queue/index.js";
 import { findAutomaticSteeringHead } from "../modules/wake-queue/adapters/queued-comment-board-postgres.js";
@@ -253,6 +253,50 @@ describe.skipIf(!support.supported)("a chat's report run and the person's messag
     await releaseReportRun(f);
     expect(await delivered(f, [message])).toEqual([]);
     expect(await runsTaking(f, message)).toHaveLength(1);
+  }, 120_000);
+
+  // rf round 3, F1: the report run read the chat's history and its accepted result cited the joined message, as a run
+  // is told to do for a message that arrived while it worked. That is not the report's final reply.
+  it.each([["ON", "true"], ["OFF", "false"]] as const)("a joined message the report run read and cited, with its final reply refused, gets its own run (cross-process work %s)", async (_arm, crossProcess) => {
+    vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", crossProcess);
+    const f = await chatWithQueuedReport();
+    const message = await send(f, "Check what we said earlier about March?");
+    await seal(f);
+    expect(await sealed(f)).toEqual([message]);
+    await accept(f);
+    const [saved] = await db.select().from(issueComments).where(eq(issueComments.id, message));
+    await recordTaskHistoryRead(db as never, { companyId: f.companyId, agentId: f.agentId, runId: f.reportRunId,
+      comments: [{ id: message, updatedAt: saved!.updatedAt }] });
+    await appendHeartbeatRunEvent(db as never, { companyId: f.companyId, runId: f.reportRunId, agentId: f.agentId,
+      eventType: "run.result.accepted", stream: "system", level: "info", message: "result accepted",
+      payload: { prpEvent: { payload: { result: { evidence: [{ ref: `comment:${message}` }] } } } } });
+    // The task is reopened after the seal: the report's final reply is refused, and the run still succeeds.
+    await supersede(f);
+    await endReport(f, "succeeded");
+    await releaseReportRun(f);
+    expect(await delivered(f, [message])).toEqual([]);
+    expect(await runsTaking(f, message)).toHaveLength(1);
+  }, 120_000);
+
+  // rf round 3, F2: the report run prepared a file for its response (native-runner-file-handoff.ts posts "Prepared ...
+  // for this response." as the run, not as its final reply), then its final reply was refused. That post answers
+  // nothing: the chat still owes the person the joined message.
+  it.each([["ON", "true"], ["OFF", "false"]] as const)("a joined message stays owed when the report run only prepared a file and its final reply was refused (cross-process work %s)", async (_arm, crossProcess) => {
+    vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", crossProcess);
+    const f = await chatWithQueuedReport();
+    const message = await send(f, "Can you send me the March export?");
+    await seal(f);
+    expect(await sealed(f)).toEqual([message]);
+    await accept(f);
+    await issueService(db as never).addComment(f.issueId, "Prepared March export.csv for this response.",
+      { agentId: f.agentId, runId: f.reportRunId }, { authorizationReason: "paperclip_runner_protocol" });
+    await supersede(f);
+    await endReport(f, "succeeded");
+    expect((await conversationOwedInputs(db as never, f.companyId, [f.issueId])).get(f.issueId)?.commentId).toBe(message);
+    await releaseReportRun(f);
+    expect(await delivered(f, [message])).toEqual([]);
+    expect(await runsTaking(f, message)).toHaveLength(1);
+    expect((await conversationOwedInputs(db as never, f.companyId, [f.issueId])).get(f.issueId)?.commentId).toBe(message);
   }, 120_000);
 
   it("a joined message the report run answered gets no second run, and a released message is not released again", async () => {
