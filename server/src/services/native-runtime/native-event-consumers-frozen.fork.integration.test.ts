@@ -116,6 +116,13 @@ describe("server consumers of events the control plane hands out", () => {
     // The case is not vacuous: the redaction ran and the usage model landed.
     expect(JSON.stringify(frozen.rows)).not.toContain(secret);
     expect(JSON.stringify(frozen.rows)).toContain("***REDACTED***");
+    // Both fields the redaction rebuilds, in both chunks, from frozen events as from unfrozen ones: the held text before the secret, then
+    // the redaction and what follows it, in `text` and in the nested `update.delta` alike.
+    const deltas = (rows: { events: Array<{ eventType: string; payload: unknown }> }) => rows.events.filter(row => row.eventType === "item.delta")
+      .map(row => (row.payload as { prpEvent: { payload: { text: string; update: { delta: string } } } }).prpEvent.payload)
+      .map(payload => ({ text: payload.text, delta: payload.update.delta }));
+    expect(deltas(frozen.rows)).toEqual([{ text: "ran with ", delta: "ran with " }, { text: "***REDACTED*** done", delta: "***REDACTED*** done" }]);
+    expect(deltas(plain.rows)).toEqual(deltas(frozen.rows));
     expect(frozen.rows.providerResponseModel).not.toBeNull();
   }, 120_000);
 
