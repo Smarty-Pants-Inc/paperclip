@@ -269,13 +269,10 @@ ${options.brokerFile ? String.raw`
             return colon < 0 ? quote(keyword) : keyword.slice(0, colon) + ':' + quote(keyword.slice(colon + 1));
           }).join(' ');
           const terms = [...query.matchAll(/(?:"(?:\\.|[^"\\])*"?|[^\s"])+/g)].map(match => match[0]);
-          terms.forEach((term, position) => {
-            // Parentheses group terms ((org:a OR org:b)); they are not part of a value.
-            const qualifier = /^(org|user|repo):(.+)$/i.exec(term.replace(/^\(+/, '').replace(/\)+$/, ''));
-            if (!qualifier || /^\(*NOT$/.test(terms[position - 1] || '')) return;
-            let value = qualifier[2];
+          const addQualifier = (kind, text) => {
+            let value = text;
             if (value.startsWith('"')) try { value = JSON.parse(value); } catch { return; }
-            if (qualifier[1].toLowerCase() !== 'repo') {
+            if (kind.toLowerCase() !== 'repo') {
               const owner = ownerName(value);
               if (owner) { owners.add(owner); ownerNamed = true; }
               return;
@@ -284,7 +281,29 @@ ${options.brokerFile ? String.raw`
             if (!repository) return;
             repositories.add(repository);
             owners.add(repository.split('/')[0]);
-          });
+          };
+          // Parentheses group terms; they are not part of a value. NOT before a term or a group, or a
+          // '-' on a group, negates all of it at any depth, and a negated qualifier chooses no account.
+          // A group left open runs to the end of the query, so nothing after an unclosed negated group
+          // chooses the account; a ')' with no open group is ignored.
+          const groups = [];
+          let not = false;
+          for (const term of terms) {
+            let rest = term, closes = 0;
+            for (;;) {
+              if (rest.startsWith('-(')) { groups.push(true); rest = rest.slice(2); not = false; }
+              else if (rest.startsWith('(')) { groups.push(not); rest = rest.slice(1); not = false; }
+              else break;
+            }
+            while (rest.endsWith(')')) { rest = rest.slice(0, -1); closes++; }
+            if (rest === 'NOT') not = true;
+            else {
+              const qualifier = !not && !groups.includes(true) && /^(org|user|repo):(.+)$/i.exec(rest);
+              not = false;
+              if (qualifier) addQualifier(qualifier[1], qualifier[2]);
+            }
+            for (; closes > 0 && groups.length; closes--) groups.pop();
+          }
           if (owners.size > 1) {
             process.stderr.write('Paperclip: GitHub owner_target_ambiguous; this gh search names more than one owner (' + [...owners].sort().join(', ') +
               '), and each owner can need a different GitHub account. Run one search per owner.\n');
