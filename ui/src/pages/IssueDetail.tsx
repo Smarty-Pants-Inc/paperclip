@@ -59,6 +59,7 @@ import { TaskChatScrollNavigation, taskChatScrollEntry } from "@/components/task
 import { CloudTrialBlockedBanner } from "@/components/CloudTrialBlockedBanner";
 import { useCloudTrialStatus } from "@/hooks/useCloudTrialStatus";
 import { requestCloudTrialConnectModal } from "@/lib/cloud-trial-gate";
+import { ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
 import { detailTitleClassName } from "@/lib/detailTypography";
 import {
   lazy,
@@ -111,6 +112,7 @@ import {
   invalidateCommentInputFacts,
   issueCommentInputFactsQueryKey,
   issueInputCommentIds,
+  knownRecentIssueRuns,
   recentIssueActivityQueryKey,
   recentIssueRunWindowQueryKey,
   rereadRunHistory,
@@ -122,8 +124,8 @@ import {
   sameIds,
   startIssueChatBootstrap,
 } from "../lib/issue-chat-bootstrap";
-import { hasFreshIssueChatFirstFrame } from "../lib/issueChatBootstrapCache";
-import { isRestoredSavedRead, recordTaskOpen } from "../lib/persisted-query-cache";
+import { ISSUE_CHAT_BOOTSTRAP_FRESH_MS } from "../lib/issueChatBootstrapCache";
+import { recordTaskOpen } from "../lib/persisted-query-cache";
 import {
   heartbeatsApi,
   type ActiveRunForIssue,
@@ -195,7 +197,7 @@ import {
   shouldTrackIssueActiveRun,
 } from "../lib/issueActiveRun";
 import { prefetchIssueThread } from "../lib/issue-thread-queries";
-import { getIssueCoreQueryOptions, getIssueDetailQueryOptions } from "../lib/issueDetailCache";
+import { getIssueCoreQueryOptions, getIssueDetailQueryOptions, isColdIssueChat } from "../lib/issueDetailCache";
 import {
   beginIssueDetailNavigation,
   recordIssueDetailReadiness,
@@ -1183,7 +1185,7 @@ export function IssueDetailLoadingState({
 
         {headerSeed ? (
           <>
-            <h2 className="text-xl font-bold">
+            <h2 className={cn("text-xl font-bold", ANALYTICS_WORK_CONTENT_CLASS)}>
               {headerSeed.title}
             </h2>
             <div className="space-y-2">
@@ -1844,17 +1846,30 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
         ? [] // The reset receipt itself places the divider; no by-ID run read is needed.
         : [event.runId, event.details?.targetRunId]),
   ].filter((id): id is string => typeof id === "string" && isUuidLike(id)))].sort(), [comments, conversationMode, inputFacts.data]);
-  const loadedRecentRunIds = useMemo(
-    () => new Set((Array.isArray(linkedRunHistory) ? linkedRunHistory : linkedRunHistory?.runs ?? []).map((run) => run.runId)),
+  const knownRecentRuns = useMemo(
+    () =>
+      Array.isArray(linkedRunHistory)
+        ? linkedRunHistory
+        : knownRecentIssueRuns(linkedRunHistory),
     [linkedRunHistory],
+  );
+  const loadedRecentRunIds = useMemo(
+    () => new Set(knownRecentRuns.map((run) => run.runId)),
+    [knownRecentRuns],
   );
   const missingObservedRunIds = useMemo(
     () => observedRunIds.filter((id) => !loadedRecentRunIds.has(id)),
     [observedRunIds, loadedRecentRunIds],
   );
+  // Wait until both the recent run window and comment input facts have settled
+  // so commentRuns never races ahead to fetch runs already in chat-bootstrap /
+  // recent-window or splits into multiple `/runs?runIds=...` batches.
   const commentRuns = useIssueIdBatches(
-    [...queryKeys.issues.runs(issueQueryRef), "comment-window"], missingObservedRunIds,
-    ids => activityApi.runsByIdsForIssue(issueQueryRef, ids), !!issueId && !!conversationMode && !historyExpanded,
+    [...queryKeys.issues.runs(issueQueryRef), "comment-window"],
+    missingObservedRunIds,
+    ids => activityApi.runsByIdsForIssue(issueQueryRef, ids),
+    !!issueId && !!conversationMode && !historyExpanded && linkedRunHistory !== undefined && !inputFacts.isPending,
+    { staleTime: ISSUE_CHAT_BOOTSTRAP_FRESH_MS },
   );
   // A run that a person's message started but that wrote no comment (a person-stopped turn, or a turn
   // that only asked a question card) is in neither read above. Read the runs that the person messages
@@ -1896,7 +1911,10 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
       }
       return merged.size ? [...merged.values()] : rows.find(row => row.nativeAnswerCompletions)?.nativeAnswerCompletions;
     };
-    for (const run of historyExpanded ? [] : conversationMode ? [...commentRuns.data, ...requestRuns.data] : steeredRunIds.length ? steeredRuns.data ?? [] : []) {
+    // Upstream: in a conversation, observed runs the recent window already knows join without a by-ID read.
+    const observedSet = new Set(observedRunIds);
+    const matchedKnownRecent = conversationMode && !historyExpanded ? knownRecentRuns.filter(run => observedSet.has(run.runId)) : [];
+    for (const run of historyExpanded ? [] : conversationMode ? [...matchedKnownRecent, ...commentRuns.data, ...requestRuns.data] : steeredRunIds.length ? steeredRuns.data ?? [] : []) {
       const polled = byId.get(run.runId);
       if (!polled) byId.set(run.runId, run);
       else if (isTerminalRunStatus(run.status) && !isTerminalRunStatus(polled.status)) {
@@ -1911,7 +1929,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
       }
     }
     return [...byId.values()];
-  }, [linkedRunHistory, conversationMode, historyExpanded, commentRuns.data, requestRuns.data, steeredRunIds.length, steeredRuns.data]);
+  }, [linkedRunHistory, conversationMode, historyExpanded, observedRunIds, knownRecentRuns, commentRuns.data, requestRuns.data, steeredRunIds.length, steeredRuns.data]);
   const earlierRun = Array.isArray(linkedRunHistory) ? undefined : linkedRunHistory?.earlierRun;
   const earlierNativeFailedRunId = linkedRunsPlaceholder
     ? queryClient.getQueryData<RecentIssueRunWindow>(recentIssueRunWindowQueryKey(issueQueryRef))?.earlierNativeFailedRunId
@@ -3924,14 +3942,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
       conversation?.issue?.id,
       conversation?.issue?.identifier,
     ];
-    if (
-      cachedCoreIssue === undefined ||
-      isRestoredSavedRead(queryClient, coreIssueKey) ||
-      !hasFreshIssueChatFirstFrame(
-        queryClient,
-        [issueId, ...bootstrapAliases].filter((ref): ref is string => Boolean(ref)),
-      )
-    ) {
+    if (isColdIssueChat(queryClient, [issueId, ...bootstrapAliases])) {
       startIssueChatBootstrap(queryClient, bootstrapCompanyId, issueId, bootstrapAliases);
     }
   }
@@ -8613,6 +8624,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
           <InlineEditor
             key={issue.id}
             value={issue.title}
+            replayContent="work"
             onSave={(title) => updateIssue.mutateAsync({ title })}
             onEditingChange={handleLoadingTitleEditingChange}
             draftKey={`issue:${issue.id}:title`}
@@ -8780,7 +8792,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
                   location.search,
                 )
               }
-              className="hover:text-foreground transition-colors truncate max-w-(--sz-200px)"
+              className={cn("hover:text-foreground transition-colors truncate max-w-(--sz-200px)", ANALYTICS_WORK_CONTENT_CLASS)}
               title={ancestor.title}
             >
               {ancestor.title}
@@ -8788,7 +8800,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
           </span>
         ))}
         <ChevronRight className="h-3 w-3 shrink-0" />
-        <span className="text-foreground/60 truncate max-w-(--sz-200px)">
+        <span className={cn("text-foreground/60 truncate max-w-(--sz-200px)", ANALYTICS_WORK_CONTENT_CLASS)}>
           {issue.title}
         </span>
       </nav>
@@ -8818,6 +8830,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
   const renderIssueSubject = (editor?: TaskBriefEditor) => (
     <InlineEditor
       value={issue.title}
+      replayContent="work"
       onSave={(title) => updateIssue.mutateAsync({ title })}
       draftKey={`issue:${issue.id}:title`}
       readCurrentValue={() => readCurrentIssueText(issue, "title")}
