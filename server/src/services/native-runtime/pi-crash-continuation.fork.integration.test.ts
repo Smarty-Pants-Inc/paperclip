@@ -19,8 +19,10 @@ import { createSystemRecovery } from "../system-recovery-state.js";
 import { assignedWorkSweep } from "../recovery/assigned-work-sweep.js";
 import { issueService } from "../issues.js";
 
-// Real heartbeat preparation, runnerd, PRP, run completion, release and recovery. Only the external
-// Pi process is a protocol fixture. Record what it actually opened, not the queue's sessionIdBefore.
+// Real heartbeat, runnerd, PRP, run completion and release. The Pi command at native-session-executor.ts:25436
+// and runner-provider-launch.ts:255-262 is the process boundary. Its frames follow the Pi driver's responses:
+// startup refusal -32000 with typed data.providerFailure, thread identity, initialize and turn. Runner traffic,
+// not sessionIdBefore, proves the requested thread. The release rig separately checks the installed Pi driver.
 describeEmbeddedPostgres("Pi provider crash at run.attach", () => {
   const fixture = nativeRestartFixture();
   async function task(firstFault: "exit" | "timeout" = "exit", duringCrash?: "workspace" | "message" | "publication") {
@@ -36,9 +38,26 @@ const { spawn } = require('node:child_process');
 const { appendFileSync, readFileSync } = require('node:fs');
 const { createInterface } = require('node:readline');
 const child = spawn(${JSON.stringify(fakeCodexAppServer)}, ['--state-file', ${JSON.stringify(join(root, "provider.json"))},
-  '--terminal-result-file', ${JSON.stringify(report)}, '--durable-turn-ids'], { stdio: ['pipe', 'inherit', 'inherit'] });
+  '--terminal-result-file', ${JSON.stringify(report)}, '--durable-turn-ids'], { stdio: ['pipe', 'pipe', 'inherit'] });
+const requests = new Map();
+createInterface({input:child.stdout}).on('line', line => {
+  const frame = JSON.parse(line);
+  const request = requests.get(frame.id);
+  requests.delete(frame.id);
+  if (frame.result && request) {
+    const {method, params} = request;
+    if (method === 'initialize') frame.result = { user: { sessionId: 'pi' }, serverInfo: { name: 'pi', version: 'fixture' } };
+    if (method === 'thread/start' || method === 'thread/resume') {
+      const id = frame.result.thread.id;
+      frame.result = { thread: { id, sessionId: id, cwd: params.cwd }, model: params.model };
+    }
+    if (method === 'turn/start') frame.result = { turn: { id: frame.result.turn.id, status: 'inProgress' } };
+  }
+  process.stdout.write(JSON.stringify(frame)+'\\n');
+});
 createInterface({input:process.stdin}).on('line', line => {
-  const {method, params} = JSON.parse(line);
+  const {id, method, params} = JSON.parse(line);
+  if (id !== undefined) requests.set(id, {method, params});
   if (method === 'thread/start' || method === 'thread/resume') {
     appendFileSync(${JSON.stringify(calls)}, method + ':' + (params.threadId ?? '-') + '\\n');
     if (method === 'thread/resume') {
@@ -46,7 +65,11 @@ createInterface({input:process.stdin}).on('line', line => {
       if (fault === 'timeout') return;
       if (fault === 'exit') { child.stdin.end(); process.exit(1); }
       if (fault === 'refuse') {
-        process.stdout.write(JSON.stringify({ id: JSON.parse(line).id, error: { code: -32603, message: 'Cannot reopen the saved conversation' } })+'\\n');
+        // A rejected resume returns a typed startup failure, not a generic RPC error.
+        const message = 'pi_startup_refused: Pi requires a settled, complete owned session identity';
+        const providerFailure = { schema: 'paperclip.provider-failure.v1', provider: 'pi_rpc', phase: 'startup',
+          category: 'unknown', retryability: 'unknown', message };
+        process.stdout.write(JSON.stringify({ id, error: { code: -32000, message, data: { providerFailure } } })+'\\n');
         return;
       }
     }
