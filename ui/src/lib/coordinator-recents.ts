@@ -35,7 +35,7 @@ export function buildCoordinatorRecents({
   projects,
   projectVisits,
   scope,
-  excludeAgentIds = [],
+  excludeAgentIds = new Set(),
 }: {
   agents: readonly Agent[];
   chats: readonly Pick<Issue, "id" | "conversationAgentId" | "updatedAt">[];
@@ -43,8 +43,8 @@ export function buildCoordinatorRecents({
   projects: readonly Project[];
   projectVisits: CoordinatorProjectVisits;
   scope: string;
-  /** Agents already shown elsewhere in the sidebar (the person's own main agent). */
-  excludeAgentIds?: readonly string[];
+  /** Agents whose chats the sidebar leaves out of Recents (shown elsewhere, or not marked as principals' agents). */
+  excludeAgentIds?: ReadonlySet<string>;
 }): CoordinatorRecentItem[] {
   const roster = new Map(agents.map(agent => [agent.id, agent]));
   const taskRows: CoordinatorRecentItem[] = recentTasks.map(task => ({
@@ -56,7 +56,7 @@ export function buildCoordinatorRecents({
   const chatRows: CoordinatorRecentItem[] = [];
   for (const chat of chats) {
     const agent = chat.conversationAgentId ? roster.get(chat.conversationAgentId) : null;
-    if (!agent || excludeAgentIds.includes(agent.id)) continue;
+    if (!agent || excludeAgentIds.has(agent.id)) continue;
     chatRows.push({
       kind: "chat",
       id: chat.id,

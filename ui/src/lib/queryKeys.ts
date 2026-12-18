@@ -708,6 +708,7 @@ export const queryKeys = {
   primaryAgent: {
     mine: (companyId: string, userId: string) => ["primary-agent", companyId, userId] as const,
     others: (companyId: string, userId: string) => ["primary-agent", companyId, userId, "others"] as const,
+    principals: (companyId: string) => ["primary-agent", companyId, "principals"] as const,
   },
   resourceMemberships: {
     mine: (companyId: string) =>

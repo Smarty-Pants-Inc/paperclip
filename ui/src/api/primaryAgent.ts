@@ -6,6 +6,8 @@ export interface PeoplePrimaryAgent { userId: string; userName: string | null; a
 
 export const primaryAgentApi = {
   listOthers: (companyId: string) => api.get<PeoplePrimaryAgent[]>(`/companies/${companyId}/primary-agents`),
+  /** The agents the operator marks as principals' agents in this company; null while the mark is unset. */
+  listPrincipals: (companyId: string) => api.get<{ agentIds: string[] | null }>(`/companies/${companyId}/principal-agents`),
   get: (companyId: string) => api.get<PrimaryAgentPreference>(`/companies/${companyId}/primary-agent/me`),
   /** An instance admin sets another named person's main agent. */
   setForPerson: (companyId: string, userId: string, body: UpdatePrimaryAgent) =>

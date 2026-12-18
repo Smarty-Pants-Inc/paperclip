@@ -109,6 +109,16 @@ export function useOtherPrimaryAgents(companyId: string | null, userId: string |
   return query.isError ? { ...query, data: undefined } : query;
 }
 
+/** The operator's mark of principals' agents in this company, or null while it is unset or unread (no chat is left out). */
+export function usePrincipalAgentIds(companyId: string | null): ReadonlySet<string> | null {
+  const { data } = useQuery({
+    queryKey: queryKeys.primaryAgent.principals(companyId ?? "__none__"),
+    queryFn: () => primaryAgentApi.listPrincipals(companyId!),
+    enabled: !!companyId,
+  });
+  return useMemo(() => data?.agentIds ? new Set(data.agentIds) : null, [data]);
+}
+
 /** The reason shown where a rename control is replaced. */
 export const AGENT_NAME_FIXED_REASON = "This Smarty's name is fixed.";
 

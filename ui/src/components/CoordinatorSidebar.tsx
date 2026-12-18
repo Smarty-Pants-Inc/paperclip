@@ -38,7 +38,7 @@ import { PinnedNavigationList, type PinnedNavigationItem } from "./PinnedNavigat
 import { companyProjectsQuery } from "@/lib/company-projects-query";
 import { NavigationPinButton, type PinControls } from "./NavigationPinButton";
 import { SidebarProjectTasks } from "./SidebarProjectTasks";
-import { SidebarPrimaryAgents, useOtherPrimaryAgents } from "./SidebarPrimaryAgents";
+import { SidebarPrimaryAgents, useOtherPrimaryAgents, usePrincipalAgentIds } from "./SidebarPrimaryAgents";
 import { usePrimaryAgentPresentation } from "@/components/primary-agent/PrimaryAgentPresentation";
 
 const NO_AGENTS: readonly Agent[] = [];
@@ -180,11 +180,16 @@ export function CoordinatorSidebar({ children }: { children?: ReactNode }) {
   const primaryPresentation = usePrimaryAgentPresentation(companyId);
   const ownPrimaryAgentId = primaryPresentation?.primaryAgentId ?? null;
   const otherPrimaryAgents = useOtherPrimaryAgents(companyId, userId).data;
-  // Every agent shown in the primary-agents section stays out of Recents and out of the pins.
-  const primaryAgentIdsShown = useMemo(() => [...(ownPrimaryAgentId ? [ownPrimaryAgentId] : []), ...(otherPrimaryAgents ?? []).map(entry => entry.agentId)], [ownPrimaryAgentId, otherPrimaryAgents]);
+  const principalAgentIds = usePrincipalAgentIds(companyId);
+  // Every agent shown in the primary-agents section stays out of Recents and out of the pins. While the operator marks
+  // the principals' agents, so does every unmarked agent: its chat stays on the chats page.
+  const chatAgentIdsLeftOut = useMemo(() => new Set([...(ownPrimaryAgentId ? [ownPrimaryAgentId] : []),
+    ...(otherPrimaryAgents ?? []).map(entry => entry.agentId),
+    ...(principalAgentIds ? agentList.flatMap(agent => principalAgentIds.has(agent.id) ? [] : [agent.id]) : [])]),
+  [ownPrimaryAgentId, otherPrimaryAgents, principalAgentIds, agentList]);
   const orderedPins = useMemo(() => buildPinnedNavigationItems(pinnedNavigation.pins, agentList, destinations,
-    pinnedTasks, session.isSuccess ? projectList : undefined, new Set(primaryAgentIdsShown)),
-    [pinnedNavigation.pins, agentList, destinations, pinnedTasks, projectList, session.isSuccess, primaryAgentIdsShown]);
+    pinnedTasks, session.isSuccess ? projectList : undefined, chatAgentIdsLeftOut),
+    [pinnedNavigation.pins, agentList, destinations, pinnedTasks, projectList, session.isSuccess, chatAgentIdsLeftOut]);
   // Only project IDs and activity timestamps are kept in memory. Labels and task lists
   // always come from the authorized API, scoped to the current person/company.
   const scope = `${companyId}:${userId}`;
@@ -197,8 +202,8 @@ export function CoordinatorSidebar({ children }: { children?: ReactNode }) {
   }, [location.pathname, projectList, scope]);
   // An unread chat is marked once: on the person's own row in the agents section, else on its pin, else in Recents.
   // Another person's main agent has a read-only row that opens its details, never this person's chat, so that row
-  // is never marked; as every agent shown in the agents section also stays out of the pins and Recents, such a chat
-  // is counted in the link below.
+  // is never marked; as every agent shown in the agents section (and every agent the operator does not mark) also stays
+  // out of the pins and Recents, such a chat is counted in the link below.
   const ownRowMarks = Boolean(primaryPresentation?.primaryAgent) && smartiesOpen;
   const pinnedItems = useMemo(() => orderedPins.map(item => {
     const agentId = item.key.startsWith(`agent-chat:${companyId}:`) ? item.key.slice(`agent-chat:${companyId}:`.length) : null;
@@ -214,8 +219,8 @@ export function CoordinatorSidebar({ children }: { children?: ReactNode }) {
     projects: projectList,
     projectVisits,
     scope,
-    excludeAgentIds: primaryAgentIdsShown,
-  }), [agentList, chatList, recentTasks, projectList, projectVisits, scope, primaryAgentIdsShown]);
+    excludeAgentIds: chatAgentIdsLeftOut,
+  }), [agentList, chatList, recentTasks, projectList, projectVisits, scope, chatAgentIdsLeftOut]);
   // The unread chats that no row marks (a digest from another person's main agent, or a mark inside a collapsed
   // section) are counted once, as a link to the person's chat list.
   const recentsMark = session.isSuccess && recentTasksSettled && recentsOpen;
