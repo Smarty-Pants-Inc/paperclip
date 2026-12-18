@@ -105,8 +105,8 @@ export async function persistUsageReceiptInTransaction(tx: Db, raw: UsageReceipt
   // Locking a row gives this transaction its id, so the same statement hands it to the work signals below instead of a statement of its own.
   const [run] = await tx.select({
     id: heartbeatRuns.id, agentId: heartbeatRuns.agentId, status: heartbeatRuns.status,
-    usageJson: heartbeatRuns.usageJson, costAccountedAt: heartbeatRuns.costAccountedAt, costAccountingPending: heartbeatRuns.costAccountingPending,
-    xid: sql<string>`pg_current_xact_id()::text`,
+    costAccountingPending: heartbeatRuns.costAccountingPending, xid: sql<string>`pg_current_xact_id()::text`,
+    usageJson: heartbeatRuns.usageJson, costAccountedAt: heartbeatRuns.costAccountedAt,
   }).from(heartbeatRuns).where(and(eq(heartbeatRuns.id, envelope.runId), eq(heartbeatRuns.companyId, envelope.companyId))).for("update");
   if (!run) throw notFound("Accounting run not found");
   primeDatabaseWorkTransactionId(tx, run.xid);
