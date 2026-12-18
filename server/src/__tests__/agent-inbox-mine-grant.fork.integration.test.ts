@@ -13,6 +13,7 @@ import { activityLog, agents, authUsers, companyMemberships, issues, principalPe
 import { errorHandler } from "../middleware/error-handler.js";
 import { agentRoutes } from "../routes/agents.js";
 import { issueRoutes } from "../routes/issues.js";
+import { subscribeCompanyLiveEvents } from "../services/live-events.js";
 import { describeEmbeddedPostgres, seedCompanyWithBoardAccess, useEmbeddedPostgres } from "./helpers/route-test-harness.js";
 
 describeEmbeddedPostgres("an agent's Mine inbox read for a person needs the inbox:read grant (fork)", () => {
@@ -164,6 +165,49 @@ describeEmbeddedPostgres("an agent's Mine inbox read for a person needs the inbo
     expect(denied).toHaveLength(1);
     expect(denied[0]!.details).toMatchObject({ reason: "deny_missing_membership" });
     expect(await rows(f.companyId, "inbox.read_by_agent")).toEqual([]);
+  });
+
+  it("a denial records only verified company members, never unverified input in the activity row or live event", async () => {
+    const f = await seedCompany();
+    const reader = await addAgent(f.companyId, null);
+    const actor = agentActor(f, reader.id);
+    const foreign = await seedCompany();
+    await ctx.db.update(companyMemberships).set({ status: "suspended" }).where(and(
+      eq(companyMemberships.companyId, f.companyId), eq(companyMemberships.principalId, f.otherUserId),
+    ));
+    const marker = `fixture_${randomUUID()}`;
+    const unverified = `sk-test-${marker}-${"x".repeat(205)}-fixture-end`;
+    const events: unknown[] = [];
+    const unsubscribe = subscribeCompanyLiveEvents(f.companyId, event => {
+      if (event.type === "activity.logged") events.push(event.payload);
+    });
+    try {
+      // The ordinary membership refusal and the restricted-key refusal before authorization share the same audit boundary.
+      await mine(f, actor, unverified).expect(403);
+      const restricted = agentActor(f, reader.id, { keyScope: { kind: "task_bridge" } } as Partial<Express.Request["actor"]>);
+      await request(appFor(restricted)).get(`/api/agents/me/inboxes/${unverified}`).expect(403);
+      await mine(f, actor, foreign.userId).expect(403);
+      await mine(f, actor, f.otherUserId).expect(403);
+      await mine(f, restricted, f.userId).expect(403);
+    } finally {
+      unsubscribe();
+    }
+    expect(await rows(foreign.companyId, "inbox.read_by_agent_denied")).toEqual([]);
+    const denied = await rows(f.companyId, "inbox.read_by_agent_denied");
+    const denial = (entityId: string, reason: string) => expect.objectContaining({
+      action: "inbox.read_by_agent_denied", entityId, details: { reason },
+    });
+    for (const records of [denied, events]) {
+      expect(records).toHaveLength(5);
+      const serialized = JSON.stringify(records);
+      for (const fragment of ["sk-test-", marker, "fixture-end", foreign.userId, f.otherUserId]) {
+        expect.soft(serialized.includes(fragment)).toBe(false);
+      }
+      expect.soft(records.filter(record => (record as { entityId: string }).entityId === "unverified")).toHaveLength(4);
+      expect.soft(records).toContainEqual(denial("unverified", "key_scope"));
+      expect.soft(records).toContainEqual(denial(f.userId, "key_scope"));
+      expect.soft(records).toContainEqual(denial("unverified", "deny_missing_membership"));
+    }
   });
 
   it("a task bridge key and a skill test key are refused for another member whatever the grant, with the key_scope denial", async () => {
