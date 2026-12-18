@@ -25,6 +25,9 @@ import { hasRecoveredCleanupStopReceipt, hasRemoteTerminationReceipt } from "./r
 import { abandonUnverifiedRemoteWorkspaceEpoch } from "./remote-workspace-epoch-abandonment.js";
 import { hasStopOnlyCleanup, prepareHistoricalSandboxStopVerification, prepareSandboxStopAndRetain, restoreSandboxStopAfterFailedRestart, settleStopOnlyCleanup } from "./sandbox-stop-and-retain.js";
 import { holdOwnsBlockedStatus } from "./recovery-hold-blocked-status.js";
+import { isServerSupersededGitHubReview } from "./explicit-native-continuation.js";
+import { isAbandonedPreparedRemoteWorkspace } from "./remote-workspace-abandoned-preparation.js";
+import { promoteDeferredWorkIntents } from "./work-intent-outbox.js";
 import { withNativeWorkspaceFinalizationOwnership } from "./native-runtime/native-workspace-finalization-ownership.js";
 import { NATIVE_NO_REPLAY_HOLD_CAUSE, PERMANENT_SOURCE_RETRY_CLASSES, RETAINED_SOURCE_FALLBACK_CHECK_KEY, UNVERIFIABLE_SOURCE_CODES, isRetainedFileHold,
   isSupersededWorkspaceExportHold, retainedHoldFallbackEligible } from "./workspace-recovery-fallback-discovery.js";
@@ -386,6 +389,81 @@ export async function continueFromLastSavedWorkspace(input: Source & {
     try { publishActivity(outcome.publication.publication); } catch { logger.warn({ runId: input.runId }, "Recovery activity delivery deferred"); }
   }
   return outcome.result;
+}
+
+/**
+ * A GitHub review the server superseded (isServerSupersededGitHubReview) whose workspace never left 'prepared': the run saved
+ * nothing of its workspace. Its unsaved scratch is outdated by design (the newer review starts from the head), and it is not
+ * deleted: the epoch's files stay under its abandoned-epoch receipt and retention. A review that saved its workspace keeps the
+ * full recovery.
+ */
+export async function isPreparedOnlyServerSupersededReview(db: Db, run: typeof heartbeatRuns.$inferSelect): Promise<boolean> {
+  if (!isServerSupersededGitHubReview(run)) return false;
+  const reference = remoteWorkspaceRunReferenceSchema.safeParse(run.runnerProfileJson?.remoteWorkspace);
+  if (!reference.success || reference.data.state !== "prepared" || run.runnerProfileJson?.nativeWorkspaceSync != null) return false;
+  const [saved] = await db.select({ id: workspaceOperations.id }).from(workspaceOperations).where(and(
+    eq(workspaceOperations.companyId, run.companyId), eq(workspaceOperations.heartbeatRunId, run.id),
+    eq(workspaceOperations.phase, "remote_workspace_snapshot"), eq(workspaceOperations.status, "succeeded"))).limit(1);
+  return !saved;
+}
+
+/** What a settled hold of a prepared-only superseded review says: there was nothing to keep. */
+const SUPERSEDED_REVIEW_NOTHING_TO_RECOVER = "superseded_review_nothing_to_recover";
+const SUPERSEDED_REVIEW_SETTLED_TEXT = "A newer review replaced this one before it saved any files, so there was nothing to keep. The stopped review is not continued.";
+
+/**
+ * The retained-file hold of a prepared-only review the server superseded, whose prepared workspace epoch was already set aside
+ * (its files stay under the epoch's own abandoned-epoch receipt and retention). Verifying that source can only fail
+ * (source_unavailable), and the last-save fallback cannot take an epoch the workspace has already left, so the hold would wait for
+ * the board. It has nothing to recover: it settles here, by the system, before any attempt. The stopped review is never continued;
+ * a block the hold owns is lifted to todo, so a replacement review waiting behind it runs.
+ * Returns whether the hold settled.
+ */
+export async function settleSupersededReviewRetiredHold(db: Db, input: Source): Promise<boolean> {
+  const settled = await db.transaction(async raw => {
+    const tx = raw as unknown as Db;
+    const [issue] = await tx.select().from(issues).where(and(eq(issues.companyId, input.companyId), eq(issues.id, input.issueId))).for("update");
+    const [run] = await tx.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, input.companyId),
+      eq(heartbeatRuns.id, input.runId))).for("update");
+    const [hold] = await tx.select().from(issueRecoveryActions).where(and(eq(issueRecoveryActions.companyId, input.companyId),
+      eq(issueRecoveryActions.sourceIssueId, input.issueId), eq(issueRecoveryActions.id, input.actionId))).for("update");
+    if (!issue || !run || !hold || hold.evidence.runId !== run.id || !isRetainedFileHold(hold) || hold.ownerUserId
+      || hold.evidence.retainedSourceFallback || hold.evidence.supersededReviewSettlement
+      || !(["active", "escalated"].includes(hold.status) || (hold.status === "resolved" && hold.outcome === "blocked"))) return null;
+    if (!await isPreparedOnlyServerSupersededReview(tx, run) || !await isAbandonedPreparedRemoteWorkspace(tx, run)) return null;
+    const now = new Date();
+    const ownsBlock = holdOwnsBlockedStatus(hold, issue, run);
+    const { automaticRecovery, ...evidence } = hold.evidence;
+    await tx.update(issueRecoveryActions).set({ status: "resolved", outcome: "cancelled", resolvedAt: now, updatedAt: now,
+      ownerType: "system", ownerAgentId: null, ownerUserId: null, returnOwnerAgentId: hold.returnOwnerAgentId ?? run.agentId,
+      resolutionNote: SUPERSEDED_REVIEW_NOTHING_TO_RECOVER, nextAction: SUPERSEDED_REVIEW_SETTLED_TEXT, wakePolicy: null, monitorPolicy: null,
+      evidence: { ...evidence, ...(automaticRecovery !== undefined ? { automaticRecoveryHistory: automaticRecovery } : {}),
+        continuationDelivery: "not_requested",
+        supersededReviewSettlement: { schema: "paperclip.superseded-review-settlement.v1", runId: run.id, outcome: SUPERSEDED_REVIEW_NOTHING_TO_RECOVER,
+          recordedAt: now.toISOString() },
+        workspaceRecovery: { ...(readWorkspaceRecovery(hold.evidence) ?? {}), message: SUPERSEDED_REVIEW_SETTLED_TEXT, retryable: false } },
+    }).where(and(eq(issueRecoveryActions.companyId, input.companyId), eq(issueRecoveryActions.id, hold.id)));
+    // The abandoned source is never replayed or replaced automatically.
+    await tx.update(nativeRunFinalizations).set({ failureDetail: sql`coalesce(${nativeRunFinalizations.failureDetail}, '{}'::jsonb)
+      || ${JSON.stringify({ replacementDenied: SUPERSEDED_REVIEW_NOTHING_TO_RECOVER })}::jsonb` }).where(and(
+      eq(nativeRunFinalizations.companyId, input.companyId), eq(nativeRunFinalizations.runId, run.id)));
+    if (ownsBlock) {
+      await tx.update(issues).set({ status: "todo", unblockDescriptor: null, blockedTransitionAt: null, blockedOwnerNotifiedAt: null, updatedAt: now })
+        .where(eq(issues.id, issue.id));
+    }
+    // A waiting replacement review goes through, as after a released lock.
+    await promoteDeferredWorkIntents(tx, { companyId: input.companyId, trigger: "lock_released", issueId: issue.id });
+    await notifyDeliveryWork(tx, DELIVERY_QUEUES.issueMonitors);
+    await notifyStatusCardIssueChange(tx, input.companyId);
+    await notifyRoutineExecutionStatus(tx, issue.id, input.companyId);
+    return persistActivity(tx, { companyId: input.companyId, actorType: "system", actorId: "workspace-recovery",
+      action: "issue.workspace_recovery_not_needed", entityType: "issue", entityId: issue.id, runId: run.id,
+      details: { recoveryActionId: hold.id, reason: SUPERSEDED_REVIEW_NOTHING_TO_RECOVER } });
+  });
+  if (!settled) return false;
+  try { publishActivity(settled.publication); } catch { logger.warn({ runId: input.runId }, "Recovery activity delivery deferred"); }
+  logger.info({ runId: input.runId, recoveryActionId: input.actionId }, "Superseded review's workspace hold settled: nothing to recover");
+  return true;
 }
 
 /** Records why the fallback could not settle this generation yet. A transient
