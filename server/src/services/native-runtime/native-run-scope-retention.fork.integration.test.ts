@@ -77,17 +77,20 @@ describe("the database pool's sockets", () => {
     const database = await startEmbeddedPostgresTestDatabase("run-scope-pool-socket-");
     const db = createDb(database.connectionString);
     let held: WeakRef<object> | undefined;
+    let openedBy: number | undefined;
     try {
       await (async () => {
         const trace = createNativeRunTrace({ runId: "00000000-0000-4000-8000-0000000005a2" });
         held = new WeakRef(trace);
         // The first statement of the pool, issued inside the run's scope: its socket is created there.
-        await runAsCallingRun("00000000-0000-4000-8000-0000000005a2", trace, async () => { await db.$client`select 1`; });
+        await runAsCallingRun("00000000-0000-4000-8000-0000000005a2", trace, async () => { openedBy = (await db.$client`select pg_backend_pid() as pid`)[0]!.pid as number; });
         await trace.finish("ok");
       })();
       await collect();
       // The pool is still connected: the socket is alive, the run's trace must not be reachable through it.
-      expect(await db.$client`select 2 as two`).toHaveLength(1);
+      // Same connection: the backend that answers now is the one whose socket was opened in the run's scope.
+      expect(openedBy).toEqual(expect.any(Number));
+      expect((await db.$client`select pg_backend_pid() as pid`)[0]!.pid).toBe(openedBy);
       expect(held!.deref()).toBeUndefined();
     } finally {
       await db.$client.end({ timeout: 1 });
