@@ -32,6 +32,7 @@ import {
 } from "drizzle-orm";
 
 import type { Db } from "@paperclipai/db";
+import { maskInteractionDisplayText, maskOutboundDisplayText, outboundSecretValues } from "../../run-secret-redaction.js";
 
 import {
   chatActions,
@@ -1242,7 +1243,12 @@ export function createChatInteractionCallbacks(db: Db, options: InteractionCallb
     if (interaction.kind !== "ask_user_questions") return deny(safelyKnown);
     const isRichActionProvider = event.provider === "slack" || event.provider === "telegram";
     const multiple = isRichActionProvider && Array.isArray(tokenPayload.selectionOptions);
-    const question = multiple ? nativeChatMultiQuestion(interaction) : nativeChatQuestion(interaction, isRichActionProvider ? 100 : undefined) ?? (isRichActionProvider ? nativeChatCustomQuestion(interaction) : null);
+    // The question and its option labels are the agent's text: the answered card holds none of the values registered for
+    // its run or the task's runs. Masked before the labels are cut to their limit; the selected option ids are kept.
+    const answeredValues = await outboundSecretValues(db as unknown as Db, interaction.companyId,
+      { runId: interaction.sourceRunId ?? null, issueId: interaction.issueId });
+    const shown = maskInteractionDisplayText(interaction, answeredValues);
+    const question = multiple ? nativeChatMultiQuestion(shown) : nativeChatQuestion(shown, isRichActionProvider ? 100 : undefined) ?? (isRichActionProvider ? nativeChatCustomQuestion(shown) : null);
     if (!question || question.id !== tokenPayload.questionId) return deny(safelyKnown);
     const selected = multiple ? resolvedEvent.selectionValues : undefined;
     if (multiple && (!selected || new Set(selected).size !== selected.length)) return deny(safelyKnown);
@@ -1385,7 +1391,7 @@ export function createChatInteractionCallbacks(db: Db, options: InteractionCallb
                 conversationId: conversation.id,
                 issueId: issue.id,
                 idempotencyKey: `interaction-resolution:${resolved.id}:${record.endpoint.id}`,
-                payload: projectSafeChatPublication({
+                payload: maskOutboundDisplayText(projectSafeChatPublication({
                   classification: "external",
                   source: "issue_interaction",
                   text: `Answered: ${answerLabel}.`,
@@ -1398,7 +1404,7 @@ export function createChatInteractionCallbacks(db: Db, options: InteractionCallb
                       actions: [],
                     },
                   },
-                }),
+                }), answeredValues),
                 state: "pending",
               })
               .onConflictDoNothing();
