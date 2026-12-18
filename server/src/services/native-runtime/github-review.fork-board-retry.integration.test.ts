@@ -1,12 +1,16 @@
 import { randomUUID } from "node:crypto";
 import { mkdir } from "node:fs/promises";
+import { join } from "node:path";
+import { createLocalDiskStorageProvider } from "../../storage/local-disk-provider.js";
+import { createStorageService } from "../../storage/service.js";
+import { credentialFingerprint } from "../chat-channels/credential-fingerprint.js";
 import { resolvePaperclipInstanceRoot } from "../../home-paths.js";
 import express from "express";
 import request from "supertest";
 import { and, eq } from "drizzle-orm";
 import { beforeAll, describe, expect, it } from "vitest";
 import {
-  agents, chatActions, chatConversations, chatDeliveries, chatIdentityLinks,
+  agents, authUsers, chatActions, chatConversations, chatDeliveries, chatIdentityLinks, companyMemberships,
   chatMessageLinks, completionContracts, heartbeatRuns, issueComments, issues, nativeRunFinalizations, runIdentityContexts, statusDecisions,
 } from "@paperclipai/db";
 import { createChatChannelHarness } from "../../__tests__/chat-channels/harness.js";
@@ -28,13 +32,14 @@ import { CONTROL_PLANE_CONFORMANCE_OPEN, CONTROL_PLANE_CONFORMANCE_RESULT,
 
 describe("GitHub review provenance across a board Retry", () => {
   const h = createChatChannelHarness();
-  const { reviewBotFixture } = createGitHubReviewHarness(h, createGitHubHarness(h));
+  const gh = createGitHubHarness(h);
+  const { reviewBotFixture } = createGitHubReviewHarness(h, gh);
   let db: typeof h.db;
   beforeAll(() => { db = h.db; });
   const userId = "owner-user";
   const head = "b".repeat(40);
 
-  async function task(kind: "review" | "missing" | "plain" | "cancelled" | "other-user" | "changed-app") {
+  async function task(kind: "review" | "mention" | "missing" | "plain" | "cancelled" | "changed-app") {
     const bot = kind === "plain" ? null : await reviewBotFixture();
     const { companyId, assignedAgentId: agentId } = bot ?? await h.seedCompany();
     const issueId = randomUUID(), runId = randomUUID(), commentId = randomUUID();
@@ -53,12 +58,19 @@ describe("GitHub review provenance across a board Retry", () => {
         sender: { id: 42, login: "octocat" }, pull_request: { number: 5, title: "Review", body: "", draft: false,
           base: { sha: "a".repeat(40), ref: "main" }, head: { sha: head }, user: { id: 42, login: "octocat" }, labels: [] } }, deliveryId);
       await db.insert(issueComments).values({ id: commentId, companyId, issueId, authorUserId: userId, body: "Review this change" });
+      const [endpoint] = await h.readChatEndpointsById(endpointId);
+      const [connection] = await h.readToolConnectionsById(endpoint!.connectionId);
+      const runtimeContext = { generation: Number((endpoint!.setup as Record<string, unknown>).runtimeGeneration ?? 0),
+        credentialFingerprint: credentialFingerprint(connection!.credentialSecretRefs ?? []) };
       await db.insert(chatDeliveries).values({ id: deliveryId, companyId, endpointId, conversationId, principalId: bot.principal.id,
-        providerEventId: deliveryId, deduplicationKey: deliveryId, eventKind: "message", state: "processed", processedAt: new Date(),
-        normalizedEvent: { githubAutomatic: { context }, githubAuthority: { botExternalId: kind === "changed-app" ? "999999" : bot.endpoint.botExternalId },
+        providerEventId: "github:paperclipai/paperclip:5:99101", deduplicationKey: deliveryId,
+        eventKind: kind === "mention" ? "mention" : "message", state: "processed", processedAt: new Date(),
+        normalizedEvent: { runtimeContext, message: { providerMessageId: "99101" },
+          ...(kind === "mention" ? { githubManual: { event: "comment" } } : { githubAutomatic: { context } }),
+          githubAuthority: { botExternalId: kind === "changed-app" ? "999999" : bot.endpoint.botExternalId },
           conversation: { externalThreadId: "github:paperclipai/paperclip:5" }, resource: { providerResourceId: "paperclipai/paperclip" } } });
       if (kind !== "missing") await db.insert(chatMessageLinks).values({ companyId, endpointId, conversationId, commentId,
-        deliveryId, direction: "inbound", providerMessageId: deliveryId });
+        deliveryId, direction: "inbound", providerMessageId: "99101" });
       bot.setSupplementalProviderFetch(async input => String(input).endsWith("/repos/paperclipai/paperclip/pulls/5")
         ? Response.json({ number: 5, state: "open", head: { sha: head } }) : undefined);
     }
@@ -77,15 +89,17 @@ describe("GitHub review provenance across a board Retry", () => {
         contextSnapshot: { issueId, source: "issue.tree_resume" } });
       await initializeRunIdentity(db, { companyId, issueId, runId, responsibleUserId: userId, parentRunId: originalId, cause: "issue_tree_resumed" });
     }
-    if (kind === "review" || kind === "cancelled") await expect(read(runId)).resolves.toMatchObject({ pull: { number: 5, head: { sha: head } } });
-    await db.update(heartbeatRuns).set({ status: kind === "cancelled" ? "cancelled" : "failed", finishedAt: new Date(),
-      ...(kind === "other-user" && { responsibleUserId: "other-user" }) }).where(eq(heartbeatRuns.id, runId));
-    const app = express();
-    app.use(express.json());
-    app.use((req, _res, next) => { req.actor = boardActor(companyId); next(); });
-    app.use("/api", issueRoutes(db, h.createStorageService().storage, { chatRunRetries: bot?.service }));
-    app.use(errorHandler);
-    const retry = () => request(app).post(`/api/issues/${issueId}/retry`).send({ idempotencyKey: randomUUID(), observedRunId: runId });
+    if (kind === "review" || kind === "cancelled" || kind === "mention") await expect(read(runId)).resolves.toMatchObject({ pull: { number: 5, head: { sha: head } } });
+    await db.update(heartbeatRuns).set({ status: kind === "cancelled" ? "cancelled" : "failed", finishedAt: new Date() }).where(eq(heartbeatRuns.id, runId));
+    const storage = createStorageService(createLocalDiskStorageProvider(join(resolvePaperclipInstanceRoot(), "storage", companyId)));
+    const retry = (actorId = userId) => {
+      const app = express();
+      app.use(express.json());
+      app.use((req, _res, next) => { req.actor = boardActor(companyId, actorId); next(); });
+      app.use("/api", issueRoutes(db, storage, { chatRunRetries: bot?.service }));
+      app.use(errorHandler);
+      return request(app).post(`/api/issues/${issueId}/retry`).send({ idempotencyKey: randomUUID(), observedRunId: runId });
+    };
     return { ...binding, runId, commentId, read, retry, bot, capacityId: capacity!.id };
   }
 
@@ -141,12 +155,43 @@ describe("GitHub review provenance across a board Retry", () => {
     await expect(f.read(next!.id)).rejects.toMatchObject({ status: 403 });
   });
 
-  it.each(["missing", "other-user", "changed-app"] as const)("directs an unbound review back to GitHub: %s", async kind => {
+  it.each(["missing", "changed-app"] as const)("directs an unbound review back to GitHub: %s", async kind => {
     const f = await task(kind);
     const response = await f.retry().expect(200);
     const refusal = { reason: "github_review_source_unavailable", message: expect.stringContaining("GitHub") };
     expect(response.body).toMatchObject({ accepted: false, refused: refusal, presentation: { canRetry: false, retryWait: refusal } });
     expect(await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, f.companyId), eq(heartbeatRuns.status, "queued")))).toEqual([]);
+  });
+
+  it.each(["edited", "deleted"] as const)("refuses the original PR mention after it was %s on GitHub", async action => {
+    const f = await task("mention");
+    const { endpoint, service, webhookSecret } = f.bot!;
+    const [source] = await h.readChatDeliveriesByEndpointId(endpoint.id);
+    const webhook = gh.signedGitHubWebhookRequest({ event: "issue_comment", delivery: randomUUID(), webhookSecret,
+      url: `https://paperclip.example/api/chat-webhooks/${endpoint.publicId}/github`,
+      payload: { action, comment: { id: 99101, body: "Withdraw this request", updated_at: new Date().toISOString() },
+        issue: { number: 5, pull_request: {} }, sender: { id: 42, login: "octocat" },
+        repository: { id: 97531, name: "paperclip", full_name: "paperclipai/paperclip", owner: { id: 1357, login: "paperclipai" } } } });
+    expect((await service.handleWebhook(endpoint.publicId, "github", webhook)).ok).toBe(true);
+    await expect.poll(async () => (await h.readChatDeliveriesByEndpointId(endpoint.id)).find(row => row.id !== source!.id))
+      .toMatchObject({ state: "processed", eventKind: action === "edited" ? "message_updated" : "message_deleted",
+        normalizedEvent: { runtimeContext: source!.normalizedEvent.runtimeContext, message: { targetProviderEventId: source!.providerEventId } } });
+    const response = await f.retry().expect(200);
+    expect(response.body).toMatchObject({ accepted: false, refused: { reason: "github_review_source_unavailable" }, presentation: { canRetry: false } });
+    expect(await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, f.companyId), eq(heartbeatRuns.status, "queued")))).toEqual([]);
+  });
+
+  it("allows the responsible user's new click after another operator's Retry was declined", async () => {
+    const f = await task("mention");
+    const other = randomUUID(), now = new Date();
+    await db.insert(authUsers).values({ id: other, name: "Operator", email: `${other}@example.test`, createdAt: now, updatedAt: now });
+    await db.insert(companyMemberships).values({ companyId: f.companyId, principalType: "user", principalId: other, status: "active", membershipRole: "operator" });
+    const first = await f.retry(other);
+    expect.soft(first.body).toMatchObject({ accepted: false, refused: { reason: "github_review_requester_mismatch" }, presentation: { canRetry: true } });
+    expect(await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, f.companyId), eq(heartbeatRuns.status, "queued")))).toEqual([]);
+    const retry = await retryTask(f);
+    expect(await chatRunSourceMessageId(db, retry, { provider: "github" })).toBe(f.commentId);
+    expect(await h.readAgentWakeupRequestsById(first.body.requestId)).toMatchObject([{ status: "skipped", error: "task_retry_replaced" }]);
   });
 
   it("leaves non-channel board Retry independent of the previous run", async () => {
