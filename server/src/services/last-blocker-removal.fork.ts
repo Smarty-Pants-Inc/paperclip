@@ -1,5 +1,8 @@
+import { isDeepStrictEqual } from "node:util";
 import { and, desc, eq, inArray, sql } from "drizzle-orm";
-import { activityLog, agentWakeupRequests, issueRelations, issues, type Db } from "@paperclipai/db";
+import { activityLog, agentWakeupRequests, issueRelations, issues, statusDecisions, type Db } from "@paperclipai/db";
+import { redactNativeResultText } from "../redaction.js";
+import { hasPendingWakeInteraction } from "./recovery/service.js";
 import { blockedStatusDetailsSql } from "./interruption-block-release.js";
 import {
   buildIssueBlockersResolvedWakeStateKey,
@@ -11,29 +14,44 @@ import { NATIVE_STATUS_COMMITTER_ACTOR_ID } from "./issue-rewake-throttle.js";
 type BlockedTask = Pick<typeof issues.$inferSelect, "id" | "companyId" | "status" | "assigneeAgentId" |
   "conversationAgentId" | "blockedTransitionAt" | "lastStatusDecisionId" | "unblockDescriptor">;
 
-async function dependencyOwnsBlock(tx: Db, issue: BlockedTask) {
+async function dependencyBlockActivity(tx: Db, issue: BlockedTask) {
+  const [remaining] = await tx.select({ id: issueRelations.issueId }).from(issueRelations).where(and(
+    eq(issueRelations.companyId, issue.companyId), eq(issueRelations.relatedIssueId, issue.id), eq(issueRelations.type, "blocks"),
+  )).limit(1);
+  if (remaining || await hasPendingWakeInteraction(tx, issue.companyId, issue.id)) return null;
   // A bare re-block can supersede a native decision without clearing its ID.
   // Read the latest block, not the latest block that happens to name dependencies.
-  const [block] = await tx.select({ actorType: activityLog.actorType, actorId: activityLog.actorId,
+  const [block] = await tx.select({ id: activityLog.id, actorType: activityLog.actorType, actorId: activityLog.actorId,
     details: activityLog.details, createdAt: activityLog.createdAt }).from(activityLog).where(and(
     eq(activityLog.companyId, issue.companyId), eq(activityLog.entityType, "issue"), eq(activityLog.entityId, issue.id),
     inArray(activityLog.action, ["issue.created", "issue.updated"]), blockedStatusDetailsSql(activityLog.details),
   )).orderBy(desc(activityLog.createdAt), desc(activityLog.id)).limit(1);
   const decision = block?.details;
-  if (!decision) return false;
+  if (!decision) return null;
   if (block.actorType === "system") {
     const owner = issue.unblockDescriptor?.owner;
-    return block.actorId === NATIVE_STATUS_COMMITTER_ACTOR_ID && decision.source === "native_status_decision" &&
-      decision.reasonCode === "durable_dependency_blocker_bound" && issue.lastStatusDecisionId !== null &&
-      decision.decisionId === issue.lastStatusDecisionId && owner != null && owner !== "board" &&
-      "agentId" in owner && owner.agentId === issue.assigneeAgentId;
+    if (block.actorId !== NATIVE_STATUS_COMMITTER_ACTOR_ID || decision.source !== "native_status_decision" ||
+        decision.reasonCode !== "durable_dependency_blocker_bound" || !issue.lastStatusDecisionId ||
+        decision.decisionId !== issue.lastStatusDecisionId || !owner || owner === "board" ||
+        !("agentId" in owner) || owner.agentId !== issue.assigneeAgentId) return null;
+    // A descriptor-only edit need not change the decision ID or the owner.
+    // Compare the complete projection written by commitNativeStatusDecision.
+    const [record] = await tx.select({ json: statusDecisions.decisionJson }).from(statusDecisions).where(and(
+      eq(statusDecisions.companyId, issue.companyId), eq(statusDecisions.issueId, issue.id),
+      eq(statusDecisions.id, issue.lastStatusDecisionId), eq(statusDecisions.applicationState, "applied"),
+      eq(statusDecisions.reasonCode, decision.reasonCode), eq(statusDecisions.toStatus, "blocked"),
+    ));
+    const descriptor = record?.json.unblockDescriptor;
+    if (!descriptor || typeof descriptor !== "object" || !("action" in descriptor) || typeof descriptor.action !== "string") return null;
+    return isDeepStrictEqual(issue.unblockDescriptor, { ...descriptor, action: redactNativeResultText(descriptor.action) })
+      ? block.id : null;
   }
   // REST records the dependencies in the same activity as the transition.
   // A later relation edit alone does not turn a manual block into that decision.
   return (block.actorType === "user" || block.actorType === "agent") && decision.status === "blocked" &&
     (!issue.blockedTransitionAt || block.createdAt >= issue.blockedTransitionAt) &&
     !issue.unblockDescriptor && !decision.unblockDescriptor &&
-    Array.isArray(decision.blockedByIssueIds) && decision.blockedByIssueIds.length > 0;
+    Array.isArray(decision.blockedByIssueIds) && decision.blockedByIssueIds.length > 0 ? block.id : null;
 }
 
 /** The caller holds the dependent's row lock and has removed these edges.
@@ -45,10 +63,8 @@ export async function wakeAfterLastBlockerRemoval(
 ) {
   const { companyId, id: issueId, assigneeAgentId: agentId } = issue;
   if (!removedIds.length || issue.status !== "blocked" || !agentId || issue.conversationAgentId) return;
-  const [remaining] = await tx.select({ id: issueRelations.issueId }).from(issueRelations).where(and(
-    eq(issueRelations.companyId, companyId), eq(issueRelations.relatedIssueId, issueId), eq(issueRelations.type, "blocks"),
-  )).limit(1);
-  if (remaining || !await dependencyOwnsBlock(tx, issue)) return;
+  const blockActivityId = await dependencyBlockActivity(tx, issue);
+  if (!blockActivityId) return;
 
   // Check company scope without locking the child. Native completion and the
   // removal serialize on the deleted relation, after their respective task locks.
@@ -66,7 +82,7 @@ export async function wakeAfterLastBlockerRemoval(
   const { enqueueWake } = await import("./native-runtime/status-decision-committer.js");
   await enqueueWake({ tx, companyId, issueId, agentId, reason: ISSUE_BLOCKERS_RESOLVED_WAKE_REASON,
     idempotencyKey: buildIssueBlockersResolvedWakeStateKey(ready),
-    payload: { resolvedBlockerIssueId: removedIds[0], blockerIssueIds: removedIds, mutation: "blocker_removed" },
+    payload: { resolvedBlockerIssueId: removedIds[0], blockerIssueIds: removedIds, mutation: "blocker_removed", blockActivityId },
   });
 }
 
@@ -92,7 +108,9 @@ export async function removalStillCurrent(db: Db, intent: Intent, issueId: strin
   if (!task || task.status !== "blocked" || task.assigneeAgentId !== intent.agentId || task.conversationAgentId) return false;
   const key = buildIssueBlockersResolvedWakeStateKey({ dependentIssueId: issueId, blockerIssueIds,
     blockedTransitionAt: task.blockedTransitionAt });
-  return key === intent.idempotencyKey && dependencyOwnsBlock(db, task);
+  const blockActivityId = intent.payload?.blockActivityId;
+  return key === intent.idempotencyKey && typeof blockActivityId === "string" &&
+    blockActivityId === await dependencyBlockActivity(db, task);
 }
 
 /** A completion may have checked the ready set before this edit committed.
