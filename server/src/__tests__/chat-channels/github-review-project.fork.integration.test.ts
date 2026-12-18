@@ -2,6 +2,7 @@ import { and, eq } from "drizzle-orm";
 import { expect, it, onTestFinished, vi } from "vitest";
 import { chatActions, heartbeatRuns, issues, projects, toolPolicies, toolRateLimitCounters } from "@paperclipai/db";
 import { createToolGatewayService } from "../../services/tool-gateway.js";
+import { buildPaperclipRuntimeMcpServers } from "../../services/heartbeat/run-preparation.js";
 import { githubBotToolsForSession } from "../../services/chat-github-tools.js";
 import { githubChatReviewService } from "../../services/chat-github-reviews.js";
 import { describeEmbeddedPostgres } from "./providers.js";
@@ -13,34 +14,49 @@ describeEmbeddedPostgres("staged bot replies after a project move", () => {
   const h = createChatChannelHarness();
   const reviews = createGitHubReviewHarness(h, createGitHubHarness(h));
 
-  it("charges a moved publication once and rechecks its bound receipt, not a fresh slot", async () => {
+  it.each(["direct", "assigned", "move after write"])("rechecks the publication receipt without spending a new slot: %s", async mode => {
     const f = await reviews.toolReplyFixture();
     const db = h.db, companyId = f.companyId, connectionId = f.endpoint.connectionId!;
     const [b] = await db.insert(projects).values({ companyId, name: "Destination" }).returning();
     await db.update(heartbeatRuns).set({ contextSnapshot: { ...f.run.contextSnapshot, admittedProjectId: null } })
       .where(eq(heartbeatRuns.id, f.run.id));
     const gateway = createToolGatewayService(db);
-    const session = await gateway.createSession(f.session);
+    vi.stubEnv("PAPERCLIP_API_URL", "https://paperclip.example.test");
+    onTestFinished(() => { vi.unstubAllEnvs(); });
+    const [assigned] = mode === "assigned" ? await buildPaperclipRuntimeMcpServers({ db, runId: f.run.id,
+      agent: { companyId, id: f.session.agentId, name: "Reviewer" } }) : [];
+    if (mode === "assigned") expect(Boolean(assigned?.token)).toBe(true);
+    const auth = assigned ? { sessionToken: assigned.token, gatewayPublicId: assigned.url.split("/").at(-1)! }
+      : { sessionToken: (await gateway.createSession(f.session)).token };
     const tool = (await githubBotToolsForSession(db, f.session)).find(t => t.upstreamToolName === "comment")!;
     const selectors = { connectionId, toolName: tool.name };
     await db.insert(toolPolicies).values({ companyId, name: "Allow comments", policyType: "allow", selectors });
-    await db.update(issues).set({ projectId: b!.id }).where(eq(issues.id, f.session.issueId));
+    const move = () => db.update(issues).set({ projectId: b!.id }).where(eq(issues.id, f.session.issueId));
+    if (mode !== "move after write") await move();
     const [limit] = await db.insert(toolPolicies).values({ companyId, name: "One comment", policyType: "rate_limit",
       selectors: { ...selectors, projectId: b!.id }, config: { limit: 1, windowSeconds: 3600 } }).returning();
     // The gateway dispatches through the same local GitHub transport as the outbox.
     vi.stubGlobal("fetch", f.providerFetch);
     onTestFinished(() => { vi.unstubAllGlobals(); });
     const parameters = { body: "First comment", idempotencyKey: "first" };
-    const post = (args: typeof parameters) => gateway.executeTool({ sessionToken: session.token, tool: tool.name,
+    const post = (args: typeof parameters) => gateway.executeTool({ ...auth, tool: tool.name,
       parameters: args, idempotencyKey: args.idempotencyKey });
     await post(parameters);
     const [action] = await db.select().from(chatActions).where(and(eq(chatActions.endpointId, f.endpoint.id),
       eq(chatActions.kind, "github_review_publication")));
     expect(action?.status).toBe("processed");
+    if (mode === "move after write") await move();
     const read = () => githubChatReviewService(db, f.providerFetch).readPublicationReceipt(f.session, "comment", parameters,
       String(action!.payload.invocationId));
     await expect(read()).resolves.toMatchObject({ status: "processed" });
     await expect(post(parameters)).resolves.toMatchObject({ status: "completed" });
+    if (mode === "move after write") {
+      expect(await db.select().from(toolRateLimitCounters).where(eq(toolRateLimitCounters.policyId, limit!.id))).toHaveLength(0);
+      expect(f.responseWrites).toHaveLength(1);
+      await expect(post({ body: "New request", idempotencyKey: "new" })).resolves.toMatchObject({ status: "completed" });
+      expect((await db.select().from(toolRateLimitCounters).where(eq(toolRateLimitCounters.policyId, limit!.id))).map(row => row.remaining)).toEqual([0]);
+      return;
+    }
     await expect(post({ ...parameters, body: "Not the same request" })).rejects.toMatchObject({ reasonCode: "rate_limited" });
     await expect(post({ body: "Second comment", idempotencyKey: "second" })).rejects.toMatchObject({ reasonCode: "rate_limited" });
     expect(f.responseWrites).toHaveLength(1);
