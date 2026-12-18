@@ -205,7 +205,8 @@ priority_rules:
     allow_checks_interruption: false
 merge_protections_settings:
   auto_merge_conditions: true
-# Our write Apps queue and dequeue by command; their bots have no collaborator permission.
+# Our write Apps queue, dequeue and refresh by command; their bots have no collaborator permission. Without a refresh
+# entry, Mergify's default (sender-permission >= write) refuses their refresh as "Command disallowed".
 commands_restrictions:
   queue:
     conditions:
@@ -213,6 +214,11 @@ commands_restrictions:
           - sender-permission >= write
           - sender ~= ^[a-z]+-fleet-write(-leads|-lanes|-leads-2)?\[bot\]$
   dequeue:
+    conditions:
+      - or:
+          - sender-permission >= write
+          - sender ~= ^[a-z]+-fleet-write(-leads|-lanes|-leads-2)?\[bot\]$
+  refresh:
     conditions:
       - or:
           - sender-permission >= write
