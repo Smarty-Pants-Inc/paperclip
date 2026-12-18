@@ -24587,7 +24587,7 @@ async function createRunnerdBackendWithinSessionClaim(
                   if (handover?.staging && handover.ownerToken === owner?.ownerToken && handover.epoch === currentAuthority) {
                     if (settlement === "settled" && currentHandoverCapture(sessionScopeId) === handover
                       && verified.runnerState.runId === handover.runId && verified.runnerBytes && await tryWarmHandoverCapture({
-                        runner: remoteCommandRunner, remote: sourcePath, excludeArgs: archiveExcludeArgs(directory.excludeEntries),
+                        runner: activeRemoteRunner, remote: sourcePath, excludeArgs: archiveExcludeArgs(directory.excludeEntries),
                         staging: handover.staging.root, publishMode: handover.staging.publishMode,
                         target: targetPath, suspendedJournal: verified.runnerBytes,
                         current: () => currentHandoverCapture(sessionScopeId) === handover,
