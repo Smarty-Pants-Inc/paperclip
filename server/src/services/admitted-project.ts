@@ -1,5 +1,5 @@
-import { and, eq } from "drizzle-orm";
-import { issues, type Db } from "@paperclipai/db";
+import { and, eq, sql } from "drizzle-orm";
+import { heartbeatRuns, issues, type Db } from "@paperclipai/db";
 
 export const ADMITTED_PROJECT_ID_KEY = "admittedProjectId";
 
@@ -10,6 +10,17 @@ export function admittedProjectOf(context: Record<string, unknown>): string | nu
   if (!Object.hasOwn(context, ADMITTED_PROJECT_ID_KEY)) return undefined;
   const value = context[ADMITTED_PROJECT_ID_KEY];
   return typeof value === "string" && value.trim() ? value : null;
+}
+
+// Keep the JSON null until after coalesce: only an absent key uses the legacy project.
+const admittedProjectSql = () => sql`${heartbeatRuns.contextSnapshot} -> ${sql.raw(`'${ADMITTED_PROJECT_ID_KEY}'`)}`;
+export function runAdmittedProjectIdSql() {
+  const project = sql`coalesce(${admittedProjectSql()}, ${heartbeatRuns.contextSnapshot} -> 'projectId')`;
+  return sql<string | null>`case when jsonb_typeof(${project}) = 'string' then ${project} #>> '{}' end`;
+}
+
+export function runAdmittedNoProjectSql() {
+  return sql<boolean>`coalesce((${admittedProjectSql()}) = 'null'::jsonb, false)`;
 }
 
 /** Mint a new run's binding from the locked task, never the caller or a previous wake. */

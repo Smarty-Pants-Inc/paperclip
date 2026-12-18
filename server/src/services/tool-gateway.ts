@@ -281,10 +281,9 @@ import {
   REMOTE_URL_SECRET_CONFIG_PATH,
   remoteUrlCredentialMatchesPublicUrl,
 } from "./remote-url-credentials.js";
+import { runAdmittedProjectIdSql, runAdmittedNoProjectSql } from "./admitted-project.js";
 import {
   createToolAccessDecisionCache,
-  runAdmittedProjectIdSql,
-  runAdmittedNoProjectSql,
   toolAccessPolicyService,
   type ToolAccessDecisionCache,
 } from "./tool-access-policy.js";

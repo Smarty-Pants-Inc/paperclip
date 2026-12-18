@@ -55,7 +55,7 @@ import {
 } from "./tool-profile-binding-precedence.js";
 import { recordToolRuntimeAuditWriteFailure } from "./tool-runtime-metrics.js";
 import { createRunSecretRedactionRegistry } from "./run-secret-redaction.js";
-import { ADMITTED_PROJECT_ID_KEY } from "./admitted-project.js";
+import { runAdmittedProjectIdSql, runAdmittedNoProjectSql } from "./admitted-project.js";
 import { canonicalToolArguments, maskProviderSecrets, priorToolRequestIdentityHash, readSignedToolArgumentsPayload, toolRequestIdentityHash,
   WITHHELD_SHAPE_DIGEST, withheldProviderShapeDigest } from "./tool-content-guards.js";
 import {
@@ -170,18 +170,6 @@ export function runContextSnapshotString(key: "issueId" | "projectId" | "routine
   const field = sql.raw(`'${key}'`);
   return sql<string | null>`case when jsonb_typeof(${heartbeatRuns.contextSnapshot} -> ${field}) = 'string'
     then ${heartbeatRuns.contextSnapshot} ->> ${field} end`;
-}
-
-// A stored JSON null is an admission without a project. Only a missing key
-// falls back to the saved project of a run from an earlier release.
-const admittedProject = sql`${heartbeatRuns.contextSnapshot} -> ${sql.raw(`'${ADMITTED_PROJECT_ID_KEY}'`)}`;
-export function runAdmittedProjectIdSql() {
-  return sql<string | null>`case when (${admittedProject}) is null then ${runContextSnapshotString("projectId")}
-    when jsonb_typeof(${admittedProject}) = 'string' then ${admittedProject} #>> '{}' end`;
-}
-
-export function runAdmittedNoProjectSql() {
-  return sql<boolean>`coalesce((${admittedProject}) = 'null'::jsonb, false)`;
 }
 
 /**
