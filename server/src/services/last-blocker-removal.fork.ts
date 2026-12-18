@@ -1,8 +1,9 @@
 import { isDeepStrictEqual } from "node:util";
-import { and, desc, eq, inArray, isNull } from "drizzle-orm";
+import { and, desc, eq, inArray, isNull, sql } from "drizzle-orm";
 import { activityLog, agentWakeupRequests, issueRelations, issues, statusDecisions, type Db } from "@paperclipai/db";
 import { redactNativeResultText } from "../redaction.js";
 import { hasPendingWakeInteraction } from "./recovery/service.js";
+import { hasUnstartedChildReport } from "./native-runtime/native-child-completion-delivery.js";
 import { blockedStatusDetailsSql } from "./interruption-block-release.js";
 import {
   buildIssueBlockersResolvedWakeStateKey,
@@ -107,5 +108,21 @@ export async function removalStillCurrent(db: Db, intent: Intent, issueId: strin
     eq(issues.companyId, intent.companyId), eq(issues.id, issueId), eq(issues.status, "todo"),
     eq(issues.assigneeAgentId, intent.agentId), isNull(issues.conversationAgentId),
   ));
-  return Boolean(task) && (await latestBlock(db, intent.companyId, issueId))?.id === blockActivityId;
+  // The scheduler dispatches one request ID at a time. Leave a pending
+  // child report its own turn with its authorized summary, not a bare wake.
+  return Boolean(task) && (await latestBlock(db, intent.companyId, issueId))?.id === blockActivityId &&
+    !await hasPendingWakeInteraction(db, intent.companyId, issueId) &&
+    !await hasUnstartedChildReport(db, { companyId: intent.companyId, issueId, agentId: intent.agentId });
+}
+
+/** A backstop can have read the ready set before removal took the task lock.
+ * Yield only when the exact ready key already belongs to a removal. */
+export async function removalOwnsDependencyWake(tx: Pick<Db, "select">, companyId: string, key: string) {
+  const [intent] = await tx.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
+    eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.idempotencyKey, key),
+    eq(agentWakeupRequests.requestedByActorId, NATIVE_STATUS_COMMITTER_ACTOR_ID),
+    sql`${agentWakeupRequests.payload}->>'mutation' = 'blocker_removed'`,
+    inArray(agentWakeupRequests.status, ["queued", "claimed", "coalesced", "completed"]),
+  )).limit(1);
+  return Boolean(intent);
 }
