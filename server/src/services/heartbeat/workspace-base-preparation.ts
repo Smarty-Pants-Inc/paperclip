@@ -107,3 +107,13 @@ export async function saveWorkspaceBasePreparation(db: Db, input: {
   }
   return { workspaceId: workspace.id, snapshotId: saved.snapshotId, unchanged: true };
 }
+
+/**
+ * The run records no Stop: no startup or execution cancellation request, cancellation or stopping actor. A Stop writes one
+ * of these on the run, under its lock, before it cancels; a base preparation's success is written only while none is there.
+ */
+export function noRecordedStopSql() {
+  return sql`(${heartbeatRuns.resultJson} is null or (${heartbeatRuns.resultJson}->'startupCancellation' is null
+    and ${heartbeatRuns.resultJson}->'executionCancellation' is null and ${heartbeatRuns.resultJson}->'cancellation' is null
+    and ${heartbeatRuns.resultJson}->'personStop' is null and ${heartbeatRuns.resultJson}->'cancelledByActorType' is null))`;
+}
