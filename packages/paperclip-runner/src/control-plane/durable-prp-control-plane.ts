@@ -825,10 +825,21 @@ class CheckpointRecordCache {
     return created;
   }
 
-  /** Records a command whose fields are a smaller view of the record `whole` that is to be persisted. */
+  /**
+   * Records a command whose fields are a smaller view of the record `whole` that is to be persisted. The version of the record it
+   * replaces (the command as it was queued, holding the whole answer) is never written again and is not kept alive by the
+   * checkpoint's version patches: it is given the view too.
+   */
   seedWhole(prefix: "command:" | "event:", sequence: number, value: object, whole: string): void {
     const fields: unknown[] = [];
     for (const key in value) fields.push(key, (value as Record<string, unknown>)[key]);
+    const superseded = this.#entries.get(value);
+    if (superseded !== undefined) {
+      superseded.json = undefined;
+      for (let index = 0; index < superseded.fields.length; index += 2) {
+        if (superseded.fields[index] === "payload") (superseded.fields as unknown[])[index + 1] = (value as Record<string, unknown>).payload;
+      }
+    }
     this.#entries.set(value, { key: `${prefix}${sequence}`, json: undefined, fields, whole });
   }
 
@@ -951,7 +962,7 @@ function wireDigest(value: unknown): string {
 
 /** Whether a command queued again carries the payload an existing command was queued with, compacted or not. */
 function sameQueuedPayload(existing: Record<string, unknown>, next: Record<string, unknown>): boolean {
-  if (typeof existing.payloadDigest === "string") {
+  if (typeof existing.payloadDigest === "string" && (existing.result as { compacted?: unknown } | undefined)?.compacted === true) {
     try { return wireDigest(next) === existing.payloadDigest; } catch { return false; }
   }
   return controllerJson(existing) === controllerJson(next);
