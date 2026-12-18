@@ -237,38 +237,60 @@ ${options.brokerFile ? String.raw`
         }
         if (urlRepository) return urlRepository;
         const contextRepository = () => env.GH_REPO ? normalizeRepo(env.GH_REPO) || refuseTarget() : remoteRepository();
-        const ownerName = value => /^[a-z0-9][a-z0-9-]*$/i.test(value) ? value.toLowerCase() : refuseTarget();
+        // An owner the server can take as the hint; any other value chooses no account.
+        const ownerName = value => /^[a-z0-9][a-z0-9-]*$/i.test(value) ? value.toLowerCase() : undefined;
         // gh search filters by owner (--owner, or org:, user: and repo: in the query), not by
         // repository. Each owner can be served by a different GitHub account, so the owner it
         // names is the target, before GH_REPO or the checkout. One search cannot use two accounts.
         if (args[0] === 'search') {
-          const owners = new Set(), repositories = new Set();
+          // Every gh search flag takes a value except these switches, so a flag's value
+          // (--label org:x is a label) is never read as the query.
+          const switches = ['--archived', '--draft', '--include-prs', '--locked', '--merge', '--merged', '--no-assignee', '--no-label',
+            '--no-milestone', '--no-project', '-w', '--web', '-h', '--help'];
+          const owners = new Set(), repositories = new Set(), keywords = [];
           let ownerNamed = false;
-          for (let index = 2; index < args.length; index++) {
+          for (let index = 2, positional = false; index < args.length; index++) {
             const arg = args[index];
+            if (positional || !arg.startsWith('-') || arg === '-') { keywords.push(arg); continue; }
+            if (arg === '--') { positional = true; continue; }
             if (arg === '--owner' || arg.startsWith('--owner=')) {
               const value = arg === '--owner' ? args[++index] || '' : arg.slice(8);
-              for (const owner of value.split(',').map(owner => owner.trim()).filter(Boolean)) { owners.add(ownerName(owner)); ownerNamed = true; }
+              for (const owner of value.split(',').map(owner => ownerName(owner.trim())).filter(Boolean)) { owners.add(owner); ownerNamed = true; }
               continue;
             }
-            if (arg.startsWith('-')) continue;
-            for (const term of arg.split(/\s+/)) {
-              const qualifier = /^(org|user|repo):"?([^"\s]+?)"?$/i.exec(term);
-              if (!qualifier) continue;
-              if (qualifier[1].toLowerCase() !== 'repo') { owners.add(ownerName(qualifier[2])); ownerNamed = true; continue; }
-              const repository = normalizeRepo(qualifier[2]) || refuseTarget();
-              repositories.add(repository);
-              owners.add(repository.split('/')[0]);
-            }
+            if (!arg.includes('=') && !switches.includes(arg) && (arg.startsWith('--') || arg.length === 2)) index++;
           }
+          // Read the query as gh builds it (after a keyword's first colon, text with a space or a quote
+          // is quoted) and as GitHub reads it: a qualifier counts outside quotes, and not when negated.
+          const quote = text => /[\s"]/.test(text) ? JSON.stringify(text) : text;
+          const query = keywords.map(keyword => {
+            const colon = keyword.indexOf(':');
+            return colon < 0 ? quote(keyword) : keyword.slice(0, colon) + ':' + quote(keyword.slice(colon + 1));
+          }).join(' ');
+          const terms = [...query.matchAll(/(?:"(?:\\.|[^"\\])*"?|[^\s"])+/g)].map(match => match[0]);
+          terms.forEach((term, position) => {
+            const qualifier = /^(org|user|repo):(.+)$/i.exec(term);
+            if (!qualifier || terms[position - 1] === 'NOT') return;
+            let value = qualifier[2];
+            if (value.startsWith('"')) try { value = JSON.parse(value); } catch { return; }
+            if (qualifier[1].toLowerCase() !== 'repo') {
+              const owner = ownerName(value);
+              if (owner) { owners.add(owner); ownerNamed = true; }
+              return;
+            }
+            const repository = normalizeRepo(value);
+            if (!repository) return;
+            repositories.add(repository);
+            owners.add(repository.split('/')[0]);
+          });
           if (owners.size > 1) {
-            process.stderr.write('Paperclip: GitHub owner_target_ambiguous; this gh search names more than one owner (' + [...owners].join(', ') +
+            process.stderr.write('Paperclip: GitHub owner_target_ambiguous; this gh search names more than one owner (' + [...owners].sort().join(', ') +
               '), and each owner can need a different GitHub account. Run one search per owner.\n');
             process.exit(1);
           }
           if (owners.size === 1) return repositories.size === 1 && !ownerNamed ? [...repositories][0] : [...owners][0];
           const context = contextRepository();
-          if (!context && !args.includes('--help') && !args.includes('-h')) process.stderr.write("Paperclip: this gh search names no owner or repository, so it runs on the default GitHub account and can miss another owner's private results. Name --owner, --repo or GH_REPO to choose.\n");
+          if (!context && !args.includes('--help') && !args.includes('-h')) process.stderr.write("Paperclip: this gh search names no owner or repository that can choose a GitHub account, so it runs on the default GitHub account and can miss another owner's private results. Name --owner, --repo or GH_REPO to choose.\n");
           return context;
         }
         // gh repo list <owner> lists that owner's repositories.
@@ -277,7 +299,8 @@ ${options.brokerFile ? String.raw`
             const arg = args[index];
             if (['-L', '--limit', '-l', '--language', '--topic', '--visibility', '--json', '-q', '--jq', '-t', '--template'].includes(arg)) { index++; continue; }
             if (arg.startsWith('-')) continue;
-            return ownerName(arg);
+            if (ownerName(arg)) return ownerName(arg);
+            break;
           }
         }
         if (args[0] === 'api') {
