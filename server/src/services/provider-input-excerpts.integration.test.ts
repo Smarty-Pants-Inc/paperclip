@@ -28,6 +28,23 @@ describeEmbeddedPostgres("provider input excerpts", () => {
     return { ...scope, scope, agent: agent!, userId, register };
   }
 
+  it("refuses a registered field-shaped data key in stored wake metadata without blocking fixed fields", async () => {
+    const f = await task();
+    const value = `Field${randomUUID().replaceAll("-", "")}`;
+    await f.register(value);
+    await f.register("metadata");
+    const read = async (key: string) => {
+      const [comment] = await ctx.db.insert(issueComments).values({ companyId: f.companyId, issueId: f.issueId,
+        authorUserId: f.userId, body: "Plain message", metadata: { version: 1, [key]: "plain" } }).returning();
+      return buildPaperclipWakePayload({ db: ctx.db, companyId: f.companyId, runId: f.runId,
+        contextSnapshot: { issueId: f.issueId, wakeCommentIds: [comment!.id] } })
+        .then(wake => JSON.stringify(wake).includes(value) ? "exposed" : wake?.comments[0]?.body,
+          (error: Error) => error.message);
+    };
+    expect(await read("ordinaryField")).toBe("Plain message");
+    expect(await read(value)).toBe("provider_input_id_holds_registered_value");
+  });
+
   it("masks both edges of history before inserting the omission marker", async () => {
     const f = await task();
     const value = `Z${randomUUID()}Q`;
