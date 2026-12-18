@@ -20,7 +20,7 @@ import { createSystemRecovery } from "../system-recovery-state.js";
 // Pi process is a protocol fixture. Record what it actually opened, not the queue's sessionIdBefore.
 describeEmbeddedPostgres("Pi provider crash at run.attach", () => {
   const fixture = nativeRestartFixture();
-  async function task(firstFault: "exit" | "timeout" = "exit") {
+  async function task(firstFault: "exit" | "timeout" = "exit", duringCrash?: "workspace" | "message") {
     const { companyId, runtimeRoot, temporary } = fixture.current;
     const db = createDb(temporary.connectionString);
     const agentId = randomUUID(), issueId = randomUUID(), owner = randomUUID();
@@ -42,6 +42,10 @@ createInterface({input:process.stdin}).on('line', line => {
       const fault = readFileSync(${JSON.stringify(mode)}, 'utf8');
       if (fault === 'timeout') return;
       if (fault === 'exit') { child.stdin.end(); process.exit(1); }
+      if (fault === 'refuse') {
+        process.stdout.write(JSON.stringify({ id: JSON.parse(line).id, error: { code: -32603, message: 'Cannot reopen the saved conversation' } })+'\\n');
+        return;
+      }
     }
   }
   child.stdin.write(line+'\\n');
@@ -85,6 +89,20 @@ child.on('exit', code => process.exit(code ?? 0));
       return { descriptor: async () => (await backend).descriptor(), openSession: async input => (await backend).openSession(input),
         recoverSession: async (session, options) => {
           const result = await (await backend).recoverSession!(session, options);
+          if (result.failureClass === "provider_process_crashed" && duringCrash === "workspace") {
+            const runId = execution.binding.runId;
+            await db.insert(issueRecoveryActions).values({ companyId, sourceIssueId: issueId, kind: "active_run_watchdog",
+              cause: "native_continuation_requires_reconciliation", fingerprint: `workspace:${runId}`, status: "resolved", outcome: "blocked",
+              ownerType: "system", returnOwnerAgentId: agentId, nextAction: "Saving files.", evidence: { runId,
+                automaticRecovery: { policy: "preserve_without_replay_v1", runId, replay: "blocked" } } });
+          }
+          if (result.failureClass === "provider_process_crashed" && duringCrash === "message") {
+            const [comment] = await db.insert(issueComments).values({ companyId, issueId, authorType: "user", authorUserId: owner,
+              body: "Check April too." }).returning();
+            await heartbeat.wakeup(agentId, { source: "automation", triggerDetail: "system", reason: "issue_commented",
+              requestedByActorType: "user", requestedByActorId: owner, payload: { issueId, commentId: comment!.id, mutation: "comment" },
+              contextSnapshot: { issueId, taskId: issueId, wakeCommentId: comment!.id, source: "issue.comment", wakeReason: "issue_commented" } });
+          }
           process.stdout.write(`PI_RESUME ${JSON.stringify({ runId: execution.binding.runId, policy: session.providerRecoveryPolicy,
             recovered: result.recovered, reason: result.reason, calls: await readFile(calls, "utf8") })}\n`);
           return result;
@@ -213,6 +231,32 @@ child.on('exit', code => process.exit(code ?? 0));
     expect(await t.opens()).toEqual(["thread/start:-", t.resume]);
     expect(runs[2]).toMatchObject({ status: "failed", errorCode: "native_checkpoint_resume_refused" });
     expect((await t.holds()).filter(h => h.status === "active")).toMatchObject([{ ownerType: "board" }]);
+  }, 120_000);
+
+  realProcessIt("release finds the exact crash watchdog even with a resolved sibling already present", async () => {
+    const t = await task("exit", "workspace");
+    expect(await t.holds()).toHaveLength(2);
+    expect(await t.status()).toBe("in_progress");
+    expect((await t.holds()).filter(h => h.status === "active")).toMatchObject([{ ownerType: "system", evidence: { runId: t.crashed.id } }]);
+    const runs = await t.recover("ok");
+    expect(runs[2]).toMatchObject({ status: "succeeded", nativeSessionId: t.first.nativeSessionId });
+    expect(await t.opens()).toEqual(["thread/start:-", t.resume, t.resume]);
+  }, 120_000);
+
+  realProcessIt("a person's saved input waiting at the crash is for the board, not a fresh conversation", async () => {
+    const t = await task("exit", "message");
+    expect(await t.recover("ok")).toHaveLength(2);
+    expect(await t.holds()).toMatchObject([{ ownerType: "board", status: "active" }]);
+    expect(await t.opens()).toEqual(["thread/start:-", t.resume]);
+  }, 120_000);
+
+  realProcessIt("a provider that refuses the kept resume cannot create a fresh successor", async () => {
+    const t = await task();
+    const runs = await t.recover("refuse");
+    expect(await t.opens()).toEqual(["thread/start:-", t.resume, t.resume]);
+    expect(runs[2]).toMatchObject({ status: "failed", nativeSessionId: t.first.nativeSessionId, errorCode: "native_checkpoint_resume_refused" });
+    expect((await t.holds()).filter(h => h.status === "active")).toMatchObject([{ ownerType: "board" }]);
+    expect(await t.recover("ok")).toHaveLength(3);
   }, 120_000);
 
   realProcessIt("a resolved workspace sibling cannot continue a crash the board holds", async () => {
