@@ -18,8 +18,9 @@ import { canonicalNativeRuntimeContextDigest, defaultCapabilityRunnerdBinary, Du
 import { buildNativeCompletionContract } from "./completion-contracts.js";
 import { buildNativeExecutionInput } from "./native-execution-input.js";
 import { loadNativeRunnerCheckpoint, restoreNativeRunnerCheckpoint } from "./native-runner-checkpoint.js";
-import { closeWarmNativeSessionsForEnvironment, executePaperclipNativeSession, handOverIdleWarmNativeSessions,
-  idleWarmNativeSessionOwners, readNativeSessionIdleWork, scopedRunnerdStateRoot, verifyNativeHarnessBackupStreamed } from "./native-session-executor.js";
+import { buildNativeHarnessBackupManifestStreamed, closeWarmNativeSessionsForEnvironment, executePaperclipNativeSession,
+  handOverIdleWarmNativeSessions, idleWarmNativeSessionOwners, readNativeSessionIdleWork, resolveNativeHarnessPersistenceProfile,
+  scopedRunnerdStateRoot, syncRemoteRunnerDirectoryOut, verifyNativeHarnessBackupStreamed } from "./native-session-executor.js";
 import { verifyNativeHarnessBackupStampAsync } from "./native-harness-backup-stamp.js";
 import { nativeToolContractFingerprintForTarget } from "./native-session-resume.js";
 import { sha256DirectoryTreeStreamed, sha256FileStreamed } from "./off-loop-file-work.js";
@@ -31,7 +32,7 @@ import { nativeRuntimeContextFixture } from "./runtime-context.test-fixture.js";
 const hash = (value: string) => createHash("sha256").update(value).digest("hex");
 
 // The Runner speaks the app-server protocol to the Pi facade. Only that external process is a fixture.
-async function installProvider(pack: string, workspace: string, history: string) {
+async function installProvider(pack: string, workspace: string, history: string, mapped: boolean) {
   const nodePath = "node_modules/node/bin/node", lock = "pnpm-lock.yaml";
   await mkdir(join(pack, "dist/cli"), { recursive: true });
   await mkdir(dirname(join(pack, nodePath)), { recursive: true });
@@ -39,7 +40,8 @@ async function installProvider(pack: string, workspace: string, history: string)
   await writeFile(join(pack, lock), "test\n");
   await writeFile(join(pack, "dist/cli/pi-rpc-command.sh"),
     `#!/bin/sh\nset -eu\nmkdir -p '${dirname(history)}'\nprintf '%s\\n' '{"turn":1}' > '${history}'\n` +
-    `cd '${dirname(history)}'\nmkdir -p empty\nln -sf session.jsonl latest\ncd - >/dev/null\n` +
+    `cd '${dirname(history)}'\nmkdir -p empty\nchmod 600 session.jsonl\nln -sf session.jsonl latest\ncd - >/dev/null\n` +
+    (mapped ? `chmod 755 '${dirname(history)}/empty'\nprintf 'fixture' > '${dirname(history)}/notes'\nchmod 644 '${dirname(history)}/notes'\n` : "") +
     `exec '${fakeCodexAppServer}' --state-file '${workspace}/provider.json' --terminal-result-file '${workspace}/result.json' --durable-turn-ids\n`, { mode: 0o755 });
   const artifact = async (path: string) => ({ path, sha256: await sha256FileStreamed(join(pack, path)) });
   const distDigest = await sha256DirectoryTreeStreamed(join(pack, "dist"), path => new Error(path));
@@ -133,7 +135,7 @@ describeEmbeddedPostgres("warm Pi capture during hand-over", () => {
     const remoteState = join(runtime, "sessions", hash(native.normalizedSessionId), "runner");
     const environmentId = randomUUID(), leaseId = randomUUID(), providerLeaseId = randomUUID();
     const history = join("pi-sessions", hash(native.normalizedSessionId), "session.jsonl");
-    await installProvider(pack, workspace, join(remoteState, history));
+    await installProvider(pack, workspace, join(remoteState, history), mapped);
     const [issue] = await db.select().from(issues).where(eq(issues.id, issueId));
     const [contract] = await db.select().from(completionContracts).where(eq(completionContracts.issueId, issueId));
     const runtimeContext = nativeRuntimeContextFixture();
@@ -190,6 +192,11 @@ describeEmbeddedPostgres("warm Pi capture during hand-over", () => {
       const before = await loadNativeRunnerCheckpoint(db, binding);
       expect(before?.records.size).toBeGreaterThan(0);
       await waitForCondition("idle capture", () => staged !== undefined);
+      if (mapped) {
+        expect((await stat(dirname(staged!))).mode & 0o777).toBe(0o700);
+        expect((await stat(staged!)).mode & 0o777).toBe(0o700);
+        expect((await stat(join(staged!, history))).mode & 0o777).toBe(0o600);
+      }
       let closingRun = runId;
       if (scenario === "new owner") {
         // A local continuation can take the owner token before the timer fires. The old
@@ -278,6 +285,20 @@ describeEmbeddedPostgres("warm Pi capture during hand-over", () => {
       expect(await readlink(join(saved, dirname(history), "latest"))).toBe(await readlink(join(remoteState, dirname(history), "latest")));
       expect((await readdir(saved, { recursive: true })).sort()).toEqual((await readdir(remoteState, { recursive: true })).sort());
       expect(captures).toEqual(scenario === "overlap" ? ["warm"] : ["warm", "suspended"]);
+      if (mapped && scenario === "overlap") {
+        // Independently transfer the same suspended box with the original mapping. Use the
+        // publication's timestamp and identity, not its tree digest, to build the control.
+        const stock = join(workspace, "stock");
+        const [directory] = resolveNativeHarnessPersistenceProfile(execution).directories;
+        await syncRemoteRunnerDirectoryOut({ runner, sourcePath: remoteState, targetPath: join(stock, "runner"),
+          mode: 0o700, excludeEntries: directory!.excludeEntries });
+        const { completedAt, providerSessionIdentity, providerArtifacts } = verified!.manifest;
+        const control = await buildNativeHarnessBackupManifestStreamed({ backupRoot: stock, execution,
+          runnerInstanceId: native.runnerInstanceId, sourceProviderLeaseId: providerLeaseId, completedAt, providerSessionIdentity });
+        if (providerArtifacts) control.providerArtifacts = providerArtifacts;
+        expect(control).toEqual(verified!.manifest);
+        expect(JSON.stringify(control)).toBe(await readFile(join(backups, "current", "manifest.json"), "utf8"));
+      }
       if (scenario === "changed journal" || scenario === "new owner") expect(failures).toEqual([expect.stringContaining("runner_warm_checkpoint_state_changed")]);
       else if (!scenario.startsWith("changed")) expect(failures).toEqual([]);
     } finally {
