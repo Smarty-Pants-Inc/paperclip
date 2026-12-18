@@ -13760,7 +13760,8 @@ export function issueService(db: Db) {
             },
             tx,
           );
-          if (receiptExisting.status === "blocked" && blockedByIssueIds.length === 0) {
+          if (receiptExisting.status === "blocked" && blockedByIssueIds.length === 0 &&
+              issueData.status === undefined && issueData.unblockDescriptor === undefined) {
             await wakeAfterLastBlockerRemoval(tx, updated, (previousRelationSummaries.get(id)?.blockedBy ?? []).map(row => row.id));
           }
         }

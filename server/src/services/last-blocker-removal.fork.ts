@@ -1,5 +1,6 @@
-import { and, eq, inArray, sql } from "drizzle-orm";
-import { agentWakeupRequests, issueRelations, issues, type Db } from "@paperclipai/db";
+import { and, desc, eq, inArray, sql } from "drizzle-orm";
+import { activityLog, agentWakeupRequests, issueRelations, issues, type Db } from "@paperclipai/db";
+import { blockedStatusDetailsSql } from "./interruption-block-release.js";
 import {
   buildIssueBlockersResolvedWakeStateKey,
   findExistingIssueBlockersResolvedWakeForReadyState,
@@ -7,11 +8,39 @@ import {
 } from "./issue-dependency-wakeups.js";
 import { NATIVE_STATUS_COMMITTER_ACTOR_ID } from "./issue-rewake-throttle.js";
 
+type BlockedTask = Pick<typeof issues.$inferSelect, "id" | "companyId" | "status" | "assigneeAgentId" |
+  "conversationAgentId" | "blockedTransitionAt" | "lastStatusDecisionId" | "unblockDescriptor">;
+
+async function dependencyOwnsBlock(tx: Db, issue: BlockedTask) {
+  // A bare re-block can supersede a native decision without clearing its ID.
+  // Read the latest block, not the latest block that happens to name dependencies.
+  const [block] = await tx.select({ actorType: activityLog.actorType, actorId: activityLog.actorId,
+    details: activityLog.details, createdAt: activityLog.createdAt }).from(activityLog).where(and(
+    eq(activityLog.companyId, issue.companyId), eq(activityLog.entityType, "issue"), eq(activityLog.entityId, issue.id),
+    inArray(activityLog.action, ["issue.created", "issue.updated"]), blockedStatusDetailsSql(activityLog.details),
+  )).orderBy(desc(activityLog.createdAt), desc(activityLog.id)).limit(1);
+  const decision = block?.details;
+  if (!decision) return false;
+  if (block.actorType === "system") {
+    const owner = issue.unblockDescriptor?.owner;
+    return block.actorId === NATIVE_STATUS_COMMITTER_ACTOR_ID && decision.source === "native_status_decision" &&
+      decision.reasonCode === "durable_dependency_blocker_bound" && issue.lastStatusDecisionId !== null &&
+      decision.decisionId === issue.lastStatusDecisionId && owner != null && owner !== "board" &&
+      "agentId" in owner && owner.agentId === issue.assigneeAgentId;
+  }
+  // REST records the dependencies in the same activity as the transition.
+  // A later relation edit alone does not turn a manual block into that decision.
+  return (block.actorType === "user" || block.actorType === "agent") && decision.status === "blocked" &&
+    (!issue.blockedTransitionAt || block.createdAt >= issue.blockedTransitionAt) &&
+    !issue.unblockDescriptor && !decision.unblockDescriptor &&
+    Array.isArray(decision.blockedByIssueIds) && decision.blockedByIssueIds.length > 0;
+}
+
 /** The caller holds the dependent's row lock and has removed these edges.
  * After commit neither completion nor recovery can discover the old graph. */
 export async function wakeAfterLastBlockerRemoval(
   tx: Db,
-  issue: Pick<typeof issues.$inferSelect, "id" | "companyId" | "status" | "assigneeAgentId" | "conversationAgentId" | "blockedTransitionAt">,
+  issue: BlockedTask,
   removedIds: string[],
 ) {
   const { companyId, id: issueId, assigneeAgentId: agentId } = issue;
@@ -19,13 +48,14 @@ export async function wakeAfterLastBlockerRemoval(
   const [remaining] = await tx.select({ id: issueRelations.issueId }).from(issueRelations).where(and(
     eq(issueRelations.companyId, companyId), eq(issueRelations.relatedIssueId, issueId), eq(issueRelations.type, "blocks"),
   )).limit(1);
-  if (remaining) return;
+  if (remaining || !await dependencyOwnsBlock(tx, issue)) return;
 
   // Native completion writes its wake while holding the blocker's row. Either
   // see that wake below, or commit the removal before it can read the edge.
-  await tx.select({ id: issues.id }).from(issues).where(and(
+  const blockers = await tx.select({ id: issues.id }).from(issues).where(and(
     eq(issues.companyId, companyId), inArray(issues.id, removedIds),
   )).orderBy(issues.id).for("share");
+  if (blockers.length !== removedIds.length) return;
 
   // Match the key a completion of this set would have used, not a generic empty set.
   const ready = { companyId, dependentIssueId: issueId, blockerIssueIds: removedIds, blockedTransitionAt: issue.blockedTransitionAt };
