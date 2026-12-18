@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { agents, assets, companies, createDb, heartbeatRunEvents, heartbeatRuns, issueAttachments, issueComments, issues, issueThreadInteractions } from "@paperclipai/db";
+import { agentWakeupRequests, agents, assets, companies, createDb, heartbeatRunEvents, heartbeatRuns, issueAttachments, issueComments, issues, issueThreadInteractions } from "@paperclipai/db";
 import { buildExecutionContinuation } from "../execution-continuation.js";
 import { startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
 import { buildPaperclipWakePayload } from "../heartbeat/run-preparation.js";
@@ -9,6 +9,7 @@ import { buildPaperclipTaskMarkdown } from "../heartbeat/task-markdown.js";
 import { nativeAssignmentDigest, nativeAssignmentDigestToRecord, nativeRunSubmittedTurn, previousNativeTurn } from "../heartbeat/runtime-selection.js";
 import { buildNativeExecutionInput } from "./native-execution-input.js";
 import { findNativeSessionResumeRun } from "./native-session-resume.js";
+import { claimFirstTurnQueuedInput } from "./first-turn-queued-input.js";
 import { nativeRuntimeContextFixture } from "./runtime-context.test-fixture.js";
 
 // A KEPT native session already holds the task's history. Its next turn opens with only what the session lacks (the
@@ -197,23 +198,37 @@ describe("the opening of a kept native session's next turn", () => {
         runtimeContext: nativeRuntimeContextFixture(),
         onDeliveredContinuationMessages: (_prompt, delivered, bootstrap) => { receipt = { delivered, bootstrap }; } });
       compactOpenings.push(typeof built.continuationPrompt === "string");
-      // Messages posted while the run was starting join its first turn (first-turn-queued-input.ts): the run seals
-      // them in its receipt and sends them appended to its opening, outside the continuation it carried.
+      // Messages posted while the run was starting join its first turn: the running run seals them with the product's
+      // own claim (first-turn-queued-input.ts) and sends them appended to its opening, outside the continuation it carried.
+      const joins = options.firstTurnJoins?.[turn] ?? [];
       const joined: string[] = [];
-      for (const [index, body] of (options.firstTurnJoins?.[turn] ?? []).entries()) {
-        const at = new Date(createdAt.getTime() + 1_000 + index);
-        joined.push((await db.insert(issueComments).values({ companyId, issueId: issue.id, authorType: "user", authorUserId: owner,
-          body, createdAt: at, updatedAt: at }).returning())[0]!.id);
+      const runRow = { id: turnRunId, companyId, agentId, runtimeMode: "native", nativeIssueId: issue.id, issueId: issue.id,
+        nativeSessionId: sessionId, invocationSource: "automation", createdAt, startedAt: createdAt, responsibleUserId: owner,
+        runnerProfileJson: { sessionCheckpoint: { sessionId: providerSessionId, providerSessionId }, nativeExecutionInput: built,
+          nativeDeliveredContinuationMessages: receipt.delivered, nativeBootstrapDeliveredContinuationMessages: receipt.bootstrap } };
+      if (joins.length) {
+        await db.insert(heartbeatRuns).values({ ...runRow, status: "running",
+          contextSnapshot: { ...context, executionContinuation: envelope, nativeContinuationReadState: readState } });
+        await db.update(issues).set({ executionRunId: turnRunId }).where(eq(issues.id, issue.id));
+        for (const [index, body] of joins.entries()) {
+          const at = new Date(createdAt.getTime() + 1_000 + index);
+          joined.push((await db.insert(issueComments).values({ companyId, issueId: issue.id, authorType: "user", authorUserId: owner,
+            body, createdAt: at, updatedAt: at }).returning())[0]!.id);
+        }
+        await db.insert(agentWakeupRequests).values({ companyId, agentId, source: "automation", triggerDetail: "system",
+          reason: "issue_execution_deferred", status: "deferred_issue_execution", requestedByActorType: "user", requestedByActorId: owner,
+          payload: { issueId: issue.id, commentId: joined.at(-1), _paperclipWakeContext: { issueId: issue.id, taskId: issue.id,
+            wakeReason: "issue_commented", source: "issue.comment", wakeCommentId: joined.at(-1), wakeCommentIds: joined } } });
+        expect(await claimFirstTurnQueuedInput(db, { companyId, runId: turnRunId, issueId: issue.id, agentId })).toEqual(expect.any(String));
+        const [sealed] = await db.select({ contextSnapshot: heartbeatRuns.contextSnapshot }).from(heartbeatRuns).where(eq(heartbeatRuns.id, turnRunId));
+        await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date(createdAt.getTime() + 30_000),
+          contextSnapshot: sealed!.contextSnapshot }).where(eq(heartbeatRuns.id, turnRunId));
+        await db.update(issues).set({ executionRunId: null }).where(eq(issues.id, issue.id));
+      } else {
+        await db.insert(heartbeatRuns).values({ ...runRow, status: "succeeded", finishedAt: new Date(createdAt.getTime() + 30_000),
+          contextSnapshot: { ...context, executionContinuation: envelope, nativeContinuationReadState: readState } });
       }
       joinedIds.push(joined);
-      const firstTurnQueuedInput = joined.length ? { firstTurnQueuedInput: { schema: "paperclip.first-turn-queued-input.v1",
-        runId: turnRunId, wakeupRequestIds: [], commentIds: [...ids.slice(0, -1), ...joined], claimedAt: new Date(createdAt.getTime() + 5_000).toISOString() } } : {};
-      await db.insert(heartbeatRuns).values({ id: turnRunId, companyId, agentId, status: "succeeded", runtimeMode: "native",
-        nativeIssueId: issue.id, issueId: issue.id, nativeSessionId: sessionId, invocationSource: "automation", createdAt,
-        startedAt: createdAt, finishedAt: new Date(createdAt.getTime() + 30_000),
-        contextSnapshot: { ...context, executionContinuation: envelope, nativeContinuationReadState: readState, ...firstTurnQueuedInput },
-        runnerProfileJson: { sessionCheckpoint: { sessionId: providerSessionId, providerSessionId }, nativeExecutionInput: built,
-          nativeDeliveredContinuationMessages: receipt.delivered, nativeBootstrapDeliveredContinuationMessages: receipt.bootstrap } });
       // Codex records the provider session each run started or resumed (session.started, then session.resumed); Pi none.
       await db.insert(heartbeatRunEvents).values([
         ...(options.sessionEvents || options.resumedTurns?.includes(turn) ? [{ eventType: previousRunId ? "session.resumed" : "session.started",
@@ -226,7 +241,7 @@ describe("the opening of a kept native session's next turn", () => {
       // A person edits a joined message after the run sealed it: the session has only its earlier text.
       const edited = options.editJoinedAfterSeal?.[turn];
       if (edited !== undefined) await db.update(issueComments).set({ body: "Edited after the seal",
-        updatedAt: new Date(createdAt.getTime() + 20_000) }).where(eq(issueComments.id, joined[edited]!));
+        updatedAt: new Date(Date.now() + 1_000) }).where(eq(issueComments.id, joined[edited]!));
       previousRunId = turnRunId;
     }
     return { deltas, postedIds, compactOpenings, joinedIds };
@@ -487,6 +502,19 @@ describe("the opening of a kept native session's next turn", () => {
     for (const posted of postedIds[1]!) expect(deltas[0]).toContain(posted);
     expect(deltas[1]).toEqual([postedIds[2]![0]]);
     expect(joinedIds[1]).toHaveLength(5);
+  }, 60_000);
+
+  // The first turn cuts a long joined message at its limit; the session never received the rest, so it is carried again.
+  it("carries again a joined message the first turn cut at its limit", async () => {
+    const issue = await task();
+    const { deltas, joinedIds } = await keptSessionRuns(issue, [
+      [{ body: "First instruction", atMinute: 0 }],
+      [{ body: "Burst message 1", atMinute: 10 }],
+      [{ body: "Later post", atMinute: 20 }],
+    ], {}, { firstTurnJoins: { 1: [`Long joined message ${"z".repeat(20_000)} TAIL`, "Short joined message"] } });
+    const [long, short] = joinedIds[1]!;
+    expect(deltas[1]).toContain(long);
+    expect(deltas[1]).not.toContain(short);
   }, 60_000);
 
   // A joined message edited after the run sealed it is a newer revision the session never received: it is carried again.
