@@ -9,6 +9,7 @@ import {
   documentAnnotationComments,
   documentAnnotationThreads,
   documents,
+  heartbeatRuns,
   issueComments,
   issueDocuments,
   issues,
@@ -588,11 +589,18 @@ export function documentAnnotationService(db: Db) {
             status: issues.status,
             assigneeAgentId: issues.assigneeAgentId,
             conversationAgentId: issues.conversationAgentId,
+            quotaQuestionHolderRunId: heartbeatRuns.id,
             conversationUserId: issues.conversationUserId,
           })
           .from(issues)
+          // Save the holder with the reaction. An older message may win the
+          // next turn before this question even reaches wake admission.
+          .leftJoin(heartbeatRuns, and(eq(heartbeatRuns.id, issues.executionRunId),
+            eq(heartbeatRuns.companyId, issues.companyId), eq(heartbeatRuns.issueId, issues.id),
+            eq(heartbeatRuns.agentId, issues.assigneeAgentId),
+            sql`${heartbeatRuns.resultJson}->'quotaInputHeld' = 'true'::jsonb`))
           .where(and(eq(issues.companyId, thread.companyId), eq(issues.id, input.target.issueId)))
-          .for("update");
+          .for("update", { of: issues });
         const chatOwnerAllowed =
           !issue?.conversationAgentId ||
           (issue.assigneeAgentId === issue.conversationAgentId &&
@@ -656,6 +664,7 @@ export function documentAnnotationService(db: Db) {
                 annotationThreadId: thread.id,
                 annotationReaction: "question",
                 mutation: "annotation_reaction",
+                ...(issue.quotaQuestionHolderRunId ? { quotaQuestionHolderRunId: issue.quotaQuestionHolderRunId } : {}),
                 executionWait: deferredWorkIntentWait(
                   "wake_lost",
                   "Waiting to deliver annotation question reaction.",

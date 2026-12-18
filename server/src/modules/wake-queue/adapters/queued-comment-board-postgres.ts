@@ -3,7 +3,7 @@ import { agentWakeupRequests, agents, boardApiKeys, heartbeatRunEvents, heartbea
 import type { IssueComment, IssueQueuedCommentQueue } from "@paperclipai/shared";
 import { isConversationReset } from "../../../services/agent-conversations.js";
 import { agentRunWritesRevoked } from "../../../agent-run-cancellation.js";
-import { and, asc, desc, eq, inArray, isNotNull, isNull, sql } from "drizzle-orm";
+import { and, asc, desc, eq, getTableColumns, inArray, isNotNull, isNull, sql } from "drizzle-orm";
 import { loadConfig } from "../../../config.js";
 import { HttpError } from "../../../errors.js";
 import { accessService } from "../../../services/access.js";
@@ -38,6 +38,7 @@ import {
   firstTurnWakeColumns,
   firstTurnWakeContextFields,
   firstTurnWakePayloadFields,
+  quotaInputHasOtherAuthor,
 } from "../../../services/native-runtime/first-turn-queued-input.js";
 import { closeHeldNativeTurn, getNativeSessionSteeringState, NativeSessionSteeringError } from "../../../services/native-runtime/native-session-executor.js";
 import { INTERACTION_RESPONSE_READ_EVENT, queuedInteractionEntry, queuedInteractionId, readQueuedInteractionResponse, type QueuedInteractionResponse } from "../../../services/queued-interaction-response.js";
@@ -778,7 +779,10 @@ async function readLockedBoardQueue(
   const activeRun = steeringRun !== undefined
     ? activeRunId && steeringRun?.status === "running" ? steeringRun : null
     : activeRunId
-      ? await input.tx.select().from(heartbeatRuns).where(and(
+      ? await input.tx.select({
+          ...getTableColumns(heartbeatRuns),
+          otherQuotaAuthor: quotaInputHasOtherAuthor(input.issue.companyId, input.issue.id, heartbeatRuns.responsibleUserId),
+        }).from(heartbeatRuns).where(and(
           eq(heartbeatRuns.id, activeRunId), eq(heartbeatRuns.companyId, input.issue.companyId),
           input.allowStoppedTarget ? undefined : eq(heartbeatRuns.status, "running"),
         )).for("update").limit(1).then(rows => rows[0] ?? null)
