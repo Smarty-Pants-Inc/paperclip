@@ -169,6 +169,8 @@ const payloadSchema = z.object({
   sender: person,
   pull_request: z.object({
     number: z.number().int().positive(),
+    // GitHub sends `open` or `closed`; read only for `labeled`.
+    state: z.string().optional(),
     title: z.string().max(1000),
     body: z.string().nullable(),
     draft: z.boolean(),
@@ -217,7 +219,8 @@ export function githubAutomaticReviewEvent(
   if (!parsed.success) return null;
   const { data } = parsed;
   const pr = data.pull_request;
-  if (data.action === "labeled" && !data.label) return null;
+  // A label added to a closed pull request is not the lost `opened` notice: closed work gets no review.
+  if (data.action === "labeled" && (!data.label || pr.state !== "open")) return null;
   return {
     // GitHub cannot create a PR with labels, so the label that completes the
     // required set arrives as `labeled`. It stands in for the lost `opened`.
@@ -402,7 +405,7 @@ export async function githubPendingReview(
 }
 
 export async function githubPreviousAssessment(
-  db: Db,
+  db: Db | Parameters<Parameters<Db["transaction"]>[0]>[0],
   endpoint: typeof chatEndpoints.$inferSelect,
   repositoryId: string,
   pullNumber: number,

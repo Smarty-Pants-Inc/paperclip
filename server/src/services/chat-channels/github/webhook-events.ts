@@ -132,17 +132,17 @@ export function createGitHubWebhookEvents(db: Db, options: EventOptions) {
         await recordGitHubAutomaticSkip(endpoint, event.deliveryId, "pull request event", "label_not_required", runtimeContext);
         return new Response("ignored", { status: 200 });
       }
-      // Marking a pull request ready or labeling it does not change its code. When this exact
-      // head is already assessed, its review and check stand as they are.
-      if ((event.event === "ready_for_review" || event.addedLabel !== undefined) &&
-        await githubPreviousAssessment(db, endpoint, event.repositoryId, event.pullNumber, event.headSha)) {
-        await recordGitHubAutomaticSkip(endpoint, event.deliveryId, "pull request event", "head_already_assessed", runtimeContext);
-        return new Response("ignored", { status: 200 });
-      }
       const admission = await db.transaction(async tx => {
-        if (await githubPendingReview(tx, endpoint, event)) {
-          return { allowed: false as const, reason: "review_already_pending" };
+        const pending = await githubPendingReview(tx, endpoint, event);
+        // Marking a pull request ready, reopening it or labeling it does not change its code. When this
+        // exact head is already assessed, its review and check stand as they are. This is read after the
+        // pending check: a check settles only once its assessment is committed, so a head whose check
+        // has just settled is seen here as assessed.
+        if ((event.event === "ready_for_review" || event.event === "reopened" || event.addedLabel !== undefined) &&
+          await githubPreviousAssessment(tx, endpoint, event.repositoryId, event.pullNumber, event.headSha)) {
+          return { allowed: false as const, reason: "head_already_assessed" };
         }
+        if (pending) return { allowed: false as const, reason: "review_already_pending" };
         const decision = await githubAutomaticAdmission(tx, endpoint, event);
         if (decision) await githubReviewCheckService(db, fetchImpl).enqueue(endpoint, event, decision.allowed, decision.reason, tx);
         return decision;
