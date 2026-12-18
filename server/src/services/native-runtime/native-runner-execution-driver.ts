@@ -45,17 +45,29 @@ export interface NativeRunnerExecutionDriverInput {
 
 // A held Runner outlives the run that constructed its driver. Pass the calling
 // run's trace across attach without changing Runner protocol or route ownership.
-export const nativeRunnerRegistrationTrace = new AsyncLocalStorage<{ runId: string; trace: NativeRunTrace }>();
+//
+// The scope holds its trace WEAKLY. On Node 24 a socket, a timer or any other long-lived handle created while the scope is active keeps the
+// scope for as long as the handle lives, and the database pool's sockets are created by whichever query first needs one. A strong reference
+// would keep a finished run's trace, and what it reaches, for the life of those handles. The run itself holds its trace while it runs.
+const nativeRunnerRegistrationTrace = new AsyncLocalStorage<{ runId: string; trace: WeakRef<NativeRunTrace> }>();
+
 /** Runs `work` as the calling run: what it starts, and what it attaches, can write timings to that run's trace. */
 export function runAsCallingRun<T>(runId: string, trace: NativeRunTrace, work: () => T): T {
-  return nativeRunnerRegistrationTrace.run({ runId, trace }, work);
+  return nativeRunnerRegistrationTrace.run({ runId, trace: new WeakRef(trace) }, work);
+}
+
+/** The run whose scope this is, with its trace while that run still holds it. */
+export function callingRun(): { runId: string; trace: NativeRunTrace } | undefined {
+  const active = nativeRunnerRegistrationTrace.getStore();
+  const trace = active?.trace.deref();
+  return active && trace ? { runId: active.runId, trace } : undefined;
 }
 const deferredRegistrationRows = new Set([
   "runner.checkpoint.register", "runner.transport.connect", "runner.artifact.prepare", "runner.ingress.acquire",
   "runner.transport.selected", "runner.transport.activation", "runner.ingress.wait_for_process", "runner.transport.ready", "runner.prp.authenticate",
 ]);
 function registrationTiming(input: NativeRunnerExecutionDriverInput, identity: RunnerIdentity) {
-  const active = nativeRunnerRegistrationTrace.getStore();
+  const active = callingRun();
   const retained = active !== undefined && active.runId === identity?.runId && active.runId !== input.binding.runId;
   const trace = retained ? active.trace : input.trace;
   return { attachesHeldRunner: retained,
