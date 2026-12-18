@@ -1,10 +1,11 @@
-import { randomUUID } from "node:crypto";
+import { createHmac, randomUUID, timingSafeEqual } from "node:crypto";
 import { and, asc, desc, eq, notExists, notInArray, sql } from "drizzle-orm";
 import { alias, type AnyPgColumn } from "drizzle-orm/pg-core";
 import { activityLog, afterTransactionCommit, agents, issues, type Db } from "@paperclipai/db";
 import { getAgentWorkEligibility, type ToolConnectionContentDeletionReason } from "@paperclipai/shared";
 import { logger } from "../../../middleware/logger.js";
 import { logActivity, type ActivityPublication } from "../../activity-log.js";
+import { resolveDecisionSigningSecret } from "../../decision-signing.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../../delivery-work-notifications.js";
 import { notifyIssueRecovery } from "../../issue-recovery-notifications.js";
 import type { ContentDeletionActor } from "./content-deletion-request.js";
@@ -48,6 +49,28 @@ export const CONTENT_DELETION_CASE_ENTITY = "connection_content_deletion_case";
 export const CONTENT_DELETION_CASE_ACTOR_ID = "connection-content-deletion";
 const isCaseRow = (row: { entityType: AnyPgColumn; actorType: AnyPgColumn; actorId: AnyPgColumn }) => and(
   eq(row.entityType, CONTENT_DELETION_CASE_ENTITY), eq(row.actorType, "system"), eq(row.actorId, CONTENT_DELETION_CASE_ACTOR_ID));
+
+// The fields above say who wrote a row only from now on: an earlier version accepted any of them as posted company
+// activity, so rows of this shape may already be in the history. An owed row therefore carries a seal, an HMAC under
+// this instance's stable signing key (the decision signing key, kept across restarts and upgrades), over the fields
+// that make it a case. Only a sealed owed row opens a case, stands for an open case or raises a task.
+const CASE_SEAL_VERSION = "connection-content-deletion-case-seal";
+type SealedFields = { companyId: string; connectionId: string; reason?: unknown; caseKey?: unknown;
+  requestedByActorType?: unknown; requestedByActorId?: unknown };
+function caseSeal(fields: SealedFields) {
+  const key = createHmac("sha256", resolveDecisionSigningSecret()).update(CASE_SEAL_VERSION).digest();
+  const sealed = JSON.stringify([fields.companyId, fields.connectionId, fields.reason, fields.caseKey,
+    fields.requestedByActorType ?? null, fields.requestedByActorId ?? null]);
+  return `${CASE_SEAL_VERSION}.${createHmac("sha256", key).update(sealed).digest("hex")}`;
+}
+type OwedDetails = { reason?: unknown; caseKey?: unknown; requestedByActorType?: unknown; requestedByActorId?: unknown; caseSeal?: unknown } | null;
+function isSealed(row: { companyId: string; connectionId: string; details: OwedDetails }) {
+  const seal = row.details?.caseSeal;
+  if (typeof seal !== "string" || typeof row.details?.caseKey !== "string") return false;
+  const expected = Buffer.from(caseSeal({ companyId: row.companyId, connectionId: row.connectionId, ...row.details }));
+  const actual = Buffer.from(seal);
+  return expected.length === actual.length && timingSafeEqual(expected, actual);
+}
 export const CONTENT_DELETION_CASE_OWED = "tool_connection.content_deletion_case_owed";
 export const CONTENT_DELETION_CASE_RAISED = "tool_connection.content_deletion_case_raised";
 export const CONTENT_DELETION_CASE_REPEATED = "tool_connection.content_deletion_case_repeated";
@@ -72,14 +95,17 @@ type OwedCase = {
   createdAt: Date;
   // createdAt in the database's full precision, for the scan's cursor.
   at: string;
-  details: { reason?: unknown; caseKey?: unknown; requestedByActorType?: unknown; requestedByActorId?: unknown } | null;
+  details: OwedDetails;
 };
+
+const OPEN_CASE_CANDIDATES = 100;
 
 /** The open case of this connection and start, if any: owed, or raised with its task not closed (any, for instance_removed). */
 async function openCase(tx: Db, connection: { id: string; companyId: string }, start: ToolConnectionContentDeletionReason) {
   const raised = alias(activityLog, "content_deletion_case_raised");
-  const [open] = await tx.select({
+  const candidates = await tx.select({
     caseKey: sql<string>`${activityLog.details} ->> 'caseKey'`,
+    details: activityLog.details,
   }).from(activityLog)
     .leftJoin(raised, and(
       eq(raised.companyId, activityLog.companyId),
@@ -100,8 +126,11 @@ async function openCase(tx: Db, connection: { id: string; companyId: string }, s
         : sql`(${raised.id} is null or (${issues.id} is not null and ${issues.hiddenAt} is null and ${issues.status} not in ('done', 'cancelled')))`,
     ))
     .orderBy(desc(activityLog.createdAt))
-    .limit(1);
-  return open ?? null;
+    .limit(OPEN_CASE_CANDIDATES);
+  // The newest sealed one; an unsealed row of this shape stands for nothing.
+  const open = candidates.find((candidate) =>
+    isSealed({ companyId: connection.companyId, connectionId: connection.id, details: candidate.details as OwedDetails }));
+  return open ? { caseKey: open.caseKey } : null;
 }
 
 /**
@@ -137,7 +166,9 @@ export async function recordContentDeletionCase(
     action: CONTENT_DELETION_CASE_OWED,
     entityType: CONTENT_DELETION_CASE_ENTITY,
     entityId: connection.id,
-    details: { reason: start, caseKey, requestedByActorType: actor.actorType, requestedByActorId: actor.actorId },
+    details: { reason: start, caseKey, requestedByActorType: actor.actorType, requestedByActorId: actor.actorId,
+      caseSeal: caseSeal({ companyId: connection.companyId, connectionId: connection.id, reason: start, caseKey,
+        requestedByActorType: actor.actorType, requestedByActorId: actor.actorId }) },
   }, publications);
   await notifyDeliveryWork(tx, DELIVERY_QUEUES.toolConnectionContentDeletion);
   return caseKey;
@@ -222,6 +253,7 @@ export function createContentDeletionCaseDelivery(db: Db) {
 
   async function raise(row: OwedCase) {
     const { caseKey } = row;
+    if (!isSealed(row)) return null;
     const start = isStart(row.details?.reason) ? row.details.reason : "requested";
     return db.transaction(async (rawTx) => {
       const tx = asDb(rawTx);
@@ -301,6 +333,9 @@ export function createContentDeletionCaseDelivery(db: Db) {
   // Owed rows whose last write failed, by row id, with the time they are next tried. Kept in memory: a server that
   // starts again tries every owed row at once.
   const retryAt = new Map<string, number>();
+  // Owed rows found unsealed, by row id: never written by this server, so never raised. Kept in memory, so each is
+  // logged once per server start and does not keep the worker busy.
+  const unsealed = new Set<string>();
 
   /** Writes the task of every owed case once. A case whose write fails or times out on a lock stays owed and waits RETRY_MS; the pass goes on. */
   async function deliverPending(signal: AbortSignal) {
@@ -315,7 +350,13 @@ export function createContentDeletionCaseDelivery(db: Db) {
       for (const row of page) {
         if (signal.aborted) return;
         cursor = { at: row.at, id: row.id };
-        if (retryAt.has(row.id)) continue;
+        if (retryAt.has(row.id) || unsealed.has(row.id)) continue;
+        if (!isSealed(row)) {
+          unsealed.add(row.id);
+          logger.error({ companyId: row.companyId, connectionId: row.connectionId, rowId: row.id },
+            "An owed connection content deletion case row is not sealed by this server; it raises no task");
+          continue;
+        }
         try {
           await raise(row);
         } catch (error) {
@@ -333,8 +374,9 @@ export function createContentDeletionCaseDelivery(db: Db) {
   async function nextDeadline(): Promise<number | null> {
     const now = Date.now();
     const waiting = [...retryAt].filter(([, at]) => at > now);
+    const skipped = [...waiting.map(([id]) => id), ...unsealed];
     const [due] = await db.select({ id: activityLog.id }).from(activityLog)
-      .where(and(owedWhere, waiting.length > 0 ? notInArray(activityLog.id, waiting.map(([id]) => id)) : undefined)).limit(1);
+      .where(and(owedWhere, skipped.length > 0 ? notInArray(activityLog.id, skipped) : undefined)).limit(1);
     if (due) return now;
     return waiting.length > 0 ? Math.min(...waiting.map(([, at]) => at)) : null;
   }
