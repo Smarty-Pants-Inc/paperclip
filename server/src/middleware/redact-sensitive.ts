@@ -195,6 +195,16 @@ function createRedactedKeyAllocator(existingKeys: ReadonlySet<string>): () => st
   };
 }
 
+/** Every string, number and boolean below a value-redacted map's key is a value, at any depth (an array, a nested object): only keys stay. */
+function redactEveryString(value: unknown, depth: number): unknown {
+  if (typeof value === "string" || typeof value === "number" || typeof value === "boolean") return REDACTED;
+  if (value === null || typeof value !== "object") return value;
+  if (depth > MAX_DEPTH) return undefined;
+  if (Array.isArray(value)) return value.map((entry) => redactEveryString(entry, depth + 1));
+  return Object.fromEntries(Object.entries(value as Record<string, unknown>)
+    .map(([name, entry]) => [name, redactEveryString(entry, depth + 1)]));
+}
+
 export function redactSensitive(value: unknown, depth = 0): unknown {
   if (depth > MAX_DEPTH) return undefined;
   if (value === null || typeof value !== "object") return value;
@@ -221,10 +231,8 @@ export function redactSensitive(value: unknown, depth = 0): unknown {
       out[key] = stripSecretBearingUrlParts(entry);
       continue;
     }
-    if (VALUE_REDACTED_MAP_KEYS.has(key.toLowerCase()) && entry !== null && typeof entry === "object" && !Array.isArray(entry)) {
-      const masked = Object.fromEntries(Object.entries(entry as Record<string, unknown>)
-        .map(([name, binding]) => [name, typeof binding === "string" ? REDACTED : binding]));
-      out[key] = redactSensitive(masked, depth + 1);
+    if (VALUE_REDACTED_MAP_KEYS.has(key.toLowerCase()) && entry !== null && (typeof entry === "object" || typeof entry === "string")) {
+      out[key] = redactSensitive(redactEveryString(entry, depth + 1), depth + 1);
       continue;
     }
     out[key] = redactSensitive(entry, depth + 1);

@@ -3843,7 +3843,7 @@ export function heartbeatService(
 
         // The run's log redactor takes the tool values stored for the run before the log and its services start.
         await registerStoredRunProtectedText(db, currentRun.companyId, currentRun.id);
-        const { currentUserRedactionOptions, appendIdentityRedactedLog, onLog, onPersistedNativeLog, onAdapterMeta, onAdapterEvent, onSpanEvent, onDeferredSpanEvents } =
+        const { currentUserRedactionOptions, appendIdentityRedactedLog, onLog, onPersistedNativeLog, onAdapterMeta, onAdapterEvent, onDeferredSpanEvents } =
           await timePreparation("run_output", () => runOutput.begin(currentRun));
         if (runScopedMentionedSkillKeys.length > 0) {
           await onLog(
@@ -4095,7 +4095,6 @@ export function heartbeatService(
             onLog,
             onPersistedNativeLog,
             onAdapterEvent,
-            onSpanEvent,
             onDeferredSpanEvents,
             onAdapterMeta,
           },

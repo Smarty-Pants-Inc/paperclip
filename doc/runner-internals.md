@@ -516,7 +516,11 @@ use their separate authenticated setup.
 
 Project discovery through `list_projects` returns up to 50 compact summaries.
 It uses `GET /api/companies/:companyId/projects?view=summary&limit=50&cursor=...`;
-the cursor is optional. The database reads bounded summary projections. Agent
+the cursor is optional. `includeArchived=true` adds archived projects. Each row has
+`archivedAt` (an ISO string or `null`) and `taskCount`, the same count the full list
+returns: the project's tasks the caller may read, conversations excluded. The count
+runs once per response, for the returned page only. The database
+reads bounded summary projections. Agent
 and run trust boundaries narrow database candidates before per-project access
 checks. Projects with their own authorization policy remain candidates because
 that policy can contribute scope; every result still passes the full access check.

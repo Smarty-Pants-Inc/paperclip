@@ -13177,23 +13177,12 @@ export function issueRoutes(
             createInput,
             actor.agentId,
           )
-        : actor.actorType === "agent" && actor.actorSource === "agent_jwt" &&
-            actor.agentId && actor.runId && createdByRunId === actor.runId
-          ? await workProductsSvc.createForIssue(
-              issue.id,
-              issue.companyId,
-              createInput,
-              actor.agentId,
-              // Only a signed run JWT can register a PR as its writer; an
-              // agent key's run id is an unsigned header.
-              { source: "agent_jwt", runId: actor.runId, agentId: actor.agentId },
-            )
-          : await workProductsSvc.createForIssue(
-              issue.id,
-              issue.companyId,
-              createInput,
-              actor.agentId,
-            );
+        : await workProductsSvc.createForIssue(
+            issue.id,
+            issue.companyId,
+            createInput,
+            actor.agentId,
+          );
       if (!product) {
         res.status(422).json({ error: "Invalid work product payload" });
         return;

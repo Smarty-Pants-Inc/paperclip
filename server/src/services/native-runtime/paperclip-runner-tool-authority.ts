@@ -995,7 +995,7 @@ export class PaperclipRunnerToolAuthority {
             message: "This turn has no bound external-chat comments. Use the current request or get_task_history for the conversation.",
           };
         }
-        throw new Error("paperclip_runner_tool_not_advertised");
+        throw new Error("paperclip_runner_current_wake_comments_unavailable: This turn has no bound external-chat comments. Use the current request or get_task_history for the conversation.");
       }
       return readCurrentWakeComments(
         this.db,
@@ -1125,7 +1125,10 @@ export class PaperclipRunnerToolAuthority {
         return callRoutineTool({ name: call.tool, arguments: input, apiUrl, token,
           companyId: this.binding.companyId, companyPrefix: await this.#companyPagePrefix() });
       }
-      case "search_api": return withCompanyPagePaths(searchRunnerApi(call.arguments), await this.#companyPagePrefix());
+      // The agent's tool gets short hits for a plain search and the full
+      // operation for an exact operationId; other callers of the helper keep
+      // full operations.
+      case "search_api": return withCompanyPagePaths(searchRunnerApi(call.arguments, { shortHits: true }), await this.#companyPagePrefix());
       case "hire_agent": {
         return hireAgentResult(await this.#callApi(call.callId, hireAgentApiRequest(input, this.binding)), context.actor.adapterConfig?.provider);
       }

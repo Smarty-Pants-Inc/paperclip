@@ -40,7 +40,7 @@ import { isDotBindingUnavailableReason } from "../dot-runner-broker.js";
 import { McpOAuthError } from "../public-mcp/oauth.js";
 import { pendingCaseHandoffForRun } from "./case-handoff-lifecycle.js";
 import { NON_RETRYABLE_PREFLIGHT_FAILURE_CODES, isHeartbeatRunTerminalStatus } from "./run-lifecycle.js";
-import { buildRunLogExcerptSettlement, runLogContentNotDeletedSql, runLogExcerptsInS3Enabled } from "./run-output.js";
+import { runLogContentNotDeletedSql } from "./run-output.js";
 import { ChatControlRecoveryUnresolvedError } from "./queue.js";
 import { readTransientRecoveryContractFromRun, readHeartbeatRunErrorFamily, isTransientWorkspacePreparationCode } from "./retries.js";
 import { isInteractionOwnedTransientSetupCode } from "../failed-preparation-retry.js";
@@ -74,7 +74,7 @@ import { acknowledgedSteersOf, chatProseBesideCardEnabled, COMMENTARY_BEFORE_OWN
 import { isConversation, settleConversationTurn } from "../agent-conversations.js";
 import { legacyExecutionNeedsReconciliationWithEvidence } from "../legacy-execution-recovery.js";
 import { isWorkspaceGitScanError } from "../workspace-git-operation-scheduler.js";
-import { and, eq, inArray, isNull, sql, type SQL } from "drizzle-orm";
+import { and, eq, inArray, isNull, sql } from "drizzle-orm";
 import { heartbeatRunEvents, heartbeatRuns, issueComments, issues, nativeRunFinalizations, nativeRunResults } from "@paperclipai/db";
 import { HttpError } from "../../errors.js";
 import { logger } from "../../middleware/logger.js";
@@ -107,7 +107,7 @@ import type { createAgentIdentityRedactor } from "../agent-identity-redaction.js
 import type { CurrentUserRedactionOptions } from "../../log-redaction.js";
 import { ACCOUNTING_CONTENTION_MESSAGE, isAccountingContentionError } from "../accounting-transaction.js";
 import type { AdapterExecutionResult } from "@paperclipai/adapter-utils";
-import type { getRunLogStore, RunLogFinalizeSummary, RunLogHandle } from "../run-log-store.js";
+import type { getRunLogStore, RunLogHandle } from "../run-log-store.js";
 import type { createHeartbeatRunState, getAdapterSessionCodec } from "./run-state.js";
 import type { EffectiveRunSessionConfigMetadata } from "./workspaces.js";
 import type { Db, agents } from "@paperclipai/db";
@@ -146,7 +146,6 @@ export interface HeartbeatRunCompletionDependencies extends Pick<RunState,
 
 interface RunCompletionOutput {
   handle: RunLogHandle | null;
-  readonly excerptAttemptId?: string;
   outputProgressState: { pending: { bytes: number } | null };
   flushOutputProgress: (options?: { force?: boolean }) => Promise<void>;
   settleDeferredLogRecovery?: () => Promise<void>;
@@ -736,19 +735,14 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       }
     }
 
-    let logSummary: RunLogFinalizeSummary | null = null;
-    const canonicalLogRef = `${run.companyId}/${run.agentId}/${run.id}`;
-    let sealedExcerpts: Pick<RunCompletionOutput, "stdoutExcerpt" | "stderrExcerpt"> | undefined;
+    let logSummary: {
+      bytes: number | null;
+      sha256?: string | null;
+      compressed: boolean;
+    } | null = null;
     if (handle) {
       await output.settleDeferredLogRecovery?.();
-      if (outcome === "succeeded" && handle.store === "s3_segments" && handle.logRef === canonicalLogRef &&
-          handle.attemptId && output.excerptAttemptId === handle.attemptId && runLogExcerptsInS3Enabled()) {
-        sealedExcerpts = { stdoutExcerpt: output.stdoutExcerpt, stderrExcerpt: output.stderrExcerpt };
-      }
-      const excerpts = sealedExcerpts;
-      logSummary = unsealIncompleteNativeLog(output, await measureRunPhase("completion.output", () => excerpts
-        ? runLogStore.finalize(handle, { excerpts })
-        : runLogStore.finalize(handle)));
+      logSummary = unsealIncompleteNativeLog(output, await measureRunPhase("completion.output", () => runLogStore.finalize(handle)));
     }
     const finalLogBytes = logSummary?.bytes;
     if (outputProgressState.pending && typeof finalLogBytes === "number") {
@@ -863,18 +857,6 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       adapterResult.summary ?? null,
     ), runErrorCode, runErrorMessage);
 
-    const excerpts = { stdoutExcerpt: output.stdoutExcerpt, stderrExcerpt: output.stderrExcerpt };
-    const { fields, writeCondition } = buildRunLogExcerptSettlement({
-      run, handle, excerptAttemptId: output.excerptAttemptId, excerpts, sealedExcerpts, logSummary, succeeded: status === "succeeded",
-    });
-    const excerptCut = fields.logExcerptRef;
-    const withLiveExcerpts = (row: Run): Run => {
-      const ref = row.logExcerptRef;
-      return excerptCut && ref && ref.attemptId === excerptCut.attemptId && ref.offset === excerptCut.offset &&
-        ref.sha256 === excerptCut.sha256 && row.resultJson?.[RUN_CONTENT_DELETED_MARKER] == null
-        ? { ...row, ...excerpts } : row;
-    };
-
     const ledgerScope = runLedgerScope;
     const finalRunPatch: Partial<typeof heartbeatRuns.$inferInsert> = {
       // Accounting must acknowledge even a proven pre-provider failure:
@@ -889,20 +871,17 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       resultJson: persistedResultJson,
       sessionIdAfter:
         nextSessionState.displayId ?? nextSessionState.legacySessionId,
-      ...fields,
+      stdoutExcerpt: output.stdoutExcerpt,
+      stderrExcerpt: output.stderrExcerpt,
       logBytes: logSummary?.bytes,
       logSha256: logSummary?.sha256,
       logCompressed: logSummary?.compressed ?? false,
     };
-    const terminalOptions: [options?: { writeCondition: SQL }, terminalStderrExcerpt?: string] = writeCondition
-      ? excerptCut ? [{ writeCondition }, excerpts.stderrExcerpt] : [{ writeCondition }]
-      : [];
     const persistedRunWrite = await measureRunPhase("completion.terminal_write", () => setRunStatusIfRunning(
       run.id,
       status,
       finalRunPatch,
       { adapterErrorMeta: adapterResult.errorMeta, secretValues: readFailureReportSecrets() },
-      ...terminalOptions,
     ));
     let persistedRun: typeof heartbeatRuns.$inferSelect | null =
       persistedRunWrite.run;
@@ -940,7 +919,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
             finishedAt: terminalRun.finishedAt ?? finalRunPatch.finishedAt,
             updatedAt: new Date(),
           })
-          .where(and(sameTerminalRun, writeCondition ?? runLogContentNotDeletedSql))
+          .where(and(sameTerminalRun, runLogContentNotDeletedSql))
           .returning()
           .then((rows) => rows[0] ?? null);
         // A person may delete the run's content once it is published terminal.
@@ -1000,7 +979,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       });
       persistedRun =
         (await measureRunPhase("completion.liveness", () => classifyAndPersistRunLiveness(
-          withLiveExcerpts(persistedRun!),
+          persistedRun!,
           persistedResultJson,
         ))) ?? persistedRun;
     }
@@ -1055,7 +1034,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
         );
       }
       const livenessRun = finalizedRun;
-      await measureRunPhase("completion.summary", () => refreshContinuationSummaryForRun(withLiveExcerpts(livenessRun), agent));
+      await measureRunPhase("completion.summary", () => refreshContinuationSummaryForRun(livenessRun, agent));
       if (await pendingCaseHandoffForRun(db, livenessRun.id, livenessRun.companyId)) {
         // The returning agent must resume its own settled session with the
         // configuration metadata used for this run. Persist before release,
@@ -1784,11 +1763,6 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     const nativePreDispatchFailure = !stoppedDuringFailure && nativeTerminalFailureCode === null
       ? await nativePreDispatchFailureResult(run.id, nativeDispatchMayHaveStarted) : null;
     const configFreshnessReceipt = await sessionConfigReceipt(run, configFreshnessResultMetadata, false);
-    const { fields, writeCondition } = buildRunLogExcerptSettlement({
-      run, handle, excerptAttemptId: output.excerptAttemptId,
-      excerpts: { stdoutExcerpt: output.stdoutExcerpt, stderrExcerpt: output.stderrExcerpt },
-      succeeded: false,
-    });
     const failedRunWrite = await measureRunPhase("completion.terminal_write", () => setRunStatusIfRunning(run.id, failureOutcome, {
       error: message,
       errorCode: stopSnapshot?.errorCode ?? failureErrorCode,
@@ -1827,13 +1801,13 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
             : {}),
         },
       }),
-      ...fields,
+      stdoutExcerpt: output.stdoutExcerpt,
+      stderrExcerpt: output.stderrExcerpt,
       logBytes: logSummary?.bytes,
       logSha256: logSummary?.sha256,
       logCompressed: logSummary?.compressed ?? false,
     }, { error: err, phase: "execute", secretValues: readFailureReportSecrets(),
-      ...(deferRunnerRevisionReport ? { runnerRevisionRetry: "pending" as const } : {}) },
-    ...(writeCondition ? [{ writeCondition }] as const : [])));
+      ...(deferRunnerRevisionReport ? { runnerRevisionRetry: "pending" as const } : {}) }));
     if (
       !failedRunWrite.updated &&
       !(

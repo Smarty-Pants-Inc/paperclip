@@ -115,7 +115,23 @@ export function primaryAgentRoutes(db: Db) {
     const refusal = await authorization.decidePrimaryAgentChoice({ actor: req.actor, agent, currentPrimaryAgentId: current });
     if (refusal) throw forbidden(refusal.explanation, authorizationDeniedDetails(refusal));
     // The choice was decided on `current`: a racing change in between is refused, not overwritten.
-    res.json(await svc.set(companyId, req.actor.userId!, agentId, req.actor, { whileCurrent: current }));
+    // Everyone but an instance admin may not become a second owner: checked again under the agent's lock.
+    const exclusive = !(await authorization.exemptFromPrimaryAgentRule(req.actor));
+    res.json(await svc.set(companyId, req.actor.userId!, agentId, req.actor, { whileCurrent: current, exclusive }));
+  });
+  // An instance admin sets ANOTHER named person's primary agent. The route is not under /me: nobody else may use it.
+  router.put("/companies/:companyId/primary-agents/:userId", validate(updatePrimaryAgentSchema), async (req, res) => {
+    assertBoard(req);
+    const companyId = req.params.companyId as string;
+    const userId = req.params.userId as string;
+    // The company is the caller's to change: an instance admin signed in elsewhere is refused before anything is read.
+    assertCompanyAccess(req, companyId);
+    const refusal = await authorizationService(db).decidePrimaryAgentAssignment({ actor: req.actor });
+    if (refusal) throw forbidden(refusal.explanation, authorizationDeniedDetails(refusal));
+    if (!await db.query.companies.findFirst({ where: eq(companies.id, companyId) })) throw notFound("Company not found");
+    const current = (await svc.get(companyId, userId)).primaryAgentId;
+    // The choice was decided on `current`: a racing change in between is refused, not overwritten.
+    res.json(await svc.setForPerson(companyId, userId, req.body.primaryAgentId as string, req.actor.userId ?? LOCAL_BOARD_USER_ID, { whileCurrent: current }));
   });
   return router;
 }

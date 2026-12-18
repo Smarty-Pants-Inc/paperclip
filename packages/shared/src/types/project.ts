@@ -101,6 +101,10 @@ export interface ProjectDiscoverySummary {
   status: string;
   description: string | null;
   descriptionTruncated: boolean;
+  /** ISO timestamp, or null when the project is not archived. */
+  archivedAt: string | null;
+  /** Tasks in the project, conversations excluded; the same count the full list returns. */
+  taskCount: number;
 }
 
 export interface ProjectDiscoveryPage {

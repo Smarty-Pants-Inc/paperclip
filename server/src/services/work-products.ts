@@ -4,8 +4,6 @@ import { notifyApprovalQueueWork } from "./approval-work-notifications.js";
 import { and, desc, eq, inArray, or } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { executionWorkspaces, heartbeatRunEvents, issues, issueWorkProducts, workspaceRuntimeServices } from "@paperclipai/db";
-import type { WorkProductRegistrationProvenance } from "@paperclipai/db";
-import { isCanonicalGitHubPullRequestUrl } from "./chat-channels/github/review-writer-owner.js";
 import type { IssueWorkProduct } from "@paperclipai/shared";
 import { unprocessable } from "../errors.js";
 import { insertRowsInChunks } from "./batch-insert.js";
@@ -209,17 +207,6 @@ export function reconcileRuntimeServiceWorkProducts(
   });
 }
 
-function registrationProvenanceFor(
-  issueId: string,
-  data: { type: string; url?: string | null; createdByRunId?: string | null },
-  registration: { source: "agent_jwt"; runId: string; agentId: string } | null | undefined,
-): WorkProductRegistrationProvenance | null {
-  if (!registration || registration.source !== "agent_jwt") return null;
-  if (data.type !== "pull_request" || !data.createdByRunId || data.createdByRunId !== registration.runId) return null;
-  if (!isCanonicalGitHubPullRequestUrl(data.url)) return null;
-  return { source: "agent_jwt", runId: registration.runId, agentId: registration.agentId, issueId, canonicalUrl: data.url };
-}
-
 export function workProductService(
   db: Db,
   opts: {
@@ -315,20 +302,7 @@ export function workProductService(
       return row ? toIssueWorkProduct(row) : null;
     },
 
-    /**
-     * `registration` is the authenticated signer, passed only by the create
-     * route for an `agent_jwt` actor. The row is signed when that
-     * run created it; the registration trigger re-checks the run in the same
-     * statement and keeps nothing it cannot verify. Callers cannot supply
-     * provenance through `data`.
-     */
-    createForIssue: async (
-      issueId: string,
-      companyId: string,
-      data: Omit<typeof issueWorkProducts.$inferInsert, "issueId" | "companyId">,
-      actorAgentId?: string | null,
-      registration?: { source: "agent_jwt"; runId: string; agentId: string } | null,
-    ) => {
+    createForIssue: async (issueId: string, companyId: string, data: Omit<typeof issueWorkProducts.$inferInsert, "issueId" | "companyId">, actorAgentId?: string | null) => {
       const row = await db.transaction(async (tx) => {
         await assertAgentInteraction(tx, { companyId, actorAgentId, operation: "edit", issueId,
           texts: [data.title, data.summary ?? ""], lock: true });
@@ -356,7 +330,6 @@ export function workProductService(
             ...data,
             companyId,
             issueId,
-            registrationProvenance: registrationProvenanceFor(issueId, data, registration),
           })
           .returning()
           .then((rows) => rows[0] ?? null);
@@ -426,10 +399,9 @@ export function workProductService(
             );
         }
 
-        const { registrationProvenance: _ignored, ...writable } = patch;
         return await tx
           .update(issueWorkProducts)
-          .set({ ...writable, updatedAt: new Date() })
+          .set({ ...patch, updatedAt: new Date() })
           .where(eq(issueWorkProducts.id, id))
           .returning()
           .then((rows) => rows[0] ?? null);
