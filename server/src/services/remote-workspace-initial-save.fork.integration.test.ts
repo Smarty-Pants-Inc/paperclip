@@ -484,12 +484,15 @@ describe("first save of a new repository workspace", () => {
     try { expect(await git(saved.root, "rev-parse", "HEAD")).toBe(moved); } finally { await saved.cleanup(); }
   }, 120_000);
 
-  it.each(["detached", "missing", "configured branches", "provision fast-forward"] as const)(
+  it.each(["detached", "missing", "configured branches", "provision fast-forward", "nested branch switch"] as const)(
     "recovers the exact source after loss or refuses visibly: %s", async scenario => {
-    const configured = scenario === "configured branches" || scenario === "provision fast-forward";
+    const configured = scenario !== "detached" && scenario !== "missing";
     const { input, companyId, issueId, agentId, environmentId, read, uploading, release } = await fresh(true, configured);
     const ownership = await seedContinuation({ companyId, issueId, agentId }, input.runId);
-    const provisionCommand = scenario === "provision fast-forward" ? "git merge --ff-only origin/main" : "printf provisioned > prepared.txt";
+    const nested = readRemoteWorkspaceAuthority(input.workspace.metadata)!.source.repositories![0]!.relativePath;
+    const provisionCommand = scenario === "provision fast-forward" ? "git merge --ff-only origin/main"
+      : scenario === "nested branch switch" ? `cd '${nested}' && (git diff --quiet HEAD origin/main || git switch -c moved)`
+      : "printf provisioned > prepared.txt";
     const ready = await prepareRemoteWorkspace({ ...input, provisionCommand });
     const repositories = readRemoteWorkspaceAuthority(ready.workspace.metadata)!.source.repositories!;
     const checkouts = (root: string) => [root, ...repositories.map(repo => path.join(root, repo.relativePath))];
@@ -544,7 +547,9 @@ describe("first save of a new repository workspace", () => {
     const workspace = await reserveRemoteWorkspace({ db, storage: input.storage, companyId, issueId, agentId, environmentId, runId,
       projectId: input.workspace.projectId, projectWorkspaceId: input.workspace.projectWorkspaceId, existingWorkspaceId: input.workspace.id,
       source: readRemoteWorkspaceAuthority(input.workspace.metadata)!.source });
-    const restore = prepareRemoteWorkspace({ db, storage: input.storage, workspace, runId, lease, target, provisionCommand });
+    const beforeRestore = await identitySnapshot(companyId, issueId);
+    const recover = () => prepareRemoteWorkspace({ db, storage: input.storage, workspace, runId, lease, target, provisionCommand });
+    const restore = recover();
     if (scenario === "detached" || scenario === "configured branches") {
       const { remoteRoot, reference } = await restore;
       expect.soft(await heads(remoteRoot)).toEqual(before);
@@ -559,16 +564,33 @@ describe("first save of a new repository workspace", () => {
       const refusal = await restore.then(() => "unexpectedly published another source", (error: Error) => error.message);
       expect.soft(refusal).toMatch(/remote_workspace_initial_source_unavailable/);
       expect.soft(readRemoteWorkspaceAuthority((await read()).metadata)?.snapshotId).toBeNull();
-      if (scenario === "provision fast-forward") {
+      if (scenario === "missing") {
+        await expect(recover()).rejects.toThrow("remote_workspace_initial_source_unavailable");
+      } else {
         await expect(saveRemoteWorkspace({ db, storage: input.storage, workspace: await read(), runId, lease, target,
           assertOwned: async () => {} })).rejects.toThrow("remote_workspace_initial_source_unavailable");
       }
+      expect(await identitySnapshot(companyId, issueId)).toEqual(beforeRestore);
     }
     const retained = initialRecipe(await read())!;
     expect(retained.runId).toBe(input.runId);
     expect(retained.clearedAt).toBeUndefined();
     const notes = await db.select().from(issueComments).where(eq(issueComments.issueId, issueId));
     expect(notes.filter(note => note.authorType === "system" && note.body.includes("edits were not saved"))).toHaveLength(1);
+    const stopped = notes.filter(note => note.authorType === "system" && note.body.includes("Recovery stopped"));
+    if (scenario === "detached" || scenario === "configured branches") {
+      expect(stopped).toHaveLength(0);
+    } else {
+      expect(stopped).toHaveLength(1);
+      const body = stopped[0]!.body;
+      const index = scenario === "nested branch switch" ? 1 : 0;
+      expect(body).toContain(before[index]!.slice(0, 12));
+      expect(body).not.toContain(before[index]!);
+      expect(body).toContain(index ? "additional checkout 1" : "primary checkout");
+      expect(body).toMatch(scenario === "missing" ? /unavailable/ : /provisioning moved/);
+      expect(body).toContain("current source");
+      expect(body).not.toMatch(/:\/\/|@/);
+    }
   }, 120_000);
 
   it.each([true, false])("hands off before upload only with reproducible network sources (network: %s)", async network => {
