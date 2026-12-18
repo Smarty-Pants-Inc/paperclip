@@ -86,7 +86,7 @@ import {
   openChildBlockerCondition,
   probeBlockedRootsFastPath,
 } from "./issue-blocker-attention-probe.js";
-import { releaseAfterLastBlockerRemoval, removalStillCurrent } from "./last-blocker-removal.fork.js";
+import { invalidateDependencyBlock, releaseAfterLastBlockerRemoval, removalStillCurrent } from "./last-blocker-removal.fork.js";
 import { parseTaskSearch, taskSearchCtes, taskSearchScore } from "./task-search.js";
 import { resolveActorSourceTrustForIssue } from "./source-trust.js";
 import {
@@ -13452,6 +13452,9 @@ export function issueService(db: Db) {
             assertTransition(receiptExisting.status, release.status);
             Object.assign(patch, release);
           }
+        }
+        if (receiptExisting.status === "blocked" && issueData.status === "blocked" && !blockedByIssueIds?.length) {
+          await invalidateDependencyBlock(tx, receiptExisting, { userId: actorUserId, agentId: actorAgentId });
         }
         // Reasserting Blocked or changing its blockers is a fresh decision even
         // when the status string stays the same. Invalidate recovery's prior

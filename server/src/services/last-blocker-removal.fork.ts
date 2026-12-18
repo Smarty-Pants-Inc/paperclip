@@ -26,7 +26,12 @@ async function latestBlock(tx: Db, companyId: string, issueId: string) {
     eq(activityLog.companyId, companyId), eq(activityLog.entityType, "issue"), eq(activityLog.entityId, issueId),
     inArray(activityLog.action, ["issue.created", "issue.updated"]), blockedStatusDetailsSql(activityLog.details),
   )).orderBy(desc(activityLog.createdAt), desc(activityLog.id)).limit(1);
-  return block;
+  if (!block) return null;
+  const [superseded] = await tx.select({ id: activityLog.id }).from(activityLog).where(and(
+    eq(activityLog.companyId, companyId), eq(activityLog.entityType, "issue"), eq(activityLog.entityId, issueId),
+    eq(activityLog.action, "kept_task_blocked"), sql`${activityLog.details}->>'blockActivityId' = ${block.id}`,
+  )).limit(1);
+  return superseded ? null : block;
 }
 
 /** Read the same current waits at release and through the final locked handoff.
@@ -50,8 +55,7 @@ async function readyRemovalBlock(db: Db, companyId: string, issueId: string, pha
 
 async function dependencyBlockActivity(tx: Db, issue: BlockedTask) {
   const block = await readyRemovalBlock(tx, issue.companyId, issue.id, "release");
-  const decision = block?.details;
-  if (!decision) return null;
+  if (!block) return null;
   // A saved answer owns the next turn. Moving a started task to todo would
   // invalidate its typed continuation before the assignee can read it.
   const { hasQueuedInteractionResponse, isVerifiedDependencyInteractionResponse } = await import("./queued-interaction-response.js");
@@ -69,6 +73,12 @@ async function dependencyBlockActivity(tx: Db, issue: BlockedTask) {
       })) return null;
     }
   }
+  return recordedDependencyBlock(tx, issue, block);
+}
+
+async function recordedDependencyBlock(tx: Db, issue: BlockedTask, block: NonNullable<Awaited<ReturnType<typeof latestBlock>>>) {
+  const decision = block.details;
+  if (!decision) return null;
   if (block.actorType === "system") {
     const owner = issue.unblockDescriptor?.owner;
     if (block.actorId !== NATIVE_STATUS_COMMITTER_ACTOR_ID || decision.source !== "native_status_decision" ||
@@ -93,6 +103,21 @@ async function dependencyBlockActivity(tx: Db, issue: BlockedTask) {
     (!issue.blockedTransitionAt || block.createdAt >= issue.blockedTransitionAt) &&
     !issue.unblockDescriptor && !decision.unblockDescriptor &&
     Array.isArray(decision.blockedByIssueIds) && decision.blockedByIssueIds.length > 0 ? block.id : null;
+}
+
+/** A board decision can reassert a block without writing issue.updated, and a
+ * route can publish it after commit. Retire just the old authority under the
+ * task lock; the age of the block and later dependency decisions are untouched. */
+export async function invalidateDependencyBlock(tx: Db, issue: BlockedTask, actor: {
+  userId?: string | null; agentId?: string | null;
+}) {
+  const actorId = actor.agentId ?? actor.userId;
+  if (!actorId) return;
+  const block = await latestBlock(tx, issue.companyId, issue.id);
+  if (!block || !await recordedDependencyBlock(tx, issue, block)) return;
+  await tx.insert(activityLog).values({ companyId: issue.companyId, entityType: "issue", entityId: issue.id,
+    actorType: actor.agentId ? "agent" : "user", actorId, agentId: actor.agentId,
+    action: "kept_task_blocked", details: { blockActivityId: block.id } });
 }
 
 /** The caller holds the dependent's row lock and has removed these edges.

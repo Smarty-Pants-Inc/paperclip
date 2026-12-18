@@ -8,7 +8,7 @@ import express from "express";
 import request from "supertest";
 import { expect, it } from "vitest";
 import {
-  agents, agentWakeupRequests, approvals, authUsers, companies, companyMemberships, completionContracts, heartbeatRuns,
+  activityLog, agents, agentWakeupRequests, approvals, authUsers, companies, companyMemberships, completionContracts, heartbeatRuns,
   documents, issueApprovals, issueComments, issueRelations, issueRequirementLinks, issues, nativeRunFinalizations,
   nativeRunResults, recordDatabases, recordRequirements, records, requirements, workAssessments, type Db,
 } from "@paperclipai/db";
@@ -586,6 +586,9 @@ describeAttentionEmbeddedPostgres("removing the last dependency of a blocked tas
       userActor: { type: "board", source: "session", userId, companyIds: [companyId], memberships } });
     expect(result.executions).toMatchObject([{ status: "executed" }]);
     expect(await blockedSince()).toEqual(before);
+    const markers = await h.db.select().from(activityLog).where(and(eq(activityLog.entityId, issueId),
+      eq(activityLog.action, "kept_task_blocked")));
+    expect(markers).toMatchObject([{ actorType: "user", actorId: userId, details: { blockActivityId: expect.any(String) } }]);
     expect.soft((await patch({ blockedByIssueIds: [] })).status).toBe("blocked");
     expect(await wakes()).toEqual([]);
   });
@@ -593,6 +596,9 @@ describeAttentionEmbeddedPostgres("removing the last dependency of a blocked tas
   it("invalidates the earlier dependency wait before a plain block's route activity is published", async () => {
     const { issueId, patch, wakes } = await fixture();
     await issueService(h.db).update(issueId, { status: "blocked", actorUserId: userId });
+    await issueService(h.db).update(issueId, { status: "blocked", actorUserId: userId });
+    expect(await h.db.select().from(activityLog).where(and(eq(activityLog.entityId, issueId),
+      eq(activityLog.action, "kept_task_blocked")))).toHaveLength(1);
     expect.soft((await patch({ blockedByIssueIds: [] })).status).toBe("blocked");
     expect(await wakes()).toEqual([]);
   });
