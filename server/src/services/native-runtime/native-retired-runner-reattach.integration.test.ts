@@ -36,6 +36,7 @@ import { claimNativeRestartRecoveries, currentNativeControllerIdentity } from ".
 import { insertMigratedNativeRunnerCheckpoint, nativeRunnerNeverAuthenticated, registerNativeRunnerCheckpoint } from "./native-runner-checkpoint.js";
 import { NATIVE_RUNNER_RETIREMENT_SCHEMA } from "./native-runner-retirement.js";
 import { currentControllerProcess } from "../controller-process-identity.js";
+import { createReusableLeaseHandoff } from "../environment-lease-handoff.js";
 import { appendHeartbeatRunEvent } from "../heartbeat-run-events.js";
 import { PROCESS_START_REQUESTED } from "../native-process-start-events.js";
 import { NATIVE_PROVIDER_DURABLE_EVENT_TYPES } from "./native-retired-backup-source.js";
@@ -48,6 +49,8 @@ type Case = {
   /** Whose run the verified suspended Runner record in the failover backup names. */
   backupOwner: "A" | "B";
   compareSave?: "legacy" | "current";
+  reusable?: "sameRun" | "handoff";
+  leaseChange?: "moved" | "otherHolder" | "differentBox" | "otherPolicy";
   /** The retired Runner's exit was recorded by a successor (process_exit). */
   stopProven: boolean;
   /** A person pressed Stop before the claim. */
@@ -108,7 +111,7 @@ describe.skipIf(!support.supported)("reattach of a proven-exited retired Runner 
       adapterType: "paperclip_runner", adapterConfig: { provider, model } });
     await db.insert(environments).values({ id: environmentId, name: `Test ${name}`, driver: "sandbox" });
     const issueId = uuid(), a = uuid(), b = uuid(), leaseA = uuid(), leaseB = uuid();
-    const boxA = `test-${uuid()}`, boxB = `test-${uuid()}`;
+    const boxA = `test-${uuid()}`, boxB = c.reusable === "handoff" ? boxA : `test-${uuid()}`;
     const providerSessionId = uuid(), normalizedSessionId = uuid(), runnerInstanceId = uuid();
     const remoteCwd = join(scratch, issueId); await mkdir(remoteCwd, { recursive: true });
     const [issue] = await db.insert(issues).values({ id: issueId, companyId, title: "Test continuation", assigneeAgentId: agentId,
@@ -150,10 +153,18 @@ describe.skipIf(!support.supported)("reattach of a proven-exited retired Runner 
     await db.update(heartbeatRuns).set({ driverKind, sessionIdBefore: providerSessionId, runnerProfileJson: profile(false),
       ...(c.personStop ? {} : { status: "failed", finishedAt: at(-41) }) }).where(eq(heartbeatRuns.id, b));
     await db.update(issues).set({ executionRunId: b }).where(eq(issues.id, issueId));
-    for (const [id, runId, providerLeaseId] of [[leaseA, a, boxA], [leaseB, b, boxB]] as const) {
-      await db.insert(environmentLeases).values({ id, heartbeatRunId: runId, companyId, environmentId, issueId, leasePolicy: "ephemeral",
-        provider: "boat", providerLeaseId, status: runId === a ? "expired" : "active", cleanupStatus: runId === a ? "success" : null,
-        releasedAt: runId === a ? at(-450) : null, acquiredAt: runId === a ? at(-490) : at(-95), metadata: { remoteCwd, driver: "sandbox", agentId } });
+    const bindingFor = (first: boolean) => ({ id: first ? leaseA : leaseB, heartbeatRunId: first ? a : b, companyId, environmentId,
+      executionWorkspaceId: null, issueId, provider: "boat", providerLeaseId: first ? boxA : boxB,
+      acquiredAt: first ? at(-490) : at(-95), metadata: { remoteCwd, driver: "sandbox", agentId } });
+    const handoff = c.reusable === "handoff" ? createReusableLeaseHandoff(bindingFor(true), bindingFor(false)) : null;
+    for (const first of [true, false]) {
+      const lease = bindingFor(first);
+      await db.insert(environmentLeases).values({ ...lease,
+        leasePolicy: handoff || (!first && c.reusable) ? "reuse_by_environment" : "ephemeral",
+        status: first ? "expired" : "active", cleanupStatus: first ? "success" : null, releasedAt: first ? at(handoff ? -95 : -450) : null,
+        metadata: { ...lease.metadata, ...(handoff ? first ? { reusableLeaseSuccessor: handoff } : {
+          reusableLeasePredecessor: handoff, sandboxLeaseAcquisition: { outcome: "resumed" },
+        } : {}) } });
     }
 
     // The controller root: A's verified failover backup (or the B-bound control's), and B's own controller journal.
@@ -279,6 +290,14 @@ describe.skipIf(!support.supported)("reattach of a proven-exited retired Runner 
       where company_id=$1 and run_id=$2 and part <> 'run-attach-template'`, [companyId, b]);
 
     // A condition of the proof made false at migration time (the claim itself is unchanged).
+    if (c.leaseChange === "otherHolder") {
+      await db.insert(environmentLeases).values({ ...bindingFor(true), id: uuid(), providerLeaseId: boxB,
+        status: "active", leasePolicy: "reuse_by_environment" });
+    } else if (c.leaseChange) {
+      await db.update(environmentLeases).set(c.leaseChange === "moved" ? { heartbeatRunId: a }
+        : c.leaseChange === "differentBox" ? { providerLeaseId: `other-${uuid()}` } : { leasePolicy: "retain_on_failure" })
+        .where(and(eq(environmentLeases.companyId, companyId), eq(environmentLeases.id, leaseB)));
+    }
     if (c.breaks === "stopMark") {
       const [current] = await db.select({ resultJson: heartbeatRuns.resultJson }).from(heartbeatRuns).where(eq(heartbeatRuns.id, b));
       await db.update(heartbeatRuns).set({ resultJson: { ...(current?.resultJson ?? {}),
@@ -394,6 +413,29 @@ describe.skipIf(!support.supported)("reattach of a proven-exited retired Runner 
       .toEqual({ error: PROBE, quarantined: false, passedMigration: true });
     expect(o.logs.some(line => line.includes("resumes its unsent attachment to the settled predecessor's session"))).toBe(true);
     expect(o.dispatch).toEqual({ live: true, localFile: false, connected: false, unusedTickets: 1 });
+  }, 120_000);
+
+  it.each(["sameRun", "handoff"] as const)("resumes B's unsent attachment on its own reusable lease (%s)", async reusable => {
+    // Same-run changes only B's policy. Handoff also puts both runs on the same allocation:
+    // A's old lease expired as B took it, and no B process identity was recorded.
+    const o = await runCase(reusable, { backupOwner: "A", stopProven: true, personStop: false, reusable,
+      noIncarnation: reusable === "handoff" });
+    expect(o.claimKind).toBe("reattach_remote_runner");
+    expect(o.retiredCommandMatches && o.historyCommandMatches).toBe(true);
+    expect(o.logs.some(line => line.includes("retired runner exit already recorded (process_exit)"))).toBe(true);
+    expect(o.journal).toMatchObject({ owner: "B", connections: 0, acked: 0, committed: 0, commands: ["run.attach:pending"] });
+    expect({ error: o.error, quarantined: o.quarantined, passedMigration: o.passedMigration })
+      .toEqual({ error: PROBE, quarantined: false, passedMigration: true });
+    expect(o.dispatch).toEqual({ live: true, localFile: false, connected: false, unusedTickets: 1 });
+  }, 120_000);
+
+  it.each(["moved", "otherHolder", "differentBox", "otherPolicy"] as const)("refuses a changed reusable lease (%s)", async leaseChange => {
+    const o = await runCase(leaseChange === "otherPolicy" ? "policy" : leaseChange, {
+      backupOwner: "A", stopProven: true, personStop: false, reusable: "handoff", noIncarnation: true, leaseChange,
+    });
+    expect(o.claimKind).toBe("reattach_remote_runner");
+    expect(o.passedMigration).toBe(false);
+    expect(o.error).toBe("runner_state_identity_mismatch: authority_indeterminate");
   }, 120_000);
 
   it.each(["legacy", "current"] as const)("matches a verified %s Pi save across a launch-time model change", async compareSave => {
