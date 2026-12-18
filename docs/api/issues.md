@@ -217,7 +217,7 @@ When the request includes `blockedByIssueIds`, the response also includes:
 
 Empty arrays are confirmed-empty state, not missing data. For example, clearing all blockers returns `blockedByIssueIds: []` and `blockedBy: []`; `blocks: []` likewise confirms that the issue blocks nothing.
 
-If an edit removes the last blocker from an agent-assigned task that stays `blocked`, Paperclip queues `issue_blockers_resolved` for the assignee. The removed blocker need not be `done`. Repeating an empty list does not queue another wake. An explicit change to `todo` uses the normal status-change wake instead.
+When the recorded reason for `blocked` is the dependency set alone, removing the last blocker queues `issue_blockers_resolved` for the assignee. The removed blocker need not be `done`. For a REST dependency wait, set `status: "blocked"` and the nonempty `blockedByIssueIds` together, without a separate `unblockDescriptor`. A later status-only block, an independent unblock request or a missing decision keeps the task blocked. Repeating an empty list does not queue another wake. An explicit change to `todo` uses the normal status-change wake instead.
 
 For a compact write receipt, request the minimal representation:
 
