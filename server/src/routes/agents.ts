@@ -1,7 +1,7 @@
 import { withRemoteCommandAdapter } from "@paperclipai/adapter-utils/remote-command-environment";
 import { hostCommandsRestricted, hostWorkspaceCommandUnavailable, managedSandboxFloorActive, permittedWorkingFolderConfig } from "../services/managed-sandbox-host-floor.js";
 import { resolveLoginEnvironmentTarget } from "../services/login-environment.js";
-import { assertSupportSessionMayMintCredentials, assertSupportSessionMayReadRun, runsHiddenFromSupportSession, supportSessionGoogleDataRestricted, operationsHiddenFromSupportSession, withoutAgentErrorForSupportSession, withoutGoogleOperationsForSupportSession, withoutSavedRunTextForSupportSession, withoutGoogleRunContentForSupportSession } from "../services/cloud-support-session.js";
+import { assertSupportSessionMayMintCredentials, assertSupportSessionMayReadRun, supportSessionGoogleDataRestricted, operationsHiddenFromSupportSession, withoutAgentErrorForSupportSession, withoutGoogleOperationsForSupportSession, withoutSavedRunTextForSupportSession, withoutGoogleRunContentForSupportSession } from "../services/cloud-support-session.js";
 import { supportsUnscopedHeartbeat } from "../services/heartbeat-policy.js";
 import { issueAttentionVisibilityService } from "../services/issue-attention-visibility.js";
 import { checkAgentProtectedEnvironmentKeys } from "../services/protected-environment-keys.js";
@@ -13,7 +13,6 @@ import { readTaskPanelActivations } from "../services/plugin-task-panels.js";
 import { enqueueNativeRuntimeResponse } from "../services/native-runtime/native-runtime-response-delivery.js";
 import { crossProcessWorkEnabled } from "../services/cross-process-work.js";
 import { durableNativeResponsesEnabled } from "../services/native-runtime/native-command-delivery.js";
-import { latestFailedRunsByAgent } from "@paperclipai/shared";
 import { agentConfigurationSpec } from "@paperclipai/shared";
 import { agentConfigurationRevision, restoreAgentConfigurationRedactions } from "../lib/agent-configuration-revision.js";
 import { CEO_HIRING_DENIAL_KEY, ceoHiringDenial, normalizeAgentPermissions } from "../lib/agent-permissions.js";
@@ -42,7 +41,6 @@ import { dotRunnerBroker } from "../services/dot-runner-broker.js";
 import { publicMcpConfig } from "../services/public-mcp/oauth.js";
 import { connectionIntentDeliveryService } from "../services/connection-intent-delivery.js";
 import { completeConnectionIntentSchema } from "@paperclipai/shared";
-import { HEARTBEAT_RUN_LIST_DEFAULT_LIMIT, HEARTBEAT_RUN_LIST_MAX_LIMIT } from "@paperclipai/shared";
 import { agentFileStore, agentFileTokenFromHash } from "../services/agent-file-store.js";
 import { pipelineToResponse } from "../http/response-pipeline.js";
 import { listOpenRouterModels } from "../services/openrouter-models.js";
@@ -82,7 +80,7 @@ import { issueRunPresenceService } from "../services/issue-run-presence.js";
 import { createIssueLiveRunsReadTiming, createLiveRunsReadTiming } from "../services/live-runs-timing.js";
 import { runModelColumn } from "../services/heartbeat/run-model.js";
 import { returnStoppedWaitingTaskToTodo } from "../services/heartbeat/stopped-waiting-task.js";
-import { readPreloadedHeartbeatRunRedactions } from "../services/heartbeat/run-state.js";
+import { handleListCompanyHeartbeatRuns } from "./heartbeat-runs-list-helpers.js";
 import {
   hydrateAndRedactHeartbeatRun,
   listAndRedactHeartbeatRunWorkspaceOperations,
@@ -349,10 +347,8 @@ import {
 } from "../services/change-consent-gate.js";
 import {
   canActorReadHeartbeatRun,
-  getHeartbeatRunReadDecisions,
   canActorReadWorkspaceOperation,
   filterReadableWorkspaceOperations,
-  redactHeartbeatRunListRow,
   type HeartbeatRunReadOptions,
 } from "../services/heartbeat-run-privacy.js";
 import {
@@ -8069,37 +8065,11 @@ function inlineAgentFileMimeType(filename: string): string | null {
   router.get("/companies/:companyId/heartbeat-runs", async (req, res) => {
     const companyId = req.params.companyId as string;
     assertCompanyAccess(req, companyId);
-    if (!(await assertRunTelemetryReadAllowed(req, res, companyId))) return;
-    const agentId = req.query.agentId as string | undefined;
-    const limitParam = req.query.limit as string | undefined;
-    const limit = limitParam
-      ? Math.max(1, Math.min(HEARTBEAT_RUN_LIST_MAX_LIMIT, parseInt(limitParam, 10) || HEARTBEAT_RUN_LIST_DEFAULT_LIMIT))
-      : HEARTBEAT_RUN_LIST_DEFAULT_LIMIT;
-    const offsetParam = req.query.offset as string | undefined;
-    const offset = offsetParam ? Math.max(0, parseInt(offsetParam, 10) || 0) : undefined;
-    const summary = req.query.summary === "true" || req.query.summary === "1";
-    const latestFailuresOnly = req.query.latestFailuresOnly === "true";
-    const listOptions = latestFailuresOnly
-      ? { summary, offset, latestFailuresOnly: true }
-      : { summary, offset };
-    const recentRuns = await heartbeat.list(companyId, agentId, limit, listOptions);
-    const runs = latestFailuresOnly ? latestFailedRunsByAgent(recentRuns) : recentRuns;
-    const preloadedRegistries = readPreloadedHeartbeatRunRedactions(runs);
-    // A Paperclip support session gets the unreadable shape for runs that
-    // used the owner's Google Workspace connections.
-    const [readDecisions, googleRuns] = await Promise.all([
-      getHeartbeatRunReadDecisions(db, access, req.actor, runs, {
-        verifiedCompanyScopeReadId: companyId,
-      }),
-      runsHiddenFromSupportSession(db, req.actor, companyId, runs.map((run) => run.id)),
-    ]);
-    const payload = runs.map((run, index) =>
-      (readDecisions[index] && !googleRuns.has(run.id) ? run : redactHeartbeatRunListRow(run)));
-    const viewerUserId = req.actor.type === "board" ? getActorInfo(req).actorId : null;
-    res.json(
-      preloadedRegistries
-        ? await runRedactions.redactForRuns(companyId, payload, viewerUserId, { preloadedRegistries })
-        : await runRedactions.redactForRuns(companyId, payload, viewerUserId),
+    await handleListCompanyHeartbeatRuns(
+      { db, access, heartbeat, runRedactions, assertRunTelemetryReadAllowed },
+      req,
+      res,
+      companyId,
     );
   });
 
