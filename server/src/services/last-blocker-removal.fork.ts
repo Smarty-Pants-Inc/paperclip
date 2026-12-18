@@ -50,11 +50,11 @@ export async function wakeAfterLastBlockerRemoval(
   )).limit(1);
   if (remaining || !await dependencyOwnsBlock(tx, issue)) return;
 
-  // Native completion writes its wake while holding the blocker's row. Either
-  // see that wake below, or commit the removal before it can read the edge.
+  // Check company scope without locking the child. Native completion and the
+  // removal serialize on the deleted relation, after their respective task locks.
   const blockers = await tx.select({ id: issues.id }).from(issues).where(and(
     eq(issues.companyId, companyId), inArray(issues.id, removedIds),
-  )).orderBy(issues.id).for("share");
+  ));
   if (blockers.length !== removedIds.length) return;
 
   // Match the key a completion of this set would have used, not a generic empty set.
