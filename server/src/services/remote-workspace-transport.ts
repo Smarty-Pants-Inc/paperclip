@@ -129,7 +129,7 @@ const SANDBOX_SETUP_CAUSE = /^remote_workspace_(prepare|repository|restore)_fail
 const SANDBOX_RECOVERY_ATTACHMENT_CAUSE =
   /^remote_workspace_recovery_attachment_invalid: reason=(?:invalid_attachment|unsafe_attachment|missing_workspace|attachment_proof_changed|filesystem)(?: code=E[A-Z0-9]{1,20})?$/;
 
-type RemoteWorkspaceOperation = "prepare" | "repository" | "archive_helper" | "capture" | "download" | "upload" | "restore" | "cleanup" | "recovery_attachment";
+type RemoteWorkspaceOperation = "prepare" | "repository" | "repository_access" | "archive_helper" | "capture" | "download" | "upload" | "restore" | "cleanup" | "recovery_attachment";
 
 export class RemoteWorkspaceOperationTimeoutError extends Error {
   constructor(readonly operation: RemoteWorkspaceOperation, readonly timeoutMs: number) {
@@ -707,6 +707,29 @@ export function remoteWorkspaceRepositoryPath(remoteRoot: string, repository: {
   return repository.readOnly
     ? path.posix.join(path.posix.dirname(remoteRoot), ".paperclip-referenced", path.posix.basename(remoteRoot), repository.id)
     : path.posix.join(remoteRoot, repository.relativePath);
+}
+
+/**
+ * Ours: whether this run may read a repository NOW, checked as a fresh acquisition is authorized: the run's own Git
+ * credential (resolveGitAuth, as a clone gets it) lists the repository's refs from the sandbox. Nothing is fetched or
+ * written. A refusal, a missing repository or a credential failure is false, never an error the caller must classify.
+ */
+export async function verifyRemoteRepositoryAccess(input: {
+  target: RemoteWorkspaceTarget; repoUrl: string; resolveGitAuth: GitRemoteAuthProvider;
+}): Promise<boolean> {
+  const script = String.raw`const cp=require('node:child_process');const {promisify}=require('node:util');const exec=promisify(cp.execFile);
+  (async()=>{const [raw]=process.argv.slice(1),input=JSON.parse(raw);const noConfig={GIT_TERMINAL_PROMPT:'0',GIT_CONFIG_NOSYSTEM:'1',GIT_CONFIG_GLOBAL:'/dev/null',GIT_CONFIG_SYSTEM:'/dev/null',GIT_CONFIG_COUNT:'0',GIT_CONFIG_PARAMETERS:'',GIT_TEMPLATE_DIR:'',GIT_ASKPASS:'',SSH_ASKPASS:''};
+  const env={...process.env,...noConfig};for(const key of Object.keys(env))if(/^GIT_CONFIG_(KEY|VALUE)_\d+$/.test(key))delete env[key];
+  for(const key of input.authEnvKeys)if(/^GIT_CONFIG_(COUNT|(KEY|VALUE)_\d+)$/.test(key)&&process.env[key]!==undefined)env[key]=process.env[key];
+  await exec('git',['-c','core.hooksPath=/dev/null',...input.authArgs,'ls-remote','--',input.repoUrl],{env,maxBuffer:64*1024*1024});
+  process.stdout.write(JSON.stringify({readable:true}));
+  })().catch(()=>{process.stdout.write(JSON.stringify({readable:false}))});`;
+  try {
+    const auth = await input.resolveGitAuth(input.repoUrl);
+    const output = await command(input.target, "repository_access", ["-e", script,
+      JSON.stringify({ repoUrl: input.repoUrl, authArgs: auth?.configArgs ?? [], authEnvKeys: Object.keys(auth?.env ?? {}) })], auth?.env);
+    return (JSON.parse(output) as { readable?: unknown }).readable === true;
+  } catch { return false; }
 }
 
 export async function prepareRemoteRepository(input: {
