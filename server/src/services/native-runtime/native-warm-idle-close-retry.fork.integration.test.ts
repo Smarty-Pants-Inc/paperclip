@@ -3,7 +3,9 @@ import { createHash, randomUUID } from "node:crypto";
 import { chmod, cp, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { and, eq, sql } from "drizzle-orm";
-import { completionContracts, environmentLeases, environments, heartbeatRuns, issues, nativeRunFinalizations } from "@paperclipai/db";
+import { completionContracts, environmentLeases, environments, heartbeatRuns, issues, nativeRunFinalizations,
+  statusDecisionEffects, workspaceOperations } from "@paperclipai/db";
+import { NATIVE_RUN_FINALIZATION_WORK_QUERY } from "../idle-sleep-safety.js";
 import type { AdapterSandboxExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
 import { afterAll, expect, vi } from "vitest";
 import { canonicalNativeRuntimeContextDigest, createNativeSessionBackend, createRunnerdCodexTransport, DurablePrpControlPlane }
@@ -16,7 +18,7 @@ import { NativeControllerRecoveryWaitingError } from "./native-controller-recove
 import { buildNativeCompletionContract } from "./completion-contracts.js";
 import {
   closeIdleWarmNativeSessionsForRestart, closeWarmNativeSessionsForEnvironment, executePaperclipNativeSession,
-  idleWarmNativeSessionOwners, scopedRunnerdStateRoot,
+  idleWarmNativeSessionOwners, prepareIdleWarmNativeSessionsForSleep, scopedRunnerdStateRoot,
   WARM_IDLE_CLOSE_MAX_RETRIES, warmIdleCloseRetryTiming, warmNativeSessionHeldOnSandbox,
 } from "./native-session-executor.js";
 import { materializeAsset } from "./runtime-context.js";
@@ -35,7 +37,7 @@ describeEmbeddedPostgres("a warm owner whose idle close failed", () => {
 
   realProcessIt.each(["first write commits", "first write refused", "late refusal", "late commit", "retained runner", "expiry then idle"])(
     "one warning per close reason and a restorable journal after failed idle close: %s", exerciseOwner, 150_000);
-  const endings = ["failed turn", "failed close", "saved expiry", "forced sweep", "live owner", "stale generation"];
+  const endings = ["sleep sweep", "failed turn", "failed close", "saved expiry", "forced sweep", "live owner", "stale generation"];
   realProcessIt.each(endings)("the next controller checks the warm owner after finalization: %s", exerciseOwner, 90_000);
 
   async function exerciseOwner(scenario: string) {
@@ -183,15 +185,36 @@ describeEmbeddedPostgres("a warm owner whose idle close failed", () => {
         }
         if (scenario === "stale generation") await db.update(nativeRunFinalizations)
           .set({ controllerGeneration: before.controllerGeneration + 1 }).where(eq(nativeRunFinalizations.runId, runId));
-        if (!failTurn && scenario !== "live owner") {
+        const staysWarm = scenario === "live owner" || scenario === "sleep sweep";
+        if (!failTurn && !staysWarm) {
           expect(await closeWarmNativeSessionsForEnvironment({ db, environmentId, providerLeaseId, ownerRunId: runId,
             reason: "warm window ended", forceStopUnsettled: scenario === "forced sweep" })).toMatchObject({ closed: 1, failed: 0 });
         }
-        expect(runnerExited).toBe(scenario !== "live owner");
+        expect(runnerExited).toBe(!staysWarm);
         // Both the finalizer claim and the status commit normally clear the previous failure detail.
         await finalizeNativeRun({ db, runId, workspaceFinalizeStatus: "succeeded", projectRunStatus: true });
         const finalized = await readOwner();
         expect(finalized).toMatchObject({ phase: "committed", resultId: before.resultId });
+        if (scenario === "sleep sweep") {
+          // Complete the other durable work so only the real close receipt can change the idle decision.
+          await db.update(heartbeatRuns).set({ costAccountingPending: false }).where(eq(heartbeatRuns.id, runId));
+          await db.insert(workspaceOperations).values({ companyId, issueId, heartbeatRunId: runId,
+            phase: "workspace_finalize", status: "succeeded", finishedAt: new Date() });
+          await db.update(statusDecisionEffects).set({ deliveryState: "delivered", deliveredAt: new Date(), nextAttemptAt: null })
+            .where(eq(statusDecisionEffects.decisionId, finalized.decisionId!));
+          const pending = async () => (await db.execute(sql`${sql.raw(NATIVE_RUN_FINALIZATION_WORK_QUERY)} AND f.run_id = ${runId}`)).length > 0;
+          expect(await pending()).toBe(false);
+          await prepareIdleWarmNativeSessionsForSleep({ canRetire: () => true });
+          expect(held()).toBe(false);
+          expect(runnerExited).toBe(true);
+          const closed = await readOwner();
+          expect(closed.failureDetail?.warmSessionClosed).toMatchObject({ controllerBootId: before.controllerBootId });
+          expect(await pending()).toBe(false);
+          await db.update(nativeRunFinalizations).set({ failureDetail: { ...closed.failureDetail, retry: true } })
+            .where(eq(nativeRunFinalizations.runId, runId));
+          expect(await pending()).toBe(true);
+          return;
+        }
         const [ownerRun] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
         expect(ownerRun!.status).toBe("succeeded");
         const checkpoint = ownerRun!.runnerProfileJson?.sessionCheckpoint as { providerSessionId: string };
