@@ -19,6 +19,7 @@ import { requestTaskRetry } from "../services/task-retry.js";
 import { heartbeatService, shouldAutoCheckoutIssueForWake } from "../services/heartbeat.js";
 import { issueService } from "../services/issues.js";
 import { closeProcessRunAdmission, resetProcessRunAdmissionForTests } from "../services/heartbeat/run-admission.js";
+import { issueTreeControlService } from "../services/issue-tree-control.js";
 
 // A GitHub review the SERVER superseded while its workspace was only prepared, whose prepared epoch the workspace already set
 // aside: the recovery worker settles its hold with nothing to recover. Driven the way production drives it: the hold as the
@@ -361,6 +362,91 @@ describe.skipIf(!support.supported)("a superseded review's settlement, through t
     const after = await task(f);
     expect({ status: after.status, route: after.unblockDescriptor, started: (await runsAndCheckouts(f)).length })
       .toEqual({ status: "blocked", route: { owner: "board", action: expect.stringMatching(/send a message/i) }, started: 0 });
+  }, 90_000);
+
+  // Every other way the recorded replacement can end without a run must bring the named wait back too, durably (the worker's
+  // sweep reconciles it). A board Pause cancels the runless replacement, and Resume without waking agents does not recreate it.
+  it("a replacement a board Pause cancelled, resumed without waking agents, brings the named wait back", async () => {
+    const f = await seed("superseded_review", { retired: true });
+    await replacementWaiting(f);
+    await sweep();
+    expect((await task(f)).status, "lifted for the waiting replacement").toBe("todo");
+    const tree = issueTreeControlService(db);
+    const actor = { actorType: "user" as const, actorId: PERSON, userId: PERSON };
+    // The board's Pause, as its route makes it: the hold, then the runless wakes under it cancelled.
+    const paused = await tree.createHold(f.companyId, f.issueId, { mode: "pause", actor });
+    await tree.cancelUnclaimedWakeupsForTree(f.companyId, f.issueId, "Cancelled because an active subtree pause hold was created");
+    await tree.releaseHold(f.companyId, f.issueId, paused.hold.id, { actor, reason: "Resume without waking agents" });
+    await sweep();
+    const [wake] = await db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, f.companyId),
+      sql`${agentWakeupRequests.payload}->>'issueId' = ${f.issueId}`));
+    const after = await task(f);
+    expect({ replacement: wake?.status, status: after.status, route: after.unblockDescriptor, started: (await runsAndCheckouts(f)).length })
+      .toEqual({ replacement: "cancelled", status: "blocked", route: { owner: "board", action: expect.stringMatching(/send a message/i) }, started: 0 });
+  }, 90_000);
+
+  // A crash between a refusal's commit and anything after it: the replacement is settled as skipped, and nothing else ran.
+  // The worker's sweep still brings the named wait back.
+  it("a replacement refused just before a crash brings the named wait back on the worker's next sweep", async () => {
+    const f = await seed("superseded_review", { retired: true });
+    await replacementWaiting(f);
+    await sweep();
+    expect((await task(f)).status, "lifted for the waiting replacement").toBe("todo");
+    // The refusal's own commit (durable-chat-wakeup.ts records a decline for good this way), and then the process is gone.
+    await db.update(agentWakeupRequests).set({ status: "skipped", finishedAt: new Date(), error: "authority_conversation_binding",
+      updatedAt: new Date() }).where(and(eq(agentWakeupRequests.companyId, f.companyId), eq(agentWakeupRequests.status, "deferred_issue_execution"),
+      sql`${agentWakeupRequests.payload}->>'issueId' = ${f.issueId}`));
+    await sweep();
+    const after = await task(f);
+    expect({ status: after.status, route: after.unblockDescriptor, started: (await runsAndCheckouts(f)).length })
+      .toEqual({ status: "blocked", route: { owner: "board", action: expect.stringMatching(/send a message/i) }, started: 0 });
+  }, 90_000);
+
+  // The wake queue fails the replacement when its agent can no longer be invoked. The task is never left in To do with
+  // nothing to run it: the assignee check blocks it.
+  it("never-OK: a replacement the wake queue failed never leaves the task in To do with nothing to run it", async () => {
+    const f = await seed("superseded_review", { retired: true });
+    await replacementWaiting(f);
+    await sweep();
+    expect((await task(f)).status, "lifted for the waiting replacement").toBe("todo");
+    const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId));
+    await db.update(agents).set({ status: "terminated" }).where(eq(agents.id, run!.agentId));
+    await runsAndCheckouts(f);
+    await sweep();
+    const [wake] = await db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, f.companyId),
+      sql`${agentWakeupRequests.payload}->>'issueId' = ${f.issueId}`));
+    expect({ replacement: wake?.status, status: (await task(f)).status }).toEqual({ replacement: "failed", status: "blocked" });
+  }, 90_000);
+
+  // After the lift, a person blocks the task again and describes the block while the replacement still waits. That is the
+  // person's veto, as one made before the settlement is: the replacement waits behind it, and its admission and checkout
+  // never erase the block or its description. The person's own message still continues the task.
+  it("never-OK: a person's block after the lift holds the waiting replacement through the passes and checkout", async () => {
+    const f = await seed("superseded_review", { retired: true });
+    await replacementWaiting(f);
+    await sweep();
+    expect((await task(f)).status, "lifted for the waiting replacement").toBe("todo");
+    const described = { owner: { userId: PERSON }, action: "Hold the newer review until I check the reviewer" };
+    await db.update(issues).set({ status: "blocked", unblockDescriptor: described, blockedTransitionAt: new Date(), updatedAt: new Date() })
+      .where(eq(issues.id, f.issueId));
+    const queued = await runsAndCheckouts(f);
+    await sweep();
+    const after = await task(f);
+    expect({ started: queued.length, task: after.status, descriptor: after.unblockDescriptor })
+      .toEqual({ started: 0, task: "blocked", descriptor: described });
+    const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId));
+    const messageId = randomUUID();
+    await db.insert(issueComments).values({ id: messageId, companyId: f.companyId, issueId: f.issueId, authorType: "user",
+      authorUserId: PERSON, body: "Go ahead with the newer review.", createdAt: new Date() });
+    closeProcessRunAdmission();
+    try {
+      await heartbeatService(db).wakeup(run!.agentId, { source: "on_demand", triggerDetail: "manual", reason: "issue_commented",
+        payload: { issueId: f.issueId, commentId: messageId }, requestedByActorType: "user", requestedByActorId: PERSON,
+        contextSnapshot: { issueId: f.issueId, taskId: f.issueId, source: "issue.comment", wakeReason: "issue_commented",
+          commentId: messageId, wakeCommentId: messageId, wakeCommentIds: [messageId] } });
+    } finally { resetProcessRunAdmissionForTests(); }
+    const continued = await runsAndCheckouts(f);
+    expect(continued.map(row => row.contextSnapshot?.wakeReason), "the person's message starts its run").toContain("issue_commented");
   }, 90_000);
 
   // With no replacement, the settled review is the task's outcome, not a failure to retry: Retry names the stopped review as
