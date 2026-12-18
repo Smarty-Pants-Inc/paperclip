@@ -1,5 +1,5 @@
 import { expect, test } from "@playwright/test";
-import { idle, json, setup } from "./agent-chat.shared";
+import { idle, json, send, setup } from "./agent-chat.shared";
 
 // Fork-only: how a message from the plain chat composer is stored and drawn (this fork's plain composer; a
 // marked message shows as typed, an agent reply and an unmarked row stay Markdown). Real server, real browser.
@@ -66,6 +66,42 @@ test("a plain composer message shows as typed to the sender and another viewer, 
   } finally { await viewerContext.close(); await f.restore(); }
 });
 
+test("delivered plain messages keep remote images literal and preserve document links for both viewers", async ({ page, request, browser }, testInfo) => {
+  const f = await setup(request);
+  const viewer = await browser.newPage({ baseURL: testInfo.project.use.baseURL });
+  const screens = [page, viewer];
+  const remote = "![x](https://example.test/a.png)";
+  const href = "/PAP/issues/PAP-1271#document-output";
+  const requests: string[] = [];
+  try {
+    // An unassigned task uses the plain chat composer without an agent echoing the image as Markdown.
+    const task = await json(await request.post(`/api/companies/${f.company.id}/issues`, { data: {
+      title: "Saved document", status: "todo", assigneeUserId: null,
+    } }));
+    await Promise.all(screens.map(async (screen, index) => {
+      await screen.context().route(/^https?:\/\/example\.test\//, route => {
+        requests.push(`${index ? "viewer" : "sender"}: ${route.request().url()}`);
+        return route.abort();
+      });
+      await screen.goto(`/${f.company.issuePrefix}/issues/${task.identifier}`);
+      await expect(screen.getByTestId("task-chat-composer-input").last()).toBeVisible({ timeout: 20_000 });
+    }));
+    await send(page, `${remote}\n[Saved document](${href})\n![local](/favicon-32x32.png)`);
+    const check = () => Promise.all(screens.map(async screen => {
+      const message = screen.getByTestId("task-chat-human-bubble").last().locator('[data-body-format="plain"]');
+      const link = message.getByRole("link", { name: "Saved document" });
+      await expect(link).toBeVisible({ timeout: 30_000 });
+      await expect.poll(() => message.locator('img[alt="local"]').evaluate((image: HTMLImageElement) => image.naturalWidth)).toBeGreaterThan(0);
+      expect.soft(await link.getAttribute("href")).toBe(href);
+      expect.soft(await message.textContent()).toContain(remote);
+      expect.soft(requests).toEqual([]);
+    }));
+    await check();
+    await Promise.all(screens.map(screen => screen.reload()));
+    await check();
+  } finally { await viewer.close(); await f.restore(); }
+});
+
 test("a queued plain message keeps external images literal and shows its screenshot below the text", async ({ page, request }, testInfo) => {
   const f = await setup(request);
   try {
@@ -85,18 +121,18 @@ test("a queued plain message keeps external images literal and shows its screens
     await page.goto(`/${f.company.issuePrefix}/issues/${task.identifier}`);
     await expect(page.getByTestId("task-chat-composer-stop").last()).toBeVisible({ timeout: 30_000 });
     const screenshot = await json(await request.post(`/api/companies/${f.company.id}/issues/${task.id}/attachments`, {
-      multipart: { file: { name: "screen.png", mimeType: "image/png", buffer: await page.screenshot() } },
+      multipart: { file: { name: "screen].png", mimeType: "image/png", buffer: await page.screenshot() } },
     }));
     const literal = "![x](https://example.test/a.png)\n![y](http://example.test/b.png)\n![z](//example.test/c.png)";
-    const body = `${literal}\n\n![screen.png](${screenshot.contentPath})\n![local](/favicon-32x32.png)`;
+    const body = `${literal}\n\n![screen\\].png](${screenshot.contentPath})\n![local](/favicon-32x32.png)`;
     const comment = await json(await request.post(`/api/issues/${task.id}/comments`, { data: {
       body, bodyFormat: "plain", attachmentIds: [screenshot.id], clientRequestId: crypto.randomUUID(),
     } }));
     const row = page.getByTestId(`task-chat-queued-message-${comment.id}`);
     const text = row.locator('[data-body-format="plain"]');
     await expect(text).toBeVisible({ timeout: 30_000 });
-    const image = row.getByRole("img", { name: "screen.png" });
-    for (const name of ["screen.png", "local"]) {
+    const image = row.getByRole("img", { name: "screen].png" });
+    for (const name of ["screen].png", "local"]) {
       await expect.poll(() => row.getByRole("img", { name }).evaluate((img: HTMLImageElement) => img.naturalWidth)).toBeGreaterThan(0);
     }
     expect.soft(requests).toEqual([]);

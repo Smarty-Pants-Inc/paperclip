@@ -92,8 +92,10 @@ function MarkdownAgentMention({ agentId, children, style }: {
 }
 
 /** A mention chip, as Markdown and plain message bodies draw `[label](mention href)`. */
-export function MentionChipLink({ mention, children, style }: {
+export function MentionChipLink({ mention, sourceHref, children, style }: {
   mention: ParsedMentionChip;
+  /** The identifier alone loses the company path and document or comment anchor. */
+  sourceHref?: string;
   children: ReactNode;
   style?: React.CSSProperties;
 }) {
@@ -103,7 +105,7 @@ export function MentionChipLink({ mention, children, style }: {
   const targetHref = mention.kind === "project"
     ? `/projects/${mention.projectId}`
     : mention.kind === "issue"
-      ? `/issues/${mention.identifier}`
+      ? parseIssueReferenceFromHref(sourceHref)?.href ?? `/issues/${mention.identifier}`
       : mention.kind === "skill"
         ? `/skills/${mention.skillId}`
         : mention.kind === "routine"

@@ -13,7 +13,8 @@ export type PlainTextSegment =
   | { kind: "mention"; label: string; href: string }
   | { kind: "image"; alt: string; src: string; title: string | undefined };
 
-const NODE_SYNTAX = /(!?)\[([^\]\n]*)\]\(([^()\s]+)(?: "([^"\n]*)")?\)/g;
+// The composer escapes brackets in filenames. Keep the escapes for byte-for-byte serialization.
+const NODE_SYNTAX = /(!?)\[((?:\\.|[^\]\\\n])*)\]\(([^()\s]+)(?: "([^"\n]*)")?\)/g;
 
 export function imageSyntax(alt: string, src: string, title: string | undefined) {
   return `![${alt}](${src}${title !== undefined ? ` "${title}"` : ""})`;

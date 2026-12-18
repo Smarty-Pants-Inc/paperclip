@@ -5,11 +5,21 @@ import { imageSyntax, mentionSyntax, plainTextLines, plainTextLinks } from "../l
 import { safeNavigableUrl } from "../lib/safe-url";
 import { MentionChipLink } from "./MarkdownBody";
 
+// A navigable address isn't necessarily safe to fetch just by displaying a message.
+function localImageUrl(src: string) {
+  const url = safeNavigableUrl(src);
+  return url && typeof window !== "undefined" && new URL(url, document.baseURI).origin === window.location.origin
+    ? url : null;
+}
+
+function imageLabel(alt: string) {
+  return alt.replace(/\\([[\]])/g, "$1");
+}
+
 /**
  * A message stored in plain format, shown exactly as typed: no Markdown, line
- * breaks kept. Web addresses are clickable, and mention and image syntax are
- * drawn as the plain-text composer draws them (both read the text with
- * `plainTextLines`).
+ * breaks kept. Web addresses are clickable. Mentions and local images use
+ * the composer's syntax; remote images stay literal for every viewer.
  */
 export function PlainMessageBody({ children: text, className, renderThumbnails, onImageClick }: {
   children: string;
@@ -23,10 +33,9 @@ export function PlainMessageBody({ children: text, className, renderThumbnails, 
   if (thumbnails) {
     lines = lines.map(line => line.filter(segment => {
       if (segment.kind !== "image") return true;
-      // A navigable address isn't necessarily safe to fetch just by showing the queue.
-      const url = safeNavigableUrl(segment.src);
-      if (!url || typeof window === "undefined" || new URL(url, document.baseURI).origin !== window.location.origin) return true;
-      thumbnails.set(url, segment.alt);
+      const url = localImageUrl(segment.src);
+      if (!url) return true;
+      thumbnails.set(url, imageLabel(segment.alt));
       return false;
     }));
     // The composer separates the attached files from the message by a blank line.
@@ -44,22 +53,23 @@ export function PlainMessageBody({ children: text, className, renderThumbnails, 
             if (segment.kind === "mention") {
               const mention = parseMentionChipHref(segment.href);
               return mention
-                ? <MentionChipLink key={index} mention={mention}>{segment.label}</MentionChipLink>
+                ? <MentionChipLink key={index} mention={mention} sourceHref={segment.href}>{segment.label}</MentionChipLink>
                 : <Fragment key={index}>{mentionSyntax(segment.label, segment.href)}</Fragment>;
             }
             if (segment.kind === "image") {
-              const src = renderThumbnails ? null : safeNavigableUrl(segment.src);
+              const src = renderThumbnails ? null : localImageUrl(segment.src);
               if (!src) return <Fragment key={index}>{imageSyntax(segment.alt, segment.src, segment.title)}</Fragment>;
+              const alt = imageLabel(segment.alt);
               return (
                 <img
                   key={index}
                   src={src}
-                  alt={segment.alt}
+                  alt={alt}
                   title={segment.title}
                   className={cn("inline-block max-w-full align-bottom", onImageClick && "cursor-pointer")}
                   role={onImageClick ? "button" : undefined}
                   tabIndex={onImageClick ? 0 : undefined}
-                  aria-label={onImageClick ? `Open image: ${segment.alt || "Untitled image"}` : undefined}
+                  aria-label={onImageClick ? `Open image: ${alt || "Untitled image"}` : undefined}
                   onClick={onImageClick ? (event) => {
                     event.preventDefault();
                     event.stopPropagation();
