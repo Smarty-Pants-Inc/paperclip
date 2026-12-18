@@ -181,20 +181,20 @@ describeAttentionEmbeddedPostgres("removing the last dependency of a blocked tas
     const runs = await h.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, companyId));
     if (action !== "continue") {
       const [receipt] = await h.db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, removalReceiptId));
-      // A later manual comment takes ownership of the saved row. In the other
-      // order the system's removal is a separate receipt and must be closed.
-      if (action === "comment last") {
-        expect.soft(receipt).toMatchObject({ status: "completed", requestedByActorType: "user", requestedByActorId: userId });
-      } else {
-        expect.soft(receipt).toMatchObject({ status: "cancelled", runId: null, finishedAt: expect.any(Date),
-          error: "The task no longer has this dependency wait" });
-      }
+      expect.soft(receipt).toMatchObject({ status: "cancelled", requestedByActorType: "system", runId: null,
+        finishedAt: expect.any(Date), error: "The task no longer has this dependency wait" });
       const followUps = runs.filter(run => run.id !== runId && run.contextSnapshot?.wakeReason);
       if (action !== "park") {
+        // A manual comment itself checks out a backlog task on the base. It
+        // must carry only the person's input, never a coalesced removal.
+        expect.soft((await issueService(h.db).getById(issueId))?.status).toBe("in_progress");
         expect.soft(followUps.filter(run => run.contextSnapshot?.wakeReason === reason)).toHaveLength(0);
         expect(followUps.filter(run => run.contextSnapshot?.wakeReason === "issue_commented").map(run => ({
           agentId: run.agentId, status: run.status, commentId: run.contextSnapshot?.wakeCommentId,
-        }))).toEqual([{ agentId, status: "succeeded", commentId }]);
+          reasons: run.contextSnapshot?.wakeReasons, intentId: run.contextSnapshot?.nativeStatusWakeIntentId,
+          blockerIds: run.contextSnapshot?.blockerIssueIds, resolvedBlockerId: run.contextSnapshot?.resolvedBlockerIssueId,
+        }))).toStrictEqual([{ agentId, status: "succeeded", commentId, reasons: undefined, intentId: undefined,
+          blockerIds: undefined, resolvedBlockerId: undefined }]);
       } else {
         expect.soft(followUps.map(run => run.status)).toEqual([]);
         expect((await issueService(h.db).getById(issueId))?.status).toBe("backlog");
