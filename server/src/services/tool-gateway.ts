@@ -78,7 +78,7 @@ import {
 import { githubChatReviewService, type StopSupersededGitHubReviewRun } from "./chat-github-reviews.js";
 import { runIdentityContexts } from "@paperclipai/db";
 import { executeSpekoVoiceTool, spekoToolsForSession } from "./voice/speko-agent-tools.js";
-import { captureRunIdentity } from "./run-identity.js";
+import { captureRunIdentityWithRetry } from "./run-identity.js";
 import { emitAggregatorAppRequestsFromToolCall, emitConnectionInvoked } from "./connector-telemetry.js";
 import { gitHubRepositoryHint, resolveManagedGitHubIdentitySelection } from "./git-credentials.js";
 import { isGitHubAppConnection, resolveGitHubAppCredential } from "./github-app-credentials.js";
@@ -3156,7 +3156,7 @@ export function createToolGatewayService(
             ),
           );
         if (!run?.activeIdentityContextId) return null;
-        const captured = await captureRunIdentity(db, {
+        const captured = await captureRunIdentityWithRetry(db, {
           companyId: session.companyId,
           agentId: session.agentId!,
           runId: session.runId!,

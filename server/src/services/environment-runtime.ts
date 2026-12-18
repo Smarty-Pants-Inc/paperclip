@@ -33,6 +33,7 @@ import {
   transientSandboxResumeFailure,
 } from "./reusable-sandbox-resume-replacement.js";
 import { PluginWorkerUnavailableError } from "./plugin-worker-unavailable-error.js";
+import { getRegisteredPluginWorkerManager } from "./plugin-worker-registry.js";
 import { HttpError } from "../errors.js";
 import { captureEnvironmentAcquisitionDiagnostic } from "./environment-acquisition-diagnostics.js";
 import { createOwnedSandbox, isBorrowedReusableSandboxLease, queueCancelledSandboxCreationStops, recoverSandboxCreations, recoverablePluginCreation } from "./sandbox-creation-operations.js";
@@ -57,11 +58,27 @@ import { nativeSessionCleanupBlock, nativeSessionCleanupRemoteScopes } from "../
 import { inspectCloudSandboxCleanupAbsence } from "./sandbox-absence-proof.js";
 import { hasNativeWorkspaceExportResume, releaseCompletedNativeWorkspaceExportRetention } from "./native-runtime/native-workspace-export-resume.js";
 import { createHash, randomUUID } from "node:crypto";
+import { types as utilTypes } from "node:util";
 import { currentControllerProcess } from "./controller-process-identity.js";
 import { pendingCleanupMetadataObjectSql } from "./environment-cleanup-state.js";
 import { and, desc, eq, inArray, isNull, ne, or, sql, type SQL } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
-import { companySecrets, companySecretVersions, environmentLeases, executionWorkspaces, heartbeatRuns, issues } from "@paperclipai/db";
+import {
+  companySecrets,
+  companySecretVersions,
+  environmentCustomImageTemplates,
+  environmentLeases,
+  environments,
+  executionWorkspaces,
+  heartbeatRuns,
+  issues,
+  plugins,
+} from "@paperclipai/db";
+import {
+  cacheInvalidationBus,
+  installDrizzleTableSettlementHooks,
+  publishCacheInvalidation,
+} from "./cache-invalidation-bus.js";
 import type {
   Environment,
   EnvironmentLease,
@@ -1288,36 +1305,6 @@ function reusableLeaseCanBeCleanedUp(lease: Pick<EnvironmentLease, "status" | "m
   return lease.status === "released" || lease.status === "retained";
 }
 
-// The resolved sandbox provider config of one lease, kept in this process only.
-// It holds secret material: it is never logged and never written anywhere.
-//
-// Every sandbox command of a lease resolved this config again: the stored
-// rows, the provider call and one access event for each secret in it. One
-// lease now resolves it once. It is resolved again when the environment config
-// or the lease's own config changes, when this process finishes a secret
-// rotation, update or delete, and after 10 minutes, which bounds a write made
-// by another server process. It is dropped when the lease is released or
-// destroyed. A failed resolution is never kept.
-const LEASE_RUNTIME_CONFIG_MAX_AGE_MS = 10 * 60_000;
-const LEASE_RUNTIME_CONFIG_MAX_ENTRIES = 2_000;
-type LeaseRuntimeConfig = { source: string; secretWrites: number; resolvedAt: number; config: Record<string, unknown> };
-const leaseRuntimeConfigs = new Map<string, LeaseRuntimeConfig>();
-
-function keepLeaseRuntimeConfig(leaseId: string, entry: LeaseRuntimeConfig) {
-  leaseRuntimeConfigs.delete(leaseId);
-  // Entries sit in the order they were added, so the first is the oldest.
-  while (leaseRuntimeConfigs.size >= LEASE_RUNTIME_CONFIG_MAX_ENTRIES) {
-    const oldest = leaseRuntimeConfigs.keys().next();
-    if (oldest.done) break;
-    leaseRuntimeConfigs.delete(oldest.value);
-  }
-  leaseRuntimeConfigs.set(leaseId, entry);
-  // The material leaves the store at the age limit, also on an idle server.
-  setTimeout(() => {
-    if (leaseRuntimeConfigs.get(leaseId) === entry) leaseRuntimeConfigs.delete(leaseId);
-  }, LEASE_RUNTIME_CONFIG_MAX_AGE_MS).unref();
-}
-
 export function findReusableSandboxLeaseId(input: {
   config: SandboxEnvironmentConfig;
   leases: Array<Pick<EnvironmentLease, "providerLeaseId" | "metadata">>;
@@ -1573,7 +1560,8 @@ function createSandboxEnvironmentDriver(
     orphanCleanupSpoolDir?: string;
   } = {},
 ): EnvironmentRuntimeDriver {
-  const pluginWorkerManager = options.pluginWorkerManager;
+  const pluginWorkerManager = options.pluginWorkerManager ?? getRegisteredPluginWorkerManager(db);
+  const configCache = options.readOnlyInspection ? null : getPluginSandboxRuntimeConfigCache(db);
   const pluginWorkerReadyTimeoutMs = options.pluginWorkerReadyTimeoutMs ?? DEFAULT_PLUGIN_SANDBOX_WORKER_READY_TIMEOUT_MS;
   const pluginWorkerReadyPollMs = options.pluginWorkerReadyPollMs ?? DEFAULT_PLUGIN_SANDBOX_WORKER_READY_POLL_MS;
   const pluginWorkerResumeWaitMs = options.pluginWorkerResumeWaitMs ?? DEFAULT_PLUGIN_SANDBOX_WORKER_RESUME_WAIT_MS;
@@ -1812,34 +1800,79 @@ function createSandboxEnvironmentDriver(
     leaseEnding?: boolean;
     confirmReadable?: boolean;
   }): Promise<Record<string, unknown>> {
-    const metadataConfig = sandboxConfigFromLeaseMetadataLoose(input.lease);
-    // An inspection never reads or fills the kept configs.
-    const keep = !options.readOnlyInspection && !input.leaseEnding;
-    if (input.leaseEnding) leaseRuntimeConfigs.delete(input.lease.id);
-    const source = keep
-      ? JSON.stringify([input.provider, input.environment.id, input.environment.driver, input.environment.config, metadataConfig])
-      : "";
-    const now = Date.now();
-    const secretWrites = finishedSecretWriteCount();
-    const kept = keep && !input.confirmReadable ? leaseRuntimeConfigs.get(input.lease.id) : undefined;
-    if (kept && kept.source === source && kept.secretWrites === secretWrites &&
-      now - kept.resolvedAt < LEASE_RUNTIME_CONFIG_MAX_AGE_MS) {
-      return structuredClone(kept.config);
+    const active = () => !input.leaseEnding && input.lease.status === "active" && !input.lease.releasedAt;
+    if (configCache && !active()) {
+      // An older in-flight resolution must not resurrect this lease after eviction.
+      configCache.version += 1;
+      for (const [key, entry] of configCache.entries) {
+        if (entry.leaseId === input.lease.id) configCache.entries.delete(key);
+      }
     }
-    // Only a config that resolved is kept. The lease metadata fallback at the
-    // end follows a failed resolution, so it is never kept.
-    const resolved = (config: Record<string, unknown>) => {
-      if (keep) keepLeaseRuntimeConfig(input.lease.id, { source, secretWrites, resolvedAt: now, config: structuredClone(config) });
-      return config;
+    const runtimeConfigCache = active() ? configCache : null;
+    const secretWrites = finishedSecretWriteCount();
+    let secretBacked = false;
+    const resolution = {
+      readOnlyInspection: options.readOnlyInspection,
+      onSandboxSecretInput: () => { secretBacked = true; },
     };
+    const cacheKey = runtimeConfigCache
+      ? buildPluginSandboxRuntimeConfigCacheKey({
+          companyId: input.lease.companyId,
+          environment: input.environment,
+          lease: input.lease,
+          provider: input.provider,
+        })
+      : "";
+    if (runtimeConfigCache && !input.confirmReadable) {
+      const cached = runtimeConfigCache.entries.get(cacheKey);
+      if (cached) {
+        if (
+          cached.expiresAtMs > Date.now() && cached.secretWrites === secretWrites &&
+          cached.peerEpoch === globalPluginSandboxRuntimeConfigPeerEpoch
+        ) {
+          runtimeConfigCache.entries.delete(cacheKey);
+          runtimeConfigCache.entries.set(cacheKey, cached);
+          return structuredClone(cached.config);
+        }
+        runtimeConfigCache.entries.delete(cacheKey);
+      }
+    }
+    const cacheVersion = runtimeConfigCache ? runtimeConfigCache.version : 0;
+    const peerEpoch = runtimeConfigCache ? globalPluginSandboxRuntimeConfigPeerEpoch : 0;
+
+    const storeCached = (resolved: Record<string, unknown>): Record<string, unknown> => {
+      if (
+        runtimeConfigCache && active() && !secretBacked && finishedSecretWriteCount() === secretWrites &&
+        runtimeConfigCache.version === cacheVersion &&
+        globalPluginSandboxRuntimeConfigPeerEpoch === peerEpoch
+      ) {
+        if (runtimeConfigCache.entries.has(cacheKey)) {
+          runtimeConfigCache.entries.delete(cacheKey);
+        } else if (runtimeConfigCache.entries.size >= MAX_PLUGIN_SANDBOX_RUNTIME_CONFIG_CACHE_ENTRIES) {
+          const oldestKey = runtimeConfigCache.entries.keys().next().value;
+          if (oldestKey !== undefined) runtimeConfigCache.entries.delete(oldestKey);
+        }
+        runtimeConfigCache.entries.set(cacheKey, {
+          companyId: input.lease.companyId,
+          leaseId: input.lease.id,
+          secretWrites,
+          config: structuredClone(resolved),
+          expiresAtMs: Date.now() + PLUGIN_SANDBOX_RUNTIME_CONFIG_CACHE_TTL_MS,
+          peerEpoch,
+        });
+      }
+      return resolved;
+    };
+
+    const metadataConfig = sandboxConfigFromLeaseMetadataLoose(input.lease);
     if (metadataConfig && metadataConfig.provider === input.provider) {
       const parsed = await resolveEnvironmentDriverConfigForRuntime(db, input.lease.companyId, {
         id: input.environment.id,
         driver: "sandbox",
         config: sandboxConfigForLeaseMetadata(metadataConfig),
-      }, { readOnlyInspection: options.readOnlyInspection });
+      }, resolution);
       if (parsed.driver === "sandbox") {
-        return resolved(dropInternalPluginSandboxConfigKeys(parsed.config as unknown as Record<string, unknown>));
+        return storeCached(dropInternalPluginSandboxConfigKeys(parsed.config as unknown as Record<string, unknown>));
       }
     }
 
@@ -1849,19 +1882,19 @@ function createSandboxEnvironmentDriver(
           db,
           input.lease.companyId,
           input.environment,
-          { readOnlyInspection: options.readOnlyInspection },
+          resolution,
         );
         if (parsed.driver === "sandbox" && parsed.config.provider === input.provider) {
-          return resolved(dropInternalPluginSandboxConfigKeys(parsed.config as unknown as Record<string, unknown>));
+          return storeCached(dropInternalPluginSandboxConfigKeys(parsed.config as unknown as Record<string, unknown>));
         }
       } catch (error) {
-        if (options.readOnlyInspection) throw error;
+        if (options.readOnlyInspection || input.confirmReadable || (secretBacked && !input.leaseEnding)) throw error;
         // Lease metadata below is intentionally kept sufficient for cleanup
         // after the environment config changes or becomes invalid.
       }
     }
 
-    if (options.readOnlyInspection) throw new Error("Inspection requires a validated sandbox configuration.");
+    if (options.readOnlyInspection || input.confirmReadable) throw new Error("Inspection requires a validated sandbox configuration.");
     return {
       provider: input.provider,
       ...dropInternalPluginSandboxConfigKeys(input.lease.metadata),
@@ -3949,6 +3982,119 @@ function dropInternalPluginSandboxConfigKeys(
   return sanitized;
 }
 
+const PLUGIN_SANDBOX_RUNTIME_CONFIG_CACHE_TTL_MS = 15_000;
+const MAX_PLUGIN_SANDBOX_RUNTIME_CONFIG_CACHE_ENTRIES = 256;
+const PLUGIN_SANDBOX_RUNTIME_CONFIG_MUTATION_TABLES = new Set<unknown>([
+  environments,
+  environmentCustomImageTemplates,
+  plugins,
+]);
+
+type CachedPluginSandboxRuntimeConfigEntry = {
+  companyId: string;
+  leaseId: string;
+  secretWrites: number;
+  config: Record<string, unknown>;
+  expiresAtMs: number;
+  peerEpoch: number;
+};
+
+type PluginSandboxRuntimeConfigCacheState = {
+  version: number;
+  entries: Map<string, CachedPluginSandboxRuntimeConfigEntry>;
+};
+
+let globalPluginSandboxRuntimeConfigPeerEpoch = 0;
+const pluginSandboxRuntimeConfigCaches = new WeakMap<object, PluginSandboxRuntimeConfigCacheState>();
+const hookedPluginSandboxRuntimeConfigDbs = new WeakSet<object>();
+
+cacheInvalidationBus.subscribe(
+  "company_secrets",
+  () => {
+    globalPluginSandboxRuntimeConfigPeerEpoch += 1;
+  },
+  { includeLocal: true },
+);
+
+function invalidatePluginSandboxRuntimeConfigCacheState(
+  cache: PluginSandboxRuntimeConfigCacheState,
+  companyId?: string,
+): void {
+  cache.version += 1;
+  if (!companyId) {
+    cache.entries.clear();
+    return;
+  }
+  for (const [key, entry] of cache.entries) {
+    if (entry.companyId === companyId) cache.entries.delete(key);
+  }
+}
+
+function getPluginSandboxRuntimeConfigCache(db: Db): PluginSandboxRuntimeConfigCacheState | null {
+  if (!db || typeof db !== "object" || utilTypes.isProxy(db)) return null;
+  try {
+    if (!Object.isExtensible(db)) return null;
+    if (typeof (db as { rollback?: unknown }).rollback === "function") return null;
+    if (!Object.prototype.hasOwnProperty.call(db, "$client")) return null;
+    const candidate = db as unknown as Record<string, unknown>;
+    for (const method of ["insert", "update", "delete", "transaction"] as const) {
+      const fn = candidate[method];
+      if (typeof fn !== "function" || "mock" in fn) return null;
+    }
+  } catch {
+    return null;
+  }
+  let cache = pluginSandboxRuntimeConfigCaches.get(db);
+  if (!cache) {
+    cache = { version: 0, entries: new Map() };
+    pluginSandboxRuntimeConfigCaches.set(db, cache);
+    const cacheRef = cache;
+    installDrizzleTableSettlementHooks(db, {
+      watchedTables: PLUGIN_SANDBOX_RUNTIME_CONFIG_MUTATION_TABLES,
+      hookedDbs: hookedPluginSandboxRuntimeConfigDbs,
+      onSettled: (hint) => {
+        invalidatePluginSandboxRuntimeConfigCacheState(cacheRef, hint.companyId);
+        publishCacheInvalidation({
+          scope: "company_secrets",
+          ...(hint.companyId ? { companyId: hint.companyId } : {}),
+          ...(hint.reason ? { reason: hint.reason } : {}),
+        });
+      },
+    });
+  }
+  return cache;
+}
+
+function stableJsonForCacheKey(value: unknown): string {
+  if (value === null || typeof value !== "object") return JSON.stringify(value);
+  if (Array.isArray(value)) return `[${value.map(stableJsonForCacheKey).join(",")}]`;
+  const record = value as Record<string, unknown>;
+  const keys = Object.keys(record).sort();
+  return `{${keys
+    .filter((k) => record[k] !== undefined)
+    .map((k) => `${JSON.stringify(k)}:${stableJsonForCacheKey(record[k])}`)
+    .join(",")}}`;
+}
+
+function buildPluginSandboxRuntimeConfigCacheKey(input: {
+  companyId: string;
+  environment: Pick<Environment, "id" | "driver" | "config">;
+  lease: EnvironmentLease;
+  provider: string;
+}): string {
+  const metadata = input.lease.metadata;
+  const metadataProvider = typeof metadata?.provider === "string" ? metadata.provider : null;
+  if (metadata && metadataProvider === input.provider) {
+    const relevant: Record<string, unknown> = {};
+    for (const [key, value] of Object.entries(metadata)) {
+      if (value === undefined || INTERNAL_PLUGIN_SANDBOX_CONFIG_KEYS.has(key)) continue;
+      relevant[key] = value;
+    }
+    return `meta\0${input.companyId}\0${input.lease.id}\0${input.environment.id}\0${input.provider}\0${stableJsonForCacheKey(relevant)}`;
+  }
+  return `env\0${input.companyId}\0${input.lease.id}\0${input.environment.id}\0${input.provider}\0${input.environment.driver}\0${stableJsonForCacheKey(input.environment.config)}`;
+}
+
 function sandboxConfigForLeaseMetadata(config: SandboxEnvironmentConfig): Record<string, unknown> {
   return { ...config };
 }
@@ -4536,6 +4682,7 @@ export function environmentRuntimeService(
     orphanCleanupSpoolDir?: string;
   } = {},
 ) {
+  const pluginWorkerManager = options.pluginWorkerManager ?? getRegisteredPluginWorkerManager(db);
   const environmentsSvc = environmentService(db);
   let orphanRecoveryFlush: Promise<{ recovered: number; pending: number }> | null = null;
   const drivers = new Map<string, EnvironmentRuntimeDriver>();
@@ -4544,7 +4691,7 @@ export function environmentRuntimeService(
     createLocalEnvironmentDriver(db),
     createSshEnvironmentDriver(db),
     createSandboxEnvironmentDriver(db, {
-      pluginWorkerManager: options.pluginWorkerManager,
+      pluginWorkerManager,
       readOnlyInspection: options.readOnlyInspection,
       pluginWorkerReadyTimeoutMs: options.pluginWorkerReadyTimeoutMs,
       pluginWorkerReadyPollMs: options.pluginWorkerReadyPollMs,
@@ -4553,8 +4700,8 @@ export function environmentRuntimeService(
       orphanCleanupSpool: options.orphanCleanupSpool,
       orphanCleanupSpoolDir: options.orphanCleanupSpoolDir,
     }),
-    ...(options.pluginWorkerManager
-      ? [createPluginEnvironmentDriver(db, options.pluginWorkerManager)]
+    ...(pluginWorkerManager
+      ? [createPluginEnvironmentDriver(db, pluginWorkerManager)]
       : []),
   ];
 
@@ -4776,14 +4923,14 @@ export function environmentRuntimeService(
     },
 
     async supportsTasks(input: { lease: EnvironmentLease }) {
-      return options.pluginWorkerManager
-        ? pluginEnvironmentSupportsTasks(db, options.pluginWorkerManager, input.lease) : false;
+      return pluginWorkerManager
+        ? pluginEnvironmentSupportsTasks(db, pluginWorkerManager, input.lease) : false;
     },
 
     /** Dispatch plugin-provided Runner execution, including resource preparation and task lifecycle. */
     async task(input: Parameters<typeof executeEnvironmentTask>[2]) {
-      if (!options.pluginWorkerManager) throw new Error("Plugin-provided Runner execution worker manager unavailable");
-      return executeEnvironmentTask(db, options.pluginWorkerManager, input);
+      if (!pluginWorkerManager) throw new Error("Plugin-provided Runner execution worker manager unavailable");
+      return executeEnvironmentTask(db, pluginWorkerManager, input);
     },
 
     async acquireRunLease(input: {
@@ -5096,7 +5243,7 @@ export function environmentRuntimeService(
             continue;
           }
           if (!environment) {
-            if (leaseSnapshot.metadata?.driver === "plugin" && options.pluginWorkerManager) {
+            if (leaseSnapshot.metadata?.driver === "plugin" && pluginWorkerManager) {
               const receipt = await requireDriverKey("plugin").retryPendingSandboxTeardown!({ environment: null, lease: leaseSnapshot });
               await environmentsSvc.releaseLease(leaseSnapshot.id, status, { cleanupStatus: "success",
                 remoteExecutionTermination: remoteTerminationReceipt(leaseSnapshot, receipt),
@@ -5358,15 +5505,15 @@ export function environmentRuntimeService(
         await recoverSandboxCreations(db, async operation => {
           const allocationCreation = recoverablePluginCreation(operation);
           if (!operation.pluginId || (operation.metadata.sandboxProviderPlugin !== true && !allocationCreation)) return null;
-          if (!options.pluginWorkerManager) throw new Error("Sandbox creation recovery worker is unavailable");
+          if (!pluginWorkerManager) throw new Error("Sandbox creation recovery worker is unavailable");
           const plugin = await pluginRegistryService(db).getById(operation.pluginId);
           const driver = plugin?.manifestJson.environmentDrivers?.find(value => value.driverKey === operation.driverKey);
           if (driver?.creationOperationVersion !== 1) return null;
-          if (!options.pluginWorkerManager.isRunning(operation.pluginId) ||
-            !options.pluginWorkerManager.getWorker(operation.pluginId)?.supportedMethods.includes("environmentInspectLease")) {
+          if (!pluginWorkerManager.isRunning(operation.pluginId) ||
+            !pluginWorkerManager.getWorker(operation.pluginId)?.supportedMethods.includes("environmentInspectLease")) {
             throw new Error("Sandbox creation recovery worker is unavailable");
           }
-          if (allocationCreation) return options.pluginWorkerManager.call(operation.pluginId, "environmentInspectLease", {
+          if (allocationCreation) return pluginWorkerManager.call(operation.pluginId, "environmentInspectLease", {
             driverKey: operation.driverKey, companyId: operation.companyId, environmentId: operation.originalEnvironmentId,
             config: operation.config, providerLeaseId: operation.id, creationOperation: { id: operation.id, runId: operation.runId },
             leaseMetadata: { ...operation.metadata, runId: operation.runId },
@@ -5393,14 +5540,14 @@ export function environmentRuntimeService(
             const actual = readConfigValueAtPath({ ...resolved }, path);
             if (typeof actual !== "string" || createHash("sha256").update(actual).digest("hex") !== expected) return null;
           }
-          return options.pluginWorkerManager.call(operation.pluginId, "environmentInspectLease", {
+          return pluginWorkerManager.call(operation.pluginId, "environmentInspectLease", {
             driverKey: operation.driverKey, companyId: operation.companyId, environmentId: operation.originalEnvironmentId,
             config: stripSandboxProviderEnvelope(resolved), providerLeaseId: operation.id,
             creationOperation: { id: operation.id, runId: operation.runId },
           });
         }, operation => {
           const contextId = operation.metadata.runnerTaskCreationContextId;
-          if (typeof contextId === "string") options.pluginWorkerManager?.recoverStartupAcquisition?.(contextId, operation.id);
+          if (typeof contextId === "string") pluginWorkerManager?.recoverStartupAcquisition?.(contextId, operation.id);
         });
         return flushLocalOrphanCleanups();
       })().finally(() => { orphanRecoveryFlush = null; });
@@ -5690,7 +5837,7 @@ export function environmentRuntimeService(
     },
 
     async readLoginCredential(input: { environment: Environment; lease: EnvironmentLease }): Promise<Buffer> {
-      return readPluginLoginCredential({ db, workerManager: options.pluginWorkerManager, ...input });
+      return readPluginLoginCredential({ db, workerManager: pluginWorkerManager, ...input });
     },
 
     async execute(input: EnvironmentDriverExecuteInput): Promise<PluginEnvironmentExecuteResult> {

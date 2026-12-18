@@ -514,7 +514,13 @@ export function createAcpxToolBoundaryMessageNormalizer<T extends AcpRuntimeEven
   let hasOutput = false;
   let boundary = false;
   return (event) => {
-    if (event.type === "tool_call" && hasOutput) boundary = true;
+    if (
+      event.type === "tool_call" &&
+      hasOutput &&
+      (event as AcpxSubagentAnnotations).paperclipSuppressToolExecution !== true
+    ) {
+      boundary = true;
+    }
     if (event.type !== "text_delta" || event.stream === "thought" || event.tag === "agent_thought_chunk") return event;
     if (boundary) { segment += 1; boundary = false; }
     hasOutput = true;
@@ -1919,6 +1925,7 @@ function openCodeToolExitCode(
 /** Maps documented OpenCode structured message parts. Unrecognized parts are deliberately unsupported. */
 export function canonicalProviderEventsFromOpenCodePart(
   partValue: unknown,
+  options?: { parentItemId?: string },
 ): CanonicalProviderEvent[] {
   const part = record(partValue);
   const type = text(part.type).toLowerCase();
@@ -1951,6 +1958,9 @@ export function canonicalProviderEventsFromOpenCodePart(
             ? [state, "error"]
             : null;
     const output = outputOwner ? text(outputOwner[0][outputOwner[1]]) : "";
+    const parentItemId = options?.parentItemId
+      ? safeId(options.parentItemId, "opencode-part")
+      : undefined;
     const payload = {
       schema: "paperclip.tool.execution.v1",
       executionId: itemId,
@@ -1978,6 +1988,7 @@ export function canonicalProviderEventsFromOpenCodePart(
         output,
         outputOwner ? omittedProviderText(...outputOwner) : null,
       ),
+      ...(parentItemId ? { parentItemId } : {}),
     };
     const eventType =
       nativeStatus === "pending"
@@ -2036,6 +2047,17 @@ function openCodeTaskResultText(raw: string): string | null {
   return extracted ? extracted.slice(0, 4000) : null;
 }
 
+function openCodeModelText(value: unknown): string {
+  if (typeof value === "string") return value.trim();
+  const obj = record(value);
+  const modelId = text(obj.modelID, text(obj.modelId, text(obj.id))).trim();
+  if (!modelId) return "";
+  const providerId = text(obj.providerID, text(obj.providerId)).trim();
+  return providerId && !modelId.startsWith(`${providerId}/`)
+    ? `${providerId}/${modelId}`
+    : modelId;
+}
+
 /** Normalizes OpenCode's builtin `task` tool call and `subtask` parts into `paperclip.delegation.v1`. */
 function openCodeTaskDelegationEvent(
   part: Record<string, unknown>,
@@ -2061,7 +2083,12 @@ function openCodeTaskDelegationEvent(
           ? state.error
           : "";
   const role = text(input.subagent_type, text(input.subagentType, text(part.agent))).slice(0, 160) || null;
-  const model = text(input.model, text(metadata.model)).slice(0, 160) || null;
+  const model =
+    (
+      openCodeModelText(input.model) ||
+      openCodeModelText(metadata.model) ||
+      openCodeModelText(part.model)
+    ).slice(0, 160) || null;
   const summary = text(input.description, text(state.title, text(part.description))).slice(0, 4000) || null;
   const prompt = text(input.prompt, text(part.prompt)).slice(0, 4000) || null;
   const titleProgress = text(state.title).slice(0, 4000) || null;
@@ -2206,6 +2233,9 @@ export function canonicalProviderEventsFromAcpxRuntimeEvent(
           ),
         )
       : [];
+    if ((event as AcpxSubagentAnnotations).paperclipSuppressToolExecution === true) {
+      return settledEvents;
+    }
     const parentToolCallId = (event as AcpxSubagentAnnotations).paperclipParentToolCallId;
     const output =
       typeof event.rawOutput === "string"

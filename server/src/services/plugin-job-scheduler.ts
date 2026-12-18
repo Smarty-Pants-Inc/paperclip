@@ -23,8 +23,8 @@ import {
   currentControllerProcessStamp,
 } from "./controller-process-identity.js";
 import {
-  CONTROLLER_LEASE_FENCE_GRACE_MS,
-  CONTROLLER_LEASE_TTL_MS,
+  effectiveControllerLeaseFenceGraceMs,
+  effectiveControllerLeaseTtlMs,
   proveControllerInstance,
 } from "./controller-instance-lease.js";
 
@@ -348,12 +348,10 @@ export function createPluginJobScheduler(options: PluginJobSchedulerOptions): Pl
     if (foreignOutstandingJobIds.length === 0) return null;
 
     const localBootId = currentControllerBootId();
-    const failoverDelayMs = Math.min(
-      tickIntervalMs,
-      Math.max(1_000, CONTROLLER_LEASE_TTL_MS + CONTROLLER_LEASE_FENCE_GRACE_MS),
-    );
+    const ownerGraceMs = effectiveControllerLeaseTtlMs() + effectiveControllerLeaseFenceGraceMs();
+    const failoverDelayMs = Math.min(tickIntervalMs, Math.max(1_000, ownerGraceMs));
     const unprovenOwnerTimeoutMs = Math.max(
-      CONTROLLER_LEASE_TTL_MS + CONTROLLER_LEASE_FENCE_GRACE_MS,
+      ownerGraceMs,
       jobTimeoutMs + settlementTimeoutMs,
     );
     const staleRows = await db.select({

@@ -503,7 +503,9 @@ function lifecycleMilestonePages(db: Db, since: Date, scope?: ChatRunMilestoneSc
           inArray(heartbeatRuns.status, [...CHAT_MILESTONE_RUN_STATUSES]),
           or(allowsAutomaticRunPublication(),
             inArray(heartbeatRuns.status, ["succeeded", "interrupted", "failed", "timed_out", "cancelled"])),
-          or(
+          // Reject existing publications before lineage work or reading a large result.
+          sql`case when ${chatPublications.id} is not null then false
+          when (${or(
             and(
               sql`${run.contextSource} like 'chat:%'`,
               sql`not (${hasQuestionContinuationTarget})`,
@@ -527,32 +529,8 @@ function lifecycleMilestonePages(db: Db, since: Date, scope?: ChatRunMilestoneSc
             hasConnectionContinuation,
             hasMonitorContinuation,
             hasTaskContinuation,
-          ),
-          // Heartbeat marks a run succeeded before the presentation resolver
-          // finishes. Waiting for its durable decision prevents a generic
-          // completion from racing an explicitly authored final comment.
-          // Only an unpublished succeeded run reads its result, outside the
-          // candidate fence: once per joined conversation row, and both
-          // conditions use that one copy.
-          sql`case when ${chatPublications.id} is null then (
-            ${heartbeatRuns.status} <> 'succeeded' or coalesce((
-              select (settled.result -> 'presentationDecision') is not null and coalesce(
-                settled.result->'nativeResult'->>'reportedWorkDisposition',
-                settled.result->'acceptedResult'->>'reportedWorkDisposition',
-                settled.result->'semanticResult'->'result'->>'reportedWorkDisposition', ''
-              ) <> 'yielded'
-              from (
-                select result_run.result_json || '{}'::jsonb as result
-                from heartbeat_runs result_run
-                where result_run.id = ${heartbeatRuns.id}
-                offset 0
-              ) settled
-            ), false)
-          ) else false end`,
-          // A successful or interrupted run's selected final remains its
-          // authoritative response. Filter it before LIMIT so a page of settled
-          // runs cannot starve later milestones.
-          or(
+          )}) is not true then false
+          when (${or(
             and(
               ne(heartbeatRuns.status, "succeeded"),
               ne(heartbeatRuns.status, "interrupted"),
@@ -582,8 +560,8 @@ function lifecycleMilestonePages(db: Db, since: Date, scope?: ChatRunMilestoneSc
                   ),
                 ),
             ),
-          ),
-          or(
+          )}) is not true then false
+          when (${or(
             hasConnectionContinuation,
             hasMonitorContinuation,
             hasTaskContinuation,
@@ -619,7 +597,23 @@ function lifecycleMilestonePages(db: Db, since: Date, scope?: ChatRunMilestoneSc
                 and target_delivery.target_run_id = ${heartbeatRuns.id}
                 and target_delivery.status in ('delivered', 'fallback_queued')
             )`,
-          ),
+          )}) is not true then false
+          when ${heartbeatRuns.status} <> 'succeeded' then true
+          -- Read the unpublished result once. A generic completion must not race
+          -- a selected final before the durable presentation decision is present.
+          else coalesce((
+            select (settled.result -> 'presentationDecision') is not null and coalesce(
+              settled.result->'nativeResult'->>'reportedWorkDisposition',
+              settled.result->'acceptedResult'->>'reportedWorkDisposition',
+              settled.result->'semanticResult'->'result'->>'reportedWorkDisposition', ''
+            ) <> 'yielded'
+            from (
+              select result_run.result_json || '{}'::jsonb as result
+              from heartbeat_runs result_run
+              where result_run.id = ${heartbeatRuns.id}
+              offset 0
+            ) settled
+          ), false) end`,
           scope ? eq(heartbeatRuns.companyId, scope.companyId) : undefined,
           scope?.issueId ? eq(chatConversations.issueId, scope.issueId) : undefined,
           gte(heartbeatRuns.updatedAt, since),

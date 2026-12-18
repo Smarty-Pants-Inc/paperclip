@@ -1,5 +1,6 @@
 import { markServerEnvironment, setRemoteCommandEnvironmentReporter } from "@paperclipai/adapter-utils/remote-command-environment";
 import { installManagedSandboxFloor } from "./services/managed-sandbox-host-floor.js";
+import { registerDbPluginWorkerManager } from "./services/plugin-worker-registry.js";
 import { finishServerReplacements } from "@paperclipai/adapter-utils/server-git-replace";
 import { tailscaleNetworks } from "./services/connectors/tailscale/network.js";
 import { agentSetupProgressService } from "./services/agent-setup-progress.js";
@@ -1051,6 +1052,7 @@ async function startServerWithDatabaseTeardown(
   // The process-wide duplex route ceiling (stock 128) by env: a server with many awake agents must not drop runs to the
   // file bridge (route_busy). Unset or invalid = the stock default (the manager validates it).
   const pluginWorkerManager = createPluginWorkerManager({ maxConcurrentDuplexRoutes: Number(process.env.PAPERCLIP_MAX_CONCURRENT_DUPLEX_ROUTES) || null });
+  registerDbPluginWorkerManager(db as any, pluginWorkerManager);
   const heartbeat = mayOwnRuns && config.heartbeatSchedulerEnabled
     ? heartbeatService(db as any, { pluginWorkerManager })
     : null;

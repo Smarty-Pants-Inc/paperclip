@@ -1,4 +1,6 @@
 import { randomUUID } from "node:crypto";
+import { types as utilTypes } from "node:util";
+import { installDrizzleTableSettlementHooks, publishCacheInvalidation } from "./cache-invalidation-bus.js";
 import { lockAgentRuntimeEvents } from "./agent-runtime-locks.js";
 import {
   getUserSecretDefinitionCoverageSummary,
@@ -1085,6 +1087,12 @@ export type RemoveSecretOptions = {
 };
 
 const RUNTIME_TARGETS_CHANGED = new Error("Secret runtime targets changed during removal");
+// A writer may have no sandbox of its own. Publish changes to peers even then.
+// Grants still read the binding, current version and revocation state from the DB.
+const secretMutationTables = new Set<unknown>([
+  companySecrets, companySecretVersions, companySecretBindings, companySecretProviderConfigs,
+]);
+const hookedSecretDbs = new WeakSet<object>();
 const secretServiceCache = new WeakMap<object, ReturnType<typeof createSecretService>>();
 
 export function secretService(db: Db | DbTransaction) {
@@ -1100,6 +1108,13 @@ export function secretService(db: Db | DbTransaction) {
 
 function createSecretService(db: Db | DbTransaction) {
   const authorization = authorizationService(db);
+  if (db && !utilTypes.isProxy(db) && Object.prototype.hasOwnProperty.call(db, "$client")) {
+    installDrizzleTableSettlementHooks(db, {
+      watchedTables: secretMutationTables,
+      hookedDbs: hookedSecretDbs,
+      onSettled: (hint) => publishCacheInvalidation({ scope: "company_secrets", ...hint }),
+    });
+  }
 
   type NormalizeEnvOptions = {
     strictMode?: boolean;

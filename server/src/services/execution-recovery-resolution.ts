@@ -65,6 +65,12 @@ import { emitSystemTaskBlockedAfterCommit } from "./product-telemetry.js";
 import { parseObject } from "../adapters/utils.js";
 import { queuedCommentIdsFromRunContext, withQueuedCommentIdsInRunContext, withQueuedCommentIdsInWakePayload } from "../lib/queued-comment-context.js";
 import { readFirstTurnQueuedInputReceipt } from "./native-runtime/first-turn-queued-input.js";
+import { evaluatePluginRpcRecoveryBackoff } from "./recovery/plugin-rpc-recovery-backoff.js";
+export {
+  PLUGIN_RPC_RECOVERY_BACKOFF_BASE_MS,
+  PLUGIN_RPC_RECOVERY_BACKOFF_MAX_MS,
+  PLUGIN_RPC_RECOVERY_MAX_ATTEMPTS,
+} from "./recovery/plugin-rpc-recovery-backoff.js";
 
 export { RECOVERY_CONTINUATIONS_PER_COMPANY_PER_PASS, RECOVERY_CONTINUATION_DELIVERY_BOUND_MS,
   RECOVERY_CONTINUATION_MAX_HOLD_MS } from "./recovery-continuation-pacing.js";
@@ -646,6 +652,98 @@ export async function deliverReconciledExecutions(
           eq(issueThreadInteractions.companyId, action.companyId), eq(issueThreadInteractions.issueId, task.id),
           inArray(issueThreadInteractions.id, uuids)))).map(row => row.id) : []);
         const inputIds = owedIds.filter(id => !cardIds.has(id));
+        const now = new Date();
+        const pluginRpcBackoff = await evaluatePluginRpcRecoveryBackoff(db, {
+          companyId: action.companyId,
+          issueId: task.id,
+          sourceRunId: decision.runId,
+          now,
+        });
+        if (pluginRpcBackoff.kind === "backoff") {
+          await deferContinuationDelivery(db, action, pluginRpcBackoff.retryAt, now);
+          continue;
+        }
+        if (pluginRpcBackoff.kind === "stop") {
+          const stopNote = pluginRpcBackoff.reason === "non_retryable_plugin_rpc"
+            ? "Automatic retry stopped because the plugin Runner operation failed with a non-retryable error. Inspect the plugin environment before retrying."
+            : `Automatic retry stopped after ${pluginRpcBackoff.consecutiveFailures} consecutive plugin Runner RPC failures. Inspect the plugin environment before retrying.`;
+          await db.transaction(async (tx) => {
+            const [currentTask] = await tx
+              .select()
+              .from(issues)
+              .where(and(eq(issues.companyId, action.companyId), eq(issues.id, task.id)))
+              .for("update");
+            const ownsTask =
+              currentTask != null &&
+              currentTask.assigneeAgentId === action.returnOwnerAgentId &&
+              !["done", "cancelled"].includes(currentTask.status) &&
+              (!currentTask.executionRunId || currentTask.executionRunId === decision.runId) &&
+              (!currentTask.checkoutRunId || currentTask.checkoutRunId === decision.runId);
+            const [updated] = await tx
+              .update(issueRecoveryActions)
+              .set({
+                outcome: ownsTask ? "blocked" : "cancelled",
+                updatedAt: now,
+                nextAction: stopNote,
+                resolutionNote: stopNote,
+                evidence: sql`${issueRecoveryActions.evidence} || ${JSON.stringify({
+                  continuationDelivery: ownsTask ? "exhausted" : "invalidated",
+                  pluginRpcRecoveryStopped: {
+                    reason: pluginRpcBackoff.reason,
+                    consecutiveFailures: pluginRpcBackoff.consecutiveFailures,
+                    maxAttempts: pluginRpcBackoff.maxAttempts,
+                    ...(pluginRpcBackoff.pluginTaskError
+                      ? { pluginTaskError: pluginRpcBackoff.pluginTaskError }
+                      : {}),
+                    recordedAt: now.toISOString(),
+                  },
+                })}::jsonb`,
+              })
+              .where(pendingDecision)
+              .returning({ id: issueRecoveryActions.id });
+            if (!updated) return;
+            await settleCoalescedFreshContinuationHolds(tx as unknown as Db, {
+              companyId: action.companyId,
+              primaryId: action.id,
+              delivery: "invalidated",
+            });
+            if (ownsTask && currentTask.status !== "blocked") {
+              await notifyNativeStatusReassessment(tx, { companyId: action.companyId, issueId: currentTask.id });
+              await notifyChatResponseAvailability(tx, { companyId: action.companyId, issueId: currentTask.id });
+              await notifyDeliveryWork(tx, DELIVERY_QUEUES.issueMonitors);
+              await notifyDeliveryWork(tx, DELIVERY_QUEUES.agentTimers);
+              await notifyRoutineExecutionStatus(tx, currentTask.id, action.companyId);
+              const [projected] = await tx
+                .update(issues)
+                .set({
+                  status: "blocked",
+                  executionRunId: null,
+                  checkoutRunId: null,
+                  updatedAt: now,
+                })
+                .where(and(eq(issues.companyId, action.companyId), eq(issues.id, currentTask.id)))
+                .returning();
+              if (projected) await emitSystemTaskBlockedAfterCommit(tx, projected, currentTask.status);
+            }
+            await notifyExecutionRunWork(tx, { companyId: action.companyId, runId: decision.runId });
+            await persistActivity(tx as unknown as Db, {
+              companyId: action.companyId,
+              actorType: "system",
+              actorId: "execution-recovery",
+              action: "issue.execution_recovery_settled",
+              entityType: "issue",
+              entityId: task.id,
+              runId: decision.runId,
+              details: {
+                recoveryActionId: action.id,
+                outcome: ownsTask ? "blocked" : "cancelled",
+                reason: pluginRpcBackoff.reason,
+                consecutiveFailures: pluginRpcBackoff.consecutiveFailures,
+              },
+            });
+          });
+          continue;
+        }
         const pace = await followsFailedSameRunRetry(db, action.companyId, decision.runId)
           && !await personInputAwaitsContinuation(db, { companyId: action.companyId, issueId: task.id,
             agentId: action.returnOwnerAgentId, sourceRunId: decision.runId })

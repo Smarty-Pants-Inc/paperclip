@@ -1401,6 +1401,86 @@ describe("provider-neutral events", () => {
     expect(validatePrpEvent(envelope(subtask))).toEqual({ ok: true, event: expect.any(Object), issues: [] });
   });
 
+  it("extracts OpenCode delegation child.model from metadata/input objects as well as strings", () => {
+    const fromMetadataObject = canonicalProviderEventsFromOpenCodePart({
+      id: "prt_task_model_obj",
+      type: "tool",
+      tool: "task",
+      state: {
+        status: "running",
+        input: { description: "Inspect codebase", subagent_type: "explore" },
+        metadata: {
+          sessionId: "ses_child_1",
+          model: { providerID: "opencode", modelID: "big-pickle" },
+        },
+      },
+    })[0]!;
+    expect(fromMetadataObject.payload).toMatchObject({
+      children: [{ childId: "prt_task_model_obj", model: "opencode/big-pickle" }],
+    });
+    expect(validatePrpEvent(envelope(fromMetadataObject))).toEqual({ ok: true, event: expect.any(Object), issues: [] });
+
+    const fromModelIdOnly = canonicalProviderEventsFromOpenCodePart({
+      id: "prt_task_model_id_only",
+      type: "tool",
+      tool: "task",
+      state: {
+        status: "running",
+        input: { description: "Inspect codebase" },
+        metadata: { model: { modelID: "big-pickle" } },
+      },
+    })[0]!;
+    expect(fromModelIdOnly.payload).toMatchObject({
+      children: [{ model: "big-pickle" }],
+    });
+
+    const fromAlreadyPrefixed = canonicalProviderEventsFromOpenCodePart({
+      id: "prt_task_model_prefixed",
+      type: "tool",
+      tool: "task",
+      state: {
+        status: "running",
+        input: { description: "Inspect codebase" },
+        metadata: { model: { providerID: "opencode", modelID: "opencode/big-pickle" } },
+      },
+    })[0]!;
+    expect(fromAlreadyPrefixed.payload).toMatchObject({
+      children: [{ model: "opencode/big-pickle" }],
+    });
+
+    const fromInputObject = canonicalProviderEventsFromOpenCodePart({
+      id: "prt_task_input_model_obj",
+      type: "tool",
+      tool: "task",
+      state: {
+        status: "pending",
+        input: {
+          description: "Inspect codebase",
+          model: { providerID: "anthropic", modelID: "claude-sonnet-4" },
+        },
+      },
+    })[0]!;
+    expect(fromInputObject.payload).toMatchObject({
+      children: [{ model: "anthropic/claude-sonnet-4" }],
+    });
+
+    const fromInputString = canonicalProviderEventsFromOpenCodePart({
+      id: "prt_task_input_model_str",
+      type: "tool",
+      tool: "task",
+      state: {
+        status: "pending",
+        input: {
+          description: "Inspect codebase",
+          model: "openrouter/deepseek/deepseek-v4",
+        },
+      },
+    })[0]!;
+    expect(fromInputString.payload).toMatchObject({
+      children: [{ model: "openrouter/deepseek/deepseek-v4" }],
+    });
+  });
+
   it("rejects a canonical event whose payload belongs to another family", () => {
     const plan = canonicalProviderEventsFromCodex("item/completed", {
       item: { id: "plan-1", type: "plan", text: "Ship it" },
@@ -2038,5 +2118,44 @@ describe("edit file changes", () => {
     });
     expect(validatePrpEvent(envelope(mapped[0]!)).ok).toBe(true);
     expect(validatePrpEvent(envelope(mapped[1]!)).ok).toBe(true);
+  });
+
+  it("suppresses tool.execution events when paperclipSuppressToolExecution is set while preserving settled delegations", () => {
+    const events = canonicalProviderEventsFromAcpxRuntimeEvent(
+      {
+        type: "tool_call",
+        tag: "tool_call_update",
+        toolCallId: "call-wait-1",
+        title: "multi-wait (wait_all)",
+        status: "completed",
+        paperclipSuppressToolExecution: true,
+        paperclipSettledSubagents: [
+          {
+            toolCallId: "call-spawn-1",
+            subagent: {
+              role: "explore",
+              description: "Read alpha",
+              prompt: "Read alpha.txt",
+              model: "grok-4.7",
+              progress: null,
+              state: "completed",
+              result: "ALPHA_SECRET_42",
+              async: true,
+            },
+          },
+        ],
+      },
+      "fallback",
+      "turn-1",
+    );
+    expect(events).toHaveLength(1);
+    expect(events[0]).toMatchObject({
+      eventType: "delegation.completed",
+      itemId: "call-spawn-1",
+      payload: {
+        status: "completed",
+        children: [{ childId: "call-spawn-1", model: "grok-4.7", result: "ALPHA_SECRET_42" }],
+      },
+    });
   });
 });
