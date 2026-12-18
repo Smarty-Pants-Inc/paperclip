@@ -9,7 +9,10 @@ import {
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { environmentRuntimeService } from "../services/environment-runtime.js";
 import { createSystemRecovery } from "../services/system-recovery-state.js";
-import { reconcileRetainedWorkspaces, retainedWorkspaceCandidates } from "../services/workspace-recovery.js";
+import { reconcileRetainedWorkspaces, recoverRetainedWorkspace, retainedWorkspaceCandidates } from "../services/workspace-recovery.js";
+import { adoptHistoricalWorkspaceRecoveries } from "../services/workspace-recovery-backfill.js";
+import { executionProjectionsForRuns } from "../services/execution-projection.js";
+import { getExecutionBlocker } from "../services/execution-blocker.js";
 import { heartbeatService, shouldAutoCheckoutIssueForWake } from "../services/heartbeat.js";
 import { issueService } from "../services/issues.js";
 import { closeProcessRunAdmission, resetProcessRunAdmissionForTests } from "../services/heartbeat/run-admission.js";
@@ -257,5 +260,37 @@ describe.skipIf(!support.supported)("a superseded review's settlement, through t
       runId: (settled.evidence.automaticRecovery as { runId?: string } | undefined)?.runId,
       receipt: (settled.evidence.supersededReviewSettlement as { runId?: string } | undefined)?.runId })
       .toEqual({ replay: "superseded", runId: f.runId, receipt: f.runId });
+  }, 90_000);
+
+  // The settled hold after the worker's real adoption, as the person reads it: the run ledger's next action and the task's
+  // blocker show the settlement, never the queued progress adoption wrote ("Recovering saved work…", which nothing would ever
+  // finish), and no save is claimed. Under a person's veto the blocker names the message route.
+  it("the run ledger and the task's blocker show the settlement, never 'Recovering saved work…'", async () => {
+    const f = await seed("superseded_review", { retired: true, adopted: false });
+    const described = { owner: { userId: PERSON }, action: "Confirm the reviewer before it runs again" };
+    await db.update(issues).set({ unblockDescriptor: described }).where(eq(issues.id, f.issueId));
+    await sweep();
+    const ledger = (await executionProjectionsForRuns(db, f.companyId, [f.runId], new Date())).get(f.runId);
+    const blocker = await getExecutionBlocker(db, f.companyId, f.issueId);
+    const read = JSON.stringify({ ledger: ledger ?? null, blocker });
+    expect({ settled: (await hold(f)).evidence.supersededReviewSettlement !== undefined, recovering: read.includes("Recovering saved work"),
+      recovered: /"status":"recovered"/.test(read), nextAction: ledger?.nextAction ?? null })
+      .toEqual({ settled: true, recovering: false, recovered: false, nextAction: expect.stringContaining("a message continues it") });
+  }, 90_000);
+
+  // A settled hold stays exactly as settled: the historical-source backfill, which runs at the start of every sweep, never
+  // gives it a source again, even for a run that was never marked adopted.
+  it("the backfill leaves a settled hold byte-equal", async () => {
+    const f = await seed("superseded_review", { retired: true });
+    await recoverRetainedWorkspace({ db, environmentRuntime: runtime(), companyId: f.companyId, issueId: f.issueId, runId: f.runId,
+      actionId: f.actionId });
+    const settled = await hold(f);
+    expect(settled.evidence.supersededReviewSettlement, "settled").toBeDefined();
+    const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId));
+    expect((run!.resultJson as Record<string, unknown>).systemRecoveryAdoption, "the run was never marked adopted").toBeUndefined();
+    await adoptHistoricalWorkspaceRecoveries(db);
+    const after = await hold(f);
+    expect({ evidence: after.evidence, status: after.status, updatedAt: after.updatedAt.toISOString() })
+      .toEqual({ evidence: settled.evidence, status: settled.status, updatedAt: settled.updatedAt.toISOString() });
   }, 90_000);
 });
