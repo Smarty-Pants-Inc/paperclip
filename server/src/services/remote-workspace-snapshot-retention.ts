@@ -331,9 +331,23 @@ export function remoteWorkspaceSnapshotRetentionService(db: Db, options: Partial
           keys.add((value as { objectKey: string }).objectKey);
         }
         if (claimed.objectKey) keys.add(claimed.objectKey);
-        const prefix = `${claimed.companyId}/workspace-snapshots/${claimed.executionWorkspaceId}/${claimed.id}/`;
+        // Ours: a version adopted from a base names the base's object, under the base's place (sealedAs).
+        const sealed = claimed.metadata?.sealedAs as { workspaceId?: unknown; id?: unknown } | undefined;
+        const owner = sealed === undefined ? { workspaceId: claimed.executionWorkspaceId, id: claimed.id }
+          : typeof sealed?.workspaceId === "string" && typeof sealed.id === "string" && uploads.length === 0
+            ? { workspaceId: sealed.workspaceId, id: sealed.id } : null;
+        if (!owner) throw new Error("snapshot_upload_scope_invalid");
+        const prefix = `${claimed.companyId}/workspace-snapshots/${owner.workspaceId}/${owner.id}/`;
         for (const key of keys) {
           if (!key.startsWith(prefix) || key.includes("..") || key.includes("\\")) throw new Error("snapshot_upload_scope_invalid");
+        }
+        // Ours: a base's object is shared by the versions adopted from it. It is deleted only once no other version
+        // that is not deleted names it; until then only this version's record goes.
+        if (claimed.objectKey) {
+          const [named] = await db.select({ id: executionWorkspaceSnapshots.id }).from(executionWorkspaceSnapshots).where(and(
+            eq(executionWorkspaceSnapshots.companyId, claimed.companyId), eq(executionWorkspaceSnapshots.objectKey, claimed.objectKey),
+            ne(executionWorkspaceSnapshots.id, claimed.id), ne(executionWorkspaceSnapshots.status, "deleted"))).limit(1);
+          if (named) keys.delete(claimed.objectKey);
         }
         await abortSnapshotAttemptUploads(options.storage, claimed.companyId, keys, signal);
         for (const key of keys) {

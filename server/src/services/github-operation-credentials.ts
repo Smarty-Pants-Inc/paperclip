@@ -131,6 +131,11 @@ async function loadRunTrustContext(
   };
 }
 
+/** Ours: whether a run's trust allows it any GitHub credential, decided without acquiring one (standard trust only). */
+export async function runTrustAllowsGitHubCredentials(db: Db, run: GitHubCredentialRun) {
+  return allowsGitHubCredentialExport(db, run);
+}
+
 /** A raw GitHub token cannot enforce the low-trust read-only tool boundary. */
 async function allowsGitHubCredentialExport(
   db: Db,

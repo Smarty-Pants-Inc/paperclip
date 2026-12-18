@@ -795,6 +795,8 @@ export async function resolveRunScopedMentionedSkillKeys(input: {
 export interface WakeupOptions {
   /** Set only by authenticated board wake routes; never copied from caller payloads. */
   manualUserWake?: boolean;
+  /** Ours: set only by the board wake route; the run ends once its workspace is prepared (workspace-base-preparation.ts). */
+  workspaceBasePreparation?: boolean;
   /** Optional observer called with the exact skip reason when this wake is skipped. */
   onSkip?: (reason: string) => void;
   /** Internal resume of a queue with persisted board interruption intent. */

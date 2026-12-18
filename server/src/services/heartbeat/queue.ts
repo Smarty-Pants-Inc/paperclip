@@ -1,6 +1,7 @@
 import { conversationOwedInputs } from "../conversation-owed-input.js";
 import { stampReadTrackedRun } from "../managed-ai-session-personal-use.js";
 import { runOwingWarmClose } from "../warm-close-owed.js";
+import { assertWorkspaceBasePreparationInputs, assertWorkspaceBasePreparationTaskIdle, isWorkspaceBasePreparationContext, WORKSPACE_BASE_PREPARATION_KEY } from "./workspace-base-preparation.js";
 import { recoverCommittedNativeChatResponse } from "../native-runtime/native-run-finalizer.js";
 import { wakeWorkspaceWaitersAfterRunEnded } from "../workspace-busy-wake-after-run-end.js";
 import { hasCommittedNativeConversationTurnWait } from "../native-runtime/native-response-wake-wait.js";
@@ -3656,6 +3657,20 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       delete payload.manualUserWake;
       delete payload.taskRetry;
       delete payload[WAKE_DISPATCH_SLOT];
+      delete payload[WORKSPACE_BASE_PREPARATION_KEY];
+    }
+    delete contextSnapshot[WORKSPACE_BASE_PREPARATION_KEY];
+    // Ours: a base preparation is recorded on the wake only for an authenticated user (workspace-base-preparation.ts).
+    if (opts.workspaceBasePreparation) {
+      if (opts.requestedByActorType !== "user" || !opts.requestedByActorId || opts.failedRunId) {
+        throw new HttpError(403, "A workspace base preparation requires an authenticated board user");
+      }
+      // It names its task and takes no other work. Whether the task is idle is read only under the task's lock below,
+      // for a task of the agent's company: nothing is read here, before the company's checks.
+      assertWorkspaceBasePreparationInputs(payload, contextSnapshot);
+      payload = { ...payload, [WORKSPACE_BASE_PREPARATION_KEY]: true };
+      // Its run carries the mark too, so no later wake joins it (isWorkspaceBasePreparationContext).
+      contextSnapshot[WORKSPACE_BASE_PREPARATION_KEY] = true;
     }
     if (opts.manualUserWake) {
       if (opts.requestedByActorType !== "user" || !opts.requestedByActorId || opts.failedRunId) {
@@ -4798,6 +4813,13 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             return { kind: "skipped" as const };
           }
 
+          // Ours: a base preparation needs an idle task, read here under this
+          // lock, before any admission or recovery change, so one that lost the
+          // lock to other work is refused (409) before any defer, merge or
+          // delivery (workspace-base-preparation.ts).
+          if (payload?.[WORKSPACE_BASE_PREPARATION_KEY] === true)
+            await assertWorkspaceBasePreparationTaskIdle(tx as unknown as Db, issue);
+
           // Completion can settle the conversation while admission is outside
           // the issue lock. Recheck the current state before persisting a wake.
           if (
@@ -5454,6 +5476,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             }
           }
 
+          // Ours: a base preparation's run does no task work, so nothing joins
+          // it: a comment or any other wake behind it waits for its own turn.
+          const basePreparationRunActive = Boolean(activeExecutionRun && isWorkspaceBasePreparationContext(activeExecutionRun.contextSnapshot));
+
           // Availability is advisory: competing clicks may both read it before
           // admission. The existing issue lock serializes the run and deferred
           // receipt checks with the admission below, without another lock owner.
@@ -5899,7 +5925,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             let pendingFollowUps: typeof agentWakeupRequests.$inferSelect[] = [];
             if (agent.adapterType === "paperclip_runner" && ["openai_dot", "grok_bot", "muse"].includes(String(followUpProvider))
                 && bindingId && activeExecutionRun.agentId === agentId && issue.assigneeAgentId === agentId
-                && reason === "issue_commented" && wakeCommentId && opts.allowRunCoalescing !== false
+                && reason === "issue_commented" && wakeCommentId && opts.allowRunCoalescing !== false && !basePreparationRunActive
                 && enrichedContextSnapshot.forceFreshSession !== true && !explicitResumeSession && !opts.manualUserWake
                 && !enrichedContextSnapshot.interactionId && !payload?.interactionId && !receiptRequest) {
               // Receipt consumption uses the same issue -> wake -> run -> guard ->
@@ -5972,7 +5998,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                 wakeupRequestId: activeExecutionRun.wakeupRequestId,
               },
               // The waiting run takes no new input: the wake is saved, never merged into it.
-              allowRunCoalescing: isConversation(issue) || pendingResumeHold ? false : opts.allowRunCoalescing,
+              allowRunCoalescing: isConversation(issue) || pendingResumeHold || basePreparationRunActive ? false : opts.allowRunCoalescing,
               durableReceipt: receiptRequest
                 ? {
                     id: receiptRequest.id,
@@ -6491,17 +6517,19 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       )
       .orderBy(desc(heartbeatRuns.createdAt));
 
-    const sameScopeQueuedRun = activeRuns.find(
+    // Ours: a base preparation's run takes no other wake, whatever names its task (workspace-base-preparation.ts).
+    const joinableRuns = activeRuns.filter((candidate) => !isWorkspaceBasePreparationContext(candidate.contextSnapshot));
+    const sameScopeQueuedRun = joinableRuns.find(
       (candidate) =>
         candidate.status === "queued" &&
         isSameTaskScope(runTaskKey(candidate), taskKey),
     );
-    const sameScopeScheduledRetryRun = activeRuns.find(
+    const sameScopeScheduledRetryRun = joinableRuns.find(
       (candidate) =>
         candidate.status === "scheduled_retry" &&
         isSameTaskScope(runTaskKey(candidate), taskKey),
     );
-    const sameScopeRunningRun = activeRuns.find(
+    const sameScopeRunningRun = joinableRuns.find(
       (candidate) =>
         candidate.status === "running" &&
         isSameTaskScope(runTaskKey(candidate), taskKey),

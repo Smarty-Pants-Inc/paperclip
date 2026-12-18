@@ -36,6 +36,8 @@ function skipUnverifiedRecoverySource(input: { companyId: string; issueId?: stri
 export async function attachPreservedRemoteWorkspaceSnapshots(input: {
   db: Db; companyId: string; issueId: string; runId: string; workspaceId: string;
   sourceRunIds: string[]; cwd: string; storage?: StorageService; retiredOperationIds?: ReadonlySet<string>;
+  /** Ours: refuses a source workspace whose files this run may not receive (an unfinished base adoption). */
+  authorizeSourceWorkspace?: (workspaceId: string) => Promise<void>;
 }) {
   const [writer] = await input.db.select().from(heartbeatRuns).where(and(
     eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.id, input.runId),
@@ -102,6 +104,7 @@ export async function attachPreservedRemoteWorkspaceSnapshots(input: {
       companyId: input.companyId, agentId: writer.agentId, runId: writer.id,
       onBehalfOfUserId: writer.responsibleUserId === "local-board" ? null : writer.responsibleUserId },
     input.companyId, remote.workspaceId);
+    await input.authorizeSourceWorkspace?.(remote.workspaceId);
     const saved = await getWorkspaceSnapshot(input.db, { companyId: input.companyId,
       workspaceId: remote.workspaceId, snapshotId: proof.snapshotId });
     if (!saved || saved.sha256 !== proof.sha256 || saved.generation !== proof.generation) {
@@ -216,7 +219,9 @@ async function retainedRecoveryAttachmentProvenance(input: {
 }
 
 /** Recovered copies to remove: those already retired, and those shown to a
- * run other than this one that then succeeded, which had its turn to use them. */
+ * run other than this one that then succeeded, which had its turn to use them.
+ * A base preparation succeeds without any turn (its result records it), so a
+ * copy shown only to one was seen by nobody and stays. */
 export async function retiredRecoveryAttachments(db: Db,
   workspace: Pick<typeof executionWorkspaces.$inferSelect, "companyId" | "metadata">, runId: string) {
   const retired = new Set<string>();
@@ -227,9 +232,9 @@ export async function retiredRecoveryAttachments(db: Db,
     if (item.retired === true) { retired.add(item.operationId); continue; }
     const shownTo = item.presentedToRunId;
     if (typeof shownTo !== "string" || shownTo === runId || !/^[a-f0-9-]{36}$/.test(shownTo)) continue;
-    const [run] = await db.select({ status: heartbeatRuns.status }).from(heartbeatRuns).where(and(
+    const [run] = await db.select({ status: heartbeatRuns.status, resultJson: heartbeatRuns.resultJson }).from(heartbeatRuns).where(and(
       eq(heartbeatRuns.companyId, workspace.companyId), eq(heartbeatRuns.id, shownTo)));
-    if (run?.status === "succeeded") retired.add(item.operationId);
+    if (run?.status === "succeeded" && run.resultJson?.workspaceBasePreparation === undefined) retired.add(item.operationId);
   }
   return retired;
 }

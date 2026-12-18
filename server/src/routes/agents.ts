@@ -1,4 +1,5 @@
 import { withRemoteCommandAdapter } from "@paperclipai/adapter-utils/remote-command-environment";
+import { z } from "zod";
 import { hostCommandsRestricted, hostWorkspaceCommandUnavailable, managedSandboxFloorActive, permittedWorkingFolderConfig } from "../services/managed-sandbox-host-floor.js";
 import { resolveLoginEnvironmentTarget } from "../services/login-environment.js";
 import { assertSupportSessionMayMintCredentials, assertSupportSessionMayReadRun, supportSessionGoogleDataRestricted, operationsHiddenFromSupportSession, withoutAgentErrorForSupportSession, withoutGoogleOperationsForSupportSession, withoutSavedRunTextForSupportSession, withoutGoogleRunContentForSupportSession } from "../services/cloud-support-session.js";
@@ -7151,6 +7152,21 @@ function inlineAgentFileMimeType(filename: string): string | null {
     if (req.body.debug?.providerTrace === "raw") {
       assertInstanceAdmin(req);
     }
+    // Ours: only an instance admin or an owner of the agent's company asks for a workspace base preparation
+    // (heartbeat/workspace-base-preparation.ts): its saved version can become the starting folder of the project's new tasks.
+    // It is asked for from a signed-in session (a browser login, or Cloud's), never with an API key, whose holder's role
+    // would otherwise pass.
+    if (req.body.workspaceBasePreparation === true && req.actor.type === "board"
+      && !["local_implicit", "session", "cloud_tenant"].includes(req.actor.source ?? "")) {
+      res.status(403).json({ error: "A workspace base preparation is asked for from a signed-in session, not an API key" });
+      return;
+    }
+    if (req.body.workspaceBasePreparation === true && (req.actor.type !== "board" || req.body.failedRunId
+      || !(req.actor.source === "local_implicit" || req.actor.isInstanceAdmin === true || (req.actor.memberships ?? []).some(membership =>
+        membership.companyId === agent.companyId && membership.status === "active" && membership.membershipRole === "owner")))) {
+      res.status(403).json({ error: "Only an instance admin or an owner of this company can ask for a workspace base preparation" });
+      return;
+    }
     if (agent.orgChainHealth?.status === "invalid_org_chain") {
       res.status(409).json({
         error: agent.orgChainHealth?.repairGuidance ?? "Repair this agent's reporting chain before starting runs",
@@ -7328,6 +7344,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
     const run = await heartbeat.wakeup(id, {
       failedRunId: req.body.failedRunId ?? null,
       ...(req.actor.type === "board" && !req.body.failedRunId ? { manualUserWake: true } : {}),
+      ...(req.body.workspaceBasePreparation === true ? { workspaceBasePreparation: true } : {}),
       onSkip: (skipReason) => {
         wakeSkipReason = skipReason;
       },
@@ -7401,7 +7418,9 @@ function inlineAgentFileMimeType(filename: string): string | null {
     res.status(202).json(withoutRunLogBookkeeping(run));
   };
 
-  router.post("/agents/:id/wakeup", validate(wakeAgentSchema), async (req, res) => {
+  // Ours: the wake body, plus the board's workspace base preparation (validated here, not in the shared schema).
+  const wakeAgentRouteSchema = wakeAgentSchema.extend({ workspaceBasePreparation: z.literal(true).optional() });
+  router.post("/agents/:id/wakeup", validate(wakeAgentRouteSchema), async (req, res) => {
     await handleWakeupRoute(req, res, {
       source: req.body.source,
       skippedResponse: (agent, payload, skipReason) => buildSkippedWakeupResponse(agent, payload, skipReason),
