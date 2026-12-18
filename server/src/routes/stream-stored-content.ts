@@ -1,4 +1,4 @@
-import { pipeline } from "node:stream/promises";
+import { once } from "node:events";
 import type { Response } from "express";
 import type { GetObjectResult } from "../storage/types.js";
 
@@ -11,27 +11,38 @@ export async function streamStoredContent(
 ) {
   if (res.destroyed || res.writableEnded) return;
   const controller = new AbortController();
+  const { signal } = controller;
+  let body: GetObjectResult["stream"] | undefined;
   const onClose = () => {
-    if (!res.writableFinished) controller.abort();
+    if (res.writableFinished) return;
+    controller.abort();
+    body?.destroy();
   };
   res.once("close", onClose);
   try {
-    const object = await open(controller.signal);
-    try {
-      if (controller.signal.aborted || res.destroyed || res.writableEnded) {
-        // An open racing cancellation can return a stream with an AbortError
-        // still pending, before pipeline has attached its error listener.
-        object.stream.once("error", () => {});
-        return;
-      }
-      setHeaders(object);
-      await pipeline(object.stream, res);
-    } finally {
-      if (!object.stream.destroyed) object.stream.destroy();
+    const object = await open(signal);
+    body = object.stream;
+    if (signal.aborted || res.destroyed || res.writableEnded) {
+      // The late stream may still emit its AbortError after we let go.
+      body.once("error", () => {});
+      return;
     }
+    // Opening the object does not guarantee a first byte. A pipeline into res
+    // would tear down the HTTP connection before Express could send a 500/503.
+    for await (const chunk of body) {
+      if (signal.aborted) return;
+      if (!res.headersSent) setHeaders(object);
+      if (!res.write(chunk)) await once(res, "drain", { signal });
+    }
+    if (signal.aborted) return;
+    if (!res.headersSent) setHeaders(object); // empty object
+    res.end();
   } catch (err) {
-    if (!controller.signal.aborted) throw err;
+    if (signal.aborted) return;
+    if (!res.headersSent) throw err;
+    res.destroy(); // never append an error document to a partial download
   } finally {
     res.off("close", onClose);
+    if (body && !body.destroyed) body.destroy();
   }
 }
