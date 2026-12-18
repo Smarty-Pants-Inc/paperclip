@@ -1,5 +1,6 @@
 import { execFileSync, spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
+import { watch, type FSWatcher } from "node:fs";
 import { chmod, cp, mkdir, readFile, readdir, readlink, rename, stat, symlink, writeFile } from "node:fs/promises";
 import https from "node:https";
 import { createServer } from "node:net";
@@ -20,7 +21,7 @@ import { buildNativeExecutionInput } from "./native-execution-input.js";
 import { loadNativeRunnerCheckpoint, restoreNativeRunnerCheckpoint } from "./native-runner-checkpoint.js";
 import { buildNativeHarnessBackupManifestStreamed, closeWarmNativeSessionsForEnvironment, executePaperclipNativeSession,
   handOverIdleWarmNativeSessions, idleWarmNativeSessionOwners, readNativeSessionIdleWork, resolveNativeHarnessPersistenceProfile,
-  scopedRunnerdStateRoot, syncRemoteRunnerDirectoryOut, verifyNativeHarnessBackupStreamed } from "./native-session-executor.js";
+  scopedRunnerdStateRoot, syncRemoteRunnerDirectoryOut, verifyNativeHarnessBackupStreamed, WARM_IDLE_CLOSE_RETRY_MS } from "./native-session-executor.js";
 import { verifyNativeHarnessBackupStampAsync } from "./native-harness-backup-stamp.js";
 import { nativeToolContractFingerprintForTarget } from "./native-session-resume.js";
 import { sha256DirectoryTreeStreamed, sha256FileStreamed } from "./off-loop-file-work.js";
@@ -74,13 +75,22 @@ async function ingress(root: string, port: number) {
   } };
 }
 
+async function treeBytes(root: string) {
+  let bytes = 0;
+  for (const file of await readdir(root, { recursive: true, withFileTypes: true })) {
+    if (file.isFile()) bytes += (await stat(join(file.parentPath, file.name))).size;
+  }
+  return bytes;
+}
+
 function sandbox(runnerPort: number, refuseChecksum: boolean, applyFileMode: boolean,
-  copied: (target: string) => Promise<void>): CommandManagedRuntimeRunner {
+  copied: (target: string) => Promise<void>, reserve: (source: string) => Promise<void>): CommandManagedRuntimeRunner {
   const sync: NonNullable<CommandManagedRuntimeRunner["syncOut"]> = async operations => {
     const results = [];
     for (const { operationId, files } of operations) {
       let bytesTransferred = 0;
       for (const file of files) {
+        if (operationId.startsWith("runner-checkpoint-dir-")) await reserve(file.sourcePath);
         await mkdir(dirname(file.targetPath), { recursive: true });
         await cp(file.sourcePath, file.targetPath, { recursive: file.kind === "directory", verbatimSymlinks: true });
         if (file.mode) await chmod(file.targetPath, file.mode);
@@ -123,7 +133,8 @@ function sandbox(runnerPort: number, refuseChecksum: boolean, applyFileMode: boo
 describeEmbeddedPostgres("warm Pi capture during hand-over", () => {
   const environment = nativeRestartFixture();
   realProcessIt.each(["overlap", "changed journal", "changed history", "changed mode", "changed link", "new empty directory",
-    "checksum unavailable", "new owner", "after", "mapped overlap", "mapped changed mode", "mapped after"])(
+    "checksum unavailable", "new owner", "after", "mapped overlap", "mapped changed mode", "mapped after",
+    "one transfer capacity", "slow cleanup"])(
     "hands over the exact suspended tree: %s", async variant => {
     const mapped = variant.startsWith("mapped "), scenario = variant.replace(/^mapped /, "");
     const providerKey = mapped ? "boat" : "test-container";
@@ -161,13 +172,24 @@ describeEmbeddedPostgres("warm Pi capture during hand-over", () => {
     vi.stubEnv("PAPERCLIP_RUNNER_STATE_DIR", join(workspace, "state"));
     vi.stubEnv("PAPERCLIP_EXPERIMENTAL_WARM_CHECKPOINT", "true");
     const root = scopedRunnerdStateRoot(execution);
+    const backups = join(root, "failover-backups");
     const captures: string[] = [], failures: string[] = [];
-    let release!: () => void, staged: string | undefined;
+    let release!: () => void, staged: string | undefined, watcher: FSWatcher | undefined;
+    let capacity = 0, rejectedCopies = 0, advancedDuringCleanup = false;
     const proceed = new Promise<void>(resolve => { release = resolve; });
     const runner = sandbox(tunnel.runnerPort, scenario === "checksum unavailable", mapped, async target => {
       const warm = target.includes("/warm/.pending-");
       captures.push(warm ? "warm" : "suspended");
       if (warm) { staged = target; await proceed; }
+    }, async source => {
+      if (scenario !== "one transfer capacity") return;
+      const incoming = await treeBytes(source);
+      // Allow one full copy plus growth of the suspension journal, not two histories.
+      if (!capacity) capacity = incoming + 16_384;
+      if (incoming + await treeBytes(backups) > capacity) {
+        rejectedCopies++;
+        throw new Error("ENOSPC: no space for a second checkpoint");
+      }
     });
     const target: AdapterSandboxExecutionTarget = { kind: "remote", transport: "sandbox", providerKey,
       environmentId, leaseId, remoteCwd, runner, effectiveCapabilities: { runnerWebSocketIngress: true, reusableLeases: true,
@@ -183,6 +205,21 @@ describeEmbeddedPostgres("warm Pi capture during hand-over", () => {
       const run = (turn: typeof execution, runnerInstanceId: string) => executePaperclipNativeSession({ db, execution: turn, useRunnerd: true, runnerInstanceId,
         runnerIngressAuthorized: true, runnerRemoteBinaryPath: defaultCapabilityRunnerdBinary(), runnerRemoteProviderPackPath: pack,
         runnerEnvironment: { PATH: process.env.PATH! }, runnerExecutionTarget: target, turnTimeoutMs: 30_000,
+        instructionWorkingCopy: scenario !== "slow cleanup" ? undefined : {
+          hasChanges: async () => false, collectStopped: async () => {},
+          retirementFailed: async () => {
+            // The first suspended save failed before it could consume the transfer. Repair
+            // the directory, then let a full retry interval pass inside the real cleanup.
+            await chmod(backups, 0o700);
+            vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+            watcher = watch(dirname(staged!));
+            watcher.once("change", () => {
+              watcher!.close();
+              advancedDuringCleanup = !idleWarmNativeSessionOwners().some(owner => owner.runId === runId);
+              vi.advanceTimersByTime(WARM_IDLE_CLOSE_RETRY_MS + 1);
+            });
+          },
+        },
         onLog: async (stream, line) => {
           if (stream === "stderr" && line.includes("remote checkpoint failed")) failures.push(line.trim());
         } });
@@ -239,7 +276,8 @@ describeEmbeddedPostgres("warm Pi capture during hand-over", () => {
           const journal = JSON.parse(await readFile(path, "utf8"));
           await writeFile(path, JSON.stringify({ ...journal, reconnectCount: journal.reconnectCount + 1 }));
         }
-        if (scenario === "changed history") await writeFile(join(remoteState, history), '{"turn":2}\n');
+        if (scenario === "slow cleanup") await chmod(backups, 0o500);
+        if (scenario === "changed history" || scenario === "one transfer capacity") await writeFile(join(remoteState, history), '{"turn":2}\n');
         if (scenario === "new empty directory") await mkdir(join(remoteState, dirname(history), "another"));
         if (scenario === "changed mode") {
           const file = join(remoteState, history);
@@ -252,7 +290,17 @@ describeEmbeddedPostgres("warm Pi capture during hand-over", () => {
         }
         release();
       }
+      if (scenario === "slow cleanup") {
+        await vi.waitFor(() => {
+          expect(advancedDuringCleanup).toBe(true);
+          expect(idleWarmNativeSessionOwners().some(owner => owner.runId === runId)).toBe(true);
+        }, { timeout: 10_000 });
+        vi.advanceTimersByTime(WARM_IDLE_CLOSE_RETRY_MS);
+        vi.useRealTimers();
+        expect(idleWarmNativeSessionOwners().some(owner => owner.runId === runId), "retry took the owner").toBe(false);
+      }
       await waitForCondition("suspended owner released", () => readNativeSessionIdleWork() === "none", 20_000);
+      expect(rejectedCopies, "enough space for the first suspended transfer").toBe(0);
       const restart = join(workspace, "restart");
       await mkdir(restart, { mode: 0o700 });
       const restored = await restoreNativeRunnerCheckpoint(db, { ...binding, runId: closingRun }, restart, native.normalizedSessionId);
@@ -266,7 +314,6 @@ describeEmbeddedPostgres("warm Pi capture during hand-over", () => {
         expect(plane.semanticToolResultsSettled()).toBe(true);
         expect(plane.store.state.commands.filter(command => command.type === "runner.suspend").map(command => command.status)).toEqual(["completed"]);
       } finally { await plane.stop(); }
-      const backups = join(root, "failover-backups");
       const saved = join(backups, "current", "runner");
       expect(await readdir(backups)).toEqual(["current"]);
       const verified = await verifyNativeHarnessBackupStreamed({ db, root, execution, runnerInstanceId: native.runnerInstanceId });
@@ -300,8 +347,12 @@ describeEmbeddedPostgres("warm Pi capture during hand-over", () => {
         expect(JSON.stringify(control)).toBe(await readFile(join(backups, "current", "manifest.json"), "utf8"));
       }
       if (scenario === "changed journal" || scenario === "new owner") expect(failures).toEqual([expect.stringContaining("runner_warm_checkpoint_state_changed")]);
+      else if (scenario === "slow cleanup") expect(failures).toEqual([expect.stringContaining("EACCES")]);
       else if (!scenario.startsWith("changed")) expect(failures).toEqual([]);
     } finally {
+      watcher?.close();
+      vi.useRealTimers();
+      if (scenario === "slow cleanup") await chmod(backups, 0o700).catch(() => undefined);
       release();
       await closeWarmNativeSessionsForEnvironment({ environmentId, reason: "fixture cleanup" });
       await tunnel.close();
