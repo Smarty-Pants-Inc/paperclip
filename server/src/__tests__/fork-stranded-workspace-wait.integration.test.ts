@@ -290,17 +290,33 @@ describe("a stranded task waiting for a shared workspace", () => {
   it("commits the paused reviewer refusal and handoff together before restart", async () => {
     const { f } = await reviewFixture();
     await db.update(agents).set({ status: "paused" }).where(eq(agents.id, f.agentId));
-    await heartbeatService(db).reconcileStrandedAssignedIssues({ ...f, skipRelatedRecovery: true });
+    // The action insert uses a savepoint, so row xmin can differ even for
+    // one commit. Capture the top-level transaction for each actual INSERT.
+    await db.execute(sql`create table workspace_commits (writer text, company_id uuid, xid xid8)`);
+    await db.execute(sql`create function workspace_commit() returns trigger as $$ begin
+      insert into workspace_commits values (tg_table_name, new.company_id, pg_current_xact_id()); return new;
+    end $$ language plpgsql`);
+    await db.execute(sql`create trigger record_workspace_action after insert on issue_recovery_actions
+      for each row when (new.owner_type = 'board') execute function workspace_commit()`);
+    await db.execute(sql`create trigger record_workspace_refusal after insert on heartbeat_run_events
+      for each row when (new.message = 'Scheduled retry suppressed because the agent is not invokable') execute function workspace_commit()`);
     const restarted = createDb(temporary.connectionString);
     try {
-      const proof = () => restarted.execute<{ same_commit: boolean }>(sql`
-        select e.xmin = a.xmin as same_commit from heartbeat_run_events e join issue_recovery_actions a
-          on a.company_id = e.company_id and a.source_issue_id = ${f.issueId} and a.owner_type = 'board'
-        where e.run_id = ${f.retryId} and e.message = 'Scheduled retry suppressed because the agent is not invokable'`);
-      expect([...await proof()]).toEqual([{ same_commit: true }]);
+      await heartbeatService(db).reconcileStrandedAssignedIssues({ ...f, skipRelatedRecovery: true });
+      const proof = async () => [...await restarted.execute(sql`
+        select count(distinct xid)::int as commits, array_agg(writer order by writer) as writers
+        from workspace_commits where company_id = ${f.companyId}`)];
+      const expected = [{ commits: 1, writers: ["heartbeat_run_events", "issue_recovery_actions"] }];
+      expect(await proof()).toEqual(expected);
       await heartbeatService(restarted).reconcileStrandedAssignedIssues({ ...f, skipRelatedRecovery: true });
-      expect([...await proof()]).toEqual([{ same_commit: true }]);
-    } finally { await restarted.$client.end(); }
+      expect(await proof()).toEqual(expected);
+    } finally {
+      await restarted.$client.end();
+      await db.execute(sql`drop trigger record_workspace_action on issue_recovery_actions`);
+      await db.execute(sql`drop trigger record_workspace_refusal on heartbeat_run_events`);
+      await db.execute(sql`drop function workspace_commit()`);
+      await db.execute(sql`drop table workspace_commits`);
+    }
   });
 
   it("hands off a paused reviewer's refused retry once despite its lifecycle event", async () => {
