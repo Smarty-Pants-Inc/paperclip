@@ -6,6 +6,7 @@ import { startMcpRevocationIndexSync } from "./services/public-mcp/revocation-in
 import { startMcpIngressHandoffExpiry } from "./services/public-mcp/ingress-handoff-expiry.js";
 import { runnerAttachmentDownloadRoutes } from "./services/native-runtime/runner-attachment-download.js";
 import { nativeRunMcpRoutes } from "./routes/native-run-mcp.js";
+import { primaryAgentPolicy, primaryConversationWriteGate } from "./routes/primary-agent-gates.js";
 import { connectionEventWakeRoutes } from "./routes/connection-event-wake.js";
 import { registerGitHubReviewProjectionWork } from "./services/chat-channels/github/review-projection-work.js";
 import { finishServiceShutdown } from "./shutdown.js";
@@ -851,6 +852,9 @@ export async function createApp(
   // Mount API routes
   const api = Router();
   api.use(boardMutationGuard());
+  // Before every router that serves an /issues/:id path: a person's conversation with their primary agent.
+  api.use(primaryConversationWriteGate(db));
+  const primaryPolicy = primaryAgentPolicy(db);
   api.use("/health", health);
   api.use(openApiRoutes());
   api.use("/cloud", cloudRoutes());
@@ -982,7 +986,7 @@ export async function createApp(
     loadSavedWorkspace: createSavedWorkspaceLoader(db, opts.storageService),
     openSavedWorkspaceArchive: createSavedWorkspaceArchiveOpener(db, opts.storageService),
   }) }));
-  api.use(routineRoutes(db, { pluginWorkerManager: workerManager }));
+  api.use(routineRoutes(db, { pluginWorkerManager: workerManager, primaryPolicy }));
   api.use(tailscaleConnectionRoutes(db));
   api.use(workloadIdentityRoutes(db));
   api.use(agentSetupProgressBoardRoutes(db));
@@ -1047,7 +1051,7 @@ export async function createApp(
   api.use(recentTaskRoutes(db));
   api.use(announcementRoutes(db, { ...opts.announcements, version: opts.hostVersion ?? serverVersion }));
   api.use(resourceMembershipRoutes(db));
-  api.use(primaryAgentRoutes(db));
+  api.use(primaryAgentRoutes(db, primaryPolicy));
   api.use(workspacePreferenceRoutes(db));
   api.use(inboxDismissalRoutes(db));
   api.use(instanceSettingsRoutes(db, workerManager, opts.prepareIdleDatabaseBackup, opts.idleDeadlineOwners,

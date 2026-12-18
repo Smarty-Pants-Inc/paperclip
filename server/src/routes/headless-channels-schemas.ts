@@ -15,6 +15,7 @@ import {
 } from "drizzle-orm";
 import { Router, type Request, type Response, type NextFunction } from "express";
 import type { Db } from "@paperclipai/db";
+import { assertMayControlPrimaryAgent, primaryAgentRuleAlwaysAllows } from "./primary-agent-gates.js";
 import {
   boardEvents,
   channels,
@@ -390,7 +391,11 @@ export function headlessChannelsSchemasRoutes(
         requiredAction,
       });
 
-      const result = await createChannelPost(db, companyId, actor, body);
+      const result = await createChannelPost(db, companyId, actor, body,
+        // Work for another person's primary agent is theirs to assign (the rule lets some actors through outright).
+        primaryAgentRuleAlwaysAllows(req.actor) ? {} : {
+          assertMayAssignAgent: (agentId: string) => assertMayControlPrimaryAgent(db, req, { companyId, agentId }, "tasks:assign"),
+        });
       if (
         result.created &&
         result.issue.status === "todo" &&
@@ -524,6 +529,10 @@ export function headlessChannelsSchemasRoutes(
         companyId,
         actor,
         req.body ?? {},
+        // Work for another person's primary agent is theirs to assign (the rule lets some actors through outright).
+        primaryAgentRuleAlwaysAllows(req.actor) ? {} : {
+          assertMayAssignAgent: (agentId: string) => assertMayControlPrimaryAgent(db, req, { companyId, agentId }, "tasks:assign"),
+        },
       );
       if (!result.idempotentReplay) {
         const channelIds = Array.from(
@@ -1057,6 +1066,10 @@ export function headlessChannelsSchemasRoutes(
                 : undefined,
           for: typeof b.for === "string" ? b.for : undefined,
         });
+        // Work for another person's primary agent is theirs to assign, as on the ordinary issue update.
+        if (nextAssigneeAgentId && nextAssigneeAgentId !== targetIssue.assigneeAgentId && !primaryAgentRuleAlwaysAllows(req.actor)) {
+          await assertMayControlPrimaryAgent(db, req, { companyId: targetIssue.companyId, agentId: nextAssigneeAgentId }, "tasks:assign");
+        }
       }
 
       const publications: ActivityPublication[] = [];

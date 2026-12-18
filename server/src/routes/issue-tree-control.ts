@@ -25,6 +25,7 @@ import {
   logActivity,
 } from "../services/index.js";
 import { assertBoard, getAccessibleResource, getActorInfo } from "./authz.js";
+import { assertMayWriteConversation } from "./primary-agent-gates.js";
 
 import type { PluginWorkerManager } from "../services/plugin-worker-manager.js";
 
@@ -162,6 +163,8 @@ export function issueTreeControlRoutes(
     const root = await getAccessibleResource(req, res, resolveRootIssue(req), "Root issue not found");
     if (!root) return;
     if (!(await assertIssueReadAllowed(req, res, root))) return;
+    // A hold on a person's chat with their primary agent stops that agent there: theirs to place.
+    await assertMayWriteConversation(db, req, root);
 
     const actor = getActorInfo(req);
     const actorInput = {
@@ -473,6 +476,7 @@ export function issueTreeControlRoutes(
       );
       if (!root) return;
       if (!(await assertIssueReadAllowed(req, res, root))) return;
+      await assertMayWriteConversation(db, req, root);
 
       const holdId = req.params.holdId as string;
       if (!isUuidLike(holdId)) {
