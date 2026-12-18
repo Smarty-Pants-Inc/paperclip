@@ -329,6 +329,32 @@ describeEmbeddedPostgres("a person's input sent to a live provider outside a wak
     expect(told[0]?.body).toContain("Send your answer again");
   }, 60_000);
 
+  it("requests cancellation only for a still waiting native question after its final failed delivery", async () => {
+    for (const expired of [false, true]) {
+      const f = await task();
+      const q = await answeredQuestion(f, "A plain answer", `choice-${OUTPUT_ONLY}`);
+      const event = { companyId: f.companyId, runId: f.runId, agentId: f.agentId };
+      await ctx.db.insert(heartbeatRunEvents).values({ ...event, seq: 1, eventType: "runtime_request.created",
+        payload: { prpEvent: { payload: { request: { requestId: "question-1", type: "input" } } } } });
+      await ctx.db.insert(issueQuestionResponseDeliveries).values(questionResponseDeliveryValues(q.interaction as never));
+      const service = questionResponseDeliveryService(ctx.db, { heartbeat: heartbeatService(ctx.db),
+        resolveNativeQuestion: candidate => deliverNativeQuestionResponse(ctx.db, candidate as never) });
+      const cancellation = async () => {
+        const [run] = await ctx.db.select({ context: heartbeatRuns.contextSnapshot }).from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId));
+        return (run!.context as { nativeQuestionCancellation?: { interactionId?: string } }).nativeQuestionCancellation?.interactionId;
+      };
+      try {
+        for (let attempt = 0; attempt < 4; attempt++) await service.deliver(q.interaction.id);
+        expect(await cancellation()).toBeUndefined();
+        if (expired) await ctx.db.insert(heartbeatRunEvents).values({ ...event, seq: 2, eventType: "runtime_request.expired",
+          payload: { prpEvent: { payload: { requestId: "question-1" } } } });
+        await service.deliver(q.interaction.id);
+      } finally { q.unregister(); }
+      expect({ sent: q.sent.length, cancellation: await cancellation(), notices: (await notices(f.issueId)).length })
+        .toEqual({ sent: 0, cancellation: expired ? undefined : q.interaction.id, notices: 1 });
+    }
+  });
+
   it("does not tell a person a readable registry failed when an answer id cannot be sent safely", async () => {
     const f = await task();
     const q = await answeredQuestion(f, "A plain answer", `choice-${OUTPUT_ONLY}`);
