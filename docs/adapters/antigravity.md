@@ -70,6 +70,22 @@ Under the hood, Paperclip stores a Google Antigravity agent as `adapterType: "pa
 }
 ```
 
+### Continue on another agent when quota runs out
+
+Set `runtimeConfig.quotaFallbackAgentId` on the Antigravity agent to the UUID of an active, assignable agent in the same company that does not use Antigravity. For example, to continue on Opus, choose a Pi agent configured for Opus. Add the field to the existing `runtimeConfig`, not `adapterConfig`, and keep the other runtime settings:
+
+```json
+{
+  "runtimeConfig": {
+    "quotaFallbackAgentId": "c6a3e73a-ef9a-4c11-bf05-a4c9392aafc2"
+  }
+}
+```
+
+Paperclip checks the agent when you save and again before reassignment. If Gemini quota is exhausted before dispatch or Google ends a turn with a quota refusal, Paperclip comments on the task, names the new agent and its configured model, and reports Google's reset time if available. The new agent starts a fresh session from the task thread. Paperclip does not switch accounts mid-turn or transfer the previous agent's session or model overrides.
+
+Omit the field or set it to `null` to keep the normal quota hold. If no fallback is configured or the agent is no longer eligible, a task comment explains why the task is waiting. Chats, `/swarm` limits, and temporary rate limits do not trigger reassignment.
+
 ### Model IDs and thinking levels
 
 Antigravity model IDs combine a model family and a thinking level (`<family>-<level>`). Thinking level labels map to `Minimal`, `Low`, `Medium`, `High`, `Extra high` (`extra_high` on the ACP server; `xhigh` in Google account catalogs), and `Max` (Google account catalogs only).
