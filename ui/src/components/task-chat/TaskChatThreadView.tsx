@@ -127,6 +127,8 @@ interface TaskChatThreadViewProps {
   companyId?: string | null;
   /** Live or settling run currently rendered in `tail`, which owns its plugin embeds. */
   activeTailRunId?: string | null;
+  /** Fork: turn item id -> run id for the runner segments `renderTurn` draws; each segment mounts its own run's embeds. */
+  runnerSegmentRunIdByItemId?: ReadonlyMap<string, string>;
 }
 
 /**
@@ -136,10 +138,13 @@ interface TaskChatThreadViewProps {
  * - Otherwise, the latest non-fast-response agent reply bubble for a run owns it.
  * - When a settled run has no reply bubble (e.g. a yielded, stopped, or
  *   summary-fallback standalone turn), its latest standalone turn owns it.
+ * - Fork: a run in `excludedRunIds` (drawn by a runner segment, which mounts its
+ *   own embeds) has no owner here, like the active tail's run.
  */
 export function resolvePluginEmbedRunByItemId(
   items: readonly TaskChatItem[],
   activeTailRunId?: string | null,
+  excludedRunIds?: ReadonlySet<string>,
 ): Map<string, string> {
   const messageOwnerByRun = new Map<string, string>();
   const turnOwnerByRun = new Map<string, string>();
@@ -151,13 +156,14 @@ export function resolvePluginEmbedRunByItemId(
       && !item.chatMessage
     ) {
       const runId = item.sourceRunId ?? item.attachedTurn?.sourceRunId;
-      if (runId && runId !== activeTailRunId) {
+      if (runId && runId !== activeTailRunId && !excludedRunIds?.has(runId)) {
         messageOwnerByRun.set(runId, item.id);
       }
     } else if (
       item.kind === "turn"
       && item.sourceRunId
       && item.sourceRunId !== activeTailRunId
+      && !excludedRunIds?.has(item.sourceRunId)
     ) {
       turnOwnerByRun.set(item.sourceRunId, item.id);
     }
@@ -518,6 +524,7 @@ export function TaskChatThreadView({
   onOpenBrowser,
   companyId,
   activeTailRunId,
+  runnerSegmentRunIdByItemId,
 }: TaskChatThreadViewProps) {
   const streamlined = useStreamlinedTaskChatPresentation();
   const answerQuestions = useTaskChatAnswerQuestions();
@@ -562,10 +569,14 @@ export function TaskChatThreadView({
     return visible;
   }, [groupedItems, pinnedInputIds, inputHeardPoints, runOutputRuns]);
   const pinnedItems = useMemo(() => groupedItems.filter(item => pinnedInputIds?.has(item.id)), [groupedItems, pinnedInputIds]);
-  const pluginEmbedRunByItemId = useMemo(
-    () => resolvePluginEmbedRunByItemId(visibleItems, activeTailRunId),
-    [visibleItems, activeTailRunId],
-  );
+  const pluginEmbedRunByItemId = useMemo(() => {
+    const drawnByRunnerSegment = new Set<string>();
+    for (const item of visibleItems) {
+      const runId = item.kind === "turn" && renderTurn ? runnerSegmentRunIdByItemId?.get(item.id) : undefined;
+      if (runId) drawnByRunnerSegment.add(runId);
+    }
+    return resolvePluginEmbedRunByItemId(visibleItems, activeTailRunId, drawnByRunnerSegment);
+  }, [visibleItems, activeTailRunId, runnerSegmentRunIdByItemId, renderTurn]);
   const retryableMarkerId =
     onRetryFailedRun || onTryAgainNoLiveExecutionPath
       ? [...visibleItems]
