@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { posix } from "node:path";
-import { and, eq, inArray } from "drizzle-orm";
-import { heartbeatRuns, type Db } from "@paperclipai/db";
+import { and, eq, inArray, sql } from "drizzle-orm";
+import { activityLog, heartbeatRuns, type Db } from "@paperclipai/db";
 import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/command-managed-runtime";
 import { persistActivity } from "../activity-log.js";
 import { NativePredecessorRetirementUnprovenError } from "./predecessor-retirement.js";
@@ -208,14 +208,17 @@ export async function sandboxRunnersEndedByNewBoot(runner: CommandManagedRuntime
 }
 
 const ENDED_RUN_STATUSES = ["succeeded", "failed", "cancelled", "timed_out", "interrupted"];
+const LINEAGE_REAPED_ACTION = "native.runner_lineage_reaped";
 
 /**
  * Whether every Runner recorded under `runtimeRoot`, and every process it or its tools started, has ended
  * on this sandbox. A new boot since each Runner started proves it. Otherwise, when every Runner started on
  * the current boot belongs to a run of this company that has ended, each is stopped by its exact identity
  * (TERM, then KILL), as predecessor retirement stops one, and `paperclip-runnerd reap-lineage` stops every
- * process its journal recorded, detached tools included, and proves them gone. False whenever that is not
- * shown for every Runner: nothing else on the sandbox is stopped.
+ * process its journal recorded, detached tools included, and proves them gone. Each verified reap is kept
+ * as a receipt, because the reap removes the journal it read: a later proof on the same boot accepts that
+ * same Runner, gone, on the receipt. False whenever that is not shown for every Runner: nothing else on
+ * the sandbox is stopped.
  */
 export async function sandboxRunnerLineageEnded(input: { db: Db; companyId: string; runner: CommandManagedRuntimeRunner;
   runtimeRoot: string }): Promise<boolean> {
@@ -245,10 +248,28 @@ export async function sandboxRunnerLineageEnded(input: { db: Db; companyId: stri
       bypassSession: true,
       timeoutMs: 15_000,
     }).catch(() => null);
-    if (!reaped || reaped.timedOut || reaped.exitCode !== 0) return false;
-    let report: unknown = null;
+    if (!reaped || reaped.timedOut) return false;
+    // A refusal exits non-zero but still prints its report.
+    let report: { verified?: unknown; reason?: unknown; journals?: unknown; signalled?: unknown } | null = null;
     try { report = JSON.parse(reaped.stdout.trim().split("\n").pop() ?? ""); } catch { return false; }
-    if ((report as { verified?: unknown } | null)?.verified !== true) return false;
+    const receipt = { runnerPid: String(holder.pid), runnerInstanceId: holder.runnerInstanceId,
+      runnerStartFingerprint: holder.processStartFingerprint };
+    if (reaped.exitCode === 0 && report?.verified === true) {
+      // A verified reap removes the Runner's journal, so a later proof on this boot finds none: keep the receipt.
+      await persistActivity(input.db, { companyId: input.companyId, actorType: "system", actorId: "workspace-recovery",
+        action: LINEAGE_REAPED_ACTION, entityType: "heartbeat_run", entityId: holder.runId!, runId: holder.runId!,
+        details: { ...receipt, journals: report.journals, signalled: report.signalled } });
+      continue;
+    }
+    // The same Runner, gone on the same boot, whose lineage an earlier reap already proved gone.
+    if (report?.reason !== "journal_unavailable") return false;
+    const [earlier] = await input.db.select({ id: activityLog.id }).from(activityLog).where(and(
+      eq(activityLog.companyId, input.companyId), eq(activityLog.action, LINEAGE_REAPED_ACTION),
+      eq(activityLog.entityType, "heartbeat_run"), eq(activityLog.entityId, holder.runId!),
+      sql`${activityLog.details}->>'runnerPid' = ${receipt.runnerPid}`,
+      sql`${activityLog.details}->>'runnerInstanceId' = ${receipt.runnerInstanceId}`,
+      sql`${activityLog.details}->>'runnerStartFingerprint' = ${receipt.runnerStartFingerprint}`)).limit(1);
+    if (!earlier) return false;
   }
   return true;
 }

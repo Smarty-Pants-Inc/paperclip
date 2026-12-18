@@ -11,10 +11,10 @@ import os from "node:os";
 import path from "node:path";
 import { createInterface } from "node:readline";
 import { promisify } from "node:util";
-import { sql } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/command-managed-runtime";
-import { agents, companies, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, heartbeatRuns } from "@paperclipai/db";
+import { activityLog, agents, companies, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, heartbeatRuns } from "@paperclipai/db";
 import { startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
 import { defaultCapabilityRunnerdBinary } from "../../vendor/paperclip-runner/index.js";
 import { sandboxRunnerLineageEnded, sandboxRunnersEndedByNewBoot } from "./sandbox-runner-port-holders.js";
@@ -276,6 +276,33 @@ if(mode==="tool_then_exit")process.exit(0);setInterval(()=>{},1000)`;
       expect(await lineageEnded(companyId)).toBe(true);
       expect(alive(box.tool!.pid)).toBe(false);
       expect(alive(box.runner.pid)).toBe(false);
+    });
+
+    it("passes a second proof on the same boot on the first reap's receipt, once that reap removed the journal", async () => {
+      const box = await sandbox("tool");
+      const { companyId, runId } = await run("succeeded");
+      await recordRunnerWithJournal(box, runId);
+      expect(await lineageEnded(companyId)).toBe(true);
+      expect(alive(box.tool!.pid)).toBe(false);
+      // The verified reap consumed the journal; the receipt names this Runner exactly.
+      const receipts = await db.select({ details: activityLog.details }).from(activityLog).where(and(
+        eq(activityLog.companyId, companyId), eq(activityLog.action, "native.runner_lineage_reaped"), eq(activityLog.entityId, runId)));
+      expect(receipts).toHaveLength(1);
+      expect(receipts[0]!.details).toMatchObject({ runnerPid: String(box.runner.pid),
+        runnerInstanceId: box.runnerInstanceId, runnerStartFingerprint: `linux:${await currentBoot()}:${box.runner.started}` });
+      // A later recovery of the same run reopens the sandbox and asks again.
+      expect(await lineageEnded(companyId)).toBe(true);
+    });
+
+    it("keeps the hold when the receipt names another Runner identity", async () => {
+      const box = await sandbox("idle");
+      const { companyId, runId } = await run("succeeded");
+      await recordRunnerWithJournal(box, runId);
+      expect(await lineageEnded(companyId)).toBe(true);
+      // The same pid and start, recorded under another Runner instance, has no receipt of its own.
+      await fs.rm(path.join(runtimeRoot, "sessions"), { recursive: true });
+      await recordRunner({ pid: box.runner.pid, fingerprint: `linux:${await currentBoot()}:${box.runner.started}`, runId });
+      expect(await lineageEnded(companyId)).toBe(false);
     });
 
     it("keeps the hold when the Runner kept no lineage journal: its tools cannot be accounted for", async () => {
