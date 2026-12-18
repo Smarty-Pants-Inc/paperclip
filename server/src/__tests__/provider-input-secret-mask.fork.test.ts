@@ -14,7 +14,7 @@
 // refused for an unreadable registry is not sent later by the automatic steering worker: it waits for the next run.
 import { randomUUID } from "node:crypto";
 import request from "supertest";
-import { eq } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import { afterEach, expect, it, vi } from "vitest";
 import { agents, agentWakeupRequests, heartbeatRunEvents, heartbeatRuns, issueComments, issueQuestionResponseDeliveries, issues, issueThreadInteractions } from "@paperclipai/db";
 
@@ -57,6 +57,7 @@ const { steerCommittedQueuedComment } = await import("../modules/wake-queue/adap
 const providerInputRedaction = await import("../services/provider-input-redaction.js") as Record<string, unknown>;
 const { nativeCompletionRequestsWithSources } = await import("../services/native-runtime/completion-contracts.js");
 const { questionResponseDeliveryService, questionResponseDeliveryValues } = await import("../services/question-response-delivery.js");
+const { hasConsumedInteractionResponse, INTERACTION_RESPONSE_READ_EVENT } = await import("../services/queued-interaction-response.js");
 
 // A value registered for the task's run, and one its environment resolved to (the run's output registry only).
 const REGISTERED = "QWRTXYZMNPKLHGVJQWRTXYZMNPKL";
@@ -406,8 +407,11 @@ describeEmbeddedPostgres("a person's input sent to a live provider outside a wak
       continuation: context.prepared.executionContinuation, wake: context.prepared.paperclipWakePayload }) }),
     (error: Error) => ({ started: false, error: error.message, sent: "" }));
   }
+  // Both notices: an answer this run carried and failed ("Answer not sent"), and one a later run leaves out ("Answer not
+  // passed to the agent").
   const notices = async (issueId: string) => (await ctx.db.select().from(issueComments).where(eq(issueComments.issueId, issueId)))
-    .filter(comment => (comment.presentation as { title?: string } | null)?.title === "Answer not sent");
+    .filter(comment => ["Answer not sent", "Answer not passed to the agent"]
+      .includes((comment.presentation as { title?: string } | null)?.title ?? ""));
 
   it("(B) an answered card whose choice id holds a registered value leaves the task running: the run carrying it fails its delivery once and tells the person, and a plain message's run carries an id-free marker, not the ids", async () => {
     const f = await task();
@@ -424,9 +428,11 @@ describeEmbeddedPostgres("a person's input sent to a live provider outside a wak
       ids: [first.sent, second.sent].some(sent => sent.includes(`key-${REGISTERED}`) || sent.includes(REGISTERED)),
       marker: [first.sent, second.sent].every(sent => sent.includes("An answer was withheld")),
       delivery: { status: after!.status, code: after!.lastErrorCode }, notices: told.length,
-      tellsWhatToDo: told[0]?.body.includes("Send your answer as a plain message.") ?? false })
+      tellsWhatToDo: told[0]?.body.includes("Send your answer as a plain message.") ?? false,
+      // A conversation's run gets no marker, so the notice never promises one.
+      promisesMarker: told[0]?.body.includes("the agent is told") ?? true })
       .toEqual({ started: [true, true], error: null, ids: false, marker: true,
-        delivery: { status: "failed", code: "provider_input_id_holds_registered_value" }, notices: 1, tellsWhatToDo: true });
+        delivery: { status: "failed", code: "provider_input_id_holds_registered_value" }, notices: 1, tellsWhatToDo: true, promisesMarker: false });
   }, 60_000);
 
   it("(B) an answer already sent, whose choice id holds a value registered afterwards, is left out of later runs, and the person is told once", async () => {
@@ -439,8 +445,11 @@ describeEmbeddedPostgres("a person's input sent to a live provider outside a wak
     const after = await plainMessage(f);
     expect({ before: before.started, beforeHadIds: before.sent.includes(`key-${late}`), after: after.started,
       error: "error" in after ? after.error : null, afterHasIds: after.sent.includes(`key-${late}`) || after.sent.includes(late),
-      marker: after.sent.includes("An answer was withheld"), notices: (await notices(f.issueId)).length })
-      .toEqual({ before: true, beforeHadIds: true, after: true, error: null, afterHasIds: false, marker: true, notices: 1 });
+      marker: after.sent.includes("An answer was withheld"), notices: (await notices(f.issueId)).length,
+      // It may have been sent before: the notice says so neutrally.
+      neutral: (await notices(f.issueId)).map(notice => [(notice.presentation as { title?: string } | null)?.title,
+        notice.body.startsWith("This answer isn't passed to the agent any more")]) })
+      .toEqual({ before: true, beforeHadIds: true, after: true, error: null, afterHasIds: false, marker: true, notices: 1, neutral: [["Answer not passed to the agent", true]] });
   }, 60_000);
 
   // (A) Answers a run carries without naming it on their delivery: one whose wake was deferred while a turn held the task
@@ -477,6 +486,46 @@ describeEmbeddedPostgres("a person's input sent to a live provider outside a wak
     const ids = (res.body as Array<{ id: string }>).map(card => card.id);
     expect({ status: res.status, raw: JSON.stringify(res.body).includes(REGISTERED), refused: ids.includes(refused.id), safe: ids.includes(safe.id) })
       .toEqual({ status: 200, raw: false, refused: false, safe: true });
+  }, 60_000);
+
+  it("(B) a run that reads the task's cards while one is left out never counts that answer as read: it stays owed after the run replies and succeeds", async () => {
+    const f = await task();
+    const refused = await answeredCard(f, REGISTERED);
+    const safe = await answeredCard(f, "plain-choice");
+    const agent = { type: "agent", source: "agent_jwt", agentId: f.agentId, companyId: f.companyId, runId: f.runId };
+    const res = await request(routeApp(ctx.db, agent as never, issueRoutes)).get(`/api/issues/${f.issueId}/interactions`);
+    // The run's read receipts, written once the response has gone (one transaction for the whole result).
+    const receipts = async () => (await ctx.db.select({ payload: heartbeatRunEvents.payload }).from(heartbeatRunEvents).where(and(
+      eq(heartbeatRunEvents.runId, f.runId), eq(heartbeatRunEvents.eventType, INTERACTION_RESPONSE_READ_EVENT))))
+      .map(event => (event.payload as { interactionId?: string }).interactionId);
+    await expect.poll(async () => (await receipts()).includes(safe.id), { timeout: 10_000 }).toBe(true);
+    // The run replies on the task and succeeds.
+    await ctx.db.insert(issueComments).values({ companyId: f.companyId, issueId: f.issueId, authorAgentId: f.agentId, createdByRunId: f.runId,
+      authorType: "agent", body: "Done." });
+    await ctx.db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, f.runId));
+    const consumed = (card: { id: string }) => hasConsumedInteractionResponse(ctx.db, { companyId: f.companyId, issueId: f.issueId,
+      runId: f.runId, agentId: f.agentId, payload: { mutation: "interaction", interactionId: card.id, interactionStatus: "answered" } });
+    expect({ status: res.status, readReceipts: { refused: (await receipts()).includes(refused.id), safe: true },
+      consumed: { refused: await consumed(refused), safe: await consumed(safe) } })
+      .toEqual({ status: 200, readReceipts: { refused: false, safe: true }, consumed: { refused: false, safe: true } });
+  }, 60_000);
+
+  it("(A) an answer coalesced into this run whose own wake was bound to another run since is that run's: this run leaves its delivery alone, and tells the person once", async () => {
+    const f = await task();
+    const card = await answeredCard(f, REGISTERED);
+    const [delivery] = await ctx.db.insert(issueQuestionResponseDeliveries).values({ companyId: f.companyId, issueId: f.issueId,
+      interactionId: card.id, sourceRunId: f.runId, targetRunId: f.runId, correlationId: randomUUID(), payloadSha256: "0".repeat(64),
+      attemptCount: 1, acknowledgedAt: new Date(), status: "delivered", deliveryMode: "coalesced" }).returning();
+    // The answer's own wake, started later by another run of the task.
+    const otherRunId = randomUUID();
+    await ctx.db.insert(heartbeatRuns).values({ id: otherRunId, companyId: f.companyId, agentId: f.agentId, status: "queued",
+      invocationSource: "on_demand", contextSnapshot: { issueId: f.issueId } });
+    await ctx.db.insert(agentWakeupRequests).values({ companyId: f.companyId, agentId: f.agentId, source: "automation",
+      reason: "issue_commented", status: "queued", idempotencyKey: `question-response:${card.id}`, runId: otherRunId });
+    const run = await plainMessage(f);
+    const [after] = await ctx.db.select().from(issueQuestionResponseDeliveries).where(eq(issueQuestionResponseDeliveries.id, delivery!.id));
+    expect({ started: run.started, delivery: after!.status, notices: (await notices(f.issueId)).length })
+      .toEqual({ started: true, delivery: "delivered", notices: 1 });
   }, 60_000);
 
   it("(B) an agent's chat bootstrap never carries back an id that holds a registered value; its other cards stay", async () => {

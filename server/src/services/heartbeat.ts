@@ -585,6 +585,7 @@ import {
 
 import { createRunOutputSecretStore, createRunSecretRedactionRegistry, runContextWithRedactionHistory } from "./run-secret-redaction.js";
 import { maskProviderInputAfterEnvironment } from "./provider-input-redaction.js";
+import { withholdAfterEnvironment } from "./withheld-answers.js";
 import { registerStoredRunProtectedText } from "./run-protected-text.js";
 
 
@@ -1941,14 +1942,19 @@ export function heartbeatService(
           return;
         }
         nativeRecoveryDeadlines.delete(runId);
+        // This timer is the due-time trigger, and a Node timer may fire a millisecond before Date.now() reaches its
+        // due time: judge the run as of the time it was armed for, or the claim finds it not yet due and nothing
+        // re-arms it (the run stays running with no retry).
+        const dueNow = new Date(Math.max(Date.now(), nextAttemptAt.getTime()));
         if (mode === "restart") {
-          await recoverNativeRunsAfterRestart(new Date(), [runId]);
+          await recoverNativeRunsAfterRestart(dueNow, [runId]);
           return;
         }
         await dispatchNativeSessionResumptions({
           db,
           runnerInstanceId:
             runtimeEnv.PAPERCLIP_INSTANCE_ID?.trim() || "paperclip-heartbeat",
+          now: dueNow,
           runIds: [runId],
           dispatch: (claim) => {
             const execution = executeRun(claim.runId, {
@@ -3158,7 +3164,8 @@ export function heartbeatService(
         policy: { trustPreset, experimentalInstanceSettings, recovering: Boolean(runOptions.nativeRestartRecovery || runOptions.nativeLeaseOwner) },
         services: { issuesSvc, getPinnedSkillTestContext },
       }));
-      const { continuationSummary, executionContinuation, pinnedSkillTest } = preparedTaskContext;
+      const { continuationSummary, executionContinuation: preparedContinuation, pinnedSkillTest } = preparedTaskContext;
+      let executionContinuation = preparedContinuation;
       let { paperclipWakePayload, safeWakeComments, safeWakeCommentContext } = preparedTaskContext;
       const selectWorkspace = async () => {
         const sourceWorkspaceConfig = buildExecutionWorkspaceAdapterConfig({
@@ -3221,6 +3228,11 @@ export function heartbeatService(
       if (issueRef) {
         await createRunOutputSecretStore(db).registerAll(agent.companyId, run.id,
           identityRedactor.secretSources.filter((value) => secretOutputForms([value]).length > 0));
+        // Ours: an answer whose id holds a value this environment just resolved to is left out now (withheld-answers.ts),
+        // as the task context leaves out one registered before, rather than refusing the run here.
+        ({ continuation: executionContinuation, wakePayload: paperclipWakePayload } = await withholdAfterEnvironment(db,
+          { companyId: agent.companyId, issueId: issueRef.id, runId: run.id },
+          { continuation: executionContinuation, context, wakePayload: paperclipWakePayload }));
         ({ paperclipWakePayload, safeWakeComments, safeWakeCommentContext } = await maskProviderInputAfterEnvironment(db,
           { companyId: agent.companyId, issueId: issueRef.id, runId: run.id }, context,
           { paperclipWakePayload, safeWakeComments, safeWakeCommentContext }));

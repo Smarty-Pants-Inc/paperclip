@@ -2,8 +2,8 @@ import { and, eq, inArray } from "drizzle-orm";
 import { issues, issueThreadInteractions, type Db } from "@paperclipai/db";
 import type { ExecutionContinuationEnvelope } from "@paperclipai/shared";
 import { publishActivity, type ActivityPublication } from "./activity-log.js";
-import { PROVIDER_INPUT_ID_HOLDS_VALUE, providerInputRedactor, writeUnmaskableAnswerNotice } from "./provider-input-redaction.js";
-import { failRefusedWakeAnswers } from "./question-response-delivery.js";
+import { PROVIDER_INPUT_ANSWER_WITHHELD, PROVIDER_INPUT_ID_HOLDS_VALUE, providerInputRedactor, writeUnmaskableAnswerNotice } from "./provider-input-redaction.js";
+import { carriedAnswerInteractionIds, failRefusedWakeAnswers } from "./question-response-delivery.js";
 
 /** The marker a continuation carries in place of answers it leaves out. Fixed text: no id, no value. */
 export const WITHHELD_ANSWER_NOTE = "An answer was withheld: one of its question or choice ids holds one of this task's "
@@ -79,6 +79,18 @@ export async function sendableInteractionResponses<T extends { interactionId: st
 }
 
 /**
+ * A direct adapter's prompt leaves out an answer whose question or choice id holds a registered value
+ * (native-interaction-bridge.ts). The answer this run was carrying to the agent for that card fails, and the person is told
+ * once. A task's continuation has told them already (the notice is keyed by the card, so it is not written twice); a chat's
+ * run carries no task continuation, so without this the answer would be dropped with no word.
+ */
+export async function withholdLegacyAnswer(db: Db, scope: { companyId: string; issueId: string; runId: string; interactionId: string }) {
+  await failRefusedWakeAnswers(db, { companyId: scope.companyId, runId: scope.runId, errorCode: PROVIDER_INPUT_ID_HOLDS_VALUE,
+    interactionIds: [scope.interactionId] });
+  await tellWithheld(db, { companyId: scope.companyId, issueId: scope.issueId, interactionIds: [scope.interactionId] });
+}
+
+/**
  * What an agent reads of a task's cards (GET /issues/:id/interactions): each card masked with the values registered for
  * the task's runs and the reading run, as its provider input is. A card whose question or choice id holds one of them is
  * left out, so an agent never reads back an id the provider input refused to send.
@@ -92,9 +104,27 @@ export async function agentVisibleInteractions<T extends { id: string }>(db: Db,
 }
 
 /**
+ * A run whose selection refused what it would send, for an id that holds a registered value: of the answers it carried,
+ * fail only those whose own card is refused (its question and choice ids, its saved answer, masked alone). A refusal no
+ * carried card accounts for fails none: those answers stay owed to the run that sends them.
+ */
+export async function failRefusedCarriedAnswers(db: Db, input: { companyId: string; runId: string }) {
+  const carried = await carriedAnswerInteractionIds(db, input);
+  if (carried.length === 0) return 0;
+  const cards = await db.select({ id: issueThreadInteractions.id, payload: issueThreadInteractions.payload, result: issueThreadInteractions.result })
+    .from(issueThreadInteractions).where(and(eq(issueThreadInteractions.companyId, input.companyId), inArray(issueThreadInteractions.id, carried)));
+  const mask = await providerInputRedactor(db, { companyId: input.companyId, runId: input.runId });
+  const { left } = maskEachLeavingOutRefused(mask, cards as Array<(typeof cards)[number] & Record<string, unknown>>, card => card.id);
+  if (left.length === 0) return 0;
+  return failRefusedWakeAnswers(db, { companyId: input.companyId, runId: input.runId, errorCode: PROVIDER_INPUT_ID_HOLDS_VALUE,
+    interactionIds: left });
+}
+
+/**
  * The person is told once about each card whose answer is left out, whatever carried it: a delivery this run failed has
  * its notice already, and one that no delivery of this run accounts for (an answer queued to another run, or one sent
- * before its value was registered) gets it here. The notice is keyed by the card, so it is written once.
+ * before its value was registered) gets it here, in neutral words, since it may have been sent before. The notice is
+ * keyed by the card, so it is written once.
  */
 async function tellWithheld(db: Db, input: { companyId: string; issueId: string; interactionIds: string[] }) {
   if (input.interactionIds.length === 0) return;
@@ -104,7 +134,7 @@ async function tellWithheld(db: Db, input: { companyId: string; issueId: string;
       .where(and(eq(issues.id, input.issueId), eq(issues.companyId, input.companyId))).for("update");
     for (const interactionId of input.interactionIds) {
       await writeUnmaskableAnswerNotice(tx as unknown as Db, { companyId: input.companyId, issueId: input.issueId, interactionId,
-        reason: PROVIDER_INPUT_ID_HOLDS_VALUE }, publications);
+        reason: PROVIDER_INPUT_ANSWER_WITHHELD }, publications);
     }
   });
   for (const publication of publications) publishActivity(publication);
@@ -133,4 +163,22 @@ export async function agentVisibleQueue<Q extends { entries: readonly object[] }
   const listed = entries.filter(entry => !refused.has(cardOf(entry) ?? ""));
   const { kept } = maskEachLeavingOutRefused(mask, listed, entry => String(cardOf(entry) ?? ""));
   return { ...queue, entries: kept } as unknown as Q;
+}
+
+/**
+ * After the run's environment resolved and its values were registered (heartbeat.ts): an answer whose id holds a value
+ * this run's environment resolved to is left out now too, as the task context leaves out one whose value was registered
+ * before, rather than the masking that follows refusing the whole run. The continuation, its copy in the run's context
+ * and the wake payload's copy (in the context and returned) all carry the kept continuation and its marker; the answers
+ * this run was carrying for those cards fail, and the person is told once.
+ */
+export async function withholdAfterEnvironment<Payload>(db: Db, scope: { companyId: string; issueId: string; runId: string },
+  input: { continuation: ExecutionContinuationEnvelope | null; context: Record<string, unknown>; wakePayload: Payload }) {
+  const kept = await withholdUnsendableAnswers(db, input.continuation, scope);
+  if (!kept || kept === input.continuation) return { continuation: input.continuation, wakePayload: input.wakePayload };
+  const carrying = <T>(holder: T): T => holder && typeof holder === "object" && "executionContinuation" in holder
+    ? { ...holder, executionContinuation: kept } : holder;
+  if (input.context.executionContinuation) input.context.executionContinuation = kept;
+  if (input.context.paperclipWake) input.context.paperclipWake = carrying(input.context.paperclipWake);
+  return { continuation: kept, wakePayload: carrying(input.wakePayload) };
 }

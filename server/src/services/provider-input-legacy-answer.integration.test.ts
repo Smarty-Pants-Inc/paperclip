@@ -3,7 +3,7 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { and, eq, sql } from "drizzle-orm";
 import { describe, expect, it, vi } from "vitest";
-import { agents, authUsers, companies, companyMemberships, environments, heartbeatRuns, issues, issueThreadInteractions } from "@paperclipai/db";
+import { agents, authUsers, companies, companyMemberships, environments, heartbeatRuns, issueComments, issues, issueThreadInteractions } from "@paperclipai/db";
 import { buildSshEnvLabFixtureConfig } from "@paperclipai/adapter-utils/ssh";
 import { createLocalDiskStorageProvider } from "../storage/local-disk-provider.js";
 import { createStorageService } from "../storage/service.js";
@@ -51,7 +51,7 @@ describe.skipIf(!sshWorkspaceTestsSupported)("a legacy adapter's prompt built fr
     await secretService(db).replaceSecretRefsForInstanceTarget({ targetType: "environment", targetId: environment.id },
       await collectEnvironmentSecretRefs({ db, environment: { id: environment.id, driver: "ssh", config: storedConfig } }));
     /** A task of its own agent, with one answered card. The agent's command records each prompt it is given on stdin. */
-    const task = async (n: number, questionId: string, prompt: string, optionId: string, label: string) => {
+    const task = async (n: number, questionId: string, prompt: string, optionId: string, label: string, chat = false) => {
       const agentId = randomUUID(), issueId = randomUUID(), sourceRunId = randomUUID();
       const promptFile = path.join(root, `prompt-${n}.txt`), command = path.join(root, `agent-${n}`);
       await fs.writeFile(promptFile, "");
@@ -68,7 +68,7 @@ emit({type:'turn.completed',usage:{input_tokens:1,output_tokens:1}});
         defaultEnvironmentId: environment.id, adapterConfig: { command, engine: "cli", model: "gpt-5.4-mini", timeoutSec: 20 },
         runtimeConfig: { aiConnection: { provider: "openai", method: "api_key", mode: "delegated", connectionId: account.connectionId, grantId: account.grantId } } });
       await db.insert(issues).values({ id: issueId, companyId, title: "Use the chosen key", status: "in_progress", assigneeAgentId: agentId,
-        responsibleUserId: userId, issueNumber: n });
+        responsibleUserId: userId, issueNumber: n, ...(chat ? { conversationAgentId: agentId, conversationUserId: userId, conversationState: "active" as const } : {}) });
       await db.insert(heartbeatRuns).values({ id: sourceRunId, companyId, agentId, status: "succeeded", invocationSource: "on_demand",
         finishedAt: new Date(), contextSnapshot: { issueId } });
       await createRunSecretRedactionRegistry(db).register(companyId, sourceRunId, value);
@@ -101,10 +101,23 @@ emit({type:'turn.completed',usage:{input_tokens:1,output_tokens:1}});
     };
     try {
       const kept = await answerRun(await task(1, "which-plan", "Which plan?", "plan-basic", "Plain choice"));
-      const left = await answerRun(await task(2, "which-key", "Which key?", `key-${value}`, `Key ${value}`));
+      const refusedTask = await task(2, "which-key", "Which key?", `key-${value}`, `Key ${value}`);
+      const left = await answerRun(refusedTask);
+      // The person is told, once, that the answer left out of the prompt was not sent (the notice keyed by its card).
+      const notices = await db.select({ id: issueComments.id }).from(issueComments).where(and(eq(issueComments.companyId, companyId),
+        eq(issueComments.issueId, refusedTask.issueId), eq(issueComments.clientRequestId, `unmaskable-answer:${refusedTask.card.id}`)));
       expect({ safe: kept.status, keepsSafe: kept.prompt.includes("Plain choice"), refused: left.status,
-        carriesValue: left.prompt.includes(value), carriesRefusedCard: left.prompt.includes("Which key?") })
-        .toEqual({ safe: "succeeded", keepsSafe: true, refused: "succeeded", carriesValue: false, carriesRefusedCard: false });
+        carriesValue: left.prompt.includes(value), carriesRefusedCard: left.prompt.includes("Which key?"), toldPerson: notices.length })
+        .toEqual({ safe: "succeeded", keepsSafe: true, refused: "succeeded", carriesValue: false, carriesRefusedCard: false, toldPerson: 1 });
+      // The same answer in a person's chat with the agent: a chat's run carries no task continuation, so nothing else
+      // tells the person that the answer left out of the prompt was not sent.
+      const refusedChat = await task(3, "which-chat-key", "Which key for the chat?", `key-${value}`, `Key ${value}`, true);
+      const leftChat = await answerRun(refusedChat);
+      const chatNotices = await db.select({ id: issueComments.id }).from(issueComments).where(and(eq(issueComments.companyId, companyId),
+        eq(issueComments.issueId, refusedChat.issueId), eq(issueComments.clientRequestId, `unmaskable-answer:${refusedChat.card.id}`)));
+      expect({ refused: leftChat.status, carriesValue: leftChat.prompt.includes(value),
+        carriesRefusedCard: leftChat.prompt.includes("Which key for the chat?"), toldPerson: chatNotices.length })
+        .toEqual({ refused: "succeeded", carriesValue: false, carriesRefusedCard: false, toldPerson: 1 });
     } finally {
       await heartbeat.drainActiveRunExecutions();
     }
