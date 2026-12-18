@@ -16966,8 +16966,7 @@ async function executePaperclipNativeSessionAttempt(
             sessionGoalControl: input.sessionGoalControl,
             resumeSessionGoalHeartbeat: input.resumeSessionGoalHeartbeat,
             sessionCompaction: input.sessionCompaction,
-            requireSessionCloseBeforeReturn: runnerdBackend !== null || input.instructionWorkingCopy !== undefined ||
-              (input.execution.provider.kind === "pi_rpc" && input.runnerExecutionTarget?.kind === "remote"),
+            requireSessionCloseBeforeReturn: runnerdBackend !== null || input.instructionWorkingCopy !== undefined,
             onSessionClosed: async () => {
               runnerCloseSettled = true;
               if (input.instructionWorkingCopy) await collectStoppedWhileOwner(input.instructionWorkingCopy.collectStopped)();

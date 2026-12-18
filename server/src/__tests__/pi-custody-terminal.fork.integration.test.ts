@@ -5,16 +5,16 @@ import { eq } from "drizzle-orm";
 import { expect, it } from "vitest";
 import { completionContracts, environmentLeases, environments, heartbeatRuns, nativeRunFinalizations, piCustodyDebts } from "@paperclipai/db";
 import type { NativeExecutionInputV1 } from "@paperclipai/paperclip-runner";
-import { heartbeatService, type HeartbeatEnvironmentRuntime } from "../heartbeat.js";
-import { hasStopOnlyCleanup } from "../sandbox-stop-and-retain.js";
-import { describeEmbeddedPostgres, nativeRestartFixture } from "../../__tests__/helpers/native-restart.js";
-import { completingBackend } from "../../__tests__/helpers/completing-native-backend.js";
-import { createNativeSessionBackend, NativeProviderTerminalFailure, NativeSessionCloseUnrecoverableError } from "../../vendor/paperclip-runner/index.js";
-import { executePaperclipNativeSession, scopedRunnerdStateRoot } from "./native-session-executor.js";
-import { piCustodyBlocksCleanupSql } from "../pi-custody-debts.js";
+import { heartbeatService, type HeartbeatEnvironmentRuntime } from "../services/heartbeat.js";
+import { hasStopOnlyCleanup } from "../services/sandbox-stop-and-retain.js";
+import { describeEmbeddedPostgres, nativeRestartFixture } from "./helpers/native-restart.js";
+import { completingBackend } from "./helpers/completing-native-backend.js";
+import { createNativeSessionBackend, NativeProviderTerminalFailure, NativeSessionCloseUnrecoverableError } from "../vendor/paperclip-runner/index.js";
+import { executePaperclipNativeSession, scopedRunnerdStateRoot } from "../services/native-runtime/native-session-executor.js";
+import { piCustodyBlocksCleanupSql } from "../services/pi-custody-debts.js";
 
 type Transport = ReturnType<NonNullable<NonNullable<Parameters<typeof createNativeSessionBackend>[1]>["codexTransportFactory"]>>;
-const { FakeCodexTransport } = await import(new URL("../../../../packages/paperclip-runner/src/drivers/codex/codex-app-server-driver.test-support.ts", import.meta.url).href) as {
+const { FakeCodexTransport } = await import(new URL("../../../packages/paperclip-runner/src/drivers/codex/codex-app-server-driver.test-support.ts", import.meta.url).href) as {
   FakeCodexTransport: new () => Transport & { queue: { fail(error: Error): void; closed: boolean }; calls: { method: string }[] };
 };
 
@@ -106,7 +106,8 @@ describeEmbeddedPostgres("Pi supervision lost before a result", () => {
     const [debt] = await db.select().from(piCustodyDebts).where(eq(piCustodyDebts.leaseId, leaseId));
     if (cause === "unconfirmed" || cause === "warm successor" || cause === "stop refused") {
       expect(coordinator?.phase).toBe("terminal_failure");
-      expect(debt).toMatchObject({ status: "open", evidence: { unquiesced_at_stop: true, runnerClose: "settled" } });
+      // This test supplies the transport backend, so it does not own a required Runner close receipt.
+      expect(debt).toMatchObject({ status: "open", evidence: { unquiesced_at_stop: true, runnerClose: "unconfirmed" } });
       expect(transport.queue.closed).toBe(true);
       expect(transport.calls.some(call => call.method === "turn/interrupt")).toBe(false);
       expect(await stop()).toEqual({ status: "pending_cleanup", blocked: false });

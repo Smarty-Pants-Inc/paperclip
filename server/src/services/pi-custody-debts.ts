@@ -67,6 +67,7 @@ export async function piBoxFacts(tx: Db, lease: CustodyLease) {
   const rows = await tx.select({ id: environmentLeases.id, runId: environmentLeases.heartbeatRunId,
     agentId: heartbeatRuns.agentId, driver: heartbeatRuns.driverKind, mode: heartbeatRuns.runtimeMode,
     provider: sql<string | null>`${heartbeatRuns.runnerProfileJson}#>>'{nativeExecutionInput,provider,kind}'`,
+    providerAgent: sql<string | null>`${heartbeatRuns.runnerProfileJson}#>>'{nativeExecutionInput,provider,agent}'`,
     session: heartbeatRuns.nativeSessionId, after: heartbeatRuns.sessionIdAfter, before: heartbeatRuns.sessionIdBefore,
     workspace: sql<string | null>`${environmentLeases.metadata}->>'remoteCwd'`,
     // The lease FK also becomes null on run deletion. Only the server's original creation operation can
@@ -87,6 +88,8 @@ export async function piBoxFacts(tx: Db, lease: CustodyLease) {
     workspace?: string; lastTurnAt?: string; supervisionUnconfirmed: boolean }>();
   for (const row of rows) {
     if (row.neverEntered) continue;
+    // ACPX can launch Pi, but it has no proven native Pi archive binding. It is not a non-Pi exemption.
+    if (row.provider === "acpx" && row.providerAgent === "pi") { unknown = true; continue; }
     if (row.driver !== "pi_rpc" && row.provider !== "pi_rpc") {
       if (row.mode === "legacy" && !row.driver && !row.provider) continue;
       if (row.driver && (nonPiDrivers.get(row.driver) === row.provider || row.driver === "codex" && row.provider === null)) continue;
@@ -236,7 +239,8 @@ export async function waitForPiCustody(db: Db, box: Resource): Promise<never> {
     if (!lease) throw new PiHandoffChanged(box);
     const unclean = debts.some(d => d.evidence.unquiesced_at_stop);
     if (!unclean && debts[0]) return debts[0];
-    if (unclean && debts[0]?.status === "waived") throw new HttpError(409, "A waived disk is not a safe machine to resume.");
+    // A retention waiver never authorizes a later same-machine restart. That new request needs its own
+    // visible wait, not a plain conflict or a claim loop on the already waived epoch.
     const facts = await piBoxFacts(tx as unknown as Db, lease);
     const [created] = await tx.insert(piCustodyDebts).values({ companyId: lease.companyId, provider: lease.provider!,
       providerLeaseId: lease.providerLeaseId!, leaseId: lease.id, evidence: { ...facts, manual: true,
