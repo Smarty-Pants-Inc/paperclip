@@ -401,4 +401,17 @@ describe("the opening of a kept native session's next turn", () => {
       { rejection: "Not this week: the numbers are wrong" });
     expect(input.continuationPrompt ?? null, "the full framing").toBeNull();
   }, 60_000);
+
+  // A compact turn is model-facing: an agent comment's internal run id is hidden from it, as the full framing hides it.
+  it("hides an agent comment's run id from a monitor wake's compact turn", async () => {
+    const issue = await task();
+    const authorRunId = randomUUID();
+    const [comment] = await db.insert(issueComments).values({ companyId, issueId: issue.id, authorType: "agent", authorAgentId: agentId,
+      createdByRunId: null, body: "Progress: half of the bridge checks pass." }).returning();
+    const { input } = await nextTurn(issue, { wakeReason: "issue_monitor_due", source: "issue.monitor" },
+      [{ id: comment!.id, body: comment!.body, authorType: "agent", authorId: agentId, createdByRunId: authorRunId }]);
+    expect(input.continuationPrompt, "the compact continuation").toEqual(expect.any(String));
+    expect(input.continuationPrompt).toContain("half of the bridge checks pass");
+    expect(input.continuationPrompt).not.toContain(authorRunId);
+  }, 60_000);
 });
