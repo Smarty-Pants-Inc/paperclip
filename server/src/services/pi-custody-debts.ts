@@ -134,13 +134,16 @@ export async function holdPiCustody(tx: Db, lease: CustodyLease, options: {
     }
     return false;
   }
-  if (options.resume && !facts.unknown && !proof && (lease.status === "active" || lease.status === "retained") &&
-    !lease.metadata?.remoteExecutionTermination && !lease.metadata?.sandboxStopAndRetain) return false; // the same live generation
+  // Retention describes the controller's intent. A provider auto-stop can already have frozen the disk.
+  // Reserve even the live path until the exact read and the ownership CAS agree. A crash leaves a due check.
+  const provisional = options.resume && options.reserve && !facts.unknown && (lease.status === "active" || lease.status === "retained") &&
+    !lease.metadata?.remoteExecutionTermination && !lease.metadata?.sandboxStopAndRetain;
   const epoch = randomUUID();
   await tx.insert(piCustodyDebts).values({ companyId: lease.companyId, provider: lease.provider!, providerLeaseId: lease.providerLeaseId!,
-    leaseId: lease.id, epoch, evidence: { ...facts, ...proof, ...supervision } });
+    leaseId: lease.id, epoch, ...(provisional ? { dueAt: new Date(Date.now() + 5 * 60_000) } : {}),
+    evidence: { ...facts, ...proof, ...supervision, ...(provisional ? { provisional: true, reservation: options.reserve } : {}) } });
   await notifyEnvironmentCleanup(tx, { companyId: lease.companyId, leaseId: lease.id, runId: lease.heartbeatRunId ?? undefined });
-  return true;
+  return !provisional;
 }
 
 /** Never use the caller's stale lease metadata for classification or to open a debt. */
@@ -188,10 +191,25 @@ export async function reservePiResume(db: Db, lease: Identity) {
       eq(piCustodyDebts.providerLeaseId, lease.providerLeaseId!))).orderBy(desc(piCustodyDebts.createdAt)).limit(1);
     throw piCustodyPending(block?.epoch);
   }
-  const [debt] = await db.select({ epoch: piCustodyDebts.epoch }).from(piCustodyDebts).where(and(
+  const [debt] = await db.select({ epoch: piCustodyDebts.epoch, evidence: piCustodyDebts.evidence }).from(piCustodyDebts).where(and(
     eq(piCustodyDebts.companyId, lease.companyId), eq(piCustodyDebts.leaseId, lease.id),
     sql`${piCustodyDebts.evidence}->>'reservation' = ${reserve}`));
-  return debt ? { token: reserve, epoch: debt.epoch } : undefined;
+  return debt ? { token: reserve, epoch: debt.epoch, requireLive: debt.evidence.provisional === true } : undefined;
+}
+
+export type PiResume = NonNullable<Awaited<ReturnType<typeof reservePiResume>>>;
+
+/** A rejected live-only call never starts the disk. Keep the exact generation and wake the worker. No caller
+ * metadata can create or complete a reservation. Silence on the wire is not evidence of a safe cold start. */
+export async function refusePiResume(db: Db, reservation: PiResume, reason = "box_not_live"): Promise<never> {
+  await db.transaction(async tx => {
+    const [held] = await tx.update(piCustodyDebts).set({ updatedAt: new Date(), dueAt: new Date(),
+      evidence: sql`(${piCustodyDebts.evidence} - 'provisional' - 'reservation') || ${JSON.stringify({ reason })}::jsonb` })
+      .where(and(eq(piCustodyDebts.epoch, reservation.epoch), eq(piCustodyDebts.status, "open"),
+        sql`${piCustodyDebts.evidence}->>'reservation' = ${reservation.token}`)).returning();
+    if (held) await notifyEnvironmentCleanup(tx, { companyId: held.companyId, leaseId: held.leaseId });
+  });
+  throw piCustodyPending(reservation.epoch);
 }
 
 // A lifecycle resume has no handoff CAS. Mark its old proof spent before the RPC. The existing export/repair
@@ -219,7 +237,7 @@ export async function checkPiAcquisition(tx: Db, box: Resource, predecessor?: st
   if (latest?.evidence.unquiesced_at_stop || (predecessor && predecessor !== rows[0]?.id) ||
       (reservation && latest?.evidence.reservation !== reservation)) throw piCustodyPending();
   if (reservation && latest?.evidence.reservation === reservation) {
-    const { reservation: _used, priorStatus, ...history } = latest.evidence;
+    const { reservation: _used, provisional: _live, priorStatus, ...history } = latest.evidence;
     await tx.update(piCustodyDebts).set({ status: priorStatus === "waived" ? "waived" : "covered", dueAt: null,
       evidence: { ...history, consumed: true }, updatedAt: new Date() }).where(eq(piCustodyDebts.epoch, latest.epoch));
     await notifyQueuedRunDispatch(tx, { companyId: box.companyId });

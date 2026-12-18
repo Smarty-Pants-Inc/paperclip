@@ -45,7 +45,8 @@ import { executeEnvironmentTask, pluginEnvironmentSupportsTasks, settleDispatche
 import { withoutPortableTaskHandoff } from "./plugin-task-ownership.js";
 import { allowLegacyShutdownWorkspaceCleanup, legacyShutdownWorkspaceResourceProtected } from "./legacy-shutdown-workspace-settlement.js";
 import { nativeWorkspaceExportPendingForLease, nativeWorkspaceExportPendingForResource } from "./native-runtime/native-workspace-finalization-state.js";
-import { assertPiCommandOwner, checkPiCustody, consumeLifecyclePin, fencePiCandidate, piCustodyBlocksCleanupSql, piCustodyHeldSql, piCustodyPending, reservePiResume } from "./pi-custody-debts.js";
+import { assertPiCommandOwner, checkPiCustody, consumeLifecyclePin, fencePiCandidate, piCustodyBlocksCleanupSql, piCustodyHeldSql, piCustodyPending, refusePiResume, reservePiResume } from "./pi-custody-debts.js";
+import { pluginIdleManifestGeneration } from "./plugin-idle-catalog.js";
 import { abandonedWorkspaceFilesHeldOnLease, abandonedWorkspaceFilesParked, parkAbandonedWorkspaceFilesLease } from "./remote-workspace-abandoned-files-hold.js";
 import { beginIdleTrackedWork } from "./task-admission.js";
 import { historicalProviderCredentials } from "./historical-provider-credentials.js";
@@ -1758,6 +1759,14 @@ function createSandboxEnvironmentDriver(
     return runParent !== undefined ? runWithRuntimeParent(runParent, call) : call();
   }
 
+  // No await between this check and manager.call: both look up the same handle. Never infer support from
+  // environment config, lease metadata or a newer declaration installed while an old worker is still running.
+  function liveResumeSupported(pluginId: string, manifest: Parameters<typeof pluginIdleManifestGeneration>[0], driverKey: string) {
+    const installed = manifest.environmentDrivers?.find(d => d.driverKey === driverKey && d.kind === "sandbox_provider");
+    return installed?.configSchema?.["x-paperclip-require-live"] === true &&
+      pluginWorkerManager?.loadedManifestGeneration?.(pluginId) === pluginIdleManifestGeneration(manifest);
+  }
+
   async function resolveSandboxProviderPlugin(input: { provider: string; pluginId?: string }) {
     if (input.pluginId) {
       const pinned = await resolvePluginSandboxProviderDriverById({ db, pluginId: input.pluginId, driverKey: input.provider });
@@ -2421,10 +2430,16 @@ function createSandboxEnvironmentDriver(
             resumed = await measureRunPhase("environment.acquire.resume_rpc", async () => {
               while (true) {
                 try {
+                  const plugin = pluginProvider.resolved.plugin;
+                  if (piResumeReservation?.requireLive && (plugin.id !== reusableLease.metadata?.pluginId ||
+                      !liveResumeSupported(plugin.id, plugin.manifestJson, parsed.config.provider))) {
+                    throw piCustodyPending(piResumeReservation.epoch);
+                  }
                   return await pluginWorkerManager.call(
-                    pluginProvider.resolved.plugin.id,
+                    plugin.id,
                     "environmentResumeLease",
                     {
+                      ...(piResumeReservation?.requireLive ? { requireLive: true } : {}),
                       driverKey: parsed.config.provider,
                       companyId: input.companyId,
                       environmentId: input.environment.id,
@@ -2450,7 +2465,7 @@ function createSandboxEnvironmentDriver(
                     throw new EnvironmentProviderUnavailableError({ environmentId: input.environment.id,
                       environmentName: input.environment.name, driver: input.environment.driver, evidence: unavailable, cause: error });
                   }
-                  if (!transientSandboxResumeFailure(error)) throw error;
+                  if (piResumeReservation?.requireLive || !transientSandboxResumeFailure(error)) throw error;
                   if (!resumeFailureTimedOut(error)) everyResumeTimedOut = false;
                   const retryAt = Date.now() + retryDelayMs * 1.25;
                   if (retryAt >= resumeDeadline) {
@@ -2487,6 +2502,7 @@ function createSandboxEnvironmentDriver(
             }
           } catch (error) {
             // An uncertain resume has spent the old proof. Do not allocate a replacement around the reservation.
+            if (piResumeReservation?.requireLive) return refusePiResume(db, piResumeReservation);
             if (piResumeReservation) throw piCustodyPending(piResumeReservation.epoch);
             // The provider starts no sandbox before a named time: a new one
             // would be refused too. Keep the lease untouched for the wait.
@@ -2507,6 +2523,7 @@ function createSandboxEnvironmentDriver(
             }
             replacementReason = "resume_failed";
           }
+          if (!providerLease && piResumeReservation?.requireLive) return refusePiResume(db, piResumeReservation);
           if (!providerLease && piResumeReservation) throw piCustodyPending(piResumeReservation.epoch);
           if (!providerLease && replacementReason !== "resume_failed") {
             if (
@@ -3310,16 +3327,22 @@ function createSandboxEnvironmentDriver(
         ...(input.warmRunnerIdleTimeoutMs !== undefined ? { warmRunnerIdleTimeoutMs: input.warmRunnerIdleTimeoutMs } : {}),
         ...(input.runnerReconnectGraceMs !== undefined ? { runnerReconnectGraceMs: input.runnerReconnectGraceMs } : {}),
       };
+      const lastRun = await resumeLeaseLastRun(db, input.lease);
       const reservation = await reservePiResume(db, input.lease);
-      await consumeLifecyclePin(db, input.lease, reservation?.token);
+      const pinned = reservation?.requireLive ? await resolveSandboxProviderPlugin({ provider: providerKey, pluginId }) : undefined;
+      if (reservation?.requireLive && (pinned?.state !== "running" ||
+          !liveResumeSupported(pluginId, pinned.resolved.plugin.manifestJson, providerKey))) return refusePiResume(db, reservation);
       const resumed = await pluginWorkerManager.call(pluginId, "environmentResumeLease", {
+        ...(reservation?.requireLive ? { requireLive: true } : {}),
         driverKey: providerKey, companyId: input.lease.companyId, environmentId: input.environment.id,
         issueId: input.lease.issueId, config, providerLeaseId: input.lease.providerLeaseId,
         leaseMetadata: input.lease.metadata ?? undefined,
-        leaseStatus: input.lease.status,
-        lastRun: await resumeLeaseLastRun(db, input.lease),
+        leaseStatus: input.lease.status, lastRun,
         ...(input.requestedCwd !== undefined ? { requestedCwd: input.requestedCwd } : {}),
-      }, Math.min(resolvePluginSandboxRpcTimeoutMs(config) ?? 60_000, input.timeoutMs ?? Number.POSITIVE_INFINITY));
+      }, Math.min(resolvePluginSandboxRpcTimeoutMs(config) ?? 60_000, input.timeoutMs ?? Number.POSITIVE_INFINITY))
+        .catch(error => { if (reservation?.requireLive) return refusePiResume(db, reservation); throw error; });
+      if (reservation?.requireLive && resumed?.providerLeaseId !== input.lease.providerLeaseId) return refusePiResume(db, reservation);
+      if (resumed?.providerLeaseId === input.lease.providerLeaseId) await consumeLifecyclePin(db, input.lease, reservation?.token);
       if (resumed?.providerLeaseId !== input.lease.providerLeaseId) {
         if (resumeReplyConfirmsAbsence(resumed)) throw new RetainedSandboxAbsentError();
         throw new Error("The provider did not confirm the exact retained sandbox. No replacement was acquired.");
