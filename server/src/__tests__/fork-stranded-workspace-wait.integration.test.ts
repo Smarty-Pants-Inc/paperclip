@@ -3,7 +3,8 @@ import { and, eq, inArray, sql } from "drizzle-orm";
 import express from "express";
 import request from "supertest";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { agents, agentWakeupRequests, companies, completionContracts, createDb, heartbeatRuns, issueComments, issueRecoveryActions, issues,
+import { agents, agentWakeupRequests, approvals, companies, completionContracts, createDb, heartbeatRunEvents, heartbeatRuns,
+  issueApprovals, issueComments, issueRecoveryActions, issues,
   nativeRunFinalizations, nativeRunResults, statusDecisions, workAssessments } from "@paperclipai/db";
 import { hasCommittedNativeResponseWakeWait } from "../services/native-runtime/native-response-wake-wait.js";
 import { hasCommittedNativeBoardResponseWait, readNativeBoardResponseWaitOrigin } from "../services/native-runtime/native-board-response-wait.js";
@@ -46,7 +47,8 @@ describe("a stranded task waiting for a shared workspace", () => {
       contextSnapshot: { issueId: holderIssueId }, status: "succeeded", createdAt: at("05:42:31"), startedAt: at("05:42:32"),
       finishedAt: at("06:55:30"), resultJson: { stopReason: "completed" } });
     if (scenario !== "no retry") {
-      const configurationIncomplete = scenario === "secret" ? { reason: "secret_binding_missing" }
+      const configurationIncomplete = scenario === "secret" ? { reason: "secret_binding_missing", missingBindings: [
+        { bindingType: "user_secret_ref", consumerType: "agent", envKey: "REPORTING_API_KEY", configPath: "env.REPORTING_API_KEY", errorCode: "user_secret_missing" }] }
         : { reason: "shared_realization_unsupported", issueId,
           ...(scenario === "not stale" ? {} : { holderStale: true, holderRunId: holderId }) };
       const later = !checkAt || ["own stale", "not stale", "secret"].includes(scenario);
@@ -231,9 +233,8 @@ describe("a stranded task waiting for a shared workspace", () => {
     expect(await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, f.companyId))).toHaveLength(0);
   });
 
-  it.each(["unchanged", "monitor", "stage", "participant"] as const)("checks reviewer admission under lock: %s", async change => {
+  async function reviewFixture() {
     const f = await seed("retry");
-    await occupyAgent(f);
     const ownerId = randomUUID();
     await db.insert(agents).values({ id: ownerId, companyId: f.companyId, name: "Owner", adapterType: "paperclip_runner", status: "idle" });
     const executionState = {
@@ -243,6 +244,27 @@ describe("a stranded task waiting for a shared workspace", () => {
       reviewRequest: null, completedStageIds: [], lastDecisionId: null, lastDecisionOutcome: null, monitor: null,
     };
     await db.update(issues).set({ status: "in_review", assigneeAgentId: ownerId, executionState }).where(eq(issues.id, f.issueId));
+    return { f, ownerId, executionState };
+  }
+
+  it("hands off a paused reviewer's refused retry once despite its lifecycle event", async () => {
+    const { f } = await reviewFixture();
+    await db.update(agents).set({ status: "paused" }).where(eq(agents.id, f.agentId));
+    const heartbeat = heartbeatService(db);
+    const pass = () => heartbeat.reconcileStrandedAssignedIssues({ companyId: f.companyId, issueId: f.issueId, skipRelatedRecovery: true });
+    const first = await pass(), second = await pass();
+    const events = await db.select({ message: heartbeatRunEvents.message }).from(heartbeatRunEvents)
+      .where(and(eq(heartbeatRunEvents.runId, f.retryId), eq(heartbeatRunEvents.message, "Scheduled retry suppressed because the agent is not invokable")));
+    expect.soft(events).toHaveLength(1);
+    expect.soft([first.escalated, second.escalated]).toEqual([1, 0]);
+    expect(await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, f.issueId)))
+      .toMatchObject([{ ownerType: "board", cause: "configuration_incomplete", nextAction: expect.stringContaining("Stop the other run") }]);
+    expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, f.retryId))).toHaveLength(0);
+  });
+
+  it.each(["unchanged", "monitor", "stage", "participant"] as const)("checks reviewer admission under lock: %s", async change => {
+    const { f, ownerId, executionState } = await reviewFixture();
+    await occupyAgent(f);
     await db.update(heartbeatRuns).set({ finishedAt: new Date() }).where(eq(heartbeatRuns.id, f.holderId));
     const heartbeat = heartbeatService(db);
     const run = () => heartbeat.reconcileStrandedAssignedIssues({ companyId: f.companyId, issueId: f.issueId, skipRelatedRecovery: true });
@@ -322,6 +344,17 @@ describe("a stranded task waiting for a shared workspace", () => {
     expect(await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, issueId))).toHaveLength(0);
   });
 
+  it.each(["pending", "revision_requested", "approved"] as const)("owed input does not bypass an approval: %s", async status => {
+    const f = await responseWait(true);
+    const [approval] = await db.insert(approvals).values({ companyId: f.companyId, type: "hire_agent", status, payload: {} }).returning();
+    await db.insert(issueApprovals).values({ companyId: f.companyId, issueId: f.issueId, approvalId: approval.id });
+    await db.update(issues).set({ monitorNextCheckAt: new Date(Date.now() + 60_000) }).where(eq(issues.id, f.issueId));
+    await heartbeatService(db).reconcileStrandedAssignedIssues({ companyId: f.companyId, issueId: f.issueId });
+    const retries = await db.select({ status: heartbeatRuns.status }).from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, f.retryId));
+    expect(retries).toEqual(status === "approved" ? [{ status: "scheduled_retry" }] : []);
+    expect(await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, f.issueId))).toHaveLength(0);
+  });
+
   it.each(["current", "during claim", "new input"] as const)("assigned work honors the holder's response wait: %s", async scenario => {
     const f = await responseWait(scenario === "new input");
     await occupyAgent(f);
@@ -335,7 +368,7 @@ describe("a stranded task waiting for a shared workspace", () => {
     if (scenario === "during claim") expect(result?.outcome).toBe("changed");
   }, 15_000);
 
-  it.each(["none", "parked", "monitored", "receipt only"] as const)("does not lose independent Pi input behind an older superseded board response: %s", async input => {
+  it.each(["none", "parked", "monitored", "receipt only", "older opening", "older receipt only"] as const)("does not lose independent Pi input behind an older superseded board response: %s", async input => {
     const parked = input !== "none";
     const f = await responseWait(false);
     const { companyId, issueId, agentId, holderId: runId, retryId, decisionId } = f;
@@ -358,7 +391,7 @@ describe("a stranded task waiting for a shared workspace", () => {
       .where(eq(statusDecisions.id, decisionId));
     if (parked) {
       const [message] = await db.insert(issueComments).values({ companyId, issueId, authorType: "user", authorUserId: "board",
-        body: "Now check the changes", createdAt: new Date(input === "receipt only" ? "2026-12-17T05:42:31Z" : "2026-12-17T05:43:25Z") }).returning();
+        body: "Now check the changes", createdAt: new Date(input.endsWith("receipt only") ? "2026-12-17T05:42:31Z" : "2026-12-17T05:43:25Z") }).returning();
       if (input === "monitored") await db.update(issues).set({ monitorNextCheckAt: new Date(Date.now() + 60_000) }).where(eq(issues.id, issueId));
       await db.update(heartbeatRuns).set({ responsibleUserId: "board",
         contextSnapshot: sql`${heartbeatRuns.contextSnapshot} || ${JSON.stringify({ wakeCommentId: message.id, wakeCommentIds: [message.id] })}::jsonb`,
@@ -369,6 +402,18 @@ describe("a stranded task waiting for a shared workspace", () => {
         .where(eq(agentWakeupRequests.idempotencyKey, `continuous-unanswered:${retryId}`)).returning();
       expect(receipt).toMatchObject({ status: "deferred_issue_execution", payload: { preDispatchInputOnly: true,
         preDispatchSourceRunId: retryId, _paperclipWakeContext: { wakeCommentIds: [message.id] } } });
+      if (input.startsWith("older")) {
+        // A second failed opening has the same input. Requeue keeps the first
+        // receipt rather than minting one with the latest waiter's ID.
+        const [source] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, retryId));
+        const [later] = await db.insert(heartbeatRuns).values({ companyId, agentId, issueId, nativeIssueId: issueId,
+          scopeKind: "issue", runtimeMode: "native", status: "failed", invocationSource: "automation", responsibleUserId: "board",
+          createdAt: new Date("2026-12-17T06:56:00Z"), startedAt: new Date("2026-12-17T06:56:01Z"), finishedAt: new Date("2026-12-17T06:56:02Z"),
+          errorCode: source.errorCode, resultJson: source.resultJson, contextSnapshot: source.contextSnapshot }).returning();
+        await requeueNativePreDispatchInput(db, { companyId, id: later.id });
+        expect(await db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
+          eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.status, "deferred_issue_execution")))).toEqual([{ id: receipt.id }]);
+      }
     }
     expect(await hasCommittedNativeBoardResponseWait(db, binding)).toBe(true);
     const heartbeat = heartbeatService(db);
@@ -392,7 +437,7 @@ describe("a stranded task waiting for a shared workspace", () => {
   });
 
   it.each([["other stale", "Stop the other run"], ["spent", "Stop the other run"], ["not stale", "Select an isolated task workspace"],
-    ["secret", "A secret this agent needs is not set"]] as const)("gives the board the right step: %s", async (scenario, step) => {
+    ["secret", "My secrets"]] as const)("gives the board the right step: %s", async (scenario, step) => {
     const f = await sweep(scenario);
     expect(f.actions).toHaveLength(1);
     expect(f.actions[0]).toMatchObject({ ownerType: "board", cause: "configuration_incomplete", evidence: { latestRunId: f.retryId } });
