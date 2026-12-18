@@ -11,7 +11,7 @@ import { agents, applyPendingMigrations, closeRegisteredClients, companies, crea
   executionWorkspaceRepositories, executionWorkspaces, executionWorkspaceSnapshots, heartbeatRuns, issues, projects, projectWorkspaces,
   connectionGrants, issueRecoveryActions, secretAccessEvents, toolApplications, toolConnectionInstalls, toolConnections, workspaceOperations } from "@paperclipai/db";
 import { secretService } from "./secrets.js";
-import { resolveManagedGitHubCredential } from "./git-credentials.js";
+import { resolveManagedGitHubCredential, resolveManagedGitHubIdentitySelection } from "./git-credentials.js";
 import { acquireRunOwnGitHubGrants, runOwnGitHubGrantsCover } from "./remote-workspace-base-grant.js";
 import { initializeRunIdentity } from "./run-identity.js";
 import type { AdapterExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
@@ -442,6 +442,100 @@ suite("a new task's workspace and its project workspace's base, with real Postgr
     const observed = { outcome, keyReads: await app.keyReads() };
     process.stdout.write(`BASE_PARTIAL_APP ${JSON.stringify(observed)}\n`);
     expect(observed).toEqual({ outcome: { adopted: null }, keyReads: 0 });
+  }, 120_000);
+
+  /** A GitHub connection installed for the company: an App installation saving `repositories`, or an identity (OAuth). */
+  async function githubConnection(kind: "app" | "identity", repositories = "") {
+    const key = randomUUID();
+    const [application] = await db.insert(toolApplications).values({ companyId: ids.company, name: `GitHub ${key}`, type: "rest_api",
+      applicationKey: `github-${kind}-${key}` }).returning();
+    const [connection] = await db.insert(toolConnections).values({ companyId: ids.company, applicationId: application!.id, name: "GitHub",
+      uid: `github-${kind}-${key}`, transport: "rest_api", status: "active", enabled: true, credentialPolicy: "per_agent",
+      config: kind === "app" ? { sourceTemplateKey: "github", connectionMethodKey: "app-installation",
+        methodConfig: { appId: "1234", installationId: "5678", repositories } } : { sourceTemplateKey: "github" } }).returning();
+    await db.insert(toolConnectionInstalls).values({ companyId: ids.company, connectionId: connection!.id, targetType: "company", targetId: ids.company });
+    const secret = await secretService(db).create(ids.company, { name: `github-${kind}-${key}`, provider: "local_encrypted", value: `credential-${key}` });
+    return { connection: connection!, ref: { secretId: secret.id, configPath: kind === "app" ? "credentials.privateKey" : "oauth.access_token" } };
+  }
+
+  it("RED: a dedicated App identity that a manager revoked is refused; the member's own identity is never chosen instead", async () => {
+    const member = `member-${randomUUID()}`;
+    const dedicated = await githubConnection("app", "example-org/private-base");
+    await db.insert(connectionGrants).values({ companyId: ids.company, connectionId: dedicated.connection.id, kind: "agent",
+      subjectAgentId: ids.agent, status: "revoked", credentialSecretRefs: [dedicated.ref] });
+    const personal = await githubConnection("identity");
+    await db.insert(connectionGrants).values({ companyId: ids.company, connectionId: personal.connection.id, kind: "user",
+      subjectUserId: member, status: "active", credentialSecretRefs: [personal.ref] });
+    const selection = await resolveManagedGitHubIdentitySelection(db, ids.company, { agentId: ids.agent, responsibleUserId: member,
+      allowStandingDelegation: false, repository: "example-org/private-base" });
+    const observed = { chosen: selection.grant?.kind ?? null, refused: Boolean(selection.error) };
+    process.stdout.write(`BASE_DEDICATED_REVOKED ${JSON.stringify(observed)}\n`);
+    expect(observed).toEqual({ chosen: null, refused: true });
+  }, 120_000);
+
+  it("RED: a base's grant check refuses a dedicated App identity that does not list the repository; a listed personal App is never chosen instead", async () => {
+    const member = `member-${randomUUID()}`;
+    const dedicated = await githubConnection("app", "example-org/other");
+    await db.insert(connectionGrants).values({ companyId: ids.company, connectionId: dedicated.connection.id, kind: "agent",
+      subjectAgentId: ids.agent, status: "active", credentialSecretRefs: [dedicated.ref] });
+    const personal = await githubConnection("app", "example-org/private-base");
+    await db.insert(connectionGrants).values({ companyId: ids.company, connectionId: personal.connection.id, kind: "user",
+      subjectUserId: member, status: "active", credentialSecretRefs: [personal.ref] });
+    const selection = await resolveManagedGitHubIdentitySelection(db, ids.company, { agentId: ids.agent, responsibleUserId: member,
+      allowStandingDelegation: false, repository: "example-org/private-base", recordsOnly: true, activeListedOnly: true });
+    const observed = { chosen: selection.grant?.kind ?? null, refused: Boolean(selection.error) };
+    process.stdout.write(`BASE_DEDICATED_UNLISTED ${JSON.stringify(observed)}\n`);
+    expect(observed).toEqual({ chosen: null, refused: true });
+  }, 120_000);
+
+  it("RED: a board base preparation that would reuse a saved workspace is refused before anything is restored or cloned", async () => {
+    const used = await task("used");
+    await end(used);
+    const [owner] = await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, used.workspaceId));
+    const run = randomUUID();
+    await db.insert(heartbeatRuns).values({ id: run, companyId: ids.company, agentId: ids.agent, nativeIssueId: owner!.sourceIssueId!, runtimeMode: "native",
+      status: "running", contextSnapshot: { issueId: owner!.sourceIssueId!, workspaceBasePreparation: true } });
+    const outcome = await reserveRemoteWorkspace({ db, storage, companyId: ids.company, issueId: owner!.sourceIssueId!, runId: run, agentId: ids.agent,
+      environmentId: ids.environment, projectId: ids.project, projectWorkspaceId: ids.source, existingWorkspaceId: used.workspaceId,
+      source: { kind: "git", repoUrl: "https://github.com/example-org/private-base.git", ref: null } })
+      .then(() => "reserved", (error: { details?: { code?: string } }) => error.details?.code ?? "failed");
+    process.stdout.write(`BASE_PREPARATION_REUSED ${JSON.stringify({ outcome })}\n`);
+    expect(outcome).toBe("workspace_base_preparation_reused");
+  }, 120_000);
+
+  it("RED: a board base preparation of a GitHub repository spelled over SSH is held to the same coverage: no grant, no clone", async () => {
+    // The server holds a GitHub token of its own; the run has no managed identity.
+    vi.stubEnv("GITHUB_TOKEN", "server-ambient-token-value");
+    const hostCommands: string[] = [];
+    intercept = input => {
+      const args = (input.args ?? []).join(" ");
+      if (args.includes('"probeOnly":true') || !/github\.com/i.test(args)) return undefined;
+      hostCommands.push(Object.values(input.env ?? {}).some(value => String(value).includes("server-ambient-token-value")) ? "server token" : "host");
+      return { exitCode: 1, stdout: "", stderr: "remote_workspace_prepare_failed: stage=clone" };
+    };
+    const outcome = await task("base", { basePreparation: true, source: { kind: "git", repoUrl: "git@github.com:example-org/private-base.git", ref: null } })
+      .then(() => "prepared", (error: { details?: { code?: string } }) => error.details?.code ?? "failed");
+    const observed = { outcome, hostCommands };
+    process.stdout.write(`BASE_PREPARATION_SSH ${JSON.stringify(observed)}\n`);
+    expect(observed).toEqual({ outcome: "remote_workspace_base_grant_required", hostCommands: [] });
+  }, 120_000);
+
+  it("guard: a board base preparation's clone takes its credential only from its checked grant, never the server's token", async () => {
+    vi.stubEnv("GITHUB_TOKEN", "server-ambient-token-value");
+    const app = await sharedAppGrant("active", "example-org/private-base");
+    const hostCommands: Array<{ serverToken: boolean }> = [];
+    intercept = input => {
+      const args = (input.args ?? []).join(" ");
+      if (args.includes('"probeOnly":true') || !args.includes("github.com/")) return undefined;
+      hostCommands.push({ serverToken: Object.values(input.env ?? {}).some(value => String(value).includes("server-ambient-token-value")) });
+      return { exitCode: 1, stdout: "", stderr: "remote_workspace_prepare_failed: stage=clone" };
+    };
+    // Covered from records; here GitHub refuses (or cannot be reached for) the test App's token, so no credential.
+    const outcome = await task("base", { basePreparation: true, source: { kind: "git", repoUrl: "https://github.com/example-org/private-base.git", ref: null } })
+      .then(() => "prepared", (error: { details?: { code?: string } }) => error.details?.code ?? "failed");
+    const observed = { outcome, serverTokenUsed: hostCommands.some(command => command.serverToken), keyRead: await app.keyReads() > 0 };
+    process.stdout.write(`BASE_PREPARATION_CHECKED_AUTH ${JSON.stringify({ ...observed, hostCommands })}\n`);
+    expect(observed).toEqual({ outcome: "remote_workspace_base_grant_required", serverTokenUsed: false, keyRead: true });
   }, 120_000);
 
   it("RED: a task's ordinary clone never selects a revoked shared App grant: its key is not read", async () => {
