@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { and, eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { agents, companies, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, environmentLeases, environments,
   executionWorkspaces, executionWorkspaceSnapshots, heartbeatRuns, issues, piCustodyDebts, plugins, workspaceOperations } from "@paperclipai/db";
@@ -11,8 +11,9 @@ import { createOwnershipReportState, runOwnershipReconciliationPass } from "../s
 import { resolveEnvironmentExecutionTarget } from "../services/environment-execution-target.js";
 import { readRemoteRunnerState } from "../services/native-runtime/native-session-executor.js";
 import { environmentService } from "../services/environments.js";
-import { assertPiCommandOwner, checkPiCustody, pendingPiEpoch, reservePiResume, settlePiResumeFailure, waitForPiCustody, waivePiCustody } from "../services/pi-custody-debts.js";
+import { assertPiCommandOwner, checkPiCustody, lockPiBox, pendingPiEpoch, reservePiResume, settlePiResumeFailure, waitForPiCustody, waivePiCustody } from "../services/pi-custody-debts.js";
 import { sweepPiCustody } from "../services/pi-custody-worker.js";
+import { prepareSupersededWarmSandboxStop } from "../services/sandbox-stop-and-retain.js";
 import { stopWarmSandboxesPastWindow } from "../services/warm-sandbox-expiry.js";
 import { pluginIdleManifestGeneration } from "../services/plugin-idle-catalog.js";
 import type { PluginWorkerManager } from "../services/plugin-worker-manager.js";
@@ -57,7 +58,7 @@ describe.skipIf(!support.supported)("Pi custody across real lease acquisition", 
     const loaded = pluginIdleManifestGeneration(declaration(scenario !== "old worker" && scenario !== "old declaration") as never);
     // Recorded boundary as in environment-runtime.test.ts. Real release, candidate selection, worker capability gate,
     // resume, handoff, debt and admission. The provider-side no-POST invariant runs through the provider's real SDK.
-    const runtime = environmentRuntimeService(db, { pluginWorkerManager: {
+    const runtimeFor = (connection: typeof db) => environmentRuntimeService(connection, { pluginWorkerManager: {
       isRunning: () => true, getWorker: () => ({ supportedMethods: ["environmentResumeLease", "environmentReleaseLease", "environmentStopLease", "environmentDestroyLease"] }),
       loadedManifestGeneration: () => loaded,
       call: async (_id: string, method: string, params: { requireLive?: boolean; companyId?: string; providerLeaseId?: string; lease?: { metadata?: { reusableLeasePredecessor?: { successorRunId: string }; runLeaseRenewal?: unknown } } }) => {
@@ -91,6 +92,7 @@ describe.skipIf(!support.supported)("Pi custody across real lease acquisition", 
           runLeaseRenewal: { runId: (params as { runId?: string }).runId } } };
       },
     } as unknown as PluginWorkerManager });
+    const runtime = runtimeFor(db);
     const replacement = scenario === "replace", workspaceId = randomUUID(), snapshotId = randomUUID();
     if (replacement) {
       await db.insert(executionWorkspaces).values({ id: workspaceId, companyId, sourceIssueId: issueId, mode: "isolated_workspace",
@@ -103,7 +105,7 @@ describe.skipIf(!support.supported)("Pi custody across real lease acquisition", 
         sourceOperationId: op!.id, sourceRunId: runId, generation: 1, epoch: 1, status: "committed", objectKey: `workspace/${snapshotId}`,
         sha256: "a".repeat(64), byteSize: 2048, key: { kind: "fixture" }, manifestDigest: "b".repeat(64) });
     }
-    const acquire = (heartbeatRunId: string | null) => runtime.acquireRunLease({ companyId, issueId, agentId, environment,
+    const acquire = (heartbeatRunId: string | null, service = runtime) => service.acquireRunLease({ companyId, issueId, agentId, environment,
       heartbeatRunId, adapterType: replacement ? null : "paperclip_runner",
       persistedExecutionWorkspace: replacement ? { id: workspaceId, mode: "isolated_workspace" } : null });
     const runless = scenario === "probe";
@@ -116,7 +118,7 @@ describe.skipIf(!support.supported)("Pi custody across real lease acquisition", 
       .where(eq(environmentLeases.id, lease.id));
     return { calls, resume, reads, renewalSent, runtime, environment, acquire, agentId, issueId, runId, debt, stopDebts,
       onResume: (callback: () => Promise<void>) => { duringResume = callback; }, stoppedBoxes,
-      next: () => acquire(successor), lease, successor, box, companyId };
+      next: (connection?: typeof db) => acquire(successor, connection && runtimeFor(connection)), lease, successor, box, companyId };
   }
 
   it.each(["done", "reopened", "export pending"])("never-OK: a terminal destroy during a lost cold reply follows only the same owner (%s)", async scenario => {
@@ -198,6 +200,61 @@ describe.skipIf(!support.supported)("Pi custody across real lease acquisition", 
     await recover(); await recover();
     expect(f.calls.filter(c => c === "environmentDestroyLease")).toHaveLength(scenario === "terminal" || scenario === "expiry first" ? 1 : 0);
   });
+
+  it.each(["expiry deadline stop", "expiry stop deadline", "deadline expiry stop", "deadline stop expiry",
+    "stop expiry deadline", "stop deadline expiry"])("never-OK: a cancelled handoff stays live-only across %s", async order => {
+    const f = await retained("archived"), { companyId, issueId, lease, box, runId } = f;
+    const preparing = createDb(temporary.connectionString, { maxConnections: 1 });
+    try {
+      // Queue a checkout of the sole connection behind the reservation transaction. This pauses the real
+      // acquiring controller at commit, before any subsequent SQL, without replacing any database result.
+      const { acquisition, checkout } = await db.transaction(async tx => {
+        await lockPiBox(tx as unknown as typeof db, lease);
+        const [{ pid }] = await tx.execute<{ pid: number }>(sql`select pg_backend_pid() as pid`);
+        const acquisition = f.next(preparing).then(() => null, pendingPiEpoch);
+        await expect.poll(async () => (await db.execute(sql`select pid from pg_stat_activity where datname = current_database()
+          and ${pid} = any(pg_blocking_pids(pid))`)).length, { timeout: 5_000 }).toBe(1);
+        return { acquisition, checkout: preparing.$client.reserve() };
+      });
+      const paused = await checkout;
+      const sweep = () => heartbeatService(db, { environmentRuntime: f.runtime }).sweepPendingCleanupLeases({ backoffMs: 0 });
+      try {
+        const reserved = (await f.debt())!;
+        expect(reserved.evidence.provisional).toBe(true);
+        await db.update(heartbeatRuns).set({ status: "cancelled", finishedAt: new Date() }).where(eq(heartbeatRuns.id, f.successor));
+        await db.update(issues).set({ status: "done" }).where(eq(issues.id, issueId));
+        await f.runtime.destroyReusableSandboxLeases({ companyId, issueId, failureReason: "issue_done" });
+        for (const event of order.split(" ")) {
+          if (event === "expiry") {
+            await db.update(environmentLeases).set({ lastUsedAt: new Date(Date.now() - 48 * 3600_000) }).where(eq(environmentLeases.id, lease.id));
+            await stopWarmSandboxesPastWindow(db);
+          } else if (event === "deadline") {
+            await db.update(piCustodyDebts).set({ dueAt: new Date() }).where(and(eq(piCustodyDebts.epoch, reserved.epoch),
+              eq(piCustodyDebts.status, "open"), sql`${piCustodyDebts.evidence} ? 'reservation'`));
+            await sweepPiCustody(db, async () => ({ state: "active", providerLeaseId: box }));
+          } else {
+            // An explicit stop can precede expiry. If expiry already posted the intent, dispatch that one.
+            const owner = (await environmentService(db).getLeaseById(lease.id))!;
+            if (owner.status === "retained") await prepareSupersededWarmSandboxStop(db, owner, {});
+            await sweep();
+          }
+        }
+      } finally { paused.release(); }
+      expect(await acquisition).toEqual(expect.any(String));
+      expect(f.resume).toEqual([expect.objectContaining({ requireLive: true })]);
+      expect(f.stoppedBoxes).toEqual([box]);
+      const [held] = await db.select().from(piCustodyDebts).where(and(eq(piCustodyDebts.companyId, companyId), eq(piCustodyDebts.status, "open")));
+      expect(held).toMatchObject({ leaseId: lease.id, evidence: { stopOperationId: `stop_${box}`, terminalDestroy: { issueId, runId } } });
+      expect(f.calls).not.toContain("environmentDestroyLease");
+      expect(await db.select().from(environmentLeases).where(eq(environmentLeases.companyId, companyId))).toHaveLength(1);
+      await db.update(piCustodyDebts).set({ status: "covered", dueAt: null }).where(eq(piCustodyDebts.epoch, held!.epoch));
+      for (let i = 0; i < 2; i++) {
+        await runOwnershipReconciliationPass(db, { state: createOwnershipReportState(), record: true });
+        await sweep();
+      }
+      expect(f.calls.filter(method => method === "environmentDestroyLease")).toHaveLength(1);
+    } finally { await preparing.$client.end({ timeout: 5 }); }
+  }, 20_000);
 
   it.each(["first read", "independent successor", "released successor", "uncleared successor"])("never-OK: inherited stop fences only its own box (%s)", async scenario => {
     const f = await retained("stop refused"), { companyId, issueId, agentId, runId, box, environment, lease } = f;
