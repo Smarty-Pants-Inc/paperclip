@@ -5,14 +5,20 @@ import { eq } from "drizzle-orm";
 import { expect, it } from "vitest";
 import { completionContracts, environmentLeases, environments, heartbeatRuns, nativeRunFinalizations, piCustodyDebts } from "@paperclipai/db";
 import type { NativeExecutionInputV1 } from "@paperclipai/paperclip-runner";
-import { completingBackend } from "../../__tests__/helpers/completing-native-backend.js";
+import { heartbeatService, type HeartbeatEnvironmentRuntime } from "../heartbeat.js";
+import { hasStopOnlyCleanup } from "../sandbox-stop-and-retain.js";
 import { describeEmbeddedPostgres, nativeRestartFixture } from "../../__tests__/helpers/native-restart.js";
-import { NativeProviderTerminalFailure } from "../../vendor/paperclip-runner/index.js";
+import { createNativeSessionBackend, NativeProviderTerminalFailure } from "../../vendor/paperclip-runner/index.js";
 import { executePaperclipNativeSession, scopedRunnerdStateRoot } from "./native-session-executor.js";
 import { piCustodyBlocksCleanupSql } from "../pi-custody-debts.js";
 
-// Real executor and Runner event consumption, including onSession(null) in the failed turn's finally. Only the
-// provider boundary is controlled. The cancellation callback reads the committed stop intent from another connection.
+type Transport = ReturnType<NonNullable<NonNullable<Parameters<typeof createNativeSessionBackend>[1]>["codexTransportFactory"]>>;
+const { FakeCodexTransport } = await import(new URL("../../../../packages/paperclip-runner/src/drivers/codex/codex-app-server-driver.test-support.ts", import.meta.url).href) as {
+  FakeCodexTransport: new () => Transport & { queue: { fail(error: Error): void; closed: boolean }; calls: { method: string }[] };
+};
+
+// Drive the real notification pump, failProtocol, Harness close, Runner quarantine, terminal transaction and cleanup
+// sweep. Do not replace cancel or close: a protocol failure is already terminal before the server sees it.
 describeEmbeddedPostgres("Pi supervision lost before a result", () => {
   const environment = nativeRestartFixture();
   it.each(["unconfirmed", "runner exit", "warm successor", "rebound box"])("contains only the permanent owner after quarantine: %s", async cause => {
@@ -55,29 +61,21 @@ describeEmbeddedPostgres("Pi supervision lost before a result", () => {
       await writeFile(join(runner, "runner-state.json"), JSON.stringify({ schema: "paperclip.runner.durable.state.v1",
         ...identity, lifecycle: "suspended", nextSourceSeq: 2, ackedSourceSeq: 1, outbox: [] }));
     }
-    const backend = completingBackend(db)(execution), open = backend.openSession.bind(backend);
-    const order: string[] = [];
+    const transport = new FakeCodexTransport(), request = transport.request.bind(transport);
+    const backend = createNativeSessionBackend(execution, { runnerInstanceId: native.runnerInstanceId,
+      workingDirectoryAuthority: "remote_runner", environment: { PAPERCLIP_WORKSPACE_CWD: runtimeRoot }, codexTransportFactory: () => transport });
     const stop = async () => (await db.select({ status: environmentLeases.status, blocked: piCustodyBlocksCleanupSql() })
       .from(environmentLeases).where(eq(environmentLeases.id, leaseId)))[0];
-    backend.openSession = async input => {
-      const session = await open(input), events = session.events.bind(session);
-      session.events = async function* (...args) {
-        for await (const event of events(...args)) {
-          yield event;
-          if (event.eventType === "turn.started") {
-            if (cause === "rebound box") await db.update(environmentLeases).set({ providerLeaseId: "bx_other" }).where(eq(environmentLeases.id, leaseId));
-            const code = cause === "runner exit" ? "native_runner_process_exited" : "runner_process_termination_unconfirmed";
-            throw new NativeProviderTerminalFailure("notification_transport_failed", false, `Notification transport failed closed: ${code}: supervisor lost`);
-          }
-        }
-      };
-      session.cancel = input => ({ cleanup: (async () => {
-        if (input.failureCleanup) { order.push("failure-cleanup"); return; }
-        const lease = await stop();
-        order.push(lease?.status === "pending_cleanup" && lease.blocked ? "drain-before-stop" : "unsafe-cancel");
-      })() });
-      session.close = async () => { order.push("close"); };
-      return session;
+    transport.request = async (method, params) => {
+      const result = await request(method, params);
+      if (method === "thread/start" || method === "thread/resume") return { ...result, cwd: runtimeRoot,
+        thread: { ...result.thread as object, cwd: runtimeRoot } };
+      if (method === "turn/start") {
+        if (cause === "rebound box") await db.update(environmentLeases).set({ providerLeaseId: "bx_other" }).where(eq(environmentLeases.id, leaseId));
+        const code = cause === "runner exit" ? "native_runner_process_exited" : "runner_process_termination_unconfirmed";
+        setImmediate(() => transport.queue.fail(new Error(`${code}: supervisor lost`)));
+      }
+      return result;
     };
     const failure = await executePaperclipNativeSession({ db, execution, runnerInstanceId: native.runnerInstanceId, backend, useRunnerd: warm,
       runnerExecutionTarget: { kind: "remote", transport: "sandbox", remoteCwd: runtimeRoot, environmentId, leaseId,
@@ -87,12 +85,20 @@ describeEmbeddedPostgres("Pi supervision lost before a result", () => {
     const [debt] = await db.select().from(piCustodyDebts).where(eq(piCustodyDebts.leaseId, leaseId));
     if (cause === "unconfirmed" || cause === "warm successor") {
       expect(coordinator?.phase).toBe("terminal_failure");
-      expect(debt).toMatchObject({ status: "open", evidence: { unquiesced_at_stop: true } });
-      expect(order).toEqual(["failure-cleanup", "close", "drain-before-stop"]);
+      expect(debt).toMatchObject({ status: "open", evidence: { unquiesced_at_stop: true, runnerClose: "settled" } });
+      expect(transport.queue.closed).toBe(true);
+      expect(transport.calls.some(call => call.method === "turn/interrupt")).toBe(false);
       expect(await stop()).toEqual({ status: "pending_cleanup", blocked: false });
+      const dispatched: string[] = [];
+      await heartbeatService(db, { environmentRuntime: { retryPendingSandboxTeardown: async ({ lease }: { lease: typeof environmentLeases.$inferSelect }) => {
+        if (lease.id !== leaseId || !hasStopOnlyCleanup(lease) || !transport.queue.closed) throw new Error("unsafe_teardown");
+        dispatched.push(lease.id);
+        return { providerLeaseId, state: "stopped" };
+      } } as unknown as HeartbeatEnvironmentRuntime }).sweepPendingCleanupLeases({ backoffMs: 300_000 });
+      expect(dispatched).toEqual([leaseId]);
     } else {
       expect(debt).toBeUndefined();
-      expect(order).toEqual(["failure-cleanup", "close"]);
+      expect(transport.queue.closed).toBe(true);
       expect((await stop())?.status).toBe("active");
     }
   }, 60_000);
