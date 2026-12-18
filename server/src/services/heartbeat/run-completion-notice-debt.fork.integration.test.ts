@@ -69,23 +69,19 @@ function callbacks(db: Db) {
 
 
 const support = await getEmbeddedPostgresTestSupport();
-describe.skipIf(!support.supported && !process.env.PAPERCLIP_TEST_DATABASE_URL)("heartbeat run completion keeps a notice owed (fork)", () => {
-  let database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>> | undefined;
+describe.skipIf(!support.supported)("heartbeat run completion keeps a notice owed (fork)", () => {
+  // Only a database this suite starts and removes itself: never an external URL, and nothing is truncated outside it.
+  let database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
   let db: Db;
   beforeAll(async () => {
     // Keep the accounting transaction real without reading provider receipt files.
     vi.spyOn(usageReceipts, "indexPendingUsageReceipts").mockResolvedValue(new Map());
     vi.spyOn(usageReceipts, "recoverPendingRunUsageReceipts").mockResolvedValue([]);
-    const external = process.env.PAPERCLIP_TEST_DATABASE_URL;
-    if (external) db = createDb(external);
-    else {
-      database = await startEmbeddedPostgresTestDatabase("paperclip-heartbeat-completion");
-      db = createDb(database.connectionString);
-    }
+    database = await startEmbeddedPostgresTestDatabase("paperclip-heartbeat-notice-debt");
+    db = createDb(database.connectionString);
     await db.execute(sql`set client_min_messages = warning`);
   }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
-  afterAll(async () => { await db?.$client.end(); await database?.cleanup(); vi.restoreAllMocks(); });
-  beforeEach(async () => { await db.execute(sql`truncate table companies restart identity cascade`); });
+  afterAll(async () => { await db?.$client.end(); await database.cleanup(); vi.restoreAllMocks(); });
 
   async function fixture(patch: Partial<typeof heartbeatRuns.$inferInsert> = {}, issuePrefix = "CMP") {
     const [company] = await db.insert(companies).values({ name: "Completion", issuePrefix }).returning();
