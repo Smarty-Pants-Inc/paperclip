@@ -1,6 +1,6 @@
 import { isDeepStrictEqual } from "node:util";
 import { and, desc, eq, inArray, isNull, sql } from "drizzle-orm";
-import { activityLog, agentWakeupRequests, issueRelations, issues, statusDecisions, type Db } from "@paperclipai/db";
+import { activityLog, agentWakeupRequests, heartbeatRuns, issueRelations, issues, statusDecisions, type Db } from "@paperclipai/db";
 import { redactNativeResultText } from "../redaction.js";
 import { hasPendingWakeInteraction } from "./recovery/service.js";
 import { hasUnstartedChildReport } from "./native-runtime/native-child-completion-delivery.js";
@@ -97,6 +97,23 @@ type Intent = Pick<typeof agentWakeupRequests.$inferSelect, "companyId" | "agent
 
 export function isLastBlockerRemoval(intent: Intent) {
   return intent.reason === ISSUE_BLOCKERS_RESOLVED_WAKE_REASON && intent.payload?.mutation === "blocker_removed";
+}
+
+/** A wake reason alone is not provenance: completion uses the same reason.
+ * Only the exact system dispatch receipt makes this a removal run. */
+export async function removalForRun(db: Db, run: Pick<typeof heartbeatRuns.$inferSelect,
+  "id" | "companyId" | "agentId" | "wakeupRequestId" | "contextSnapshot">) {
+  const intentId = run.contextSnapshot?.nativeStatusWakeIntentId;
+  if (!run.wakeupRequestId || typeof intentId !== "string" ||
+      run.contextSnapshot?.wakeReason !== ISSUE_BLOCKERS_RESOLVED_WAKE_REASON) return null;
+  const [receipt] = await db.select().from(agentWakeupRequests).where(and(
+    eq(agentWakeupRequests.companyId, run.companyId), eq(agentWakeupRequests.agentId, run.agentId),
+    eq(agentWakeupRequests.id, run.wakeupRequestId), eq(agentWakeupRequests.runId, run.id),
+    eq(agentWakeupRequests.requestedByActorType, "system"),
+    eq(agentWakeupRequests.requestedByActorId, `native-status-wake-dispatch:${intentId}`),
+    sql`${agentWakeupRequests.payload}->>'mutation' = 'blocker_removed'`,
+  ));
+  return receipt ?? null;
 }
 
 /** The release cleared blockedTransitionAt. Its immutable activity still
