@@ -789,10 +789,18 @@ suite("a run whose wait on a warm owner ends at the bound", () => {
     expect(responses.map(answer => answer.interactionId)).toEqual([interactionId]);
   }, 30_000);
 
-  it.each(["another provider", "another generation", "a non-chat task"])("re-arms rather than dropping an opening from %s", async reason => {
+  it.each(["another provider", "another generation", "a non-chat task", "an empty comment wake", "a spent receipt"])("re-arms rather than dropping an opening from %s", async reason => {
     const f = await waiterWithMessages("refusal", { otherRunHoldsLock: true });
     if (reason === "another provider") {
       await db.update(agents).set({ adapterConfig: { provider: "codex" } }).where(and(eq(agents.companyId, companyId), eq(agents.id, agentId)));
+    } else if (reason === "an empty comment wake") {
+      await db.update(heartbeatRuns).set({ contextSnapshot: { issueId: f.issueId, conversationSessionGeneration: 0, wakeReason: "issue_commented" } })
+        .where(runRow(f.runId));
+      await db.update(agentWakeupRequests).set({ payload: { issueId: f.issueId } }).where(and(
+        eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.runId, f.runId)));
+    } else if (reason === "a spent receipt") {
+      await db.insert(agentWakeupRequests).values({ companyId, agentId, source: "issue", status: "completed", reason: "issue_commented",
+        idempotencyKey: `continuous-unanswered:${f.runId}`, payload: { issueId: f.issueId }, finishedAt: new Date() });
     } else if (reason === "a non-chat task") {
       await db.update(issues).set({ conversationUserId: null, conversationAgentId: null, conversationState: null }).where(taskRow(f.issueId));
     } else {
