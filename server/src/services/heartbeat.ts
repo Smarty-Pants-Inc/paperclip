@@ -584,7 +584,7 @@ import {
 
 import { createRunOutputSecretStore, createRunSecretRedactionRegistry, runContextWithRedactionHistory } from "./run-secret-redaction.js";
 import { maskProviderInputAfterEnvironment } from "./provider-input-redaction.js";
-import { withholdAfterEnvironment } from "./withheld-answers.js";
+import { preparedContextSnapshot, withholdAfterEnvironment } from "./withheld-answers.js";
 import { registerStoredRunProtectedText } from "./run-protected-text.js";
 
 
@@ -3650,7 +3650,8 @@ export function heartbeatService(
       await db
         .update(heartbeatRuns)
         .set({
-          contextSnapshot: runContextWithRedactionHistory(context),
+          contextSnapshot: runContextWithRedactionHistory(await preparedContextSnapshot(db, context,
+            { companyId: agent.companyId, issueId, runId: run.id })),
           updatedAt: new Date(),
         })
         .where(eq(heartbeatRuns.id, run.id));
@@ -3772,13 +3773,14 @@ export function heartbeatService(
       } = { current: null };
       try {
         const startedAt = run.startedAt ?? new Date();
+        const startContext = await preparedContextSnapshot(db, context, { companyId: agent.companyId, issueId, runId: run.id });
         const runningWithSession = await timePreparation("execution_start", () => db
           .update(heartbeatRuns)
           .set({
             startedAt,
             sessionIdBefore:
               runtimeForAdapter.sessionDisplayId ?? runtimeForAdapter.sessionId,
-            contextSnapshot: runContextWithRedactionHistory(context),
+            contextSnapshot: runContextWithRedactionHistory(startContext),
             updatedAt: new Date(),
           })
           .where(eq(heartbeatRuns.id, run.id))
