@@ -155,7 +155,7 @@ export async function maskProviderInputAfterEnvironment<Locals extends Record<st
   return mask(locals);
 }
 
-/** The error a delivery records when a person's input could not be masked (an unreadable registry). */
+/** The input could not be safely masked, including an unreadable registry or an unsafe identifier. */
 export const PROVIDER_INPUT_UNMASKABLE = "provider_input_unmaskable";
 /** The error a delivery records when an answer, once masked, is longer than the provider takes: it is not sent. */
 export const PROVIDER_INPUT_MASKED_TOO_LONG = "provider_input_masked_too_long";
@@ -179,7 +179,7 @@ export function providerInputFailureCode(error: unknown) {
 export const PROVIDER_INPUT_ANSWER_WITHHELD = "provider_input_answer_withheld";
 
 export async function writeUnmaskableAnswerNotice(tx: Db, input: { companyId: string; issueId: string; interactionId: string;
-  /** Why it was not sent: its values could not be read (the default), or the masked answer was too long. */
+  /** The default covers any reason the answer could not be masked safely. */
   reason?: string }, publications: ActivityPublication[]) {
   const key = `unmaskable-answer:${input.interactionId}`;
   const [existing] = await tx.select({ id: issueComments.id }).from(issueComments).where(and(
@@ -196,9 +196,8 @@ export async function writeUnmaskableAnswerNotice(tx: Db, input: { companyId: st
     : input.reason === PROVIDER_INPUT_ID_HOLDS_VALUE
     ? "Your answer was not sent to the agent: its question or one of its choices is named with one of this task's secret " +
       "values, which would reach the agent with it. It stays on its card. Send your answer as a plain message."
-    : "Your answer was not sent to the agent: this task's record of secret values could not be read, so the " +
-      "answer could not be checked for secrets before sending. It stays on its card. Send your answer again as a message " +
-      "once an admin has repaired the record.";
+    : "Your answer was not sent to the agent because it could not be sent safely. It stays on its card. " +
+      "Send your answer again as a message without secret values. If it still cannot be sent, contact an admin.";
   const notice = await issueService(tx).addComment(input.issueId, body, {}, {
     authorType: "system", clientRequestId: key,
     presentation: { kind: "system_notice", tone: "warning", detailsDefaultOpen: true, density: "compact",
