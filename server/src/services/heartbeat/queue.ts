@@ -4523,13 +4523,6 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             return { kind: "deferred" as const };
           }
           const issueStateGuard = opts.issueStateGuard;
-          // Re-read the originating wait here, under admission's task lock.
-          // A replayed empty edit changes the version but not that decision.
-          const staleRemoval = issueStateGuard && opts.requestedByActorType === "system" &&
-            opts.requestedByActorId === `native-status-wake-dispatch:${enrichedContextSnapshot.nativeStatusWakeIntentId}` &&
-            isLastBlockerRemoval({ reason, payload }) && !await removalStillCurrent(tx as unknown as Db, {
-              companyId: issue.companyId, agentId, reason, payload, idempotencyKey: opts.idempotencyKey ?? null,
-            }, issue.id);
           const activeMonitorRun = issueStateGuard?.monitorNextCheckAt === undefined ? null
             : await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
               eq(heartbeatRuns.companyId, issue.companyId), eq(heartbeatRuns.nativeIssueId, issue.id),
@@ -4551,7 +4544,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           )) return { kind: "skipped" as const };
           if (
             issueStateGuard &&
-            (staleRemoval || !issueStateGuard.statuses.includes(issue.status) ||
+            (!issueStateGuard.statuses.includes(issue.status) ||
               issue.assigneeAgentId !== issueStateGuard.assigneeAgentId ||
               (issueStateGuard.statusVersion !== undefined && issue.statusVersion !== issueStateGuard.statusVersion) ||
               (issueStateGuard.monitorNextCheckAt !== undefined && (
@@ -4574,8 +4567,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               payload: {
                 ...(payload ?? {}),
                 heartbeatSkip: {
-                  reason: staleRemoval ? "The task no longer has this dependency wait"
-                    : "Issue status or assignee changed before the wake could be queued.",
+                  reason:
+                    "Issue status or assignee changed before the wake could be queued.",
                   issueId: issue.id,
                   expectedStatuses: issueStateGuard.statuses,
                   actualStatus: issue.status,
@@ -6485,6 +6478,11 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     let recovered = 0;
     let deferred = 0;
 
+    // A child report carries a summary that a removal cannot deliver. Let the
+    // report own the turn when both are in this batch, preserving report order.
+    if (candidates.length > 1 && candidates.some(({ candidate }) => candidate.reason === "issue_children_completed")) {
+      candidates.sort((a, b) => Number(isLastBlockerRemoval(a.candidate)) - Number(isLastBlockerRemoval(b.candidate)));
+    }
     for (const { candidate, nativeReviewRepair } of candidates) {
       const payload = parseObject(candidate.payload);
       const wakeContext = parseObject(payload._paperclipWakeContext);
@@ -6629,8 +6627,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           reason: candidate.reason, contextSnapshot: wakeContext,
         });
         if (onboardingResultReport) dispatchGuard = { assigneeAgentId: candidate.agentId, statuses: ["done"], statusVersion: targetIssue!.statusVersion };
-        const staleRemoval = removal && targetIssue?.status !== "blocked";
-        if (removal) dispatchGuard = { assigneeAgentId: candidate.agentId, statuses: ["blocked"] };
+        const staleRemoval = removal && (targetIssue?.status !== "blocked" ||
+          !await removalStillCurrent(db, candidate, issueId, targetIssue.statusVersion));
+        if (removal && targetIssue) dispatchGuard = { assigneeAgentId: candidate.agentId, statuses: ["blocked"], statusVersion: targetIssue.statusVersion };
         if (
           !targetIssue || staleRemoval ||
           (["done", "cancelled"].includes(targetIssue.status) && !onboardingResultReport) ||
