@@ -99,6 +99,23 @@ async function provedFailedCopyBack(tx: Db, run: Pick<typeof heartbeatRuns.$infe
   return Boolean(failed);
 }
 
+/**
+ * What the workspace preservation left for a failed run, read after it ran: its writer hold released at the saved
+ * version, the files held for system recovery, or nothing to keep (no prepared workspace, no workspace access).
+ * Null: it recorded nothing, so the files are owed and unprotected.
+ */
+export async function failedWorkspacePreservationOutcome(db: Db, runId: string, companyId: string): Promise<"released" | "held" | "not_applicable" | null> {
+  const [run] = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.companyId, companyId)));
+  if (!run) return null;
+  const reference = workspaceRecoveryReference(run.runnerProfileJson);
+  if (!reference || reference.state !== "prepared" || nativeRunHasNoWorkspaceAccess(run)) return "not_applicable";
+  if (hasRequiredWorkspaceRecovery(run.resultJson)) return "held";
+  const [workspace] = await db.select({ metadata: executionWorkspaces.metadata }).from(executionWorkspaces).where(and(
+    eq(executionWorkspaces.id, reference.workspaceId), eq(executionWorkspaces.companyId, companyId)));
+  const authority = readRemoteWorkspaceAuthority(workspace?.metadata);
+  return authority && !(authority.dirty && authority.writerRunId === runId) ? "released" : null;
+}
+
 export async function preserveNativeFailedWorkspace(db: Db, selected: Pick<typeof heartbeatRuns.$inferSelect,
   "id" | "companyId" | "nativeIssueId" | "issueId" | "contextSnapshot" | "runnerProfileJson">,
   options: { allowPreterminal?: boolean; requireCancelledStop?: boolean; restartRecovery?: NativeRestartRecoveryClaim;

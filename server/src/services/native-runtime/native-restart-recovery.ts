@@ -16,7 +16,7 @@ import { notifyUnsafeWorkspaceExportRunChange } from "../unsafe-workspace-export
 import { notifyCancelledWorkspacePreservation } from "../cancelled-workspace-preservation-notifications.js";
 import { notifyInstructionCollection } from "../instruction-collection-notifications.js";
 import { notifyExecutionRunWork } from "../execution-control-notifications.js";
-import { preserveNativeFailedWorkspace } from "./native-failed-workspace-recovery.js";
+import { failedWorkspacePreservationOutcome, preserveNativeFailedWorkspace } from "./native-failed-workspace-recovery.js";
 import { hasNativeRunnerCheckpoint, loadNativeRunnerCheckpointHeader,
   nativeRunnerCheckpointRemoteBootstrapProof } from "./native-runner-checkpoint.js";
 import { resolveNativeStagedAttachmentRecovery, type NativeStagedAttachmentRecovery } from "./native-staged-attachment-recovery.js";
@@ -1330,8 +1330,11 @@ async function settleLockMovedFailedObservedRun(tx: Db, row: {
     || coordinator.phase !== "observed" || coordinator.resultId !== null
     || coordinator.companyId !== run.companyId || coordinator.issueId !== run.nativeIssueId || coordinator.runId !== run.id
     || run.processPid !== null || run.processGroupId !== null || run.processStartedAt !== null
-    || run.sessionIdAfter !== null || run.resultJson?.nativeCancellation != null) return false;
+    || run.sessionIdAfter !== null || run.resultJson?.nativeCancellation != null || run.resultJson?.personStop != null
+    || run.resultJson?.personStopHeld != null || run.resultJson?.startupCancellation != null) return false;
   const owner = coordinator.leaseOwner;
+  // An owner with no expiry is not an absent owner: the takeover proof reads that as unowned.
+  if (owner && !coordinator.leaseExpiresAt) return false;
   if (owner?.startsWith("native-finalizer:") || owner?.startsWith("native-cleanup:")) return false;
   // A lease that still holds keeps its owner, whatever a probe says: the run is settled once the lease has lapsed.
   if (owner && coordinator.leaseExpiresAt && coordinator.leaseExpiresAt > now) return false;
@@ -1360,6 +1363,21 @@ async function settleLockMovedFailedObservedRun(tx: Db, row: {
     coordinatedPreviousController: input.coordinatedPreviousController });
   if (!takeover.allowed) return false;
 
+  // The writes run in a savepoint: a preservation that records no save, no hold and no release leaves the run as it was.
+  try {
+    return await tx.transaction(async savepoint => writeLockMovedSettlement(savepoint as unknown as Db, { run, coordinator, now, input }));
+  } catch (error) {
+    if (error instanceof LockMovedWorkspaceUnprotected) return false;
+    throw error;
+  }
+}
+
+class LockMovedWorkspaceUnprotected extends Error {}
+
+async function writeLockMovedSettlement(tx: Db, { run, coordinator, now, input }: {
+  run: typeof heartbeatRuns.$inferSelect; coordinator: typeof nativeRunFinalizations.$inferSelect; now: Date;
+  input: { restartKind: NativeRestartKind; controller: NativeControllerIdentity; requestId: string | null };
+}): Promise<boolean> {
   const reason = "issue_execution_lock_changed";
   const [settled] = await tx.update(nativeRunFinalizations).set({ phase: "terminal_failure", leaseOwner: null,
     leaseExpiresAt: null, nextAttemptAt: null, controlDeadlineAt: null, recoveryState: "blocked",
@@ -1385,6 +1403,7 @@ async function settleLockMovedFailedObservedRun(tx: Db, row: {
   // An earlier Runner that was never proven stopped may still write: nothing is handed on as unchanged, and its capture
   // waits for the allocation fence in recovery.
   await preserveNativeFailedWorkspace(tx, projected ?? run, { unchangedRelease: !await failedOnUnprovenPredecessorRetirement(tx, run) });
+    if (await failedWorkspacePreservationOutcome(tx, run.id, run.companyId) === null) throw new LockMovedWorkspaceUnprotected();
   return true;
 }
 
