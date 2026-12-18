@@ -2,7 +2,8 @@ import { randomUUID } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
-  agentWakeupRequests, agents, authUsers, companies, companyMemberships, createDb, heartbeatRunEvents, issueComments, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS,
+  agentWakeupRequests, agents, authUsers, chatActions, chatConversations, chatDeliveries, chatEndpoints, chatGitHubReviews, companies, companyMemberships, createDb,
+  heartbeatRunEvents, issueComments, toolApplications, toolConnections, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS,
   environmentLeases, environments, executionWorkspaces, executionWorkspaceSnapshots, heartbeatRuns, issueRecoveryActions, issues,
   nativeRunFinalizations, workspaceOperations,
 } from "@paperclipai/db";
@@ -13,13 +14,13 @@ import { reconcileRetainedWorkspaces, recoverRetainedWorkspace, retainedWorkspac
 import { adoptHistoricalWorkspaceRecoveries } from "../services/workspace-recovery-backfill.js";
 import { executionProjectionsForRuns } from "../services/execution-projection.js";
 import { getExecutionBlocker } from "../services/execution-blocker.js";
-import { recordDeferredChatWakeDecline } from "../services/durable-chat-wakeup.js";
 import { taskInterruptionPresentation } from "../services/task-interruption-presentation.js";
 import { requestTaskRetry } from "../services/task-retry.js";
 import { heartbeatService, shouldAutoCheckoutIssueForWake } from "../services/heartbeat.js";
 import { issueService } from "../services/issues.js";
+import { admitExplicitNativeContinuation } from "../services/explicit-native-continuation.js";
+import { createDurableChatWakeupRequest } from "../services/durable-chat-wakeup.js";
 import { closeProcessRunAdmission, resetProcessRunAdmissionForTests } from "../services/heartbeat/run-admission.js";
-import { issueTreeControlService } from "../services/issue-tree-control.js";
 
 // A GitHub review the SERVER superseded while its workspace was only prepared, whose prepared epoch the workspace already set
 // aside: the recovery worker settles its hold with nothing to recover. Driven the way production drives it: the hold as the
@@ -239,9 +240,12 @@ describe.skipIf(!support.supported)("a superseded review's settlement, through t
     expect((await hold(f)).evidence.supersededReviewSettlement, "no settlement receipt").toBeUndefined();
   }, 90_000);
 
-  // A person's input saved behind the task is the worker's own obligation (it resumes that input); the shortcut leaves the hold.
-  it("never-OK: a person's input waiting behind the task keeps the hold for the worker", async () => {
+  // Under a person's veto, a person's input saved behind the task is the worker's own obligation (it resumes that input); the
+  // shortcut leaves the hold. Without a veto, the settlement keeps the block for that input (the next case).
+  it("never-OK: under a person's veto, a person's input waiting behind the task keeps the hold for the worker", async () => {
     const f = await seed("superseded_review", { retired: true });
+    await db.update(issues).set({ unblockDescriptor: { owner: { userId: PERSON }, action: "Confirm the reviewer before it runs again" } })
+      .where(eq(issues.id, f.issueId));
     const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId));
     const messageId = randomUUID();
     await db.insert(issueComments).values({ id: messageId, companyId: f.companyId, issueId: f.issueId, authorType: "user",
@@ -255,15 +259,17 @@ describe.skipIf(!support.supported)("a superseded review's settlement, through t
     expect((await hold(f)).evidence.supersededReviewSettlement, "the shortcut leaves the hold to the worker").toBeUndefined();
   }, 90_000);
 
-  // The settled hold refuses any replay of the stopped review: its marker is the one the following-work settlement reads.
-  it("the settled hold names the stopped review as superseded, so nothing replays it", async () => {
+  // The settled hold refuses any replay of the stopped review. While the task stays blocked it keeps the fence (replay
+  // blocked), exactly as under a person's veto, and its receipt says the block was kept for a person's message.
+  it("the settled hold keeps the fence while the block stays, so nothing replays the stopped review", async () => {
     const f = await seed("superseded_review", { retired: true });
     await sweep();
     const settled = await hold(f);
     expect({ replay: (settled.evidence.automaticRecovery as { replay?: string; runId?: string } | undefined)?.replay,
       runId: (settled.evidence.automaticRecovery as { runId?: string } | undefined)?.runId,
-      receipt: (settled.evidence.supersededReviewSettlement as { runId?: string } | undefined)?.runId })
-      .toEqual({ replay: "superseded", runId: f.runId, receipt: f.runId });
+      receipt: (settled.evidence.supersededReviewSettlement as { runId?: string } | undefined)?.runId,
+      blockKept: (settled.evidence.supersededReviewSettlement as { blockKept?: boolean } | undefined)?.blockKept })
+      .toEqual({ replay: "blocked", runId: f.runId, receipt: f.runId, blockKept: true });
   }, 90_000);
 
   // The settled hold after the worker's real adoption, as the person reads it: the run ledger's next action and the task's
@@ -336,108 +342,21 @@ describe.skipIf(!support.supported)("a superseded review's settlement, through t
         says: expect.stringContaining("a message continues it") });
   }, 90_000);
 
-  // Control: with the replacement waiting (the live shape), the block is lifted and only the replacement runs.
-  it("with the replacement waiting, the block is lifted and only the replacement runs", async () => {
+  // A replacement waiting behind the hold (the live shape) does not lift the block: the settlement keeps it with the message
+  // route, and the replacement waits behind it like any other automatic work. A person's message continues the task.
+  it("never-OK: with a replacement waiting, the block stays with the message route; a person's message continues the task", async () => {
     const f = await seed("superseded_review", { retired: true });
     await replacementWaiting(f);
     await sweep();
     const queued = await runsAndCheckouts(f);
-    expect({ settled: (await hold(f)).evidence.supersededReviewSettlement !== undefined, route: (await task(f)).unblockDescriptor,
-      started: queued.map(run => run.contextSnapshot?.wakeReason) })
-      .toEqual({ settled: true, route: null, started: ["issue_assigned"] });
-  }, 90_000);
-
-  // The replacement's wake can still be refused for good after the settlement lifted the block: its conversation moved on,
-  // and the deferred wake's admission settles the decline as skipped (durable-chat-wakeup.ts). The task must not be left with
-  // nothing to run it: the named wait comes back.
-  it("a replacement refused for good after the settlement brings the named wait back", async () => {
-    const f = await seed("superseded_review", { retired: true });
-    await replacementWaiting(f);
-    await sweep();
-    expect((await task(f)).status, "lifted for the waiting replacement").toBe("todo");
-    const [wake] = await db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, f.companyId),
-      eq(agentWakeupRequests.status, "deferred_issue_execution"), sql`${agentWakeupRequests.payload}->>'issueId' = ${f.issueId}`));
-    await recordDeferredChatWakeDecline(db, { companyId: f.companyId, issueId: f.issueId, requestId: wake!.id },
-      { settle: "authority_conversation_binding" });
     const after = await task(f);
-    expect({ status: after.status, route: after.unblockDescriptor, started: (await runsAndCheckouts(f)).length })
-      .toEqual({ status: "blocked", route: { owner: "board", action: expect.stringMatching(/send a message/i) }, started: 0 });
-  }, 90_000);
-
-  // Every other way the recorded replacement can end without a run must bring the named wait back too, durably (the worker's
-  // sweep reconciles it). A board Pause cancels the runless replacement, and Resume without waking agents does not recreate it.
-  it("a replacement a board Pause cancelled, resumed without waking agents, brings the named wait back", async () => {
-    const f = await seed("superseded_review", { retired: true });
-    await replacementWaiting(f);
-    await sweep();
-    expect((await task(f)).status, "lifted for the waiting replacement").toBe("todo");
-    const tree = issueTreeControlService(db);
-    const actor = { actorType: "user" as const, actorId: PERSON, userId: PERSON };
-    // The board's Pause, as its route makes it: the hold, then the runless wakes under it cancelled.
-    const paused = await tree.createHold(f.companyId, f.issueId, { mode: "pause", actor });
-    await tree.cancelUnclaimedWakeupsForTree(f.companyId, f.issueId, "Cancelled because an active subtree pause hold was created");
-    await tree.releaseHold(f.companyId, f.issueId, paused.hold.id, { actor, reason: "Resume without waking agents" });
-    await sweep();
-    const [wake] = await db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, f.companyId),
-      sql`${agentWakeupRequests.payload}->>'issueId' = ${f.issueId}`));
-    const after = await task(f);
-    expect({ replacement: wake?.status, status: after.status, route: after.unblockDescriptor, started: (await runsAndCheckouts(f)).length })
-      .toEqual({ replacement: "cancelled", status: "blocked", route: { owner: "board", action: expect.stringMatching(/send a message/i) }, started: 0 });
-  }, 90_000);
-
-  // A crash between a refusal's commit and anything after it: the replacement is settled as skipped, and nothing else ran.
-  // The worker's sweep still brings the named wait back.
-  it("a replacement refused just before a crash brings the named wait back on the worker's next sweep", async () => {
-    const f = await seed("superseded_review", { retired: true });
-    await replacementWaiting(f);
-    await sweep();
-    expect((await task(f)).status, "lifted for the waiting replacement").toBe("todo");
-    // The refusal's own commit (durable-chat-wakeup.ts records a decline for good this way), and then the process is gone.
-    await db.update(agentWakeupRequests).set({ status: "skipped", finishedAt: new Date(), error: "authority_conversation_binding",
-      updatedAt: new Date() }).where(and(eq(agentWakeupRequests.companyId, f.companyId), eq(agentWakeupRequests.status, "deferred_issue_execution"),
-      sql`${agentWakeupRequests.payload}->>'issueId' = ${f.issueId}`));
-    await sweep();
-    const after = await task(f);
-    expect({ status: after.status, route: after.unblockDescriptor, started: (await runsAndCheckouts(f)).length })
-      .toEqual({ status: "blocked", route: { owner: "board", action: expect.stringMatching(/send a message/i) }, started: 0 });
-  }, 90_000);
-
-  // The wake queue fails the replacement when its agent can no longer be invoked. The task is never left in To do with
-  // nothing to run it: the assignee check blocks it.
-  it("never-OK: a replacement the wake queue failed never leaves the task in To do with nothing to run it", async () => {
-    const f = await seed("superseded_review", { retired: true });
-    await replacementWaiting(f);
-    await sweep();
-    expect((await task(f)).status, "lifted for the waiting replacement").toBe("todo");
-    const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId));
-    await db.update(agents).set({ status: "terminated" }).where(eq(agents.id, run!.agentId));
-    await runsAndCheckouts(f);
-    await sweep();
-    const [wake] = await db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, f.companyId),
-      sql`${agentWakeupRequests.payload}->>'issueId' = ${f.issueId}`));
-    expect({ replacement: wake?.status, status: (await task(f)).status }).toEqual({ replacement: "failed", status: "blocked" });
-  }, 90_000);
-
-  // After the lift, a person blocks the task again and describes the block while the replacement still waits. That is the
-  // person's veto, as one made before the settlement is: the replacement waits behind it, and its admission and checkout
-  // never erase the block or its description. The person's own message still continues the task.
-  it("never-OK: a person's block after the lift holds the waiting replacement through the passes and checkout", async () => {
-    const f = await seed("superseded_review", { retired: true });
-    await replacementWaiting(f);
-    await sweep();
-    expect((await task(f)).status, "lifted for the waiting replacement").toBe("todo");
-    const described = { owner: { userId: PERSON }, action: "Hold the newer review until I check the reviewer" };
-    await db.update(issues).set({ status: "blocked", unblockDescriptor: described, blockedTransitionAt: new Date(), updatedAt: new Date() })
-      .where(eq(issues.id, f.issueId));
-    const queued = await runsAndCheckouts(f);
-    await sweep();
-    const after = await task(f);
-    expect({ started: queued.length, task: after.status, descriptor: after.unblockDescriptor })
-      .toEqual({ started: 0, task: "blocked", descriptor: described });
+    expect({ settled: (await hold(f)).evidence.supersededReviewSettlement !== undefined, task: after.status, route: after.unblockDescriptor,
+      started: queued.length })
+      .toEqual({ settled: true, task: "blocked", route: { owner: "board", action: expect.stringMatching(/send a message/i) }, started: 0 });
     const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId));
     const messageId = randomUUID();
     await db.insert(issueComments).values({ id: messageId, companyId: f.companyId, issueId: f.issueId, authorType: "user",
-      authorUserId: PERSON, body: "Go ahead with the newer review.", createdAt: new Date() });
+      authorUserId: PERSON, body: "Please review the latest head.", createdAt: new Date() });
     closeProcessRunAdmission();
     try {
       await heartbeatService(db).wakeup(run!.agentId, { source: "on_demand", triggerDetail: "manual", reason: "issue_commented",
@@ -448,6 +367,100 @@ describe.skipIf(!support.supported)("a superseded review's settlement, through t
     const continued = await runsAndCheckouts(f);
     expect(continued.map(row => row.contextSnapshot?.wakeReason), "the person's message starts its run").toContain("issue_commented");
   }, 90_000);
+
+  // A person's message saved before the review was stopped, waiting behind the hold: the block was kept for exactly that
+  // message, so it continues the task, once, and is never told to send a new one.
+  it("never-OK: a person's message saved before the block runs once and continues the task", async () => {
+    const f = await seed("superseded_review", { retired: true });
+    await replacementWaiting(f);
+    const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId));
+    // Written while the review ran, before its Stop and the block; its wake reaches admission before the settlement, so the
+    // admission saves it behind the hold (the production path's own receipt).
+    const messageId = randomUUID();
+    await db.insert(issueComments).values({ id: messageId, companyId: f.companyId, issueId: f.issueId, authorType: "user",
+      authorUserId: PERSON, body: "Also check the tests.", createdAt: new Date(run!.finishedAt!.getTime() - 60_000) });
+    closeProcessRunAdmission();
+    try {
+      await heartbeatService(db).wakeup(run!.agentId, { source: "on_demand", triggerDetail: "manual", reason: "issue_commented",
+        payload: { issueId: f.issueId, commentId: messageId }, requestedByActorType: "user", requestedByActorId: PERSON,
+        contextSnapshot: { issueId: f.issueId, taskId: f.issueId, source: "issue.comment", wakeReason: "issue_commented",
+          commentId: messageId, wakeCommentId: messageId, wakeCommentIds: [messageId] } });
+    } finally { resetProcessRunAdmissionForTests(); }
+    const [saved] = await db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, f.companyId),
+      eq(agentWakeupRequests.requestedByActorType, "user")));
+    expect({ status: saved?.status, started: (await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, f.companyId),
+      eq(heartbeatRuns.status, "queued")))).length }, "saved behind the hold before the settlement").toEqual({ status: "deferred_issue_execution", started: 0 });
+    for (let i = 0; i < 3; i++) await sweep();
+    const queued = await runsAndCheckouts(f);
+    const again = await runsAndCheckouts(f);
+    expect({ reasons: queued.map(row => row.contextSnapshot?.wakeReason), carries: queued.map(row => row.contextSnapshot?.wakeCommentId ?? null),
+      later: again.length, task: (await task(f)).status })
+      .toEqual({ reasons: ["issue_commented"], carries: [messageId], later: 1, task: "in_progress" });
+  }, 120_000);
+
+  // The automatic GitHub review that replaced the stopped one: its wake is the review policy's own saved chat receipt (the
+  // inbound wakeup action whose delivery has a review receipt, as the inbound path writes them), acting as the policy's
+  // responsible user and written before the Stop. It never passes the kept block as a person's message. The same receipt
+  // without a review receipt is a linked person's own GitHub message, and it continues the task even though it is older
+  // than the Stop. Through the wake queue's own admission call (heartbeat/queue.ts: a durable chat request is admitted as
+  // issue_commented).
+  it("never-OK: the automatic GitHub review is not admitted through the kept block; a linked person's GitHub message is", async () => {
+    const f = await seed("superseded_review", { retired: true });
+    await sweep();
+    const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId));
+    const responsible = "responsible-user";
+    // The task's GitHub endpoint, as the inbound path's rows name it.
+    const [application] = await db.insert(toolApplications).values({ companyId: f.companyId, applicationKey: `github-${randomUUID()}`,
+      name: "GitHub", type: "mcp_http", status: "active" }).returning();
+    const [connection] = await db.insert(toolConnections).values({ companyId: f.companyId, applicationId: application!.id, name: "GitHub",
+      uid: `github-${randomUUID()}`, transport: "mcp_remote", status: "active", enabled: true }).returning();
+    const [endpoint] = await db.insert(chatEndpoints).values({ companyId: f.companyId, connectionId: connection!.id, provider: "github",
+      publicId: `github-${randomUUID()}`, assignedAgentId: run!.agentId }).returning();
+    const endpointId = endpoint!.id;
+    const [conversation] = await db.insert(chatConversations).values({ companyId: f.companyId, endpointId, issueId: f.issueId,
+      externalConversationId: "paperclipai/paperclip#418", externalLabel: "paperclipai/paperclip#418" }).returning();
+    const conversationId = conversation!.id;
+    await db.insert(authUsers).values({ id: responsible, name: "Responsible", email: "responsible@superseded-review.example.invalid",
+      createdAt: new Date(), updatedAt: new Date() }).onConflictDoNothing();
+    const admit = async (automatic: boolean) => {
+      const commentId = randomUUID(), deliveryId = randomUUID(), providerEventId = `github-${randomUUID()}`;
+      await db.insert(issueComments).values({ id: commentId, companyId: f.companyId, issueId: f.issueId, authorType: "user",
+        authorUserId: responsible, body: automatic ? "Review pull request #418 at its newest head." : "Please also check the tests.",
+        createdAt: new Date(run!.finishedAt!.getTime() - 60_000) });
+      await db.insert(chatDeliveries).values({ id: deliveryId, companyId: f.companyId, endpointId, conversationId,
+        providerEventId, deduplicationKey: providerEventId, eventKind: "message", normalizedEvent: {}, state: "processed",
+        receivedAt: new Date(run!.finishedAt!.getTime() - 60_000) });
+      const request = createDurableChatWakeupRequest({ id: randomUUID(), companyId: f.companyId, agentId: run!.agentId, issueId: f.issueId,
+        commentId, requestedByActorType: "user", requestedByActorId: responsible, requestedAt: new Date(run!.finishedAt!.getTime() - 60_000),
+        resumeDeferred: true, authorize: async () => {} });
+      await db.insert(chatActions).values({ id: request.id, companyId: f.companyId, endpointId, deliveryId, conversationId,
+        kind: "inbound_wakeup", providerActionId: `inbound_wakeup:${deliveryId}`, status: "processed",
+        payload: { version: 1, issueId: f.issueId, agentId: run!.agentId, commentId, sessionGeneration: 0,
+          requestedByActorType: "user", requestedByActorId: responsible } });
+      if (automatic) await db.insert(chatGitHubReviews).values({ companyId: f.companyId, endpointId, issueId: f.issueId,
+        repositoryId: "97531", repository: "paperclipai/paperclip", pullNumber: 418, headSha: "f".repeat(40), deliveryId,
+        configurationRevision: 1, policySnapshot: {} as never, event: {} as never, state: "queued" });
+      await db.insert(agentWakeupRequests).values({ id: request.id, companyId: f.companyId, agentId: run!.agentId, source: "assignment",
+        triggerDetail: "system", reason: "External chat message received", status: "deferred_issue_execution",
+        requestedByActorType: "user", requestedByActorId: responsible, idempotencyKey: request.idempotencyKey,
+        payload: { issueId: f.issueId, mutation: "comment", wakeCommentId: commentId,
+          executionWait: { reason: "execution_recovery", recoveryActionId: f.actionId },
+          _paperclipWakeContext: { issueId: f.issueId, source: "chat:github", wakeCommentId: commentId, wakeCommentIds: [commentId],
+            chatConversationId: conversationId } } });
+      const refusals: string[] = [];
+      const admitted = await db.transaction(async tx => {
+        await tx.select().from(issues).where(eq(issues.id, f.issueId)).for("update");
+        return admitExplicitNativeContinuation({ db: tx as unknown as typeof db, companyId: f.companyId, issueId: f.issueId,
+          agentId: run!.agentId, actorType: "user", actorId: responsible, reason: "issue_commented", commentId, successorRunId: randomUUID(),
+          durableChatRequest: request, dryRun: true, onBlocked: reason => refusals.push(reason) });
+      });
+      return { admitted: admitted !== null, refusals };
+    };
+    expect(await admit(true), "the automatic review waits behind the kept block").toEqual({ admitted: false, refusals: ["superseded_review_block_kept"] });
+    expect(await admit(false), "a linked person's GitHub message continues the task").toEqual({ admitted: true, refusals: [] });
+    expect({ task: (await task(f)).status, route: (await task(f)).unblockDescriptor })
+      .toEqual({ task: "blocked", route: { owner: "board", action: expect.stringMatching(/send a message/i) } });
+  }, 120_000);
 
   // With no replacement, the settled review is the task's outcome, not a failure to retry: Retry names the stopped review as
   // its source run, so it would run that review again. The task's view offers no Retry, and a Retry request is refused; a
