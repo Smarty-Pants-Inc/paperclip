@@ -488,6 +488,22 @@ export function buildProjectListMetricMaps(taskCountRows: TaskCountRow[], budget
 }
 
 /**
+ * One aggregate per call: tasks per project, conversations excluded. This is the
+ * only definition of a project's task count; the full list and the discovery
+ * summary both read it, so the two lists cannot disagree.
+ */
+function selectProjectTaskCountRows(db: Db, companyId: string, projectIds: string[]): Promise<TaskCountRow[]> {
+  return db
+    .select({
+      projectId: issues.projectId,
+      count: sql<number>`count(*)::int`,
+    })
+    .from(issues)
+    .where(and(eq(issues.companyId, companyId), inArray(issues.projectId, projectIds), isNull(issues.conversationAgentId)))
+    .groupBy(issues.projectId);
+}
+
+/**
  * Load lightweight list-only metrics (task count + budget) for a set of
  * projects using two aggregate queries (no N+1).
  */
@@ -504,14 +520,7 @@ async function loadProjectListMetrics(
   }
 
   const [taskCountRows, budgetRows] = await Promise.all([
-    db
-      .select({
-        projectId: issues.projectId,
-        count: sql<number>`count(*)::int`,
-      })
-      .from(issues)
-      .where(and(eq(issues.companyId, companyId), inArray(issues.projectId, projectIds), isNull(issues.conversationAgentId)))
-      .groupBy(issues.projectId),
+    selectProjectTaskCountRows(db, companyId, projectIds),
     db
       .select({
         scopeId: budgetPolicies.scopeId,
@@ -760,14 +769,17 @@ export function projectService(db: Db, options: { captureWorkspaceUpdates?: bool
   };
 
   return {
-    // Project discovery never reads workspace JSON, goals, metrics, or full descriptions.
-    listSummaries: async (companyId: string, opts: { limit: number; cursor?: string; includeArchived: boolean; candidateIds: string[] | null }): Promise<ProjectDiscoverySummary[]> => {
-      return db.select({
+    // Project discovery never reads workspace JSON, goals, budgets, or full descriptions.
+    // Its one metric is the task count (taskCountsByProjectId): the caller runs it once for the
+    // page it returns, not for every scanned batch.
+    listSummaries: async (companyId: string, opts: { limit: number; cursor?: string; includeArchived: boolean; candidateIds: string[] | null }): Promise<Array<Omit<ProjectDiscoverySummary, "taskCount">>> => {
+      const rows = await db.select({
         id: projects.id,
         name: sql<string>`left(${projects.name}, 500)`,
         status: projects.status,
         description: sql<string | null>`left(${projects.description}, 1000)`,
         descriptionTruncated: sql<boolean>`coalesce(length(${projects.description}) > 1000, false)`,
+        archivedAt: projects.archivedAt,
       }).from(projects).where(and(
         eq(projects.companyId, companyId),
         opts.includeArchived ? undefined : isNull(projects.archivedAt),
@@ -779,6 +791,12 @@ export function projectService(db: Db, options: { captureWorkspaceUpdates?: bool
           sql`${projects.executionWorkspacePolicy}->'authorizationPolicy' is not null`,
         ),
       )).orderBy(asc(projects.id)).limit(opts.limit);
+      return rows.map(row => ({ ...row, archivedAt: row.archivedAt?.toISOString() ?? null }));
+    },
+
+    taskCountsByProjectId: async (companyId: string, projectIds: string[]): Promise<Map<string, number>> => {
+      if (projectIds.length === 0) return new Map();
+      return buildProjectListMetricMaps(await selectProjectTaskCountRows(db, companyId, projectIds), []).taskCountByProjectId;
     },
 
     list: async (companyId: string, opts: { includeArchived?: boolean } = {}): Promise<ProjectWithGoals[]> => {
