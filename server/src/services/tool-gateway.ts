@@ -1936,15 +1936,20 @@ export function createToolGatewayService(
   ): Promise<ToolAccessDecision> {
     const decision = await decideGatewayPolicy(input, decisionOptions);
     const agentId = input.actor.agentId;
-    if (decision.decision !== "allow" || input.request.providerType !== "paperclip_plugin" || !agentId) return decision;
+    // Review also exposes the tool. Require the connector decision before either listing or asking.
+    if ((decision.decision !== "allow" && decision.decision !== "require_approval")
+      || input.request.providerType !== "paperclip_plugin" || !agentId) return decision;
     const binding = await legacyPluginToolBinding(input.companyId, agentId, input.request.toolName);
     if (!binding) return decision;
+    // Name selectors compare both names; the legacy name grant cannot stand in for the connector grant.
+    const connectorName = `legacy-plugin-tool:${binding.catalogEntryId}`;
     const restricted = await decideGatewayPolicy({
       ...input,
       consumeRateLimit: false,
       request: {
         ...input.request,
-        toolName: `legacy-plugin-tool:${binding.catalogEntryId}`,
+        toolName: connectorName,
+        upstreamToolName: connectorName,
         applicationId: binding.applicationId,
         connectionId: binding.connectionId,
         catalogEntryId: binding.catalogEntryId,
