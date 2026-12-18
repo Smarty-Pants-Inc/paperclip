@@ -227,11 +227,12 @@ export async function deferNativeControllerRecovery(db: Db, input: {
 /**
  * Ends a run's wait on a warm owner that did not hand its session over within the bound: the run ends before any
  * provider turn, so the task keeps its session and its continuation resumes it. The owner is left to a person.
- * Written under the caller's row locks; the caller throws the returned error.
+ * Written under the caller's task, coordinator and run locks. The executor throws the returned error;
+ * for a refused claim there is no executor, so the caller writes the failure and settles it after commit.
  */
-async function endOwnerWaitAtBound(tx: Parameters<Parameters<Db["transaction"]>[0]>[0], input: {
+export async function endOwnerWaitAtBound(tx: Parameters<Parameters<Db["transaction"]>[0]>[0], input: {
   companyId: string; agentId: string; issueId: string; runId: string; waitingForOwner: NativeRetainedOwnerWait;
-  run: typeof heartbeatRuns.$inferSelect; waitingSince: string; waitedMs: number; now: Date | string;
+  run: typeof heartbeatRuns.$inferSelect; waitingSince: string; waitedMs: number; now: Date | string; refusedBy?: string;
 }): Promise<NativeWarmOwnerHandoverTimeoutError> {
   const { run, waitingSince, waitedMs } = input;
   const clock = { now: input.now };
@@ -246,11 +247,12 @@ async function endOwnerWaitAtBound(tx: Parameters<Parameters<Db["transaction"]>[
     failureDetail: { originalFailureCode: NATIVE_WARM_OWNER_HANDOVER_TIMEOUT, message: timeout.message,
       recoveryMode: record(run.runnerProfileJson).sessionCheckpoint ? "same_session_resume" : "bootstrap_retry",
       providerSessionEstablished: false, providerEventsExist: false,
-      waitingForOwner: { ...owner, since: waitingSince }, waitedSeconds: timeout.waitedSeconds },
+      waitingForOwner: { ...owner, since: waitingSince }, waitedSeconds: timeout.waitedSeconds,
+      ...(input.refusedBy ? { refusedBy: input.refusedBy } : {}) },
     updatedAt: new Date(),
-  }).where(eq(nativeRunFinalizations.runId, input.runId));
+  }).where(and(eq(nativeRunFinalizations.companyId, input.companyId), eq(nativeRunFinalizations.runId, input.runId)));
   await tx.update(heartbeatRuns).set({ nativePhase: "terminal_failure", nativePhaseUpdatedAt: new Date() })
-    .where(eq(heartbeatRuns.id, input.runId));
+    .where(and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.id, input.runId)));
   await appendHeartbeatRunEvent(tx as unknown as Db, { companyId: input.companyId, runId: input.runId, agentId: input.agentId,
     eventType: "lifecycle", stream: "system", level: "error",
     message: `native continuation stopped waiting: the controller holding this session did not hand it over in ${

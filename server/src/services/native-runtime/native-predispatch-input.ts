@@ -215,15 +215,34 @@ export async function requeueNativePreDispatchInput(db: Db, scope: { id: string;
     const generation = contextSnapshot.conversationSessionGeneration
       ?? (pauseStopped && !row.run.startedAt && !await chatSessionBeganAfter(tx, issue, row.run.createdAt)
         ? issue.conversationSessionGeneration : undefined);
-    if (!preDispatch || issue.assigneeAgentId !== row.run.agentId || ["done", "cancelled"].includes(issue.status) ||
+    if (preDispatch) await parkUnansweredInput(tx, issue, row, generation, pauseStopped);
+  });
+}
+
+/** Before ending a refused wait, under the claim's locks and only after its no-work checks.
+ * False keeps the run resumable: no other provider has Pi's passive handback contract. */
+export async function parkRefusedWaiterInput(tx: Parameters<Parameters<Db["transaction"]>[0]>[0],
+  issue: typeof issues.$inferSelect, run: typeof heartbeatRuns.$inferSelect) {
+  const [agent] = await tx.select({ provider: sql<string>`${agents.adapterConfig}->>'provider'` }).from(agents)
+    .where(and(eq(agents.companyId, run.companyId), eq(agents.id, run.agentId))).limit(1);
+  if (agent?.provider !== "pi_rpc") return false;
+  return parkUnansweredInput(tx, issue, { run }, run.contextSnapshot?.conversationSessionGeneration, false);
+}
+
+async function parkUnansweredInput(tx: Parameters<Parameters<Db["transaction"]>[0]>[0],
+  issue: typeof issues.$inferSelect, row: { run: typeof heartbeatRuns.$inferSelect }, generation: unknown, pauseStopped: boolean) {
+    const scope = row.run;
+    const result = parseObject(row.run.resultJson);
+    const contextSnapshot = parseObject(row.run.contextSnapshot);
+    if (issue.assigneeAgentId !== row.run.agentId || ["done", "cancelled"].includes(issue.status) ||
         issue.conversationAgentId && (issue.conversationAgentId !== row.run.agentId ||
-        generation !== issue.conversationSessionGeneration)) return;
+        generation !== issue.conversationSessionGeneration)) return false;
     // Nothing self-starts after a person's Stop (0260): whatever was not taken went back to their input box.
-    if (parseObject(result.personStop).requestedAt !== undefined) return;
+    if (parseObject(result.personStop).requestedAt !== undefined) return false;
     // One handback per stopped run: its receipt's key is the record (this run's row lock serializes the check).
     if ((await tx.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
       eq(agentWakeupRequests.companyId, scope.companyId),
-      eq(agentWakeupRequests.idempotencyKey, `continuous-unanswered:${scope.id}`))).limit(1)).length) return;
+      eq(agentWakeupRequests.idempotencyKey, `continuous-unanswered:${scope.id}`))).limit(1)).length) return true;
     const answered = new Set(Object.values(parseObject(result.continuousReplies)).flatMap(value => {
       const ids = parseObject(value).questionCommentIds;
       return Array.isArray(ids) ? ids : [];
@@ -280,8 +299,11 @@ export async function requeueNativePreDispatchInput(db: Db, scope: { id: string;
       isNull(issueComments.createdByRunId), isNull(issueComments.deletedAt), isNull(issueComments.conversationSessionGeneration),
       sql`btrim(${issueComments.body}) <> '/new'`, currentConversationCommentCondition(),
     )).orderBy(asc(issueComments.createdAt), asc(issueComments.id)) : [];
+    const owed = ids.filter(id => !owned.has(id) && !delivered.has(id));
     ids = comments.map(comment => comment.id).filter(id => !owned.has(id) && !delivered.has(id));
-    if (!ids.length) return;
+    // A refused waiter can still resume. Do not end it if any owed input cannot be parked.
+    if (row.run.status === "running" && ids.length !== owed.length) return false;
+    if (!ids.length) return true;
     const context = withQueuedCommentIdsInRunContext({ issueId: issue.id, source: "issue.comment",
       wakeReason: "issue_commented", forceFreshSession: false,
       ...(issue.conversationAgentId ? { conversationSessionGeneration: issue.conversationSessionGeneration } : {}),
@@ -305,5 +327,5 @@ export async function requeueNativePreDispatchInput(db: Db, scope: { id: string;
       // place in dispatch order: a message sent while the run was starting still comes after it.
       ...(pauseStopped ? { requestedAt: wake?.requestedAt ?? row.run.createdAt } : {}),
       idempotencyKey: `continuous-unanswered:${scope.id}` });
-  });
+    return true;
 }
