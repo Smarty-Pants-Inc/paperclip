@@ -36,6 +36,7 @@ import { measureRunTransaction } from "./execution-transaction-timing.js";
 import { readNativeMonitorSource } from "./native-runtime/native-monitor-delivery.js";
 import { readNativeContinuationSource } from "./native-runtime/native-continuation-delivery.js";
 import { systemHeldNativeTerminalHoldCondition } from "./native-runtime/native-terminal-hold.js";
+import { providerHoldRuns } from "./attention-provider-limits.js";
 import { assertNoCaseHandoffMutation, bindTerminalCaseHandoffToReviewEntry, cancelCaseHandoffsForIssue, completeTerminalCaseHandoffsForIssue } from "./heartbeat/case-handoff-lifecycle.js";
 import { measureRunPhase } from "./execution-preparation-timing.js";
 import { automaticReadRecoveryCleanupCondition, directHumanCommentCondition, humanCreatedIssueCondition, pendingUserRequestCondition, pendingUserRequestRowCondition, touchedByUserCondition, userParticipationActivityCondition } from "./issue-participation.js";
@@ -4263,8 +4264,7 @@ async function readIssueBlockerAttentionBatch(
     .filter((node) => node.status !== "done")
     .map((node) => node.id);
   const explicitWaitingIssueIds = new Set<string>();
-  // Blocked by a hold the system is still working on (native-terminal-hold.ts): nobody is asked to act yet.
-  const systemHeldIssueIds = new Set<string>();
+  const coveredByHoldIssueIds = new Set<string>();
 
   const [
     activeRunRows,
@@ -4319,7 +4319,8 @@ async function readIssueBlockerAttentionBatch(
                 eq(agentWakeupRequests.companyId, companyId),
                 blockerAttentionActiveWakeStatusCondition(),
                 or(
-                  sql`${agentWakeupRequests.runId} is null`,
+                  // A deferred receipt saves input, but its own blocker can still prevent dispatch.
+                  and(isNull(agentWakeupRequests.runId), eq(agentWakeupRequests.status, "queued")),
                   inArray(heartbeatRuns.status, BLOCKER_ATTENTION_ACTIVE_RUN_STATUSES),
                 ),
                 inArray(
@@ -4414,6 +4415,7 @@ async function readIssueBlockerAttentionBatch(
         ownerType: string;
         ownerAgentId: string | null;
         ownerUserId: string | null;
+        providerRunId: string | null;
         systemHeld: boolean;
       }> = [];
       for (const chunk of chunkList(
@@ -4429,6 +4431,8 @@ async function readIssueBlockerAttentionBatch(
               ownerType: issueRecoveryActions.ownerType,
               ownerAgentId: issueRecoveryActions.ownerAgentId,
               ownerUserId: issueRecoveryActions.ownerUserId,
+              providerRunId: sql<string | null>`case when ${issueRecoveryActions.cause} = 'native_provider_usage_limit'
+                then ${issueRecoveryActions.evidence}->>'runId' end`,
               // The system is still continuing a stopped native run: nobody is asked to act yet.
               systemHeld: sql<boolean>`coalesce(${systemHeldNativeTerminalHoldCondition()}, false)`,
             })
@@ -4549,14 +4553,22 @@ async function readIssueBlockerAttentionBatch(
         }
       }
     }
+    // Use the feed's same-task resume check. A successful run can finish
+    // between recovery passes, leaving the old hold open but no longer shown.
+    const providerRuns = await providerHoldRuns(dbOrTx, companyId, recoveryActionRows.flatMap(row =>
+      row.providerRunId && CANONICAL_UUID_PATTERN.test(row.providerRunId) ? [row.providerRunId] : [],
+    ));
     for (const row of recoveryActionRows) {
-      const healthy =
-        (row.status === "escalated" && row.ownerType === "board") ||
-        row.systemHeld ||
-        Boolean(row.ownerUserId) ||
-        (Boolean(row.ownerAgentId) && liveRecoveryActionIds.has(row.id));
-      if (healthy) explicitWaitingIssueIds.add(row.sourceIssueId);
-      if (row.systemHeld) systemHeldIssueIds.add(row.sourceIssueId);
+      const run = row.providerRunId ? providerRuns.get(row.providerRunId) : undefined;
+      if (run?.resumed && run.taskId === row.sourceIssueId) continue;
+      // A human-owned hold has its own recovery card. Don't raise the same
+      // blocker again through the held task or a task waiting on it.
+      const coveredByHold = row.systemHeld || row.ownerType === "board" ||
+        (row.ownerType === "user" && Boolean(row.ownerUserId));
+      if (coveredByHold) coveredByHoldIssueIds.add(row.sourceIssueId);
+      if (coveredByHold || row.ownerUserId || (row.ownerAgentId && liveRecoveryActionIds.has(row.id))) {
+        explicitWaitingIssueIds.add(row.sourceIssueId);
+      }
     }
   }
 
@@ -4789,8 +4801,9 @@ async function readIssueBlockerAttentionBatch(
         pendingFinalizeBlockerIssueIds.has(edge.blockerIssueId)
       );
     });
+    const rootCovered = activeIssueIds.has(root.id) || coveredByHoldIssueIds.has(root.id);
     if (topLevelEdges.length === 0) {
-      if (activeIssueIds.has(root.id) || systemHeldIssueIds.has(root.id)) {
+      if (rootCovered) {
         attentionMap.set(
           root.id,
           createIssueBlockerAttention({ state: "covered", blockingTreeLive: true }),
@@ -4856,7 +4869,11 @@ async function readIssueBlockerAttentionBatch(
 
     let state: IssueBlockerAttention["state"];
     let reason: IssueBlockerAttention["reason"];
-    if (attentionBlockerCount > 0) {
+    // Keep the graph's counts, samples and reason when the blockers already cover the wait.
+    if (rootCovered && coveredBlockerCount < topLevelEdges.length) {
+      state = "covered";
+      reason = null;
+    } else if (attentionBlockerCount > 0) {
       state = "needs_attention";
       reason = "attention_required";
     } else if (stalledBlockerCount > 0) {
@@ -4892,7 +4909,7 @@ async function readIssueBlockerAttentionBatch(
           stalledEntry?.result.sampleStalledBlockerIdentifier ??
           sampleStalledFromChain ??
           null,
-        blockingTreeLive: observedChildHasLiveWork(root.id) || topLevelEdges.some((edge) =>
+        blockingTreeLive: rootCovered || observedChildHasLiveWork(root.id) || topLevelEdges.some((edge) =>
           pathHasLiveWork(edge.blockerIssueId, new Set([root.id]), traversal),
         ),
         directBlockerIssueId: sampleEntry?.edge.blockerIssueId ?? null,

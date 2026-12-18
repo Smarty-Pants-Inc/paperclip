@@ -184,8 +184,7 @@ suite("a native run's terminal hold while the system can still recover it", () =
       eq(activityLog.entityId, cut.issueId), eq(activityLog.action, "issue.execution_recovery_handed_off"))))
       .toHaveLength(1);
     const told = await inboxItemsAbout(companyId, cut.issueId);
-    expect(told).toContainEqual(expect.objectContaining({ view: "mine", kind: "blocker_attention" }));
-    expect(told).toContainEqual(expect.objectContaining({ view: "company", kind: "recovery_action" }));
+    expect(told).toEqual([expect.objectContaining({ view: "company", kind: "recovery_action" })]);
     expect(await stallSweepWakesOf(companyId, leadId, parent.id)).toHaveLength(1);
   }, 60_000);
 
