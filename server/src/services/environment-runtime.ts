@@ -2465,7 +2465,8 @@ function createSandboxEnvironmentDriver(
                     throw new EnvironmentProviderUnavailableError({ environmentId: input.environment.id,
                       environmentName: input.environment.name, driver: input.environment.driver, evidence: unavailable, cause: error });
                   }
-                  if (piResumeReservation?.requireLive || !transientSandboxResumeFailure(error)) throw error;
+                  // A later embargo cannot disprove an earlier start whose reply was lost.
+                  if (piResumeReservation || !transientSandboxResumeFailure(error)) throw error;
                   if (!resumeFailureTimedOut(error)) everyResumeTimedOut = false;
                   const retryAt = Date.now() + retryDelayMs * 1.25;
                   if (retryAt >= resumeDeadline) {
