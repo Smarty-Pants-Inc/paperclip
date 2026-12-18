@@ -16,8 +16,8 @@ import { randomUUID } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { eq } from "drizzle-orm";
-import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { eq, sql } from "drizzle-orm";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { agents, authUsers, companies, companyMemberships, createDb, heartbeatRuns, issueComments, issues, projects, environments } from "@paperclipai/db";
 import { companySkillService } from "../services/company-skills.js";
 import { registerServerAdapter, unregisterServerAdapter, type AdapterExecutionContext } from "../adapters/index.js";
@@ -27,22 +27,8 @@ import { aiConnectionBindingSchema, type Environment } from "@paperclipai/shared
 import { secretService } from "../services/secrets.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
 import { aiConnectionService } from "../services/ai-connections.js";
-import * as aiRuntime from "../services/ai-connection-runtime.js";
 import { recoveryPostgresSupport, startRecoveryPostgres } from "./helpers/recovery-postgres.js";
 import { environmentService } from "../services/environments.js";
-
-const commentFailures = vi.hoisted(() => new Map<string, () => Promise<void>>());
-
-vi.mock("../services/issues.js", async importOriginal => {
-  const actual = await importOriginal<typeof import("../services/issues.js")>();
-  return { ...actual, issueService: (...args: Parameters<typeof actual.issueService>) => {
-    const service = actual.issueService(...args);
-    return { ...service, addComment: async (...input: Parameters<typeof service.addComment>) => {
-      await commentFailures.get(input[0])?.();
-      return service.addComment(...input);
-    } };
-  } };
-});
 
 const support = recoveryPostgresSupport;
 const describePostgres = support.supported ? describe : describe.skip;
@@ -76,7 +62,6 @@ describePostgres("heartbeat execution configuration through adapter dispatch (fo
       testEnvironment: async () => ({ adapterType, status: "pass", checks: [], testedAt: new Date().toISOString() }),
     });
   }, 60_000);
-  afterEach(() => { vi.restoreAllMocks(); vi.unstubAllEnvs(); commentFailures.clear(); });
   afterAll(async () => {
     await heartbeat?.drainActiveRunExecutions();
     unregisterServerAdapter(adapterType);
@@ -177,6 +162,24 @@ describePostgres("heartbeat execution configuration through adapter dispatch (fo
     expect(finished.nativeSessionId).toBeNull();
   });
 
+  /**
+   * Postgres refuses this issue's run notice once the run is stored as failed for a missing Pi provider:
+   * the notice insert fails after the run's terminal write. Returns the function that removes the refusal.
+   */
+  async function refuseNoticeAfterTerminalCommit(issueId: string) {
+    const name = `refuse_notice_${issueId.replaceAll("-", "_")}`;
+    await db.execute(sql.raw(`create function ${name}() returns trigger language plpgsql as $$ begin
+      if new.issue_id = '${issueId}' and exists (select 1 from heartbeat_runs r where r.id = new.created_by_run_id
+        and r.status = 'failed' and r.error_code = 'pi_model_provider_required')
+      then raise exception 'injected addComment failure after terminal commit'; end if;
+      return new; end $$`));
+    await db.execute(sql.raw(`create trigger ${name} before insert on issue_comments for each row execute function ${name}()`));
+    return async () => {
+      await db.execute(sql.raw(`drop trigger ${name} on issue_comments`));
+      await db.execute(sql.raw(`drop function ${name}()`));
+    };
+  }
+
   // Regression: a notice insert failure after the terminal commit must not strand a plain turn.
   it("cleans up after a committed Pi failure even when addComment fails, and repairs its notice exactly once", async () => {
     const f = await seed();
@@ -187,20 +190,12 @@ describePostgres("heartbeat execution configuration through adapter dispatch (fo
       conversationUserId: f.userId, conversationState: "active",
       assigneeAdapterOverrides: { adapterConfig: { model: "gpt-6.2-sol" } },
     }).where(eq(issues.id, f.issueId));
-    let terminalRunId: string | undefined;
-    commentFailures.set(f.issueId, async () => {
-      const [terminal] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, f.agentId));
-      expect(terminal).toMatchObject({ status: "failed", errorCode: "pi_model_provider_required" });
-      terminalRunId = terminal.id;
-      throw new Error("injected addComment failure after terminal commit");
-    });
-    const { finished } = await execute(f);
-    expect(terminalRunId).toBe(finished.id);
+    const allowNotices = await refuseNoticeAfterTerminalCommit(f.issueId);
+    const { finished } = await execute(f).finally(allowNotices);
     expect((await db.select().from(agents).where(eq(agents.id, f.agentId)))[0].status).toBe("idle");
     expect((await db.select().from(issues).where(eq(issues.id, f.issueId)))[0])
       .toMatchObject({ status: "in_review", conversationState: "waiting", executionRunId: null, checkoutRunId: null });
     expect(await db.select().from(issueComments).where(eq(issueComments.createdByRunId, finished.id))).toHaveLength(0);
-    commentFailures.delete(f.issueId);
     // Both contenders can read the same missing notice; the issue lock fences the insert.
     await Promise.all([
       heartbeat.reconcileStrandedAssignedIssues({ companyId: f.companyId }),
@@ -219,7 +214,7 @@ describePostgres("heartbeat execution configuration through adapter dispatch (fo
     const [agent] = await db.update(agents).set({ adapterType: type, adapterConfig: config }).where(eq(agents.id, f.agentId)).returning();
     const [run] = await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, issueId: f.issueId, scopeKind: "issue", status: "running", contextSnapshot: snapshot }).returning();
     const resolvedInstanceSettings = await instanceSettingsService(db).get();
-    const appendRunEvent = vi.fn();
+    const appendRunEvent = async () => {};
     const environment = selectedEnvironmentForConfig ?? await environmentService(db).ensureLocalEnvironment();
     return { run, appendRunEvent, prepare: () => prepareHeartbeatExecutionConfiguration(db, {
       run, agent,
@@ -233,7 +228,7 @@ describePostgres("heartbeat execution configuration through adapter dispatch (fo
           // Preparation reads only whether the admitted input carries its runtime context.
           ? { schema: "paperclip.native-execution-input.v7", runtimeContext: {} } as unknown as HeartbeatExecutionConfigurationInput["environment"]["persistedNativeExecutionInput"]
           : null },
-      services: { secretsSvc: secretService(db), companySkills: companySkillService(db), appendRunEvent, finalizeAiConnectionBusyDeferral: vi.fn() },
+      services: { secretsSvc: secretService(db), companySkills: companySkillService(db), appendRunEvent, finalizeAiConnectionBusyDeferral: async () => undefined as never },
       onFailureSecretsResolved: () => {}, onManagedAiRuntimeAcquired: () => {}, onIdentityRedactorPrepared: () => {},
     }) };
   }
@@ -250,17 +245,17 @@ describePostgres("heartbeat execution configuration through adapter dispatch (fo
     const f = await seed(true);
     const environment = await savedSshEnvironment({ ...(useHostAuth !== undefined ? { useHostAuth } : {}), host: "fixture.invalid", username: "fixture", remoteWorkspacePath: "/workspace" });
     const binding = aiConnectionBindingSchema.parse((await db.select().from(agents).where(eq(agents.id, f.agentId)))[0]!.runtimeConfig!.aiConnection);
-    const prepare = vi.spyOn(aiRuntime, "prepareManagedAiRuntime").mockRejectedValue(new Error("fixture managed account reached"));
     const opening = await configuration(f, { provider: "codex" }, {}, "paperclip_runner", false, "shared_workspace", environment, undefined, false, binding);
     if (useHostAuth !== false) {
+      // Remote authentication keeps the SSH host's own sign-in and never reaches the agent's AI account.
       const result = await opening.prepare();
-      expect(result.prepared).toBe(true);
       if (!result.prepared) throw new Error("SSH configuration failed");
       expect(result.runtimeConfig.homeMode).toBe("preconfigured");
-      expect(prepare).not.toHaveBeenCalled();
     } else {
-      await expect(opening.prepare()).rejects.toThrow("fixture managed account reached");
-      expect(prepare).toHaveBeenCalledOnce();
+      // Turned off, preparation goes to the agent's AI account. The real runtime refuses it here: the fixture's
+      // personal account is not shared with the run's (absent) responsible user.
+      await expect(opening.prepare()).rejects.toMatchObject({ message: "This credential is not shared with the responsible user",
+        resultJson: { configurationIncomplete: { reason: "ai_connection_unavailable" } } });
     }
   });
 
