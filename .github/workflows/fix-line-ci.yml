@@ -12,6 +12,11 @@ on:
   push:
     branches: [fix-line]
   workflow_dispatch:
+    inputs:
+      e2e_split_roles:
+        description: Run the e2e shards on one api and two controller processes
+        type: boolean
+        default: false
 
 permissions:
   actions: read
@@ -2091,6 +2096,7 @@ jobs:
           PAPERCLIP_E2E_SKIP_LLM: "true"
           PAPERCLIP_PLAYWRIGHT_CHANNEL: "chrome"
           PAPERCLIP_E2E_SKIP_UI_BUILD: ${{ steps.e2e_ui_dist.outputs.cache-hit == 'true' && '1' || '' }}
+          PAPERCLIP_E2E_SPLIT_ROLES: ${{ inputs.e2e_split_roles && '1' || '' }}
         run: |
           # Playwright's own --shard balances by test count, and one spec
           # (smoke-lab) is ~40% of the lane's wall clock. Partition by recorded
@@ -2110,6 +2116,7 @@ jobs:
           path: |
             tests/e2e/playwright-report/
             tests/e2e/test-results/
+            tests/e2e/split-role-logs/
           retention-days: 14
 
       - name: Upload CI profile timings
