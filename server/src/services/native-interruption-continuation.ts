@@ -1,10 +1,12 @@
 import { and, eq, inArray, isNull, not, or, sql } from "drizzle-orm";
-import { heartbeatRuns, issueRecoveryActions, nativeRunFinalizations, type Db } from "@paperclipai/db";
+import { afterTransactionCommit, heartbeatRuns, issueRecoveryActions, issues, nativeRunFinalizations, type Db } from "@paperclipai/db";
 import { LEGACY_LAUNCH_UNPREPARED_FAILURE, RESTART_CLASS_FAILURE_CODES, isLegacyLaunchUnpreparedFailure,
   isRestartClassFailureCode } from "./continuation-cause.js";
 import { canonicalExecutionUuid } from "./execution-identity.js";
 import { continueFreshInTransaction, PROVIDER_CRASH_BOARD_REASONS, recordFreshContinuationCheck } from "./fresh-continuation-fallback.js";
-import { persistActivity } from "./activity-log.js";
+import { persistActivity, publishActivity } from "./activity-log.js";
+import { issueService } from "./issues.js";
+import { hasNewerIssueRun } from "./native-runtime/native-run-ownership.js";
 import { notifyIssueGraphRecovery } from "./issue-recovery-notifications.js";
 import { nativeReplacementPending } from "./native-runtime/native-safe-replacement.js";
 import { isSystemHeldProviderCrash, systemHeldProviderCrashCondition } from "./native-runtime/native-terminal-hold.js";
@@ -18,6 +20,38 @@ export function nativeInterruptionHold() {
     eq(nativeRunFinalizations.phase, "terminal_failure"), isNull(nativeRunFinalizations.nextAttemptAt),
     not(nativeReplacementPending()!),
   )!;
+}
+
+/** Both refusal and age handoff must stop ordinary automatic admission. Take the task
+ * lock first, as admission does. A new assignment, status decision or run owns its own status. */
+export async function handOffProviderCrash(tx: Db, candidate: typeof issueRecoveryActions.$inferSelect, reason: string, now: Date) {
+  const { companyId, sourceIssueId: issueId } = candidate;
+  const [task] = await tx.select().from(issues).where(and(eq(issues.companyId, companyId), eq(issues.id, issueId))).for("update");
+  const [action] = await tx.select().from(issueRecoveryActions).where(and(eq(issueRecoveryActions.id, candidate.id),
+    eq(issueRecoveryActions.companyId, companyId), eq(issueRecoveryActions.sourceIssueId, issueId), systemHeldProviderCrashCondition(),
+    sql`${issueRecoveryActions.evidence}->>'runId' = ${candidate.evidence.runId}`,
+    reason === "recovery_time_bound" ? sql`not (${issueRecoveryActions.evidence} ? 'systemRecovery')` : undefined)).for("update");
+  const runId = action?.evidence.runId;
+  if (!task || !action || typeof runId !== "string") return;
+  if (task.assigneeAgentId !== action.returnOwnerAgentId || task.assigneeUserId || task.executionRunId || task.checkoutRunId
+    || task.statusVersion !== action.evidence.crashStatusVersion || task.lastStatusDecisionId !== action.evidence.crashStatusDecisionId
+    || !["in_progress", "in_review"].includes(task.status) || await hasNewerIssueRun(tx, { companyId, issueId, runId })) {
+    await tx.update(issueRecoveryActions).set({ status: "cancelled", outcome: "cancelled", updatedAt: now, resolvedAt: now,
+      resolutionNote: "A newer task decision superseded the provider crash." }).where(eq(issueRecoveryActions.id, action.id));
+    return;
+  }
+  const blocked = await issueService(tx).update(issueId, { status: "blocked" }, tx);
+  if (blocked?.status !== "blocked") throw new Error("provider_crash_block_not_recorded");
+  await tx.update(issueRecoveryActions).set({ ownerType: "board", updatedAt: now, evidence: { ...action.evidence,
+    nativeFailureBlock: { runId, statusVersion: blocked.statusVersion } } }).where(eq(issueRecoveryActions.id, action.id));
+  const { publication } = await persistActivity(tx, { companyId, actorType: "system", actorId: "execution-recovery",
+    action: "issue.updated", entityType: "issue", entityId: issueId, runId,
+    details: { status: "blocked", previousStatus: task.status, reason: action.cause, unblockOwner: "board" } });
+  afterTransactionCommit(() => publishActivity(publication));
+  await notifyIssueGraphRecovery(tx, { companyId, issueId });
+  await persistActivity(tx, { companyId, actorType: "system", actorId: "execution-recovery",
+    action: "issue.execution_recovery_handed_off", entityType: "issue", entityId: issueId,
+    details: { recoveryActionId: action.id, ownerType: "board", reason } });
 }
 
 export async function continueNativeInterruption(tx: Db, input: {
@@ -35,17 +69,7 @@ export async function continueNativeInterruption(tx: Db, input: {
   // A provider crash the system cannot continue in its own session is the board's now, never a fresh session.
   if (isSystemHeldProviderCrash(action) && fresh.kind === "person_owned"
     && (PROVIDER_CRASH_BOARD_REASONS as readonly string[]).includes(fresh.reason)) {
-    const [handed] = await tx.update(issueRecoveryActions).set({ ownerType: "board", updatedAt: now })
-      .where(and(eq(issueRecoveryActions.id, action.id), eq(issueRecoveryActions.companyId, action.companyId),
-        eq(issueRecoveryActions.ownerType, "system"), inArray(issueRecoveryActions.status, ["active", "escalated"])))
-      .returning({ id: issueRecoveryActions.id });
-    if (handed) {
-      // The stall sweep wakes whoever waits on the task, as at the age hand-off.
-      await notifyIssueGraphRecovery(tx, { companyId: action.companyId, issueId: action.sourceIssueId });
-      await persistActivity(tx, { companyId: action.companyId, actorType: "system", actorId: "execution-recovery",
-        action: "issue.execution_recovery_handed_off", entityType: "issue", entityId: action.sourceIssueId,
-        details: { recoveryActionId: action.id, ownerType: "board", reason: fresh.reason } });
-    }
+    await handOffProviderCrash(tx, action, fresh.reason, now);
     return true;
   }
   await recordFreshContinuationCheck(tx, { companyId: action.companyId, actionId: action.id }, fresh, now);

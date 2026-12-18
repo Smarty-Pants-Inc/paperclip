@@ -119,19 +119,20 @@ child.on('exit', code => process.exit(code ?? 0));
           if (result.failureClass === "provider_process_crashed" && duringCrash === "publication") {
             // Hold just this wake, not the issue or the session. failRun waits in setWakeupStatus
             // after the executor commits, so a second connection can run disposition first.
-            const locked = Promise.withResolvers<void>();
+            let releaseDriver!: () => void;
+            const locked = new Promise<void>(resolve => { releaseDriver = resolve; });
             earlyPass = db.transaction(async tx => {
               const [wake] = await tx.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests)
                 .where(eq(agentWakeupRequests.runId, execution.binding.runId)).for("no key update");
               expect(wake).toBeDefined();
-              locked.resolve();
+              releaseDriver();
               await waitForCondition("failure hold committed", async () => (await holds()).length === 1);
               const [saved] = await tx.select().from(agentTaskSessions).where(and(eq(agentTaskSessions.companyId, companyId),
                 eq(agentTaskSessions.agentId, agentId), eq(agentTaskSessions.taskKey, issueId)));
               await settleUnrecoverableExecutions(db, new Date());
               return { pointer: saved!.lastRunId, owner: (await holds())[0]!.ownerType };
             });
-            await Promise.race([locked.promise, earlyPass]);
+            await Promise.race([locked, earlyPass]);
           }
           if (result.failureClass === "provider_process_crashed" && duringCrash === "workspace") {
             const runId = execution.binding.runId;
@@ -357,6 +358,15 @@ child.on('exit', code => process.exit(code ?? 0));
     const after = await wake();
     expect(await t.drain()).toHaveLength(2);
     expect(after?.id).toBeUndefined();
+  }, 120_000);
+
+  realProcessIt("age handoff cannot block a newer task decision", async () => {
+    const t = await task();
+    const taskAfterReview = await issueService(t.db).update(t.issueId, { status: "in_review" });
+    await handOffAgedNativeTerminalHolds(t.db, new Date(Date.now() + NATIVE_TERMINAL_HOLD_HANDOFF_MS + 1));
+    const [after] = await t.db.select().from(issues).where(eq(issues.id, t.issueId));
+    expect(after).toMatchObject({ status: "in_review", statusVersion: taskAfterReview!.statusVersion });
+    expect((await t.holds()).filter(h => h.status === "active")).toHaveLength(0);
   }, 120_000);
 
   realProcessIt("reassignment invalidates the former agent's pending crash decision before the new assignment", async () => {

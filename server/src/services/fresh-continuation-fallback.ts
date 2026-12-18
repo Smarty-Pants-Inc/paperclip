@@ -38,7 +38,7 @@ import { gitStateSaveRest, readSystemRecovery } from "./system-recovery-state.js
 import { readWorkspaceProviderFailure } from "./workspace-provider-failure.js";
 import { readProviderAttemptOutcome } from "./native-runtime/provider-attempt-outcome.js";
 import { isSystemHeldProviderCrash, NATIVE_PROVIDER_CRASH_HOLD_CAUSE } from "./native-runtime/native-terminal-hold.js";
-import { retryKeepsSession } from "./native-runtime/retry-keeps-session.js";
+import { retrySessionDecision } from "./native-runtime/retry-keeps-session.js";
 import { RESTART_CLASS_FAILURE_CODES, continuationCauseIsSystemOwned, failedOnlyOnControllerLease, isLegacyLaunchUnpreparedFailure, isPersonOwnedFailureCode }
   from "./continuation-cause.js";
 import { sharedContinuationAttempts } from "./recovery/continuation-ledger.js";
@@ -776,8 +776,15 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
     return { kind: "person_owned", reason: run.errorCode };
   if (crash && run.errorCode !== crash.cause) return { kind: "person_owned", reason: PROVIDER_CRASH_BOARD_REASONS[1] };
   if (providerCrash && savedInput) return { kind: "person_owned", reason: PROVIDER_CRASH_BOARD_REASONS[0] };
-  if (providerCrash && !await retryKeepsSession(tx, { companyId, issueId: issue.id, agentId: run.agentId,
-    adapterType: "paperclip_runner", sourceRunId: run.id })) return { kind: "person_owned", reason: PROVIDER_CRASH_BOARD_REASONS[1] };
+  if (providerCrash) {
+    const keep = await retrySessionDecision(tx, { companyId, issueId: issue.id, agentId: run.agentId,
+      adapterType: "paperclip_runner", sourceRunId: run.id });
+    if (keep === "awaiting_publication") {
+      const wait = pending("task_session_publication", recheck);
+      if (wait) return wait;
+    }
+    if (keep !== true) return { kind: "person_owned", reason: PROVIDER_CRASH_BOARD_REASONS[1] };
+  }
 
   // (c) Only a person's saved wake can bypass the cap, and only for this turn.
   // Count every continuation when deciding whether the next system run is due.
@@ -1216,14 +1223,18 @@ export async function settleCoalescedFreshContinuationHolds(db: Db, input: { com
       sql`${issueRecoveryActions.evidence}->>'continuationDelivery' = 'coalesced'`));
 }
 
-export async function hasPendingFreshContinuation(db: Db, companyId: string, issueId: string) {
-  const [row] = await db.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions).where(and(
+/** Under the task lock, an ordinary automatic wake owns neither an open crash watchdog
+ * (including a board wait) nor a continuation that is already waiting for its own delivery. */
+export async function recoveryOwnsAutomaticWake(db: Db, companyId: string, issueId: string, agentId: string, checkPending: boolean) {
+  const [row] = await db.select({ status: issueRecoveryActions.status }).from(issueRecoveryActions).where(and(
     eq(issueRecoveryActions.companyId, companyId), eq(issueRecoveryActions.sourceIssueId, issueId),
-    eq(issueRecoveryActions.status, "resolved"),
-    sql`${issueRecoveryActions.evidence}->>'continuationDelivery' = 'pending'`,
-    sql`${issueRecoveryActions.evidence}#>>'{freshContinuation,schema}' = ${FRESH_CONTINUATION_SCHEMA}`)).limit(1);
+    or(and(eq(issueRecoveryActions.kind, "active_run_watchdog"), eq(issueRecoveryActions.cause, NATIVE_PROVIDER_CRASH_HOLD_CAUSE),
+      eq(issueRecoveryActions.returnOwnerAgentId, agentId), inArray(issueRecoveryActions.status, ["active", "escalated"])),
+      checkPending ? and(eq(issueRecoveryActions.status, "resolved"),
+        sql`${issueRecoveryActions.evidence}->>'continuationDelivery' = 'pending'`,
+        sql`${issueRecoveryActions.evidence}#>>'{freshContinuation,schema}' = ${FRESH_CONTINUATION_SCHEMA}`) : undefined))).limit(1);
   if (!row) return false;
-  await notifyDeliveryWork(db, DELIVERY_QUEUES.executionContinuation);
+  if (row.status === "resolved") await notifyDeliveryWork(db, DELIVERY_QUEUES.executionContinuation);
   return true;
 }
 

@@ -2,6 +2,7 @@ import { and, desc, eq, inArray, isNull, or, sql } from "drizzle-orm";
 import { agentWakeupRequests, heartbeatRuns, issueRecoveryActions, issues, type Db } from "@paperclipai/db";
 import { queuedCommentIdsFromRunContext, queuedCommentIdsFromWakePayload, withQueuedCommentIdsInRunContext, withQueuedCommentIdsInWakePayload } from "./issue-queued-comment-queue.js";
 import { FRESH_CONTINUATION_SCHEMA, freshContinuationKeepsSession, requiresCrashResume, settleCoalescedFreshContinuationHolds } from "./fresh-continuation-fallback.js";
+import { NATIVE_PROVIDER_CRASH_HOLD_CAUSE } from "./native-runtime/native-terminal-hold.js";
 import { inSavedOrder, unansweredHandedInputs } from "./conversation-owed-input.js";
 
 const LIVE_CONTINUATION_STATUSES = ["queued", "running"];
@@ -134,15 +135,28 @@ export async function foldWaitingRetriesIntoRecordedContinuation(tx: Db, input: 
   if (record) await foldWaitingRetriesIntoContinuation(tx, input);
 }
 
+/** Assignment and admission take the same issue lock. Retire the old assignee's undelivered
+ * crash decision here, including coalesced work, before a new assignment can take the lock. */
+export async function invalidateReassignedCrash(tx: Db, companyId: string, issueId: string, agentId: string) {
+  const retired = await tx.update(issueRecoveryActions).set({ evidence: sql`${issueRecoveryActions.evidence}
+    || '{"continuationDelivery":"invalidated","continuationInvalidatedReason":"reassigned"}'::jsonb` })
+    .where(and(eq(issueRecoveryActions.companyId, companyId), eq(issueRecoveryActions.sourceIssueId, issueId),
+      eq(issueRecoveryActions.returnOwnerAgentId, agentId), eq(issueRecoveryActions.kind, "active_run_watchdog"),
+      eq(issueRecoveryActions.cause, NATIVE_PROVIDER_CRASH_HOLD_CAUSE), eq(issueRecoveryActions.status, "resolved"),
+      sql`${issueRecoveryActions.evidence}->>'continuationDelivery' = 'pending'`))
+    .returning({ id: issueRecoveryActions.id });
+  for (const row of retired) await settleCoalescedFreshContinuationHolds(tx, { companyId, primaryId: row.id, delivery: "invalidated" });
+}
+
 export type UndeliveredContinuation = { recoveryActionId: string; sourceRunId: string; isolation: string | null;
   /** The continuation resumes the task's session (freshContinuation.session 'kept'). */
   sessionKept: boolean; requireSameSession?: true };
 
 /** Caller holds the task row lock. The task's recorded continuation that no run took yet: a run admitted now is that continuation. */
-export async function undeliveredContinuation(tx: Db, input: { companyId: string; issueId: string }): Promise<UndeliveredContinuation | null> {
+export async function undeliveredContinuation(tx: Db, input: { companyId: string; issueId: string; agentId: string }): Promise<UndeliveredContinuation | null> {
   const [record] = await tx.select({ id: issueRecoveryActions.id, evidence: issueRecoveryActions.evidence }).from(issueRecoveryActions).where(and(
     eq(issueRecoveryActions.companyId, input.companyId), eq(issueRecoveryActions.sourceIssueId, input.issueId),
-    eq(issueRecoveryActions.status, "resolved"),
+    eq(issueRecoveryActions.returnOwnerAgentId, input.agentId), eq(issueRecoveryActions.status, "resolved"),
     sql`${issueRecoveryActions.evidence}->>'continuationDelivery' = 'pending'`,
     sql`${issueRecoveryActions.evidence}#>>'{freshContinuation,schema}' = ${FRESH_CONTINUATION_SCHEMA}`))
     .orderBy(desc(sql`${issueRecoveryActions.evidence}#>>'{freshContinuation,recordedAt}'`)).limit(1).for("update");
@@ -174,12 +188,15 @@ export function undeliveredContinuationContext(continuation: UndeliveredContinua
 export async function deliverContinuationAsRun(tx: Db, input: { companyId: string; issueId: string; runId: string;
   continuation: UndeliveredContinuation }) {
   const { continuation } = input;
-  await tx.update(heartbeatRuns).set({ retryOfRunId: continuation.sourceRunId })
-    .where(and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.id, input.runId)));
-  await tx.update(issueRecoveryActions).set({ evidence: sql`${issueRecoveryActions.evidence} || ${JSON.stringify({
+  const [run] = await tx.update(heartbeatRuns).set({ retryOfRunId: continuation.sourceRunId })
+    .where(and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.id, input.runId))).returning({ agentId: heartbeatRuns.agentId });
+  if (!run) throw new Error("continuation_delivery_run_missing");
+  const [delivered] = await tx.update(issueRecoveryActions).set({ evidence: sql`${issueRecoveryActions.evidence} || ${JSON.stringify({
     continuationDelivery: "delivered", continuationRunId: input.runId, continuationDeliveredByPersonRun: true })}::jsonb` })
     .where(and(eq(issueRecoveryActions.companyId, input.companyId), eq(issueRecoveryActions.id, continuation.recoveryActionId),
-      sql`${issueRecoveryActions.evidence}->>'continuationDelivery' = 'pending'`));
+      eq(issueRecoveryActions.sourceIssueId, input.issueId), eq(issueRecoveryActions.returnOwnerAgentId, run.agentId),
+      sql`${issueRecoveryActions.evidence}->>'continuationDelivery' = 'pending'`)).returning({ id: issueRecoveryActions.id });
+  if (!delivered) throw new Error("continuation_delivery_owner_changed");
   await settleCoalescedFreshContinuationHolds(tx, { companyId: input.companyId, primaryId: continuation.recoveryActionId,
     delivery: "delivered", continuationRunId: input.runId });
   await foldWaitingRetriesIntoContinuation(tx, { companyId: input.companyId, issueId: input.issueId, runId: input.runId,

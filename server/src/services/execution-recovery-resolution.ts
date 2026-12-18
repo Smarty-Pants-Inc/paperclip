@@ -46,7 +46,7 @@ import { personInputAwaitsContinuation } from "./recovery/person-input-awaiting-
 import { continuationDeliveryDue, deferContinuationDelivery, deferForUnwakeableAssignee, followsFailedSameRunRetry, recordContinuationDeliveryAttempt } from "./recovery/continuation-delivery-attempt.js";
 import { continueFreshInTransaction, continueHeldExecutions, freshContinuationCheckDue, freshContinuationKeepsSession,
   recordFreshContinuationCheck, settleCoalescedFreshContinuationHolds } from "./fresh-continuation-fallback.js";
-import { continueNativeInterruption, nativeInterruptionHold } from "./native-interruption-continuation.js";
+import { continueNativeInterruption, handOffProviderCrash, nativeInterruptionHold } from "./native-interruption-continuation.js";
 import { alias } from "drizzle-orm/pg-core";
 import { RECOVERY_BACKLOG_AGE_MS, RECOVERY_WAKE_REASONS } from "./heartbeat/queued-run-dispatch-order.js";
 import { agentRecoveryQueueIsFull } from "./recovery-queue-admission.js";
@@ -59,7 +59,7 @@ import { parseObject } from "../adapters/utils.js";
 import { queuedCommentIdsFromRunContext, withQueuedCommentIdsInRunContext, withQueuedCommentIdsInWakePayload } from "../lib/queued-comment-context.js";
 import { readFirstTurnQueuedInputReceipt } from "./native-runtime/first-turn-queued-input.js";
 import { notifyIssueGraphRecovery } from "./issue-recovery-notifications.js";
-import { NATIVE_TERMINAL_HOLD_CAUSE, NATIVE_TERMINAL_HOLD_CAUSES, NATIVE_TERMINAL_HOLD_HANDOFF_MS, runOnlyCancellationCondition, systemHeldNativeTerminalHoldCondition }
+import { NATIVE_PROVIDER_CRASH_HOLD_CAUSE, NATIVE_TERMINAL_HOLD_CAUSE, NATIVE_TERMINAL_HOLD_CAUSES, NATIVE_TERMINAL_HOLD_HANDOFF_MS, runOnlyCancellationCondition, systemHeldNativeTerminalHoldCondition }
   from "./native-runtime/native-terminal-hold.js";
 import { holdOwnsBlockedStatus } from "./recovery-hold-blocked-status.js";
 
@@ -830,12 +830,17 @@ export function unresolvedExecutionDispositions(db: Db, limit: number) {
  * still waiting for, so a stopped task is never held without anyone told.
  */
 export async function handOffAgedNativeTerminalHolds(db: Db, now: Date) {
+  // Milliseconds, as the pass's deadline reads the creation time.
+  const aged = and(systemHeldNativeTerminalHoldCondition(), sql`date_trunc('milliseconds', ${issueRecoveryActions.createdAt})
+    <= ${new Date(now.getTime() - NATIVE_TERMINAL_HOLD_HANDOFF_MS).toISOString()}::timestamptz`);
+  const crash = eq(issueRecoveryActions.cause, NATIVE_PROVIDER_CRASH_HOLD_CAUSE);
+  // A crash left the task in progress. Its handoff locks the task before the hold and owns the block.
+  for (const action of await db.select().from(issueRecoveryActions).where(and(aged, crash))) {
+    await db.transaction(tx => handOffProviderCrash(tx as unknown as Db, action, "recovery_time_bound", now));
+  }
   await db.transaction(async tx => {
     const handedOff = await tx.update(issueRecoveryActions).set({ ownerType: "board", updatedAt: now })
-      .where(and(systemHeldNativeTerminalHoldCondition(),
-        // Milliseconds, as the pass's deadline reads the creation time.
-        sql`date_trunc('milliseconds', ${issueRecoveryActions.createdAt})
-          <= ${new Date(now.getTime() - NATIVE_TERMINAL_HOLD_HANDOFF_MS).toISOString()}::timestamptz`))
+      .where(and(aged, not(crash)))
       .returning({ id: issueRecoveryActions.id, companyId: issueRecoveryActions.companyId,
         sourceIssueId: issueRecoveryActions.sourceIssueId });
     for (const action of handedOff) {

@@ -13416,6 +13416,10 @@ export function issueService(db: Db) {
           || (patch.assigneeUserId !== undefined && patch.assigneeUserId !== receiptExisting.assigneeUserId);
         if (assigneeChanged) {
           patch.statusVersion = sql`${issues.statusVersion} + 1` as unknown as number;
+          if (receiptExisting.assigneeAgentId) {
+            const { invalidateReassignedCrash } = await import("./fresh-continuation-retry-fold.js");
+            await invalidateReassignedCrash(tx as unknown as Db, receiptExisting.companyId, id, receiptExisting.assigneeAgentId);
+          }
           // Invalidate human direction at the common assignment boundary, including
           // plugin/service writes that do not go through HTTP run cancellation.
           // Keep the requester attribution for audit; cancellation revokes its use.
