@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { and, eq, inArray } from "drizzle-orm";
+import { and, eq, inArray, sql } from "drizzle-orm";
 import express from "express";
 import request from "supertest";
 import { expect, it } from "vitest";
@@ -19,6 +19,7 @@ import { heartbeatService } from "../services/heartbeat.js";
 import { mutateTaskDependencies } from "../services/headless-task-dependencies.js";
 import { buildIssueBlockersResolvedWakeIdempotencyKey, ISSUE_BLOCKERS_RESOLVED_WAKE_REASON } from "../services/issue-dependency-wakeups.js";
 import { issueService } from "../services/issues.js";
+import { issueThreadInteractionService } from "../services/issue-thread-interactions.js";
 import { subscribeCompanyLiveEvents } from "../services/live-events.js";
 import { initializeRunIdentity } from "../services/run-identity.js";
 import { recoveryService } from "../services/recovery/service.js";
@@ -93,7 +94,7 @@ describeAttentionEmbeddedPostgres("removing the last dependency of a blocked tas
       await issueService(h.db).update(blockerId, { status: "done" });
       return heartbeat.reconcileResolvedDependencyWakes({ companyId, blockerIssueId: blockerId });
     };
-    const patch = async (body: Record<string, unknown>) => {
+    const patch = async (body: Record<string, unknown>, db = h.db) => {
       const app = express();
       app.use(express.json());
       app.use((req, _res, next) => {
@@ -101,7 +102,7 @@ describeAttentionEmbeddedPostgres("removing the last dependency of a blocked tas
           memberships: [{ companyId, membershipRole: "owner", status: "active" }] };
         next();
       });
-      app.use("/api", issueRoutes(h.db, createStorageService(createLocalDiskStorageProvider(join(tmpdir(), companyId)))));
+      app.use("/api", issueRoutes(db, createStorageService(createLocalDiskStorageProvider(join(tmpdir(), companyId)))));
       app.use(errorHandler);
       const response = await request(app).patch(`/api/issues/${issueId}`).send(body);
       expect(response.status, response.body.error).toBe(200);
@@ -257,23 +258,102 @@ describeAttentionEmbeddedPostgres("removing the last dependency of a blocked tas
     }
   });
 
-  it("delivers the child's summary when its report follows the removal in one batch", async () => {
-    const { companyId, issueId, blockerId, patch, heartbeat, childCompletion } = await fixture();
+  it.each(["one batch", "individual requests", "report at claim"])("delivers the child's summary when its report follows the removal: %s", async mode => {
+    const { companyId, issueId, blockerId, patch, childCompletion } = await fixture();
     const completion = await childCompletion();
     await patch({ blockedByIssueIds: [] });
-    const { decision } = await commitNativeStatusDecision(completion);
-    const intents = await h.db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, companyId))
-      .orderBy(agentWakeupRequests.requestedAt);
-    expect(intents.map(row => row.reason)).toEqual([reason, "issue_children_completed"]);
-    await heartbeat.dispatchPendingNativeStatusWakeups({ companyId });
+    let decisionId: string | undefined;
+    const report = async () => { decisionId = (await commitNativeStatusDecision(completion)).decision.id; };
+    const heartbeat = heartbeatService(h.db, { beforeChatControlRecoveryCheck: async ({ stage }) => {
+      if (stage === "claim" && !decisionId) await report();
+    } });
+    if (mode !== "report at claim") await report();
+    const intents = () => h.db.select().from(agentWakeupRequests).where(and(
+      eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.requestedByActorId, "native-status-committer"),
+    )).orderBy(agentWakeupRequests.requestedAt);
+    if (mode === "one batch") {
+      await heartbeat.dispatchPendingNativeStatusWakeups({ companyId });
+    } else {
+      // The scheduler dispatches one request ID at a time. Close the parent
+      // after its first successful checkout, before the next scheduler pass.
+      const [removal] = await intents();
+      await heartbeat.dispatchPendingNativeStatusWakeups({ companyId, requestId: removal!.id });
+      await heartbeat.drainActiveRunExecutions();
+      if ((await issueService(h.db).getById(issueId))?.status === "in_progress") await patch({ status: "done" });
+      const [, child] = await intents();
+      await heartbeat.dispatchPendingNativeStatusWakeups({ companyId, requestId: child!.id });
+    }
     await heartbeat.drainActiveRunExecutions();
+    expect((await intents()).map(row => row.reason)).toEqual([reason, "issue_children_completed"]);
     const runs = await h.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, companyId));
     const deliveries = runs.filter(run => run.contextSnapshot?.issueId === issueId &&
-      [reason, "issue_children_completed"].includes(String(run.contextSnapshot.wakeReason)));
+      [reason, "issue_children_completed"].includes(String(run.contextSnapshot.wakeReason)) &&
+      !(mode === "report at claim" && run.status === "cancelled" && !run.startedAt));
+    expect.soft(deliveries.map(run => run.status)).toEqual(["succeeded"]);
     expect(deliveries.map(run => run.contextSnapshot)).toMatchObject([{
-      wakeReason: "issue_children_completed", nativeChildCompletionDecisionId: decision.id,
+      wakeReason: "issue_children_completed", nativeChildCompletionDecisionId: decisionId,
       childIssueSummaries: [{ id: blockerId, summary: childReport }],
     }]);
+  });
+
+  it.each(["claim", "checkout", "dispatch"])("honors a board park before %s after admitting the removal", async boundary => {
+    const { companyId, issueId, patch } = await fixture("native");
+    await patch({ blockedByIssueIds: [] });
+    let parkedRun: string | undefined;
+    const park = async (id: string) => {
+      if (parkedRun) return;
+      parkedRun = id;
+      await patch({ status: "backlog" });
+    };
+    const heartbeat = heartbeatService(h.db, {
+      beforeChatControlRecoveryCheck: async ({ runId, stage }) => { if (stage === boundary) await park(runId); },
+      beforeRunAttempt: async runId => { if (boundary === "checkout") await park(runId); },
+    });
+    await heartbeat.dispatchPendingNativeStatusWakeups({ companyId });
+    await heartbeat.drainActiveRunExecutions();
+    expect(parkedRun).toBeDefined();
+    const [run] = await h.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, parkedRun!));
+    const [receipt] = await h.db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, run!.wakeupRequestId!));
+    expect.soft(receipt?.status).toBe("skipped");
+    expect.soft(receipt?.finishedAt).not.toBeNull();
+    expect.soft(run?.stdoutExcerpt ?? "").not.toContain("dependency-ready");
+    expect.soft(run?.status).toBe("cancelled");
+    if (boundary === "claim") expect.soft(run?.startedAt).toBeNull();
+    expect((await issueService(h.db).getById(issueId))?.status).toBe("backlog");
+  });
+
+  it.each(["before", "after"])("retains a descriptor-only replacement for the same native assignee %s removal", async when => {
+    const { companyId, agentId, issueId, heartbeat, patch, wakes } = await fixture("native");
+    const unblockDescriptor = { owner: { agentId }, action: "Wait for the signed release." };
+    if (when === "before") await patch({ unblockDescriptor });
+    await patch({ blockedByIssueIds: [] });
+    if (when === "after") await patch({ unblockDescriptor });
+    if (when === "before") expect.soft(await wakes()).toHaveLength(0);
+    await heartbeat.dispatchPendingNativeStatusWakeups({ companyId });
+    await heartbeat.drainActiveRunExecutions();
+    expect.soft((await wakes()).some(wake => wake.runId)).toBe(false);
+    expect(await issueService(h.db).getById(issueId)).toMatchObject({ status: "blocked", unblockDescriptor });
+  });
+
+  it.each(["wake_assignee", "wake_assignee_on_accept", "accepted"] as const)("respects a human confirmation: %s", async policy => {
+    const { companyId, issueId, agentId, heartbeat, patch, wakes } = await fixture("native");
+    const interactions = issueThreadInteractionService(h.db);
+    const task = { id: issueId, companyId, goalId: null, projectId: null };
+    const question = await interactions.create(task, {
+      kind: "request_confirmation", continuationPolicy: policy === "accepted" ? "wake_assignee_on_accept" : policy,
+      payload: { version: 1, prompt: "Proceed with the release?" },
+    }, { agentId });
+    expect(question.status).toBe("pending");
+    if (policy === "accepted") await interactions.acceptInteraction(task, question.id, {}, { userId });
+    await patch({ blockedByIssueIds: [] });
+    await heartbeat.dispatchPendingNativeStatusWakeups({ companyId });
+    await heartbeat.drainActiveRunExecutions();
+    if (policy === "accepted") {
+      expect((await wakes()).some(wake => wake.runId)).toBe(true);
+    } else {
+      expect.soft(await wakes()).toHaveLength(0);
+      expect((await issueService(h.db).getById(issueId))?.status).toBe("blocked");
+    }
   });
 
   it.each(["backlog", "replacement human block"])("does not restart work after a later %s", async change => {
@@ -417,8 +497,8 @@ describeAttentionEmbeddedPostgres("removing the last dependency of a blocked tas
     expect(await wakes()).toEqual([]);
   });
 
-  it("delivers once when the edit commits between completion's readiness check and wake admission", async () => {
-    const { companyId, issueId, blockerId, heartbeat } = await fixture();
+  it.each([false, true])("delivers once when removal wins admission; racing empty PATCH: %s", async replay => {
+    const { companyId, issueId, blockerId, heartbeat, patch, wakes } = await fixture();
     await issueService(h.db).update(blockerId, { status: "done" });
     const recovery = recoveryService(h.db, {
       enqueueWakeup: async (agentId, options) => {
@@ -430,7 +510,28 @@ describeAttentionEmbeddedPostgres("removing the last dependency of a blocked tas
     await recovery.reconcileResolvedDependencyWakeBackstop({ companyId, blockerIssueId: blockerId });
     expect((await issueService(h.db).getRelationSummaries(issueId)).blockedBy).toEqual([]);
     await heartbeat.drainActiveRunExecutions();
-    await heartbeat.dispatchPendingNativeStatusWakeups({ companyId });
+    expect((await wakes()).map(w => w.status)).toEqual(["queued"]);
+    if (replay) {
+      // The dispatcher's preflight sees the prior version. Commit the real
+      // empty PATCH only once admission is waiting on its row lock.
+      let dispatch: Promise<unknown> | undefined;
+      await h.db.transaction(async tx => {
+        const before = await issueService(h.db).getById(issueId);
+        const after = await patch({ blockedByIssueIds: [] }, tx as unknown as Db);
+        expect(after.statusVersion).toBe(before!.statusVersion + 1);
+        dispatch = heartbeat.dispatchPendingNativeStatusWakeups({ companyId });
+        const deadline = Date.now() + 5000;
+        do {
+          const [blocked] = await tx.execute(sql`select 1 from pg_stat_activity
+            where datname = current_database() and pg_backend_pid() = any(pg_blocking_pids(pid)) limit 1`);
+          if (blocked) return;
+        } while (Date.now() < deadline);
+        throw new Error("dispatch did not reach the locked issue");
+      });
+      await dispatch;
+    } else {
+      await heartbeat.dispatchPendingNativeStatusWakeups({ companyId });
+    }
     await heartbeat.drainActiveRunExecutions();
     const runs = await h.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, companyId));
     expect(runs.filter(run => run.contextSnapshot?.wakeReason === reason).map(run => run.status)).toEqual(["succeeded"]);
