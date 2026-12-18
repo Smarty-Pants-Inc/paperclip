@@ -14,12 +14,13 @@
  *
  * The first case asserts that this proven-exited reattachment passes migration, with B's
  * journal unchanged. The controls pin the boundary; the refusal cases show that each
- * missing condition keeps today's refusal. Host preparation's read of the rotation archive
- * and the launch fence's recheck are not reached here.
+ * missing condition keeps today's refusal. The comparison cases also run host preparation's
+ * directory check on two local trees. They do not launch a remote Runner.
  */
 import { randomUUID as uuid, createHash, randomBytes } from "node:crypto";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
-import { mkdir, mkdtemp, writeFile } from "node:fs/promises";
+import { cp, mkdir, mkdtemp, writeFile } from "node:fs/promises";
+import { runChildProcess } from "../../adapters/utils.js";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { and, eq } from "drizzle-orm";
@@ -46,6 +47,7 @@ process.env.PAPERCLIP_CROSS_PROCESS_WORK ??= "true";
 type Case = {
   /** Whose run the verified suspended Runner record in the failover backup names. */
   backupOwner: "A" | "B";
+  compareSave?: "legacy" | "current";
   /** The retired Runner's exit was recorded by a successor (process_exit). */
   stopProven: boolean;
   /** A person pressed Stop before the claim. */
@@ -179,11 +181,45 @@ describe.skipIf(!support.supported)("reattach of a proven-exited retired Runner 
       await writeFile(join(sessionDir, "session.jsonl"), `${JSON.stringify({ type: "session", id: providerSessionId })}\n`
         + `${JSON.stringify({ type: "message", id: uuid(), role: "user" })}\n`, { flag: "wx", mode: 0o600 });
     }
+    const sessionHash = createHash("sha256").update(normalizedSessionId).digest("hex");
+    const piHome = join("pi-sessions", sessionHash, "pi-home");
+    const modelRoute = join(piHome, "agent", "models.json");
+    if (c.compareSave === "legacy") await sole(join(backupRoot, "runner", modelRoute), { model: "first" });
     const providerSessionIdentity = ex.providerSessionIdentityFromDurableProviderState({ execution: previous, providerState });
     const manifest = await ex.buildNativeHarnessBackupManifestStreamed({ execution: previous, runnerInstanceId, sourceProviderLeaseId: boxA,
       providerSessionIdentity, backupRoot, completedAt: at(-455).toISOString() });
     await sole(join(backupRoot, "manifest.json"), manifest);
-    expect((await ex.verifyNativeHarnessBackupStreamed({ root, execution, runnerInstanceId }))?.root).toBe(backupRoot);
+    const verify = () => ex.verifyNativeHarnessBackupStreamed({ root, execution, runnerInstanceId });
+    const verified = await verify();
+    expect(verified?.root).toBe(backupRoot);
+    if (c.compareSave) {
+      // The suspended Runner file moved into the rotation archive. Pi regenerates the model route on launch.
+      const runner = join(backupRoot, "runner"), remoteDirectory = join(remoteCwd, "resumed");
+      await cp(runner, remoteDirectory, { recursive: true, filter: path => path !== join(runner, "runner-state.json") });
+      await mkdir(dirname(join(remoteDirectory, modelRoute)), { recursive: true });
+      await writeFile(join(remoteDirectory, modelRoute), JSON.stringify({ model: "next" }));
+      const digest = (rel: string) => createHash("sha256").update(readFileSync(join(runner, rel))).digest("hex");
+      const providerFile = "codex-provider-state.json";
+      const cut = { providerFile, provider: digest(providerFile), sessionHash, history: digest(join("pi-sessions", sessionHash, "session.jsonl")) };
+      const matches = () => ex.retiredAttachDirectoryMatches({
+        directory: ex.resolveNativeHarnessPersistenceProfile(execution).directories[0]!, backupRoot: verified!.root,
+        remoteDirectory, cut, runner: { execute: ({ command, args }) => runChildProcess(b, command, args ?? [], {
+          cwd: remoteCwd, env: {}, timeoutSec: 10, graceSec: 1, onLog: async () => {},
+        }) },
+      });
+      expect(await matches()).toBe(true);
+      // No basename wildcard: even a second models.json under a different path is still unexpected state.
+      await sole(join(remoteDirectory, piHome, "agent", "nested", "models.json"), { model: "other" });
+      expect(await matches()).toBe(false);
+      expect(await verify()).toEqual(verified);
+      if (c.compareSave === "legacy") {
+        // The original manifest still covers the excluded file. Only a separate damaged copy may fail verification.
+        const damaged = join(remoteCwd, "damaged-copy");
+        await cp(backupRoot, damaged, { recursive: true });
+        await writeFile(join(damaged, "runner", modelRoute), "{}");
+        expect(await ex.verifyNativeHarnessBackupStreamed({ root, execution, runnerInstanceId }, [damaged])).toBeNull();
+      }
+    }
 
     // B's controller journal: only run.attach pending, no connection, ack or committed event.
     const core = new DurablePrpControlPlane({ stateDirectory: join(root, "control-plane"), expectedRunnerVersion: "0.3.0",
@@ -358,6 +394,15 @@ describe.skipIf(!support.supported)("reattach of a proven-exited retired Runner 
       .toEqual({ error: PROBE, quarantined: false, passedMigration: true });
     expect(o.logs.some(line => line.includes("resumes its unsent attachment to the settled predecessor's session"))).toBe(true);
     expect(o.dispatch).toEqual({ live: true, localFile: false, connected: false, unusedTickets: 1 });
+  }, 120_000);
+
+  it.each(["legacy", "current"] as const)("matches a verified %s Pi save across a launch-time model change", async compareSave => {
+    const o = await runCase(compareSave === "legacy" ? "oldsave" : "pisave", {
+      backupOwner: "A", stopProven: true, personStop: false, compareSave,
+    });
+    expect(o.passedMigration).toBe(true);
+    expect(o.error).toBe(PROBE);
+    expect(o.dispatch?.live).toBe(true);
   }, 120_000);
 
   it("control (a): the same claim with a B-bound verified Runner record passes migration", async () => {
