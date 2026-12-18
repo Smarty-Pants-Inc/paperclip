@@ -30,6 +30,7 @@ import { getAdapterSessionCodec } from "../services/heartbeat/run-state.js";
 import {
   attachPaperclipSessionMetadataToSessionParams,
   buildEffectiveRunSessionConfigMetadata,
+  sessionConfigMetadataOwingNotice,
   resolveTaskSessionConfigFreshness,
   type EffectiveRunSessionConfigMetadata,
 } from "../services/heartbeat/workspaces.js";
@@ -104,7 +105,7 @@ describePostgres("a saved Pi task session, a skill version bump and an instructi
   }
 
   /** One heartbeat's real configuration and session selection; the provider is never started. */
-  async function prepareRun(f: Fixture, opts: { standing?: { text: string; digest: string } | null; omissions?: readonly ConnectionInstructionOmission[]; context?: Record<string, unknown> } = {}) {
+  async function prepareRun(f: Fixture, opts: { standing?: { text: string; digest: string } | null; omissions?: readonly ConnectionInstructionOmission[]; context?: Record<string, unknown>; save?: "delivered" | "failed" | "failed-before-the-debt-was-kept" } = {}) {
     const [agent] = await db.select().from(agents).where(eq(agents.id, f.agentId));
     const [run] = await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, issueId: f.issueId,
       scopeKind: "issue", status: "running", contextSnapshot: { issueId: f.issueId, taskKey: f.issueId } }).returning();
@@ -147,8 +148,11 @@ describePostgres("a saved Pi task session, a skill version bump and an instructi
     } as unknown as Parameters<typeof prepareHeartbeatSession>[1]);
     // Settle the run as the run writer does: the task session keeps this run's fingerprint.
     await db.update(heartbeatRuns).set({ status: "succeeded" }).where(eq(heartbeatRuns.id, run!.id));
+    // How the run's save is written: a run that delivered, a run that failed before its turn was dispatched (it records what it was to deliver
+    // as owed), and the same failure as the earlier build wrote it (the current fingerprints and nothing owed).
+    const saved = opts.save === "failed" ? sessionConfigMetadataOwingNotice(session.sessionConfigMetadata) : session.sessionConfigMetadata;
     const sessionParamsJson = attachPaperclipSessionMetadataToSessionParams({ sessionId: f.sessionId },
-      session.configuredModel, session.sessionConfigMetadata);
+      session.configuredModel, saved);
     if (session.resetTaskSession || !taskSession) {
       await db.delete(agentTaskSessions).where(eq(agentTaskSessions.agentId, f.agentId));
       await db.insert(agentTaskSessions).values({ companyId: f.companyId, agentId: f.agentId, adapterType: "paperclip_runner",
@@ -276,6 +280,26 @@ describePostgres("a saved Pi task session, a skill version bump and an instructi
     expect(both.session.instructionsReplayed).toBe(false);
     expect(both.session.skillVersionsReplayed).toEqual([]);
   }, 90_000);
+
+  it("a run that failed before its turn between the saved run and this one: the debt it kept lets this run resume the saved thread and tell it; without the debt the notice is lost and the gate refuses", async () => {
+    const thread = "provider-thread-123";
+    const oneEdit = nativePair({ connection: standingBlock, skill: "v1", instructions: "one" }, { connection: standingBlock, skill: "v1", instructions: "two" });
+    for (const [save, kept] of [["failed", true], ["failed-before-the-debt-was-kept", false]] as const) {
+      const f = await seed();
+      await prepareRun(f);
+      await prepareRun(f); // the saved run
+      await editInstructions(f);
+      const failed = await prepareRun(f, { save }); // keeps the session for the edit, then fails before its turn
+      expect(failed.session.resetTaskSession, String(failed.session.sessionResetReason)).toBe(false);
+      expect(failed.session.instructionsReplayed).toBe(true);
+      const next = await prepareRun(f);
+      expect(next.session.resetTaskSession, String(next.session.sessionResetReason)).toBe(false);
+      expect(next.session.instructionsReplayed).toBe(kept);
+      // The saved native checkpoint is the run before the failed one: it holds the old instructions. The gate accepts it only under the
+      // authorization this run was given.
+      expect(resumes(oneEdit, { allowPiInstructionChange: next.session.instructionsReplayed })).toBe(kept ? thread : null);
+    }
+  }, 120_000);
 
   it("a skill version bump together with an instructions edit keeps the session, replaying both", async () => {
     const f = await seed();
@@ -796,6 +820,22 @@ describePostgres("a saved Pi task session, a skill version bump and an instructi
     expect(next.session.resetTaskSession, String(next.session.sessionResetReason)).toBe(false);
     expect(next.session.instructionsReplayed).toBe(true);
   }, 90_000);
+
+  it("a run that failed before its turn between the saved run and this one: the guidance debt it kept lets this run resume the saved thread and tell it; without the debt the gate refuses", async () => {
+    const thread = "provider-thread-123";
+    const guidanceEdit = nativePair({ connection: G1, skill: "v1", instructions: "one" }, { connection: G2, skill: "v1", instructions: "one" });
+    for (const [save, kept] of [["failed", true], ["failed-before-the-debt-was-kept", false]] as const) {
+      const f = await guidanceFixture();
+      const failed = await prepareRun(f, { standing: G2, save });
+      expect(failed.session.resetTaskSession, String(failed.session.sessionResetReason)).toBe(false);
+      expect(failed.session.connectionGuidanceReplayed).toBe(true);
+      const next = await prepareRun(f, { standing: G2 });
+      expect(next.session.resetTaskSession, String(next.session.sessionResetReason)).toBe(false);
+      expect(next.session.connectionGuidanceReplayed).toBe(kept);
+      const authority = { allowPiConnectionGuidanceChange: next.session.connectionGuidanceReplayed } as Authority;
+      expect(resumes(guidanceEdit, authority)).toBe(kept ? thread : null);
+    }
+  }, 120_000);
 
   it("a release prompt change together with a guidance edit is refused where it was refused before, in the gate and the warm recovery", async () => {
     const authority = { allowPiConnectionGuidanceChange: true } as Authority;
