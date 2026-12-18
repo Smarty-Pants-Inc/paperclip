@@ -1902,7 +1902,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 // Fork (pi_rpc): --turn-input-log appends each turn/start's input (one JSON line per turn) so a case can read what a turn received.
                 if let Some(path) = argument(&args, "--turn-input-log") {
-                    let input = message.pointer("/params/input").cloned().unwrap_or(Value::Null);
+                    let input = message
+                        .pointer("/params/input")
+                        .cloned()
+                        .unwrap_or(Value::Null);
                     let mut file = OpenOptions::new().create(true).append(true).open(path)?;
                     writeln!(file, "{input}")?;
                 }
