@@ -372,10 +372,11 @@ function pauseSaved(wake: typeof agentWakeupRequests.$inferSelect) {
 
 /** The reply publisher cannot attribute an opening final to several questions once a steer joins the turn: an
  * opening with more than one input (a batch, or a carried question plus a message) is held, so the release drain
- * takes the next message. A one-input opening is steered into. */
+ * takes the next message. A report run publishes only its opening reply, never a separate reply to a steer. */
 function waitsForCarriedOpening(run: Pick<IssueQueueRun, "id" | "contextSnapshot">, wake: Pick<IssueQueueWake, "payload">) {
   // Parked input has no independent turn. Interaction responses have their own delivery contract.
   if (wake.payload?.preDispatchInputOnly === true || isInteractionWake(wake)) return false;
+  if (run.contextSnapshot?.wakeReason === "chat_task_completed") return true;
   const opening = new Set([...queuedCommentIdsFromRunContext(run.contextSnapshot),
     ...(readFirstTurnQueuedInputReceipt({ id: run.id, contextSnapshot: run.contextSnapshot })?.commentIds ?? [])]);
   return opening.size > 1;
