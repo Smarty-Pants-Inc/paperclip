@@ -2016,8 +2016,8 @@ export class PaperclipRunnerToolAuthority {
     let allocation: Awaited<ReturnType<typeof reserve>> | undefined;
     let storageAttempted = false;
     return {
-      // Reserve bytes, not a transfer slot, before dispatch. A concurrent action
-      // can finish and free its budget by the time this result needs to spill.
+      // Reserve run budget before dispatch. An action that returns inline must
+      // not occupy a transfer slot or company storage needed by another result.
       reserveForAction: async () => {
         action = true;
         try { allocation = await reserve(); }
@@ -2048,7 +2048,7 @@ export class PaperclipRunnerToolAuthority {
         if (!allocation) throw new Error("API response storage reservation is missing");
         const reservationId = allocation.id;
         const size = Buffer.isBuffer(bytes) ? bytes.length : bytes.byteSize;
-        if (size > allocation.bytes) await this.#allocateCaptureBytes(size, allocation);
+        if (size > allocation.bytes) await this.#allocateCaptureBytes(size, reservationId);
         const storage = this.binding.storage ?? getStorageService();
         storageAttempted = true;
         const namespace = source === "runner.assigned_tool" || options?.retain === true ? RUNNER_API_KEEP_NAMESPACE : "runner-api";
@@ -2095,9 +2095,9 @@ export class PaperclipRunnerToolAuthority {
     await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`runner-api-capture:${this.binding.companyId}`}, 0))`);
   }
 
-  // A null size is a preliminary claim. It may take only free space, never
-  // evict a read. A spill can grow the same claim by the actual shortfall.
-  async #allocateCaptureBytes(required: number | null, prior?: { id: string; bytes: number }) {
+  // Actions start with a zero-byte reservation and charge the actual size
+  // under the company lock before upload. Reads reserve their full allowance.
+  async #allocateCaptureBytes(bytes: number, reservationId?: string) {
     const { companyId, runId } = this.binding;
     let cleanupFailing = false;
     for (let attempt = 0; ; attempt++) {
@@ -2106,16 +2106,13 @@ export class PaperclipRunnerToolAuthority {
         const locked = await this.#lockAuthorizedMutationContext(tx as unknown as Db);
         const resultJson = record(locked.run.resultJson);
         const used = resultJson.apiResponseCaptureBytes ?? 0;
-        // The independent run budget covers the entire possible streamed body
-        // once, even when the company only has room for part of it.
+        // Charge the maximum possible body to the run only once.
         if (typeof used !== "number" || !Number.isSafeInteger(used) || used < 0
-          || (!prior && used + RUNNER_API_RESPONSE_MAX_BYTES > RUNNER_API_RESPONSE_RUN_MAX_BYTES)) {
+          || (!reservationId && used + RUNNER_API_RESPONSE_MAX_BYTES > RUNNER_API_RESPONSE_RUN_MAX_BYTES)) {
           throw new RunnerApiResponseLimitError("api_response_capture_limit", "This run has insufficient capture budget (4 GiB per run). Read an existing asset or narrow the query.");
         }
-        const companyBytes = await runnerApiCaptureUsageBytes(tx as unknown as Db, companyId);
-        const available = runnerApiCompanyCaptureMaxBytes() - companyBytes;
-        const bytes = required ?? Math.max(0, Math.min(available, RUNNER_API_RESPONSE_MAX_BYTES));
-        const overBy = required === null ? 0 : bytes - (prior?.bytes ?? 0) - available;
+        const companyBytes = bytes ? await runnerApiCaptureUsageBytes(tx as unknown as Db, companyId) : 0;
+        const overBy = companyBytes + bytes - runnerApiCompanyCaptureMaxBytes();
         if (Number.isSafeInteger(companyBytes) && companyBytes >= 0 && overBy > 0 && attempt < RUNNER_API_CAPTURE_EVICTION_PASSES) {
           const marked = await markRunnerApiCaptureEvictions(tx as unknown as Db, companyId, overBy);
           if (marked.releasedBytes < overBy) return undefined;
@@ -2124,9 +2121,9 @@ export class PaperclipRunnerToolAuthority {
         } else if (!Number.isSafeInteger(companyBytes) || companyBytes < 0 || overBy > 0) {
           throw new RunnerApiResponseLimitError("api_response_company_storage_limit", "Saved API responses for this company are using all of their storage, and none can be removed yet: they belong to runs that are still working, are attached to tasks, or are still being deleted. Read a saved response you already have, ask for less data, or try again in a few minutes.");
         }
-        if (prior) {
+        if (reservationId) {
           const [grown] = await tx.update(runnerApiResponseReservations).set({ reservedBytes: bytes }).where(and(
-            eq(runnerApiResponseReservations.id, prior.id), eq(runnerApiResponseReservations.companyId, companyId),
+            eq(runnerApiResponseReservations.id, reservationId), eq(runnerApiResponseReservations.companyId, companyId),
             eq(runnerApiResponseReservations.runId, runId), isNull(runnerApiResponseReservations.assetId),
           )).returning({ id: runnerApiResponseReservations.id });
           if (!grown) throw new RunnerApiCaptureReservationReclaimedError();
@@ -2143,7 +2140,7 @@ export class PaperclipRunnerToolAuthority {
   }
 
   async #reserveApiResponseCapture(action: boolean) {
-    const reservation = await this.#allocateCaptureBytes(action ? null : RUNNER_API_RESPONSE_MAX_BYTES);
+    const reservation = await this.#allocateCaptureBytes(action ? 0 : RUNNER_API_RESPONSE_MAX_BYTES);
     let settled = false;
     return { ...reservation, settle: async (completedBytes?: number, cleaned?: boolean, storageAttempted?: boolean) => {
       if (settled) return;

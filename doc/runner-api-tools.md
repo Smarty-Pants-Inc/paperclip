@@ -108,11 +108,12 @@ capture charges its actual size. A restart does not reset the budget. Exhaustion
 returns `api_response_capture_limit`. The separate **20 GiB company quota**
 counts stored snapshots and unattached reservations across runs and servers.
 
-Before an API mutation or assigned tool runs, Paperclip tries to reserve up to
-1 GiB of free company space. This does not evict anything or hold a transfer
-slot. A full store does not block the action. Inline results release the unused
-reservation. If the result needs more space, Paperclip reclaims eligible old GET
-snapshots and grows the reservation under the company lock for the actual size.
+Before an API mutation or assigned tool runs, Paperclip tries to reserve 1 GiB
+of **run** budget but no company space or transfer slot. An inline result
+releases that reservation without displacing another action’s response. A full
+store does not block the action. Before uploading a larger result, Paperclip
+reserves its actual size under the company lock, reclaiming eligible old GET
+snapshots only if needed.
 Saved non-GET responses and assigned tool results under `runner-api/keep/`
 count toward the quota but are never evicted to make room.
 
@@ -128,6 +129,10 @@ replay get the HTTP status and `responseCaptureError`, not an artifact. For a
 full store the code is `api_response_company_storage_limit` and the receipt says
 `response not saved: company capture limit full`. Do not repeat the write to
 retrieve its response.
+
+If capture limits prevent saving an assigned tool’s result, the caller gets a
+bounded UTF-8 preview marked `not saved` with `responseCaptureError`. There is
+no artifact or continuation. Do not repeat the action to get the rest.
 
 Operators can set `PAPERCLIP_RUNNER_API_COMPANY_CAPTURE_MAX_BYTES` to a positive
 safe integer of at least 1 GiB. Invalid values fall back to 20 GiB. No zero or
