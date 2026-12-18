@@ -18,6 +18,19 @@ export const NATIVE_TERMINAL_HOLD_CAUSE = "native_continuation_requires_reconcil
  */
 export const NATIVE_PROVIDER_CRASH_HOLD_CAUSE = "native_provider_process_crashed";
 
+/** Only the system wake needs the old task decision. A person's own message or Retry
+ * may carry the same session requirement, but has its own admission authority. */
+export function automaticCrashResume(context: Record<string, unknown>) {
+  return context.requireSameSession === true &&
+    (context.source === "execution.reconciled" || context.crashStatusVersion !== undefined);
+}
+
+export function crashDecisionCurrent(task: { status: string; statusVersion: number; lastStatusDecisionId: string | null },
+  receipt: Record<string, unknown>) {
+  return task.status === "in_progress" && task.statusVersion === receipt.crashStatusVersion
+    && task.lastStatusDecisionId === receipt.crashStatusDecisionId;
+}
+
 type RunBinding = { companyId: string; issueId: string; agentId: string; runId: string };
 type CrashSession = { nativeSessionId: string; sessionId: string; providerSessionId: string };
 export type KeptPiCrash = CrashSession & RunBinding & { sourceRunId: string };

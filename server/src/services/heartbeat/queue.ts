@@ -19,6 +19,7 @@ import {
   type ReattachHoldScope,
 } from "./run-admission.js";
 import { continueFreshInTransaction, freshContinuationKeepsSession, recoveryOwnsAutomaticWake, isFreshIsolatedContinuationWake, requiresCrashResume, nativeSessionUntouchedBySourceRun, settleCoalescedFreshContinuationHolds } from "../fresh-continuation-fallback.js";
+import { crashDecisionCurrent } from "../native-runtime/native-terminal-hold.js";
 import { continueBackedOffTaskForPersonInput, savedInputContinuationSource } from "../fresh-continuation-fallback.js";
 import { deliverContinuationAsRun, foldWaitingRetriesIntoContinuation, foldWaitingRetriesIntoRecordedContinuation, undeliveredContinuation,
   undeliveredContinuationContext } from "../fresh-continuation-retry-fold.js";
@@ -4914,6 +4915,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           let reconciledSourceRunId: string | null = null;
           let keptCrash = false;
           delete enrichedContextSnapshot.requireSameSession;
+          delete enrichedContextSnapshot.crashStatusVersion;
+          delete enrichedContextSnapshot.crashStatusDecisionId;
           let reconciledRecoveryActionId: string | null = null;
           let reconciledRestoreRetryCount: number | null = null;
           if (executionReconciliationWake) {
@@ -5024,17 +5027,19 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             // only while nothing else continued it. A run started since it was
             // recorded (active or already finished, from a person's Retry or
             // saved input) consumes it, and a task that moved to review gets none.
+            keptCrash = requiresCrashResume(action.evidence);
+            const staleCrash = keptCrash && !crashDecisionCurrent(issue, action.evidence);
             const freshRecordedAt = readNonEmptyString(parseObject(action.evidence.freshContinuation).recordedAt);
-            if (freshRecordedAt) {
+            if (freshRecordedAt || staleCrash) {
               const [intervening] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
                 eq(heartbeatRuns.companyId, issue.companyId), sql`${heartbeatRuns.id}::text <> ${sourceRunId}`,
                 or(eq(heartbeatRuns.nativeIssueId, issue.id), eq(heartbeatRuns.issueId, issue.id),
                   sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issue.id}::text`),
                 sql`${heartbeatRuns.createdAt} >= ${freshRecordedAt}::timestamptz`)).limit(1);
-              if (intervening || issue.status === "in_review") {
+              if (intervening || issue.status === "in_review" || staleCrash) {
                 await tx.update(issueRecoveryActions).set({ evidence: sql`${issueRecoveryActions.evidence} || ${JSON.stringify(
                   intervening ? { continuationDelivery: "delivered", continuationRunId: intervening.id, continuationSupersededByRun: true }
-                    : { continuationDelivery: "invalidated", continuationInvalidatedReason: "in_review" })}::jsonb` })
+                    : { continuationDelivery: "invalidated", continuationInvalidatedReason: staleCrash ? "task_changed" : "in_review" })}::jsonb` })
                   .where(and(eq(issueRecoveryActions.companyId, issue.companyId), eq(issueRecoveryActions.id, action.id)));
                 await settleCoalescedFreshContinuationHolds(tx as unknown as Db, { companyId: issue.companyId, primaryId: action.id,
                   delivery: intervening ? "delivered" : "invalidated", continuationRunId: intervening?.id ?? null });
@@ -5058,7 +5063,11 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               reconciledRestoreRetryCount = executionFailureRetryCount(reconciledRun!);
             }
             reconciledSourceRunId = sourceRunId;
-            keptCrash = requiresCrashResume(action.evidence);
+            if (keptCrash) {
+              // The task lock validated this watchdog's receipt. Carry it through checkout and final dispatch.
+              enrichedContextSnapshot.crashStatusVersion = issue.statusVersion;
+              enrichedContextSnapshot.crashStatusDecisionId = issue.lastStatusDecisionId;
+            }
             if (enrichedContextSnapshot.recoveryActionId === action.id) reconciledRecoveryActionId = action.id;
           }
 

@@ -1548,6 +1548,7 @@ const issueAdmissionFields = {
   conversationState: issues.conversationState,
   status: issues.status,
   statusVersion: issues.statusVersion,
+  lastStatusDecisionId: issues.lastStatusDecisionId,
   projectId: issues.projectId,
   projectWorkspaceId: issues.projectWorkspaceId,
   executionWorkspaceId: issues.executionWorkspaceId,

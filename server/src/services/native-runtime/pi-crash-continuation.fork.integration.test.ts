@@ -394,12 +394,14 @@ child.on('exit', code => process.exit(code ?? 0));
     expect(await t.opens()).toEqual(["thread/start:-", t.resume, "thread/start:-"]);
   }, 120_000);
 
-  realProcessIt.each(["backlog", "blocked"] as const)("a board move to %s wins before crash admission", async status => {
+  realProcessIt.each(["backlog", "blocked", "in_progress"] as const)("a board move to %s wins before crash admission", async status => {
     const t = await task();
     await t.settle();
     const unblockDescriptor = status === "blocked" ? { owner: { userId: t.owner }, action: "Wait for the April report." } : null;
     await deliverReconciledExecutions(t.db, async (agentId, wake) => {
-      // The delivery worker has read the old status but has not acquired the admission lock.
+      // The worker read the old status but has not acquired the admission lock. Returning
+      // to in_progress after parking is a different decision even with the same assignee.
+      if (status === "in_progress") await issueService(t.db).update(t.issueId, { actorUserId: t.owner, status: "backlog" });
       await issueService(t.db).update(t.issueId, { actorUserId: t.owner, status, unblockDescriptor });
       return t.heartbeat.wakeup(agentId, wake);
     });
@@ -425,18 +427,33 @@ child.on('exit', code => process.exit(code ?? 0));
     expect(await t.recover("ok")).toHaveLength(3);
   }, 120_000);
 
-  realProcessIt("a switch to a direct adapter stops the Pi recovery at the board once", async () => {
+  realProcessIt.each(["a direct adapter", "a different Runner provider"])("a switch to %s stops the Pi recovery at the board once", async provider => {
     const t = await task();
     await t.settle();
-    await t.db.update(agents).set({ adapterType: "process", adapterConfig: { command: process.execPath, cwd: t.root,
-      args: ["-e", `require('node:fs').appendFileSync(${JSON.stringify(t.calls)}, 'direct\\n')`] } }).where(eq(agents.id, t.agentId));
+    await t.db.update(agents).set(provider === "a direct adapter" ? {
+      adapterType: "process", adapterConfig: { command: process.execPath, cwd: t.root,
+        args: ["-e", `require('node:fs').appendFileSync(${JSON.stringify(t.calls)}, 'direct\\n')`] },
+    } : { adapterConfig: { provider: "codex", model: "example/model" } }).where(eq(agents.id, t.agentId));
     const runs = await t.recover("ok");
     expect(await t.opens()).toEqual(["thread/start:-", t.resume]);
     expect(await t.status()).toBe("blocked");
-    expect((await t.holds()).filter(h => h.status === "active")).toMatchObject([{ ownerType: "board" }]);
+    expect((await t.holds()).map(h => ({ ownerType: h.ownerType, status: h.status, cause: h.cause, note: h.resolutionNote })))
+      .toEqual([{ ownerType: "board", status: "active", cause: "native_provider_process_crashed", note: null }]);
     expect((await t.cards()).filter(item => item.subject.kind === "recovery_action")).toHaveLength(1);
-    expect(await t.recover("ok")).toHaveLength(runs.length);
+    expect(runs[2]).toMatchObject({ status: "cancelled", errorCode: "continuation_provider_changed",
+      resultJson: { executionRecovery: { providerWorkStarted: false } } });
+    const sweep = assignedWorkSweep(t.db, { enqueueWakeup: t.heartbeat.wakeup, now: () => new Date() });
+    await sweep.checkIssue({ companyId: t.companyId, issueId: t.issueId });
+    expect(await t.recover("ok")).toHaveLength(3);
     expect(await t.opens()).toEqual(["thread/start:-", t.resume]);
+    expect((await t.holds()).filter(h => h.status === "active")).toMatchObject([{ ownerType: "board" }]);
+    if (provider === "a direct adapter") {
+      // The configured process still runs when asked independently, outside this recovery.
+      await t.heartbeat.wakeup(t.agentId, { source: "on_demand", triggerDetail: "manual", reason: "manual",
+        requestedByActorType: "user", requestedByActorId: t.owner });
+      await t.drain();
+      expect(await t.opens()).toEqual(["thread/start:-", t.resume, "direct"]);
+    }
   }, 120_000);
 
   realProcessIt("a resolved workspace sibling cannot continue a crash the board holds", async () => {

@@ -14101,6 +14101,7 @@ export function issueService(db: Db) {
       checkoutRunId: string | null,
       options: {
         blockedState?: { lastStatusDecisionId: string; statusVersion: number };
+        continuationState?: { lastStatusDecisionId: string | null; statusVersion: number };
         actorUserId?: string | null;
         companyId?: string;
       } = {},
@@ -14237,7 +14238,7 @@ export function issueService(db: Db) {
             checkoutRunId,
             executionRunId: checkoutRunId,
             status: "in_progress",
-            startedAt: now,
+            startedAt: options.continuationState ? issues.startedAt : now,
             updatedAt: now,
             ...(claimedResponsibleUserId !== undefined ? { responsibleUserId: claimedResponsibleUserId } : {}),
             ...(expectedStatuses.includes("blocked") ? {
@@ -14251,6 +14252,12 @@ export function issueService(db: Db) {
               eq(issues.id, id),
               eq(issues.companyId, companyId),
               inArray(issues.status, expectedStatuses),
+              options.continuationState ? and(
+                eq(issues.assigneeAgentId, agentId),
+                eq(issues.statusVersion, options.continuationState.statusVersion),
+                sql`${issues.lastStatusDecisionId} is not distinct from ${options.continuationState.lastStatusDecisionId}`,
+                sql`${issues.executionRunId} = ${checkoutRunId}`,
+              ) : undefined,
               options.blockedState ? or(
                 ne(issues.status, "blocked"),
                 and(eq(issues.lastStatusDecisionId, options.blockedState.lastStatusDecisionId),
@@ -14292,6 +14299,8 @@ export function issueService(db: Db) {
         }
         return enriched;
       }
+      // An automatic continuation cannot repair or adopt a newer checkout.
+      if (options.continuationState) throw conflict("Issue checkout conflict", { issueId: id });
 
       const current = await db
         .select({

@@ -9,7 +9,8 @@ import { issueService } from "./issues.js";
 import { hasNewerIssueRun } from "./native-runtime/native-run-ownership.js";
 import { notifyIssueGraphRecovery } from "./issue-recovery-notifications.js";
 import { nativeReplacementPending } from "./native-runtime/native-safe-replacement.js";
-import { isSystemHeldProviderCrash, systemHeldProviderCrashCondition } from "./native-runtime/native-terminal-hold.js";
+import { crashDecisionCurrent, isSystemHeldProviderCrash, NATIVE_PROVIDER_CRASH_HOLD_CAUSE,
+  systemHeldProviderCrashCondition } from "./native-runtime/native-terminal-hold.js";
 
 export function nativeInterruptionHold() {
   return and(
@@ -40,10 +41,45 @@ export async function handOffProviderCrash(tx: Db, candidate: typeof issueRecove
       resolutionNote: "A newer task decision superseded the provider crash." }).where(eq(issueRecoveryActions.id, action.id));
     return;
   }
+  await blockForProviderCrash(tx, task, action, runId, reason, now);
+}
+
+/** A delivered keep has consumed its one attempt. If the adapter changed, return
+ * its own watchdog to the board, never another run's or a later task decision's. */
+export async function handOffChangedCrashProvider(db: Db, run: typeof heartbeatRuns.$inferSelect, issueId: string) {
+  const { companyId, agentId, retryOfRunId } = run;
+  if (!retryOfRunId) return;
+  await db.transaction(async tx => {
+    const [task] = await tx.select().from(issues).where(and(eq(issues.companyId, companyId), eq(issues.id, issueId))).for("update");
+    if (!task || task.assigneeAgentId !== agentId || task.assigneeUserId || task.executionRunId !== run.id
+      || (task.checkoutRunId && task.checkoutRunId !== run.id)) return;
+    const [current] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(eq(heartbeatRuns.id, run.id),
+      eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, agentId), eq(heartbeatRuns.status, "running"),
+      eq(heartbeatRuns.retryOfRunId, retryOfRunId))).for("update");
+    if (!current || await hasNewerIssueRun(tx as unknown as Db, { companyId, issueId, runId: run.id })) return;
+    const [action] = await tx.select().from(issueRecoveryActions).where(and(eq(issueRecoveryActions.companyId, companyId),
+      eq(issueRecoveryActions.sourceIssueId, issueId), eq(issueRecoveryActions.returnOwnerAgentId, agentId),
+      eq(issueRecoveryActions.kind, "active_run_watchdog"), eq(issueRecoveryActions.cause, NATIVE_PROVIDER_CRASH_HOLD_CAUSE),
+      eq(issueRecoveryActions.ownerType, "system"), eq(issueRecoveryActions.status, "resolved"),
+      sql`${issueRecoveryActions.id}::text = ${run.contextSnapshot?.recoveryActionId}`,
+      sql`${issueRecoveryActions.evidence}->>'runId' = ${retryOfRunId}`,
+      sql`${issueRecoveryActions.evidence}->>'continuationRunId' = ${run.id}`,
+      sql`${issueRecoveryActions.evidence}->>'continuationDelivery' = 'delivered'`)).for("update");
+    if (!action || !crashDecisionCurrent(task, action.evidence)) return;
+    await blockForProviderCrash(tx as unknown as Db, task, action, retryOfRunId, "provider_changed", new Date());
+  });
+}
+
+async function blockForProviderCrash(tx: Db, task: typeof issues.$inferSelect, action: typeof issueRecoveryActions.$inferSelect,
+  runId: string, reason: string, now: Date) {
+  const { companyId, id: issueId } = task;
   const blocked = await issueService(tx).update(issueId, { status: "blocked" }, tx);
   if (blocked?.status !== "blocked") throw new Error("provider_crash_block_not_recorded");
-  await tx.update(issueRecoveryActions).set({ ownerType: "board", updatedAt: now, evidence: { ...action.evidence,
-    nativeFailureBlock: { runId, statusVersion: blocked.statusVersion } } }).where(eq(issueRecoveryActions.id, action.id));
+  await tx.update(issueRecoveryActions).set({ ownerType: "board", updatedAt: now,
+    ...(reason === "provider_changed" ? { status: "active", outcome: null, resolvedAt: null, resolutionNote: null,
+      nextAction: "The agent's provider changed. Restore the Pi provider before retrying the saved conversation." } : {}),
+    evidence: { ...action.evidence, nativeFailureBlock: { runId, statusVersion: blocked.statusVersion } },
+  }).where(eq(issueRecoveryActions.id, action.id));
   const { publication } = await persistActivity(tx, { companyId, actorType: "system", actorId: "execution-recovery",
     action: "issue.updated", entityType: "issue", entityId: issueId, runId,
     details: { status: "blocked", previousStatus: task.status, reason: action.cause, unblockOwner: "board" } });
