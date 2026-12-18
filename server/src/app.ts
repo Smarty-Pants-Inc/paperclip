@@ -1124,6 +1124,7 @@ export async function createApp(
       trustedLocalStdioRuntimeHost,
       toolGateway,
       connectionIntentHeartbeat,
+      pluginWorkerManager: workerManager,
     }),
   );
   api.use(connectionIntentBoardRoutes(db, connectionIntentHeartbeat));

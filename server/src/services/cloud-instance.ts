@@ -24,6 +24,7 @@ const CLOUD_STAGING_EXPERIMENTAL_KEYS: ReadonlySet<string> = new Set([
   "enableAwsConnector",
   "enableGoalsSidebarLink",
   "enableGrokBot",
+  "enableInteractiveDecisionViews",
   "enableIsolatedWorkspaces",
   "enableIsolatedWorkspacesByDefault",
   "enableIssuePlanDecompositions",

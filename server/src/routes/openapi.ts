@@ -259,6 +259,7 @@ import {
   respondIssueThreadInteractionSchema,
   skipIssueThreadInteractionSchema,
   submitIssueThreadInteractionVerdictsSchema,
+  submitIssueThreadInteractionDecisionSchema,
   withdrawIssueThreadInteractionSchema,
   // Auth / profile
   updateCurrentUserProfileSchema,
@@ -4110,6 +4111,16 @@ registry.registerPath({
 
 registry.registerPath({
   method: "get",
+  path: "/api/agents/me/inboxes/{userId}",
+  tags: ["agents"],
+  summary: "Read a person's Mine inbox (read only)",
+  description: "Agent read of any active company member's Mine inbox snapshot: the same body and order that person gets from GET /api/companies/{companyId}/inbox/mine, built with that person's read rights. Requires the inbox:read permission (an unscoped grant covers every member); low-trust runs are refused. Read only: it changes nothing in the inbox.",
+  request: { params: z.object({ userId: z.string().min(1).describe("The person's user id. They must be an active member of your company.") }) },
+  responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden },
+});
+
+registry.registerPath({
+  method: "get",
   path: "/api/agents/{id}",
   tags: ["agents"],
   summary: "Get an agent",
@@ -4130,6 +4141,31 @@ registry.registerPath({
       publicKeyPem: z.string(),
       createdAt: z.string().datetime(),
     }).nullable()),
+    401: r.unauthorized,
+    403: r.forbidden,
+    404: r.notFound,
+  },
+});
+
+registry.registerPath({
+  method: "get",
+  path: "/api/agents/{id}/activity-summary",
+  tags: ["agents"],
+  summary: "Get bounded visible activity count for an agent since a timestamp",
+  request: {
+    params: z.object({ id: z.string() }),
+    query: z.object({
+      since: z.string().datetime({ offset: true }),
+      cap: z.coerce.number().int().min(1).max(500).optional(),
+      companyId: z.string().uuid().optional(),
+    }),
+  },
+  responses: {
+    200: r.ok(z.object({
+      count: z.number().int().min(0),
+      capped: z.boolean(),
+    })),
+    400: r.badRequest,
     401: r.unauthorized,
     403: r.forbidden,
     404: r.notFound,
@@ -9338,6 +9374,24 @@ registry.registerPath({
     200: r.ok(),
     400: r.badRequest,
     401: r.unauthorized,
+    404: r.notFound,
+  },
+});
+
+registry.registerPath({
+  method: "post",
+  path: "/api/issues/{id}/interactions/{interactionId}/decision",
+  tags: ["issues"],
+  summary: "Submit a structured decision from an interactive decision view interaction",
+  request: {
+    params: z.object({ id: z.string(), interactionId: z.string() }),
+    body: jsonBody(submitIssueThreadInteractionDecisionSchema),
+  },
+  responses: {
+    200: r.ok(),
+    400: r.badRequest,
+    401: r.unauthorized,
+    403: r.forbidden,
     404: r.notFound,
   },
 });

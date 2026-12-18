@@ -28,6 +28,7 @@ import {
 } from "@paperclipai/db";
 import type { PermissionKey, PrincipalType } from "@paperclipai/shared";
 import { conflict } from "../errors.js";
+import { assertInboxReadGrantScopes, assertNoInboxReadWidening, dropInboxReadOnReactivation } from "./inbox-read-grant-scope.js";
 import { assertAssignableAgent } from "./agent-assignability.js";
 import { authorizationService, type AuthorizationActor, type AuthorizationResource } from "./authorization.js";
 import { ensureHumanRoleDefaultGrants } from "./principal-access-compatibility.js";
@@ -513,11 +514,13 @@ export function accessService(db: Db) {
     grants: GrantInput[],
     grantedByUserId: string | null,
   ) {
+    await assertInboxReadGrantScopes(db, companyId, grants);
     const member = await db.transaction(async (tx) => {
       const found = await tx.select().from(companyMemberships)
         .where(and(eq(companyMemberships.companyId, companyId), eq(companyMemberships.id, memberId)))
         .for("update").then(rows => rows[0] ?? null);
       if (!found) return null;
+      await assertNoInboxReadWidening(tx as unknown as Db, companyId, found.principalType, found.principalId, grants);
       await tx
         .delete(principalPermissionGrants)
         .where(
@@ -563,6 +566,7 @@ export function accessService(db: Db) {
     },
     grantedByUserId: string | null,
   ) {
+    await assertInboxReadGrantScopes(db, companyId, data.grants);
     const result = await memberAccessTransaction(async (tx) => {
       await tx.execute(sql`
         select ${companyMemberships.id}
@@ -622,6 +626,9 @@ export function accessService(db: Db) {
       if (existing.status === "active" && nextStatus !== "active" && existing.principalType === "user") {
         await sweepMemberConnectionAccess(tx, companyId, existing.principalId, now);
       }
+      await dropInboxReadOnReactivation(tx as unknown as Db, {
+        companyId, principalType: existing.principalType, principalId: existing.principalId, previousStatus: existing.status, nextStatus,
+      });
       const updated = await tx
         .update(companyMemberships)
         .set({
@@ -633,6 +640,7 @@ export function accessService(db: Db) {
         .returning()
         .then((rows) => rows[0] ?? existing);
 
+      await assertNoInboxReadWidening(tx as unknown as Db, companyId, existing.principalType, existing.principalId, data.grants);
       await tx
         .delete(principalPermissionGrants)
         .where(
@@ -1010,6 +1018,7 @@ export function accessService(db: Db) {
             && (existing.status !== "active" || existing.membershipRole === "viewer")) {
             await notifyChatCompanyAuthorityChange(tx, { companyId });
           }
+          await dropInboxReadOnReactivation(tx as unknown as Db, { companyId, principalType, principalId, previousStatus: existing.status, nextStatus: status });
           const updated = await tx
             .update(companyMemberships)
             .set({ status, membershipRole, updatedAt: new Date() })
@@ -1048,7 +1057,9 @@ export function accessService(db: Db) {
     grants: GrantInput[],
     grantedByUserId: string | null,
   ) {
+    await assertInboxReadGrantScopes(db, companyId, grants);
     await db.transaction(async (tx) => {
+      await assertNoInboxReadWidening(tx as unknown as Db, companyId, principalType, principalId, grants);
       await tx
         .delete(principalPermissionGrants)
         .where(
@@ -1151,6 +1162,8 @@ export function accessService(db: Db) {
       return;
     }
 
+    await assertInboxReadGrantScopes(db, companyId, [{ permissionKey, scope }]);
+    await assertNoInboxReadWidening(db, companyId, principalType, principalId, [{ permissionKey, scope }]);
     await ensureMembership(companyId, principalType, principalId, "member", "active");
 
     const existing = await db
@@ -1264,6 +1277,9 @@ export function accessService(db: Db) {
         await sweepMemberConnectionAccess(tx, companyId, existing.principalId, now);
       }
 
+      await dropInboxReadOnReactivation(tx as unknown as Db, {
+        companyId, principalType: existing.principalType, principalId: existing.principalId, previousStatus: existing.status, nextStatus,
+      });
       return tx
         .update(companyMemberships)
         .set({

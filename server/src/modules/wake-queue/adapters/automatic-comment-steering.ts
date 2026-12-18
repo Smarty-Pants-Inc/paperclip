@@ -1,4 +1,5 @@
 import { and, eq, isNull, sql } from "drizzle-orm";
+import { providerInputRedactor } from "../../../services/provider-input-redaction.js";
 import { agentWakeupRequests, databaseClientErrorCode, heartbeatRuns, issueComments, issues, type Db } from "@paperclipai/db";
 import { agentRunWritesRevoked } from "../../../agent-run-cancellation.js";
 import { logger } from "../../../middleware/logger.js";
@@ -135,6 +136,11 @@ export async function steerCommittedQueuedComment(
         entry.comment.authorUserId !== answeredByUserId || entry.comment.authorAgentId) return;
   } else if (entry.source?.kind === "interaction") return;
   if (comment?.authorUserId && (await instanceSettingsService(db).getExperimental()).enableQueuedMessageSteerCountdown) return;
+  // Ours: an automatic steer goes only when the live run's input can be masked (provider-input-redaction.ts). Otherwise
+  // the message stays queued for the next run, whose preparation masks it or fails; a goal-comment steer refused for
+  // the same reason is not sent here instead.
+  if (!await providerInputRedactor(db, { companyId: scope.companyId, issueId: scope.issueId, runId: row.run.id })
+    .then(() => true, () => false)) return;
   const input = automaticSteeringInput({ issue: row.issue, actor, queueId: head.queueId, revision: board.revision,
     targetRunId: row.run.id, commentId: head.commentId });
   const accepted = split
