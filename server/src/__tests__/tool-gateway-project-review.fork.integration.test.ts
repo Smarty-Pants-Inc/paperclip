@@ -3,7 +3,9 @@ import { eq } from "drizzle-orm";
 import { expect, it } from "vitest";
 import { heartbeatRuns, issues, principalPermissionGrants, projects, toolActionRequests, toolCatalogEntries, toolInvocations, toolPolicies, toolProfileBindings,
   toolProfileEntries, toolProfiles, toolRateLimitCounters } from "@paperclipai/db";
+import { browserUseRuns, browserUseSessions, connectionGrants, toolApplications, toolConnections } from "@paperclipai/db";
 import { pluginManifestV1Schema } from "@paperclipai/shared";
+import { secretService } from "../services/secrets.js";
 import { createPluginToolDispatcher } from "../services/plugin-tool-dispatcher.js";
 import { toolAccessService } from "../services/tool-access.js";
 import { initializeRunIdentity } from "../services/run-identity.js";
@@ -16,6 +18,48 @@ import { createRemoteMcpToolFixture, createRunFixture, createTestToolGatewayServ
 
 describeEmbeddedPostgres("connector access after a project move", () => {
   const h = useEmbeddedPostgres("project-connector-reviews-");
+  it.each(["browser_start", "browser_continue"])("keeps %s authorized after placement and attributes the hold to the live project", async name => {
+    const db = h.db;
+    const { company, agent, issue, run } = await createRunFixture(db);
+    const binding = { companyId: company.id, agentId: agent.id, issueId: issue.id, runId: run.id };
+    const { companyId } = binding;
+    await db.update(heartbeatRuns).set({ contextSnapshot: { issueId: issue.id, admittedProjectId: null } }).where(eq(heartbeatRuns.id, run.id));
+    const [b] = await db.insert(projects).values({ companyId, name: "Destination" }).returning();
+    const [app] = await db.insert(toolApplications).values({ companyId, applicationKey: "app-gallery:browser-use-cloud",
+      name: "Browser Use", type: "rest_api", status: "active" }).returning();
+    const applicationId = app!.id;
+    const [connection] = await db.insert(toolConnections).values({ companyId, applicationId, name: "Browser Use", uid: randomUUID(),
+      transport: "rest_api", status: "active", enabled: true, healthStatus: "ok", credentialPolicy: "shared",
+      config: { sourceTemplateKey: "browser-use-cloud", connectionMethodKey: "cloud-v4" } }).returning();
+    const connectionId = connection!.id;
+    const synthetic = await secretService(db).create(companyId, { name: "Browser test", key: "BROWSER_TEST", provider: "local_encrypted", value: randomUUID() });
+    const [grant] = await db.insert(connectionGrants).values({ companyId, connectionId, kind: "organization", status: "active", isDefault: true,
+      credentialSecretRefs: [{ configPath: "credentials.apiKey", secretId: synthetic.id, versionSelector: "latest" }] }).returning();
+    const [entry] = await db.insert(toolCatalogEntries).values({ companyId, applicationId, connectionId, name, toolName: name,
+      versionHash: randomUUID(), schemaHash: randomUUID(), status: "active", riskLevel: "write" }).returning();
+    await toolAccessService(db).finishGalleryAppConnection(companyId, connectionId, {
+      enabledCatalogEntryIds: [entry!.id], askFirstCatalogEntryIds: [], access: { agentIds: [agent.id] },
+    });
+    // Stop exactly at the provider boundary after both real admission checks, without creating paid work.
+    const gateway = createTestToolGatewayService(db, { remoteHttpRequest: async () => { throw new Error("No external dispatch"); } });
+    const session = await gateway.createSession(binding);
+    const tool = (await gateway.listToolsForSession(session.token)).find(t => t.upstreamToolName === name);
+    expect(tool).toBeDefined();
+    const [prior] = name === "browser_continue" ? await db.insert(browserUseSessions).values({ ...binding, connectionId,
+      grantId: grant!.id, providerSessionId: randomUUID(), status: "idle" }).returning() : [];
+    await db.update(issues).set({ projectId: b!.id }).where(eq(issues.id, issue.id));
+    const attempt = gateway.executeTool({ sessionToken: session.token, tool: tool!.name,
+      parameters: { task: "Check the fixture", ...(prior ? { sessionId: prior.id } : {}) } });
+    await expect.soft(attempt).rejects.toThrow(/could not be confirmed/);
+    const [work] = await db.select().from(browserUseRuns).where(eq(browserUseRuns.companyId, companyId));
+    expect.soft(work?.result).toMatchObject({ paperclipBudgetHold: { projectId: b!.id, dispatchCommittedAt: expect.any(String) } });
+    const [invocation] = await db.select().from(toolInvocations).where(eq(toolInvocations.companyId, companyId));
+    const scope = { ...binding, connectionId, grantId: grant!.id, invocationId: invocation!.id };
+    expect.soft(await gateway.browserUseSessionAuthorized(scope)).toBe(true);
+    await db.insert(toolPolicies).values({ companyId, name: "Disable browsing", policyType: "block", selectors: { connectionId, projectId: b!.id } });
+    expect(await gateway.browserUseSessionAuthorized(scope)).toBe(false);
+  });
+
   it.each(["tool", "project", "explicit grant"])("keeps a disabled legacy connector hidden under destination approval: %s", async scope => {
     const db = h.db;
     const { company, agent, issue, run } = await createRunFixture(db);
