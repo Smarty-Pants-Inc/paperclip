@@ -1774,7 +1774,10 @@ function commandEvictionPlan(
       continue;
     }
     if (command.type === "semantic_tool.result") {
-      if (command.status !== "completed" || command.payload.operationId === "paperclip_finish") continue;
+      // A terminal answer (paperclip_finish or paperclip_block) and its input stay: a restart that remaps a settled terminal
+      // call needs both, and the retained-session check reads its body.
+      if (command.status !== "completed" || (typeof command.payload.operationId === "string"
+        && terminalToolResultOperations.has(command.payload.operationId))) continue;
       const pairedEvents = getPairedInputIndices(command.commandId);
       if (
         pairedEvents.some((eventIndex) =>
