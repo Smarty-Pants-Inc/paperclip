@@ -33,12 +33,15 @@ export class WorkspaceSourceInspectionLimit extends Error {}
 // that authority just because backfill attached its historical source.
 export function workspaceRecoveryActionEligible() {
   const runId = sql`${issueRecoveryActions.evidence}->>'runId'`;
+  // Request IDs survive completion and exhaustion for idempotency. Only an
+  // outstanding receipt authorizes a save independently of the closed hold.
+  const requested = sql`(${issueRecoveryActions.evidence}#>>'{workspaceRecovery,status}' in ('queued', 'recovering')
+    and jsonb_typeof(${issueRecoveryActions.evidence}#>'{workspaceRecovery,requestIds}') = 'array'
+    and ${issueRecoveryActions.evidence}#>'{workspaceRecovery,requestIds}' <> '[]'::jsonb)`;
   return sql`(${issueRecoveryActions.status} in ('active', 'escalated') or
-    (${issueRecoveryActions.status} = 'cancelled'
-      and ${inArray(issueRecoveryActions.cause, workspaceExportCauses)}
-      and jsonb_typeof(${issueRecoveryActions.evidence}#>'{workspaceRecovery,requestIds}') = 'array'
-      and ${issueRecoveryActions.evidence}#>'{workspaceRecovery,requestIds}' <> '[]'::jsonb) or
+    (${issueRecoveryActions.status} = 'cancelled' and ${inArray(issueRecoveryActions.cause, workspaceExportCauses)} and ${requested}) or
     (${issueRecoveryActions.status} = 'resolved' and ${issueRecoveryActions.evidence}->'siblingWorkspaceRecovery' is null and (
+      ${requested} or
       (${issueRecoveryActions.outcome} = 'blocked'
         and ${issueRecoveryActions.evidence}#>>'{automaticRecovery,policy}' = 'preserve_without_replay_v1'
         and ${issueRecoveryActions.evidence}#>>'{automaticRecovery,replay}' = 'blocked'
