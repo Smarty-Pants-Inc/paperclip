@@ -1,3 +1,4 @@
+import { isContextCompactionRun } from "../context-compaction.js";
 import { isNativeSessionId } from "../native-runtime/index.js";
 import { and, desc, eq } from "drizzle-orm";
 import { agentConfigRevisions, heartbeatRuns, type Db, type agents, type agentTaskSessions, type issues, type projects } from "@paperclipai/db";
@@ -16,7 +17,7 @@ import {
   truncateDisplayId, type createHeartbeatRunState, type getAdapterSessionCodec,
 } from "./run-state.js";
 import {
-  buildEffectiveRunSessionConfigMetadata, readConfigFingerprintFromSessionParams,
+  buildEffectiveRunSessionConfigMetadata, holdSavedSessionConfigMetadata, readConfigFingerprintFromSessionParams,
   readConfiguredModelFromAdapterConfig, readConfiguredModelFromSessionParams, resolveTaskSessionConfigFreshness,
   stripPaperclipSessionMetadataFromSessionParams, type EffectiveRunSessionConfigMetadata,
 } from "./workspaces.js";
@@ -470,6 +471,14 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
   if (agent.adapterType !== "paperclip_runner" && !previousSessionParams && getFreshSessionHandoff) {
     const handoff = await getFreshSessionHandoff();
     if (handoff) context.paperclipFreshSessionHandoffMarkdown = handoff;
+  }
+  // A Compact now run is an empty maintenance turn: it cannot deliver the notice for a carried instructions edit, so it saves the row as it
+  // was and leaves the edit owed to the next task turn. Only an instructions edit alone: a skill version replay and a moved connection
+  // notice are read back from the saved run's own record (the pinned versions, the verified omissions), which the compaction run replaces,
+  // so holding the old fingerprint for them would reset the next turn instead.
+  if (isContextCompactionRun(context) && instructionsReplayed && skillVersionsReplayed.length === 0 && connectionNoticeReplayed.length === 0
+    && taskSession && storedFingerprintDiffers) {
+    holdSavedSessionConfigMetadata(sessionConfigMetadata, storedConfig);
   }
   return { sessionConfigMetadata, configuredModel, sessionConfigFreshness, resetTaskSession, sessionResetReason, sessionResetReasons, taskSessionForRun,
     skillVersionsReplayed, instructionsReplayed, connectionNoticeReplayed, authorizeSavedContext, taskSessionCredentialCompatible, credentialIdentityResetRunId, taskResumeSessionId, getFreshSessionHandoff, previousSessionParams };

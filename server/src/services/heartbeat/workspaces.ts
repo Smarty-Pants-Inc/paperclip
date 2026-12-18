@@ -2521,6 +2521,29 @@ export function readConfigFingerprintFromSessionParams(
   };
 }
 
+/**
+ * Fork (pi_rpc): a Compact now run keeps a carried change owed. Its maintenance turn sends no text, so it cannot tell the conversation what
+ * changed (an instructions edit, new skill versions, a moved notice), yet the run saves its row. The metadata it saves is then the row's
+ * own, so the next task turn still finds the change and delivers it. False, and nothing touched, when the saved row is not complete
+ * enough to be kept as it was (another fingerprint version, or a category it does not hold).
+ */
+export function holdSavedSessionConfigMetadata(
+  metadata: EffectiveRunSessionConfigMetadata,
+  saved: ReturnType<typeof readConfigFingerprintFromSessionParams>,
+): boolean {
+  if (!saved || saved.version !== metadata.version) return false;
+  const held = {} as Record<EffectiveRunSessionConfigCategory, string>;
+  for (const category of EFFECTIVE_RUN_SESSION_CONFIG_CATEGORIES) {
+    const value = saved.categoryFingerprints[category];
+    if (!value) return false;
+    held[category] = value;
+  }
+  metadata.fingerprint = saved.fingerprint;
+  metadata.categories = [...saved.categories];
+  metadata.categoryFingerprints = held;
+  return true;
+}
+
 function describeEffectiveRunConfigCategories(
   categories: readonly EffectiveRunSessionConfigCategory[],
 ) {
