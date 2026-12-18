@@ -90,14 +90,14 @@ describePostgres("a saved Pi task session, a skill version bump and an instructi
   type Fixture = Awaited<ReturnType<typeof seed>>;
 
   /** A new version of the instructions, through the canonical commit the Instructions tab uses. */
-  async function editInstructions(f: Fixture) {
+  async function editInstructions(f: Fixture, text?: string) {
     const target = { companyId: f.companyId, agentId: f.agentId };
     const service = agentInstructionRevisionService(db);
     const [editor] = await db.select().from(authUsers).where(eq(authUsers.id, f.editorId));
     const actor = { type: "board" as const, userId: editor!.id, source: "session" as const, isInstanceAdmin: false, companyIds: [f.companyId],
       memberships: [{ companyId: f.companyId, membershipRole: "operator", status: "active" }] } as unknown as Parameters<typeof service.commit>[1];
     const current = await service.readCurrent(target, actor);
-    const content = `# Instructions\nVersion ${randomUUID()}.\n`;
+    const content = text ?? `# Instructions\nVersion ${randomUUID()}.\n`;
     f.lastInstructions = () => content;
     await service.commit({ ...target, entryFile: "AGENTS.md", content,
       baseRevisionId: current?.revision.id ?? null, source: "board" }, actor);
@@ -198,6 +198,22 @@ describePostgres("a saved Pi task session, a skill version bump and an instructi
     expect(after.session.instructionsReplayed).toBe(false);
   }, 90_000);
 
+  it("switching the instructions A to B, Compact now, and back to A before the next turn: the conversation is still told, because the row says what the compaction ran under", async () => {
+    const f = await seed();
+    await prepareRun(f);
+    await prepareRun(f);
+    await editInstructions(f, "# Instructions\nVersion B.\n");
+    const compaction = await prepareRun(f, { context: { contextCompactionRequestId: randomUUID() } });
+    expect(compaction.session.resetTaskSession, String(compaction.session.sessionResetReason)).toBe(false);
+    // The compaction ran (and saved its native checkpoint) under B, and told the conversation nothing. Back to the original text:
+    await editInstructions(f, "# Instructions\nVersion one.\n");
+    const back = await prepareRun(f);
+    expect(back.session.resetTaskSession, String(back.session.sessionResetReason)).toBe(false);
+    // The row must not claim the original text was already delivered: the checkpoint it names holds B, so the gate needs the authorization.
+    expect(back.session.instructionsReplayed).toBe(true);
+    expect(back.session.sessionConfigFreshness.keptChangedCategories).toEqual(["instructions"]);
+  }, 90_000);
+
   it("a Compact now turn after a skill bump with the edit still keeps the session, and the next task turn does not reset", async () => {
     const f = await seed();
     await prepareRun(f);
@@ -209,6 +225,22 @@ describePostgres("a saved Pi task session, a skill version bump and an instructi
     // The skill replay is read back from the saved run's own record, which the compaction run replaced: nothing is held for it.
     const next = await prepareRun(f);
     expect(next.session.resetTaskSession, String(next.session.sessionResetReason)).toBe(false);
+    // The edit's notice is still owed to this turn, whatever else the compaction carried.
+    expect(next.session.instructionsReplayed).toBe(true);
+  }, 90_000);
+
+  it("two Compact now turns in a row keep the edit owed, and the first task turn after them delivers it once", async () => {
+    const f = await seed();
+    await prepareRun(f);
+    await prepareRun(f);
+    await editInstructions(f);
+    await prepareRun(f, { context: { contextCompactionRequestId: randomUUID() } });
+    const second = await prepareRun(f, { context: { contextCompactionRequestId: randomUUID() } });
+    expect(second.session.resetTaskSession, String(second.session.sessionResetReason)).toBe(false);
+    expect(second.session.instructionsReplayed).toBe(true);
+    const next = await prepareRun(f);
+    expect(next.session.instructionsReplayed).toBe(true);
+    expect((await prepareRun(f)).session.instructionsReplayed).toBe(false);
   }, 90_000);
 
   it("a Compact now turn with nothing changed leaves nothing owed", async () => {
@@ -705,6 +737,37 @@ describePostgres("a saved Pi task session, a skill version bump and an instructi
     const after = await prepareRun(f, { standing: G2 });
     expect(after.session.resetTaskSession).toBe(false);
     expect(after.session.connectionGuidanceReplayed).toBe(false);
+  }, 90_000);
+
+  it("guidance G1 to G2, Compact now, and back to G1 before the next turn: the conversation is still told", async () => {
+    const f = await guidanceFixture();
+    const compaction = await prepareRun(f, { standing: G2, context: { contextCompactionRequestId: randomUUID() } });
+    expect(compaction.session.resetTaskSession, String(compaction.session.sessionResetReason)).toBe(false);
+    const back = await prepareRun(f, { standing: G1 });
+    expect(back.session.resetTaskSession, String(back.session.sessionResetReason)).toBe(false);
+    expect(back.session.connectionGuidanceReplayed).toBe(true);
+  }, 90_000);
+
+  it("a complete row saved before the guidance category carries an instructions edit through Compact now, and the next turn is told", async () => {
+    const f = await seed();
+    await prepareRun(f);
+    const saved = await prepareRun(f);
+    // The row as the previous release saved it: every category but the eleventh (the guidance had no hash of its own, it was inside the
+    // adapter config's).
+    const [row] = await db.select().from(agentTaskSessions).where(eq(agentTaskSessions.agentId, f.agentId));
+    const params = row!.sessionParamsJson as Record<string, unknown>;
+    const stored = { ...(params.__paperclipConfigCategoryFingerprints as Record<string, string>) };
+    delete stored.connectionInstructions;
+    const legacyAdapterConfig = saved.session.sessionConfigMetadata.legacyCategoryFingerprints?.adapterConfig;
+    if (legacyAdapterConfig) stored.adapterConfig = legacyAdapterConfig;
+    await db.update(agentTaskSessions).set({ sessionParamsJson: { ...params, __paperclipConfigCategoryFingerprints: stored } }).where(eq(agentTaskSessions.id, row!.id));
+    await editInstructions(f);
+    const compaction = await prepareRun(f, { context: { contextCompactionRequestId: randomUUID() } });
+    expect(compaction.session.resetTaskSession, String(compaction.session.sessionResetReason)).toBe(false);
+    expect(compaction.session.instructionsReplayed).toBe(true);
+    const next = await prepareRun(f);
+    expect(next.session.resetTaskSession, String(next.session.sessionResetReason)).toBe(false);
+    expect(next.session.instructionsReplayed).toBe(true);
   }, 90_000);
 
   it("a release prompt change together with a guidance edit is refused where it was refused before, in the gate and the warm recovery", async () => {
