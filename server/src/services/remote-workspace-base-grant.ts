@@ -30,23 +30,27 @@ export async function resolveRunOwnGitHubGrant(db: Db, input: { companyId: strin
   try {
     let responsibleUserId = run.responsibleUserId === "local-board" ? null : run.responsibleUserId;
     if (run.contextId) {
-      const { resolveGitHubWorkspacePrepareCredentials } = await import("./github-operation-credentials.js");
-      const prepared = await resolveGitHubWorkspacePrepareCredentials(db, { companyId: input.companyId, runId: input.runId,
-        agentId: run.agentId, remoteUrl: input.repoUrl }) as { status: string };
-      if (prepared.status !== "available") return null;
-      // The person the captured identity acts for, as that resolution selects it.
+      // The person the captured identity acts for, as its workspace-prepare resolution selects it.
       const [context] = await db.select({ cause: runIdentityContexts.cause, responsibleUserId: runIdentityContexts.responsibleUserId })
         .from(runIdentityContexts).where(and(eq(runIdentityContexts.companyId, input.companyId), eq(runIdentityContexts.id, run.contextId)));
       if (!context) return null;
       responsibleUserId = context.cause === "company_default" ? null : context.responsibleUserId ?? null;
     }
-    // The grant selected for this run and this repository, and its coverage, before any credential is acquired.
+    // The grant selected for this run and this repository, and its coverage, before any credential is acquired or any
+    // provider is asked anything: an uncertain scope ends here.
     const selection = await resolveManagedGitHubIdentitySelection(db, input.companyId, { agentId: run.agentId, responsibleUserId,
       allowStandingDelegation: false, repository });
     const saved = (selection.connection?.config?.methodConfig as { repositories?: unknown } | undefined)?.repositories;
     const covered = selection.configured && selection.grant && selection.connection && isGitHubAppConnection(selection.connection)
       && typeof saved === "string" && saved.split(/[,\n]/).some(entry => entry.trim().toLowerCase() === repository);
     if (!covered) return null;
+    if (run.contextId) {
+      // The captured identity's own gate (trust, quarantine, availability), only for a covered repository.
+      const { resolveGitHubWorkspacePrepareCredentials } = await import("./github-operation-credentials.js");
+      const prepared = await resolveGitHubWorkspacePrepareCredentials(db, { companyId: input.companyId, runId: input.runId,
+        agentId: run.agentId, remoteUrl: input.repoUrl }) as { status: string };
+      if (prepared.status !== "available") return null;
+    }
     const issueId = run.issueId ?? (typeof run.contextSnapshot?.issueId === "string" ? run.contextSnapshot.issueId : null);
     const managed = await resolveManagedGitHubCredential(db, secretService(db), input.companyId, { agentId: run.agentId,
       heartbeatRunId: input.runId, repository, allowStandingDelegation: false, issueId, responsibleUserId,

@@ -36,6 +36,8 @@ function skipUnverifiedRecoverySource(input: { companyId: string; issueId?: stri
 export async function attachPreservedRemoteWorkspaceSnapshots(input: {
   db: Db; companyId: string; issueId: string; runId: string; workspaceId: string;
   sourceRunIds: string[]; cwd: string; storage?: StorageService; retiredOperationIds?: ReadonlySet<string>;
+  /** Ours: refuses a source workspace whose files this run may not receive (an unfinished base adoption). */
+  authorizeSourceWorkspace?: (workspaceId: string) => Promise<void>;
 }) {
   const [writer] = await input.db.select().from(heartbeatRuns).where(and(
     eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.id, input.runId),
@@ -102,6 +104,7 @@ export async function attachPreservedRemoteWorkspaceSnapshots(input: {
       companyId: input.companyId, agentId: writer.agentId, runId: writer.id,
       onBehalfOfUserId: writer.responsibleUserId === "local-board" ? null : writer.responsibleUserId },
     input.companyId, remote.workspaceId);
+    await input.authorizeSourceWorkspace?.(remote.workspaceId);
     const saved = await getWorkspaceSnapshot(input.db, { companyId: input.companyId,
       workspaceId: remote.workspaceId, snapshotId: proof.snapshotId });
     if (!saved || saved.sha256 !== proof.sha256 || saved.generation !== proof.generation) {
