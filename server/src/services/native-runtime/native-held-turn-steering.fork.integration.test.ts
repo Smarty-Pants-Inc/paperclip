@@ -1,0 +1,131 @@
+import { randomUUID } from "node:crypto";
+import { eq } from "drizzle-orm";
+import { beforeAll, expect, it } from "vitest";
+import { agents, agentWakeupRequests, completionContracts, createDb, heartbeatRunEvents, heartbeatRuns, issueComments, issues } from "@paperclipai/db";
+import { steerCommittedQueuedComment } from "../../modules/wake-queue/index.js";
+import { closeConversationResetHold } from "../../modules/wake-queue/index.js";
+import type { NativeExecutionInputV1, NativeSessionBackend } from "@paperclipai/paperclip-runner";
+import { describeEmbeddedPostgres, nativeRestartFixture } from "../../__tests__/helpers/native-restart.js";
+import { cancelNativeSession, closeHeldNativeTurn, executePaperclipNativeSession, getNativeSessionSteeringState, steerNativeSession } from "./native-session-executor.js";
+
+// A chat's live Pi turn that is working (a tool in flight) when something saved for the NEXT run (a card answer) asks the held turn to close at its next idle. The provider session is the
+// process boundary and is recorded here (the Pi driver is its own package); the executor, the database and the run's own bookkeeping are the real code.
+describeEmbeddedPostgres("a live held Pi turn that is asked to close at its next idle", () => {
+  const environment = nativeRestartFixture();
+  const piAgentId = randomUUID();
+  beforeAll(async () => {
+    const db = createDb(environment.current.temporary.connectionString);
+    await db.insert(agents).values({ id: piAgentId, companyId: environment.current.companyId, name: "Pi chat agent",
+      role: "engineer", status: "active", adapterType: "paperclip_runner",
+      adapterConfig: { provider: "pi_rpc", model: "paperclip/agent-default" }, runtimeConfig: {}, permissions: {} });
+  });
+
+  async function startLiveTurn(label: string) {
+    const fixture = await environment.seedRun(label, undefined, { agentId: piAgentId });
+    const { db, issueId, runId, native } = fixture;
+    const { companyId } = environment.current;
+    await db.update(issues).set({ conversationAgentId: piAgentId, conversationUserId: `person-${label}`, conversationState: "active" }).where(eq(issues.id, issueId));
+    const [contract] = await db.select().from(completionContracts).where(eq(completionContracts.issueId, issueId));
+    const execution: NativeExecutionInputV1 = {
+      schema: "paperclip.native-execution-input.v1",
+      binding: { companyId, agentId: piAgentId, issueId, runId, executionWorkspaceId: runId },
+      provider: { kind: "pi_rpc", model: "paperclip/agent-default", conversationMode: true },
+      task: { identifier: issueId, title: "Pi chat", description: null, prompt: "Hello.", workMode: "standard" },
+      workspace: { cwd: "/tmp", repoUrl: null, repoRef: null, branchName: null },
+      session: { normalizedSessionId: native.normalizedSessionId, driverKind: "pi_rpc", protocolVersion: 1,
+        lifecyclePolicy: { mode: "per_turn", idleTimeoutMs: null } },
+      completionContract: { id: contract.id, sha256: contract.canonicalSha256, schemaVersion: "paperclip.completion-contract.v1",
+        contract: { ...contract.contractJson, revision: String(contract.revision) } } as NativeExecutionInputV1["completionContract"],
+      interactionResponses: [], credentialBindings: [],
+    };
+    const identity = { companyId, issueId, runId, agentId: piAgentId, sessionId: native.normalizedSessionId };
+    const steered: string[] = [];
+    const calls: string[] = [];
+    let release: () => void = () => undefined;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const session = {
+      identity: () => identity,
+      capabilities: async () => ({ steering: true, goals: false, threadLineage: false } as never),
+      events: () => ({ [Symbol.asyncIterator]: () => ({ next: async () => { await gate; return { done: true as const, value: undefined }; } }) }) as never,
+      startTurn: async () => { calls.push("startTurn"); return { turnId: "turn-1" }; },
+      steer: async (input: { message: { text: string } }) => { steered.push(input.message.text); },
+      interrupt: async () => { calls.push("interrupt"); },
+      snapshot: async () => ({ identity, sessionId: identity.sessionId, backendKind: "mock" as const, activeTurnId: "turn-1" }),
+      result: async () => { await gate; return null; },
+      cancel: () => ({ settled: Promise.resolve() }),
+      close: async () => { release(); },
+    };
+    const backend: NativeSessionBackend = {
+      descriptor: async () => ({ kind: "runner", name: "pi-fixture", version: "1", capabilities: { steering: true, goals: false, threadLineage: false } as never }),
+      openSession: async () => session as never,
+    };
+    const running = executePaperclipNativeSession({ db, execution, runnerInstanceId: native.runnerInstanceId, backend, conversationMode: true })
+      .catch((error: unknown) => error);
+    return { db, runId, issueId, steered, calls, running, release: () => release() };
+  }
+
+  /** The live turn is working, then something saved for the next run (a card answer) asks the held turn to close at its next idle: the real close request, as the answer's route makes it. */
+  async function liveWorkingTurnAskedToClose(label: string) {
+    const f = await startLiveTurn(label);
+    await expect.poll(async () => (await getNativeSessionSteeringState(f.runId)).activeTurnId, { timeout: 15_000 }).toBe("turn-1");
+    // The answer is saved as a deferred wake of the chat; its route then asks the held turn to close (agent-conversations.ts, after the answer is delivered).
+    const interactionId = randomUUID();
+    await f.db.update(issues).set({ executionRunId: f.runId }).where(eq(issues.id, f.issueId));
+    await f.db.insert(agentWakeupRequests).values({ id: randomUUID(), companyId: environment.current.companyId, agentId: piAgentId, source: "automation", triggerDetail: "system",
+      reason: "issue_commented", status: "deferred_issue_execution", requestedByActorType: "user", requestedByActorId: "person", idempotencyKey: `question-response:${interactionId}`,
+      payload: { issueId: f.issueId, interactionId, interactionKind: "ask_user_questions", interactionStatus: "answered", mutation: "interaction",
+        _paperclipWakeContext: { issueId: f.issueId, taskId: f.issueId, interactionId, interactionKind: "ask_user_questions", interactionStatus: "answered", mutation: "interaction",
+          wakeReason: "issue_commented", source: "issue.interaction.respond" } } });
+    expect(await closeConversationResetHold(f.db, { companyId: environment.current.companyId, issueId: f.issueId })).toBe(false);
+    return f;
+  }
+  const finish = async (f: Awaited<ReturnType<typeof startLiveTurn>>) => {
+    await cancelNativeSession(f.runId, "test over").catch(() => undefined);
+    f.release();
+    await f.running;
+  };
+
+  it("takes a message steered in after that request: the turn is working, not closing", async () => {
+    const f = await liveWorkingTurnAskedToClose("held-steer");
+    try {
+      expect(await getNativeSessionSteeringState(f.runId)).toEqual({ disposition: "available", activeTurnId: "turn-1" });
+      await expect(steerNativeSession({ runId: f.runId, message: "a message after the answer", correlationId: randomUUID() })).resolves.toEqual({ turnId: "turn-1" });
+      expect(f.steered).toEqual(["a message after the answer"]);
+    } finally { await finish(f); }
+  }, 60_000);
+
+  // The whole path of the person's message, through the real drain (the worker that steers saved messages): the answer waits for its own run, the message is steered into the working turn.
+  it.each([["cross-process work ON", "true"], ["cross-process work OFF", "false"]] as const)("the drain steers a message saved after the answer into the working turn, %s", async (_name, flag) => {
+    const before = process.env.PAPERCLIP_CROSS_PROCESS_WORK;
+    process.env.PAPERCLIP_CROSS_PROCESS_WORK = flag;
+    const f = await liveWorkingTurnAskedToClose(`held-drain-${flag}`);
+    try {
+      const { companyId } = environment.current;
+      const [run] = await f.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId));
+      const messageId = randomUUID(), at = new Date(run!.createdAt.getTime() + 1_000);
+      await f.db.insert(issueComments).values({ id: messageId, companyId, issueId: f.issueId, authorType: "user", authorUserId: `person-held-drain-${flag}`, body: "a message after the answer", createdAt: at, updatedAt: at });
+      await f.db.insert(agentWakeupRequests).values({ id: randomUUID(), companyId, agentId: piAgentId, source: "on_demand", triggerDetail: "manual", reason: "issue_commented",
+        status: "deferred_issue_execution", requestedByActorType: "user", requestedByActorId: `person-held-drain-${flag}`, requestedAt: at, idempotencyKey: `conversation-comment:${messageId}`,
+        payload: { issueId: f.issueId, commentId: messageId, _paperclipWakeContext: { issueId: f.issueId, taskId: f.issueId, source: "issue.comment", wakeReason: "issue_commented",
+          commentId: messageId, wakeCommentId: messageId, wakeCommentIds: [messageId] } } });
+      await f.db.insert(heartbeatRunEvents).values({ companyId, runId: f.runId, agentId: piAgentId, seq: 1_000, eventType: "turn.started", payload: { prpEvent: { turnId: "turn-1" } } });
+      const outcome = await steerCommittedQueuedComment(f.db, { companyId, issueId: f.issueId, agentId: piAgentId })
+        .then(value => value === undefined ? "none" : "sent", (error: { code?: string }) => `threw:${error.code ?? String(error)}`);
+      expect({ outcome, steered: f.steered }).toEqual({ outcome: "sent", steered: [expect.stringContaining("a message after the answer")] });
+    } finally {
+      if (before === undefined) delete process.env.PAPERCLIP_CROSS_PROCESS_WORK; else process.env.PAPERCLIP_CROSS_PROCESS_WORK = before;
+      await finish(f);
+    }
+  }, 60_000);
+
+  it("still refuses a message while a close request is being made (the fence of a close that is really under way)", async () => {
+    const f = await startLiveTurn("held-closing");
+    try {
+      await expect.poll(async () => (await getNativeSessionSteeringState(f.runId)).activeTurnId, { timeout: 15_000 }).toBe("turn-1");
+      // A close that is under way: its fence is up for as long as the request is being made.
+      const closing = closeHeldNativeTurn(f.runId);
+      await expect(steerNativeSession({ runId: f.runId, message: "too late", correlationId: randomUUID() })).rejects.toMatchObject({ code: "steering_stale_turn" });
+      await closing;
+    } finally { await finish(f); }
+  }, 60_000);
+});
