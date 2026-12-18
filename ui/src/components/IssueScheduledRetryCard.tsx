@@ -89,9 +89,9 @@ export function IssueScheduledRetryCard({
   } else {
     titleSuffix = "pending schedule";
   }
-  const title = manualQuotaWait ? "No reset time reported. Retry now or reply to check again." : `${titleAction} ${titleSuffix}`;
+  const title = manualQuotaWait ? "The provider hasn't said when this quota resets. Retry now, or reply, to check again." : `${titleAction} ${titleSuffix}`;
 
-  const helperIdle = manualQuotaWait ? "Checks available quota" : continuation
+  const helperIdle = manualQuotaWait ? "Checks the quota now" : continuation
     ? "Pulls continuation forward immediately"
     : "Pulls retry forward immediately";
   const isError = retryNow.isError || retryNow.lastError !== null;
