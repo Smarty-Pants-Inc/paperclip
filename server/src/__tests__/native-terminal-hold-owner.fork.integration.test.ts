@@ -22,6 +22,7 @@ import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } fro
 import { errorHandler } from "../middleware/index.js";
 import { attentionRoutes } from "../routes/attention.js";
 import { heartbeatService } from "../services/heartbeat.js";
+import { issueService } from "../services/issues.js";
 import { NATIVE_COMPLETION_CONTRACT_SCHEMA } from "../services/native-runtime/completion-contracts.js";
 import { executionControlSchedule } from "../services/execution-control-work.js";
 import { createDeliveryWorkCoordinator } from "../services/delivery-work-coordinator.js";
@@ -121,6 +122,10 @@ suite("a native run's terminal hold while the system can still recover it", () =
     const cut = await cutOffRun(companyId, workerId);
 
     expect(await inboxItemsAbout(companyId, cut.issueId)).toEqual([]);
+    // The task list probes a bare root directly, without the Inbox's preloaded recovery facts.
+    const [task] = await db.select().from(issues).where(eq(issues.id, cut.issueId));
+    const attention = await issueService(db).listBlockerAttention(companyId, [task!]);
+    expect(attention.get(cut.issueId)).toMatchObject({ state: "covered", blockingTreeLive: true });
   }, 60_000);
 
   /** The lead waits on the person's task as its parent. */

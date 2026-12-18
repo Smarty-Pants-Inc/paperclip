@@ -5058,8 +5058,8 @@ async function readIssueBlockerAttentionBatch(
   }
 
   // `classifyPath` and `pathHasLiveWork` only inspect downstream blocker/child
-  // nodes (`observedNodes`). When `edgeCount === 0` (`observedNodes.size === 0`),
-  // roots only check `activeIssueIds`, so all wait/recovery/agent queries skip.
+  // nodes (`observedNodes`). Bare roots also need the system-held recovery fact,
+  // but still skip the downstream interaction, approval and agent queries.
   const explicitWaitCandidateIds = [...observedNodes.values()]
     .filter((node) => node.status !== "done")
     .map((node) => node.id);
@@ -5275,7 +5275,7 @@ async function readIssueBlockerAttentionBatch(
             (row) =>
               row.companyId === companyId &&
               (row.status === "active" || row.status === "escalated") &&
-              explicitWaitCandidateIdSet.has(row.sourceIssueId),
+              (row.systemHeld ? nodeIdSet : explicitWaitCandidateIdSet).has(row.sourceIssueId),
           ),
         )
       : (async () => {
@@ -5289,7 +5289,7 @@ async function readIssueBlockerAttentionBatch(
             systemHeld: boolean;
           }> = [];
           for (const chunk of chunkList(
-            explicitWaitCandidateIds,
+            nodeIds,
             ISSUE_LIST_RELATED_QUERY_CHUNK_SIZE,
           )) {
             out.push(
