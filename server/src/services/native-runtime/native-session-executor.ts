@@ -910,6 +910,8 @@ type WarmNativeSession = {
   finishRelease?: () => Promise<void>;
   closeOnReleaseReason?: string;
   idleCloseRetries?: number;
+  /** The rejection of this owner's last failed idle close. A retry that returns the same one re-attempted nothing. */
+  lastIdleCloseRejection?: unknown;
   /** Set by a terminal destroy's failed close: its retries never stop an unsaved Runner. */
   forbidUnsettledStop?: boolean;
   /** Set by a terminal destroy's failed close: runs once after a later close of this owner succeeds (its save is confirmed). */
@@ -1020,6 +1022,8 @@ async function closeWarmNativeSession(entry: WarmNativeSession, reason: string, 
   time?: PredecessorStepTimer;
   /** Called once the retirement settled, with the Runner's own step durations (whole ms) when it reported them. */
   onClosed?: (timings: Readonly<Record<string, number>> | undefined) => void;
+  /** Whether a failure leaves its error event on the owner run. A retry of a failed idle close does not add another. */
+  recordFailure?: boolean;
 }) {
   if (entry.controllerDetachedForRestart) return detachReleasedWarmNativeSession(entry);
   // Revoke before awaiting process retirement/checkpoint IO.
@@ -1058,7 +1062,7 @@ async function closeWarmNativeSession(entry: WarmNativeSession, reason: string, 
       }
       if (!retiredWithoutCheckpoint) {
         entry.failedCloses = (entry.failedCloses ?? 0) + 1;
-        void recordWarmCloseFailure(entry, error, reason, entry.failedCloses);
+        if (options?.recordFailure !== false) void recordWarmCloseFailure(entry, error, reason, entry.failedCloses);
         try { await entry.instructionWorkingCopy?.retirementFailed?.(); }
         catch (receiptError) { throw new AggregateError([error, receiptError], "Warm instruction retirement and receipt both failed"); }
         throw error;
@@ -10552,7 +10556,9 @@ function armWarmNativeSessionIdleTimer(
     current.busy = true;
     const released = current.released === true;
     if (!released) current.closeOnReleaseReason = "warm native session idle timeout";
-    const closing = (released ? detachReleasedWarmNativeSession(current) : closeWarmNativeSession(current, current.closeOnReleaseReason!, "idle_timer"))
+    // One failed idle close leaves one error event on the owner run; its retries add none.
+    const closing = (released ? detachReleasedWarmNativeSession(current)
+      : closeWarmNativeSession(current, current.closeOnReleaseReason!, "idle_timer", { recordFailure: !current.idleCloseRetries }))
       .then(async () => {
         forgetWarmNativeSession(sessionId, current);
         if (released) return;
@@ -10570,12 +10576,23 @@ function armWarmNativeSessionIdleTimer(
           closeAttempt: (current.idleCloseRetries ?? 0) + 1 },
         released ? "idle warm native session detach failed" : "idle warm native session close failed");
         if (released) return;
+        // A close that cannot be attempted again (its transport keeps the first failure) returns the very same rejection.
+        const rejection = error instanceof AggregateError ? error.errors[0] : error;
+        const repeated = current.lastIdleCloseRejection !== undefined && current.lastIdleCloseRejection === rejection;
+        current.lastIdleCloseRejection = rejection;
         return warmCloseFailureProvesOwnerGone(current, error, undefined, !current.forbidUnsettledStop).then(gone => {
           if (gone) {
             logger.warn({ runId: current.runId, issueId: current.issueId, environmentId: current.environmentId,
               providerLeaseId: current.providerLeaseId ?? null },
             "warm native session's Runner or sandbox is gone; released its owner");
             forgetWarmNativeSession(sessionId, current);
+            return;
+          }
+          if (repeated) {
+            // No later retry can do more. Keep the owner, as base does after its retries.
+            logger.warn({ runId: current.runId, issueId: current.issueId, environmentId: current.environmentId,
+              providerLeaseId: current.providerLeaseId ?? null, closeAttempt: (current.idleCloseRetries ?? 0) + 1 },
+            "idle warm native session close returned its earlier failure; stopped retrying it");
             return;
           }
           armWarmIdleCloseRetry(sessionId, current);
