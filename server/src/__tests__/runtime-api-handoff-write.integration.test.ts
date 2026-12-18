@@ -3,7 +3,7 @@ import { join } from "node:path";
 import { eq, sql } from "drizzle-orm";
 import express from "express";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { heartbeatRuns, issueAttachments, nativeRunFinalizations } from "@paperclipai/db";
+import { assets, heartbeatRuns, issueAttachments, nativeRunFinalizations, storedObjectDeletions } from "@paperclipai/db";
 import { createLocalAgentJwt } from "../agent-auth-jwt.js";
 import { createPaperclipHttpServer } from "../http/server.js";
 import { admitOnlyLiveRunCalls, liveRunCallLastBoundary, setLiveRunDurableOwnership } from "../http/live-run-call-admission.js";
@@ -34,7 +34,7 @@ describeEmbeddedPostgres("a native attachment across controller hand-over", () =
   });
   afterEach(() => { setLiveRunDurableOwnership(null); runtimeApiInternals.resetForTests(); vi.unstubAllEnvs(); });
 
-  it.each(["storage", "insert", "connected-storage"] as const)("cuts a call stuck at %s without blocking reattach or writing later", async stage => {
+  it.each(["storage", "insert", "connected-storage", "delete", "finalizer", "stop"] as const)("preserves attachment ownership across %s", async stage => {
     const { db, issueId, runId, native } = await fixture.seedRun(`DRAIN-${stage}`);
     const { agentId, companyId, runtimeRoot, successor } = fixture.current;
     await db.update(heartbeatRuns).set({ processPid: process.pid, processStartedAt: new Date(0), runnerProfileJson: {
@@ -56,7 +56,7 @@ describeEmbeddedPostgres("a native attachment across controller hand-over", () =
       const result = await put(input);
       if (input.originalFilename === "cut.txt") {
         stored.resolve();
-        if (stage !== "insert") await release.promise;
+        if (stage !== "insert" && stage !== "stop") await release.promise;
       }
       return result;
     };
@@ -97,7 +97,33 @@ describeEmbeddedPostgres("a native attachment across controller hand-over", () =
       if (stage !== "storage") admitOnlyLiveRunCalls(server);
       expect(await upload("control.txt")).toMatchObject({ ok: true, status: 201 });
       expect(await attachments()).toHaveLength(1);
-      if (stage === "insert") {
+      if (stage === "delete") {
+        // Pause after the real storage removal, before the route can do any further SQL. It must already
+        // have atomically removed the reference and left durable cleanup for a successor.
+        const [attachment] = await attachments();
+        const [asset] = await db.select().from(assets).where(eq(assets.id, attachment!.assetId));
+        const remove = storage.deleteObject.bind(storage);
+        storage.deleteObject = async (...args) => {
+          await remove(...args);
+          stored.resolve();
+          await release.promise;
+        };
+        const deleting = fetch(`${resolveLocalRuntimeApiUrl()}/api/attachments/${attachment!.id}`, {
+          method: "DELETE", headers: { authorization: `Bearer ${createLocalAgentJwt(agentId, companyId, "paperclip_runner", runId)}` },
+        });
+        await stored.promise;
+        try {
+          expect((await storage.headObject(companyId, asset!.objectKey)).exists).toBe(false);
+          expect(await attachments()).toHaveLength(0);
+          expect(await db.select().from(storedObjectDeletions).where(eq(storedObjectDeletions.objectKey, asset!.objectKey)))
+            .toMatchObject([{ companyId, kind: "asset" }]);
+        } finally {
+          release.resolve();
+          expect((await deleting).status).toBe(200);
+        }
+        return;
+      }
+      if (stage === "insert" || stage === "stop") {
         const locked = Promise.withResolvers<void>();
         lock = db.transaction(async tx => {
           await tx.execute(sql`lock table assets in share mode`);
@@ -109,9 +135,32 @@ describeEmbeddedPostgres("a native attachment across controller hand-over", () =
       cut = true;
       const posting = upload("cut.txt");
       await stored.promise;
-      if (stage === "insert") {
+      if (stage === "finalizer") {
+        // Normal release and finalizer acquisition preserve the controller boot and generation. Delay local
+        // release notification so that the database proof, not just a process flag, has to refuse registration.
+        await db.update(nativeRunFinalizations).set({ leaseOwner: `native-finalizer:${randomUUID()}` })
+          .where(eq(nativeRunFinalizations.runId, runId));
+        release.resolve();
+        const reply = await posting;
+        expect(await attachments()).toHaveLength(1);
+        expect(reply).toMatchObject({ ok: false });
+        return;
+      }
+      if (stage === "insert" || stage === "stop") {
         await expect.poll(async () => (await db.execute(sql`select 1 from pg_stat_activity where datname=current_database()
           and wait_event_type='Lock' and query ilike '%insert into "assets"%'`)).length).toBe(1);
+      }
+      if (stage === "stop") {
+        // At the INSERT the upload already owns the run row. Stop takes the coordinator first; if it can
+        // obtain it now, each side would wait for the other. A real NOWAIT probe avoids relying on a victim.
+        const coordinator = await db.transaction(async tx => tx.select({ id: nativeRunFinalizations.runId })
+          .from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, runId)).for("update", { noWait: true }))
+          .then(() => "acquired", error => error.cause?.code ?? error.code);
+        release.resolve();
+        await lock;
+        expect(await posting).toMatchObject({ ok: true, status: 201 });
+        expect(coordinator).toBe("55P03");
+        return;
       }
       admitOnlyLiveRunCalls(server);
       if (stage !== "connected-storage") {
