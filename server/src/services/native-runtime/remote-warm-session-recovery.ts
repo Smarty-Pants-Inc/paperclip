@@ -1,16 +1,20 @@
 import { and, eq } from "drizzle-orm";
-import { agents, companies, environmentLeases, heartbeatRuns, issues, nativeRunFinalizations, type Db } from "@paperclipai/db";
+import { agents, companies, environmentLeases, heartbeatRuns, issues, nativeRunFinalizations, nativeRunnerCheckpoints, type Db } from "@paperclipai/db";
 import type { AdapterExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
 import { parseNativeExecutionInput, type NativeExecutionInput, type PersistedNativeSession, type DurableRecoveryIdentity } from "../../vendor/paperclip-runner/index.js";
 import {
   currentNativeControllerIdentity,
   evaluateNativeControllerTakeover,
   liveWarmSessionOwnerRetryAt,
+  predecessorWarmOwner,
   persistedWarmLifecyclePolicy,
   recordLegacyHostFallbackProof,
   WARM_OWNER_RECHECK_MS,
 } from "./native-restart-recovery.js";
 import { NativeControllerRecoveryWaitingError, readNativeControllerRecovery } from "./native-controller-recovery.js";
+import { currentSameRunResumeClaim } from "./same-run-resume-disposition.js";
+import { nativeSessionProviderEvidence } from "./native-session-resume.js";
+import { logger } from "../../middleware/logger.js";
 import { NativePredecessorRetirementUnprovenError } from "./predecessor-retirement.js";
 import { readyPortableTaskSource } from "../plugin-task-ownership.js";
 
@@ -44,6 +48,54 @@ export async function waitForLiveWarmSessionOwner(input: {
   const checkpointedAt = await input.checkpointedAt();
   if (checkpointedAt && finishedAt && checkpointedAt >= finishedAt) return;
   throw new NativeControllerRecoveryWaitingError(retryAt, { runId: input.priorRunId, controllerBootId: owner.controllerBootId });
+}
+
+/**
+ * A same-run retry of a warm bootstrap that carries its predecessor's session (a checkpoint with the provider's
+ * session, no provider session of its own yet) waits, as every run of that session does, while the predecessor's
+ * controller still holds the session warm. So does a retry that already waited on that owner. The wait then follows
+ * the retained-owner path: the owner is asked to hand the session over, and the wait ends at its bound with the
+ * session kept. Restart recovery has its own owner checks, so its attempts are left alone.
+ */
+export async function waitForWarmPredecessorOfSameRunRetry(input: {
+  db: Db; execution: NativeExecutionInput; leaseOwner?: string; restartRecovery?: unknown; now?: Date;
+}): Promise<void> {
+  if (!input.leaseOwner || input.restartRecovery) return;
+  const { binding } = input.execution;
+  let owner: Awaited<ReturnType<typeof predecessorWarmOwner>> = null;
+  try {
+    const [coordinator] = await input.db.select({ recoveryHistory: nativeRunFinalizations.recoveryHistory,
+      controllerBootId: nativeRunFinalizations.controllerBootId, controllerGeneration: nativeRunFinalizations.controllerGeneration,
+      leaseOwner: nativeRunFinalizations.leaseOwner, attempt: nativeRunFinalizations.attempt })
+      .from(nativeRunFinalizations).where(and(eq(nativeRunFinalizations.runId, binding.runId),
+        eq(nativeRunFinalizations.companyId, binding.companyId))).limit(1);
+    // Only this attempt's own claim counts, read past any later entry of another writer, and only for a retry the
+    // owner wait admits: an unstarted one, or one past its first provider attempt with no provider evidence and no
+    // checkpoint authority of its own (it carries its predecessor's session untouched).
+    const claim = coordinator?.leaseOwner === input.leaseOwner ? currentSameRunResumeClaim(coordinator) : null;
+    if (claim && coordinator!.attempt !== 0) {
+      const [authority] = await input.db.select({ runId: nativeRunnerCheckpoints.runId }).from(nativeRunnerCheckpoints)
+        .where(and(eq(nativeRunnerCheckpoints.companyId, binding.companyId), eq(nativeRunnerCheckpoints.runId, binding.runId))).limit(1);
+      if (authority || (await nativeSessionProviderEvidence(input.db, [binding.runId])).has(binding.runId)) return;
+    }
+    const evidence = claim?.evidence !== null && typeof claim?.evidence === "object" ? claim.evidence as Record<string, unknown> : {};
+    if (!claim) return;
+    // A retry that waited on an owner, or that has no provider session of its own yet (a bootstrap retry, or a
+    // resume deferred before provider work), meets the predecessor's owner like every run of the session.
+    if (!evidence.waitingForOwner && evidence.providerSessionEstablished !== false) return;
+    const [run] = await input.db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.id, binding.runId),
+      eq(heartbeatRuns.companyId, binding.companyId))).limit(1);
+    if (!run) return;
+    const checkpoint = run.runnerProfileJson?.sessionCheckpoint as Record<string, unknown> | undefined;
+    owner = await predecessorWarmOwner(input.db, run, checkpoint?.providerSessionId, input.now ?? new Date());
+  } catch (error) {
+    // A failed read decides nothing: the attempt goes on to the session's own owner checks, which wait on a live
+    // owner as well, instead of stranding the run on its claim.
+    logger.warn({ err: error, runId: binding.runId }, "could not read a same-run retry's warm predecessor; continuing to the session's owner checks");
+    return;
+  }
+  if (!owner?.controllerBootId) return;
+  throw new NativeControllerRecoveryWaitingError(owner.retryAt, { runId: owner.runId, controllerBootId: owner.controllerBootId });
 }
 
 export type RemoteWarmSessionRecovery = {

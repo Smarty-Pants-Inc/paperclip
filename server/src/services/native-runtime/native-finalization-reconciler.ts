@@ -4,12 +4,16 @@ import {
   appendBoundedRecoveryHistory,
   persistedWarmLifecyclePolicy,
   PREDECESSOR_WARM_OWNER_DEFER_ROUTING,
+  predecessorWarmOwner,
   predecessorWarmOwnerRetryAt,
 } from "./native-restart-recovery.js";
+import { WARM_OWNER_HANDOVER_TIMEOUT_MS, warmOwnerHandoverHint } from "./native-controller-recovery.js";
 import { notifyLiveRunRecovery } from "../live-run-recovery-notifications.js";
 import { currentControllerProcessStamp } from "../controller-process-identity.js";
 import { crossProcessWorkEnabled } from "../cross-process-work.js";
 import { NATIVE_SESSION_RESUMPTION_ISSUE_STATUSES } from "./native-session-resumption-statuses.js";
+import { NATIVE_AGENT_DIRECTORY_BUSY_WAIT, NATIVE_RESUME_PREPARATION_FAILED } from "./native-recovery-wait-codes.js";
+import { FROM_SAME_RUN_CLAIM_KEY } from "./same-run-resume-disposition.js";
 import { notifyExternalAgentSettlement } from "../../modules/external-agents/index.js";
 import { pendingNativeRunProjectionCondition } from "./native-run-projection.js";
 import { wakeWorkspaceWaitersAfterRunEnded } from "../workspace-busy-wake-after-run-end.js";
@@ -47,6 +51,7 @@ import {
   heartbeatRuns,
   issues,
   nativeRunFinalizations,
+  nativeRunnerCheckpoints,
   nativeRunResults,
   statusDecisionEffects,
   statusDecisions,
@@ -82,7 +87,7 @@ import {
   type NativeAuthoritativeIssueStatus,
 } from "./status-arbiter.js";
 
-import { readNativeSessionResumptionAgent, restoreNativeSessionExecution } from "./native-session-resumption-admission.js";
+import { admitNativeSessionResumptionAgent, restoreNativeSessionExecution } from "./native-session-resumption-admission.js";
 import { retireSupersededNativeRetry } from "./native-superseded-retry.js";
 import { legacyWorkspaceRecoveryNotMigrated } from "../legacy-workspace-recovery-migration.js";
 
@@ -106,6 +111,8 @@ export async function dispatchNativeSessionResumptions(input: {
   dispatch: (claim: NativeSessionResumeClaim) => void;
   deferIneligible?: boolean;
   onError?: (error: unknown) => void;
+  /** Called for each candidate the claim deferred instead of claiming. */
+  onDeferred?: (runId: string) => void;
 }) {
   const claims = await claimNativeSessionResumptions(input);
   for (const claim of claims) input.dispatch(claim);
@@ -126,6 +133,8 @@ export async function claimNativeSessionResumptions(input: {
   limit?: number;
   deferIneligible?: boolean;
   onError?: (error: unknown) => void;
+  /** Called for each candidate the claim deferred instead of claiming. */
+  onDeferred?: (runId: string) => void;
 }): Promise<NativeSessionResumeClaim[]> {
   const now = input.now ?? new Date();
   const candidates = await input.db
@@ -171,6 +180,9 @@ export async function claimNativeSessionResumptions(input: {
     let claimedAttempt = 0;
     let leaseLiveByDatabaseClock = false;
     let restartOnlyRouted = false;
+    let ownerWaitDeferred = false;
+    // The check that left the candidate unclaimed, named when the candidate is deferred.
+    let refusedBy = "claim_failed";
     const claimed = await input.db.transaction(async (tx) => {
       endedRunningRun = false;
       await tx.execute(sql`select set_config('statement_timeout', '10000', true), set_config('lock_timeout', '2000', true)`);
@@ -180,7 +192,7 @@ export async function claimNativeSessionResumptions(input: {
       const [issue] = await tx.select().from(issues).where(and(
         eq(issues.companyId, candidate.companyId), eq(issues.id, candidate.issueId),
       )).for("update").limit(1);
-      if (!issue) return false;
+      if (!issue) { refusedBy = "issue_missing"; return false; }
       const [coordinator] = await tx.select().from(nativeRunFinalizations).where(and(
         eq(nativeRunFinalizations.companyId, candidate.companyId), eq(nativeRunFinalizations.runId, candidate.runId),
         eq(nativeRunFinalizations.issueId, issue.id),
@@ -189,7 +201,7 @@ export async function claimNativeSessionResumptions(input: {
         eq(heartbeatRuns.companyId, candidate.companyId), eq(heartbeatRuns.id, candidate.runId),
         eq(heartbeatRuns.nativeIssueId, issue.id),
       )).for("update").limit(1);
-      if (!run || !coordinator || run.runnerProfileJson?.legacyWorkspaceRecoveryMigration != null) return false;
+      if (!run || !coordinator || run.runnerProfileJson?.legacyWorkspaceRecoveryMigration != null) { refusedBy = "run_not_resumable"; return false; }
       const retiredSuperseded = await retireSupersededNativeRetry(tx as unknown as Db, {
         run, coordinator, issueExecutionRunId: issue.executionRunId, now,
       });
@@ -199,8 +211,16 @@ export async function claimNativeSessionResumptions(input: {
         }
         return false;
       }
-      if (!(NATIVE_SESSION_RESUMPTION_ISSUE_STATUSES as readonly string[]).includes(issue.status)) return false;
+      if (!(NATIVE_SESSION_RESUMPTION_ISSUE_STATUSES as readonly string[]).includes(issue.status)) { refusedBy = "task_status"; return false; }
       const row = { run, coordinator };
+      refusedBy = row.run.runtimeMode !== "native" ? "not_native"
+        : isNativeRunnerOwnershipHeld(row.run) ? "runner_ownership_held"
+        : row.run.processPid !== null || row.run.processGroupId !== null ? "process_identity"
+        : row.coordinator.resultId ? "result_recorded"
+        : row.coordinator.phase !== "retryable_failure" ? "phase"
+        : row.coordinator.nextAttemptAt && row.coordinator.nextAttemptAt > now ? "not_due"
+        : row.coordinator.leaseOwner && row.coordinator.leaseExpiresAt && row.coordinator.leaseExpiresAt > now ? "lease_live"
+        : "run_status";
       if (
         row.run.runtimeMode !== "native" ||
         isNativeRunnerOwnershipHeld(row.run) ||
@@ -217,8 +237,10 @@ export async function claimNativeSessionResumptions(input: {
       )
         return false;
 
-      const agent = await readNativeSessionResumptionAgent(tx as unknown as Db, { issue, run, coordinator });
-      if (!agent) return false;
+      const admission = await admitNativeSessionResumptionAgent(tx as unknown as Db, { issue, run, coordinator });
+      if (!("agent" in admission)) { refusedBy = admission.refused; return false; }
+      const { agent } = admission;
+      refusedBy = "claim_failed";
 
       const profile = row.run.runnerProfileJson ?? {};
       const persistedInput = profile.nativeExecutionInput;
@@ -259,11 +281,60 @@ export async function claimNativeSessionResumptions(input: {
         (typeof checkpointRecord.providerSessionId === "string"
           && checkpointRecord.providerSessionId.length > 0)
         || Object.keys(record(checkpointRecord.providerIdentity)).length > 0;
+      // A same-run retry past its first provider attempt that did no provider work of its own carries its
+      // predecessor's session. While the predecessor's warm owner is live, the owner wait cannot take it once leased
+      // (it admits only an attempt that has not started), so it waits here, under this lock and before any lease:
+      // the first time it meets the owner is kept, the owner is asked to hand over, and it is due again at the
+      // owner's next re-check, never past the hand-over bound. At the bound it is claimed, and its attempt's owner
+      // wait ends the run before any provider turn with the session kept.
+      let inheritedRetryPastFirstAttempt = false;
+      if (
+        !providerEvent
+        && row.coordinator.attempt > 0
+        && (row.coordinator.failureCode === NATIVE_RESUME_PREPARATION_FAILED || row.coordinator.failureCode === NATIVE_AGENT_DIRECTORY_BUSY_WAIT)
+        && checkpointHasProviderIdentity
+        && persistedWarmLifecyclePolicy(profile) !== null
+      ) {
+        const [ownAuthority] = await tx.select({ runId: nativeRunnerCheckpoints.runId }).from(nativeRunnerCheckpoints)
+          .where(and(eq(nativeRunnerCheckpoints.companyId, row.run.companyId), eq(nativeRunnerCheckpoints.runId, row.run.id))).limit(1);
+        // Proven untouched: restart recovery's routing below is not for it (it would re-attach to the owner's Runner);
+        // this dispatcher keeps it, waiting here while the owner lives and claiming it at the bound or once it is gone.
+        inheritedRetryPastFirstAttempt = !ownAuthority;
+        const owner = ownAuthority ? null : await predecessorWarmOwner(tx, row.run, checkpointRecord.providerSessionId, now);
+        if (owner?.controllerBootId) {
+          const prior = record(failureDetail.waitingForOwner);
+          const since = prior.runId === owner.runId && prior.controllerBootId === owner.controllerBootId
+            && typeof prior.since === "string" ? prior.since : now.toISOString();
+          const bound = Date.parse(since) + WARM_OWNER_HANDOVER_TIMEOUT_MS;
+          if (now.getTime() < bound) {
+            const waitingForOwner = { runId: owner.runId, controllerBootId: owner.controllerBootId };
+            await notifyLiveRunRecovery(tx, { companyId: row.run.companyId, runId: row.run.id, agentId: row.run.agentId });
+            await notifyDeliveryWork(tx, DELIVERY_QUEUES.nativeWarmOwnerHandover,
+              warmOwnerHandoverHint({ ...waitingForOwner, companyId: row.run.companyId }));
+            await tx.update(nativeRunFinalizations).set({
+              nextAttemptAt: new Date(Math.min(owner.retryAt.getTime(), bound)),
+              failureDetail: { ...failureDetail, waitingForOwner: { ...waitingForOwner, since } },
+              updatedAt: now,
+            }).where(eq(nativeRunFinalizations.runId, row.run.id));
+            ownerWaitDeferred = true;
+            return false;
+          }
+        }
+      }
       // Even before restart recovery has written restartOnlyRouting, if a failed warm bootstrap_retry
       // follow-up still has a live warm predecessor controller, route it to restart recovery and defer
       // rather than letting the ordinary retry dispatcher claim it without checking A.
+      // A same-run retry handed back after a failed preparation, or deferred by a busy agent directory, stays with
+      // this dispatcher: restart recovery leaves those to the same-run retry. Its attempt waits on the predecessor's
+      // live warm owner itself, as every run of the session does (hand-over requested, and ended at the hand-over
+      // bound with the session kept).
+      const sameRunRetryExit = row.coordinator.failureCode === NATIVE_RESUME_PREPARATION_FAILED
+        || (row.coordinator.failureCode === NATIVE_AGENT_DIRECTORY_BUSY_WAIT && failureDetail[FROM_SAME_RUN_CLAIM_KEY] === true
+          && row.coordinator.attempt === 0);
       if (
         !providerEvent
+        && !sameRunRetryExit
+        && !inheritedRetryPastFirstAttempt
         && failureDetail.recoveryMode === "bootstrap_retry"
         && failureDetail.providerSessionEstablished === false
         && checkpointHasProviderIdentity
@@ -432,11 +503,12 @@ export async function claimNativeSessionResumptions(input: {
     // The run left running in the committed transaction: wake its waiters now.
     if (endedRunningRun) await wakeWorkspaceWaitersAfterRunEnded(input.db, candidate.runId);
     if (claimed) claims.push({ runId: candidate.runId, leaseOwner, attempt: claimedAttempt });
-    else if (!leaseLiveByDatabaseClock && !restartOnlyRouted && (claimFailed || input.deferIneligible !== false)) await input.db.transaction(async tx => {
+    else if (!leaseLiveByDatabaseClock && !restartOnlyRouted && !ownerWaitDeferred && (claimFailed || input.deferIneligible !== false)) await input.db.transaction(async tx => {
       await tx.execute(sql`select set_config('statement_timeout', '10000', true), set_config('lock_timeout', '2000', true)`);
       await notifyLiveRunRecovery(tx, { companyId: candidate.companyId, runId: candidate.runId });
-      await tx.update(nativeRunFinalizations).set({
-        nextAttemptAt: new Date(now.getTime() + 30_000),
+      const deferredUntil = new Date(now.getTime() + 30_000);
+      const deferred = await tx.update(nativeRunFinalizations).set({
+        nextAttemptAt: deferredUntil,
         updatedAt: now,
       }).where(and(
         eq(nativeRunFinalizations.companyId, candidate.companyId),
@@ -447,7 +519,13 @@ export async function claimNativeSessionResumptions(input: {
         isNull(nativeRunFinalizations.resultId),
         or(isNull(nativeRunFinalizations.nextAttemptAt), lte(nativeRunFinalizations.nextAttemptAt, now)),
         or(isNull(nativeRunFinalizations.leaseOwner), isNull(nativeRunFinalizations.leaseExpiresAt), lte(nativeRunFinalizations.leaseExpiresAt, now)),
-      ));
+      )).returning({ runId: nativeRunFinalizations.runId });
+      // A dispatch for named runs (a timed same-run retry) expected to claim this run now: say why it did not.
+      if (deferred.length) input.onDeferred?.(candidate.runId);
+      if (deferred.length && input.runIds?.length) {
+        logger.warn({ runId: candidate.runId, check: refusedBy, deferredUntil: deferredUntil.toISOString() },
+          "a due native session resumption was not claimable; it is deferred 30 s");
+      }
     }).catch((error: unknown) => {
       input.onError?.(error);
       logger.warn({ err: error, companyId: candidate.companyId, runId: candidate.runId },
