@@ -1,3 +1,4 @@
+import { HttpError } from "../../errors.js";
 import { settleProviderReturnedStopInput } from "../person-stop-before-turn.js";
 import { crossProcessWorkEnabled } from "../cross-process-work.js";
 import { settleOvertakenPersonStop } from "./native-person-stop-delivery.js";
@@ -555,8 +556,10 @@ async function recordRetryableFailure(input: {
         : ("failed" as const);
   let terminalRunToEmit: typeof heartbeatRuns.$inferSelect | null = null;
   const admitted = input;
+  const failureActivity: ActivityPublication[] = [];
   const outcome = await retryTransientLockContention(() => input.db.transaction(async (tx) => {
     input = admitted;
+    failureActivity.length = 0;
     terminalRunToEmit = null;
     // Admission snapshots cannot authorize a failure write after a different
     // owner committed success. Match status-committer lock ordering.
@@ -810,16 +813,20 @@ async function recordRetryableFailure(input: {
         tx,
       );
     } else if (exhausted) {
-      const blocked = await issueService(tx as unknown as Db).update(
-        input.coordinator.issueId,
-        {
-          status:
-            input.failureScope === "workspace" || withheld
-              ? "blocked"
-              : "in_review",
-        },
-        tx,
+      // Stop ends the turn, not the task. Workspace and secret protections
+      // still require a block even if the person stopped the turn.
+      const mustBlock = input.failureScope === "workspace" || withheld;
+      const preserve = !mustBlock && record(input.run.resultJson?.personStop).requestedAt !== undefined;
+      const blocked = preserve ? issue : await issueService(tx as unknown as Db).update(
+        input.coordinator.issueId, { status: mustBlock ? "blocked" : "in_review" }, tx,
       );
+      if (issue && blocked) await logActivity(tx as unknown as Db, {
+        companyId: input.run.companyId, actorType: "system", actorId: "native-run-finalizer",
+        action: preserve ? "issue.status_decision_recorded" : "issue.updated",
+        entityType: "issue", entityId: input.coordinator.issueId, issueId: input.coordinator.issueId,
+        runId: input.run.id, details: { source: "native_finalization", reasonCode: failureCode,
+          fromStatus: issue.status, toStatus: blocked.status },
+      }, failureActivity);
       if (input.failureScope === "workspace" && issue && blocked?.status === "blocked"
         && !["blocked", "done", "cancelled"].includes(issue.status)
         && issue.assigneeAgentId === input.run.agentId && !issue.assigneeUserId
@@ -871,7 +878,10 @@ async function recordRetryableFailure(input: {
               runId: input.run.id,
               notBefore: nextAttemptAt.toISOString(),
             },
-        maxAttempts: 3,
+        // A delayed backoff resets this round's failure count. Do not spend
+        // a second, independent watchdog budget while a retry is scheduled.
+        attemptCount: !exhausted && finalizationFailureCount !== null ? finalizationFailureCount : undefined,
+        maxAttempts: NATIVE_FINALIZATION_RETRY_LIMIT,
         supersedeOnIdentityChange: true,
       });
     }
@@ -881,6 +891,7 @@ async function recordRetryableFailure(input: {
       nextAttemptAt: supersededByNewerRun || exhausted ? null : nextAttemptAt,
     };
   }));
+  for (const publication of failureActivity) publishActivity(publication);
   if (terminalRunToEmit) {
     // The status written above is terminal. Do not rely on the run's earlier
     // status: the wake re-reads the committed row and is harmless if repeated.
@@ -2313,7 +2324,7 @@ export async function finalizeNativeRun(input: {
       proposedDecision = { ...proposedDecision, statusAction: "preserve", toStatus: authoritativeStatus(authoritativeIssue.status),
         reasonCode: NATIVE_RESPONSE_WAKE_WAITING_REASON, unblockDescriptor: null, effects: [{ kind: "release_checkout" }] };
     proposedDecision = gateDoneOnConfiguredReview(proposedDecision, reviewStage, run.agentId);
-    const decision = conversationNativeDecision({
+    let decision = conversationNativeDecision({
       conversation: isConversation(authoritativeIssue), terminalState,
       workspaceFinalizeStatus: input.workspaceFinalizeStatus, hasGovernanceGate: !!governanceGate,
       priorStatus: authoritativeStatus(authoritativeIssue.status), decision: proposedDecision,
@@ -2365,7 +2376,7 @@ export async function finalizeNativeRun(input: {
         boardResponseWait !== null &&
         assessment.hasBlockingRemainingWork &&
         ["completion_evidence_incomplete", "prior_status_preserved_no_live_path"].includes(decision.reasonCode ?? "");
-      const committed = await commitNativeStatusDecision({
+      const commitDecision = () => commitNativeStatusDecision({
         db: input.db,
         companyId: run.companyId,
         issueId: authoritativeIssue.id,
@@ -2433,6 +2444,16 @@ export async function finalizeNativeRun(input: {
         failpoint: input.failpoint,
         ...(crossProcessWorkEnabled() ? { requireFinalizer: { leaseOwner: claim.leaseOwner!,
           stopRequested, turnStopRequested: nativeRunTurnStopRequested(savedStop) } } : {}),
+      });
+      const committed = await commitDecision().catch((error: unknown) => {
+        // A dependency refusal rolled back the whole decision, including
+        // continuation wakes. Save the result without starting blocked work.
+        const blockers = error instanceof HttpError && error.status === 422
+          ? record(error.details).unresolvedBlockerIssueIds : null;
+        if (decision.statusAction !== "in_progress" || !Array.isArray(blockers) || !blockers.length) throw error;
+        decision = { ...decision, statusAction: "preserve", toStatus: authoritativeStatus(authoritativeIssue.status),
+          reasonCode: "dependency_blocked_status_preserved", unblockDescriptor: null, effects: [{ kind: "release_checkout" }] };
+        return commitDecision();
       });
       crashPoint("native.finalize.after_decision_before_projection");
       const now = new Date();

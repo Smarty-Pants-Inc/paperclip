@@ -58,7 +58,7 @@ describe("Retry after native finalization runs out of retries", () => {
     await temporary?.cleanup();
   });
 
-  async function seedAcceptedRun(options: { brokenResult?: boolean; stopped?: boolean } = {}) {
+  async function seedAcceptedRun(options: { brokenResult?: boolean; stopped?: boolean; yielded?: boolean } = {}) {
     seq += 1;
     const id = (n: number) => `72200000-0000-4000-8${String(seq).padStart(3, "0")}-${String(n).padStart(12, "0")}`;
     const issueId = id(1), contractId = id(2), runId = id(3);
@@ -85,8 +85,16 @@ describe("Retry after native finalization runs out of retries", () => {
     });
     await port.openRun({ ...CONTROL_PLANE_CONFORMANCE_OPEN,
       identity: { companyId, issueId, runId, agentId, sessionId: runId }, sourceInstanceId: contractId });
-    await port.completeRun({ result: CONTROL_PLANE_CONFORMANCE_RESULT, terminal: CONTROL_PLANE_CONFORMANCE_TERMINAL,
-      callerResultId: `exhausted-result-${seq}` });
+    await port.completeRun({
+      result: options.yielded ? { ...CONTROL_PLANE_CONFORMANCE_RESULT, reportedWorkDisposition: "yielded",
+        completionClaim: { contractRevision: "phase6-v1", objectiveSatisfied: false, criteria: [],
+          remainingWork: [{ description: "Finish the task", blocksCompletion: true }] },
+        continuation: { kind: "same_agent", summary: "Continue the task", idempotencyKey: `continue-${seq}` },
+      } : CONTROL_PLANE_CONFORMANCE_RESULT,
+      terminal: options.yielded ? { ...CONTROL_PLANE_CONFORMANCE_TERMINAL, reportedWorkDisposition: "yielded" }
+        : CONTROL_PLANE_CONFORMANCE_TERMINAL,
+      callerResultId: `exhausted-result-${seq}`,
+    });
     if (options.stopped) {
       const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
       await expect(admitPersonStop(db, run!, { pressedAt: new Date().toISOString(), userId, requestId: null }))
@@ -260,15 +268,18 @@ describe("Retry after native finalization runs out of retries", () => {
       .resolves.toMatchObject([{ status: "resolved", outcome: "restored" }]);
   });
 
-  it("preserves the stopped task when a dependency now prevents in_progress", async () => {
-    const { issueId, runId } = await seedAcceptedRun({ stopped: true });
+  it.each(["in_progress", "todo"] as const)("commits without starting blocked work from %s", async (status) => {
+    const { issueId, runId } = await seedAcceptedRun({ stopped: status === "in_progress", yielded: status === "todo" });
+    if (status === "todo") await db.update(issues).set({ status }).where(eq(issues.id, issueId));
     const [blocker] = await db.insert(issues).values({ companyId, title: "Awaiting input", status: "todo" }).returning();
     await db.insert(issueRelations).values({ companyId, issueId: blocker!.id, relatedIssueId: issueId, type: "blocks" });
     await finalizeNativeRun({ db, runId, workspaceFinalizeStatus: "succeeded", projectRunStatus: true });
     const result = await coordinator(runId);
     expect(result).toMatchObject({ phase: "committed", failureCode: null });
     await expect(db.select().from(statusDecisions).where(eq(statusDecisions.id, result.decisionId!)))
-      .resolves.toMatchObject([{ decisionJson: { statusAction: "preserve", toStatus: "in_progress" } }]);
+      .resolves.toMatchObject([{ decisionJson: { toStatus: status, ...(status === "todo" ? { statusAction: "preserve" } : {}) } }]);
+    await expect(issueRow(issueId)).resolves.toMatchObject({ status });
+    await expect(runCount(issueId)).resolves.toBe(1);
     await expect(db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, issueId)))
       .resolves.toHaveLength(0);
   });
@@ -306,6 +317,24 @@ describe("Retry after native finalization runs out of retries", () => {
       .resolves.toMatchObject([{ status: "active", ownerType: "agent", wakePolicy: { kind: "resume_native_run", runId } }]);
     await finalizeNativeRun({ db, runId, workspaceFinalizeStatus: "succeeded", projectRunStatus: true });
     await expect(coordinator(runId)).resolves.toMatchObject({ phase: "committed" });
+    await expect(db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, issueId)))
+      .resolves.toMatchObject([{ status: "resolved", outcome: "restored" }]);
+  });
+
+  it.each(["other run", "other cause"])("does not settle an escalated watchdog for a different identity: %s", async (other) => {
+    const { issueId, runId } = await seedAcceptedRun({ stopped: true });
+    const cause = other === "other cause" ? "native_continuation_requires_reconciliation" : "side_effect_planning_failed";
+    const actions = issueRecoveryActionService(db);
+    const input = { companyId, sourceIssueId: issueId, kind: "active_run_watchdog" as const, cause,
+      evidence: { runId: other === "other run" ? agentId : runId, coordinatorAttempt: 1, originalFailureCode: cause },
+      fingerprint: `different-${seq}`, maxAttempts: 2, nextAction: "Review this incident" };
+    await actions.upsertSourceScoped(input);
+    const hold = await actions.upsertSourceScoped(input);
+    expect(hold.status).toBe("escalated");
+    await finalizeNativeRun({ db, runId, workspaceFinalizeStatus: "succeeded", projectRunStatus: true });
+    await expect(coordinator(runId)).resolves.toMatchObject({ phase: "committed" });
+    await expect(db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, hold.id)))
+      .resolves.toMatchObject([{ status: "escalated", ownerType: "board" }]);
   });
 
   it("re-applies a result that lost status races after longer delays before asking for Retry", async () => {
