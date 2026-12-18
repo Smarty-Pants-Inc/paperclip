@@ -4,7 +4,7 @@ import { agents, issues, heartbeatRuns, issueComments, issueRecoveryActions, typ
 import { writeExecutionControl } from "./execution-control-notifications.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { createSystemRecovery, exhaustedSystemRecoveryAction, readSystemRecovery, type SystemRecoveryState } from "./system-recovery-state.js";
-import { workspaceRecoverySourceEligible, type WorkspaceRecoverySourceIdentity } from "./workspace-recovery-source.js";
+import { workspaceRecoveryActionEligible, workspaceRecoverySourceEligible, type WorkspaceRecoverySourceIdentity } from "./workspace-recovery-source.js";
 import { capturePolicyRearmDueAt, capturePolicyRearmPendingCondition, retainedSourceFallbackDueAt,
   retainedSourceFallbackPendingCondition, stopProofRearmDueAt, stopProofRearmPendingCondition } from "./workspace-recovery-fallback-discovery.js";
 
@@ -12,7 +12,7 @@ export async function adoptSystemRecovery(db: Db, source: WorkspaceRecoverySourc
   return db.transaction(async tx => {
     const [existing] = await tx.select({ evidence: issueRecoveryActions.evidence }).from(issueRecoveryActions)
       .where(and(eq(issueRecoveryActions.companyId, source.companyId), eq(issueRecoveryActions.id, source.actionId),
-        eq(issueRecoveryActions.sourceIssueId, source.issueId))).for("update");
+        eq(issueRecoveryActions.sourceIssueId, source.issueId), workspaceRecoveryActionEligible())).for("update");
     if (!existing || existing.evidence.systemRecovery) return;
     await notifyIssueRecovery(tx, { companyId: source.companyId });
     await notifyDeliveryWork(tx, DELIVERY_QUEUES.workspaceRecovery);
@@ -57,8 +57,8 @@ export async function updateSystemRecovery(db: Db, source: WorkspaceRecoverySour
   previous: SystemRecoveryState, next: SystemRecoveryState) {
   const status = next.state === "complete" ? "recovered" : next.state === "exhausted" ? "blocked"
     : next.state === "running" ? "recovering" : "queued";
-  // A spent budget is not system work any more. Hand it to the board with the
-  // one action that can progress it, instead of leaving an inert system owner.
+  // A resolved action can still owe a file save. Check that obligation at
+  // write time: a final disposition need not change the recovery revision.
   const exhausted = next.state === "exhausted";
   const handoff = exhausted ? exhaustedSystemRecoveryAction(next, await loadActionEvidence(db, source)) : null;
   const compatibility = {
@@ -79,6 +79,8 @@ export async function updateSystemRecovery(db: Db, source: WorkspaceRecoverySour
           coalesce(${issueRecoveryActions.evidence}#>'{workspaceRecovery,requestIds}', '[]'::jsonb)))`,
       updatedAt: new Date(),
     }).where(and(eq(issueRecoveryActions.companyId, source.companyId), eq(issueRecoveryActions.id, source.actionId),
+      // Retry may still bind intent to an already completed snapshot.
+      previous.state === "complete" && next.state === "complete" ? undefined : workspaceRecoveryActionEligible(),
       sql`${issueRecoveryActions.evidence}#>>'{systemRecovery,generationId}' = ${previous.generationId}`,
       sql`${issueRecoveryActions.evidence}#>>'{systemRecovery,revision}' = ${String(previous.revision)}`))
       .returning({ id: issueRecoveryActions.id });
@@ -98,6 +100,7 @@ export async function handOffExhaustedSystemRecovery(db: Db, source: WorkspaceRe
     updatedAt: new Date(),
   }).where(and(eq(issueRecoveryActions.companyId, source.companyId), eq(issueRecoveryActions.id, source.actionId),
     eq(issueRecoveryActions.sourceIssueId, source.issueId), eq(issueRecoveryActions.ownerType, "system"),
+    workspaceRecoveryActionEligible(),
     sql`${issueRecoveryActions.evidence}#>>'{systemRecovery,state}' = 'exhausted'`,
     sql`${issueRecoveryActions.evidence}#>>'{systemRecovery,generationId}' = ${state.generationId}`,
     sql`${issueRecoveryActions.evidence}#>>'{systemRecovery,revision}' = ${String(state.revision)}`,
@@ -115,7 +118,7 @@ async function loadActionEvidence(db: Db, source: WorkspaceRecoverySourceIdentit
 export async function loadSystemRecovery(db: Db, source: WorkspaceRecoverySourceIdentity) {
   const [row] = await db.select({ evidence: issueRecoveryActions.evidence }).from(issueRecoveryActions).where(and(
     eq(issueRecoveryActions.companyId, source.companyId), eq(issueRecoveryActions.sourceIssueId, source.issueId),
-    eq(issueRecoveryActions.id, source.actionId)));
+    eq(issueRecoveryActions.id, source.actionId), workspaceRecoveryActionEligible()));
   return readSystemRecovery(row?.evidence);
 }
 
