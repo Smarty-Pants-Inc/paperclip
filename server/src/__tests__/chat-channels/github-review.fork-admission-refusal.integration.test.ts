@@ -82,6 +82,16 @@ describeEmbeddedPostgres("saved GitHub reviews after a settings change", () => {
     await expect(f.begin()).rejects.toThrow(/authorized|permission|access|available|denied/i);
   });
 
+  it("keeps an automatic request with an unauthorized repository head forbidden", async () => {
+    const f = await fixture();
+    const [delivery] = await h.db.select().from(chatDeliveries).where(eq(chatDeliveries.endpointId, f.endpoint.id));
+    const event = delivery!.normalizedEvent;
+    await h.db.update(chatDeliveries).set({ normalizedEvent: { ...event,
+      githubAutomatic: { ...event.githubAutomatic as object, context: { ...f.event, headRepository: "another/fork" } },
+    } }).where(eq(chatDeliveries.id, delivery!.id));
+    await expect(f.begin()).rejects.toMatchObject({ status: 403, message: "Automatic GitHub task authority is no longer available" });
+  });
+
   it("delivers the reason to the assigned read tool and accepts completion without a board card", async () => {
     const f = await fixture();
     await f.revise(["ready"]);
