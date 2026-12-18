@@ -17,15 +17,21 @@ with execution paused and a safe error message. Its saved lifecycle operation
 records `retryRequired`; process restarts and queue scans retain that wait.
 Changing execution configuration or using **Retry now** clears it and runs the
 normal verification again. Name and title edits do not restart verification.
-Timeouts, unavailable test environments, plugin outages and unclassified runtime
-failures retain automatic retry. Pause, termination, resource cleanup and idle
-sleep checks keep their existing safety gates.
+While verifying, `status=paused` means execution is unavailable, not that setup
+should stop. A saved hold or pause reason blocks background verification.
+A timeout, unavailable test environment or other transient host error spends a
+separate six-failure budget (`unavailablePasses`). Checks wait 1, 2, 4, 8 and
+10 minutes, then the sixth failure requires repair or **Retry now**. Either action
+resets both budgets. Older operations already at the limit park before the next test.
+Runner revision updates, external signal waits and plugin steps do not spend
+this budget. Pause, termination, resource cleanup and idle sleep checks keep
+their existing safety gates.
 
 Remote directory and command checks preserve timeout, interruption and transport
 failures as typed execution-target failures. Adapters carry that signal in the
 optional `AdapterEnvironmentCheck.retryable` field. A retryable error becomes
-`test_environment_unavailable` before configuration classification, so it neither
-parks verification nor consumes the generic failed-test budget. A completed check
+`test_environment_unavailable` before configuration classification, so it spends
+the transient budget rather than the generic failed-test budget. A completed check
 that confirms a missing directory or command still waits for configuration repair.
 
 The retry persistence tests can use a dedicated local PostgreSQL database ending
