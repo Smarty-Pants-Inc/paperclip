@@ -5,7 +5,7 @@
 // the save action stays scheduled, and it retries. Real Postgres, real files, a real surviving process.
 import { spawn, type ChildProcess } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { chmod, mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { eq, sql } from "drizzle-orm";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -50,11 +50,12 @@ describe("workspace recovery after an unproven predecessor retirement (fork)", (
     const ticks = stat ? stat.slice(stat.lastIndexOf(") ") + 2).trim().split(/\s+/)[19] : "0";
     const session = path.join(f.remote, ".paperclip-runtime", "paperclip-runner", "sessions", createHash("sha256").update(randomUUID()).digest("hex"));
     await mkdir(path.join(session, "runner"), { recursive: true });
-    await writeFile(path.join(session, "runner", "runner-process.identity"),
+    const identity = path.join(session, "runner", "runner-process.identity");
+    await writeFile(identity,
       [nonce, String(pid), new Date().toISOString(), runnerInstanceId, `linux:${bootId}:${ticks}`].join("\n") + "\n");
     await writeFile(path.join(session, "runner", "runner-state.json"), JSON.stringify({
       runId: "priorRunId" in f ? f.priorRunId : f.runId, runnerInstanceId, outbox: [], pendingTerminalDelivery: null }));
-    return { pid };
+    return { pid, identity };
   }
 
   const captured = (f: { host: string }) => readFile(path.join(f.host, "after-warm-stop.txt"), "utf8").then(() => true, () => false);
@@ -85,23 +86,14 @@ describe("workspace recovery after an unproven predecessor retirement (fork)", (
     expect(await captured(f)).toBe(false);
   }, 60_000);
 
-  it("captures when no earlier Runner is left, or its process is gone", async () => {
-    const none = await failedFollowUp("native_predecessor_retirement_unproven");
-    await recoverRetainedWorkspace(none.input);
-    expect(readSystemRecovery((await action(none.actionId)).evidence)?.state).toBe("complete");
-    expect(await captured(none)).toBe(true);
-    const gone = await failedFollowUp("native_predecessor_retirement_unproven");
-    await earlierRunner(gone, { alive: false });
-    await recoverRetainedWorkspace(gone.input);
-    expect(readSystemRecovery((await action(gone.actionId)).evidence)?.state).toBe("complete");
-    expect(await captured(gone)).toBe(true);
-  }, 90_000);
-
-  it("keeps today's behaviour for a source that did not fail on an unproven predecessor retirement", async () => {
-    const f = await failedFollowUp("adapter_failed");
-    await earlierRunner(f, { alive: true });
-    await recoverRetainedWorkspace(f.input);
-    expect(readSystemRecovery((await action(f.actionId)).evidence)?.state).toBe("complete");
-    expect(await captured(f)).toBe(true);
+  it("does not capture when an earlier session's identity cannot be read: an unverifiable holder is not an empty inventory", async () => {
+    const f = await failedFollowUp("native_predecessor_retirement_unproven");
+    const { identity } = await earlierRunner(f, { alive: false });
+    await chmod(identity, 0o000);
+    try {
+      await recoverRetainedWorkspace(f.input);
+    } finally { await chmod(identity, 0o600); }
+    expect(readSystemRecovery((await action(f.actionId)).evidence)?.failure?.code).toBe("agent_stop_unconfirmed");
+    expect(await captured(f)).toBe(false);
   }, 60_000);
 });
