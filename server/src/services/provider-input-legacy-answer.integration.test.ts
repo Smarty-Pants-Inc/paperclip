@@ -3,7 +3,8 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { and, eq, sql } from "drizzle-orm";
 import { describe, expect, it, vi } from "vitest";
-import { agents, authUsers, companies, companyMemberships, environments, heartbeatRuns, issueComments, issues, issueThreadInteractions } from "@paperclipai/db";
+import { agents, authUsers, companies, companyMemberships, environments, heartbeatRuns, issueComments, issueQuestionResponseDeliveries, issues,
+  issueThreadInteractions } from "@paperclipai/db";
 import { buildSshEnvLabFixtureConfig } from "@paperclipai/adapter-utils/ssh";
 import { createLocalDiskStorageProvider } from "../storage/local-disk-provider.js";
 import { createStorageService } from "../storage/service.js";
@@ -212,6 +213,94 @@ emit({type:'turn.completed',usage:{input_tokens:1,output_tokens:1}});
       expect({ runs: runs.map(run => run.status), prompts: prompts.length, refusedIdSent: prompts.some(prompt => prompt.includes(value)),
         safeKept: prompts.length > 0 && prompts.every(prompt => prompt.includes("key-safe") && prompt.includes("Safe choice")), notices: notices.length })
         .toEqual({ runs: ["succeeded", "succeeded"], prompts: 2, refusedIdSent: false, safeKept: true, notices: 1 });
+    } finally {
+      await heartbeat.drainActiveRunExecutions();
+    }
+  }, 180_000);
+
+  // An Agent Chat user on a direct adapter answers the agent's question, choosing an option whose id holds a value registered
+  // for the task. A chat has no continuation, so the answer's own wake is the only way it reaches the run, and its prompt
+  // leaves the answer out. The answer's delivery fails for that run and the person is told once, across a retry, instead of
+  // the delivery waiting as queued with nobody told.
+  it("RED: a chat answer whose choice id holds a registered value: its delivery fails and the person is told once, across a retry", async () => {
+    const { root, db } = fixture;
+    vi.stubEnv("PAPERCLIP_EPHEMERAL_SERVER", "true");
+    vi.stubEnv("PAPERCLIP_STORAGE_PROVIDER", "s3");
+    vi.stubEnv("PAPERCLIP_AGENT_JWT_SECRET", "synthetic-legacy-chat-answer-jwt-secret");
+    vi.stubEnv("AWS_EC2_METADATA_DISABLED", "true");
+    const storage = { ...createStorageService(createLocalDiskStorageProvider(path.join(root, "objects-chat-answer"))), provider: "s3" as const };
+    vi.spyOn(storageModule, "getStorageService").mockReturnValue(storage);
+    vi.spyOn(runLogModule, "getRunLogStore").mockReturnValue(objectLogFixture());
+    const companyId = randomUUID(), agentId = randomUUID(), issueId = randomUUID(), sourceRunId = randomUUID(), userId = `chat-answer-user-${randomUUID()}`;
+    const value = "CHATANSWERKEYQWRTZPLMNBV";
+    await db.insert(authUsers).values({ id: userId, name: "Chat user", email: `${userId}@example.test`, createdAt: new Date(), updatedAt: new Date() });
+    await db.insert(companies).values({ id: companyId, name: "Chat answer", issuePrefix: "CHAN", defaultResponsibleUserId: userId });
+    await db.insert(companyMemberships).values({ companyId, principalId: userId, principalType: "user", status: "active", membershipRole: "owner" });
+    const account = await aiConnectionService(db).save(companyId, userId, { provider: "openai", method: "api_key", ownership: "personal",
+      name: "Selected test account", apiKey: "synthetic-selected-ssh-key", agentIds: [], allAgents: true }, "synthetic-selected-ssh-key");
+    const config = await buildSshEnvLabFixtureConfig(fixture.sshd!);
+    const storedConfig = await normalizeEnvironmentConfigForPersistence({ db, companyId, environmentName: "Chat answer SSH",
+      driver: "ssh", secretProvider: "local_encrypted", config: { ...config, useHostAuth: false } });
+    const [environment] = await db.insert(environments).values({ driver: "ssh", name: "Chat answer SSH", config: storedConfig }).returning();
+    await secretService(db).replaceSecretRefsForInstanceTarget({ targetType: "environment", targetId: environment.id },
+      await collectEnvironmentSecretRefs({ db, environment: { id: environment.id, driver: "ssh", config: storedConfig } }));
+    const promptFile = path.join(root, "prompt-chat-answer.txt"), command = path.join(root, "agent-chat-answer");
+    await fs.writeFile(promptFile, "");
+    await fs.writeFile(command, `#!${process.execPath}
+if (process.argv.includes('--version')) { console.log('2.1.0'); process.exit(0); }
+if (process.argv.includes('models')) { console.log('gpt-5.4-mini'); process.exit(0); }
+require('fs').appendFileSync(${JSON.stringify(promptFile)}, require('fs').readFileSync(0, 'utf8') + '\\n---END OF PROMPT---\\n');
+const emit = item => console.log(JSON.stringify(item));
+emit({type:'thread.started',thread_id:'12345678-1234-4abc-9def-123456789012'});
+emit({type:'item.completed',item:{type:'agent_message',text:'Worked'}});
+emit({type:'turn.completed',usage:{input_tokens:1,output_tokens:1}});
+`, { mode: 0o700 });
+    await db.insert(agents).values({ id: agentId, companyId, name: "Chat worker", adapterType: "codex_local", status: "idle",
+      defaultEnvironmentId: environment.id, adapterConfig: { command, engine: "cli", model: "gpt-5.4-mini", timeoutSec: 20 },
+      runtimeConfig: { aiConnection: { provider: "openai", method: "api_key", mode: "delegated", connectionId: account.connectionId, grantId: account.grantId } } });
+    // An Agent Chat conversation with the agent: no continuation is built for it.
+    await db.insert(issues).values({ id: issueId, companyId, title: "Chat", status: "in_progress", assigneeAgentId: agentId,
+      responsibleUserId: userId, issueNumber: 1, conversationAgentId: agentId, conversationUserId: userId, conversationState: "active" });
+    await db.insert(heartbeatRuns).values({ id: sourceRunId, companyId, agentId, status: "succeeded", invocationSource: "on_demand",
+      finishedAt: new Date(), contextSnapshot: { issueId } });
+    await createRunSecretRedactionRegistry(db).register(companyId, sourceRunId, value);
+    const [card] = await db.insert(issueThreadInteractions).values({ companyId, issueId, kind: "ask_user_questions", sourceRunId,
+      status: "answered", continuationPolicy: "wake_assignee", createdByAgentId: agentId, resolvedByUserId: userId, resolvedAt: new Date(),
+      payload: { version: 1, questions: [{ id: "which-key", prompt: "Which key?", selectionMode: "single", required: true, allowOther: false,
+        options: [{ id: `key-${value}`, label: "The first key" }] }] },
+      result: { version: 1, answers: [{ questionId: "which-key", optionIds: [`key-${value}`] }] } }).returning();
+    // The answer's delivery, owed to the wake it sends (question-response-delivery.ts).
+    const [delivery] = await db.insert(issueQuestionResponseDeliveries).values({ companyId, issueId, interactionId: card!.id, sourceRunId,
+      targetRunId: null, correlationId: randomUUID(), payloadSha256: "0".repeat(64), status: "fallback_queued", deliveryMode: "wake_fallback",
+      attemptCount: 1, acknowledgedAt: new Date() }).returning();
+    const heartbeat = heartbeatService(db);
+    const answerWake = async (idempotencyKey: string) => {
+      await heartbeat.wakeup(agentId, { source: "automation", triggerDetail: "system", reason: "issue_commented", idempotencyKey,
+        requestedByActorType: "user", requestedByActorId: userId,
+        payload: { issueId, interactionId: card!.id, interactionKind: "ask_user_questions", interactionStatus: "answered", sourceRunId,
+          mutation: "interaction" },
+        contextSnapshot: { issueId, taskId: issueId, interactionId: card!.id, interactionKind: "ask_user_questions", interactionStatus: "answered",
+          mutation: "interaction", sourceRunId, wakeReason: "issue_commented", source: "issue.interaction.respond" } });
+      for (let tries = 0; tries < 300; tries += 1) {
+        await heartbeat.drainActiveRunExecutions();
+        const runs = await db.select({ status: heartbeatRuns.status }).from(heartbeatRuns).where(and(eq(heartbeatRuns.agentId, agentId),
+          sql`${heartbeatRuns.contextSnapshot} ->> 'interactionId' = ${card!.id}`));
+        if (runs.length > 0 && runs.every(run => ["succeeded", "failed", "cancelled", "timed_out"].includes(run.status))) return runs;
+        await new Promise(resolve => setTimeout(resolve, 200));
+      }
+      throw new Error("the answer's run did not end");
+    };
+    try {
+      await answerWake(`question-response:${card!.id}`);
+      // The answer sent again (a retry): still one notice.
+      const runs = await answerWake(`question-response:${card!.id}:retry`);
+      const [after] = await db.select().from(issueQuestionResponseDeliveries).where(eq(issueQuestionResponseDeliveries.id, delivery!.id));
+      const prompts = (await fs.readFile(promptFile, "utf8")).split("---END OF PROMPT---").filter(prompt => prompt.trim().length > 0);
+      const notices = (await db.select().from(issueComments).where(eq(issueComments.issueId, issueId)))
+        .filter(comment => ["Answer not sent", "Answer not passed to the agent"].includes((comment.presentation as { title?: string } | null)?.title ?? ""));
+      expect({ runs: runs.map(run => run.status), valueSent: prompts.some(prompt => prompt.includes(value)),
+        delivery: [after!.status, after!.lastErrorCode], notices: notices.length })
+        .toEqual({ runs: ["succeeded", "succeeded"], valueSent: false, delivery: ["failed", "provider_input_id_holds_registered_value"], notices: 1 });
     } finally {
       await heartbeat.drainActiveRunExecutions();
     }
