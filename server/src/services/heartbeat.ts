@@ -595,6 +595,7 @@ import {
 
 import { createRunOutputSecretStore, createRunSecretRedactionRegistry, runContextWithRedactionHistory } from "./run-secret-redaction.js";
 import { maskProviderInputAfterEnvironment } from "./provider-input-redaction.js";
+import { preparedContextSnapshot, withholdAfterEnvironment } from "./withheld-answers.js";
 import { registerStoredRunProtectedText } from "./run-protected-text.js";
 
 
@@ -3321,7 +3322,8 @@ export function heartbeatService(
         persistLedgerScope,
         selectWorkspace,
       });
-      const { continuationSummary, executionContinuation, pinnedSkillTest } = preparedTaskAndEnvironment.taskContext;
+      const { continuationSummary, executionContinuation: preparedContinuation, pinnedSkillTest } = preparedTaskAndEnvironment.taskContext;
+      let executionContinuation = preparedContinuation;
       let { paperclipWakePayload, safeWakeComments, safeWakeCommentContext } = preparedTaskAndEnvironment.taskContext;
       const runLedgerScope = preparedTaskAndEnvironment.ledgerScope;
       let workspaceSelection = preparedTaskAndEnvironment.workspaceSelection;
@@ -3374,6 +3376,11 @@ export function heartbeatService(
       if (issueRef) {
         await createRunOutputSecretStore(db).registerAll(agent.companyId, run.id,
           identityRedactor.secretSources.filter((value) => secretOutputForms([value]).length > 0));
+        // Ours: an answer whose id holds a value this environment just resolved to is left out now (withheld-answers.ts),
+        // as the task context leaves out one registered before, rather than refusing the run here.
+        ({ continuation: executionContinuation, wakePayload: paperclipWakePayload } = await withholdAfterEnvironment(db,
+          { companyId: agent.companyId, issueId: issueRef.id, runId: run.id },
+          { continuation: executionContinuation, context, wakePayload: paperclipWakePayload }));
         ({ paperclipWakePayload, safeWakeComments, safeWakeCommentContext } = await maskProviderInputAfterEnvironment(db,
           { companyId: agent.companyId, issueId: issueRef.id, runId: run.id }, context,
           { paperclipWakePayload, safeWakeComments, safeWakeCommentContext }));
@@ -4001,6 +4008,7 @@ export function heartbeatService(
       } = { current: null };
       try {
         const startedAt = run.startedAt ?? new Date();
+        const startContext = await preparedContextSnapshot(db, context, { companyId: agent.companyId, issueId, runId: run.id });
         // Overlap run-row start persistence with the Pause Durability conditional agent gate
         // (atomic UPDATE on agents; 0 rows => abort). Settle both before throwing or cancelling
         // so cleanup never races an in-flight write.
@@ -4012,7 +4020,7 @@ export function heartbeatService(
                 startedAt,
                 sessionIdBefore:
                   runtimeForAdapter.sessionDisplayId ?? runtimeForAdapter.sessionId,
-                contextSnapshot: runContextWithRedactionHistory(context),
+                contextSnapshot: runContextWithRedactionHistory(startContext),
                 updatedAt: new Date(),
               })
               .where(eq(heartbeatRuns.id, run.id))

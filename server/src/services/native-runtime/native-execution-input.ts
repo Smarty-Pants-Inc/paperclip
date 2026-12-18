@@ -157,6 +157,8 @@ export interface BuildNativeExecutionInput {
   executionMode?: "default" | "plan";
   planningContext?: NativePlanningContext | null;
   interactionResponses?: NativeInteractionResponseEnvelope[];
+  /** Ours: the verified external-chat answer this run carries was withheld (its ids hold a registered value). */
+  withheldExternalChatAnswer?: boolean;
   completionContract: {
     id: string;
     sha256: string;
@@ -202,6 +204,8 @@ export function buildNativeExecutionInput(input: BuildNativeExecutionInput): Nat
           response.response.status === "answered",
       )
     : null;
+  // A missing response is not proof of withholding. Only runtime selection can attest the filtered chain.
+  const withheldExternalChatAnswer = input.withheldExternalChatAnswer === true && !question;
   const answerResult = question?.response.result as
     Record<string, unknown> | undefined;
   // The server supplies only the revalidated answer chain, in source order.
@@ -248,6 +252,7 @@ export function buildNativeExecutionInput(input: BuildNativeExecutionInput): Nat
   const promptOptions = {
     includeCommunicationGuidance: false,
     nativeWakeReaderAvailable: true,
+    withheldExternalChatAnswer,
     // The history gets what remains of the runner turn after the task text.
     boundContinuationForRunnerTurn: {
       maxBytes: Math.max(RUNNER_TURN_HISTORY_MIN_BYTES,
@@ -257,7 +262,7 @@ export function buildNativeExecutionInput(input: BuildNativeExecutionInput): Nat
     },
   };
   const externalChatContract = isPaperclipExternalChatContractTurn(wakePayload);
-  const externalChatTurn = externalChatContract || isPaperclipExternalChatQuestionResponseTurn(wakePayload);
+  const externalChatTurn = externalChatContract || isPaperclipExternalChatQuestionResponseTurn(wakePayload, withheldExternalChatAnswer);
   const configuredGitHubSkillKeys = new Set(input.githubInstructionSkillKeys ?? []);
   const configuredGitHubSkills = externalChatTurn && wake?.externalChatProvider === "github"
     ? input.runtimeContext.skills.filter((skill) => configuredGitHubSkillKeys.has(skill.key))
