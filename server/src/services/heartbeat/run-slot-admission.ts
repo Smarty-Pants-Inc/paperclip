@@ -1,6 +1,8 @@
-import { agents, companies, companyMemberships, heartbeatRuns, issues, userCompanyPreferences, type Db } from "@paperclipai/db";
+import { agents, chatEndpoints, chatGitHubReviews, companies, companyMemberships, heartbeatRuns, issues, userCompanyPreferences, type Db } from "@paperclipai/db";
 import { isUuidLike } from "@paperclipai/shared";
 import { and, eq, inArray, notInArray, sql, type SQL } from "drizzle-orm";
+import { canonicalExecutionUuid } from "../execution-identity.js";
+import { boundRunIssueIdSql } from "../run-task-binding.js";
 import { maxConcurrentRunsSql } from "./timer-policy.js";
 
 export class AgentRunSlotsFull extends Error {
@@ -105,6 +107,19 @@ export function reservedRunSql() {
         and ${i.id}::text = coalesce(${r.issueId}::text, ${r.nativeIssueId}::text, ${r.contextSnapshot} ->> 'issueId')
         and (${r.issueId} is null or ${r.issueId} = ${i.id}) and (${r.nativeIssueId} is null or ${r.nativeIssueId} = ${i.id})
         and (${r.contextSnapshot} ->> 'issueId' is null or ${r.contextSnapshot} ->> 'issueId' = ${i.id}::text)))))`;
+}
+
+// A GitHub PR delivery records a queued review before it knows the run id. Match the endpoint's agent and
+// task so a fresh continuation still qualifies without the original wake comment. This orders the drain only:
+// unlike reserved runs, reviews must acquire a slot and count toward the server limit.
+export function reviewRunSql() {
+  const r = heartbeatRuns, review = chatGitHubReviews, endpoint = chatEndpoints;
+  return sql<boolean>`exists (select 1 from ${review} inner join ${endpoint}
+    on ${endpoint.companyId} = ${review.companyId} and ${endpoint.id} = ${review.endpointId}
+    where ${review.companyId} = ${r.companyId} and ${endpoint.assignedAgentId} = ${r.agentId}
+      and ${review.issueId} = ${canonicalExecutionUuid(boundRunIssueIdSql())}
+      and ${review.state} in ('queued', 'running') and ${review.assessment} is null
+      and (${review.runId} is null or ${review.runId} = ${r.id}))`;
 }
 
 export async function readReservedRunIds(db: Pick<Db, "select">, runIds: string[]) {
