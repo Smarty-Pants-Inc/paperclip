@@ -10,7 +10,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { eq, sql } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { activityLog, agents, applyPendingMigrations, closeRegisteredClients, companies, createDb, environmentLeases, environments,
   executionWorkspaces, executionWorkspaceSnapshots, heartbeatRunEvents, heartbeatRuns, issueRecoveryActions, issues,
   nativeRunFinalizations, nativeRunnerCheckpoints, workspaceOperations, controllerInstances } from "@paperclipai/db";
@@ -229,7 +229,7 @@ suite("a failed native run whose finalization is still observed while the task's
         nativeIssueId: ids.issue, status: "failed", runtimeMode: "native", finishedAt: new Date(), contextSnapshot: { issueId: ids.issue } });
     }
     await db.update(issues).set({ executionRunId: otherRunId, executionWorkspaceId: reserved.id, status: "blocked" }).where(eq(issues.id, ids.issue));
-    return { runId, run: failed!, workspaceId: reserved.id, saved, remoteRoot: prepared.remoteRoot, otherRunId };
+    return { runId, run: failed!, workspaceId: reserved.id, saved, remoteRoot: prepared.remoteRoot, otherRunId, box, leaseId };
   }
 
   /** A later run on the task takes the workspace the failed run held. Throws the setup refusal when a writer still holds it. */
@@ -316,6 +316,21 @@ suite("a failed native run whose finalization is still observed while the task's
     expect(JSON.stringify((await finalization(f.runId)).recoveryHistory)).not.toContain("client-acme-private-repo");
     expect((await run(f.runId)).stderrExcerpt).toContain("client-acme-private-repo");
   }, 60_000);
+
+  // The final save of a recovery can certify "unchanged" from the failed follower's own rows: it never saw what an earlier
+  // Runner wrote before it exited. For that class the caller asks for a real capture and gets one.
+  it("a final save that may not release as unchanged captures the files instead of certifying them", async () => {
+    const f = await failedObservedRun({ owner: "stopped_boot_expired", cause: "native_predecessor_retirement_unproven" });
+    const saved = await saveRemoteWorkspace({ db, storage, workspace: await workspace(f.workspaceId), runId: f.runId,
+      lease: (await db.select().from(environmentLeases).where(eq(environmentLeases.id, f.leaseId)))[0]! as EnvironmentLease,
+      target: { ...f.box, leaseId: f.leaseId }, assertOwned: async () => undefined, allowUnchangedRelease: false } as Parameters<typeof saveRemoteWorkspace>[0]);
+    // A real capture ran (equal bytes may still reuse the saved snapshot); the release shortcut records no snapshot operation.
+    const operations = await db.select().from(workspaceOperations).where(and(eq(workspaceOperations.heartbeatRunId, f.runId),
+      eq(workspaceOperations.phase, "remote_workspace_snapshot")));
+    expect(operations.length).toBeGreaterThan(0);
+    expect(saved.sha256).toBe(f.saved.sha256);
+    expect(await writer(f.workspaceId)).toMatchObject({ dirty: false, writerRunId: null });
+  }, 90_000);
 
   it("does not hand the workspace on as unchanged when the run failed on an unproven predecessor retirement", async () => {
     const f = await failedObservedRun({ owner: "stopped_boot_expired", cause: "native_predecessor_retirement_unproven" });
