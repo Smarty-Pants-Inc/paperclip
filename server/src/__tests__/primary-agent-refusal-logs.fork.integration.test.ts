@@ -1,0 +1,93 @@
+import { randomUUID } from "node:crypto";
+import { Writable } from "node:stream";
+import express from "express";
+import pino from "pino";
+import request from "supertest";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { agents, approvals, authUsers, companies, companyMemberships, createDb, issues, userCompanyPreferences } from "@paperclipai/db";
+import { errorHandler } from "../middleware/error-handler.js";
+import { HTTP_LOG_REDACT_PATHS } from "../middleware/http-log-redaction.js";
+import { createHttpLogger } from "../middleware/logger.js";
+import { approvalRoutes } from "../routes/approvals.js";
+import { headlessQueuesEventsRoutes } from "../routes/headless-queues-events.js";
+import { primaryConversationWriteGate } from "../routes/primary-agent-gates.js";
+import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
+
+// A member's writes into another person's chat with their primary agent, and answers for that agent, are refused.
+// The real gate and routes, on a real database, behind the real HTTP logger: the refused request's text (a marker
+// here) must not reach the failure log line.
+const MARKER = "REFUSED-TEXT-MARKER-7f3a";
+const support = await getEmbeddedPostgresTestSupport();
+const describePg = support.supported ? describe : describe.skip;
+
+describePg("failure logs of refused writes for another person's primary agent", () => {
+  let tempDb: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>> | null = null;
+  let db: ReturnType<typeof createDb>;
+  const companyId = randomUUID();
+  const owner = `owner-${randomUUID()}`;
+  const member = `member-${randomUUID()}`;
+  const agentId = randomUUID();
+  const chatId = randomUUID();
+  const approvalId = randomUUID();
+
+  beforeAll(async () => {
+    tempDb = await startEmbeddedPostgresTestDatabase("paperclip-refusal-logs-");
+    db = createDb(tempDb.connectionString, { maxConnections: 6, idleTimeoutSeconds: 0, maxLifetimeSeconds: 0 });
+    const now = new Date();
+    await db.insert(companies).values({ id: companyId, name: "Refusal logs", issuePrefix: `R${companyId.slice(0, 6)}`, requireBoardApprovalForNewAgents: false });
+    await db.insert(authUsers).values([
+      { id: owner, name: "Owner Person", email: `${owner}@example.test`, emailVerified: true, createdAt: now, updatedAt: now },
+      { id: member, name: "Member Person", email: `${member}@example.test`, emailVerified: true, createdAt: now, updatedAt: now },
+    ]);
+    await db.insert(companyMemberships).values([
+      { companyId, principalType: "user", principalId: owner, status: "active", membershipRole: "member" },
+      { companyId, principalType: "user", principalId: member, status: "active", membershipRole: "member" },
+    ]);
+    await db.insert(agents).values({ id: agentId, companyId, name: "Owner's agent", role: "general", status: "idle", adapterType: "codex_local",
+      adapterConfig: {}, runtimeConfig: {}, permissions: {}, createdByUserId: owner });
+    await db.insert(userCompanyPreferences).values({ companyId, userId: owner, primaryAgentId: agentId, primaryAgentInitialized: true });
+    await db.insert(issues).values({ id: chatId, companyId, title: "Owner's chat", status: "todo", priority: "medium",
+      assigneeAgentId: agentId, conversationAgentId: agentId, conversationUserId: owner, conversationState: "active", createdByUserId: owner });
+    await db.insert(approvals).values({ id: approvalId, companyId, type: "request_board_approval", requestedByAgentId: agentId,
+      status: "pending", payload: { title: "May I send the update?" } });
+  }, 120_000);
+  afterAll(async () => {
+    await db?.$client.end({ timeout: 1 });
+    await tempDb?.cleanup();
+  });
+
+  function appLoggingTo(chunks: string[]) {
+    const stream = new Writable({ write(chunk, _encoding, callback) { chunks.push(chunk.toString()); callback(); } });
+    const app = express();
+    app.use(express.json());
+    app.use(createHttpLogger(pino({ redact: [...HTTP_LOG_REDACT_PATHS] }, stream)));
+    app.use((req, _res, next) => {
+      req.actor = { type: "board", userId: member, companyIds: [companyId], source: "session", isInstanceAdmin: false,
+        memberships: [{ companyId, membershipRole: "member", status: "active" }] } as typeof req.actor;
+      next();
+    });
+    app.use("/api", primaryConversationWriteGate(db));
+    app.use("/api", headlessQueuesEventsRoutes(db, { deploymentMode: "authenticated" }));
+    app.use("/api", approvalRoutes(db));
+    app.use(errorHandler);
+    return app;
+  }
+
+  it.each([
+    ["a comment in the owner's chat", "post", () => `/api/issues/${chatId}/comments`, { body: MARKER }],
+    ["a rename of the owner's chat", "patch", () => `/api/issues/${chatId}`, { title: MARKER }],
+    // On this build the approval and scheduled-post writes are not refused yet; their cases come with that change.
+  ] as const)("keeps the refused text of %s out of the failure log", async (_label, method, path, body) => {
+    const chunks: string[] = [];
+    const response = await request(appLoggingTo(chunks))[method](path()).send(body);
+
+    expect(response.status, JSON.stringify(response.body)).toBe(403);
+    const output = chunks.join("");
+    expect(output, "the refused text").not.toContain(MARKER);
+    const failures = output.trim().split("\n").filter(Boolean).map((line) => JSON.parse(line))
+      .filter((entry) => entry.res?.statusCode === 403 || entry.reqBody !== undefined);
+    expect(failures).toHaveLength(1);
+    expect(failures[0].reqBody).toBe("[REDACTED]");
+    expect(failures[0].reqParams).toBeUndefined();
+  });
+});
