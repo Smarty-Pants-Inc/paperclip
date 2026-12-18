@@ -1,5 +1,6 @@
 import { notifyGitHubReviewProjection } from "./chat-channels/github/review-projection-work.js";
 import { notifyGitHubReviewChecks } from "./chat-channels/github/review-check-work.js";
+import { githubPublicationActionKey, publishedGitHubAssessmentForHead } from "./chat-channels/github/review-check-state.js";
 import { notifyChatResponseAvailability } from "./chat-response-availability.js";
 import { githubRunReplyState } from "./chat-run-publications.js";
 import { stageReceiptReactionRemovals } from "./chat-receipt-reactions.js";
@@ -20,6 +21,13 @@ import {
 } from "./chat-github-review-check-target.js";
 import { emitChatChannelMessageAfterCommit } from "./chat-channels/telemetry.js";
 import { githubReviewSummary } from "./chat-channels/github/review-heading.js";
+import {
+  parsePublishGitHubArtifactInput,
+  parseReadGitHubArtifactsInput,
+  publishGitHubPullRequestArtifact,
+  readGitHubPullRequestArtifacts,
+  resolveGitHubArtifactBodyFromAttachment,
+} from "./chat-channels/github/pr-artifacts.js";
 import { githubPublicationRetry, GITHUB_INLINE_RETRY_WINDOW_MS, GITHUB_INLINE_MAX_ATTEMPTS } from "./chat-channels/github/retry.js";
 import { createHash } from "node:crypto";
 import { githubResponseCommentService, writeGitHubResponseComment } from "./chat-github-response-comments.js";
@@ -44,6 +52,7 @@ import {
 } from "@paperclipai/db";
 import {
   githubCommitSchema,
+  resolveGitHubReviewCheckName,
   type GitHubAutomaticEventContext,
   type GitHubReviewEventContext,
   type GitHubReviewPolicy,
@@ -66,7 +75,10 @@ import {
   isIssueWithinLowTrustBoundary,
   resolveCoreTrustPreset,
 } from "./trust-preset-resolver.js";
-import { githubBotToolsForSession } from "./chat-github-tools.js";
+import {
+  GITHUB_DURABLE_PUBLICATION_TOOLS,
+  githubBotToolsForSession,
+} from "./chat-github-tools.js";
 import { toolAccessPolicyService } from "./tool-access-policy.js";
 import {
   githubAutomaticAdmission,
@@ -78,6 +90,12 @@ import { deferredChatWakeDeclineForError, findIndependentInboundChatWake, record
 import { PersistedExecutionWaitRefusal } from "./deferred-execution-wait.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { logger } from "../middleware/logger.js";
+import {
+  traceGitHubProviderRetryWait,
+  traceGitHubPublication,
+  traceGitHubPublicationFetch,
+  type GitHubPublicationPreflight,
+} from "./chat-github-publication-tracing.js";
 
 type Session = {
   companyId: string;
@@ -563,6 +581,7 @@ export function githubChatReviewService(
   async function client(
     source: Awaited<ReturnType<typeof scope>>,
     requestFetch = fetchImpl,
+    traceRetryWait?: typeof traceGitHubProviderRetryWait,
   ) {
     const github = await githubBotRepositoryClient(
       db,
@@ -570,6 +589,7 @@ export function githubChatReviewService(
       source.endpoint.id,
       source.repositoryId,
       requestFetch,
+      traceRetryWait,
     );
     const prefix = `/repos/${source.repository.split("/").map(encodeURIComponent).join("/")}`;
     return {
@@ -655,6 +675,102 @@ export function githubChatReviewService(
       },
     );
   }
+  async function publishedAssessmentForCorrection(
+    source: Awaited<ReturnType<typeof scope>>,
+    pull: Pull,
+  ) {
+    if (source.delivery.normalizedEvent.githubAutomatic || pull.state !== "open") {
+      return null;
+    }
+    return publishedGitHubAssessmentForHead(db, {
+      companyId: source.endpoint.companyId,
+      endpointId: source.endpoint.id,
+      repositoryId: source.repositoryId,
+      pullNumber: source.number,
+      headSha: pull.head.sha,
+      issueId: source.issue.id,
+      excludeRunId: source.run.id,
+    });
+  }
+
+  async function existingReviewForRun(
+    source: Awaited<ReturnType<typeof scope>>,
+    pull: Pull,
+  ) {
+    const [existing] = await db
+      .select()
+      .from(chatGitHubReviews)
+      .where(
+        and(
+          eq(chatGitHubReviews.companyId, source.endpoint.companyId),
+          eq(chatGitHubReviews.endpointId, source.endpoint.id),
+          eq(chatGitHubReviews.issueId, source.issue.id),
+          eq(chatGitHubReviews.headSha, pull.head.sha),
+          eq(chatGitHubReviews.runId, source.run.id),
+        ),
+      )
+      .orderBy(desc(chatGitHubReviews.createdAt))
+      .limit(1);
+    return existing ?? null;
+  }
+
+  function reviewRowMetadata(
+    source: Awaited<ReturnType<typeof scope>>,
+    pull: Pull,
+  ) {
+    const manual = source.delivery.normalizedEvent.githubManual as
+      | {
+          policy: GitHubReviewPolicy;
+          revision: number;
+          event: "mention" | "comment";
+        }
+      | undefined;
+    const automatic = source.delivery.normalizedEvent.githubAutomatic as
+      | {
+          context: GitHubReviewEventContext;
+          policy: GitHubReviewPolicy;
+          revision: number;
+        }
+      | undefined;
+    const event: GitHubReviewEventContext = {
+      event: manual?.event ?? "mention",
+      deliveryId: source.delivery.id,
+      repositoryId: source.repositoryId,
+      repository: source.repository,
+      pullNumber: source.number,
+      title: pull.title,
+      body: pull.body ?? "",
+      headSha: pull.head.sha,
+      baseSha: pull.base.sha,
+      baseBranch: pull.base.ref,
+      draft: pull.draft,
+      author: {
+        id: String(pull.user.id),
+        login: pull.user.login,
+        isBot: pull.user.type === "Bot",
+      },
+      sender: {
+        id: String(
+          (source.delivery.normalizedEvent.principal as { externalId?: string })
+            ?.externalId ?? "",
+        ),
+        login: String(
+          (source.delivery.normalizedEvent.principal as { handle?: string })
+            ?.handle ?? "",
+        ),
+      },
+      labels: pull.labels.map((l) => l.name),
+      ...(automatic ? automatic.context : {}),
+    };
+    return {
+      deliveryId: `run:${source.run.id}:${pull.head.sha}`,
+      configurationRevision:
+        manual?.revision ?? automatic?.revision ?? source.config.revision,
+      policySnapshot: manual?.policy ?? automatic?.policy ?? source.policy,
+      event,
+    };
+  }
+
   async function reviewForHead(
     source: Awaited<ReturnType<typeof scope>>,
     pull: Pull,
@@ -692,50 +808,7 @@ export function githubChatReviewService(
       if (claimed) return claimed;
       return reviewForHead(source, pull);
     }
-    const manual = source.delivery.normalizedEvent.githubManual as
-      | {
-          policy: GitHubReviewPolicy;
-          revision: number;
-          event: "mention" | "comment";
-        }
-      | undefined;
-    const automatic = source.delivery.normalizedEvent.githubAutomatic as
-      | {
-          context: GitHubReviewEventContext;
-          policy: GitHubReviewPolicy;
-          revision: number;
-        }
-      | undefined;
-    const context: GitHubReviewEventContext = {
-      event: manual?.event ?? "mention",
-      deliveryId: source.delivery.id,
-      repositoryId: source.repositoryId,
-      repository: source.repository,
-      pullNumber: source.number,
-      title: pull.title,
-      body: pull.body ?? "",
-      headSha: pull.head.sha,
-      baseSha: pull.base.sha,
-      baseBranch: pull.base.ref,
-      draft: pull.draft,
-      author: {
-        id: String(pull.user.id),
-        login: pull.user.login,
-        isBot: pull.user.type === "Bot",
-      },
-      sender: {
-        id: String(
-          (source.delivery.normalizedEvent.principal as { externalId?: string })
-            ?.externalId ?? "",
-        ),
-        login: String(
-          (source.delivery.normalizedEvent.principal as { handle?: string })
-            ?.handle ?? "",
-        ),
-      },
-      labels: pull.labels.map((l) => l.name),
-      ...(automatic ? automatic.context : {}),
-    };
+    const meta = reviewRowMetadata(source, pull);
     const [review] = await db.transaction(async tx => {
       await notifyGitHubReviewChecks(tx, { companyId: source.endpoint.companyId, endpointId: source.endpoint.id,
         repositoryId: source.repositoryId, number: source.number });
@@ -750,11 +823,10 @@ export function githubChatReviewService(
           repository: source.repository,
           pullNumber: source.number,
           headSha: pull.head.sha,
-          deliveryId: `run:${source.run.id}:${pull.head.sha}`,
-          configurationRevision:
-            manual?.revision ?? automatic?.revision ?? source.config.revision,
-          policySnapshot: manual?.policy ?? automatic?.policy ?? source.policy,
-          event: context,
+          deliveryId: meta.deliveryId,
+          configurationRevision: meta.configurationRevision,
+          policySnapshot: meta.policySnapshot,
+          event: meta.event,
           state: "running",
         })
         .onConflictDoNothing()
@@ -763,7 +835,7 @@ export function githubChatReviewService(
     if (review) {
       await githubReviewCheckService(db, fetchImpl).enqueue(
         source.endpoint,
-        context,
+        meta.event,
         true,
         "authorized_manual_request",
       );
@@ -775,14 +847,12 @@ export function githubChatReviewService(
       .where(
         and(
           eq(chatGitHubReviews.endpointId, source.endpoint.id),
-          eq(
-            chatGitHubReviews.deliveryId,
-            `run:${source.run.id}:${pull.head.sha}`,
-          ),
+          eq(chatGitHubReviews.deliveryId, meta.deliveryId),
         ),
       );
     return existing!;
   }
+
   async function stage(
     source: Awaited<ReturnType<typeof scope>>,
     operation: string,
@@ -794,7 +864,7 @@ export function githubChatReviewService(
     writer: Db | Parameters<Parameters<Db["transaction"]>[0]>[0] = db,
   ): Promise<string> {
     if (writer === db) return db.transaction(tx => stage(source, operation, payload, key, invocationId, toolName, parameters, tx));
-    const actionKey = `github_publication:${source.issue.id}:${operation}:${hash(key)}`;
+    const actionKey = githubPublicationActionKey(source.issue.id, operation, key);
     await notifyChatResponseAvailability(writer, { companyId: source.endpoint.companyId, issueId: source.issue.id });
     await notifyDeliveryWork(writer, DELIVERY_QUEUES.chatGitHubPublications);
     const values = {
@@ -853,10 +923,10 @@ export function githubChatReviewService(
     return action.id;
   }
   async function receipt(actionId: string) {
-    const [action] = await db
+    const [action] = await traceGitHubPublication("receipt.read", async () => db
       .select({ status: chatActions.status, result: chatActions.result })
       .from(chatActions)
-      .where(eq(chatActions.id, actionId));
+      .where(eq(chatActions.id, actionId)));
     return {
       actionId,
       status: action?.status ?? "received",
@@ -870,13 +940,14 @@ export function githubChatReviewService(
   async function publishAndWait(actionId: string, deadline: number) {
     let failures = 0;
     while (Date.now() < deadline) {
-      await processPublication(actionId);
+      await traceGitHubPublication("attempt", () => processPublication(actionId));
       const result = await receipt(actionId);
       if (result.status !== "received" && !(result.status === "failed" && result.receipt?.retryable === true)) return result;
       if (result.status === "failed") failures++;
       const delay = result.status === "received" ? 1000 : Math.max(0, Date.parse(String(result.receipt?.retryAt)) - Date.now());
       if (!Number.isFinite(delay) || Date.now() + delay >= deadline || failures >= GITHUB_INLINE_MAX_ATTEMPTS) return result;
-      await new Promise(resolve => setTimeout(resolve, delay));
+      await traceGitHubPublication(result.status === "received" ? "wait.pending" : "wait.retry",
+        () => new Promise<void>(resolve => setTimeout(resolve, delay)));
     }
     return receipt(actionId);
   }
@@ -907,10 +978,15 @@ export function githubChatReviewService(
     name: string,
     input: unknown,
     invocationId?: string,
-  ) {
+  ): Promise<Record<string, unknown>> {
     const deadline = Date.now() + GITHUB_INLINE_RETRY_WINDOW_MS;
-    const source = await scope(session);
-    if (invocationId && ["comment", "update_comment", "submit_review"].includes(name)) {
+    const tracePreflight = <T>(phase: GitHubPublicationPreflight, work: () => Promise<T>) =>
+      name === "submit_review" ? traceGitHubPublication(`preflight.${phase}`, work) : work();
+    const source = await tracePreflight("scope", () => scope(session));
+    if (
+      invocationId &&
+      (GITHUB_DURABLE_PUBLICATION_TOOLS as readonly string[]).includes(name)
+    ) {
       const [existing] = await db.select().from(chatActions).where(and(
         eq(chatActions.companyId, session.companyId), eq(chatActions.endpointId, source.endpoint.id),
         eq(chatActions.conversationId, source.conversation.id), eq(chatActions.kind, "github_review_publication"),
@@ -932,7 +1008,9 @@ export function githubChatReviewService(
         return { reviewId: review.id, ...result, score: review.assessment.score, conclusion: review.conclusion };
       }
     }
-    const api = await client(source);
+    const api = await tracePreflight("token", () => name === "submit_review"
+      ? client(source, traceGitHubPublicationFetch(fetchImpl), traceGitHubProviderRetryWait)
+      : client(source));
     if (name === "comment" || name === "update_comment") {
       const parsed = commentSchema.parse(input);
       const actionId = await stage(
@@ -949,21 +1027,31 @@ export function githubChatReviewService(
     if (source.isIssue)
       throw conflict(
         "This task is bound to a GitHub issue. Pull request review tools require a PR conversation.",
+        { reasonCode: "github_review_requires_pull_request" },
       );
-    const pull = await api.request<Pull>(`/pulls/${source.number}`);
+    const pull = await tracePreflight("pull", () => api.request<Pull>(`/pulls/${source.number}`));
     const automatic = source.delivery.normalizedEvent.githubAutomatic as
       { context: GitHubReviewEventContext } | undefined;
     // A repository can merge a change before its review finishes. The merged
     // head is the reviewed head, so its review still finishes and publishes.
-    if (automatic && (automatic.context.headSha !== pull.head.sha || (pull.state === "closed" && pull.merged !== true)))
-      throw await supersededAutomaticReview(source, automatic.context.headSha, pull);
+    if (automatic && (automatic.context.headSha !== pull.head.sha || (pull.state === "closed" && pull.merged !== true))) {
+      const refusal = await supersededAutomaticReview(source, automatic.context.headSha, pull);
+      // begin_review is a repeatable preflight, and the run was just stopped
+      // here. A thrown refusal is recorded as a failed write, which the
+      // recovery fence reads as an unconfirmed outcome for every linked
+      // successor. Return the refusal as the call's definitive result.
+      if (name === "begin_review")
+        return { status: "superseded", message: refusal.message, ...(refusal.details as Record<string, unknown>) };
+      throw refusal;
+    }
     if (name === "read_pull_request") {
       const parsed = readSchema.parse(input);
       if (parsed.section === "metadata") {
         const configuration = (source.delivery.normalizedEvent.githubManual ??
           source.delivery.normalizedEvent.githubAutomatic) as
           { policy: GitHubReviewPolicy; revision: number } | undefined;
-        const previous = await githubPreviousAssessment(
+        const publishedForHead = await publishedAssessmentForCorrection(source, pull);
+        const previous = publishedForHead ?? await githubPreviousAssessment(
           db,
           source.endpoint,
           source.repositoryId,
@@ -975,6 +1063,7 @@ export function githubChatReviewService(
           reviewPolicy: configuration?.policy ?? source.policy,
           configurationRevision:
             configuration?.revision ?? source.config.revision,
+          canCorrectPublishedAssessment: Boolean(publishedForHead),
           previousAssessment: previous
             ? {
                 reviewedCommit: previous.headSha,
@@ -1068,7 +1157,9 @@ export function githubChatReviewService(
         parsed.path.includes("\\") ||
         githubReviewPathIsExcluded(parsed.path, source.policy)
       )
-        throw forbidden("This path is excluded from the review");
+        throw forbidden("This path is excluded from the review", {
+          reasonCode: "github_review_path_excluded",
+        });
       const result = await api.request<Record<string, unknown>>(
         `/contents/${parsed.path.split("/").map(encodeURIComponent).join("/")}?ref=${parsed.revision === "head" ? pull.head.sha : pull.base.sha}`,
       );
@@ -1088,11 +1179,25 @@ export function githubChatReviewService(
         .strict()
         .safeParse(input);
       if (!parsed.success)
-        throw new HttpError(400, "Provide the reviewedCommit from PR metadata");
+        throw new HttpError(400, "Provide the reviewedCommit from PR metadata", {
+          reasonCode: "github_review_commit_invalid",
+        });
       if (parsed.data.reviewedCommit !== pull.head.sha)
         throw conflict(
           "The PR head changed. Read current metadata before starting a review.",
+          { reasonCode: "github_review_head_changed" },
         );
+      const published = await publishedAssessmentForCorrection(source, pull);
+      if (published) {
+        const existing = await existingReviewForRun(source, pull);
+        const policySnapshot = existing?.policySnapshot ?? reviewRowMetadata(source, pull).policySnapshot;
+        return {
+          reviewId: existing?.id ?? published.id,
+          reviewedCommit: existing?.headSha ?? published.headSha,
+          state: existing?.state ?? published.state,
+          findingCategories: policySnapshot.findingCategories,
+        };
+      }
       const review = await reviewForHead(source, pull);
       return {
         reviewId: review.id,
@@ -1102,24 +1207,42 @@ export function githubChatReviewService(
       };
     }
     if (name === "submit_review") {
-      const review = await reviewForHead(source, pull);
+      const { review, policySnapshot } = await tracePreflight("review", async () => {
+        // A correction can be submitted directly. Keep the prior check visible
+        // and defer creating a review row until the corrected assessment passes
+        // validation and is staged atomically with its publication action.
+        const published = await publishedAssessmentForCorrection(source, pull);
+        if (published) {
+          const existing = await existingReviewForRun(source, pull);
+          return {
+            review: existing,
+            policySnapshot: existing?.policySnapshot ?? reviewRowMetadata(source, pull).policySnapshot,
+          };
+        }
+        const active = await reviewForHead(source, pull);
+        return {
+          review: active,
+          policySnapshot: active.policySnapshot,
+        };
+      });
       const assessment = validateGitHubReviewAssessment(input, pull.head.sha, {
-        ...review.policySnapshot,
+        ...policySnapshot,
         ignoredPaths: [
-          ...review.policySnapshot.ignoredPaths,
+          ...policySnapshot.ignoredPaths,
           ...source.policy.ignoredPaths,
         ],
       });
       const files: File[] = [];
       for (let page = 1; page <= 30; page++) {
-        const batch = await api.request<File[]>(
+        const batch = await tracePreflight("files", () => api.request<File[]>(
           `/pulls/${source.number}/files?per_page=100&page=${page}`,
-        );
+        ));
         files.push(...batch);
         if (batch.length < 100) break;
         if (page === 30 && assessment.complete)
           throw conflict(
             "GitHub's file listing was truncated. Submit an incomplete review.",
+            { reasonCode: "github_review_files_truncated" },
           );
       }
       const permittedFiles = files.filter(
@@ -1146,6 +1269,7 @@ export function githubChatReviewService(
       )
         throw conflict(
           "Each inline finding must identify a line and side in GitHub's current diff. Move findings outside the available diff into the summary.",
+          { reasonCode: "github_review_finding_line_not_in_diff" },
         );
       if (
         assessment.findings.some((f) => !paths.has(f.path)) ||
@@ -1153,6 +1277,7 @@ export function githubChatReviewService(
       )
         throw conflict(
           "Assessment coverage and findings must refer to this PR's allowed changed files",
+          { reasonCode: "github_review_path_not_in_pr" },
         );
       const coverageGap = assessment.complete
         ? githubCompleteCoverageGap(
@@ -1160,19 +1285,79 @@ export function githubChatReviewService(
             assessment.coverage,
           )
         : null;
-      if (coverageGap) throw conflict(coverageGap);
+      if (coverageGap)
+        throw conflict(coverageGap, {
+          reasonCode: "github_review_coverage_incomplete",
+        });
       // Commit the immutable assessment and its publication together. A restart
       // must never leave a stored result with no durable publication intent.
-      const actionId = await db.transaction(async (tx) => {
+      const conclusion = githubReviewConclusion(
+        assessment,
+        policySnapshot.ratingThreshold,
+      );
+      const nextState = assessment.complete ? "completed" : "incomplete";
+      const staged = await traceGitHubPublication("stage", () => db.transaction(async (tx) => {
         // The PR's order lock comes before the review row, as in the
         // publication commits, so a repeated submit cannot deadlock with them.
-        // Submission allocates no order (publication does).
-        await lockGitHubReviewOrder(tx, review);
-        const [current] = await tx
-          .select()
-          .from(chatGitHubReviews)
-          .where(eq(chatGitHubReviews.id, review.id))
-          .for("update");
+        // Submission allocates no order (publication does). A correction with no
+        // review row yet takes the same PR lock from its source.
+        await lockGitHubReviewOrder(tx, review ?? { companyId: source.endpoint.companyId, endpointId: source.endpoint.id,
+          repositoryId: source.repositoryId, pullNumber: source.number });
+        let targetId = review?.id;
+        if (!targetId) {
+          const meta = reviewRowMetadata(source, pull);
+          const [inserted] = await tx
+            .insert(chatGitHubReviews)
+            .values({
+              companyId: source.endpoint.companyId,
+              endpointId: source.endpoint.id,
+              issueId: source.issue.id,
+              runId: source.run.id,
+              repositoryId: source.repositoryId,
+              repository: source.repository,
+              pullNumber: source.number,
+              headSha: pull.head.sha,
+              deliveryId: meta.deliveryId,
+              configurationRevision: meta.configurationRevision,
+              policySnapshot: meta.policySnapshot,
+              event: meta.event,
+              assessment,
+              conclusion,
+              state: nextState,
+            })
+            .onConflictDoNothing()
+            .returning({ id: chatGitHubReviews.id });
+          if (inserted) {
+            const actionId = await stage(
+              source,
+              "assessment",
+              { reviewId: inserted.id, reviewedCommit: pull.head.sha },
+              inserted.id,
+              invocationId,
+              name,
+              input,
+              tx,
+            );
+            return { reviewId: inserted.id, actionId };
+          }
+          const [existing] = await tx
+            .select({ id: chatGitHubReviews.id })
+            .from(chatGitHubReviews)
+            .where(
+              and(
+                eq(chatGitHubReviews.endpointId, source.endpoint.id),
+                eq(chatGitHubReviews.deliveryId, meta.deliveryId),
+              ),
+            );
+          targetId = existing?.id;
+        }
+        const [current] = targetId
+          ? await tx
+              .select()
+              .from(chatGitHubReviews)
+              .where(eq(chatGitHubReviews.id, targetId))
+              .for("update")
+          : [];
         if (
           !current ||
           (current.assessment && hash(current.assessment) !== hash(assessment))
@@ -1185,44 +1370,75 @@ export function githubChatReviewService(
           .update(chatGitHubReviews)
           .set({
             assessment,
-            conclusion: githubReviewConclusion(
-              assessment,
-              review.policySnapshot.ratingThreshold,
-            ),
-            state: assessment.complete ? "completed" : "incomplete",
+            conclusion,
+            state: nextState,
             updatedAt: new Date(),
           })
           .where(
             and(
-              eq(chatGitHubReviews.id, review.id),
+              eq(chatGitHubReviews.id, current.id),
               eq(chatGitHubReviews.companyId, session.companyId),
             ),
           );
-        return stage(
+        const actionId = await stage(
           source,
           "assessment",
-          { reviewId: review.id, reviewedCommit: pull.head.sha },
-          review.id,
+          { reviewId: current.id, reviewedCommit: pull.head.sha },
+          current.id,
           invocationId,
           name,
           input,
           tx,
         );
-      });
+        return { reviewId: current.id, actionId };
+      }));
       return {
-        reviewId: review.id,
-        ...(await publishAndWait(actionId, deadline)),
+        reviewId: staged.reviewId,
+        ...(await publishAndWait(staged.actionId, deadline)),
         score: assessment.score,
-        conclusion: githubReviewConclusion(
-          assessment,
-          review.policySnapshot.ratingThreshold,
-        ),
+        conclusion,
       };
+    }
+    if (name === "read_artifacts") {
+      const parsed = parseReadGitHubArtifactsInput(input);
+      return readGitHubPullRequestArtifacts(api, {
+        repository: source.repository,
+        pullNumber: source.number,
+        headSha: pull.head.sha,
+        input: parsed,
+      });
+    }
+    if (name === "publish_artifact") {
+      const parsed = parsePublishGitHubArtifactInput(input);
+      if (parsed.reviewedCommit !== pull.head.sha)
+        throw conflict("The PR head changed. Review the new commits first.", {
+          reasonCode: "github_review_head_changed",
+        });
+      if (parsed.attachmentId) {
+        await resolveGitHubArtifactBodyFromAttachment(db, {
+          companyId: session.companyId,
+          issueId: source.issue.id,
+          attachmentId: parsed.attachmentId,
+          format: parsed.format,
+        });
+      }
+      const actionId = await stage(
+        source,
+        "publish_artifact",
+        parsed,
+        parsed.idempotencyKey,
+        invocationId,
+        name,
+        input,
+      );
+      return publishAndWait(actionId, deadline);
     }
     if (name === "formal_review") {
       const parsed = formalSchema.parse(input);
       if (parsed.reviewedCommit !== pull.head.sha)
-        throw conflict("The PR head changed. Review the new commits first.");
+        throw conflict("The PR head changed. Review the new commits first.", {
+          reasonCode: "github_review_head_changed",
+        });
       assertFormalPermission(source.policy, parsed.event);
       const [assessed] = await db
         .select()
@@ -1237,7 +1453,9 @@ export function githubChatReviewService(
           ),
         );
       if (!assessed?.assessment?.complete)
-        throw conflict("Submit a complete assessment before a formal review");
+        throw conflict("Submit a complete assessment before a formal review", {
+          reasonCode: "github_review_complete_assessment_required",
+        });
       const actionId = await stage(
         source,
         "formal_review",
@@ -1258,7 +1476,9 @@ export function githubChatReviewService(
     if (
       !(event === "APPROVE" ? policy.allowApprove : policy.allowRequestChanges)
     )
-      throw forbidden(`Formal ${event} reviews are disabled for this bot`);
+      throw forbidden(`Formal ${event} reviews are disabled for this bot`, {
+        reasonCode: "github_formal_review_disabled",
+      });
   }
   async function assertPublicationAuthority(
     source: Awaited<ReturnType<typeof scope>>,
@@ -1398,7 +1618,7 @@ export function githubChatReviewService(
         repositoryId: String(binding.repository.providerRepositoryId),
         number: Number(number),
       },
-      fetchImpl,
+      traceGitHubPublicationFetch(fetchImpl),
       async (lease) => {
         const [fresh] = await db
           .select()
@@ -1418,7 +1638,7 @@ export function githubChatReviewService(
           )
             throw forbidden("GitHub publication context changed");
           await assertPublicationAuthority(source, action);
-          const providerApi = await client(source, lease.fetch);
+          const providerApi = await client(source, lease.fetch, traceGitHubProviderRetryWait);
           const api: typeof providerApi = { ...providerApi, request: async (path, options) => {
             if (options?.method && ["POST", "PATCH"].includes(options.method) && /\/(?:comments|reviews)(?:\/|$)/.test(path)) {
               // Persist uncertainty before transport. A stale head or lost
@@ -1497,6 +1717,52 @@ export function githubChatReviewService(
             if (operation === "comment") await githubResponseCommentService(db, fetchImpl).finishRun({ companyId: session.companyId, issueId: source.issue.id, runId: source.run.id, endpointId: source.endpoint.id }, source,
               receipt as { id: string; url: string }, api, lease, async () => assertPublicationAuthority(await scope(session, true), action));
             emitProcessedActionMessage = true;
+          } else if (operation === "publish_artifact") {
+            const parsed = parsePublishGitHubArtifactInput({
+              name: action.payload.name,
+              format: action.payload.format,
+              ...(action.payload.body !== undefined
+                ? { body: action.payload.body }
+                : {}),
+              ...(action.payload.attachmentId !== undefined
+                ? { attachmentId: action.payload.attachmentId }
+                : {}),
+              reviewedCommit: action.payload.reviewedCommit,
+              idempotencyKey: action.payload.idempotencyKey,
+            });
+            const [newerArtifact] = await db
+              .select({ id: chatActions.id })
+              .from(chatActions)
+              .where(
+                and(
+                  eq(chatActions.companyId, action.companyId),
+                  eq(chatActions.endpointId, action.endpointId),
+                  eq(chatActions.conversationId, action.conversationId!),
+                  eq(chatActions.kind, "github_review_publication"),
+                  sql`${chatActions.id} <> ${action.id}`,
+                  sql`${chatActions.status} <> 'cancelled'`,
+                  sql`${chatActions.payload}->>'operation' = 'publish_artifact'`,
+                  sql`${chatActions.payload}->>'name' = ${parsed.name}`,
+                  sql`(${chatActions.createdAt}, ${chatActions.id}) > (SELECT created_at, id FROM chat_actions WHERE id = ${action.id})`,
+                ),
+              )
+              .limit(1);
+            if (newerArtifact) throw conflict("github_review_superseded");
+            const resolvedBody = parsed.attachmentId
+              ? await resolveGitHubArtifactBodyFromAttachment(db, {
+                  companyId: session.companyId,
+                  issueId: source.issue.id,
+                  attachmentId: parsed.attachmentId,
+                  format: parsed.format,
+                })
+              : undefined;
+            await currentHead(parsed.reviewedCommit);
+            receipt = await publishGitHubPullRequestArtifact(api, {
+              repository: source.repository,
+              pullNumber: source.number,
+              input: parsed,
+              resolvedBody,
+            });
           } else if (operation === "formal_review") {
             const parsed = formalSchema.parse({
               body: action.payload.body,
@@ -1744,26 +2010,68 @@ export function githubChatReviewService(
               }, source, firstInlineReceipt, api, lease, async () => { await currentHead(review.headSha); });
             }
             await currentHead(review.headSha);
-            const checks = await api.request<{ check_runs: GitHubReviewCheckRun[] }>(
-              `/commits/${review.headSha}/check-runs?check_name=Paperclip%20Review&per_page=100`,
+            const checkName = resolveGitHubReviewCheckName(
+              review.policySnapshot.checkName,
             );
-            const { allowBoardMetadata } = await currentHead(review.headSha);
-            const { check, externalId, nonPrivateDetailsUrl } = githubReviewCheckTarget({
+            type NamedCheckRun = GitHubReviewCheckRun & { name?: string };
+            const checkBinding = {
               repositoryId: source.repositoryId,
               endpointId: source.endpoint.id,
               number: source.number,
               headSha: review.headSha,
               appId: source.endpoint.botExternalId,
-            }, allowBoardMetadata, checks.check_runs);
+            };
+            const checks = await api.request<{ check_runs: NamedCheckRun[] }>(
+              `/commits/${review.headSha}/check-runs?check_name=${encodeURIComponent(checkName)}&per_page=100`,
+            );
+            const { allowBoardMetadata } = await currentHead(review.headSha);
+            const target = githubReviewCheckTarget(checkBinding, allowBoardMetadata, checks.check_runs);
+            const { externalId, nonPrivateDetailsUrl } = target;
+            let check: NamedCheckRun | undefined = target.check;
+            // If checkName was changed after an in_progress check was already
+            // posted (and before review.checkId was saved), locate that exact
+            // unfinished check run by external_id so it is completed rather
+            // than orphaned. Ignore already-completed checks from prior
+            // attempts so a repeat review publishes under the new checkName.
+            if (!check && !review.checkId) {
+              const allChecks = await api.request<{ check_runs: NamedCheckRun[] }>(
+                `/commits/${review.headSha}/check-runs?per_page=100`,
+              );
+              check = githubReviewCheckTarget(checkBinding, allowBoardMetadata,
+                allChecks.check_runs.filter((item) => item.status !== "completed")).check;
+            }
+            const existingCheckId =
+              check?.id ??
+              (review.checkId && /^[1-9][0-9]*$/.test(review.checkId)
+                ? Number(review.checkId)
+                : null);
+            const effectiveCheckName = check?.name ?? checkName;
+            // Persist a recovered check's ID before sending the completion
+            // PATCH so a lost response on retry still targets this exact check
+            // instead of skipping it once completed and creating a duplicate.
+            if (check && !review.checkId) {
+              const recoveredCheckId = String(check.id);
+              await lease.commit(async (tx) => {
+                await tx
+                  .update(chatGitHubReviews)
+                  .set({ checkId: recoveredCheckId, updatedAt: new Date() })
+                  .where(
+                    and(
+                      eq(chatGitHubReviews.id, review.id),
+                      isNull(chatGitHubReviews.checkId),
+                    ),
+                  );
+              });
+            }
             const detailsUrl = allowBoardMetadata ? (board ? `${board}/issues/${source.issue.id}` : null) : nonPrivateDetailsUrl;
             await releaseEdges!.intent(lease.commit);
             const postedCheck = await api.request<{
               id: number;
               html_url: string;
-            }>(check ? `/check-runs/${check.id}` : "/check-runs", {
-              method: check ? "PATCH" : "POST",
+            }>(existingCheckId ? `/check-runs/${existingCheckId}` : "/check-runs", {
+              method: existingCheckId ? "PATCH" : "POST",
               body: {
-                name: "Paperclip Review",
+                name: effectiveCheckName,
                 head_sha: review.headSha,
                 external_id: externalId,
                 ...(detailsUrl ? { details_url: detailsUrl } : {}),
@@ -1800,7 +2108,7 @@ export function githubChatReviewService(
               summaryUrl: summaryReceipt?.html_url ?? null,
             };
           } else throw forbidden("Unknown GitHub publication");
-          await lease.commit(async (tx) => {
+          await traceGitHubPublication("receipt.commit", () => lease.commit(async (tx) => {
             // An assessment takes its place in the PR's order in the same
             // commit that makes it effective, never at submission.
             const order = await lockAssessmentOrder(tx, action);
@@ -1866,7 +2174,7 @@ export function githubChatReviewService(
               runId: source.run.id,
               details: { actionId: action.id, operation, ...receipt },
             });
-          });
+          }));
         } catch (error) {
           // A check write that may have landed leaves its intent unresolved.
           await releaseEdges?.unknown(lease.commit, error).catch(() => {});

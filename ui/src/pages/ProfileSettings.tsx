@@ -3,6 +3,9 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Camera, LoaderCircle, Save, Trash2, UserRoundPen } from "lucide-react";
 import type { AuthSession, CurrentUserProfile, UpdateCurrentUserProfile } from "@paperclipai/shared";
 import { authApi } from "@/api/auth";
+import { healthApi } from "@/api/health";
+import { ChangePasswordSection } from "@/components/ChangePasswordSection";
+import { useCloudInstance } from "@/hooks/useCloudInstance";
 import { useAccountBoundMutation } from "@/hooks/useAccountBoundMutation";
 import { assetsApi } from "@/api/assets";
 import { QueryErrorState, useQueryView } from "@/components/QueryView";
@@ -39,6 +42,11 @@ export function ProfileSettings() {
     queryFn: () => authApi.getSession(),
   });
   const sessionView = useQueryView(sessionQuery);
+  // Sign-in belongs to this app only on an authenticated deployment that is not Cloud-managed
+  // (there the harness owns sign-in).
+  const healthQuery = useQuery({ queryKey: queryKeys.health, queryFn: () => healthApi.get() });
+  const cloudInstance = useCloudInstance();
+  const canChangePassword = healthQuery.data?.deploymentMode === "authenticated" && !cloudInstance;
   const name = nameDraft ?? sessionQuery.data?.user.name ?? "";
   const image = imageDraft ?? sessionQuery.data?.user.image ?? "";
 
@@ -205,7 +213,7 @@ export function ProfileSettings() {
                     {uploadAvatarMutation.isPending ? <LoaderCircle className="size-4 animate-spin" /> : <Camera className="size-4" />}
                   </span>
                   <Avatar size="lg" className="data-[size=lg]:size-24 ring-4 ring-background shadow-xl">
-                    {currentImage ? <AvatarImage src={currentImage} alt={currentName} /> : null}
+                    {currentImage ? <AvatarImage src={currentImage} alt={currentName} thumbnailSize={256} /> : null}
                     <AvatarFallback>{initials}</AvatarFallback>
                   </Avatar>
                 </label>
@@ -287,6 +295,8 @@ export function ProfileSettings() {
             </Button>
           </div>
         </form>
+
+        {canChangePassword ? <ChangePasswordSection /> : null}
 
         <InboxAgentPolicyControl companyId={selectedCompanyId} />
       </section>

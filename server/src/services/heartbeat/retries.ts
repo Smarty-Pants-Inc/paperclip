@@ -11,6 +11,7 @@ import { notifyScheduledRetryDispatch } from "../run-dispatch-notifications.js";
 import { deriveTaskKeyWithHeartbeatFallback } from "./run-state.js";
 import { infrastructureRetryDelayMs } from "../system-recovery-state.js";
 import { REUSABLE_SANDBOX_RESUME_FAILED_CODE } from "../reusable-sandbox-resume-error.js";
+import { isProviderAccessActionRequired } from "../ai-auth-failure.js";
 import { isProviderQuotaActionRequired } from "../provider-quota-reset.js";
 import {
   WORKSPACE_VALIDATION_FAILURE_CODE,
@@ -80,6 +81,7 @@ import {
   WORKSPACE_BUSY_RETRY_REASON,
   AI_CONNECTION_BUSY_RETRY_REASON,
   AI_CONNECTION_POOL_WAIT_RETRY_REASON,
+  PROVIDER_LIMIT_WAIT_RETRY_REASON,
   INTERACTION_CONTINUATION_INFRA_RETRY_REASON,
   INTERACTION_CONTINUATION_INFRA_WAKE_REASON,
   WORKSPACE_BUSY_HOLDER_STALE_AFTER_MS,
@@ -115,7 +117,6 @@ type PlanApprovalResumeFailure = {
 
 /** The retry module owns scheduling writes; the service owns lifecycle effects. */
 export interface HeartbeatRetryDependencies {
-  hasCaseHandoffForRun: (run: Pick<HeartbeatRun, "id" | "companyId">) => Promise<boolean>;
   runDispatch: Pick<ReturnType<typeof createRunDispatch>,
     "evaluateScheduledRetryGate" | "promoteDueScheduledRetries" | "promoteScheduledRetry" | "nextScheduledRetryAt">;
   getAgent: (agentId: string) => Promise<typeof agents.$inferSelect | null | undefined>;
@@ -511,7 +512,6 @@ function readNonEmptyString(value: unknown): string | null {
 /** Retry persistence uses the service database and explicit lifecycle callbacks. */
 export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDependencies) {
   const {
-    hasCaseHandoffForRun,
     appendRunEvent,
     escalatePlanApprovalResumeFailureNeedsAttention,
     getAgentInvokability,
@@ -546,6 +546,9 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
     if (isProviderQuotaActionRequired(run, opts?.now)) return { outcome: "not_scheduled" as const,
       reason: "Review the provider account's billing and usage allowance before retrying.",
       issueId: readNonEmptyString(run.contextSnapshot?.issueId) };
+    if (isProviderAccessActionRequired(run)) return { outcome: "not_scheduled" as const,
+      reason: "Sign in or restore provider access before retrying.",
+      issueId: readNonEmptyString(run.contextSnapshot?.issueId) };
     const preparation = parseObject(run.resultJson?.executionRecovery);
     if (typeof preparation.preparationSettledAt === "string" && await isInterruptedNativePreparation(db, run)) {
       const children = await db.select().from(heartbeatRuns).where(and(
@@ -575,8 +578,6 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
       const providerWait = environmentProviderWaitRetry(run, waitNow);
       if (providerWait) opts = { ...providerWait, now: waitNow, ...opts };
     }
-    if (await hasCaseHandoffForRun(run)) return { outcome: "not_scheduled" as const,
-      reason: "The durable case handoff owns successor work.", issueId: readNonEmptyString(run.contextSnapshot?.issueId) };
     if (await failedRunWorkspaceHoldRefusesStart(db, run, (opts?.now ?? new Date()).getTime())) {
       return { outcome: "not_scheduled" as const, reason: REMOTE_WORKSPACE_WRITER_PENDING_MESSAGE,
         errorCode: REMOTE_WORKSPACE_WRITER_PENDING_CODE, issueId: readNonEmptyString(run.contextSnapshot?.issueId) };
@@ -788,7 +789,7 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
       (run.status === "interrupted" && run.errorCode === "server_shutdown_interrupted") ||
       isTransientWorkspacePreparationCode(run.errorCode) ||
       hasConversationContinuationPolicy(run.resultJson) ||
-      (retryReason === AI_CONNECTION_BUSY_RETRY_REASON || retryReason === AI_CONNECTION_POOL_WAIT_RETRY_REASON) ||
+      (retryReason === AI_CONNECTION_BUSY_RETRY_REASON || retryReason === AI_CONNECTION_POOL_WAIT_RETRY_REASON || retryReason === PROVIDER_LIMIT_WAIT_RETRY_REASON) ||
       retryReason === MAX_TURN_CONTINUATION_RETRY_REASON ||
       retryReason === INTERACTION_CONTINUATION_INFRA_RETRY_REASON;
     if (requiresIssueGate) {
@@ -866,7 +867,7 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
                 executionFailureRetryCount(run),
             }
           : {}),
-        ...((retryReason === AI_CONNECTION_BUSY_RETRY_REASON || retryReason === AI_CONNECTION_POOL_WAIT_RETRY_REASON)
+        ...((retryReason === AI_CONNECTION_BUSY_RETRY_REASON || retryReason === AI_CONNECTION_POOL_WAIT_RETRY_REASON || retryReason === PROVIDER_LIMIT_WAIT_RETRY_REASON)
           ? { failureRetriesBeforeAiConnectionWait: executionFailureRetryCount(run) }
           : {}),
         ...(shouldQuarantineWorkspaceForRetry
@@ -1226,7 +1227,7 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
         }
 
         if (
-          (retryReason === AI_CONNECTION_BUSY_RETRY_REASON || retryReason === AI_CONNECTION_POOL_WAIT_RETRY_REASON) && issueId &&
+          (retryReason === AI_CONNECTION_BUSY_RETRY_REASON || retryReason === AI_CONNECTION_POOL_WAIT_RETRY_REASON || retryReason === PROVIDER_LIMIT_WAIT_RETRY_REASON) && issueId &&
           !isNonAssigneeWorkspaceBusyRetry(retryReason, contextSnapshot)
         ) {
           // The issue row is locked above. Recheck after the preflight gate so
@@ -1606,63 +1607,7 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
   // shared tree and counts as a holder (over-serializing is the safe
   // direction). When the isolated-workspaces experiment is off, every run
   // resolves to the shared tree, so no holder is excluded.
-  async function findSharedWorkspaceHolder(input: {
-    companyId: string;
-    projectWorkspaceId: string;
-    excludeIssueId: string;
-    excludeRunId: string;
-    honorIsolatedWorkspaceModes: boolean;
-    now?: Date;
-  }): Promise<SharedWorkspaceHolder | null> {
-    const staleCutoff = new Date(
-      (input.now ?? new Date()).getTime() -
-        WORKSPACE_BUSY_HOLDER_STALE_AFTER_MS,
-    );
-    return await db
-      .select({
-        runId: heartbeatRuns.id,
-        agentId: heartbeatRuns.agentId,
-        issueId: sql<string>`${issues.id}::text`,
-        issueIdentifier: issues.identifier,
-      })
-      .from(heartbeatRuns)
-      .innerJoin(
-        issues,
-        and(
-          eq(issues.companyId, heartbeatRuns.companyId),
-          sql`${issues.id}::text = ${heartbeatRuns.contextSnapshot} ->> 'issueId'`,
-        ),
-      )
-      .where(
-        and(
-          eq(heartbeatRuns.companyId, input.companyId),
-          eq(heartbeatRuns.status, "running"),
-          ne(heartbeatRuns.id, input.excludeRunId),
-          // Last observed activity: output beats start beats creation. A run
-          // that started recently but has not written output yet is live.
-          or(sql`coalesce(${heartbeatRuns.lastOutputAt}, ${heartbeatRuns.startedAt}, ${heartbeatRuns.createdAt}) >= ${staleCutoff.toISOString()}::timestamptz`,
-            runOwnerFenceHeldSql()),
-          eq(issues.projectWorkspaceId, input.projectWorkspaceId),
-          ne(sql`${issues.id}::text`, input.excludeIssueId),
-          ...(input.honorIsolatedWorkspaceModes
-            ? [
-                or(
-                  // Covers both a NULL settings blob and a blob without a mode
-                  // key; either may still resolve to the shared workspace.
-                  sql`${issues.executionWorkspaceSettings} ->> 'mode' is null`,
-                  notInArray(
-                    sql`${issues.executionWorkspaceSettings} ->> 'mode'`,
-                    [...ISOLATED_EXECUTION_WORKSPACE_MODES],
-                  ),
-                ),
-              ]
-            : []),
-        ),
-      )
-      .orderBy(asc(heartbeatRuns.createdAt), asc(heartbeatRuns.id))
-      .limit(1)
-      .then((rows) => rows[0] ?? null);
-  }
+  const findSharedWorkspaceHolder = (input: Parameters<typeof querySharedWorkspaceHolder>[1]) => querySharedWorkspaceHolder(db, input);
 
   // Finds a running run (other than the caller's) on an issue bound to the
   // same reused execution workspace, typically a parent run that is still
@@ -1671,48 +1616,7 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
   // WORKSPACE_BUSY_HOLDER_STALE_AFTER_MS is still returned (flagged stale):
   // silence does not prove the holder stopped, so the caller must not treat
   // the folder as free. A live holder is preferred over a stale one.
-  async function findExecutionWorkspaceHolder(input: {
-    companyId: string;
-    executionWorkspaceId: string;
-    excludeRunId: string;
-    now?: Date;
-  }): Promise<ExecutionWorkspaceHolder | null> {
-    const staleCutoff = new Date(
-      (input.now ?? new Date()).getTime() -
-        WORKSPACE_BUSY_HOLDER_STALE_AFTER_MS,
-    );
-    const lastActivityBefore = sql<boolean>`(coalesce(${heartbeatRuns.lastOutputAt}, ${heartbeatRuns.startedAt}, ${heartbeatRuns.createdAt}) < ${staleCutoff.toISOString()}::timestamptz and not ${runOwnerFenceHeldSql()})`;
-    return await db
-      .select({
-        runId: heartbeatRuns.id,
-        agentId: heartbeatRuns.agentId,
-        issueId: sql<string>`${issues.id}::text`,
-        issueIdentifier: issues.identifier,
-        stale: lastActivityBefore,
-      })
-      .from(heartbeatRuns)
-      .innerJoin(
-        issues,
-        and(
-          eq(issues.companyId, heartbeatRuns.companyId),
-          eq(issues.executionWorkspaceId, input.executionWorkspaceId),
-          or(
-            eq(issues.executionRunId, heartbeatRuns.id),
-            sql`${issues.id}::text = coalesce(${heartbeatRuns.contextSnapshot} ->> 'issueId', ${heartbeatRuns.contextSnapshot} ->> 'taskId')`,
-          ),
-        ),
-      )
-      .where(
-        and(
-          eq(heartbeatRuns.companyId, input.companyId),
-          eq(heartbeatRuns.status, "running"),
-          ne(heartbeatRuns.id, input.excludeRunId),
-        ),
-      )
-      .orderBy(asc(lastActivityBefore), asc(heartbeatRuns.createdAt), asc(heartbeatRuns.id))
-      .limit(1)
-      .then((rows) => rows[0] ?? null);
-  }
+  const findExecutionWorkspaceHolder = (input: Parameters<typeof queryExecutionWorkspaceHolder>[1]) => queryExecutionWorkspaceHolder(db, input);
 
   // Credential rotation can briefly contend with a fresh runtime read. Keep
   // the task on its automatic pre-provider retry path while the lock clears.
@@ -1994,7 +1898,6 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
     run: typeof heartbeatRuns.$inferSelect,
     agent: typeof agents.$inferSelect,
   ) {
-    if (await hasCaseHandoffForRun(run)) return null;
     if (!run.wakeupRequestId) return null;
     if (!isResolvedInteractionContinuationWakeContext(run.contextSnapshot))
       return null;
@@ -2313,4 +2216,107 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
       return scheduleBoundedRetryForRun(run, agent, opts);
     },
   };
+}
+
+/** Ours: the shared-workspace holder query, outside the retries closure so a test can run the real query. */
+export async function querySharedWorkspaceHolder(db: Db, input: {
+  companyId: string;
+  projectWorkspaceId: string;
+  excludeIssueId: string;
+  excludeRunId: string;
+  honorIsolatedWorkspaceModes: boolean;
+  now?: Date;
+}): Promise<SharedWorkspaceHolder | null> {
+  const staleCutoff = new Date(
+    (input.now ?? new Date()).getTime() -
+      WORKSPACE_BUSY_HOLDER_STALE_AFTER_MS,
+  );
+  return await db
+    .select({
+      runId: heartbeatRuns.id,
+      agentId: heartbeatRuns.agentId,
+      issueId: sql<string>`${issues.id}::text`,
+      issueIdentifier: issues.identifier,
+    })
+    .from(heartbeatRuns)
+    .innerJoin(
+      issues,
+      and(
+        eq(issues.companyId, heartbeatRuns.companyId),
+        sql`${issues.id}::text = ${heartbeatRuns.contextSnapshot} ->> 'issueId'`,
+      ),
+    )
+    .where(
+      and(
+        eq(heartbeatRuns.companyId, input.companyId),
+        eq(heartbeatRuns.status, "running"),
+        ne(heartbeatRuns.id, input.excludeRunId),
+        // Last observed activity: output beats start beats creation. A run
+        // that started recently but has not written output yet is live.
+        or(sql`coalesce(${heartbeatRuns.lastOutputAt}, ${heartbeatRuns.startedAt}, ${heartbeatRuns.createdAt}) >= ${staleCutoff.toISOString()}::timestamptz`,
+          runOwnerFenceHeldSql()),
+        eq(issues.projectWorkspaceId, input.projectWorkspaceId),
+        ne(sql`${issues.id}::text`, input.excludeIssueId),
+        ...(input.honorIsolatedWorkspaceModes
+          ? [
+              or(
+                // Covers both a NULL settings blob and a blob without a mode
+                // key; either may still resolve to the shared workspace.
+                sql`${issues.executionWorkspaceSettings} ->> 'mode' is null`,
+                notInArray(
+                  sql`${issues.executionWorkspaceSettings} ->> 'mode'`,
+                  [...ISOLATED_EXECUTION_WORKSPACE_MODES],
+                ),
+              ),
+            ]
+          : []),
+      ),
+    )
+    .orderBy(asc(heartbeatRuns.createdAt), asc(heartbeatRuns.id))
+    .limit(1)
+    .then((rows) => rows[0] ?? null);
+}
+
+/** Ours: the reused execution-workspace holder query, outside the retries closure. */
+export async function queryExecutionWorkspaceHolder(db: Db, input: {
+  companyId: string;
+  executionWorkspaceId: string;
+  excludeRunId: string;
+  now?: Date;
+}): Promise<ExecutionWorkspaceHolder | null> {
+  const staleCutoff = new Date(
+    (input.now ?? new Date()).getTime() -
+      WORKSPACE_BUSY_HOLDER_STALE_AFTER_MS,
+  );
+  const lastActivityBefore = sql<boolean>`(coalesce(${heartbeatRuns.lastOutputAt}, ${heartbeatRuns.startedAt}, ${heartbeatRuns.createdAt}) < ${staleCutoff.toISOString()}::timestamptz and not ${runOwnerFenceHeldSql()})`;
+  return await db
+    .select({
+      runId: heartbeatRuns.id,
+      agentId: heartbeatRuns.agentId,
+      issueId: sql<string>`${issues.id}::text`,
+      issueIdentifier: issues.identifier,
+      stale: lastActivityBefore,
+    })
+    .from(heartbeatRuns)
+    .innerJoin(
+      issues,
+      and(
+        eq(issues.companyId, heartbeatRuns.companyId),
+        eq(issues.executionWorkspaceId, input.executionWorkspaceId),
+        or(
+          eq(issues.executionRunId, heartbeatRuns.id),
+          sql`${issues.id}::text = coalesce(${heartbeatRuns.contextSnapshot} ->> 'issueId', ${heartbeatRuns.contextSnapshot} ->> 'taskId')`,
+        ),
+      ),
+    )
+    .where(
+      and(
+        eq(heartbeatRuns.companyId, input.companyId),
+        eq(heartbeatRuns.status, "running"),
+        ne(heartbeatRuns.id, input.excludeRunId),
+      ),
+    )
+    .orderBy(asc(lastActivityBefore), asc(heartbeatRuns.createdAt), asc(heartbeatRuns.id))
+    .limit(1)
+    .then((rows) => rows[0] ?? null);
 }

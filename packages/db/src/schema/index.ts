@@ -23,6 +23,7 @@ export { joinRequests } from "./join_requests.js";
 export { budgetPolicies } from "./budget_policies.js";
 export { budgetIncidents } from "./budget_incidents.js";
 export { budgetResumeClaims } from "./budget_resume_claims.js";
+export { budgetRunAttempts } from "./budget_run_attempts.js";
 export { agentConfigRevisions } from "./agent_config_revisions.js";
 export { agentApiKeys } from "./agent_api_keys.js";
 export { agentRuntimeState } from "./agent_runtime_state.js";
@@ -276,6 +277,10 @@ export * from "./accounting.js";
 export * from "./ai_connection_routing.js";
 export { toolConnectionAppSnapshots } from "./tool_connection_app_snapshots.js";
 export { toolConnectionAppSyncs } from "./tool_connection_app_syncs.js";
+export { personalCredentialHolders } from "./personal_credential_holders.js";
+export { personScopedReads } from "./person_scoped_reads.js";
+export { personReadTrackedRuns } from "./person_read_tracked_runs.js";
+export { taskContentWithdrawals } from "./task_content_withdrawals.js";
 export { agentCommentary } from "./agent_commentary.js";
 
 
@@ -326,3 +331,63 @@ export {
 export { channels, channelAccessMembers } from "./channels.js";
 export { companySchemas } from "./company_schemas.js";
 export { boardEvents, scheduledBoardPosts, issueBatchIdempotencyKeys } from "./headless_board.js";
+export { pluginAvailabilityNotifications } from "./plugin_availability_notifications.js";
+export {
+  recordDatabases,
+  recordColumns,
+  records,
+  recordRelations,
+  recordIssueLinks,
+  recordViews,
+  recordDatabasePermissions,
+  recordAttachments,
+  recordChanges,
+  type RecordDatabaseRow,
+  type NewRecordDatabaseRow,
+  type RecordColumnRow,
+  type NewRecordColumnRow,
+  type CompanyRecordRow,
+  type NewCompanyRecordRow,
+  type RecordRelationRow,
+  type NewRecordRelationRow,
+  type RecordIssueLinkRow,
+  type NewRecordIssueLinkRow,
+  type RecordViewRow,
+  type NewRecordViewRow,
+  type RecordDatabasePermissionRow,
+  type NewRecordDatabasePermissionRow,
+  type RecordAttachmentRow,
+  type NewRecordAttachmentRow,
+  type RecordChangeRow,
+  type NewRecordChangeRow,
+} from "./records.js";
+export {
+  requirements,
+  databaseRequirementRules,
+  recordRequirements,
+  coordinationDependencyEdges,
+  issueRequirementLinks,
+  responsibilityDatabaseLinks,
+  responsibilityPermissions,
+  routineEventTriggers,
+  routineTriggerEventBuffer,
+  type StoredRecordReviewPhase,
+  type RequirementRow,
+  type NewRequirementRow,
+  type DatabaseRequirementRuleRow,
+  type NewDatabaseRequirementRuleRow,
+  type RecordRequirementRow,
+  type NewRecordRequirementRow,
+  type CoordinationDependencyEdgeRow,
+  type NewCoordinationDependencyEdgeRow,
+  type IssueRequirementLinkRow,
+  type NewIssueRequirementLinkRow,
+  type ResponsibilityDatabaseLinkRow,
+  type NewResponsibilityDatabaseLinkRow,
+  type ResponsibilityPermissionRow,
+  type NewResponsibilityPermissionRow,
+  type RoutineEventTriggerRow,
+  type NewRoutineEventTriggerRow,
+  type RoutineTriggerEventBufferRow,
+  type NewRoutineTriggerEventBufferRow,
+} from "./coordination.js";

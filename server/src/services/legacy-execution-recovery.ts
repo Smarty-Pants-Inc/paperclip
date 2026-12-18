@@ -11,9 +11,10 @@ import { isPreDispatchExecutionWaitVerified } from "./pre-dispatch-execution-wai
 import { REMOTE_WORKSPACE_PREPARATION_TIMEOUT_CODE, REMOTE_WORKSPACE_RESTORE_FAILED_CODE } from "./remote-workspace-transport.js";
 import { REUSABLE_SANDBOX_RESUME_FAILED_CODE } from "./reusable-sandbox-resume-error.js";
 import { PLUGIN_WORKER_UNAVAILABLE_CODE } from "./plugin-worker-unavailable-error.js";
-import { WORKSPACE_RUNTIME_UPDATING_CODE, WORKSPACE_STORAGE_INCOMPLETE_CODE, WORKSPACE_STORAGE_PENDING_CODE } from "./workspace-provider-failure.js";
+import { WORKSPACE_RUNTIME_UNAVAILABLE_CODE, WORKSPACE_RUNTIME_UPDATING_CODE, WORKSPACE_STORAGE_INCOMPLETE_CODE, WORKSPACE_STORAGE_PENDING_CODE } from "./workspace-provider-failure.js";
 import { ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE } from "./environment-provider-unavailable-error.js";
 import { REPOSITORY_CATALOG_UNAVAILABLE_CODE } from "./repository-catalog-unavailable-error.js";
+import { MANAGED_PROJECT_AUTH_CHECK_UNAVAILABLE_CODE } from "./managed-project-auth-check-unavailable-error.js";
 import { RUNNER_REVISION_MISMATCH_CODE } from "./runner-revision-mismatch.js";
 import { hasWorkspaceRestoreFailure } from "@paperclipai/shared";
 import { isUnclassifiedExitFailure } from "./heartbeat/run-failure-cause.js";
@@ -41,18 +42,36 @@ import { issueService } from "./issues.js";
 import { isInterruptedNativePreparation, isInterruptedNativePreparationCandidate } from "./cancelled-native-startup.js";
 import { hasVerifiedWorkspaceRepair } from "./workspace-recovery-receipt.js";
 import { recordLegacyShutdownBeforeDispatch, SERVER_SHUTDOWN_INTERRUPTED_CODE } from "./legacy-shutdown-before-dispatch.js";
+import { adoptSystemRecovery } from "./system-recovery.js";
+import { NATIVE_TURN_PROMPT_EXCEEDS_COMMAND_BOUND } from "./native-runtime/native-turn-budget.js";
 
 type Run = typeof heartbeatRuns.$inferSelect;
 export const UNRESTORED_FILES_NEXT_ACTION = "The task's saved files could not be put back after the run stopped. "
   + "They are kept where they were and are not applied. Press Retry to continue from the last saved version in a new workspace.";
 export const LEGACY_RECOVERY_CAUSE = "legacy_execution_requires_reconciliation";
 
-async function workspaceRecoveryNextAction(db: Pick<Db, "select">, run: Pick<Run, "id" | "companyId" | "errorCode">) {
-  // Containing a prepared workspace does not mean its files caused the failure.
-  const failure = classifiedRunFailure({ errorCode: run.errorCode,
+/** `restore_failed` is also what a conservative retention records while a stopped run's files are still in its
+ * sandbox. Every other code is a classified copy-back failure, so the files really were not put back. */
+function restoreFailureIsClassified(result: Record<string, unknown> | null | undefined) {
+  return hasWorkspaceRestoreFailure(result) && result?.workspaceRestoreFailure !== "restore_failed";
+}
+
+/** The files were shown not to be put back: a classified restore failure, a copy-back the adapter settled as
+ * failed, or an exhausted copy-back. A run that merely stopped while its files were retained does not qualify. */
+function filesNotPutBack(run: Pick<Run, "resultJson">, recorded: boolean | undefined) {
+  return recorded === true || run.resultJson?.filesNotPutBack === true || restoreFailureIsClassified(run.resultJson);
+}
+
+async function workspaceRecoveryNextAction(db: Pick<Db, "select">,
+  run: Pick<Run, "id" | "companyId" | "errorCode" | "status" | "resultJson">, notPutBack: boolean | undefined) {
+  if (filesNotPutBack(run, notPutBack)) return UNRESTORED_FILES_NEXT_ACTION;
+  // The hold names what stopped. Containing a prepared workspace does not mean its files caused the failure.
+  if (run.status === "cancelled") return "The run was stopped before it finished. Press Retry to start it again.";
+  const failure = classifiedRunFailure({ errorCode: run.errorCode, resultJson: run.resultJson,
     ...(run.errorCode === "native_session_interrupted" ? await readRunFailureStage(db, run.companyId, run.id) : undefined) });
-  return ["agent_machine_unreachable", "agent_machine_unavailable", "previous_session_unconfirmed"].includes(failure.code)
-    ? `${failure.title}. ${failure.detail} Press Retry to start it again.` : UNRESTORED_FILES_NEXT_ACTION;
+  const stopped = `${failure.title}. ${failure.detail}`;
+  // An unchanged retry cannot make the refused input smaller: that failure never offers Retry.
+  return run.errorCode === NATIVE_TURN_PROMPT_EXCEEDS_COMMAND_BOUND ? stopped : `${stopped} Press Retry to start it again.`;
 }
 
 const unusedReconciliationContextKeys = [
@@ -108,9 +127,9 @@ export function legacyExecutionNeedsReconciliation(
       || run.errorCode === REMOTE_WORKSPACE_PREPARATION_TIMEOUT_CODE || run.errorCode === REUSABLE_SANDBOX_RESUME_FAILED_CODE
       || run.errorCode === REMOTE_WORKSPACE_RESTORE_FAILED_CODE || run.errorCode === PLUGIN_WORKER_UNAVAILABLE_CODE
       || run.errorCode === WORKSPACE_STORAGE_PENDING_CODE || run.errorCode === WORKSPACE_STORAGE_INCOMPLETE_CODE
-      || run.errorCode === WORKSPACE_RUNTIME_UPDATING_CODE
+      || run.errorCode === WORKSPACE_RUNTIME_UPDATING_CODE || run.errorCode === WORKSPACE_RUNTIME_UNAVAILABLE_CODE
       || run.errorCode === RUNNER_REVISION_MISMATCH_CODE || run.errorCode === ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE
-      || run.errorCode === REPOSITORY_CATALOG_UNAVAILABLE_CODE) &&
+      || run.errorCode === REPOSITORY_CATALOG_UNAVAILABLE_CODE || run.errorCode === MANAGED_PROJECT_AUTH_CHECK_UNAVAILABLE_CODE) &&
       evidence?.kind === "bootstrap" && evidence.providerWorkStarted === false) return false;
   // A server restart or replacement stopped this setup before dispatch: no
   // provider action happened, so there is nothing to reconcile. Its
@@ -197,6 +216,12 @@ export async function terminalizeLegacyExecution(input: {
   writeConditions?: SQL[];
   /** Adapter settlement records a copy-back failure before host finalization. */
   recordRestoreFailureOnly?: boolean;
+  /** The caller proved the files were not put back (an adapter's failed copy-back, an exhausted copy-back).
+   * Without it, `restore_failed` is a conservative retention, not a statement about the files. */
+  filesNotPutBack?: boolean;
+  /** The stopped run's files are only retained and the system saves them by itself (the retention at lease
+   * release). The hold is then the system's from the moment it is written, never a board hold. */
+  ownedBySystem?: boolean;
   workspaceRestoreSource?: LegacyWorkspaceRestoreSource;
 }) {
   const { db, run, status } = input;
@@ -331,9 +356,11 @@ export async function terminalizeLegacyExecution(input: {
         && JSON.stringify(existing.evidence.workspaceRestoreRecovery) === JSON.stringify(updated.resultJson!.workspaceRestoreRecovery))))
         return updated;
       const now = new Date();
+      const notPutBack = filesNotPutBack(updated, input.filesNotPutBack || existing?.evidence.filesNotPutBack === true);
       const evidence = {
         ...existing?.evidence,
         runId: run.id,
+        ...(notPutBack ? { filesNotPutBack: true } : {}),
         originalFailureCode: updated.errorCode,
         workspaceRestoreFailure: updated.resultJson!.workspaceRestoreFailure,
         workspaceRestoreRecovery: updated.resultJson!.workspaceRestoreRecovery,
@@ -342,16 +369,22 @@ export async function terminalizeLegacyExecution(input: {
         automaticRecovery: { policy: "preserve_without_replay_v1", runId: run.id, replay: "blocked",
           actionOutcome: "unknown", recordedAt: now.toISOString() },
       };
-      const values = { status: "resolved", outcome: "blocked", ownerType: "board", ownerAgentId: null,
-        ownerUserId: null, returnOwnerAgentId: null, evidence, resolvedAt: now, updatedAt: now,
+      const values = { status: "resolved", outcome: "blocked", ownerType: existing?.ownerType === "system" ? "system" : "board",
+        ownerAgentId: null, ownerUserId: null, returnOwnerAgentId: null, evidence, resolvedAt: now, updatedAt: now,
         wakePolicy: null, monitorPolicy: null,
-        nextAction: await workspaceRecoveryNextAction(tx, updated),
+        nextAction: await workspaceRecoveryNextAction(tx, updated, notPutBack),
       };
+      let holdId = existing?.id;
       if (existing) await tx.update(issueRecoveryActions).set(values).where(eq(issueRecoveryActions.id, existing.id));
-      else await tx.insert(issueRecoveryActions).values({ ...values, companyId: run.companyId,
+      else [{ id: holdId }] = await tx.insert(issueRecoveryActions).values({ ...values, companyId: run.companyId,
         sourceIssueId: task.id, kind: "active_run_watchdog",
         cause: run.runtimeMode === "native" ? "native_continuation_requires_reconciliation" : LEGACY_RECOVERY_CAUSE,
-        fingerprint, attemptCount: 1 });
+        fingerprint, attemptCount: 1 }).returning({ id: issueRecoveryActions.id });
+      // The system saves the retained files and continues by itself. Adopting the hold in the transaction that
+      // writes it leaves no window in which the task shows a board hold, an attention item or a failure banner
+      // while that recovery is scheduled. Files shown not to be put back stay with the board.
+      if (input.ownedBySystem && !notPutBack) await adoptSystemRecovery(tx as unknown as Db, { companyId: run.companyId, issueId: task.id,
+        actionId: holdId!, runId: run.id });
       return updated;
     }
     const owner = task ? decisionOwner(task, updated, retainedLeaseIds.length) : null;
@@ -382,7 +415,7 @@ export async function terminalizeLegacyExecution(input: {
           attempt: executionFailureRetryCount(run) + 1,
         },
         nextAction: hasRequiredWorkspaceRecovery(updated.resultJson)
-          || hasWorkspaceRestoreFailure(updated.resultJson) ? await workspaceRecoveryNextAction(tx, updated)
+          || hasWorkspaceRestoreFailure(updated.resultJson) ? await workspaceRecoveryNextAction(tx, updated, input.filesNotPutBack)
           : "The run stopped before it finished, and Paperclip cannot tell which of its last actions took effect. "
             + "Press Retry to continue the task in a fresh run; the agent checks those actions before repeating any.",
         maxAttempts: 3,
@@ -680,14 +713,23 @@ export async function settleUnstartedCancelledLegacyRun(
 
 /** Capture the required-file obligation before unrelated host writes. Keeps
  * execution ownership while the adapter's host finalization is still running. */
-export async function recordLegacyWorkspaceRestoreFailure(db: Db, run: Run, evidence: Record<string, unknown>, source?: LegacyWorkspaceRestoreSource) {
-  if (run.runtimeMode !== "legacy" || !hasWorkspaceRestoreFailure(evidence)) return;
-  return recordRequiredWorkspaceRestoreFailure(db, run, evidence, source);
+/** Evidence the adapter reported for a copy-back that failed. The mark travels in the run's result, so the files
+ * sentence survives when the receipt write fails and the run fails through the ordinary terminal write. */
+export function markAdapterCopyBackFailure(evidence: Record<string, unknown>): Record<string, unknown> {
+  return { ...evidence, filesNotPutBack: true };
 }
 
-export async function recordRequiredWorkspaceRestoreFailure(db: Db, run: Run, evidence: Record<string, unknown>, source?: LegacyWorkspaceRestoreSource) {
+export async function recordLegacyWorkspaceRestoreFailure(db: Db, run: Run, evidence: Record<string, unknown>, source?: LegacyWorkspaceRestoreSource) {
+  if (run.runtimeMode !== "legacy" || !hasWorkspaceRestoreFailure(evidence)) return;
+  // The adapter's own copy-back failed.
+  return recordRequiredWorkspaceRestoreFailure(db, run, evidence, source, { filesNotPutBack: true });
+}
+
+export async function recordRequiredWorkspaceRestoreFailure(db: Db, run: Run, evidence: Record<string, unknown>, source?: LegacyWorkspaceRestoreSource,
+  options: { filesNotPutBack?: boolean; ownedBySystem?: boolean } = {}) {
   if (!hasWorkspaceRestoreFailure(evidence)) return;
   return terminalizeLegacyExecution({ db, run, status: run.status,
     recordRestoreFailureOnly: true, patch: { resultJson: evidence }, workspaceRestoreSource: source,
+    filesNotPutBack: options.filesNotPutBack, ownedBySystem: options.ownedBySystem,
   });
 }

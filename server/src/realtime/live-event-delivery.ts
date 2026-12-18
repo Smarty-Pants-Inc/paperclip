@@ -1,10 +1,13 @@
 import type { LiveEvent } from "@paperclipai/shared";
+import { subscribeCompanyResyncSignals } from "../services/live-events.js";
 import { beginIdleTrackedWork } from "../services/task-admission.js";
 
 export const LIVE_DELIVERY_MAX_ITEMS = 1_000;
 export const LIVE_DELIVERY_MAX_BYTES = 1024 * 1024;
 const CONGESTION_DEADLINE_MS = 5_000;
-const SHARED_READS_MAX_AGE_MS = 250;
+// A read set serves at most 100 events, all queued before it opened. It has no
+// time limit (fork): under a slow database a 250 ms limit expired every set before
+// a second event used it, so each event read again and the backlog grew.
 const SHARED_READS_MAX_EVENTS = 100;
 export type LiveDeliveryReads = Map<string, Promise<unknown>>;
 export function sharedDeliveryRead<T>(reads: LiveDeliveryReads | undefined, key: string, read: () => Promise<T>): Promise<T> {
@@ -30,6 +33,7 @@ interface Socket {
 
 export function createLiveEventDelivery(input: {
   socket: Socket;
+  companyId?: string;
   authorize(event: LiveEvent, reads: LiveDeliveryReads): Promise<LiveEvent | null>;
   decorate(event: LiveEvent): Promise<LiveEvent>;
   onError(error: unknown): void;
@@ -42,12 +46,10 @@ export function createLiveEventDelivery(input: {
   let enqueuedSeq = 0;
   let reads: LiveDeliveryReads = new Map();
   let readsCoverSeq = 0;
-  let readsOpenedAt = 0;
   let readsServed = 0;
   function readsFor(seq: number) {
-    const now = Date.now();
-    if (seq > readsCoverSeq || readsServed >= SHARED_READS_MAX_EVENTS || now - readsOpenedAt >= SHARED_READS_MAX_AGE_MS) {
-      reads = new Map(); readsCoverSeq = enqueuedSeq; readsOpenedAt = now; readsServed = 0;
+    if (seq > readsCoverSeq || readsServed >= SHARED_READS_MAX_EVENTS) {
+      reads = new Map(); readsCoverSeq = enqueuedSeq; readsServed = 0;
     }
     readsServed += 1;
     return reads;
@@ -63,6 +65,7 @@ export function createLiveEventDelivery(input: {
   let notifiedRevision = -1;
   let congestionTimer: ReturnType<typeof setTimeout> | undefined;
   let pendingReadTimer: ReturnType<typeof setTimeout> | undefined;
+  let unsubscribeResync: (() => void) | undefined;
   const activityAt = new Map<string, number>();
   const isOpen = () => !disposed && socket.readyState === 1;
   const room = (bytes: number, items = 1) => retainedItems + items <= LIVE_DELIVERY_MAX_ITEMS
@@ -70,6 +73,9 @@ export function createLiveEventDelivery(input: {
   const wants = (event: LiveEvent) => !negotiated || !transcript(event) || interests.has(runId(event) ?? "");
   function dispose() {
     disposed = true; epoch += 1;
+    const stopResync = unsubscribeResync;
+    unsubscribeResync = undefined;
+    stopResync?.();
     for (const item of queued) { retainedBytes -= item.bytes; retainedItems -= 1; }
     queued = []; activityAt.clear(); closeReads();
     if (congestionTimer) clearTimeout(congestionTimer);
@@ -91,6 +97,7 @@ export function createLiveEventDelivery(input: {
     if (control({ type: "live.resync", version: 1, revision, reason: resyncReason })) notifiedRevision = revision;
   }
   function overflow(reason = "delivery_overflow") {
+    if (!isOpen()) return;
     if (!negotiated) { socket.close(1013, "event backlog"); return; }
     epoch += 1;
     for (const item of queued) { retainedBytes -= item.bytes; retainedItems -= 1; }
@@ -105,6 +112,9 @@ export function createLiveEventDelivery(input: {
       congestionTimer.unref?.();
     }
     resync();
+  }
+  if (input.companyId) {
+    unsubscribeResync = subscribeCompanyResyncSignals(input.companyId, signal => overflow(signal.reason));
   }
   function project(event: LiveEvent): LiveEvent | null {
     if (wants(event)) return event;
@@ -199,7 +209,7 @@ export function createLiveEventDelivery(input: {
       queued.push({ event, bytes, epoch, seq: ++enqueuedSeq }); retainedBytes += bytes; retainedItems += 1;
       void drain();
     },
-    requestResync: () => overflow("controller_change"),
+    requestResync: (reason?: string) => overflow(typeof reason === "string" && reason.length > 0 ? reason : "controller_change"),
     dispose,
     metrics: () => ({ retainedBytes, retainedItems, negotiated, revision, needsResync }),
   };

@@ -71,6 +71,7 @@ import {
 } from "@paperclipai/db";
 import { HttpError } from "../../errors.js";
 import { isAiConnectionIncompatible } from "../ai-connection-runtime.js";
+import { assertCompanyAiBillingPolicyAllowsRunEnv } from "../ai-billing-policy.js";
 import { ReviewedChatBindingNotReadyError, type ReviewedChatBindingDenialReason } from "../reviewed-chat-binding-diagnostics.js";
 import { filterResolvedGitHubConnectionsForRun } from "../git-credentials.js";
 import type {
@@ -88,12 +89,14 @@ import {
   EXTERNAL_CHAT_QUESTION_RESPONSE_KEY,
   resolveExternalChatQuestionResponse,
 } from "../native-runtime/external-chat-question-response.js";
+import { withIgnoredHeartbeatRunTokenRevocationInvalidation } from "../native-runtime/assigned-mcp-tools.js";
 import {
   secretService,
   type MissingRuntimeBinding,
 } from "../secrets.js";
 import { createToolGatewayService } from "../tool-gateway.js";
 import { toolAccessService } from "../tool-access.js";
+import { isNativeRuntimeAssignmentProfile } from "../tool-access/profiles/native-assignment.js";
 import {
   buildDocumentReviewContext,
   buildPlanReviewContext,
@@ -113,7 +116,7 @@ import {
   sanitizeQuarantinedCommentForHigherTrust,
 } from "../source-trust.js";
 import { redactSensitiveText } from "../../redaction.js";
-import { createRunSecretRedactionRegistry } from "../run-secret-redaction.js";
+import { providerInputRedactor } from "../provider-input-redaction.js";
 import {
   readPaperclipSkillSyncPreference,
   writePaperclipSkillSyncPreference,
@@ -309,6 +312,7 @@ function assertLowTrustEnvConfigAllowed(envValue: unknown, source: string) {
 }
 
 export async function resolveExecutionRunAdapterConfig(input: {
+  db?: Db;
   managedAiCredentials?: boolean;
   companyId: string;
   agentId?: string | null;
@@ -589,6 +593,15 @@ export async function resolveExecutionRunAdapterConfig(input: {
     };
     for (const key of input.trustedEnvSecretKeys ?? []) secretKeys.add(key);
   }
+  if (!input.managedAiCredentials && input.db) {
+    // Only local-host execution targets inherit the server's process.env;
+    // remote targets (sandbox, ssh, plugin drivers) receive only configured env.
+    const inheritsHostEnv = !input.environmentDriver || input.environmentDriver === "local";
+    await assertCompanyAiBillingPolicyAllowsRunEnv(input.db, input.companyId, parseObject(resolvedConfig.env), {
+      hostEnv: inheritsHostEnv ? process.env : undefined,
+      adapterType: input.adapterType,
+    });
+  }
   // Pre-dispatch credential gate for codex_local: a managed Codex home with no
   // usable auth.json and an empty OPENAI_API_KEY would dispatch a run that
   // immediately fails with "no Codex credentials provisioned" (adapter_failed),
@@ -780,8 +793,6 @@ export async function resolveRunScopedMentionedSkillKeys(input: {
 
 
 export interface WakeupOptions {
-  /** Internal durable case assignment receipt. Never accepted from public wake payloads. */
-  durableCaseHandoffRequest?: { handoffId: string; wakeupRequestId: string; issueId: string; expectedIssueStatusVersion: number };
   /** Set only by authenticated board wake routes; never copied from caller payloads. */
   manualUserWake?: boolean;
   /** Optional observer called with the exact skip reason when this wake is skipped. */
@@ -885,54 +896,100 @@ export async function revokeHeartbeatRunGatewayTokens(input: {
   runId: string;
 }): Promise<void> {
   const now = new Date();
-  await input.db
-    .update(toolMcpGatewayTokens)
-    .set({ revokedAt: now, updatedAt: now })
-    .where(
-      and(
-        eq(toolMcpGatewayTokens.companyId, input.companyId),
-        eq(toolMcpGatewayTokens.subjectType, "heartbeat_run"),
-        eq(toolMcpGatewayTokens.subjectId, input.runId),
-        isNull(toolMcpGatewayTokens.revokedAt),
-      ),
-    );
+  await withIgnoredHeartbeatRunTokenRevocationInvalidation(async () => {
+    await input.db
+      .update(toolMcpGatewayTokens)
+      .set({ revokedAt: now, updatedAt: now })
+      .where(
+        and(
+          eq(toolMcpGatewayTokens.companyId, input.companyId),
+          eq(toolMcpGatewayTokens.subjectType, "heartbeat_run"),
+          eq(toolMcpGatewayTokens.subjectId, input.runId),
+          isNull(toolMcpGatewayTokens.revokedAt),
+        ),
+      );
+  });
 }
 
 type RuntimeMcpAgent = Pick<typeof agents.$inferSelect, "id" | "companyId" | "name">;
+type RuntimeMcpRunIdentity = {
+  issueId: string | null;
+  responsibleUserId: string | null;
+  activeIdentityContextId: string | null;
+};
 
 /** The connections this run is permitted and would be given, and those the
  * left-out rule drops for their health. One rule for the tool handoff and for
- * the run's notice about it. */
-async function resolveRuntimeMcpAssignment(input: { db: Db; agent: RuntimeMcpAgent; runId: string }) {
+ * the run's notice about it. (Fork 13ab3484/eb8f5b54; reads parallelized as upstream 1bc7aef4.) */
+async function resolveRuntimeMcpAssignment(input: {
+  db: Db;
+  agent: RuntimeMcpAgent;
+  runId: string;
+  runIdentity?: RuntimeMcpRunIdentity;
+}) {
   const access = toolAccessService(input.db);
-  const effective = await access.getEffectiveToolAssignmentsForAgent(
-    input.agent.companyId,
-    input.agent.id,
-  );
-  const [runIdentity] = await input.db
-    .select({
-      issueId: boundRunIssueIdSql(),
-      responsibleUserId: heartbeatRuns.responsibleUserId,
-      activeIdentityContextId: heartbeatRuns.activeIdentityContextId,
-    })
-    .from(heartbeatRuns)
-    .where(
-      and(
-        eq(heartbeatRuns.id, input.runId),
-        eq(heartbeatRuns.companyId, input.agent.companyId),
-        eq(heartbeatRuns.agentId, input.agent.id),
-      ),
-    )
-    .limit(1);
-  const resolvedInstalledConnections = runIdentity?.activeIdentityContextId
-    ? effective.installedConnections
-    : await filterResolvedGitHubConnectionsForRun({
-        db: input.db,
-        companyId: input.agent.companyId,
-        agentId: input.agent.id,
-        responsibleUserId: runIdentity?.responsibleUserId ?? null,
-        connections: effective.installedConnections,
-      });
+  const [effective, runIdentity, prefetchedGithubBotConnectionIds] = await Promise.all([
+    access.getEffectiveToolAssignmentsForAgent(
+      input.agent.companyId,
+      input.agent.id,
+    ),
+    input.runIdentity !== undefined
+      ? Promise.resolve(input.runIdentity)
+      : input.db
+          .select({
+            issueId: boundRunIssueIdSql(),
+            responsibleUserId: heartbeatRuns.responsibleUserId,
+            activeIdentityContextId: heartbeatRuns.activeIdentityContextId,
+          })
+          .from(heartbeatRuns)
+          .where(
+            and(
+              eq(heartbeatRuns.id, input.runId),
+              eq(heartbeatRuns.companyId, input.agent.companyId),
+              eq(heartbeatRuns.agentId, input.agent.id),
+            ),
+          )
+          .limit(1)
+          .then((rows) => rows[0] ?? null),
+    input.runIdentity !== undefined
+      ? githubBotConnectionIdsForRun(
+          input.db,
+          input.agent.companyId,
+          input.agent.id,
+          input.runId,
+          input.runIdentity.issueId,
+        )
+      : Promise.resolve(null),
+  ]);
+  const [resolvedInstalledConnections, githubBotConnectionIds, spekoConnectionIds] = await Promise.all([
+    runIdentity?.activeIdentityContextId
+      ? Promise.resolve(effective.installedConnections)
+      : filterResolvedGitHubConnectionsForRun({
+          db: input.db,
+          companyId: input.agent.companyId,
+          agentId: input.agent.id,
+          responsibleUserId: runIdentity?.responsibleUserId ?? null,
+          connections: effective.installedConnections,
+        }),
+    prefetchedGithubBotConnectionIds !== null
+      ? Promise.resolve(prefetchedGithubBotConnectionIds)
+      : githubBotConnectionIdsForRun(
+          input.db,
+          input.agent.companyId,
+          input.agent.id,
+          input.runId,
+          runIdentity?.issueId ?? null,
+        ),
+    effective.installedConnections.some((connection) => connection.transport === "voice")
+      ? spekoToolsForSession(input.db, {
+          companyId: input.agent.companyId,
+          agentId: input.agent.id,
+          runId: input.runId,
+          issueId: runIdentity?.issueId ?? null,
+          identityContextId: runIdentity?.activeIdentityContextId,
+        }).then((tools) => new Set(tools.map((tool) => tool.connectionId)))
+      : Promise.resolve(new Set<string>()),
+  ]);
   const permittedConnectionIds = new Set([
     ...effective.entries
       .filter((entry) => entry.effect === "include" && entry.connectionId)
@@ -942,42 +999,35 @@ async function resolveRuntimeMcpAssignment(input: { db: Db; agent: RuntimeMcpAge
   const allInstalledConnectionIds = new Set(
     effective.installedConnections.map((connection) => connection.id),
   );
-  const permittedConnections =
-    permittedConnectionIds.size > 0
-      ? await input.db
-          .select({
-            id: toolConnections.id,
-            name: toolConnections.name,
-            transport: toolConnections.transport,
-            config: toolConnections.config,
-          })
-          .from(toolConnections)
-          .where(
-            and(
-              eq(toolConnections.companyId, input.agent.companyId),
-              inArray(toolConnections.id, [...permittedConnectionIds]),
-            ),
-          )
-      : [];
-  const permittedNotInstalledConnections = permittedConnections
-    .filter(
-      (connection) =>
-        (connection.transport === "mcp_remote" ||
-          connection.transport === "local_stdio" || connection.transport === "plugin" || isBrowserUseConnection(connection) || restConnectorFor(connection) || nativeProviderCatalogFor(connection)) &&
-        !allInstalledConnectionIds.has(connection.id),
-    )
-    .map(({ id, name }) => ({ id, name }))
-    .sort((a, b) => a.name.localeCompare(b.name));
-  const githubBotConnectionIds = await githubBotConnectionIdsForRun(input.db, input.agent.companyId, input.agent.id, input.runId);
-  const spekoConnectionIds = effective.installedConnections.some(connection => connection.transport === "voice")
-    ? new Set((await spekoToolsForSession(input.db, {
-        companyId: input.agent.companyId,
-        agentId: input.agent.id,
-        runId: input.runId,
-        issueId: runIdentity?.issueId ?? null,
-        identityContextId: runIdentity?.activeIdentityContextId,
-      })).map(tool => tool.connectionId))
-    : new Set<string>();
+  // Upstream: read only when a diagnostic needs it (no assigned connections).
+  const readPermittedNotInstalledConnections = async () => {
+    const permittedConnections =
+      permittedConnectionIds.size > 0
+        ? await input.db
+            .select({
+              id: toolConnections.id,
+              name: toolConnections.name,
+              transport: toolConnections.transport,
+              config: toolConnections.config,
+            })
+            .from(toolConnections)
+            .where(
+              and(
+                eq(toolConnections.companyId, input.agent.companyId),
+                inArray(toolConnections.id, [...permittedConnectionIds]),
+              ),
+            )
+        : [];
+    return permittedConnections
+      .filter(
+        (connection) =>
+          (connection.transport === "mcp_remote" ||
+            connection.transport === "local_stdio" || connection.transport === "plugin" || isBrowserUseConnection(connection) || restConnectorFor(connection) || nativeProviderCatalogFor(connection)) &&
+          !allInstalledConnectionIds.has(connection.id),
+      )
+      .map(({ id, name }) => ({ id, name }))
+      .sort((a, b) => a.name.localeCompare(b.name));
+  };
   const deliverable = (connection: (typeof resolvedInstalledConnections)[number]) =>
     permittedConnectionIds.has(connection.id) &&
     connection.status === "active" &&
@@ -1012,7 +1062,7 @@ async function resolveRuntimeMcpAssignment(input: { db: Db; agent: RuntimeMcpAge
   const assignedTools = effective.allowedTools.filter((tool) =>
     assignedConnectionIds.has(tool.connectionId),
   );
-  return { access, effective, permittedNotInstalledConnections, assignedConnections, assignedTools, leftOutForHealth };
+  return { access, effective, readPermittedNotInstalledConnections, assignedConnections, assignedTools, leftOutForHealth };
 }
 
 /** Connections permitted to this run but left out of its tools for their health (the run's notice). */
@@ -1025,16 +1075,20 @@ export async function buildPaperclipRuntimeMcpServers(input: {
   agent: RuntimeMcpAgent;
   runId: string;
   expectedAssignmentDigest?: string | null;
+  runIdentity?: RuntimeMcpRunIdentity;
 }): Promise<AdapterRuntimeMcpServer[]> {
-  const { access, effective, permittedNotInstalledConnections, assignedConnections, assignedTools, leftOutForHealth } =
+  const { access, effective, readPermittedNotInstalledConnections, assignedConnections, assignedTools, leftOutForHealth } =
     await resolveRuntimeMcpAssignment(input);
   const service = createToolGatewayService(input.db);
   if (assignedConnections.length === 0 || leftOutForHealth.length) {
+    const permittedNotInstalledConnections = assignedConnections.length === 0
+      ? await readPermittedNotInstalledConnections()
+      : [];
     await service.recordRuntimeMcpDeliveryDiagnostic({
       companyId: input.agent.companyId,
       agentId: input.agent.id,
       runId: input.runId,
-      permittedNotInstalledConnections: assignedConnections.length === 0 ? permittedNotInstalledConnections : [],
+      permittedNotInstalledConnections,
       permittedNeedAttentionConnections: leftOutForHealth,
       deliveredServerCount: assignedConnections.length,
     });
@@ -1058,17 +1112,40 @@ export async function buildPaperclipRuntimeMcpServers(input: {
     return [];
   }
   const profileKey = `native:${input.agent.id}:${assignmentDigest}`;
-  const findProfile = () => input.db
-    .select()
-    .from(toolProfiles)
-    .where(
-      and(
-        eq(toolProfiles.companyId, input.agent.companyId),
-        eq(toolProfiles.profileKey, profileKey),
-      ),
-    )
-    .limit(1);
-  let [profile] = await findProfile();
+  const findProfileWithGateways = () =>
+    input.db
+      .select({
+        profile: toolProfiles,
+        gateway: toolMcpGateways,
+      })
+      .from(toolProfiles)
+      .leftJoin(
+        toolMcpGateways,
+        and(
+          eq(toolMcpGateways.companyId, input.agent.companyId),
+          eq(toolMcpGateways.profileId, toolProfiles.id),
+          eq(toolMcpGateways.status, "active"),
+          isNull(toolMcpGateways.archivedAt),
+        ),
+      )
+      .where(
+        and(
+          eq(toolProfiles.companyId, input.agent.companyId),
+          eq(toolProfiles.profileKey, profileKey),
+        ),
+      );
+  const profileGatewayRows = await findProfileWithGateways();
+  let profile = profileGatewayRows[0]?.profile;
+  let gateway = profileGatewayRows
+    .map((row) => row.gateway)
+    .find(
+      (candidate): candidate is typeof toolMcpGateways.$inferSelect =>
+        candidate !== null &&
+        candidate.metadata?.nativeRuntimeAssignmentDigest === assignmentDigest &&
+        candidate.metadata?.agentId === input.agent.id &&
+        candidate.profileId === profile?.id &&
+        (!candidate.agentId || candidate.agentId === input.agent.id),
+    );
 
   if (!profile) {
     const fullConnectionIds = new Set(
@@ -1121,7 +1198,18 @@ export async function buildPaperclipRuntimeMcpServers(input: {
     } catch (error) {
       if (!isUniqueViolation(error, "tool_profiles_company_key_uq") &&
           !isUniqueViolation(error, "tool_profiles_company_name_uq")) throw error;
-      [profile] = await findProfile();
+      const retryRows = await findProfileWithGateways();
+      profile = retryRows[0]?.profile;
+      gateway = retryRows
+        .map((row) => row.gateway)
+        .find(
+          (candidate): candidate is typeof toolMcpGateways.$inferSelect =>
+            candidate !== null &&
+            candidate.metadata?.nativeRuntimeAssignmentDigest === assignmentDigest &&
+            candidate.metadata?.agentId === input.agent.id &&
+            candidate.profileId === profile?.id &&
+            (!candidate.agentId || candidate.agentId === input.agent.id),
+        );
       if (!profile) throw error;
     }
   }
@@ -1131,24 +1219,27 @@ export async function buildPaperclipRuntimeMcpServers(input: {
     throw new Error("Invalid native runtime profile provenance");
   }
 
-  let [gateway] = (
-    await input.db
-      .select()
-      .from(toolMcpGateways)
-      .where(
-        and(
-          eq(toolMcpGateways.companyId, input.agent.companyId),
-          eq(toolMcpGateways.status, "active"),
-          isNull(toolMcpGateways.archivedAt),
-        ),
-      )
-  ).filter(
-    (candidate) =>
-      candidate.metadata?.nativeRuntimeAssignmentDigest === assignmentDigest &&
-      candidate.metadata?.agentId === input.agent.id &&
-      candidate.profileId === profile!.id &&
-      (!candidate.agentId || candidate.agentId === input.agent.id),
-  );
+  if (!gateway && profileGatewayRows.length === 0) {
+    [gateway] = (
+      await input.db
+        .select()
+        .from(toolMcpGateways)
+        .where(
+          and(
+            eq(toolMcpGateways.companyId, input.agent.companyId),
+            eq(toolMcpGateways.profileId, profile!.id),
+            eq(toolMcpGateways.status, "active"),
+            isNull(toolMcpGateways.archivedAt),
+          ),
+        )
+    ).filter(
+      (candidate) =>
+        candidate.metadata?.nativeRuntimeAssignmentDigest === assignmentDigest &&
+        candidate.metadata?.agentId === input.agent.id &&
+        candidate.profileId === profile!.id &&
+        (!candidate.agentId || candidate.agentId === input.agent.id),
+    );
+  }
   // Gateways created before the agent binding existed have a null agentId, and
   // named-gateway auth only rejects another agent's run token when it is set.
   // The assignment digest includes the agent id, so a reused gateway is this
@@ -1431,8 +1522,7 @@ export async function createManagedMcpRunConfig(input: {
           select 1 from ${toolProfiles}
           where ${toolProfiles.id} = ${toolMcpGateways.profileId}
             and ${toolProfiles.companyId} = ${toolMcpGateways.companyId}
-            and (${toolProfiles.profileKey} like 'native:%'
-              or ${toolProfiles.metadata}->>'source' = 'paperclip_runner')
+            and ${isNativeRuntimeAssignmentProfile}
         )`,
       ),
     )
@@ -2404,6 +2494,7 @@ export async function buildPaperclipWakePayload(input: {
   agentId?: string | null;
   runId?: string | null;
   contextSnapshot: Record<string, unknown>;
+  executionContinuationPromise?: Promise<unknown>;
   wakeCommentRows?: Awaited<ReturnType<typeof readHeartbeatWakeComments>>;
   onParkedInputOpening?: (opening: { commentIds: string[]; withheldCommentIds: string[]; bodySha256: Record<string, string> }) => void;
   continuationSummary?: {
@@ -2450,7 +2541,14 @@ export async function buildPaperclipWakePayload(input: {
     ? { type: "user", id: annotationReactionUserId }
     : null;
   const issueId = readNonEmptyString(input.contextSnapshot.issueId);
+  // Ours: the union of both registries of the issue's runs and this run (provider-input-redaction.ts), read strictly. Full
+  // texts are masked BEFORE they are clipped, so a value cut by a preview's edge leaves none of its characters, and a
+  // clipped preview stays a prefix of the masked full copy (runtime-execution.ts readClippedChatWakeComment).
+  const maskForProvider = issueId || input.runId
+    ? await providerInputRedactor(input.db, { companyId: input.companyId, issueId, runId: input.runId ?? null })
+    : <T>(value: T): T => value;
   const conversationMode = input.contextSnapshot.conversationMode === true;
+  const boardChat = conversationMode && input.contextSnapshot.source === "issue.comment";
   const continuationSummary = conversationMode ? null : input.continuationSummary ?? null;
   const agentMessage = parseObject(
     input.contextSnapshot[PAPERCLIP_AGENT_MESSAGE_KEY],
@@ -2491,12 +2589,12 @@ export async function buildPaperclipWakePayload(input: {
   const commentsById = new Map(
     commentRows.map((comment) => [comment.id, comment]),
   );
-  const readByEarlierTurn = issueId && input.agentId
-    ? await readByEarlierTurnCommentIds(input.db, { companyId: input.companyId, issueId, agentId: input.agentId,
+  const readByEarlierTurnPromise = issueId && input.agentId
+    ? readByEarlierTurnCommentIds(input.db, { companyId: input.companyId, issueId, agentId: input.agentId,
       commentIds: commentRows.filter(row => !row.deletedAt).map(row => row.id), currentRunId: input.runId ?? null })
       .catch(() => new Set<string>())
-    : new Set<string>();
-  const issueDescription = conversationMode ? null : issueSummary?.description ?? null;
+    : Promise.resolve(new Set<string>());
+  const issueDescription = conversationMode ? null : maskForProvider(issueSummary?.description ?? null);
   const issueDescriptionTruncated =
     issueDescription !== null &&
     issueDescription.length > maxDescriptionChars;
@@ -2516,6 +2614,21 @@ export async function buildPaperclipWakePayload(input: {
   const wakeOrder = [...commentIds], wakePlace = (id: unknown) => wakeOrder.indexOf(String(id));
   const budgetRank = (id: string) => id === wakeOrder.at(-1) ? 2 : Number(carriedFirst.has(id));
   if (carriedFirst.size) commentIds.sort((a, b) => budgetRank(a) - budgetRank(b));
+  const inlineBody = (row: (typeof commentRows)[number]) => {
+    if (row.deletedAt) return "";
+    const safeBody = input.exposeLowTrustRaw ? row.body : sanitizeQuarantinedCommentForHigherTrust(row).body;
+    // Masked BEFORE any clip below, so a preview never keeps part of a value.
+    return maskForProvider(row.origin === "fast_response" ? `[Paperclip acknowledgement; not agent work] ${safeBody}` : safeBody);
+  };
+  // A carried message is still owed an answer. The newest board chat message
+  // may take the rest of the budget, but not the room each carried message
+  // had under the per-message cap, so they stay inline and stay owed.
+  const carriedRoom = boardChat
+    ? commentIds.reduce((room, id) => {
+        const row = id !== wakeOrder.at(-1) && carriedFirst.has(id) ? commentsById.get(id) : undefined;
+        return row ? room + Math.max(1, Math.min(maxCommentChars, inlineBody(row).length)) : room;
+      }, 0)
+    : 0;
 
   for (let index = commentIds.length - 1; index >= 0; index -= 1) {
     const commentId = commentIds[index];
@@ -2526,10 +2639,10 @@ export async function buildPaperclipWakePayload(input: {
       missingCommentCount += 1;
       continue;
     }
-    const allowedBodyChars = Math.max(0, Math.min(
-      maxCommentChars,
-      remainingBodyChars,
-    ));
+    const newestBoardChatComment = boardChat && index === commentIds.length - 1;
+    const allowedBodyChars = newestBoardChatComment
+      ? Math.max(Math.min(maxCommentChars, remainingBodyChars), remainingBodyChars - carriedRoom)
+      : Math.max(0, Math.min(maxCommentChars, remainingBodyChars));
     if (selectedComments.length >= maxComments || allowedBodyChars <= 0) {
       truncated = true;
       cutExistingIds.push(row.id);
@@ -2541,10 +2654,11 @@ export async function buildPaperclipWakePayload(input: {
       deletedAt || input.exposeLowTrustRaw
         ? row
         : sanitizeQuarantinedCommentForHigherTrust(row);
-    const fullBody = deletedAt ? "" : row.origin === "fast_response" ? `[Paperclip acknowledgement; not agent work] ${safeRow.body}` : safeRow.body;
+    const fullBody = inlineBody(row);
+    const cutAt = /[\uD800-\uDBFF]/.test(fullBody.charAt(allowedBodyChars - 1)) ? allowedBodyChars - 1 : allowedBodyChars;
     const body =
       fullBody.length > allowedBodyChars
-        ? fullBody.slice(0, allowedBodyChars)
+        ? fullBody.slice(0, cutAt)
         : fullBody;
     const bodyTruncated = body.length < fullBody.length;
     if (bodyTruncated) truncated = true;
@@ -2567,7 +2681,6 @@ export async function buildPaperclipWakePayload(input: {
       deletedByRunId: deletedAt ? (row.deletedByRunId ?? null) : null,
       sourceTrust: row.sourceTrust ?? null,
       createdAt: row.createdAt.toISOString(),
-      ...(readByEarlierTurn.has(row.id) ? { readByEarlierTurn: true } : {}),
       author: row.authorAgentId
         ? { type: "agent", id: row.authorAgentId }
         : row.authorUserId
@@ -2595,10 +2708,11 @@ export async function buildPaperclipWakePayload(input: {
       ? [comment.id]
       : [],
   );
-  const attachmentRowsDesc =
+  const [readByEarlierTurn, attachmentRowsDesc, annotationDeltas] = await Promise.all([
+    readByEarlierTurnPromise,
     !issueId || attachmentCommentIds.length === 0
-      ? []
-      : await input.db
+      ? Promise.resolve([])
+      : input.db
           .select({
             id: issueAttachments.id,
             issueCommentId: issueAttachments.issueCommentId,
@@ -2622,101 +2736,9 @@ export async function buildPaperclipWakePayload(input: {
             ),
           )
           .orderBy(desc(issueAttachments.createdAt), desc(issueAttachments.id))
-          .limit(maxAttachments + 1);
-  let cutAttachmentCount = 0;
-  if (issueId && attachmentRowsDesc.length > maxAttachments) {
-    truncated = true;
-    const counted = await input.db
-      .select({ count: sql<number>`count(*)::int` })
-      .from(issueAttachments)
-      .innerJoin(
-        assets,
-        and(
-          eq(issueAttachments.assetId, assets.id),
-          eq(assets.companyId, input.companyId),
-        ),
-      )
-      .where(
-        and(
-          eq(issueAttachments.companyId, input.companyId),
-          eq(issueAttachments.issueId, issueId),
-          inArray(issueAttachments.issueCommentId, attachmentCommentIds),
-        ),
-      );
-    const attachmentTotal = Number(counted[0]?.count ?? attachmentRowsDesc.length);
-    cutAttachmentCount = Math.max(0, attachmentTotal - maxAttachments);
-  }
-  const attachmentRows = attachmentRowsDesc
-    .slice(0, maxAttachments)
-    .reverse();
-  const attachmentsByCommentId = new Map<
-    string,
-    Array<{
-      id: string;
-      filename: string;
-      contentType: string;
-      byteSize: number;
-      contentPath: string;
-    }>
-  >();
-  for (const attachment of attachmentRows) {
-    if (!attachment.issueCommentId) continue;
-    const descriptors =
-      attachmentsByCommentId.get(attachment.issueCommentId) ?? [];
-    descriptors.push({
-      id: attachment.id,
-      filename: attachment.filename?.trim() || "attachment",
-      contentType: attachment.contentType,
-      byteSize: attachment.byteSize,
-      contentPath: `/api/attachments/${attachment.id}/content`,
-    });
-    attachmentsByCommentId.set(attachment.issueCommentId, descriptors);
-  }
-  for (const comment of comments) {
-    if (typeof comment.id !== "string") continue;
-    const attachments = attachmentsByCommentId.get(comment.id);
-    if (attachments?.length) comment.attachments = attachments;
-  }
-  const parkedTakenByRun = parseObject(input.contextSnapshot.parkedInputTaken);
-  const parkedTaken = input.runId && parkedTakenByRun.runId === input.runId
-    ? extractWakeCommentIds({ [WAKE_COMMENT_IDS_KEY]: parkedTakenByRun.commentIds }) : [];
-  const parkedHeld = comments.map(({ id }) => String(id)).filter(id => parkedTaken.includes(id));
-  const parkedFiles = issueId && cutAttachmentCount && parkedHeld.some(id => attachmentCommentIds.includes(id))
-    ? new Map((await input.db.select({ id: issueAttachments.issueCommentId, count: sql<number>`count(*)::int` }).from(issueAttachments)
-      .innerJoin(assets, and(eq(issueAttachments.assetId, assets.id), eq(assets.companyId, input.companyId)))
-      .where(and(eq(issueAttachments.companyId, input.companyId), eq(issueAttachments.issueId, issueId),
-        inArray(issueAttachments.issueCommentId, parkedHeld.filter(id => attachmentCommentIds.includes(id)))))
-      .groupBy(issueAttachments.issueCommentId)).map(row => [row.id, row.count])) : new Map<string | null, number>();
-  const parkedWithheld = parkedHeld.filter(id => (attachmentsByCommentId.get(id)?.length ?? 0) < (parkedFiles.get(id) ?? 0));
-  let parkedRoom = 48_000;
-  for (const comment of comments) {
-    const row = parkedHeld.includes(String(comment.id)) && !parkedWithheld.includes(String(comment.id)) ? commentsById.get(String(comment.id)) : undefined;
-    if (!row) continue;
-    const full = (input.exposeLowTrustRaw ? row : sanitizeQuarantinedCommentForHigherTrust(row)).body;
-    const limit = Math.min(16_000, parkedRoom);
-    if (full.length > limit && limit < 16_000) {
-      parkedWithheld.push(row.id);
-      continue;
-    }
-    const cut = limit > 0 && /[\uD800-\uDBFF]/.test(full.charAt(limit - 1)) ? limit - 1 : limit;
-    comment.body = full.length > limit ? `${full.slice(0, cut)}\n(Truncated here. Read comment ${row.id} on the task for the rest.)` : full;
-    comment.bodyTruncated = full.length > limit;
-    parkedRoom -= Math.min(full.length, limit);
-  }
-  if (parkedWithheld.length) {
-    truncated = true;
-    comments.splice(0, comments.length, ...comments.filter(({ id }) => !parkedWithheld.includes(String(id))));
-    cutExistingIds.push(...parkedWithheld);
-    cutExistingIds.sort((a, b) => wakePlace(b) - wakePlace(a));
-  }
-  const parkedWhole = parkedHeld.filter(id => !parkedWithheld.includes(id));
-  if (parkedTaken.length) input.onParkedInputOpening?.({ commentIds: parkedWhole, withheldCommentIds: parkedWithheld,
-    bodySha256: Object.fromEntries(parkedWhole.flatMap(id => commentsById.has(id)
-      ? [[id, createHash("sha256").update(commentsById.get(id)!.body, "utf8").digest("hex")]] : [])) });
-
-  const annotationDeltas =
+          .limit(maxAttachments + 1),
     annotationCommentId && issueId
-      ? await input.db
+      ? input.db
           .select({
             id: documentAnnotationComments.id,
             issueId: documentAnnotationComments.issueId,
@@ -2783,7 +2805,105 @@ export async function buildPaperclipWakePayload(input: {
                 : null,
             })),
           )
-      : [];
+      : Promise.resolve([]),
+  ]);
+  for (const comment of comments) {
+    if (typeof comment.id === "string" && readByEarlierTurn.has(comment.id)) {
+      comment.readByEarlierTurn = true;
+    }
+  }
+  let cutAttachmentCount = 0;
+  if (issueId && attachmentRowsDesc.length > maxAttachments) {
+    truncated = true;
+    const counted = await input.db
+      .select({ count: sql<number>`count(*)::int` })
+      .from(issueAttachments)
+      .innerJoin(
+        assets,
+        and(
+          eq(issueAttachments.assetId, assets.id),
+          eq(assets.companyId, input.companyId),
+        ),
+      )
+      .where(
+        and(
+          eq(issueAttachments.companyId, input.companyId),
+          eq(issueAttachments.issueId, issueId),
+          inArray(issueAttachments.issueCommentId, attachmentCommentIds),
+        ),
+      );
+    const attachmentTotal = Number(counted[0]?.count ?? attachmentRowsDesc.length);
+    cutAttachmentCount = Math.max(0, attachmentTotal - maxAttachments);
+  }
+  const attachmentRows = attachmentRowsDesc
+    .slice(0, maxAttachments)
+    .reverse();
+  const attachmentsByCommentId = new Map<
+    string,
+    Array<{
+      id: string;
+      filename: string;
+      contentType: string;
+      byteSize: number;
+      contentPath: string;
+    }>
+  >();
+  for (const attachment of attachmentRows) {
+    if (!attachment.issueCommentId) continue;
+    const descriptors =
+      attachmentsByCommentId.get(attachment.issueCommentId) ?? [];
+    descriptors.push({
+      id: attachment.id,
+      filename: attachment.filename?.trim() || "attachment",
+      contentType: attachment.contentType,
+      byteSize: attachment.byteSize,
+      contentPath: `/api/attachments/${attachment.id}/content`,
+    });
+    attachmentsByCommentId.set(attachment.issueCommentId, descriptors);
+  }
+  for (const comment of comments) {
+    if (typeof comment.id !== "string") continue;
+    const attachments = attachmentsByCommentId.get(comment.id);
+    if (attachments?.length) comment.attachments = attachments;
+  }
+  // Fork (c8abfb0a): a failed start's parked messages open the turn that runs.
+  const parkedTakenByRun = parseObject(input.contextSnapshot.parkedInputTaken);
+  const parkedTaken = input.runId && parkedTakenByRun.runId === input.runId
+    ? extractWakeCommentIds({ [WAKE_COMMENT_IDS_KEY]: parkedTakenByRun.commentIds }) : [];
+  const parkedHeld = comments.map(({ id }) => String(id)).filter(id => parkedTaken.includes(id));
+  const parkedFiles = issueId && cutAttachmentCount && parkedHeld.some(id => attachmentCommentIds.includes(id))
+    ? new Map((await input.db.select({ id: issueAttachments.issueCommentId, count: sql<number>`count(*)::int` }).from(issueAttachments)
+      .innerJoin(assets, and(eq(issueAttachments.assetId, assets.id), eq(assets.companyId, input.companyId)))
+      .where(and(eq(issueAttachments.companyId, input.companyId), eq(issueAttachments.issueId, issueId),
+        inArray(issueAttachments.issueCommentId, parkedHeld.filter(id => attachmentCommentIds.includes(id)))))
+      .groupBy(issueAttachments.issueCommentId)).map(row => [row.id, row.count])) : new Map<string | null, number>();
+  const parkedWithheld = parkedHeld.filter(id => (attachmentsByCommentId.get(id)?.length ?? 0) < (parkedFiles.get(id) ?? 0));
+  let parkedRoom = 48_000;
+  for (const comment of comments) {
+    const row = parkedHeld.includes(String(comment.id)) && !parkedWithheld.includes(String(comment.id)) ? commentsById.get(String(comment.id)) : undefined;
+    if (!row) continue;
+    const full = maskForProvider((input.exposeLowTrustRaw ? row : sanitizeQuarantinedCommentForHigherTrust(row)).body);
+    const limit = Math.min(16_000, parkedRoom);
+    if (full.length > limit && limit < 16_000) {
+      parkedWithheld.push(row.id);
+      continue;
+    }
+    const cut = limit > 0 && /[\uD800-\uDBFF]/.test(full.charAt(limit - 1)) ? limit - 1 : limit;
+    comment.body = full.length > limit ? `${full.slice(0, cut)}\n(Truncated here. Read comment ${row.id} on the task for the rest.)` : full;
+    comment.bodyTruncated = full.length > limit;
+    parkedRoom -= Math.min(full.length, limit);
+  }
+  if (parkedWithheld.length) {
+    truncated = true;
+    comments.splice(0, comments.length, ...comments.filter(({ id }) => !parkedWithheld.includes(String(id))));
+    cutExistingIds.push(...parkedWithheld);
+    cutExistingIds.sort((a, b) => wakePlace(b) - wakePlace(a));
+  }
+  const parkedWhole = parkedHeld.filter(id => !parkedWithheld.includes(id));
+  if (parkedTaken.length) input.onParkedInputOpening?.({ commentIds: parkedWhole, withheldCommentIds: parkedWithheld,
+    bodySha256: Object.fromEntries(parkedWhole.flatMap(id => commentsById.has(id)
+      ? [[id, createHash("sha256").update(commentsById.get(id)!.body, "utf8").digest("hex")]] : [])) });
+
   const interactionId = readNonEmptyString(input.contextSnapshot.interactionId);
   const interactionKind = readNonEmptyString(
     input.contextSnapshot.interactionKind,
@@ -2805,26 +2925,28 @@ export async function buildPaperclipWakePayload(input: {
   // wakes must still exclude historical plan context across /new boundaries.
   const resolvedPlanInteraction = interactionId && interactionKind === "request_confirmation" &&
     (interactionStatus === "accepted" || interactionStatus === "rejected");
-  const planReviewContext = issueId && (!conversationMode || resolvedPlanInteraction)
-    ? await buildPlanReviewContext({
-        db: input.db,
-        companyId: input.companyId,
-        issueId,
-        issueWorkMode: conversationMode ? null : issueSummary?.workMode ?? null,
-        includeForIssueComment: !conversationMode && commentIds.length > 0,
-        includeForAnnotationDelta: !conversationMode && annotationDeltas.length > 0,
-        interactionId,
-      })
-    : null;
-  const documentReviewContext = issueId && !conversationMode
-    ? await buildDocumentReviewContext({
-        db: input.db,
-        companyId: input.companyId,
-        issueId,
-        includeForIssueComment: commentIds.length > 0,
-        includeForAnnotationDelta: annotationDeltas.length > 0,
-      })
-    : null;
+  const [planReviewContext, documentReviewContext] = await Promise.all([
+    issueId && (!conversationMode || resolvedPlanInteraction)
+      ? buildPlanReviewContext({
+          db: input.db,
+          companyId: input.companyId,
+          issueId,
+          issueWorkMode: conversationMode ? null : issueSummary?.workMode ?? null,
+          includeForIssueComment: !conversationMode && commentIds.length > 0,
+          includeForAnnotationDelta: !conversationMode && annotationDeltas.length > 0,
+          interactionId,
+        })
+      : Promise.resolve(null),
+    issueId && !conversationMode
+      ? buildDocumentReviewContext({
+          db: input.db,
+          companyId: input.companyId,
+          issueId,
+          includeForIssueComment: commentIds.length > 0,
+          includeForAnnotationDelta: annotationDeltas.length > 0,
+        })
+      : Promise.resolve(null),
+  ]);
   const payloadTruncated =
     truncated ||
     issueDescriptionTruncated ||
@@ -2895,10 +3017,14 @@ export async function buildPaperclipWakePayload(input: {
     issueId,
     contextSnapshot: input.contextSnapshot,
   });
+  // Upstream (76e93e69): the continuation may still be building in parallel; wait for it here.
+  const resolvedExecutionContinuation = input.executionContinuationPromise
+    ? await input.executionContinuationPromise
+    : (input.contextSnapshot.executionContinuation ?? null);
   const nativeStatusRetry = input.contextSnapshot.source === "native_status_decision" &&
     input.contextSnapshot.statusDecisionSource === "native_status_decision" && input.contextSnapshot.nativeStatusRetry
     ? parseObject(input.contextSnapshot.nativeStatusRetry) : null;
-  const retryDelta = parseObject(parseObject(input.contextSnapshot.executionContinuation).resumeDelta);
+  const retryDelta = parseObject(parseObject(resolvedExecutionContinuation).resumeDelta);
   const retryPersonIds = nativeStatusRetry && Array.isArray(retryDelta.messages)
     ? [...new Set(retryDelta.messages.flatMap(message => {
       const entry = parseObject(message);
@@ -2916,7 +3042,7 @@ export async function buildPaperclipWakePayload(input: {
     reason: readNonEmptyString(input.contextSnapshot.wakeReason),
     addressedInteraction,
     ...(nativeStatusRetry ? { nativeStatusRetry: { ...nativeStatusRetry, hasUnseenAttachments: !!retryAttachment } } : {}),
-    executionContinuation: input.contextSnapshot.executionContinuation ?? null,
+    executionContinuation: resolvedExecutionContinuation ?? null,
     chatCompletionUpdates: input.contextSnapshot.chatCompletionUpdates ?? null,
     attachmentOmissions,
     externalChatProvider,
@@ -3099,13 +3225,8 @@ export async function buildPaperclipWakePayload(input: {
     truncated: payloadTruncated,
     fallbackFetchNeeded: payloadTruncated || missingCommentCount > 0,
   };
-  return issueId
-    ? createRunSecretRedactionRegistry(input.db).redactForIssue(
-        input.companyId,
-        issueId,
-        payload,
-      )
-    : payload;
+  // The whole payload once more (annotations and anything not clipped above), with the same values.
+  return maskForProvider(payload);
 }
 
 function readNonEmptyString(value: unknown): string | null {
@@ -3212,6 +3333,47 @@ export function createHeartbeatRunPreparation(db: Db) {
       ))
       .where(and(eq(issues.id, issueId), eq(issues.companyId, companyId)))
       .then((rows) => rows[0] ?? null);
+  }
+
+  function mergeCheckedOutIssueIntoExecutionContext(
+    current: NonNullable<Awaited<ReturnType<typeof getIssueExecutionContext>>>,
+    checkedOut: typeof issues.$inferSelect,
+  ): NonNullable<Awaited<ReturnType<typeof getIssueExecutionContext>>> {
+    return {
+      ...current,
+      conversationAgentId: checkedOut.conversationAgentId,
+      conversationUserId: checkedOut.conversationUserId,
+      conversationState: checkedOut.conversationState,
+      conversationSessionGeneration: checkedOut.conversationSessionGeneration,
+      conversationBoundaryCommentId: checkedOut.conversationBoundaryCommentId,
+      id: checkedOut.id,
+      identifier: checkedOut.identifier,
+      title: checkedOut.title,
+      titleNeedsGeneration: checkedOut.titleNeedsGeneration,
+      description: checkedOut.description,
+      status: checkedOut.status,
+      workMode: checkedOut.workMode,
+      reviewPolicy: checkedOut.reviewPolicy,
+      priority: checkedOut.priority,
+      projectId: checkedOut.projectId,
+      projectWorkspaceId: checkedOut.projectWorkspaceId,
+      executionWorkspaceId: checkedOut.executionWorkspaceId,
+      executionWorkspacePreference: checkedOut.executionWorkspacePreference,
+      assigneeAgentId: checkedOut.assigneeAgentId,
+      assigneeAdapterOverrides: checkedOut.assigneeAdapterOverrides,
+      executionPolicy: checkedOut.executionPolicy,
+      executionState: checkedOut.executionState,
+      executionWorkspaceSettings: checkedOut.executionWorkspaceSettings,
+      parentId: checkedOut.parentId,
+      createdByUserId: checkedOut.createdByUserId,
+      responsibleUserId: checkedOut.responsibleUserId,
+      originKind: checkedOut.originKind,
+      originId: checkedOut.originId,
+      originRunId: checkedOut.originRunId,
+      originIdentityContextId: checkedOut.originIdentityContextId,
+      continuationIdentityContextId: checkedOut.continuationIdentityContextId,
+      updatedAt: checkedOut.updatedAt,
+    };
   }
 
   async function getPinnedSkillTestContext(companyId: string, issueId: string) {
@@ -3520,6 +3682,7 @@ export function createHeartbeatRunPreparation(db: Db) {
     listCompanyAgentOrgRows,
     groupAgentOrgRowsByCompany,
     getIssueExecutionContext,
+    mergeCheckedOutIssueIntoExecutionContext,
     getPinnedSkillTestContext,
     getRoutineEnvForExecutionIssue,
     getRoutineEnvForExecutionIssueWithFence,

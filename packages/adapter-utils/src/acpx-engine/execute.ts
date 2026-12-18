@@ -1,4 +1,7 @@
+import { withoutServerEnvironmentMarker } from "../remote-command-environment.js";
 import { managedAiSessionFingerprintConfig } from "../managed-ai-runtime-env.js";
+import { findWithinFolder, isOutsideFolderError, readFileWithinFolder, readInstructionsFile, replaceFileWithinFolder } from "../folder-files.js";
+import { assertHostProcessAllowed, hostProcessesRestricted, serverEnvironmentForRuns } from "../host-process-policy.js";
 import { createWorkspaceRestoreTeardown } from "../workspace-restore-teardown.js";
 import { isOpenRouterUrl, openRouterClaudeHeaders } from "@paperclipai/shared/openrouter-attribution";
 import { prepareAcpxCodexObservabilityHome } from "../codex-observability-home.js";
@@ -961,7 +964,7 @@ function geminiAcpCommandTokens(commandShell: string): string[] | null {
 
 async function normalizeGeminiAcpCommandShell(commandShell: string, env: NodeJS.ProcessEnv): Promise<string> {
   const tokens = geminiAcpCommandTokens(commandShell);
-  if (!tokens) return commandShell;
+  if (!tokens || await hostProcessesRestricted()) return commandShell;
   let versionParts: number[] | null = null;
   try {
     const { stdout } = await execFileAsync(tokens[0], ["--version"], {
@@ -1367,8 +1370,9 @@ async function prepareCodexSkillRuntime(input: {
     typeof process.env.CODEX_HOME === "string" && process.env.CODEX_HOME.trim().length > 0
       ? path.resolve(process.env.CODEX_HOME.trim())
       : path.join(os.homedir(), ".codex");
+  const serverEnv = await serverEnvironmentForRuns();
   const apiKey = input.env.OPENAI_API_KEY?.trim() || input.env.CODEX_API_KEY?.trim()
-    || process.env.OPENAI_API_KEY?.trim() || process.env.CODEX_API_KEY?.trim();
+    || serverEnv.OPENAI_API_KEY?.trim() || serverEnv.CODEX_API_KEY?.trim();
   // Keep API-key auth separate from the company home used by subscription
   // agents, so one agent cannot switch another agent's login on its next turn.
   const managedCodexHome = apiKey
@@ -1653,6 +1657,7 @@ interface PaperclipClaudeSettingsResult {
   additionalDirectories: string[];
   defaultMode: string;
   overrodeDontAsk: boolean;
+  isWritten: boolean;
 }
 
 function uniqueSorted(values: Array<string | null | undefined>): string[] {
@@ -1690,7 +1695,12 @@ async function preparePaperclipClaudeSettings(input: {
   ]);
 
   let existing: Record<string, unknown> = {};
-  const existingRaw = await fs.readFile(filePath, "utf8").catch(() => null);
+  if (input.persist) await fs.mkdir(input.cwd, { recursive: true });
+  const claudeDir = await findWithinFolder(input.cwd, ".claude", "inside").then(({ relative }) => relative,
+    (error) => isOutsideFolderError(error) ? null : ".claude");
+  const settingsFile = claudeDir === null ? null : path.posix.join(claudeDir, "settings.local.json");
+  const existingRaw = settingsFile
+    ? await readFileWithinFolder(input.cwd, settingsFile, "inside").then(({ bytes }) => bytes.toString("utf8"), () => null) : null;
   if (existingRaw) {
     try {
       const parsed = JSON.parse(existingRaw);
@@ -1727,17 +1737,15 @@ async function preparePaperclipClaudeSettings(input: {
     defaultMode,
   };
   const next: Record<string, unknown> = { ...existing, permissions: nextPermissions };
-  if (input.persist) await writeFileAtomically({
-    target: filePath,
-    contents: `${JSON.stringify(next, null, 2)}\n`,
-    mode: 0o600,
-  });
+  const isWritten = input.persist && settingsFile !== null;
+  if (isWritten) await replaceFileWithinFolder(input.cwd, settingsFile, Buffer.from(`${JSON.stringify(next, null, 2)}\n`), 0o600);
   return {
     filePath,
     allow: mergedAllow,
     additionalDirectories: mergedAdditionalDirectories,
     defaultMode,
     overrodeDontAsk,
+    isWritten,
   };
 }
 
@@ -2115,7 +2123,7 @@ async function buildRuntime(input: {
     if (!scratchKeys.has(key) || value !== scratch.dir) resolvedAdapterEnv[key] = value;
   }
   // The controller's own provider settings are a fallback only for a local target.
-  const providerFallbackEnv: NodeJS.ProcessEnv = executionTargetIsRemote ? {} : process.env;
+  const providerFallbackEnv: NodeJS.ProcessEnv = executionTargetIsRemote ? {} : await serverEnvironmentForRuns();
   if (acpxAgent === "claude" && isOpenRouterUrl(env.ANTHROPIC_BASE_URL ?? providerFallbackEnv.ANTHROPIC_BASE_URL)) {
     env.ANTHROPIC_CUSTOM_HEADERS = openRouterClaudeHeaders(env.ANTHROPIC_CUSTOM_HEADERS ?? providerFallbackEnv.ANTHROPIC_CUSTOM_HEADERS);
     resolvedAdapterEnv.ANTHROPIC_CUSTOM_HEADERS = env.ANTHROPIC_CUSTOM_HEADERS;
@@ -2194,7 +2202,10 @@ async function buildRuntime(input: {
       companyId: agent.companyId,
       persist: !sshWorkspaceInPlace,
     });
-    if (!sshWorkspaceInPlace) skillCommandNotes.push(
+    if (!sshWorkspaceInPlace && !paperclipClaudeSettings.isWritten) {
+      await input.ctx.onLog("stderr", "[paperclip] .claude is a link that points outside the workspace, so Paperclip does not use or change the Claude settings there. Replace the link with a real folder to use them.\n");
+    }
+    if (paperclipClaudeSettings.isWritten) skillCommandNotes.push(
       `Wrote Paperclip-managed Claude settings to ${paperclipClaudeSettings.filePath} (defaultMode=${paperclipClaudeSettings.defaultMode}${
         paperclipClaudeSettings.overrodeDontAsk ? "; overrode user dontAsk" : ""
       }, +${paperclipClaudeSettings.additionalDirectories.length} read root(s), +${paperclipClaudeSettings.allow.length} allow rule(s)).`,
@@ -2259,6 +2270,7 @@ async function buildRuntime(input: {
     executionTarget?.kind === "remote" &&
     (executionTarget.transport === "sandbox" ? Boolean(executionTarget.runner) : executionTarget.spec.useHostAuth === false && Boolean(config.managedAiConnection)) &&
     Boolean(agentCommandShell);
+  if (!useRemoteProcessSession) await assertHostProcessAllowed();
   if (acpxAgent === "gemini" && agentCommandShell) {
     const normalized = await normalizeGeminiAcpCommandShell(
       agentCommandShell,
@@ -2872,7 +2884,7 @@ function resolveRuntimeEnv(
     platform?: typeof process.platform;
   },
 ): Record<string, string> {
-  const inheritedEnv = options.inheritedEnv ?? process.env;
+  const inheritedEnv = withoutServerEnvironmentMarker(options.inheritedEnv ?? process.env);
   const projectedHostEnv = projectAcpxInheritedHostEnvironment(
     inheritedEnv,
     acpxAgent,
@@ -3203,7 +3215,7 @@ async function buildPrompt(ctx: AdapterExecutionContext, resumedSession: boolean
   const commandNotes: string[] = [];
   if (instructionsFilePath) {
     try {
-      const instructionsContents = await fs.readFile(instructionsFilePath, "utf8");
+      const instructionsContents = await readInstructionsFile(ctx, instructionsFilePath);
       instructionsPrefix =
         `${instructionsContents}\n\n` +
         `The above agent instructions were loaded from ${instructionsFilePath}. ` +
@@ -6138,6 +6150,5 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
     }
   };
 }
-
 
 export const execute = createAcpxEngineExecutor();

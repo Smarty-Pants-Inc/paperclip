@@ -667,7 +667,7 @@ fn admit_terminal_tool_authority(
                                 .get("continuation")
                                 .and_then(|continuation| continuation.get("kind"))
                                 .and_then(Value::as_str),
-                            Some("response_wake" | "monitor" | "case_handoff" | "same_agent")
+                            Some("response_wake" | "monitor" | "same_agent")
                         )))
         }
         "paperclip_block" => disposition == "blocked",
@@ -1345,6 +1345,17 @@ fn codex_goal_is_dormant(value: &Value) -> bool {
         .all(|working| working.as_bool() == Some(false))
         && (value.get("goal") == Some(&Value::Null)
             || normalize_codex_goal(value, false).is_some_and(|goal| goal.status != "active"))
+}
+
+fn supports_local_warm_parking(provider: &str, driver: &str) -> bool {
+    matches!(
+        (provider, driver),
+        ("codex", "codex_app_server") | ("opencode", "opencode_server")
+    )
+}
+
+fn is_local_facade_provider(provider: &str) -> bool {
+    matches!(provider, "codex" | "opencode")
 }
 
 fn goal_event_payload(
@@ -2338,7 +2349,8 @@ impl CodexCommandExecutor {
         {
             return Err(DurableRunnerError::invalid(
                 "OpenCode run.prepare launch does not match the runner-owned qualified profile",
-            ));
+            )
+            .with_classification(PROVIDER_STATE_INCOMPATIBLE));
         }
         let mut digest = Sha256::new();
         digest.update(b"paperclip.runner.opencode-launch-profile.v1\0");
@@ -2367,8 +2379,8 @@ impl CodexCommandExecutor {
     // its own. Re-bind a saved session to the current profile only when:
     // - The saved release digest equals this startup's executable digest.
     //   State written before that field existed stays exact.
-    // - The saved config names this startup's command and proxy paths
-    //   (bind_opencode_launch_profile has already checked this).
+    // - Moved Node command and proxy paths rebind to the current startup
+    //   profile before `bind_opencode_launch_profile` validates and hashes them.
     // - No provider work is in flight: no active or ambiguous turn, startup
     //   attempt, receipt-limit interrupt, pending tool call, undelivered event
     //   or working goal. The next launch only loads the conversation. An
@@ -2578,14 +2590,10 @@ impl CodexCommandExecutor {
         let profile = self.opencode_launch_profile.clone();
         let cursor_cloud_profile = self.cursor_cloud_launch_profile.clone();
         if state.config.provider == "codex" {
-            let args = &mut state.config.args;
-            let attachment_args =
-                crate::attachment_download::codex_attachment_read_args(args, &self.state_dir);
-            let position = args
-                .iter()
-                .position(|arg| arg == "app-server")
-                .unwrap_or(args.len());
-            args.splice(position..position, attachment_args);
+            crate::attachment_download::merge_codex_attachment_read_args(
+                &mut state.config.args,
+                &self.state_dir,
+            );
         }
         self.begin_startup(trigger, generation)?;
         let launched = CodexProvider::start_with_tools_observed(
@@ -2904,6 +2912,12 @@ impl CodexCommandExecutor {
             ))
         })?;
         state.validate()?;
+        if state.config.provider == "opencode" && self.rebinds_settled_opencode_session(&state) {
+            if let Some(profile) = self.opencode_launch_profile.as_ref() {
+                state.config.command = profile.command.path.clone();
+                state.config.args = vec![profile.proxy_script.path.to_string_lossy().into_owned()];
+            }
+        }
         let expected_launch_profile_digest = self.bind_opencode_launch_profile(&state.config)?;
         if state.opencode_launch_profile_digest != expected_launch_profile_digest
             && self.rebinds_settled_opencode_session(&state)
@@ -2944,21 +2958,22 @@ impl CodexCommandExecutor {
         {
             return Ok(());
         }
-        let expected_dormant = state.config.provider == "codex"
-            && self
-                .recovery_pending_effects
-                .as_ref()
-                .is_some_and(|count| *count == 0)
-            && state.completed_turn_authoritative
-            && state.active_provider_turn_id.is_none()
-            && !state.ambiguous_turn_start_pending
-            && state.startup_attempt.is_none()
-            && !state.receipt_limit_interrupt_pending
-            && state.tool_bridge.pending_calls().next().is_none()
-            && state
-                .goal
-                .as_ref()
-                .is_none_or(|goal| goal.status != "active" && !goal.working_now);
+        let expected_dormant =
+            supports_local_warm_parking(&state.config.provider, &state.config.driver)
+                && self
+                    .recovery_pending_effects
+                    .as_ref()
+                    .is_some_and(|count| *count == 0)
+                && state.completed_turn_authoritative
+                && state.active_provider_turn_id.is_none()
+                && !state.ambiguous_turn_start_pending
+                && state.startup_attempt.is_none()
+                && !state.receipt_limit_interrupt_pending
+                && state.tool_bridge.pending_calls().next().is_none()
+                && state
+                    .goal
+                    .as_ref()
+                    .is_none_or(|goal| goal.status != "active" && !goal.working_now);
         let provider_label = state.config.provider.clone();
         let provider_name = facade_provider_name(&provider_label);
         let provider_had_exited = state.lifecycle == "provider_exited";
@@ -3045,36 +3060,70 @@ impl CodexCommandExecutor {
             }
             let recovered_active_turn_id = provider.active_provider_turn_id().map(str::to_owned);
             if expected_dormant && recovered_active_turn_id.is_some() {
-                return Err(DurableRunnerError::invalid(
-                    "saved dormant Codex session resumed unexpected active work",
-                ));
+                return Err(DurableRunnerError::invalid(format!(
+                    "saved dormant {provider_name} session resumed unexpected active work"
+                )));
             }
             if expected_dormant {
-                let live_goal = provider.get_goal().map_err(|error| {
-                    DurableRunnerError::invalid(format!(
-                        "dormant recovery goal probe failed: {error}"
-                    ))
-                })?;
-                if !codex_goal_is_dormant(&live_goal) {
-                    return Err(DurableRunnerError::invalid(
-                        "saved dormant Codex session resumed an active or unknown goal",
-                    ));
-                }
-                let live_thread = provider
-                    .read_thread_after_recovery_goal(codex_goal_is_dormant)
-                    .map_err(|error| {
+                let live_thread = if provider_label == "codex" {
+                    let live_goal = provider.get_goal().map_err(|error| {
+                        DurableRunnerError::invalid(format!(
+                            "dormant recovery goal probe failed: {error}"
+                        ))
+                    })?;
+                    if !codex_goal_is_dormant(&live_goal) {
+                        return Err(DurableRunnerError::invalid(
+                            "saved dormant Codex session resumed an active or unknown goal",
+                        ));
+                    }
+                    provider
+                        .read_thread_after_recovery_goal(codex_goal_is_dormant)
+                        .map_err(|error| {
+                            DurableRunnerError::invalid(format!(
+                                "dormant recovery thread probe failed: {error}"
+                            ))
+                        })?
+                } else {
+                    if state.goal.is_some() || provider.has_active_goal() {
+                        return Err(DurableRunnerError::invalid(format!(
+                            "saved dormant {provider_name} session resumed an active or unknown goal"
+                        )));
+                    }
+                    let snapshot = provider.read_thread().map_err(|error| {
                         DurableRunnerError::invalid(format!(
                             "dormant recovery thread probe failed: {error}"
                         ))
                     })?;
+                    if snapshot.pointer("/thread/id").and_then(Value::as_str)
+                        != Some(thread_id.as_str())
+                    {
+                        return Err(DurableRunnerError::invalid(format!(
+                            "dormant recovery thread probe returned a different {provider_name} thread"
+                        )));
+                    }
+                    if snapshot
+                        .pointer("/thread/turns")
+                        .and_then(Value::as_array)
+                        .is_none_or(|turns| {
+                            turns.iter().any(|turn| {
+                                turn.get("status").and_then(Value::as_str) == Some("inProgress")
+                            })
+                        })
+                    {
+                        return Err(DurableRunnerError::invalid(format!(
+                            "saved dormant {provider_name} session resumed unexpected active work"
+                        )));
+                    }
+                    snapshot
+                };
                 if live_thread
                     .pointer("/thread/status/type")
                     .and_then(Value::as_str)
                     != Some("idle")
                 {
-                    return Err(DurableRunnerError::invalid(
-                        "saved dormant Codex session resumed unexpected active work",
-                    ));
+                    return Err(DurableRunnerError::invalid(format!(
+                        "saved dormant {provider_name} session resumed unexpected active work"
+                    )));
                 }
             }
             let recovered_turn_ended_with_result = active_provider_result_authoritative
@@ -3666,6 +3715,13 @@ impl CodexCommandExecutor {
     }
 
     fn ensure_provider(&mut self) -> Result<&mut CodexProvider, DurableRunnerError> {
+        self.ensure_provider_inner(false)
+    }
+
+    fn ensure_provider_inner(
+        &mut self,
+        commit_open_without_goal_probe: bool,
+    ) -> Result<&mut CodexProvider, DurableRunnerError> {
         self.restore_provider_if_needed()?;
         if self
             .state
@@ -3755,9 +3811,30 @@ impl CodexCommandExecutor {
                     state.provider_process_generation = process_generation;
                     state.thread_id = Some(provider.thread_id().to_owned());
                     state.provider_session_id = provider.provider_session_id().map(str::to_owned);
-                    state.lifecycle = "session_open".to_owned();
                     state.settled_provider_turn_ids = settled_provider_turn_ids;
                     state.settled_provider_turn_filter = settled_provider_turn_filter;
+                    if commit_open_without_goal_probe {
+                        let active_turn = provider.active_provider_turn_id().map(str::to_owned);
+                        state.active_provider_turn_id = active_turn.clone();
+                        state.receipt_limit_diagnostic_emitted = false;
+                        state.receipt_limit_interrupt_pending = false;
+                        state.receipt_limit_interrupt_accepted = false;
+                        state.receipt_limit_interrupt_attempts = 0;
+                        state.receipt_limit_interrupt_deadline_unix_ms = None;
+                        state.lifecycle = if active_turn.is_some() {
+                            "turn_active".to_owned()
+                        } else {
+                            "session_open".to_owned()
+                        };
+                        state.goal_capability = Some(SessionGoalCapability::unavailable(
+                            "unsupported",
+                            "provider_goals_unavailable",
+                        ));
+                        state.goal = None;
+                        state.goal_revision = state.goal_revision.saturating_add(1);
+                    } else {
+                        state.lifecycle = "session_open".to_owned();
+                    }
                 }
                 self.commit_startup_admission()
             })();
@@ -3853,7 +3930,16 @@ impl CodexCommandExecutor {
 
     /// Returns the calls a closed turn left pending that this attachment
     /// settled as expired.
+    #[cfg(test)]
     fn attach_run(&mut self, payload: &Value) -> Result<Vec<ToolResult>, DurableRunnerError> {
+        self.attach_run_with_persistence(payload, true)
+    }
+
+    fn attach_run_with_persistence(
+        &mut self,
+        payload: &Value,
+        persist_cold_prepared: bool,
+    ) -> Result<Vec<ToolResult>, DurableRunnerError> {
         self.retain_completed_accounting_tail()?;
         let mut next_state = self
             .state
@@ -4049,6 +4135,7 @@ impl CodexCommandExecutor {
         next_state.active_provider_result_disposition = None;
         next_state.clear_terminal_tool_rejection();
         next_state.last_agent_message = None;
+        let had_live_provider = self.provider.is_some();
         let mut attachment_accounting = Vec::new();
         let retention = if let Some(provider) = self.provider.as_mut() {
             if runtime_launch_changed || upgraded_skill_config {
@@ -4119,7 +4206,17 @@ impl CodexCommandExecutor {
             // with the rotated tool/completion authority.
             "prepared".to_owned()
         };
-        self.persist_state(&next_state)?;
+        // When run.attach immediately enters open_session() on a cold resume
+        // (no live provider shut down, no expired tool calls), begin_startup()
+        // persists this rebound state together with the pre-spawn intent fence
+        // before any process starts.
+        if persist_cold_prepared
+            || had_live_provider
+            || retained_provider
+            || !expired_tool_calls.is_empty()
+        {
+            self.persist_state(&next_state)?;
+        }
         self.state = Some(next_state);
         self.awaiting_new_run_attach = false;
         Ok(expired_tool_calls)
@@ -4141,10 +4238,10 @@ impl CodexCommandExecutor {
             .as_ref()
             .and_then(|state| state.thread_id.as_ref())
             .is_some();
-        let cloud_proxy = self
-            .state
-            .as_ref()
-            .is_some_and(|state| state.config.provider == "cursor_cloud");
+        let goals_unsupported = self.state.as_ref().is_some_and(|state| {
+            matches!(state.config.provider.as_str(), "cursor_cloud" | "pi_rpc")
+        });
+        let committed_in_startup_admission = self.provider.is_none() && goals_unsupported;
         let (
             thread_id,
             provider_session_id,
@@ -4153,13 +4250,13 @@ impl CodexCommandExecutor {
             goal_probe,
             observed_model,
         ) = {
-            let provider = self.ensure_provider()?;
+            let provider = self.ensure_provider_inner(committed_in_startup_admission)?;
             (
                 provider.thread_id().to_owned(),
                 provider.provider_session_id().map(str::to_owned),
                 provider.process_id(),
                 provider.active_provider_turn_id().map(str::to_owned),
-                if cloud_proxy {
+                if goals_unsupported {
                     None
                 } else {
                     Some(provider.get_goal())
@@ -4204,42 +4301,52 @@ impl CodexCommandExecutor {
                 }
             }
         };
-        let (provider_name, driver, provider_version, goal_revision) = {
+        let (provider_name, driver, provider_version, cwd, goal_revision) = {
             let state = self
                 .state
                 .as_mut()
                 .expect("Codex state exists after provider start");
-            state.thread_id = Some(thread_id.clone());
-            state.provider_session_id = provider_session_id.clone();
-            state.active_provider_turn_id = active_provider_turn_id.clone();
-            state.receipt_limit_diagnostic_emitted = false;
-            state.receipt_limit_interrupt_pending = false;
-            state.receipt_limit_interrupt_accepted = false;
-            state.receipt_limit_interrupt_attempts = 0;
-            state.receipt_limit_interrupt_deadline_unix_ms = None;
-            state.lifecycle = if active_provider_turn_id.is_some() {
-                "turn_active".to_owned()
-            } else {
-                "session_open".to_owned()
-            };
-            state.goal_capability = Some(goal_capability.clone());
-            state.goal = goal.clone();
-            state.goal_revision = state.goal_revision.saturating_add(1);
+            if !committed_in_startup_admission {
+                state.thread_id = Some(thread_id.clone());
+                state.provider_session_id = provider_session_id.clone();
+                state.active_provider_turn_id = active_provider_turn_id.clone();
+                state.receipt_limit_diagnostic_emitted = false;
+                state.receipt_limit_interrupt_pending = false;
+                state.receipt_limit_interrupt_accepted = false;
+                state.receipt_limit_interrupt_attempts = 0;
+                state.receipt_limit_interrupt_deadline_unix_ms = None;
+                state.lifecycle = if active_provider_turn_id.is_some() {
+                    "turn_active".to_owned()
+                } else {
+                    "session_open".to_owned()
+                };
+                state.goal_capability = Some(goal_capability.clone());
+                state.goal = goal.clone();
+                state.goal_revision = state.goal_revision.saturating_add(1);
+            }
             (
                 state.config.provider.clone(),
                 state.config.driver.clone(),
                 state.config.provider_version.clone(),
+                state.config.cwd.clone(),
                 state.goal_revision,
             )
         };
-        self.save_state()?;
+        if !committed_in_startup_admission {
+            self.save_state()?;
+        }
         Ok(CommandExecution {
             result: json!({
                 "status": if resumed { "resumed" } else { "started" },
                 "provider": provider_name,
                 "driver": driver,
                 "providerVersion": provider_version,
+                "driverSessionId": thread_id,
                 "providerSessionId": thread_id,
+                "sessionId": provider_session_id,
+                "providerAccountSessionId": provider_session_id,
+                "activeProviderTurnId": active_provider_turn_id,
+                "cwd": cwd,
                 "processId": process_id,
             }),
             events: vec![
@@ -5370,7 +5477,7 @@ impl CodexCommandExecutor {
             if self
                 .state
                 .as_ref()
-                .is_some_and(|state| state.config.provider == "codex")
+                .is_some_and(|state| is_local_facade_provider(&state.config.provider))
             {
                 if let Some(provider) = self.provider.as_mut() {
                     // A bounded poll may leave a real terminal behind its raw
@@ -5802,7 +5909,9 @@ impl CodexCommandExecutor {
         let local_deadline = self
             .state
             .as_ref()
-            .filter(|state| receipt_limit_terminal_poll && state.config.provider == "codex")
+            .filter(|state| {
+                receipt_limit_terminal_poll && is_local_facade_provider(&state.config.provider)
+            })
             .and_then(|state| state.receipt_limit_interrupt_deadline_unix_ms);
         if let Some(deadline) = local_deadline {
             if current_unix_ms()? >= deadline {
@@ -6419,8 +6528,7 @@ impl CommandExecutor for CodexCommandExecutor {
         let Some(state) = self.state.as_ref() else {
             return Ok(false);
         };
-        if state.config.provider != "codex"
-            || state.config.driver != "codex_app_server"
+        if !supports_local_warm_parking(&state.config.provider, &state.config.driver)
             || self.provider.is_none()
             || !state.completed_turn_authoritative
             || state.completed_turn_process_generation != Some(state.provider_process_generation)
@@ -6550,7 +6658,7 @@ impl CommandExecutor for CodexCommandExecutor {
                             self.prepare(&command.payload)?;
                             Vec::new()
                         } else {
-                            self.attach_run(&command.payload)?
+                            self.attach_run_with_persistence(&command.payload, false)?
                         };
                     let mut execution = self.open_session()?;
                     if !expired.is_empty() {
@@ -6621,11 +6729,11 @@ impl CommandExecutor for CodexCommandExecutor {
     }
 
     fn poll_disconnected_events(&mut self) -> Result<Vec<PolledEvent>, DurableRunnerError> {
-        // Only an already-admitted local Codex process can supply passive
-        // output. Recovery, facades and cleanup retain their connected path.
+        // Only an already-admitted local provider process can supply passive
+        // output. Recovery, remote facades and cleanup retain their connected path.
         if self.provider.is_some()
             && self.state.as_ref().is_some_and(|state| {
-                state.config.provider == "codex"
+                is_local_facade_provider(&state.config.provider)
                     && state.startup_attempt.is_none()
                     && !state.receipt_limit_interrupt_pending
             })
@@ -6653,11 +6761,11 @@ impl CommandExecutor for CodexCommandExecutor {
     fn maintain_disconnected_provider(
         &mut self,
     ) -> Result<Option<std::time::Instant>, DurableRunnerError> {
-        // Local Codex ownership cannot prove termination of a remote facade.
+        // Local process ownership cannot prove termination of a remote facade.
         // Never restore a provider merely to service its cleanup deadline.
         if self.provider.is_none()
             || !self.state.as_ref().is_some_and(|state| {
-                state.config.provider == "codex" && state.startup_attempt.is_none()
+                is_local_facade_provider(&state.config.provider) && state.startup_attempt.is_none()
             })
         {
             return Ok(None);
@@ -7622,6 +7730,48 @@ done
             "false",
         );
         let current = launch("{\":root\"=\"read\"}", "true");
+        assert_eq!(
+            CodexCommandExecutor::stable_launch_args(&saved),
+            CodexCommandExecutor::stable_launch_args(&current)
+        );
+    }
+
+    #[test]
+    fn external_sandbox_omitting_unused_workspace_only_profile_carries_saved_launches_forward() {
+        let saved = vec![
+            "-c".to_owned(),
+            "default_permissions=\"paperclip-runner-external-sandbox\"".to_owned(),
+            "-c".to_owned(),
+            "permissions.paperclip-runner-workspace-only.filesystem={\":root\"=\"none\",\"/context/skills/0\"=\"read\"}".to_owned(),
+            "-c".to_owned(),
+            "permissions.paperclip-runner-workspace-only.network.enabled=true".to_owned(),
+            "-c".to_owned(),
+            "permissions.paperclip-runner-external-sandbox.filesystem={\":root\"=\"write\"}".to_owned(),
+            "-c".to_owned(),
+            "permissions.paperclip-runner-external-sandbox.network.enabled=true".to_owned(),
+            "-c".to_owned(),
+            "permissions.paperclip-runner-workspace-read-only.filesystem={\":root\"=\"read\"}".to_owned(),
+            "-c".to_owned(),
+            "permissions.paperclip-runner-workspace-read-only.network.enabled=true".to_owned(),
+            "--dangerously-bypass-approvals-and-sandbox".to_owned(),
+            "app-server".to_owned(),
+        ];
+        let current = vec![
+            "-c".to_owned(),
+            "default_permissions=\"paperclip-runner-external-sandbox\"".to_owned(),
+            "-c".to_owned(),
+            "permissions.paperclip-runner-external-sandbox.filesystem={\":root\"=\"write\"}"
+                .to_owned(),
+            "-c".to_owned(),
+            "permissions.paperclip-runner-external-sandbox.network.enabled=true".to_owned(),
+            "-c".to_owned(),
+            "permissions.paperclip-runner-workspace-read-only.filesystem={\":root\"=\"read\"}"
+                .to_owned(),
+            "-c".to_owned(),
+            "permissions.paperclip-runner-workspace-read-only.network.enabled=true".to_owned(),
+            "--dangerously-bypass-approvals-and-sandbox".to_owned(),
+            "app-server".to_owned(),
+        ];
         assert_eq!(
             CodexCommandExecutor::stable_launch_args(&saved),
             CodexCommandExecutor::stable_launch_args(&current)
@@ -10611,3 +10761,7 @@ mod frame_save_batching_tests;
 #[cfg(test)]
 #[path = "tests/provider_assigned_tool_validation.rs"]
 mod assigned_tool_validation_tests;
+
+#[cfg(all(test, unix))]
+#[path = "tests/opencode_warm_park.rs"]
+mod opencode_warm_park_tests;

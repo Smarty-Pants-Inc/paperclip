@@ -1,3 +1,4 @@
+import { uiStyle } from "@/lib/ui-refresh";
 import { describeError } from "@/api/errors";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -7,7 +8,7 @@ import { EditorView } from "@codemirror/view";
 import { yaml } from "@codemirror/lang-yaml";
 import { HighlightStyle, syntaxHighlighting } from "@codemirror/language";
 import { tags } from "@lezer/highlight";
-import type { Agent } from "@paperclipai/shared";
+import { agentConfigurationSpec, canonicalAgentConfiguration, type Agent } from "@paperclipai/shared";
 import { Button } from "../components/ui/button";
 import { useToastActions } from "../context/ToastContext";
 import { queryKeys } from "../lib/queryKeys";
@@ -63,6 +64,9 @@ function ConfigurationEditor({ agent, initial, onDirtyChange, onSaved, onSavingC
   const [progress, setProgress] = useState("");
   const [receipts, setReceipts] = useState<ConfigurationReceipt[]>([]);
   const operationPending = useRef(false);
+  // Counts edits to the YAML text, synchronously; an automatic reload never replaces newer input.
+  const edits = useRef(0);
+  const [editorFocused, setEditorFocused] = useState(false);
   const active = useRef(true);
   useEffect(() => { active.current = true; return () => { active.current = false; }; }, []);
   const original = useMemo(() => editableYaml(saved), [saved]);
@@ -110,8 +114,9 @@ function ConfigurationEditor({ agent, initial, onDirtyChange, onSaved, onSavingC
     },
   });
   const reload = useMutation({
-    mutationFn: () => loadAgentConfiguration(agent.id, agent.companyId),
-    onSuccess: updated => {
+    mutationFn: (_automaticFromEdit?: number) => loadAgentConfiguration(agent.id, agent.companyId),
+    onSuccess: (updated, automaticFromEdit) => {
+      if (automaticFromEdit !== undefined && automaticFromEdit !== edits.current) return;
       queryClient.setQueryData(["agent-configuration-yaml", agent.companyId, agent.id], updated);
       queryClient.invalidateQueries({ queryKey: queryKeys.agents.detail(agent.id) });
       queryClient.invalidateQueries({ queryKey: queryKeys.agents.detail(agent.urlKey) });
@@ -122,6 +127,18 @@ function ConfigurationEditor({ agent, initial, onDirtyChange, onSaved, onSavingC
     onError: cause => setError(cause.message),
   });
   const busy = save.isPending || reload.isPending;
+  // A rename or a restore elsewhere on the page changes the saved configuration under this editor.
+  // A clean editor reloads it, as "Reload saved" does; a draft is kept, and its save reports the change.
+  const pageConfiguration = canonicalAgentConfiguration(agentConfigurationSpec(agent));
+  const reloadedFor = useRef(canonicalAgentConfiguration(agentConfigurationSpec(saved.agent)));
+  useEffect(() => {
+    if (dirty || busy || reloadRequired || editorFocused || operationPending.current) return;
+    if (pageConfiguration === canonicalAgentConfiguration(agentConfigurationSpec(saved.agent))) { reloadedFor.current = pageConfiguration; return; }
+    if (reloadedFor.current === pageConfiguration) return;
+    reloadedFor.current = pageConfiguration;
+    operationPending.current = true;
+    reload.mutate(edits.current);
+  }, [pageConfiguration, saved, dirty, busy, reloadRequired, editorFocused, reload.mutate]);
   useEffect(() => { onSavingChange?.(busy); }, [busy, onSavingChange]);
   useEffect(() => () => onSavingChange?.(false), [onSavingChange]);
   return <div className="space-y-4">
@@ -131,11 +148,14 @@ function ConfigurationEditor({ agent, initial, onDirtyChange, onSaved, onSavingC
         <p className="font-medium">{receipt.label}</p>
         {receipt.token ? <>
           <p className="text-muted-foreground">Copy this key now. It won’t be shown again after leaving this page.</p>
-          <input readOnly aria-label={`${receipt.label} token`} value={receipt.token} className="w-full rounded-md border border-border bg-muted p-2 font-mono text-sm" />
+          <input readOnly aria-label={`${receipt.label} token`} value={receipt.token} className={`w-full rounded-md border ${uiStyle("border-border", "field-outline")} bg-muted p-2 font-mono text-sm`} />
         </> : <p className="font-mono text-muted-foreground">{receipt.id}</p>}
       </div>)}
     </div>}
-    <AgentYamlEditor value={source} onChange={value => { setSource(value); if (!reloadRequired) setError(null); }} readOnly={busy} />
+    <div onFocus={() => setEditorFocused(true)}
+      onBlur={event => { if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setEditorFocused(false); }}>
+      <AgentYamlEditor value={source} onChange={value => { edits.current += 1; setSource(value); if (!reloadRequired) setError(null); }} readOnly={busy} />
+    </div>
     {dirty && validation.changes.length > 0 && <details className="rounded-md border border-border p-3 text-sm">
       <summary className="cursor-pointer font-medium">{validation.changes.length} {validation.changes.length === 1 ? "change" : "changes"} to apply</summary>
       <ul className="mt-2 list-inside list-disc space-y-1">{validation.changes.map((label, index) => <li key={index}>{label}</li>)}</ul>
@@ -143,7 +163,7 @@ function ConfigurationEditor({ agent, initial, onDirtyChange, onSaved, onSavingC
     </details>}
     {(validation.error || error) && <p role="alert" className="whitespace-pre-wrap text-sm text-destructive">{validation.error || error}</p>}
     <footer className="mobile-nav-composer sticky bottom-(--tc-composer-bottom) z-20 flex flex-wrap items-center justify-between gap-3 border-t border-border bg-background py-4 md:bottom-0">
-      <Button variant="ghost" disabled={busy} onClick={() => { if (!operationPending.current) { operationPending.current = true; reload.mutate(); } }}>Reload saved</Button>
+      <Button variant="ghost" disabled={busy} onClick={() => { if (!operationPending.current) { operationPending.current = true; reload.mutate(undefined); } }}>Reload saved</Button>
       <div className="flex flex-wrap items-center gap-3">
         <span role="status" className="flex items-center gap-2 text-xs text-muted-foreground">
           {!save.isPending && !reload.isPending && dirty ? <span aria-hidden className="size-1.5 shrink-0 rounded-full bg-(--agent-detail-dot-unsaved)" /> : null}

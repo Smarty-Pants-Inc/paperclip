@@ -1,3 +1,4 @@
+import { notifyPluginAvailability } from "./delivery-work-notifications.js";
 import { notifyExternalObjectRefresh } from "./external-object-refresh-notifications.js";
 import { isDeepStrictEqual } from "node:util";
 import { writePluginJobChange } from "./plugin-job-work-notifications.js";
@@ -97,6 +98,7 @@ export function pluginRegistryService(db: Db) {
   async function writeWorkspaceProviderChange<T>(pluginId: string, reconsiderWorkspaces: boolean, write: (database: Db) => Promise<T>): Promise<T> {
     return db.transaction(async tx => {
       await notifyExternalObjectRefresh(tx);
+      await notifyPluginAvailability(tx);
       if (reconsiderWorkspaces) await notifyDeliveryWork(tx, DELIVERY_QUEUES.terminalWorkspaces, TERMINAL_WORKSPACE_PLUGIN_HINT);
       if (crossProcessWorkEnabled()) await notifyPluginWorkerSync(tx, pluginId);
       return write(tx as unknown as Db);
@@ -399,6 +401,7 @@ export function pluginRegistryService(db: Db) {
         const db = tx as unknown as Db;
         if (crossProcessWorkEnabled()) await notifyPluginWorkerSync(tx, pluginId, companyId);
         await notifyDeliveryWork(db, DELIVERY_QUEUES.pluginLifecycle);
+        await notifyPluginAvailability(db);
         await notifyExternalObjectRefresh(db, companyId);
         const plugin = await getById(pluginId, db);
         if (!plugin) throw notFound("Plugin not found");
@@ -442,6 +445,7 @@ export function pluginRegistryService(db: Db) {
       return db.transaction(async tx => {
         const db = tx as unknown as Db;
         await notifyDeliveryWork(db, DELIVERY_QUEUES.pluginLifecycle);
+        await notifyPluginAvailability(db);
         await notifyExternalObjectRefresh(db, companyId);
         const plugin = await getById(pluginId, db);
         if (!plugin) throw notFound("Plugin not found");

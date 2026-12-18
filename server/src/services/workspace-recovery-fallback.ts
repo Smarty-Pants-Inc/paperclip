@@ -31,6 +31,7 @@ import { NATIVE_NO_REPLAY_HOLD_CAUSE, PERMANENT_SOURCE_RETRY_CLASSES, RETAINED_S
 import { captureReadOnlyWorkspaceArchive, sandboxProviderFailureLabel } from "./remote-workspace-transport.js";
 import { restoreRemoteWorkspaceArchive } from "./remote-workspace-snapshot-archive.js";
 import { readSystemRecovery, type SystemRecoveryState } from "./system-recovery-state.js";
+import { isStoppedOnRequest } from "./acknowledged-native-stop.js";
 import { readWorkspaceRecovery, verifiedWorkspaceRepairReceipt } from "./workspace-recovery-receipt.js";
 
 /**
@@ -295,6 +296,14 @@ async function confirmSourceAllocationStopped(db: Db, input: Source & { environm
   return settled && hasRemoteTerminationReceipt(settled) ? "stopped" : "unconfirmed";
 }
 
+/** The person's route on a stopped run's kept block: a Stop is never continued by itself. */
+const STOPPED_RUN_MESSAGE_ROUTE =
+  "Send a message to continue this task from the last saved version. You stopped the run, so it does not continue by itself.";
+
+/** The person's route on a superseded review's kept block: the stopped review is never continued by itself. */
+const SUPERSEDED_REVIEW_MESSAGE_ROUTE =
+  "Send a message to continue this task from the last saved version. A newer review replaced the stopped one, so it does not continue by itself.";
+
 /**
  * Settles a retained-file hold whose source can never be verified. In one
  * transaction it abandons the unverified workspace epoch, resolves the hold
@@ -303,6 +312,7 @@ async function confirmSourceAllocationStopped(db: Db, input: Source & { environm
  * the recovery delivery starts one continuation. Bounded and idempotent: a
  * settled hold is never revisited, and a lost race leaves the hold unchanged.
  */
+
 export async function continueFromLastSavedWorkspace(input: Source & {
   db: Db; environmentRuntime: EnvironmentRuntimeService; ownership: Ownership;
 }): Promise<RetainedSourceFallbackResult> {
@@ -347,18 +357,33 @@ export async function continueFromLastSavedWorkspace(input: Source & {
     // failure that nothing changed since) still names it. Otherwise a newer
     // decision owns the block: it is kept and no continuation is started.
     const ownsBlock = holdOwnsBlockedStatus(action, issue, run);
-    const dispatchable = issue.status !== "blocked" || ownsBlock;
+    // A GitHub review the system stopped as superseded is never continued automatically, with or without its
+    // replacement: a continuation could carry the old review's GitHub delivery to an old head. Its hold is settled
+    // with no continuation, and the task keeps its block; a person's message continues it.
+    const supersededReview = run.status === "cancelled" && run.errorCode === "github_review_superseded";
+    // A person's Stop is kept the same way: its files are settled, and nothing restarts the task by itself.
+    const stopped = isStoppedOnRequest(run);
+    const heldForPerson = supersededReview || stopped;
+    const dispatchable = !heldForPerson && (issue.status !== "blocked" || ownsBlock);
     // A superseded export's files were not unverifiable: saving them kept failing.
     const could = isSupersededWorkspaceExportHold(action.evidence) ? "could not save" : "could not verify";
+    const continues = stopped
+      ? `Paperclip ${could} the stopped run's unsaved files. You stopped it, so the task does not continue by itself; a message continues it from the last saved version.`
+      : supersededReview
+      ? `Paperclip ${could} the stopped review's unsaved files. A newer review replaced this one, so it does not continue by itself; a message continues the task from the last saved version.`
+      : `Paperclip ${could} the previous run's unsaved files, so the task continues from the last saved version.`;
     const userText = quarantine.state === "captured"
-      ? `Paperclip ${could} the previous run's unsaved files, so the task continues from the last saved version. Those files are attached to the task, unapplied.`
-      : `Paperclip ${could} the previous run's unsaved files, so the task continues from the last saved version. Those files could not be read.`;
+      ? `${continues} Those files are attached to the task, unapplied.`
+      : `${continues} Those files could not be read.`;
     const evidence = { ...action.evidence, automaticRecovery: undefined, [RETAINED_SOURCE_FALLBACK_CHECK_KEY]: undefined,
       retainedSourceFallback: { ...fallback, failureCode: current.system.failure?.code ?? null, recordedAt: now.toISOString() },
       workspaceRecovery: { ...(readWorkspaceRecovery(action.evidence) ?? {}), message: userText, retryable: false },
       executionReconciliation: { ...decision, actorId: "workspace-recovery", recordedAt: now.toISOString() },
       // Saved user input continues the task through normal admission.
-      continuationDelivery: waitingInput || !dispatchable ? "not_requested" : "pending" };
+      continuationDelivery: waitingInput || !dispatchable ? "not_requested" : "pending",
+      // A person's Stop with no message waiting: the hold itself says the person's message is the route, so the run
+      // ledger needs nothing from the run row (its loader drops the actor and the native receipt).
+      stopRoute: stopped && !waitingInput ? "message" : undefined };
     await tx.update(issueRecoveryActions).set({ status: "resolved", outcome: "restored", resolvedAt: now, updatedAt: now,
       ownerType: "system", ownerAgentId: null, ownerUserId: null, returnOwnerAgentId: action.returnOwnerAgentId ?? run.agentId,
       resolutionNote: RETAINED_SOURCE_FALLBACK_OUTCOME, nextAction: userText, wakePolicy: null, monitorPolicy: null, evidence,
@@ -367,9 +392,16 @@ export async function continueFromLastSavedWorkspace(input: Source & {
     await tx.update(nativeRunFinalizations).set({ failureDetail: sql`coalesce(${nativeRunFinalizations.failureDetail}, '{}'::jsonb)
       || ${JSON.stringify({ replacementDenied: RETAINED_SOURCE_FALLBACK_OUTCOME })}::jsonb` }).where(and(
       eq(nativeRunFinalizations.companyId, input.companyId), eq(nativeRunFinalizations.runId, run.id)));
-    if (ownsBlock) {
+    if (ownsBlock && !heldForPerson) {
       await tx.update(issues).set({ status: "todo", unblockDescriptor: null, blockedTransitionAt: null,
         blockedOwnerNotifiedAt: null, updatedAt: now }).where(eq(issues.id, issue.id));
+    }
+    // The block this hold owns stays for a superseded review. The settled hold no longer reads as a blocker, so the
+    // task itself names the person's route (Paperclip's unblock descriptor, built as its status arbiter builds a board
+    // route); a newer status decision keeps its own block and route.
+    if (ownsBlock && heldForPerson && issue.status === "blocked") {
+      await tx.update(issues).set({ unblockDescriptor: { owner: "board", action: stopped ? STOPPED_RUN_MESSAGE_ROUTE : SUPERSEDED_REVIEW_MESSAGE_ROUTE }, updatedAt: now })
+        .where(and(eq(issues.id, issue.id), eq(issues.status, "blocked"), eq(issues.statusVersion, issue.statusVersion)));
     }
     await notifyDeliveryWork(tx, DELIVERY_QUEUES.executionContinuation);
     await notifyDeliveryWork(tx, DELIVERY_QUEUES.issueMonitors);
@@ -432,8 +464,10 @@ export async function settleExhaustedRetainedHold(input: Source & { db: Db; envi
   }
   let reason: string;
   try {
+    // Like the retained repair (workspace-recovery.ts), a remote save's dead owner is proved gone by its boot lease.
     const owned = await withNativeWorkspaceFinalizationOwnership({ db, companyId: input.companyId, runId: input.runId,
-      retainedRepairActionId: input.actionId }, ownership => continueFromLastSavedWorkspace({ ...input, ownership }));
+      retainedRepairActionId: input.actionId, recoverAcceptedRemoteSnapshot: true },
+    ownership => continueFromLastSavedWorkspace({ ...input, ownership }));
     if (owned.acquired && owned.value.kind !== "ineligible") return true;
     reason = !owned.acquired ? "ownership_busy" : owned.value.kind === "ineligible" ? owned.value.reason : "fallback_failed";
   } catch (error) {

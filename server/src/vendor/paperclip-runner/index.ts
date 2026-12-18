@@ -58,6 +58,7 @@ export type {
   NativeRunEvent,
   NativeRunResult,
   NativeRuntimeAssetReference,
+  NativeRunnerCheckpointErrorCode,
   NativeRuntimeContextSnapshot,
   NativeSession,
   NativeSessionBackend,
@@ -104,6 +105,8 @@ export const providerFailureFromError = runner.providerFailureFromError;
 export const providerStartupFailedStage = runner.providerStartupFailedStage;
 export const isPrpAutomaticallyContinuedBlocker = runner.isPrpAutomaticallyContinuedBlocker;
 export const safeErrorCauseCode = runner.safeErrorCauseCode;
+export const nativeRunnerCheckpointError = runner.nativeRunnerCheckpointError;
+export const isNativeRunnerCheckpointOwnershipLossCode = runner.isNativeRunnerCheckpointOwnershipLossCode;
 export const decodeDurablePrpCheckpoint = runner.decodeDurablePrpCheckpoint;
 export const captureLegacyDurablePrpCheckpoint = runner.captureLegacyDurablePrpCheckpoint;
 export const inspectDurablePrpCheckpointHeader = runner.inspectDurablePrpCheckpointHeader;
@@ -125,6 +128,8 @@ export const inspectWarmRunTransition = runner.inspectWarmRunTransition;
 export const inspectStagedRunAttachment = runner.inspectStagedRunAttachment;
 export const inspectRetainedRunInstructions = runner.inspectRetainedRunInstructions;
 export const inspectStagedRunAttachmentHeader = runner.inspectStagedRunAttachmentHeader;
+export const inspectReconcilableSuspendReceiptState = runner.inspectReconcilableSuspendReceiptState;
+export type ReconcilableSuspendReceipt = import("@paperclipai/paperclip-runner").ReconcilableSuspendReceipt;
 export type StagedRunAttachment = import("@paperclipai/paperclip-runner").StagedRunAttachment;
 export const readRunnerdArtifactBinding = runner.readRunnerdArtifactBinding;
 export const readLinuxProcessStartedAt = runner.readLinuxProcessStartedAt;
@@ -136,9 +141,12 @@ export const NativeSessionCleanupQuarantinedError =
 export const NativeSessionProtocolIntegrityError =
   runner.NativeSessionProtocolIntegrityError;
 export const NativeEnvironmentProbeCleanupError = runner.NativeEnvironmentProbeCleanupError;
+export const NativeEnvironmentProbeInterruptedError = runner.NativeEnvironmentProbeInterruptedError;
 export const SemanticToolOutcomeUnknownError = runner.SemanticToolOutcomeUnknownError;
 export const dispatchToolCallback = runner.dispatchToolCallback;
 export const recoverToolCallback = runner.recoverToolCallback;
+export const toolCallbackOwnedByThisProcess = runner.toolCallbackOwnedByThisProcess;
+export const toolCallbackRunningInThisProcess = runner.toolCallbackRunningInThisProcess;
 export type SemanticInputAdmission = import("@paperclipai/paperclip-runner").SemanticInputAdmission;
 export const PaperclipSemanticDispatcher = runner.PaperclipSemanticDispatcher;
 export const CAPABILITY_SEMANTIC_TOOL_CATALOG =
@@ -278,3 +286,4 @@ export const CursorCloudClient = runner.CursorCloudClient;
 export const parseNativeCursorCloudConfig = runner.parseNativeCursorCloudConfig;
 
 export const archiveCursorCloudSessionCheckpoint = runner.archiveCursorCloudSessionCheckpoint;
+export const materializeNativeRuntimeSkills = runner.materializeNativeRuntimeSkills;

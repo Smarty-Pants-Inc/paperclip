@@ -17,7 +17,11 @@ import { acknowledgeNativeSteering, assertNativeSteeringOwnerLive, assertNativeS
   type SteeringAuthority } from "../../../services/native-runtime/native-steering-delivery.js";
 import { nativeCommandOwnerLiveCondition, readActiveNativeTurn, type NativeCommandOwner } from "../../../services/native-runtime/native-command-delivery.js";
 import { assertQueuedCommentInteractionDelivery, recheckQueuedCommentInteractionDelivery } from "../../../services/agent-interaction-delivery.js";
-import { deliverSteeredMessage, steeringDeliveryIsUncertain } from "../../../services/queued-comment-steering.js";
+import {
+  deliverSteeredMessage,
+  getSteerableSessionDisposition,
+  steeringDeliveryIsUncertain,
+} from "../../../services/queued-comment-steering.js";
 import { acceptSteeredIdentity, PendingSteeredIdentityError, rejectSteeredIdentity, reserveSteeredIdentity,
   reserveSteeredIdentityWithTaskLock, storedSteeringAcknowledgement, type RunIdentityContext } from "../../../services/run-identity.js";
 import {
@@ -548,19 +552,33 @@ export async function readBoardQueuedComments(input: {
   const comments: IssueComment[] = group ? group.members.map(({ comment }) => ({ ...comment, authorType: "user" }))
     : (await queueCommentsForWake(input.executor, input.issue.id, wake, response))
       .filter((comment) => !claimedByFirstTurn.has(comment.id));
-  const assignedAgent = input.issue.assigneeAgentId
-    ? await input.executor
-        .select({ adapterType: agents.adapterType })
-        .from(agents)
-        .where(
-          and(
-            eq(agents.id, input.issue.assigneeAgentId),
-            eq(agents.companyId, input.issue.companyId),
-          ),
-        )
-        .limit(1)
-        .then((rows) => rows[0] ?? null)
-    : null;
+  const hasPersistedRuntimeMode =
+    queueState?.state === "queued"
+      ? queueState.queueRun?.runtimeMode != null
+      : queueState?.state === "deferred"
+        ? input.activeRun?.runtimeMode != null
+        : false;
+  // Skip the agents lookup when there is no live queue, the thread is a
+  // conversation (steering is always unsupported), or the run already carries
+  // a persisted runtimeMode that determines the protocol without an agent read.
+  const assignedAgent =
+    input.issue.assigneeAgentId &&
+    queueState !== null &&
+    comments.length > 0 &&
+    !input.issue.conversationAgentId &&
+    !hasPersistedRuntimeMode
+      ? await input.executor
+          .select({ adapterType: agents.adapterType })
+          .from(agents)
+          .where(
+            and(
+              eq(agents.id, input.issue.assigneeAgentId),
+              eq(agents.companyId, input.issue.companyId),
+            ),
+          )
+          .limit(1)
+          .then((rows) => rows[0] ?? null)
+      : null;
   const steering = decideQueuedCommentQueueSteering({
     state: queueState?.state ?? null,
     queueRunRuntimeMode: queueState?.state === "queued" ? queueState.queueRun?.runtimeMode ?? null : null,
@@ -573,10 +591,13 @@ export async function readBoardQueuedComments(input: {
       ? "unsupported" : steering.kind !== "probe"
       ? steering.kind
       : input.steeringDisposition
-        ?? (await getNativeSessionSteeringState(steering.steeringRunId)
-          .then(({ disposition }) => disposition === "temporarily_unavailable" && crossProcessWorkEnabled()
-            ? readRemoteSteeringDisposition(input.executor, input.issue.companyId, steering.steeringRunId)
-            : disposition)
+        ?? (await getSteerableSessionDisposition(input.executor as Db, {
+          executor: input.executor,
+          companyId: input.issue.companyId,
+          runId: steering.steeringRunId,
+        }).then((disposition) => disposition === "temporarily_unavailable" && crossProcessWorkEnabled()
+          ? readRemoteSteeringDisposition(input.executor, input.issue.companyId, steering.steeringRunId)
+          : disposition)
           .catch(() => "temporarily_unavailable" as const));
   const wait = queueState?.state === "deferred" ? parseObject(parseObject(wake?.payload).executionWait) : {};
   // The user's Interrupt click is delivering these messages. Its stopped run

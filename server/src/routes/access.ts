@@ -1,4 +1,5 @@
 import { userDisplayName } from "../services/user-display-name.js";
+import { assertSupportSessionMayMintCredentials } from "../services/cloud-support-session.js";
 import { notifyRetentionWork, writeJoinRequestChange } from "../services/retention-work-notifications.js";
 import { isPublicIpAddress, parseIpv4Address } from "../lib/ip-address.js";
 import { createAgentLifecycle } from "../services/agent-lifecycle.js";
@@ -106,7 +107,8 @@ import {
   normalizeHumanRole,
   resolveHumanInviteRole,
 } from "../services/company-member-roles.js";
-import { agentJoinGrantsFromDefaults as standardAgentJoinGrantsFromDefaults, humanJoinGrantsFromDefaults } from "../services/invite-grants.js";
+import { agentJoinGrantsFromDefaults as standardAgentJoinGrantsFromDefaults, assertNoDuplicateInviteGrantKeys, humanJoinGrantsFromDefaults } from "../services/invite-grants.js";
+import { INBOX_READ_DROPPED_WARNING, stripInboxReadFromDefaults } from "../services/inbox-read-grant-scope.js";
 import {
   collapseDuplicatePendingHumanJoinRequests,
   findReusableHumanJoinRequest,
@@ -1388,13 +1390,17 @@ async function addCompanyMemberRemovalAccess(
 }
 
 async function loadCompanyUserDirectory(db: Db, companyId: string) {
-  const members = await db
+  const rows = await db
     .select({
       principalId: companyMemberships.principalId,
-      status: companyMemberships.status,
       membershipRole: companyMemberships.membershipRole,
+      userId: authUsers.id,
+      userEmail: authUsers.email,
+      userName: authUsers.name,
+      userImage: authUsers.image,
     })
     .from(companyMemberships)
+    .leftJoin(authUsers, eq(companyMemberships.principalId, authUsers.id))
     .where(
       and(
         eq(companyMemberships.companyId, companyId),
@@ -1404,14 +1410,18 @@ async function loadCompanyUserDirectory(db: Db, companyId: string) {
     )
     .orderBy(desc(companyMemberships.updatedAt));
 
-  const userIds = [...new Set(members.map((member) => member.principalId))];
-  const userMap = await loadUsersById(db, userIds);
-
-  return members.map((member) => ({
-    principalId: member.principalId,
+  return rows.map((row) => ({
+    principalId: row.principalId,
     status: "active" as const,
-    membershipRole: member.membershipRole,
-    user: userMap.get(member.principalId) ?? null,
+    membershipRole: row.membershipRole,
+    user: row.userId
+      ? toUserProfile({
+        id: row.userId,
+        email: row.userEmail,
+        name: row.userName,
+        image: row.userImage,
+      })
+      : null,
   }));
 }
 
@@ -2849,6 +2859,7 @@ export function accessRoutes(
       ) {
         throw unauthorized("Sign in before approving CLI access");
       }
+      assertSupportSessionMayMintCredentials(req.actor);
       if (
         req.actor.source !== "session" &&
         req.actor.source !== "cloud_tenant" &&
@@ -2898,26 +2909,51 @@ export function accessRoutes(
     if (req.actor.type !== "board" || !req.actor.userId) {
       throw unauthorized("User authentication required");
     }
-    const accessSnapshot = await boardAuth.resolveBoardAccess(req.actor.userId);
+    const restrictions =
+      req.actor.source === "board_key" ? await resolveCallingBoardKeyRestrictions(req) : null;
+    const restrictedBoardKey = Boolean(restrictions && hasBoardKeyRestrictions(restrictions));
+    const effectiveAdminOverride =
+      restrictedBoardKey
+        ? false
+        : req.actor.source === "cloud_tenant"
+          ? req.actor.isInstanceAdmin === true
+          : undefined;
+    const accessSnapshot =
+      effectiveAdminOverride === undefined
+        ? await boardAuth.resolveBoardAccess(req.actor.userId)
+        : await boardAuth.resolveBoardAccess(req.actor.userId, db, {
+            isInstanceAdmin: effectiveAdminOverride,
+          });
     let isInstanceAdmin =
-      req.actor.source === "cloud_tenant"
-        ? req.actor.isInstanceAdmin === true
-        : accessSnapshot.isInstanceAdmin;
+      effectiveAdminOverride ?? accessSnapshot.isInstanceAdmin;
     let companyIds = accessSnapshot.companyIds;
     let memberships = accessSnapshot.memberships;
 
-    if (req.actor.source === "board_key") {
-      const restrictions = await resolveCallingBoardKeyRestrictions(req);
-      if (hasBoardKeyRestrictions(restrictions)) {
-        isInstanceAdmin = false;
-        const actorCompanyIds = req.actor.companyIds ?? [];
-        companyIds = restrictions.companyId
-          ? actorCompanyIds.filter((cid) => cid === restrictions.companyId)
-          : actorCompanyIds;
-        memberships = accessSnapshot.memberships.filter((m) =>
-          companyIds.includes(m.companyId),
-        );
-      }
+    if (restrictedBoardKey && restrictions) {
+      isInstanceAdmin = false;
+      const actorCompanyIds = req.actor.companyIds ?? [];
+      companyIds = restrictions.companyId
+        ? actorCompanyIds.filter((cid) => cid === restrictions.companyId)
+        : actorCompanyIds;
+      const hasChannelRestriction = Array.isArray(restrictions.scopes?.channels);
+      const allowedActions = restrictions.scopes?.actions;
+      memberships = (accessSnapshot.memberships ?? [])
+        .filter((m) => companyIds.includes(m.companyId))
+        .map((m) => {
+          if (!Array.isArray(m.permissionKeys)) return m;
+          if (hasChannelRestriction) {
+            return { ...m, permissionKeys: [] };
+          }
+          if (Array.isArray(allowedActions)) {
+            return {
+              ...m,
+              permissionKeys: m.permissionKeys.filter((key) =>
+                allowedActions.some((pattern) => actionMatchesScopePattern(key, pattern)),
+              ),
+            };
+          }
+          return m;
+        });
     }
 
     res.json({
@@ -2956,6 +2992,7 @@ export function accessRoutes(
       if (req.actor.type !== "board" || !req.actor.userId) {
         throw unauthorized("User authentication required");
       }
+      assertSupportSessionMayMintCredentials(req.actor);
 
       const targetCompanyId = req.body.companyId ?? req.body.requestedCompanyId ?? null;
       if (targetCompanyId) {
@@ -3201,12 +3238,27 @@ export function accessRoutes(
         }
       }
     }
+    // Fork: an invitation never carries inbox:read, whoever creates it; one duplicate key would fail after
+    // the hire, so it is refused here too.
+    assertNoDuplicateInviteGrantKeys(input.defaultsPayload);
+    const stripped = stripInboxReadFromDefaults(input.defaultsPayload ?? null);
+    if (stripped.dropped) {
+      await logActivity(db, {
+        companyId: input.companyId,
+        actorType: input.req.actor.type === "agent" ? "agent" : "user",
+        actorId: input.req.actor.type === "agent" ? input.req.actor.agentId ?? "unknown-agent" : input.req.actor.userId ?? "board",
+        action: "invite.inbox_read_grant_dropped",
+        entityType: "company",
+        entityId: input.companyId,
+        details: { reason: "invitation_defaults_never_carry_inbox_read", stage: "create" },
+      });
+    }
     const insertValues = {
       companyId: input.companyId,
       inviteType: "company_join" as const,
       allowedJoinTypes: input.allowedJoinTypes,
       defaultsPayload: mergeInviteDefaults(
-        input.defaultsPayload ?? null,
+        stripped.defaults,
         normalizedAgentMessage,
         effectiveHumanRole,
       ),
@@ -3240,7 +3292,12 @@ export function accessRoutes(
       throw conflict("Failed to generate a unique invite token. Please retry.");
     }
 
-    return { token, created, normalizedAgentMessage };
+    return {
+      token,
+      created,
+      normalizedAgentMessage,
+      warnings: stripped.dropped ? [INBOX_READ_DROPPED_WARNING] : [],
+    };
   }
 
   async function approveHumanJoinRequestFromInvite(input: {
@@ -3442,7 +3499,8 @@ export function accessRoutes(
     async (req, res) => {
       const companyId = req.params.companyId as string;
       await assertCompanyPermission(req, companyId, "users:invite");
-      const { token, created, normalizedAgentMessage } =
+      assertSupportSessionMayMintCredentials(req.actor);
+      const { token, created, normalizedAgentMessage, warnings } =
         await createCompanyInviteForCompany({
           req,
           companyId,
@@ -3487,7 +3545,8 @@ export function accessRoutes(
         companyName: companyBranding.name,
         onboardingTextPath: inviteSummary.onboardingTextPath,
         onboardingTextUrl: inviteSummary.onboardingTextUrl,
-        inviteMessage: inviteSummary.inviteMessage
+        inviteMessage: inviteSummary.inviteMessage,
+        ...(warnings.length > 0 ? { warnings } : {})
       });
     }
   );
@@ -3498,6 +3557,7 @@ export function accessRoutes(
     async (req, res) => {
       const companyId = req.params.companyId as string;
       await assertCanGenerateOpenClawInvitePrompt(req, companyId);
+      assertSupportSessionMayMintCredentials(req.actor);
       const { token, created, normalizedAgentMessage } =
         await createCompanyInviteForCompany({
           req,
@@ -4318,6 +4378,7 @@ export function accessRoutes(
   router.post(
     "/companies/:companyId/join-requests/:requestId/approve",
     async (req, res) => {
+      assertSupportSessionMayMintCredentials(req.actor);
       const companyId = req.params.companyId as string;
       const requestId = req.params.requestId as string;
       await assertCompanyPermission(req, companyId, "joins:approve");
@@ -4344,6 +4405,11 @@ export function accessRoutes(
       if (!invite) throw notFound("Invite not found");
 
       let createdAgentId: string | null = existing.createdAgentId ?? null;
+      // Fork: settle the invite's grants before anything is written. A duplicate permission key would meet
+      // the unique grant key only after the hire and membership commit, so it is refused now (422); and an
+      // invite never confers inbox:read: dropped, logged, and said in the answer.
+      assertNoDuplicateInviteGrantKeys(invite.defaultsPayload as Record<string, unknown> | null);
+      const inviteStripped = stripInboxReadFromDefaults(invite.defaultsPayload as Record<string, unknown> | null);
       if (existing.requestType === "human") {
         if (!existing.requestingUserId)
           throw conflict("Join request missing user identity");
@@ -4370,62 +4436,87 @@ export function accessRoutes(
         );
       } else {
         assertLegacyAgentInviteAdapterType(existing.adapterType);
-        const existingAgents = await agents.list(companyId);
-        const managerId = resolveJoinRequestAgentManagerId(existingAgents);
-        if (!managerId) {
-          throw conflict(
-            "Join request cannot be approved because this company has no active CEO"
+        const inviteDefaults = invite.defaultsPayload as Record<string, unknown> | null;
+        // A retry after a failure past the hire finds the agent the first attempt wrote and settles it,
+        // instead of hiring another.
+        const resumedAgent = existing.createdAgentId ? await agents.getById(existing.createdAgentId) : null;
+        let hiredAgentId: string;
+        if (resumedAgent && resumedAgent.companyId === companyId) {
+          hiredAgentId = resumedAgent.id;
+        } else {
+          const existingAgents = await agents.list(companyId);
+          const managerId = resolveJoinRequestAgentManagerId(existingAgents);
+          if (!managerId) {
+            throw conflict(
+              "Join request cannot be approved because this company has no active CEO"
+            );
+          }
+
+          const agentName = deduplicateAgentName(
+            existing.agentName ?? "New Agent",
+            existingAgents.map((a) => ({
+              id: a.id,
+              name: a.name,
+              status: a.status
+            }))
           );
+
+          const created = await agentsLifecycle.requestHire(companyId, {
+            name: agentName,
+            role: "general",
+            title: null,
+            status: "idle",
+            reportsTo: managerId,
+            capabilities: existing.capabilities ?? null,
+            adapterType: existing.adapterType ?? "process",
+            adapterConfig:
+              existing.agentDefaultsPayload &&
+              typeof existing.agentDefaultsPayload === "object"
+                ? (existing.agentDefaultsPayload as Record<string, unknown>)
+                : {},
+            runtimeConfig: {},
+            budgetMonthlyCents: 0,
+            spentMonthlyCents: 0,
+            permissions: {},
+            lastHeartbeatAt: null,
+            metadata: null
+          });
+          hiredAgentId = created.id;
+          // Recorded at once, so a retry reuses this agent.
+          await writeJoinRequestChange(db, tx => tx
+            .update(joinRequests)
+            .set({ createdAgentId: hiredAgentId, updatedAt: new Date() })
+            .where(eq(joinRequests.id, requestId))
+            .returning()
+            .then((rows) => rows[0]));
         }
-
-        const agentName = deduplicateAgentName(
-          existing.agentName ?? "New Agent",
-          existingAgents.map((a) => ({
-            id: a.id,
-            name: a.name,
-            status: a.status
-          }))
-        );
-
-        const created = await agentsLifecycle.requestHire(companyId, {
-          name: agentName,
-          role: "general",
-          title: null,
-          status: "idle",
-          reportsTo: managerId,
-          capabilities: existing.capabilities ?? null,
-          adapterType: existing.adapterType ?? "process",
-          adapterConfig:
-            existing.agentDefaultsPayload &&
-            typeof existing.agentDefaultsPayload === "object"
-              ? (existing.agentDefaultsPayload as Record<string, unknown>)
-              : {},
-          runtimeConfig: {},
-          budgetMonthlyCents: 0,
-          spentMonthlyCents: 0,
-          permissions: {},
-          lastHeartbeatAt: null,
-          metadata: null
-        });
-        createdAgentId = created.id;
+        createdAgentId = hiredAgentId;
         await access.ensureMembership(
           companyId,
           "agent",
-          created.id,
+          hiredAgentId,
           "member",
           "active"
         );
-        const grants = agentJoinGrantsFromDefaults(
-          invite.defaultsPayload as Record<string, unknown> | null,
-          created.id,
-        );
+        const grants = agentJoinGrantsFromDefaults(inviteStripped.defaults, hiredAgentId);
         await access.setPrincipalGrants(
           companyId,
           "agent",
-          created.id,
+          hiredAgentId,
           grants,
           req.actor.userId ?? null
         );
+        if (inviteStripped.dropped) {
+          await logActivity(db, {
+            companyId,
+            actorType: req.actor.type === "agent" ? "agent" : "user",
+            actorId: req.actor.type === "agent" ? req.actor.agentId ?? "unknown-agent" : req.actor.userId ?? "board",
+            action: "invite.inbox_read_grant_dropped",
+            entityType: "agent",
+            entityId: hiredAgentId,
+            details: { reason: "invitation_defaults_never_carry_inbox_read", stage: "approve", inviteId: invite.id, joinRequestId: requestId },
+          });
+        }
       }
 
       const approved = await writeJoinRequestChange(db, tx => tx
@@ -4462,7 +4553,10 @@ export function accessRoutes(
         }).catch(() => {});
       }
 
-      res.json(toJoinRequestResponse(approved));
+      res.json({
+        ...toJoinRequestResponse(approved),
+        ...(inviteStripped.dropped ? { warnings: [INBOX_READ_DROPPED_WARNING] } : {})
+      });
     }
   );
 
@@ -4518,6 +4612,7 @@ export function accessRoutes(
     "/join-requests/:requestId/claim-api-key",
     validate(claimJoinRequestApiKeySchema),
     async (req, res) => {
+      assertSupportSessionMayMintCredentials(req.actor);
       const requestId = req.params.requestId as string;
       const presentedClaimSecretHash = hashToken(req.body.claimSecret);
       const joinRequest = await db

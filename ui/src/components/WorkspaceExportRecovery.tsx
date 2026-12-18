@@ -42,6 +42,19 @@ function refreshTaskDetail(client: QueryClient, issueId: string) {
   } });
 }
 
+/** The same task's detail and runs under the page's other route ref (its identifier), which an id-keyed refresh
+ * misses. The refs come from the cached details whose task is this one. */
+function refreshTaskReadsUnderRouteRef(client: QueryClient, issueId: string) {
+  const refs = new Set(client.getQueryCache().findAll({ queryKey: ["issues", "detail"] })
+    .filter(query => (query.state.data as { id?: unknown } | undefined)?.id === issueId)
+    .map(query => query.queryKey[2]).filter(ref => ref !== issueId));
+  if (!refs.size) return;
+  void client.invalidateQueries({ predicate: query => {
+    const [scope, kind, ref] = query.queryKey as readonly unknown[];
+    return scope === "issues" && (kind === "detail" || kind === "runs") && refs.has(ref);
+  } });
+}
+
 const CONTROLLER_HOST_UNVERIFIED = "native_controller_host_unverified";
 const OWNER_UNPROVABLE = "ownership_owner_unprovable";
 
@@ -227,6 +240,7 @@ export function PreviousServerStopConfirmation({ action, runId: givenRunId, form
       setOpen(false);
       void client.invalidateQueries({ queryKey: queryKeys.issues.detail(issueId) });
       void client.invalidateQueries({ queryKey: queryKeys.issues.runs(issueId) });
+      refreshTaskReadsUnderRouteRef(client, issueId);
       void client.invalidateQueries({ queryKey: queryKeys.runDetail(runId) });
     } });
   const ready = evidence.trim().length >= 20;
@@ -331,6 +345,7 @@ function RetainedFilesRecovery({ action, issueId, companyId, className, onRecove
     // And under every other address it is open at (its identifier).
     refreshTaskDetail(client, issueId);
     void client.invalidateQueries({ queryKey: queryKeys.issues.runs(issueId) });
+    refreshTaskReadsUnderRouteRef(client, issueId);
     void client.invalidateQueries({ queryKey: queryKeys.runDetail(runId) });
   };
   // This panel's own read can see a restore before the task detail does. It does not settle on its own (the task

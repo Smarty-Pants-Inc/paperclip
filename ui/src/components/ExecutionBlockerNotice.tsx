@@ -2,13 +2,14 @@ import { useRef, useState, type ComponentProps, type ReactNode } from "react";
 import { retryInstructionText, statusSentences, TaskStatusCopy, unshownStatusText, useTaskChatStatus } from "./task-chat/TaskChatStatusContext";
 import { describeError } from "../api/errors";
 import type { IssueChatComment } from "../lib/issue-chat-messages";
-import { EXECUTION_BLOCKER_PERSON_RETRY_ACTION, readProviderFailure, type ExecutionBlocker, type IssueQueuedCommentQueue, type IssueRelationIssueSummary, type TaskInterruptionPresentation } from "@paperclipai/shared";
+import { readProviderFailure, type ExecutionBlocker, type IssueQueuedCommentQueue, type IssueRelationIssueSummary, type TaskInterruptionPresentation } from "@paperclipai/shared";
 import { AlertCircle, LoaderCircle, PauseCircle } from "lucide-react";
 import { Link } from "@/lib/router";
 import { createIssueDetailPath } from "../lib/issueDetailBreadcrumb";
 import { Button } from "./ui/button";
 import { cn } from "../lib/utils";
 import { TaskProjectAccessNotice } from "./TaskProjectAccessNotice";
+import { InlineBanner } from "./InlineBanner";
 import { ProviderFailureNotice, providerFailureTitle } from "./ProviderFailureNotice";
 import { LockedIssueChip, isLockedIssueStub } from "./LockedIssueChip";
 import { PreviousServerStopConfirmation } from "./WorkspaceExportRecovery";
@@ -167,6 +168,8 @@ function RefusalRemedyActions({ remedies, controls }: { remedies: NativePromptRe
 export function isConversationRecovery(presentation: TaskInterruptionPresentation | null | undefined, observedStatus?: string) {
   return presentation?.responsibility === "system" && ["working", "retry_scheduled", "failed"].includes(presentation.state)
     && observedStatus !== "person_stopped" && !presentation.projectAccess && !presentation.setupFailure && !presentation.workspaceFailure && !presentation.runtimeSecretFailure
+    // A configuration limit names what the person must change; its own card says it.
+    && !presentation.configurationLimitFailure
     && presentation.retryWait?.reason !== "dependency_blocked"
     && presentation.retryWait?.reason !== STOPPED_ACCEPTED_CONFIRMATION_RETRY_REASON
     && presentation.retryAction !== "move_forward"
@@ -190,6 +193,33 @@ const blockerAction: Record<string, string> = {
   cancelled: "Cancelled: remove or replace it",
   done: "Saving its files",
 };
+
+function signInGuidanceText(preconfiguredHome: boolean | undefined, canRetry: boolean): string {
+  if (preconfiguredHome) {
+    return canRetry
+      ? "This agent uses a preconfigured host CLI home, which ignores managed AI connections. Sign in with the host CLI on the execution machine, or switch the agent to an isolated home in configuration to use an account from Apps, then retry."
+      : "This agent uses a preconfigured host CLI home, which ignores managed AI connections. Sign in with the host CLI on the execution machine, or switch the agent to an isolated home in configuration to continue.";
+  }
+  return canRetry
+    ? "Sign in or connect an AI account for this agent, then retry."
+    : "Sign in or connect an AI account for this agent to continue.";
+}
+
+function SignInActionButton({ preconfiguredHome, agentConfigHref }: { preconfiguredHome?: boolean; agentConfigHref?: string }) {
+  if (preconfiguredHome) {
+    return agentConfigHref
+      ? <Button variant="outline" size="sm" asChild><Link to={agentConfigHref}>Agent configuration</Link></Button>
+      : null;
+  }
+  return <Button variant="outline" size="sm" asChild><Link to="/apps">Sign in to AI account</Link></Button>;
+}
+
+function deriveAgentSkillsHref(agentConfigHref: string | undefined): string | undefined {
+  if (!agentConfigHref) return undefined;
+  const match = agentConfigHref.match(/^((?:\/[^/?#]+)?\/agents\/[^/?#]+)(?:\/[^/?#]+)?(\?.*)?$/);
+  if (match) return `${match[1]}/skills${match[2] ?? ""}`;
+  return agentConfigHref.includes("?") ? `${agentConfigHref}&tab=skills` : `${agentConfigHref}?tab=skills`;
+}
 
 /** One ordinary interruption surface. Technical records remain in diagnostics. */
 function hasDecisiveStartupFact(presentation?: TaskInterruptionPresentation | null, blocker?: ExecutionBlocker | null,
@@ -248,7 +278,7 @@ export function ExecutionBlockerNotice(props: Omit<ComponentProps<typeof Executi
     </div> : null}</>;
 }
 
-function ExecutionBlockerNoticeContent({ heldVisible = false, retainingSlowStatus = false, recoveryStopPassed = false, retryWaiting = false, presentation, observedStatus, observedResultJson, observedErrorCode, observedRunPending = false, observedAgentId, assigneeAgentId, observedSandboxStopPending = false, blocker, canRetry, onRetry, optimistic, takingLonger, error, className, issueId, companyId, agentName, projectName, blockers, savedMessageBlocked = false, conversationMode = false, remedyControls, queuedMessageWait, compact = false }: {
+function ExecutionBlockerNoticeContent({ heldVisible = false, retainingSlowStatus = false, recoveryStopPassed = false, retryWaiting = false, presentation, observedStatus, observedResultJson, observedErrorCode, observedRunPending = false, observedAgentId, assigneeAgentId, observedSandboxStopPending = false, blocker, canRetry, onRetry, optimistic, takingLonger, error, className, issueId, companyId, agentName, agentConfigHref, preconfiguredHome, projectName, blockers, savedMessageBlocked = false, conversationMode = false, remedyControls, queuedMessageWait, compact = false }: {
   presentation: TaskInterruptionPresentation | null | undefined;
   heldVisible?: boolean;
   /** The recovery's stop time has passed (latched by the notice's timer). */
@@ -286,6 +316,8 @@ function ExecutionBlockerNoticeContent({ heldVisible = false, retainingSlowStatu
   className?: string;
   issueId?: string;
   agentName?: string;
+  agentConfigHref?: string;
+  preconfiguredHome?: boolean;
   projectName?: string;
 }) {
   const repairWait = queuedMessageWait?.reason === "workspace_repair_required" ? queuedMessageWait
@@ -400,7 +432,10 @@ function ExecutionBlockerNoticeContent({ heldVisible = false, retainingSlowStatu
   // Recovered files do not prove an unanswered person message is saved.
   const savedPersonInput = heldMessageCount === 1 ? " Your message is saved."
     : heldMessageCount > 1 ? ` Your ${heldMessageCount} messages are saved.` : "";
-  const recoveryFailure = blocker?.nextAction?.trim()
+  // In an hourly back-off Paperclip continues the task by itself, so a hold's next action (written for a person)
+  // is not this state's words: the countdown is.
+  const hourlyBackoff = presentation?.state === "retry_scheduled" && presentation.retryScheduledReason === "hourly_backoff";
+  const recoveryFailure = blocker?.nextAction?.trim() && !hourlyBackoff
     ? withRecoveryWindow(blocker.nextAction)
     : recoveryRetryAllowed
       ? `This conversation paused after a problem on our side.${savedPersonInput}${error && !optimistic && !takingLonger ? "" : " Press Retry to continue."}`
@@ -433,7 +468,6 @@ function ExecutionBlockerNoticeContent({ heldVisible = false, retainingSlowStatu
     const retryRequired = recoveryRetryAllowed && (!recovering || decisive);
     const personActionRequired = !recovering;
     const retryTime = !optimistic ? formatTaskChatTimestamp(presentation.nextRetryAt) : undefined;
-    const hourlyBackoff = presentation.state === "retry_scheduled" && presentation.retryScheduledReason === "hourly_backoff";
     const calmText = retryTime
       ? hourlyBackoff ? formatRetryIn(presentation.nextRetryAt) : `Trying again at ${retryTime}`
       : "Preparing your reply…";
@@ -441,10 +475,7 @@ function ExecutionBlockerNoticeContent({ heldVisible = false, retainingSlowStatu
     const retryEnabled = retryRequired && !(optimistic && !takingLonger) && !observedRunPending && !retryWaiting;
     const failure = typeof recoveryFailure === "string" ? recoveryFailure
       : `This conversation paused after a problem on our side.${savedPersonInput}${newSession ? " Send /new to start a fresh session, then send your message again." : ""}`;
-    const personRetrySuffix = ` ${EXECUTION_BLOCKER_PERSON_RETRY_ACTION}`;
-    const failureText = retryInstructionText(hourlyBackoff && retryTime && !takingLonger
-      && blocker?.nextAction === failure && failure.endsWith(personRetrySuffix)
-      ? failure.slice(0, -personRetrySuffix.length) : failure, retryEnabled);
+    const failureText = retryInstructionText(failure, retryEnabled);
     // A queued message already supplies the input requested by the older workspace receipt.
     const savedWait = recovering && decisive && !stoppedRecovery && !presentation.userAction
       && queuedMessageWait?.reason === "execution_recovery" ? queuedMessageWait.message.trim() : "";
@@ -521,15 +552,49 @@ function ExecutionBlockerNoticeContent({ heldVisible = false, retainingSlowStatu
     && ["working", "retry_scheduled"].includes(presentation.state) ? recoveryStepText[presentation.recoveryStep] : null;
   const retryIn = formatRetryIn(presentation?.nextRetryAt);
   if (!optimistic && presentation?.state === "waiting_for_user" && presentation.userAction === "question") return null;
+  if (!optimistic && !presentation?.retryWait && presentation?.configurationLimitFailure && presentation.state === "failed") {
+    const skillsHref = presentation.configurationLimitFailure.manageSkills !== false
+      ? deriveAgentSkillsHref(agentConfigHref)
+      : undefined;
+    return (
+      <div className={cn("pt-4", className)}>
+        <div role="status" aria-label="Task status" className="flex items-center justify-between gap-3 rounded-lg bg-destructive/10 p-4 text-sm text-foreground">
+          <AlertCircle className="size-5 shrink-0 text-destructive" aria-hidden="true" />
+          <span className="min-w-0 flex-1">{presentation.configurationLimitFailure.message}</span>
+          <div className="flex shrink-0 items-center gap-2">
+            {skillsHref && (
+              <Button variant="outline" size="sm" asChild data-testid="task-execution-manage-skills">
+                <Link to={skillsHref}>Manage agent skills</Link>
+              </Button>
+            )}
+            {/* The same Retry gates as the recovery card: drawn disabled until a fresh read confirms the run. */}
+            {recoveryRetryAllowed && (
+              <Button variant="outline" size="sm" disabled={retryWaiting || observedRunPending} onClick={onRetry} data-testid="task-execution-retry">Retry</Button>
+            )}
+          </div>
+        </div>
+      </div>
+    );
+  }
+  const needsSignIn = presentation?.userAction === "reconnect";
   if (!optimistic && !presentation?.retryWait && presentation?.providerFailure && ["failed", "retry_scheduled", "waiting_for_user"].includes(presentation.state)) {
+    const retryingAutomatically =
+      presentation.state === "retry_scheduled" &&
+      presentation.responsibility === "system" &&
+      !needsSignIn &&
+      presentation.userAction !== "provider_billing" &&
+      !isBudgetWait(presentation);
     // Saved-work recovery is what the task waits for, so name it over the
     // generic automatic-retry line while keeping the provider explanation.
-    return statusCopy(`${providerFailureTitle(presentation.providerFailure)}. ${presentation.providerFailure.message}`, <ProviderFailureNotice failure={presentation.providerFailure} className={className}
+    return statusCopy(`${providerFailureTitle(presentation.providerFailure)}. ${presentation.providerFailure.message}`, <ProviderFailureNotice failure={presentation.providerFailure} tone={retryingAutomatically ? "info" : "danger"}
+      retryingAutomatically={retryingAutomatically} className={className}
       actions={<>
+        {needsSignIn && <SignInActionButton preconfiguredHome={preconfiguredHome} agentConfigHref={agentConfigHref} />}
         {presentation.userAction === "provider_billing" && <Button variant="outline" size="sm" asChild><Link to="/apps">Review AI account</Link></Button>}
         {canRetry && presentation.canRetry && <Button variant="outline" size="sm" disabled={retryWaiting} onClick={onRetry} data-testid="task-execution-retry">Retry</Button>}
       </>}>
-      {presentation.state === "retry_scheduled" && <p>{step ? `${step}…` : "Paperclip will retry automatically."}</p>}
+      {presentation.state === "retry_scheduled" && !needsSignIn && <p>{step ? `${step}…` : "Paperclip will retry automatically."}</p>}
+      {needsSignIn && <p>{signInGuidanceText(preconfiguredHome, presentation.canRetry)}</p>}
       {presentation.userAction === "provider_billing" && <p>Check your provider account’s billing and usage allowance, then retry.</p>}
       {isBudgetWait(presentation) && <p data-testid="task-execution-waiting">It is waiting for the budget to allow new work. Raise the budget in Costs.</p>}
     </ProviderFailureNotice>);
@@ -574,6 +639,15 @@ function ExecutionBlockerNoticeContent({ heldVisible = false, retainingSlowStatu
   // Other person-owned decisions have their own card on the task (approval,
   // project access, ...). A budget hold has none, so name it here and keep the
   // failure visible. The saved attempt starts by itself once the budget allows.
+  if (!optimistic && presentation?.state === "waiting_for_user" && needsSignIn && presentation.canRetry) return statusCopy(signInGuidanceText(preconfiguredHome, true),
+    <InlineBanner tone="danger" title="Sign-in required" className={className}
+      actions={<>
+        <SignInActionButton preconfiguredHome={preconfiguredHome} agentConfigHref={agentConfigHref} />
+        {canRetry && <Button variant="outline" size="sm" disabled={retryWaiting} onClick={onRetry} data-testid="task-execution-retry">Retry</Button>}
+      </>}>
+      <p>{signInGuidanceText(preconfiguredHome, true)}</p>
+    </InlineBanner>
+  );
   if (!optimistic && presentation && isBudgetWait(presentation)) return statusCopy(budgetWaitText(presentation),
     <div className={cn("pt-4", className)}>
       <div role="status" aria-label="Task status" data-testid="task-execution-waiting"

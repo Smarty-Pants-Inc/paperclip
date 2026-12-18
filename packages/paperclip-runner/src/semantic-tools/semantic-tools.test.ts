@@ -113,9 +113,16 @@ describe("Capability semantic catalog and authorization", () => {
   it("publishes a stable narrow catalog without credentials or control-plane-owned tools", () => {
     const names = CAPABILITY_SEMANTIC_TOOL_CATALOG.map((tool) => tool.operationId);
     expect(new Set(names).size).toBe(names.length);
-    expect(names).toHaveLength(72);
+    expect(names).toHaveLength(77);
+    expect(names).toEqual(
+      expect.arrayContaining([
+        "upsert_requirement",
+        "set_record_requirements",
+        "inspect_work_frontier",
+        "create_coordinated_tasks",
+      ]),
+    );
     expect(names).toContain("send_chat_message");
-    expect(names).toEqual(expect.arrayContaining(["list_workflows", "read_workflow", "create_workflow", "update_workflow"]));
     expect(names).toContain("set_task_monitor");
     expect(names).toEqual(expect.arrayContaining(["submit_complaint", "submit_suggestion"]));
     expect(names).toContain("get_task_context");
@@ -189,7 +196,7 @@ describe("Capability semantic catalog and authorization", () => {
     expect(found.operations).toEqual([]);
     expect(JSON.stringify(found.operations)).not.toMatch(/create_task|approval|secret|administer_company/);
     const before = adapter.snapshot().revision;
-    for (const operationId of ["create_project", "list_project_repositories", "list_projects", "get_workspace", "list_workspaces", "select_workspace", "prepare_repository", "handoff_case", "create_case", "read_case", "update_case"] as const) {
+    for (const operationId of ["create_project", "list_project_repositories", "list_projects", "get_workspace", "list_workspaces", "select_workspace", "prepare_repository"] as const) {
       expect(dispatcher.listTools(OPEN.identity.runId).map((tool) => tool.name)).not.toContain(operationId);
       expect(await dispatcher.dispatch({
         runId: OPEN.identity.runId, callId: `unbound-${operationId}`, operationId,
@@ -435,5 +442,72 @@ describe("Capability semantic catalog and authorization", () => {
     expect(live.contracts.map((tool) => tool.name)).toEqual(
       CAPABILITY_SEMANTIC_TOOL_CATALOG.map((tool) => tool.operationId),
     );
+  });
+
+  it("dispatches finish_task with output, data/dataJson schemaBlocks, and preserves legacy commands", async () => {
+    const legacyAdapter = await running();
+    const legacyDispatcher = new CapabilitySemanticDispatcher(legacyAdapter);
+    const legacyResult = await legacyDispatcher.dispatch({
+      runId: OPEN.identity.runId,
+      callId: "finish-legacy",
+      operationId: "finish_task",
+      input: { idempotencyKey: "finish-legacy-key", summary: "Completed legacy." },
+    });
+    expect(legacyResult).toMatchObject({ ok: true });
+    expect(legacyAdapter.snapshot().tasks[0]?.status).toBe("done");
+    expect(legacyAdapter.snapshot().tasks[0]?.schemaBlocks).toBeUndefined();
+
+    const adapter = await running([], {
+      tasks: [{
+        id: "task-1",
+        companyId: "company-1",
+        identifier: "MCK-1",
+        title: "Structured semantic dispatch",
+        description: null,
+        status: "todo",
+        priority: "medium",
+        workMode: "standard",
+        resultSchemaRef: "finding@1",
+        parentId: null,
+        assigneeActorId: "actor-1",
+        checkoutRunId: null,
+        executionRunId: null,
+        startedAt: null,
+        completedAt: null,
+      }],
+    });
+    const dispatcher = new CapabilitySemanticDispatcher(adapter);
+    const badJson = await dispatcher.dispatch({
+      runId: OPEN.identity.runId,
+      callId: "finish-bad-json",
+      operationId: "finish_task",
+      input: {
+        idempotencyKey: "finish-bad-json",
+        summary: "Invalid JSON",
+        schemaBlocks: [{ schema: "finding", version: 1, dataJson: "[]" }],
+      },
+    });
+    expect(badJson).toMatchObject({ ok: false, denial: { code: "input_invalid" } });
+    expect(adapter.snapshot().tasks[0]?.status).toBe("in_progress");
+
+    const okResult = await dispatcher.dispatch({
+      runId: OPEN.identity.runId,
+      callId: "finish-ok",
+      operationId: "finish_task",
+      input: {
+        idempotencyKey: "finish-ok",
+        summary: "Structured dispatch complete",
+        output: { severity: "low", title: "Dispatch finding" },
+        schemaBlocks: [{ schema: "test-report", version: 1, dataJson: '{"passed":true}' }],
+      },
+    });
+    expect(okResult).toMatchObject({ ok: true });
+    expect(adapter.snapshot().tasks[0]).toMatchObject({
+      status: "done",
+      schemaBlocks: [
+        { schema: "test-report", version: 1, data: { passed: true } },
+        { schema: "finding", version: 1, data: { severity: "low", title: "Dispatch finding" } },
+      ],
+    });
   });
 });

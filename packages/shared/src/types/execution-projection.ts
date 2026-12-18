@@ -1,6 +1,3 @@
-export const EXECUTION_BLOCKER_PERSON_RETRY_ACTION =
-  "A person can use Retry on this task, or send it a new message, to continue once the previous execution has stopped. Agents cannot retry it for them.";
-
 export interface ExecutionBlocker {
   /** Null when live execution authority itself blocks continuation. */
   recoveryActionId: string | null;
@@ -160,6 +157,16 @@ export interface TaskInterruptionPresentation {
   providerFailure?: import("../provider-failure.generated.js").ProviderFailure;
   workspaceFailure?: { message: string };
   runtimeSecretFailure?: { body: string; nextAction: string };
+  /**
+   * The agent's run configuration (skills, instructions, connected tools, or
+   * launch arguments) exceeded a deterministic runner or provider limit before
+   * work started (`native_run_payload_too_large`). Plain-language copy only;
+   * never raw internal IDs, file paths, or stack traces.
+   */
+  configurationLimitFailure?: {
+    message: string;
+    manageSkills?: boolean;
+  };
   /**
    * A configured workspace setup command exited non-zero before the agent
    * started (`setup_failed`). Bounded and redacted: the step, the configured

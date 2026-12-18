@@ -2,8 +2,10 @@ import { TaskChatAnswerSlot, TaskChatChronologicalItem, TaskChatQuestionGroup, T
 import { groupImageResources } from "./image-resources";
 import { authoredBeforeHeard, type RunHeardPoint } from "./transcript-adapter";
 import { McpAppTurnViews } from "@/components/mcp-app/McpAppTurnViews";
+import { PluginChatTurnEmbeds } from "@/components/plugin-chat-embed/PluginChatTurnEmbeds";
 import { TaskBrowserActivity } from "../task-side-panel/TaskBrowserActivity";
 import { TaskChatProjectCreatedCard } from "./TaskChatProjectCreatedCard";
+import { TaskChatRecordActivityCard } from "./TaskChatRecordActivityCard";
 import { TaskChatSkillCreatedCard } from "./TaskChatSkillCreatedCard";
 import { TaskChatTaskCreatedCard } from "./TaskChatTaskCreatedCard";
 import { useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
@@ -122,6 +124,7 @@ interface TaskChatThreadViewProps {
   attachments?: IssueAttachment[];
   onOpenSkill?: (skillId: string, name: string) => void;
   onOpenBrowser?: (browserId: string) => void;
+  companyId?: string | null;
 }
 
 function TypewrittenWelcome({ item, historyVisible, onComplete }: {
@@ -187,6 +190,7 @@ function renderItem(
   onOpenBrowser?: (browserId: string) => void,
   unheard = false,
   renderStoppedRunPause?: (item: TaskChatTurnItem) => ReactNode,
+  companyId?: string | null,
 ) {
   const footerActionFor = (turn: TaskChatTurnItem) => {
     const actions = turn.footerNotice?.kind === "message" ? renderMessageActions?.(turn.footerNotice) : null;
@@ -206,6 +210,7 @@ function renderItem(
     case "project_created": return <TaskChatProjectCreatedCard item={item} />;
     case "skill_created": return <TaskChatSkillCreatedCard item={item} onOpen={onOpenSkill} />;
     case "task_created": return <TaskChatTaskCreatedCard item={item} />;
+    case "record_activity": return <TaskChatRecordActivityCard item={item} companyId={companyId} />;
     case "message": {
       // Compute the actions once: the bubble renders them for a runless reply
       // (footer = actions + timestamp), while an attached turn hands them to
@@ -256,6 +261,10 @@ function renderItem(
       const appViews = item.author === "agent" && item.sourceRunId
         ? <McpAppTurnViews runId={item.sourceRunId} notBeforeMs={item.createdAtIso ? Date.parse(item.createdAtIso) : undefined} />
         : null;
+      // Plugin chat embeds (e.g. Browser / Desktop) render directly below the agent's reply.
+      const pluginEmbeds = item.author === "agent" && item.sourceRunId
+        ? <PluginChatTurnEmbeds runId={item.sourceRunId} />
+        : null;
       const bubble = (
         <TaskChatBubble
           item={item}
@@ -290,7 +299,8 @@ function renderItem(
           attachments={attachments}
         />
       );
-      return appViews && !item.attachedTurn?.standaloneHeader ? <>{appViews}{bubble}</> : bubble;
+      const before = appViews && !item.attachedTurn?.standaloneHeader ? appViews : null;
+      return before || pluginEmbeds ? <>{before}{bubble}{pluginEmbeds}</> : bubble;
     }
     case "marker":
       return (
@@ -451,6 +461,7 @@ export function TaskChatThreadView({
   attachments = EMPTY_ATTACHMENTS,
   onOpenSkill,
   onOpenBrowser,
+  companyId,
 }: TaskChatThreadViewProps) {
   const streamlined = useStreamlinedTaskChatPresentation();
   const answerQuestions = useTaskChatAnswerQuestions();
@@ -527,7 +538,7 @@ export function TaskChatThreadView({
         runRetry ?? onTryAgainNoLiveExecutionPath,
         runRetry ? retryFailedRunId === runId : tryAgainNoLiveExecutionPathPending,
         retryableMarkerId, onRetryFailedRun, retryFailedRunId, attachments, onOpenSkill, onOpenBrowser,
-        false, renderStoppedRunPause,
+        false, renderStoppedRunPause, companyId,
       );
     };
     const replayClass = (item: TaskChatItem) => replayMask
@@ -618,7 +629,7 @@ export function TaskChatThreadView({
     renderInteraction, renderBrief, renderMessageActions, renderQueuedAction, renderTurn, renderStoppedRunPause, executionNotice, onboardingWelcomeAnimation, historyVisible,
     onTryAgainNoLiveExecutionPath, tryAgainNoLiveExecutionPathPending,
     retryableMarkerId, onRetryFailedRun, retryFailedRunId, attachments, onOpenSkill, onOpenBrowser,
-    replayMask,
+    companyId, replayMask,
   ]);
   const headerRef = useRef<HTMLDivElement>(null);
   const hasHeader = Boolean(header);
@@ -672,7 +683,7 @@ export function TaskChatThreadView({
       {executionNotice && !executionNotice.itemId ? <div data-conversation-typography="" className={cn(streamlined && "mt-4", replayMask && ANALYTICS_MASK_CLASS)}>{executionNotice.content}</div> : null}
       {pinnedItems.map((item, index) => <div key={item.id} id={`comment-${item.id}`} data-conversation-typography="" data-thread-anchor={item.id} data-thread-item-kind="human" className={cn(streamlined && taskChatItemSpacingClass(item, pinnedItems[index - 1] ?? visibleItems.at(-1) ?? null), replayMask && ANALYTICS_MASK_CLASS)}>
         <TaskChatQuestionGroup questionId={item.id}>
-          {renderItem(item, onApprovalDecision, renderInteraction, renderBrief, renderMessageActions, renderQueuedAction, onRuntimeRequestDecision, "classic", onTryAgainNoLiveExecutionPath, tryAgainNoLiveExecutionPathPending, retryableMarkerId, onRetryFailedRun, retryFailedRunId, attachments, onOpenSkill, onOpenBrowser, true, renderStoppedRunPause)}
+          {renderItem(item, onApprovalDecision, renderInteraction, renderBrief, renderMessageActions, renderQueuedAction, onRuntimeRequestDecision, "classic", onTryAgainNoLiveExecutionPath, tryAgainNoLiveExecutionPathPending, retryableMarkerId, onRetryFailedRun, retryFailedRunId, attachments, onOpenSkill, onOpenBrowser, true, renderStoppedRunPause, companyId)}
         </TaskChatQuestionGroup>
       </div>)}
       </TaskChatQuestionOrder>
