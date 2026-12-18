@@ -4,6 +4,8 @@ import { beforeAll, expect, it } from "vitest";
 import { chatActions, chatDeliveries, chatGitHubReviews, heartbeatRuns } from "@paperclipai/db";
 import { githubChatReviewService } from "../../services/chat-github-reviews.js";
 import { githubReviewCheckService } from "../../services/chat-github-checks.js";
+import { registerChatDeliveryWork } from "../../services/chat-delivery-work.js";
+import { createDeliveryWorkCoordinator } from "../../services/delivery-work-coordinator.js";
 import { type TestDb, describeEmbeddedPostgres } from "./providers.js";
 import { createChatChannelHarness } from "./harness.js";
 import { createGitHubHarness } from "./github-harness.js";
@@ -52,11 +54,26 @@ describeEmbeddedPostgres("chat channels: github review started by a label", () =
     const admitted = async (delivery: string) => (await deliveries())
       .filter(row => (row.normalizedEvent.githubAutomatic as { context?: { deliveryId?: string } } | undefined)
         ?.context?.deliveryId === delivery);
-    // Waits until an admitted delivery has made its task, review row and wake. A filtered one has nothing to wait for.
-    const handled = (delivery: string) => expect.poll(async () => (await admitted(delivery))
-      .every(row => ["processed", "filtered", "failed"].includes(row.state)), { timeout: 10_000 }).toBe(true);
     const actions = async (kind: string) => (await db.select().from(chatActions).where(eq(chatActions.endpointId, f.endpoint.id)))
       .filter(row => row.kind === kind);
+    // Waits until an admitted delivery's wake has settled; a filtered delivery has nothing to wait for. A wake
+    // that meets the webhook ingress holding the endpoint row does not wait for it: it is retried by the app's
+    // delivery worker, so that worker runs while this waits.
+    const handled = async (delivery: string) => {
+      const errors: unknown[] = [];
+      const coordinator = createDeliveryWorkCoordinator({ owner: db, canRun: () => true, onError: error => errors.push(error) });
+      try {
+        await registerChatDeliveryWork(coordinator, f.service, () => true).ready;
+        await expect.poll(async () => {
+          const wakes = await actions("inbound_wakeup");
+          return (await admitted(delivery)).every(row => row.state === "filtered" || row.state === "failed" ||
+            (row.state === "processed" && wakes.some(wake => wake.deliveryId === row.id && ["processed", "failed", "cancelled"].includes(wake.status))));
+        }, { timeout: 10_000 }).toBe(true);
+      } finally {
+        await coordinator.stop();
+      }
+      expect(errors).toEqual([]);
+    };
     const checks = async () => (await actions("github_review_check")).filter(row => (row.payload as { admitted?: boolean }).admitted);
     const assess = async (head: string, delivery: string) => {
       const receipt = (await reviews()).find(row => row.headSha === head)!;
@@ -79,11 +96,14 @@ describeEmbeddedPostgres("chat channels: github review started by a label", () =
       return { status, admitted: (await admitted(delivery)).length, reviews: (await reviews()).length,
         wakes: (await actions("inbound_wakeup")).length, checks: (await checks()).length, filtered: await filtered() };
     };
-    return { f, pull, webhook, reviews, deliveries, filtered, admitted, actions, checks, assess, settleChecks, outcome };
+    // The context an admitted delivery carries into its review.
+    const context = async (delivery: string) => (await admitted(delivery))
+      .map(row => (row.normalizedEvent.githubAutomatic as { context: Record<string, unknown> }).context);
+    return { f, pull, webhook, reviews, deliveries, filtered, admitted, handled, actions, checks, assess, settleChecks, outcome, context };
   }
 
   it.each(["sequential", "concurrent"])("admits one review per head: %s label and reopen give one request and one wake", async timing => {
-    const { f, pull, webhook, reviews, filtered, admitted, actions, assess } = await labeledPull();
+    const { f, pull, webhook, reviews, filtered, admitted, handled, actions, assess } = await labeledPull();
 
     // The create call carries no labels: the opened notice is filtered.
     expect((await webhook("opened", randomUUID())).status).toBe(200);
@@ -135,6 +155,7 @@ describeEmbeddedPostgres("chat channels: github review started by a label", () =
     }
     expect(await admitted(labeled)).toEqual([expect.objectContaining({ normalizedEvent: expect.objectContaining({
       githubAutomatic: expect.objectContaining({ context: expect.objectContaining({ event: "opened", addedLabel: "native-sample" }) }) }) })]);
+    await handled(labeled);
     await expect.poll(async () => (await reviews()).length, { timeout: 10_000 }).toBe(1);
     await expect.poll(async () => (await actions("inbound_wakeup")).length, { timeout: 10_000 }).toBe(1);
 
@@ -159,6 +180,7 @@ describeEmbeddedPostgres("chat channels: github review started by a label", () =
     const synchronized = randomUUID();
     expect((await webhook("synchronize", synchronized)).status).toBe(202);
     expect(await admitted(synchronized)).toHaveLength(1);
+    await handled(synchronized);
     await expect.poll(async () => (await reviews()).map(review => review.headSha).sort(), { timeout: 10_000 })
       .toEqual([headA, headB]);
     expect((await actions("github_review_check")).filter(row => (row.payload as { admitted?: boolean }).admitted)
@@ -166,11 +188,14 @@ describeEmbeddedPostgres("chat channels: github review started by a label", () =
   });
 
   it("starts no second review when the pull request is closed and reopened on its settled head", async () => {
-    const { pull, webhook, reviews, actions, checks, assess, settleChecks, outcome } = await labeledPull();
+    const { pull, webhook, reviews, actions, checks, assess, settleChecks, outcome, context } = await labeledPull();
     pull.labels = [{ name: "native-sample" }];
     const labeled = randomUUID();
     expect(await outcome((await webhook("labeled", labeled, "native-sample")).status, labeled))
       .toEqual({ status: 202, admitted: 1, reviews: 1, wakes: 1, checks: 1, filtered: [] });
+    // The label delivery stands in for the lost opened notice and names the label it added.
+    expect(await context(labeled)).toEqual([expect.objectContaining({ event: "opened", addedLabel: "native-sample",
+      labels: ["native-sample"], headSha: headA, draft: true })]);
 
     // The review is assessed, and the check worker settles the head's check.
     await assess(headA, labeled);
@@ -211,5 +236,30 @@ describeEmbeddedPostgres("chat channels: github review started by a label", () =
     expect(await outcome((await webhook("reopened", reopened)).status, reopened))
       .toEqual({ status: 202, admitted: 1, reviews: 1, wakes: 1, checks: 1, filtered: ["required_label_missing"] });
     expect(await reviews()).toEqual([expect.objectContaining({ headSha: headA })]);
+  });
+
+  it.each(["opened", "synchronize", "reopened", "ready_for_review"])("admits %s on a labeled pull request as itself, with no added label", async action => {
+    const { pull, webhook, outcome, context } = await labeledPull();
+    pull.labels = [{ name: "native-sample" }];
+    const delivery = randomUUID();
+    expect(await outcome((await webhook(action, delivery)).status, delivery))
+      .toEqual({ status: 202, admitted: 1, reviews: 1, wakes: 1, checks: 1, filtered: [] });
+    const [admittedContext] = await context(delivery);
+    expect(admittedContext).toMatchObject({ event: action, labels: ["native-sample"], headSha: headA });
+    expect(admittedContext).not.toHaveProperty("addedLabel");
+  });
+
+  it.each([
+    { action: "unlabeled", label: "docs", state: "open" },
+    { action: "edited", label: undefined, state: "open" },
+    { action: "closed", label: undefined, state: "closed" },
+  ])("starts nothing for $action on a labeled pull request", async ({ action, label, state }) => {
+    const { pull, webhook, deliveries, outcome } = await labeledPull();
+    pull.labels = [{ name: "native-sample" }];
+    pull.state = state;
+    const delivery = randomUUID();
+    expect(await outcome((await webhook(action, delivery, label)).status, delivery))
+      .toEqual({ status: 200, admitted: 0, reviews: 0, wakes: 0, checks: 0, filtered: [] });
+    expect(await deliveries()).toEqual([]);
   });
 });
