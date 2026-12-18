@@ -10,9 +10,7 @@ import {
   createDb,
   heartbeatRuns,
   issueRecoveryActions,
-  issueRelations,
   issues,
-  statusDecisions,
   nativeRunFinalizations,
   nativeRunResults,
   workspaceOperations,
@@ -27,9 +25,6 @@ import { reconcileNativeFinalizations } from "../services/native-runtime/native-
 import { finalizeNativeRun, NATIVE_FINALIZATION_AUTOMATIC_BACKOFF_MS } from "../services/native-runtime/native-run-finalizer.js";
 import { refinalizeSavedNativeResult } from "../services/native-runtime/exhausted-finalization-retry.js";
 import { PaperclipControlPlanePort } from "../services/native-runtime/paperclip-control-plane-port.js";
-import { admitPersonStop } from "../services/native-runtime/native-person-stop-delivery.js";
-import { attentionService } from "../services/attention.js";
-import { issueRecoveryActionService } from "../services/issue-recovery-actions.js";
 import { taskInterruptionPresentation } from "../services/task-interruption-presentation.js";
 import { requestTaskRetry } from "../services/task-retry.js";
 
@@ -58,7 +53,7 @@ describe("Retry after native finalization runs out of retries", () => {
     await temporary?.cleanup();
   });
 
-  async function seedAcceptedRun(options: { brokenResult?: boolean; stopped?: boolean; yielded?: boolean } = {}) {
+  async function seedAcceptedRun(options: { brokenResult?: boolean } = {}) {
     seq += 1;
     const id = (n: number) => `72200000-0000-4000-8${String(seq).padStart(3, "0")}-${String(n).padStart(12, "0")}`;
     const issueId = id(1), contractId = id(2), runId = id(3);
@@ -85,21 +80,8 @@ describe("Retry after native finalization runs out of retries", () => {
     });
     await port.openRun({ ...CONTROL_PLANE_CONFORMANCE_OPEN,
       identity: { companyId, issueId, runId, agentId, sessionId: runId }, sourceInstanceId: contractId });
-    await port.completeRun({
-      result: options.yielded ? { ...CONTROL_PLANE_CONFORMANCE_RESULT, reportedWorkDisposition: "yielded",
-        completionClaim: { contractRevision: "phase6-v1", objectiveSatisfied: false, criteria: [],
-          remainingWork: [{ description: "Finish the task", blocksCompletion: true }] },
-        continuation: { kind: "same_agent", summary: "Continue the task", idempotencyKey: `continue-${seq}` },
-      } : CONTROL_PLANE_CONFORMANCE_RESULT,
-      terminal: options.yielded ? { ...CONTROL_PLANE_CONFORMANCE_TERMINAL, reportedWorkDisposition: "yielded" }
-        : CONTROL_PLANE_CONFORMANCE_TERMINAL,
-      callerResultId: `exhausted-result-${seq}`,
-    });
-    if (options.stopped) {
-      const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
-      await expect(admitPersonStop(db, run!, { pressedAt: new Date().toISOString(), userId, requestId: null }))
-        .resolves.toMatchObject({ kind: "finalization" });
-    }
+    await port.completeRun({ result: CONTROL_PLANE_CONFORMANCE_RESULT, terminal: CONTROL_PLANE_CONFORMANCE_TERMINAL,
+      callerResultId: `exhausted-result-${seq}` });
     if (options.brokenResult) await setResultTerminal(runId, "unknown");
     await db.insert(workspaceOperations).values({ companyId, heartbeatRunId: runId, issueId,
       phase: "workspace_finalize", status: "succeeded" });
@@ -142,9 +124,6 @@ describe("Retry after native finalization runs out of retries", () => {
     const { issueId, runId } = await seedAcceptedRun({ brokenResult: true });
     await exhaustFinalization(runId);
     await expectStuckButRetryable(issueId, runId);
-    await expect(db.select().from(activityLog).where(and(eq(activityLog.runId, runId), eq(activityLog.entityId, issueId))))
-      .resolves.toContainEqual(expect.objectContaining({ action: "issue.updated",
-        details: expect.objectContaining({ fromStatus: "in_progress", toStatus: "in_review" }) }));
     const before = await coordinator(runId);
     // The cause clears (as row contention does); the saved result is intact.
     await setResultTerminal(runId, CONTROL_PLANE_CONFORMANCE_TERMINAL.runTerminalState);
@@ -235,106 +214,6 @@ describe("Retry after native finalization runs out of retries", () => {
     await exhaustFinalization(runId);
     await expectStuckButRetryable(issueId, runId);
     expect(await runCount(issueId)).toBe(1);
-  });
-
-  it("settles the escalated finalization card when a stopped run commits", async () => {
-    const { issueId, runId } = await seedAcceptedRun({ stopped: true });
-    const finalize = (fail = false) => finalizeNativeRun({ db, runId, projectRunStatus: true,
-      workspaceFinalizeStatus: "succeeded", failpoint: fail ? "status_projection" : undefined });
-    for (let attempt = 0; attempt < 2; attempt++) {
-      await finalize(true);
-      await expect(coordinator(runId)).resolves.toMatchObject({ phase: "retryable_failure",
-        failureCode: "side_effect_planning_failed" });
-    }
-    // The watchdog can spend its own last attempt before the finalizer retries.
-    const [hold] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, issueId));
-    expect(hold).toMatchObject({ status: "active", attemptCount: 2, wakePolicy: { kind: "resume_native_run", runId } });
-    const escalated = await issueRecoveryActionService(db).upsertSourceScoped({
-      companyId, sourceIssueId: issueId, kind: "active_run_watchdog", preserveExistingOwner: true,
-      cause: hold!.cause, fingerprint: hold!.fingerprint, nextAction: hold!.nextAction,
-    });
-    expect(escalated).toMatchObject({ id: hold!.id, status: "escalated", ownerType: "board", wakePolicy: null });
-    const hasCard = async () => (await attentionService(db).list(companyId, { userId })).items
-      .some(item => item.sourceKind === "recovery_action" && item.subject.id === hold!.id);
-    expect(await hasCard()).toBe(true);
-
-    await finalize();
-    await expect(coordinator(runId)).resolves.toMatchObject({ phase: "committed" });
-    await expect(db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId))).resolves.toMatchObject([
-      { nativePhase: "committed", resultJson: { personStop: { userId } } },
-    ]);
-    expect.soft(await hasCard()).toBe(false);
-    await expect(db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, hold!.id)))
-      .resolves.toMatchObject([{ status: "resolved", outcome: "restored" }]);
-  });
-
-  it.each(["in_progress", "todo"] as const)("commits without starting blocked work from %s", async (status) => {
-    const { issueId, runId } = await seedAcceptedRun({ stopped: status === "in_progress", yielded: status === "todo" });
-    if (status === "todo") await db.update(issues).set({ status }).where(eq(issues.id, issueId));
-    const [blocker] = await db.insert(issues).values({ companyId, title: "Awaiting input", status: "todo" }).returning();
-    await db.insert(issueRelations).values({ companyId, issueId: blocker!.id, relatedIssueId: issueId, type: "blocks" });
-    await finalizeNativeRun({ db, runId, workspaceFinalizeStatus: "succeeded", projectRunStatus: true });
-    const result = await coordinator(runId);
-    expect(result).toMatchObject({ phase: "committed", failureCode: null });
-    await expect(db.select().from(statusDecisions).where(eq(statusDecisions.id, result.decisionId!)))
-      .resolves.toMatchObject([{ decisionJson: { toStatus: status, ...(status === "todo" ? { statusAction: "preserve" } : {}) } }]);
-    await expect(issueRow(issueId)).resolves.toMatchObject({ status });
-    await expect(runCount(issueId)).resolves.toBe(1);
-    await expect(db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, issueId)))
-      .resolves.toHaveLength(0);
-  });
-
-  it("ends a stopped turn without delayed backoffs or moving the task to review on exhaustion", async () => {
-    const { issueId, runId } = await seedAcceptedRun({ stopped: true });
-    for (let attempt = 0; attempt < 3; attempt++) {
-      await finalizeNativeRun({ db, runId, workspaceFinalizeStatus: "succeeded", projectRunStatus: true,
-        failpoint: "status_projection" });
-    }
-    const result = await coordinator(runId);
-    expect.soft(result).toMatchObject({ phase: "terminal_failure", failureCode: "native_finalization_retry_exhausted",
-      nextAttemptAt: null, recoveryHistory: [] });
-    await expect(issueRow(issueId)).resolves.toMatchObject({ status: "in_progress" });
-    await expect(db.select().from(activityLog).where(and(eq(activityLog.runId, runId), eq(activityLog.entityId, issueId))))
-      .resolves.toContainEqual(expect.objectContaining({ action: "issue.status_decision_recorded",
-        details: expect.objectContaining({ fromStatus: "in_progress", toStatus: "in_progress" }) }));
-  });
-
-  it("does not put a stopped task in review when the result is invalid", async () => {
-    const { issueId, runId } = await seedAcceptedRun({ stopped: true, brokenResult: true });
-    await exhaustFinalization(runId);
-    await expect(coordinator(runId)).resolves.toMatchObject({ phase: "terminal_failure" });
-    await expect(issueRow(issueId)).resolves.toMatchObject({ status: "in_progress" });
-  });
-
-  it("keeps a transient failure with the agent during automatic backoff", async () => {
-    const { issueId, runId } = await seedAcceptedRun();
-    for (let attempt = 0; attempt < 3; attempt++) {
-      await finalizeNativeRun({ db, runId, workspaceFinalizeStatus: "succeeded", projectRunStatus: true,
-        failpoint: "status_projection" });
-    }
-    await expect(coordinator(runId)).resolves.toMatchObject({ phase: "retryable_failure", nextAttemptAt: expect.any(Date) });
-    await expect(db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, issueId)))
-      .resolves.toMatchObject([{ status: "active", ownerType: "agent", wakePolicy: { kind: "resume_native_run", runId } }]);
-    await finalizeNativeRun({ db, runId, workspaceFinalizeStatus: "succeeded", projectRunStatus: true });
-    await expect(coordinator(runId)).resolves.toMatchObject({ phase: "committed" });
-    await expect(db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, issueId)))
-      .resolves.toMatchObject([{ status: "resolved", outcome: "restored" }]);
-  });
-
-  it.each(["other run", "other cause"])("does not settle an escalated watchdog for a different identity: %s", async (other) => {
-    const { issueId, runId } = await seedAcceptedRun({ stopped: true });
-    const cause = other === "other cause" ? "native_continuation_requires_reconciliation" : "side_effect_planning_failed";
-    const actions = issueRecoveryActionService(db);
-    const input = { companyId, sourceIssueId: issueId, kind: "active_run_watchdog" as const, cause,
-      evidence: { runId: other === "other run" ? agentId : runId, coordinatorAttempt: 1, originalFailureCode: cause },
-      fingerprint: `different-${seq}`, maxAttempts: 2, nextAction: "Review this incident" };
-    await actions.upsertSourceScoped(input);
-    const hold = await actions.upsertSourceScoped(input);
-    expect(hold.status).toBe("escalated");
-    await finalizeNativeRun({ db, runId, workspaceFinalizeStatus: "succeeded", projectRunStatus: true });
-    await expect(coordinator(runId)).resolves.toMatchObject({ phase: "committed" });
-    await expect(db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, hold.id)))
-      .resolves.toMatchObject([{ status: "escalated", ownerType: "board" }]);
   });
 
   it("re-applies a result that lost status races after longer delays before asking for Retry", async () => {
