@@ -44,6 +44,7 @@ import { resolveManagedGitHubIdentitySelection } from "../git-credentials.js";
 import { hasAssignedMcpGateway, resolveAssignedConnectionInstructionsForRun, resolveMcpConnectionSkillsForRun } from "../native-runtime/assigned-mcp-tools.js";
 import { applyMcpConnectionSkills } from "../mcp-skill-runtime.js";
 import { recordFailedSkillPreparation, type NativeRunHistoricalSpan } from "../native-runtime/native-run-trace.js";
+import { admittedProjectOf } from "../admitted-project.js";
 import { collectRunFailureSecretValues } from "../run-failure-diagnostics.js";
 import { skillVersionSelectionMap } from "../runtime-skill-selections.js";
 import { environmentSkillConfig } from "../environment-skills.js";
@@ -339,6 +340,8 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
       ...(derivedWakeCommentId ? [derivedWakeCommentId] : []),
     ]),
   ];
+  // A moved run and its successor can share the live issue and env but not connection guidance.
+  const admittedProject = admittedProjectOf(context);
   const warmInputDigest = warmEligible
     ? computeWarmTurnPrepareInputDigest({
         responsibleUserId,
@@ -350,6 +353,7 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
         useIsolatedTaskDirectory: input.policy.useIsolatedTaskDirectory,
         explicitTaskDirectory: input.policy.explicitTaskDirectory,
         requestedExecutionWorkspaceMode: input.policy.requestedExecutionWorkspaceMode,
+        admittedProjectId: admittedProject === undefined ? taskProjectContext?.id ?? null : admittedProject,
         projectEnv: taskProjectContext?.env ?? null,
       })
     : "";

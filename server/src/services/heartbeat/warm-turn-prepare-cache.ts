@@ -148,6 +148,7 @@ export function computeWarmTurnPrepareInputDigest(input: {
   useIsolatedTaskDirectory: boolean;
   explicitTaskDirectory: boolean;
   requestedExecutionWorkspaceMode: string;
+  admittedProjectId: string | null;
   projectEnv: unknown;
 }): string {
   return createHash("sha256").update(JSON.stringify({
