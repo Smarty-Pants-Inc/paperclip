@@ -476,11 +476,11 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
     const handoff = await getFreshSessionHandoff();
     if (handoff) context.paperclipFreshSessionHandoffMarkdown = handoff;
   }
-  // A Compact now run is an empty maintenance turn: it cannot deliver the notice for a carried instructions edit, so it saves the row as it
-  // was and leaves the edit owed to the next task turn. Only an instructions edit alone: a skill version replay and a moved connection
+  // A Compact now run is an empty maintenance turn: it cannot deliver the notice for a carried instructions edit or guidance change, so it saves
+  // the row as it was and leaves the change owed to the next task turn. Only those two: a skill version replay and a moved connection
   // notice are read back from the saved run's own record (the pinned versions, the verified omissions), which the compaction run replaces,
   // so holding the old fingerprint for them would reset the next turn instead.
-  if (isContextCompactionRun(context) && instructionsReplayed && skillVersionsReplayed.length === 0 && connectionNoticeReplayed.length === 0
+  if (isContextCompactionRun(context) && (instructionsReplayed || connectionGuidanceReplayed) && skillVersionsReplayed.length === 0 && connectionNoticeReplayed.length === 0
     && taskSession && storedFingerprintDiffers) {
     holdSavedSessionConfigMetadata(sessionConfigMetadata, storedConfig);
   }

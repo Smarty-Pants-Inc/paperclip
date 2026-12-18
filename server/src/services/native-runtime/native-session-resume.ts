@@ -1009,6 +1009,9 @@ export function piConnectionGuidanceMoved(
 ): NativeRuntimeContextSnapshot | null {
   const saved = previous.connectionInstructions ?? null, standing = current.connectionInstructions ?? null;
   if (isDeepStrictEqual(saved, standing)) return null;
+  // A release prompt change is a rule of its own, strict and alone (piRuntimePromptOnlyChanged): a guidance edit with it is refused, so the
+  // context handed on keeps the saved prompt only when it is also the current one, and can never satisfy that exception by substitution.
+  if (!isDeepStrictEqual(previous.prompt, current.prompt)) return null;
   const { aggregateDigest: _digest, connectionInstructions: _saved, ...parts } = previous;
   const moved = { ...parts, ...(standing ? { connectionInstructions: standing } : {}) };
   return { ...moved, aggregateDigest: canonicalNativeRuntimeContextDigest(moved) } as NativeRuntimeContextSnapshot;
