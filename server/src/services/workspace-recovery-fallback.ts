@@ -453,7 +453,8 @@ export async function settleSupersededReviewRetiredHold(db: Db, input: Source): 
         continuationDelivery: "not_requested",
         supersededReviewSettlement: { schema: "paperclip.superseded-review-settlement.v1", runId: run.id, outcome: SUPERSEDED_REVIEW_NOTHING_TO_RECOVER,
           personVeto: veto, recordedAt: now.toISOString() },
-        workspaceRecovery: { ...(readWorkspaceRecovery(hold.evidence) ?? {}), message: text, retryable: false } },
+        // Ended, not recovered: the queued progress adoption wrote never finishes, and no save is claimed.
+        workspaceRecovery: { ...(readWorkspaceRecovery(hold.evidence) ?? {}), status: "blocked", message: text, retryable: false } },
     }).where(and(eq(issueRecoveryActions.companyId, input.companyId), eq(issueRecoveryActions.id, hold.id)));
     // The abandoned source is never replayed or replaced automatically.
     await tx.update(nativeRunFinalizations).set({ failureDetail: sql`coalesce(${nativeRunFinalizations.failureDetail}, '{}'::jsonb)

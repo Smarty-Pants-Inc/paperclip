@@ -101,6 +101,12 @@ export function workspaceRecoveryDisplay(evidence: Record<string, unknown>, runI
   run?: { status: string | null; retryOffered: boolean }): ExecutionBlocker["workspaceRecovery"] {
   const state = readWorkspaceRecovery(evidence);
   if (!state || state.runId !== runId) return undefined;
+  // Ours: a superseded review's settled hold (either settlement's receipt) has nothing left to recover. Its own text is
+  // shown, never the recovery progress or Retry advice its record held before the settlement, and no save is claimed.
+  if (evidence.supersededReviewSettlement !== undefined || evidence.supersededReview !== undefined) {
+    return { status: "blocked", stage: state.stage, canRetry: false,
+      message: state.message ?? "A newer review replaced this one, so the stopped review is not continued." };
+  }
   return { status: state.status, stage: state.stage,
     canRetry: state.status === "blocked" && state.retryable === true,
     message: state.status === "queued" || state.status === "recovering" ? "Recovering saved work…"
