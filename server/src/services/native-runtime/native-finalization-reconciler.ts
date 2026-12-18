@@ -6,6 +6,7 @@ import {
   PREDECESSOR_WARM_OWNER_DEFER_ROUTING,
   predecessorWarmOwner,
   predecessorWarmOwnerRetryAt,
+  warmSessionOwnerClosed,
 } from "./native-restart-recovery.js";
 import { endOwnerWaitAtBound, WARM_OWNER_HANDOVER_TIMEOUT_MS, warmOwnerHandoverHint } from "./native-controller-recovery.js";
 import { PROVIDER_WORK_EVENT_TYPES } from "./stopped-follower.js";
@@ -54,7 +55,9 @@ import { QUEUED_RUN_NOT_DISPATCHED } from "../queued-run-dispatch-liveness.js";
 import { createHash, randomUUID } from "node:crypto";
 import { and, asc, desc, eq, gt, inArray, isNotNull, isNull, lt, lte, not, notInArray, or, sql, type SQL } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
+import { isUuidLike } from "@paperclipai/shared";
 import {
+  environmentLeases,
   heartbeatRunEvents,
   heartbeatRuns,
   issues,
@@ -177,6 +180,24 @@ async function refuseWarmOwnerWaiter(tx: Parameters<Parameters<Db["transaction"]
   const [ownCheckpoint] = await tx.select({ id: nativeRunnerCheckpoints.runId }).from(nativeRunnerCheckpoints)
     .where(and(eq(nativeRunnerCheckpoints.companyId, run.companyId), eq(nativeRunnerCheckpoints.runId, run.id))).limit(1);
   if (ownCheckpoint) return false;
+  // Stop-and-retain closes local warm sessions only. A peer may still be saving its
+  // completed turn on this allocation after the old lease expires. Require its own
+  // close receipt, not elapsed time or a different boot's close, before any stop.
+  const [reusable] = await tx.select({ id: environmentLeases.id }).from(environmentLeases).where(and(
+    eq(environmentLeases.companyId, run.companyId), eq(environmentLeases.heartbeatRunId, run.id),
+    eq(environmentLeases.leasePolicy, "reuse_by_environment"))).for("share").limit(1);
+  if (reusable) {
+    if (!run.nativeSessionId || !isUuidLike(wait.runId) || wait.runId === run.id) return recheck(retryAt);
+    const [owner] = await tx.select({ controllerBootId: nativeRunFinalizations.controllerBootId,
+      failureDetail: nativeRunFinalizations.failureDetail }).from(nativeRunFinalizations)
+      .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.id, nativeRunFinalizations.runId)))
+      .where(and(eq(nativeRunFinalizations.companyId, run.companyId), eq(nativeRunFinalizations.runId, wait.runId),
+        eq(nativeRunFinalizations.issueId, issue.id), eq(nativeRunFinalizations.controllerBootId, wait.controllerBootId),
+        eq(heartbeatRuns.nativeIssueId, issue.id), eq(heartbeatRuns.agentId, run.agentId),
+        eq(heartbeatRuns.nativeSessionId, run.nativeSessionId), eq(heartbeatRuns.status, "succeeded")))
+      .for("share").limit(1);
+    if (!owner || !warmSessionOwnerClosed(owner)) return recheck(retryAt);
+  }
   // Another run may already own the issue, in which case release creates no continuation
   // hold. Park the input before ending this run, atomically with the terminal write. The
   // ordinary release hook uses this same source-run key and cannot make a second copy.

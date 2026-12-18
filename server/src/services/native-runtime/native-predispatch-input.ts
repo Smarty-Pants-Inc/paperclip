@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { and, asc, eq, inArray, isNotNull, isNull, ne, sql } from "drizzle-orm";
-import { agentWakeupRequests, agents, heartbeatRunEvents, heartbeatRuns, issueComments, issues, nativeRunResults, type Db } from "@paperclipai/db";
+import { agentWakeupRequests, agents, heartbeatRunEvents, heartbeatRuns, issueComments, issueQuestionResponseDeliveries, issues, nativeRunResults, type Db } from "@paperclipai/db";
 import { parseObject } from "../../adapters/utils.js";
 import { isUuidLike } from "@paperclipai/shared";
 import { queuedCommentIdsFromRunContext, queuedCommentIdsFromWakePayload, withQueuedCommentIdsInRunContext, withQueuedCommentIdsInWakePayload } from "../issue-queued-comment-queue.js";
@@ -226,6 +226,20 @@ export async function parkRefusedWaiterInput(tx: Parameters<Parameters<Db["trans
   const [agent] = await tx.select({ provider: sql<string>`${agents.adapterConfig}->>'provider'` }).from(agents)
     .where(and(eq(agents.companyId, run.companyId), eq(agents.id, run.agentId))).limit(1);
   if (agent?.provider !== "pi_rpc") return false;
+  // An answer can be the only input, or accompany comments. A comment receipt
+  // cannot carry it, and the answer outbox treats a queued fallback as terminal.
+  const typed = (value: Record<string, unknown>) => value.mutation === "interaction" || value.interactionId != null
+    || value.interactionKind != null || value.interactionStatus != null;
+  if (typed(parseObject(run.contextSnapshot)) || readFirstTurnQueuedInputReceipt(run)?.interactionIds?.length) return false;
+  if (run.wakeupRequestId) {
+    const [wake] = await tx.select({ payload: agentWakeupRequests.payload }).from(agentWakeupRequests).where(and(
+      eq(agentWakeupRequests.companyId, run.companyId), eq(agentWakeupRequests.id, run.wakeupRequestId))).limit(1);
+    if (!wake || typed(parseObject(wake.payload)) || typed(parseObject(wake.payload?._paperclipWakeContext))) return false;
+  }
+  const [answer] = await tx.select({ id: issueQuestionResponseDeliveries.id }).from(issueQuestionResponseDeliveries).where(and(
+    eq(issueQuestionResponseDeliveries.companyId, run.companyId), eq(issueQuestionResponseDeliveries.issueId, issue.id),
+    eq(issueQuestionResponseDeliveries.targetRunId, run.id))).limit(1);
+  if (answer) return false;
   return parkUnansweredInput(tx, issue, { run }, run.contextSnapshot?.conversationSessionGeneration, false);
 }
 
