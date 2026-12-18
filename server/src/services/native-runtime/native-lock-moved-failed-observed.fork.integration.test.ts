@@ -28,6 +28,7 @@ import { readProcessStartedAt } from "../hot-restart.js";
 import { registerControllerInstanceDb, resetControllerInstanceLeaseForTests } from "../controller-instance-lease.js";
 import { readRemoteWorkspaceWriterHold, remoteWorkspaceHoldRefusesStart } from "../remote-workspace-writer-hold.js";
 import { WORKSPACE_BUSY_HOLDER_STALE_AFTER_MS } from "../../modules/run-dispatch/index.js";
+import { preserveOrphanedNativeWorkspace } from "./native-failed-workspace-recovery.js";
 import { claimNativeRestartRecoveries } from "./native-restart-recovery.js";
 
 const exec = promisify(execFile);
@@ -287,7 +288,11 @@ suite("a failed native run whose finalization is still observed while the task's
     expect(await writer(f.workspaceId)).toMatchObject({ dirty: true, writerRunId: f.runId });
     expect(await fs.readFile(path.join(f.remoteRoot, "notes.txt"), "utf8")).toBe("step 1\n");
     expect(await nextRunRefused(f.workspaceId)).toBe(false);
-    // Nothing is recorded twice.
+    // The orphan lease sweep's save entry finds the save already recorded and records nothing twice. The files are
+    // unsaved, so the sandbox lease is released when the system's save has run, not at the settle.
+    const [failedLease] = await db.select().from(environmentLeases).where(eq(environmentLeases.heartbeatRunId, f.runId));
+    expect(await preserveOrphanedNativeWorkspace(db, failedLease!)).toBe(false);
+    expect(await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, ids.issue))).toHaveLength(1);
     await recover(f.runId);
     expect(await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, ids.issue))).toHaveLength(1);
   }, 90_000);
