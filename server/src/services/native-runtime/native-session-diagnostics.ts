@@ -1,4 +1,6 @@
 import { AsyncLocalStorage } from "node:async_hooks";
+import { createHash } from "node:crypto";
+import { logger } from "../../middleware/logger.js";
 import { isNativeSandboxDiskFullReport } from "./native-sandbox-disk-full.js";
 
 export interface NativeDiagnosticOwner {
@@ -69,6 +71,23 @@ export class NativeSessionDiagnostics {
     if (!initialOwner.runId || initialOwner.companyId !== scope.companyId || initialOwner.sessionScope !== scope.sessionScope)
       throw new Error("native_diagnostic_owner_scope_mismatch");
     this.lastOwner = { ...initialOwner };
+  }
+
+  /**
+   * Diagnostics whose reports are logged. They are made here, not inside the executor: a session keeps its diagnostics for as long as it is
+   * alive, and a closure made inside the executor keeps that function's whole context (the run's control plane among it).
+   */
+  static logging(owner: NativeDiagnosticOwner, normalizedSessionId: string): NativeSessionDiagnostics {
+    return new NativeSessionDiagnostics(owner, owner,
+      (reported, diagnosticKind, detail) => {
+        const attributes = { companyId: reported.companyId, runId: reported.runId, diagnosticKind };
+        if (diagnosticKind === "runner_replaced") logger.warn({ ...attributes, ...detail }, "Native session Runner was replaced in-run");
+        else if (detail) {
+          logger.info({ ...attributes, ...detail, normalizedSessionId,
+            sessionScopeDigest: createHash("sha256").update(reported.sessionScope).digest("hex") }, "Native session transport close requested");
+        } else logger.info(attributes, "Native session diagnostic without an active run recorder");
+      },
+      failed => logger.warn({ companyId: failed.companyId, runId: failed.runId }, "Native session diagnostic recording failed"));
   }
 
   activate(owner: NativeDiagnosticOwner, sink?: Sink): NativeDiagnosticLease {
