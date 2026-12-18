@@ -1421,8 +1421,8 @@ async function closeWarmNativeSession(entry: WarmNativeSession, reason: string, 
   onForcedStopFailed?: (error: unknown) => void;
   /** Names the session close and the instruction collection as steps of the run that waits for this retirement. */
   time?: PredecessorStepTimer;
-  /** Called once the retirement settled, with the Runner's own step durations (whole ms) when it reported them. */
-  onClosed?: (timings: Readonly<Record<string, number>> | undefined) => void;
+  /** Only the Runner's settled close supplies these durations. A refused stop detaches instead. */
+  onClosed?: (timings: Readonly<Record<string, number>>) => void;
 }) {
   if (entry.controllerDetachedForRestart) return detachReleasedWarmNativeSession(entry);
   // Revoke before awaiting process retirement/checkpoint IO.
@@ -1469,7 +1469,10 @@ async function closeWarmNativeSession(entry: WarmNativeSession, reason: string, 
     }
     const collect = () => collectWarmNativeInstructions(entry, options?.preserveInstructionsForRunId);
     await (options?.time ? options.time("warm_predecessor_instruction_collection", collect) : collect());
-    try { options?.onClosed?.(diagnostics?.takeCloseTimings()); } catch { /* a report never changes the retirement */ }
+    const timings = diagnostics?.takeCloseTimings();
+    if (timings) {
+      try { options?.onClosed?.(timings); } catch { /* a report never changes the retirement */ }
+    }
   }
   finally { await stopping; }
 }
@@ -13841,16 +13844,17 @@ async function executePaperclipNativeSessionAttempt(
     };
   const timeController = createScopedControllerTiming("task.prepare");
   const backendTimeController = createScopedControllerTiming("native.controller.backend_setup");
-  // The predecessor's retirement is awaited on this run's path. Its two long steps are named controller steps; this one run event
-  // says which road led here and what the Runner reported for its close (whole ms by step name, nothing else).
+  // Configuration retirement runs after task.prepare ends. Both roads belong to the successor session.
+  const retirementSpan = "native.controller.warm_predecessor_retire";
+  const timeRetirement = createScopedControllerTiming("task.provider_session");
   const retirementOptions = (road: "environment_runs_per_turn" | "configuration_changed") => ({
-    time: timeController as PredecessorStepTimer,
-    onClosed: (timings: Readonly<Record<string, number>> | undefined) => {
+    time: createScopedControllerTiming(retirementSpan),
+    onClosed: (timings: Readonly<Record<string, number>>) => {
       void appendHeartbeatRunEvent(input.db, {
         companyId: input.execution.binding.companyId, runId: input.execution.binding.runId, agentId: input.execution.binding.agentId,
         eventType: "native.warm_predecessor_closed", stream: "system", level: "info",
         message: "The conversation's previous warm Runner was closed before this run started.",
-        payload: { road, closeTimingsMs: timings ?? null },
+        payload: { road, closeTimingsMs: timings },
       }).catch(() => undefined);
     },
   });
@@ -13965,7 +13969,7 @@ async function executePaperclipNativeSessionAttempt(
     supersededWarmOwner.busy = true;
     supersededWarmOwner.closeOnReleaseReason = "warm native session configuration changed";
     try {
-      const outcome = await timeController("warm_predecessor_retire", () => retireWarmPredecessor(supersededWarmOwner, supersededWarmOwner.closeOnReleaseReason!,
+      const outcome = await timeRetirement("warm_predecessor_retire", () => retireWarmPredecessor(supersededWarmOwner, supersededWarmOwner.closeOnReleaseReason!,
         { otherSandboxTarget: input.runnerExecutionTarget, ...retirementOptions("environment_runs_per_turn") }));
       forgetWarmNativeSession(restartedOwnerScope, supersededWarmOwner);
       if (outcome === "retired" && input.useRunnerd && input.runnerExecutionTarget?.kind === "remote") {
@@ -14039,7 +14043,7 @@ async function executePaperclipNativeSessionAttempt(
   };
   const trace = createNativeRunTrace({
     runId: traceRunId,
-    startedAtMs: preparationStarts.runStartedAtMs,
+    startedAtMs: Math.min(preparationStarts.runStartedAtMs, ...pendingControllerSpans.map(span => span.startedAtMs)),
     onEvent: input.onEvent,
     onSpanEvent: input.onSpanEvent,
     onEventBatch: input.onEventBatch,
@@ -14101,9 +14105,14 @@ async function executePaperclipNativeSessionAttempt(
     if (environmentScope) {
       await trace.end(environmentScope, { endedAtMs: environmentEndedAtMs, deferRunLog: true });
     }
+    // Before trace creation, children finish and queue before their parent. Open the
+    // historical retirement first so close and collection resolve its live context.
+    const retirement = pendingControllerSpans.find(span => span.name === retirementSpan);
+    const scope = retirement && trace.start(retirement.name, retirement);
     for (const span of pendingControllerSpans.splice(0)) {
-      await trace.record(span, { deferRunLog: true });
+      if (span !== retirement) await trace.record(span, { deferRunLog: true });
     }
+    if (scope && retirement) await trace.end(scope, { ...retirement, deferRunLog: true });
   });
   let retainedTransition: VerifiedWarmTransitionBinding | undefined;
   let remoteWarmRecovery: RemoteWarmSessionRecovery | undefined;
@@ -14757,7 +14766,7 @@ async function executePaperclipNativeSessionAttempt(
     entry.closeOnReleaseReason = "warm native session configuration changed";
     let retirementOutcome: WarmRetirementOutcome;
     try {
-      retirementOutcome = await timeController("warm_predecessor_retire", () => retireWarmPredecessor(entry, entry.closeOnReleaseReason!, {
+      retirementOutcome = await timeRetirement("warm_predecessor_retire", () => retireWarmPredecessor(entry, entry.closeOnReleaseReason!, {
         preserveInstructionsForRunId: input.execution.binding.runId,
         otherSandboxTarget: input.runnerExecutionTarget,
         ...retirementOptions("configuration_changed"),
