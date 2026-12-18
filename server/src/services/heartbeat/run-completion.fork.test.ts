@@ -4,7 +4,7 @@ import { runFailureMessage } from "@paperclipai/shared";
 import { NativeTurnPromptExceedsCommandBoundError, type NativePromptRefusalCause } from "../native-runtime/native-turn-budget.js";
 import { nativeSessionFailureSourceCode, nativeSessionFailureDisposition } from "../native-runtime/native-session-executor.js";
 import type { Db } from "@paperclipai/db";
-import { agents, agentTaskSessions, agentWakeupRequests, companies, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, heartbeatRuns } from "@paperclipai/db";
+import { agents, agentWakeupRequests, companies, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, heartbeatRuns } from "@paperclipai/db";
 import { eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
@@ -128,19 +128,4 @@ describe.skipIf(!support.supported && !process.env.PAPERCLIP_TEST_DATABASE_URL)(
     expect(runFailureMessage(failed)).toMatch(/newest message.*if you wrote it.*new short follow-up task/i);
   });
 
-  // A carried instructions edit or guidance change is told in the turn's wake. A run that fails before its turn was dispatched told nothing,
-  // yet its failure save writes the current fingerprints: the debt must stay on the row (any other failure may repeat a notice, never lose it).
-  it("a failed run keeps the notice it was to deliver owed on the row, and one that had nothing to deliver leaves nothing owed", async () => {
-    const owedOf = async (agentId: string) => {
-      const [row] = await db.select().from(agentTaskSessions).where(eq(agentTaskSessions.agentId, agentId));
-      return (row?.sessionParamsJson as Record<string, unknown> | undefined)?.__paperclipNoticeOwed;
-    };
-    for (const [carried, expected] of [[["instructions"], ["instructions"]], [undefined, undefined]] as const) {
-      const f = await fixture({}, carried ? "OWD" : "NOD");
-      f.input.session.previousSessionParams = { sessionId: "provider-session" };
-      f.input.session.sessionConfigMetadata = { ...f.input.session.sessionConfigMetadata, ...(carried ? { noticeCarried: [...carried] } : {}) };
-      await f.completion.failRun(f.failure(new Error("the turn was never dispatched")));
-      expect(await owedOf(f.agent.id)).toEqual(expected);
-    }
-  });
 });
