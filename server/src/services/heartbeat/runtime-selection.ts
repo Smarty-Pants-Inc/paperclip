@@ -889,7 +889,7 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
           context, remote: executionTarget?.kind === "remote", planning: executionMode === "plan", workMode: issueRef.workMode ?? null,
         });
       // Ours: read once, at dispatch, for the session this turn resumes (interruption-notice.ts).
-      const interruptionNotice = await interruptionNoticeForTurn(db, context, { resumedSession: true, previousRunId: previousNativeRun?.id });
+      const interruptionNotice = await interruptionNoticeForTurn(db, context, { companyId: agent.companyId, resumedSession: true, previousRunId: previousNativeRun?.id });
       const buildExecution = ({ normalizedSessionId, resumedSession }: { normalizedSessionId: string; resumedSession: boolean }) =>
             buildNativeExecutionInput({
               onDeliveredContinuationMessages: (prompt, delivered, bootstrap) => deliveredContinuationByPrompt.set(prompt, { delivered, bootstrap }),

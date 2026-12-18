@@ -22,7 +22,7 @@ const support = await getEmbeddedPostgresTestSupport();
 const suite = support.supported ? describe : describe.skip;
 
 type Notices = {
-  interruptionNoticeForTurn(db: unknown, context: Record<string, unknown>, turn: { resumedSession: boolean; previousRunId: string | null | undefined }): Promise<unknown>;
+  interruptionNoticeForTurn(db: unknown, context: Record<string, unknown>, turn: { companyId: string; resumedSession: boolean; previousRunId: string | null | undefined }): Promise<unknown>;
 };
 // This change's own module, read so that the build before (which has none) still runs each case.
 const notices = async () => await import("./native-runtime/interruption-notice.js").catch(() => null) as Notices | null;
@@ -133,7 +133,7 @@ suite("a kept session's cut turn: the interruption notice, never the prompt agai
       task: { issueRef: issueContext as never, issueContext: issueContext as never, context, taskSession: null },
       policy: { trustPreset: { kind: "standard" } as never, experimentalInstanceSettings: {} },
       services: { issuesSvc: issueService(db), getPinnedSkillTestContext: preparation.getPinnedSkillTestContext } });
-    const notice = await (await notices())?.interruptionNoticeForTurn(db, context, { resumedSession: true, previousRunId: cutRunId }) ?? null;
+    const notice = await (await notices())?.interruptionNoticeForTurn(db, context, { companyId, resumedSession: true, previousRunId: cutRunId }) ?? null;
     let delivered: Record<string, string> = {};
     const input = buildNativeExecutionInput({
       companyId, runId: next.id, agentId,
@@ -191,7 +191,7 @@ suite("a kept session's cut turn: the interruption notice, never the prompt agai
     const context = next.contextSnapshot as Record<string, unknown>;
     const observed = { fresh: context.forceFreshSession === true, notice: context.interruptionNotice ?? null,
       carries: owed.every(id => queuedCommentIdsFromRunContext(context).includes(id)),
-      noticeForTurn: await (await notices())?.interruptionNoticeForTurn(db, context, { resumedSession: true, previousRunId: cut }) ?? null };
+      noticeForTurn: await (await notices())?.interruptionNoticeForTurn(db, context, { companyId, resumedSession: true, previousRunId: cut }) ?? null };
     console.log("OBS fresh", JSON.stringify(observed));
     expect(observed).toEqual({ fresh: true, notice: null, carries: true, noticeForTurn: null });
   }, 60_000);
