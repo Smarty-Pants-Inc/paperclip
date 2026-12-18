@@ -4,7 +4,6 @@ import { expect, it } from "vitest";
 import { heartbeatRuns, issues, principalPermissionGrants, projects, toolActionRequests, toolCatalogEntries, toolInvocations, toolPolicies, toolProfileBindings,
   toolProfileEntries, toolProfiles, toolRateLimitCounters } from "@paperclipai/db";
 import { browserUseRuns, browserUseSessions, connectionGrants, toolApplications, toolConnections } from "@paperclipai/db";
-import { pluginManifestV1Schema } from "@paperclipai/shared";
 import { secretService } from "../services/secrets.js";
 import { findSatisfiedConnection } from "../services/satisfied-connection-intents.js";
 import { createPluginToolDispatcher } from "../services/plugin-tool-dispatcher.js";
@@ -31,7 +30,7 @@ describeEmbeddedPostgres("connector access after a project move", () => {
     });
     const intent = { id: randomUUID(), companyId, issueId: issue.id, kind: "connection_intent" as const, status: "pending" as const,
       sourceRunId: run.id, addresseeUserId: "local-board", payload: { version: 1, serviceSlug: `connection:${connection.id}`,
-        serviceName: connection.name, requestingAgentId: agent.id, requestingAgentName: agent.name, phase: "requested" } };
+        serviceName: connection.name, requestingAgentId: agent.id, requestingAgentName: agent.name, phase: "requested" } as const };
     const ready = async (task: typeof issue) => (await findSatisfiedConnection(db, task, intent))?.id === connection.id;
     expect(await ready(issue)).toBe(true);
     const [placed] = await db.update(issues).set({ projectId: b!.id }).where(eq(issues.id, issue.id)).returning();
@@ -92,11 +91,11 @@ describeEmbeddedPostgres("connector access after a project move", () => {
     await db.update(heartbeatRuns).set({ contextSnapshot: { issueId: issue.id, projectId: a!.id, admittedProjectId: a!.id } })
       .where(eq(heartbeatRuns.id, run.id));
     const pluginToolDispatcher = createPluginToolDispatcher({ db });
-    pluginToolDispatcher.registerPluginTools("example.legacy", pluginManifestV1Schema.parse({
+    pluginToolDispatcher.registerPluginTools("example.legacy", {
       id: "example.legacy", apiVersion: 1, version: "1.0.0", displayName: "Legacy", description: "Legacy tools", author: "Tests",
       categories: ["connector"], capabilities: ["agent.tools.register"], entrypoints: { worker: "worker.js" },
       tools: [{ name: "read-status", displayName: "Read status", description: "Read status", parametersSchema: { type: "object" } }],
-    }), randomUUID());
+    }, randomUUID());
     const connection = await grantLegacyPluginTools(db, companyId, "example.legacy");
     const [entry] = await db.insert(toolCatalogEntries).values({ companyId, applicationId: connection.applicationId,
       connectionId: connection.id, name: "read-status", toolName: "read-status", status: "active", riskLevel: "read",
