@@ -5,7 +5,7 @@ import { fileURLToPath } from "node:url";
 import { eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { agents, agentTaskSessions, authUsers, companies, companyMemberships, controllerInstances, createDb, heartbeatRuns,
-  issues, nativeRunFinalizations, userCompanyPreferences, type Db } from "@paperclipai/db";
+  environmentLeases, environments, issues, nativeRunFinalizations, userCompanyPreferences, type Db } from "@paperclipai/db";
 import { startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
 
 // Both controllers use the real queue and dispatch lease on the same PostgreSQL. Give the non-owner the first
@@ -67,14 +67,21 @@ describe("warm follow-up placement", () => {
     const nativeExecutionInput = { session: { lifecyclePolicy: { mode: mode === "cold" ? "per_turn" : "warm",
       idleTimeoutMs: mode === "idle" ? 10_000 : 900_000 } } };
     await db.insert(heartbeatRuns).values({ ...run, id: prior, status: "succeeded", runtimeMode: "native", nativeIssueId: issueId,
-      nativeSessionId: sessionId, createdAt: new Date(now - 60_000), finishedAt: new Date(now - 30_000),
+      nativeSessionId: sessionId, createdAt: new Date(now - 60_000), finishedAt: new Date(now - (mode === "full-cleanup" ? 1_000 : 30_000)),
       runnerProfileJson: { nativeExecutionInput, sessionCheckpoint: { providerSessionId: sessionId } } });
     await db.insert(nativeRunFinalizations).values({ runId: prior, companyId, issueId, phase: "committed", controllerBootId: owner.bootId,
       controllerPid: owner.pid, controllerHostHash: owner.hostHash, controllerProcessStartedAt: new Date(owner.processStartedAt),
       ...(mode === "closed" ? { failureDetail: { warmSessionClosed: { controllerBootId: owner.bootId } } } : {}) });
     if (mode !== "missing") await db.insert(agentTaskSessions).values({ companyId, agentId, adapterType: "paperclip_runner", taskKey: issueId,
       sessionParamsJson: { sessionId: mode === "replaced" ? randomUUID() : sessionId }, lastRunId: prior });
-    const full = ["full", "primary", "chat"].includes(mode);
+    if (mode === "full-cleanup") {
+      // Success freed the owner's slot but the executor is still releasing its environment. Enqueue has
+      // cleared the terminal issue owner, so another process cannot see the local settling guard.
+      const [environment] = await db.insert(environments).values({ name: `Warm ${prior}`, driver: "sandbox" }).returning();
+      await db.insert(environmentLeases).values({ companyId, environmentId: environment!.id, issueId, heartbeatRunId: prior,
+        status: "active", leasePolicy: "reuse_by_environment", providerLeaseId: randomUUID() });
+    }
+    const full = ["full", "full-cleanup", "primary", "chat"].includes(mode);
     const busy = randomUUID();
     if (full) {
       const other = randomUUID();
@@ -84,7 +91,7 @@ describe("warm follow-up placement", () => {
     }
     // A predecessor has finished but its controller can still be settling the workspace when a peer gets the
     // sixth-second pass. The claim must remain queued for the owner's ordinary post-settlement dispatch.
-    const age = ["ready", "chat", "primary"].includes(mode) ? 6_000 : mode === "elapsed" ? 16_000 : mode === "deadline" ? 10_000 : 0;
+    const age = ["ready", "chat", "primary", "full"].includes(mode) ? 6_000 : mode === "elapsed" ? 16_000 : mode === "deadline" ? 10_000 : 0;
     await db.insert(heartbeatRuns).values({ ...run, id: runId, status: "queued", createdAt: new Date(now - age), runnerProfileJson: { nativeExecutionInput },
       contextSnapshot: { issueId, taskId: issueId, wakeReason: "issue_commented", ...(mode === "reset" ? { forceFreshSession: true } : {}) } });
     return { companyId, agentId, runId, prior, busy, createdAt: now - age };
@@ -131,6 +138,23 @@ describe("warm follow-up placement", () => {
       for (const id of [f.runId, f.busy]) await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, id));
       await db.update(controllerInstances).set({ stoppedAt: null, fencedByEpoch: null, dispatchLeaseExpiresAt: new Date(Date.now() + 20_000) })
         .where(eq(controllerInstances.bootId, owner.bootId));
+    }
+  });
+
+  it("keeps the first five seconds for a full owner still releasing its predecessor's environment", async () => {
+    const f = await followUp("full-cleanup");
+    try {
+      expect(await peer.request(f)).toMatchObject({ claimed: null, status: "queued" });
+      await db.update(environmentLeases).set({ status: "released", releasedAt: new Date() })
+        .where(eq(environmentLeases.heartbeatRunId, f.prior));
+      // No new notification: confirm the existing deadline re-drives a full owner's queued follow-up.
+      await expect.poll(async () => (await db.select({ boot: heartbeatRuns.controllerBootId }).from(heartbeatRuns)
+        .where(eq(heartbeatRuns.id, f.runId)))[0]?.boot, { timeout: 8_000 }).toBe(peer.bootId);
+      const [picked] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId));
+      expect(picked!.startedAt!.getTime() - f.createdAt).toBeGreaterThanOrEqual(5_000);
+      expect(picked!.startedAt!.getTime() - f.createdAt).toBeLessThan(10_000);
+    } finally {
+      for (const id of [f.runId, f.busy]) await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, id));
     }
   });
 });
