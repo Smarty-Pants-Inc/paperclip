@@ -1,6 +1,6 @@
 import { and, eq } from "drizzle-orm";
 import { expect, it, onTestFinished, vi } from "vitest";
-import { chatActions, heartbeatRuns, issues, projects, toolPolicies, toolRateLimitCounters } from "@paperclipai/db";
+import { chatActions, heartbeatRuns, issues, projects, toolInvocations, toolPolicies, toolRateLimitCounters } from "@paperclipai/db";
 import { createToolGatewayService } from "../../services/tool-gateway.js";
 import { buildPaperclipRuntimeMcpServers } from "../../services/heartbeat/run-preparation.js";
 import { githubBotToolsForSession } from "../../services/chat-github-tools.js";
@@ -67,6 +67,36 @@ describeEmbeddedPostgres("staged bot replies after a project move", () => {
     await expect(read()).rejects.toMatchObject({ status: 403 });
     await db.insert(toolPolicies).values({ companyId, name: "Stop writes", policyType: "block", selectors: { connectionId, projectId: b!.id } });
     await expect(read()).rejects.toMatchObject({ status: 403 });
+  });
+
+  it("records a new destination slot when retrying an unstaged review, not just reading a result", async () => {
+    const f = await reviews.publicationRetryFixture();
+    const db = h.db, companyId = f.companyId;
+    const [b] = await db.insert(projects).values({ companyId, name: "Destination" }).returning();
+    await db.update(heartbeatRuns).set({ contextSnapshot: { ...f.run.contextSnapshot, admittedProjectId: null } })
+      .where(eq(heartbeatRuns.id, f.run.id));
+    let unavailable = true;
+    f.setSupplementalProviderFetch(async (input, init) => {
+      if (unavailable && String(input).endsWith("/pulls/418")) throw new Error("No metadata on first preflight");
+      return f.provider(input, init);
+    });
+    vi.stubGlobal("fetch", f.providerFetch);
+    onTestFinished(() => { vi.unstubAllGlobals(); });
+    const gateway = createToolGatewayService(db), session = await gateway.createSession(f.session);
+    const tool = (await githubBotToolsForSession(db, f.session)).find(t => t.upstreamToolName === "submit_review")!;
+    await db.insert(toolPolicies).values({ companyId, name: "Allow reviews", policyType: "allow", selectors: { toolName: tool.name } });
+    const [limit] = await db.insert(toolPolicies).values({ companyId, name: "One review", policyType: "rate_limit",
+      selectors: { toolName: tool.name, projectId: b!.id }, config: { limit: 1, windowSeconds: 3600 } }).returning();
+    const idempotencyKey = "unstaged-review";
+    const send = () => gateway.executeTool({ sessionToken: session.token, tool: tool.name, parameters: f.assessment, idempotencyKey });
+    await expect(send()).rejects.toThrow("GitHub is temporarily unavailable");
+    expect(await f.action()).toBeUndefined();
+    unavailable = false;
+    await db.update(issues).set({ projectId: b!.id }).where(eq(issues.id, f.session.issueId));
+    await send();
+    const [saved] = await db.select().from(toolInvocations).where(eq(toolInvocations.idempotencyKey, idempotencyKey));
+    expect.soft((await f.action())?.status).toBe("processed");
+    expect(saved?.policyExplanation?.consumedRateAdmissions).toMatchObject([{ policyId: limit!.id }]);
   });
 
   it.each([false, true])("rechecks a projectless admission against the destination's block: %s", async blocked => {
