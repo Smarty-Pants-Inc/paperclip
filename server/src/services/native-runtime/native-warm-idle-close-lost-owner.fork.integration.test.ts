@@ -281,7 +281,8 @@ describeEmbeddedPostgres("idle warm owner whose ownership moved to a successor",
         ...withoutWarmCloseFailureRecords(stored, owner.ownerRunId),
         finalizations: stored.finalizations.map(row => row !== before ? row : {
           ...row,
-          failureDetail: { ...row.failureDetail, warmSessionClosed: { controllerBootId: row.controllerBootId, at: expect.any(String) } },
+          failureDetail: { ...row.failureDetail, warmSessionClosed: { controllerBootId: row.controllerBootId,
+            controllerGeneration: row.controllerGeneration, at: expect.any(String) } },
         }),
       });
     } finally {

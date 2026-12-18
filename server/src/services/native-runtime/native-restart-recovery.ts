@@ -1,4 +1,5 @@
 import { carriesInheritedRunnerIdentity } from "./native-inherited-runner-retry.js";
+import { warmOwnerEndReceipt } from "./native-warm-owner-receipt.js";
 import { readPendingNativeRunStop } from "./native-cancellation-request.js";
 import { hasAcknowledgedNativeRunStopRequest } from "../acknowledged-native-stop.js";
 import { nativeRunHandedOffTask } from "./native-human-self-handoff.js";
@@ -178,31 +179,23 @@ export function persistedWarmLifecyclePolicy(profile: unknown): { idleTimeoutMs:
   return { idleTimeoutMs: typeof policy.idleTimeoutMs === "number" ? policy.idleTimeoutMs : null };
 }
 
-/**
- * The warm owner's own record that it closed the run's warm session (its idle or hand-over close succeeded and
- * saved the session). Written by that controller on the run's coordinator row, beside the controller identity the
- * live-owner wait checks; `updatedAt` is left as it is, since the owner proof reads it.
- */
-export async function recordWarmSessionOwnerClosed(db: Db, input: { companyId: string; runId: string; controllerBootId: string; at?: Date }) {
-  const closed = { controllerBootId: input.controllerBootId, at: (input.at ?? new Date()).toISOString() };
+/** Only the terminating owner can end the liveness wait. An end without a save is not a
+ * saved-close receipt. Do not move updatedAt: it is evidence for the controller lease. */
+export async function recordWarmSessionOwnerEnd(db: Db, input: {
+  companyId: string; runId: string; controllerBootId: string; controllerGeneration: number; saved: boolean;
+}) {
+  const stamp = { controllerBootId: input.controllerBootId, controllerGeneration: input.controllerGeneration, at: new Date().toISOString() };
+  const receipt = input.saved ? { warmSessionClosed: stamp } : { warmSessionEnded: { ...stamp, disposition: "ended_not_saved" } };
   await db.update(nativeRunFinalizations)
-    .set({ failureDetail: sql`coalesce(${nativeRunFinalizations.failureDetail}, '{}'::jsonb) || ${JSON.stringify({ warmSessionClosed: closed })}::jsonb` })
+    .set({ failureDetail: sql`(coalesce(${nativeRunFinalizations.failureDetail}, '{}'::jsonb) - 'warmSessionClosed' - 'warmSessionEnded')
+      || ${JSON.stringify(receipt)}::jsonb` })
     .where(and(eq(nativeRunFinalizations.companyId, input.companyId), eq(nativeRunFinalizations.runId, input.runId),
-      eq(nativeRunFinalizations.controllerBootId, input.controllerBootId)));
-}
-
-/** True when the live controller that holds this run's warm session has recorded that it closed it. */
-export function warmSessionOwnerClosed(owner: { controllerBootId: string | null; failureDetail?: unknown }): boolean {
-  const detail = owner.failureDetail;
-  const closed = detail !== null && typeof detail === "object" && !Array.isArray(detail)
-    ? (detail as Record<string, unknown>).warmSessionClosed : undefined;
-  return Boolean(owner.controllerBootId) && closed !== null && typeof closed === "object"
-    && (closed as Record<string, unknown>).controllerBootId === owner.controllerBootId;
+      eq(nativeRunFinalizations.controllerBootId, input.controllerBootId), eq(nativeRunFinalizations.controllerGeneration, input.controllerGeneration)));
 }
 
 export async function liveWarmSessionOwnerRetryAt(input: {
   owner: Pick<typeof nativeRunFinalizations.$inferSelect, "controllerBootId" | "controllerPid" | "controllerHostHash"
-    | "controllerProcessStartedAt" | "updatedAt"> & { failureDetail?: unknown };
+    | "controllerProcessStartedAt" | "updatedAt"> & { controllerGeneration?: number; failureDetail?: unknown };
   finishedAt: Date | null;
   idleTimeoutMs: number | null;
   now?: Date;
@@ -210,9 +203,9 @@ export async function liveWarmSessionOwnerRetryAt(input: {
   const { owner } = input;
   const now = input.now ?? new Date();
   if (!owner.controllerBootId || owner.controllerBootId === currentControllerBootId()) return null;
-  // The owner closed the session (for example, handing it over to this waiting run): nothing is left to wait for,
-  // although its process is still alive.
-  if (warmSessionOwnerClosed(owner)) return null;
+  // The controller may outlive its Runner. Neither receipt authorizes a restore: the normal
+  // admission path must still prove the exact suspended checkpoint or verify the predecessor.
+  if (warmOwnerEndReceipt(owner)) return null;
   const releasedAt = (input.finishedAt ?? owner.updatedAt).getTime();
   const closesBy = releasedAt + (input.idleTimeoutMs ?? PAPERCLIP_RUNNER_IDLE_TIMEOUT_MAX_MS) + WARM_OWNER_CLOSE_MARGIN_MS;
   if (closesBy <= now.getTime()) return null;
@@ -270,6 +263,7 @@ export async function predecessorWarmOwner(
         leaseOwner: nativeRunFinalizations.leaseOwner,
         leaseExpiresAt: nativeRunFinalizations.leaseExpiresAt,
         controllerBootId: nativeRunFinalizations.controllerBootId,
+        controllerGeneration: nativeRunFinalizations.controllerGeneration,
         controllerPid: nativeRunFinalizations.controllerPid,
         controllerHostHash: nativeRunFinalizations.controllerHostHash,
         controllerProcessStartedAt: nativeRunFinalizations.controllerProcessStartedAt,
