@@ -15,6 +15,7 @@ import {
 } from "./native-session-executor.js";
 import { materializeAsset } from "./runtime-context.js";
 import { nativeRuntimeContextFixture } from "./runtime-context.test-fixture.js";
+import { readStoredTaskRecords, withoutWarmCloseFailureRecords } from "./native-warm-stored-records.fork.test-support.js";
 
 describeEmbeddedPostgres("a warm owner whose idle close failed", () => {
   const environment = nativeRestartFixture();
@@ -85,6 +86,10 @@ describeEmbeddedPostgres("a warm owner whose idle close failed", () => {
       // The run is parked, warm. Its owner's idle close cannot write the control-plane journal.
       await chmod(journalDirectory, 0o500);
       expect(idleWarmNativeSessionOwners().map(owner => owner.runId)).toContain(fixture.runId);
+      // What a restart reads back for this run: its row, finalization, accepted result and events. (A local run
+      // saves no controller checkpoint.)
+      const stored = await readStoredTaskRecords(db, { companyId, issueId });
+      expect(stored.results).toMatchObject([{ runId: fixture.runId, schemaStatus: "accepted" }]);
 
       // The first close and its fast retries all fail.
       await vi.waitFor(() => expect(failedAttempts()).toBeGreaterThanOrEqual(1 + WARM_IDLE_CLOSE_MAX_RETRIES),
@@ -95,6 +100,9 @@ describeEmbeddedPostgres("a warm owner whose idle close failed", () => {
       await vi.waitFor(() => expect(failedAttempts()).toBeGreaterThanOrEqual(1 + WARM_IDLE_CLOSE_MAX_RETRIES + 2),
         { timeout: 30_000, interval: 100 });
       expect(idleWarmNativeSessionOwners().map(owner => owner.runId)).toContain(fixture.runId);
+      // No failed close deletes or rewrites a stored record of the run; each may only record its failure.
+      const afterRetries = await readStoredTaskRecords(db, { companyId, issueId });
+      expect(withoutWarmCloseFailureRecords(afterRetries, fixture.runId)).toEqual(withoutWarmCloseFailureRecords(stored, fixture.runId));
     } finally {
       await chmod(journalDirectory, 0o700).catch(() => undefined);
       await rm(workspace, { recursive: true, force: true });
