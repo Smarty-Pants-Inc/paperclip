@@ -22116,6 +22116,7 @@ async function createRunnerdBackendWithinSessionClaim(
   } : rawPluginTask;
   let runnerControlPlane: DurablePrpControlPlane | undefined;
   const closeProof: RemoteWarmCloseProof = { exited: false };
+  let checkpointProof = closeProof;
   if (pluginTask && input.runnerIngressAuthorized !== true) throw new Error("runner_ingress_unavailable");
   if (pluginTask && (input.execution.schema === "paperclip.native-execution-input.v6" || input.execution.schema === "paperclip.native-execution-input.v8")) {
     throw new Error("Plugin Runner tasks require a workspace session");
@@ -24493,7 +24494,7 @@ async function createRunnerdBackendWithinSessionClaim(
         }
         throw error;
       }
-      if (saved && settlement === "settled") closeProof.savedRunId = runCtx.execution.binding.runId;
+      if (saved && settlement === "settled") checkpointProof.savedRunId = runCtx.execution.binding.runId;
       // A later save of this run's state restores the resume path. If clearing
       // fails, the next run still starts fresh, which is safe.
       if (saved && providerStateUnsavedMarked) {
@@ -25739,7 +25740,12 @@ async function createRunnerdBackendWithinSessionClaim(
     } : undefined,
     bindDiagnosticSession: session => {
       if (replacementBackend) return replacementBackend.bindDiagnosticSession?.(session);
-      if (remoteTarget && runnerControlPlane && !remoteWarmCloseProofs.has(session)) remoteWarmCloseProofs.set(session, closeProof);
+      if (remoteTarget) {
+        // A warm turn can build a new checkpoint callback but keep the original transport. Record
+        // its save on that session's proof; only the process that launched can report its exit.
+        checkpointProof = remoteWarmCloseProofs.get(session) ?? closeProof;
+        if (runnerControlPlane) remoteWarmCloseProofs.set(session, checkpointProof);
+      }
       const retained = nativeSessionDiagnostics(session);
       if (retained && retained !== diagnostics) {
         const lease = retained.activate(diagnosticOwner, input.onLog);
