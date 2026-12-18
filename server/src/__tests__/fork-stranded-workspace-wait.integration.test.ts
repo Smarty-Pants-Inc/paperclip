@@ -3,7 +3,7 @@ import { eq, sql } from "drizzle-orm";
 import express from "express";
 import request from "supertest";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { agents, companies, completionContracts, createDb, heartbeatRuns, issueComments, issueRecoveryActions, issues,
+import { agents, agentWakeupRequests, companies, completionContracts, createDb, heartbeatRuns, issueComments, issueRecoveryActions, issues,
   nativeRunFinalizations, nativeRunResults, statusDecisions, workAssessments } from "@paperclipai/db";
 import { hasCommittedNativeResponseWakeWait } from "../services/native-runtime/native-response-wake-wait.js";
 import { errorHandler } from "../middleware/index.js";
@@ -33,7 +33,7 @@ describe("a stranded task waiting for a shared workspace", () => {
     const checkAt = ["retry", "spent", "refused", "stopped"].includes(scenario) ? null : new Date(Date.now() + 60 * 60_000);
     await db.insert(companies).values({ id: companyId, name: "Shared workspace", defaultResponsibleUserId: "board", issuePrefix: `SW${companyId.slice(0, 6)}` });
     await db.insert(agents).values({ id: agentId, companyId, name: "Worker", adapterType: "paperclip_runner", status: "idle",
-      adapterConfig: scenario === "refused" ? { provider: "openai_dot" } : {} });
+      runtimeConfig: { heartbeat: { maxConcurrentRuns: 1 } }, adapterConfig: scenario === "refused" ? { provider: "openai_dot" } : {} });
     await db.insert(issues).values({ id: issueId, companyId, title: "Check progress", status: "in_progress", assigneeAgentId: agentId,
       monitorNextCheckAt: checkAt, executionPolicy: checkAt ? { mode: "normal", commentRequired: true, stages: [],
         monitor: { nextCheckAt: checkAt.toISOString(), notes: "check" } } : null });
@@ -128,8 +128,47 @@ describe("a stranded task waiting for a shared workspace", () => {
     expect(current).toMatchObject({ status: "in_progress", monitorNextCheckAt: monitor });
   }, 15_000);
 
-  it.each([false, true])("checks the holder's committed response wait even if the retry failed last (new input: %s)", async newInput => {
-    const { companyId, agentId, issueId, holderId: runId, retryId } = await seed("retry");
+  // The worker can queue a real successor but cannot dispatch a provider turn.
+  async function occupyAgent(f: Awaited<ReturnType<typeof seed>>) {
+    await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, status: "running", startedAt: new Date() });
+  }
+
+  async function atIssueLock<T>(issueId: string, start: () => Promise<T>, update: Partial<typeof issues.$inferInsert>) {
+    let pass: Promise<T> | undefined;
+    try {
+      await db.transaction(async tx => {
+        await tx.select({ id: issues.id }).from(issues).where(eq(issues.id, issueId)).for("update");
+        const [{ pid }] = await tx.execute<{ pid: number }>(sql`select pg_backend_pid() as pid`);
+        pass = start();
+        await expect.poll(async () => {
+          const [waiting] = await db.execute<{ query: string }>(sql`select query from pg_stat_activity
+            where datname = current_database() and ${pid} = any(pg_blocking_pids(pid))`);
+          return waiting?.query;
+        }, { timeout: 5_000 }).toMatch(/from "?issues"?.*for (no key )?update/is);
+        await tx.update(issues).set(update).where(eq(issues.id, issueId));
+      });
+    } catch (error) {
+      await pass;
+      throw error;
+    }
+    return await pass!;
+  }
+
+  it.each([false, true])("checks a productive holder's monitor under the enqueue lock (monitor: %s)", async monitored => {
+    const f = await seed("retry");
+    await occupyAgent(f);
+    await db.update(heartbeatRuns).set({ livenessState: "advanced", finishedAt: new Date() }).where(eq(heartbeatRuns.id, f.holderId));
+    const heartbeat = heartbeatService(db);
+    const run = () => heartbeat.reconcileStrandedAssignedIssues({ companyId: f.companyId, issueId: f.issueId, skipRelatedRecovery: true });
+    const result = monitored ? await atIssueLock(f.issueId, run, { monitorNextCheckAt: new Date(Date.now() + 60_000) }) : await run();
+    expect(result.continuationRequeued).toBe(monitored ? 0 : 1);
+    const runs = await db.select({ status: heartbeatRuns.status }).from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, f.holderId));
+    expect(runs).toEqual(monitored ? [] : [{ status: "queued" }]);
+  }, 15_000);
+
+  async function responseWait(newInput: boolean) {
+    const f = await seed("retry");
+    const { companyId, agentId, issueId, holderId: runId } = f;
     const contractId = randomUUID(), resultId = randomUUID(), assessmentId = randomUUID(), decisionId = randomUUID();
     await db.insert(completionContracts).values({ id: contractId, companyId, issueId, revision: 1, schemaVersion: "paperclip.completion-contract.v1",
       policyVersion: "fixture", risk: "low", completionAuthority: "agent", incompleteCriteriaPolicy: "block", contractJson: {},
@@ -147,10 +186,28 @@ describe("a stranded task waiting for a shared workspace", () => {
     await db.update(issues).set({ lastStatusDecisionId: decisionId }).where(eq(issues.id, issueId));
     if (newInput) await db.insert(issueComments).values({ companyId, issueId, authorType: "user", authorUserId: "board", body: "Continue" });
     expect(await hasCommittedNativeResponseWakeWait(db, { companyId, issueId, runId, agentId })).toBe(!newInput);
+    return { ...f, decisionId };
+  }
+
+  it.each([false, true])("checks the holder's committed response wait even if the retry failed last (new input: %s)", async newInput => {
+    const { companyId, issueId, retryId } = await responseWait(newInput);
     await heartbeatService(db).reconcileStrandedAssignedIssues({ companyId, issueId });
     expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, retryId))).toHaveLength(newInput ? 1 : 0);
     expect(await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, issueId))).toHaveLength(0);
   });
+
+  it.each(["current", "during claim", "new input"] as const)("assigned work honors the holder's response wait: %s", async scenario => {
+    const f = await responseWait(scenario === "new input");
+    await occupyAgent(f);
+    const heartbeat = heartbeatService(db);
+    const check = () => heartbeat.checkAssignedWorkInvariant({ companyId: f.companyId, issueId: f.issueId });
+    if (scenario === "during claim") await db.update(issues).set({ lastStatusDecisionId: null }).where(eq(issues.id, f.issueId));
+    const result = scenario === "during claim" ? await atIssueLock(f.issueId, check, { lastStatusDecisionId: f.decisionId }) : await check();
+    const wakes = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, f.companyId));
+    expect(wakes.map(w => w.reason)).toEqual(scenario === "new input" ? ["issue_continuation_needed"] : []);
+    if (scenario === "current") expect(result).toMatchObject({ outcome: "ok", verdict: { reason: "board_response" } });
+    if (scenario === "during claim") expect(result?.outcome).toBe("changed");
+  }, 15_000);
 
   it.each(["refused", "stopped"] as const)("does not strand a refused retry or override a person's Stop: %s", async scenario => {
     const f = await sweep(scenario);
