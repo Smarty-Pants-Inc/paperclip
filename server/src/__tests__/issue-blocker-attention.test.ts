@@ -11,6 +11,7 @@ import {
   applyPendingMigrations,
   heartbeatRuns,
   issueApprovals,
+  issueRecoveryActions,
   issueRelations,
   issueThreadInteractions,
   issues,
@@ -20,6 +21,7 @@ import {
   startEmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.js";
 import type { Issue } from "@paperclipai/shared";
+import { attentionService } from "../services/attention.js";
 import { issueService } from "../services/issues.js";
 import { buildIssueGraphLivenessIncidentKey } from "../services/recovery/origins.js";
 
@@ -239,6 +241,50 @@ describeEmbeddedPostgres("issue blocker attention", () => {
       coveredBlockerCount: 1,
       attentionBlockerCount: 0,
     });
+  });
+
+  it.each(["queued wake", "live run", "neither"])("checks the blocked parent's own work with an assigned backlog child: %s", async (work) => {
+    const { companyId, agentId } = await createCompany("PBW");
+    const parentId = await insertIssue({ companyId, identifier: "PBW-1", title: "Parent", status: "blocked", assigneeAgentId: agentId });
+    const childId = await insertIssue({ companyId, identifier: "PBW-2", title: "Later", status: "backlog", parentId, assigneeAgentId: agentId });
+    if (work === "queued wake") {
+      await db.insert(agentWakeupRequests).values({
+        companyId, agentId, source: "automation", reason: "issue_commented", status: "queued", payload: { issueId: parentId },
+      });
+    } else if (work === "live run") {
+      await activeRun({ companyId, agentId, issueId: parentId });
+    }
+
+    const [parent] = await svc.list(companyId, { status: "blocked" });
+    const feed = await attentionService(db).list(companyId, { userId: "board-user", view: "all" });
+    const blockers = feed.items.filter(item => item.sourceKind === "blocker_attention");
+    expect.soft(parent?.blockerAttention).toMatchObject({
+      state: work === "neither" ? "needs_attention" : "covered",
+      blockingTreeLive: work !== "neither",
+      unresolvedBlockerCount: 1,
+      directBlockerIssueId: childId,
+      terminalBlockerIssueId: childId,
+    });
+    expect(blockers.map(item => item.subject.id)).toEqual(work === "neither" ? [childId] : []);
+  });
+
+  it.each(["board", "user"])("shows only the blocked task's own open %s recovery card until it resolves", async (ownerType) => {
+    const { companyId, agentId } = await createCompany("PBH");
+    const task = await insertIssue({ companyId, identifier: "PBH-1", title: "Held", status: "blocked", assigneeAgentId: agentId });
+    const [hold] = await db.insert(issueRecoveryActions).values({
+      companyId, sourceIssueId: task, kind: "active_run_watchdog", cause: "provider_crash", fingerprint: "crash",
+      ownerType, ownerUserId: ownerType === "user" ? "board-user" : null, nextAction: "Check the stopped run.",
+    }).returning();
+    const cards = async () => (await attentionService(db).list(companyId, { userId: "board-user", view: "all" }))
+      .items.map(item => item.sourceKind);
+    const state = async () => (await svc.list(companyId, { status: "blocked" }))[0]?.blockerAttention?.state;
+    expect.soft(await state()).toBe("covered");
+    expect.soft(await cards()).toEqual(["recovery_action"]);
+
+    await db.update(issueRecoveryActions).set({ status: "resolved", outcome: "blocked", resolvedAt: new Date() })
+      .where(eq(issueRecoveryActions.id, hold!.id));
+    expect(await state()).toBe("needs_attention");
+    expect(await cards()).toEqual(["blocker_attention"]);
   });
 
   it("classifies a blocked parent whose children are all done as covered while its own children-completed run is queued", async () => {
