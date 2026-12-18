@@ -334,11 +334,26 @@ describe("a stranded task waiting for a shared workspace", () => {
         expect.soft(successors, status).toEqual([]);
         expect.soft(await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, f.issueId)), status).toHaveLength(0);
         await db.update(approvals).set({ status: "approved" }).where(eq(approvals.companyId, f.companyId));
-        await heartbeatService(db).reconcileStrandedAssignedIssues({ ...f, skipRelatedRecovery: true });
-        const resumed = await db.select({ agentId: heartbeatRuns.agentId }).from(heartbeatRuns).where(and(
+        const restarted = heartbeatService(db);
+        await restarted.reconcileStrandedAssignedIssues({ ...f, skipRelatedRecovery: true });
+        await restarted.reconcileStrandedAssignedIssues({ ...f, skipRelatedRecovery: true });
+        const resumed = await db.select().from(heartbeatRuns).where(and(
           eq(heartbeatRuns.companyId, f.companyId), sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${f.issueId}`,
           inArray(heartbeatRuns.status, ["queued", "running", "scheduled_retry"])));
-        expect.soft(resumed, `after approval: ${status}`).toEqual([{ agentId: f.agentId }]);
+        expect(resumed, `after approval: ${status}`).toMatchObject([{ agentId: f.agentId, status: "scheduled_retry" }]);
+        const next = { ...input, runId: resumed[0].id, now: resumed[0].scheduledRetryAt! };
+        expect(await gate.promoteScheduledRetry(next)).toMatchObject({ outcome: "promoted" });
+        expect(await gate.cancelStaleQueuedRun({ ...next, expectedStatus: "queued" })).toMatchObject({ outcome: "not_stale" });
+        await db.update(heartbeatRuns).set({ status: "running", startedAt: new Date() }).where(eq(heartbeatRuns.id, next.runId));
+        const budget = await reserveRunBudget(db, f.companyId, next.runId, null);
+        let calls = 0;
+        const dispatch = () => gate.dispatchResolvedInteractionIfCurrent({ ...next, expectedStatus: "running",
+          enforceContinuationOwnership: false, reservationId: budget.id, dispatch: async () => { calls++; } });
+        const admitted = await dispatch();
+        expect(admitted.dispatched).toBe(true);
+        if (admitted.dispatched) await admitted.resultPromise;
+        expect((await dispatch()).dispatched).toBe(false);
+        expect(calls).toBe(1);
       }
     }
   });
