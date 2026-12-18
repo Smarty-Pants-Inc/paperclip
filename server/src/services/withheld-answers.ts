@@ -1,5 +1,5 @@
 import { and, eq, inArray } from "drizzle-orm";
-import { issues, issueThreadInteractions, type Db } from "@paperclipai/db";
+import { issueComments, issues, issueThreadInteractions, type Db } from "@paperclipai/db";
 import type { ExecutionContinuationEnvelope } from "@paperclipai/shared";
 import { normalizedContentHash } from "@paperclipai/shared/portability-hash";
 import { publishActivity, type ActivityPublication } from "./activity-log.js";
@@ -9,6 +9,9 @@ import { carriedAnswerInteractionIds, failRefusedWakeAnswers } from "./question-
 /** The marker a continuation carries in place of answers it leaves out. Fixed text: no id, no value. */
 export const WITHHELD_ANSWER_NOTE = "An answer was withheld: one of its question or choice ids holds one of this task's "
   + "secret values, so it cannot be sent. The person was asked to send it as a plain message.";
+/** The same marker when the person's notice for a left-out card is not established: it claims nothing about them. */
+export const WITHHELD_ANSWER_READ_NOTE = "An answer was withheld: one of its question or choice ids holds one of this task's "
+  + "secret values, so it cannot be sent.";
 
 /**
  * Ours: a task's continuation carries every answered card of the task (humanResponses, interactionOutcomes), and a card's
@@ -102,7 +105,7 @@ export type MaskedItems<T> = { kept: T[]; left: string[]; revisions: Record<stri
  * whose question or choice ids hold a registered value is left out whole (its id is returned): masking would rewrite an
  * id. Each kept item carries the digest of its stored revision, kept apart from the masked text.
  */
-export async function maskedProjection(db: Db, scope: { companyId: string; issueId: string; runId: string | null }) {
+export async function maskedProjection(db: Db, scope: { companyId: string; issueId: string | null; runId: string | null }) {
   const mask = await providerInputRedactor(db, scope);
   const active = mask.values.length > 0;
   return {
@@ -148,11 +151,71 @@ export async function agentVisibleContinuation(db: Db, continuation: Record<stri
   const entries = (value: unknown) => Array.isArray(value)
     ? maskEachLeavingOutRefused(mask, value as Array<Record<string, unknown>>, item => String(item.id)) : null;
   const human = entries(continuation.humanResponses), outcomes = entries(continuation.interactionOutcomes);
-  const left = (human?.left.length ?? 0) + (outcomes?.left.length ?? 0);
-  const { humanResponses: _human, interactionOutcomes: _outcomes, ...rest } = continuation;
-  const prior = (continuation.withheldAnswers as { count?: number } | undefined)?.count ?? 0;
+  // One answered card is both a human response and an outcome (same id): it is one answer left out, counted once.
+  const left = [...new Set([...(human?.left ?? []), ...(outcomes?.left ?? [])])];
+  const { humanResponses: _human, interactionOutcomes: _outcomes, [STORED_REVISIONS_KEY]: _revisions, ...rest } = continuation;
+  const prior = continuation.withheldAnswers as { count?: number; note?: unknown } | undefined;
+  // A card left out only now (its value was registered after the run's continuation was saved) gets the person's one notice
+  // here; the marker says they were asked only once every left-out card's notice is there.
+  if (left.length) await tellWithheld(db, { companyId: scope.companyId, issueId: scope.issueId, interactionIds: left });
+  const told = left.length === 0 || await everyWithheldNoticeWritten(db, { ...scope, interactionIds: left });
+  const note = told && (!prior?.count || prior.note === WITHHELD_ANSWER_NOTE) ? WITHHELD_ANSWER_NOTE : WITHHELD_ANSWER_READ_NOTE;
   return { ...mask(rest), ...(human ? { humanResponses: human.kept } : {}), ...(outcomes ? { interactionOutcomes: outcomes.kept } : {}),
-    ...(left ? { withheldAnswers: { count: prior + left, note: WITHHELD_ANSWER_NOTE } } : {}) };
+    ...(left.length ? { withheldAnswers: { count: (prior?.count ?? 0) + left.length, note } } : {}) };
+}
+
+/** Whether the person's notice (writeUnmaskableAnswerNotice, keyed by the card) exists for every one of these cards. */
+async function everyWithheldNoticeWritten(db: Db, input: { companyId: string; issueId: string; interactionIds: string[] }) {
+  const keys = input.interactionIds.map(id => `unmaskable-answer:${id}`);
+  const written = await db.select({ key: issueComments.clientRequestId }).from(issueComments).where(and(
+    eq(issueComments.companyId, input.companyId), eq(issueComments.issueId, input.issueId), inArray(issueComments.clientRequestId, keys)));
+  const found = new Set(written.map(row => row.key));
+  return keys.every(key => found.has(key));
+}
+
+/** Where a stored continuation keeps the revision evidence of the text its masked projection rewrote. */
+export const STORED_REVISIONS_KEY = "storedRevisions";
+
+/**
+ * Ours: a run's continuation as the run's record keeps it (its context snapshot) and as a run read returns it: the masked
+ * projection (maskedProjection: the task's runs and the reading run, both registries), never the stored answers and
+ * messages as they are. A card whose ids hold a registered value is left out whole. The digest of each message's stored
+ * body is kept apart (STORED_REVISIONS_KEY), so a later run that compares what this one delivered (execution-continuation.ts)
+ * still tells an unchanged message from a changed one without the text. When the projection cannot be made (the run or
+ * its task cannot be read), no continuation is kept or returned.
+ */
+export async function storedContinuationProjection(db: Db, continuation: unknown,
+  scope: { companyId: string; issueId: string | null; runId: string }): Promise<Record<string, unknown> | null> {
+  if (!continuation || typeof continuation !== "object" || Array.isArray(continuation)) return null;
+  const envelope = continuation as Record<string, unknown>;
+  try {
+    const projection = await maskedProjection(db, scope);
+    const list = (value: unknown) => Array.isArray(value) ? value as Array<Record<string, unknown>> : null;
+    const messages = list(envelope.messages), human = list(envelope.humanResponses), outcomes = list(envelope.interactionOutcomes);
+    const projectedMessages = messages && projection.items(messages, item => String(item.id), item => item.body);
+    const projectedHuman = human && projection.items(human, item => String(item.id));
+    const projectedOutcomes = outcomes && projection.items(outcomes, item => String(item.id));
+    const { messages: _m, humanResponses: _h, interactionOutcomes: _o, [STORED_REVISIONS_KEY]: _r, ...rest } = envelope;
+    return { ...projection.value(rest), ...(projectedMessages ? { messages: projectedMessages.kept } : {}),
+      ...(projectedHuman ? { humanResponses: projectedHuman.kept } : {}),
+      ...(projectedOutcomes ? { interactionOutcomes: projectedOutcomes.kept } : {}),
+      [STORED_REVISIONS_KEY]: { messages: projectedMessages?.revisions ?? {} } };
+  } catch {
+    return null;
+  }
+}
+
+/** A run row as a run read returns it: its context snapshot's continuation replaced by its masked projection
+ * (storedContinuationProjection), whenever and however it was saved. */
+export async function withStoredContinuationProjection<T extends { companyId: string; id: string; contextSnapshot?: unknown;
+  nativeIssueId?: string | null; issueId?: string | null }>(db: Db, run: T): Promise<T> {
+  const context = run.contextSnapshot && typeof run.contextSnapshot === "object" && !Array.isArray(run.contextSnapshot)
+    ? run.contextSnapshot as Record<string, unknown> : null;
+  if (!context || !("executionContinuation" in context) || !context.executionContinuation) return run;
+  const issueId = run.nativeIssueId ?? run.issueId ?? (typeof context.issueId === "string" ? context.issueId : null);
+  const executionContinuation = await storedContinuationProjection(db, context.executionContinuation,
+    { companyId: run.companyId, issueId, runId: run.id });
+  return { ...run, contextSnapshot: { ...context, executionContinuation } };
 }
 
 /**
