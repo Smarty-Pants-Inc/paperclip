@@ -1,8 +1,10 @@
-import { and, eq, gt, inArray, isNull, sql } from "drizzle-orm";
-import { agentWakeupRequests, heartbeatRuns, issueComments, type Db } from "@paperclipai/db";
+import { and, eq, inArray, isNull, sql } from "drizzle-orm";
 import { queuedCommentIdsFromWakePayload, withQueuedCommentIdsInWakePayload } from "../lib/queued-comment-context.js";
+import { agentWakeupRequests, heartbeatRuns, issueComments, issues, type Db } from "@paperclipai/db";
+import { unansweredSteeredOpening } from "./conversation-owed-input.js";
+import { notifyDeferredExecutionWork } from "./deferred-execution-notifications.js";
+import { steeredReplyCoversSql } from "./steered-reply-coverage.js";
 
-const NO_SUMMARY_PLACEHOLDER = "Run completed. Agent did not post a summary comment this run (transcript withheld — see run log).";
 const record = (value: unknown): Record<string, unknown> => (value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {});
 
 /**
@@ -10,8 +12,7 @@ const record = (value: unknown): Record<string, unknown> => (value && typeof val
  * owns it any more, the live turn does). The turn owns it only until the run ends: when the run ends without a reply that COVERS the message, the message would be left with no reply
  * and no wake.
  *
- * Covered means: the run's exact reply receipt names it (continuousReplies), or the run saved a reply of its own AFTER the acknowledgement (the model saw the message when it wrote it).
- * A reply saved before the acknowledgement was written without it and covers nothing new.
+ * An exact reply receipt or a presented final must name the message. A progress note is never an answer.
  *
  * For each acknowledged message that is not covered, its cancelled wake is released ONCE: the wake goes back to `deferred_issue_execution` and the release drain that follows the run's end
  * promotes it as any deferred wake, in the kept conversation (the next run reads the session, including the cut turn's tool results). The run records the release
@@ -24,6 +25,7 @@ export async function releaseUncoveredSteeredWakes(db: Db, input: { companyId: s
       .from(heartbeatRuns).where(and(eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId))).for("update");
     if (!run) return [];
     const result = record(run.resultJson);
+    if (typeof record(result.personStop).requestedAt === "string") return [];
     const acknowledgements = Object.entries(record(result.queuedSteeringAcknowledgements))
       .flatMap(([commentId, value]) => { const ack = record(value); return ack.status === "acknowledged" ? [{ commentId, queueId: typeof ack.queueId === "string" ? ack.queueId : null,
         acknowledgedAt: typeof ack.acknowledgedAt === "string" ? new Date(ack.acknowledgedAt) : null }] : []; });
@@ -31,18 +33,36 @@ export async function releaseUncoveredSteeredWakes(db: Db, input: { companyId: s
     const released = record(result.steeredWakeReleases);
     const replyReceipts = Object.values(record(result.continuousReplies)).map(value => record(value).questionCommentIds);
     const done: string[] = [];
+    // The opening wake was consumed by this run, not cancelled by the steer. Retain its history and
+    // create one normal deferred request for the still-owed opening under the same run lock.
+    const opening = await unansweredSteeredOpening(tx, input.companyId, run.id);
+    if (opening && !released[opening.commentId]) {
+      const { issueId, commentId, userId } = opening;
+      const [wake] = await tx.insert(agentWakeupRequests).values({
+        companyId: input.companyId, agentId: run.agentId, source: "on_demand", triggerDetail: "manual",
+        reason: "issue_commented", status: "deferred_issue_execution", requestedAt: now,
+        requestedByActorType: "user", requestedByActorId: userId, idempotencyKey: `conversation-comment:${commentId}`,
+        payload: { issueId, commentId, steeredWakeReleasedFromRun: run.id, _paperclipWakeContext: {
+          issueId, taskId: issueId, taskKey: issueId, source: "issue.comment", wakeReason: "issue_commented",
+          commentId, wakeCommentId: commentId, wakeCommentIds: [commentId],
+        } },
+      }).returning({ id: agentWakeupRequests.id });
+      released[commentId] = { wakeId: wake!.id, at: now.toISOString() };
+      done.push(commentId);
+      await notifyDeferredExecutionWork(tx, { companyId: input.companyId, requestId: wake!.id });
+    }
     for (const ack of acknowledgements) {
       if (released[ack.commentId] || !ack.queueId || !ack.acknowledgedAt || Number.isNaN(ack.acknowledgedAt.getTime())) continue;
       if (replyReceipts.some(ids => Array.isArray(ids) && ids.includes(ack.commentId))) continue;
-      const [message] = await tx.select({ id: issueComments.id, issueId: issueComments.issueId }).from(issueComments).where(and(
+      const [message] = await tx.select({ id: issueComments.id, issueId: issueComments.issueId }).from(issueComments)
+        .innerJoin(issues, and(eq(issues.id, issueComments.issueId), eq(issues.companyId, issueComments.companyId), eq(issues.conversationAgentId, run.agentId)))
+        .where(and(
         eq(issueComments.id, ack.commentId), eq(issueComments.companyId, input.companyId), isNull(issueComments.deletedAt),
         sql`${issueComments.authorUserId} is not null`, isNull(issueComments.authorAgentId)));
       if (!message) continue;
-      const [reply] = await tx.select({ id: issueComments.id }).from(issueComments).where(and(
-        eq(issueComments.companyId, input.companyId), eq(issueComments.issueId, message.issueId), eq(issueComments.createdByRunId, run.id),
-        eq(issueComments.authorAgentId, run.agentId), isNull(issueComments.deletedAt), gt(issueComments.createdAt, ack.acknowledgedAt),
-        sql`btrim(${issueComments.body}) <> ''`, sql`${issueComments.body} <> ${NO_SUMMARY_PLACEHOLDER}`)).limit(1);
-      if (reply) continue;
+      const covered = await tx.execute(sql`select ${steeredReplyCoversSql({ companyId: sql`${input.companyId}::uuid`, issueId: sql`${message.issueId}::uuid`, runId: sql`${run.id}::uuid`,
+        agentId: sql`${run.agentId}::uuid`, commentId: sql`${ack.commentId}::text`, ackAt: sql`${ack.acknowledgedAt.toISOString()}::timestamptz` })} as covered`);
+      if (covered[0]?.covered === true) continue;
       const [wake] = await tx.select({ id: agentWakeupRequests.id, status: agentWakeupRequests.status, payload: agentWakeupRequests.payload }).from(agentWakeupRequests)
         .where(and(eq(agentWakeupRequests.id, ack.queueId), eq(agentWakeupRequests.companyId, input.companyId))).for("update");
       if (!wake || (wake.status !== "cancelled" && wake.status !== "deferred_issue_execution")) continue;
@@ -57,6 +77,7 @@ export async function releaseUncoveredSteeredWakes(db: Db, input: { companyId: s
       await tx.update(agentWakeupRequests).set({
         status: "deferred_issue_execution", finishedAt: null, error: null, updatedAt: now, payload,
       }).where(eq(agentWakeupRequests.id, wake.id));
+      await notifyDeferredExecutionWork(tx, { companyId: input.companyId, requestId: wake.id });
       released[ack.commentId] = { wakeId: wake.id, at: now.toISOString() };
       done.push(ack.commentId);
     }
