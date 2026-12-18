@@ -3,14 +3,15 @@ import { eq, sql } from "drizzle-orm";
 import { agents, documentAnnotationComments, documentAnnotationThreads, documents, heartbeatRuns, issueComments,
   issueDocuments, issues, issueThreadInteractions } from "@paperclipai/db";
 import { expect, it } from "vitest";
-import { describeEmbeddedPostgres, seedCompanyWithBoardAccess, useEmbeddedPostgres } from "../__tests__/helpers/route-test-harness.js";
-import { buildPaperclipWakePayload, createHeartbeatRunPreparation } from "./heartbeat/run-preparation.js";
-import { prepareHeartbeatTaskContext } from "./heartbeat/task-context.js";
-import { issueService } from "./issues.js";
-import { nativeCompletionRequestsWithSources } from "./native-runtime/completion-contracts.js";
-import { buildNativeSessionHandoff } from "./native-runtime/native-session-handoff.js";
-import { maskProviderInputAfterEnvironment } from "./provider-input-redaction.js";
-import { createRunOutputSecretStore } from "./run-secret-redaction.js";
+import { REDACTED_EVENT_VALUE } from "../redaction.js";
+import { buildPaperclipWakePayload, createHeartbeatRunPreparation } from "../services/heartbeat/run-preparation.js";
+import { prepareHeartbeatTaskContext } from "../services/heartbeat/task-context.js";
+import { issueService } from "../services/issues.js";
+import { nativeCompletionRequestsWithSources } from "../services/native-runtime/completion-contracts.js";
+import { buildNativeSessionHandoff } from "../services/native-runtime/native-session-handoff.js";
+import { maskProviderInputAfterEnvironment } from "../services/provider-input-redaction.js";
+import { createRunOutputSecretStore } from "../services/run-secret-redaction.js";
+import { describeEmbeddedPostgres, seedCompanyWithBoardAccess, useEmbeddedPostgres } from "./helpers/route-test-harness.js";
 
 describeEmbeddedPostgres("provider input excerpts", () => {
   const ctx = useEmbeddedPostgres("paperclip-provider-excerpts-");
@@ -111,17 +112,21 @@ describeEmbeddedPostgres("provider input excerpts", () => {
       .toEqual({ prompt: true, annotation: true, summary: true, plan: true, notes: true });
   });
 
-  it("cuts a chat completion and markdown from the masked comment even when the environment registers it late", async () => {
+  it.each([1, 2, 3, 4, 5, 6, 7])("masks the exact repeated prefix at a %i-character cut before and after registration", async cut => {
     const { db } = ctx;
     for (const late of [false, true]) {
       const f = await task(true);
-      const value = `Z${randomUUID()}`;
-      const lead = "x".repeat(4_000 - 4);
+      const value = `ZZZZZZZ${randomUUID()}`;
+      const lead = "x".repeat(4_000 - cut - 2) + "ZZ";
+      const expected = lead + REDACTED_EVENT_VALUE.slice(0, cut);
+      const sessionLead = "y".repeat(12_000 - cut - 2) + "ZZ";
+      const sessionText = sessionLead + value + " keep the ending";
       const [comment] = await db.insert(issueComments).values({ companyId: f.companyId, issueId: f.issueId,
         authorUserId: f.userId, authorType: "user", body: `${lead}${value} keep the ending` }).returning();
       if (!late) await f.register(value);
       const context: Record<string, unknown> = { issueId: f.issueId, taskId: f.issueId, conversationMode: true,
-        wakeReason: "issue_commented", source: "issue.comment", wakeCommentId: comment!.id, wakeCommentIds: [comment!.id] };
+        wakeReason: "issue_commented", source: "issue.comment", wakeCommentId: comment!.id, wakeCommentIds: [comment!.id],
+        paperclipAgentMessage: { text: sessionText, untrustedToolResults: [{ resultSummary: sessionText }] } };
       const preparation = createHeartbeatRunPreparation(db);
       const issue = await preparation.getIssueExecutionContext(f.companyId, f.issueId);
       const prepared = await prepareHeartbeatTaskContext(db, {
@@ -136,11 +141,14 @@ describeEmbeddedPostgres("provider input excerpts", () => {
       const { requests } = nativeCompletionRequestsWithSources(locals.safeWakeComments);
       const full = (context.paperclipWakeComment as { body: string }).body;
       const preview = String(locals.paperclipWakePayload?.comments[0]?.body);
-      expect({ late, clipped: locals.paperclipWakePayload?.comments[0]?.bodyTruncated,
-        end: full.endsWith(" keep the ending"), fullMasked: !full.includes(value), prefix: full.startsWith(preview),
-        requirement: requests.length === 1 && requests[0] === preview,
+      const session = locals.paperclipWakePayload?.agentMessage;
+      const expectedSession = sessionLead + REDACTED_EVENT_VALUE.slice(0, cut);
+      expect.soft({ late, clipped: locals.paperclipWakePayload?.comments[0]?.bodyTruncated,
+        full: full === lead + REDACTED_EVENT_VALUE + " keep the ending", exact: preview === expected,
+        requirement: requests.length === 1 && requests[0] === expected,
+        message: session?.text === expectedSession, result: session?.untrustedToolResults?.[0]?.resultSummary === expectedSession,
         fragment: JSON.stringify([context, requests]).includes(lead + value[0]) })
-        .toEqual({ late, clipped: true, end: true, fullMasked: true, prefix: true, requirement: true, fragment: false });
+        .toEqual({ late, clipped: true, full: true, exact: true, requirement: true, message: true, result: true, fragment: false });
     }
   });
 });
