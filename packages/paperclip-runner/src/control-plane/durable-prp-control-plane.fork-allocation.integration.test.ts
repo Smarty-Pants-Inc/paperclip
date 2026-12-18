@@ -592,6 +592,23 @@ describe("completed tool results", () => {
     });
   }, 60_000);
 
+  it.each([
+    ["a NaN", () => ({ text: "r".repeat(BIG), n: Number.NaN })],
+    ["an undefined member", () => ({ text: "r".repeat(BIG), gone: undefined })],
+    ["a Date and a Map", () => ({ text: "r".repeat(BIG), when: new Date(0), map: new Map([[1, 2]]) })],
+    ["a deeply nested value", () => { let deep: unknown = "x"; for (let level = 0; level < 80; level += 1) deep = { deep }; return { text: "r".repeat(BIG), deep }; }],
+  ])("settles a result holding %s: the runner's answer is accepted and the call settles, whatever is kept of the body", async (_name, make) => {
+    const result = make();
+    await withPlane({ "call-odd": result }, async (core, runner) => {
+      const { command } = await answeredCall(core, runner, { callId: "call-odd", operationId: "get_task_context", sourceSeq: 1, result }, true);
+      expect(core.commandOutcome(command.commandId)?.status).toBe("completed");
+      expect(core.semanticToolResultsSettled()).toBe(true);
+      // The connection survived the acknowledgement: the next event is taken.
+      runner.send(eventFrame(2, "harness.diagnostic", { text: "after" }));
+      expect(await runner.next()).toMatchObject({ kind: "ack", payload: { ackedSourceSeq: 2 } });
+    });
+  }, 60_000);
+
   it("never compacts a result the runner has not acknowledged, or a terminal paperclip_finish / paperclip_block result", async () => {
     const finish = { success: true, summary: "s".repeat(BIG) };
     const pending = { text: "p".repeat(BIG) };

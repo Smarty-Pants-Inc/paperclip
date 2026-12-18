@@ -907,10 +907,17 @@ function compactAcknowledgedToolResult(command: DurableRecoveryCoreCommand): voi
   const payload = command.payload;
   if (typeof payload.operationId !== "string" || terminalToolResultOperations.has(payload.operationId)) return;
   if (payload.payloadDigest !== undefined || !("result" in payload)) return;
-  const body = payload.result;
-  const bytes = Buffer.byteLength(JSON.stringify(body) ?? "null");
-  if (bytes < COMPACT_TOOL_RESULT_MIN_BYTES) return;
-  command.payload = { ...payload, result: { compacted: true, digest: canonicalDigest(body), bytes }, payloadDigest: controllerDigest(payload) };
+  // Compaction is an optimization of what is retained: a result it cannot digest (NaN, a Date or Map, an undefined member, a value past
+  // the canonical form's depth or size) is kept whole, and the acknowledgement it rides on is never refused because of it.
+  try {
+    const body = payload.result;
+    const bytes = Buffer.byteLength(JSON.stringify(body) ?? "null");
+    if (bytes < COMPACT_TOOL_RESULT_MIN_BYTES) return;
+    const compacted = { compacted: true, digest: canonicalDigest(body), bytes };
+    command.payload = { ...payload, result: compacted, payloadDigest: controllerDigest(payload) };
+  } catch {
+    // kept whole
+  }
 }
 
 /** Whether a command queued again carries the payload an existing command was queued with, compacted or not. */
