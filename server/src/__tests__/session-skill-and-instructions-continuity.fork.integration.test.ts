@@ -14,7 +14,7 @@ import { agentInstructionRevisionService } from "../services/agent-instruction-r
 import { connectionInstructionsWithUnavailableNotice, type ConnectionInstructionOmission } from "../services/connection-instructions.js";
 import { rebindNativeSessionCheckpoint, nativeToolContractFingerprintForTarget } from "../services/native-runtime/native-session-resume.js";
 import { matchesRemoteWarmExecution, piPackPredecessorMatches } from "../services/native-runtime/native-session-executor.js";
-import { readAgentInstructionsUpdateNotice, resumeAuthorizationsFor } from "../services/heartbeat/runtime-selection.js";
+import { readAgentInstructionsUpdateNotice, resumeAuthorizationsFor, connectionGuidanceUpdateNotice } from "../services/heartbeat/runtime-selection.js";
 import { readFileSync } from "node:fs";
 import { buildNativeExecutionInput } from "../services/native-runtime/native-execution-input.js";
 import { nativeRuntimeContextFixture } from "../services/native-runtime/runtime-context.test-fixture.js";
@@ -414,6 +414,126 @@ describePostgres("a saved Pi task session, a skill version bump and an instructi
     const predecessor = previousOf(modelPair);
     expect(piPackPredecessorMatches(predecessor, modelPair.current, predecessor.binding.runId, undefined, undefined, true)).toBe(true);
     expect(piPackPredecessorMatches(predecessor, modelPair.current, predecessor.binding.runId, undefined, undefined, undefined)).toBe(false);
+  });
+  // ---- the standing connection guidance is its own carried category ----
+
+  const guidanceBlock = (text: string) => ({ text, digest: createHash("sha256").update(text).digest("hex") });
+  const G1 = guidanceBlock("## Connection instructions\n\nUse the release checklist.");
+  /** A connection became available to the agent: its guidance joins the standing block. */
+  const G2 = guidanceBlock("## Connection instructions\n\nUse the release checklist.\n\n### Gamma\nUse the gamma checklist.");
+  /** The guidance of a held connection was edited. */
+  const G3 = guidanceBlock("## Connection instructions\n\nUse the new release checklist.");
+
+  async function guidanceFixture(saved = G1) {
+    const f = await seed();
+    await prepareRun(f, { standing: saved });
+    return f;
+  }
+
+  it("a connection newly available to the agent keeps the conversation: only the guidance category changed", async () => {
+    const f = await guidanceFixture();
+    const next = await prepareRun(f, { standing: G2 });
+    expect(next.session.resetTaskSession, String(next.session.sessionResetReason)).toBe(false);
+    expect(next.session.taskResumeSessionId).toBe(f.sessionId);
+    expect(next.session.sessionConfigFreshness.keptChangedCategories).toEqual(["connectionInstructions"]);
+    expect(next.session.connectionGuidanceReplayed).toBe(true);
+    expect(next.session.instructionsReplayed).toBe(false);
+  }, 90_000);
+
+  it("an edit of a held connection's guidance keeps it, and so does the guidance together with an instructions edit or a skill version", async () => {
+    const edited = await guidanceFixture();
+    const guidanceOnly = await prepareRun(edited, { standing: G3 });
+    expect(guidanceOnly.session.resetTaskSession, String(guidanceOnly.session.sessionResetReason)).toBe(false);
+    expect(guidanceOnly.session.connectionGuidanceReplayed).toBe(true);
+
+    const withInstructions = await guidanceFixture();
+    await editInstructions(withInstructions);
+    const both = await prepareRun(withInstructions, { standing: G2 });
+    expect(both.session.resetTaskSession, String(both.session.sessionResetReason)).toBe(false);
+    expect([...both.session.sessionConfigFreshness.keptChangedCategories].sort()).toEqual(["connectionInstructions", "instructions"]);
+    expect(both.session.connectionGuidanceReplayed).toBe(true);
+    expect(both.session.instructionsReplayed).toBe(true);
+
+    const withSkill = await guidanceFixture();
+    await bumpSkill(withSkill);
+    const skillAndGuidance = await prepareRun(withSkill, { standing: G2 });
+    expect(skillAndGuidance.session.resetTaskSession, String(skillAndGuidance.session.sessionResetReason)).toBe(false);
+    expect(skillAndGuidance.session.connectionGuidanceReplayed).toBe(true);
+    expect(skillAndGuidance.session.skillVersionsReplayed).toHaveLength(1);
+  }, 120_000);
+
+  it("controls: the guidance changed together with an adapter setting, or a skill added, still resets", async () => {
+    const config = await guidanceFixture();
+    const [agent] = await db.select().from(agents).where(eq(agents.id, config.agentId));
+    await db.update(agents).set({ adapterConfig: { ...agent!.adapterConfig, env: { GUIDANCE_PROBE: { type: "plain", value: "1" } } } }).where(eq(agents.id, config.agentId));
+    const withConfig = await prepareRun(config, { standing: G2 });
+    expect(withConfig.session.resetTaskSession).toBe(true);
+    expect(withConfig.session.connectionGuidanceReplayed).toBe(false);
+
+    const added = await guidanceFixture();
+    const [agentB] = await db.select().from(agents).where(eq(agents.id, added.agentId));
+    await db.update(agents).set({ adapterConfig: { ...agentB!.adapterConfig,
+      paperclipSkillSync: { desiredSkills: [added.skill.key, added.other.key, added.extra.key] } } }).where(eq(agents.id, added.agentId));
+    const withSkill = await prepareRun(added, { standing: G2 });
+    expect(withSkill.session.resetTaskSession).toBe(true);
+    expect(withSkill.session.connectionGuidanceReplayed).toBe(false);
+  }, 120_000);
+
+  it("a row saved before the category existed is kept at the deploy when nothing changed", async () => {
+    const f = await guidanceFixture();
+    // The row as the previous release stored it: the guidance sat inside the adapter config category, and there was no guidance category.
+    const [row] = await db.select().from(agentTaskSessions).where(eq(agentTaskSessions.agentId, f.agentId));
+    const params = row!.sessionParamsJson as Record<string, unknown>;
+    const stored = params.__paperclipConfigCategoryFingerprints as Record<string, string> | undefined;
+    expect(stored).toBeTruthy();
+    const unchanged = await prepareRun(f, { standing: G1 });
+    expect(unchanged.session.resetTaskSession, String(unchanged.session.sessionResetReason)).toBe(false);
+    const legacyFingerprints = { ...(unchanged.session.sessionConfigMetadata as { legacyCategoryFingerprints?: Record<string, string> }).legacyCategoryFingerprints
+      ?? unchanged.session.sessionConfigMetadata.categoryFingerprints };
+    delete (legacyFingerprints as Record<string, unknown>).connectionInstructions;
+    await db.update(agentTaskSessions).set({ sessionParamsJson: { ...params, __paperclipConfigCategoryFingerprints: legacyFingerprints } })
+      .where(eq(agentTaskSessions.id, row!.id));
+    const atDeploy = await prepareRun(f, { standing: G1 });
+    expect(atDeploy.session.resetTaskSession, String(atDeploy.session.sessionResetReason)).toBe(false);
+    expect(atDeploy.session.connectionGuidanceReplayed).toBe(false);
+    // The first change after the deploy, on a row the previous release saved, still resets once; the run that follows saves the new shape.
+    await db.update(agentTaskSessions).set({ sessionParamsJson: { ...params, __paperclipConfigCategoryFingerprints: legacyFingerprints } })
+      .where(eq(agentTaskSessions.id, row!.id));
+    const changed = await prepareRun(f, { standing: G2 });
+    expect(changed.session.resetTaskSession).toBe(true);
+  }, 120_000);
+
+  it("the native gate accepts a guidance difference only with the selection's authorization, alone or with the other rules", async () => {
+    const pair = (savedSkill: string, currentSkill: string, savedInstr: string, currentInstr: string) =>
+      nativePair({ connection: G1, skill: savedSkill, instructions: savedInstr }, { connection: G2, skill: currentSkill, instructions: currentInstr });
+    const guidance = (value: Authority & { allowPiConnectionGuidanceChange?: boolean }) => value as Authority;
+    const alone = pair("v1", "v1", "one", "one");
+    expect(resumes(alone, guidance({ allowPiConnectionGuidanceChange: true }))).toBe("provider-thread-123");
+    expect(resumes(alone, {})).toBeNull();
+    const withInstructions = pair("v1", "v1", "one", "two");
+    expect(resumes(withInstructions, guidance({ allowPiConnectionGuidanceChange: true, allowPiInstructionChange: true }))).toBe("provider-thread-123");
+    expect(resumes(withInstructions, guidance({ allowPiConnectionGuidanceChange: true }))).toBeNull();
+    expect(resumes(withInstructions, { allowPiInstructionChange: true })).toBeNull();
+    const withSkill = pair("v1", "v2", "one", "one");
+    expect(resumes(withSkill, guidance({ allowPiConnectionGuidanceChange: true, allowPiSkillVersionChange: true }))).toBe("provider-thread-123");
+    expect(resumes(withSkill, guidance({ allowPiConnectionGuidanceChange: true }))).toBeNull();
+    // Another part of the runtime context differing (the tool set) is still refused, authority or not.
+    const toolSet = pair("v1", "v1", "one", "one");
+    (toolSet.current.runtimeContext.mcp as { digest: string }).digest = "d".repeat(64);
+    toolSet.current.runtimeContext.aggregateDigest = canonicalNativeRuntimeContextDigest(toolSet.current.runtimeContext);
+    expect(resumes(toolSet, guidance({ allowPiConnectionGuidanceChange: true }))).toBeNull();
+    // The warm recovery's predecessor match takes the same authorization.
+    const previous = (alone.source.runnerProfileJson as { nativeExecutionInput: Parameters<typeof matchesRemoteWarmExecution>[0] }).nativeExecutionInput;
+    const warm = matchesRemoteWarmExecution as unknown as (a: unknown, b: unknown, c?: unknown, d?: unknown, e?: unknown, f?: unknown) => boolean;
+    expect(warm(previous, alone.current, undefined, undefined, undefined, true)).toBe(true);
+    expect(warm(previous, alone.current, undefined, undefined, undefined, undefined)).toBe(false);
+  });
+
+  it("the kept turn is told the current guidance", async () => {
+    const notice = connectionGuidanceUpdateNotice(G2);
+    expect(notice).toContain("Connection instructions changed");
+    expect(notice).toContain("Use the gamma checklist.");
+    expect(connectionGuidanceUpdateNotice(null)).toBeNull();
   });
 });
 
