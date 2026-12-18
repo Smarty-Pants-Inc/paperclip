@@ -1,5 +1,5 @@
 import { settleOwnableKind } from "../recovery/ownership-invariant-report.js";
-import { HEARTBEAT_RUN_TERMINAL_STATUSES } from "./run-terminal-statuses.js";
+import { HEARTBEAT_RUN_TERMINAL_STATUSES } from "./terminal-status.js";
 import { isRunHandedOffForShutdown, admittedRunCallsSettled, markRunHandedOffForShutdown } from "./shutdown-handoff.js";
 import { ORPHANED_RUN_LEASE_FAILURE_REASON } from "../environment-run-lease-settlement.js";
 import { ENVIRONMENT_LEASE_CONTROLLER_KEY } from "../environment-lease-controller.js";
