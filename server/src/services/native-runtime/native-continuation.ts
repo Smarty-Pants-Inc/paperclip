@@ -18,9 +18,9 @@ type WakeReviewContext = {
   threads: unknown[]; interaction?: unknown; truncated: boolean; totals: { openThreadCount: number };
 };
 /**
- * A plan or document review context that only names the task's documents (no open thread, no plan interaction, nothing
- * cut) brings the kept session nothing new: the documents' revisions are under the assignment digest. Any thread or
- * interaction keeps the full framing that renders it.
+ * A plan or document review context with no open thread, no plan interaction and nothing cut brings the kept session
+ * nothing new: the Plan's revision and body are in the task's brief, under the assignment digest, and the full framing
+ * renders no other document without a thread. Any thread or interaction keeps the full framing that renders it.
  */
 function quietReviewContext(context: WakeReviewContext | null | undefined) {
   return !context || (context.threads.length === 0 && context.totals.openThreadCount === 0 && !context.interaction && !context.truncated);
