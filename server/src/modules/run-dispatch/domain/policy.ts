@@ -121,6 +121,7 @@ export type QueuedRunStalenessErrorCode =
   | "issue_review_participant_changed"
   | "issue_continuation_waiting_on_review"
   | "issue_in_backlog"
+  | "stall_resume_superseded"
   | "interaction_addressee_cannot_run";
 
 export type StalenessDecision =

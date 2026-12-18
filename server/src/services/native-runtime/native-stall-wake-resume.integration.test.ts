@@ -184,12 +184,23 @@ describe("a stall wake's run that waits for a warm owner", () => {
     }
   }, 30_000);
 
-  it.each([true, false])("checks the still-open dependency under the provider dispatch lock (board edited: %s)", async edited => {
-    const { companyId, issueId, runId } = await waiter({ status: "blocked", wake: "stall" });
+  it.each(["unchanged", "new action", "own checkout", "later version"] as const)("rechecks the stall under the provider dispatch lock: %s", async change => {
+    const checkedOut = change === "own checkout" || change === "later version";
+    const edited = change === "new action" || change === "later version";
+    const { companyId, issueId, runId, agentId } = await waiter({ status: checkedOut ? "todo" : "blocked", wake: "stall", blockerDone: checkedOut });
     const [claim] = await recheck(runId);
+    if (checkedOut) await issueService(db).checkout(issueId, agentId, ["todo"], runId);
     const reservation = await reserveRunBudget(db, companyId, runId, null, {}, claim.leaseOwner);
-    if (edited) await issueService(db).update(issueId, { actorUserId: "test-board",
+    if (change === "new action") await issueService(db).update(issueId, { actorUserId: "test-board",
       unblockDescriptor: { owner: "board", action: "Hold for the board." } });
+    if (change === "later version") {
+      // Exercise the status trigger directly to isolate the version check: leave the
+      // same checkout in place, unlike a board edit which also drops that lock.
+      await db.update(issues).set({ status: "blocked" }).where(eq(issues.id, issueId));
+      await db.update(issues).set({ status: "in_progress" }).where(eq(issues.id, issueId));
+      const [task] = await db.select().from(issues).where(eq(issues.id, issueId));
+      expect(task).toMatchObject({ checkoutRunId: runId, statusVersion: 3 });
+    }
     let dispatched = false;
     const gate = await createPostgresRunDispatchAdapter(db).dispatchResolvedInteractionIfCurrent({ companyId, runId,
       reservationId: reservation.id, recoveryLeaseOwner: claim.leaseOwner, expectedStatus: "running", now: new Date(),
@@ -200,6 +211,8 @@ describe("a stall wake's run that waits for a warm owner", () => {
       const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
       expect(run).toMatchObject({ status: "cancelled", errorCode: "stall_resume_superseded" });
       expect(run.usageJson?.budgetDispatch).not.toHaveProperty("handedOffAt");
+      const [task] = await db.select().from(issues).where(eq(issues.id, issueId));
+      expect(task).toMatchObject({ executionRunId: null, checkoutRunId: null });
     }
   });
 

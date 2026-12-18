@@ -20,15 +20,18 @@ export function stallResumeClaimFields(issue: Task, run: Run) {
   return { contextSnapshot: sql`${heartbeatRuns.contextSnapshot} || ${JSON.stringify({ nativeStallResume: receipt })}::jsonb` };
 }
 
-/** Checkout may conflict because the child finished but its parent is still blocked.
- * Only the very same block the resume claimed permits work without checkout. */
-export async function stallResumeKeepsBlock(db: Db, run: Run & { companyId: string; agentId: string }, issueId: string) {
+/** Recheck before acquiring a sandbox and under the final dispatch lock. Only the very
+ * same block the resume claimed permits continuing after a checkout conflict. */
+export async function stallResumeStillCurrent(db: Db, run: Run & { companyId: string; agentId: string }, issueId: string,
+  checkoutConflict = false) {
   const [issue] = await db.select({ id: issues.id, status: issues.status, statusVersion: issues.statusVersion,
     checkoutRunId: issues.checkoutRunId, unblockDescriptor: issues.unblockDescriptor }).from(issues)
     .where(and(eq(issues.companyId, run.companyId), eq(issues.id, issueId), eq(issues.assigneeAgentId, run.agentId),
       eq(issues.executionRunId, run.id)));
-  return issue?.status === "blocked" && claimFor(run, issue)?.status === "blocked" &&
-    (!issue.checkoutRunId || issue.checkoutRunId === run.id) && !stallResumeSuperseded(run, issue);
+  if (!issue || (issue.checkoutRunId && issue.checkoutRunId !== run.id)) return false;
+  const claim = claimFor(run, issue);
+  return !!claim && (!checkoutConflict || (issue.status === "blocked" && claim.status === "blocked")) &&
+    !stallResumeSuperseded(run, issue);
 }
 
 /** A new unblock action bumps statusVersion even if status stays blocked. Parking
@@ -37,6 +40,7 @@ export function stallResumeSuperseded(run: Run, issue: Task & Pick<typeof issues
   const claim = claimFor(run, issue);
   if (!claim) return false;
   const ownCheckout = claim.status === "todo" && issue.status === "in_progress" && issue.checkoutRunId === run.id;
-  return claim.statusVersion !== issue.statusVersion || (claim.status !== issue.status && !ownCheckout) ||
+  // The issue status trigger advances the version exactly once for our own checkout.
+  return issue.statusVersion !== claim.statusVersion + (ownCheckout ? 1 : 0) || (claim.status !== issue.status && !ownCheckout) ||
     issue.status === "backlog" || issue.unblockDescriptor !== null;
 }

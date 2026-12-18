@@ -46,7 +46,7 @@ import { readUpgradeReadiness } from "./heartbeat/upgrade-readiness.js";
 import { DELIVERY_QUEUES } from "./delivery-work-notifications.js";
 import { writeExecutionControl } from "./execution-control-notifications.js";
 import { readFreshWorkspaceReadiness, verifyRetryWorkspace, type ContinuationReadiness } from "./fresh-workspace-continuation.js";
-import { stallResumeKeepsBlock, STALL_RESUME_SUPERSEDED } from "./native-runtime/native-stall-resume.js";
+import { stallResumeStillCurrent, STALL_RESUME_SUPERSEDED } from "./native-runtime/native-stall-resume.js";
 import { settleFailedNativeRecoveryPreparation } from "./native-runtime/native-recovery-preparation-failure.js";
 import { promptInjectionPreventionService } from "./prompt-injection-prevention.js";
 import { responsibilitySummaryModelGenerator } from "./responsibility-summary-generator.js";
@@ -2623,6 +2623,8 @@ export function heartbeatService(
         }
         issueContext = await timePreparation("issue_context", () => getIssueExecutionContext(agent.companyId, issueId));
       }
+      const stallResume = runOptions.nativeLeaseOwner && context.blockerStall;
+      let checkoutConflict = false;
       if (
         issueId &&
         issueContext &&
@@ -2695,7 +2697,6 @@ export function heartbeatService(
           context[PAPERCLIP_HARNESS_CHECKOUT_KEY] = true;
         } else {
           // A stall resume may discuss a blocker, not lift a block or start parked work.
-          const stallResume = runOptions.nativeLeaseOwner && context.blockerStall;
           try {
             await timePreparation("issue_checkout", () => issuesSvc.checkout(
               issueId,
@@ -2706,30 +2707,32 @@ export function heartbeatService(
             context[PAPERCLIP_HARNESS_CHECKOUT_KEY] = true;
           } catch (error) {
             if (!isCheckoutConflictError(error)) throw error;
-            if (stallResume && !await stallResumeKeepsBlock(db, run, issueId)) {
-              // A restart can still own a live Runner and must take the normal Stop path.
-              if (runOptions.nativeRestartRecovery) throw new StaleExecutionContinuationError("continuation_task_ownership_changed");
-              // This same-run attempt has not dispatched. Cancel only under its own claim;
-              // the dispatcher's settleUnstartedNativeSessionResume releases that lease.
-              const reason = "The task changed while its blocker-stall wake was waiting to resume.";
-              const cancelled = await setRunStatusIfRunning(run.id, "cancelled", {
-                finishedAt: new Date(), errorCode: STALL_RESUME_SUPERSEDED, error: reason,
-              }, undefined, { setupFailure: true, writeCondition: sql`exists (select 1 from ${nativeRunFinalizations}
-                where ${nativeRunFinalizations.runId} = ${run.id} and ${nativeRunFinalizations.companyId} = ${run.companyId}
-                  and ${nativeRunFinalizations.issueId} = ${issueId} and ${nativeRunFinalizations.leaseOwner} = ${runOptions.nativeLeaseOwner}
-                  and ${nativeRunFinalizations.leaseExpiresAt} > clock_timestamp()
-                  and ${nativeRunFinalizations.phase} = 'observed' and ${nativeRunFinalizations.resultId} is null)` });
-              if (cancelled.updated) {
-                await setWakeupStatus(run.wakeupRequestId, "skipped", { finishedAt: new Date(), error: reason });
-                await releaseIssueExecutionAndPromote(cancelled.run, { suppressImmediateRecovery: true });
-                await finalizeAgentStatus(run.agentId, "cancelled");
-              }
-              return;
-            }
+            checkoutConflict = true;
             context[PAPERCLIP_HARNESS_CHECKOUT_KEY] = false;
           }
           issueContext = await timePreparation("issue_context", () => getIssueExecutionContext(agent.companyId, issueId));
         }
+      }
+      // Open dependencies skip checkout entirely. They must not hide a newer board decision.
+      if (issueId && stallResume && !await stallResumeStillCurrent(db, run, issueId, checkoutConflict)) {
+        // A restart can still own a live Runner and must take the normal Stop path.
+        if (runOptions.nativeRestartRecovery) throw new StaleExecutionContinuationError("continuation_task_ownership_changed");
+        // This same-run attempt has not dispatched. Cancel only under its own claim;
+        // the dispatcher's settleUnstartedNativeSessionResume releases that lease.
+        const reason = "The task changed while its blocker-stall wake was waiting to resume.";
+        const cancelled = await setRunStatusIfRunning(run.id, "cancelled", {
+          finishedAt: new Date(), errorCode: STALL_RESUME_SUPERSEDED, error: reason,
+        }, undefined, { setupFailure: true, writeCondition: sql`exists (select 1 from ${nativeRunFinalizations}
+          where ${nativeRunFinalizations.runId} = ${run.id} and ${nativeRunFinalizations.companyId} = ${run.companyId}
+            and ${nativeRunFinalizations.issueId} = ${issueId} and ${nativeRunFinalizations.leaseOwner} = ${runOptions.nativeLeaseOwner}
+            and ${nativeRunFinalizations.leaseExpiresAt} > clock_timestamp()
+            and ${nativeRunFinalizations.phase} = 'observed' and ${nativeRunFinalizations.resultId} is null)` });
+        if (cancelled.updated) {
+          await setWakeupStatus(run.wakeupRequestId, "skipped", { finishedAt: new Date(), error: reason });
+          await releaseIssueExecutionAndPromote(cancelled.run, { suppressImmediateRecovery: true });
+          await finalizeAgentStatus(run.agentId, "cancelled");
+        }
+        return;
       }
       if (
         issueId &&

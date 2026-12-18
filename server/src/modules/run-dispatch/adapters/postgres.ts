@@ -60,6 +60,7 @@ import { emitAgentTaskRun } from "../../../services/agent-task-run-telemetry.js"
 import { issueService } from "../../../services/issues.js";
 import { verifyBlockerStallWake } from "../../../services/recovery/blocker-stall-wakeups.js";
 import { verifyIssueMonitorWake } from "../../../services/issue-monitors.js";
+import { stallResumeStillCurrent, STALL_RESUME_SUPERSEDED } from "../../../services/native-runtime/native-stall-resume.js";
 import { readPredecessorRetirementFallback } from "../../../services/native-runtime/predecessor-retirement.js";
 import {
   issueTreeControlService,
@@ -271,8 +272,12 @@ export function createPostgresRunDispatchAdapter(
       // Already-admitted ordinary work owes the budget/run gate, not another
       // continuation or chat-control issue lock. Its authority is captured on
       // the run and reservation; protected recovery retains its admission.
-      const hintedIssueId = input.enforceContinuationOwnership === false ? null
-        : readNonEmptyString(parseObject(hint.contextSnapshot).issueId);
+      // A resumed stall needs the issue lock through handoff even when it is not
+      // a resolved interaction. Recheck the hint against the locked run below.
+      const ownershipIssue = (context: HeartbeatRun["contextSnapshot"]) =>
+        input.enforceContinuationOwnership === false && !(input.recoveryLeaseOwner && context?.blockerStall)
+          ? null : readNonEmptyString(context?.issueId);
+      const hintedIssueId = ownershipIssue(hint.contextSnapshot);
 
       const locked = async (typedTx: Db, publications: ActivityPublication[]) => {
         // Configuration writers own config -> issue -> run. Never wait for a
@@ -310,8 +315,7 @@ export function createPostgresRunDispatchAdapter(
           .then((rows) => rows[0] ?? null);
         if (!run) return { kind: "missing" as const };
 
-        const lockedIssueId = input.enforceContinuationOwnership === false ? null
-          : readNonEmptyString(parseObject(run.contextSnapshot).issueId);
+        const lockedIssueId = ownershipIssue(run.contextSnapshot);
         if (lockedIssueId !== hintedIssueId) return { kind: "retry" as const };
         return { kind: "value" as const, value: await operation(typedTx, run, publications) };
       };
@@ -1313,6 +1317,9 @@ export function createPostgresRunDispatchAdapter(
           executionRunId: null,
           executionAgentNameKey: null,
           executionLockedAt: null,
+          ...(decision.errorCode === STALL_RESUME_SUPERSEDED ? {
+            checkoutRunId: sql`case when ${issues.checkoutRunId} = ${row.id} then null else ${issues.checkoutRunId} end`,
+          } : {}),
           updatedAt: now,
         })
         .where(
@@ -1651,10 +1658,22 @@ export function createPostgresRunDispatchAdapter(
         admittedRecovery: Boolean(input.recoveryLeaseOwner) });
       if (budgetBlock) return { dispatched: false as const, admissionBlockReason: budgetBlock };
       if (input.recoveryLeaseOwner) {
-        const [owner] = run.runtimeMode === "native" ? await tx.select({ id: nativeRunFinalizations.runId }).from(nativeRunFinalizations).where(and(
+        const [owner] = run.runtimeMode === "native" ? await tx.select({ id: nativeRunFinalizations.runId, issueId: nativeRunFinalizations.issueId,
+          phase: nativeRunFinalizations.phase, resultId: nativeRunFinalizations.resultId }).from(nativeRunFinalizations).where(and(
           eq(nativeRunFinalizations.companyId, run.companyId), eq(nativeRunFinalizations.runId, run.id),
           eq(nativeRunFinalizations.leaseOwner, input.recoveryLeaseOwner), sql`${nativeRunFinalizations.leaseExpiresAt} > clock_timestamp()`)) : [];
         if (!owner) return { dispatched: false as const, admissionBlockReason: "Native recovery no longer owns provider dispatch" };
+        if (!stopRecovery && run.contextSnapshot?.blockerStall) {
+          const issueId = readNonEmptyString(run.contextSnapshot.issueId);
+          if (!issueId || issueId !== owner.issueId || owner.phase !== "observed" || owner.resultId !== null)
+            return { dispatched: false as const, admissionBlockReason: "Stall resume no longer owns provider dispatch" };
+          if (!await stallResumeStillCurrent(tx, run, issueId)) {
+            return { dispatched: false as const, cancellation: await cancelStaleRunInTx(tx, run, issueId, {
+              stale: true, errorCode: STALL_RESUME_SUPERSEDED, reason: "The task changed before its blocker-stall wake could resume.",
+              details: { issueId },
+            }, input.expectedStatus, input.now, true) };
+          }
+        }
       }
       await tx.update(heartbeatRuns).set({ usageJson: sql`coalesce(${heartbeatRuns.usageJson}, '{}'::jsonb)
         || ${JSON.stringify({ budgetDispatch: { ...claim, handedOffAt: new Date().toISOString() } })}::jsonb` })
