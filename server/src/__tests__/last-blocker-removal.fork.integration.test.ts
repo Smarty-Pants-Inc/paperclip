@@ -327,14 +327,13 @@ describeAttentionEmbeddedPostgres("removing the last dependency of a blocked tas
     expect((await issueService(h.db).getById(issueId))?.status).toBe("backlog");
   });
 
-  it.each(["before", "after"])("respects a same-assignee action %s the dependency-only release", async when => {
+  it.each(["before", "after (board)", "after (assignee)"])("respects an independent action %s release", async when => {
     const { companyId, agentId, issueId, heartbeat, patch, wakes } = await fixture("native");
-    const unblockDescriptor = { owner: { agentId }, action: "Wait for the signed release." };
+    const unblockDescriptor = { owner: when === "after (board)" ? "board" : { agentId }, action: "Wait for the signed release." };
     if (when === "before") await patch({ unblockDescriptor });
     await patch({ blockedByIssueIds: [] });
-    if (when === "after") {
-      // Removing the last dependency already moved the task to todo. A new
-      // wait must set blocked; its action must survive the older wake.
+    if (when !== "before") {
+      // Once the task is todo, only a fresh blocked decision can set an action.
       await patch({ unblockDescriptor }, h.db, 422);
       expect((await issueService(h.db).getById(issueId))?.status).toBe("todo");
       await patch({ status: "blocked", unblockDescriptor });
@@ -345,8 +344,22 @@ describeAttentionEmbeddedPostgres("removing the last dependency of a blocked tas
     await heartbeat.drainActiveRunExecutions();
     expect.soft((await wakes()).some(wake => wake.runId)).toBe(false);
     const runs = await h.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, companyId));
-    expect.soft(runs.filter(run => run.contextSnapshot?.wakeReason === reason)).toHaveLength(0);
-    expect(await issueService(h.db).getById(issueId)).toMatchObject({ status: "blocked", unblockDescriptor });
+    const deliveries = runs.filter(run => run.contextSnapshot?.wakeReason);
+    expect.soft(deliveries.filter(run => run.contextSnapshot?.wakeReason === reason)).toHaveLength(0);
+    if (when === "after (assignee)") {
+      // On the base, naming the assignee as unblock owner explicitly asks
+      // that agent to act. The older removal must not deliver a second turn.
+      const requests = deliveries.filter(run => run.contextSnapshot?.wakeReason === "issue_unblock_requested");
+      expect(requests.map(run => [run.agentId, run.status])).toEqual([[agentId, "succeeded"]]);
+      expect(requests[0]!.contextSnapshot?.nativeStatusWakeIntentId).toBeUndefined();
+      expect(requests[0]!.contextSnapshot?.wakeReasons ?? []).not.toContain(reason);
+      const [wake] = await h.db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, requests[0]!.wakeupRequestId!));
+      expect(wake?.payload?.mutation).not.toBe("blocker_removed");
+      expect((await issueService(h.db).getById(issueId))?.status).toBe("in_progress");
+    } else {
+      expect(deliveries).toHaveLength(0);
+      expect(await issueService(h.db).getById(issueId)).toMatchObject({ status: "blocked", unblockDescriptor });
+    }
   });
 
   it.each(["missing", "mismatched"])("refuses a removal whose block activity ID is %s", async kind => {
