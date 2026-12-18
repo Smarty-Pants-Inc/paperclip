@@ -130,9 +130,11 @@ full store the code is `api_response_company_storage_limit` and the receipt says
 `response not saved: company capture limit full`. Do not repeat the write to
 retrieve its response.
 
-If capture limits prevent saving an assigned tool’s result, the caller gets a
-bounded UTF-8 preview marked `not saved` with `responseCaptureError`. There is
-no artifact or continuation. Do not repeat the action to get the rest.
+If capture admission is refused (`RunnerApiResponseLimitError`) or an assigned
+tool’s result exceeds the capture size limit, the caller gets a bounded UTF-8
+preview marked `not saved` with `responseCaptureError`. There is no artifact
+or continuation. An ambiguous backend failure remains an uncertain delivery
+outcome. Do not repeat the action to get the rest.
 
 Operators can set `PAPERCLIP_RUNNER_API_COMPANY_CAPTURE_MAX_BYTES` to a positive
 safe integer of at least 1 GiB. Invalid values fall back to 20 GiB. No zero or
