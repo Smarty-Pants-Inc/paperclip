@@ -148,11 +148,8 @@ describe("a kept Pi session across a runtime-context prompt change", () => {
     const selected = select(execution(previousRunId, sealed(saved)), execution(currentRunId, sealed(both)),
       { allowPiSkillVersionChange: true, allowPiInstructionChange: true });
     expect((selected.execution as { runtimeContext?: Context }).runtimeContext).toEqual(sealed(both));
-  });
-
-  it("still refuses, under both authorities, a skill bump and an instructions edit together with anything else", () => {
-    const saved = { ...currentParts, skills: skill("version-1", "b") };
-    const both = { ...editedInstructions(saved), skills: skill("version-2", "c") };
+    // Under both authorities, anything else changed with them still refuses (the negative half of this cell: dropping the digest equality in
+    // piSkillVersionsAndInstructionsChanged fails it).
     const authority = { allowPiSkillVersionChange: true, allowPiInstructionChange: true };
     const refused = (next: Omit<Context, "aggregateDigest">) =>
       select(execution(previousRunId, sealed(saved)), execution(currentRunId, sealed(next)), authority).checkpoint;
