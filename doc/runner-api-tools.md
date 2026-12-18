@@ -103,28 +103,38 @@ snapshot. Explicit deliverables use the existing attachment/work-product flow. M
 bounded by the inline prefix and stream buffers. Binary responses also become
 assets; text previews are limited to 2,000 bytes.
 
-Large captures reserve 1 GiB against a **durable 4 GiB per-run capture budget**
-before creating a file. A completed capture settles to its actual byte count;
-failed/interrupted captures retain the full reservation to bound retry loops.
-A process restart does not reset that budget. Small inline responses without explicit export and reads
-of existing assets need no reservation. Concurrent large captures are limited
-to **two per company and four per server process**, including the storage upload
-and temporary-file cleanup. Budget exhaustion returns `api_response_capture_limit`.
-Successful REST reads can wait up to two seconds for a slot, with at most two
-waiting reads per company and eight per server process. A release lets an eligible
-read finish its existing response. If the queue is full or the wait expires, the
-read returns `api_response_capture_busy` with `retryAfter` in seconds. Mutation
-responses still fail immediately at slot contention. A **20 GiB company-wide quota** counts all stored `runner-api` snapshots plus
-unattached reservations. Admission uses a company database lock, so runs and
-server processes share the same quota. Existing snapshots from before this
-change count too. Attaching an asset converts its reservation to actual stored
-bytes; deleting the asset frees that capacity. Small binary snapshots also need
-storage admission. Ordinary inline text/JSON and existing-asset pages do not.
+A capture reserves 1 GiB against a **durable 4 GiB per-run budget**. A completed
+capture charges its actual size. A restart does not reset the budget. Exhaustion
+returns `api_response_capture_limit`. The separate **20 GiB company quota**
+counts stored snapshots and unattached reservations across runs and servers.
 
-Saved responses to non-GET requests and saved app tool results go under
-`runner-api/keep/`. They still count toward the company quota, but Paperclip
-never evicts them to make room. If evicting eligible GET snapshots cannot free
-enough space, a new capture returns `api_response_company_storage_limit`.
+Before an API mutation or assigned tool runs, Paperclip tries to reserve 1 GiB
+of **run** budget but no company space or transfer slot. An inline result
+releases that reservation without displacing another action’s response. A full
+store does not block the action. Before uploading a larger result, Paperclip
+reserves its actual size under the company lock, reclaiming eligible old GET
+snapshots only if needed.
+Saved non-GET responses and assigned tool results under `runner-api/keep/`
+count toward the quota but are never evicted to make room.
+
+Only results that need storage, including small binary responses, take a slot.
+Each server process allows **two transfers per company and four in total**
+through upload and cleanup. Successful REST reads and action results can wait
+up to two seconds, with two waiters per company and eight per process. If the
+queue is full or the wait expires, reads return `api_response_capture_busy`
+with `retryAfter` in seconds.
+
+If a mutation response cannot be saved because of these limits, the caller and
+replay get the HTTP status and `responseCaptureError`, not an artifact. For a
+full store the code is `api_response_company_storage_limit` and the receipt says
+`response not saved: company capture limit full`. Do not repeat the write to
+retrieve its response.
+
+If capture admission is refused (`RunnerApiResponseLimitError`) or an assigned
+tool’s result exceeds the capture size limit, the caller gets a bounded UTF-8
+preview marked `not saved` with `responseCaptureError`. There is no artifact
+or continuation. An ambiguous backend failure remains an uncertain delivery
+outcome. Do not repeat the action to get the rest.
 
 Operators can set `PAPERCLIP_RUNNER_API_COMPANY_CAPTURE_MAX_BYTES` to a positive
 safe integer of at least 1 GiB. Invalid values fall back to 20 GiB. No zero or

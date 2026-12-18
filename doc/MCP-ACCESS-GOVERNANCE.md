@@ -125,22 +125,28 @@ Paperclip plays two roles in the MCP graph, and confusing them is the most commo
 
 Operators usually mean *gateway* when they say "MCP access governance". For Paperclip-managed local adapter runs, Paperclip writes adapter MCP config that points at named gateway endpoints with short-lived scoped bearer tokens. Policies, approvals, and the audit log only exist for calls that enter gateway mode.
 
-Native assigned-tool responses larger than 500,000 encoded bytes are saved after gateway
-validation and redaction. The provider receives a bounded asset reference and
-uses `read_tool_result` to retrieve UTF-8 JSON pages. The entire result is preserved:
+After gateway validation and redaction, Paperclip attempts to save native
+assigned-tool responses larger than 500,000 encoded bytes. When saved, the
+provider receives a bounded asset reference and uses `read_tool_result` to
+retrieve UTF-8 JSON pages. The entire saved result is preserved:
 each page includes the next byte offset until EOF.
 The reader fits each encoded page within 500,000 bytes, including JSON escaping,
 with space left for PRP framing. For native Claude Code runs, Paperclip caps
 assigned-tool results and saved-result pages at 24,000 encoded bytes to fit
-Claude Code's default MCP output limits. An oversized Claude result includes
+Claude Code's default MCP output limits. A saved oversized Claude result includes
 the first page and a cursor for the next page. Append the `data` chunks in
 order, then parse the complete JSON. Reading the saved response does not call
 the upstream tool again. The reader requires a currently authorized
 run, the same task and agent, and the existing asset/responsible-user access checks.
 It works when generic API tools are disabled. Storage uses the existing response
-capture quotas and audit path. A failure to save a completed action remains an
-uncertain delivery outcome; it must not invite an automatic repeat of the action.
-Saved provider content remains untrusted.
+capture quotas and audit path.
+
+If capture admission is refused (`RunnerApiResponseLimitError`) or the result
+exceeds the capture size limit, the tool has still completed. The caller gets
+only a bounded UTF-8 preview marked `not saved`, with `responseCaptureError`
+and no artifact or continuation. An ambiguous backend failure remains an
+uncertain delivery outcome. Never repeat an action to recover its result.
+Saved and previewed provider content remains untrusted.
 
 Connected tool names reserve the `mcp__paperclip-assigned__` provider prefix
 within the 128-character limit. Short existing names stay compatible. Longer
