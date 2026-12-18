@@ -1,0 +1,162 @@
+import { randomUUID } from "node:crypto";
+import express from "express";
+import request from "supertest";
+import { and, eq } from "drizzle-orm";
+import { beforeAll, describe, expect, it } from "vitest";
+import {
+  agents, agentWakeupRequests, chatActions, chatConversations, chatDeliveries, chatIdentityLinks,
+  chatMessageLinks, completionContracts, heartbeatRuns, issueComments, issues, nativeRunFinalizations, statusDecisions,
+} from "@paperclipai/db";
+import { createChatChannelHarness } from "../../__tests__/chat-channels/harness.js";
+import { createGitHubHarness } from "../../__tests__/chat-channels/github-harness.js";
+import { createGitHubReviewHarness } from "../../__tests__/chat-channels/github-review-harness.js";
+import { boardActor } from "../../__tests__/chat-channels/providers.js";
+import { errorHandler } from "../../middleware/error-handler.js";
+import { issueRoutes } from "../../routes/issues.js";
+import { githubAutomaticReviewEvent } from "../chat-github-events.js";
+import { githubChatReviewService } from "../chat-github-reviews.js";
+import { chatRunSourceMessageId } from "../chat-channels/run-origin.js";
+import { readInheritedGitHubReviewWait, readInheritedGitHubReviewWaits } from "../chat-channels/github/review-wait.js";
+import { initializeRunIdentity } from "../run-identity.js";
+import { finalizeNativeRun } from "./native-run-finalizer.js";
+import { PaperclipControlPlanePort } from "./paperclip-control-plane-port.js";
+import { CONTROL_PLANE_CONFORMANCE_OPEN, CONTROL_PLANE_CONFORMANCE_RESULT,
+  CONTROL_PLANE_CONFORMANCE_TERMINAL } from "../../vendor/paperclip-runner/testing.js";
+
+describe("GitHub review provenance across a board Retry", () => {
+  const h = createChatChannelHarness();
+  const { reviewBotFixture } = createGitHubReviewHarness(h, createGitHubHarness(h));
+  let db: typeof h.db;
+  beforeAll(() => { db = h.db; });
+  const userId = "owner-user";
+  const head = "b".repeat(40);
+
+  async function task(kind: "review" | "missing" | "plain") {
+    const bot = kind === "plain" ? null : await reviewBotFixture();
+    const { companyId, assignedAgentId: agentId } = bot ?? await h.seedCompany();
+    const issueId = randomUUID(), runId = randomUUID(), commentId = randomUUID();
+    // Leave the real Retry queued so the test can drive identity initialization before any provider turn.
+    await db.update(agents).set({ status: "running", runtimeConfig: { heartbeat: { maxConcurrentRuns: 1, wakeOnDemand: true } } })
+      .where(eq(agents.id, agentId));
+    await db.insert(heartbeatRuns).values({ companyId, agentId, status: "running", startedAt: new Date() });
+    await db.insert(issues).values({ id: issueId, companyId, title: "Review", status: "blocked", assigneeAgentId: agentId,
+      responsibleUserId: userId, originKind: bot ? "chat_channel" : "manual" });
+    if (bot) {
+      const endpointId = bot.endpoint.id, conversationId = randomUUID(), deliveryId = randomUUID();
+      const [resource] = await bot.service.listResources(endpointId);
+      await db.insert(chatConversations).values({ id: conversationId, companyId, endpointId, issueId, resourceId: resource!.id,
+        externalConversationId: "paperclipai/paperclip", externalThreadId: "github:paperclipai/paperclip:5", externalLabel: "Review", state: "active" });
+      const context = githubAutomaticReviewEvent({ action: "opened", repository: { id: 97531, full_name: "paperclipai/paperclip" },
+        sender: { id: 42, login: "octocat" }, pull_request: { number: 5, title: "Review", body: "", draft: false,
+          base: { sha: "a".repeat(40), ref: "main" }, head: { sha: head }, user: { id: 42, login: "octocat" }, labels: [] } }, deliveryId);
+      await db.insert(issueComments).values({ id: commentId, companyId, issueId, authorUserId: userId, body: "Review this change" });
+      await db.insert(chatDeliveries).values({ id: deliveryId, companyId, endpointId, conversationId, principalId: bot.principal.id,
+        providerEventId: deliveryId, deduplicationKey: deliveryId, eventKind: "message", state: "processed", processedAt: new Date(),
+        normalizedEvent: { githubAutomatic: { context } } });
+      if (kind !== "missing") await db.insert(chatMessageLinks).values({ companyId, endpointId, conversationId, commentId,
+        deliveryId, direction: "inbound", providerMessageId: deliveryId });
+      bot.setSupplementalProviderFetch(async input => String(input).endsWith("/repos/paperclipai/paperclip/pulls/5")
+        ? Response.json({ number: 5, state: "open", head: { sha: head } }) : undefined);
+    }
+    const binding = { companyId, agentId, issueId };
+    const read = (id: string) => githubChatReviewService(db, bot!.providerFetch)
+      .execute({ ...binding, runId: id }, "read_pull_request", { section: "metadata" });
+    // A continuation of an accepted message has its source through its parent, not a fresh inbound wake.
+    const [original] = await db.insert(heartbeatRuns).values({ ...binding, status: "succeeded", responsibleUserId: userId,
+      finishedAt: new Date(), contextSnapshot: { issueId, ...(bot && { source: "chat:github", wakeCommentId: commentId }) } }).returning();
+    await initializeRunIdentity(db, { companyId, issueId, runId: original!.id, responsibleUserId: userId,
+      cause: "issue_commented", messageIds: bot ? [commentId] : [] });
+    await db.insert(heartbeatRuns).values({ ...binding, id: runId, status: "running", responsibleUserId: userId,
+      contextSnapshot: { issueId, source: "issue.tree_resume" } });
+    await initializeRunIdentity(db, { companyId, issueId, runId, responsibleUserId: userId, parentRunId: original!.id, cause: "issue_tree_resumed" });
+    if (kind === "review") await expect(read(runId)).resolves.toMatchObject({ pull: { number: 5, head: { sha: head } } });
+    await db.update(heartbeatRuns).set({ status: "failed", errorCode: "adapter_failed", finishedAt: new Date() }).where(eq(heartbeatRuns.id, runId));
+    const app = express();
+    app.use(express.json());
+    app.use((req, _res, next) => { req.actor = boardActor(companyId); next(); });
+    app.use("/api", issueRoutes(db, h.createStorageService().storage, { chatRunRetries: bot?.service }));
+    app.use(errorHandler);
+    const retry = () => request(app).post(`/api/issues/${issueId}/retry`).send({ idempotencyKey: randomUUID(), observedRunId: runId });
+    return { ...binding, runId, commentId, read, retry, bot };
+  }
+
+  async function retryTask(f: Awaited<ReturnType<typeof task>>) {
+    const response = await f.retry().expect(202);
+    expect(response.body).toMatchObject({ accepted: true, observedRunId: f.runId });
+    expect(response.body.chatActionId).toBeUndefined();
+    const [intent] = await h.readAgentWakeupRequestsById(response.body.requestId);
+    expect(intent).toMatchObject({ status: "coalesced", runId: expect.any(String) });
+    const [queued] = await h.readHeartbeatRunsById(intent!.runId!);
+    expect(queued).toMatchObject({ status: "queued", contextSnapshot: { previousRunId: f.runId, taskRetryRequestId: intent!.id } });
+    expect(queued!.contextSnapshot).not.toHaveProperty("wakeCommentId");
+    await db.update(agentWakeupRequests).set({ status: "claimed", claimedAt: new Date() }).where(eq(agentWakeupRequests.id, queued!.wakeupRequestId!));
+    await db.update(heartbeatRuns).set({ status: "running", startedAt: new Date() }).where(eq(heartbeatRuns.id, queued!.id));
+    await initializeRunIdentity(db, { companyId: f.companyId, issueId: f.issueId, runId: queued!.id,
+      responsibleUserId: userId, cause: "task_retry" });
+    const [run] = await h.readHeartbeatRunsById(queued!.id);
+    return run!;
+  }
+
+  it("keeps the original GitHub request through Retry and continuation without replaying it", async () => {
+    const f = await task("review");
+    const retry = await retryTask(f);
+    expect.soft(await chatRunSourceMessageId(db, retry, { provider: "github" })).toBe(f.commentId);
+    await expect(f.read(retry.id)).resolves.toMatchObject({ pull: { number: 5, head: { sha: head } } });
+    await db.update(heartbeatRuns).set({ status: "failed", finishedAt: new Date() }).where(eq(heartbeatRuns.id, retry.id));
+    const [next] = await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, issueId: f.issueId,
+      status: "running", retryOfRunId: retry.id, contextSnapshot: { issueId: f.issueId } }).returning();
+    await initializeRunIdentity(db, { companyId: f.companyId, issueId: f.issueId, runId: next!.id, responsibleUserId: userId, cause: "continuation" });
+    await expect(f.read(next!.id)).resolves.toMatchObject({ pull: { number: 5, head: { sha: head } } });
+    expect(await db.select().from(chatActions).where(and(eq(chatActions.companyId, f.companyId), eq(chatActions.kind, "failed_run_retry")))).toEqual([]);
+    await db.update(chatIdentityLinks).set({ status: "revoked" }).where(eq(chatIdentityLinks.endpointId, f.bot!.endpoint.id));
+    await expect(f.read(next!.id)).rejects.toMatchObject({ status: 403 });
+  });
+
+  it("directs a review with no source back to GitHub instead of admitting a blind Retry", async () => {
+    const f = await task("missing");
+    const response = await f.retry().expect(409);
+    expect(response.body).toMatchObject({ details: { code: "github_review_source_unavailable" }, error: expect.stringContaining("GitHub") });
+    expect(await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, f.companyId), eq(heartbeatRuns.status, "queued")))).toEqual([]);
+  });
+
+  it("leaves non-channel board Retry independent of the previous run", async () => {
+    const run = await retryTask(await task("plain"));
+    expect(await chatRunSourceMessageId(db, run, { provider: "github" })).toBeNull();
+  });
+
+  it.each([false, true])("does not classify a non-chat agent comment as revoked (reassigned: %s)", async reassigned => {
+    const { companyId, assignedAgentId: agentId, replacementAgentId } = await h.seedCompany();
+    const issueId = randomUUID(), runId = randomUUID(), contractId = randomUUID(), messageId = randomUUID();
+    await db.insert(issues).values({ id: issueId, companyId, title: "Follow up", status: "in_progress", assigneeAgentId: agentId,
+      responsibleUserId: userId, workMode: "standard" });
+    const [previous] = await db.insert(heartbeatRuns).values({ companyId, agentId: reassigned ? replacementAgentId : agentId,
+      issueId, status: "succeeded", responsibleUserId: userId, finishedAt: new Date(), contextSnapshot: { issueId } }).returning();
+    const parent = await initializeRunIdentity(db, { companyId, issueId, runId: previous!.id, responsibleUserId: userId, cause: "assignment" });
+    await db.insert(issueComments).values({ id: messageId, companyId, issueId, authorType: "agent", authorAgentId: replacementAgentId, body: "Please check" });
+    await db.insert(completionContracts).values({ id: contractId, companyId, issueId, revision: 1,
+      schemaVersion: "paperclip.completion-contract.v1", policyVersion: "phase6-v1", risk: "standard",
+      completionAuthority: "server_arbiter", incompleteCriteriaPolicy: "preserve_non_terminal",
+      contractJson: { revision: "phase6-v1", objective: "Respond", criteria: [{ id: "objective", requirement: "Respond" }] },
+      canonicalSha256: contractId, createdByActorType: "system", createdByActorId: "test" });
+    await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, issueId, responsibleUserId: userId, status: "running",
+      runtimeMode: "native", nativeIssueId: issueId, nativeSessionId: runId, runnerInstanceId: contractId,
+      completionContractId: contractId, completionContractSha256: contractId, startedAt: new Date(),
+      contextSnapshot: { issueId, source: "issue.comment", wakeReason: "issue_commented", wakeCommentId: messageId } });
+    await db.update(issues).set({ executionRunId: runId, checkoutRunId: runId, continuationIdentityContextId: parent.id }).where(eq(issues.id, issueId));
+    await initializeRunIdentity(db, { companyId, issueId, runId, responsibleUserId: userId, messageIds: [messageId], parentContextId: parent.id, cause: "issue_commented" });
+    const [run] = await h.readHeartbeatRunsById(runId);
+    expect.soft(await readInheritedGitHubReviewWait(db, run!)).toBeNull();
+    expect.soft(await readInheritedGitHubReviewWaits(db, [run!])).toEqual([null]);
+    const port = new PaperclipControlPlanePort(db, { companyId, issueId, agentId, runId, sessionId: runId,
+      completionContractId: contractId, completionContractSha256: contractId, sourceInstanceId: contractId, controlPlaneSourceInstanceId: randomUUID() });
+    await port.openRun({ ...CONTROL_PLANE_CONFORMANCE_OPEN, identity: { companyId, issueId, agentId, runId, sessionId: runId }, sourceInstanceId: contractId });
+    await port.completeRun({ callerResultId: randomUUID(), result: { ...CONTROL_PLANE_CONFORMANCE_RESULT, reportedWorkDisposition: "yielded",
+      continuation: { kind: "response_wake", summary: "Wait for input", idempotencyKey: `response:${runId}` } },
+      terminal: { ...CONTROL_PLANE_CONFORMANCE_TERMINAL, reportedWorkDisposition: "yielded", turnTerminalState: "completed", runTerminalState: "succeeded" } });
+    await finalizeNativeRun({ db, runId, workspaceFinalizeStatus: "succeeded", projectRunStatus: true });
+    const [final] = await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, runId));
+    expect(final).toMatchObject({ phase: "committed" });
+    const [decision] = await db.select().from(statusDecisions).where(eq(statusDecisions.id, final!.decisionId!));
+    expect(decision?.reasonCode).toBe("response_wake_waiting_for_input");
+  });
+});
