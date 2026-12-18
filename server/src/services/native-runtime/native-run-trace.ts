@@ -806,7 +806,10 @@ export function createNativeRunTrace(input: {
 
   const finish = async (outcome: NativeRunSpanOutcome): Promise<void> => {
     if (ended) return;
-    try { input.onFinish?.(); } catch { /* Diagnostics cannot change runner control flow. */ }
+    // Long-lived handles can retain the trace. Detach the executor callback before calling it, including on reentry.
+    const onFinish = input.onFinish;
+    input = { ...input, onFinish: undefined };
+    try { onFinish?.(); } catch { /* Diagnostics cannot change runner control flow. */ }
     drainRunLogSpans();
     while (pendingDiagnostics.size > 0) {
       await Promise.all([...pendingDiagnostics]);
