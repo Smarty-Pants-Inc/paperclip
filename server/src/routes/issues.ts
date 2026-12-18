@@ -19981,6 +19981,26 @@ export function issueRoutes(
     actor: ReturnType<typeof getActorInfo>;
     target: { commentId: string; revision: string; targetRunId: string | null };
   };
+  type LockedCommentQueue = Awaited<ReturnType<typeof queuedCommentQueue.lockBoardQueue>>;
+  type StartupInterrupt = { firstTurnRunId: string } | { queued: LockedCommentQueue["queue"] };
+
+  // Both Interrupt routes hold the task, wake and run locks here. If the
+  // message cannot join a quota-held opening, cancelling before dispatch
+  // would discard the opening. Leave both original receipts in place.
+  async function planStartupInterrupt(tx: IssueQueueDb, issue: QueuedInterruptContext["issue"], locked: LockedCommentQueue): Promise<StartupInterrupt | null> {
+    const run = locked.activeRun;
+    if (!run || issue.conversationAgentId || run.status !== "running") return null;
+    if (issue.executionRunId === run.id && deferredWakeJoinsFirstTurn(locked.wake, run) &&
+        await firstTurnTakesAllQueuedComments(tx, { companyId: issue.companyId, issueId: issue.id,
+          responsibleUserId: run.responsibleUserId, commentIds: queuedCommentIdsFromWakePayload(locked.wake.payload) }) &&
+        await runAcceptsFirstTurnQueuedInput(tx, run)) return { firstTurnRunId: run.id };
+    if (run.resultJson?.quotaInputHeld === true && run.resultJson.firstTurnDispatchCommitted !== true) {
+      return { queued: { ...locked.queue, executionWait: { reason: "quota_input_pending",
+        message: "The agent is starting an earlier request. Your message is queued separately." } } };
+    }
+    return null;
+  }
+
   type QueuedInterruptPlan = { queueId: string } & (
     { firstTurnRunId: string } | { target: QueuedInterruptContext["target"] }
   );
@@ -19996,7 +20016,7 @@ export function issueRoutes(
     { fromSavedIntent: true; deliveryRefused: boolean } | { fromSavedIntent?: false; queueId: string; queueRevision: string }
   )) {
     return runQueuedCommentMutation(() => db.transaction(async (tx): Promise<{
-      plan?: QueuedInterruptPlan; submissionIntent?: ChatDeliveryIntent; refusal?: ChatCommentPostCommitRefusal;
+      plan?: QueuedInterruptPlan; queued?: LockedCommentQueue["queue"]; submissionIntent?: ChatDeliveryIntent; refusal?: ChatCommentPostCommitRefusal;
     }> => {
       const scope = and(eq(issueComments.id, input.target.commentId), eq(issueComments.companyId, input.issue.companyId),
         eq(issueComments.issueId, input.issue.id), isNull(issueComments.deletedAt));
@@ -20101,6 +20121,8 @@ export function issueRoutes(
       if (priorIntent?.mode === "interrupt" && priorIntent.runId !== input.target.targetRunId && !rebindStaleInterrupt) {
         return refuse(new QueuedCommentMutationError("queued_comment_stale_target", "The Interrupt target changed before handoff"));
       }
+      const startup = await planStartupInterrupt(tx, input.issue, locked);
+      if (startup && "queued" in startup) return startup;
       const intent: ChatDeliveryIntent = (!rebindStaleInterrupt && pendingInterrupt) || {
         ...priorIntent, mode: "interrupt", runId: input.target.targetRunId,
         revision: rebindStaleInterrupt ? randomUUID() : priorIntent?.revision ?? randomUUID(), state: "pending",
@@ -20111,14 +20133,7 @@ export function issueRoutes(
         // A matching explicit handoff can win the race with the saved attempt.
         savedIntent = pendingInterrupt;
       }
-      if (locked.activeRun && !input.issue.conversationAgentId && input.issue.executionRunId === locked.activeRun.id &&
-          deferredWakeJoinsFirstTurn(locked.wake, locked.activeRun) &&
-          await firstTurnTakesAllQueuedComments(tx, { companyId: input.issue.companyId, issueId: input.issue.id,
-            responsibleUserId: locked.activeRun.responsibleUserId,
-            commentIds: queuedCommentIdsFromWakePayload(locked.wake.payload) }) &&
-          await runAcceptsFirstTurnQueuedInput(tx, locked.activeRun)) {
-        return { plan: { queueId, firstTurnRunId: locked.activeRun.id } };
-      }
+      if (startup) return { plan: { queueId, firstTurnRunId: startup.firstTurnRunId } };
       const older = input.issue.conversationAgentId ? await tx.select().from(agentWakeupRequests).where(and(
         eq(agentWakeupRequests.companyId, input.issue.companyId), eq(agentWakeupRequests.agentId, locked.wake.agentId),
         eq(agentWakeupRequests.status, "deferred_issue_execution"), isNull(agentWakeupRequests.runId),
@@ -20177,7 +20192,8 @@ export function issueRoutes(
   }
 
   async function performQueuedCommentInterrupt(input: QueuedInterruptContext & { queueId: string; queueRevision: string }) {
-    const { plan } = await planQueuedCommentInterrupt(input);
+    const { plan, queued } = await planQueuedCommentInterrupt(input);
+    if (queued) return queued;
     if (!plan) return null;
     await dispatchQueuedCommentInterrupt(input, plan);
     const firstTurnRunId = "firstTurnRunId" in plan ? plan.firstTurnRunId : null;
@@ -20328,7 +20344,7 @@ export function issueRoutes(
         res.json(await runRedactions.redactForIssue(issue.companyId, issue.id, queue));
         return;
       }
-      const interruptPlan = await runQueuedCommentMutation(() => db.transaction(async (tx): Promise<{ firstTurnRunId: string } | { runToInterrupt: string | null }> => {
+      const interruptPlan = await runQueuedCommentMutation(() => db.transaction(async (tx): Promise<StartupInterrupt | { runToInterrupt: string | null }> => {
         const locked = await queuedCommentQueue.lockBoardQueue({
           tx, issue, actor, queueId: req.body.queueId, targetRunId: req.body.targetRunId ?? undefined,
           revision: req.body.revision, allowStoppedTarget: true,
@@ -20345,14 +20361,8 @@ export function issueRoutes(
         if (priorInterruptTarget) {
           throw conflict("A targeted interrupt is already in progress", { code: "queued_comment_already_dispatching" });
         }
-        if (locked.activeRun && !issue.conversationAgentId && issue.executionRunId === locked.activeRun.id &&
-            deferredWakeJoinsFirstTurn(locked.wake, locked.activeRun) &&
-            await firstTurnTakesAllQueuedComments(tx, { companyId: issue.companyId, issueId: issue.id,
-              responsibleUserId: locked.activeRun.responsibleUserId,
-              commentIds: queuedCommentIdsFromWakePayload(locked.wake.payload) }) &&
-            await runAcceptsFirstTurnQueuedInput(tx, locked.activeRun)) {
-          return { firstTurnRunId: locked.activeRun.id };
-        }
+        const startup = await planStartupInterrupt(tx, issue, locked);
+        if (startup) return startup;
         await notifyDeferredExecutionWork(tx, { companyId: issue.companyId, requestId: locked.wake.id });
         await tx.update(agentWakeupRequests).set({
           payload: { ...readObject(locked.wake.payload), queuedCommentInterrupt: {
@@ -20364,6 +20374,10 @@ export function issueRoutes(
         }).where(eq(agentWakeupRequests.id, locked.wake.id));
         return { runToInterrupt: locked.activeRun?.status === "running" ? locked.activeRun.id : null };
       }));
+      if ("queued" in interruptPlan) {
+        res.json(await runRedactions.redactForIssue(issue.companyId, issue.id, interruptPlan.queued));
+        return;
+      }
       const firstTurnRunId = "firstTurnRunId" in interruptPlan ? interruptPlan.firstTurnRunId : null;
       const runToInterrupt = "runToInterrupt" in interruptPlan ? interruptPlan.runToInterrupt : null;
       const options = operatorInterruptCancelOptions({ issueId: issue.id, actor });
