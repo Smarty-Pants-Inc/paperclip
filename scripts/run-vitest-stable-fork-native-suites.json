@@ -1,6 +1,7 @@
 [
   "server/src/services/native-runtime/lost-box-settle.fork.integration.test.ts",
   "server/src/services/native-runtime/lost-box-held-result.fork.integration.test.ts",
+  "server/src/services/native-runtime/kept-session-interruption-notice.fork.integration.test.ts",
   "server/src/services/native-runtime/native-exited-idle-save.fork.integration.test.ts",
   "server/src/__tests__/helpers/local-sandbox-pi-box.integration.test.ts"
 ]
