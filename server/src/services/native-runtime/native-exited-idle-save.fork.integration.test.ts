@@ -28,7 +28,7 @@ import {
 } from "./native-session-executor.js";
 import { nativeToolContractFingerprintForTarget } from "./native-session-resume.js";
 import { canonicalProviderPackJson } from "./remote-provider-pack-verification.js";
-import { inspectRemoteWarmSessionRecovery } from "./remote-warm-session-recovery.js";
+import { inspectRemoteWarmSessionRecovery, waitForWarmPredecessorOfSameRunRetry } from "./remote-warm-session-recovery.js";
 
 const hash = (value: string | Buffer) => createHash("sha256").update(value).digest("hex");
 async function put(path: string, value: unknown) {
@@ -42,7 +42,7 @@ const suite = process.platform === "linux" && existsSync(defaultCapabilityRunner
 suite("published idle turn after a failed transfer", () => {
   const environment = nativeRestartFixture();
 
-  it.each(["exact", "stamp", "provider", "cursor", "newer work", "archive", "changed journal",
+  it.each(["exact", "ended owner", "ended owner with corrupt archive", "stamp", "provider", "cursor", "newer work", "archive", "changed journal",
     "changed transcript", "truncated transcript", "foreign header", "one turn behind", "local setup error",
     "generation changed after admission", "reconnected", "reconnected with other work", "reconnect count regressed"])(
     "admits only the matching predecessor: %s", async fault => {
@@ -84,8 +84,13 @@ suite("published idle turn after a failed transfer", () => {
       const child = JSON.parse(execFileSync(process.execPath, ["-e",
         `console.log(JSON.stringify({pid:process.pid, started:Number(require('node:fs').readFileSync('/proc/self/stat','utf8').split(' ')[21])}))`],
       { encoding: "utf8" })) as { pid: number; started: number };
-      await db.update(nativeRunFinalizations).set({ phase: "committed", resultId, controllerPid: child.pid,
-        controllerBootId: randomUUID(), controllerProcessStartedAt: finishedAt, controllerHostHash: hostHash,
+      // The controller is still alive but the Runner is gone. Its end receipt releases the
+      // liveness wait only: even this peer must prove the backup matches the exact cut.
+      const ended = fault.startsWith("ended owner"), ownerBoot = randomUUID();
+      await db.update(nativeRunFinalizations).set({ phase: "committed", resultId, controllerPid: ended ? process.pid : child.pid,
+        controllerBootId: ownerBoot, controllerProcessStartedAt: ended ? controller.processStartedAt : finishedAt, controllerHostHash: hostHash,
+        ...(ended ? { failureDetail: { warmSessionEnded: { controllerBootId: ownerBoot, controllerGeneration: 0,
+          disposition: "ended_not_saved", at: finishedAt.toISOString() } } } : {}),
       }).where(eq(nativeRunFinalizations.runId, priorId));
       await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, nativeIssueId: issueId, status: "running",
         runtimeMode: "native", nativeSessionId: normalizedSessionId, runnerInstanceId, driverKind: "pi_rpc", sessionIdBefore: thread,
@@ -93,7 +98,10 @@ suite("published idle turn after a failed transfer", () => {
       await db.update(issues).set({ executionRunId: runId }).where(eq(issues.id, issueId));
       await db.insert(nativeRunFinalizations).values({ runId, companyId, issueId, phase: "observed", leaseOwner,
         leaseExpiresAt: new Date(Date.now() + 120_000), controllerBootId: controller.bootId, controllerPid: controller.pid,
-        controllerProcessStartedAt: controller.processStartedAt, controllerHostHash: hostHash });
+        controllerProcessStartedAt: controller.processStartedAt, controllerHostHash: hostHash,
+        ...(ended ? { recoveryHistory: [{ disposition: "same_run_resume", controllerBootId: controller.bootId,
+          evidence: { waitingForOwner: { runId: priorId, controllerBootId: ownerBoot } } }] } : {}) });
+      if (ended) await waitForWarmPredecessorOfSameRunRetry({ db, execution, leaseOwner });
 
       const binary = defaultCapabilityRunnerdBinary(), artifact = readRunnerdArtifactBinding(binary);
       const plane = new DurablePrpControlPlane({ stateDirectory: join(root, "control-plane"), identity,
@@ -206,7 +214,7 @@ suite("published idle turn after a failed transfer", () => {
             const file = operations[0].files[0];
             if (!resolve(file.sourcePath).startsWith(`${runtime}/`) ||
                 !resolve(file.targetPath).startsWith(`${root}/failover-backups/warm/.pending-`)) throw new Error("outside fixture");
-            if (fault === "archive") await put(join(backupRoot, "runner", "extra"), "unverified");
+            if (fault === "archive" || fault === "ended owner with corrupt archive") await put(join(backupRoot, "runner", "extra"), "unverified");
             if (fault === "changed journal") await put(join(stateDir, "codex-provider-state.json"), { ...providerState, completedProviderTurnId: randomUUID() });
             if (liveHistory !== history) await put(join(stateDir, transcript), liveHistory);
             // A target occupied by a file makes both local setup and the Boat archive command fail.
@@ -243,12 +251,12 @@ suite("published idle turn after a failed transfer", () => {
         expect(result.recovered).toBe(false);
         expect(String(result.cause)).toContain("native_runner_checkpoint_owner_lost");
         expect(launches).toBe(0);
-      } else if (fault === "exact" || fault === "reconnected") await expect(prepare).resolves.toHaveProperty("recoverSession");
+      } else if (fault === "exact" || fault === "ended owner" || fault === "reconnected") await expect(prepare).resolves.toHaveProperty("recoverSession");
       else await expect(prepare).rejects.toThrow("runner_remote_process_identity_unavailable");
       expect(verifiedExit).toBe(true);
       expect(transfers).toBe(1);
       expect(transferError).toBe(fault === "local setup error" ? "ENOTDIR" : "Boat sync command failed (exit 2, timedOut false)");
-      expect(admissions).toBe(fault === "exact" || fault === "reconnected" || fault === "generation changed after admission" ? 1 : 0);
+      expect(admissions).toBe(fault === "exact" || fault === "ended owner" || fault === "reconnected" || fault === "generation changed after admission" ? 1 : 0);
       expect(await readFile(join(backupRoot, "runner", transcript), "utf8")).toBe(fault === "one turn behind" ? previousHistory : history);
       expect(await readFile(join(stateDir, transcript), "utf8")).toBe(liveHistory);
     }, 30_000);
