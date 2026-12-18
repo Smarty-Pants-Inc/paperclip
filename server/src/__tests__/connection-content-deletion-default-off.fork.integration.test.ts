@@ -27,6 +27,8 @@ const READ = "Board notes read from the shared drive";
 const STAYS = "What was read through this connection stays in the run transcripts, tool results and records until the product owner decides.";
 const SAME_HOUR = "This case goes to the product owner the same hour.";
 const RAISED_LOG = "Connection content deletion case raised";
+// One instance's stable signing key, kept across the restarts below as a real instance keeps it.
+const DECISION_SIGNING_SECRET = `${randomUUID()}${randomUUID()}`;
 const FAILED_LOG = "Could not write the connection content deletion case; it stays owed and is retried";
 const SKIPPED_LOG = "An agent named in PAPERCLIP_CONNECTION_CONTENT_DELETION_CASE_AGENTS could not be assigned work and was skipped";
 const MANY_LOG = "More than one assignable agent of this company is named in PAPERCLIP_CONNECTION_CONTENT_DELETION_CASE_AGENTS; the case went to the first of them in the setting's order";
@@ -64,7 +66,7 @@ async function startServerProcess(databaseUrl: string, home: string, env: Record
       PAPERCLIP_HOME: home, PAPERCLIP_CONFIG: configPath, PAPERCLIP_INSTANCE_ID: "content-deletion-default-off",
       PAPERCLIP_RUNNER_STATE_DIR: join(home, "durable-sessions"), CODEX_HOME: join(home, "codex"),
       DATABASE_URL: databaseUrl, PAPERCLIP_PUBLIC_URL: `http://127.0.0.1:${port}`,
-      PAPERCLIP_AGENT_JWT_SECRET: randomUUID(), PAPERCLIP_DECISION_SIGNING_SECRET: randomUUID(),
+      PAPERCLIP_AGENT_JWT_SECRET: randomUUID(), PAPERCLIP_DECISION_SIGNING_SECRET: DECISION_SIGNING_SECRET,
       PAPERCLIP_TOOL_ACTION_SIGNING_SECRET: randomUUID(), BETTER_AUTH_SECRET: randomUUID(),
       PAPERCLIP_ANNOUNCEMENTS_ENABLED: "false", PAPERCLIP_DB_BACKUP_ENABLED: "false", PAPERCLIP_UI_DEV_MIDDLEWARE: "false",
       PAPERCLIP_MIGRATION_PROMPT: "never", PAPERCLIP_LOG_LEVEL: "info",
@@ -611,6 +613,30 @@ describe.skipIf(!support.supported)("connection content deletion, left at its de
     expect.soft(server.lines.filter((line) => line.connectionId === forgedConnectionId).map((line) => line.msg)).toEqual([]);
     expect.soft(await tasksOf(f.companyId)).toHaveLength(1);
     expect(await recordedOn(forgedConnectionId, "tool_connection.content_deletion_case_owed")).toEqual([]);
+  }, 120_000);
+
+  it("raises no task from case rows already in the activity history, and still raises the real case", async () => {
+    const f = await fixture();
+    // Rows of the case rows' shape that an earlier version accepted as posted company activity: one for a connection
+    // that never asked, and one for this connection, which would stand in for its real case.
+    const strangerId = randomUUID();
+    const historicalKey = randomUUID();
+    await db.insert(activityLog).values([strangerId, f.connectionId].map((entityId) => ({
+      companyId: f.companyId, actorType: "system", actorId: "connection-content-deletion",
+      action: "tool_connection.content_deletion_case_owed", entityType: "connection_content_deletion_case", entityId,
+      details: { reason: "requested", caseKey: historicalKey },
+    })));
+    // A real case on a second connection of the company wakes the worker, whose pass reads every owed row.
+    const other = { ...f, ...(await googleConnection(f.companyId, f.reader.id)) };
+    expect((await server.api("POST", `${other.url}/stored-content/deletion`)).status).toBe(403);
+    await expectCases(other, "requested", 1);
+    // This connection's own request is its own case, not a repeat of the historical row.
+    expect((await server.api("POST", `${f.url}/stored-content/deletion`)).status).toBe(403);
+    const [raised] = await server.waitForLines((line) => raisedFor(f.connectionId)(line));
+    expect.soft(raised!.caseKey).not.toBe(historicalKey);
+    expect.soft(server.lines.filter((line) => line.connectionId === strangerId && line.msg === RAISED_LOG)).toEqual([]);
+    expect.soft(await tasksOf(f.companyId)).toHaveLength(2);
+    expect(await recordedOn(f.connectionId, "tool_connection.content_deletion_case_repeated")).toEqual([]);
   }, 120_000);
 
   it("raises the case to the agent named in the setting, whatever the letter case of its id", async () => {
