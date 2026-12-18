@@ -5,6 +5,7 @@ import { TRUST_PRESET_DENY_REASONS } from "./trust-preset-resolver.js";
 import { WORKSPACE_PROVIDER_FAILED_CODE } from "./workspace-provider-failure.js";
 import { NATIVE_CHECKPOINT_RESUME_REFUSED, nativeCheckpointRefusalInText } from "./native-runtime/native-checkpoint-resume-stop.js";
 import { NATIVE_WARM_OWNER_HANDOVER_TIMEOUT } from "./native-runtime/native-recovery-wait-codes.js";
+import { NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE } from "./native-runtime/predecessor-retirement.js";
 import { NATIVE_REMOTE_RECOVERY_LEASE_MISMATCH } from "./native-runtime/remote-recovery-lease-mismatch.js";
 
 /**
@@ -174,7 +175,7 @@ export const RESUME_PREPARATION_EXHAUSTED_KEY = "resumePreparationExhausted" as 
 
 /**
  * A run that failed only because a controller's lease or hand-over did not complete: a hand-over that never came,
- * a lost controller lease, a re-attachment that found another run's Runner or lease, or a same-run retry whose
+ * a previous Runner whose retirement stayed unproven, a lost controller lease, a re-attachment that found another run's Runner or lease, or a same-run retry whose
  * preparations all failed before dispatch. None of these is about the task's session, so resuming it is not the
  * resubmission of a session that cannot resume (those fail inside the Runner and keep their fresh-session escape).
  */
@@ -182,6 +183,8 @@ export function failedOnlyOnControllerLease(run: { errorCode: string | null; err
   contextSnapshot?: Record<string, unknown> | null }): boolean {
   // Whatever code the last preparation failure took (a setup or adapter failure), no try reached the session.
   if (object(run.contextSnapshot)[RESUME_PREPARATION_EXHAUSTED_KEY] === true) return true;
+  // The previous run's warm Runner on a reused sandbox could not be retired, before any provider work of this run.
+  if (run.errorCode === NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE) return true;
   if (!isRestartClassFailureCode(run.errorCode)) return false;
   if (run.errorCode === NATIVE_WARM_OWNER_HANDOVER_TIMEOUT || run.errorCode === "controller_lease_lost") return true;
   const error = run.error ?? "";
