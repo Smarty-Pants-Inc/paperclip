@@ -1,4 +1,5 @@
 import { notifyExecutionRunWork } from "../../../services/execution-control-notifications.js";
+import { removalForRun } from "../../../services/last-blocker-removal.fork.js";
 import { wakeWorkspaceWaitersAfterCommit } from "../../../services/workspace-busy-wake-after-run-end.js";
 import { notifyDeferredExecutionWork, notifyDeferredWakesForIssue } from "../../../services/deferred-execution-notifications.js";
 import { hasRequiredWorkspaceRecovery } from "../../../services/workspace-restore-recovery-state.js";
@@ -130,6 +131,7 @@ type LoadGateFactsResult =
   | { agentFound: true; facts: ScheduledRetryFacts }
   | { agentFound: false; issueId: string | null };
 type LoadStalenessFactsInput = {
+  requiresRemovalCheckout: boolean;
   responsibleUserId: string | null;
   conversationContinuation: boolean;
   runId: string;
@@ -788,6 +790,7 @@ export function createPostgresRunDispatchAdapter(
       issueAssigneeAgentId: issue?.assigneeAgentId ?? null,
       issueExecutionRunId: issue?.executionRunId ?? null,
       issueCheckoutRunId: issue?.checkoutRunId ?? null,
+      requiresRemovalCheckout: input.requiresRemovalCheckout,
       isResolvedInteractionContinuation,
       isDependencyBlockedInteractionResponse: Boolean(isResolvedInteractionContinuation && issue?.status === "blocked"
         && context.dependencyBlockedInteraction === true
@@ -1393,6 +1396,7 @@ export function createPostgresRunDispatchAdapter(
       }),
       loadStalenessFacts(
         {
+          requiresRemovalCheckout: run.status === "running" && Boolean(await removalForRun(tx, run)),
           runId: run.id,
           companyId: run.companyId,
           agentId: run.agentId,
@@ -1657,7 +1661,7 @@ export function createPostgresRunDispatchAdapter(
           // coordinator validation remains in the accounting phase, avoiding a
           // source coordinator lock after issue/run in this final phase.
           const facts = await loadStalenessFacts({ runId: run.id, companyId: run.companyId, agentId: run.agentId,
-            responsibleUserId: run.responsibleUserId,
+            requiresRemovalCheckout: Boolean(await removalForRun(tx, run)), responsibleUserId: run.responsibleUserId,
             conversationContinuation: run.runtimeMode === "legacy" && hasConversationContinuationPolicy(run.resultJson),
             issueId, contextSnapshot, scheduledRetryReason: run.scheduledRetryReason }, input.now, tx);
           const semantic = decideQueuedRunStaleness(facts, input.now);

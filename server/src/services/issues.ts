@@ -86,7 +86,7 @@ import {
   openChildBlockerCondition,
   probeBlockedRootsFastPath,
 } from "./issue-blocker-attention-probe.js";
-import { releaseAfterLastBlockerRemoval } from "./last-blocker-removal.fork.js";
+import { releaseAfterLastBlockerRemoval, removalStillCurrent } from "./last-blocker-removal.fork.js";
 import { parseTaskSearch, taskSearchCtes, taskSearchScore } from "./task-search.js";
 import { resolveActorSourceTrustForIssue } from "./source-trust.js";
 import {
@@ -14115,6 +14115,7 @@ export function issueService(db: Db) {
       checkoutRunId: string | null,
       options: {
         blockedState?: { lastStatusDecisionId: string; statusVersion: number };
+        removal?: typeof agentWakeupRequests.$inferSelect;
         actorUserId?: string | null;
         companyId?: string;
       } = {},
@@ -14206,6 +14207,15 @@ export function issueService(db: Db) {
           companyId, actorAgentId: agentId, operation: "assign",
           issueId: id, targetAgentId: agentId, lock: true,
         });
+        if (options.removal) {
+          // Never adopt another checkout or undo a park between claim and start.
+          const [task] = await tx.select({ owner: issues.executionRunId }).from(issues).where(and(
+            eq(issues.companyId, companyId), eq(issues.id, id),
+          )).for("update");
+          if (task?.owner !== checkoutRunId || !await removalStillCurrent(tx as unknown as Db, options.removal, id)) {
+            throw conflict("Issue checkout conflict");
+          }
+        }
         const checkoutPrevious = options.actorUserId
           ? await tx
               .select({
@@ -14306,6 +14316,7 @@ export function issueService(db: Db) {
         }
         return enriched;
       }
+      if (options.removal) throw conflict("Issue checkout conflict");
 
       const current = await db
         .select({
