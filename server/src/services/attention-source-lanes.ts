@@ -159,7 +159,12 @@ async function loadApprovalLane(
   );
 }
 
-async function loadInteractionLane(options: AttentionSourceLaneOptions) {
+export async function loadInteractionLane(
+  options: Pick<
+    AttentionSourceLaneOptions,
+    "readDb" | "companyId" | "summaryOnly" | "includeQueues" | "dismissals" | "questionIssueIds" | "timing"
+  >,
+) {
   const { readDb, companyId, summaryOnly, includeQueues, dismissals, questionIssueIds, timing } = options;
   const interactionPayloadSelect = !summaryOnly
     ? issueThreadInteractions.payload
@@ -177,7 +182,9 @@ async function loadInteractionLane(options: AttentionSourceLaneOptions) {
           'secretProposal', ${jsonbTruthy(sql`${issueThreadInteractions.payload}->'secretProposal'`)},
           'connectionAuthorization', ${jsonbTruthy(sql`${issueThreadInteractions.payload}->'connectionAuthorization'`)}
         )`;
-  const rows = await timing.time("lane_interactions", () =>
+  const rows = questionIssueIds && questionIssueIds.length === 0
+    ? []
+    : await timing.time("lane_interactions", () =>
     readDb
       .select({
         id: issueThreadInteractions.id,
@@ -242,6 +249,8 @@ async function loadInteractionLane(options: AttentionSourceLaneOptions) {
   }));
   return { feedInteractionRows, pendingInteractionFacts };
 }
+
+export type InteractionLaneRow = Awaited<ReturnType<typeof loadInteractionLane>>["feedInteractionRows"][number];
 
 type RecoveryLaneRow = {
   id: string; sourceIssueId: string; recoveryIssueId: string | null; kind: string; status: string;
@@ -594,7 +603,7 @@ function loadErroredAgentLane(options: AttentionSourceLaneOptions) {
   );
 }
 
-async function loadCompanyAgents(readDb: Db, companyId: string) {
+export async function loadCompanyAgents(readDb: Db, companyId: string) {
   return readDb.select({
     id: agents.id, companyId: agents.companyId, name: agents.name,
     role: agents.role, reportsTo: agents.reportsTo, status: agents.status,
@@ -642,7 +651,8 @@ async function loadReviewAndInteractionPreLane(
   void companyPendingOrRevisionApprovalsPromise.catch(() => undefined);
   const interactionNeedsAgents = (rows: Awaited<ReturnType<typeof loadInteractionLane>>["feedInteractionRows"]) =>
     rows.some((row) => row.addresseeAgentId !== null
-      || (!summaryOnly && canonicalizeStoredResolverPolicy(row.effectiveResolverPolicy, row.resolverPolicyProvenance) === "not_creator"));
+      || (!summaryOnly && (row.createdByAgentId !== null
+        || canonicalizeStoredResolverPolicy(row.effectiveResolverPolicy, row.resolverPolicyProvenance) === "not_creator")));
 
   void interactionsPromise.then(({ feedInteractionRows }) => {
     if (interactionNeedsAgents(feedInteractionRows)) ensureCompanyAgents();
