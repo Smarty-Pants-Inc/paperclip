@@ -198,7 +198,7 @@ export function CoordinatorSidebar({ children }: { children?: ReactNode }) {
     settled,
     hasMore: hasMoreRecentTasks,
     loadMore: loadMoreRecentTasks,
-  } = useRecentTasks({ companyId, userId, pinnedTaskIds });
+  } = useRecentTasks({ companyId: session.isSuccess ? companyId : null, userId, pinnedTaskIds });
   const recentTasksSettled = settled !== false;
   const { isMobile, setSidebarOpen } = useSidebar();
   // Warm opens only while the Recents list is on screen. Switching between

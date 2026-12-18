@@ -8,9 +8,10 @@ interface TaskChatComposerDockProps {
   streamlined: boolean;
   concealed?: boolean;
   placeholder?: boolean;
+  inactive?: boolean;
 }
 
-export function TaskChatComposerDock({ children, mobile, streamlined, concealed = false, placeholder = false }: TaskChatComposerDockProps) {
+export function TaskChatComposerDock({ children, mobile, streamlined, concealed = false, placeholder = false, inactive = false }: TaskChatComposerDockProps) {
   const dockRef = useRef<HTMLDivElement>(null);
   useLayoutEffect(() => {
     if (placeholder) return;
@@ -56,7 +57,7 @@ export function TaskChatComposerDock({ children, mobile, streamlined, concealed 
     ref={dockRef}
     data-testid={placeholder ? "task-chat-loading-composer" : "task-chat-composer-dock"}
     data-conversation-typography=""
-    inert={concealed || placeholder}
+    inert={concealed || placeholder || inactive}
     aria-hidden={concealed || placeholder || undefined}
     className={cn(
       "task-chat-composer-dock flex max-w-(--tc-shell-max-w) shrink-0 flex-col gap-2",
