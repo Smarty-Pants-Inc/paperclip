@@ -1356,8 +1356,15 @@ const WARM_CLOSE_FAILURE_DETAIL_MAX = 2_000;
 const WARM_NATIVE_SESSION_CLOSE_CONCURRENCY = 4;
 export const WARM_IDLE_CLOSE_RETRY_MS = 5_000;
 export const WARM_IDLE_CLOSE_MAX_RETRIES = 3;
-/** The delay between failed idle-close attempts of one warm owner. A test can shorten it. */
-export const warmIdleCloseRetryTiming = { retryMs: WARM_IDLE_CLOSE_RETRY_MS };
+/**
+ * The delays between failed idle-close attempts of one warm owner. The first WARM_IDLE_CLOSE_MAX_RETRIES retries come
+ * retryMs apart. Later retries back off from backoffStartMs, doubling up to backoffMaxMs, and never stop: an owner whose
+ * fault clears still closes and frees what it holds. A test can shorten them.
+ */
+export const warmIdleCloseRetryTiming = { retryMs: WARM_IDLE_CLOSE_RETRY_MS, backoffStartMs: 30_000, backoffMaxMs: 300_000 };
+
+/** A close that failed for one of these can never succeed here: the coordinator names another owner of the run's Runner. */
+const WARM_CLOSE_LOST_OWNERSHIP_CODES = new Set(["native_runner_checkpoint_owner_lost", "native_harness_storage_owner_superseded"]);
 
 /** The server's own backup-path failure codes. No other failure text is logged by the close paths below. */
 const WARM_CLOSE_FAILURE_CODES = new Set([
@@ -2040,9 +2047,30 @@ async function stopRetainedRunnerOfFinishedOwner(entry: WarmNativeSession, error
 }
 
 function armWarmIdleCloseRetry(sessionId: string, entry: WarmNativeSession): void {
-  if (warmNativeSessions.get(sessionId) !== entry || entry.released || (entry.idleCloseRetries ?? 0) >= WARM_IDLE_CLOSE_MAX_RETRIES) return;
-  entry.idleCloseRetries = (entry.idleCloseRetries ?? 0) + 1;
-  armWarmNativeSessionIdleTimer(sessionId, entry, warmIdleCloseRetryTiming.retryMs, "close_retry");
+  if (warmNativeSessions.get(sessionId) !== entry || entry.released) return;
+  const retry = entry.idleCloseRetries ?? 0;
+  entry.idleCloseRetries = retry + 1;
+  const { retryMs, backoffStartMs, backoffMaxMs } = warmIdleCloseRetryTiming;
+  const delayMs = retry < WARM_IDLE_CLOSE_MAX_RETRIES ? retryMs
+    : Math.min(backoffStartMs * 2 ** (retry - WARM_IDLE_CLOSE_MAX_RETRIES), backoffMaxMs);
+  armWarmNativeSessionIdleTimer(sessionId, entry, delayMs, "close_retry");
+}
+
+/**
+ * The owner's ownership moved: its Runner now belongs to the owner the coordinator names. Release the owner here and
+ * detach only this controller's side of its session, which leaves the Runner alive and sends it nothing.
+ */
+async function releaseWarmOwnerAfterLostOwnership(sessionId: string, entry: WarmNativeSession, error: unknown): Promise<void> {
+  logger.warn({ runId: entry.runId, issueId: entry.issueId, environmentId: entry.environmentId,
+    providerLeaseId: entry.providerLeaseId ?? null, ...warmCloseFailureFields(error) },
+  "warm native session lost its ownership; released its local owner and left its Runner to the new owner");
+  forgetWarmNativeSession(sessionId, entry);
+  try {
+    await detachReleasedWarmNativeSession(entry);
+  } catch (detachError) {
+    logger.warn({ runId: entry.runId, detachFailure: describeWarmCloseFailure(detachError) },
+      "could not detach the controller of a warm native session that lost its ownership");
+  }
 }
 
 /** Detach released owners and checkpoint unreleased owners before a controller
@@ -11323,6 +11351,9 @@ function armWarmNativeSessionIdleTimer(
           closeAttempt: (current.idleCloseRetries ?? 0) + 1 },
         released ? "idle warm native session detach failed" : "idle warm native session close failed");
         if (released) return;
+        if (error instanceof Error && WARM_CLOSE_LOST_OWNERSHIP_CODES.has(error.message)) {
+          return releaseWarmOwnerAfterLostOwnership(sessionId, current, error);
+        }
         return warmCloseFailureProvesOwnerGone(current, error, undefined, !current.forbidUnsettledStop).then(gone => {
           if (gone) {
             logger.warn({ runId: current.runId, issueId: current.issueId, environmentId: current.environmentId,
