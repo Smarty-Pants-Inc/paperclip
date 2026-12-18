@@ -2211,14 +2211,17 @@ export function createHeartbeatRunState(db: Db) {
       return run ?? null;
     },
 
-    getActiveRunIssueControlForAgent: async (agentId: string) => {
+    /** The agent's newest running run; with `issueId`, its newest running run on that task. An agent can run
+     * several tasks at once, so a task-scoped caller must not take the agent's newest run on another task. */
+    getActiveRunIssueControlForAgent: async (agentId: string, issueId?: string) => {
       const [run] = await db.select(heartbeatRunIssueControlColumns).from(heartbeatRuns)
-        .where(and(eq(heartbeatRuns.agentId, agentId), eq(heartbeatRuns.status, "running")))
+        .where(and(eq(heartbeatRuns.agentId, agentId), eq(heartbeatRuns.status, "running"),
+          issueId ? sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issueId}` : undefined))
         .orderBy(desc(heartbeatRuns.startedAt)).limit(1);
       return run ?? null;
     },
 
-    getActiveRunForAgent: async (agentId: string) => {
+    getActiveRunForAgent: async (agentId: string, issueId?: string) => {
       const [run] = await db
         .select()
         .from(heartbeatRuns)
@@ -2226,6 +2229,7 @@ export function createHeartbeatRunState(db: Db) {
           and(
             eq(heartbeatRuns.agentId, agentId),
             eq(heartbeatRuns.status, "running"),
+            issueId ? sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issueId}` : undefined,
           ),
         )
         .orderBy(desc(heartbeatRuns.startedAt))

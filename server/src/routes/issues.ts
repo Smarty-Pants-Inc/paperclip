@@ -7988,9 +7988,10 @@ export function issueRoutes(
       (!runToInterrupt || runToInterrupt.status !== "running") &&
       issue.assigneeAgentId
     ) {
+      // The assignee's running run on this task. Its newest run may belong to another of its tasks.
       const activeRun = options?.queueStateOnly
-        ? await heartbeat.getActiveRunIssueControlForAgent(issue.assigneeAgentId)
-        : await heartbeat.getActiveRunForAgent(issue.assigneeAgentId);
+        ? await heartbeat.getActiveRunIssueControlForAgent(issue.assigneeAgentId, issue.id)
+        : await heartbeat.getActiveRunForAgent(issue.assigneeAgentId, issue.id);
       const activeIssueId =
         activeRun &&
         activeRun.contextSnapshot &&
@@ -8010,6 +8011,30 @@ export function issueRoutes(
     }
 
     return runToInterrupt?.status === "running" ? runToInterrupt : null;
+  }
+
+  /**
+   * The running run working this task. The task's binding names the run that checked it out, which may be working
+   * another task (a parent's run that checked out its child): that run is not this task's run, so the assignee's own
+   * running run on this task is looked for instead. The run's task is read as the task API cancel reads it: the
+   * native task, then the run's task, then its context. A bound run that names no task stays the task's run, as before:
+   * the binding is the only evidence, and only a run that names another task is provably not this task's. (The task
+   * API cancel looks at an unbound run, where no binding vouches for it, so it skips one that names no task.)
+   * The assignee's own run that holds this task's lock is working it even when it names another task: a run that
+   * releases its task and checks out another of its agent's tasks keeps its first task (self-checkout makes no new
+   * run), so only another agent's run holding the lock is set aside.
+   */
+  async function resolveRunWorkingIssue(issue: { id: string; assigneeAgentId: string | null; executionRunId?: string | null;
+    checkoutRunId?: string | null }) {
+    const bound = await resolveActiveIssueRun(issue);
+    if (!bound) return null;
+    const row = bound as { agentId?: string | null; nativeIssueId?: string | null; issueId?: string | null; contextSnapshot?: unknown };
+    const task = readNonEmptyString(row.nativeIssueId) ?? readNonEmptyString(row.issueId)
+      ?? readNonEmptyString(parseObject(row.contextSnapshot).issueId);
+    if (!task || task === issue.id) return bound;
+    const holdsLock = issue.executionRunId === bound.id || issue.checkoutRunId === bound.id;
+    if (holdsLock && issue.assigneeAgentId && row.agentId === issue.assigneeAgentId) return bound;
+    return resolveActiveIssueRun({ ...issue, executionRunId: null });
   }
 
   async function resolveQueuedOutgoingAssigneeRun(issue: {
@@ -16505,7 +16530,7 @@ export function issueRoutes(
           return;
         }
 
-        const runToInterrupt = await resolveActiveIssueRun(existing);
+        const runToInterrupt = await resolveRunWorkingIssue(existing);
         if (runToInterrupt) {
           const cancelled = await heartbeat.cancelRun(
             runToInterrupt.id,
@@ -16539,7 +16564,7 @@ export function issueRoutes(
 
       const runToCancelForCancelledStatus =
         shouldCancelActiveRunForCancelledStatus
-          ? await resolveActiveIssueRun(existing) ?? await resolvePendingNativeRetryRun(existing)
+          ? await resolveRunWorkingIssue(existing) ?? await resolvePendingNativeRetryRun(existing)
           : null;
 
       if (hiddenAtRaw !== undefined) {
@@ -17054,7 +17079,7 @@ export function issueRoutes(
         });
         const runToStopForTerminalization = goalStopAction ||
           (req.actor.type === "board" && existing.executionRunId)
-          ? await resolveActiveIssueRun(existing)
+          ? await resolveRunWorkingIssue(existing)
           : null;
         // Closing a native task revokes its tool binding. Retire the board's
         // active executor before releasing that binding, even without a goal.
