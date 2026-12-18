@@ -2,13 +2,14 @@
 import { randomUUID } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { eq, sql } from "drizzle-orm";
-import { agents, companies, createDb, heartbeatRuns, issues, startEmbeddedPostgresTestDatabase,
+import { agents, companies, costEvents, createDb, heartbeatRuns, issues, startEmbeddedPostgresTestDatabase,
   getEmbeddedPostgresTestSupport, type Db } from "@paperclipai/db";
 import { DATABASE_WORK_CHANNEL } from "@paperclipai/db/work-signals";
 import { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
 import { startCrossProcessWork } from "../cross-process-work.js";
 import { DELIVERY_QUEUES } from "../delivery-work-notifications.js";
 import { emitAgentTaskRun } from "../agent-task-run-telemetry.js";
+import { createNativeUsageDelivery } from "../native-runtime/native-usage-delivery.js";
 import { accountRunCost } from "../run-cost-accounting.js";
 import { createHeartbeatLifecycle, type HeartbeatLifecycleDependencies } from "./run-lifecycle.js";
 
@@ -75,6 +76,40 @@ describe.skipIf(!support.supported)("terminal run notifications across controlle
     const result = await lifecycle.setRunStatusIfRunning(run.id, "succeeded", { resultJson: { summary: "Late" } });
     expect(result).toMatchObject({ updated: false, run: { id: run.id, status: "succeeded", resultJson: run.resultJson } });
     expect(await received()).toEqual([]);
+  });
+
+  it("charges late native usage exactly once after skipping an already projected success", async () => {
+    const run = await seed("succeeded");
+    const runnerInstanceId = randomUUID(), normalizedSessionId = randomUUID();
+    await db.update(heartbeatRuns).set({ runnerInstanceId, nativeSessionId: normalizedSessionId,
+      usageJson: { ledgerScope: { issueId } } }).where(eq(heartbeatRuns.id, run.id));
+    const delivery = await createNativeUsageDelivery(db, { companyId, runId: run.id, runnerInstanceId,
+      provider: { kind: "codex", model: "test-model" }, billing: { provider: "openai", biller: "openai", billingType: "metered_api" } });
+    const charges = () => db.select().from(costEvents).where(eq(costEvents.heartbeatRunId, run.id));
+    const saved = () => db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, run.id)).then(rows => rows[0]);
+    await received();
+    const skipped = await lifecycle.setRunStatusIfRunning(run.id, "succeeded", { costAccountingPending: true });
+    expect(skipped).toMatchObject({ updated: false, run: { status: "succeeded", costAccountingPending: false } });
+    expect(await received()).toEqual([]);
+    expect(await charges()).toHaveLength(0);
+
+    const source = { schema: "paperclip.prp.event.v1", schemaVersion: 1, sourceKind: "runner", sourceInstanceId: runnerInstanceId,
+      runId: run.id, normalizedSessionId, turnId: "late", priority: 0, emittedAt: new Date().toISOString() } as const;
+    await delivery.capture({ ...source, sourceSeq: 1, sourceEventId: "usage", eventType: "usage.reported", payload: {
+      runDeltaAvailable: true, runDeltaBasis: "run", runDelta: { inputTokens: 120, outputTokens: 10, providerCostUsd: 0.25 },
+    } });
+    await delivery.capture({ ...source, sourceSeq: 2, sourceEventId: "done", eventType: "turn.completed", payload: {} });
+    expect(await received()).toContain(DELIVERY_QUEUES.accounting);
+    expect(await saved()).toMatchObject({ costAccountingPending: true, costAccountedAt: null });
+    expect(await accountRunCost(db, run.id)).toBe(true);
+    const ledger = await charges();
+    expect(ledger).toEqual([expect.objectContaining({ companyId, agentId, issueId, billingType: "metered_api",
+      inputTokens: 120, outputTokens: 10, costCents: 25 })]);
+    const settled = await saved();
+    expect(settled).toMatchObject({ status: "succeeded", costAccountingPending: false, costAccountedAt: expect.any(Date) });
+    expect(await accountRunCost(listener, run.id)).toBe(false);
+    expect(await charges()).toEqual(ledger);
+    expect(await saved()).toEqual(settled);
   });
 
   it("still wakes for a real terminal transition, an allowed same-status patch and cost settlement", async () => {
