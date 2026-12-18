@@ -1,11 +1,11 @@
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { agents, assets, companies, createDb, heartbeatRunEvents, heartbeatRuns, issueAttachments, issueComments, issues } from "@paperclipai/db";
 import { buildExecutionContinuation } from "../execution-continuation.js";
 import { startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
 import { buildPaperclipWakePayload } from "../heartbeat/run-preparation.js";
 import { buildPaperclipTaskMarkdown } from "../heartbeat/task-markdown.js";
-import { previousNativeTurn } from "../heartbeat/runtime-selection.js";
+import { nativeAssignmentDigest, nativeAssignmentDigestToRecord, nativeRunSubmittedTurn, previousNativeTurn } from "../heartbeat/runtime-selection.js";
 import { buildNativeExecutionInput } from "./native-execution-input.js";
 import { findNativeSessionResumeRun } from "./native-session-resume.js";
 import { nativeRuntimeContextFixture } from "./runtime-context.test-fixture.js";
@@ -256,62 +256,20 @@ describe("the opening of a kept native session's next turn", () => {
       expect(deltas[1]).not.toContain(postedIds[0]![0]);
     }, 60_000);
 
-  // Compact now prepares the task as it stands but submits only the compaction: the session never received an edit made
-  // before it. The next compact turn (here a monitor-due wake) measures the brief against what the session last
-  // received, so it carries the edited title.
-  it("carries a title edited before a Compact now in the next monitor wake's compact turn", async () => {
-    const issue = await task();
-    const sessionId = randomUUID(), providerSessionId = randomUUID();
-    const brief = (title: string) => ({ id: issue.id, identifier: issue.identifier, title, description: issue.description, workMode: "standard" });
-    const inputFor = (turnRunId: string, title: string, extra: Partial<Parameters<typeof buildNativeExecutionInput>[0]> = {}) =>
-      buildNativeExecutionInput({ companyId, runId: turnRunId, agentId, issue: brief(title), taskPrompt: `Task: ${title}`,
-        workspace: { id: turnRunId, cwd: "/workspace", repoUrl: null, repoRef: null, branchName: null }, normalizedSessionId: sessionId,
-        provider: "codex", runtimeContext: nativeRuntimeContextFixture(),
-        completionContract: { id: randomUUID(), sha256: `sha256:${"a".repeat(64)}`, schemaVersion: "paperclip.run-result.v1",
-          contract: { revision: "1", objective: "Keep the bridge running.", criteria: [{ id: "objective", requirement: "Answer the wake" }] } },
-        ...extra });
-    const saveRun = (turnRunId: string, minutesAgo: number, context: Record<string, unknown>, built: unknown) =>
-      db.insert(heartbeatRuns).values({ id: turnRunId, companyId, agentId, status: "succeeded", runtimeMode: "native",
-        nativeIssueId: issue.id, issueId: issue.id, nativeSessionId: sessionId, invocationSource: "automation",
-        createdAt: new Date(Date.now() - minutesAgo * 60_000), contextSnapshot: { issueId: issue.id, ...context },
-        runnerProfileJson: { nativeExecutionInput: built, sessionCheckpoint: { sessionId: providerSessionId, providerSessionId } } });
-    // A task run delivered the brief.
-    const taskRunId = randomUUID();
-    await saveRun(taskRunId, 30, { wakeReason: "issue_commented" }, inputFor(taskRunId, "Publish the report"));
-    // The title is edited without a wake; Compact now prepares the edited brief and submits only the compaction.
-    const compactRunId = randomUUID();
-    await saveRun(compactRunId, 20, { wakeReason: "context_compaction", contextCompactionRequestId: randomUUID() },
-      inputFor(compactRunId, "Draft only, do not publish", { resumedSession: true,
-        previousTurn: { runId: taskRunId, task: brief("Publish the report") }, wakePayload: { reason: "context_compaction" } }));
-    // The monitor wakes the same session: runtime selection resumes from the compaction run's checkpoint.
-    const runId = randomUUID();
-    const previousRun = await findNativeSessionResumeRun(db, { companyId, agentId, issueId: issue.id, normalizedSessionId: sessionId,
-      currentRunId: runId, beforeCreatedAt: new Date() });
-    expect(previousRun?.id).toBe(compactRunId);
-    const previousTurn = previousNativeTurn(previousRun!, { issueId: issue.id, currentExternalChat: false });
-    const wake = await buildPaperclipWakePayload({ db, companyId, agentId, runId,
-      contextSnapshot: { issueId: issue.id, wakeReason: "issue_monitor_due", source: "issue.monitor" },
-      executionContinuationPromise: Promise.resolve({ version: 1, objective: "Keep the bridge running.", messages: [],
-        resumeDelta: { baseRunId: compactRunId, messages: [] } } as never) });
-    const input = inputFor(runId, "Draft only, do not publish", { resumedSession: true, previousTurn, wakePayload: wake });
-    expect(input.continuationPrompt, "the compact continuation").toEqual(expect.any(String));
-    expect(JSON.parse(input.continuationPrompt!).taskChanges).toMatchObject({ title: "Draft only, do not publish" });
-  }, 60_000);
-
   // The compact turn carries events, not the assignment. A kept session holds the assignment of the last run that
   // delivered one; each run records its digest (a session control run only carries its predecessor's). The next opening
   // is compact only while the assignment's digest is unchanged; any change to any part of it takes the full framing.
   const planDocumentId = randomUUID(), parentId = randomUUID();
-  const assignment = (issue: Awaited<ReturnType<typeof task>>, change: { criteria?: string; parentStatus?: string } = {}) =>
+  const assignment = (issue: Awaited<ReturnType<typeof task>>, change: { criteria?: string; parentStatus?: string; title?: string } = {}) =>
     buildPaperclipTaskMarkdown({ nativeRunner: true,
-      issue: { id: issue.id, identifier: issue.identifier, title: issue.title, description: issue.description, workMode: "standard" },
+      issue: { id: issue.id, identifier: issue.identifier, title: change.title ?? issue.title, description: issue.description, workMode: "standard" },
       ancestors: [{ id: parentId, identifier: "KPT-0", title: "Bridge programme", status: change.parentStatus ?? "in_progress" }],
       taskPlan: { documentId: planDocumentId, revisionId: change.criteria ? "revision-2" : "revision-1", revisionNumber: change.criteria ? 2 : 1,
-        body: `Plan\n\nAcceptance criteria: ${change.criteria ?? "publish the report on Friday"}` } });
-  const digest = (text: string) => createHash("sha256").update(text).digest("hex");
+        body: `Plan\n\nAcceptance criteria: ${change.criteria ?? "publish the report on Friday"}` } }) ?? "";
 
   /** Runs over one kept session, each with its assignment, then a monitor wake's native input under the last one. */
-  async function monitorAfter(issue: Awaited<ReturnType<typeof task>>, runs: Array<{ assignment: string; control?: boolean }>, current: string) {
+  async function monitorAfter(issue: Awaited<ReturnType<typeof task>>,
+    runs: Array<{ assignment: string; control?: boolean; noDigest?: boolean; unsubmitted?: boolean }>, current: string) {
     const sessionId = randomUUID(), providerSessionId = randomUUID();
     const brief = { id: issue.id, identifier: issue.identifier, title: issue.title, description: issue.description, workMode: "standard" };
     const inputFor = (turnRunId: string, taskPrompt: string, extra: Partial<Parameters<typeof buildNativeExecutionInput>[0]> = {}) =>
@@ -321,26 +279,29 @@ describe("the opening of a kept native session's next turn", () => {
         completionContract: { id: randomUUID(), sha256: `sha256:${"a".repeat(64)}`, schemaVersion: "paperclip.run-result.v1",
           contract: { revision: "1", objective: "Keep the bridge running.", criteria: [{ id: "objective", requirement: "Answer the wake" }] } },
         ...extra });
-    let recorded: string | null = null;
+    let previous: { run: { runnerProfileJson: unknown }; submitted: boolean } | null = null;
     for (const [index, run] of runs.entries()) {
       const turnRunId = randomUUID();
-      // As runtime selection records it: a task opening its own assignment's digest, a control run its predecessor's.
-      recorded = run.control ? recorded : digest(run.assignment);
-      await db.insert(heartbeatRuns).values({ id: turnRunId, companyId, agentId, status: "succeeded", runtimeMode: "native",
+      const context = run.control ? { issueId: issue.id, wakeReason: "context_compaction", contextCompactionRequestId: randomUUID() }
+        : { issueId: issue.id, wakeReason: "issue_commented" };
+      // As runtime selection records it (nativeAssignmentDigestToRecord).
+      const recorded: string | null = run.noDigest ? null
+        : nativeAssignmentDigestToRecord({ context, assignmentDigest: nativeAssignmentDigest(run.assignment), previous });
+      const [saved]: Array<{ id: string; companyId: string; runnerProfileJson: unknown }> = await db.insert(heartbeatRuns).values({ id: turnRunId, companyId, agentId, status: "succeeded", runtimeMode: "native",
         nativeIssueId: issue.id, issueId: issue.id, nativeSessionId: sessionId, invocationSource: "automation",
         createdAt: new Date(Date.now() - (runs.length - index) * 10 * 60_000),
-        contextSnapshot: run.control ? { issueId: issue.id, wakeReason: "context_compaction", contextCompactionRequestId: randomUUID() }
-          : { issueId: issue.id, wakeReason: "issue_commented" },
+        contextSnapshot: context,
         runnerProfileJson: { nativeExecutionInput: inputFor(turnRunId, run.assignment), nativeDeliveredAssignmentDigest: recorded,
-          sessionCheckpoint: { sessionId: providerSessionId, providerSessionId } } });
-      await db.insert(heartbeatRunEvents).values(["turn.started", "turn.accepted"].map((eventType, seq) =>
+          sessionCheckpoint: { sessionId: providerSessionId, providerSessionId } } }).returning();
+      if (!run.unsubmitted) await db.insert(heartbeatRunEvents).values(["turn.started", "turn.accepted"].map((eventType, seq) =>
         ({ companyId, agentId, runId: turnRunId, seq: seq + 1, eventType })));
+      previous = { run: saved!, submitted: await nativeRunSubmittedTurn(db, saved!) };
     }
     const runId = randomUUID();
     const previousRun = await findNativeSessionResumeRun(db, { companyId, agentId, issueId: issue.id, normalizedSessionId: sessionId,
       currentRunId: runId, beforeCreatedAt: new Date() });
     const previousTurn = previousNativeTurn(previousRun!, { issueId: issue.id, currentExternalChat: false,
-      assignmentDigest: digest(current), previousSubmitted: true } as Parameters<typeof previousNativeTurn>[1]);
+      assignmentDigest: nativeAssignmentDigest(current), previousSubmitted: await nativeRunSubmittedTurn(db, previousRun!) });
     const wake = await buildPaperclipWakePayload({ db, companyId, agentId, runId,
       contextSnapshot: { issueId: issue.id, wakeReason: "issue_monitor_due", source: "issue.monitor" },
       executionContinuationPromise: Promise.resolve({ version: 1, objective: "Keep the bridge running.", messages: [],
@@ -359,12 +320,22 @@ describe("the opening of a kept native session's next turn", () => {
     ["the plan's acceptance criteria", false, { criteria: "draft only, do not publish" }],
     ["the plan's acceptance criteria", true, { criteria: "draft only, do not publish" }],
     ["the parent task's status", false, { parentStatus: "cancelled" }],
+    ["the task's title", true, { title: "Draft only, do not publish" }],
   ] as const)("keeps the full framing for a monitor wake after %s changed (Compact now after the edit: %s)", async (_label, control, change) => {
     const issue = await task();
     const before = assignment(issue), after = assignment(issue, change);
     // Compact now after the edit prepares the edited assignment but submits only the compaction.
     const input = await monitorAfter(issue, [{ assignment: before }, ...(control ? [{ assignment: after, control }] : [])], after);
-    expect(input.continuationPrompt).toBeNull();
-    expect(input.task.prompt).toContain("criteria" in change ? change.criteria : change.parentStatus);
+    expect(input.continuationPrompt ?? null, "the full framing").toBeNull();
+    expect(input.task.prompt).toContain("criteria" in change ? change.criteria : "title" in change ? change.title : change.parentStatus);
   }, 60_000);
+
+  // Fail closed: a previous run that recorded no assignment digest, or that submitted no turn, proves no brief.
+  it.each([["recorded no assignment digest", { noDigest: true }], ["submitted no turn", { unsubmitted: true }]] as const)(
+    "keeps the full framing when the previous run %s", async (_label, previousRun) => {
+      const issue = await task();
+      const unchanged = assignment(issue);
+      const input = await monitorAfter(issue, [{ assignment: unchanged, ...previousRun }], unchanged);
+      expect(input.continuationPrompt ?? null, "the full framing").toBeNull();
+    }, 60_000);
 });

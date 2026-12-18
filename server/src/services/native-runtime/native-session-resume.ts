@@ -546,13 +546,16 @@ async function selectNativeSessionResumeBarrier(db: Db, input: NativeSessionResu
         sessionCheckpoint: unknown;
         nativeControllerRecovery: unknown;
         nativeProviderStateUnsaved?: unknown;
+        nativeDeliveredAssignmentDigest?: unknown;
       }>`jsonb_build_object(
         'nativeToolContractFingerprint', ${heartbeatRuns.runnerProfileJson}->'nativeToolContractFingerprint',
         'nativeExecutionInput', ${heartbeatRuns.runnerProfileJson}->'nativeExecutionInput',
         'sessionCheckpoint', ${heartbeatRuns.runnerProfileJson}->'sessionCheckpoint',
         'nativeControllerRecovery', ${heartbeatRuns.runnerProfileJson}->'nativeControllerRecovery',
         '${sql.raw(NATIVE_PROVIDER_STATE_UNSAVED_KEY)}', ${heartbeatRuns.runnerProfileJson}->'${sql.raw(NATIVE_PROVIDER_STATE_UNSAVED_KEY)}'
-      )`,
+      ) || jsonb_strip_nulls(jsonb_build_object(
+        'nativeDeliveredAssignmentDigest', ${heartbeatRuns.runnerProfileJson}->'nativeDeliveredAssignmentDigest'
+      ))`,
       // The wake, the canonical brief, and a session control run's markers only when present (it submitted no brief).
       contextSnapshot: sql<{
         paperclipWake: unknown;
