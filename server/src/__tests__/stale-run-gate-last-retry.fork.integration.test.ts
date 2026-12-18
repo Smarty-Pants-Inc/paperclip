@@ -9,7 +9,7 @@
 import { randomUUID } from "node:crypto";
 import { and, eq, inArray, or, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { activityLog, agentWakeupRequests, agents, approvals, chatActions, issueRelations, chatEndpoints, companies, createDb, toolApplications, toolConnections, environmentLeases, heartbeatRuns, runIdentityContexts, issueApprovals, issueRecoveryActions,
+import { activityLog, agentWakeupRequests, agents, approvals, chatActions, issueComments, issueRelations, chatEndpoints, companies, createDb, toolApplications, toolConnections, environmentLeases, heartbeatRuns, runIdentityContexts, issueApprovals, issueRecoveryActions,
   issueThreadInteractions, issues } from "@paperclipai/db";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { createRunDispatch } from "../modules/run-dispatch/index.js";
@@ -453,7 +453,7 @@ describe("the stale-run gate's cancel of a task's last queued retry (fork)", () 
     "never settles a superseded review's holds over a person's veto on the task (%s), unless the run is that person's message",
     async veto => {
       const { issueId, followingId } = await heldTask({ superseded: true, workspaceSave: "exhausted-refused", commentless: true });
-      await db.update(issues).set({ status: "blocked", blockedTransitionAt: new Date(),
+      await db.update(issues).set({ status: "blocked", blockedTransitionAt: new Date(Date.now() - 120_000),
         ...(veto === "descriptor" ? { unblockDescriptor: { owner: { userId: "user-reviewer" }, action: "Check the new head first" } } : {}) })
         .where(eq(issues.id, issueId));
       if (veto === "blocker") {
@@ -468,15 +468,30 @@ describe("the stale-run gate's cancel of a task's last queued retry (fork)", () 
       const [task] = await db.select().from(issues).where(eq(issues.id, issueId));
       expect(task).toMatchObject({ status: "blocked" });
       if (veto === "descriptor") expect(task!.unblockDescriptor).toMatchObject({ action: "Check the new head first" });
-      // That person's own message settles the holds (whether it then runs is the inherited-delivery check's).
-      const own = randomUUID(), comment = randomUUID();
-      const [wake] = await db.insert(agentWakeupRequests).values({ companyId, agentId, source: "on_demand", triggerDetail: "manual",
-        reason: "issue_commented", status: "claimed", requestedByActorType: "user", requestedByActorId: "user-reviewer",
-        runId: own, payload: { issueId, commentId: comment } }).returning();
-      await db.insert(heartbeatRuns).values({ id: own, companyId, agentId, status: "queued", wakeupRequestId: wake!.id,
-        contextSnapshot: { issueId, wakeReason: "issue_commented", wakeCommentId: comment, wakeCommentIds: [comment] } });
-      await db.update(issues).set({ executionRunId: own }).where(eq(issues.id, issueId));
-      await gate(own);
+      const blocked = (await db.select().from(issues).where(eq(issues.id, issueId)))[0]!.blockedTransitionAt!;
+      /** A run of a user-attributed message: a board comment, or an automatic review's chat request under a user. */
+      const messageRun = async (userId: string, options: { chat?: boolean; at?: Date } = {}) => {
+        const run = randomUUID(), comment = randomUUID();
+        await db.insert(issueComments).values({ id: comment, companyId, issueId, authorType: "user", authorUserId: userId,
+          body: "Go ahead with the newer review.", createdAt: options.at ?? new Date(blocked.getTime() + 1_000) });
+        const [wake] = await db.insert(agentWakeupRequests).values({ companyId, agentId, source: "automation", triggerDetail: "system",
+          reason: "issue_commented", status: "claimed", requestedByActorType: "user", requestedByActorId: userId, runId: run,
+          ...(options.chat ? { idempotencyKey: `chat-inbound:${randomUUID()}` } : {}), payload: { issueId, commentId: comment } }).returning();
+        await db.insert(heartbeatRuns).values({ id: run, companyId, agentId, status: "queued", wakeupRequestId: wake!.id,
+          contextSnapshot: { issueId, wakeReason: "issue_commented", wakeCommentId: comment, wakeCommentIds: [comment] } });
+        await db.update(issues).set({ executionRunId: run }).where(eq(issues.id, issueId));
+        return run;
+      };
+      const replays = async () => (await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, issueId)))
+        .map(hold => (hold.evidence.automaticRecovery as { replay?: string }).replay);
+      // Not the veto owner's direction: an automatic review's chat request filed under a user, another person's comment
+      // where the description names its owner, or a comment written before the block.
+      await gate(await messageRun("user-reviewer", { chat: true }));
+      if (veto === "descriptor") await gate(await messageRun("someone-else"));
+      await gate(await messageRun("user-reviewer", { at: new Date(blocked.getTime() - 60_000) }));
+      expect(await replays()).toEqual(["blocked", "blocked"]);
+      // That person's own later message settles the holds (whether it then runs is the inherited-delivery check's).
+      await gate(await messageRun("user-reviewer"));
       const after = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, issueId));
       expect(after.map(hold => (hold.evidence.automaticRecovery as { replay?: string }).replay)).toEqual(["superseded", "superseded"]);
       expect((await db.select().from(issues).where(eq(issues.id, issueId)))[0]).toMatchObject({ status: "blocked" });
@@ -493,6 +508,18 @@ describe("the stale-run gate's cancel of a task's last queued retry (fork)", () 
         eq(heartbeatRuns.retryOfRunId, sourceRunId)));
       expect(carryOn).toEqual([]);
     }, 120_000);
+
+  it("after a person's Pi Stop, a refused newer request is not kept for readmission (the Stop is theirs to continue)", async () => {
+    const { issueId, followingId } = await heldTask({ superseded: true, workspaceSave: "exhausted", newerReview: "system", personStop: "held" });
+    const [request] = await db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, companyId),
+      sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`));
+    const comment = (request!.payload as { wakeCommentId: string }).wakeCommentId;
+    await db.update(agentWakeupRequests).set({ status: "claimed", runId: followingId }).where(eq(agentWakeupRequests.id, request!.id));
+    await db.update(heartbeatRuns).set({ wakeupRequestId: request!.id, contextSnapshot: { issueId, wakeReason: "External chat message received",
+      wakeCommentId: comment, wakeCommentIds: [comment] } }).where(eq(heartbeatRuns.id, followingId));
+    expect(await gate(followingId)).toMatchObject({ outcome: "cancelled", errorCode: "execution_reconciliation_required" });
+    expect((await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, request!.id)))[0]!.status).not.toBe("deferred_issue_execution");
+  }, 120_000);
 
   it("never settles a superseded review's hold that a person took", async () => {
     const { followingId, holdId } = await heldTask({ superseded: true, personTookHold: true });

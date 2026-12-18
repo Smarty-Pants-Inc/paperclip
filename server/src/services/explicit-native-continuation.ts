@@ -196,6 +196,8 @@ async function isSavedGitHubReviewReplacement(
   const cancellation = readRunCancellation(run.resultJson);
   if (!cancellation?.expected || cancellation.source !== "control_plane" ||
       cancellation.initiator.type !== "system") return false;
+  // Ours: never past a person's Pi Stop (confirmed, held or still settling): that stop is the person's to continue.
+  if (supersededReviewPersonStop(run) !== null) return false;
   if ((run.contextSnapshot?.source !== "chat:github" ||
       readWakeChatConversationId(run.contextSnapshot) !== savedGitHubConversationId) &&
       !(await runGitHubSourceInConversation(db, run, savedGitHubConversationId))) return false;

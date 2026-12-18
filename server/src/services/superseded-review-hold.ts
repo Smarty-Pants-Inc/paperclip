@@ -1,10 +1,13 @@
-import { and, eq, inArray, or, sql } from "drizzle-orm";
+import { and, desc, eq, inArray, or, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
-import { agentWakeupRequests, chatActions, heartbeatRuns, issueRecoveryActions, issues, runIdentityContexts } from "@paperclipai/db";
+import { activityLog, agentWakeupRequests, chatActions, chatMessageLinks, heartbeatRuns, issueComments, issueRecoveryActions, issues,
+  runIdentityContexts } from "@paperclipai/db";
+import { BLOCK_ATTRIBUTION_WINDOW_MS, blockedStatusDetailsSql } from "./interruption-block-release.js";
 import { EXECUTION_RECONCILIATION_CAUSES } from "@paperclipai/shared";
 import { persistActivity } from "./activity-log.js";
 import { isHumanGate } from "./fresh-continuation-fallback.js";
 import { SUPERSEDED_REVIEW_REPLAY, supersededReviewSettleVerdict } from "./superseded-review-guard.js";
+import { isServerSupersededGitHubReview } from "./explicit-native-continuation.js";
 
 /** The replay value of a reconciliation hold whose source was a GitHub review the system stopped as superseded. */
 export { SUPERSEDED_REVIEW_REPLAY };
@@ -54,7 +57,7 @@ export async function settleSupersededReviewHold(tx: Db, input: {
   const verdict = await supersededReviewSettleVerdict(tx, { hold, run: source, issue, stage: "following_run" });
   if (verdict.kind !== "settle") return false;
   // A person's veto on the task stands: only that person's own message settles the hold. The block is never changed.
-  if (verdict.personVeto && !await runIsPersonsMessage(tx, { companyId, runId: followingRunId })) return false;
+  if (verdict.personVeto && !await runIsVetoOwnersDirection(tx, { companyId, issueId, runId: followingRunId })) return false;
   const supersededReview = { sourceRunId, followingRunId, by: followingRunId, settledAt: now.toISOString() };
   await tx.update(issueRecoveryActions).set({
     // An orphaned fresh-continuation recheck is retired with the hold, without replay; the receipt keeps it.
@@ -178,7 +181,8 @@ export async function retainNewerReviewRequest(tx: Db, input: { companyId: strin
     eq(issueRecoveryActions.companyId, companyId), eq(issueRecoveryActions.id, recoveryActionId),
     eq(issueRecoveryActions.sourceIssueId, issueId)));
   const sourceRunId = hold && typeof hold.evidence.runId === "string" ? hold.evidence.runId : null;
-  if (!sourceRunId || !await isSupersededReviewSource(tx, { companyId, runId: sourceRunId })) return null;
+  // Only behind the server's own supersession with no person's Pi Stop: a person's Stop leaves their saved input to them.
+  if (!sourceRunId || !await isServerSupersededSource(tx, { companyId, runId: sourceRunId })) return null;
   const [carrier] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
     eq(heartbeatRuns.companyId, companyId), sql`${heartbeatRuns.id} <> ${runId}`,
     inArray(heartbeatRuns.status, ["queued", "running", "scheduled_retry"]),
@@ -241,11 +245,53 @@ export async function runCarriesChatMessage(tx: Db, input: { companyId: string; 
 
 
 
-/** Whether the run delivers a person's own message: its wake was requested by a person and carries a comment. */
-async function runIsPersonsMessage(tx: Db, input: { companyId: string; runId: string }) {
-  const [row] = await tx.select({ actorType: agentWakeupRequests.requestedByActorType, context: heartbeatRuns.contextSnapshot })
+/**
+ * Whether the run delivers the veto owner's own later direction: a board comment (never a chat message, and never a
+ * chat-inbound request, which an automatic review files under its configured responsible user) written by the person
+ * who requested the wake, after the task was blocked, and by the block's owner when one is known (the person named in
+ * its unblock description, else the person who set the block).
+ */
+async function runIsVetoOwnersDirection(tx: Db, input: { companyId: string; issueId: string; runId: string }) {
+  const [row] = await tx.select({ actorType: agentWakeupRequests.requestedByActorType, actorId: agentWakeupRequests.requestedByActorId,
+    key: agentWakeupRequests.idempotencyKey, context: heartbeatRuns.contextSnapshot })
     .from(heartbeatRuns).innerJoin(agentWakeupRequests, and(eq(agentWakeupRequests.id, heartbeatRuns.wakeupRequestId),
       eq(agentWakeupRequests.companyId, heartbeatRuns.companyId)))
     .where(and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.id, input.runId)));
-  return row?.actorType === "user" && commentIdsOf((row.context ?? {}) as Record<string, unknown>).length > 0;
+  if (!row || row.actorType !== "user" || !row.actorId || row.key?.startsWith("chat-inbound:")) return false;
+  const ids = commentIdsOf((row.context ?? {}) as Record<string, unknown>);
+  if (!ids.length) return false;
+  const [task] = await tx.select({ blockedAt: issues.blockedTransitionAt, descriptor: issues.unblockDescriptor })
+    .from(issues).where(and(eq(issues.companyId, input.companyId), eq(issues.id, input.issueId)));
+  if (!task) return false;
+  const owner = task.descriptor && typeof task.descriptor.owner === "object" && "userId" in task.descriptor.owner
+    ? task.descriptor.owner.userId : await blockSetterUserId(tx, { companyId: input.companyId, issueId: input.issueId, blockedAt: task.blockedAt });
+  if (owner && owner !== row.actorId) return false;
+  const comments = await tx.select({ id: issueComments.id, authorType: issueComments.authorType, authorUserId: issueComments.authorUserId,
+    createdAt: issueComments.createdAt }).from(issueComments).where(and(eq(issueComments.companyId, input.companyId),
+    eq(issueComments.issueId, input.issueId), inArray(issueComments.id, ids)));
+  if (comments.length !== ids.length || comments.some(comment => comment.authorType !== "user" || comment.authorUserId !== row.actorId
+    || (task.blockedAt && comment.createdAt <= task.blockedAt))) return false;
+  const [chat] = await tx.select({ id: chatMessageLinks.id }).from(chatMessageLinks).where(and(
+    eq(chatMessageLinks.companyId, input.companyId), inArray(chatMessageLinks.commentId, ids))).limit(1);
+  return !chat;
+}
+
+/** The person who set the task's block, from the activity that blocked it (as interruption-block-release.ts reads it). */
+async function blockSetterUserId(tx: Db, input: { companyId: string; issueId: string; blockedAt: Date | null }) {
+  if (!input.blockedAt) return null;
+  const at = input.blockedAt.getTime();
+  const [entry] = await tx.select({ actorType: activityLog.actorType, actorId: activityLog.actorId }).from(activityLog).where(and(
+    eq(activityLog.companyId, input.companyId), eq(activityLog.entityType, "issue"), eq(activityLog.entityId, input.issueId),
+    sql`${activityLog.createdAt} between ${new Date(at - BLOCK_ATTRIBUTION_WINDOW_MS).toISOString()}::timestamptz
+      and ${new Date(at + BLOCK_ATTRIBUTION_WINDOW_MS).toISOString()}::timestamptz`,
+    blockedStatusDetailsSql(activityLog.details))).orderBy(desc(activityLog.createdAt)).limit(1);
+  return entry?.actorType === "user" ? entry.actorId : null;
+}
+
+/** Whether a run is a GitHub review the server stopped as superseded, with no person's Pi Stop recorded. */
+export async function isServerSupersededSource(tx: Db, input: { companyId: string; runId: string }) {
+  const [run] = await tx.select({ runtimeMode: heartbeatRuns.runtimeMode, status: heartbeatRuns.status, errorCode: heartbeatRuns.errorCode,
+    resultJson: heartbeatRuns.resultJson }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, input.companyId),
+    eq(heartbeatRuns.id, input.runId)));
+  return Boolean(run && isServerSupersededGitHubReview(run));
 }
