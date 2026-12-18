@@ -375,6 +375,14 @@ const formalSchema = commentSchema
   })
   .strict();
 
+// Only automatic scheduling filters can retire a review. A lost identity,
+// sponsor, repository or tool grant still needs the normal authority refusal.
+const automaticReviewFilters = new Set([
+  "mentions_only", "guest_automatic_reviews_disabled", "event_disabled", "draft", "bot_author",
+  "author_not_included", "author_excluded", "branch_excluded", "required_label_missing", "label_excluded",
+]);
+const reviewNotAdmitted = "github_review_no_longer_admitted";
+
 export type StopSupersededGitHubReviewRun = (runId: string) => Promise<{ status: string } | null>;
 
 export function githubChatReviewService(
@@ -467,12 +475,21 @@ export function githubChatReviewService(
       throw forbidden("The initiating GitHub person is no longer authorized");
     const automatic = (source.delivery.normalizedEvent.githubAutomatic ?? source.delivery.normalizedEvent.githubIssue) as
       { context: GitHubAutomaticEventContext } | undefined;
-    if (
-      automatic &&
-      !(await githubAutomaticAdmission(db, source.endpoint, automatic.context))
-        ?.allowed
-    )
-      throw forbidden("Automatic GitHub task authority is no longer available");
+    if (automatic) {
+      const admission = await githubAutomaticAdmission(db, source.endpoint, automatic.context);
+      if (!admission?.allowed) {
+        if (!publishing && source.delivery.normalizedEvent.githubAutomatic && !source.delivery.normalizedEvent.githubManual &&
+          admission && automaticReviewFilters.has(admission.reason)) {
+          throw forbidden(
+            `The current reviewer settings exclude this automatic review (${admission.reason}). ` +
+            "Stop this review and finish the task as done. Do not block the task, retry the review tools, " +
+            "post a review as a comment, or ask anyone to request a review.",
+            { reasonCode: reviewNotAdmitted, admissionReason: admission.reason, retryable: false },
+          );
+        }
+        throw forbidden("Automatic GitHub task authority is no longer available");
+      }
+    }
     const repositoryId = String(
       source.resource.metadata?.providerRepositoryId ?? "",
     );
@@ -909,7 +926,17 @@ export function githubChatReviewService(
     invocationId?: string,
   ) {
     const deadline = Date.now() + GITHUB_INLINE_RETRY_WINDOW_MS;
-    const source = await scope(session);
+    let source;
+    try {
+      source = await scope(session);
+    } catch (error) {
+      // As with a superseded head, the repeatable preflight has a definitive
+      // outcome. No provider write started or needs recovery.
+      if (name !== "begin_review" || !(error instanceof HttpError)) throw error;
+      const details = error.details as Record<string, unknown> | undefined;
+      if (details?.reasonCode !== reviewNotAdmitted) throw error;
+      return { status: "not_admitted", message: error.message, ...details };
+    }
     if (invocationId && ["comment", "update_comment", "submit_review"].includes(name)) {
       const [existing] = await db.select().from(chatActions).where(and(
         eq(chatActions.companyId, session.companyId), eq(chatActions.endpointId, source.endpoint.id),
