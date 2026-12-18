@@ -2540,7 +2540,9 @@ function invalidateActivityQueries(
     void queryClient.resetQueries({ queryKey: replayWorkContentQueryKeys.chatEndpoints(companyId) });
   }
 
-  if (action?.startsWith("primary_agent.") || action?.startsWith("agent.") || action?.startsWith("resource_membership.")) {
+  if (action?.startsWith("primary_agent.") || action?.startsWith("agent.") || action?.startsWith("resource_membership.")
+    // The sidebar's list of other people's primary agents covers active members only.
+    || action?.startsWith("company_member")) {
     queryClient.invalidateQueries({ queryKey: ["primary-agent", companyId] });
   }
 
