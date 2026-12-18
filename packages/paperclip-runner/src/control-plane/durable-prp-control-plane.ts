@@ -4446,8 +4446,10 @@ export class DurablePrpControlPlane {
     const commandJson = JSON.stringify(command);
     if (Buffer.byteLength(commandJson) > maxCommandBytes)
       throw new CommandJournalLimitError("command_payload_too_large");
-    // The checkpoint record of a command is its JSON: the text just built is that record while its fields stay as they are.
-    this.#checkpointRecords.seed("command:", controllerSeq, command, commandJson);
+    // The checkpoint record of a command is its JSON: the text just built is that record while its fields stay as they are. Only a plane
+    // that persists checkpoints keeps it: it is dropped when a persisted checkpoint holds it, and a plane with none (a local runner target,
+    // whose journal is its state file) would hold it for as long as the command.
+    if (this.#persistCheckpoint !== null) this.#checkpointRecords.seed("command:", controllerSeq, command, commandJson);
     const journalLength = this.#store.state.commands.length;
     const isTerminalToolResult =
       type === "semantic_tool.result"
