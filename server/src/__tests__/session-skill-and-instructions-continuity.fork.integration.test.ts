@@ -754,9 +754,13 @@ describePostgres("a saved Pi task session, a skill version bump and an instructi
     const compaction = await prepareRun(f, { standing: G2, context: { contextCompactionRequestId: randomUUID() } });
     expect(compaction.session.resetTaskSession, String(compaction.session.sessionResetReason)).toBe(false);
     expect(compaction.session.connectionGuidanceReplayed).toBe(true);
+    // The turn is to tell the conversation: a failed run keeps it owed (noticeCarried), and a compaction run owes it (noticeOwed).
+    expect(compaction.session.sessionConfigMetadata.noticeCarried).toEqual(["connectionInstructions"]);
+    expect(compaction.session.sessionConfigMetadata.noticeOwed).toEqual(["connectionInstructions"]);
     const next = await prepareRun(f, { standing: G2 });
     expect(next.session.resetTaskSession, String(next.session.sessionResetReason)).toBe(false);
     expect(next.session.connectionGuidanceReplayed).toBe(true);
+    expect(next.session.sessionConfigMetadata.noticeOwed).toBeUndefined();
     const after = await prepareRun(f, { standing: G2 });
     expect(after.session.resetTaskSession).toBe(false);
     expect(after.session.connectionGuidanceReplayed).toBe(false);
