@@ -67,8 +67,10 @@ describeEmbeddedPostgres("provider input excerpts", () => {
     const value = `Z${randomUUID()}Q`;
     await f.register(value);
     const body = `${"x".repeat(2_890)}${value}${"y".repeat(800)}${value}${"w".repeat(896)}`;
-    await ctx.db.insert(issueComments).values({ companyId: f.companyId, issueId: f.issueId, authorUserId: f.userId, body });
-    const handoff = await buildNativeSessionHandoff({ db: ctx.db, ...f.scope, agentId: f.agent.id, before: new Date() });
+    // Use one explicit cutoff rather than comparing a microsecond DB timestamp with a millisecond JS clock.
+    const before = new Date();
+    await ctx.db.insert(issueComments).values({ companyId: f.companyId, issueId: f.issueId, authorUserId: f.userId, body, createdAt: before });
+    const handoff = await buildNativeSessionHandoff({ db: ctx.db, ...f.scope, agentId: f.agent.id, before });
     expect({ clipped: handoff?.includes("[content omitted]"), left: handoff?.includes("xxZ"), right: handoff?.includes("Qww"),
       kept: handoff?.includes("w".repeat(896)) }).toEqual({ clipped: true, left: false, right: false, kept: true });
   });

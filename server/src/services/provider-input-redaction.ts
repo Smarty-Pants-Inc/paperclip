@@ -1,5 +1,6 @@
 import { and, eq, or, sql } from "drizzle-orm";
 import { heartbeatRuns, issueComments, type Db } from "@paperclipai/db";
+import { isSecretProviderClientError } from "../secrets/types.js";
 import { logActivity, type ActivityPublication } from "./activity-log.js";
 import { redactionForms, redactRegisteredSecretValues, registeredSecretValuesForRuns } from "./run-secret-redaction.js";
 
@@ -42,7 +43,11 @@ export async function providerInputRedactor(db: Db, input: {
       sql`${heartbeatRuns.contextSnapshot} -> 'paperclipIssue' ->> 'id' = ${issueId}`),
   )) : [];
   const byRun = await registeredSecretValuesForRuns(db, input.companyId,
-    [...(input.runId ? [input.runId] : []), ...issueRuns.map(row => row.id)]);
+    [...(input.runId ? [input.runId] : []), ...issueRuns.map(row => row.id)]).catch((error: unknown) => {
+      // Setup records the thrown message and stack. Never carry the local key diagnostic or its cause there.
+      if (isSecretProviderClientError(error)) throw new Error(PROVIDER_INPUT_UNMASKABLE);
+      throw error;
+    });
   const values = [...new Set([...byRun.values()].flat())].sort((left, right) => right.length - left.length);
   // Nothing registered: nothing to mask (the text is returned as it is).
   if (values.length === 0) return Object.assign(<T>(value: T): T => value, { values });
