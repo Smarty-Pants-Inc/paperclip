@@ -1,9 +1,8 @@
 import { and, eq } from "drizzle-orm";
 import { heartbeatRuns, runIdentityContexts, type Db } from "@paperclipai/db";
-import { buildGitAuthInvocation, gitHubRepositoryHint, resolveManagedGitHubCredential, resolveManagedGitHubIdentitySelection,
+import { buildGitAuthInvocation, gitHubRepositoryHint, isSupportedGitHubRemoteUrl, resolveManagedGitHubCredential, resolveManagedGitHubIdentitySelection,
   type GitAuthInvocation } from "./git-credentials.js";
 import { isGitHubAppConnection } from "./github-app-credentials.js";
-import { isGitHubDotCom } from "./github-fetch.js";
 import { secretService } from "./secrets.js";
 
 type CheckedGrant = { repository: string; grantId: string };
@@ -22,10 +21,10 @@ type CheckedGrant = { repository: string; grantId: string };
  */
 async function checkRunOwnGitHubGrant(db: Db, input: { companyId: string; runId: string; repoUrl: string })
   : Promise<CheckedGrant | null> {
-  let parsed: URL;
-  try { parsed = new URL(input.repoUrl); } catch { return null; }
+  // Any spelling of a github.com repository the clone credential serves (https, www, ssh and scp forms: its invocation
+  // rewrites each to https), never one carrying credentials or a query.
   const repository = gitHubRepositoryHint(input.repoUrl);
-  if (parsed.protocol !== "https:" || parsed.username || parsed.password || parsed.search || !isGitHubDotCom(parsed.hostname) || !repository) return null;
+  if (!isSupportedGitHubRemoteUrl(input.repoUrl) || !repository || /\?|:\/\/[^/@]*:[^/@]*@/.test(input.repoUrl)) return null;
   const [run] = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.id, input.runId)));
   if (!run || run.status !== "running") return null;
   const { runTrustAllowsGitHubCredentials } = await import("./github-operation-credentials.js");
