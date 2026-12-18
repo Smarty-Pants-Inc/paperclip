@@ -1,5 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { and, eq, inArray, sql } from "drizzle-orm";
+import { drizzle } from "drizzle-orm/postgres-js";
+import * as schema from "@paperclipai/db/schema/index";
 import express from "express";
 import request from "supertest";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -12,6 +14,9 @@ import { requeueNativePreDispatchInput, takeParkedInputIntoOpening } from "../se
 import { errorHandler } from "../middleware/index.js";
 import { issueRoutes } from "../routes/issues.js";
 import { heartbeatService } from "../services/heartbeat.js";
+import { createRunDispatch } from "../modules/run-dispatch/index.js";
+import { reserveRunBudget } from "../services/budget-reservations.js";
+import { issueApprovalService } from "../services/issue-approvals.js";
 import { BOUNDED_TRANSIENT_HEARTBEAT_RETRY_MAX_ATTEMPTS } from "../services/heartbeat/retries.js";
 import { recoveryService } from "../services/recovery/service.js";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
@@ -216,6 +221,24 @@ describe("a stranded task waiting for a shared workspace", () => {
     expect(await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, f.issueId))).toHaveLength(0);
   });
 
+  it("scopes the post-claim workspace reload to the assigned-work company's task", async () => {
+    const f = await seed("retry");
+    await occupyAgent(f);
+    const reads: unknown[][] = [];
+    const observed = drizzle(db.$client, { schema, logger: { logQuery(query, params) {
+      if (query.includes('"conversation_session_generation"') && query.includes('"monitor_next_check_at"') &&
+          query.includes('from "issues" where') && params.includes(f.issueId)) reads.push(params);
+    } } }) as typeof db;
+    const heartbeat = heartbeatService(db);
+    const recovery = recoveryService(observed, { enqueueWakeup: heartbeat.wakeup });
+    expect(await recovery.assignedWork.checkIssue(f)).toMatchObject({ outcome: "repaired" });
+    expect(reads.length).toBeGreaterThan(0);
+    for (const params of reads) expect(params).toContain(f.companyId);
+    const runs = await db.select({ company: heartbeatRuns.companyId }).from(heartbeatRuns)
+      .where(eq(sql`${heartbeatRuns.contextSnapshot}->>'previousRunId'`, f.retryId));
+    expect(runs).toEqual([{ company: f.companyId }]);
+  });
+
   it.each(["holder Stop", "waiter Stop", "monitor"] as const)("assigned-work admission rechecks a late %s", async change => {
     const f = await seed("retry");
     await occupyAgent(f);
@@ -251,6 +274,74 @@ describe("a stranded task waiting for a shared workspace", () => {
     const [approval] = await db.insert(approvals).values({ companyId: f.companyId, type: "hire_agent", status, payload: {} }).returning();
     await db.insert(issueApprovals).values({ companyId: f.companyId, issueId: f.issueId, approvalId: approval.id });
   }
+
+  async function linkAfterScheduling(f: Awaited<ReturnType<typeof seed>>, status: string) {
+    const [approval] = await db.insert(approvals).values({ companyId: f.companyId, type: "hire_agent", status, payload: {} }).returning();
+    await issueApprovalService(db).link(f.issueId, approval.id, { userId: "board" });
+  }
+
+  it.each(["backoff", "queued", "dispatch", "final handoff"] as const)("rechecks the workspace reviewer's approval at %s", async point => {
+    for (const status of ["pending", "revision_requested", "approved"]) {
+      const { f } = await reviewFixture();
+      await heartbeatService(db).reconcileStrandedAssignedIssues({ ...f, skipRelatedRecovery: true });
+      const [retry] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, f.retryId));
+      expect(retry).toMatchObject({ status: "scheduled_retry", scheduledRetryReason: "transient_failure" });
+      const gate = createRunDispatch(db);
+      const input = { runId: retry.id, companyId: f.companyId, now: retry.scheduledRetryAt! };
+      const allowed = status === "approved";
+      if (point === "backoff") await linkAfterScheduling(f, status);
+      const promotion = await gate.promoteScheduledRetry(input);
+      if (point === "backoff" && !allowed) {
+        expect.soft(promotion, status).toMatchObject({ outcome: "gate_suppressed", errorCode: "issue_waiting_for_response" });
+      } else {
+        expect(promotion).toMatchObject({ outcome: "promoted" });
+        if (point === "queued") await linkAfterScheduling(f, status);
+        const claim = await gate.cancelStaleQueuedRun({ ...input, expectedStatus: "queued" });
+        if (point === "queued" && !allowed) {
+          expect.soft(claim, status).toMatchObject({ outcome: "cancelled", errorCode: "issue_waiting_for_response" });
+        } else expect(claim).toMatchObject({ outcome: "not_stale" });
+        if (point === "dispatch" || point === "final handoff") {
+          // The reviewer isn't the assignee and does not own executionRunId.
+          await db.update(heartbeatRuns).set({ status: "running", startedAt: new Date() }).where(eq(heartbeatRuns.id, retry.id));
+          const reservation = await reserveRunBudget(db, f.companyId, retry.id, null);
+          if (point === "dispatch") await linkAfterScheduling(f, status);
+          let entered = false;
+          const result = await gate.dispatchResolvedInteractionIfCurrent({ ...input, expectedStatus: "running",
+            enforceContinuationOwnership: false, reservationId: reservation.id,
+            configurationFence: async (_tx, _issueId, lockIssue) => {
+              if (point === "final handoff") await linkAfterScheduling(f, status);
+              await lockIssue();
+            }, dispatch: async () => { entered = true; } });
+          expect.soft(entered, status).toBe(allowed);
+          if (result.dispatched) await result.resultPromise;
+          expect.soft(result, status).toMatchObject(allowed ? { dispatched: true } : {
+            dispatched: false, cancellation: { outcome: "cancelled", errorCode: "issue_waiting_for_response" },
+          });
+        }
+      }
+      const [current] = await db.select({ status: heartbeatRuns.status }).from(heartbeatRuns).where(eq(heartbeatRuns.id, retry.id));
+      expect.soft(current.status, status).toBe(!allowed ? "cancelled" : point === "dispatch" || point === "final handoff" ? "running" : "queued");
+    }
+  });
+
+  it.each(["assigned", "productive", "ordinary"])("rechecks late approvals only for workspace recovery wakes: %s", async source => {
+    const f = await seed("retry");
+    await occupyAgent(f);
+    const heartbeat = heartbeatService(db);
+    if (source === "assigned") expect(await heartbeat.checkAssignedWorkInvariant(f)).toMatchObject({ outcome: "repaired" });
+    else if (source === "productive") {
+      await db.update(heartbeatRuns).set({ livenessState: "advanced", finishedAt: new Date() }).where(eq(heartbeatRuns.id, f.holderId));
+      expect(await heartbeat.reconcileStrandedAssignedIssues({ ...f, skipRelatedRecovery: true })).toMatchObject({ continuationRequeued: 1 });
+    } else {
+      await heartbeat.wakeup(f.agentId, { source: "automation", triggerDetail: "system", reason: "issue_assigned",
+        payload: { issueId: f.issueId }, contextSnapshot: { issueId: f.issueId } });
+    }
+    const [queued] = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, f.companyId), eq(heartbeatRuns.status, "queued")));
+    expect(queued).toBeDefined();
+    await linkAfterScheduling(f, "pending");
+    const verdict = await createRunDispatch(db).cancelStaleQueuedRun({ runId: queued.id, companyId: f.companyId, expectedStatus: "queued" });
+    expect(verdict).toMatchObject(source === "ordinary" ? { outcome: "not_stale" } : { outcome: "cancelled", errorCode: "issue_waiting_for_response" });
+  });
 
   it.each(["pending", "revision_requested", "approved"])("checks the reviewer's linked approval independently of the review stage: %s", async status => {
     const { f } = await reviewFixture();
