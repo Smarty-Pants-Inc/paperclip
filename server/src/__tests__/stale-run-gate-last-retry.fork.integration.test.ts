@@ -46,7 +46,7 @@ describe("the stale-run gate's cancel of a task's last queued retry (fork)", () 
    * Then the run that follows: a queued continuation, or a retry of the stopped run itself.
    */
   async function heldTask(options: { superseded?: boolean; ownerType?: "board" | "user" | "system"; retryOfSource?: boolean;
-    continuationOfSource?: boolean; personTookHold?: boolean; workspaceSave?: "scheduled" | "exhausted"; otherQueuedRun?: boolean; queuedWake?: boolean; contextWake?: boolean;
+    continuationOfSource?: boolean; personTookHold?: boolean; workspaceSave?: "scheduled" | "exhausted" | "exhausted-refused"; otherQueuedRun?: boolean; queuedWake?: boolean; contextWake?: boolean;
     monitor?: boolean } = {}) {
     const issueId = randomUUID(), sourceRunId = randomUUID(), followingId = randomUUID();
     await db.insert(issues).values({ id: issueId, companyId, title: "Review pull request", status: "todo", assigneeAgentId: agentId });
@@ -78,7 +78,12 @@ describe("the stale-run gate's cancel of a task's last queued retry (fork)", () 
         evidence: { runId: sourceRunId, originalFailureCode: "github_review_superseded", workspaceRestoreFailure: "restore_failed",
           workspaceRestoreRecovery: { schema: LEGACY_WORKSPACE_RECOVERY_SCHEMA }, continuationDelivery: "invalidated",
           workspaceRecovery: { runId: sourceRunId, requestIds: [] },
-          systemRecovery: { ...createSystemRecovery(sourceRunId), state: options.workspaceSave },
+          systemRecovery: options.workspaceSave === "scheduled" ? createSystemRecovery(sourceRunId)
+            : { ...createSystemRecovery(sourceRunId), state: "exhausted", attempts: 1, revision: 2,
+              failure: { code: "source_unavailable", retryClass: "use_alternative_strategy", evidenceFingerprint: "source" } },
+          // The retained-hold fallback refused for good: a newer writer owns the workspace, and it is never touched.
+          ...(options.workspaceSave === "exhausted-refused" ? { retainedSourceFallbackCheck: { reason: "workspace_authority_changed",
+            checks: 3, nextCheckAt: null } } : {}),
           automaticRecovery: { policy: settled!.evidence.automaticRecovery && (settled!.evidence.automaticRecovery as { policy: string }).policy,
             runId: sourceRunId, replay: "blocked", actionOutcome: "unknown", recordedAt: new Date().toISOString() } } });
       if (options.personTookHold) await db.update(issueRecoveryActions).set({ ownerType: "user", ownerUserId: "user-reviewer" })
@@ -156,8 +161,22 @@ describe("the stale-run gate's cancel of a task's last queued retry (fork)", () 
       expect(await gate(carryOn)).toMatchObject({ outcome: "cancelled", errorCode: "execution_reconciliation_required" });
     }, 120_000);
 
+  it("lets the follower run when the superseded run's native-workspace save is exhausted and the fallback refused for good (the record)",
+    async () => {
+      const { issueId, sourceRunId, followingId } = await heldTask({ superseded: true, workspaceSave: "exhausted-refused" });
+      expect(await gate(followingId)).toMatchObject({ outcome: "not_stale" });
+      const holds = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, issueId));
+      expect(holds.map(hold => (hold.evidence.automaticRecovery as { replay?: string }).replay)).toEqual(["superseded", "superseded"]);
+      const [workspace] = holds.filter(hold => hold.fingerprint === `native-workspace:${sourceRunId}`);
+      expect(workspace).toMatchObject({ status: "resolved", outcome: "blocked",
+        evidence: { systemRecovery: { state: "exhausted" }, supersededReview: { sourceRunId, followingRunId: followingId } } });
+      expect(await getExecutionBlocker(db, companyId, issueId)).toBeNull();
+      expect((await leftFor(issueId)).issue).toMatchObject({ status: "todo", executionRunId: followingId });
+      expect(await cardsFor(issueId)).toEqual({ interactions: [], approvals: [] });
+    }, 120_000);
+
   it.each(["scheduled", "exhausted"] as const)(
-    "never releases the superseded run's native-workspace hold while its save is %s, and leaves the task to that recovery",
+    "never releases the superseded run's native-workspace hold while its save is %s (pending, or exhausted with the fallback still to check), and leaves the task to that recovery",
     async workspaceSave => {
       const { issueId, sourceRunId, followingId } = await heldTask({ superseded: true, workspaceSave });
       const [before] = await db.select().from(issueRecoveryActions).where(and(eq(issueRecoveryActions.sourceIssueId, issueId),

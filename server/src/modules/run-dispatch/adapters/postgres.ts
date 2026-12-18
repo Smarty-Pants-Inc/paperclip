@@ -1528,7 +1528,7 @@ export function createPostgresRunDispatchAdapter(
     // recheck. An open recovery, or one that still owes work, is its own driver.
     const evidence = parseObject(hold.evidence);
     if (hold.status !== "resolved" || parseObject(evidence.automaticRecovery).replay !== "blocked"
-      || holdOwesRecoveryWork(evidence)) return;
+      || holdOwesRecoveryWork(evidence, now)) return;
     const [liveRun] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
       eq(heartbeatRuns.companyId, run.companyId),
       sql`${heartbeatRuns.id} <> ${run.id}`,
@@ -1551,7 +1551,7 @@ export function createPostgresRunDispatchAdapter(
         sql`${issueRecoveryActions.id} <> ${recoveryActionId}`,
         or(inArray(issueRecoveryActions.status, ["active", "escalated"]),
           sql`${issueRecoveryActions.evidence}->'automaticRecovery'->>'replay' = 'blocked'`)));
-    if (others.some(other => ["active", "escalated"].includes(other.status) || holdOwesRecoveryWork(parseObject(other.evidence)))) return;
+    if (others.some(other => ["active", "escalated"].includes(other.status) || holdOwesRecoveryWork(parseObject(other.evidence), now))) return;
     const [issue] = await tx.select({ status: issues.status, monitorNextCheckAt: issues.monitorNextCheckAt,
       assigneeUserId: issues.assigneeUserId, unadmittedChat: sql<boolean>`${unadmittedChatWakeupCondition(issues.id, issues.companyId)}` })
       .from(issues).where(and(eq(issues.id, issueId), eq(issues.companyId, run.companyId)));
