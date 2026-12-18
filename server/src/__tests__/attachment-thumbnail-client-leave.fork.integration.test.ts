@@ -20,8 +20,8 @@ import type { StorageProvider } from "../storage/types.js";
 // seam below holds the real getObject until the server has seen the client
 // leave, so the leave always lands inside the open, as it did under load.
 describe("attachment thumbnail when the client leaves while the image is opened", () => {
-  let database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
-  let server: http.Server;
+  let database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>> | undefined;
+  let server: http.Server | undefined;
   let baseUrl = "";
   const root = mkdtempSync(path.join(tmpdir(), "thumbnail-client-leave-"));
   const real = createLocalDiskStorageProvider(root);
@@ -55,16 +55,18 @@ describe("attachment thumbnail when the client leaves while the image is opened"
     });
     app.use("/api", issueRoutes(db, createStorageService(provider)));
     app.use(errorHandler);
-    server = app.listen(0);
-    await new Promise<void>(resolve => server.once("listening", () => resolve()));
-    baseUrl = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+    const listening = app.listen(0, "127.0.0.1");
+    server = listening;
+    await new Promise<void>(resolve => listening.once("listening", () => resolve()));
+    baseUrl = `http://127.0.0.1:${(listening.address() as { port: number }).port}`;
     const [company] = await db.insert(companies).values({ name: "Thumbnail QA" }).returning();
     (globalThis as { thumbnailCompanyId?: string }).thumbnailCompanyId = company!.id;
   }, 120_000);
 
   afterAll(async () => {
-    await new Promise<void>(resolve => server?.close(() => resolve()));
-    await database?.cleanup?.();
+    // Each part is undone only if setup got that far.
+    if (server?.listening) await new Promise<void>(resolve => server!.close(() => resolve()));
+    if (database) await database.cleanup();
     rmSync(root, { recursive: true, force: true });
   });
 
@@ -92,7 +94,12 @@ describe("attachment thumbnail when the client leaves while the image is opened"
     await released;
 
     // A fresh thumbnail size is a fresh read: the server must still be up to serve it.
-    const served = await request(baseUrl).get(`${contentPath}?size=64`).expect(200);
+    const served = await request(baseUrl).get(`${contentPath}?size=64`).buffer(true)
+      .parse((res, done) => { const chunks: Buffer[] = []; res.on("data", (c: Buffer) => chunks.push(c)); res.on("end", () => done(null, Buffer.concat(chunks))); })
+      .expect(200);
     expect(served.headers["content-type"]).toMatch(/^image\//);
+    // A resized thumbnail, not the 640x480 original.
+    const size = await sharp(served.body as Buffer).metadata();
+    expect(Math.max(size.width ?? 0, size.height ?? 0)).toBeLessThanOrEqual(64);
   });
 });
