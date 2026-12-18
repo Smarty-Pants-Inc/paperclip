@@ -65,6 +65,24 @@ describeEmbeddedPostgres("follow-up preparation on a long task", () => {
     expect(prepared(`Review ${late}`)).not.toContain(late);
   });
 
+  it("keeps both live registries for an uppercase run UUID when reading another task", async () => {
+    const db = ctx.db;
+    const { companyId } = await seedCompanyWithBoardAccess(db, "Cross-task read");
+    const agentId = randomUUID(), issueId = randomUUID(), otherId = randomUUID();
+    const runId = "abcd1234-99ff-41ba-adfc-57ca58045a71";
+    await db.insert(agents).values({ id: agentId, companyId, name: "Assistant" });
+    await db.insert(issues).values([{ id: issueId, companyId, title: "Source" }, { id: otherId, companyId, title: "Other" }]);
+    await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, issueId, status: "running" });
+    await createRunSecretRedactionRegistry(db).register(companyId, runId, "sapphire-orchard");
+    await createRunOutputSecretStore(db).registerAll(companyId, runId, ["orange-birch"]);
+    const scope = { companyId, issueId: otherId, runId };
+    const canonical = await providerInputRedactor(db, scope);
+    const uppercase = await providerInputRedactor(db, { ...scope, runId: runId.toUpperCase() });
+    const text = "Review sapphire-orchard and orange-birch";
+    expect(canonical(text)).toBe("Review ***REDACTED*** and ***REDACTED***");
+    expect(uppercase(text)).toBe(canonical(text));
+  });
+
   it("sees changed and newly linked rows, and refuses a registry that becomes unreadable", async () => {
     const db = ctx.db;
     const { companyId } = await seedCompanyWithBoardAccess(db, "Registry changes");
