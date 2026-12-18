@@ -1,7 +1,6 @@
 import { and, desc, eq, gt, sql, ne, or, inArray } from "drizzle-orm";
 import { activityLog, heartbeatRuns, toolInvocations, type Db } from "@paperclipai/db";
 import { getSecretProvider } from "../secrets/provider-registry.js";
-import { GITHUB_DURABLE_PUBLICATION_TOOLS } from "./chat-github-tools.js";
 import { recoveryRunAncestry } from "./recovery-run-ancestry.js";
 
 const record = (value: unknown): Record<string, unknown> =>
@@ -32,8 +31,9 @@ async function settleUnknownApiReceipt(db: Db, input: { companyId: string; issue
   return human ? "superseded" : "fenced";
 }
 
-// Publications have their own receipts. Beginning a review is a repeatable preflight.
-const UNFENCED_GITHUB_CHAT_TOOLS = [...GITHUB_DURABLE_PUBLICATION_TOOLS, "begin_review"];
+// Keep this equal to GITHUB_DURABLE_PUBLICATION_TOOLS plus the repeatable begin_review preflight.
+// Importing chat-github-tools here pulls the receipt checks into the tool gateway's dependency cycle.
+const UNFENCED_GITHUB_CHAT_TOOLS = ["comment", "update_comment", "submit_review", "publish_artifact", "begin_review"];
 
 /** Generic upstream tools have no common authoritative result-query protocol.
  * Preserve their uncertain mutation fence across recovery. Exact publication

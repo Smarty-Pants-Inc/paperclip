@@ -3,6 +3,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { agents, companies, createDb, heartbeatRuns, issues, toolApplications, toolConnections, toolInvocations } from "@paperclipai/db";
 import type { ToolInvocationStatus } from "@paperclipai/shared";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
+import { GITHUB_BOT_TOOLS, GITHUB_DURABLE_PUBLICATION_TOOLS } from "../services/chat-github-tools.js";
 import { unresolvedRecoveryToolInvocation } from "../services/recovery-effect-receipts.js";
 
 const support = await getEmbeddedPostgresTestSupport();
@@ -65,6 +66,19 @@ suite("the recovery fence on a repeated tool call", () => {
     expect(await fenced(successor, "github-bot.reviews:begin_review",
       { providerType: "paperclip_github_chat", upstreamToolName: "begin_review" })).toBeNull();
   }, 60_000);
+
+  it("exempts exactly the durable GitHub publications and review preflight among write tools", async () => {
+    const { run, call, fenced } = await task();
+    const source = await run("failed"), successor = await run("running", source);
+    const exempt: string[] = [];
+    for (const { name, risk } of GITHUB_BOT_TOOLS) {
+      if (risk !== "write") continue;
+      const toolName = `github_bot:${name}`;
+      await call(source, toolName, "failed");
+      if (await fenced(successor, toolName, { providerType: "paperclip_github_chat", upstreamToolName: name }) === null) exempt.push(name);
+    }
+    expect(exempt.sort()).toEqual([...GITHUB_DURABLE_PUBLICATION_TOOLS, "begin_review"].sort());
+  });
 
   it("still fences a retry over a call whose outcome is unknown", async () => {
     const { run, call, fenced } = await task();
