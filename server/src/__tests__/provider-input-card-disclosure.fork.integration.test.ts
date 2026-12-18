@@ -4,7 +4,9 @@ import { channel } from "node:diagnostics_channel";
 import { and, eq, sql } from "drizzle-orm";
 import request from "supertest";
 import { expect, it } from "vitest";
-import { agents, heartbeatRunEvents, heartbeatRuns, issues, issueThreadInteractions } from "@paperclipai/db";
+import { agents, heartbeatRunEvents, heartbeatRuns, issueComments, issues, issueThreadInteractions } from "@paperclipai/db";
+import { PaperclipRunnerToolAuthority } from "../services/native-runtime/paperclip-runner-tool-authority.js";
+import { PaperclipRunnerSemanticAuthority } from "../services/native-runtime/runner-semantic-authority.js";
 import { issueRoutes } from "../routes/issues.js";
 import { INTERACTION_RESPONSE_READ_EVENT, recordInteractionResponseRead, resultRevisionSql } from "../services/queued-interaction-response.js";
 import { createRunOutputSecretStore } from "../services/run-secret-redaction.js";
@@ -100,5 +102,63 @@ describeEmbeddedPostgres("agent card disclosure", () => {
     ] } }).where(eq(issueThreadInteractions.id, card.id));
     await read();
     expect(await receipts()).toHaveLength(1);
+  }, 60_000);
+
+  async function pendingQuestion(f: Awaited<ReturnType<typeof task>>, optionId = "pine") {
+    const [card] = await ctx.db.insert(issueThreadInteractions).values({ companyId: f.companyId, issueId: f.issueId,
+      kind: "ask_user_questions", status: "pending", createdByAgentId: f.agentId, continuationPolicy: "none",
+      title: `Tree ${f.marker}`, summary: `Forest ${f.marker}`,
+      payload: { version: 1, questions: [{ id: "tree", prompt: "Which tree?", selectionMode: "single", required: true,
+        options: [{ id: optionId, label: "Pine" }] }] } }).returning();
+    return card!;
+  }
+
+  it("projects the withdrawn card for the assignee without changing the board's stored copy", async () => {
+    const f = await task();
+    const card = await pendingQuestion(f);
+    const refused = await pendingQuestion(f, `pine-${f.marker}`);
+    const withdraw = (id: string) => request(f.app).post(`/api/issues/${f.issueId}/interactions/${id}/withdraw`).send({}).expect(200);
+    const ordinary = await withdraw(card.id);
+    const omitted = await withdraw(refused.id);
+    const board = await request(f.board).get(`/api/issues/${f.issueId}/interactions`).expect(200);
+    expect(board.body.find((entry: { id: string }) => entry.id === card.id)?.title === card.title).toBe(true);
+    expect(ordinary.body).toMatchObject({ id: card.id, status: "cancelled", title: expect.stringContaining("Tree") });
+    expect({ exposed: JSON.stringify([ordinary.body, omitted.body]).includes(f.marker), keys: Object.keys(omitted.body).sort() })
+      .toEqual({ exposed: false, keys: ["id", "status"] });
+  }, 60_000);
+
+  it("projects the nested conversational confirmation on first resolution and replay", async () => {
+    const f = await task();
+    const [card] = await ctx.db.insert(issueThreadInteractions).values({ companyId: f.companyId, issueId: f.issueId,
+      kind: "request_confirmation", status: "pending", continuationPolicy: "none",
+      payload: { version: 1, prompt: `Use cedar ${f.marker}?` } }).returning();
+    const [comment] = await ctx.db.insert(issueComments).values({ companyId: f.companyId, issueId: f.issueId,
+      authorType: "user", authorUserId: f.userId, body: "Yes, use cedar." }).returning();
+    const resolve = () => request(f.app).post(`/api/issues/${f.issueId}/interactions/${card!.id}/resolve-from-comment`)
+      .send({ commentId: comment!.id, decision: "accept" }).expect(200);
+    const first = await resolve();
+    const replay = await resolve();
+    for (const [response, deduplicated] of [[first, false], [replay, true]] as const) {
+      expect(response.body).toMatchObject({ deduplicated, interaction: { id: card!.id, status: "accepted",
+        payload: { prompt: expect.stringContaining("Use cedar") }, result: { commentId: comment!.id } } });
+    }
+    expect([first, replay].map(res => JSON.stringify(res.body).includes(f.marker))).toEqual([false, false]);
+  }, 60_000);
+
+  it("projects pending question titles and summaries in both native task readers", async () => {
+    const f = await task();
+    const card = await pendingQuestion(f);
+    await ctx.db.update(heartbeatRuns).set({ responsibleUserId: null }).where(eq(heartbeatRuns.id, f.runId));
+    const binding = { companyId: f.companyId, agentId: f.agentId, issueId: f.issueId, runId: f.runId };
+    const tool = new PaperclipRunnerToolAuthority(ctx.db, binding);
+    const semantic = new PaperclipRunnerSemanticAuthority(ctx.db, binding);
+    const direct = await tool.execute({ tool: "get_task_context", callId: "context", arguments: {} });
+    const dispatched = await semantic.dispatch({ callId: "context", operationId: "get_task_context", input: {},
+      correlation: { runId: f.runId, normalizedSessionId: randomUUID(), turnId: "turn", itemId: "item" } });
+    const expected = { taskQuestionContext: { questions: [{ id: card.id, title: expect.stringContaining("Tree"),
+      summary: expect.stringContaining("Forest"), historical: false }], truncated: false } };
+    expect(direct).toMatchObject(expected);
+    expect(dispatched).toMatchObject({ ok: true, value: expected });
+    expect([direct, dispatched].map(value => JSON.stringify(value).includes(f.marker))).toEqual([false, false]);
   }, 60_000);
 });
