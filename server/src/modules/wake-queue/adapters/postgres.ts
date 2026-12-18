@@ -24,7 +24,7 @@ import { earlierDeclinedOutcomeReply } from "../../../services/chat-interaction-
 import { currentConversationCommentCondition, isConversation, isConversationReset } from "../../../services/agent-conversations.js";
 import { getExecutionBlocker, getExecutionOwnershipBlocker, hasPendingRunCleanup } from "../../../services/execution-blocker.js";
 import { preserveTaskRemoteWorkspaceWriter } from "../../../services/native-runtime/native-failed-workspace-recovery.js";
-import { isSystemHeldProviderCrash } from "../../../services/native-runtime/native-terminal-hold.js";
+import { NATIVE_PROVIDER_CRASH_HOLD_CAUSE, systemHeldProviderCrashCondition } from "../../../services/native-runtime/native-terminal-hold.js";
 import { personStoppedRun, unstartedNativeStatusRetryWhere } from "../../../services/native-runtime/native-status-retry-supersession.js";
 import type { WakeRecoveryAdmissionStore } from "../application/recovery-admission.js";
 import { createWakeRecoveryDeferral } from "../application/recovery-deferral.js";
@@ -1130,9 +1130,17 @@ async function recordNativeTerminalRecoveryIfNeeded(tx: Db, run: ReleaseRun, iss
     return false;
   }
 
+  // A resolved workspace hold can also match the query below. Only this run's active
+  // watchdog authorizes leaving the status alone while the system resumes the session.
+  if (run.errorCode === NATIVE_PROVIDER_CRASH_HOLD_CAUSE) {
+    const [watchdog] = await tx.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions).where(and(
+      eq(issueRecoveryActions.companyId, issue.companyId), eq(issueRecoveryActions.sourceIssueId, issue.id),
+      eq(issueRecoveryActions.returnOwnerAgentId, run.agentId), systemHeldProviderCrashCondition(),
+      sql`${issueRecoveryActions.evidence}->>'runId' = ${run.id}`)).limit(1);
+    if (watchdog) return true;
+  }
   const existing = await tx
-    .select({ id: issueRecoveryActions.id, evidence: issueRecoveryActions.evidence,
-      cause: issueRecoveryActions.cause, ownerType: issueRecoveryActions.ownerType })
+    .select({ id: issueRecoveryActions.id, evidence: issueRecoveryActions.evidence })
     .from(issueRecoveryActions)
     .where(
       and(
@@ -1145,9 +1153,6 @@ async function recordNativeTerminalRecoveryIfNeeded(tx: Db, run: ReleaseRun, iss
       ),
     )
     .limit(1);
-  // This run's provider crash, held by the system (native-terminal-hold.ts): the system's pass continues the task, and
-  // nobody is asked to act yet, so its status stays.
-  if (existing.some(action => isSystemHeldProviderCrash(action) && action.evidence.runId === run.id)) return true;
   let nativeFailureBlock: { runId: string; statusVersion: number } | undefined;
   if (issue.status !== "blocked") {
     const projected = await issueService(tx).update(issue.id, { status: "blocked" }, tx);

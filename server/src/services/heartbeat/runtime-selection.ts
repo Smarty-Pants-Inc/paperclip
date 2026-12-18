@@ -1,4 +1,5 @@
 import { isNativeSessionId, warnNativeCheckpointNotAccepted } from "../native-runtime/native-session-resume.js";
+import { readKeptPiCrash } from "../native-runtime/native-terminal-hold.js";
 import { recordRunPromptSources } from "../managed-ai-session-personal-use.js";
 import { createFreshSessionSelection } from "./fresh-session-selection.js";
 import { assertPaperclipRunnerBinaryConfiguration } from "../native-runtime/native-codex-runner.js";
@@ -987,6 +988,9 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
     const { portable, nativeBootstrapHasProviderEvidence, resumableTaskSessionId, previousNativeRun } = resumeStateResult.value;
     const requestedNativeSessionId =
       run.nativeSessionId ?? resumableTaskSessionId;
+    // The wake requests an exact resume; the committed watchdog delivery authorizes it.
+    const crash = context.requireSameSession === true
+      ? await readKeptPiCrash(db, { companyId: agent.companyId, agentId: agent.id, issueId: issueRef.id, runId: run.id }) : undefined;
     if (portable) pluginTaskDescription = portable.description;
     nativeRunnerInstanceId =
       previousNativeRun?.runnerInstanceId &&
@@ -1055,6 +1059,7 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
           executionTargetKind: executionTarget?.kind ?? "local",
           codeModeEnabled: input.config.codeModeEnabled === true,
           lockedCurrentToolContractFingerprint: persistedProfile.nativeToolContractFingerprint,
+          requireSameSession: crash !== undefined, keptPiCrash: crash,
         });
       }
       if (nativeExecution.provider.kind === "claude_managed") {
@@ -1352,7 +1357,7 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
         assignedRemoteRoot: executionTarget?.kind === "remote" ? executionTarget.remoteCwd : null,
         toolRefreshOnResume,
         refreshTools: context.refreshTools === true,
-        requireSameSession: keptSessionBlockerContinuation,
+        requireSameSession: keptSessionBlockerContinuation || crash !== undefined, keptPiCrash: crash,
         codeModeEnabled: input.config.codeModeEnabled === true,
         buildExecution,
       });
@@ -1382,7 +1387,7 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
           assignedRemoteRoot: executionTarget?.kind === "remote" ? executionTarget.remoteCwd : null,
           toolRefreshOnResume,
           refreshTools: context.refreshTools === true,
-          requireSameSession: keptSessionBlockerContinuation,
+          requireSameSession: keptSessionBlockerContinuation || crash !== undefined, keptPiCrash: crash,
           buildExecution,
         });
         nativeExecution = selectedNativeExecution.execution;

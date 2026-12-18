@@ -1,5 +1,5 @@
-import { and, eq, exists, inArray, ne, notExists, sql } from "drizzle-orm";
-import { issueRecoveryActions, nativeRunFinalizations, nativeRunResults, statusDecisions, type Db } from "@paperclipai/db";
+import { and, desc, eq, exists, inArray, ne, notExists, sql } from "drizzle-orm";
+import { heartbeatRuns, issueRecoveryActions, nativeRunFinalizations, nativeRunResults, statusDecisions, type Db } from "@paperclipai/db";
 import { nativeCancelledTerminalCondition } from "./native-accepted-outcome.js";
 import { HELD_RECOVERY_BOUND_MS } from "../held-recovery-stop-at.js";
 
@@ -18,6 +18,56 @@ export const NATIVE_TERMINAL_HOLD_CAUSE = "native_continuation_requires_reconcil
  */
 export const NATIVE_PROVIDER_CRASH_HOLD_CAUSE = "native_provider_process_crashed";
 
+type RunBinding = { companyId: string; issueId: string; agentId: string; runId: string };
+type CrashSession = { nativeSessionId: string; sessionId: string; providerSessionId: string };
+export type KeptPiCrash = CrashSession & RunBinding & { sourceRunId: string };
+
+/** The watchdog records the exact three identities only on the first crash of a saved Pi session.
+ * A second failure consumes no more attempts, even with a different sandbox (or none). */
+export async function firstPiCrashSession(db: Db, binding: RunBinding): Promise<CrashSession | null> {
+  const [run] = await db.select({ nativeSessionId: heartbeatRuns.nativeSessionId, context: heartbeatRuns.contextSnapshot,
+    checkpoint: sql<unknown>`${heartbeatRuns.runnerProfileJson}->'sessionCheckpoint'` }).from(heartbeatRuns).where(and(
+      eq(heartbeatRuns.companyId, binding.companyId), eq(heartbeatRuns.agentId, binding.agentId), eq(heartbeatRuns.id, binding.runId),
+      eq(heartbeatRuns.nativeIssueId, binding.issueId), eq(heartbeatRuns.driverKind, "pi_rpc")));
+  if (!run?.nativeSessionId || run.context?.requireSameSession === true) return null;
+  const checkpoint = run.checkpoint as Partial<CrashSession> & { identity?: Partial<RunBinding> & { sessionId?: string } } | null;
+  const identity = checkpoint?.identity;
+  if (!identity || identity.runId !== binding.runId || identity.companyId !== binding.companyId
+    || identity.issueId !== binding.issueId || identity.agentId !== binding.agentId || identity.sessionId !== run.nativeSessionId
+    || typeof checkpoint?.sessionId !== "string" || !checkpoint.sessionId
+    || typeof checkpoint.providerSessionId !== "string" || !checkpoint.providerSessionId) return null;
+  const [previous] = await db.select({ errorCode: heartbeatRuns.errorCode }).from(heartbeatRuns).where(and(
+    eq(heartbeatRuns.companyId, binding.companyId), eq(heartbeatRuns.nativeSessionId, run.nativeSessionId),
+    sql`(${heartbeatRuns.createdAt}, ${heartbeatRuns.id}) < (select source.created_at, source.id from heartbeat_runs source
+      where source.company_id = ${binding.companyId} and source.id = ${binding.runId})`))
+    .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1);
+  if (previous?.errorCode === NATIVE_PROVIDER_CRASH_HOLD_CAUSE) return null;
+  return { nativeSessionId: run.nativeSessionId, sessionId: checkpoint.sessionId, providerSessionId: checkpoint.providerSessionId };
+}
+
+/** A wake can demand an exact resume, but only the watchdog's committed delivery can authorize one.
+ * In particular an unrelated wake naming a resolved hold cannot use its predecessor. */
+export async function readKeptPiCrash(db: Db, binding: RunBinding): Promise<KeptPiCrash | null> {
+  const [row] = await db.select({ sourceRunId: heartbeatRuns.retryOfRunId, evidence: issueRecoveryActions.evidence })
+    .from(heartbeatRuns).innerJoin(issueRecoveryActions, and(
+      eq(issueRecoveryActions.companyId, heartbeatRuns.companyId), eq(issueRecoveryActions.sourceIssueId, binding.issueId),
+      eq(issueRecoveryActions.returnOwnerAgentId, heartbeatRuns.agentId), eq(issueRecoveryActions.kind, "active_run_watchdog"),
+      eq(issueRecoveryActions.status, "resolved"), eq(issueRecoveryActions.ownerType, "system"), eq(issueRecoveryActions.outcome, "restored"),
+      eq(issueRecoveryActions.cause, NATIVE_PROVIDER_CRASH_HOLD_CAUSE),
+      sql`${issueRecoveryActions.id}::text = ${heartbeatRuns.contextSnapshot}->>'recoveryActionId'`,
+      sql`${issueRecoveryActions.evidence}->>'continuationRunId' = ${heartbeatRuns.id}::text`,
+    )).where(and(eq(heartbeatRuns.companyId, binding.companyId), eq(heartbeatRuns.id, binding.runId),
+      eq(heartbeatRuns.agentId, binding.agentId), sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${binding.issueId}`));
+  const fresh = row?.evidence.freshContinuation as { session?: string; failureCode?: string; sourceRunId?: string } | undefined;
+  const saved = row?.evidence.crashSession as Partial<CrashSession> | undefined;
+  if (!row?.sourceRunId || row.evidence.runId !== row.sourceRunId || row.evidence.continuationDelivery !== "delivered"
+    || fresh?.sourceRunId !== row.sourceRunId || fresh?.session !== "kept" || fresh.failureCode !== NATIVE_PROVIDER_CRASH_HOLD_CAUSE
+    || typeof saved?.nativeSessionId !== "string" || !saved.nativeSessionId || typeof saved.sessionId !== "string" || !saved.sessionId
+    || typeof saved.providerSessionId !== "string" || !saved.providerSessionId) return null;
+  return { ...binding, sourceRunId: row.sourceRunId, nativeSessionId: saved.nativeSessionId,
+    sessionId: saved.sessionId, providerSessionId: saved.providerSessionId };
+}
+
 /** Every cause the system holds in this way. */
 export const NATIVE_TERMINAL_HOLD_CAUSES = [NATIVE_TERMINAL_HOLD_CAUSE, NATIVE_PROVIDER_CRASH_HOLD_CAUSE] as const;
 
@@ -26,13 +76,15 @@ export const NATIVE_TERMINAL_HOLD_CAUSES = [NATIVE_TERMINAL_HOLD_CAUSE, NATIVE_P
  * board holds (another driver's, or one handed off) is never continued by the system; the crash cause is therefore
  * not a restart-class code (continuation-cause.ts), which every driver's run would share.
  */
-export function isSystemHeldProviderCrash(hold: { cause: string; ownerType: string }): boolean {
-  return hold.cause === NATIVE_PROVIDER_CRASH_HOLD_CAUSE && hold.ownerType === "system";
+export function isSystemHeldProviderCrash(hold: { cause: string; ownerType: string; status: string; kind: string }): boolean {
+  return hold.cause === NATIVE_PROVIDER_CRASH_HOLD_CAUSE && hold.ownerType === "system"
+    && hold.status === "active" && hold.kind === "active_run_watchdog";
 }
 
 /** SQL twin of `isSystemHeldProviderCrash`. */
 export function systemHeldProviderCrashCondition() {
-  return and(eq(issueRecoveryActions.cause, NATIVE_PROVIDER_CRASH_HOLD_CAUSE), eq(issueRecoveryActions.ownerType, "system"))!;
+  return and(eq(issueRecoveryActions.cause, NATIVE_PROVIDER_CRASH_HOLD_CAUSE), eq(issueRecoveryActions.ownerType, "system"),
+    eq(issueRecoveryActions.status, "active"), eq(issueRecoveryActions.kind, "active_run_watchdog"))!;
 }
 
 /**

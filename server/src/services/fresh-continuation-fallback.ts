@@ -37,7 +37,7 @@ import { activeIssueInteractionCondition } from "./issue-question-context.js";
 import { gitStateSaveRest, readSystemRecovery } from "./system-recovery-state.js";
 import { readWorkspaceProviderFailure } from "./workspace-provider-failure.js";
 import { readProviderAttemptOutcome } from "./native-runtime/provider-attempt-outcome.js";
-import { isSystemHeldProviderCrash } from "./native-runtime/native-terminal-hold.js";
+import { isSystemHeldProviderCrash, NATIVE_PROVIDER_CRASH_HOLD_CAUSE } from "./native-runtime/native-terminal-hold.js";
 import { retryKeepsSession } from "./native-runtime/retry-keeps-session.js";
 import { RESTART_CLASS_FAILURE_CODES, continuationCauseIsSystemOwned, failedOnlyOnControllerLease, isLegacyLaunchUnpreparedFailure, isPersonOwnedFailureCode }
   from "./continuation-cause.js";
@@ -172,6 +172,10 @@ export const FRESH_CONTINUATION_SESSION_KEPT = "kept" as const;
 /** True when a recorded continuation resumes the task's session rather than starting a fresh one. */
 export function freshContinuationKeepsSession(evidence: Record<string, unknown> | null | undefined): boolean {
   return object(object(evidence).freshContinuation).session === FRESH_CONTINUATION_SESSION_KEPT;
+}
+
+export function keptProviderCrash(evidence: Record<string, unknown>): boolean {
+  return freshContinuationKeepsSession(evidence) && object(evidence.freshContinuation).failureCode === NATIVE_PROVIDER_CRASH_HOLD_CAUSE;
 }
 
 /**
@@ -548,6 +552,10 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
     eq(issueRecoveryActions.sourceIssueId, issue.id),
     or(sql`${issueRecoveryActions.evidence}->>'runId' = ${run.id}`, sql`${issueRecoveryActions.evidence}->>'sourceRunId' = ${run.id}`)))
     .orderBy(asc(issueRecoveryActions.createdAt), asc(issueRecoveryActions.id)).for("update");
+  // A sibling can settle the files, not override the board's decision about the session.
+  const crash = holds.find(hold => hold.kind === "active_run_watchdog" && hold.cause === NATIVE_PROVIDER_CRASH_HOLD_CAUSE
+    && hold.evidence.runId === run.id && blocksExecution(hold));
+  if (crash && !isSystemHeldProviderCrash(crash)) return { kind: "person_owned", reason: crash.cause };
   const prior = holds.find(hold => object(hold.evidence.freshContinuation).sourceRunId === run.id);
   if (prior) {
     await settleLateHolds(tx, { companyId, issue, run, prior, holds: holds.filter(hold => isOwnedReconciliationHold(hold, run)), now });
@@ -762,7 +770,9 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
 
   // A Pi provider crash the system holds continues only in its own saved session, and only while no input waits for the
   // task: decided here, under the task lock and before the delivery, so every carrier gets the same answer.
-  const providerCrash = holds.some(hold => isSystemHeldProviderCrash(hold) && hold.evidence.runId === run.id && blocksExecution(hold));
+  const providerCrash = crash && owned.includes(crash);
+  if (run.errorCode === NATIVE_PROVIDER_CRASH_HOLD_CAUSE && !providerCrash)
+    return { kind: "person_owned", reason: run.errorCode };
   if (providerCrash && savedInput) return { kind: "person_owned", reason: PROVIDER_CRASH_BOARD_REASONS[0] };
   if (providerCrash && !await retryKeepsSession(tx, { companyId, issueId: issue.id, agentId: run.agentId,
     adapterType: "paperclip_runner", sourceRunId: run.id })) return { kind: "person_owned", reason: PROVIDER_CRASH_BOARD_REASONS[1] };
@@ -854,7 +864,7 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
         eq(agentWakeupRequests.reason, "task_retry"), eq(agentWakeupRequests.requestedByActorType, "user"), isNull(agentWakeupRequests.runId),
         sql`${agentWakeupRequests.payload}->>'issueId' = ${issue.id}`));
   }
-  const ownerHold =owned.find(hold => issue.status === "blocked" && holdOwnsBlockedStatus(hold, issue, run)) ?? owned.at(-1);
+  const ownerHold = crash ?? owned.find(hold => issue.status === "blocked" && holdOwnsBlockedStatus(hold, issue, run)) ?? owned.at(-1);
 
   await notifyDeliveryWork(tx, DELIVERY_QUEUES.executionContinuation);
   await notifyDeliveryWork(tx, DELIVERY_QUEUES.executionReplacement);

@@ -1,7 +1,7 @@
 import { and, desc, eq, inArray, isNull, or, sql } from "drizzle-orm";
 import { agentWakeupRequests, heartbeatRuns, issueRecoveryActions, issues, type Db } from "@paperclipai/db";
 import { queuedCommentIdsFromRunContext, queuedCommentIdsFromWakePayload, withQueuedCommentIdsInRunContext, withQueuedCommentIdsInWakePayload } from "./issue-queued-comment-queue.js";
-import { FRESH_CONTINUATION_SCHEMA, freshContinuationKeepsSession, settleCoalescedFreshContinuationHolds } from "./fresh-continuation-fallback.js";
+import { FRESH_CONTINUATION_SCHEMA, freshContinuationKeepsSession, keptProviderCrash, settleCoalescedFreshContinuationHolds } from "./fresh-continuation-fallback.js";
 import { inSavedOrder, unansweredHandedInputs } from "./conversation-owed-input.js";
 
 const LIVE_CONTINUATION_STATUSES = ["queued", "running"];
@@ -136,7 +136,7 @@ export async function foldWaitingRetriesIntoRecordedContinuation(tx: Db, input: 
 
 export type UndeliveredContinuation = { recoveryActionId: string; sourceRunId: string; isolation: string | null;
   /** The continuation resumes the task's session (freshContinuation.session 'kept'). */
-  sessionKept: boolean };
+  sessionKept: boolean; requireSameSession?: true };
 
 /** Caller holds the task row lock. The task's recorded continuation that no run took yet: a run admitted now is that continuation. */
 export async function undeliveredContinuation(tx: Db, input: { companyId: string; issueId: string }): Promise<UndeliveredContinuation | null> {
@@ -157,7 +157,8 @@ export async function undeliveredContinuation(tx: Db, input: { companyId: string
     sql`${heartbeatRuns.createdAt} >= ${fresh.recordedAt}::timestamptz`)).limit(1);
   if (intervening) return null;
   return { recoveryActionId: record.id, sourceRunId, isolation: typeof fresh.isolation === "string" ? fresh.isolation : null,
-    sessionKept: freshContinuationKeepsSession(record.evidence) };
+    sessionKept: freshContinuationKeepsSession(record.evidence),
+    ...(keptProviderCrash(record.evidence) ? { requireSameSession: true } : {}) };
 }
 
 export function undeliveredContinuationContext(continuation: UndeliveredContinuation, context: Record<string, unknown>) {

@@ -97,6 +97,7 @@ import {
 import { findNativeFailedBeforeProviderTurn, NATIVE_FAILED_BEFORE_PROVIDER_TURN_CODE, NativeFailedBeforeProviderTurnError } from "./failed-before-provider-turn.js";
 import { materializeNativeResumeRefusedContinuation } from "./native-provider-capacity-retry.js";
 import { nativeResumeRefusedMessage } from "./native-resume-refused-continuation.js";
+import { firstPiCrashSession, readKeptPiCrash, type KeptPiCrash } from "./native-terminal-hold.js";
 import { findNativeCheckpointResumeRefusal, NATIVE_CHECKPOINT_RESUME_REFUSED, NATIVE_CHECKPOINT_RESUME_REFUSED_ACTION,
   nativeCheckpointRefusalInRecovery, NativeCheckpointResumeRefusedError } from "./native-checkpoint-resume-stop.js";
 import { findNativePredecessorRetirementUnproven, NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE, NativePredecessorRetirementDirectoryBusyError, NativePredecessorRetirementUnprovenError } from "./predecessor-retirement.js";
@@ -11628,24 +11629,14 @@ export function nativeSessionRecoveryProjection(input: {
   phase: "retryable_failure" | "terminal_failure";
   failureCode: string;
   agentId: string;
-  /**
-   * The run's driver is one whose saved session the continuation keeps (a Pi run: retryKeepsSession). Only then does the
-   * system hold a crash; for any other driver a continuation would start a new conversation, so the crash stays the
-   * board's, as it was.
-   */
+  /** Only a first crash with a saved Pi checkpoint can be continued. */
   sessionKeptOnContinuation?: boolean;
-  /**
-   * The run just before this one on its saved session ended with the same crash (`nativeProviderCrashFollowsCrash`):
-   * the system had its one automatic resume of this crash, so this one is the board's, before any replacement.
-   */
-  repeatedCrash?: boolean;
 }) {
   const exhausted = input.phase === "terminal_failure";
   // The next run on the saved session resumes it (NATIVE_PROVIDER_PROCESS_CRASHED): the run ended, the work did not, and
   // the system's own pass continues the task. So the hold stays the system's, and nobody is asked, until the same
   // hand-off as any system-held native terminal hold (native-terminal-hold.ts) gives it to the board.
-  const systemContinues = exhausted && input.failureCode === NATIVE_PROVIDER_PROCESS_CRASHED && input.sessionKeptOnContinuation === true
-    && input.repeatedCrash !== true;
+  const systemContinues = exhausted && input.failureCode === NATIVE_PROVIDER_PROCESS_CRASHED && input.sessionKeptOnContinuation === true;
   return {
     exhausted,
     issueStatus:
@@ -12117,22 +12108,6 @@ const NATIVE_PROVIDER_PROCESS_CRASHED_ACTION =
  * is a provider start failure of any kind (signal, timeout, exit): the kinds
  * share one count, and each run records its own (providerCrash.kind). */
 export const NATIVE_PROVIDER_CRASHES_AFTER_STOP_BEFORE_REPLACEMENT = 2;
-
-/**
- * The run just before this one on its saved session (by creation) also ended with a provider start crash. The system
- * continues one crash of a chain by itself; a crash that follows a crash goes to the board, whatever carried the run.
- */
-export async function nativeProviderCrashFollowsCrash(db: Db, input: { companyId: string; runId: string }): Promise<boolean> {
-  const [run] = await db.select({ sessionId: heartbeatRuns.nativeSessionId }).from(heartbeatRuns)
-    .where(and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.id, input.runId))).limit(1);
-  if (!run?.sessionId) return false;
-  const [previous] = await db.select({ errorCode: heartbeatRuns.errorCode }).from(heartbeatRuns).where(and(
-    eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.nativeSessionId, run.sessionId),
-    sql`(${heartbeatRuns.createdAt}, ${heartbeatRuns.id}) < (select source.created_at, source.id from heartbeat_runs source
-      where source.company_id = ${input.companyId} and source.id = ${input.runId})`))
-    .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1);
-  return previous?.errorCode === NATIVE_PROVIDER_PROCESS_CRASHED;
-}
 
 /** Crashes in a row, newest run first, that the runs before this one on the
  * same saved session recorded for this sandbox. Any other ending, or a crash
@@ -14761,6 +14736,8 @@ async function executePaperclipNativeSessionAttempt(
   let claimedStartupContext: NativeExecutionContext | undefined;
   let freshClaimAttempt: number | undefined;
   let scheduledResumeContinuation = false;
+  let requireSameSession = false;
+  let keptCrash: KeptPiCrash | null = null;
   const startupContextBeforeClaim = nativeSessionStartups.get(input.execution.binding.runId)?.executionContext;
   try {
     attempt = await trace.measure(
@@ -14809,6 +14786,7 @@ async function executePaperclipNativeSessionAttempt(
           const boundRun = await tx
             .select({
               retryOfRunId: heartbeatRuns.retryOfRunId,
+              requireSameSession: sql<boolean>`coalesce(${heartbeatRuns.contextSnapshot}->'requireSameSession' = 'true'::jsonb, false)`,
               scheduledRetryReason: heartbeatRuns.scheduledRetryReason,
               agentId: heartbeatRuns.agentId,
               companyId: heartbeatRuns.companyId,
@@ -14832,6 +14810,7 @@ async function executePaperclipNativeSessionAttempt(
           ) {
             throw new Error("native_execution_binding_changed");
           }
+          requireSameSession = boundRun.requireSameSession === true;
           // A cancellation can win after heartbeat dispatch admission but
           // before this claim. Never revive a terminal run or a settled startup.
           const stopRecovery = input.restartRecovery?.kind === "reattach_remote_runner"
@@ -16067,6 +16046,15 @@ async function executePaperclipNativeSessionAttempt(
         }
       : input.execution;
   try {
+    if (requireSameSession) {
+      keptCrash = await readKeptPiCrash(input.db, input.execution.binding);
+      const checkpoint = await controlPlane.loadSessionCheckpoint();
+      if (!keptCrash || input.execution.provider.kind !== "pi_rpc" || nativeSessionKey(input.execution) !== keptCrash.nativeSessionId
+        || checkpoint?.sessionId !== keptCrash.sessionId || checkpoint.providerSessionId !== keptCrash.providerSessionId
+        || checkpoint.providerRecoveryPolicy !== "same_session_only") {
+        throw new NativeCheckpointResumeRefusedError("pi_crash_resume_refused", "The saved Pi conversation could not be resumed exactly after a provider crash.");
+      }
+    }
     const usesPluginTask = input.runnerExecutionTarget?.kind === "remote" && input.runnerExecutionTarget.transport === "sandbox" && !!input.runnerExecutionTarget.runnerTask;
     const prepareRunnerEnvironment = async () => {
       if (needsCoreGitHubAccess(input) && input.execution.schema !== "paperclip.native-execution-input.v6" && input.execution.schema !== "paperclip.native-execution-input.v8") {
@@ -16854,7 +16842,15 @@ async function executePaperclipNativeSessionAttempt(
         const providerTurnWait = nativeProviderStartedTurns(input.execution.provider)
           ? await nativeProviderTurnWaitOptions(input.db, input.execution.binding) : undefined;
         const runExecution = () => runAsCallingRun(input.execution.binding.runId, trace, async () => {
-          const stateLossCheckpoint = priorOwnerRetired && !existingWarmSession
+          if (keptCrash) {
+            const checkpoint = persistedWarmSession ?? await controlPlane.loadSessionCheckpoint();
+            if (existingWarmSession || checkpoint?.sessionId !== keptCrash.sessionId || checkpoint.providerSessionId !== keptCrash.providerSessionId
+              || checkpoint.identity.sessionId !== keptCrash.nativeSessionId) {
+              throw new NativeCheckpointResumeRefusedError("pi_crash_resume_refused", "The saved Pi conversation changed before dispatch.");
+            }
+            persistedWarmSession = { ...checkpoint, providerRecoveryPolicy: "same_session_only" };
+          }
+          const stateLossCheckpoint = !requireSameSession && priorOwnerRetired && !existingWarmSession
             ? (persistedWarmSession ?? await controlPlane.loadSessionCheckpoint())
             : null;
           return executeNativeSession({
@@ -17968,14 +17964,14 @@ async function executePaperclipNativeSessionAttempt(
           return null;
         })
         : null;
+      const crashSession = phase === "terminal_failure" && failureCode === NATIVE_PROVIDER_PROCESS_CRASHED
+        && input.execution.provider.kind === "pi_rpc" && !requireSameSession
+        ? await firstPiCrashSession(input.db, input.execution.binding) : null;
       const recoveryProjection = nativeSessionRecoveryProjection({
         phase,
         failureCode,
         agentId: input.execution.binding.agentId,
-        sessionKeptOnContinuation: input.execution.provider.kind === "pi_rpc",
-        repeatedCrash: phase === "terminal_failure" && failureCode === NATIVE_PROVIDER_PROCESS_CRASHED
-          && input.execution.provider.kind === "pi_rpc" && await nativeProviderCrashFollowsCrash(input.db, {
-            companyId: input.execution.binding.companyId, runId: input.execution.binding.runId }),
+        sessionKeptOnContinuation: crashSession !== null,
       });
       const { exhausted } = recoveryProjection;
       const integrityFailure =
@@ -18419,6 +18415,7 @@ async function executePaperclipNativeSessionAttempt(
               statusVersion: failureBlockStatusVersion,
             } } : {}),
             coordinatorAttempt: attempt,
+            ...(crashSession ? { crashSession } : {}),
             sourceFailureCode,
             ...(remoteRunnerRecovery ? { remoteRunnerRecovery } : {}),
             ...(pluginTaskError ? { pluginTaskError } : {}),
@@ -25895,7 +25892,7 @@ async function createRunnerdBackendWithinSessionClaim(
             kindsBefore: earlier.slice(0, crashesBefore).map(run => run.kind ?? "signal"), crashesBefore, repeated },
             repeated ? "provider failed to start again on this saved session in the same sandbox; replacement allowed"
               : "provider failed to start on resume; saved session kept, sandbox will be stopped and kept");
-          if (repeated) return { ...result, repeatedProviderCrash: true as const };
+          if (repeated && snapshot.providerRecoveryPolicy !== "same_session_only") return { ...result, repeatedProviderCrash: true as const };
         }
         if (!result.recovered && transientResumeProviderStateReadFailure) {
           throw new Error(`native_session_recovery_failed: ${result.reason ?? "unknown"}`, { cause: transientResumeProviderStateReadFailure });
