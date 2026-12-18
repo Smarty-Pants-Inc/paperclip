@@ -12,7 +12,8 @@ import { recoveryRunAncestry } from "./recovery-run-ancestry.js";
 import { immutableRemoteWorkspaceRecoveryAttachment } from "./workspace-recovery-receipt.js";
 import { hasRequiredWorkspaceRecovery } from "./workspace-restore-recovery-state.js";
 import { assertExecutionWorkspaceRecordAccess } from "./task-workspace-access.js";
-import { getWorkspaceSnapshot, loadWorkspaceSnapshotArchive } from "./remote-workspace-snapshot-storage.js";
+import { getWorkspaceSnapshot } from "./remote-workspace-snapshot-storage.js";
+import { loadRestorableWorkspaceArchive } from "./remote-workspace-git-objects.js";
 import { restoreRemoteWorkspaceArchive } from "./remote-workspace-snapshot-archive.js";
 import { getStorageService, type StorageService } from "../storage/index.js";
 import { logger } from "../middleware/logger.js";
@@ -127,7 +128,7 @@ export async function attachPreservedRemoteWorkspaceSnapshots(input: {
       const staging = await mkdtemp(path.join(parent, ".preparing-"));
       try {
         const archivePath = path.join(staging, "archive.pcws");
-        await loadWorkspaceSnapshotArchive({ storage: input.storage ?? getStorageService(), reference: saved, targetPath: archivePath });
+        await loadRestorableWorkspaceArchive({ db: input.db, storage: input.storage ?? getStorageService(), reference: saved, targetPath: archivePath });
         await restoreRemoteWorkspaceArchive({ archivePath, targetDir: path.join(staging, "files"), expectedManifestDigest: saved.manifestDigest });
         await rm(archivePath);
         await writeFile(path.join(staging, "provenance.json"), provenance, { flag: "wx", mode: 0o600 });
@@ -262,7 +263,7 @@ export async function retainRemoteRecoveryAttachments(input: {
       await input.assertOwned?.();
       snapshotScratch = await realpath(await mkdtemp(path.join(os.tmpdir(), "pc-retained-recovery-proof-")));
       const archivePath = path.join(snapshotScratch, "archive.pcws");
-      await loadWorkspaceSnapshotArchive({ storage: input.storage ?? getStorageService(), reference: saved, targetPath: archivePath });
+      await loadRestorableWorkspaceArchive({ db: input.db, storage: input.storage ?? getStorageService(), reference: saved, targetPath: archivePath });
       snapshotFiles = path.join(snapshotScratch, "files");
       await restoreRemoteWorkspaceArchive({ archivePath, targetDir: snapshotFiles, expectedManifestDigest: saved.manifestDigest });
       await input.assertOwned?.();

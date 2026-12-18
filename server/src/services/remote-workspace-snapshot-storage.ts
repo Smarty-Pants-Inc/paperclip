@@ -10,7 +10,7 @@ import path from "node:path";
 import { pipeline } from "node:stream/promises";
 import { pipeline as streamPipeline, Readable, Transform } from "node:stream";
 import { isDeepStrictEqual } from "node:util";
-import { and, eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { executionWorkspaceSnapshots, type Db } from "@paperclipai/db";
 import { localEncryptedProvider } from "../secrets/local-encrypted-provider.js";
 import type { StoredSecretVersionMaterial } from "../secrets/types.js";
@@ -35,6 +35,8 @@ export interface WorkspaceSnapshotRef {
   byteSize: number;
   key: StoredSecretVersionMaterial;
   manifestDigest: string;
+  gitObjectBaseId?: string;
+  gitObjectBytes?: number;
 }
 type UploadAttempt = Omit<WorkspaceSnapshotRef, "schema" | "companyId" | "workspaceId" | "generation" | "id">;
 function failure(reason: string): never { throw new Error(`remote_workspace_snapshot_${reason}`); }
@@ -48,6 +50,12 @@ function reference(row: SnapshotRow): WorkspaceSnapshotRef {
   if (!row.objectKey || !row.sha256 || !row.byteSize || !row.key || !row.manifestDigest) failure("not_uploaded");
   const value = { schema: SCHEMA, id: row.id, companyId: row.companyId, workspaceId: row.executionWorkspaceId,
     generation: row.generation, objectKey: row.objectKey!, sha256: row.sha256!, byteSize: row.byteSize!, key: row.key!, manifestDigest: row.manifestDigest! } as WorkspaceSnapshotRef;
+  if (typeof row.metadata?.gitObjectBaseId === "string") {
+    value.gitObjectBaseId = row.metadata.gitObjectBaseId;
+    const size = row.metadata.gitObjectBytes;
+    if (typeof size !== "number" || !Number.isSafeInteger(size) || size < 0) failure("git_base_invalid");
+    value.gitObjectBytes = size as number;
+  }
   validateReference(value);
   return value;
 }
@@ -61,8 +69,9 @@ function validateReference(ref: WorkspaceSnapshotRef) {
 async function verifyStoredSize(storage: StorageService, ref: WorkspaceSnapshotRef, signal?: AbortSignal) {
   const head = await storage.headObject(ref.companyId, ref.objectKey, { signal });
   if (!head.exists || head.contentLength !== ref.byteSize) failure("object_size_mismatch");
+  return head.etag;
 }
-async function verifyObject(storage: StorageService, ref: WorkspaceSnapshotRef, signal?: AbortSignal) {
+export async function verifyWorkspaceSnapshotObject(storage: StorageService, ref: WorkspaceSnapshotRef, signal?: AbortSignal) {
   const object = await storage.getObject(ref.companyId, ref.objectKey, { signal });
   const digest = createHash("sha256"); let size = 0;
   try {
@@ -72,6 +81,7 @@ async function verifyObject(storage: StorageService, ref: WorkspaceSnapshotRef, 
       digest.update(chunk);
     }
     if (size !== ref.byteSize || digest.digest("hex") !== ref.sha256) failure("object_hash_mismatch");
+    return object.etag;
   } finally { object.stream.destroy(); }
 }
 
@@ -200,6 +210,7 @@ type WorkspaceSnapshotUpload = {
   timing?: WorkspaceSnapshotStorageTiming;
   verification?: "readback" | "upload";
   expectedArchive?: { sha256: string; byteSize: number };
+  gitObjectBase?: { id: string; digest: string; bytes: number };
 };
 
 /** Upload attempts are journaled before remote I/O. The caller owns publication. */
@@ -211,7 +222,7 @@ async function uploadWorkspaceSnapshotTimed(input: WorkspaceSnapshotUpload): Pro
   if (input.verification === "upload")
     return uploadVerifiedWorkspaceSnapshot(input, assertWorkspaceSnapshotKeyReadable, { acceptServerVerifiedUpload: false });
   if (input.verifiedArchivePath === undefined)
-    return uploadVerifiedWorkspaceSnapshot(input, ref => verifyObject(input.storage, ref, input.signal), { acceptServerVerifiedUpload: true });
+    return uploadVerifiedWorkspaceSnapshot(input, ref => verifyWorkspaceSnapshotObject(input.storage, ref, input.signal), { acceptServerVerifiedUpload: true });
   input.signal?.throwIfAborted();
   const target = input.verifiedArchivePath, parent = path.dirname(target);
   if (!path.isAbsolute(target) || path.normalize(target) !== target) failure("readback_parent_invalid");
@@ -259,7 +270,7 @@ async function uploadWorkspaceSnapshotTimed(input: WorkspaceSnapshotUpload): Pro
   } finally { await rm(scratch, { recursive: true, force: true }); }
 }
 
-async function uploadVerifiedWorkspaceSnapshot(input: WorkspaceSnapshotUpload, verify: (ref: WorkspaceSnapshotRef) => Promise<void>,
+async function uploadVerifiedWorkspaceSnapshot(input: WorkspaceSnapshotUpload, verify: (ref: WorkspaceSnapshotRef) => Promise<void | string>,
   options: { acceptServerVerifiedUpload: boolean }): Promise<WorkspaceSnapshotRef> {
   // Reusing an earlier upload still reads it back: time that too.
   const verifyTimed = async (ref: WorkspaceSnapshotRef) => {
@@ -283,10 +294,12 @@ async function uploadVerifiedWorkspaceSnapshot(input: WorkspaceSnapshotUpload, v
   };
   if (recapture) requireUnpublished(row!);
   const identity = { id: row!.id, companyId: row!.companyId, workspaceId: row!.executionWorkspaceId, generation: row!.generation };
-  const publish = async (attempt: UploadAttempt) => {
+  const publish = async (attempt: UploadAttempt, verifiedEtag?: string | void) => {
     const updated = await input.db.transaction(async tx => {
       await notifyRemoteWorkspaceSnapshots(tx, `workspace:${input.workspaceId}`);
-      return (await tx.update(executionWorkspaceSnapshots).set({ ...attempt, status: "uploaded", updatedAt: new Date() })
+      return (await tx.update(executionWorkspaceSnapshots).set({ ...attempt, status: "uploaded", updatedAt: new Date(),
+        // An opaque version witness for the exact object just verified, not a substitute for the SHA-256.
+        ...(verifiedEtag ? { metadata: sql`coalesce(${executionWorkspaceSnapshots.metadata}, '{}'::jsonb) || ${JSON.stringify({ verifiedEtag })}::jsonb` } : {}) })
         .where(and(scope(input), eq(executionWorkspaceSnapshots.status, "pending"))).returning())[0];
     });
     const winning = updated ?? (await input.db.select().from(executionWorkspaceSnapshots).where(scope(input)))[0];
@@ -355,7 +368,17 @@ async function uploadVerifiedWorkspaceSnapshot(input: WorkspaceSnapshotUpload, v
         if (!isDeepStrictEqual(previous, attempts)) failure("upload_attempts_changed");
       } else if (previous.some(saved => saved.manifestDigest !== input.manifestDigest)) failure("operation_content_changed");
       await notifyRemoteWorkspaceSnapshots(tx, `workspace:${input.workspaceId}`);
-      await tx.update(executionWorkspaceSnapshots).set({ metadata: { ...current.metadata, uploads: [...previous, attempt] }, updatedAt: new Date() }).where(scope(input));
+      // Pin before an upload can become durable. The base lock serializes this check with retention's claim.
+      const base = input.gitObjectBase;
+      if (base) {
+        const [held] = await tx.select({ status: executionWorkspaceSnapshots.status, generation: executionWorkspaceSnapshots.generation,
+          digest: executionWorkspaceSnapshots.manifestDigest, metadata: executionWorkspaceSnapshots.metadata })
+          .from(executionWorkspaceSnapshots).where(scope({ ...input, snapshotId: base.id })).for("update");
+        if (!held || !["committed", "superseded"].includes(held.status) || held.generation >= current.generation
+          || held.digest !== base.digest || held.metadata?.gitObjectBaseId) failure("git_base_invalid");
+      }
+      await tx.update(executionWorkspaceSnapshots).set({ metadata: { ...current.metadata, uploads: [...previous, attempt],
+        ...(base ? { gitObjectBaseId: base.id, gitObjectBytes: base.bytes } : {}) }, updatedAt: new Date() }).where(scope(input));
       return true;
     });
     if (!recorded) {
@@ -380,14 +403,14 @@ async function uploadVerifiedWorkspaceSnapshot(input: WorkspaceSnapshotUpload, v
     // The backend checked every part of this upload against digests of these
     // exact bytes, so only its size needs confirming. Any other provider, and
     // a caller that needs the bytes back, still reads the object back.
-    await timedStep(input.timing, "verifyMs", "storage.snapshot.verify", () =>
+    const verifiedEtag = await timedStep(input.timing, "verifyMs", "storage.snapshot.verify", () =>
       options.acceptServerVerifiedUpload && stored.integrity === "server_verified_md5"
         ? verifyStoredSize(input.storage, uploaded, input.signal) : verify(uploaded));
     if (recapture) {
       const recovered = await availableAttempt(attempts);
       if (recovered) return publish(recovered);
     }
-    return await publish(attempt);
+    return await publish(attempt, verifiedEtag);
   } finally { await rm(scratch, { recursive: true, force: true }); }
 }
 

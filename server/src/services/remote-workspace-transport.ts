@@ -6,6 +6,7 @@ import type { AdapterExecutionTarget } from "@paperclipai/adapter-utils/executio
 import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/command-managed-runtime";
 import { createSshCommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/ssh";
 import type { RemoteWorkspaceSource } from "@paperclipai/shared";
+import type { GitObjectPlan, GitObjectTiming } from "./remote-workspace-snapshot-archive.js";
 import { captureRemoteWorkspaceDirectory, remoteWorkspaceArchiveError, remoteWorkspaceArchiveScript, remoteWorkspaceCaptureFailureMessage, remoteWorkspaceFailureDetail, remoteWorkspaceGitSettingRefusal } from "./remote-workspace-snapshot-archive.js";
 import { readWorkspaceInventory, readonlyWorkspaceInventoryScript } from "./remote-workspace-readonly-inventory.js";
 import { removeTaskDirectoryTree } from "./isolated-task-directory-snapshot.js";
@@ -506,7 +507,7 @@ export function isRemoteRecoveryAttachmentRefusal(error: unknown): error is Remo
 // A server without filter support ignores the filter and sends a full clone.
 // A local path or file:// origin is cloned in full: a saved workspace keeps
 // only a promisor remote whose URL works on another machine.
-function bloblessCloneSource(repoUrl: string): boolean {
+export function bloblessCloneSource(repoUrl: string): boolean {
   if (!repoUrl || /[\u0000-\x20\u007f\\]/u.test(repoUrl)) return false;
   if (/^[a-z][a-z0-9+.-]*:\/\//iu.test(repoUrl)) {
     try {
@@ -811,6 +812,7 @@ export async function cleanupRemoteWorkspaceArchive(input: {
  * archive counts, never paths or provider text.
  */
 export type RemoteWorkspaceSavePhaseTiming = {
+  gitObjects?: GitObjectTiming;
   /** Archive helper install plus in-sandbox capture. */
   captureMs?: number;
   /** Provider download of the captured archive. */
@@ -842,6 +844,7 @@ export function remoteWorkspaceSaveMetFullDisk(error: unknown): boolean {
 }
 
 export async function captureRemoteWorkspaceArchive(input: {
+  gitObjectPlan?: GitObjectPlan;
   target: RemoteWorkspaceTarget; remoteCwd: string; operationId: string; timing?: RemoteWorkspaceSavePhaseTiming;
   /**
    * Called with the sandbox's immutable capture receipt before the archive is downloaded. When it
@@ -902,6 +905,7 @@ function isReadOnlyCaptureStageTimeoutError(error: unknown): boolean {
 /** Captures a sandbox directory without writing to the sandbox. The copy is
  * verified against an inventory taken before and after the transfer. */
 export async function captureReadOnlyWorkspaceArchive(input: {
+  gitObjectPlan?: GitObjectPlan;
   target: RemoteWorkspaceTarget; remoteCwd: string; operationId: string;
 }) {
   if (!/^[a-f0-9-]{36}$/.test(input.operationId)) throw new Error("remote_workspace_operation_identity_invalid");
@@ -935,7 +939,8 @@ export async function captureReadOnlyWorkspaceArchive(input: {
     if (!same(received) || !same(await inspect(stageTimeoutMs))) throw new Error("remote_workspace_readonly_capture_changed");
     stage = "archive";
     const captureSignal = AbortSignal.timeout(stageTimeoutMs);
-    const receipt = await captureRemoteWorkspaceDirectory({ cwd: copy, archivePath, exclude: before.exclude, signal: captureSignal });
+    const receipt = await captureRemoteWorkspaceDirectory({ cwd: copy, archivePath, exclude: before.exclude, signal: captureSignal,
+      gitObjectPlan: input.gitObjectPlan });
     captureSignal.throwIfAborted();
     stage = "verify";
     if (!same(await inspect(stageTimeoutMs))) throw new Error("remote_workspace_readonly_capture_changed");
@@ -961,6 +966,7 @@ export async function captureReadOnlyWorkspaceArchive(input: {
 }
 
 async function captureSandboxWorkspaceArchive(input: {
+  gitObjectPlan?: GitObjectPlan;
   target: RemoteWorkspaceTarget; remoteCwd: string; operationId: string; timing?: RemoteWorkspaceSavePhaseTiming;
   reusesSavedArchive?: (receipt: CapturedWorkspaceReceipt) => Promise<boolean>;
 }) {
@@ -985,10 +991,26 @@ async function captureSandboxWorkspaceArchive(input: {
     }
   }
   const staged = await installArchiveHelper(input.target, input.remoteCwd, input.operationId, { measureTree: true });
+  // A busy repo can have thousands of loose objects. Keep the plan out of command arguments,
+  // and isolate simultaneous attempts in the operation's existing private staging directory.
+  let planPath: string | undefined;
+  if (input.gitObjectPlan) {
+    const root = await mkdtemp(path.join(os.tmpdir(), "pc-workspace-plan-"));
+    try {
+      const sourcePath = path.join(root, "plan.json"), targetPath = path.posix.join(staged.directory, `${randomUUID()}.json`);
+      const body = JSON.stringify(input.gitObjectPlan);
+      await writeFile(sourcePath, body, { flag: "wx", mode: 0o600 });
+      await transferArchive(input.target, "syncIn", [{ operationId: input.operationId,
+        files: [{ kind: "file", sourcePath, targetPath }] }], Buffer.byteLength(body));
+      planPath = targetPath;
+    } catch {
+      // Missing the optional plan must not prevent a normal full save.
+    } finally { await rm(root, { recursive: true, force: true }); }
+  }
   // Publish the archive and receipt as one immutable directory. Concurrent
   // invocations own separate attempts; no invocation unlinks another's archive.
   const capture = String.raw`const fs=require('node:fs/promises'),path=require('node:path'),cp=require('node:child_process');const {promisify}=require('node:util');${DISK_FULL_CHECK}${CAPTURE_FAILURE_CHECK}${CAPTURE_FINGERPRINT}${ROOT_MOUNT}(async()=>{
-   const [helper,root,directory,budget]=process.argv.slice(1),canonical=path.join(directory,'captured');
+   const [helper,root,directory,budget,base]=process.argv.slice(1),canonical=path.join(directory,'captured');
    const readPair=async(dir,layout,required)=>{
     const st=await fs.lstat(dir).catch(e=>{if(e.code==='ENOENT')return null;throw e});if(!st)return null;
     if(!st.isDirectory()||st.isSymbolicLink()||await fs.realpath(dir)!==dir)throw Error('unsafe_capture');
@@ -1005,7 +1027,7 @@ async function captureSandboxWorkspaceArchive(input: {
     attempt=await fs.mkdtemp(path.join(directory,'capture-'));
     const archive=path.join(attempt,'workspace.pcws'),receipt=path.join(attempt,'receipt.json');
     const before=await treeFingerprint(root,${CAPTURE_FINGERPRINT_BOUND_MS}).catch(()=>null),mounted=await rootMount(root).catch(()=>null);
-    const captured=await promisify(cp.execFile)(process.execPath,[helper,'capture',root,archive],{maxBuffer:1048576,env:{...process.env,PAPERCLIP_WORKSPACE_ARCHIVE_BUDGET_MS:budget??''}}).catch(error=>{
+    const captured=await promisify(cp.execFile)(process.execPath,[helper,'capture',root,archive,...(base?[base]:[])],{maxBuffer:1048576,env:{...process.env,PAPERCLIP_WORKSPACE_ARCHIVE_BUDGET_MS:budget??''}}).catch(error=>{
      // A refusal on a lazy FUSE restore layer: the caller waits for the real disk and captures once more.
      if(onFuse(mounted)&&/^remote_workspace_archive_changed: check=file_(?:open|read) /.test(String(error?.stderr??'').trim()))throw Error(${JSON.stringify(REMOTE_WORKSPACE_RESTORE_PENDING)});
      throw error;});
@@ -1035,7 +1057,8 @@ async function captureSandboxWorkspaceArchive(input: {
   // The capture walks, hashes and verifies the whole tree, Git history included: its budget follows the tree.
   const captureTimeoutMs = remoteWorkspaceArchiveTimeoutMs(staged.treeBytes);
   const runCapture = () => command(input.target, "capture",
-    ["-e", capture, staged.helper, input.remoteCwd, staged.directory, String(captureTimeoutMs)], undefined, captureTimeoutMs);
+    ["-e", capture, staged.helper, input.remoteCwd, staged.directory, String(captureTimeoutMs),
+      ...(planPath ? [planPath] : [])], undefined, captureTimeoutMs);
   let output: string;
   try { output = await runCapture(); }
   catch (error) {
@@ -1051,6 +1074,7 @@ async function captureSandboxWorkspaceArchive(input: {
   }
   const { layout, availableBytes, ...receipt } = JSON.parse(output) as {
     manifestDigest: string; sha256: string; byteSize: number; entries: number; layout: "legacy" | "captured"; availableBytes?: number;
+    gitObjects?: GitObjectTiming;
   };
   const sandboxAvailableBytes = typeof availableBytes === "number" && Number.isSafeInteger(availableBytes) && availableBytes >= 0
     ? availableBytes : undefined;

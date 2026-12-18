@@ -13,12 +13,14 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/command-managed-runtime";
 import type { AdapterExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
 import { agents, companies, createDb, environmentLeases, environments, executionWorkspaceSnapshots, executionWorkspaces,
-  heartbeatRuns, issues } from "@paperclipai/db";
+  heartbeatRuns, issueRecoveryActions, issues, workspaceOperations } from "@paperclipai/db";
 import type { EnvironmentLease } from "@paperclipai/shared";
 import { startEmbeddedPostgresTestDatabase } from "../__tests__/helpers/embedded-postgres.js";
 import { createLocalDiskStorageProvider } from "../storage/local-disk-provider.js";
 import { createStorageService } from "../storage/service.js";
 import { managedProjectCheckoutName } from "./managed-project-checkout-name.js";
+import { attachPreservedRemoteWorkspaceSnapshots } from "./remote-workspace-recovery-attachments.js";
+import { createSavedWorkspaceArchiveOpener } from "./saved-workspace-archive.js";
 import { captureRemoteWorkspaceDirectory, restoreRemoteWorkspaceArchive } from "./remote-workspace-snapshot-archive.js";
 import { remoteWorkspaceSnapshotRetentionService } from "./remote-workspace-snapshot-retention.js";
 import { configureWorkspaceSnapshotArchiveCacheForTests, getWorkspaceSnapshot, openWorkspaceSnapshotRanges } from "./remote-workspace-snapshot-storage.js";
@@ -86,7 +88,8 @@ async function source(root: string) {
 
 const digest = (value: Buffer) => createHash("sha256").update(value).digest("hex");
 type File = { path: string; size: number; sha256: string };
-type Manifest = { entries: File[]; gitObjectBase?: { snapshotId: string; manifestDigest: string; files: File[] } };
+const writes = "PAPERCLIP_REMOTE_WORKSPACE_GIT_OBJECT_DELTAS";
+type Manifest = { schema: string; entries: File[]; gitObjectBase?: { snapshotId: string; manifestDigest: string; files: File[] } };
 const manifest = (bytes: Buffer): Manifest => JSON.parse(bytes.subarray(10, 10 + bytes.readUInt32BE(6)).toString());
 const packs = (m: Manifest) => m.entries.filter(e => e.path.endsWith(".pack"));
 
@@ -103,6 +106,7 @@ describe("registered project repository saves (fork)", () => {
   }, 120_000);
   afterAll(async () => { vi.unstubAllEnvs(); await db?.$client.end(); await temporary?.cleanup(); });
   beforeEach(async () => {
+    vi.stubEnv(writes, "on");
     root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "project-save-")));
     origin = await source(root);
   });
@@ -141,13 +145,18 @@ describe("registered project repository saves (fork)", () => {
     const scope = (snapshotId: string) => ({ companyId, workspaceId, snapshotId });
     const snapshot = async (snapshotId: string) => (await db.select().from(executionWorkspaceSnapshots)
       .where(eq(executionWorkspaceSnapshots.id, snapshotId)))[0]!;
+    const timing = async (snapshotId: string) => {
+      const row = await snapshot(snapshotId);
+      const [operation] = await db.select().from(workspaceOperations).where(eq(workspaceOperations.id, row.sourceOperationId!));
+      return operation?.metadata?.saveTiming;
+    };
     const inspect = async (snapshotId: string) => {
       const reference = (await getWorkspaceSnapshot(db, scope(snapshotId)))!;
       const ranges = await openWorkspaceSnapshotRanges({ storage, reference });
       try {
         const bytes = await buffer(await ranges.read(0, ranges.plaintextBytes));
         expect(digest(bytes)).toBe(ranges.plaintextSha256);
-        return { ...manifest(bytes), bytes: bytes.length, digest: reference.manifestDigest };
+        return { ...manifest(bytes), bytes: bytes.length, sha256: ranges.plaintextSha256, digest: reference.manifestDigest };
       } finally { ranges.close(); }
     };
     const save = async (boundary = "final") => {
@@ -161,7 +170,7 @@ describe("registered project repository saves (fork)", () => {
       await fs.rename(first.box.remoteCwd, path.join(root, "old-box"));
       return prepare(workspaceId);
     };
-    return { ...first, companyId, workspaceId, storage, relativePath, baseId, scope, save, replace, snapshot, inspect };
+    return { ...first, companyId, workspaceId, agentId, issueId, storage, relativePath, baseId, scope, save, replace, snapshot, inspect, timing };
   }
 
   async function edit(repo: string) {
@@ -170,6 +179,42 @@ describe("registered project repository saves (fork)", () => {
     await fs.appendFile(path.join(repo, "note"), "uncommitted\n");
     return git(repo, "rev-parse", "HEAD");
   }
+
+  it.each([undefined, "off"])("keeps full, byte-identical v1 writes with the rollout setting %s, readable on both sides", async setting => {
+    vi.stubEnv(writes, setting);
+    const f = await fixture(), head = await edit(f.repo);
+    const control = await captureRemoteWorkspaceDirectory({ cwd: f.remoteRoot, archivePath: path.join(root, "legacy.pcws") });
+    const saved = await f.save(), full = await f.inspect(saved.snapshotId);
+    expect(full).toMatchObject({ schema: "paperclip.remote-workspace-archive.v1", sha256: control.sha256, bytes: control.byteSize });
+    expect(full.gitObjectBase).toBeUndefined();
+    vi.stubEnv(writes, "on");
+    const restored = await f.replace();
+    expect(await git(restored.repo, "rev-parse", "HEAD")).toBe(head);
+    const original = await f.inspect(f.baseId);
+    expect(original.schema).toBe("paperclip.remote-workspace-archive.v1");
+  }, 90_000);
+
+  it("requires a v2 reader for a delta; disabling writes can restore it and the next save is full v1", async () => {
+    const f = await fixture(), head = await edit(f.repo);
+    const saved = await f.save("checkpoint"), delta = await f.inspect(saved.snapshotId);
+    // The v1 reader rejects any other schema before extraction. Never disguise a partial body as v1.
+    expect(delta.schema).toBe("paperclip.remote-workspace-archive.v2");
+    expect(delta.gitObjectBase?.snapshotId).toBe(f.baseId);
+    vi.stubEnv(writes, "off");
+    const restored = await createSavedWorkspaceLoader(db, f.storage)(f.scope(saved.snapshotId));
+    try { expect(await git(path.join(restored.root, f.relativePath), "rev-parse", "HEAD")).toBe(head); }
+    finally { await restored.cleanup(); }
+    const final = await f.save(), full = await f.inspect(final.snapshotId);
+    expect(full.schema).toBe("paperclip.remote-workspace-archive.v1");
+    expect(full.gitObjectBase).toBeUndefined();
+    expect(packs(full).length).toBeGreaterThan(0);
+    expect(await git((await f.replace()).repo, "rev-parse", "HEAD")).toBe(head);
+  }, 90_000);
+
+  it("does not create a delta for an untouched full generation", async () => {
+    const f = await fixture();
+    expect(await f.save()).toMatchObject({ unchanged: true, snapshotId: f.baseId });
+  }, 90_000);
 
   it("references exact base pack bytes once, keeps new objects, and skips an identical re-save", async () => {
     const f = await fixture();
@@ -181,8 +226,12 @@ describe("registered project repository saves (fork)", () => {
     const again = await f.save();
     expect(again).toMatchObject({ unchanged: true, snapshotId: saved.snapshotId });
     expect(delta.entries.some(e => /\.git\/objects\/[a-f0-9]{2}\/[a-f0-9]+$/.test(e.path))).toBe(true);
+    console.info("Offline Git save sizes (bytes)", { base: base.bytes, delta: delta.bytes, pack: pack.size });
     expect.soft(delta.bytes, `base ${base.bytes}, next ${delta.bytes}, Git pack ${pack.size}`).toBeLessThan(base.bytes - pack.size + 32_768);
     expect.soft(packs(delta).map(e => e.path)).not.toContain(pack.path);
+    const objectBytes = (files: File[]) => files.filter(file => file.path.includes("/.git/objects/")).reduce((sum, file) => sum + (file.size ?? 0), 0);
+    expect(await f.timing(saved.snapshotId)).toMatchObject({ gitObjects: { outcome: "reused",
+      referencedBytes: objectBytes(delta.gitObjectBase!.files), carriedBytes: objectBytes(delta.entries) } });
     expect(delta.gitObjectBase).toMatchObject({ snapshotId: f.baseId, manifestDigest: base.digest,
       files: expect.arrayContaining([expect.objectContaining({ path: pack.path, size: pack.size, sha256: pack.sha256 })]) });
   }, 90_000);
@@ -206,6 +255,44 @@ describe("registered project repository saves (fork)", () => {
     expect((await f.inspect(saved.snapshotId)).gitObjectBase?.snapshotId).toBe(f.baseId);
   }, 90_000);
 
+  it("opens the carried file and recovers the saved unpushed history into a different workspace, offline", async () => {
+    const f = await fixture(), head = await edit(f.repo), saved = await f.save();
+    expect((await f.snapshot(saved.snapshotId)).metadata?.gitObjectBaseId).toBe(f.baseId);
+    await fs.rename(origin.repo, path.join(root, "offline"));
+    const archive = await createSavedWorkspaceArchiveOpener(db, f.storage)(f.scope(saved.snapshotId));
+    try {
+      const note = archive.entry(`${f.relativePath}/note`)!;
+      expect((await buffer(await archive.read(note, 0, note.size))).toString()).toBe("local commit\nuncommitted\n");
+    } finally { archive.close(); }
+
+    const { companyId, issueId, agentId } = f, runId = randomUUID(), operationId = randomUUID(), recoveryActionId = randomUUID();
+    await db.update(heartbeatRuns).set({ status: "failed", finishedAt: new Date() }).where(eq(heartbeatRuns.id, f.runId));
+    await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, nativeIssueId: issueId, runtimeMode: "native", status: "running" });
+    await db.insert(issueRecoveryActions).values({ id: recoveryActionId, companyId, sourceIssueId: issueId, kind: "workspace_recovery",
+      status: "resolved", cause: "native_workspace_sync_out_retry_exhausted", fingerprint: recoveryActionId, nextAction: "none",
+      evidence: { workspaceRecovery: { schema: "paperclip.workspace-recovery.v1", runId: f.runId, status: "recovered",
+        stage: "saving_receipts", attempt: 1, requestIds: [] } } });
+    await db.insert(workspaceOperations).values({ id: operationId, companyId, issueId, heartbeatRunId: f.runId,
+      executionWorkspaceId: f.workspaceId, phase: "workspace_recovery", status: "succeeded", finishedAt: new Date(),
+      metadata: { ...saved, recoveryActionId, storage: "remote_workspace", leaseId: f.lease.id,
+        providerLeaseId: f.lease.providerLeaseId, epoch: f.reference.epoch } });
+    const recover = async (cwd: string) => {
+      await fs.mkdir(cwd);
+      return attachPreservedRemoteWorkspaceSnapshots({ db, companyId, issueId, runId, workspaceId: randomUUID(),
+        sourceRunIds: [f.runId], cwd, storage: f.storage });
+    };
+    const destination = path.join(root, "next");
+    expect(await recover(destination)).toMatchObject([{ operationId }]);
+    const recovered = path.join(destination, ".paperclip-recovered", operationId, "files", f.relativePath);
+    expect(await git(recovered, "rev-parse", "HEAD")).toBe(head);
+    expect(await fs.readFile(path.join(recovered, "note"), "utf8")).toBe("local commit\nuncommitted\n");
+    const file = path.join(root, "objects", (await f.snapshot(f.baseId)).objectKey!);
+    await fs.rename(file, `${file}.held`);
+    const missing = path.join(root, "missing");
+    await expect(recover(missing)).rejects.toThrow("remote_workspace_snapshot_git_base_invalid");
+    expect(await fs.readdir(path.join(missing, ".paperclip-recovered"))).toEqual([]);
+  }, 90_000);
+
   it("pins the same full generation for both a superseded and committed delta in retention's dry run", async () => {
     const f = await fixture();
     await edit(f.repo);
@@ -220,7 +307,16 @@ describe("registered project repository saves (fork)", () => {
     const otherCompanies = (await db.select({ id: companies.id }).from(companies)).map(row => row.id).filter(id => id !== f.companyId);
     const retention = remoteWorkspaceSnapshotRetentionService(db, { storage: f.storage, mode: "dry-run", excludedCompanyIds: otherCompanies,
       now: () => new Date(Date.now() + 9 * 86_400_000) });
-    expect(await retention.tick()).toMatchObject({ pinned: 1, failed: 0, deleted: 0 });
+    // Both the current workspace pointer and the full base are pinned. Isolate the base as the only
+    // due candidate to check its identity, then take away the committed child's pin in this fixture.
+    expect(await retention.tick()).toMatchObject({ checked: 3, pinned: 2, failed: 0, deleted: 0 });
+    await db.update(executionWorkspaceSnapshots).set({ deleteAfter: null }).where(eq(executionWorkspaceSnapshots.id, two.snapshotId));
+    await db.update(executionWorkspaceSnapshots).set({ deleteAfter: new Date(Date.now() + 12 * 86_400_000) })
+      .where(eq(executionWorkspaceSnapshots.id, one.snapshotId));
+    await db.update(executionWorkspaceSnapshots).set({ status: "deleted" }).where(eq(executionWorkspaceSnapshots.id, two.snapshotId));
+    expect(await retention.tick()).toMatchObject({ checked: 1, pinned: 1, failed: 0, deleted: 0 });
+    await db.update(executionWorkspaceSnapshots).set({ status: "deleted" }).where(eq(executionWorkspaceSnapshots.id, one.snapshotId));
+    expect(await retention.tick()).toMatchObject({ checked: 1, pinned: 0, failed: 0, deleted: 0 });
   }, 90_000);
 
   it.each(["missing", "corrupt"] as const)("never publishes a partial replacement when the base is %s", async fault => {
@@ -233,13 +329,24 @@ describe("registered project repository saves (fork)", () => {
     }
     await expect.soft(createSavedWorkspaceLoader(db, f.storage)(f.scope(saved.snapshotId)).then(async result => result.cleanup()))
       .rejects.toThrow("remote_workspace_snapshot_git_base_invalid");
-    await expect.soft(f.replace().then(() => "published")).rejects.toMatchObject({ name: "RemoteWorkspaceRestoreError",
+    await expect.soft(f.replace().then(() => "published")).rejects.toMatchObject({ name: "RemoteWorkspaceRestoreError", retryable: false,
       cause: expect.objectContaining({ message: "remote_workspace_snapshot_git_base_invalid" }) });
     const files = await fs.readdir(path.join(root, "replacement"), { recursive: true });
     expect(files.some(file => file.endsWith("/note") || file.endsWith("workspace-restored.json"))).toBe(false);
   }, 90_000);
 
-  it.each(["repack", "large delta", "old base", "missing base"] as const)("renews a full base after %s and uses it directly", async reason => {
+  it("renews rather than reuse a cached delta whose base is no longer available", async () => {
+    const f = await fixture(); await edit(f.repo);
+    const delta = await f.save("checkpoint");
+    const file = path.join(root, "objects", (await f.snapshot(f.baseId)).objectKey!);
+    await fs.rename(file, `${file}.held`);
+    const saved = await f.save();
+    expect(saved.snapshotId).not.toBe(delta.snapshotId);
+    expect((await f.inspect(saved.snapshotId)).gitObjectBase).toBeUndefined();
+    expect(await f.timing(saved.snapshotId)).toMatchObject({ gitObjects: { outcome: "renewed", reason: "unavailable" } });
+  }, 90_000);
+
+  it.each(["repack", "large delta", "old base", "missing base", "corrupt base"] as const)("renews a full base after %s and uses it directly", async reason => {
     const f = await fixture();
     await edit(f.repo);
     if (reason === "repack") await git(f.repo, "repack", "-ad");
@@ -253,10 +360,16 @@ describe("registered project repository saves (fork)", () => {
       const file = path.join(root, "objects", (await f.snapshot(f.baseId)).objectKey!);
       await fs.rename(file, `${file}.held`);
     }
+    if (reason === "corrupt base") {
+      const file = path.join(root, "objects", (await f.snapshot(f.baseId)).objectKey!);
+      const bytes = await fs.readFile(file); bytes[Math.floor(bytes.length / 2)]! ^= 1; await fs.writeFile(file, bytes);
+    }
     const fresh = await f.save("renew");
     const full = await f.inspect(fresh.snapshotId);
     expect(full.gitObjectBase).toBeUndefined();
     expect(packs(full).length).toBeGreaterThan(0);
+    const renewal = { "repack": "repack", "large delta": "threshold", "old base": "age", "missing base": "unavailable", "corrupt base": "unavailable" };
+    expect(await f.timing(fresh.snapshotId)).toMatchObject({ gitObjects: { outcome: "renewed", reason: renewal[reason], referencedBytes: 0 } });
     await fs.appendFile(path.join(f.repo, "note"), "another turn\n");
     const next = await f.save();
     expect((await f.inspect(next.snapshotId)).gitObjectBase?.snapshotId).toBe(fresh.snapshotId);
