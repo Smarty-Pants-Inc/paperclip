@@ -110,15 +110,17 @@ export class NativeWarmOwnerHandoverTimeoutError extends Error {
 }
 
 /** The hand-over request a waiting run sends to the controller that holds its session warm. */
-export function warmOwnerHandoverHint(owner: NativeRetainedOwnerWait): string {
-  return JSON.stringify({ runId: owner.runId, controllerBootId: owner.controllerBootId });
+type WarmOwnerHandover = NativeRetainedOwnerWait & { companyId: string };
+
+export function warmOwnerHandoverHint(owner: WarmOwnerHandover): string {
+  return JSON.stringify({ companyId: owner.companyId, runId: owner.runId, controllerBootId: owner.controllerBootId });
 }
 
-export function readWarmOwnerHandoverHint(hint: string): NativeRetainedOwnerWait | null {
+export function readWarmOwnerHandoverHint(hint: string): WarmOwnerHandover | null {
   try {
     const value = record(JSON.parse(hint));
-    return typeof value.runId === "string" && typeof value.controllerBootId === "string"
-      ? { runId: value.runId, controllerBootId: value.controllerBootId } : null;
+    return typeof value.companyId === "string" && typeof value.runId === "string" && typeof value.controllerBootId === "string"
+      ? { companyId: value.companyId, runId: value.runId, controllerBootId: value.controllerBootId } : null;
   } catch { return null; }
 }
 
@@ -188,7 +190,8 @@ export async function deferNativeControllerRecovery(db: Db, input: {
     // session over through its hand-over close. Without this it keeps the session until its idle timeout.
     // Each re-check writes the wait again, so a lost hint is sent again within one re-check.
     if (input.waitingForOwner) {
-      await notifyDeliveryWork(tx, DELIVERY_QUEUES.nativeWarmOwnerHandover, warmOwnerHandoverHint(input.waitingForOwner));
+      await notifyDeliveryWork(tx, DELIVERY_QUEUES.nativeWarmOwnerHandover,
+        warmOwnerHandoverHint({ ...input.waitingForOwner, companyId: input.companyId }));
     }
     // When this run started waiting on this same owner: kept across re-checks (each resume claim carries the
     // previous wait as its evidence), so a hand-over that does not come is reported, not waited out silently.

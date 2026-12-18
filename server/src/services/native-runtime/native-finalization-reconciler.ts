@@ -309,7 +309,8 @@ export async function claimNativeSessionResumptions(input: {
           if (now.getTime() < bound) {
             const waitingForOwner = { runId: owner.runId, controllerBootId: owner.controllerBootId };
             await notifyLiveRunRecovery(tx, { companyId: row.run.companyId, runId: row.run.id, agentId: row.run.agentId });
-            await notifyDeliveryWork(tx, DELIVERY_QUEUES.nativeWarmOwnerHandover, warmOwnerHandoverHint(waitingForOwner));
+            await notifyDeliveryWork(tx, DELIVERY_QUEUES.nativeWarmOwnerHandover,
+              warmOwnerHandoverHint({ ...waitingForOwner, companyId: row.run.companyId }));
             await tx.update(nativeRunFinalizations).set({
               nextAttemptAt: new Date(Math.min(owner.retryAt.getTime(), bound)),
               failureDetail: { ...failureDetail, waitingForOwner: { ...waitingForOwner, since } },
