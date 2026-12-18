@@ -42,6 +42,7 @@ import {
   authorizationDeniedDetails,
   authorizationService,
   issueReadSqlCondition,
+  primaryAgentOwners,
   type AuthorizationActor,
   type AuthorizationDecision,
 } from "./authorization.js";
@@ -160,9 +161,8 @@ function serializeInteractionRow(
   };
 }
 
-/** A post refused at delivery: its activity reason code, and the reason its author sees, which names nothing. */
+/** An occurrence refused at delivery: its activity reason code, which names nothing. */
 const SCHEDULE_CONVERSATION_REFUSED = "conversation_write_refused";
-const SCHEDULE_CONVERSATION_REFUSED_TEXT = "Not delivered: you can no longer post in that conversation.";
 /** The target an author sees for their own schedule into an issue they can no longer read. */
 const UNREADABLE_SCHEDULE_TARGET = "(no longer visible)";
 /** A post someone other than its author cancelled: its activity reason code, and the reason its author sees. */
@@ -1245,9 +1245,6 @@ export async function createSchedule(
       entityType: "scheduled_board_post",
       entityId: inserted!.id,
       details: {
-        // The person the actor acted for (null for nobody). responsibleUserId above is attribution: for an agent acting
-        // for nobody it is the company's default responsible person, so it never says who the schedule was made for.
-        actingUserId: actor.userId ?? null,
         target: normalizedTarget,
         nextRunAt: nextRunAt.toISOString(),
         intervalMs,
@@ -1365,12 +1362,11 @@ export async function listSchedules(
       .select({ entityId: activityLog.entityId, details: activityLog.details })
       .from(activityLog)
       .where(and(eq(activityLog.companyId, companyId), eq(activityLog.entityType, "scheduled_board_post"),
-        inArray(activityLog.action, ["schedule.failed", "schedule.cancelled"]), inArray(activityLog.entityId, failedIds)))
+        eq(activityLog.action, "schedule.cancelled"), inArray(activityLog.entityId, failedIds)))
       .orderBy(asc(activityLog.createdAt));
     for (const failure of failures) {
-      const details = failure.details as { message?: unknown; reason?: unknown } | null;
-      if (details?.reason === SCHEDULE_CONVERSATION_REFUSED) failureReasons.set(failure.entityId, SCHEDULE_CONVERSATION_REFUSED_TEXT);
-      else if (details?.reason === SCHEDULE_CANCELLED_BY_OTHER) failureReasons.set(failure.entityId, SCHEDULE_CANCELLED_BY_OTHER_TEXT);
+      const details = failure.details as { reason?: unknown } | null;
+      if (details?.reason === SCHEDULE_CANCELLED_BY_OTHER) failureReasons.set(failure.entityId, SCHEDULE_CANCELLED_BY_OTHER_TEXT);
     }
   }
 
@@ -1395,15 +1391,11 @@ export async function listSchedules(
         continue;
       }
       if (!readableIssueMap.has(row.issueId)) {
-        // Its author still sees their own schedule, so a post that can no longer reach its target is not lost
-        // silently; the target, which they can no longer read, is not shown. An agent author sees it only when acting
-        // for the person it acted for when it scheduled the post (a shared agent acts for many people).
-        // Only a person the agent positively acts for matches; an inferred one (the company's default responsible
-        // person) or a schedule whose creation record does not say never does.
-        const ownSchedule = row.authorAgentId
-          ? actor.agentId === row.authorAgentId && !!actor.userId
-            && actor.userId === (await scheduleCreatedFor(db, row.companyId, row.id))
-          : row.authorUserId !== null && !actor.agentId && actor.userId === row.authorUserId;
+        // Its human author still sees their own schedule, so a post that can no longer reach its target is not lost
+        // silently; the target, which they can no longer read, is not shown. Only a signed-in person or their board
+        // key (never an agent, whose person may be one the company's default inferred) is that author; a schedule an
+        // agent made is left out of the list, as it always was.
+        const ownSchedule = !row.authorAgentId && row.authorUserId !== null && !actor.agentId && actor.userId === row.authorUserId;
         if (ownSchedule) visible.push({ ...serializeScheduleRow(row, undefined, failureReasons.get(row.id)), target: UNREADABLE_SCHEDULE_TARGET });
         continue;
       }
@@ -1545,26 +1537,10 @@ export interface ScheduledPostWakeup {
 }
 
 /**
- * The person a schedule's author agent acted for when it created the schedule, from its creation record: their id,
- * null when it acted for nobody, or undefined when no record says (none, or one written before it was recorded). The
- * record's responsibleUserId is attribution, which may be the company's default responsible person, so it is not read.
- */
-async function scheduleCreatedFor(dbOrTx: DbOrTx, companyId: string, scheduleId: string): Promise<string | null | undefined> {
-  const [created] = await dbOrTx
-    .select({ details: activityLog.details })
-    .from(activityLog)
-    .where(and(eq(activityLog.companyId, companyId), eq(activityLog.entityType, "scheduled_board_post"),
-      eq(activityLog.entityId, scheduleId), eq(activityLog.action, "schedule.created")))
-    .limit(1);
-  const details = created?.details;
-  if (!details || typeof details !== "object" || !Object.hasOwn(details, "actingUserId")) return undefined;
-  const actingUserId = (details as { actingUserId?: unknown }).actingUserId;
-  return typeof actingUserId === "string" && actingUserId ? actingUserId : null;
-}
-
-/**
- * The denial, if any, for delivering a scheduled post into a person's chat with their primary agent, decided as the
- * person who scheduled it: its author, or the person its author agent acted for when it was scheduled.
+ * The denial, if any, for delivering one occurrence of a scheduled post into a person's chat with their primary agent,
+ * decided as the post's author: the person who scheduled it. An agent authored it as nobody: the person an agent seems
+ * to act for may be one the company's default inferred, so no person is read from it. Nobody may not write in a
+ * conversation with an agent that is some person's primary agent, and writes in any other.
  */
 async function scheduledPostConversationRefusal(
   tx: DbOrTx,
@@ -1572,24 +1548,32 @@ async function scheduledPostConversationRefusal(
   issue: { companyId: string; conversationAgentId: string | null; conversationUserId: string | null },
 ): Promise<AuthorizationDecision | null> {
   if (!issue.conversationAgentId) return null;
-  let actor: AuthorizationActor;
-  if (row.authorAgentId) {
-    const createdFor = await scheduleCreatedFor(tx, row.companyId, row.id);
-    // Not knowing whom the agent scheduled it for, it is not delivered into a person's chat with their primary agent.
-    if (createdFor === undefined) {
-      return { allowed: false, action: "issue:comment", reason: "deny_primary_agent_owner", code: "RESPONSIBLE_USER_UNAVAILABLE",
-        explanation: "Whom this post was scheduled for is not recorded, so it is not delivered into a person's chat with their primary agent." };
-    }
-    actor = { type: "agent", agentId: row.authorAgentId, companyId: row.companyId, onBehalfOfUserId: createdFor };
-  } else if (row.authorUserId) {
-    actor = { type: "board", userId: row.authorUserId, companyIds: [row.companyId], source: "session" };
-  } else {
-    return null;
+  if (!row.authorAgentId && row.authorUserId) {
+    const actor: AuthorizationActor = { type: "board", userId: row.authorUserId, companyIds: [row.companyId], source: "session" };
+    const authorization = authorizationService(tx as unknown as Db);
+    return await authorization.decidePrimaryConversationWrite(actor, issue)
+      ?? await authorization.decidePrimaryAgentControl({ actor, action: "issue:comment",
+        companyId: issue.companyId, agentId: issue.conversationAgentId });
   }
-  const authorization = authorizationService(tx as unknown as Db);
-  return await authorization.decidePrimaryConversationWrite(actor, issue)
-    ?? await authorization.decidePrimaryAgentControl({ actor, action: "issue:comment",
-      companyId: issue.companyId, agentId: issue.conversationAgentId });
+  if (row.authorAgentId === issue.conversationAgentId) return null;
+  const owners = await primaryAgentOwners(tx as unknown as Db, issue.companyId, issue.conversationAgentId);
+  if (owners.length === 0) return null;
+  return { allowed: false, action: "issue:comment", reason: "deny_primary_agent_owner",
+    explanation: "This post's author may not write in a person's chat with their primary agent, so it is not delivered." };
+}
+
+/**
+ * Moves a due schedule past this occurrence: its next one when it repeats and is not past its end, else completed.
+ * An occurrence that was skipped (not delivered) is not counted as a run.
+ */
+async function advanceSeries(tx: DbOrTx, row: typeof scheduledBoardPosts.$inferSelect, now: Date, delivered: boolean) {
+  const runCount = (row.runCount ?? 0) + (delivered ? 1 : 0);
+  const nextRun = row.intervalMs && row.intervalMs > 0 ? new Date(now.getTime() + row.intervalMs) : null;
+  const more = nextRun !== null && (!row.untilAt || nextRun.getTime() <= row.untilAt.getTime());
+  await tx
+    .update(scheduledBoardPosts)
+    .set(more ? { lastRunAt: now, runCount, nextRunAt: nextRun!, updatedAt: now } : { lastRunAt: now, runCount, status: "completed", updatedAt: now })
+    .where(eq(scheduledBoardPosts.id, row.id));
 }
 
 export function createScheduledBoardPostsWorker(
@@ -1686,26 +1670,23 @@ export function createScheduledBoardPostsWorker(
               );
 
             // A person's chat with their primary agent is written only by that person and instance admins. Asked again
-            // at delivery, as the person who scheduled the post: a refusal cancels the schedule, records the reason
-            // (schedule.failed, shown to its author as a failureReason that names nothing), and posts and wakes nothing.
+            // at each occurrence, as the person who scheduled the post: a refusal skips that one occurrence (nothing is
+            // posted or woken) and records it; the series stays, and its next occurrence is decided again.
             const refusal = issue ? await scheduledPostConversationRefusal(tx, row, issue) : null;
             if (refusal) {
-              await tx
-                .update(scheduledBoardPosts)
-                .set({ lastRunAt: now, status: "cancelled", updatedAt: now })
-                .where(eq(scheduledBoardPosts.id, row.id));
               await tx.insert(activityLog).values({
                 companyId: row.companyId,
                 actorType: "system",
                 actorId: "scheduler",
                 agentId: row.authorAgentId ?? null,
-                action: "schedule.failed",
+                action: "schedule.occurrence_refused",
                 entityType: "scheduled_board_post",
                 entityId: row.id,
                 // Company activity: a reason code only. The target chat, whose it is and the explanation stay out of
                 // it, since every member can read company activity and the chat may be private.
                 details: { reason: SCHEDULE_CONVERSATION_REFUSED },
               });
+              await advanceSeries(tx, row, now, false);
               continue;
             }
 
@@ -1924,41 +1905,7 @@ export function createScheduledBoardPostsWorker(
             }
           }
 
-          const nextCount = (row.runCount ?? 0) + 1;
-          if (row.intervalMs && row.intervalMs > 0) {
-            const nextRun = new Date(now.getTime() + row.intervalMs);
-            if (!row.untilAt || nextRun.getTime() <= row.untilAt.getTime()) {
-              await tx
-                .update(scheduledBoardPosts)
-                .set({
-                  lastRunAt: now,
-                  runCount: nextCount,
-                  nextRunAt: nextRun,
-                  updatedAt: now,
-                })
-                .where(eq(scheduledBoardPosts.id, row.id));
-            } else {
-              await tx
-                .update(scheduledBoardPosts)
-                .set({
-                  lastRunAt: now,
-                  runCount: nextCount,
-                  status: "completed",
-                  updatedAt: now,
-                })
-                .where(eq(scheduledBoardPosts.id, row.id));
-            }
-          } else {
-            await tx
-              .update(scheduledBoardPosts)
-              .set({
-                lastRunAt: now,
-                runCount: nextCount,
-                status: "completed",
-                updatedAt: now,
-              })
-              .where(eq(scheduledBoardPosts.id, row.id));
-          }
+          await advanceSeries(tx, row, now, true);
         }
 
         return { executedCount: dueRows.length, events, wakeups };
