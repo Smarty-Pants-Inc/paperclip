@@ -178,6 +178,9 @@ describePostgres("a saved Pi task session, a skill version bump and an instructi
     expect(instructionsOnly.session.sessionConfigFreshness.keptChangedCategories).toEqual(["instructions"]);
     expect(instructionsOnly.session.instructionsReplayed).toBe(true);
     expect(instructionsOnly.session.skillVersionsReplayed).toEqual([]);
+    // The turn is to tell the conversation (a failed run would then keep it owed); a run that delivers it saves nothing owed.
+    expect(instructionsOnly.session.sessionConfigMetadata.noticeCarried).toEqual(["instructions"]);
+    expect(instructionsOnly.session.sessionConfigMetadata.noticeOwed).toBeUndefined();
   }, 90_000);
 
   it("a Compact now turn, which sends no text, leaves an instructions edit owed: the next task turn is still told", async () => {
@@ -188,6 +191,7 @@ describePostgres("a saved Pi task session, a skill version bump and an instructi
     const compaction = await prepareRun(f, { context: { contextCompactionRequestId: randomUUID() } });
     expect(compaction.session.resetTaskSession, String(compaction.session.sessionResetReason)).toBe(false); // the conversation is compacted, not reset
     expect(compaction.session.instructionsReplayed).toBe(true);
+    expect(compaction.session.sessionConfigMetadata.noticeOwed).toEqual(["instructions"]);
     const next = await prepareRun(f);
     expect(next.session.resetTaskSession, String(next.session.sessionResetReason)).toBe(false);
     expect(next.session.instructionsReplayed).toBe(true);
