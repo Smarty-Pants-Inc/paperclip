@@ -35,12 +35,13 @@ describeEmbeddedPostgres("a saved chat message on a task the person then closed"
   /** A GitHub chat task whose last run failed and whose recovery action holds it. The person's next chat message is
    * saved behind that hold; then the person closes the task on the board (the issues route). */
   async function savedThenClosed(closeAs: "cancelled",
-    providerCase?: "review" | "same-head" | "paused" | "late-version" | "posting" | "busy" | "lost-receipt" | "shared-busy" | "shared-lost",
+    providerCase?: "review" | "same-head" | "paused" | "late-version" | "posting" | "busy" | "lost-receipt" | "shared-busy" | "shared-lost" | "shared-unposted",
     beforeRetry?: (id: string, retry: () => Promise<unknown>) => Promise<void>) {
     const f = await rev.reviewBotFixture();
     const heartbeat = heartbeatService(db);
     const automatic = providerCase === "review" || providerCase === "same-head";
-    const shared = providerCase === "shared-busy" || providerCase === "shared-lost";
+    const retryShared = providerCase === "shared-lost" || providerCase === "shared-unposted";
+    const shared = providerCase === "shared-busy" || retryShared;
     const thread = makeThread({ channelId: "paperclipai/paperclip", id: automatic || shared
       ? "github:paperclipai/paperclip:427" : "github:paperclipai/paperclip:issue:427" }).thread;
     const say = (id: string, text: string) => h.deliverMessage({ callbacks: f.callbacks, endpointId: f.endpoint.id,
@@ -113,11 +114,11 @@ describeEmbeddedPostgres("a saved chat message on a task the person then closed"
         expect(await reopen()).toBe(202);
         await waitForReview(2);
       }
-    } else if (providerCase === "lost-receipt" || providerCase === "shared-lost") {
+    } else if (providerCase === "lost-receipt" || retryShared) {
       f.setSupplementalProviderFetch(async (input, init) => {
         if (init?.method !== "POST" || !String(init.body).includes("Work is paused")) return undefined;
         f.setSupplementalProviderFetch(null);
-        await f.providerFetch(input, init);
+        if (providerCase !== "shared-unposted") await f.providerFetch(input, init);
         throw new Error("connection closed before receiving the response");
       });
       await followUp();
@@ -168,7 +169,7 @@ describeEmbeddedPostgres("a saved chat message on a task the person then closed"
       await withGitHubPublicationLease(db, { companyId: f.companyId, endpointId: f.endpoint.id,
         repositoryId: "97531", number: 427 }, f.providerFetch, newer);
       await expect.poll(deferred, { timeout: 10_000 }).toHaveLength(2);
-      if (providerCase === "shared-lost") {
+      if (retryShared) {
         // Retry A while still blocked. B has staged an acknowledgement but never acquired the lease.
         expect(await response()).toMatchObject({ status: "failed", result: { code: "acknowledgement_unconfirmed" } });
         expect((await response())?.result?.id).toBeUndefined();
@@ -262,7 +263,7 @@ describeEmbeddedPostgres("a saved chat message on a task the person then closed"
     } finally { resetProcessRunAdmissionForTests(); }
   }, 120_000);
 
-  it.each(["recover", "no-match"] as const)("does not update another company's response after a stale read: %s", async path => {
+  it.each(["recover", "no-match", "superseded", "deferred"] as const)("does not update another company's response after a stale read: %s", async path => {
     const other = await rev.reviewBotFixture();
     // IDs are globally unique. Use a real row lock to change the binding after
     // the worker reads it but before Postgres rechecks its UPDATE predicate.
@@ -286,10 +287,12 @@ describeEmbeddedPostgres("a saved chat message on a task the person then closed"
       expect(after).toEqual(before);
     };
     try {
-      if (path === "recover") await savedThenClosed("cancelled", "shared-lost", changeOwner);
-      else {
+      if (path === "recover" || path === "superseded") {
+        await savedThenClosed("cancelled", path === "recover" ? "shared-lost" : "shared-unposted", changeOwner);
+      } else {
         const s = await savedThenClosed("cancelled", "busy");
-        await s.heartbeat.resumeDeferredExecutionReceipts({ companyId: s.f.companyId });
+        // Before the sweep the worker defers; after it the missing pause is terminal.
+        if (path === "no-match") await s.heartbeat.resumeDeferredExecutionReceipts({ companyId: s.f.companyId });
         await changeOwner((await s.response())!.id, () => s.responses.tryAcknowledge(s.deliveryId));
       }
     } finally { resetProcessRunAdmissionForTests(); }
