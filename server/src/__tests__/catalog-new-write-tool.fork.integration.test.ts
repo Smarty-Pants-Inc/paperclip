@@ -2,8 +2,7 @@ import { randomUUID } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { agents, companies, companyMemberships, createDb, toolApplications, toolCatalogEntries, toolConnections, toolProfileEntries, type Db } from "@paperclipai/db";
-import { fakeConnector } from "./helpers/managed-google-connection.js";
-import type { PaperclipCloudConnector } from "../services/paperclip-cloud-connector.js";
+import { cloudBrokerFixture } from "./helpers/cloud-broker-fixture.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { toolAccessPolicyService } from "../services/tool-access-policy.js";
 import { toolAccessService } from "../services/tool-access.js";
@@ -16,7 +15,6 @@ import { createOAuthCatalogCompletion } from "../services/tool-access/oauth/cata
 // later (a write tool on a connection approved for reading) arrived allowed to every agent holding the connection. A new write or
 // destructive entry on a catalog that already exists is now stored quarantined with the reason new_write_tool, whatever quarantineNewEntries says; a new
 // read tool, an existing entry (changed or not), and a connection's first discovery keep today's rule.
-vi.mock("../services/google-sign-in-availability.js", () => ({ paperclipGoogleSignInAvailable: () => true }));
 const support = await getEmbeddedPostgresTestSupport();
 const describeDatabase = support.supported ? describe : describe.skip;
 const read = (name: string) => ({ name, description: "Reads a record", inputSchema: { type: "object", properties: {} }, annotations: { readOnlyHint: true } });
@@ -28,8 +26,11 @@ describeDatabase("a catalog refresh and a new write tool (fork)", () => {
   let db: Db;
   let companyId: string;
   let connectionId: string;
-  beforeAll(async () => { database = await startEmbeddedPostgresTestDatabase("paperclip-catalog-new-write-"); db = createDb(database.connectionString); await instanceSettingsService(db).updateExperimental({ enableGoogleWorkspaceConnector: true }); }, 90_000);
-  afterAll(async () => { await database?.cleanup(); });
+  beforeAll(async () => {
+    // The instance is a managed Cloud instance (the real switch, paperclipGoogleSignInAvailable() reads the environment), not a module mock.
+    vi.stubEnv("PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN", "fixture-tenant-token");
+    database = await startEmbeddedPostgresTestDatabase("paperclip-catalog-new-write-"); db = createDb(database.connectionString); await instanceSettingsService(db).updateExperimental({ enableGoogleWorkspaceConnector: true }); }, 90_000);
+  afterAll(async () => { vi.unstubAllEnvs(); await database?.cleanup(); });
   beforeEach(async () => {
     companyId = randomUUID();
     await db.insert(companies).values({ id: companyId, name: "Catalog write fixture", issuePrefix: `W${companyId.slice(0, 6)}` });
@@ -172,8 +173,10 @@ describeDatabase("a catalog refresh and a new write tool (fork)", () => {
       const userId = `reconnect-${randomUUID()}`;
       await db.insert(companies).values({ id: companyId, name: "Managed reconnect fixture", issuePrefix: `M${companyId.slice(0, 6)}` });
       await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: userId, status: "active", membershipRole: "owner" });
+      // The REAL connector client against a boundary fixture of the Cloud broker (signed requests, sealed credentials), not a local connector object.
+      const broker = cloudBrokerFixture();
       const service = toolAccessService(db, {
-        paperclipCloudConnector: fakeConnector(companyId, userId) as unknown as PaperclipCloudConnector,
+        paperclipCloudConnector: broker.connector(),
         remoteHttpEndpointLookup: async () => [{ address: "8.8.8.8", family: 4 }],
         remoteHttpRequest: async (url, init) => fetch(url, init),
       });
@@ -188,16 +191,18 @@ describeDatabase("a catalog refresh and a new write tool (fork)", () => {
         const started = await service.startOAuth(companyId, connected.connectionId, { redirectUri: "https://paperclip.example/api/tools/oauth/cloud-connector/callback", actor });
         return await service.completePaperclipCloudConnectorCallback({ state: new URL(started.authorizationUrl).searchParams.get("state")!, claimId, actor });
       };
-      return { companyId, connectionId: connected.connectionId, complete };
+      return { companyId, connectionId: connected.connectionId, complete, broker };
     }
     const rowsOf = async (connectionId: string) => Object.fromEntries((await db.select().from(toolCatalogEntries).where(eq(toolCatalogEntries.connectionId, connectionId)))
       .map(row => [row.toolName, { id: row.id, status: row.status, reason: row.quarantineReason }]));
 
     it("leaves a new write tool quarantined as new_write_tool, out of the profile, and reports it quarantined", async () => {
       let tools: unknown[] = [read("get_message")];
-      const { connectionId, complete } = await managedGmail(() => tools);
+      const { connectionId, complete, broker } = await managedGmail(() => tools);
       await complete("first-setup");
       expect(await rowsOf(connectionId)).toMatchObject({ get_message: { status: "active" } });
+      // The completion went through the real client: a signed session request and a signed claim reached the broker.
+      expect(broker.calls.map(call => call.operation)).toEqual(expect.arrayContaining(["sessions", "claims"]));
 
       // The retained connection goes back to draft with new entries quarantined.
       const [connection] = await db.select().from(toolConnections).where(eq(toolConnections.id, connectionId));
