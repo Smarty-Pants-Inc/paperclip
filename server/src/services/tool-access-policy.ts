@@ -2589,6 +2589,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
       input: ToolAccessDecisionInput,
       transaction: Db,
     ) => Promise<ToolAccessDecision>,
+    unstagedPublication = false,
   ): Promise<ToolAccessDecision> {
     try {
       return await db.transaction(async tx => {
@@ -2607,8 +2608,11 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
           )).for("update");
           ownsClaim = request?.status === "executing" && request.updatedAt.getTime() === claim.claimedAt.getTime();
         }
+        const retryable = unstagedPublication && !claim && invocation?.providerType === "paperclip_github_chat"
+          && invocation.policyDecision === "allow" && invocation.approvalState === "not_required"
+          && ["failed", "timed_out"].includes(invocation.status) && !invocation.resultHash;
         if (!invocation || (claim && !ownsClaim)
-          || !(invocation.status === "executing" && invocation.policyDecision === "allow"
+          || !(retryable || invocation.status === "executing" && invocation.policyDecision === "allow"
             || ["awaiting_approval", "executing"].includes(invocation.status)
               && invocation.policyDecision === "require_approval" && invocation.approvalState === "approved"
             || invocation.status === "awaiting_approval" && invocation.policyDecision === "require_approval"
@@ -2622,7 +2626,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
         const result = evaluate
           ? await evaluate(admissionPolicy, admissionInput, tx as unknown as Db)
           : await admissionPolicy.decide(admissionInput, { admittedInvocationId: invocationId });
-        if (!result.allowed && result.decision !== "require_approval") {
+        if (!result.allowed && (unstagedPublication || result.decision !== "require_approval")) {
           // A later policy can reject after an earlier rate rule spent a slot.
           // Roll back both the new charges and their receipt on any rejection.
           throw new RejectedInvocationAdmission(result);

@@ -1998,15 +1998,17 @@ export function createToolGatewayService(
     const legacy = input.request.providerType === "paperclip_plugin";
     const previousId = legacy || readPublication ? await policyService.findDispatchedRequest(input) : null;
     const previousReceipt = previousId && readPublication ? await readPublication(previousId) : null;
-    const replayId = previousReceipt || legacy ? previousId : null;
-    const access = replayId
-      ? await policyService.decide({ ...input, consumeRateLimit: false }, { dispatchedInvocationId: replayId })
-      : await policyService.decide(input, { retryDispatchId: previousId ?? undefined });
-    if (replayId && !access.allowed) {
+    const access = !previousId ? await policyService.decide(input)
+      : previousReceipt || legacy
+        ? await policyService.decide({ ...input, consumeRateLimit: false }, { dispatchedInvocationId: previousId })
+        // Reuse the admission transaction: a newly applicable limit and its receipt must commit together.
+        : await basePolicyService.admitInvocation(input, previousId, undefined, (policy, request, tx) =>
+          decideGatewayPolicy(request, { retryDispatchId: previousId, requiredGatewayAction: "tools/call" }, policy, tx), true);
+    if (previousId && !access.allowed) {
       await policyService.writeAudit(input, access);
       throw new ToolGatewayHttpError(policyErrorStatus(access), access.explanation, access.reasonCode);
     }
-    return { access, previousReceipt, replayId };
+    return { access, previousReceipt, replayId: previousId };
   }
 
   async function recordToolInvocation(
