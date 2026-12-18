@@ -181,9 +181,10 @@ describe("saved action results under capture pressure", () => {
 
   it("saves concurrent results while two assigned actions are still executing", async () => {
     const f = await project();
-    const started = Promise.withResolvers<void>();
-    const finish = Promise.withResolvers<void>();
-    let count = 0;
+    let bothStarted!: () => void, finish!: () => void;
+    const started = new Promise<void>(resolve => { bothStarted = resolve; });
+    const gate = new Promise<void>(resolve => { finish = resolve; });
+    let count = 0, waiting = 0;
     const assigned = new PaperclipRunnerToolAuthority(server.db, { ...f.authority.binding,
       assignedToolResultPresentation: "claude", assignedMcpTools: {
         definitions: () => [{ name: "rename_project", description: "Rename the project", inputSchema: { type: "object" } }],
@@ -193,8 +194,8 @@ describe("saved action results under capture pressure", () => {
           const [row] = await server.db.update(projects).set({ name: `Action ${n}` }).where(eq(projects.id, f.projectId))
             .returning({ name: projects.name, description: projects.description });
           if (n <= 2) {
-            if (n === 2) started.resolve();
-            await finish.promise;
+            if (++waiting === 2) bothStarted();
+            await gate;
           }
           return row;
         },
@@ -204,7 +205,7 @@ describe("saved action results under capture pressure", () => {
     const run = () => assigned.execute({ tool: "rename_project", callId: randomUUID(), arguments: {} });
     const inFlight = Promise.all([run(), run()]);
     try {
-      await started.promise;
+      await started;
       const action = patch(f.projectId, "Concurrent PATCH");
       const response = await f.authority.execute(action);
       expect(await f.authority.execute(action)).toEqual(response);
@@ -213,7 +214,7 @@ describe("saved action results under capture pressure", () => {
       expect(await assigned.execute({ tool: "read_tool_result", callId: randomUUID(), arguments: { artifactId: third, offsetBytes: 0 } }))
         .toMatchObject({ ok: true, data: expect.stringContaining("Action 3") });
     } finally {
-      finish.resolve();
+      finish();
       expect((await inFlight).map(artifactId)).toHaveLength(2);
     }
     expect(count).toBe(3);
