@@ -93,6 +93,8 @@ export interface BuildNativeExecutionInput {
   previousTurn?: {
     runId: string;
     task: { title: string; description: string | null };
+    /** The previous run submitted no task brief (a session control run): the session holds an older brief. */
+    deliveredNoBrief?: boolean;
     githubReviewConfigurationKeys?: string[];
     nativeExecutionInput?: {
       binding: { companyId: string; runId: string; issueId: string; agentId: string };
@@ -323,10 +325,12 @@ export function buildNativeExecutionInput(input: BuildNativeExecutionInput): Nat
     ...((input.initialCommunicationGuidance || input.freshSessionHandoff) ? {
       initialCommunicationGuidance: [input.initialCommunicationGuidance, input.freshSessionHandoff].filter(Boolean).join("\n\n"),
     } : {}),
-    ...(input.resumedSession === true && input.conversationMode !== true && input.previousTurn ? {
+    // A planning task's input pins the Plan again after task-context built the brief its digest covers (an edit between
+    // the two reaches the planning snapshot only), so a planning turn keeps the full framing.
+    ...(input.resumedSession === true && input.conversationMode !== true && input.previousTurn && executionMode !== "plan" ? {
       continuationPrompt: buildNativeContinuationPrompt({
         wakePayload: input.wakePayload, previousRunId: input.previousTurn.runId,
-        previousIssue: input.previousTurn.task, previousGitHubReviewConfigurationKeys: input.previousTurn.githubReviewConfigurationKeys,
+        previousIssue: input.previousTurn.deliveredNoBrief ? null : input.previousTurn.task, previousGitHubReviewConfigurationKeys: input.previousTurn.githubReviewConfigurationKeys,
         allowExternalChat: true, issue: input.issue,
       }),
     } : {}),
