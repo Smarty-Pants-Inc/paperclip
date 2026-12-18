@@ -20,7 +20,7 @@ import {
   statusDecisions,
   type Db,
 } from "@paperclipai/db";
-import { readRemoteWorkspaceAuthority, type TaskInterruptionPresentation } from "@paperclipai/shared";
+import { isUuidLike, readRemoteWorkspaceAuthority, type TaskInterruptionPresentation } from "@paperclipai/shared";
 import { logger } from "../../middleware/logger.js";
 import { hasCommittedNativeBoardResponseWait } from "../native-runtime/native-board-response-wait.js";
 import { hasCommittedNativeResponseWakeWait } from "../native-runtime/native-response-wake-wait.js";
@@ -114,7 +114,12 @@ function chatFailedBeforeProviderWork(latest: RunRow | null, issue: Pick<IssueRo
 }
 
 type RunRow = Pick<typeof heartbeatRuns.$inferSelect, "id" | "status" | "agentId" | "runtimeMode" | "errorCode" | "error" | "finishedAt"
-  | "scheduledRetryAt" | "controllerBootId" | "controllerLeaseExpiresAt" | "controllerProcess" | "resultJson"> & { issueId: string };
+  | "scheduledRetryAt" | "controllerBootId" | "controllerLeaseExpiresAt" | "controllerProcess" | "resultJson"> & { issueId: string; workspaceHolderId?: string | null };
+
+function responseWaitCandidate(run: RunRow) {
+  if (run.status === "succeeded") return run.id;
+  return run.workspaceHolderId && isUuidLike(run.workspaceHolderId) ? run.workspaceHolderId : null;
+}
 
 export type AssignedWorkDeps = {
   enqueueWakeup: (agentId: string, opts: {
@@ -276,6 +281,10 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
             r.error, r.finished_at as "finishedAt", r.scheduled_retry_at as "scheduledRetryAt",
             r.controller_boot_id as "controllerBootId", r.controller_lease_expires_at as "controllerLeaseExpiresAt",
             r.controller_process as "controllerProcess",
+            case when r.status = 'failed' and r.error_code = 'configuration_incomplete'
+              and r.result_json#>>'{configurationIncomplete,reason}' = 'shared_realization_unsupported'
+              and r.result_json#>'{configurationIncomplete,holderStale}' = 'true'::jsonb
+              then r.result_json#>>'{configurationIncomplete,holderRunId}' end as "workspaceHolderId",
             jsonb_build_object('cancelledByActorType', r.result_json->'cancelledByActorType', 'personStop', r.result_json->'personStop',
               'executionRecovery', r.result_json->'executionRecovery') as "resultJson"
           from heartbeat_runs r
@@ -476,9 +485,11 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
     const childCounts = counts(childRows.map(row => ({ issueId: row.parentId, count: row.count })));
     const onboardingIds = new Set(onboardingRows.map(row => row.id));
     const latestByIssue = new Map(rowsOf<RunRow>(latestRuns).map(row => [row.issueId, row]));
-    const succeededRunIds = rowsOf<RunRow>(latestRuns).filter(run => run.status === "succeeded").map(run => run.id);
-    // Batch only the cheap candidate check; the exact receipt helper remains authoritative.
-    const boardWaitRunIds = new Set((succeededRunIds.length ? await database.select({ runId: nativeRunFinalizations.runId })
+    // A later-created workspace waiter cannot supersede the holder's input
+    // wait. Both the initial read and the locked claim verify the receipt on
+    // their own connection, including its company, task, agent and newer input.
+    const candidates = rowsOf<RunRow>(latestRuns).map(responseWaitCandidate).filter((id): id is string => id !== null);
+    const boardWaitRunIds = new Set((candidates.length ? await database.select({ runId: nativeRunFinalizations.runId })
       .from(nativeRunFinalizations).innerJoin(statusDecisions, and(
         eq(statusDecisions.id, nativeRunFinalizations.decisionId),
         eq(statusDecisions.assessmentId, nativeRunFinalizations.assessmentId),
@@ -487,7 +498,7 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
         eq(statusDecisions.runId, nativeRunFinalizations.runId),
         eq(statusDecisions.applicationState, "applied"),
         inArray(statusDecisions.reasonCode, ["board_response_waiting", "board_response_wait_superseded", "response_wake_waiting_for_input"])))
-      .where(and(eq(nativeRunFinalizations.companyId, companyId), inArray(nativeRunFinalizations.runId, succeededRunIds),
+      .where(and(eq(nativeRunFinalizations.companyId, companyId), inArray(nativeRunFinalizations.runId, candidates),
         eq(nativeRunFinalizations.phase, "committed"))) : []).map(row => row.runId));
     const blockActivityByIssue = new Map(rowsOf<{ issueId: string; actorType: string; actorId: string; agentId: string | null; details: unknown }>(blockActivity)
       .map(row => [row.issueId, row]));
@@ -513,6 +524,7 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
       const agent = issue.assigneeAgentId ? agentsById.get(issue.assigneeAgentId) ?? null : null;
       const ownedRuns = ownedRunsByIssue.get(issue.id)!;
       const latest = latestByIssue.get(issue.id) ?? null;
+      const waitRunId = latest && responseWaitCandidate(latest);
       const latestFinishedAt = latest?.finishedAt ? new Date(latest.finishedAt) : null;
       const leaseUntil = latest?.controllerLeaseExpiresAt ? new Date(latest.controllerLeaseExpiresAt) : null;
       const goal = goals.find(row => row.taskKey === issue.id && row.agentId === issue.assigneeAgentId);
@@ -535,11 +547,11 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
         activeRuns: ownedRuns,
         latestRun: latest ? {
           id: latest.id, status: latest.status, runtimeMode: latest.runtimeMode, errorCode: latest.errorCode, finishedAt: latestFinishedAt,
-          boardResponseWaiting: boardWaitRunIds.has(latest.id) && issue.status === "in_progress" && latest.status === "succeeded"
+          boardResponseWaiting: waitRunId !== null && boardWaitRunIds.has(waitRunId) && issue.status === "in_progress"
             && latest.agentId === issue.assigneeAgentId && (await hasCommittedNativeBoardResponseWait(database, {
-              companyId, issueId: issue.id, runId: latest.id, agentId: latest.agentId,
+              companyId, issueId: issue.id, runId: waitRunId, agentId: latest.agentId,
             }) || await hasCommittedNativeResponseWakeWait(database, {
-              companyId, issueId: issue.id, runId: latest.id, agentId: latest.agentId,
+              companyId, issueId: issue.id, runId: waitRunId, agentId: latest.agentId,
             })),
           settlingUntil: latest.runtimeMode === "legacy" && latest.controllerBootId && leaseUntil
             && !NON_TERMINAL_RUN_STATUSES.includes(latest.status) ? leaseUntil
