@@ -16,7 +16,7 @@ import { readClaimedNativeStopRecovery } from "../../../services/native-runtime/
 import { hasConversationContinuationPolicy } from "../../../services/conversation-continuation.js";
 import { recordedUserStop, userStopBoundaryAt } from "../../../services/run-cancellation.js";
 import { getExecutionBlocker } from "../../../services/execution-blocker.js";
-import { settleSupersededReviewHold, supersededReviewHoldFor } from "../../../services/superseded-review-hold.js";
+import { runCarriesOnFrom, settleSupersededReviewHold, supersededReviewHoldRefusing } from "../../../services/superseded-review-hold.js";
 import { persistActivity } from "../../../services/activity-log.js";
 import { emitSystemTaskBlockedAfterCommit } from "../../../services/product-telemetry.js";
 import { continueFreshInTransaction, recordFreshContinuationCheck } from "../../../services/fresh-continuation-fallback.js";
@@ -1412,14 +1412,14 @@ export function createPostgresRunDispatchAdapter(
     ]);
     // Fork: a superseded GitHub review's no-replay hold does not hold the work that follows it (this run), unless
     // this run retries the superseded run itself. Bounded: each pass settles a distinct hold or stops.
-    for (let pass = 0; pass < 4 && recovery?.recoveryActionId && recovery.runId && run.retryOfRunId !== recovery.runId; pass += 1) {
+    for (let pass = 0; pass < 4 && recovery?.recoveryActionId && recovery.runId && !runCarriesOnFrom(run, recovery.runId); pass += 1) {
       if (!await settleSupersededReviewHold(tx, { companyId: run.companyId, issueId, recoveryActionId: recovery.recoveryActionId,
         sourceRunId: recovery.runId, followingRunId: run.id, now })) break;
       recovery = await blockerFor();
     }
-    // A retry of the superseded review itself would deliver the old review: its settled hold still refuses it.
-    const supersededSource = !recovery && run.retryOfRunId ? await supersededReviewHoldFor(tx, {
-      companyId: run.companyId, issueId, sourceRunId: run.retryOfRunId }) : null;
+    // A retry, resume or continuation of the superseded review itself would deliver the old review: its settled hold
+    // still refuses it.
+    const supersededSource = recovery ? null : await supersededReviewHoldRefusing(tx, { companyId: run.companyId, issueId, run });
     if (supersededSource) return { issueId, facts: null, executionBlocker: null, decision: { stale: true as const,
       errorCode: "execution_reconciliation_required" as const,
       reason: "A newer review superseded the review this run retries. The newer review continues the task.",
@@ -1525,7 +1525,8 @@ export function createPostgresRunDispatchAdapter(
     const evidence = parseObject(hold.evidence);
     const check = parseObject(evidence.freshContinuationCheck);
     if (hold.status !== "resolved" || parseObject(evidence.automaticRecovery).replay !== "blocked"
-      || evidence.freshContinuation || ["exact_recovery_pending", "backoff"].includes(String(check.kind))
+      || evidence.freshContinuation || evidence.continuationDelivery === "pending"
+      || ["exact_recovery_pending", "backoff"].includes(String(check.kind))
       || ["scheduled", "running", "awaiting_evidence"].includes(String(parseObject(evidence.systemRecovery).state))) return;
     const [liveRun] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
       eq(heartbeatRuns.companyId, run.companyId),
@@ -1538,12 +1539,24 @@ export function createPostgresRunDispatchAdapter(
     const [liveWake] = await tx.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
       eq(agentWakeupRequests.companyId, run.companyId),
       inArray(agentWakeupRequests.status, ["queued", "claimed", "deferred_issue_execution"]),
-      sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`,
+      or(sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`,
+        sql`${agentWakeupRequests.payload}#>>'{_paperclipWakeContext,issueId}' = ${issueId}`),
     )).limit(1);
     if (liveWake) return;
-    const [issue] = await tx.select({ status: issues.status }).from(issues)
+    // Another recovery of the task still under way drives it too: open, saving work, continuing or due a recheck.
+    const [otherRecovery] = await tx.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions).where(and(
+      eq(issueRecoveryActions.companyId, run.companyId), eq(issueRecoveryActions.sourceIssueId, issueId),
+      sql`${issueRecoveryActions.id} <> ${recoveryActionId}`,
+      or(inArray(issueRecoveryActions.status, ["active", "escalated"]),
+        sql`${issueRecoveryActions.evidence}#>>'{systemRecovery,state}' in ('scheduled', 'running', 'awaiting_evidence')`,
+        sql`${issueRecoveryActions.evidence}->>'continuationDelivery' = 'pending'`,
+        sql`${issueRecoveryActions.evidence}#>>'{freshContinuationCheck,kind}' in ('exact_recovery_pending', 'backoff')`),
+    )).limit(1);
+    if (otherRecovery) return;
+    const [issue] = await tx.select({ status: issues.status, monitorNextCheckAt: issues.monitorNextCheckAt }).from(issues)
       .where(and(eq(issues.id, issueId), eq(issues.companyId, run.companyId)));
-    if (!issue || !["todo", "in_progress", "backlog"].includes(issue.status)) return;
+    // A scheduled monitor check wakes the task again.
+    if (!issue || issue.monitorNextCheckAt || !["todo", "in_progress", "backlog"].includes(issue.status)) return;
     const action = hold.nextAction?.trim() || decision.reason;
     const projected = await issueService(tx).update(issueId, { status: "blocked", unblockDescriptor: { owner, action } }, tx);
     if (!projected) return;

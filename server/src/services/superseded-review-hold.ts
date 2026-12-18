@@ -3,6 +3,7 @@ import type { Db } from "@paperclipai/db";
 import { heartbeatRuns, issueRecoveryActions } from "@paperclipai/db";
 import { EXECUTION_RECONCILIATION_CAUSES } from "@paperclipai/shared";
 import { persistActivity } from "./activity-log.js";
+import { isHumanGate } from "./fresh-continuation-fallback.js";
 
 /** The replay value of a reconciliation hold whose source was a GitHub review the system stopped as superseded. */
 export const SUPERSEDED_REVIEW_REPLAY = "superseded";
@@ -32,11 +33,14 @@ export async function settleSupersededReviewHold(tx: Db, input: {
   const [hold] = await tx.select().from(issueRecoveryActions).where(and(
     eq(issueRecoveryActions.companyId, companyId), eq(issueRecoveryActions.id, recoveryActionId),
     eq(issueRecoveryActions.sourceIssueId, issueId))).for("update");
-  if (!hold || hold.status !== "resolved" || hold.ownerUserId
+  // Exactly the settlement pass's own write for a superseded review (execution-recovery-resolution.ts): resolved as
+  // cancelled, replay blocked for this run, outcome of its actions unknown. Never a person's hold or decision.
+  if (!hold || hold.status !== "resolved" || hold.outcome !== "cancelled" || isHumanGate(hold)
     || !(EXECUTION_RECONCILIATION_CAUSES as readonly string[]).includes(hold.cause)) return false;
   const evidence = hold.evidence as Record<string, unknown>;
   const automatic = evidence.automaticRecovery as Record<string, unknown> | undefined;
-  if (evidence.runId !== sourceRunId || !automatic || automatic.replay !== "blocked" || automatic.runId !== sourceRunId
+  if (evidence.runId !== sourceRunId || !automatic || automatic.replay !== "blocked" || automatic.actionOutcome !== "unknown"
+    || typeof automatic.policy !== "string" || !automatic.policy.startsWith("preserve_without_replay_") || automatic.runId !== sourceRunId
     || evidence.explicitUserContinuation || evidence.executionReconciliation || evidence.ownerGoneAttestation) return false;
   const supersededReview = { sourceRunId, followingRunId, settledAt: now.toISOString() };
   await tx.update(issueRecoveryActions).set({
@@ -52,12 +56,25 @@ export async function settleSupersededReviewHold(tx: Db, input: {
   return true;
 }
 
-/** The hold a superseded review's source run keeps once its following work settled it: it still refuses a retry of
- * that run. */
-export async function supersededReviewHoldFor(tx: Db, input: { companyId: string; issueId: string; sourceRunId: string }) {
-  const [hold] = await tx.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions).where(and(
-    eq(issueRecoveryActions.companyId, input.companyId), eq(issueRecoveryActions.sourceIssueId, input.issueId),
-    sql`${issueRecoveryActions.evidence}->>'runId' = ${input.sourceRunId}`,
-    sql`${issueRecoveryActions.evidence}->'automaticRecovery'->>'replay' = ${SUPERSEDED_REVIEW_REPLAY}`)).limit(1);
-  return hold ?? null;
+/**
+ * Whether a run carries on from `sourceRunId` rather than following it: a retry, resume, continuation or replacement
+ * of that run names it (as `retryOfRunId`, or anywhere in its wake context or runner profile, such as `previousRunId`
+ * or a fresh continuation's `sourceRunId`). A run id is a UUID, so a mention is exact. A same-run resume is the run
+ * itself and is refused by the caller.
+ */
+export function runCarriesOnFrom(run: { id: string; retryOfRunId: string | null; contextSnapshot: unknown;
+  runnerProfileJson?: unknown }, sourceRunId: string): boolean {
+  return run.id === sourceRunId || run.retryOfRunId === sourceRunId
+    || JSON.stringify(run.contextSnapshot ?? {}).includes(sourceRunId)
+    || JSON.stringify(run.runnerProfileJson ?? {}).includes(sourceRunId);
+}
+
+/** A hold this task's superseded review keeps once following work settled it, when `run` carries on from that review:
+ * the hold still refuses it. */
+export async function supersededReviewHoldRefusing(tx: Db, input: { companyId: string; issueId: string;
+  run: Parameters<typeof runCarriesOnFrom>[0] }) {
+  const holds = await tx.select({ id: issueRecoveryActions.id, evidence: issueRecoveryActions.evidence }).from(issueRecoveryActions)
+    .where(and(eq(issueRecoveryActions.companyId, input.companyId), eq(issueRecoveryActions.sourceIssueId, input.issueId),
+      sql`${issueRecoveryActions.evidence}->'automaticRecovery'->>'replay' = ${SUPERSEDED_REVIEW_REPLAY}`));
+  return holds.find(hold => typeof hold.evidence.runId === "string" && runCarriesOnFrom(input.run, hold.evidence.runId)) ?? null;
 }
