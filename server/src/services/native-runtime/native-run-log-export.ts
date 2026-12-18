@@ -6,6 +6,7 @@ import { nativeSha256 } from "./canonical.js";
 import type { RunLogHandle, RunLogStore } from "../run-log-store.js";
 import { compactRunLogChunk } from "../heartbeat/run-log.js";
 import { MAX_RUN_LOG_RECORD_BYTES } from "../run-log-record-limits.js";
+import { logger } from "../../middleware/logger.js";
 
 export function formatNativeRunLogEvent(event: PrpEvent) {
   return `${JSON.stringify({ type: "paperclip.prp.event", event })}\n`;
@@ -272,6 +273,39 @@ export function createNativeRunLogCoverageVerifier(
   };
 }
 
+/**
+ * Record the proof that spares the next writer of the run a full re-read of its log. It is optional: the cursor stands on
+ * this writer's own check, so a proof that cannot be recorded (a refused or hung proof write, output admitted meanwhile
+ * that leaves the log unprovable) never stops the export. A writer that has really failed fails at its next record.
+ */
+async function recordOptionalSourceProof(input: {
+  runId: string;
+  store: Partial<Pick<RunLogStore, "recordVerifiedSourcePrefix">>;
+  handle: RunLogHandle;
+}, cursor: number) {
+  try {
+    await input.store.recordVerifiedSourcePrefix?.(input.handle, cursor);
+  } catch (error) {
+    logger.warn(
+      { runId: input.runId, error: proofWriteErrorDiagnostics(error) },
+      "Run log source proof was not recorded; the next writer re-reads the log",
+    );
+  }
+}
+
+/**
+ * Only the error's name and code. A storage SDK error's message, cause or stack can hold the request URL with its
+ * credentials, so none of them reaches the log.
+ */
+function proofWriteErrorDiagnostics(error: unknown): { name?: string; code?: string | number } {
+  if (!error || typeof error !== "object") return {};
+  const { name, code } = error as { name?: unknown; code?: unknown };
+  return {
+    ...(typeof name === "string" ? { name } : {}),
+    ...(typeof code === "string" || typeof code === "number" ? { code } : {}),
+  };
+}
+
 /** Validate committed provenance, or prove an older unwatermarked source prefix. */
 export async function nativeRunLogPrefixCursor(input: {
   db: Db;
@@ -288,7 +322,7 @@ export async function nativeRunLogPrefixCursor(input: {
   if (!Number.isSafeInteger(bytes) || bytes < 0 || !Number.isSafeInteger(watermark) || watermark < 0)
     throw unproven();
   if (!bytes && !watermark) {
-    await input.store.recordVerifiedSourcePrefix?.(input.handle, 0);
+    await recordOptionalSourceProof(input, 0);
     return 0;
   }
   if (input.handle.initialSourcePrefixVerified) {
@@ -326,7 +360,7 @@ export async function nativeRunLogPrefixCursor(input: {
   }
   const cursor = await verifier.finish();
   if (watermark > cursor) throw unproven();
-  await input.store.recordVerifiedSourcePrefix?.(input.handle, cursor);
+  await recordOptionalSourceProof(input, cursor);
   return cursor;
 }
 

@@ -2074,7 +2074,9 @@ export function routineService(
             assertCanCreateIssue: (createTx) => checkInteraction(createTx, true),
             workspaceSelectionActor: input.actor?.workspaceSelectionActor,
             projectId,
-            projectWorkspaceId,
+            // A run that names no workspace leaves it unset, so a parent in the
+            // same project passes on its repository; else the project default.
+            projectWorkspaceId: projectWorkspaceId ?? undefined,
             goalId: input.routine.goalId,
             parentId: input.routine.parentIssueId,
             // A routine's parent is configured, not chosen per run. Human-configured
@@ -3131,6 +3133,8 @@ export function routineService(
       routineId: string,
       revisionId: string,
       actor: Actor,
+      /** Runs inside the restore transaction with the agent the restored revision assigns; throws to refuse. */
+      options: { assertMayRestoreAssignee?: (agentId: string | null, txDb: Db) => Promise<void> } = {},
     ): Promise<{
       routine: Routine;
       revision: RoutineRevision;
@@ -3170,6 +3174,7 @@ export function routineService(
             currentRevisionId: locked.latestRevisionId,
           });
         }
+        await options.assertMayRestoreAssignee?.(routineSnapshot.assigneeAgentId ?? null, txDb);
 
         const currentTriggers = await txDb
           .select({ id: routineTriggers.id, signingMode: routineTriggers.signingMode })

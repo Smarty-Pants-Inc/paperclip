@@ -19,6 +19,7 @@ import { authorizationDeniedDetails, authorizationService } from "../services/au
 import { canReadDecisionSource } from "../services/decision-queues.js";
 import { hashAttentionArchiveManifest } from "../services/decision-retention.js";
 import { forbidden, unprocessable } from "../errors.js";
+import { assertMayAnswerDecision } from "./primary-agent-gates.js";
 
 const createSchema = z.object({
   title: z.string().trim().min(1).max(500),
@@ -183,6 +184,7 @@ export function decisionRoutes(db: Db, options: DecisionServiceOptions) {
     const userId = boardUserId(req);
     const decision = await getAccessibleResource(req, res, svc.get(req.params.id as string), "Decision not found");
     if (!decision) return;
+    await assertMayAnswerDecision(db, req, decision, req.body.optionId);
     // Who the card was for, read before the answer (PAP-749 plan §6).
     const handledFor = await attentionHandledFor(db, decision.companyId, { sourceKind: "decision", sourceId: decision.id }, userId);
     res.json(await svc.decide({ id: decision.id, decidedByUserId: userId, userActor: req.actor, ...req.body,
@@ -192,12 +194,16 @@ export function decisionRoutes(db: Db, options: DecisionServiceOptions) {
     const userId = boardUserId(req);
     const decision = await getAccessibleResource(req, res, svc.get(req.params.id as string), "Decision not found");
     if (!decision) return;
+    // Dismissing wakes the origin agent too.
+    await assertMayAnswerDecision(db, req, decision);
     res.json(await svc.dismiss(decision.id, userId, req.actor, req.body.reason));
   });
   router.post("/decisions/:id/cancel", async (req, res) => {
     assertBoardOrAgent(req);
     const decision = await getAccessibleResource(req, res, svc.get(req.params.id as string), "Decision not found");
     if (!decision) return;
+    // Withdrawing a card closes it and wakes its origin agent, as an answer does.
+    await assertMayAnswerDecision(db, req, decision);
     const actor = getActorInfo(req);
     const handledFor = actor.actorType === "user"
       ? await attentionHandledFor(db, decision.companyId, { sourceKind: "decision", sourceId: decision.id }, actor.actorId)

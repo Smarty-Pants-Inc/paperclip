@@ -2224,6 +2224,50 @@ export function secretService(db: Db | DbTransaction) {
     return normalized;
   }
 
+  /**
+   * The refusals of `normalizeAdapterConfigForPersistence` that look at the config alone (names, binding shapes, the
+   * redacted placeholder, strict secret mode, a redacted placeholder in an adapter secret field). It reads the adapter's
+   * schema and writes nothing: no secret is created and no secret reference is looked up, so an import can be refused
+   * for them before it changes anything.
+   */
+  async function assertAdapterConfigPersistable(adapterConfig: Record<string, unknown>, opts?: NormalizeAdapterConfigOptions) {
+    for (const [key, rawValue] of Object.entries(adapterConfig)) {
+      if (!key.startsWith(AGENT_ACCESS_CONFIG_PATH_PREFIX) || rawValue === undefined) continue;
+      assertSafeAccessAlias(key.slice(AGENT_ACCESS_CONFIG_PATH_PREFIX.length));
+    }
+    if (Object.prototype.hasOwnProperty.call(adapterConfig, "env")) {
+      const record = asRecord(adapterConfig.env);
+      if (!record) throw unprocessable("env must be an object");
+      for (const [key, rawBinding] of Object.entries(record)) {
+        assertSafeEnvName(key);
+        const parsed = envBindingSchema.safeParse(rawBinding);
+        if (!parsed.success) throw unprocessable(`Invalid environment binding for key: ${key}`);
+        const binding = canonicalizeBinding(parsed.data as EnvBinding);
+        if (binding.type !== "plain") continue;
+        if (opts?.strictMode && isSensitiveEnvKey(key) && binding.value.trim().length > 0) {
+          throw unprocessable(`Strict secret mode requires secret references for sensitive key: ${key}`);
+        }
+        if (binding.value === REDACTED_SENTINEL) {
+          throw unprocessable(`Refusing to persist redacted placeholder for key: ${key}`);
+        }
+      }
+    }
+    for (const key of await listAdapterSchemaSecretFieldKeys(opts?.adapterType)) {
+      if (!Object.prototype.hasOwnProperty.call(adapterConfig, key)) continue;
+      const raw = adapterConfig[key];
+      if (raw === null || raw === undefined) continue;
+      const parsed = envBindingSchema.safeParse(raw);
+      if (!parsed.success) throw unprocessable(`${key} must be a string, plain binding, or secret reference`);
+      const binding = canonicalizeBinding(parsed.data as EnvBinding);
+      if (binding.type === "user_secret_ref") {
+        throw unprocessable(`${key} must be a string, plain binding, or company secret reference`);
+      }
+      if (binding.type === "plain" && binding.value.trim() === REDACTED_SENTINEL) {
+        throw unprocessable(`Refusing to persist redacted placeholder for key: ${key}`);
+      }
+    }
+  }
+
   async function listAdapterSchemaSecretFieldKeys(adapterType: string | null | undefined): Promise<string[]> {
     if (!adapterType) return [];
     const adapter = findActiveServerAdapter(adapterType);
@@ -5603,6 +5647,8 @@ export function secretService(db: Db | DbTransaction) {
     },
 
     remove: removeSecretInternal,
+
+    assertAdapterConfigPersistable,
 
     normalizeAdapterConfigForPersistence: async (
       companyId: string,

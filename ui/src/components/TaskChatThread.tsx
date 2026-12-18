@@ -20,6 +20,7 @@ import { TaskChatSessionLogContext, taskChatRunHasContent } from "@/components/t
 import { useRunnerSubmission } from "@/hooks/useRunnerSubmission";
 import { useOptionalCompany } from "@/context/CompanyContext";
 import { useCompanyLiveEvent, useHasCompanyLiveConnection } from "@/context/LiveUpdatesProvider";
+import { beaconRunStatus, beaconVisibilityState, claimPinnedMessageBeacon, isBeaconId, PINNED_MESSAGE_BEACON_AFTER_MS, pinnedMessageBeaconClaimed, sendPinnedMessageBeacon } from "@/lib/pinned-message-beacon";
 import { TaskChatLoadingShell } from "@/components/task-chat/TaskChatLoadingShell";
 import {
   ISSUE_DETAIL_CONTENT_PAINT_MARK,
@@ -2051,6 +2052,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   const [expiredHistoryWait, setExpiredHistoryWait] = useState<{ historyKey: typeof historyKey } | null>(null);
   const historyWaitExpired = expiredHistoryWait !== null && expiredHistoryWait.historyKey === historyKey;
   const drawnByRunRef = useRef(new Map<string, TranscriptEntry[]>());
+  // Live runs whose native events have been drawn: the log must not take them back on a tie.
+  const liveNativeDrawnRef = useRef(new Set<string>());
   const selectedTranscriptByRun = useMemo(() => {
     const next = new Map(logTranscriptByRun);
     for (const run of nativeRuns) {
@@ -2077,7 +2080,12 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       const canReturnToNative = !hasReadLayout || !drawn?.length ||
         steeringDeliveryPoints(drawn).byQuestion.size > 0 || containsPickerContent(nativeTranscript, drawn);
       const ownsReadLayout = hasReadLayout && !nativeTranscriptErrorsByRun.has(run.id);
-      if (canReturnToNative && nativeTranscript.length > 0 && (ownsReadLayout || !logTranscript.length || freshness > 0 ||
+      // While a run is live, the two sources are read at different moments and alternate on equal content. Once
+      // the native events were drawn they stay, until the log is strictly newer: switching back and forth changes
+      // the drawn items (and their ids) under the reader.
+      const stayNative = !isTerminalRunStatus(run.status) && liveNativeDrawnRef.current.has(run.id) &&
+        !nativeTranscriptErrorsByRun.has(run.id) && freshness >= 0;
+      if (canReturnToNative && nativeTranscript.length > 0 && (stayNative || ownsReadLayout || !logTranscript.length || freshness > 0 ||
         (freshness === 0 && (containsTranscriptWords(nativeTranscript, logTranscript) ||
           // A bounded log can serialize the same tool result differently. At
           // the same content watermark, complete native history keeps its
@@ -2115,6 +2123,13 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     nativeEventsAreInitiallyHydrating,
     logsAreInitiallyHydrating,
   ]);
+  useLayoutEffect(() => {
+    for (const run of nativeRuns) {
+      if (!isTerminalRunStatus(run.status) && selectedTranscriptByRun.get(run.id) === nativeTranscriptByRun.get(run.id)
+        && nativeTranscriptByRun.get(run.id)?.length) liveNativeDrawnRef.current.add(run.id);
+      else liveNativeDrawnRef.current.delete(run.id);
+    }
+  }, [nativeRuns, selectedTranscriptByRun, nativeTranscriptByRun]);
   // Read provenance from the selector's exact array, not from retained paint.
   const selectedNativeRunIds = new Set(nativeRuns.filter(run => {
     const selected = selectedTranscriptByRun.get(run.id);
@@ -2605,6 +2620,76 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   }, [steeringSlotsByRun]);
 
   const visibleQueuedMessageQueue = queuedMessageQueue ?? emptyQueuedCommentQueue;
+
+  // A diagnostic, once per message per page load: a message whose visible pin is 15 s old while a run linked to it
+  // (by the run-history row or by the run's own snapshot) has drawn work. The clock starts when the pinned row is
+  // drawn and the check runs at its deadline, then again on every render after it (new work, a read), never on a
+  // poll. Ids and flags only; never the message text.
+  const beaconSocketConnected = useHasCompanyLiveConnection(companyId);
+  const pinnedSince = useRef(new Map<string, number>());
+  // The two links are read from separate sources and never from a value derived from both: the window is the
+  // run-history row (the issue's runs read); the snapshot is the run's own live context (live run, active run, or the
+  // live run this page kept while it settled).
+  const snapshotRequestsByRun = useMemo(() => {
+    const byRun = new Map<string, Set<string>>();
+    const add = (runId: string, ids: Array<string | null | undefined>) => {
+      for (const id of ids) if (id) byRun.set(runId, (byRun.get(runId) ?? new Set<string>()).add(id));
+    };
+    for (const run of [...(liveRuns ?? []), ...(activeRun ? [activeRun] : [])]) add(run.id, [run.contextWakeCommentId, run.contextCommentId]);
+    if (retainedSource) add(retainedSource.run.id, [retainedSource.requestId]);
+    return byRun;
+  }, [liveRuns, activeRun, retainedSource]);
+  // Runs after every commit, once the DOM shows what this render drew; its deadline timer is replaced each time.
+  useLayoutEffect(() => {
+    if (!isBeaconId(companyId) || !isBeaconId(issueId)) return;
+    const input = { pinnedInputIds, runs, deliveryPointsByRun, rawTranscriptByRun, nativeTranscriptByRun,
+      linkedRunMetaById, snapshotRequestsByRun, socketConnected: beaconSocketConnected };
+    let timer: number | undefined;
+    const check = () => {
+      const since = pinnedSince.current;
+      const now = Date.now();
+      let nextDue = Infinity;
+      // Only a pin this page drew: the message row in the pinned tail, not a computed id that no row shows.
+      const shown = new Set([...input.pinnedInputIds].filter(id => isBeaconId(id) &&
+        document.querySelector(`[data-pinned-input][data-thread-anchor="${id}"]`) !== null));
+      for (const id of [...since.keys()]) if (!shown.has(id)) since.delete(id);
+      for (const id of shown) {
+        if (!since.has(id)) since.set(id, now);
+        if (pinnedMessageBeaconClaimed(id)) continue;
+        const due = since.get(id)! + PINNED_MESSAGE_BEACON_AFTER_MS;
+        if (now < due) { nextDue = Math.min(nextDue, due); continue; }
+        const drewWork = (runId: string) => [input.rawTranscriptByRun.get(runId), input.nativeTranscriptByRun.get(runId)]
+          .some(entries => entries?.some(entry => !entry.steeringEvent && (entry.kind === "thinking" || entry.kind === "tool_call" ||
+            entry.kind === "tool_result" || entry.kind === "diff" || (entry.kind === "assistant" && Boolean(entry.text.trim())))));
+        const linked = input.runs.flatMap(run => {
+          const row = input.linkedRunMetaById.get(run.id);
+          const linkedByWindow = Boolean(row && (row.wakeCommentId === id || row.contextCommentId === id ||
+            row.wakeCommentIds?.includes(id) || row.firstTurnCommentIds?.includes(id)));
+          const linkedBySnapshot = Boolean(input.snapshotRequestsByRun.get(run.id)?.has(id));
+          return (linkedByWindow || linkedBySnapshot) && isBeaconId(run.id) ? [{ runId: run.id, linkedByWindow, linkedBySnapshot }] : [];
+        });
+        const hit = linked.find(candidate => drewWork(candidate.runId));
+        if (!hit || !claimPinnedMessageBeacon(id)) continue;
+        const row = input.linkedRunMetaById.get(hit.runId);
+        void sendPinnedMessageBeacon(companyId, issueId, {
+          commentId: id,
+          runId: hit.runId,
+          linkedByWindow: hit.linkedByWindow,
+          linkedBySnapshot: hit.linkedBySnapshot,
+          openingReadSeen: Boolean(input.deliveryPointsByRun.get(hit.runId)?.opening),
+          outputSeen: true,
+          windowRowStatus: beaconRunStatus(row?.status),
+          windowRowStartedAt: Boolean(row?.startedAt),
+          socketConnected: input.socketConnected,
+          visibilityState: beaconVisibilityState(),
+          secondsPinned: Math.min(86_400, Math.floor((now - since.get(id)!) / 1000)),
+        }).catch(() => {});
+      }
+      if (nextDue < Infinity) timer = window.setTimeout(check, nextDue - now);
+    };
+    check();
+    return () => window.clearTimeout(timer);
+  });
 
   // Reply ownership comes from the server's question map (also encoded in the
   // saved native key). Neither browser storage nor the order in which history,
@@ -5147,6 +5232,15 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   const openedStatusSocket = useRef<string | null>(null);
   if (statusSocketConnected) openedStatusSocket.current = companyId ?? null;
   else if (openedStatusSocket.current !== companyId) openedStatusSocket.current = null;
+  // The queued strip shows its own messages' delivery (each row's words and its Steer). While the message this line
+  // follows is still one of those rows, the line says what the reply is doing, with the reply's clock, rather than
+  // repeat the row: the line is the conversation's live state; the strip and the composer are where messages wait.
+  const statusLineRepeatsQueuedRow = statusLineFreshTurn && Boolean(statusLineFollowup && showComposer && !composerPause &&
+    queuedCommentIds.has(statusLineFollowup.id));
+  const statusLineReplyItems = useMemo(() => statusLineRepeatsQueuedRow && statusLineRun
+    ? transcriptToTaskChatItems(transcriptByRun.get(statusLineRun.id) ?? [], { runId: statusLineRun.id, running: true })
+    : statusLineItems, [statusLineRepeatsQueuedRow, statusLineRun, transcriptByRun, statusLineItems]);
+  const statusLineAwaitsInput = statusLineFreshTurn && !statusLineRepeatsQueuedRow;
   // The working agent's own default for a message sent while it works (agent runtimeConfig.heartbeat.chatDelivery).
   const assigneeChatDelivery = agentChatDeliveryDefault(agentMap?.get(liveRun?.agentId ?? issueAssigneeAgentId ?? ""));
   const assigneeNeedsExplicitSteer = agentChatDeliveryNeedsExplicitSteer(agentMap?.get(liveRun?.agentId ?? issueAssigneeAgentId ?? ""));
@@ -5154,20 +5248,20 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     agent={agentMap?.get(statusLineRun.agentId ?? linkedRunMetaById.get(statusLineRun.id)?.agentId ?? "")}
     clockKey={`${statusLineRun.id}:${statusLineClock?.startedAtMs ?? ""}`}
     clockScope={stoppingTurnClock ? "turn" : "run"}
-    startedAtMs={conversationMode && statusLineDeferred && !statusLineHeard && !stoppingReply
+    startedAtMs={conversationMode && statusLineDeferred && !statusLineHeard && !stoppingReply && !statusLineRepeatsQueuedRow
       ? null : statusLineClock?.startedAtMs ?? null}
     finishedAtMs={statusLineClock?.finishedAtMs}
     state={taskChatLineState({
-      status: statusLineFreshTurn ? "queued" : statusLineRun.status,
+      status: statusLineAwaitsInput ? "queued" : statusLineRun.status,
       execution: liveExecution,
       // A steered message is already in this reply; the agent reads it after its current step.
-      activityLabel: statusLineFreshTurn ? (statusLineRun.status === "running" && statusLineInputAt != null &&
+      activityLabel: statusLineAwaitsInput ? (statusLineRun.status === "running" && statusLineInputAt != null &&
         statusLineInputAt > toMs(statusLineRun.createdAt)
         ? statusLineFollowup?.steeredIntoRunId === statusLineRun.id ? "Sent into this reply"
           : statusLineFollowup?.deliveryPreview === "steer" ? "Sending into this reply…" : "Message on its way"
         : undefined) : (selectedNativeRunIds.has(statusLineRun.id) && !nativeTranscriptErrorsByRun.has(statusLineRun.id)
-        ? nativeActivityLabelByRun?.get(statusLineRun.id) : undefined) ?? taskChatActivityLabel(statusLineItems) ?? tailPreparationLabel,
-      items: statusLineItems,
+        ? nativeActivityLabelByRun?.get(statusLineRun.id) : undefined) ?? taskChatActivityLabel(statusLineReplyItems) ?? tailPreparationLabel,
+      items: statusLineReplyItems,
       stopping: stoppingReply,
       reconnecting: Boolean(companyId && openedStatusSocket.current === companyId && !statusSocketConnected),
     })}
@@ -6510,6 +6604,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                       className="relative isolate flex flex-col"
                       data-testid="task-chat-composer-stack"
                     >
+                      {/* The reply's live state leads the stack, so the queued strip stays fused to the composer below it. */}
+                      {statusLine}
                       {!composerPause ? (
                         <TaskChatQueuedMessages
                           agentStarting={tailBeforeTurn && queuedMessageQueue?.targetRunId === tailRunId}
@@ -6581,7 +6677,6 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                         />
                       ) : null}
                       <div className="relative z-10">
-                        {statusLine}
                         <TaskChatComposer
                           composerRef={composerRef}
                           onAdd={handleThreadAdd}

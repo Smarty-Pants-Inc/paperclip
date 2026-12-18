@@ -380,7 +380,7 @@ describe("ACPX installation integrity", () => {
     await mkdir(nestedRuntimeDirectory, { recursive: true });
     await writeFile(
       join(nestedRuntimeDirectory, "package.json"),
-      JSON.stringify({ version: "1.10.0-snapshot.50c8fb1c0bd2" }),
+      JSON.stringify({ version: "1.10.0-snapshot.3949068b1b48" }),
     );
 
     await expect(
@@ -1492,7 +1492,7 @@ describe("ACPX installation integrity", () => {
         fixture.runtimePackageJsonPath,
         JSON.stringify({
           name: packageName,
-          version: "1.10.0-snapshot.50c8fb1c0bd2",
+          version: "1.10.0-snapshot.3949068b1b48",
           main: "index.js",
         }),
       ),
@@ -2292,7 +2292,7 @@ async function installationFixture() {
       serverPackageJsonPath,
       JSON.stringify({ version: "0.0.33", bin: "bin/server.js" }),
     ),
-    writeFile(runtimePackageJsonPath, JSON.stringify({ version: "1.10.0-snapshot.50c8fb1c0bd2" })),
+    writeFile(runtimePackageJsonPath, JSON.stringify({ version: "1.10.0-snapshot.3949068b1b48" })),
     writeFile(commandPath, command),
   ]);
   await chmod(commandPath, 0o755);

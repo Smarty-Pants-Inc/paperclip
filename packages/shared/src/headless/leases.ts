@@ -367,6 +367,8 @@ export interface ScheduleView {
   untilAt: string | null;
   post: boolean;
   status: "scheduled" | "cancelled" | "completed";
+  /** Why a cancelled schedule was not posted: refused at delivery, or cancelled by someone other than its author. */
+  failureReason?: string | null;
   cursor?: string;
   createdAt: string;
 }
