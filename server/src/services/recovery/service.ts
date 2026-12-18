@@ -1694,26 +1694,19 @@ export function recoveryService(
     latestRun: LatestIssueRun,
     pass?: RecoveryPassReads,
     reader = db,
+    owedInput = false,
   ) {
-    if (issue.monitorNextCheckAt) return true;
+    // New input can supersede a check or an input wait, not an approval,
+    // review, plan, external conversation or unresolved dependency.
+    if (!owedInput && issue.monitorNextCheckAt) return true;
     if (issue.status === "in_review" && latestRun?.status === "succeeded" &&
       await hasExternalReviewWait(issue, pass, reader)) return true;
     if (issue.status === "in_progress" && latestRun?.status === "succeeded" && latestRun.agentId === issue.assigneeAgentId &&
       await hasCommittedNativePlanWait(reader, { companyId: issue.companyId, issueId: issue.id, runId: latestRun.id, agentId: latestRun.agentId })) return true;
-    if (issue.status === "in_progress" && latestRun?.status === "succeeded" && latestRun.agentId === issue.assigneeAgentId &&
-      await hasCommittedNativeResponseWakeWait(reader, { companyId: issue.companyId, issueId: issue.id, runId: latestRun.id, agentId: latestRun.agentId })) return true;
-    if (
-      issue.status === "in_progress" &&
-      latestRun?.status === "succeeded" &&
-      latestRun.agentId === issue.assigneeAgentId &&
-      (await hasCommittedNativeBoardResponseWait(reader, {
-        companyId: issue.companyId,
-        issueId: issue.id,
-        runId: latestRun.id,
-        agentId: latestRun.agentId,
-      }))
-    )
-      return true;
+    if (!owedInput && issue.status === "in_progress" && latestRun?.status === "succeeded" && latestRun.agentId === issue.assigneeAgentId) {
+      const binding = { companyId: issue.companyId, issueId: issue.id, runId: latestRun.id, agentId: latestRun.agentId };
+      if (await hasCommittedNativeResponseWakeWait(reader, binding) || await hasCommittedNativeBoardResponseWait(reader, binding)) return true;
+    }
 
     // A provider thread owns the next wake for a successful external-chat
     // turn. The Paperclip issue intentionally remains in progress so the next
@@ -5027,7 +5020,7 @@ export function recoveryService(
             { issueId: issue.id, projectId: current.projectId })) return false;
         const fresh = await readWorkspaceWait(tx, current, run, holder.id);
         if (!fresh || fresh.stopped || fresh.owed !== owed) return false;
-        return fresh.owed || !await hasPersistedDurableWaitPath(current, holder, undefined, tx);
+        return !await hasPersistedDurableWaitPath(current, holder, undefined, tx, fresh.owed);
       },
     };
     // The retry row was created at deferral. Compare execution times only for
@@ -5638,7 +5631,7 @@ export function recoveryService(
       // its xmin. Flush after this task's locked disposition, even on a skip.
       await using refusalEvents = holder ? new AsyncDisposableStack() : null;
       if (executionRecoverySource?.agentId === agentId && holder && refusalEvents) {
-        if (!owed && await hasPersistedDurableWaitPath(issue, holder, pass)) {
+        if (await hasPersistedDurableWaitPath(issue, holder, pass, db, owed)) {
           result.skipped += 1;
           continue;
         }

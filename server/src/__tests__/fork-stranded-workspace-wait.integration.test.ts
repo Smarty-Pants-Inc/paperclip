@@ -355,6 +355,26 @@ describe("a stranded task waiting for a shared workspace", () => {
     expect(await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, f.issueId))).toHaveLength(0);
   });
 
+  it("rechecks an approval opened after the waiter was selected and before retry admission", async () => {
+    const f = await responseWait(true);
+    const heartbeat = heartbeatService(db);
+    const recovery = recoveryService(db, {
+      enqueueWakeup: heartbeat.wakeup,
+      scheduleRecoveryRetry: async (runId, outcome, workspaceWait) => {
+        const [approval] = await db.insert(approvals).values({ companyId: f.companyId, type: "hire_agent", status: "pending", payload: {} }).returning();
+        await db.insert(issueApprovals).values({ companyId: f.companyId, issueId: f.issueId, approvalId: approval.id });
+        const options = { now: new Date(), workspaceWait };
+        const result = await heartbeat.scheduleBoundedRetry(runId, options);
+        if (outcome && "errorCode" in result && result.errorCode === "workspace_wait_changed") outcome.workspaceWaitChanged = true;
+        return result.outcome === "scheduled" ? result.run : null;
+      },
+    });
+    await recovery.reconcileStrandedAssignedIssues({ companyId: f.companyId, issueId: f.issueId, skipRelatedRecovery: true });
+    expect(await db.select().from(issueApprovals).where(eq(issueApprovals.issueId, f.issueId))).toHaveLength(1);
+    expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, f.retryId))).toHaveLength(0);
+    expect(await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, f.issueId))).toHaveLength(0);
+  });
+
   it.each(["current", "during claim", "new input"] as const)("assigned work honors the holder's response wait: %s", async scenario => {
     const f = await responseWait(scenario === "new input");
     await occupyAgent(f);
