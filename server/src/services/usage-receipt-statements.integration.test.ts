@@ -49,13 +49,13 @@ describe("database statements of a usage report", () => {
     expect(Math.max(started, again)).toBeLessThanOrEqual(3);
   });
 
-  it("persists a report that changes the run's cost in at most five statements", async () => {
+  it("persists a report that changes the run's cost in at most four statements", async () => {
     const input = await seed();
     const delivery = await createNativeUsageDelivery(db, input);
     await delivery.capture(event(input, 1, "usage.reported", 0.25));
     const counts: number[] = [];
     for (const [index, cost] of [0.5, 0.75, 1].entries()) counts.push(await statements(() => delivery.capture(event(input, index + 2, "usage.reported", cost))));
-    expect(Math.max(...counts)).toBeLessThanOrEqual(5);
+    expect(Math.max(...counts)).toBeLessThanOrEqual(4);
   });
 
   // The money guards: what the statements may never cost.
@@ -118,5 +118,35 @@ describe("database statements of a usage report", () => {
     expect((await receipts(input)).map(row => row.sequence).sort()).toEqual([1, 2]);
     expect((await run(input.runId)).usageJson).toMatchObject({ accountingReceiptSequence: 2, budgetExposure: { sequence: 2, costCents: "50.0000000" } });
     expect((await db.select().from(budgetEvaluationWork).where(eq(budgetEvaluationWork.companyId, input.companyId))).length).toBeGreaterThan(0);
+  });
+
+  const pendingWork = (input: { companyId: string }) => db.select().from(budgetEvaluationWork).where(eq(budgetEvaluationWork.companyId, input.companyId)).then(rows => rows.length);
+
+  it("queues the budget's evaluation when a report changes the run's money, and not when it does not", async () => {
+    const input = await seed();
+    const delivery = await createNativeUsageDelivery(db, input);
+    await delivery.capture(event(input, 1, "usage.reported", 0.25));
+    expect(await pendingWork(input)).toBe(1);
+    await flushBudgetEvaluationWork(db, { companyId: input.companyId });
+    expect(await pendingWork(input)).toBe(0);
+    await delivery.capture(event(input, 2, "turn.started"));
+    await delivery.capture(event(input, 3, "usage.reported", 0.25));
+    expect(await pendingWork(input)).toBe(0);
+    await delivery.capture(event(input, 4, "usage.reported", 0.5));
+    expect(await pendingWork(input)).toBe(1);
+    // A run that has ended is always queued: its exposure is read as pending terminal accounting.
+    await flushBudgetEvaluationWork(db, { companyId: input.companyId });
+    await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, input.runId));
+    await delivery.capture(event(input, 5, "turn.completed"));
+    expect(await pendingWork(input)).toBe(1);
+  });
+
+  it("still answers not-found, as a 404, for a company or a run that does not exist", async () => {
+    const input = await seed();
+    await createNativeUsageDelivery(db, input);
+    const sourceId = (await run(input.runId)).usageJson!.accountingReceiptSourceId as string;
+    await expect(persistUsageReceipt(db, { ...envelope(input, sourceId, 1, 0.25), companyId: randomUUID() })).rejects.toMatchObject({ status: 404 });
+    await expect(persistUsageReceipt(db, { ...envelope(input, sourceId, 1, 0.25), runId: randomUUID() })).rejects.toMatchObject({ status: 404 });
+    expect(await receipts(input)).toHaveLength(0);
   });
 });
