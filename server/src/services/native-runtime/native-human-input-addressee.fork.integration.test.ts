@@ -1,12 +1,16 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
+import express from "express";
+import request from "supertest";
 import { expect, it } from "vitest";
 import {
-  activityLog, authUsers, companyMemberships, instanceUserRoles, issueAccessGrants, issues,
+  activityLog, authUsers, boardApiKeys, companyMemberships, instanceUserRoles, issueAccessGrants, issues,
   issueThreadInteractions, projectAccessMembers, projects,
 } from "@paperclipai/db";
 import { describeEmbeddedPostgres, nativeRestartFixture } from "../../__tests__/helpers/native-restart.js";
-import { attentionService } from "../attention.js";
+import type { AttentionFeed } from "@paperclipai/shared";
+import { actorMiddleware } from "../../middleware/auth.js";
+import { attentionRoutes } from "../../routes/attention.js";
 import { PaperclipRunnerToolAuthority } from "./paperclip-runner-tool-authority.js";
 
 // Exercise the tool advertised for a real native run, its mutation receipt, and both personal feeds.
@@ -35,8 +39,18 @@ describeEmbeddedPostgres("a native human-input card on a task created by someone
         } } } : {}),
       },
     }) as Promise<{ interaction: { id: string; addresseeUserId: string | null } }>;
-    const mine = async (userId: string, id: string) => (await attentionService(db).list(companyId, { userId, view: "mine" }))
-      .items.find(item => item.subject.id === id)?.audience;
+    const app = express();
+    app.use(actorMiddleware(db, { deploymentMode: "authenticated" }));
+    app.use("/api", attentionRoutes(db));
+    const viewers = new Map([creator, recipient].map(userId => [userId, randomUUID()] as const));
+    await db.insert(boardApiKeys).values([...viewers].map(([userId, token]) => ({
+      userId, companyId, name: "Test Inbox", keyHash: createHash("sha256").update(token).digest("hex"),
+    })));
+    const mine = async (userId: string, id: string) => {
+      const response = await request(app).get(`/api/companies/${companyId}/attention?view=mine`)
+        .auth(viewers.get(userId)!, { type: "bearer" }).expect(200);
+      return (response.body as AttentionFeed).items.find(item => item.subject.id === id)?.audience;
+    };
     const cards = () => db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.issueId, issueId));
     return { db, issueId, creator, recipient, agentId, authority, ask, mine, cards };
   }
