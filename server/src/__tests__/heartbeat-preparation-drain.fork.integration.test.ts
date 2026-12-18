@@ -3,7 +3,7 @@ import { once } from "node:events";
 import { createServer } from "node:http";
 import { mkdtemp } from "node:fs/promises";
 import { join } from "node:path";
-import { agents, agentWakeupRequests, authUsers, heartbeatRuns, issues, nativeRunFinalizations } from "@paperclipai/db";
+import { agents, agentWakeupRequests, authUsers, budgetReservations, heartbeatRuns, issues, nativeRunFinalizations } from "@paperclipai/db";
 import { eq } from "drizzle-orm";
 import { afterEach, expect, it, vi } from "vitest";
 import { closeHttpListenerForShutdown } from "../shutdown.js";
@@ -94,6 +94,8 @@ describeEmbeddedPostgres("a controller stops between claim and native execution"
       if (point === "before provider dispatch") {
         expect(run).toMatchObject({ runtimeMode: "native", status: "running", errorCode: null, finishedAt: null });
         expect(run?.usageJson?.budgetDispatch ?? {}).not.toHaveProperty("handedOffAt");
+        expect(await db.select({ state: budgetReservations.state }).from(budgetReservations)
+          .where(eq(budgetReservations.runId, runId))).toEqual([{ state: "held" }]);
         const [owner] = await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, runId));
         expect(owner).toMatchObject({ phase: "observed", resultId: null, recoveryState: "awaiting_runner_reattach" });
         return;

@@ -566,6 +566,7 @@ import { readWorkspaceProviderFailure } from "./workspace-provider-failure.js";
 import { recoveryService } from "./recovery/service.js";
 import {
   createRunDispatch,
+  RunDispatchApplicationError,
   type PostCommitEffect,
   MAX_TURN_CONTINUATION_RETRY_REASON,
   WORKSPACE_BUSY_RETRY_REASON,
@@ -3700,6 +3701,12 @@ export function heartbeatService(
           }, reservation);
         } catch (error) {
           superseded = error instanceof ConfigurationSupersededFailure;
+          // Native promotion committed. The shutdown handoff owns this run and
+          // the next controller needs its reservation, not a terminal charge.
+          if (!entered && error instanceof RunDispatchApplicationError && error.code === "native_start_during_shutdown") {
+            handedOff = true;
+            throw new NativeControllerDetachedForRestartError();
+          }
           if (!entered && await relinquished()) {
             handedOff = true;
             throw new NativeControllerDetachedForRestartError();
