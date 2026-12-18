@@ -232,6 +232,13 @@ suite("a run whose wait on a warm owner ends at the bound", () => {
     const slot = async () => (await db.insert(heartbeatRuns).values({ companyId, agentId, invocationSource: "on_demand",
       status: "running", startedAt: new Date() }).returning({ id: heartbeatRuns.id }))[0]!;
     let occupied = await slot();
+    // Cleanup reoffers the saved comments immediately when the retry of the sandbox
+    // stop succeeds. The board has not unblocked the task or released a different lock.
+    const [source] = await db.select().from(heartbeatRuns).where(runRow(f.runId));
+    const before = await dumpState(f);
+    await f.heartbeat.resumeRemoteStopComments(source);
+    expect((await dumpState(f)).issue).toEqual(before.issue);
+    expect((await nextRuns(f.issueId, f.runId)).filter(run => run.status === "queued")).toHaveLength(0);
     await f.heartbeat.resumeDeferredExecutionReceipts({ companyId });
     expect((await nextRuns(f.issueId, f.runId)).filter(run => run.status === "queued")).toHaveLength(0);
     const [issueWasHeld] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(runRow(f.otherRunId));
