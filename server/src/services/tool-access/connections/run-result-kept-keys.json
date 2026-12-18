@@ -135,6 +135,7 @@
     "queuedSteeringAcknowledgements",
     "steeredWakeReleases",
     "steeredWakeReleaseFailure",
+    "steeredWakeReleaseBudget",
     "steeredWakeReviewed",
     "continuousReplies",
     "replacedProviderLeaseIds",
