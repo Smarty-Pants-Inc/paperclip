@@ -11,6 +11,7 @@ import { canonicalExecutionUuid } from "./execution-identity.js";
 import { conversationRecoveryActionPredicate, getConversationOwnershipBlocker } from "./conversation-continuation.js";
 import { isInterruptedNativePreparationCandidate } from "./cancelled-native-startup.js";
 import { persistActivity } from "./activity-log.js";
+import { logRecoveryAssignment } from "./issue-recovery-actions.js";
 import { appendHeartbeatRunEvent } from "./heartbeat-run-events.js";
 import { foldWaitingRetriesIntoContinuation } from "./fresh-continuation-retry-fold.js";
 import { logger } from "../middleware/logger.js";
@@ -837,15 +838,12 @@ export async function handOffAgedNativeTerminalHolds(db: Db, now: Date) {
         sql`date_trunc('milliseconds', ${issueRecoveryActions.createdAt})
           <= ${new Date(now.getTime() - NATIVE_TERMINAL_HOLD_HANDOFF_MS).toISOString()}::timestamptz`))
       .returning({ id: issueRecoveryActions.id, companyId: issueRecoveryActions.companyId,
-        sourceIssueId: issueRecoveryActions.sourceIssueId });
+        sourceIssueId: issueRecoveryActions.sourceIssueId, kind: issueRecoveryActions.kind, cause: issueRecoveryActions.cause,
+        ownerType: issueRecoveryActions.ownerType, ownerUserId: issueRecoveryActions.ownerUserId });
     for (const action of handedOff) {
       // The stall sweep wakes whoever waits on the task: tell it now, as a quiet server sweeps nothing by itself.
       await notifyIssueGraphRecovery(tx, { companyId: action.companyId, issueId: action.sourceIssueId });
-      await persistActivity(tx as unknown as Db, {
-        companyId: action.companyId, actorType: "system", actorId: "execution-recovery",
-        action: "issue.execution_recovery_handed_off", entityType: "issue", entityId: action.sourceIssueId,
-        details: { recoveryActionId: action.id, ownerType: "board", reason: "recovery_time_bound" },
-      });
+      await logRecoveryAssignment(tx, action, { ownerType: "system", ownerUserId: null }, "recovery_time_bound");
     }
   });
 }
@@ -1177,6 +1175,10 @@ export async function settleUnrecoverableExecutions(
             },
           })
           .where(eq(issueRecoveryActions.id, action.id));
+        // A superseded or cancelled task has no work for a person, even though the hold is retired.
+        if (handOff && current) {
+          await logRecoveryAssignment(tx, { ...action, ownerType: "board" }, action, "recovery_refused");
+        }
         await persistActivity(tx as unknown as Db, {
           companyId: run.companyId,
           actorType: "system",

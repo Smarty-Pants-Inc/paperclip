@@ -83,7 +83,7 @@ const handedOff = "issue.execution_recovery_handed_off";
       const [hold] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, issueId));
       const ownerType = phase === "observed" ? "system" : "board";
       expect(hold).toMatchObject({ status: "active", ownerType });
-      const details = { status: "blocked", previousStatus: "in_progress", reason: hold!.cause };
+      const details = { status: "blocked", previousStatus: "in_progress", reason: hold!.cause, unblockOwner: ownerType };
       expect(await rows(issueId, "issue.updated")).toMatchObject([{ companyId, runId, details }]);
       expect(live).toMatchObject([{ runId, details }]);
       expect(received(issueId, "issue.updated")).toMatchObject([{ companyId, payload: { runId, ...details } }]);
@@ -101,8 +101,21 @@ const handedOff = "issue.execution_recovery_handed_off";
     await pass();
     const [hold] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, issueId));
     expect(hold).toMatchObject({ ownerType: "board", status: mode === "timed" ? "active" : "resolved" });
+    expect(await rows(issueId, "issue.updated")).toHaveLength(1);
     expect(await rows(issueId, handedOff)).toHaveLength(1);
-    expect(received(issueId, assigned)).toMatchObject([{ payload: { ownerType: "board" } }]);
+    expect(received(issueId, assigned)).toMatchObject([{ payload: { ownerType: "board", recoveryActionId: hold!.id,
+      reason: mode === "timed" ? "recovery_time_bound" : "recovery_refused" } }]);
+  });
+
+  it("does not announce a retired hold when the task no longer needs a person", async () => {
+    const { issueId, runId } = await nativeRun("observed");
+    await heartbeatService(db).cancelRun(runId, "The controller stopped", { errorCode: "cancelled", suppressImmediateRecovery: true });
+    await db.update(issues).set({ status: "cancelled" }).where(eq(issues.id, issueId));
+    await settleUnrecoverableExecutions(db, new Date());
+    const [hold] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, issueId));
+    expect(hold).toMatchObject({ status: "resolved", outcome: "cancelled" });
+    expect(await rows(issueId, handedOff)).toEqual([]);
+    expect(received(issueId, assigned)).toEqual([]);
   });
 
   it("announces each new board recovery, not refreshes or an uncommitted write", async () => {
