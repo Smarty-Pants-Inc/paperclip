@@ -97,6 +97,39 @@ describe("the database pool's sockets", () => {
       await database.cleanup();
     }
   }, 120_000);
+
+  it("release the trace callback's captured state while its database connection stays open", async () => {
+    const { createDb } = await import("@paperclipai/db");
+    const { startEmbeddedPostgresTestDatabase } = await import("../../__tests__/helpers/embedded-postgres.js");
+    const database = await startEmbeddedPostgresTestDatabase("run-trace-parent-socket-");
+    const db = createDb(database.connectionString);
+    const backendPid = async () => (await db.$client`select pg_backend_pid() as pid`)[0]!.pid as number;
+
+    async function openInsideTrace() {
+      const trace = createNativeRunTrace({ runId: "00000000-0000-4000-8000-0000000005a4" });
+      const scope = trace.start("runner.session.startup");
+      // Only the work passed to run needs this object, not the runtime parent on the socket.
+      const plane = { pid: 0 };
+      const held = new WeakRef(plane);
+      await trace.run(scope, async () => {
+        plane.pid = await backendPid();
+      });
+      await trace.end(scope);
+      await trace.finish("ok");
+      return { held, pid: plane.pid };
+    }
+
+    try {
+      const { held, pid } = await openInsideTrace();
+      await collect();
+      expect(pid).toBeGreaterThan(0);
+      expect(await backendPid()).toBe(pid);
+      expect(held.deref()).toBeUndefined();
+    } finally {
+      await db.$client.end({ timeout: 1 });
+      await database.cleanup();
+    }
+  }, 120_000);
 });
 
 // A write made in a finished run's scope (a warm session's idle close, a transport's late acknowledgement: callbacks created while the run's
