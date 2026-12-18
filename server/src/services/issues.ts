@@ -67,7 +67,7 @@ import { externalConversationStateSql, nonIdleSlackIssueCondition, resumeSlackCo
 import { documentService } from "./documents.js";
 import { emitArtifactCreatedAfterCommit, emitTaskCreatedAfterCommit, emitTaskStatusTransitionAfterCommit, emitChatStartedIfFirstOwnerTurn } from "./product-telemetry.js";
 import { hasUnfinishedBlockers } from "./issue-dependency-wakeups.js";
-import { wakeAfterLastBlockerRemoval } from "./last-blocker-removal.fork.js";
+import { releaseAfterLastBlockerRemoval } from "./last-blocker-removal.fork.js";
 import { parseTaskSearch, taskSearchCtes, taskSearchScore } from "./task-search.js";
 import { resolveActorSourceTrustForIssue } from "./source-trust.js";
 import { createdFromIssueCondition } from "./issue-creation-origin.js";
@@ -12408,6 +12408,20 @@ export function issueService(db: Db) {
                 ${agentWakeupRequests.payload}->'_paperclipWakeContext'->>'issueId',
                 ${agentWakeupRequests.payload}->'_paperclipWakeContext'->>'taskId') = ${id}`));
         }
+        // Only an implicit final removal can release a dependency wait. Sync
+        // before the update so both the response and the status hooks see todo.
+        // Unlike an explicit status edit, keep the editing run's lease intact.
+        const clearWait = !assigneeChanged && receiptExisting.status === "blocked" && blockedByIssueIds?.length === 0 &&
+          patch.status === undefined && patch.unblockDescriptor === undefined;
+        if (clearWait) {
+          await syncBlockedByIssueIds(id, receiptExisting.companyId, [], {}, tx);
+          const release = await releaseAfterLastBlockerRemoval(tx, receiptExisting,
+            (previousRelationSummaries.get(id)?.blockedBy ?? []).map(row => row.id));
+          if (release) {
+            assertTransition(receiptExisting.status, release.status);
+            Object.assign(patch, release);
+          }
+        }
         // Reasserting Blocked or changing its blockers is a fresh decision even
         // when the status string stays the same. Invalidate recovery's prior
         // status receipt without treating comment recency as blocking intent.
@@ -12696,7 +12710,7 @@ export function issueService(db: Db) {
             tx,
           );
         }
-        if (blockedByIssueIds !== undefined) {
+        if (blockedByIssueIds !== undefined && !clearWait) {
           await syncBlockedByIssueIds(
             updated.id,
             existing.companyId,
@@ -12707,11 +12721,6 @@ export function issueService(db: Db) {
             },
             tx,
           );
-          // A reassignment already wakes the new assignee for this edit.
-          if (!assigneeChanged && receiptExisting.status === "blocked" && blockedByIssueIds.length === 0 &&
-              issueData.status === undefined && issueData.unblockDescriptor === undefined) {
-            await wakeAfterLastBlockerRemoval(tx, updated, (previousRelationSummaries.get(id)?.blockedBy ?? []).map(row => row.id));
-          }
         }
         const enteredBlocked = updated.status === "blocked" && receiptExisting.status !== "blocked";
         emitTaskStatusTransitionAfterCommit({

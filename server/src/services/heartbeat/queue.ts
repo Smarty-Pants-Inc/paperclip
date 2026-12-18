@@ -201,7 +201,7 @@ import {
   isDependencyResolvedWakePayload,
   dependencyResolvedWakePayloadSql,
 } from "../issue-dependency-wakeups.js";
-import { isLastBlockerRemoval, removalOwnsDependencyWake, removalStillCurrent } from "../last-blocker-removal.fork.js";
+import { isLastBlockerRemoval, removalStillCurrent } from "../last-blocker-removal.fork.js";
 import { resumeIfPauseAlreadyReleased } from "../issue-tree-resume.js";
 import {
   ISSUE_PAUSED_ERROR_CODE,
@@ -5183,12 +5183,6 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             .listDependencyReadiness(issue.companyId, [issue.id], tx)
             .then((rows) => rows.get(issue.id) ?? null);
 
-          if (reason === ISSUE_BLOCKERS_RESOLVED_WAKE_REASON && dependencyReadiness?.blockerIssueIds.length === 0 &&
-              opts.idempotencyKey && !enrichedContextSnapshot.nativeStatusWakeIntentId &&
-              await removalOwnsDependencyWake(tx, issue.companyId, opts.idempotencyKey)) {
-            return { kind: "skipped" as const };
-          }
-
           // Blocked descendants should stay idle until the final blocker resolves.
           // Human comment/mention wakes are the exception: they may run in a
           // bounded interaction mode so the assignee can answer or triage.
@@ -6478,11 +6472,6 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     let recovered = 0;
     let deferred = 0;
 
-    // A child report carries a summary that a removal cannot deliver. Let the
-    // report own the turn when both are in this batch, preserving report order.
-    if (candidates.length > 1 && candidates.some(({ candidate }) => candidate.reason === "issue_children_completed")) {
-      candidates.sort((a, b) => Number(isLastBlockerRemoval(a.candidate)) - Number(isLastBlockerRemoval(b.candidate)));
-    }
     for (const { candidate, nativeReviewRepair } of candidates) {
       const payload = parseObject(candidate.payload);
       const wakeContext = parseObject(payload._paperclipWakeContext);
@@ -6627,9 +6616,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           reason: candidate.reason, contextSnapshot: wakeContext,
         });
         if (onboardingResultReport) dispatchGuard = { assigneeAgentId: candidate.agentId, statuses: ["done"], statusVersion: targetIssue!.statusVersion };
-        const staleRemoval = removal && (targetIssue?.status !== "blocked" ||
-          !await removalStillCurrent(db, candidate, issueId, targetIssue.statusVersion));
-        if (removal && targetIssue) dispatchGuard = { assigneeAgentId: candidate.agentId, statuses: ["blocked"], statusVersion: targetIssue.statusVersion };
+        const staleRemoval = removal && !await removalStillCurrent(db, candidate, issueId);
+        if (removal) dispatchGuard = { assigneeAgentId: candidate.agentId, statuses: ["todo"] };
         if (
           !targetIssue || staleRemoval ||
           (["done", "cancelled"].includes(targetIssue.status) && !onboardingResultReport) ||
@@ -6755,9 +6743,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           recovered += 1;
           continue;
         }
-        // The coordinator can also supply one intent at a time. A removal
-        // already admitted must never consume a subsequent child report.
-        if (scopeKey && !removal) {
+        if (scopeKey) {
           deliveredByIssueScope.set(scopeKey, {
             runId: wakeRun?.id ?? delivered?.runId ?? null,
             status: wakeRun ? "coalesced" : (delivered?.status ?? "queued"),
