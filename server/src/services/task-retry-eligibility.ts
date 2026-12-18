@@ -34,8 +34,10 @@ export function liveExecutionOwnerCondition(companyId: string, issueId: SQL | st
     where ${issues.companyId} = ${companyId} and ${issues.id} = ${issueId})`;
 }
 
+export const GITHUB_REVIEW_SOURCE_UNAVAILABLE = "Retry cannot verify the original review request. Ask for a new review on the pull request in GitHub.";
+
 const REFUSALS_A_CLICK_CANNOT_CHANGE: ReadonlySet<string> = new Set([
-  "cancelled_by_operator", "retry_source_changed", "workspace_owner_stop_required", "previous_execution_unverified",
+  "github_review_source_unavailable", "cancelled_by_operator", "retry_source_changed", "workspace_owner_stop_required", "previous_execution_unverified",
 ]);
 
 export function heldRetryOffersRetry(reason: string | null | undefined, cleanupSettling = false): boolean {
