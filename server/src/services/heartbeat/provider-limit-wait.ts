@@ -4,7 +4,8 @@ import type { Db } from "@paperclipai/db";
 import { agents, agentWakeupRequests, heartbeatRuns } from "@paperclipai/db";
 import { logger } from "../../middleware/logger.js";
 import { AI_CONNECTION_POOL_WAIT_RETRY_REASON, PROVIDER_LIMIT_WAIT_RETRY_REASON } from "../../modules/run-dispatch/index.js";
-import { aiRuntimeConnectionBindingSchema, isAntigravityAgent, readProviderFailure, type AiConnectionUsage } from "@paperclipai/shared";
+import { aiConnectionMetadataSchema, aiRuntimeConnectionBindingSchema, isAntigravityAgent, readProviderFailure,
+  supportsAiConnectionUsage, type AiConnectionBinding, type AiConnectionUsage } from "@paperclipai/shared";
 import { parseProviderQuotaClockReset } from "../provider-quota-reset.js";
 import { PROVIDER_LIMIT_DEFAULT_COOLDOWN_MS } from "../system-recovery-state.js";
 import {
@@ -66,16 +67,16 @@ export function geminiQuotaWait(usage: AiConnectionUsage, now: Date) {
     resetAt: new Date(reset ?? now.getTime() + PROVIDER_LIMIT_DEFAULT_COOLDOWN_MS) };
 }
 
-async function probeGeminiQuota(db: Db, agent: Agent, run: HeartbeatRun) {
-  const parsed = aiRuntimeConnectionBindingSchema.safeParse(agent.runtimeConfig?.aiConnection);
-  if (!parsed.success || parsed.data.mode === "router" || parsed.data.provider !== "google" || !run.responsibleUserId) return null;
+async function probeGeminiQuota(db: Db, agent: Agent, run: HeartbeatRun, binding: AiConnectionBinding) {
+  if (!run.responsibleUserId) return null;
   const service = aiConnectionService(db);
   const config = parseObject(agent.adapterConfig);
-  const { grant, attribution } = await service.select({ companyId: run.companyId, agentId: agent.id,
+  const { connection, grant } = await service.select({ companyId: run.companyId, agentId: agent.id,
     userId: run.responsibleUserId, adapterType: agent.adapterType, model: config.model,
-    runnerProvider: config.provider, acpxAgent: config.acpxAgent, binding: parsed.data });
-  if (attribution.method !== "subscription") return null;
-  const usage = await service.probeUsage(run.companyId, run.responsibleUserId, attribution.connectionId, grant.id);
+    runnerProvider: config.provider, acpxAgent: config.acpxAgent, binding });
+  const metadata = aiConnectionMetadataSchema.parse(connection.config.ai);
+  if (!supportsAiConnectionUsage(metadata.provider, metadata.method, metadata.agyOsUser)) return null;
+  const usage = await service.probeUsage(run.companyId, run.responsibleUserId, connection.id, grant.id);
   return geminiQuotaWait(usage, new Date());
 }
 
@@ -111,11 +112,13 @@ export function createProviderLimitWait(db: Db, deps: ProviderLimitWaitDependenc
     // A direct Gemini task can also discover an empty account before its first refusal.
     const issueId = run.issueId ?? run.nativeIssueId ?? run.contextSnapshot?.issueId;
     const geminiTask = isAntigravityAgent(agent) && typeof issueId === "string";
+    const binding = geminiTask ? aiRuntimeConnectionBindingSchema.safeParse(agent.runtimeConfig?.aiConnection).data : null;
+    const probeBinding = binding?.mode === "shared" && binding.provider === "google" && binding.method === "subscription" ? binding : null;
     let quotaScope: string | null = null;
     const cooldown = await agentHasProviderLimitEvidence(db, {
       companyId: run.companyId, agentId: run.agentId, runId: run.id, now,
     }).then(async limited => {
-      if (!limited && !geminiTask) return null;
+      if (!limited && !probeBinding) return null;
       quotaScope = deps.providerQuotaScope ? await deps.providerQuotaScope(agent, run) : runProviderQuotaScope(run.contextSnapshot, run.runnerProfileJson);
       const ssh = options.sshAuthentication !== undefined ? options.sshAuthentication
         : deps.sshAuthentication ? await deps.sshAuthentication(agent, run) : null;
@@ -126,8 +129,8 @@ export function createProviderLimitWait(db: Db, deps: ProviderLimitWaitDependenc
         credential: await agentProviderLimitCredential(db, agent, run.responsibleUserId, ssh),
         quotaScope,
       }) : null;
-      if (known || !geminiTask || quotaScope || ssh === "host" || (ssh !== "managed" && agent.adapterConfig?.homeMode === "preconfigured")) return known;
-      return probeGeminiQuota(db, agent, run);
+      if (known || !probeBinding || quotaScope || ssh === "host" || (ssh !== "managed" && agent.adapterConfig?.homeMode === "preconfigured")) return known;
+      return probeGeminiQuota(db, agent, run, probeBinding);
     }).catch((err: unknown) => {
       // Missing evidence must not stop work; the provider still reports its own limit.
       logger.warn({ err, runId: run.id }, "provider limit evidence unavailable before dispatch");
