@@ -4,6 +4,9 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { agentWakeupRequests, agents, assets, cases, companies, createDb, documentAnnotationThreads, documentRevisions, documents, heartbeatRunEvents, heartbeatRuns, issueAttachments, issueComments, issueDocuments, issues, issueThreadInteractions } from "@paperclipai/db";
 import { caseFactsFingerprint, type CaseExecutionContext } from "../case-context.js";
 import { buildExecutionContinuation } from "../execution-continuation.js";
+import { documentService } from "../documents.js";
+import { buildPlanReviewContext } from "../plan-review-context.js";
+import { buildNativeModelEnvelope } from "../../vendor/paperclip-runner/index.js";
 import { startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
 import { buildPaperclipWakePayload } from "../heartbeat/run-preparation.js";
 import { buildPaperclipTaskMarkdown } from "../heartbeat/task-markdown.js";
@@ -35,9 +38,9 @@ describe("the opening of a kept native session's next turn", () => {
     await database?.cleanup();
   });
 
-  async function task() {
+  async function task(workMode: "standard" | "planning" = "standard") {
     const issueId = randomUUID();
-    const [issue] = await db.insert(issues).values({ id: issueId, companyId, title: "Bridge", description: "Keep the bridge running.",
+    const [issue] = await db.insert(issues).values({ id: issueId, companyId, workMode, title: "Bridge", description: "Keep the bridge running.",
       status: "in_progress", priority: "medium", assigneeAgentId: agentId }).returning();
     return issue!;
   }
@@ -485,13 +488,14 @@ describe("the opening of a kept native session's next turn", () => {
       .where(eq(documentRevisions.documentId, documentId)).orderBy(desc(documentRevisions.revisionNumber)).limit(1);
     const [revision] = await db.insert(documentRevisions).values({ companyId, documentId, revisionNumber: (current?.count ?? 0) + 1,
       body } as never).returning();
-    await db.update(documents).set({ latestRevisionId: revision!.id, latestBody: body } as never).where(eq(documents.id, documentId));
+    await db.update(documents).set({ latestRevisionId: revision!.id, latestRevisionNumber: revision!.revisionNumber,
+      latestBody: body }).where(eq(documents.id, documentId));
   }
   /** Runs of a task over one kept session, each prepared by task-context, then the next wake's native input (a monitor
    * wake, or a person's comment). */
   async function preparedRunsThen(issue: Awaited<ReturnType<typeof task>>,
-    runs: Array<{ before?: () => Promise<void>; control?: boolean }>, beforeMonitor: () => Promise<void>,
-    next: { comment?: string } = {}) {
+    runs: Array<{ before?: () => Promise<void>; control?: boolean; commentId?: string }>, beforeMonitor: () => Promise<void>,
+    next: { comment?: string; beforePin?: () => Promise<void> } = {}) {
     const sessionId = randomUUID(), providerSessionId = randomUUID();
     const prepare = async (turnRunId: string, context: Record<string, unknown>) => {
       const [row] = await db.select().from(issues).where(eq(issues.id, issue.id));
@@ -507,15 +511,21 @@ describe("the opening of a kept native session's next turn", () => {
         services: { issuesSvc: { getAncestors: async () => [] } as never, getPinnedSkillTestContext: async () => null } });
       return prepared as Record<string, unknown> & { paperclipCase?: CaseExecutionContext; paperclipTaskMarkdownAssignment?: string };
     };
-    const brief = { id: issue.id, identifier: issue.identifier, title: issue.title, description: issue.description, workMode: "standard" };
-    const inputFor = (turnRunId: string, prepared: Awaited<ReturnType<typeof prepare>>, extra: Partial<Parameters<typeof buildNativeExecutionInput>[0]> = {}) =>
-      buildNativeExecutionInput({ companyId, runId: turnRunId, agentId, issue: brief, taskPrompt: prepared.paperclipTaskMarkdownAssignment ?? "",
+    const inputFor = async (turnRunId: string, prepared: Awaited<ReturnType<typeof prepare>>, extra: Partial<Parameters<typeof buildNativeExecutionInput>[0]> = {}) => {
+      const plan = issue.workMode === "planning" ? await documentService(db).getIssueDocumentByKey(issue.id, "plan") : null;
+      const markdown = plan?.body ?? "";
+      return buildNativeExecutionInput({ companyId, runId: turnRunId, agentId, issue, taskPrompt: prepared.paperclipTaskMarkdownAssignment ?? "",
+        wakePayload: prepared.paperclipWake,
         caseContext: prepared.paperclipCase ?? null,
         workspace: { id: turnRunId, cwd: "/workspace", repoUrl: null, repoRef: null, branchName: null }, normalizedSessionId: sessionId,
         provider: "codex", runtimeContext: nativeRuntimeContextFixture(),
         completionContract: { id: randomUUID(), sha256: `sha256:${"a".repeat(64)}`, schemaVersion: "paperclip.run-result.v1",
           contract: { revision: "1", objective: "Keep the bridge running.", criteria: [{ id: "objective", requirement: "Answer the wake" }] } },
+        planningContext: plan ? { documentId: plan.id, baseRevisionId: plan.latestRevisionId,
+          baseRevisionNumber: plan.latestRevisionNumber, markdown, sha256: createHash("sha256").update(markdown).digest("hex"),
+          reviewContext: { ...await buildPlanReviewContext({ db, companyId, issueId: issue.id, issueWorkMode: issue.workMode }) } } : null,
         ...extra });
+    };
     const digestOf = async (turnRunId: string, prepared: Awaited<ReturnType<typeof prepare>>) => nativeAssignmentDigest({
       brief: prepared.paperclipTaskBriefSha256, sections: "",
       wakeIssue: (await buildPaperclipWakePayload({ db, companyId, agentId, runId: turnRunId, contextSnapshot: prepared }) as { issue?: unknown }).issue });
@@ -524,11 +534,11 @@ describe("the opening of a kept native session's next turn", () => {
       await run.before?.();
       const turnRunId = randomUUID();
       const context = run.control ? { issueId: issue.id, wakeReason: "context_compaction", contextCompactionRequestId: randomUUID() }
-        : { issueId: issue.id, wakeReason: "issue_commented" };
+        : { issueId: issue.id, wakeReason: "issue_commented", wakeCommentIds: run.commentId ? [run.commentId] : [] };
       const prepared = await prepare(turnRunId, context);
       const recorded = nativeAssignmentDigestToRecord({ context, previous, assignmentDigest: await digestOf(turnRunId, prepared) });
       const [saved] = await db.update(heartbeatRuns).set({ status: "succeeded", contextSnapshot: prepared,
-        runnerProfileJson: { nativeExecutionInput: inputFor(turnRunId, prepared), nativeDeliveredAssignmentDigest: recorded,
+        runnerProfileJson: { nativeExecutionInput: await inputFor(turnRunId, prepared), nativeDeliveredAssignmentDigest: recorded,
           sessionCheckpoint: { sessionId: providerSessionId, providerSessionId } } }).where(eq(heartbeatRuns.id, turnRunId)).returning();
       await db.insert(heartbeatRunEvents).values(["turn.started", "turn.accepted"].map((eventType, seq) =>
         ({ companyId, agentId, runId: turnRunId, seq: seq + 1, eventType })));
@@ -551,8 +561,9 @@ describe("the opening of a kept native session's next turn", () => {
         resumeDelta: { baseRunId: previousRun!.id, messages } } } });
     const previousTurn = previousNativeTurn(previousRun!, { issueId: issue.id, currentExternalChat: false,
       assignmentDigest: await digestOf(runId, prepared), previousSubmitted: await nativeRunSubmittedTurn(db, previousRun!) });
-    return { input: inputFor(runId, prepared, { resumedSession: true, previousTurn, wakePayload: wake }), prepared,
-      wake: wake as Record<string, unknown> };
+    await next.beforePin?.();
+    return { input: await inputFor(runId, prepared, { resumedSession: true, previousTurn, wakePayload: wake }), prepared,
+      previousTurn, wake: wake as Record<string, unknown> };
   }
   async function caseRunsThenMonitor(issue: Awaited<ReturnType<typeof task>>,
     runs: Array<{ before?: () => Promise<void>; control?: boolean }>, beforeMonitor: () => Promise<void>) {
@@ -709,12 +720,9 @@ describe("the opening of a kept native session's next turn", () => {
     expect(deltas[1]).toContain(postedIds[2]![0]);
   }, 60_000);
 
-  // A task with a Plan: a person's comment wake carries a plan review context. With no open thread, no annotation change
-  // and no plan interaction it brings nothing the kept session lacks (the Plan is in its brief): the next turn is
-  // compact. A Plan edit changes the brief and takes the full framing; another document without a thread is not part
-  // of either framing.
-  async function documentedTask() {
-    const issue = await task();
+  // A comment wake carries the Plan's review state even when it has no open threads.
+  async function documentedTask(workMode: "standard" | "planning" = "standard") {
+    const issue = await task(workMode);
     const [plan] = await db.insert(documents).values({ companyId, title: "Plan", format: "markdown", latestBody: "" } as never).returning();
     await db.insert(issueDocuments).values({ companyId, issueId: issue.id, documentId: plan!.id, key: "plan" } as never);
     await writePlan(plan!.id, "Plan\n\nAcceptance criteria: publish the report on Friday");
@@ -740,15 +748,50 @@ describe("the opening of a kept native session's next turn", () => {
     expect(input.task.prompt).toContain("draft only, do not publish");
   }, 60_000);
 
-  // An open thread on the Plan is the person's review: the comment's wake keeps the full framing that renders it.
+  async function openThread(issueId: string, documentId: string) {
+    const [thread] = await db.insert(documentAnnotationThreads).values({ companyId, issueId, documentId, documentKey: "plan",
+      originalRevisionNumber: 1, currentRevisionNumber: 1, selectedText: "publish the report", normalizedStart: 25,
+      normalizedEnd: 43, markdownStart: 25, markdownEnd: 43, anchorSelector: {}, createdByUserId: owner } as never).returning();
+    return thread!.id;
+  }
+
   it("keeps the full framing for a comment's wake on a task whose Plan has an open thread", async () => {
     const { issue, planId } = await documentedTask();
     const { input, wake } = await preparedRunsThen(issue, [{}], async () => {
-      await db.insert(documentAnnotationThreads).values({ companyId, issueId: issue.id, documentId: planId, documentKey: "plan",
-        originalRevisionNumber: 1, currentRevisionNumber: 1, selectedText: "publish the report", normalizedStart: 25,
-        normalizedEnd: 43, markdownStart: 25, markdownEnd: 43, anchorSelector: {} as never, createdByUserId: owner } as never);
+      await openThread(issue.id, planId);
     }, { comment: "Short follow-up on the bridge." });
     expect((wake.planReviewContext as { threads?: unknown[] } | undefined)?.threads, "the open thread").toHaveLength(1);
     expect(input.continuationPrompt ?? null, "the full framing").toBeNull();
+  }, 60_000);
+
+  // The session's last turn showed the Plan's open thread. A person resolved it with no Plan revision: the compact turn
+  // states the review state (no open thread), as the full framing does, so the earlier feedback is not read as outstanding.
+  it("tells a kept session that the Plan has no open thread after a person resolved the last one between the turns", async () => {
+    const { issue, planId } = await documentedTask();
+    const threadId = await openThread(issue.id, planId);
+    const [comment] = await db.insert(issueComments).values({ companyId, issueId: issue.id, authorType: "user",
+      authorUserId: owner, body: "Please review my annotation." }).returning();
+    const { input, wake, previousTurn } = await preparedRunsThen(issue, [{ commentId: comment!.id }], async () => {
+      await db.update(documentAnnotationThreads).set({ status: "resolved", resolvedAt: new Date(), resolvedByUserId: owner })
+        .where(eq(documentAnnotationThreads.id, threadId));
+    }, { comment: "Short follow-up on the bridge." });
+    expect(previousTurn?.nativeExecutionInput?.task.prompt).toContain(threadId);
+    expect((wake.planReviewContext as { totals?: { openThreadCount?: number } } | undefined)?.totals?.openThreadCount,
+      "no open thread now").toBe(0);
+    expect(input.continuationPrompt, "the compact continuation").toEqual(expect.any(String));
+    expect(JSON.parse(input.continuationPrompt!).reviewState, "the review state").toMatchObject({ plan: { openThreadCount: 0 } });
+  }, 60_000);
+
+  it("shows the Plan edit pinned after the planning task's brief was prepared", async () => {
+    const { issue, planId } = await documentedTask("planning");
+    const markdown = "Plan\n\nAcceptance criteria: draft only, do not publish";
+    const { input, prepared, previousTurn } = await preparedRunsThen(issue, [{}], async () => {}, {
+      comment: "Short follow-up on the bridge.", beforePin: () => writePlan(planId, markdown),
+    });
+    expect(prepared.paperclipTaskMarkdownAssignment).toContain("publish the report on Friday");
+    expect(previousTurn, "the earlier brief still matches").not.toBeNull();
+    expect(buildNativeModelEnvelope(input, { resumedSession: true })).toMatchObject({
+      executionMode: "plan", planningContext: { baseRevisionNumber: 2, markdown },
+    });
   }, 60_000);
 });
