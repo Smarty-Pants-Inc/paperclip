@@ -1,5 +1,5 @@
 import { MAX_ACPX_RUNTIME_EXECUTABLE_BYTES, ACPX_PRIVATE_SNAPSHOT_ENV, createAcpxPrivateSnapshot, type AcpxPrivateSnapshot } from "./private-snapshot.js";
-import { createNativeAcpxDistributionSnapshot, NATIVE_ACPX_BOOTSTRAP_NAME, readNativeAcpxDistributionEntries, type NativeAcpxDistributionInput } from "./native-distribution-integrity.js";
+import { createNativeAcpxDistributionSnapshot, createNativeLaunch, type NativeAcpxDistributionSnapshot, NATIVE_ACPX_BOOTSTRAP_NAME, readNativeAcpxDistributionEntries, type NativeAcpxDistributionInput } from "./native-distribution-integrity.js";
 export type { NativeAcpxDistributionInput } from "./native-distribution-integrity.js";
 import { createHash } from "node:crypto";
 import { executableDigestCache, type ExecutableFileIdentity } from "../../executable-digest-cache.js";
@@ -524,23 +524,37 @@ export async function verifyNativeAcpxInstallation(
         ? Object.freeze({ ...declaration, fixedArguments: Object.freeze([...declaration.fixedArguments, ...extraArgs]) })
         : declaration;
       const native = await createNativeAcpxDistributionSnapshot(effectiveDeclaration, entries, open?.signal);
-      const lease = commandLease(
-        native.snapshot.roots[0]!, NATIVE_ACPX_BOOTSTRAP_NAME, "commonjs",
-        native.bootstrap, native.commandDirectory, [], 0, "commonjs", [],
-        null, null, native.snapshot,
-      );
-      return {
-        spawn(args = [], options = {}, lifetime) {
-          if (args.length !== 0) throw new Error("Native ACPX distribution accepts only its fixed profile arguments");
-          return lease.spawn([], { ...options, env: {
-            ...(options.env ?? process.env),
-            PAPERCLIP_ACPX_NATIVE_GUARDED: lifetime === undefined ? "0" : "1",
-          } }, lifetime);
-        },
-        close: () => lease.close(),
-      };
+      return nativeCommandLease(native);
     },
   });
+}
+
+/** Execute an operator-installed single binary in place. The native bootstrap
+ * rehashes its exact descriptor before spawn and keeps the usual lifetime fences. */
+export async function openInstalledNativeCommand(
+  path: string, sha256: string, size: number, fixedArguments: readonly string[],
+): Promise<VerifiedAcpxCommandLease> {
+  const executable = basename(path);
+  return nativeCommandLease(await createNativeLaunch({ executable, fixedArguments },
+    [{ path: executable, sha256, size, executable: true }], dirname(path)));
+}
+
+function nativeCommandLease(native: NativeAcpxDistributionSnapshot): VerifiedAcpxCommandLease {
+  const lease = commandLease(
+    native.snapshot.roots[0]!, NATIVE_ACPX_BOOTSTRAP_NAME, "commonjs",
+    native.bootstrap, native.commandDirectory, [], 0, "commonjs", [],
+    null, null, native.snapshot,
+  );
+  return {
+    spawn(args = [], options = {}, lifetime) {
+      if (args.length !== 0) throw new Error("Native ACPX distribution accepts only its fixed profile arguments");
+      return lease.spawn([], { ...options, env: {
+        ...(options.env ?? process.env),
+        PAPERCLIP_ACPX_NATIVE_GUARDED: lifetime === undefined ? "0" : "1",
+      } }, lifetime);
+    },
+    close: () => lease.close(),
+  };
 }
 
 export interface VerifiedAcpxCommandLease {

@@ -68,10 +68,14 @@ export const aiConnectionBindingSchema = z.discriminatedUnion("mode", [
 ]);
 export type AiConnectionBinding = z.infer<typeof aiConnectionBindingSchema>;
 const agyOsUser = z.string().regex(/^[a-z_][a-z0-9_-]{0,63}$/);
-const agyTarget = { agyOsUser: agyOsUser.optional(), agyEnvironmentId: z.string().uuid().nullable().optional() };
+const agyTarget = {
+  agyOsUser: agyOsUser.optional(),
+  agyEnvironmentId: z.string().uuid().nullable().optional(),
+  agyPath: z.string().max(4096).regex(/^\/[^\x00\r\n]+$/).optional(),
+};
 export const aiConnectionMetadataSchema = z.object({
   ...requirement, routing: aiProviderRoutingSchema.optional(), usePaidCredits: z.boolean().optional(), ...agyTarget,
-}).strict().refine(v => v.agyOsUser === undefined ? v.agyEnvironmentId === undefined
+}).strict().refine(v => v.agyOsUser === undefined ? v.agyEnvironmentId === undefined && v.agyPath === undefined
   : v.agyEnvironmentId !== undefined && v.provider === "google" && v.method === "subscription" && !v.routing && v.usePaidCredits === false,
 "An agy-managed sign-in requires a Google subscription, a target and paid credits off.");
 export type AiConnectionMetadata = z.infer<typeof aiConnectionMetadataSchema>;
@@ -275,7 +279,7 @@ export const createAiConnectionSchema = z
       ctx.addIssue({ code: "custom", message: "Routing requires the matching provider and API authentication." });
     if (v.routing && ["gateway", "local", "plugin"].includes(v.routing.kind) && v.provider !== (v.routing.protocol === "messages" ? "anthropic" : "openai"))
       ctx.addIssue({ code: "custom", message: "The provider must match the endpoint’s API format." });
-    if (v.agyOsUser !== undefined || v.agyAccountEmail !== undefined || v.agyEnvironmentId !== undefined) {
+    if (v.agyOsUser !== undefined || v.agyAccountEmail !== undefined || v.agyEnvironmentId !== undefined || v.agyPath !== undefined) {
       if (!v.agyOsUser || !v.agyAccountEmail || v.agyEnvironmentId === undefined || v.provider !== "google"
         || v.method !== "subscription" || v.ownership !== "shared" || v.routing || v.apiKey || v.loginSessionId
         || v.environmentId !== undefined || v.connectionId) {
