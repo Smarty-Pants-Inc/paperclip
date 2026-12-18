@@ -143,6 +143,7 @@ describe("a timing measured in a run's scope after the run finished", () => {
     const sink = async (event: { message?: string | null }) => { rows.push(String(event.message)); };
     let keep: ReturnType<typeof createNativeRunTrace> | undefined = createNativeRunTrace({ runId, onEvent: sink, onSpanEvent: sink,
       onEventBatch: async events => { rows.push(...events.map(event => String(event.message))); } });
+    const traceRef = new WeakRef(keep);
     let rowsAtFinish = 0;
     let open!: () => void;
     const gate = new Promise<void>(resolveGate => { open = resolveGate; });
@@ -163,9 +164,10 @@ describe("a timing measured in a run's scope after the run finished", () => {
     await keep.finish("ok");
     rowsAtFinish = rows.length;
     if (dropTrace) { keep = undefined; await collect(); }
+    // Prove which lifetime the late callback sees, not just that we requested GC.
+    expect(traceRef.deref()).toBe(keep);
     open();
     const out = await late;
-    void keep;
     return { ...out, rowsAtFinish };
   }
 
