@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
-  agents, companies, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, environmentLeases, environments, heartbeatRunEvents, heartbeatRuns, issues,
+  agents, companies, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, environmentLeases, environments, heartbeatRunEvents, heartbeatRuns, issues, piCustodyDebts,
 } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { releasableRetainedOrphanCondition, settleRetainedOrphanSandbox } from "../services/environment-retained-orphan-settlement.js";
@@ -10,7 +10,7 @@ import { environmentService } from "../services/environments.js";
 import { ORPHANED_SANDBOX_RECOVERY_KEY } from "../services/sandbox-stop-and-retain.js";
 
 // The stopped orphan and its retention deadline are real DB rows, as in environment-retained-orphan-sandbox.test.ts.
-// Only the history service knows the file bytes. The lease records offsets, digests and references, never the file itself.
+// Only history knows the bytes. A separate debt survives stale lease metadata and retirement of an older generation.
 const support = await getEmbeddedPostgresTestSupport();
 const sha = (data: Uint8Array) => createHash("sha256").update(data).digest("hex");
 
@@ -46,22 +46,26 @@ describe.skipIf(!support.supported)("a stopped box keeps the only copy of Pi his
     const session = { agentId, sessionId, end, throughSha256: sha(file.subarray(0, end)),
       ...(state === "older" ? { receiptVersionId: randomUUID(), committedAt: new Date(finishedAt.getTime() - 5_000).toISOString() } : {}),
       ...(state === "reservation" ? { reservations: [{ runId, part: 15, end: file.length, throughSha256: sha(file) }] } : {}) };
-    const piCustodyDebt = { ...scope, status: state === "equal" ? "covered" : "open", sessions: [session],
-      openedAt: stoppedAt.toISOString(), ...(state === "equal" ? { coveredAt: stoppedAt.toISOString(), evidence: {
-        ...scope, covered: true, sessions: [session], snapshotId, stoppedAt: stoppedAt.toISOString() } } : {}) };
+    if (state === "reservation" || state === "equal") await db.insert(piCustodyDebts).values({
+      companyId, provider, providerLeaseId: box, leaseId, epoch: generation, status: state === "equal" ? "covered" : "open",
+      evidence: { ...scope, sessions: [session], ...(state === "equal" ? { covered: true,
+        pin: { snapshotId, stoppedAt: stoppedAt.toISOString() } } : {}) },
+    });
     const receipt = { companyId, runId, leaseId, provider, providerLeaseId: box, confirmedAt: stoppedAt.toISOString() };
     await db.insert(environmentLeases).values({ id: leaseId, companyId, environmentId, heartbeatRunId: runId, issueId,
       provider, providerLeaseId: box, leasePolicy: reusable ? "reuse_by_environment" : "ephemeral", status: "released",
       acquiredAt: new Date(finishedAt.getTime() - 60_000), releasedAt: stoppedAt, expiresAt: stoppedAt, cleanupStatus: "success",
-      metadata: { agentId, provider, pluginId, sandboxProviderPlugin: true, piCustodyGeneration: generation,
+      metadata: { agentId, provider, pluginId, sandboxProviderPlugin: true,
         [ORPHANED_SANDBOX_RECOVERY_KEY]: { recoveredOrphanedRunLease: true, ownerProof: "pid_dead", runId },
         remoteExecutionTermination: { ...receipt, schema: "paperclip.remote-termination.v1", state: "stopped" },
         sandboxStopAndRetainReceipt: { ...receipt, schema: "paperclip.sandbox-stop-and-retain-receipt.v1", requestId: randomUUID(),
-          method: "environmentStopLease", pluginId }, ...(state === "reservation" || state === "equal" ? { piCustodyDebt } : {}) } });
+          method: "environmentStopLease", pluginId } } });
+    const debt = async () => (await db.select().from(piCustodyDebts).where(and(eq(piCustodyDebts.companyId, companyId),
+      eq(piCustodyDebts.providerLeaseId, box))))[0];
     const read = async () => (await db.select().from(environmentLeases).where(eq(environmentLeases.id, leaseId)))[0]!;
     const settle = () => settleRetainedOrphanSandbox(db, { recordId: leaseId, companyId, issueId, runId,
       owner: { kind: "none" }, updatedAt: stoppedAt }, { now: new Date(), proof: { verdict: "gone", reason: "provider_stopped" } });
-    return { ...scope, environmentId, issueId, agentId, runId, session, read, settle, finishedAt };
+    return { ...scope, environmentId, issueId, agentId, runId, session, read, debt, settle, finishedAt };
   }
 
   it("never-OK: expiry cannot release the stopped box with a reserved but unsealed tail", async () => {
@@ -72,14 +76,15 @@ describe.skipIf(!support.supported)("a stopped box keeps the only copy of Pi his
     const lease = await f.read();
     expect({ listed: listed.length, settled: result.settled, status: lease.status, cleanup: lease.cleanupStatus })
       .toEqual({ listed: 0, settled: false, status: "released", cleanup: "success" });
-    expect(lease.metadata?.piCustodyDebt).toMatchObject({ status: "open", sessions: [f.session] });
+    expect(await f.debt()).toMatchObject({ status: "open", evidence: { sessions: [f.session] } });
   });
 
   it("never-OK: a Pi run with no history evidence is held rather than treated as a box without Pi", async () => {
     const f = await stoppedBox("unknown");
     await f.settle();
-    expect(await f.read()).toMatchObject({ status: "released", metadata: { piCustodyDebt: {
-      status: "open", companyId: f.companyId, box: f.box, leaseId: f.leaseId, runIds: f.runIds } } });
+    expect((await f.read()).status).toBe("released");
+    expect(await f.debt()).toMatchObject({ status: "open", companyId: f.companyId, providerLeaseId: f.box,
+      leaseId: f.leaseId, evidence: { runIds: f.runIds } });
   });
 
   it("never-OK: a later admitted turn invalidates an older finish even when no new part reached history", async () => {
@@ -92,8 +97,8 @@ describe.skipIf(!support.supported)("a stopped box keeps the only copy of Pi his
     ]);
     const result = await f.settle();
     const lease = await f.read();
-    expect({ settled: result.settled, status: lease.status, debt: lease.metadata?.piCustodyDebt })
-      .toMatchObject({ settled: false, status: "released", debt: { status: "open", runIds: f.runIds } });
+    expect({ settled: result.settled, status: lease.status, debt: await f.debt() })
+      .toMatchObject({ settled: false, status: "released", debt: { status: "open", evidence: { runIds: f.runIds } } });
   });
 
   it.each(["equal", "not_pi"] as const)("releases a stopped box with frozen equality evidence or no Pi runs: %s", async state => {
