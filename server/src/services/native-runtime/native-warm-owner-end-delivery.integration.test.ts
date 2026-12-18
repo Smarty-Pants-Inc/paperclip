@@ -9,6 +9,7 @@ import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } fro
 import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../execution-recovery-resolution.js";
 import { resetBacklogContinuationPacingForTests } from "../fresh-continuation-fallback.js";
 import { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
+import { createRunDispatch, WORKSPACE_BUSY_RETRY_REASON, WORKSPACE_BUSY_WAIT_KEY } from "../../modules/run-dispatch/index.js";
 import { prepareConversationTurn } from "../agent-conversations.js";
 import { claimFirstTurnQueuedInput } from "./first-turn-queued-input.js";
 import { prepareHeartbeatTaskContext } from "../heartbeat/task-context.js";
@@ -61,7 +62,7 @@ suite("a run whose wait on a warm owner ends at the bound", () => {
   const taskHold = (id: string) => and(eq(issueRecoveryActions.companyId, companyId), eq(issueRecoveryActions.sourceIssueId, id));
 
   /** Waiter A holds the task; its message A is its owed input; message B is saved behind it. */
-  async function waiterWithMessages(mode: "executor" | "refusal", options: { leaseLive?: boolean; otherRunHoldsLock?: boolean; reset?: boolean } = {}) {
+  async function waiterWithMessages(mode: "executor" | "refusal", options: { leaseLive?: boolean; otherRunHoldsLock?: boolean; reset?: boolean; mutualWait?: boolean } = {}) {
     const issueId = randomUUID(), runId = randomUUID(), ownerRunId = randomUUID(), ownerBootId = randomUUID(), ownBootId = randomUUID();
     await db.insert(issues).values({ id: issueId, companyId, title: "Chat", status: mode === "refusal" && !options.otherRunHoldsLock ? "blocked" : "in_progress", assigneeAgentId: agentId,
       conversationUserId: userId, conversationAgentId: agentId, conversationState: "active" } as typeof issues.$inferInsert);
@@ -101,8 +102,20 @@ suite("a run whose wait on a warm owner ends at the bound", () => {
     if (options.otherRunHoldsLock) {
       // A scheduled retry of the task's earlier work holds the execution lock, as the stuck waiter's task showed.
       await db.insert(heartbeatRuns).values({ id: otherRunId, companyId, agentId, status: "scheduled_retry", runtimeMode: "native", nativeIssueId: issueId,
-        issueId, contextSnapshot: { issueId }, invocationSource: "on_demand", scheduledRetryAt: new Date(Date.now() + 3_600_000) } as typeof heartbeatRuns.$inferInsert);
+        issueId, responsibleUserId: userId, invocationSource: "on_demand",
+        scheduledRetryReason: options.mutualWait ? WORKSPACE_BUSY_RETRY_REASON : null,
+        scheduledRetryAt: new Date(Date.now() + (options.mutualWait ? -1_000 : 3_600_000)),
+        contextSnapshot: { issueId, ...(options.mutualWait ? { [WORKSPACE_BUSY_WAIT_KEY]: {
+          key: `execution:${randomUUID()}`, holderRunId: runId, waitingSince: new Date().toISOString(),
+          issueExecutionWorkspaceId: null, issueProjectWorkspaceId: null } } : {}) } });
       await db.update(issues).set({ executionRunId: otherRunId }).where(taskRow(issueId));
+      if (options.mutualWait) {
+        // The retry owns the task but cannot run until the waiter releases its workspace.
+        const result = await createRunDispatch(db).promoteScheduledRetry({ companyId, runId: otherRunId });
+        expect(result.outcome).toBe("not_promoted");
+        const [parked] = await db.select().from(heartbeatRuns).where(runRow(otherRunId));
+        expect(parked.scheduledRetryAt!.getTime()).toBeGreaterThan(Date.now());
+      }
     }
     const b = await say("Reply with B");
     const heartbeat = heartbeatService(db);
@@ -110,7 +123,7 @@ suite("a run whose wait on a warm owner ends at the bound", () => {
       payload: { issueId, commentId: b.id, mutation: "comment" }, requestedByActorType: "user", requestedByActorId: userId,
       contextSnapshot: { issueId, taskId: issueId, commentId: b.id, wakeCommentId: b.id, source: "issue.comment", wakeReason: "issue_commented",
         ...(options.reset ? { forceFreshSession: true } : {}) } });
-    return { issueId, runId, ownerRunId, ownerBootId, otherRunId, sessionId, a, b, heartbeat, reset: options.reset === true };
+    return { issueId, runId, ownerRunId, ownerBootId, otherRunId, sessionId, a, b, heartbeat, reset: options.reset === true, mutualWait: options.mutualWait === true };
   }
 
   const nextRuns = (issueId: string, sourceRunId: string) => db.select().from(heartbeatRuns).where(and(
@@ -200,18 +213,24 @@ suite("a run whose wait on a warm owner ends at the bound", () => {
     let occupied = await slot();
     await f.heartbeat.resumeDeferredExecutionReceipts({ companyId });
     expect((await nextRuns(f.issueId, f.runId)).filter(run => run.status === "queued")).toHaveLength(0);
-    const [issueWasHeld] = await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date(), scheduledRetryAt: null })
-      .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, f.otherRunId))).returning({ id: heartbeatRuns.id });
-    if (issueWasHeld) await db.insert(nativeRunFinalizations).values({ companyId, issueId: f.issueId, runId: f.otherRunId, phase: "committed" });
-    await db.update(issues).set({ status: "in_progress", executionRunId: null })
-      .where(and(eq(issues.companyId, companyId), eq(issues.id, f.issueId)));
+    const [issueWasHeld] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(runRow(f.otherRunId));
+    if (f.mutualWait) {
+      const result = await createRunDispatch(db).promoteScheduledRetry({ companyId, runId: f.otherRunId });
+      expect(result.outcome).toBe("promoted");
+    } else {
+      if (issueWasHeld) {
+        await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date(), scheduledRetryAt: null }).where(runRow(f.otherRunId));
+        await db.insert(nativeRunFinalizations).values({ companyId, issueId: f.issueId, runId: f.otherRunId, phase: "committed" });
+      }
+      await db.update(issues).set({ status: "in_progress", executionRunId: null }).where(taskRow(f.issueId));
+    }
     await promoteDeferredWorkIntentsAfterCommit(db, { companyId, issueId: f.issueId, trigger: "lock_released" });
     const errors: unknown[] = [];
     await f.heartbeat.resumeDeferredExecutionReceipts({ companyId, onError: err => errors.push(err) });
     expect(errors).toEqual([]);
     await settleContinuation(f.heartbeat);
     if (!issueWasHeld) await f.heartbeat.resumeDeferredExecutionReceipts({ companyId });
-    // Chat requests are distinct turns. The first opens with A and B; C is next.
+    // A joins the first opening: either the parked retry or B. C keeps its own turn.
     const preparation = createHeartbeatRunPreparation(db);
     const [agent] = await db.select().from(agents).where(and(eq(agents.companyId, companyId), eq(agents.id, agentId)));
     const delivered: string[] = [];
@@ -246,7 +265,8 @@ suite("a run whose wait on a warm owner ends at the bound", () => {
       await requeueNativePreDispatchInput(db, completed);
       await db.update(issues).set({ executionRunId: null }).where(and(taskRow(f.issueId), eq(issues.executionRunId, id)));
     };
-    for (const expected of [[f.a.id, later[0]!], [later[1]!]]) {
+    const turns = f.mutualWait ? [[f.a.id], [later[0]!], [later[1]!]] : [[f.a.id, later[0]!], [later[1]!]];
+    for (const expected of turns) {
       const queued = (await nextRuns(f.issueId, f.runId)).filter(run => run.status === "queued");
       expect(queued).toHaveLength(1);
       const id = queued[0]!.id;
@@ -271,7 +291,7 @@ suite("a run whose wait on a warm owner ends at the bound", () => {
     expect(delivered).toEqual([f.a.id, ...later]);
     const remaining = await waitingInput(f.issueId);
     expect(remaining).toHaveLength(0);
-    console.info("warm-owner-delivery-proof", JSON.stringify({ after: issueWasHeld ? "lock transfer" : "unblock",
+    console.info("warm-owner-delivery-proof", JSON.stringify({ after: f.mutualWait ? "workspace retry" : issueWasHeld ? "lock transfer" : "unblock",
       countsABC: [f.a.id, ...later].map(id => delivered.filter(item => item === id).length), resetDecisions,
       pending: remaining.length, retained: released && hasConfirmedSandboxStopAndRetain(released) }));
   }
@@ -341,7 +361,7 @@ suite("a run whose wait on a warm owner ends at the bound", () => {
   });
 
   it.each(["sweep", "per-run worker", "timer"])("refusal end via %s: another run keeps the task's lock and B stays saved behind it", async (path) => {
-    const f = await waiterWithMessages("refusal", { otherRunHoldsLock: true });
+    const f = await waiterWithMessages("refusal", { otherRunHoldsLock: true, mutualWait: path === "per-run worker" });
     if (path === "sweep") {
       await f.heartbeat.reapOrphanedRuns({ staleThresholdMs: 0 });
     } else if (path === "per-run worker") {
@@ -351,7 +371,7 @@ suite("a run whose wait on a warm owner ends at the bound", () => {
       await vi.waitFor(async () => expect((await dumpState(f)).run.status).toBe("failed"), { timeout: 10_000 });
       await f.heartbeat.drainActiveRunExecutions();
     }
-    await settleContinuation(f.heartbeat);
+    if (!f.mutualWait) await settleContinuation(f.heartbeat);
     const ended = await dumpState(f);
     expect(ended.run).toMatchObject({ status: "failed", errorCode: "native_warm_owner_handover_timeout" });
     expect(ended.issue).toEqual({ status: "in_progress", executionRunId: f.otherRunId });
