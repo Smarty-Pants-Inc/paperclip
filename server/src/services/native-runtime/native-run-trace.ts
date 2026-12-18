@@ -813,6 +813,8 @@ export function createNativeRunTrace(input: {
     measure,
     defer,
     finish,
+    /** Whether the run this trace belongs to has finished: nothing is written to it from then on. */
+    get finished(): boolean { return ended; },
   };
 }
 

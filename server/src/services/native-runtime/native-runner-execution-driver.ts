@@ -56,11 +56,15 @@ export function runAsCallingRun<T>(runId: string, trace: NativeRunTrace, work: (
   return nativeRunnerRegistrationTrace.run({ runId, trace: new WeakRef(trace) }, work);
 }
 
-/** The run whose scope this is, with its trace while that run still holds it. */
+/**
+ * The run whose scope this is, with its trace while that run is running. A callback created in the run's scope runs in it after the run
+ * finished (a warm session's idle close, a late acknowledgement); the finished trace takes no more rows, so such work is not routed to it, and
+ * whether the trace has been collected by then does not change that.
+ */
 export function callingRun(): { runId: string; trace: NativeRunTrace } | undefined {
   const active = nativeRunnerRegistrationTrace.getStore();
   const trace = active?.trace.deref();
-  return active && trace ? { runId: active.runId, trace } : undefined;
+  return active && trace && !trace.finished ? { runId: active.runId, trace } : undefined;
 }
 const deferredRegistrationRows = new Set([
   "runner.checkpoint.register", "runner.transport.connect", "runner.artifact.prepare", "runner.ingress.acquire",
