@@ -1,0 +1,134 @@
+import { eq } from "drizzle-orm";
+import { expect, it } from "vitest";
+import { heartbeatRuns, issues, projects, toolActionRequests, toolInvocations, toolPolicies, toolRateLimitCounters } from "@paperclipai/db";
+import { initializeRunIdentity } from "../services/run-identity.js";
+import { commitToolActionReview } from "../services/tool-action-review.js";
+import { toolAccessPolicyService } from "../services/tool-access-policy.js";
+import { grantLegacyPluginTools } from "./helpers/legacy-plugin-tools.js";
+import { createRemoteMcpToolFixture, createRunFixture, createTestToolGatewayService, createToolGatewayDbHarness, describeToolGatewayEmbeddedPostgres,
+  runSessionInput } from "./helpers/tool-gateway-service-harness.js";
+
+// Exercise the shipped gateway's local fixture tools. No outside service or adapter is required.
+describeToolGatewayEmbeddedPostgres("tool review after a project move", () => {
+  const h = createToolGatewayDbHarness();
+  const read = "mcp-remote-fixture:echo", write = "mcp-remote-fixture:update_note";
+  async function prepare(from: "project" | "none" = "project", clear = false) {
+    const { company, agent, issue, run } = await createRunFixture(h.db);
+    const companyId = company.id;
+    const [a, b] = await h.db.insert(projects).values([{ companyId, name: "Admitted" }, { companyId, name: "Current" }]).returning();
+    const projectId = from === "project" ? a!.id : null;
+    await h.db.update(issues).set({ projectId }).where(eq(issues.id, issue.id));
+    await h.db.update(heartbeatRuns).set({ contextSnapshot: { issueId: issue.id, admittedProjectId: projectId, projectId } })
+      .where(eq(heartbeatRuns.id, run.id));
+    await initializeRunIdentity(h.db, { companyId, runId: run.id, issueId: issue.id, responsibleUserId: null, cause: "company_default" });
+    await h.db.update(issues).set({ projectId: clear ? null : b!.id }).where(eq(issues.id, issue.id));
+    const gateway = createTestToolGatewayService(h.db);
+    const session = await gateway.createSession(runSessionInput(company, agent, run));
+    const rule = (policyType: "require_approval" | "block" | "allow" | "rate_limit", toolName: string, priority: number, target?: string) =>
+      h.db.insert(toolPolicies).values({ companyId, name: `${toolName}-${policyType}`, policyType, priority,
+        selectors: { toolName, ...(target ? { projectIds: [target] } : {}) },
+        ...(policyType === "rate_limit" ? { config: { limit: 1, windowSeconds: 3600, keyBy: ["agent", "tool"] } } : {}) });
+    const call = (message: string) => gateway.executeTool({ sessionToken: session.token, tool: read, parameters: { message } });
+    return { gateway, companyId, issue, rule, call, a: a!.id, b: b!.id, session };
+  }
+
+  // Stop at the real review transaction. No connected action is sent outside the test.
+  async function connectedReview() {
+    const db = h.db;
+    const { company, agent, issue } = await createRunFixture(db);
+    const companyId = company.id, issueId = issue.id;
+    const [a, b] = await db.insert(projects).values([{ companyId, name: "First" }, { companyId, name: "Next" }]).returning();
+    await grantLegacyPluginTools(db, companyId, "fixture");
+    const { connection, catalogEntry } = await createRemoteMcpToolFixture(db, companyId);
+    await db.insert(toolPolicies).values({ companyId, name: "Ask about reads", policyType: "require_approval",
+      selectors: { connectionId: connection.id } });
+    const gateway = createTestToolGatewayService(db);
+    const policy = toolAccessPolicyService(db);
+    async function request(admitted: string | null, live: string | null) {
+      await db.update(issues).set({ projectId: admitted }).where(eq(issues.id, issueId));
+      const [run] = await db.insert(heartbeatRuns).values({ companyId, agentId: agent.id, issueId, invocationSource: "assignment",
+        status: "running", contextSnapshot: { issueId, projectId: admitted, admittedProjectId: admitted } }).returning();
+      await db.update(issues).set({ projectId: live }).where(eq(issues.id, issueId));
+      const session = await gateway.createSession(runSessionInput(company, agent, run!));
+      const input = { companyId, actor: { actorType: "agent" as const, actorId: agent.id, agentId: agent.id },
+        runContext: { heartbeatRunId: run!.id, issueId, projectId: session.projectId },
+        request: { connectionId: connection.id, catalogEntryId: catalogEntry.id, toolName: catalogEntry.toolName!, arguments: { limit: 10 } } };
+      const decision = await policy.decide(input);
+      expect(decision.decision).toBe("require_approval");
+      const { actionRequest } = await policy.recordInvocation(input, decision);
+      return { companyId, actionRequestId: actionRequest!.id, actor: { userId: "reviewer" }, decision: "approved" as const };
+    }
+    return { request, a: a!.id, b: b!.id };
+  }
+
+  it.each(["removed", "changed", "added"])("refuses to remember across a project move but still permits one approval: %s", async move => {
+    const f = await connectedReview();
+    const review = await f.request(move === "added" ? null : f.a, move === "removed" ? null : f.b);
+    await expect(commitToolActionReview(h.db, { ...review, rememberAction: true })).rejects.toThrow(/project/i);
+    expect(await h.db.select().from(toolPolicies).where(eq(toolPolicies.policyType, "trust_rule"))).toHaveLength(0);
+    await expect(commitToolActionReview(h.db, review)).resolves.toMatchObject({ status: "approved" });
+  });
+
+  it("does not count a moved approval towards the next project's permission", async () => {
+    const f = await connectedReview();
+    await commitToolActionReview(h.db, await f.request(f.a, f.b));
+    const current = await f.request(f.b, f.b);
+    await commitToolActionReview(h.db, current);
+    const promote = (approvalThreshold: number) => toolAccessPolicyService(h.db).createTrustRuleFromActionRequest({
+      ...current, body: { argumentMode: "action", approvalThreshold },
+    });
+    await expect(promote(2)).rejects.toThrow(/found 1/);
+    await expect(promote(1)).resolves.toMatchObject({ selectors: { projectId: f.b }, config: { trustRule: { sourceApprovalCount: 1 } } });
+  });
+
+  it("a move to no project still applies the old block before a global allow", async () => {
+    const f = await prepare("project", true);
+    await f.rule("allow", read, 10);
+    await f.rule("block", read, 100, f.a);
+    await expect(f.call("blocked")).rejects.toMatchObject({ status: 403, reasonCode: "deny_policy_block" });
+  });
+
+  it("applies the third project's restrictions when a task moves again after the session opened", async () => {
+    const f = await prepare();
+    const [third] = await h.db.insert(projects).values({ companyId: f.companyId, name: "Third" }).returning();
+    await f.rule("allow", read, 10, f.a);
+    await f.rule("block", read, 100, third!.id);
+    await expect(f.call("before second move")).resolves.toMatchObject({ status: "completed" });
+    await h.db.update(issues).set({ projectId: third!.id }).where(eq(issues.id, f.issue.id));
+    await expect(f.call("after second move")).rejects.toMatchObject({ status: 403, reasonCode: "deny_policy_block" });
+  });
+
+  it.each(["project", "none"] as const)("executes an approved action once after a move from %s", async from => {
+    const f = await prepare(from);
+    await f.rule("allow", write, 10);
+    await f.rule("require_approval", write, 100, f.b);
+    await expect(f.gateway.executeTool({ sessionToken: f.session.token, tool: write, parameters: { noteId: "one", body: "Review" } }))
+      .rejects.toMatchObject({ status: 409, reasonCode: "approval_required" });
+    const [card] = await h.db.select().from(toolActionRequests);
+    const approved = await f.gateway.approveActionRequest({ companyId: f.companyId, actionRequestId: card!.id, actor: { userId: "board-user" } });
+    expect(approved).toMatchObject({ status: "executed" });
+    expect(await h.db.select().from(toolInvocations).where(eq(toolInvocations.status, "succeeded"))).toHaveLength(1);
+  });
+
+  it("a destination approval alone grants neither visibility nor a review card", async () => {
+    const f = await prepare();
+    await f.rule("require_approval", write, 1, f.b);
+    const visible = await f.gateway.listToolsForSession(f.session.token);
+    expect(visible.map(tool => tool.name)).not.toContain(write);
+    await expect(f.gateway.executeTool({ sessionToken: f.session.token, tool: write, parameters: { noteId: "one", body: "Review" } }))
+      .rejects.toMatchObject({ status: 403 });
+    expect(await h.db.select().from(toolActionRequests)).toHaveLength(0);
+  });
+
+  it.each(["global", "destination"] as const)("enforces the %s rate limit once, even before approval", async source => {
+    const f = await prepare("none");
+    await f.rule("rate_limit", read, 1, source === "destination" ? f.b : undefined);
+    await f.rule("allow", read, 10);
+    await expect(f.call("first")).resolves.toMatchObject({ status: "completed" });
+    const counters = await h.db.select().from(toolRateLimitCounters);
+    expect(counters.map(row => row.remaining)).toEqual([0]);
+    await f.rule("require_approval", read, 5);
+    await expect(f.call("second")).rejects.toMatchObject({ reasonCode: "rate_limited" });
+    expect(await h.db.select().from(toolActionRequests)).toHaveLength(0);
+  });
+});

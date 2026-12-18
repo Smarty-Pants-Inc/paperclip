@@ -1,6 +1,7 @@
 import { and, eq, inArray, isNotNull, or, sql } from "drizzle-orm";
 import { agents, environments, heartbeatRuns, issues, type Db } from "@paperclipai/db";
 import { environmentService } from "../environments.js";
+import { runAdmittedProjectIdSql } from "../admitted-project.js";
 import { resolveFreshHeartbeatEnvironmentId } from "../heartbeat/environment-selection.js";
 import { resolveCoreTrustPreset } from "../trust-preset-resolver.js";
 import { parseIssueExecutionWorkspaceSettings } from "../execution-workspace-policy.js";
@@ -73,7 +74,8 @@ export async function requestHeldNativeConfigurationEndForTargets(tx: Db, target
         // environment consumers belong to this held-turn fence; pre-launch
         // freshness is checked separately, never inferred from a missing id.
         : target.targetType === "environment" ? sql`${heartbeatRuns.contextSnapshot} #>> '{paperclipEnvironment,id}' = ${target.targetId}`
-        : or(sql`${heartbeatRuns.contextSnapshot} #>> '{paperclipWorkspace,projectId}' = ${target.targetId}`,
+        : or(sql`${runAdmittedProjectIdSql()} = ${target.targetId}`,
+          sql`${heartbeatRuns.contextSnapshot} #>> '{paperclipWorkspace,projectId}' = ${target.targetId}`,
           inArray(heartbeatRuns.nativeIssueId, tx.select({ id: issues.id }).from(issues).where(and(
             eq(issues.projectId, target.targetId), eq(issues.companyId, heartbeatRuns.companyId))))),
     ))),

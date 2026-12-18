@@ -1,4 +1,5 @@
 import { notifyIssueAttentionRetentionWork } from "../retention-work-notifications.js";
+import { newRunSnapshot } from "../admitted-project.js";
 import { notifyScheduledRetryDispatch } from "../run-dispatch-notifications.js";
 import { randomUUID } from "node:crypto";
 import { and, eq, inArray, sql } from "drizzle-orm";
@@ -195,7 +196,7 @@ async function materializeNativeFreshSessionRetry(input: NativeRetryTarget, lane
     retryOfRunId: run.id, scheduledRetryReason: lane.reason,
     scheduledRetryAttempt: attempt, scheduledRetryAt: dueAt,
     error: lane.message, errorCode: lane.reason,
-    contextSnapshot,
+    contextSnapshot: await newRunSnapshot(input.tx, run.companyId, input.issueId, contextSnapshot),
   });
   return retryId;
 }

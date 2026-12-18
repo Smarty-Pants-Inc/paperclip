@@ -281,9 +281,9 @@ import {
   REMOTE_URL_SECRET_CONFIG_PATH,
   remoteUrlCredentialMatchesPublicUrl,
 } from "./remote-url-credentials.js";
+import { runAdmittedProjectIdSql, runAdmittedNoProjectSql } from "./admitted-project.js";
 import {
   createToolAccessDecisionCache,
-  runContextSnapshotString,
   toolAccessPolicyService,
   type ToolAccessDecisionCache,
 } from "./tool-access-policy.js";
@@ -2736,6 +2736,7 @@ export function createToolGatewayService(
       status: string;
       issueId: string | null;
       projectId: string | null;
+      admittedNoProject: boolean;
     };
   }): Promise<{ issueId: string | null; projectId: string | null }> {
     const scope = matchingToolDiscoveryScope(db, {
@@ -2751,7 +2752,8 @@ export function createToolGatewayService(
           agentId: heartbeatRuns.agentId,
           status: heartbeatRuns.status,
           issueId: boundRunIssueIdSql(),
-          projectId: runContextSnapshotString("projectId"),
+          projectId: runAdmittedProjectIdSql(),
+          admittedNoProject: runAdmittedNoProjectSql(),
         })
         .from(heartbeatRuns)
         .where(eq(heartbeatRuns.id, input.runId))
@@ -2779,9 +2781,8 @@ export function createToolGatewayService(
       const snapshotProjectId = stringValue(run.projectId);
       if (
         (input.issueId && snapshotIssueId && input.issueId !== snapshotIssueId) ||
-        (input.projectId &&
-          snapshotProjectId &&
-          input.projectId !== snapshotProjectId)
+        (input.projectId && (run.admittedNoProject ||
+          (snapshotProjectId && input.projectId !== snapshotProjectId)))
       ) {
         throw new ToolGatewayHttpError(
           403,
@@ -2804,14 +2805,16 @@ export function createToolGatewayService(
             "run_context_mismatch",
           );
         }
-        if (projectId && projectId !== issue.projectId) {
+        // Only the run's own saved task can move. Never accept a mismatch
+        // supplied by the caller. The policy also checks the live restrictions.
+        if (projectId && projectId !== issue.projectId && !(snapshotIssueId && snapshotProjectId)) {
           throw new ToolGatewayHttpError(
             403,
             "Project context does not match issue context",
             "run_context_mismatch",
           );
         }
-        projectId = projectId ?? issue.projectId;
+        if (!run.admittedNoProject) projectId ??= issue.projectId;
       }
       if (projectId) {
         const [project] = await db
@@ -10856,7 +10859,8 @@ export function createToolGatewayService(
           status: heartbeatRuns.status,
           responsibleUserId: heartbeatRuns.responsibleUserId,
           issueId: boundRunIssueIdSql(),
-          projectId: runContextSnapshotString("projectId"),
+          projectId: runAdmittedProjectIdSql(),
+          admittedNoProject: runAdmittedNoProjectSql(),
         })
         .from(heartbeatRuns)
         .where(eq(heartbeatRuns.id, tokenRunId))
@@ -11813,6 +11817,17 @@ export function createToolGatewayService(
     session: ToolGatewaySession,
     identityContextId: string | undefined,
   ) {
+    // Both the confirmation and its later dispatch rebuild this session. The
+    // issuing run may have finished, so restore its binding without requiring
+    // an active session. The policy rechecks the live task's restrictions.
+    if (session.runId && session.issueId) {
+      const [origin] = await db.select({ issueId: boundRunIssueIdSql(), projectId: runAdmittedProjectIdSql(),
+        admittedNoProject: runAdmittedNoProjectSql() }).from(heartbeatRuns)
+        .where(and(eq(heartbeatRuns.companyId, session.companyId), eq(heartbeatRuns.id, session.runId)));
+      if (origin?.issueId === session.issueId && (origin.projectId || origin.admittedNoProject)) {
+        session.projectId = origin.projectId;
+      }
+    }
     if (session.gatewayTokenId && session.gatewayId) {
       const [token] = await db.select({ subjectType: toolMcpGatewayTokens.subjectType, issuer: toolMcpGatewayTokens.createdByAgentId, userId: toolMcpGatewayTokens.responsibleUserId })
         .from(toolMcpGatewayTokens).where(and(eq(toolMcpGatewayTokens.id, session.gatewayTokenId), eq(toolMcpGatewayTokens.companyId, session.companyId), eq(toolMcpGatewayTokens.gatewayId, session.gatewayId)));

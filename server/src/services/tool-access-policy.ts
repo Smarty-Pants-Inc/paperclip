@@ -55,6 +55,7 @@ import {
 } from "./tool-profile-binding-precedence.js";
 import { recordToolRuntimeAuditWriteFailure } from "./tool-runtime-metrics.js";
 import { createRunSecretRedactionRegistry } from "./run-secret-redaction.js";
+import { runAdmittedProjectIdSql, runAdmittedNoProjectSql } from "./admitted-project.js";
 import { canonicalToolArguments, maskProviderSecrets, priorToolRequestIdentityHash, readSignedToolArgumentsPayload, toolRequestIdentityHash,
   WITHHELD_SHAPE_DIGEST, withheldProviderShapeDigest } from "./tool-content-guards.js";
 import {
@@ -84,6 +85,8 @@ export type ToolAccessContext = {
   heartbeatRunId: string | null;
   issueId: string | null;
   projectId: string | null;
+  /** Only restrictions, never grants, come from the task's new project. */
+  movedToProjectId?: string | null;
   routineId: string | null;
   gatewayId: string | null;
   applicationId: string | null;
@@ -233,6 +236,7 @@ type DecisionCacheState = {
     agentId: string;
     issueId: string | null;
     projectId: string | null;
+    admittedNoProject: boolean;
     routineId: string | null;
   }> | undefined;
   lastIssueId: string | null;
@@ -1799,15 +1803,11 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
     if (originatingAgentId && (input.actor.actorType !== "agent" || input.actor.actorId !== originatingAgentId)) {
       return { ok: false, redaction, decision: decision("deny", "deny_run_context_mismatch", "Run origin does not match the authenticated actor.", [], [], { redactionPlan: redaction.redactionPlan }) };
     }
+    let keepAdmission = false;
+    let movedToProjectId: string | null | undefined;
     if (heartbeatRunId) {
       const runId = heartbeatRunId;
-      let runRows: Array<{
-        companyId: string;
-        agentId: string;
-        issueId: string | null;
-        projectId: string | null;
-        routineId: string | null;
-      }>;
+      let runRows: NonNullable<DecisionCacheState["lastRunRows"]>;
       if (cacheState && cacheState.lastRunId === runId && cacheState.lastRunRows !== undefined) {
         runRows = cacheState.lastRunRows;
       } else {
@@ -1821,7 +1821,8 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
                   companyId: heartbeatRuns.companyId,
                   agentId: heartbeatRuns.agentId,
                   issueId: boundRunIssueIdSql(),
-                  projectId: runContextSnapshotString("projectId"),
+                  projectId: runAdmittedProjectIdSql(),
+                  admittedNoProject: runAdmittedNoProjectSql(),
                   routineId: runContextSnapshotString("routineId"),
                 })
                 .from(heartbeatRuns)
@@ -1840,10 +1841,11 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
       const runProjectId = nonBlankString(run.projectId);
       const runRoutineId = nonBlankString(run.routineId);
       if ((issueId && runIssueId && issueId !== runIssueId)
-        || (projectId && runProjectId && projectId !== runProjectId)
+        || (projectId && (run.admittedNoProject || (runProjectId && projectId !== runProjectId)))
         || (routineId && runRoutineId && routineId !== runRoutineId)) {
         return { ok: false, redaction, decision: decision("deny", "deny_run_context_mismatch", "Supplied run context does not match the stored heartbeat context.", [], [], { redactionPlan: redaction.redactionPlan }) };
       }
+      keepAdmission = Boolean(runIssueId && (runProjectId || run.admittedNoProject));
       issueId = runIssueId ?? issueId;
       projectId = runProjectId ?? projectId;
       routineId = runRoutineId ?? routineId;
@@ -1870,10 +1872,11 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
       if (!issue || issue.companyId !== input.companyId) {
         return { ok: false, redaction, decision: decision("deny", "deny_company_boundary", "Issue context is outside the company.", [], [], { redactionPlan: redaction.redactionPlan }) };
       }
-      if (projectId && projectId !== issue.projectId) {
+      if (keepAdmission) {
+        if (projectId !== issue.projectId) movedToProjectId = issue.projectId;
+      } else if (projectId && projectId !== issue.projectId) {
         return { ok: false, redaction, decision: decision("deny", "deny_run_context_mismatch", "Project context does not match the issue context.", [], [], { redactionPlan: redaction.redactionPlan }) };
-      }
-      projectId = projectId ?? issue.projectId;
+      } else projectId ??= issue.projectId;
     }
     if (projectId) {
       const contextProjectId = projectId;
@@ -2116,6 +2119,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
         heartbeatRunId,
         issueId,
         projectId,
+        ...(movedToProjectId !== undefined ? { movedToProjectId } : {}),
         routineId,
         gatewayId,
         applicationId,
@@ -2729,7 +2733,42 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
         },
       );
     }
-    const matchingPolicies = policyMatch.matching;
+    let matchingPolicies = policyMatch.matching;
+    let movedApproval: ToolAccessDecision | undefined;
+    if (ctx.movedToProjectId !== undefined) {
+      const moved = { ...ctx, projectId: ctx.movedToProjectId };
+      const current = matchEnabledToolPolicies(enabledPolicies, moved);
+      if ("unsupportedConditions" in current) {
+        return decision("deny", "deny_policy_block", "Tool access denied because a matching policy uses unsupported runtime conditions.",
+          effectiveProfileIds, [current.unsupportedConditions.policy.id], { redactionPlan: redaction.redactionPlan });
+      }
+      // The ordinary policy loop takes the first match. On a move, a grant of
+      // either priority must not override a block in either project. Never
+      // expose a policy's private description in the refusal.
+      const blocks = [...matchingPolicies, ...current.matching].filter(({ policy }) => policy.policyType === "block");
+      const first = blocks[0];
+      if (first) return decision("deny", "deny_policy_block", "Tool access is blocked by policy.",
+        effectiveProfileIds, [...new Set(blocks.map(({ policy }) => policy.id))], { redactionPlan: redaction.redactionPlan,
+          policyExplanation: { policyId: first.policy.id, policyType: "block", selectorMatched: true,
+            conditionsMatched: first.conditionEvaluation.matchedGroups } });
+      // Keep the admission side's grant semantics. Limits in either project
+      // restrict execution even before approval, once per distinct policy.
+      const rates = new Map([...matchingPolicies, ...current.matching]
+        .filter(({ policy }) => policy.policyType === "rate_limit").map(match => [match.policy.id, match]));
+      matchingPolicies = [...rates.values(), ...matchingPolicies.filter(({ policy }) => !rates.has(policy.id))];
+      // An approval is not itself a grant: only replace an otherwise allowed
+      // decision. In particular a default denial stays invisible in discovery.
+      const approval = current.matching.find(({ policy }) => policy.policyType === "require_approval");
+      if (approval) movedApproval = requireApproval(ctx, "requires_approval_policy", "Tool access requires approval.",
+        effectiveProfileIds, [approval.policy.id], { redactionPlan: redaction.redactionPlan,
+          policyExplanation: { policyId: approval.policy.id, policyType: "require_approval", selectorMatched: true,
+            conditionsMatched: approval.conditionEvaluation.matchedGroups } });
+      const movedProfiles = await effectiveProfiles(moved, cache, cacheState);
+      if (movedProfiles.entries.some(entry => entry.effect === "exclude" && profileEntryMatches(entry, moved))) {
+        return decision("deny", "deny_policy_block", "Tool access is excluded by a profile of the project the task moved to.",
+          effectiveProfileIds, [], { redactionPlan: redaction.redactionPlan });
+      }
+    }
     if (matchingPolicies.length > 0) {
       const explicitBlock = matchingPolicies.find(({ policy }) => policy.policyType === "block");
       for (const { policy, conditionEvaluation } of matchingPolicies) {
@@ -2796,6 +2835,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
               { redactionPlan: redaction.redactionPlan, policyExplanation },
             );
           }
+          if (movedApproval) return movedApproval;
           if (input.consumeRateLimit === true && !options.admittedInvocationId) {
             await recordTrustRuleHit(policy, ctx, redaction, input.request.arguments);
           }
@@ -2830,7 +2870,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
           return requireApproval(ctx, "requires_approval_policy", policy.description ?? "Tool access requires approval.", effectiveProfileIds, [policy.id], { redactionPlan: redaction.redactionPlan, policyExplanation });
         }
         if (policy.policyType === "allow") {
-          return decision("allow", "allow_policy", "Tool access allowed by policy.", effectiveProfileIds, [policy.id], { redactionPlan: redaction.redactionPlan, policyExplanation });
+          return movedApproval ?? decision("allow", "allow_policy", "Tool access allowed by policy.", effectiveProfileIds, [policy.id], { redactionPlan: redaction.redactionPlan, policyExplanation });
         }
       }
     }
@@ -2877,7 +2917,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
       }
     }
     if (grantedExplicitly) {
-      return decision("allow", "allow_explicit_grant", "Tool access allowed by explicit grant.", effectiveProfileIds, [], { redactionPlan: redaction.redactionPlan });
+      return movedApproval ?? decision("allow", "allow_explicit_grant", "Tool access allowed by explicit grant.", effectiveProfileIds, [], { redactionPlan: redaction.redactionPlan });
     }
     if (blockedByConnectionInstall) {
       return decision("deny", "deny_connection_not_installed",
@@ -2888,7 +2928,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
       ? selectPermittingProfiles(profileState.profiles, profileState.entriesByProfile, ctx).length > 0
       : permittedByProfile;
     if (allowedByProfile) {
-      return decision("allow", "allow_profile", "Tool access allowed by effective profile.", effectiveProfileIds, [], { redactionPlan: redaction.redactionPlan });
+      return movedApproval ?? decision("allow", "allow_profile", "Tool access allowed by effective profile.", effectiveProfileIds, [], { redactionPlan: redaction.redactionPlan });
     }
 
     return decision("deny", "deny_default", "No effective tool profile, grant, or allow policy permits this call.", effectiveProfileIds, [], { redactionPlan: redaction.redactionPlan });
@@ -3149,6 +3189,29 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
     return { invocation, replayed: false, actionRequest };
   }
 
+  // A one-shot approval can follow its run across a move. A durable permission
+  // (and every approval counted towards it) needs the same project on both sides.
+  async function reviewedInvocations(companyId: string, ids: string[]) {
+    const rows = await db.select({
+      invocation: toolInvocations,
+      issueId: issues.id,
+      projectId: issues.projectId,
+      runId: heartbeatRuns.id,
+      runIssueId: boundRunIssueIdSql(),
+      admitted: runAdmittedProjectIdSql(),
+      unscoped: runAdmittedNoProjectSql(),
+    }).from(toolInvocations)
+      .leftJoin(issues, and(eq(issues.id, toolInvocations.issueId), eq(issues.companyId, companyId)))
+      .leftJoin(heartbeatRuns, and(eq(heartbeatRuns.id, toolInvocations.runId), eq(heartbeatRuns.companyId, companyId)))
+      .where(and(eq(toolInvocations.companyId, companyId), inArray(toolInvocations.id, ids)));
+    return rows.map(({ invocation, issueId, projectId, runId, runIssueId, admitted, unscoped }) => ({
+      invocation, projectId,
+      sameScope: invocation.issueId === issueId && invocation.runId === runId
+        && (!runIssueId || runIssueId === issueId)
+        && (admitted === null && !unscoped || admitted === projectId),
+    }));
+  }
+
   async function matchingApprovedActionRequestCount(input: {
     companyId: string;
     invocation: typeof toolInvocations.$inferSelect;
@@ -3161,27 +3224,17 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
       .where(and(eq(toolActionRequests.companyId, input.companyId), inArray(toolActionRequests.status, ["approved", "executed"])));
     if (rows.length === 0) return 0;
     const invocationIds = rows.map((row) => row.invocationId);
-    const invocations = await db
-      .select()
-      .from(toolInvocations)
-      .where(and(eq(toolInvocations.companyId, input.companyId), inArray(toolInvocations.id, invocationIds)));
-    const byId = new Map(invocations.map((row) => [row.id, row]));
-    const issueIds = [...new Set(invocations.map((row) => row.issueId).filter((id): id is string => Boolean(id)))];
-    const issueRows = issueIds.length > 0
-      ? await db
-        .select({ id: issues.id, projectId: issues.projectId })
-        .from(issues)
-        .where(and(eq(issues.companyId, input.companyId), inArray(issues.id, issueIds)))
-      : [];
-    const issueProjectById = new Map(issueRows.map((row) => [row.id, row.projectId]));
+    const invocations = await reviewedInvocations(input.companyId, invocationIds);
+    const byId = new Map(invocations.map((row) => [row.invocation.id, row]));
     const allowedHashes = new Set([
       ...(input.filters.allowedHashes ?? []),
       ...(input.filters.exactHash ? [input.filters.exactHash] : []),
       ...(input.invocation.argumentsHash ? [input.invocation.argumentsHash] : []),
     ]);
     return rows.filter((row) => {
-      const invocation = byId.get(row.invocationId);
-      if (!invocation) return false;
+      const reviewed = byId.get(row.invocationId);
+      if (!reviewed?.sameScope) return false;
+      const { invocation, projectId } = reviewed;
       if (invocation.toolName !== input.invocation.toolName) return false;
       if (invocation.applicationId !== input.invocation.applicationId) return false;
       if (invocation.connectionId !== input.invocation.connectionId) return false;
@@ -3195,7 +3248,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
         agentId: invocation.agentId,
         heartbeatRunId: invocation.runId,
         issueId: invocation.issueId,
-        projectId: invocation.issueId ? issueProjectById.get(invocation.issueId) ?? null : null,
+        projectId,
         routineId: null,
         gatewayId: null,
         connectionTransport: null,
@@ -3341,12 +3394,10 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
     if (actionRequest.status !== "approved" && actionRequest.status !== "executed") {
       throw unprocessable("Trust rules can only be created from approved or executed action requests");
     }
-    const [invocation] = await db
-      .select()
-      .from(toolInvocations)
-      .where(and(eq(toolInvocations.id, actionRequest.invocationId), eq(toolInvocations.companyId, input.companyId)))
-      .limit(1);
-    if (!invocation) throw notFound("Tool invocation not found");
+    const [reviewed] = await reviewedInvocations(input.companyId, [actionRequest.invocationId]);
+    if (!reviewed) throw notFound("Tool invocation not found");
+    if (!reviewed.sameScope) throw unprocessable("Cannot remember a permission across a project change. Approve once instead.");
+    const { invocation, projectId: issueProjectId } = reviewed;
     if (invocation.policyDecision !== "require_approval") {
       throw unprocessable("Trust rules must be promoted from approval-required tool actions");
     }
@@ -3354,20 +3405,10 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
       throw unprocessable("Trust rule promotion requires a reviewed tool catalog version on the source action request");
     }
 
-    const [issue] = invocation.issueId
-      ? await db
-        .select({ projectId: issues.projectId })
-        .from(issues)
-        .where(and(eq(issues.id, invocation.issueId), eq(issues.companyId, input.companyId)))
-        .limit(1)
-      : [null];
-    const reviewedSelectors = reviewedTrustRuleSelectorValues({
-      invocation,
-      issueProjectId: issue?.projectId ?? null,
-    });
+    const reviewedSelectors = reviewedTrustRuleSelectorValues({ invocation, issueProjectId });
     const selectors = trustRuleSelectors({
       invocation,
-      issueProjectId: issue?.projectId ?? null,
+      issueProjectId,
       selectors: input.body.selectors,
       scope: input.body.scope,
     });

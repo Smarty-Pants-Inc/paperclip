@@ -1,4 +1,5 @@
 import { ANTIGRAVITY_SWARM_UNAVAILABLE } from "../antigravity-swarm-refusal.js";
+import { newRunSnapshot } from "../admitted-project.js";
 import { TRUST_PRESET_DENY_REASONS } from "../trust-preset-resolver.js";
 import { notifyTerminalWorkspaceWork } from "../terminal-workspace-work.js";
 import { settleReattachRun } from "./run-admission.js";
@@ -2829,8 +2830,7 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
         .then((rows) => rows[0]);
 
       await notifyRunDispatch(tx, { companyId: run.companyId, issueId });
-      const queuedRun = await tx
-        .insert(heartbeatRuns)
+      const queuedRun = await tx.insert(heartbeatRuns)
         .values({
           companyId: run.companyId,
           agentId: run.agentId,
@@ -2840,7 +2840,7 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
           triggerDetail: "system",
           status: "queued",
           wakeupRequestId: wakeupRequest.id,
-          contextSnapshot: retryContextSnapshot,
+          contextSnapshot: await newRunSnapshot(tx, run.companyId, issueId, retryContextSnapshot),
           responsibleUserId,
           sessionIdBefore: sessionBefore,
           retryOfRunId: run.id,
