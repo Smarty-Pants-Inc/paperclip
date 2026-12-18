@@ -68,7 +68,7 @@ describe.skipIf(!support.supported)("usage receipt PostgreSQL reads", () => {
     expect(Buffer.byteLength(JSON.stringify(stored))).toBeGreaterThan(512 * 1024);
   });
 
-  it.each(["run event", "finalization"])("commits a usage receipt after concurrent %s between company validation and the run lock", async mode => {
+  it.each(["run event", "finalization"])("commits a usage receipt after concurrent %s between the start of its transaction and the run lock", async mode => {
     const f = await fixture();
     let interleavings = 0;
     const observed = new Proxy(db, { get(target, key) {
@@ -80,12 +80,11 @@ describe.skipIf(!support.supported)("usage receipt PostgreSQL reads", () => {
             const builder = transaction.select(...fields), from = builder.from.bind(builder);
             builder.from = ((...args: Parameters<typeof from>) => {
               const query = from(...args);
-              if (args[0] === companies) {
+              if (args[0] === heartbeatRuns && interleavings === 0) {
                 const execute = query.execute.bind(query);
                 query.execute = async (...executeArgs: Parameters<typeof execute>) => {
-                  const rows = await execute(...executeArgs);
-                  // Commit the other writer after the snapshot starts, before
-                  // the receipt can acquire the run row next.
+                  // The receipt's first statement is its run-row lock. Commit the other writer after its transaction began,
+                  // before that lock is taken.
                   if (mode === "run event") {
                     await appendHeartbeatRunEvent(db, { companyId: f.companyId, runId: f.runId,
                       agentId: f.agentId, eventType: "lifecycle", message: "stream advanced" });
@@ -94,7 +93,7 @@ describe.skipIf(!support.supported)("usage receipt PostgreSQL reads", () => {
                       status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, f.runId));
                   }
                   interleavings++;
-                  return rows;
+                  return execute(...executeArgs);
                 };
               }
               return query;

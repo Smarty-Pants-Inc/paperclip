@@ -26,19 +26,25 @@ export async function withAccountingTransaction<T>(db: Db, companyId: string, wo
  * an uncertain commit must be replayed by its durable operation identity.
  * A writer whose mutable reads are protected by an aggregate row lock can use
  * READ COMMITTED, so unrelated updates before that lock do not invalidate its
- * snapshot. Multi-aggregate readers keep the default consistent snapshot. */
+ * snapshot. Multi-aggregate readers keep the default consistent snapshot.
+ * `lean` is for a writer whose first statement is its aggregate's lock, taken by id AND company: a company that does not exist has no such
+ * row, so the writer's own not-found answers, and no statement is spent on the company. It also sends no isolation statement and runs at
+ * the database's default, READ COMMITTED (PostgreSQL's, and the only level any deployment here configures); a deployment that changed the
+ * default still gets correct accounting, because the retry above settles every serialization failure. */
 export async function withOperationAccountingTransaction<T>(db: Db, companyId: string,
   work: (tx: Db, publications: ActivityPublication[]) => Promise<T>,
-  options: { isolationLevel?: "read committed" } = {}): Promise<T> {
+  options: { isolationLevel?: "read committed"; lean?: true } = {}): Promise<T> {
   for (let attempt = 0; ; attempt++) {
     const publications: ActivityPublication[] = [];
     try {
       const result = await withBudgetSpan("budget.accounting.transaction", () => db.transaction(async transaction => {
         const tx = transaction as unknown as Db;
-        const [company] = await tx.select({ id: companies.id }).from(companies).where(eq(companies.id, companyId));
-        if (!company) throw notFound("Company not found");
+        if (!options.lean) {
+          const [company] = await tx.select({ id: companies.id }).from(companies).where(eq(companies.id, companyId));
+          if (!company) throw notFound("Company not found");
+        }
         return work(tx, publications);
-      }, { isolationLevel: options.isolationLevel ?? "repeatable read" }));
+      }, options.lean ? undefined : { isolationLevel: options.isolationLevel ?? "repeatable read" }));
       publishAccountingActivities(companyId, publications);
       return result;
     } catch (error) {

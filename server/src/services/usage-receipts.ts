@@ -6,7 +6,7 @@ import { promises as fs } from "node:fs";
 import path from "node:path";
 import { z } from "zod";
 import { and, eq, isNull, sql } from "drizzle-orm";
-import { heartbeatRuns, runUsageReceipts, costEvents, costAdjustments, type Db } from "@paperclipai/db";
+import { heartbeatRuns, runUsageReceipts, costEvents, costAdjustments, primeDatabaseWorkTransactionId, type Db } from "@paperclipai/db";
 import type { AdapterExecutionResult, AdapterUsageCheckpoint } from "@paperclipai/adapter-utils";
 import { centsToUnits, compareCents, normalizeCents, pricingProvenanceSchema, usdToUnits, unitsToCents } from "@paperclipai/shared";
 import { idleAccountingSpoolPath, registerIdleSpoolDirectory } from "./idle-local-work.js";
@@ -102,17 +102,22 @@ function acceptedReceiptSequence(usage: Record<string, unknown>, reconciled?: Us
 export async function persistUsageReceiptInTransaction(tx: Db, raw: UsageReceiptEnvelope) {
   const envelope = envelopeSchema.parse(raw);
   const hash = receiptFingerprint(envelope);
+  // Locking a row gives this transaction its id, so the same statement hands it to the work signals below instead of a statement of its own.
   const [run] = await tx.select({
     id: heartbeatRuns.id, agentId: heartbeatRuns.agentId, status: heartbeatRuns.status,
-    usageJson: heartbeatRuns.usageJson, costAccountedAt: heartbeatRuns.costAccountedAt,
+    usageJson: heartbeatRuns.usageJson, costAccountedAt: heartbeatRuns.costAccountedAt, costAccountingPending: heartbeatRuns.costAccountingPending,
+    xid: sql<string>`pg_current_xact_id()::text`,
   }).from(heartbeatRuns).where(and(eq(heartbeatRuns.id, envelope.runId), eq(heartbeatRuns.companyId, envelope.companyId))).for("update");
   if (!run) throw notFound("Accounting run not found");
-  const [existing] = await tx.select().from(runUsageReceipts).where(and(eq(runUsageReceipts.companyId, envelope.companyId), eq(runUsageReceipts.runId, envelope.runId), eq(runUsageReceipts.sourceId, envelope.sourceId), eq(runUsageReceipts.sequence, envelope.sequence)));
-  if (existing && existing.receiptHash !== hash) throw conflict("Conflicting usage checkpoint replay");
-  if (!existing) await tx.insert(runUsageReceipts).values({
+  primeDatabaseWorkTransactionId(tx, run.xid);
+  // One statement for a new receipt. Only a receipt that was already there is read back, to tell a replay from a conflict.
+  const [inserted] = await tx.insert(runUsageReceipts).values({
     id: envelope.id, companyId: envelope.companyId, runId: envelope.runId, sourceId: envelope.sourceId,
     sequence: envelope.sequence, receiptHash: hash, receiptJson: envelope, complete: envelope.receipt.complete, receivedAt: new Date(envelope.receivedAt),
-  });
+  }).onConflictDoNothing({ target: [runUsageReceipts.companyId, runUsageReceipts.runId, runUsageReceipts.sourceId, runUsageReceipts.sequence] })
+    .returning({ id: runUsageReceipts.id });
+  const [existing] = inserted ? [] : await tx.select().from(runUsageReceipts).where(and(eq(runUsageReceipts.companyId, envelope.companyId), eq(runUsageReceipts.runId, envelope.runId), eq(runUsageReceipts.sourceId, envelope.sourceId), eq(runUsageReceipts.sequence, envelope.sequence)));
+  if (existing && existing.receiptHash !== hash) throw conflict("Conflicting usage checkpoint replay");
   const previous = run.usageJson ?? {};
   if (run.costAccountedAt || envelope.lateDelta) {
     const activeSource = previous.accountingReceiptSourceId === envelope.sourceId;
@@ -226,7 +231,14 @@ export async function persistUsageReceiptInTransaction(tx: Db, raw: UsageReceipt
     },
   }).where(and(eq(heartbeatRuns.id, run.id), isNull(heartbeatRuns.costAccountedAt)));
   const scope = previous.ledgerScope && typeof previous.ledgerScope === "object" ? previous.ledgerScope as Record<string, unknown> : {};
-  await queueBudgetEvaluation(tx, { companyId: envelope.companyId, agentId: run.agentId,
+  // The budget reads a live run's exposure from the projection written above: its cents, and whether the run is billed at all. A receipt
+  // that leaves both as they were (a turn start, a report of the same money, a redelivery) gives the evaluation nothing new, and the
+  // work queued for the earlier change is still there or done. Anything else, a first projection or a run already ended, is queued.
+  const billedBefore = previous.billingType !== "subscription_included" && previous.billingType !== "subscription";
+  const billedNow = billingType !== "subscription_included" && billingType !== "subscription";
+  const exposureUnchanged = canonicalProjection && previousCost !== null && observedCost !== null && compareCents(observedCost, previousCost) === 0
+    && billedBefore === billedNow && run.costAccountingPending === true && ["queued", "running"].includes(run.status);
+  if (!exposureUnchanged) await queueBudgetEvaluation(tx, { companyId: envelope.companyId, agentId: run.agentId,
     projectId: typeof scope.projectId === "string" ? scope.projectId : null });
   return { reconciliationRequired: false };
 }
@@ -449,10 +461,11 @@ export async function persistUsageReceipt(db: Db, raw: UsageReceiptEnvelope) {
   // Late evidence is committed as run-level debt that accounting resolves or
   // surfaces. It never fails the delivering session or an unrelated later run.
   // The run row lock protects every mutable receipt/accounting read below.
-  // READ COMMITTED sees the current row when the lock is acquired, even if a
-  // run-log append changed it after the transaction checked the company.
+  // It is the transaction's first statement (`lean`: no company read, no
+  // isolation statement, the database's default READ COMMITTED), so it sees the
+  // current row even if a run-log append changed it after the transaction began.
   await withOperationAccountingTransaction(db, envelope.companyId,
-    tx => persistUsageReceiptInTransaction(tx, envelope), { isolationLevel: "read committed" });
+    tx => persistUsageReceiptInTransaction(tx, envelope), { lean: true });
 }
 
 export async function replayUsageReceipts(db: Db, directory = usageReceiptSpoolPath(), limit = 100) {
