@@ -912,6 +912,8 @@ type WarmNativeSession = {
   idleCloseRetries?: number;
   /** The rejection of this owner's last failed idle close. A retry that returns the same one re-attempted nothing. */
   lastIdleCloseRejection?: unknown;
+  /** The failure event of this owner's failed close: being written, or written. Unset when no write succeeded. */
+  closeFailureEvent?: "writing" | "written";
   /** Set by a terminal destroy's failed close: its retries never stop an unsaved Runner. */
   forbidUnsettledStop?: boolean;
   /** Set by a terminal destroy's failed close: runs once after a later close of this owner succeeds (its save is confirmed). */
@@ -1022,7 +1024,7 @@ async function closeWarmNativeSession(entry: WarmNativeSession, reason: string, 
   time?: PredecessorStepTimer;
   /** Called once the retirement settled, with the Runner's own step durations (whole ms) when it reported them. */
   onClosed?: (timings: Readonly<Record<string, number>> | undefined) => void;
-  /** Whether a failure leaves its error event on the owner run. A retry of a failed idle close does not add another. */
+  /** Whether a failure leaves its error event on the owner run. A retry of a failed idle close adds none once one is written. */
   recordFailure?: boolean;
 }) {
   if (entry.controllerDetachedForRestart) return detachReleasedWarmNativeSession(entry);
@@ -1090,7 +1092,11 @@ async function recordWarmCloseFailure(entry: WarmNativeSession, error: unknown, 
     payload: { reason, ...warmCloseFailureFields(error), closeAttempt,
       environmentId: entry.environmentId ?? null, providerLeaseId: entry.providerLeaseId ?? null },
   });
-  await (entry.inRunAttempt ? entry.inRunAttempt(append) : append()).catch(() => undefined);
+  entry.closeFailureEvent ??= "writing";
+  const written = await (entry.inRunAttempt ? entry.inRunAttempt(append) : append()).then(() => true, () => false);
+  // Only a committed event counts: a refused write leaves the next failure to record it.
+  if (written) entry.closeFailureEvent = "written";
+  else if (entry.closeFailureEvent === "writing") entry.closeFailureEvent = undefined;
 }
 
 function warmSandboxRunner(target?: AdapterExecutionTarget | null): WarmNativeSession["sandboxRunner"] {
@@ -10556,9 +10562,9 @@ function armWarmNativeSessionIdleTimer(
     current.busy = true;
     const released = current.released === true;
     if (!released) current.closeOnReleaseReason = "warm native session idle timeout";
-    // One failed idle close leaves one error event on the owner run; its retries add none.
+    // One failed idle close leaves one error event on the owner run. A retry records one only while none was written.
     const closing = (released ? detachReleasedWarmNativeSession(current)
-      : closeWarmNativeSession(current, current.closeOnReleaseReason!, "idle_timer", { recordFailure: !current.idleCloseRetries }))
+      : closeWarmNativeSession(current, current.closeOnReleaseReason!, "idle_timer", { recordFailure: !current.closeFailureEvent }))
       .then(async () => {
         forgetWarmNativeSession(sessionId, current);
         if (released) return;
@@ -10588,8 +10594,9 @@ function armWarmNativeSessionIdleTimer(
             forgetWarmNativeSession(sessionId, current);
             return;
           }
-          if (repeated) {
-            // No later retry can do more. Keep the owner, as base does after its retries.
+          if (repeated && (current.idleCloseRetries ?? 0) >= WARM_IDLE_CLOSE_MAX_RETRIES) {
+            // The close cannot be attempted again, so the backoff could do nothing more. Base's bounded retries (and the
+            // check above, which can still prove the owner gone) are spent: keep the owner, as base does.
             logger.warn({ runId: current.runId, issueId: current.issueId, environmentId: current.environmentId,
               providerLeaseId: current.providerLeaseId ?? null, closeAttempt: (current.idleCloseRetries ?? 0) + 1 },
             "idle warm native session close returned its earlier failure; stopped retrying it");
