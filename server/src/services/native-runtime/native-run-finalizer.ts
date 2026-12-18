@@ -2451,8 +2451,16 @@ export async function finalizeNativeRun(input: {
         const blockers = error instanceof HttpError && error.status === 422
           ? record(error.details).unresolvedBlockerIssueIds : null;
         if (decision.statusAction !== "in_progress" || !Array.isArray(blockers) || !blockers.length) throw error;
+        // Plan delivery requires an in_progress projection. Keep its normal
+        // retry instead of committing without the guarded plan comment.
+        if (decision.reasonCode === "native_plan_accepted_waiting_for_continuation") throw error;
+        // Keep the reason and its guards: the committer uses them to post a
+        // Board answer exactly once and to revalidate external responses.
+        // Only a continuation wake would start the blocked work.
+        const blockedWake = decision.effects.some(effect => effect.kind === "enqueue_continuation");
         decision = { ...decision, statusAction: "preserve", toStatus: authoritativeStatus(authoritativeIssue.status),
-          reasonCode: "dependency_blocked_status_preserved", unblockDescriptor: null, effects: [{ kind: "release_checkout" }] };
+          reasonCode: blockedWake ? "dependency_blocked_status_preserved" : decision.reasonCode,
+          effects: decision.effects.map(effect => effect.kind === "enqueue_continuation" ? { kind: "release_checkout" } : effect) };
         return commitDecision();
       });
       crashPoint("native.finalize.after_decision_before_projection");
