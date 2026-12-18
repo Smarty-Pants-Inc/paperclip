@@ -154,7 +154,7 @@ describe("the opening of a kept native session's next turn", () => {
   // What a run delivered is what its submitted opening carried WHOLE (its receipt), not everything its snapshot held:
   // a comment the bootstrap history clipped is still owed.
   async function keptSessionRuns(issue: Awaited<ReturnType<typeof task>>, posts: Array<{ body: string; atMinute: number }[]>,
-    controlTurns: Record<number, Record<string, unknown>> = {}, options: { sessionEvents?: boolean } = {}) {
+    controlTurns: Record<number, Record<string, unknown>> = {}, options: { sessionEvents?: boolean; warmAttach?: boolean } = {}) {
     const sessionId = randomUUID(), providerSessionId = randomUUID();
     const start = Date.now() - 6 * 60 * 60_000;
     let previousRunId: string | null = null;
@@ -204,6 +204,9 @@ describe("the opening of a kept native session's next turn", () => {
       await db.insert(heartbeatRunEvents).values([
         ...(options.sessionEvents ? [{ eventType: previousRunId ? "session.resumed" : "session.started",
           payload: { prpEvent: { payload: { providerSessionId } } } }] : []),
+        // A warm process the run attached to (local Codex): the run.attached event, and no session event.
+        ...(options.warmAttach && previousRunId ? [{ eventType: "run.attached",
+          payload: { prpEvent: { payload: { runId: turnRunId, sameSession: true } } } }] : []),
         { eventType: "turn.started" }, { eventType: "turn.accepted" },
       ].map((event, index) => ({ companyId, agentId, runId: turnRunId, seq: index + 1, ...event })));
       previousRunId = turnRunId;
@@ -416,4 +419,22 @@ describe("the opening of a kept native session's next turn", () => {
     expect(input.continuationPrompt).toContain("half of the bridge checks pass");
     expect(input.continuationPrompt).not.toContain(authorRunId);
   }, 60_000);
+
+  // A run that attached to the session's warm process (run.attached, no session event) submitted its compact prompt:
+  // a long post that prompt carried whole is delivered, though the bootstrap would have clipped it, and is not sent
+  // again on every later wake.
+  it("does not send again a long post a warm-attached run's compact turn carried whole", async () => {
+    const issue = await task();
+    const { deltas, postedIds, compactOpenings } = await keptSessionRuns(issue, [
+      [{ body: "First instruction", atMinute: 0 }],
+      [{ body: `Long instruction: ${"y".repeat(180_000)} END`, atMinute: 10 }],
+      [{ body: "Short superseding note", atMinute: 20 }],
+      [{ body: "Bridge post", atMinute: 30 }],
+    ], {}, { warmAttach: true });
+    expect(compactOpenings).toEqual([false, true, true, true]);
+    const [long] = postedIds[1]!;
+    expect(deltas[0]).toContain(long);
+    expect(deltas[1]).not.toContain(long);
+    expect(deltas[2]).not.toContain(long);
+  }, 120_000);
 });
