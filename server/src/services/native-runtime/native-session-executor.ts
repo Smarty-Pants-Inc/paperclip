@@ -321,7 +321,7 @@ import {
   type SandboxSyncOptions,
 } from "@paperclipai/adapter-utils/sandbox-managed-runtime";
 import { readRemoteUserHome } from "./remote-user-home.js";
-import { NativeRunnerIngressAcquisitionError, prepareNativeRemoteRunner, createNativeRunnerExecutionDriver, nativeRunnerRegistrationTrace, resolveRemoteRunnerTransportMode, type NativeRunnerAttachmentContext, type RemoteRunnerTransportMode } from "./native-runner-execution-driver.js";
+import { NativeRunnerIngressAcquisitionError, prepareNativeRemoteRunner, createNativeRunnerExecutionDriver, nativeRunnerRegistrationTrace, runAsCallingRun, resolveRemoteRunnerTransportMode, type NativeRunnerAttachmentContext, type RemoteRunnerTransportMode } from "./native-runner-execution-driver.js";
 import { NativeRunnerAttachmentRegistry } from "./native-runner-attachment-contexts.js";
 import type { Db } from "@paperclipai/db";
 import { wakeWorkspaceWaitersAfterCommit } from "../workspace-busy-wake-after-run-end.js";
@@ -16586,7 +16586,7 @@ async function executePaperclipNativeSessionAttempt(
         trace.activate(runnerSessionStartupScope);
         const providerTurnWait = nativeProviderStartedTurns(input.execution.provider)
           ? await nativeProviderTurnWaitOptions(input.db, input.execution.binding) : undefined;
-        const runExecution = () => nativeRunnerRegistrationTrace.run({ runId: input.execution.binding.runId, trace }, async () => {
+        const runExecution = () => runAsCallingRun(input.execution.binding.runId, trace, async () => {
           const stateLossCheckpoint = priorOwnerRetired && !existingWarmSession
             ? (persistedWarmSession ?? await controlPlane.loadSessionCheckpoint())
             : null;
