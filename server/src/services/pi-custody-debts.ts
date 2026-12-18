@@ -222,19 +222,42 @@ export async function checkPiCustody(db: Db, selected: Identity, options: Parame
   });
 }
 
-/** A pending stop is already absent from ordinary candidate lists. Do not mistake that absence for permission to
- * allocate a replacement. Restrict the wait to the same company, environment, workspace/task and assigned agent. */
+/** Before this feature was installed a pending stop could have no obligation. Bind it under the same lease and
+ * physical locks as a new stop, without waiting for a provider failure or relying on a migration-time inventory. */
 export async function fencePiCandidate(db: Db, input: { companyId: string; environmentId: string; executionWorkspaceId: string | null;
-  issueId: string | null; agentId: string | null }) {
-  const [debt] = await db.select({ epoch: piCustodyDebts.epoch }).from(piCustodyDebts)
-    .innerJoin(environmentLeases, eq(piCustodyDebts.leaseId, environmentLeases.id))
-    .where(and(eq(piCustodyDebts.companyId, input.companyId), eq(environmentLeases.companyId, input.companyId),
-      eq(environmentLeases.environmentId, input.environmentId), eq(environmentLeases.leasePolicy, "reuse_by_environment"),
-      eq(piCustodyDebts.provider, "boat"), sql`(${piCustodyDebts.status} = 'open' or ${piCustodyDebts.evidence} ? 'reservation')`,
-      sql`${environmentLeases.metadata}->>'agentId' = ${input.agentId}`,
-      input.executionWorkspaceId ? eq(environmentLeases.executionWorkspaceId, input.executionWorkspaceId) :
-        sql`${environmentLeases.executionWorkspaceId} is null and ${environmentLeases.issueId} = ${input.issueId}`)).limit(1);
-  if (debt) throw piCustodyPending(debt.epoch);
+  issueId: string | null; agentId: string | null; heartbeatRunId?: string | null }) {
+  const scope = and(eq(environmentLeases.companyId, input.companyId), eq(environmentLeases.provider, "boat"),
+    eq(environmentLeases.environmentId, input.environmentId), eq(environmentLeases.leasePolicy, "reuse_by_environment"),
+    sql`${environmentLeases.metadata}->>'agentId' = ${input.agentId}`,
+    input.executionWorkspaceId ? eq(environmentLeases.executionWorkspaceId, input.executionWorkspaceId) :
+      sql`${environmentLeases.executionWorkspaceId} is null and ${environmentLeases.issueId} = ${input.issueId}`);
+  const pending = and(scope, eq(environmentLeases.status, "pending_cleanup"),
+    sql`${environmentLeases.metadata} ?| array['sandboxStopAndRetain', 'nativeWorkspaceExportResume'] and not ${piCustodyHeldSql()}`);
+  const [inherited] = await db.select({ id: environmentLeases.id }).from(environmentLeases).where(pending).limit(1);
+  if (inherited) await db.transaction(async tx => {
+    const stops = await tx.select().from(environmentLeases).where(pending).orderBy(asc(environmentLeases.id)).for("update");
+    for (const stop of stops) await holdPiCustody(tx as unknown as Db, stop);
+  });
+  const [debt] = await db.select({ epoch: piCustodyDebts.epoch, leaseId: environmentLeases.id,
+    box: piCustodyDebts.providerLeaseId }).from(piCustodyDebts)
+    .innerJoin(environmentLeases, and(eq(piCustodyDebts.leaseId, environmentLeases.id),
+      eq(piCustodyDebts.providerLeaseId, environmentLeases.providerLeaseId)))
+    .where(and(scope, eq(piCustodyDebts.companyId, input.companyId), eq(piCustodyDebts.provider, "boat"),
+      sql`(${piCustodyDebts.status} = 'open' or ${piCustodyDebts.evidence} ? 'reservation')`))
+    .orderBy(desc(environmentLeases.acquiredAt), desc(piCustodyDebts.createdAt)).limit(1);
+  if (!debt) return null;
+  // Older versions could have already established another machine. The exception permits that exact successor
+  // only, never a new allocation. Neither acquisition nor its command path can use the still-held disk.
+  const [successor] = await db.select({ id: environmentLeases.id }).from(environmentLeases)
+    .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.id, environmentLeases.heartbeatRunId), eq(heartbeatRuns.companyId, input.companyId)))
+    .where(and(scope, sql`${environmentLeases.providerLeaseId} <> ${debt.box}`,
+      sql`${environmentLeases.acquiredAt} > (select prior.acquired_at from environment_leases prior where prior.id = ${debt.leaseId})`,
+      sql`${heartbeatRuns.agentId} = ${input.agentId} and ${environmentLeases.issueId} is not distinct from ${input.issueId}::uuid`,
+      sql`(${environmentLeases.status} = 'retained' or (${environmentLeases.status} = 'active' and ${heartbeatRuns.status} = 'running'
+        and ${heartbeatRuns.id} = ${input.heartbeatRunId ?? null}::uuid))`, sql`not ${piCustodyHeldSql()}`))
+    .orderBy(desc(environmentLeases.acquiredAt), desc(environmentLeases.id)).limit(1);
+  if (!successor) throw piCustodyPending(debt.epoch);
+  return { epoch: debt.epoch, successorId: successor.id };
 }
 
 export async function piWaitStillOpen(db: Db, companyId: string, epoch: unknown) {
@@ -319,8 +342,13 @@ export async function settlePiResumeFailure(db: Db, leaseId: string, reservation
     if (noSend) return null;
     const matched = lease && lease.companyId === companyId && lease.provider === provider && lease.providerLeaseId === providerLeaseId;
     const facts = matched ? await piBoxFacts(tx, lease) : { unknown: true, runs: [], runIds: [] };
+    // A lost reply spends the pin but is not a handoff. Preserve only the pending request of the same run;
+    // the next stop, proof and terminal-version/unsaved-files checks are all required again.
+    const request = history.terminalDestroy as { runId?: unknown; issueId?: unknown } | undefined;
+    const carry = matched && request && request.runId === lease.heartbeatRunId && request.issueId === lease.issueId;
     const [next] = await tx.insert(piCustodyDebts).values({ companyId, provider, providerLeaseId, leaseId,
-      evidence: { ...facts, reason: "custody_resume_unconfirmed", uncertainResume: true } }).returning();
+      evidence: { ...facts, reason: "custody_resume_unconfirmed", uncertainResume: true,
+        ...(carry ? { terminalDestroy: request } : {}) } }).returning();
     return next!.epoch;
   });
 }

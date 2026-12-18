@@ -2054,7 +2054,9 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
     let claimedAny = false;
     const sweepRow = async (row: Awaited<ReturnType<typeof selectPage>>[number]) => {
       if (pendingCleanupAttemptsInFlight.has(row.id)) return;
-      if (!hasStopOnlyCleanup(row) && await checkPiCustody(db, row)) return;
+      // An inherited stop can predate the custody table. Establish its fence before dispatch as well as
+      // at first acquisition, but never prevent the stop-only call that preserves the disk.
+      if (await checkPiCustody(db, row) && !hasStopOnlyCleanup(row)) return;
       if (!hasStopOnlyCleanup(row) && await parkAbandonedWorkspaceFilesLease(db, row, ["pending_cleanup"])) return;
       if (!hasStopOnlyCleanup(row) && await nativeWorkspaceExportPendingForLease(db, row)) {
         await deferPendingCleanupLease(row.id);

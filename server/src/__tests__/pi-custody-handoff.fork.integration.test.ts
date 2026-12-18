@@ -118,7 +118,7 @@ describe.skipIf(!support.supported)("Pi custody across real lease acquisition", 
       next: () => acquire(successor), lease, successor, box, companyId };
   }
 
-  it.each(["done", "reopened"])("never-OK: a terminal destroy during a lost cold reply follows only the same owner (%s)", async scenario => {
+  it.each(["done", "reopened", "export pending"])("never-OK: a terminal destroy during a lost cold reply follows only the same owner (%s)", async scenario => {
     const f = await retained("uncertain"), { companyId, issueId } = f;
     // The retained predecessor owns a confirmed stop. Simulate clearance of that exact generation, then a cold start.
     await db.update(environmentLeases).set({ status: "released", releasedAt: new Date(), cleanupStatus: "success", metadata: {
@@ -138,11 +138,16 @@ describe.skipIf(!support.supported)("Pi custody across real lease acquisition", 
     expect(waiting).toBe(next!.epoch);
     expect(next!.epoch).not.toBe(epoch);
     expect(next!.evidence.pin).toBeUndefined();
+    expect(next!.evidence.terminalDestroy).toMatchObject({ issueId, runId: f.runId });
     await db.update(heartbeatRuns).set({ status: "cancelled", finishedAt: new Date() }).where(eq(heartbeatRuns.id, f.successor));
     await heartbeatService(db, { environmentRuntime: f.runtime }).sweepPendingCleanupLeases({ backoffMs: 0 });
     expect(f.stoppedBoxes).toEqual([f.box]);
     expect(f.calls).not.toContain("environmentDestroyLease");
     if (scenario === "reopened") await db.update(issues).set({ status: "in_progress" }).where(eq(issues.id, issueId));
+    if (scenario === "export pending") await db.update(heartbeatRuns).set({ runnerProfileJson: { nativeWorkspaceSync: {
+      schema: "paperclip.native-workspace-sync/v3", state: "prepared", descriptorSha256: "a".repeat(64), baselineSha256: "b".repeat(64),
+      finalHostSha256: null, workspaceId: randomUUID(), leaseId: f.lease.id, providerLeaseId: f.box, remoteCwd: "/workspace",
+      resourceDisposition: "destroy" } } }).where(eq(heartbeatRuns.id, f.runId));
     await db.update(piCustodyDebts).set({ status: "covered", dueAt: null }).where(eq(piCustodyDebts.epoch, next!.epoch));
     for (let i = 0; i < 2; i++) {
       await runOwnershipReconciliationPass(db, { state: createOwnershipReportState(), record: true });
@@ -173,9 +178,17 @@ describe.skipIf(!support.supported)("Pi custody across real lease acquisition", 
       provider: "boat", providerLeaseId: other, leasePolicy: "reuse_by_environment", metadata: { ...lease.metadata, agentId } });
     await heartbeatService(db, { environmentRuntime: f.runtime }).sweepPendingCleanupLeases({ backoffMs: 0 });
     expect(f.stoppedBoxes).toEqual([box]);
-    expect(await f.debt()).toMatchObject({ status: "open", leaseId: lease.id, providerLeaseId: box });
+    expect(f.stopDebts).toEqual([expect.any(String)]);
+    expect(await f.debt()).toMatchObject({ epoch: f.stopDebts[0], status: "open", leaseId: lease.id, providerLeaseId: box });
     await assertPiCommandOwner(db, live);
     expect(await f.next()).toMatchObject({ lease: { id: live.id, providerLeaseId: other, heartbeatRunId: f.successor } });
+    await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, f.successor));
+    await environmentService(db).releaseLease(live.id, "retained", { cleanupStatus: "success" });
+    const followup = randomUUID();
+    await db.insert(heartbeatRuns).values({ id: followup, companyId, issueId, agentId, status: "running", runtimeMode: "native",
+      driverKind: "pi_rpc", nativeSessionId: randomUUID() });
+    expect(await f.acquire(followup)).toMatchObject({ lease: { providerLeaseId: other, heartbeatRunId: followup } });
+    expect(f.calls.filter(c => c === "environmentAcquireLease")).toHaveLength(1);
     expect(f.calls).not.toContain("environmentDestroyLease");
     expect(f.stoppedBoxes).not.toContain(other);
   });

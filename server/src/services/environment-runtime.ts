@@ -2306,11 +2306,11 @@ function createSandboxEnvironmentDriver(
         // We also filter out leases whose policy is not reuse_by_environment
         // and whose status is not reusable so non-reusable, cleanup-pending,
         // or terminal rows cannot be matched.
-        if (canReuseSandboxLease && parsed.config.provider === "boat") await fencePiCandidate(db, {
+        const custody = canReuseSandboxLease && parsed.config.provider === "boat" ? await fencePiCandidate(db, {
           companyId: input.companyId, environmentId: input.environment.id, executionWorkspaceId: input.executionWorkspaceId,
-          issueId: input.issueId, agentId: input.agentId,
-        });
-        const { leaseFingerprint, reusableCandidateLeases } = canReuseSandboxLease
+          issueId: input.issueId, agentId: input.agentId, heartbeatRunId: input.heartbeatRunId,
+        }) : null;
+        const { leaseFingerprint, reusableCandidateLeases: scopedCandidates } = canReuseSandboxLease
           ? await measureRunPhase("environment.acquire.config", () =>
               resolveReusableCandidatesAndFingerprint({
                 provider: parsed.config.provider,
@@ -2324,6 +2324,7 @@ function createSandboxEnvironmentDriver(
               }),
             )
           : { leaseFingerprint: null, reusableCandidateLeases: [] as EnvironmentLease[] };
+        const reusableCandidateLeases = custody ? scopedCandidates.filter(lease => lease.id === custody.successorId) : scopedCandidates;
         const reusableExistingLeases = reusableCandidateLeases.filter((lease) =>
           reusableSandboxLeaseScopeMatches({
             lease,
@@ -2342,6 +2343,7 @@ function createSandboxEnvironmentDriver(
               lease.heartbeatRunId === input.heartbeatRunId,
           }),
         );
+        if (custody && !reusableExistingLeases.length) throw piCustodyPending(custody.epoch);
         if (reusableCandidateLeases.length > reusableExistingLeases.length) {
           await cleanupObsoleteReusableSandboxLeases({
             environment: input.environment,
@@ -2564,6 +2566,7 @@ function createSandboxEnvironmentDriver(
             });
           }
         }
+        if (custody && !providerLease) throw piCustodyPending(custody.epoch);
         const acquiredLease = providerLease ?? await createOwnedSandbox(db, {
           companyId: input.companyId, environmentId: input.environment.id,
           heartbeatRunId: input.heartbeatRunId, issueId: input.issueId, executionWorkspaceId: input.executionWorkspaceId,
