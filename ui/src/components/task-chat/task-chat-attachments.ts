@@ -257,7 +257,7 @@ export interface PlainMessageParts {
  * block is taken off, so the files show once, as files; the text is not
  * changed in any other way.
  */
-export function splitPlainMessage(body: string): PlainMessageParts {
+export function splitPlainMessage(body: string, options: { keepFileLinks?: boolean } = {}): PlainMessageParts {
   const lines = body.split("\n");
   let start = lines.length;
   const tail: RegExpExecArray[] = [];
@@ -269,9 +269,13 @@ export function splitPlainMessage(body: string): PlainMessageParts {
   // The block follows the text after exactly one blank line, or is the whole message.
   if (start > 0 && (start < 2 || lines[start - 1] !== "")) return { text: body, files: [], images: [] };
   const ref = ([, , name, url]: RegExpExecArray): AttachmentRef => ({ name: name.replace(/\\([[\]])/g, "$1"), url });
+  const text = start > 0 ? lines.slice(0, start - 1).join("\n") : "";
+  const files = tail.filter((match) => match[1] !== "!");
+  // The queue has a thumbnail strip but no file chips. Keep non-image file lines exactly as sent.
+  const links = options.keepFileLinks ? files.map(match => match[0]).join("\n") : "";
   return {
-    text: start > 0 ? lines.slice(0, start - 1).join("\n") : "",
-    files: tail.filter((match) => match[1] !== "!").map(ref),
+    text: links ? [text, links].filter(Boolean).join("\n\n") : text,
+    files: options.keepFileLinks ? [] : files.map(ref),
     images: tail.filter((match) => match[1] === "!").map(ref),
   };
 }

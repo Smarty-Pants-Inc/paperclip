@@ -1,16 +1,9 @@
 import { Fragment, type ReactNode } from "react";
 import { cn } from "../lib/utils";
-import { parseMentionChipHref } from "../lib/mention-chips";
-import { imageSyntax, mentionSyntax, plainTextLines, plainTextLinks } from "../lib/plain-text-syntax";
-import { safeNavigableUrl } from "../lib/safe-url";
+import { imageSyntax, mentionSyntax, parsePlainMentionHref, plainTextLines, plainTextLinks } from "../lib/plain-text-syntax";
+import { localImageUrl, safeNavigableUrl } from "../lib/safe-url";
 import { MentionChipLink } from "./MarkdownBody";
-
-// A navigable address isn't necessarily safe to fetch just by displaying a message.
-function localImageUrl(src: string) {
-  const url = safeNavigableUrl(src);
-  return url && typeof window !== "undefined" && new URL(url, document.baseURI).origin === window.location.origin
-    ? url : null;
-}
+import { splitPlainMessage } from "./task-chat/task-chat-attachments";
 
 function imageLabel(alt: string) {
   return alt.replace(/\\([[\]])/g, "$1");
@@ -28,9 +21,11 @@ export function PlainMessageBody({ children: text, className, renderThumbnails, 
   renderThumbnails?: (images: { url: string; name: string }[]) => ReactNode;
   onImageClick?: (src: string, image: HTMLImageElement) => void;
 }) {
-  let lines = plainTextLines(text);
-  const thumbnails = renderThumbnails ? new Map<string, string>() : null;
-  if (thumbnails) {
+  // Uploads are appended after the user's text, even when it ends inside an unfinished code fence.
+  const preview = renderThumbnails ? splitPlainMessage(text, { keepFileLinks: true }) : null;
+  let lines = plainTextLines(preview?.text ?? text);
+  const thumbnails = preview ? new Map<string, string>() : null;
+  if (preview && thumbnails) {
     lines = lines.map(line => line.filter(segment => {
       if (segment.kind !== "image") return true;
       const url = localImageUrl(segment.src);
@@ -38,7 +33,7 @@ export function PlainMessageBody({ children: text, className, renderThumbnails, 
       thumbnails.set(url, imageLabel(segment.alt));
       return false;
     }));
-    // The composer separates the attached files from the message by a blank line.
+    for (const image of preview.images) thumbnails.set(image.url, image.name);
     while (thumbnails.size && lines.length && !lines.at(-1)?.length) lines.pop();
   }
   const body = (
@@ -51,7 +46,7 @@ export function PlainMessageBody({ children: text, className, renderThumbnails, 
           {lineIndex > 0 ? "\n" : null}
           {segments.map((segment, index) => {
             if (segment.kind === "mention") {
-              const mention = parseMentionChipHref(segment.href);
+              const mention = parsePlainMentionHref(segment.href);
               return mention
                 ? <MentionChipLink key={index} mention={mention} sourceHref={segment.href}>{segment.label}</MentionChipLink>
                 : <Fragment key={index}>{mentionSyntax(segment.label, segment.href)}</Fragment>;

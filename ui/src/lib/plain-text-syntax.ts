@@ -1,3 +1,4 @@
+import { isUuidLike } from "@paperclipai/shared";
 import { parseMentionChipHref } from "./mention-chips";
 
 /**
@@ -18,6 +19,12 @@ const NODE_SYNTAX = /(!?)\[((?:\\.|[^\]\\\n])*)\]\(([^()\s]+)(?: "([^"\n]*)")?\)
 
 export function imageSyntax(alt: string, src: string, title: string | undefined) {
   return `![${alt}](${src}${title !== undefined ? ` "${title}"` : ""})`;
+}
+
+/** Saved document links can use the task UUID instead of a human-readable identifier. */
+export function parsePlainMentionHref(href: string) {
+  const id = /^\/(?:[^/?#]+\/)?issues\/([^/?#]+)#document-/.exec(href)?.[1];
+  return id && isUuidLike(id) ? { kind: "issue" as const, identifier: id } : parseMentionChipHref(href);
 }
 
 export function mentionSyntax(label: string, href: string) {
@@ -63,7 +70,7 @@ export function plainTextLines(text: string): PlainTextSegment[][] {
     for (const match of line.matchAll(NODE_SYNTAX)) {
       const [whole, bang, label, href, title] = match;
       const image = bang === "!";
-      if (!image && (!label || title !== undefined || !parseMentionChipHref(href))) continue;
+      if (!image && (!label || title !== undefined || !parsePlainMentionHref(href))) continue;
       const start = match.index ?? 0;
       if (start < last || code.some(([from, to]) => start < to && start + whole.length > from)) continue;
       if ((image ? imageSyntax(label, href, title) : mentionSyntax(label, href)) !== whole) continue;

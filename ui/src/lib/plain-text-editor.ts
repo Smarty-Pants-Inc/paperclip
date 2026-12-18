@@ -28,8 +28,8 @@ import {
   type RangeSelection,
 } from "lexical";
 import { copyTextToClipboard } from "./clipboard";
-import { parseMentionChipHref } from "./mention-chips";
-import { imageSyntax, mentionSyntax, plainTextLines } from "./plain-text-syntax";
+import { imageSyntax, mentionSyntax, parsePlainMentionHref, plainTextLines } from "./plain-text-syntax";
+import { localImageUrl } from "./safe-url";
 import { rememberRealmClass, richClipboardMarkdown } from "./rich-clipboard-markdown";
 
 /**
@@ -54,8 +54,12 @@ function $plainTextNodes(text: string): LexicalNode[] {
     if (index > 0) nodes.push($createLineBreakNode());
     for (const segment of segments) {
       if (segment.kind === "text") nodes.push($createTextNode(segment.text));
-      else if (segment.kind === "image") nodes.push($createImageNode({ src: segment.src, altText: segment.alt, title: segment.title }));
-      else nodes.push($createLinkNode(segment.href).append($createTextNode(segment.label)));
+      else if (segment.kind === "image") {
+        const src = localImageUrl(segment.src);
+        nodes.push(src
+          ? $createImageNode({ src, altText: segment.alt, title: segment.title })
+          : $createTextNode(imageSyntax(segment.alt, segment.src, segment.title)));
+      } else nodes.push($createLinkNode(segment.href).append($createTextNode(segment.label)));
     }
   }
   return nodes;
@@ -132,7 +136,7 @@ function inlineText(node: LexicalNode): string {
   if ($isLinkNode(node)) {
     const label = node.getTextContent();
     const url = node.getURL();
-    return parseMentionChipHref(url) ? mentionSyntax(label, url) : label;
+    return parsePlainMentionHref(url) ? mentionSyntax(label, url) : label;
   }
   if ($isImageNode(node)) return imageSyntax(node.getAltText(), node.getSrc(), node.getTitle());
   if ($isElementNode(node)) return node.getChildren().map(inlineText).join("");

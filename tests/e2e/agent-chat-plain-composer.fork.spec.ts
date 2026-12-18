@@ -66,6 +66,37 @@ test("a plain composer message shows as typed to the sender and another viewer, 
   } finally { await viewerContext.close(); await f.restore(); }
 });
 
+test("pasting image syntax and restoring the unsent draft load only local images", async ({ page, request }) => {
+  const f = await setup(request);
+  try {
+    const task = await json(await request.post(`/api/companies/${f.company.id}/issues`, { data: {
+      title: "Unsent draft", status: "todo", assigneeUserId: null,
+    } }));
+    const requests: string[] = [];
+    await page.context().route(/^https?:\/\/example\.test\//, route => {
+      requests.push(route.request().url());
+      return route.abort();
+    });
+    await page.goto(`/${f.company.issuePrefix}/issues/${task.identifier}`);
+    const input = page.getByTestId("task-chat-composer-input").last().locator('[contenteditable="true"]').first();
+    await input.click();
+    const remote = String.raw`![screen\].png](https://example.test/a.png)`;
+    const draft = `${remote}\n![local](/favicon-32x32.png)`;
+    await page.context().grantPermissions(["clipboard-read", "clipboard-write"], { origin: new URL(page.url()).origin });
+    await page.evaluate(text => navigator.clipboard.writeText(text), draft);
+    await input.press("ControlOrMeta+v");
+    await expect.poll(() => page.evaluate(key => localStorage.getItem(key), `paperclip:issue-comment-draft:${task.id}`)).toBe(draft);
+    const checkDraft = async () => {
+      await expect(input.locator('img[src="/favicon-32x32.png"]')).toBeVisible();
+      expect.soft(await input.textContent()).toContain(remote);
+      expect.soft(requests).toEqual([]);
+    };
+    await checkDraft();
+    await page.reload();
+    await checkDraft();
+  } finally { await f.restore(); }
+});
+
 test("delivered plain messages keep remote images literal and preserve document links for both viewers", async ({ page, request, browser }, testInfo) => {
   const f = await setup(request);
   const viewer = await browser.newPage({ baseURL: testInfo.project.use.baseURL });
@@ -86,13 +117,15 @@ test("delivered plain messages keep remote images literal and preserve document 
       await screen.goto(`/${f.company.issuePrefix}/issues/${task.identifier}`);
       await expect(screen.getByTestId("task-chat-composer-input").last()).toBeVisible({ timeout: 20_000 });
     }));
-    await send(page, `${remote}\n[Saved document](${href})\n![local](/favicon-32x32.png)`);
+    const uuidHref = `/issues/${task.id}#document-output`;
+    await send(page, `${remote}\n[Saved document](${href})\n[Task output](${uuidHref})\n![local](/favicon-32x32.png)`);
     const check = () => Promise.all(screens.map(async screen => {
       const message = screen.getByTestId("task-chat-human-bubble").last().locator('[data-body-format="plain"]');
       const link = message.getByRole("link", { name: "Saved document" });
       await expect(link).toBeVisible({ timeout: 30_000 });
       await expect.poll(() => message.locator('img[alt="local"]').evaluate((image: HTMLImageElement) => image.naturalWidth)).toBeGreaterThan(0);
       expect.soft(await link.getAttribute("href")).toBe(href);
+      await expect(message.getByRole("link", { name: "Task output" })).toHaveAttribute("href", uuidHref);
       expect.soft(await message.textContent()).toContain(remote);
       expect.soft(requests).toEqual([]);
     }));
@@ -124,9 +157,15 @@ test("a queued plain message keeps external images literal and shows its screens
       multipart: { file: { name: "screen].png", mimeType: "image/png", buffer: await page.screenshot() } },
     }));
     const literal = "![x](https://example.test/a.png)\n![y](http://example.test/b.png)\n![z](//example.test/c.png)";
-    const body = `${literal}\n\n![screen\\].png](${screenshot.contentPath})\n![local](/favicon-32x32.png)`;
+    const note = await json(await request.post(`/api/companies/${f.company.id}/issues/${task.id}/attachments`, {
+      multipart: { file: { name: "note.txt", mimeType: "text/plain", buffer: Buffer.from("Screenshot notes") } },
+    }));
+    // The unclosed fence covers the example, not the upload block appended by the composer.
+    const code = "```text\n![example](/favicon-16x16.png)";
+    const fileLink = `[note.txt](${note.contentPath})`;
+    const body = `${literal}\n![local](/favicon-32x32.png)\n${code}\n\n![screen\\].png](${screenshot.contentPath})\n${fileLink}`;
     const comment = await json(await request.post(`/api/issues/${task.id}/comments`, { data: {
-      body, bodyFormat: "plain", attachmentIds: [screenshot.id], clientRequestId: crypto.randomUUID(),
+      body, bodyFormat: "plain", attachmentIds: [screenshot.id, note.id], clientRequestId: crypto.randomUUID(),
     } }));
     const row = page.getByTestId(`task-chat-queued-message-${comment.id}`);
     const text = row.locator('[data-body-format="plain"]');
@@ -136,7 +175,8 @@ test("a queued plain message keeps external images literal and shows its screens
       await expect.poll(() => row.getByRole("img", { name }).evaluate((img: HTMLImageElement) => img.naturalWidth)).toBeGreaterThan(0);
     }
     expect.soft(requests).toEqual([]);
-    expect.soft(await text.textContent()).toBe(literal);
+    expect(await text.textContent()).toBe(`${literal}\n\n${code}\n\n${fileLink}`);
+    await expect(row.getByRole("img", { name: "example" })).toHaveCount(0);
     for (const width of [1280, 390]) {
       await page.setViewportSize({ width, height: 844 });
       await expect(image).toBeInViewport({ ratio: 1 });
