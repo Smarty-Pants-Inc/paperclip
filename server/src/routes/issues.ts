@@ -10758,7 +10758,7 @@ export function issueRoutes(
       documentReviewContext,
       taskQuestionContext: await readTaskQuestionContext(db, {
         companyId: issue.companyId, issueId: issue.id,
-        runId: req.actor.type === "agent" ? req.actor.runId : undefined,
+        runId: req.actor.type === "agent" ? req.actor.runId ?? null : undefined,
         conversationMode: isConversation(issue),
       }),
       currentExecutionWorkspace: compactIssueExecutionWorkspace(
@@ -20722,7 +20722,7 @@ export function issueRoutes(
       });
       // The authenticated responding run already owns this turn. Do not enqueue
       // another self-wake or restart its session after it records the answer.
-      res.json(result);
+      res.json({ ...result, interaction: await agentVisibleCard(req, result.interaction) });
     },
   );
 
@@ -21428,7 +21428,7 @@ export function issueRoutes(
         body: req.body,
         actor: getActorInfo(req),
       });
-      res.json(interaction);
+      res.json(await agentVisibleCard(req, interaction));
     },
   );
 
