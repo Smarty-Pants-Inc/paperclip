@@ -9,13 +9,18 @@ import request from "supertest";
 import { expect, it } from "vitest";
 import {
   agents, agentWakeupRequests, approvals, authUsers, companies, companyMemberships, completionContracts, heartbeatRuns,
-  issueApprovals, issueComments, issueRelations, issues, nativeRunFinalizations, nativeRunResults, workAssessments, type Db,
+  documents, issueApprovals, issueComments, issueRelations, issueRequirementLinks, issues, nativeRunFinalizations,
+  nativeRunResults, recordDatabases, recordRequirements, records, requirements, workAssessments, type Db,
 } from "@paperclipai/db";
 import { runningProcesses } from "../adapters/index.js";
 import { errorHandler } from "../middleware/index.js";
 import { issueRoutes } from "../routes/issues.js";
 import { attentionService } from "../services/attention.js";
+import { decisionService } from "../services/decisions.js";
+import { createDecisionWakeOriginAgent } from "../services/decision-wakeup.js";
 import { heartbeatService } from "../services/heartbeat.js";
+import { confirmOnIssue } from "../services/headless-events-schedules-interactions.js";
+import { issueApprovalService } from "../services/issue-approvals.js";
 import { mutateTaskDependencies } from "../services/headless-task-dependencies.js";
 import { buildIssueBlockersResolvedWakeIdempotencyKey, ISSUE_BLOCKERS_RESOLVED_WAKE_REASON } from "../services/issue-dependency-wakeups.js";
 import { issueService } from "../services/issues.js";
@@ -543,6 +548,84 @@ describeAttentionEmbeddedPostgres("removing the last dependency of a blocked tas
       expect.soft(deliveries).toHaveLength(0);
       expect(await wakes()).toHaveLength(0);
     }
+  });
+
+  it.each(["none", "requeue_on_resolve", "dismissed"])("checks an active headless confirmation: %s", async policy => {
+    const { companyId, issueId, patch, wakes } = await fixture();
+    const confirmation = await confirmOnIssue(h.db, issueId, {
+      companyId, companyName: "DEP Co", companyPrefix: "DEP", agentIdentityPolicy: "strict_agent_keys",
+      principalType: "user", userId, agentId: null, agentName: null, agentRole: null, actorProfile: null,
+      scopes: null, isInstanceAdmin: false, responsibleUserId: userId,
+    }, { prompt: "Proceed with the release?", humanOnly: true,
+      continuationPolicy: policy === "dismissed" ? "wake_assignee" : policy });
+    if (policy === "dismissed") {
+      await issueThreadInteractionService(h.db).dismissInteraction({ companyId, id: issueId }, confirmation.id, { userId });
+    }
+    const edited = await patch({ blockedByIssueIds: [] });
+    expect.soft(edited.status).toBe(policy === "dismissed" ? "todo" : "blocked");
+    expect(await wakes()).toHaveLength(policy === "dismissed" ? 1 : 0);
+  });
+
+  it.each(["rest", "native"] as const)("keeps a later board decision to block again after a %s dependency block", async origin => {
+    const { companyId, issueId, reviewerId, heartbeat, patch, wakes } = await fixture(origin);
+    const originIssueId = await h.insertIssue({ companyId, title: "Propose decision", status: "in_progress",
+      identifier: "DEP-3", assigneeAgentId: reviewerId });
+    const [run] = await h.db.insert(heartbeatRuns).values({ companyId, agentId: reviewerId, status: "running",
+      responsibleUserId: userId, contextSnapshot: { issueId: originIssueId } }).returning();
+    const service = decisionService(h.db, { wakeOriginAgent: createDecisionWakeOriginAgent(heartbeat.wakeup) });
+    const memberships = [{ companyId, membershipRole: "owner", status: "active" }];
+    const proposal = await service.create({ companyId, agentId: reviewerId, runId: run!.id,
+      actor: { type: "agent", source: "agent_jwt", companyId, agentId: reviewerId, runId: run!.id,
+        onBehalfOfUserId: userId, onBehalfOfMemberships: memberships },
+      title: "Keep the release on hold?", body: "Wait for the review.", options: [{ id: "hold", label: "Hold",
+        effects: [{ type: "update_issue_status", targetIssueId: issueId, status: "blocked", staleness: "lenient" }] }] });
+    const result = await service.decide({ id: proposal.id, optionId: "hold", decidedByUserId: userId,
+      userActor: { type: "board", source: "session", userId, companyIds: [companyId], memberships } });
+    expect(result.executions).toMatchObject([{ status: "executed" }]);
+    expect.soft((await patch({ blockedByIssueIds: [] })).status).toBe("blocked");
+    expect(await wakes()).toEqual([]);
+  });
+
+  it.each(["unmet", "met"] as const)("keeps record requirements in the release decision: %s", async cachedOutcome => {
+    const { companyId, issueId, patch, wakes } = await fixture();
+    const [database] = await h.db.insert(recordDatabases).values({ companyId, path: "releases", name: "Releases",
+      singularName: "Release", accessMode: "company_open", createdByUserId: userId }).returning();
+    const [doc] = await h.db.insert(documents).values({ companyId, title: "Delivery", format: "markdown", latestBody: "" }).returning();
+    const [record] = await h.db.insert(records).values({ companyId, databaseId: database!.id, documentId: doc!.id,
+      title: "Delivery", position: 0, values: {} }).returning();
+    const [requirement] = await h.db.insert(requirements).values({ companyId, key: "approved", title: "Approved",
+      kind: "state", ownerDatabaseId: database!.id, predicate: { kind: "record", recordId: "self", cel: 'title == "Approved"' } }).returning();
+    const [binding] = await h.db.insert(recordRequirements).values({ companyId, recordId: record!.id,
+      requirementId: requirement!.id, cachedOutcome }).returning();
+    await h.db.insert(issueRequirementLinks).values({ companyId, issueId, recordRequirementId: binding!.id, role: "blocked_by" });
+    const edited = await patch({ blockedByIssueIds: [] });
+    const ready = (await issueService(h.db).listDependencyReadiness(companyId, [issueId])).get(issueId);
+    expect(ready?.isDependencyReady).toBe(cachedOutcome === "met");
+    expect.soft(edited.status).toBe(cachedOutcome === "met" ? "todo" : "blocked");
+    expect(await wakes()).toHaveLength(cachedOutcome === "met" ? 1 : 0);
+  });
+
+  it.each(["prerequisite", "approval"])("withholds provider work when a new %s arrives after checkout", async kind => {
+    const { companyId, issueId, blockerId, patch } = await fixture();
+    await patch({ blockedByIssueIds: [] });
+    let checkedOut: string | undefined;
+    const heartbeat = heartbeatService(h.db, { beforeChatControlRecoveryCheck: async ({ runId, stage }) => {
+      if (stage !== "dispatch" || checkedOut) return;
+      const [task] = await h.db.select().from(issues).where(eq(issues.id, issueId));
+      expect(task).toMatchObject({ status: "in_progress", checkoutRunId: runId, executionRunId: runId });
+      if (kind === "prerequisite") await patch({ blockedByIssueIds: [blockerId] });
+      else {
+        const [approval] = await h.db.insert(approvals).values({ companyId, type: "hire_agent", status: "pending", payload: {} }).returning();
+        await issueApprovalService(h.db).link(issueId, approval!.id, { userId });
+      }
+      checkedOut = runId;
+    } });
+    await heartbeat.dispatchPendingNativeStatusWakeups({ companyId });
+    await heartbeat.drainActiveRunExecutions();
+    expect(checkedOut).toBeDefined();
+    const [run] = await h.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, checkedOut!));
+    expect.soft(run?.stdoutExcerpt ?? "").not.toContain("dependency-ready");
+    expect(run?.status).toBe("cancelled");
   });
 
   it.each(["backlog", "replacement human block"])("does not restart work after a later %s", async change => {
