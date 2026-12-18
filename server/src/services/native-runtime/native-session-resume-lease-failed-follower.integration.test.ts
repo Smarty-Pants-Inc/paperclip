@@ -52,7 +52,7 @@ describe("resuming a native session past a later run that failed only on a contr
   // lease) before any provider work. It still staged a checkpoint: a copy of the source's terminal and a cursor of
   // its own, and its dispatch was handed off. It ran nothing in the session, so a person's next message resumes the
   // last run that did, in the same session. Any provider work, a person's Stop, or another failure still stops it.
-  it("resumes the last run that touched the session past a later run that failed only on a controller lease", async () => {
+  it.each(["turn.started", "semantic_tool.result"])("resumes past a controller-only failure until the follower has a %s", async eventType => {
     const database = await startEmbeddedPostgresTestDatabase("paperclip-native-lease-failed-follower-");
     const db = createDb(database.connectionString);
     try {
@@ -104,7 +104,14 @@ describe("resuming a native session past a later run that failed only on a contr
       // Provider work in it: the barrier.
       await db.update(heartbeatRuns).set({ status: "failed", resultJson: null }).where(eq(heartbeatRuns.id, leaseRunId));
       expect((await findNativeSessionResumeRun(db, selection))?.id).toBe(previousRunId);
-      await db.insert(heartbeatRunEvents).values({ companyId, agentId, runId: leaseRunId, seq: 10, eventType: "turn.started" });
+      if (eventType === "semantic_tool.result") {
+        // A generic adapter failure naming the retirement is also passed over, but not past a lone Runner event.
+        await db.update(heartbeatRuns).set({ errorCode: "adapter_failed",
+          error: "The previous run's session on this sandbox could not be retired (unconfirmed)." }).where(eq(heartbeatRuns.id, leaseRunId));
+        expect((await findNativeSessionResumeRun(db, selection))?.id).toBe(previousRunId);
+      }
+      await db.insert(heartbeatRunEvents).values({ companyId, agentId, runId: leaseRunId, seq: 10, eventType,
+        sourceEventId: eventType === "turn.started" ? null : randomUUID() });
       expect((await findNativeSessionResumeRun(db, selection))?.id).toBe(leaseRunId);
     } finally {
       await database.cleanup();
