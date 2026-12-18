@@ -71,6 +71,10 @@ export function traceSearchDefinition(companyId: string): Record<string, unknown
   return traceSearch.SEARCH_TRACES_DEFINITION;
 }
 
+/** What the failure log may say of an error: its name, and its code only when it is one of this tool's own. */
+const LOGGED_ERROR_NAME = /^[A-Za-z_$][A-Za-z0-9_$]{0,63}$/;
+const LOGGED_ERROR_CODE = /^(?:(?:trace_search|search_traces)_[a-z0-9_]+|run_secret_registry_unreadable)$/;
+
 const UNAVAILABLE = { outcome: "failed", code: "search_traces_unavailable", message: "Trace search failed. Try again later." } as const;
 
 /** What the agent is told for each refusal it can fix. Fixed strings: no input or service text reaches it. */
@@ -206,7 +210,7 @@ function holdsRegisteredValue(hit: { text: string; role: string | null; ts: stri
  * registered for ANY run of the company (both registries, read once per call;
  * a failed read fails the call). Every failure is a failed tool outcome with a fixed
  * message: an argument the agent can fix gets its own fixed message; anything
- * else, including the search service's error (its name and message, logged on
+ * else, including the search service's error (its name, logged on
  * the server only), is "Trace search failed. Try again later."
  */
 export async function callSearchTraces(db: Db, binding: { companyId: string; runId: string }, actor: AuthorizationActor, input: unknown) {
@@ -275,7 +279,10 @@ export async function callSearchTraces(db: Db, binding: { companyId: string; run
   } catch (error) {
     const code = (error instanceof Error ? error.message : "").split(":")[0]!;
     if (Object.hasOwn(AGENT_REFUSALS, code)) return { outcome: "failed", code, message: AGENT_REFUSALS[code] };
-    logger.warn({ err: error, runId: binding.runId }, "search_traces failed");
+    // Bounded: the error's name and, only for this package's own codes, its code. Never its message, stack or fields:
+    // the service's error text can quote the request, and a query may hold a registered secret value.
+    const errorName = error instanceof Error && LOGGED_ERROR_NAME.test(error.name) ? error.name : "Error";
+    logger.warn({ runId: binding.runId, errorName, ...(LOGGED_ERROR_CODE.test(code) ? { code } : {}) }, "search_traces failed");
     return UNAVAILABLE;
   }
 }
