@@ -100,6 +100,8 @@ import { questionResponseDeliveryValues } from "../question-response-delivery.js
 import { resolveExternalChatQuestionResponse } from "./external-chat-question-response.js";
 import { listExternalReviewWaits } from "./external-review-wait.js";
 import { materializeExternalChatQuestionResponseInput } from "./external-chat-question-response-input.js";
+import { buildNativeExecutionInput } from "./native-execution-input.js";
+import { nativeRuntimeContextFixture } from "./runtime-context.test-fixture.js";
 import * as nativeInteractionBridge from "./native-interaction-bridge.js";
 import { defaultGitHubReviewPolicy, type AskUserQuestionsInteraction } from "@paperclipai/shared";
 import { PaperclipRunnerToolAuthority } from "./paperclip-runner-tool-authority.js";
@@ -585,6 +587,45 @@ describe("an external-chat continuation whose answer the run withheld", () => {
       .set({ contextSnapshot: fixture.context })
       .where(eq(heartbeatRuns.id, fixture.runId));
   }
+
+  it.each(["github", "telegram"] as const)("a withheld %s answer keeps the verified channel contract without claiming delivery", async provider => {
+    const f = provider === "github" ? await seedBoardAnsweredTurn() : await seedAnsweredChatTurn(provider);
+    await attestAnswer(f);
+    const scope = { companyId: f.companyId, issueId: f.issueId, runId: f.runId };
+    const build = async (omitProof = false) => {
+      const verified = await materializeExternalChatQuestionResponseInput({ db, binding: f, contextSnapshot: f.context });
+      const mask = await providerInputRedactor(db, scope);
+      const kept = await sendableInteractionResponses(db, mask, verified, scope);
+      const withheldExternalChatAnswer = !omitProof && verified.at(-1)?.interactionId === f.interactionId
+        && !kept.some(response => response.interactionId === f.interactionId);
+      return buildNativeExecutionInput({ ...scope, agentId: f.agentId,
+        issue: { id: f.issueId, identifier: "CHAT-1", title: "Old title", description: "Old brief", workMode: "standard" },
+        taskPrompt: "Continue the conversation.", wakePayload: mask(f.context.paperclipWake),
+        workspace: { id: f.runId, cwd: "/workspace", repoUrl: null, repoRef: null, branchName: null },
+        normalizedSessionId: randomUUID(), provider: "codex", runtimeContext: nativeRuntimeContextFixture(),
+        completionContract: { id: randomUUID(), sha256: `sha256:${"a".repeat(64)}`, schemaVersion: "paperclip.run-result.v1",
+          contract: { revision: "1", objective: "Continue", criteria: [{ id: "reply", requirement: "Reply" }] } },
+        interactionResponses: kept, ...{ withheldExternalChatAnswer },
+      });
+    };
+    const before = await build();
+    expect(before.task.title).toBe("External chat follow-up");
+    expect(before.task.prompt).toContain("The answer below is authoritative");
+    expect(before.interactionResponses.map(answer => answer.interactionId)).toEqual([f.interactionId]);
+    await createRunSecretRedactionRegistry(db).register(f.companyId, f.runId, "cobalt");
+    const after = await build();
+    expect(after.interactionResponses).toEqual([]);
+    const [delivery] = await db.select().from(issueQuestionResponseDeliveries).where(eq(issueQuestionResponseDeliveries.id, f.responseDeliveryId));
+    expect(delivery).toMatchObject({ status: "failed", targetRunId: f.runId, lastErrorCode: PROVIDER_INPUT_ID_HOLDS_VALUE });
+    expect((await build(true)).task.title).toBe("Old title"); // Empty responses alone do not attest withholding.
+    expect({ title: after.task.title, description: after.task.description, contract: after.task.prompt.includes("External chat answered-question contract"),
+      withheld: /answer was withheld/i.test(after.task.prompt), publication: after.task.prompt.includes("GitHub publication uses"),
+      falseClaim: /authoritative answer below|answer below is authoritative|accepted answer delivery/i.test(after.task.prompt),
+      exposed: after.task.prompt.includes(f.interactionId) || /cobalt/i.test(after.task.prompt) }).toEqual({
+      title: "External chat follow-up", description: null, contract: true, withheld: true,
+      publication: provider === "github", falseClaim: false, exposed: false,
+    });
+  }, 60_000);
 
   it("RED: a question answered in the chat whose choice id holds a registered value: the run's input resolves, without the answer", async () => {
     const fixture = await seedAnsweredChatTurn();
