@@ -23,7 +23,8 @@ import { closeProcessRunAdmission, resetProcessRunAdmissionForTests } from "../s
 // system stopped as superseded must never be continued that way: a continuation could carry the old review's GitHub
 // delivery to an old head. Its hold is settled with no continuation. When the SERVER superseded it while its workspace was only
 // prepared (it saved nothing), that is no one's decision and there is nothing to keep, so its recovery is never handed to the
-// board: the block is lifted, a replacement review waiting behind it runs, and otherwise a person's message continues the task.
+// board: the block stays with the message route, a person's message continues the task, and a replacement review waits behind
+// the block like any other automatic work.
 // A review a person stopped, or one that saved its workspace, keeps the block and names the message route.
 // Real PostgreSQL; the production fallback entry, the wake passes and the heartbeat checkout.
 const support = await getEmbeddedPostgresTestSupport();
@@ -176,12 +177,12 @@ describe.skipIf(!support.supported)("the retained-hold fallback for a superseded
     });
     app.use("/api", attentionRoutes(db));
     app.use(errorHandler);
-    const found: Array<{ view: string; kind: string }> = [];
+    const found: Array<{ view: string; kind: string; says: string }> = [];
     for (const view of ["mine", "company"]) {
       const res = await request(app).get(`/api/companies/${f.companyId}/attention?view=${view}&all=true`);
       expect(res.status).toBe(200);
       for (const item of res.body.items as Array<Record<string, unknown>>) {
-        if (JSON.stringify(item).includes(f.issueId)) found.push({ view, kind: String(item.sourceKind) });
+        if (JSON.stringify(item).includes(f.issueId)) found.push({ view, kind: String(item.sourceKind), says: String(item.whyNow) });
       }
     }
     return found;
@@ -193,10 +194,10 @@ describe.skipIf(!support.supported)("the retained-hold fallback for a superseded
   };
 
   // The server superseded the review while its workspace was only prepared (it saved nothing): nothing to keep, and the stop is
-  // no one's decision. The stopped review is still never continued (a continuation could carry the old review's GitHub delivery to
-  // an old head), but its recovery is never handed to the board: the block it owned is lifted, and the replacement the Stop queued
-  // runs as its own review.
-  it("a superseded review whose replacement is waiting: no board block or Inbox item, and only the replacement runs", async () => {
+  // no one's decision. The stopped review is still never continued (a continuation could carry the old review's GitHub delivery
+  // to an old head), and its recovery is never handed to the board. The replacement the Stop queued does not lift the block:
+  // it stays with the message route, and nothing runs by itself.
+  it("never-OK: a superseded review whose replacement is waiting keeps its block with the message route: the Inbox asks for a message, and nothing runs by itself", async () => {
     const f = await seed();
     const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId));
     // The replacement review the Stop queued, saved behind the hold: it waits on that hold (its execution wait names it).
@@ -207,16 +208,13 @@ describe.skipIf(!support.supported)("the retained-hold fallback for a superseded
     expect(await settle(f), "the hold is settled").toBe(true);
     const [hold] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, f.actionId));
     expect(hold!.evidence.continuationDelivery, "the stopped review is not continued").toBe("not_requested");
-    expect(await boardFacing(f)).toEqual({ holdOwner: "system", taskStatus: "todo", route: null });
-    expect(await inboxItemsAbout(f), "nothing in the person's Inbox").toEqual([]);
-    const queued = await runsAfter(f);
-    expect(queued.map(row => row.contextSnapshot?.wakeReason), "only the replacement runs").toEqual(["issue_assigned"]);
-    expect({ retryOf: queued[0]!.retryOfRunId ?? null, carriesOld: JSON.stringify(queued[0]!.contextSnapshot).includes(f.runId) },
-      "it is not a continuation of the stopped review").toEqual({ retryOf: null, carriesOld: false });
+    expect(await boardFacing(f)).toEqual({ holdOwner: "system", taskStatus: "blocked", route: "board" });
+    expect(await inboxItemsAbout(f), "the person's Inbox holds only the blocked task's message route, no board hold")
+      .toEqual([{ view: "mine", kind: "blocker_attention", says: expect.stringMatching(/send a message/i) }]);
+    expect(await runsAfter(f), "nothing runs by itself").toEqual([]);
   }, 60_000);
 
-  // The replacement is gone by the settlement (its wake was refused or ended). Lifting the block would leave the task with
-  // nothing to run it (the stopped review is never continued by itself): the block stays, naming the message route.
+  // With no replacement, the same: the block stays, naming the message route, and the person's message continues the task.
   it("a superseded review with no replacement keeps its block with the message route: nothing runs by itself, and a message continues the task", async () => {
     const f = await seed();
     expect(await settle(f), "the hold is settled").toBe(true);
@@ -250,7 +248,7 @@ describe.skipIf(!support.supported)("the retained-hold fallback for a superseded
   // The live shape: the review's prepared epoch was already set aside and the workspace moved on. Verifying that source can only
   // fail (source_unavailable), and the last-save fallback cannot take an epoch the workspace has left. The real recovery entry
   // settles the hold by the system before any attempt: nothing to recover, nothing for the board.
-  it("a superseded review whose prepared epoch was set aside settles in the recovery pass: no board hold or block, no Inbox item", async () => {
+  it("a superseded review whose prepared epoch was set aside settles in the recovery pass: no board hold, its block names the message route, which the Inbox asks for", async () => {
     const f = await seed("superseded_review", { retired: true });
     await replacementWaiting(f);
     await recover(f);
@@ -258,11 +256,15 @@ describe.skipIf(!support.supported)("the retained-hold fallback for a superseded
     expect({ status: hold!.status, outcome: hold!.outcome, note: hold!.resolutionNote, delivery: hold!.evidence.continuationDelivery,
       attempts: (hold!.evidence.systemRecovery as { attempts?: number }).attempts })
       .toEqual({ status: "resolved", outcome: "cancelled", note: "superseded_review_nothing_to_recover", delivery: "not_requested", attempts: 0 });
-    expect(await boardFacing(f)).toEqual({ holdOwner: "system", taskStatus: "todo", route: null });
-    expect(await inboxItemsAbout(f), "nothing in the person's Inbox").toEqual([]);
+    expect({ fence: (hold!.evidence.automaticRecovery as { replay?: string } | undefined)?.replay,
+      blockKept: (hold!.evidence.supersededReviewSettlement as { blockKept?: boolean } | undefined)?.blockKept },
+      "the hold keeps its fence while the block stays").toEqual({ fence: "blocked", blockKept: true });
+    expect(await boardFacing(f)).toEqual({ holdOwner: "system", taskStatus: "blocked", route: "board" });
+    expect(await inboxItemsAbout(f), "the person's Inbox holds only the blocked task's message route, no board hold")
+      .toEqual([{ view: "mine", kind: "blocker_attention", says: expect.stringMatching(/send a message/i) }]);
   }, 60_000);
 
-  // The same settlement, read again by later recovery passes: it stays the system's, with no attempt and no board block.
+  // The same settlement, read again by later recovery passes: it stays the system's, with no attempt.
   it("a settled superseded review stays settled across later recovery passes", async () => {
     const f = await seed("superseded_review", { retired: true });
     await replacementWaiting(f);
@@ -273,8 +275,9 @@ describe.skipIf(!support.supported)("the retained-hold fallback for a superseded
     expect({ status: hold!.status, outcome: hold!.outcome, owner: hold!.ownerType, note: hold!.resolutionNote,
       attempts: (hold!.evidence.systemRecovery as { attempts?: number }).attempts })
       .toEqual({ status: "resolved", outcome: "cancelled", owner: "system", note: "superseded_review_nothing_to_recover", attempts: 0 });
-    expect(await boardFacing(f)).toEqual({ holdOwner: "system", taskStatus: "todo", route: null });
-    expect(await inboxItemsAbout(f), "nothing in the person's Inbox").toEqual([]);
+    expect(await boardFacing(f)).toEqual({ holdOwner: "system", taskStatus: "blocked", route: "board" });
+    expect(await inboxItemsAbout(f), "the person's Inbox holds only the blocked task's message route, no board hold")
+      .toEqual([{ view: "mine", kind: "blocker_attention", says: expect.stringMatching(/send a message/i) }]);
   }, 60_000);
 
   // A first review's workspace has its 'initial' seed save; that is not the review saving its work.
@@ -285,7 +288,7 @@ describe.skipIf(!support.supported)("the retained-hold fallback for a superseded
     const [hold] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, f.actionId));
     expect({ status: hold!.status, outcome: hold!.outcome, note: hold!.resolutionNote })
       .toEqual({ status: "resolved", outcome: "cancelled", note: "superseded_review_nothing_to_recover" });
-    expect(await boardFacing(f)).toEqual({ holdOwner: "system", taskStatus: "todo", route: null });
+    expect(await boardFacing(f)).toEqual({ holdOwner: "system", taskStatus: "blocked", route: "board" });
   }, 60_000);
 
   // A person described the block after the run (its hold has no receipt of the block): the settlement keeps the block, the
@@ -344,7 +347,7 @@ describe.skipIf(!support.supported)("the retained-hold fallback for a superseded
     await db.update(heartbeatRuns).set({ resultJson: { ...(run!.resultJson as Record<string, unknown>),
       personStop: { requestedAt: new Date().toISOString(), userId: PERSON, pending: [] } } }).where(eq(heartbeatRuns.id, f.runId));
     await recover(f);
-    expect(await boardFacing(f)).toEqual({ holdOwner: "system", taskStatus: "todo", route: null });
+    expect(await boardFacing(f)).toEqual({ holdOwner: "system", taskStatus: "blocked", route: "board" });
   }, 60_000);
 
   // Guards: a person's Stop keeps the board route; so does a superseded review that saved its workspace, whose retired-epoch
