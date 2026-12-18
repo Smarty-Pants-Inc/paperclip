@@ -2373,7 +2373,7 @@ export function heartbeatService(
           if (!busy) logger.error({ err: recoveryError, runId: run.id }, "failed to record retained native workspace recovery");
           // The durable preservation work records the save once its owner or the contention is gone.
           await db.transaction(tx => notifyCancelledWorkspacePreservation(tx, { companyId: failureRun.companyId, runId: failureRun.id }))
-            .catch(error => logger.warn({ err: error, runId: run.id }, "could not hand the failed run's workspace save to the durable preservation work"));
+            .catch(() => logger.warn({ runId: run.id }, "could not hand the failed run's workspace save to the durable preservation work"));
         }
       }
       return !nativeOwnershipHeld;

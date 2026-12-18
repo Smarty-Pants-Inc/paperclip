@@ -157,6 +157,41 @@ async function listSandboxRunnerHolders(runner: CommandManagedRuntimeRunner, run
   return { listed, holders: complete ? parseSandboxRunnerHolders(rows) : null };
 }
 
+const BOOT_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
+/**
+ * Whether this sandbox has booted again since every Runner recorded under `runtimeRoot` started. A new
+ * boot ends each of those Runners and every process they or their tools started, whatever a resume
+ * brings back. Each Runner's identity names the boot it started on (`linux:<boot id>:<start ticks>`).
+ * False when the record cannot be read whole, names no Runner, or names one without a boot or on the
+ * current boot: then a Runner, or a tool it started, may still be writing the files.
+ */
+export async function sandboxRunnersEndedByNewBoot(runner: CommandManagedRuntimeRunner, runtimeRoot: string): Promise<boolean> {
+  const listed = await runner.execute({
+    command: "sh",
+    args: ["-c", SANDBOX_RUNNER_HOLDER_LIST_SCRIPT, "paperclip-runner-boot-proof", runtimeRoot, ""],
+    bypassSession: true,
+    timeoutMs: 15_000,
+  }).catch(() => null);
+  if (!listed || listed.exitCode !== 0 || listed.timedOut) return false;
+  const endIndex = listed.stdout.lastIndexOf("\n", listed.stdout.length - 2) + 1;
+  const rows = listed.stdout.slice(0, endIndex);
+  const end = /^END\t(0|[1-9][0-9]*)\t([0-9a-f]{64})\n$/.exec(listed.stdout.slice(endIndex));
+  const count = rows.match(/\n/g)?.length ?? 0;
+  if (!end || Number(end[1]) !== count || createHash("sha256").update(rows).digest("hex") !== end[2]) return false;
+  // A row that does not parse is a Runner whose start this cannot read: it proves nothing.
+  const holders = parseSandboxRunnerHolders(rows);
+  if (holders.length === 0 || holders.length !== count) return false;
+  const boot = await runner.execute({ command: "cat", args: ["/proc/sys/kernel/random/boot_id"], bypassSession: true, timeoutMs: 10_000 })
+    .catch(() => null);
+  const current = boot && !boot.timedOut && boot.exitCode === 0 ? boot.stdout.trim().toLowerCase() : "";
+  if (!BOOT_ID_PATTERN.test(current)) return false;
+  return holders.every(holder => {
+    const started = /^linux:([^:]+):[0-9]+$/.exec(holder.processStartFingerprint ?? "")?.[1]?.toLowerCase() ?? "";
+    return BOOT_ID_PATTERN.test(started) && started !== current;
+  });
+}
+
 function holderSessionDirectory(holder: SandboxRunnerHolder): string {
   return posix.basename(posix.dirname(posix.dirname(holder.identityPath)));
 }

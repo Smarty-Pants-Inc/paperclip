@@ -1,5 +1,8 @@
 import { classifyWorkspaceRestoreFailure } from "@paperclipai/adapter-utils/workspace-restore-merge";
 import { createHash } from "node:crypto";
+import { posix } from "node:path";
+import { NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE } from "./native-runtime/predecessor-retirement.js";
+import { sandboxRunnersEndedByNewBoot } from "./native-runtime/sandbox-runner-port-holders.js";
 import { adapterExecutionControls } from "./adapter-execution-control.js";
 import { isAcknowledgedNativeStop } from "./acknowledged-native-stop.js";
 import { notifyNativeResultCommit } from "./native-result-commit-notifications.js";
@@ -385,7 +388,14 @@ export async function recoverRetainedWorkspace(input: Source & { db: Db; environ
           cleanupLease = confirmed;
           if (opened?.providerLeaseId !== lease.providerLeaseId) throw workspaceSourceBindingFailure("reopened_allocation_mismatch");
           if (opened.metadata?.remoteCwd !== remoteCwd) throw workspaceSourceBindingFailure("reopened_cwd_mismatch");
-          await inspectWorkspaceRecoverySource(db, input);
+          const reopened = await inspectWorkspaceRecoverySource(db, input);
+          // A run that failed because an earlier Runner on this sandbox could not be retired shares these
+          // files with that Runner, and a reopened sandbox can bring a stopped Runner back. Its files are
+          // read only when this allocation proves a new boot since every Runner on it started; otherwise
+          // the hold stays, the sandbox is stopped again below, and the save is tried again later.
+          if (reopened.run.resultJson?.failureCause === NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE
+            && !await sandboxRunnersEndedByNewBoot(target.runner, posix.join(remoteCwd, ".paperclip-runtime", "paperclip-runner")))
+            throw new SystemRecoveryFailure("agent_stop_unconfirmed", "recheck_evidence");
           await progress({ phase: "preserve_files" });
           let operationId: string;
           if (source.remoteReference && source.remoteWorkspace) {

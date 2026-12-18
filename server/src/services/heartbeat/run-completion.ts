@@ -1646,8 +1646,9 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     if (!released) {
       // The files stay held, and the caller records their save. Nothing ran under this run's
       // coordinator either way: end it, or its spent claim leaves that save busy for good.
-      if (run.runtimeMode === "native") await endUnstartedNativeCoordinator(db, run).catch(error => {
-        logger.warn({ err: error, runId: run.id }, "could not close the native coordinator of a run that did no provider work");
+      // The error is not logged: its text can carry statement values. The durable preservation work retries.
+      if (run.runtimeMode === "native") await endUnstartedNativeCoordinator(db, run).catch(() => {
+        logger.warn({ runId: run.id }, "could not close the native coordinator of a run that did no provider work");
       });
       return { outcome: "workspace_preservation_required" as const };
     }

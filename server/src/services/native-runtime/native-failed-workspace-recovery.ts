@@ -4,7 +4,7 @@ import type { createDeliveryWorkCoordinator } from "../delivery-work-coordinator
 import { registerScopedDeadlineWork } from "../scoped-deadline-work.js";
 import { notifyExecutionRunWork } from "../execution-control-notifications.js";
 import { and, asc, eq, gt, inArray, isNull, or, sql } from "drizzle-orm";
-import { environmentLeases, executionWorkspaces, heartbeatRuns, workspaceRestoreFailureCodesSql, issues, nativeRunFinalizations, nativeRunResults, workspaceOperations, type Db } from "@paperclipai/db";
+import { environmentLeases, executionWorkspaces, heartbeatRuns, workspaceRestoreFailureCodesSql, issues, nativeRunFinalizations, nativeRunnerCheckpoints, nativeRunResults, workspaceOperations, type Db } from "@paperclipai/db";
 import { adapterExecutionControls } from "../adapter-execution-control.js";
 import { canonicalExecutionUuid } from "../execution-identity.js";
 import { NATIVE_PRE_DISPATCH_FAILURE_CODE } from "../heartbeat/run-failure-cause.js";
@@ -257,32 +257,77 @@ export async function preserveNativeFailedWorkspace(db: Db, selected: Pick<typeo
  * claim, every save of the run's files (inline, Task Retry, a continuation, the sweeps) reads
  * it as busy or not yet terminal, and the ended writer holds the workspace with no save.
  * The durable preservation work is told in the same transaction, so a save that is not
- * recorded inline is recorded later. `spentClaimOnly` keeps a claim whose lease is live.
+ * recorded inline is recorded later.
+ *
+ * `expected` is for a caller that is not the run's own failure path: under the task, coordinator,
+ * run and workspace locks (the save's own order), the coordinator must still carry the exact claim
+ * that caller read, that claim's lease must have lapsed, and the workspace must still be held by
+ * this failed run at its prepared epoch. Anything else changes nothing.
  */
 export async function endUnstartedNativeCoordinator(db: Db, run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId">,
-  options: { spentClaimOnly?: boolean } = {}): Promise<boolean> {
+  options: { expected?: { issueId: string; leaseOwner: string | null; attempt: number } } = {}): Promise<boolean> {
   return db.transaction(async tx => {
-    await notifyCancelledWorkspacePreservation(tx as unknown as Db, { companyId: run.companyId, runId: run.id });
-    const [ended] = await tx.update(nativeRunFinalizations).set({ phase: "terminal_failure", failureCode: NATIVE_PRE_DISPATCH_FAILURE_CODE,
+    const expected = options.expected;
+    if (expected && !await spentClaimStillBinds(tx, run, expected)) return false;
+    await notifyCancelledWorkspacePreservation(tx, { companyId: run.companyId, runId: run.id });
+    // A failure code already on the coordinator is kept; only a coordinator with none gets the pre-dispatch code.
+    const [ended] = await tx.update(nativeRunFinalizations).set({ phase: "terminal_failure",
+      failureCode: sql`coalesce(${nativeRunFinalizations.failureCode}, ${NATIVE_PRE_DISPATCH_FAILURE_CODE})`,
       leaseOwner: null, leaseExpiresAt: null, controlDeadlineAt: null, nextAttemptAt: null, updatedAt: new Date() })
       .where(and(eq(nativeRunFinalizations.companyId, run.companyId), eq(nativeRunFinalizations.runId, run.id),
         isNull(nativeRunFinalizations.resultId), inArray(nativeRunFinalizations.phase, ["observed", "retryable_failure"]),
-        options.spentClaimOnly ? or(isNull(nativeRunFinalizations.leaseOwner), sql`${nativeRunFinalizations.leaseExpiresAt} <= now()`)
+        expected ? and(eq(nativeRunFinalizations.issueId, expected.issueId), eq(nativeRunFinalizations.attempt, expected.attempt),
+          expected.leaseOwner === null ? isNull(nativeRunFinalizations.leaseOwner) : and(
+            eq(nativeRunFinalizations.leaseOwner, expected.leaseOwner), sql`${nativeRunFinalizations.leaseExpiresAt} <= now()`))
           : undefined))
       .returning({ runId: nativeRunFinalizations.runId });
     return Boolean(ended);
   });
 }
 
-/** The run's own record says it failed before any provider work, and nothing contradicts it. */
-async function failedBeforeProviderWork(db: Db, run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId" | "resultJson">) {
+/** Under the save's lock order: the exact claim the caller read is still there and lapsed, the run still
+ * failed, and its workspace is still held by it at its prepared epoch. */
+async function spentClaimStillBinds(tx: Pick<Db, "select">, run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId">,
+  expected: { issueId: string; leaseOwner: string | null; attempt: number }) {
+  const [task] = await tx.select({ id: issues.id, executionWorkspaceId: issues.executionWorkspaceId }).from(issues)
+    .where(and(eq(issues.companyId, run.companyId), eq(issues.id, expected.issueId))).for("update");
+  const [coordinator] = await tx.select().from(nativeRunFinalizations).where(and(eq(nativeRunFinalizations.companyId, run.companyId),
+    eq(nativeRunFinalizations.runId, run.id), eq(nativeRunFinalizations.issueId, expected.issueId))).for("update");
+  const [current] = await tx.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, run.companyId),
+    eq(heartbeatRuns.id, run.id))).for("update");
+  if (!task || !coordinator || !current || current.status !== "failed" || current.runtimeMode !== "native"
+    || coordinator.resultId || !["observed", "retryable_failure"].includes(coordinator.phase)
+    || coordinator.leaseOwner !== expected.leaseOwner || coordinator.attempt !== expected.attempt
+    || (coordinator.leaseOwner && !(coordinator.leaseExpiresAt && coordinator.leaseExpiresAt.getTime() <= Date.now()))
+    || (current.controllerLeaseExpiresAt && current.controllerLeaseExpiresAt.getTime() > Date.now())) return false;
+  const reference = remoteWorkspaceRunReferenceSchema.safeParse(current.runnerProfileJson?.remoteWorkspace);
+  if (!reference.success || reference.data.state !== "prepared" || current.runnerProfileJson?.nativeWorkspaceSync != null) return false;
+  const [workspace] = await tx.select({ metadata: executionWorkspaces.metadata }).from(executionWorkspaces).where(and(
+    eq(executionWorkspaces.companyId, run.companyId), eq(executionWorkspaces.id, reference.data.workspaceId))).for("update");
+  let authority: ReturnType<typeof readRemoteWorkspaceAuthority>;
+  try { authority = readRemoteWorkspaceAuthority(workspace?.metadata); } catch { return false; }
+  return Boolean(authority?.dirty && authority.writerRunId === run.id && authority.epoch === reference.data.epoch);
+}
+
+/**
+ * The run failed with a cause raised only before any provider work (the predecessor could not be
+ * retired, or the provider refused before its first turn), and nothing records provider work: no
+ * native result, no execution-start or runner event, no runner checkpoint, no process and no
+ * provider session. failRun writes the cause for every run; it writes `executionRecovery` only for
+ * a run that was promoted to native at selection, so that record is read only when it is there.
+ */
+async function failedBeforeProviderWork(db: Db, run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId" | "resultJson"
+  | "processPid" | "processGroupId" | "processStartedAt" | "sessionIdAfter">) {
   const result = run.resultJson ?? {};
-  const recovery = (result.executionRecovery ?? null) as { kind?: unknown; providerWorkStarted?: unknown } | null;
+  const recovery = (result.executionRecovery ?? null) as { providerWorkStarted?: unknown } | null;
   if (![NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE, NATIVE_FAILED_BEFORE_PROVIDER_TURN_CODE].includes(String(result.failureCause))
-    || recovery?.kind !== "bootstrap" || recovery.providerWorkStarted !== false) return false;
+    || (recovery !== null && recovery.providerWorkStarted !== false)
+    || run.processPid !== null || run.processGroupId !== null || run.processStartedAt !== null || run.sessionIdAfter !== null) return false;
   const [nativeResult] = await db.select({ id: nativeRunResults.id }).from(nativeRunResults)
     .where(and(eq(nativeRunResults.companyId, run.companyId), eq(nativeRunResults.runId, run.id))).limit(1);
-  return !nativeResult && !await hasNativeExecutionStartEvidence(db, run);
+  const [checkpoint] = await db.select({ runId: nativeRunnerCheckpoints.runId }).from(nativeRunnerCheckpoints)
+    .where(and(eq(nativeRunnerCheckpoints.companyId, run.companyId), eq(nativeRunnerCheckpoints.runId, run.id))).limit(1);
+  return !nativeResult && !checkpoint && !await hasNativeExecutionStartEvidence(db, run);
 }
 
 export async function preserveOrphanedNativeWorkspace(db: Db, lease: Pick<typeof environmentLeases.$inferSelect,
@@ -456,7 +501,8 @@ export function registerCancelledWorkspacePreservationWork(db: Db,
     if (finalization.leaseOwner && (ownerDeadline === null || ownerDeadline > now)) return { ...entry, dueAt: ownerDeadline ?? now + 30_000 };
     if (finalization.phase !== "terminal_failure") {
       if (!await failedBeforeProviderWork(db, run)) return null;
-      if (!await endUnstartedNativeCoordinator(db, run, { spentClaimOnly: true })) return { ...entry, dueAt: now + 30_000 };
+      if (!await endUnstartedNativeCoordinator(db, run, { expected: { issueId: run.nativeIssueId!,
+        leaseOwner: finalization.leaseOwner, attempt: finalization.attempt } })) return { ...entry, dueAt: now + 30_000 };
     }
     let contended = false;
     try {

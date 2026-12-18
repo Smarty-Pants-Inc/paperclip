@@ -9,7 +9,7 @@ import { randomUUID } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import { activityLog, agents, companies, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, environmentLeases, environments,
-  executionWorkspaces, heartbeatRuns, issueRecoveryActions, issues, nativeRunFinalizations, workspaceOperations } from "@paperclipai/db";
+  executionWorkspaces, heartbeatRunEvents, heartbeatRuns, issueRecoveryActions, issues, nativeRunFinalizations, workspaceOperations } from "@paperclipai/db";
 import { readRemoteWorkspaceAuthority, remoteWorkspaceAuthoritySchema, remoteWorkspaceRunReferenceSchema } from "@paperclipai/shared";
 import { startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
 import { WORKSPACE_BUSY_HOLDER_STALE_AFTER_MS } from "../../modules/run-dispatch/index.js";
@@ -23,10 +23,18 @@ import { endUnstartedNativeCoordinator, preserveNativeFailedWorkspace, preserveO
   preserveTaskRemoteWorkspaceWriter, registerCancelledWorkspacePreservationWork } from "./native-failed-workspace-recovery.js";
 import { NativeWorkspaceFinalizationBusyError } from "./native-workspace-finalization-ownership.js";
 import { NativePredecessorRetirementUnprovenError } from "./predecessor-retirement.js";
+import { claimNativeRestartRecoveries } from "./native-restart-recovery.js";
 
 const RETIREMENT_FAILURE = "The previous run's session on this sandbox could not be retired (runner_port_holder_owner_not_settled).";
 const AUTHORITY_SCHEMA = remoteWorkspaceAuthoritySchema.shape.schema.value;
 const RUN_REFERENCE_SCHEMA = remoteWorkspaceRunReferenceSchema.shape.schema.value;
+/** failRun's terminal record (run-completion.ts): every run gets its failure cause; only a run promoted to
+ * native at selection also gets `executionRecovery`. Both shapes are on servers today. */
+const PROMOTED_RECORD = { stopReason: "adapter_failed", failureCause: "native_predecessor_retirement_unproven",
+  executionRecovery: { kind: "bootstrap", providerWorkStarted: false }, continuationScheduling: "refused" };
+const NATIVE_RECORD = { stopReason: "adapter_failed", failureCause: "native_predecessor_retirement_unproven",
+  continuationScheduling: "refused" };
+const TERMINAL_RECORDS = [["promoted to native at selection", PROMOTED_RECORD], ["native from the start", NATIVE_RECORD]] as const;
 
 describe("an ended native writer whose save was not recorded still gets a system-owned save (fork)", () => {
   let db: ReturnType<typeof createDb>;
@@ -46,7 +54,7 @@ describe("an ended native writer whose save was not recorded still gets a system
    * provider work: its coordinator claim keeps its owner (renewal stopped), its prepared epoch is the
    * workspace's dirty one, and its setup refreshed the workspace configuration.
    */
-  async function resumedWriter(options: { endedAgoMs: number; claim: "spent" | "live" }) {
+  async function resumedWriter(options: { endedAgoMs: number; claim: "spent" | "live"; lockHeldBy?: "none" | "other_run" }) {
     const companyId = randomUUID(), agentId = randomUUID(), issueId = randomUUID(), runId = randomUUID();
     const workspaceId = randomUUID(), leaseId = randomUUID(), snapshotId = randomUUID(), predecessorRunId = randomUUID();
     const providerLeaseId = `bx_${runId.slice(0, 8)}`;
@@ -71,6 +79,15 @@ describe("an ended native writer whose save was not recorded still gets a system
     await db.insert(nativeRunFinalizations).values({ companyId, issueId, runId, phase: "observed", attempt: 1, controllerGeneration: 1,
       leaseOwner: `runner-instance:${randomUUID()}`,
       leaseExpiresAt: options.claim === "spent" ? new Date(finishedAt.getTime() + 60_000) : new Date(Date.now() + 60_000) });
+    // The run's own error event, as the failure path writes it.
+    await db.insert(heartbeatRunEvents).values({ companyId, runId, agentId, seq: 1, eventType: "error", stream: "system",
+      level: "error", message: RETIREMENT_FAILURE });
+    if (options.lockHeldBy === "other_run") {
+      // The task's lock moved to the queued run that waits behind this writer.
+      const [waiting] = await db.insert(heartbeatRuns).values({ companyId, agentId, issueId, status: "queued", runtimeMode: "native",
+        invocationSource: "assignment", contextSnapshot: { issueId } }).returning();
+      await db.update(issues).set({ executionRunId: waiting!.id }).where(eq(issues.id, issueId));
+    }
     const [lease] = await db.insert(environmentLeases).values({ id: leaseId, companyId, issueId, heartbeatRunId: runId,
       executionWorkspaceId: workspaceId, environmentId: environment!.id, provider: "sandbox-test", providerLeaseId,
       status: "active", leasePolicy: "reuse_by_environment", metadata: { remoteCwd, agentId } }).returning();
@@ -81,9 +98,7 @@ describe("an ended native writer whose save was not recorded still gets a system
   type Writer = Awaited<ReturnType<typeof resumedWriter>>;
 
   /** The failure path up to its save: the heartbeat's fallback, failRun's terminal write, and the refused release. */
-  async function failBeforeProviderWork(f: Writer, resultJson: Record<string, unknown> = {
-    stopReason: "adapter_failed", failureCause: "native_predecessor_retirement_unproven",
-    executionRecovery: { kind: "bootstrap", providerWorkStarted: false }, continuationScheduling: "refused" }) {
+  async function failBeforeProviderWork(f: Writer, resultJson: Record<string, unknown> = PROMOTED_RECORD) {
     const error = new NativePredecessorRetirementUnprovenError(f.predecessorRunId, f.providerLeaseId,
       new Error("runner_port_holder_owner_not_settled"));
     expect(await preparePredecessorRetirementFallback(db, f.run, error))
@@ -132,11 +147,22 @@ describe("an ended native writer whose save was not recorded still gets a system
   async function expectFilesKept(f: Writer) {
     expect(await authorityOf(f)).toMatchObject({ epoch: 45, dirty: true, writerRunId: f.runId });
   }
+  /** The run's own record only gains the save's keys: what happened, its error and its events are as written. */
+  async function expectRecordKept(f: Writer, before: typeof heartbeatRuns.$inferSelect) {
+    const after = await readRun(f);
+    expect(after).toMatchObject({ status: before.status, errorCode: before.errorCode, error: before.error,
+      startedAt: before.startedAt, finishedAt: before.finishedAt, runnerProfileJson: before.runnerProfileJson });
+    expect(after.resultJson).toMatchObject(before.resultJson!);
+    expect(Object.keys(after.resultJson!).filter(key => !(key in before.resultJson!)).sort())
+      .toEqual(["workspaceRestoreFailure", "workspaceRestoreRecovery"]);
+    expect((await db.select().from(heartbeatRunEvents).where(eq(heartbeatRunEvents.runId, f.runId))).map(event => event.message))
+      .toEqual([RETIREMENT_FAILURE]);
+  }
 
-  it("a writer the failure path left without a save gets it from the durable preservation work", async () => {
+  it.each(TERMINAL_RECORDS)("a writer the failure path left without a save gets it from the durable preservation work (run %s)", async (_shape, record) => {
     // An hour after the failure, past the workspace-busy cutoff.
     const f = await resumedWriter({ endedAgoMs: WORKSPACE_BUSY_HOLDER_STALE_AFTER_MS + 60_000, claim: "spent" });
-    const failed = await failBeforeProviderWork(f);
+    const failed = await failBeforeProviderWork(f, record);
     // The failure path's own save (heartbeat.ts, allowPreterminal) meets the executor's spent claim.
     await expect(preserveNativeFailedWorkspace(db, failed, { allowPreterminal: true }))
       .rejects.toBeInstanceOf(NativeWorkspaceFinalizationBusyError);
@@ -148,11 +174,13 @@ describe("an ended native writer whose save was not recorded still gets a system
     expect(before).toMatchObject({ kind: "held", writer: { runId: f.runId, ended: true } });
     // Reservation refuses the task's next run: setup_failed, "The workspace still has an unfinished writer or save operation."
     expect(remoteWorkspaceHoldRefusesStart(before)).toBe(true);
+    const recordBefore = await readRun(f);
 
     await preservationPass();
 
     await expectSystemSave(f);
     await expectFilesKept(f);
+    await expectRecordKept(f, recordBefore);
     // The writer now holds the workspace only while its save runs: the next run waits for the save instead of failing setup.
     const after = await holdForNextRun(f);
     expect(after).toMatchObject({ kind: "held", writer: { runId: f.runId, ended: true } });
@@ -161,6 +189,29 @@ describe("an ended native writer whose save was not recorded still gets a system
     await preservationPass();
     await preserveTaskRemoteWorkspaceWriter(db, f.companyId, f.issueId);
     expect(await holdsOf(f)).toHaveLength(1);
+  });
+
+  // #2657's live-shape cell, read from this change: the same writer as restart recovery meets it.
+  it.each(["other_run", "none"] as const)("restart recovery gives the same writer up and writes nothing; the durable preservation work saves it (the lock names %s)", async lockHeldBy => {
+    const f = await resumedWriter({ endedAgoMs: WORKSPACE_BUSY_HOLDER_STALE_AFTER_MS + 60_000, claim: "spent", lockHeldBy });
+    const failed = await failBeforeProviderWork(f, NATIVE_RECORD);
+    await expect(preserveNativeFailedWorkspace(db, failed, { allowPreterminal: true }))
+      .rejects.toBeInstanceOf(NativeWorkspaceFinalizationBusyError);
+    // Restart recovery reads the failed run with its observed coordinator. The task's execution lock is no
+    // longer this run's, so it returns at once and records nothing: no save, no terminal coordinator.
+    expect(await claimNativeRestartRecoveries({ db, restartKind: "hard", runIds: [f.runId] }))
+      .toEqual([{ kind: "blocked", runId: f.runId, reason: "issue_execution_lock_changed" }]);
+    expect(await holdsOf(f)).toEqual([]);
+    expect(await coordinatorOf(f)).toMatchObject({ phase: "observed" });
+    expect(remoteWorkspaceHoldRefusesStart(await holdForNextRun(f))).toBe(true);
+
+    await preservationPass();
+
+    await expectSystemSave(f);
+    await expectFilesKept(f);
+    // The ended coordinator is no longer a restart-recovery candidate.
+    expect(await claimNativeRestartRecoveries({ db, restartKind: "hard", runIds: [f.runId] })).toEqual([]);
+    expect(remoteWorkspaceHoldRefusesStart(await holdForNextRun(f))).toBe(false);
   });
 
   it("the fallback's refusal ends the spent claim, so the failure path records the save at once", async () => {
@@ -174,22 +225,29 @@ describe("an ended native writer whose save was not recorded still gets a system
     expect(remoteWorkspaceHoldRefusesStart(await holdForNextRun(f))).toBe(false);
   });
 
-  it("a live owner fence is waited out, and an unproven run keeps its coordinator: nothing is ended or released", async () => {
-    // The claim's lease is still live.
-    const live = await resumedWriter({ endedAgoMs: 1_000, claim: "live" });
-    await failBeforeProviderWork(live);
-    // No record that the run did no provider work.
-    const unproven = await resumedWriter({ endedAgoMs: WORKSPACE_BUSY_HOLDER_STALE_AFTER_MS + 60_000, claim: "spent" });
-    await failBeforeProviderWork(unproven, { stopReason: "adapter_failed", failureCause: "adapter_failed" });
-    const claims = { live: (await coordinatorOf(live)).leaseOwner, unproven: (await coordinatorOf(unproven)).leaseOwner };
+  // NEVER OK: a run that may have done provider work, or whose owner may still be live, is never ended here.
+  it.each([
+    ["its claim's lease is still live", "live_claim"],
+    ["its failure cause is not one raised before provider work", "other_cause"],
+    ["its own record says provider work started", "provider_work_started"],
+    ["it recorded a process", "process"],
+    ["a runner event was recorded for it", "runner_event"],
+  ] as const)("the durable work leaves the coordinator and writes no save when %s", async (_label, guard) => {
+    const f = await resumedWriter({ endedAgoMs: guard === "live_claim" ? 1_000 : WORKSPACE_BUSY_HOLDER_STALE_AFTER_MS + 60_000,
+      claim: guard === "live_claim" ? "live" : "spent" });
+    await failBeforeProviderWork(f, guard === "other_cause" ? { stopReason: "adapter_failed", failureCause: "adapter_failed" }
+      : guard === "provider_work_started" ? { ...NATIVE_RECORD, executionRecovery: { kind: "bootstrap", providerWorkStarted: true } }
+        : NATIVE_RECORD);
+    if (guard === "process") await db.update(heartbeatRuns).set({ processPid: 4242, processStartedAt: new Date() }).where(eq(heartbeatRuns.id, f.runId));
+    if (guard === "runner_event") await db.insert(heartbeatRunEvents).values({ companyId: f.companyId, runId: f.runId,
+      agentId: f.run.agentId, seq: 2, eventType: "turn.accepted", sourceEventId: `runner-${f.runId}` });
+    const owner = (await coordinatorOf(f)).leaseOwner;
 
     await preservationPass();
 
-    for (const [f, owner] of [[live, claims.live], [unproven, claims.unproven]] as const) {
-      expect(await coordinatorOf(f)).toMatchObject({ phase: "observed", leaseOwner: owner });
-      expect(await holdsOf(f)).toEqual([]);
-      expect((await readRun(f)).resultJson?.workspaceRestoreFailure).toBeUndefined();
-      await expectFilesKept(f);
-    }
+    expect(await coordinatorOf(f)).toMatchObject({ phase: "observed", leaseOwner: owner });
+    expect(await holdsOf(f)).toEqual([]);
+    expect((await readRun(f)).resultJson?.workspaceRestoreFailure).toBeUndefined();
+    await expectFilesKept(f);
   });
 });
