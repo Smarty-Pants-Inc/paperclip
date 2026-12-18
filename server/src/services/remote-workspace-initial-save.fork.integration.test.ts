@@ -14,7 +14,7 @@ import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/com
 import type { AdapterExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
 import { agents, agentTaskSessions, agentWakeupRequests, closeCheckpointDb, companies, createDb, environmentLeases,
   environments, executionWorkspaceSnapshots, executionWorkspaces, heartbeatRuns, issueComments, issues, nativeRunFinalizations,
-  runIdentityContexts, workspaceOperations } from "@paperclipai/db";
+  projects, projectWorkspaces, runIdentityContexts, workspaceOperations } from "@paperclipai/db";
 import type { Environment, EnvironmentLease } from "@paperclipai/shared";
 import { DurablePrpControlPlane } from "../vendor/paperclip-runner/index.js";
 import { startEmbeddedPostgresTestDatabase } from "../__tests__/helpers/embedded-postgres.js";
@@ -22,6 +22,7 @@ import { createLocalDiskStorageProvider } from "../storage/local-disk-provider.j
 import { createStorageService } from "../storage/service.js";
 import { managedProjectCheckoutName } from "./managed-project-checkout-name.js";
 import { environmentRuntimeService } from "./environment-runtime.js";
+import { resolveRemoteWorkspaceSource } from "./heartbeat/remote-workspace-source.js";
 import { loadNativeRunnerCheckpoint, registerNativeRunnerCheckpoint } from "./native-runtime/native-runner-checkpoint.js";
 import { nativeWorkspaceExportPendingForLease, nativeWorkspaceExportPendingForResource } from "./native-runtime/native-workspace-finalization-state.js";
 import { abandonUnverifiedRemoteWorkspaceEpoch } from "./remote-workspace-epoch-abandonment.js";
@@ -158,7 +159,7 @@ describe("first save of a new repository workspace", () => {
     return before;
   }
 
-  async function fresh(network: boolean) {
+  async function fresh(network: boolean, configuredProject = false) {
     const companyId = randomUUID(), agentId = randomUUID(), issueId = randomUUID(), environmentId = randomUUID(), runId = randomUUID();
     const store = createStorageService(createLocalDiskStorageProvider(path.join(directory, companyId)));
     const uploading = gate();
@@ -183,13 +184,48 @@ describe("first save of a new repository workspace", () => {
       const relativePath = `.paperclip-repositories/${managedProjectCheckoutName({ id, repoUrl, repoRef: "main" })}`;
       return { id, projectWorkspaceId: id, relativePath, repoUrl, ref: "main" };
     });
-    const workspace = await reserveRemoteWorkspace({ db, storage, companyId, issueId, agentId, environmentId, runId,
-      projectId: null, projectWorkspaceId: null, existingWorkspaceId: null,
-      source: { kind: "git", repoUrl: urls[0]!, ref: "main", repositories } });
+    const binding = { companyId, issueId, agentId, runId };
+    const configured = async () => {
+      const projectId = randomUUID();
+      await db.insert(projects).values({ id: projectId, companyId, name: "Three checkouts" });
+      const [primary] = await db.insert(projectWorkspaces).values(urls.map((repoUrl, index) => ({
+        companyId, projectId, repoUrl, name: `Repository ${index}`, sourceType: "git_repo" as const, isPrimary: index === 0,
+      }))).returning();
+      const projectWorkspaceId = primary!.id;
+      await db.update(issues).set({ projectId, projectWorkspaceId }).where(eq(issues.id, issueId));
+      // Resolve the task's configured project directly, without an explicit selection override.
+      const resolved = await resolveRemoteWorkspaceSource(db, { ...binding, projectId, projectWorkspaceId,
+        responsibleUserId: null, branchName: "task-branch", branchMode: "create" });
+      if (resolved.authority !== "remote") throw new Error("Expected a remote project checkout");
+      return resolved;
+    };
+    const configuredSource = configuredProject ? await configured() : {
+      projectId: null, projectWorkspaceId: null, source: { kind: "git" as const, repoUrl: urls[0]!, ref: "main", repositories } };
+    const workspace = await reserveRemoteWorkspace({ db, storage, ...binding, environmentId, existingWorkspaceId: null,
+      projectId: configuredSource.projectId, projectWorkspaceId: configuredSource.projectWorkspaceId, source: configuredSource.source });
     const read = async () => (await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, workspace.id)))[0]!;
     const input = { db, storage, runId, target, workspace, lease, deferInitialSave: true };
     return { input, read, uploading, release, repositories, companyId, issueId, agentId, environmentId };
   }
+
+  it("elects an isolated git_worktree from a configured project with three remote sources", async () => {
+    const { input, read, release } = await fresh(true, true);
+    expect(input.workspace).toMatchObject({ mode: "isolated_workspace", strategyType: "git_worktree",
+      projectId: expect.any(String), projectWorkspaceId: expect.any(String) });
+    release.resolve();
+    const ready = await prepareRemoteWorkspace(input);
+    const receipt = initialRecipe(ready.workspace)!;
+    expect(receipt).toMatchObject({ sealedAt: expect.any(String), operationId: expect.any(String) });
+    expect(receipt.repositories).toHaveLength(3);
+    expect(receipt.repositories[0]).toMatchObject({ path: ".", branch: "task-branch", repositoryId: input.workspace.projectWorkspaceId });
+    expect(receipt.repositories.slice(1).every(r => r.path.startsWith(".paperclip-repositories/"))).toBe(true);
+    expect(ready.reference).toMatchObject({ state: "prepared", snapshotId: null });
+    expect(await initialSaveDispatch(db, ready.workspace, input.runId, "native", async () => {
+      throw new Error("unexpected pre-turn save");
+    })).toBe("overlap");
+    const saved = await saveRemoteWorkspace({ ...input, workspace: await read(), assertOwned: async () => {} });
+    expect(initialRecipe(await read())?.publication).toEqual({ snapshotId: saved.snapshotId, state: "first_boundary" });
+  }, 120_000);
 
   it("stores only a credential-free source identity and still matches the same repository on recovery", async () => {
     const { input, read, issueId, environmentId } = await fresh(true);
