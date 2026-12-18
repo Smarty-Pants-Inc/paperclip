@@ -135,6 +135,33 @@ describe("gh launcher: the owner a search or repo list names chooses the account
     expect(result).toMatchObject({ code: 0, stdout: `token-${expected}`, hints: [expected], stderr: "" });
   });
 
+  // gh reads an argument after a flag that takes a value as that flag's value, so the launcher never
+  // reads it as -R or --repo, in gh search and in gh repo list. A real -R or --repo keeps its place.
+  it.each<[string, string[], string]>([
+    ["--label --repo=<repo> with --owner", ["search", "issues", "crash", "--label", "--repo=second-org/app", "--owner", "example-org"], "example-org"],
+    ["--label -R<repo> with --owner", ["search", "issues", "crash", "--label", "-Rsecond-org/app", "--owner", "example-org"], "example-org"],
+    ["--label -R<word> with --owner", ["search", "issues", "crash", "--label", "-Rbug", "--owner", "example-org"], "example-org"],
+    ["--label --repo with --owner", ["search", "issues", "crash", "--label", "--repo", "--owner", "example-org"], "example-org"],
+    ["--label -R <repo> with --owner", ["search", "issues", "crash", "--label", "-R", "second-org/app", "--owner", "example-org"], "example-org"],
+    ["--owner before --label --repo=<repo>", ["search", "issues", "crash", "--owner", "example-org", "--label", "--repo=second-org/app"], "example-org"],
+    ["--label --repo=<repo> with org:", ["search", "issues", "crash", "--label", "--repo=second-org/app", "org:example-org"], "example-org"],
+    ["--label --repo=<repo> alone", ["search", "issues", "crash", "--label", "--repo=second-org/app"], "example-org/fetch"],
+    ["--author --repo=<repo> with --owner", ["search", "prs", "crash", "--author", "--repo=second-org/app", "--owner", "example-org"], "example-org"],
+    ["-q -R<repo> with --owner", ["search", "issues", "crash", "--json", "number", "-q", "-Rsecond-org/app", "--owner", "example-org"], "example-org"],
+    ["--topic --repo=<repo> in gh search repos", ["search", "repos", "app", "--topic", "--repo=second-org/app", "--owner", "example-org"], "example-org"],
+    ["--topic --repo=<repo> after gh repo list <owner>", ["repo", "list", "example-org", "--topic", "--repo=second-org/app"], "example-org"],
+    ["--topic --repo=<repo> before gh repo list's owner", ["repo", "list", "--topic", "--repo=second-org/app", "example-org"], "example-org"],
+    ["-l -R<repo> in gh repo list", ["repo", "list", "example-org", "-l", "-Rsecond-org/app"], "example-org"],
+    ["--topic -R<word> in gh repo list", ["repo", "list", "example-org", "--topic", "-Rbug"], "example-org"],
+    ["a real -R <repo>", ["search", "issues", "crash", "-R", "second-org/app"], "second-org/app"],
+    ["--label=--repo=<repo> with --owner", ["search", "issues", "crash", "--label=--repo=second-org/app", "--owner", "example-org"], "example-org"],
+    ["--label <word> with --owner", ["search", "issues", "crash", "--label", "bug", "--owner", "example-org"], "example-org"],
+    ["gh repo list <owner> --topic <word>", ["repo", "list", "example-org", "--topic", "bug"], "example-org"],
+  ])("a flag's value is never -R or --repo: %s", async (_name, args, expected) => {
+    const result = await run(args, { cwd: checkout });
+    expect(result).toMatchObject({ code: 0, stdout: `token-${expected}`, hints: [expected], stderr: "" });
+  });
+
   it("runs a search whose owner the server cannot take on the default account, with the note", async () => {
     const result = await run(["search", "repos", "app", "--owner", "example_corp"]);
     expect(result).toMatchObject({ code: 0, stdout: "token-default", hints: [undefined] });
