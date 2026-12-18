@@ -89,6 +89,7 @@ import { actorMiddleware } from "./middleware/auth.js";
 import { supportSessionAnswers } from "./middleware/support-session-answers.js";
 import { localOperatorCredential } from "./middleware/local-operator-credential.js";
 import { boardMutationGuard } from "./middleware/board-mutation-guard.js";
+import { requestAttribution } from "./lib/request-attribution.js";
 import {
   privateHostnameGuard,
   resolvePrivateHostnameAllowSet,
@@ -759,6 +760,9 @@ export async function createApp(
   // REPLACES whatever actor the request otherwise resolved to, and only on
   // the one endpoint it authorizes (see the middleware for the contract).
   app.use(cloudControlMiddleware());
+  // What the actor is (a signed-in person, an instance admin) for the writers deep in a service: a primary agent
+  // is made only on a signed-in person's hire, and only an instance admin renames one.
+  app.use(requestAttribution());
   app.use(authorizationReadScope);
   app.use(supportSessionAnswers(db));
   app.use(runnerCallOutcomeMiddleware(db));
