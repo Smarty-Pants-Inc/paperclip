@@ -15,10 +15,11 @@ import { notifyScheduledRetryCancellation } from "../../../services/scheduled-re
 import { readClaimedNativeStopRecovery } from "../../../services/native-runtime/native-cancellation-request.js";
 import { hasConversationContinuationPolicy } from "../../../services/conversation-continuation.js";
 import { recordedUserStop, userStopBoundaryAt } from "../../../services/run-cancellation.js";
-import { getExecutionBlocker } from "../../../services/execution-blocker.js";
-import { runCarriesOnFrom, settleSupersededReviewHold, supersededReviewHoldRefusing } from "../../../services/superseded-review-hold.js";
+import { EXECUTION_BLOCKER_PERSON_RETRY_ACTION, getExecutionBlocker } from "../../../services/execution-blocker.js";
+import { holdOwesRecoveryWork, runCarriesOnFrom, settleSupersededReviewHold, supersededReviewHoldRefusing }
+  from "../../../services/superseded-review-hold.js";
+import { unadmittedChatWakeupCondition } from "../../../services/durable-chat-wakeup.js";
 import { persistActivity } from "../../../services/activity-log.js";
-import { emitSystemTaskBlockedAfterCommit } from "../../../services/product-telemetry.js";
 import { continueFreshInTransaction, recordFreshContinuationCheck } from "../../../services/fresh-continuation-fallback.js";
 import { validateReconstructedWorkspaceDispatch } from "../../../services/native-runtime/native-workspace-reconstruction.js";
 import { getNativeReviewAssignment } from "../../../services/native-runtime/native-review-participant.js";
@@ -1494,6 +1495,8 @@ export function createPostgresRunDispatchAdapter(
     return { outcome: "deferred" as const, postCommitEffects: [statusEffect(waiting, run.status)] };
   }
 
+  const GATE_CANCEL_MESSAGE_ROUTE = "Send a message to continue this task. The stopped work is not replayed.";
+
   /**
    * Fork: a gate cancel of a task's LAST driver. The run was cancelled because the task holds an execution recovery
    * that still blocks it (execution_reconciliation_required). When no live run (queued, running or a scheduled
@@ -1520,14 +1523,12 @@ export function createPostgresRunDispatchAdapter(
         eq(issueRecoveryActions.sourceIssueId, issueId)));
     const owner = hold?.ownerUserId ? { userId: hold.ownerUserId } : hold?.ownerType === "board" ? "board" as const : null;
     if (!hold || !owner) return;
-    // Only a recovery that has finished its own work waits for its owner: settled under the no-replay policy, with no
-    // saved-work recovery, continuation or recheck still under way. An open recovery is its own driver.
+    // Only a recovery that has finished its own work waits for its owner: settled under the no-replay policy, owing no
+    // saved-work recovery (pending, or exhausted and waiting for the retained-hold fallback), restore, continuation or
+    // recheck. An open recovery, or one that still owes work, is its own driver.
     const evidence = parseObject(hold.evidence);
-    const check = parseObject(evidence.freshContinuationCheck);
     if (hold.status !== "resolved" || parseObject(evidence.automaticRecovery).replay !== "blocked"
-      || evidence.freshContinuation || evidence.continuationDelivery === "pending"
-      || ["exact_recovery_pending", "backoff"].includes(String(check.kind))
-      || ["scheduled", "running", "awaiting_evidence"].includes(String(parseObject(evidence.systemRecovery).state))) return;
+      || holdOwesRecoveryWork(evidence)) return;
     const [liveRun] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
       eq(heartbeatRuns.companyId, run.companyId),
       sql`${heartbeatRuns.id} <> ${run.id}`,
@@ -1543,24 +1544,27 @@ export function createPostgresRunDispatchAdapter(
         sql`${agentWakeupRequests.payload}#>>'{_paperclipWakeContext,issueId}' = ${issueId}`),
     )).limit(1);
     if (liveWake) return;
-    // Another recovery of the task still under way drives it too: open, saving work, continuing or due a recheck.
-    const [otherRecovery] = await tx.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions).where(and(
-      eq(issueRecoveryActions.companyId, run.companyId), eq(issueRecoveryActions.sourceIssueId, issueId),
-      sql`${issueRecoveryActions.id} <> ${recoveryActionId}`,
-      or(inArray(issueRecoveryActions.status, ["active", "escalated"]),
-        sql`${issueRecoveryActions.evidence}#>>'{systemRecovery,state}' in ('scheduled', 'running', 'awaiting_evidence')`,
-        sql`${issueRecoveryActions.evidence}->>'continuationDelivery' = 'pending'`,
-        sql`${issueRecoveryActions.evidence}#>>'{freshContinuationCheck,kind}' in ('exact_recovery_pending', 'backoff')`),
-    )).limit(1);
-    if (otherRecovery) return;
-    const [issue] = await tx.select({ status: issues.status, monitorNextCheckAt: issues.monitorNextCheckAt }).from(issues)
-      .where(and(eq(issues.id, issueId), eq(issues.companyId, run.companyId)));
-    // A scheduled monitor check wakes the task again.
-    if (!issue || issue.monitorNextCheckAt || !["todo", "in_progress", "backlog"].includes(issue.status)) return;
-    const action = hold.nextAction?.trim() || decision.reason;
+    // Another recovery of the task drives it too while it is open or still owes work.
+    const others = await tx.select({ status: issueRecoveryActions.status, evidence: issueRecoveryActions.evidence })
+      .from(issueRecoveryActions).where(and(
+        eq(issueRecoveryActions.companyId, run.companyId), eq(issueRecoveryActions.sourceIssueId, issueId),
+        sql`${issueRecoveryActions.id} <> ${recoveryActionId}`,
+        or(inArray(issueRecoveryActions.status, ["active", "escalated"]),
+          sql`${issueRecoveryActions.evidence}->'automaticRecovery'->>'replay' = 'blocked'`)));
+    if (others.some(other => ["active", "escalated"].includes(other.status) || holdOwesRecoveryWork(parseObject(other.evidence)))) return;
+    const [issue] = await tx.select({ status: issues.status, monitorNextCheckAt: issues.monitorNextCheckAt,
+      assigneeUserId: issues.assigneeUserId, unadmittedChat: sql<boolean>`${unadmittedChatWakeupCondition(issues.id, issues.companyId)}` })
+      .from(issues).where(and(eq(issues.id, issueId), eq(issues.companyId, run.companyId)));
+    // A scheduled monitor check or a person's chat input not yet admitted wakes the task again; a task a person is
+    // assigned is that person's, and not silent.
+    if (!issue || issue.monitorNextCheckAt || issue.assigneeUserId || issue.unadmittedChat
+      || !["todo", "in_progress", "backlog"].includes(issue.status)) return;
+    // The blocker's next action, which names Retry when the person can retry the stopped run. A hold whose task moved
+    // on carries only a closure note, so the route a person always has is named too: a message continues the task.
+    const action = decision.reason.includes(EXECUTION_BLOCKER_PERSON_RETRY_ACTION) ? decision.reason
+      : `${decision.reason} ${GATE_CANCEL_MESSAGE_ROUTE}`.trim();
     const projected = await issueService(tx).update(issueId, { status: "blocked", unblockDescriptor: { owner, action } }, tx);
     if (!projected) return;
-    await emitSystemTaskBlockedAfterCommit(tx, projected, issue.status);
     const gateCancelBlock = { runId: run.id, statusVersion: projected.statusVersion, previousStatus: issue.status, at: now.toISOString() };
     await tx.update(issueRecoveryActions).set({
       evidence: sql`coalesce(${issueRecoveryActions.evidence}, '{}'::jsonb) || ${JSON.stringify({ gateCancelBlock })}::jsonb`,

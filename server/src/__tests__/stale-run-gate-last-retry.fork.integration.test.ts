@@ -14,7 +14,9 @@ import { activityLog, agentWakeupRequests, agents, approvals, companies, createD
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { createRunDispatch } from "../modules/run-dispatch/index.js";
 import { getExecutionBlocker } from "../services/execution-blocker.js";
-import { settleUnrecoverableExecutions } from "../services/execution-recovery-resolution.js";
+import { executionRecoverySettlementNote, settleUnrecoverableExecutions } from "../services/execution-recovery-resolution.js";
+import { createSystemRecovery } from "../services/system-recovery-state.js";
+import { LEGACY_WORKSPACE_RECOVERY_SCHEMA } from "../services/workspace-restore-recovery-state.js";
 
 describe("the stale-run gate's cancel of a task's last queued retry (fork)", () => {
   let temporary: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
@@ -32,7 +34,8 @@ describe("the stale-run gate's cancel of a task's last queued retry (fork)", () 
     await temporary?.cleanup();
   }, 60_000);
 
-  const WAIT = "Paperclip cannot recover the unsaved files from the previous run. Retry continues the task in a new workspace.";
+  // The note the settlement pass leaves on a hold whose task moved on: it describes a closure, not a next action.
+  const WAIT = executionRecoverySettlementNote({ current: false, cause: "native_continuation_requires_reconciliation", workspaceRestoreFailed: false });
 
   /**
    * A task whose review run the system stopped, and the hold recovery left on that run. `superseded` is the Dec 17
@@ -43,7 +46,7 @@ describe("the stale-run gate's cancel of a task's last queued retry (fork)", () 
    * Then the run that follows: a queued continuation, or a retry of the stopped run itself.
    */
   async function heldTask(options: { superseded?: boolean; ownerType?: "board" | "user" | "system"; retryOfSource?: boolean;
-    continuationOfSource?: boolean; personTookHold?: boolean; otherQueuedRun?: boolean; queuedWake?: boolean; contextWake?: boolean;
+    continuationOfSource?: boolean; personTookHold?: boolean; workspaceSave?: "scheduled" | "exhausted"; otherQueuedRun?: boolean; queuedWake?: boolean; contextWake?: boolean;
     monitor?: boolean } = {}) {
     const issueId = randomUUID(), sourceRunId = randomUUID(), followingId = randomUUID();
     await db.insert(issues).values({ id: issueId, companyId, title: "Review pull request", status: "todo", assigneeAgentId: agentId });
@@ -66,6 +69,18 @@ describe("the stale-run gate's cancel of a task's last queued retry (fork)", () 
       expect(settled).toMatchObject({ status: "resolved", outcome: "cancelled",
         evidence: { automaticRecovery: { replay: "blocked", runId: sourceRunId } } });
       expect((await db.select().from(issues).where(eq(issues.id, issueId)))[0]!.status).toBe("todo");
+      // The same run's native-workspace hold, as legacy-execution-recovery.ts writes it for a stopped native run with
+      // retained files: resolved as blocked, replay blocked, a restore obligation, and its saved-work recovery.
+      if (options.workspaceSave) await db.insert(issueRecoveryActions).values({ companyId, sourceIssueId: issueId,
+        kind: "active_run_watchdog", status: "resolved", outcome: "blocked", ownerType: "board", attemptCount: 1,
+        cause: "native_continuation_requires_reconciliation", fingerprint: `native-workspace:${sourceRunId}`, resolvedAt: new Date(),
+        nextAction: "Paperclip is saving the files from the stopped run.",
+        evidence: { runId: sourceRunId, originalFailureCode: "github_review_superseded", workspaceRestoreFailure: "restore_failed",
+          workspaceRestoreRecovery: { schema: LEGACY_WORKSPACE_RECOVERY_SCHEMA }, continuationDelivery: "invalidated",
+          workspaceRecovery: { runId: sourceRunId, requestIds: [] },
+          systemRecovery: { ...createSystemRecovery(sourceRunId), state: options.workspaceSave },
+          automaticRecovery: { policy: settled!.evidence.automaticRecovery && (settled!.evidence.automaticRecovery as { policy: string }).policy,
+            runId: sourceRunId, replay: "blocked", actionOutcome: "unknown", recordedAt: new Date().toISOString() } } });
       if (options.personTookHold) await db.update(issueRecoveryActions).set({ ownerType: "user", ownerUserId: "user-reviewer" })
         .where(eq(issueRecoveryActions.id, hold!.id));
     }
@@ -81,7 +96,7 @@ describe("the stale-run gate's cancel of a task's last queued retry (fork)", () 
     if (options.contextWake) await db.insert(agentWakeupRequests).values({ companyId, agentId, source: "automation", triggerDetail: "system",
       reason: "issue_execution_deferred", status: "deferred_issue_execution", payload: { _paperclipWakeContext: { issueId } } });
     if (options.monitor) await db.update(issues).set({ monitorNextCheckAt: new Date(Date.now() + 600_000) }).where(eq(issues.id, issueId));
-    expect(await getExecutionBlocker(db, companyId, issueId)).toMatchObject({ recoveryActionId: hold!.id });
+    if (!options.workspaceSave) expect(await getExecutionBlocker(db, companyId, issueId)).toMatchObject({ recoveryActionId: hold!.id });
     return { issueId, sourceRunId, followingId, holdId: hold!.id };
   }
 
@@ -141,6 +156,24 @@ describe("the stale-run gate's cancel of a task's last queued retry (fork)", () 
       expect(await gate(carryOn)).toMatchObject({ outcome: "cancelled", errorCode: "execution_reconciliation_required" });
     }, 120_000);
 
+  it.each(["scheduled", "exhausted"] as const)(
+    "never releases the superseded run's native-workspace hold while its save is %s, and leaves the task to that recovery",
+    async workspaceSave => {
+      const { issueId, sourceRunId, followingId } = await heldTask({ superseded: true, workspaceSave });
+      const [before] = await db.select().from(issueRecoveryActions).where(and(eq(issueRecoveryActions.sourceIssueId, issueId),
+        eq(issueRecoveryActions.fingerprint, `native-workspace:${sourceRunId}`)));
+      expect(await gate(followingId)).toMatchObject({ outcome: "cancelled", errorCode: "execution_reconciliation_required" });
+      const [after] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, before!.id));
+      // Not released: still the dispatch fence, still owed to saved-work recovery. (The gate's existing older-run check
+      // may add its recheck marker, freshContinuationCheck; nothing else changes.)
+      const { freshContinuationCheck: _check, ...afterEvidence } = after!.evidence;
+      expect({ ...after, evidence: afterEvidence, updatedAt: null }).toEqual({ ...before, updatedAt: null });
+      expect(await getExecutionBlocker(db, companyId, issueId)).toMatchObject({ recoveryActionId: before!.id });
+      // That recovery still drives the task: no blocked projection, no card.
+      expect((await leftFor(issueId)).issue).toMatchObject({ status: "todo", unblockDescriptor: null });
+      expect(await cardsFor(issueId)).toEqual({ interactions: [], approvals: [] });
+    }, 120_000);
+
   it("never settles a superseded review's hold that a person took, and shows that person's wait", async () => {
     const { issueId, followingId, holdId } = await heldTask({ superseded: true, personTookHold: true });
     expect(await gate(followingId)).toMatchObject({ outcome: "cancelled", errorCode: "execution_reconciliation_required" });
@@ -174,7 +207,11 @@ describe("the stale-run gate's cancel of a task's last queued retry (fork)", () 
       expect(left.wakes).toEqual([]);
       // Never a silent todo: the task waits for the recovery's owner, named, with its next action. Blocked also takes it out
       // of the recovery sweep that queued a new run for the gate to cancel.
-      expect(left.issue).toMatchObject({ status: "blocked", unblockDescriptor: { owner, action: WAIT } });
+      // The descriptor names the route a person uses, not only the closure note.
+      expect(left.issue).toMatchObject({ status: "blocked", unblockDescriptor: { owner } });
+      const action = String((left.issue.unblockDescriptor as { action?: unknown }).action);
+      expect(action).toContain(WAIT);
+      expect(action).toMatch(/Retry|Send a message to continue this task/);
       const [hold] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, holdId));
       expect(hold!.evidence).toMatchObject({ gateCancelBlock: { runId: followingId, previousStatus: "todo",
         statusVersion: left.issue.statusVersion } });

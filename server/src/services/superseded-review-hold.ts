@@ -5,6 +5,23 @@ import { EXECUTION_RECONCILIATION_CAUSES } from "@paperclipai/shared";
 import { persistActivity } from "./activity-log.js";
 import { isHumanGate } from "./fresh-continuation-fallback.js";
 
+/**
+ * Whether a hold still owes work on the stopped run's files or a recheck: saved-work recovery that is not complete
+ * (scheduled, running, awaiting evidence, or exhausted and waiting for the retained-hold fallback), a restore or
+ * export obligation, a retained-source fallback check, a pending continuation, or a fresh-continuation recheck. Such a
+ * hold is its owner's to settle; neither the gate's settlement nor its blocked projection may take it.
+ */
+export function holdOwesRecoveryWork(evidence: Record<string, unknown>): boolean {
+  const object = (value: unknown) => value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
+  const save = object(evidence.systemRecovery);
+  if (evidence.systemRecovery !== undefined && save.state !== "complete") return true;
+  if (save.state !== "complete" && (evidence.workspaceRestoreFailure !== undefined || evidence.workspaceRestoreRecovery !== undefined
+    || evidence.workspaceRecovery !== undefined || evidence.historicalWorkspaceSource !== undefined)) return true;
+  return evidence.retainedSourceFallbackCheck !== undefined || evidence.freshContinuation !== undefined
+    || evidence.continuationDelivery === "pending"
+    || ["exact_recovery_pending", "backoff"].includes(String(object(evidence.freshContinuationCheck).kind));
+}
+
 /** The replay value of a reconciliation hold whose source was a GitHub review the system stopped as superseded. */
 export const SUPERSEDED_REVIEW_REPLAY = "superseded";
 
@@ -34,14 +51,17 @@ export async function settleSupersededReviewHold(tx: Db, input: {
     eq(issueRecoveryActions.companyId, companyId), eq(issueRecoveryActions.id, recoveryActionId),
     eq(issueRecoveryActions.sourceIssueId, issueId))).for("update");
   // Exactly the settlement pass's own write for a superseded review (execution-recovery-resolution.ts): resolved as
-  // cancelled, replay blocked for this run, outcome of its actions unknown. Never a person's hold or decision.
+  // cancelled, replay blocked for this run, outcome of its actions unknown. Never a person's hold or decision, and
+  // never a hold that still owes recovery work: the native-workspace hold of the same run (resolved as blocked, with
+  // its restore obligation and saved-work recovery) stays with workspace recovery.
   if (!hold || hold.status !== "resolved" || hold.outcome !== "cancelled" || isHumanGate(hold)
     || !(EXECUTION_RECONCILIATION_CAUSES as readonly string[]).includes(hold.cause)) return false;
   const evidence = hold.evidence as Record<string, unknown>;
   const automatic = evidence.automaticRecovery as Record<string, unknown> | undefined;
   if (evidence.runId !== sourceRunId || !automatic || automatic.replay !== "blocked" || automatic.actionOutcome !== "unknown"
     || typeof automatic.policy !== "string" || !automatic.policy.startsWith("preserve_without_replay_") || automatic.runId !== sourceRunId
-    || evidence.explicitUserContinuation || evidence.executionReconciliation || evidence.ownerGoneAttestation) return false;
+    || evidence.explicitUserContinuation || evidence.executionReconciliation || evidence.ownerGoneAttestation
+    || holdOwesRecoveryWork(evidence)) return false;
   const supersededReview = { sourceRunId, followingRunId, settledAt: now.toISOString() };
   await tx.update(issueRecoveryActions).set({
     evidence: sql`${issueRecoveryActions.evidence} || ${JSON.stringify({
