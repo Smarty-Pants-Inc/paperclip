@@ -8327,6 +8327,40 @@ async function readUnsentAttachReceipt(db: Pick<Db, "select">, input: {
   };
 }
 
+/** Revalidate the receipt and hold the launch authority until the transport starts. */
+export function withRetiredAttachLaunch<T>(input: {
+  db: Db; execution: NativeExecutionInput; root: string; receipt: UnsentAttachProof;
+  currentJournal: () => Record<string, unknown> | null;
+}, start: () => Promise<T>): Promise<T> {
+  const { companyId, issueId, runId } = input.execution.binding;
+  const { root, receipt } = input;
+  return input.db.transaction(async tx => {
+    const changed = () => new Error("runner_harness_state_mismatch: retired_attachment_source_changed");
+    const holdOwner = async () => {
+      const row = await lockNativeRunnerCheckpointOwner(tx, { companyId, issueId, runId, authorityRunId: runId,
+        bootId: receipt.owner.bootId, generation: receipt.owner.controllerGeneration, leaseOwner: receipt.owner.leaseOwner });
+      if (row.phase !== "observed" || row.leaseOwner !== receipt.owner.leaseOwner || row.resultId || !row.leaseExpiresAt
+        || row.leaseExpiresAt <= new Date(row.now)) throw changed();
+    };
+    // Lock order: the coordinator, then the publisher's scope lock, then the run row a Stop must also lock.
+    await holdOwner();
+    await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`${companyId}:${receipt.scopeDigest}`}, 0))`);
+    await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(eq(heartbeatRuns.id, runId),
+      eq(heartbeatRuns.companyId, companyId))).for("share");
+    const now = await readUnsentAttachReceipt(tx, { execution: input.execution, root, identity: receipt.identity,
+      claim: { leaseOwner: receipt.owner.leaseOwner, controllerGeneration: receipt.owner.controllerGeneration,
+        retirementCommandId: receipt.owner.retirementCommandId, leaseId: receipt.leaseId, providerLeaseId: receipt.providerLeaseId } })
+      .catch(() => null);
+    const { attach, ...pinned } = receipt;
+    // The live registered core, never the local file: once registered, that holds only the external projection.
+    const live = input.currentJournal();
+    if (!now || canonicalNativeJson(now) !== canonicalNativeJson(pinned) || !live
+      || !unsentAttachLiveJournalHolds(live, receipt.identity, attach)) throw changed();
+    await holdOwner();
+    return start();
+  });
+}
+
 /**
  * A per-turn Pi follow-up B whose Runner never authenticated, re-driven on its own resumed sandbox after its previous
  * owner retired that Runner and its process exit was recorded: leaveRetiredRunner turned the reattach claim into a
@@ -24460,7 +24494,7 @@ async function createRunnerdBackendWithinSessionClaim(
   const unsentAttachPending = () => !!input.unsentAttachAfterRetiredRunnerExit && !retiredAttachConsumed;
   const ownRotationArchiveOfPredecessor = async (receipt: UnsentAttachProof): Promise<string | null> => {
     if (!remoteCommandRunner || !remoteStateDirectory || !remoteSessionRoot) return null;
-    const { companyId, issueId, runId } = input.execution.binding;
+    const { companyId, issueId } = input.execution.binding;
     const historyInput = { root: receipt.backupRoot, normalizedSessionId: receipt.identity.normalizedSessionId,
       providerSessionId: receipt.providerSessionId, signal: new AbortController().signal };
     try {
@@ -24504,29 +24538,8 @@ async function createRunnerdBackendWithinSessionClaim(
       }
       // At launch: one transaction holds the claim's coordinator row, then the scope's publication lock, recomputes the
       // receipt and requires it unchanged; the detached child then rechecks the box just before it starts the Runner.
-      retiredAttachLaunch = { dispatch: start => input.db.transaction(async tx => {
-        const changed = () => new Error("runner_harness_state_mismatch: retired_attachment_source_changed");
-        const holdOwner = async () => {
-          const row = await lockNativeRunnerCheckpointOwner(tx, { companyId, issueId, runId, authorityRunId: runId,
-            bootId: receipt.owner.bootId, generation: receipt.owner.controllerGeneration, leaseOwner: receipt.owner.leaseOwner });
-          if (row.phase !== "observed" || row.leaseOwner !== receipt.owner.leaseOwner || row.resultId || !row.leaseExpiresAt
-            || row.leaseExpiresAt <= new Date(row.now)) throw changed();
-        };
-        // Lock order: the coordinator, then the publisher's scope lock, then the run row a Stop must also lock.
-        await holdOwner();
-        await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`${companyId}:${receipt.scopeDigest}`}, 0))`);
-        await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(eq(heartbeatRuns.id, runId),
-          eq(heartbeatRuns.companyId, companyId))).for("share");
-        const now = await readUnsentAttachReceipt(tx, { execution: input.execution, root, identity: receipt.identity,
-          claim: { leaseOwner: receipt.owner.leaseOwner, controllerGeneration: receipt.owner.controllerGeneration,
-            retirementCommandId: receipt.owner.retirementCommandId, leaseId: receipt.leaseId, providerLeaseId: receipt.providerLeaseId } })
-          .catch(() => null);
-        const { attach, ...pinned } = receipt;
-        // The live registered core, never the local file: once registered, that holds only the external projection.
-        const live = runnerControlPlane ? record(runnerControlPlane.store.state) : null;
-        if (!now || canonicalNativeJson(now) !== canonicalNativeJson(pinned) || !live
-          || !unsentAttachLiveJournalHolds(live, receipt.identity, attach)) throw changed();
-        await holdOwner();
+      retiredAttachLaunch = { dispatch: start => withRetiredAttachLaunch({ db: input.db, execution: input.execution, root, receipt,
+        currentJournal: () => runnerControlPlane ? record(runnerControlPlane.store.state) : null }, async () => {
         retiredAttachStartCalled = true;
         const started = await start(cut);
         if (started) retiredAttachConsumed = true;

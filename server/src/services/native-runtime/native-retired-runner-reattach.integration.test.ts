@@ -23,8 +23,8 @@ import { cp, mkdir, mkdtemp, writeFile } from "node:fs/promises";
 import { runChildProcess } from "../../adapters/utils.js";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
-import { and, eq } from "drizzle-orm";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { and, eq, sql } from "drizzle-orm";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   activityLog, agents, budgetReservations, companies, completionContracts, createDb, environmentLeases, environments,
   heartbeatRuns, issues, nativeHarnessBackups, nativeRunFinalizations, type Db,
@@ -33,10 +33,11 @@ import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } fro
 import * as ex from "./native-session-executor.js";
 import { prepareNativeHeartbeatRun } from "./prepare-native-run.js";
 import { claimNativeRestartRecoveries, currentNativeControllerIdentity } from "./native-restart-recovery.js";
-import { insertMigratedNativeRunnerCheckpoint, nativeRunnerNeverAuthenticated, registerNativeRunnerCheckpoint } from "./native-runner-checkpoint.js";
+import { insertMigratedNativeRunnerCheckpoint, nativeRunnerNeverAuthenticated, registerNativeRunnerCheckpoint, restoreNativeRunnerCheckpoint } from "./native-runner-checkpoint.js";
 import { NATIVE_RUNNER_RETIREMENT_SCHEMA } from "./native-runner-retirement.js";
 import { currentControllerProcess } from "../controller-process-identity.js";
 import { createReusableLeaseHandoff } from "../environment-lease-handoff.js";
+import { environmentService } from "../environments.js";
 import { appendHeartbeatRunEvent } from "../heartbeat-run-events.js";
 import { PROCESS_IDENTITY_RECORDED, PROCESS_START_REQUESTED } from "../native-process-start-events.js";
 import { nativeHarnessBackupManifestSha256, NATIVE_PROVIDER_DURABLE_EVENT_TYPES } from "./native-retired-backup-source.js";
@@ -52,6 +53,7 @@ type Case = {
   reusable?: "sameRun" | "handoff";
   leaseChange?: "moved" | "otherHolder" | "differentBox" | "otherPolicy";
   publisher?: "A" | "B" | "third";
+  race?: "cleanup" | "active" | "bound";
   publicationConflict?: "digest" | "processIdentity" | "handoff" | "turn" | "exit" | "sourceBox" | "task" | "workReceipt";
   /** The retired Runner's exit was recorded by a successor (process_exit). */
   stopProven: boolean;
@@ -340,7 +342,20 @@ describe.skipIf(!support.supported)("reattach of a proven-exited retired Runner 
 
     const logs: string[] = [];
     let passedMigration = false, error: string | null = null, errorName: string | null = null, witness: string[] = [];
-    if (claim?.kind === "reattach_remote_runner") {
+    let proof: Parameters<typeof ex.withRetiredAttachLaunch>[0]["receipt"] | undefined;
+    if (c.race) {
+      expect(claim?.kind).toBe("reattach_remote_runner");
+      // The same conversion as leaveRetiredRunner, after the recorded exit. Use
+      // migration's actual receipt at the launch fence, with a registered core.
+      await restoreNativeRunnerCheckpoint(db, binding, root);
+      await ex.migrateRunnerdStateRootForExecution({ db, execution, allowVerifiedBackup: true, allowLocalRecovery: false,
+        convertedRetiredRunner: claim!.retiredRunner, restartRecovery: { ...claim, kind: "resume_dead_runner" } as never,
+        runnerExecutionTarget: { kind: "remote", transport: "sandbox", environmentId, leaseId: leaseB, remoteCwd, providerKey: "boat",
+          sandboxLeaseAcquisition: { outcome: "resumed", providerLeaseId: boxB } } as never,
+        onUnsentAttachProven: receipt => { proof = receipt; } });
+      expect(proof).toBeDefined();
+      passedMigration = true;
+    } else if (claim?.kind === "reattach_remote_runner") {
       try {
         await ex.executePaperclipNativeSession({ db, execution, runnerInstanceId, useRunnerd: true, leaseOwner: claim.leaseOwner,
           restartRecovery: claim as never,
@@ -386,6 +401,40 @@ describe.skipIf(!support.supported)("reattach of a proven-exited retired Runner 
           expect(holds({ ...state, ackedSourceSeq: 1 }, identity, attach)).toBe(false);
           expect(holds({ ...state, tickets: { used: { usedAt: at(0).toISOString() } } }, identity, attach)).toBe(false);
           expect(holds({ ...state, commands: [] }, identity, attach)).toBe(false);
+        }
+        if (c.race && proof) {
+          const fence = { db, execution, root, receipt: proof, currentJournal: () => live.store.state as unknown as Record<string, unknown> };
+          const allocation = { companyId, environmentId, provider: "boat", providerLeaseId: boxB };
+          let inserting: Promise<void> | undefined;
+          let committed = false;
+          try {
+            await ex.withRetiredAttachLaunch(fence, async () => {
+              // The holder scan just passed. A different allocation can still be recorded.
+              await environmentService(db).insertPendingCleanupLease({ ...allocation, providerLeaseId: `other-${boxB}`, failureReason: "orphan" });
+              const writer = Promise.withResolvers<number>();
+              inserting = db.transaction(async tx => {
+                const [peer] = await tx.execute<{ pid: number }>(sql`select pg_backend_pid() as pid`);
+                writer.resolve(peer!.pid);
+                const service = environmentService(tx as unknown as Db);
+                if (c.race === "cleanup") await service.insertPendingCleanupLease({ ...allocation, failureReason: "orphan" });
+                else await service.acquireLease({ ...allocation, assertCompanyBinding: c.race === "bound" });
+              }).then(() => { committed = true; });
+              const pid = await writer.promise;
+              await vi.waitFor(async () => {
+                const [wait] = await db.execute(sql`select 1 from pg_locks where pid = ${pid} and locktype = 'advisory'
+                  and not granted and cardinality(pg_blocking_pids(pid)) > 0`);
+                expect(committed || !!wait).toBe(true);
+              });
+              expect(committed, "a second holder committed inside the launch fence").toBe(false);
+            });
+          } finally {
+            await inserting;
+          }
+          expect(committed).toBe(true);
+          // In the reverse order the existing holder must stop a new launch.
+          let started = false;
+          await expect(ex.withRetiredAttachLaunch(fence, async () => { started = true; })).rejects.toThrow("retired_attachment_source_changed");
+          expect(started).toBe(false);
         }
         dispatch = attach ? { live: holds(state, identity, attach), localFile: holds(localFile, identity, attach),
           connected: holds({ ...state, connectionCount: 1 }, identity, attach),
@@ -472,6 +521,12 @@ describe.skipIf(!support.supported)("reattach of a proven-exited retired Runner 
     expect(o.passedMigration).toBe(false);
     expect(o.error).toBe("runner_state_identity_mismatch: authority_indeterminate");
   }, 120_000);
+
+  it.each(["cleanup", "active", "bound"] as const)("holds the allocation through launch against a concurrent %s insert", async race => {
+    const o = await runCase(`r${race}`, { backupOwner: "A", stopProven: true, personStop: false, reusable: "handoff",
+      noIncarnation: true, publisher: "B", race });
+    expect(o.dispatch?.live).toBe(true);
+  }, 60_000);
 
   it.each(["A", "B"] as const)("a verified suspended A save published by %s on the same handoff", async publisher => {
     // Same box, same matching manifest and A-owned suspended record; vary only the publisher.
