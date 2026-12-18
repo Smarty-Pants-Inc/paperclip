@@ -13,6 +13,7 @@ import { shouldResetTaskSessionForWake } from "./run-state.js";
 // The prior run can publish success before its workspace and lease settle. Its executor retries this
 // agent's queue after cleanup; let that pass claim the follow-up without waiting on an owner hand-over.
 export const WARM_RUN_DISPATCH_AFFINITY_MS = 12_000;
+const FULL_OWNER_GRACE_MS = 5_000;
 const MAX_PENDING_DISPATCH_SCOPES = 4_096;
 
 type DispatchScope = { id: string; companyId: string; agentId: string };
@@ -129,13 +130,18 @@ function createProcessRunDispatch(db: Db) {
         .limit(1);
       if (!prior?.finishedAt || !prior.dispatchUntil) return false;
       const finished = prior.finishedAt.getTime();
-      const at = Math.min(Math.max(run.createdAt.getTime(), finished) + WARM_RUN_DISPATCH_AFFINITY_MS,
+      const since = Math.max(run.createdAt.getTime(), finished);
+      let at = Math.min(since + WARM_RUN_DISPATCH_AFFINITY_MS,
         finished + (typeof prior.idleMs === "number" ? prior.idleMs : PAPERCLIP_RUNNER_IDLE_TIMEOUT_MAX_MS),
         prior.dispatchUntil.getTime());
       if (at <= Date.now()) return false;
       // Peers share the configured owned-run limit. This is a placement hint only: the owner still checks
       // its own slots when it claims. A member's agent or personal chat can claim even on a full peer.
-      if (cap !== null && await atCapacity(cap, prior.owner) && !(await readReservedRunIds(db, [run.id])).has(run.id)) return false;
+      if (cap !== null && await atCapacity(cap, prior.owner) && !(await readReservedRunIds(db, [run.id])).has(run.id)) {
+        // A different run can fill the freed slot before environment release. Preserve the original grace:
+        // the peer cannot see the owner's in-process settling guard.
+        at = Math.min(at, since + FULL_OWNER_GRACE_MS);
+      }
       if (deadlineListeners.size === 0 || at <= Date.now()) return false;
       if ((affinityDeadlines.get(run.id)?.at ?? Infinity) > at) {
         affinityDeadlines.set(run.id, { at, hint: JSON.stringify({ companyId: run.companyId, runId: run.id }) });
