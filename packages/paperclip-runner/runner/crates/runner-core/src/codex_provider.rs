@@ -1311,8 +1311,7 @@ impl CodexProvider {
                 );
             }
         }
-        // Pi's checked startup (including thinking policy) gets 25s, below
-        // the outer 30s request bound, not OpenCode's 10s health deadline.
+        // Pi's initialize and fresh opens share the original 25 s startup budget.
         let startup_deadline = (config.provider == "pi_rpc")
             .then(|| std::time::Instant::now() + Duration::from_secs(25));
         if config.provider == "codex" {
@@ -1555,8 +1554,21 @@ impl CodexProvider {
                 "thread/start"
             };
             stage = ProviderStartupStage::ThreadOpen;
+            // A Pi resume also reads the saved session before launching Pi. Only a timely
+            // initialize reply earns the extra budget. Keep one absolute cap from before
+            // spawn (50 s within cold admission's 60 s); notifications never extend it.
+            let thread_deadline = match startup_deadline {
+                Some(deadline)
+                    if resume_thread_id.is_some()
+                        && initialized.is_object()
+                        && std::time::Instant::now() < deadline =>
+                {
+                    Some(deadline + Duration::from_secs(25))
+                }
+                _ => startup_deadline,
+            };
             let opened = provider
-                .request_classified_until(method, params, startup_deadline)
+                .request_classified_until(method, params, thread_deadline)
                 .map_err(ProviderRequestError::into_inner)?;
             provider.thread_id = opened
                 .pointer("/thread/id")
