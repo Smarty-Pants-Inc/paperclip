@@ -11,8 +11,9 @@ import { eq } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/command-managed-runtime";
 import type { AdapterExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
-import { agents, closeCheckpointDb, companies, createDb, environmentLeases, environments, executionWorkspaceSnapshots,
-  executionWorkspaces, heartbeatRuns, issueComments, issues, nativeRunFinalizations, workspaceOperations } from "@paperclipai/db";
+import { agents, agentTaskSessions, agentWakeupRequests, closeCheckpointDb, companies, createDb, environmentLeases,
+  environments, executionWorkspaceSnapshots, executionWorkspaces, heartbeatRuns, issueComments, issues, nativeRunFinalizations,
+  runIdentityContexts, workspaceOperations } from "@paperclipai/db";
 import type { Environment, EnvironmentLease } from "@paperclipai/shared";
 import { DurablePrpControlPlane } from "../vendor/paperclip-runner/index.js";
 import { startEmbeddedPostgresTestDatabase } from "../__tests__/helpers/embedded-postgres.js";
@@ -23,7 +24,7 @@ import { environmentRuntimeService } from "./environment-runtime.js";
 import { loadNativeRunnerCheckpoint, registerNativeRunnerCheckpoint } from "./native-runtime/native-runner-checkpoint.js";
 import { nativeWorkspaceExportPendingForLease, nativeWorkspaceExportPendingForResource } from "./native-runtime/native-workspace-finalization-state.js";
 import { abandonUnverifiedRemoteWorkspaceEpoch } from "./remote-workspace-epoch-abandonment.js";
-import { initialSaveDispatch } from "./remote-workspace-initial-save.js";
+import { initialSaveDispatch, joinInitialSave } from "./remote-workspace-initial-save.js";
 import { reusableSandboxReplacementPlan } from "./reusable-sandbox-resume-replacement.js";
 import { prepareRemoteWorkspace, readRemoteWorkspaceAuthority, reserveRemoteWorkspace, saveRemoteWorkspace } from "./remote-workspaces.js";
 
@@ -122,6 +123,38 @@ describe("first save of a new repository workspace", () => {
     vi.unstubAllEnvs();
     if (directory) await fs.rm(directory, { recursive: true, force: true });
   });
+
+  async function identitySnapshot(companyId: string, issueId: string) {
+    const [issue] = await db.select({ responsible: issues.responsibleUserId, origin: issues.originIdentityContextId,
+      continuation: issues.continuationIdentityContextId, assignee: issues.assigneeAgentId,
+      generation: issues.conversationSessionGeneration, execution: issues.executionRunId,
+    }).from(issues).where(eq(issues.id, issueId));
+    return { issue,
+      sessions: await db.select().from(agentTaskSessions).where(eq(agentTaskSessions.companyId, companyId)),
+      identities: await db.select().from(runIdentityContexts).where(eq(runIdentityContexts.companyId, companyId)),
+      runs: await db.select({ id: heartbeatRuns.id, session: heartbeatRuns.nativeSessionId, owner: heartbeatRuns.responsibleUserId,
+        identity: heartbeatRuns.activeIdentityContextId, before: heartbeatRuns.sessionIdBefore, after: heartbeatRuns.sessionIdAfter,
+      }).from(heartbeatRuns).where(eq(heartbeatRuns.companyId, companyId)),
+      wakes: await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, companyId)) };
+  }
+
+  async function seedContinuation(input: { companyId: string; issueId: string; agentId: string }, runId: string) {
+    const { companyId, issueId, agentId } = input;
+    const responsibleUserId = `test-owner-${randomUUID()}`, id = randomUUID(), nativeSessionId = randomUUID();
+    await db.insert(runIdentityContexts).values({ id, companyId, runId, revision: 1, responsibleUserId,
+      cause: "assignment", correlationId: randomUUID(), acceptedAt: new Date() });
+    await db.update(issues).set({ responsibleUserId, originIdentityContextId: id, continuationIdentityContextId: id,
+      executionRunId: runId }).where(eq(issues.id, issueId));
+    await db.update(heartbeatRuns).set({ responsibleUserId, activeIdentityContextId: id, nativeSessionId,
+      sessionIdBefore: "existing-provider-session", sessionIdAfter: "existing-provider-session" }).where(eq(heartbeatRuns.id, runId));
+    await db.insert(agentTaskSessions).values({ companyId, agentId, taskKey: issueId, lastRunId: runId,
+      adapterType: "paperclip_runner", sessionParamsJson: { sessionId: "existing-provider-session", nativeSessionId } });
+    const before = await identitySnapshot(companyId, issueId);
+    expect(before.issue).toMatchObject({ responsible: responsibleUserId, continuation: id });
+    expect(before.sessions).toHaveLength(1);
+    expect(before.wakes).toHaveLength(0);
+    return before;
+  }
 
   async function fresh(network: boolean) {
     const companyId = randomUUID(), agentId = randomUUID(), issueId = randomUUID(), environmentId = randomUUID(), runId = randomUUID();
@@ -236,8 +269,29 @@ describe("first save of a new repository workspace", () => {
     expect(await nativeWorkspaceExportPendingForResource(db, input.lease, next)).toBe(false);
   }, 120_000);
 
+  it("warns without waking or reassigning on a failed first save and keeps the box until repair", async () => {
+    const fixture = await fresh(true);
+    const { input, read, uploading, release, companyId, issueId } = fixture;
+    const before = await seedContinuation(fixture, input.runId);
+    const put = input.storage.putFile;
+    input.storage.putFile = async () => { uploading.resolve(); await release.promise; throw new Error("fixture_upload_refused"); };
+    const ready = await prepareRemoteWorkspace(input);
+    const authority = readRemoteWorkspaceAuthority(ready.workspace.metadata)!;
+    await uploading.promise;
+    release.resolve();
+    await joinInitialSave(input, authority);
+    expect((await db.select().from(issueComments).where(eq(issueComments.issueId, issueId))).map(n => n.authorType)).toEqual(["system"]);
+    expect(await identitySnapshot(companyId, issueId)).toEqual(before);
+    expect(await nativeWorkspaceExportPendingForLease(db, input.lease)).toBe(true);
+    expect(readRemoteWorkspaceAuthority((await read()).metadata)?.snapshotId).toBeNull();
+    input.storage.putFile = put;
+    await saveRemoteWorkspace({ ...input, workspace: await read(), assertOwned: async () => {} });
+    expect(await nativeWorkspaceExportPendingForLease(db, input.lease)).toBe(false);
+  }, 120_000);
+
   it.each([true, false])("recovers the exact source after loss or refuses visibly (old objects available: %s)", async available => {
     const { input, companyId, issueId, agentId, environmentId, repositories, read, uploading, release } = await fresh(true);
+    const ownership = await seedContinuation({ companyId, issueId, agentId }, input.runId);
     const provisionCommand = "printf provisioned > prepared.txt";
     const before = await Promise.all(source.paths.map(repo => git(repo, "rev-parse", "HEAD")));
     const preparing = prepareRemoteWorkspace({ ...input, provisionCommand });
@@ -247,8 +301,16 @@ describe("first save of a new repository workspace", () => {
       const authority = readRemoteWorkspaceAuthority((await read()).metadata)!;
       expect(authority.snapshotId).toBeNull();
       await db.update(heartbeatRuns).set({ status: "failed", finishedAt: new Date() }).where(eq(heartbeatRuns.id, input.runId));
-      await db.transaction(tx => abandonUnverifiedRemoteWorkspaceEpoch(tx, { companyId, workspaceId: input.workspace.id,
-        runId: input.runId, epoch: authority.epoch, snapshotId: null, location: authority.location! }));
+      const abandon = (rollback = false) => db.transaction(async tx => {
+        await abandonUnverifiedRemoteWorkspaceEpoch(tx, { companyId, workspaceId: input.workspace.id,
+          runId: input.runId, epoch: authority.epoch, snapshotId: null, location: authority.location! });
+        if (rollback) throw new Error("fixture rollback");
+      });
+      await expect(abandon(true)).rejects.toThrow("fixture rollback");
+      expect(await db.select().from(issueComments).where(eq(issueComments.issueId, issueId))).toHaveLength(0);
+      await abandon();
+      await expect(abandon()).rejects.toThrow("remote_workspace_authority_changed");
+      expect(await identitySnapshot(companyId, issueId)).toEqual(ownership);
     } finally {
       release.resolve();
       await preparing.catch(error => { expect(error.message).toBe("remote_workspace_publication_fenced"); });
