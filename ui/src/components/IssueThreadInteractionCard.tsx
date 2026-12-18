@@ -257,13 +257,18 @@ function compactDecisionNote(interaction: IssueThreadInteraction, prompts: Reado
 }
 
 /**
- * Whether two lines of a decision card ask the same thing, so the card draws it once: compared trimmed, without a
- * leading "Decision:", "Question:" or "Q:" label, case-folded, with whitespace collapsed and trailing ?.! dropped.
+ * Ignore a leading decision label. For plain prose also ignore case, spacing and trailing ?.! marks.
  */
 function sameAsk(a: string | null | undefined, b: string | null | undefined): boolean {
   if (a == null || b == null) return false;
-  const key = (text: string) => text.trim().replace(/^(?:decision|question|q)\s*:\s*/i, "")
-    .replace(/\s+/g, " ").replace(/[?.!]+$/, "").trim().toLowerCase();
+  const key = (text: string) => {
+    const ask = text.trim().replace(/^(?:decision|question|q)\s*:\s*/i, "");
+    // Fold prose only. From the first possible link, path or code span onward, case,
+    // spacing and punctuation can change the destination or the quoted value.
+    const literal = ask.search(/[\[`<:/\\@#]|\.\S/);
+    if (literal !== -1) return ask.slice(0, literal).toLowerCase() + ask.slice(literal);
+    return ask.replace(/\s+/g, " ").replace(/[?.!]+$/, "").trim().toLowerCase();
+  };
   const left = key(a);
   return left.length > 0 && left === key(b);
 }
@@ -273,8 +278,8 @@ function CompactDecisionNote({ note }: { note: string | null }) {
 }
 
 /** The ask on a compact decision: the largest text on the card (UI1). */
-function CompactDecisionAsk({ children }: { children: ReactNode }) {
-  return <div role="heading" aria-level={2} data-decision-prompt className="text-base font-medium text-foreground">{children}</div>;
+function CompactDecisionAsk({ children, id }: { children: ReactNode; id?: string }) {
+  return <div id={id} role="heading" aria-level={2} data-decision-prompt className="text-base font-medium text-foreground">{children}</div>;
 }
 
 /** The Needs You page's ready-made artifact row ("Plan · Open in sidebar ↗"). */
@@ -1445,9 +1450,9 @@ function AskUserQuestionsCard({
   // A compact card asks once (its title, or the only question) and lists the
   // questions in its panel, numbered when there are several (PAP-775).
   const questionSet = interaction.payload.questionSet;
-  const onlyPrompt = (questionSet ? questionSet.questions : questions).length === 1
-    ? (questionSet ? questionSet.questions[0]?.prompt : questions[0]?.prompt)?.trim() || null
-    : null;
+  const displayedQuestions = questionSet?.questions ?? questions;
+  const onlyQuestion = displayedQuestions.length === 1 ? displayedQuestions[0] : undefined;
+  const onlyPrompt = onlyQuestion?.prompt?.trim() || null;
   // With one question whose title is the same ask, the question is the heading and the panel does not repeat it. A
   // title that differs in any word or symbol ("€500" against "$500") heads the card above the question, as does the
   // title of a card with several questions: no word comparison can prove that a different title adds nothing.
@@ -1472,7 +1477,13 @@ function AskUserQuestionsCard({
             : `${questions.length} questions`}
         </span>
       </div> : interaction.status === "pending" ? <div className="space-y-3">
-        <CompactDecisionAsk><PromptText>{compactAsk}</PromptText></CompactDecisionAsk>
+        <CompactDecisionAsk id={promptStated && onlyQuestion ? `${interaction.id}-${onlyQuestion.id}-prompt` : undefined}>
+          {promptStated && questionSet ? (
+            <MarkdownBody mediaMode="render" onImageClick={handleImageClick} className="tc-question-markdown">
+              {compactAsk}
+            </MarkdownBody>
+          ) : <PromptText>{compactAsk}</PromptText>}
+        </CompactDecisionAsk>
         <CompactDecisionNote note={compactDecisionNote(interaction, [compactAsk, ...drawnTexts])} />
       </div> : null}
 
@@ -1494,9 +1505,11 @@ function AskUserQuestionsCard({
           {compact ? <DecisionPanel>{questions.map((question, index) => (
             <div key={question.id} data-question-index={index} className="flex flex-col gap-1.5">
               <div className={cn("text-(length:--text-compact) leading-5", uiRefresh && !promptStated && "flex flex-wrap items-baseline justify-between gap-x-2")}>
-                <div id={`${interaction.id}-${question.id}-prompt`} className={cn("font-medium text-foreground", promptStated && "sr-only")}>
-                  {questions.length > 1 ? `${index + 1}. ` : ""}<PromptText>{question.prompt}</PromptText>
-                </div>
+                {!promptStated ? (
+                  <div id={`${interaction.id}-${question.id}-prompt`} className="font-medium text-foreground">
+                    {questions.length > 1 ? `${index + 1}. ` : ""}<PromptText>{question.prompt}</PromptText>
+                  </div>
+                ) : null}
                 <span aria-hidden className={cn("text-muted-foreground", uiRefresh && "text-xs")}>
                   {uiRefresh || promptStated ? null : " · "}{question.required ? "Required" : "Optional"}
                 </span>

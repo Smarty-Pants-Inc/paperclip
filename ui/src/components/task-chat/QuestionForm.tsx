@@ -50,7 +50,7 @@ export interface QuestionFormProps {
   footerSlot?: ReactNode;
   id: string;
   presentation?: "default" | "decision";
-  /** A decision card's ask already is this (single) question's prompt. */
+  /** The decision heading already renders this single prompt and owns its label id. */
   promptStated?: boolean;
   questionSet: PaperclipQuestionSet;
   initialResponse?: PaperclipQuestionResponse | null;
@@ -601,17 +601,19 @@ function QuestionFormForRequest({
           </p>
         ) : null}
         <div ref={promptRef} tabIndex={-1} className={cn("leading-5", decision ? "text-(length:--text-compact)" : "text-sm", uiRefresh && decision && !promptStated && "flex flex-wrap items-baseline justify-between gap-x-2")}>
-          <div id={`${id}-${question.id}-prompt`} className={cn("flex items-start gap-1 font-medium text-foreground", decision && promptStated && "sr-only")}>
-            {decision && questionSet.questions.length > 1 ? <span>{page + 1}.</span> : null}
-            <MarkdownBody
-              mediaMode="render"
-              linkIssueReferences={true}
-              onImageClick={handleImageClick}
-              className={cn("tc-question-markdown min-w-0", decision && "text-(length:--text-compact)")}
-            >
-              {question.prompt}
-            </MarkdownBody>
-          </div>
+          {decision && promptStated ? null : (
+            <div id={`${id}-${question.id}-prompt`} className="flex items-start gap-1 font-medium text-foreground">
+              {decision && questionSet.questions.length > 1 ? <span>{page + 1}.</span> : null}
+              <MarkdownBody
+                mediaMode="render"
+                linkIssueReferences={true}
+                onImageClick={handleImageClick}
+                className={cn("tc-question-markdown min-w-0", decision && "text-(length:--text-compact)")}
+              >
+                {question.prompt}
+              </MarkdownBody>
+            </div>
+          )}
           {decision ? <span aria-hidden className={cn("text-muted-foreground", uiRefresh && "text-xs")}>
             {uiRefresh || promptStated ? null : " · "}{question.required ? "Required" : "Optional"}
           </span> : null}
