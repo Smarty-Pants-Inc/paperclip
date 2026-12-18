@@ -1,5 +1,5 @@
 import { and, eq } from "drizzle-orm";
-import { executionWorkspaces, issues, workspaceOperations, type Db } from "@paperclipai/db";
+import { executionWorkspaces, issueComments, issues, workspaceOperations, type Db } from "@paperclipai/db";
 import { readRemoteWorkspaceAuthority, type RemoteWorkspaceAuthority } from "@paperclipai/shared";
 import { logger } from "../middleware/logger.js";
 import { INITIAL_RECIPE, INITIAL_RESERVATION, initialRecipe, recipeOwnsSource, type InitialRecipe } from "./remote-workspace-initial-recipe.js";
@@ -53,10 +53,17 @@ export async function reportInitialSaveFailure(db: Db, recipe: InitialRecipe) {
       eq(executionWorkspaces.companyId, recipe.companyId), eq(executionWorkspaces.id, recipe.workspaceId))).for("update");
     const current = readRemoteWorkspaceAuthority(workspace?.metadata);
     if (!task || !workspace || !current || current.snapshotId || !recipeOwnsSource(recipe, current)) return;
+    // A system comment has no user or agent ID. Serialize retries under the task lock
+    // because the author-scoped unique keys do not deduplicate null authors.
+    const clientRequestId = `initial-save-failed:${recipe.workspaceId}:${recipe.epoch}`;
+    const [prior] = await tx.select({ id: issueComments.id }).from(issueComments).where(and(
+      eq(issueComments.companyId, recipe.companyId), eq(issueComments.issueId, task.id),
+      eq(issueComments.authorType, "system"), eq(issueComments.clientRequestId, clientRequestId))).limit(1);
+    if (prior) return;
     const { issueService } = await import("./issues.js");
     await issueService(tx as unknown as Db).addComment(task.id,
       "The first workspace backup failed. The original workspace is still required. The next save must verify the files before the box can be discarded.",
-      {}, { authorType: "system", clientRequestId: `initial-save-failed:${recipe.workspaceId}:${recipe.epoch}`,
+      {}, { authorType: "system", clientRequestId,
         presentation: systemNoticePresentation({ tone: "warning", title: "Workspace backup pending" }) });
   }).catch(() => logger.warn({ runId: recipe.runId, workspaceId: recipe.workspaceId }, "Initial save notice failed"));
 }
