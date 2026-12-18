@@ -13,8 +13,9 @@ const NON_CONTEXT_ENTRY_TYPES: ReadonlySet<string> = new Set(["usage", "label", 
 
 type Entry = { type?: unknown; id?: unknown; parentId?: unknown; message?: { role?: unknown; stopReason?: unknown; content?: unknown } };
 
-export function extractRecoveredPiReply(bytes: Uint8Array, expectedProviderSessionId: string): RecoveredReply {
-  const refuse = (reason: string): RecoveredReply => ({ ok: false, reason });
+/** The active path of a kept Pi session file (root to leaf), parsed the way the reply is: or the reason it cannot be read. */
+export function parsePiActivePath(bytes: Uint8Array, expectedProviderSessionId: string): { ok: true; path: Entry[] } | { ok: false; reason: string } {
+  const refuse = (reason: string): { ok: false; reason: string } => ({ ok: false, reason });
   const text = Buffer.from(bytes).toString("utf8");
   if (!text.endsWith("\n")) return refuse("pi_session_tail_torn");
   const lines = text.slice(0, -1).split("\n");
@@ -43,6 +44,28 @@ export function extractRecoveredPiReply(bytes: Uint8Array, expectedProviderSessi
     current = byId.get(String(current.parentId));
     if (!current) return refuse("pi_session_path_broken");
   }
+  return { ok: true, path };
+}
+
+/** The text of the user messages on a kept Pi session's active path, in order (a message's text blocks joined), or why it cannot be read. */
+export function piSessionUserTexts(bytes: Uint8Array, expectedProviderSessionId: string): { ok: true; texts: string[] } | { ok: false; reason: string } {
+  const parsed = parsePiActivePath(bytes, expectedProviderSessionId);
+  if (!parsed.ok) return parsed;
+  const texts: string[] = [];
+  for (const entry of parsed.path) {
+    if (entry.type !== "message" || entry.message?.role !== "user") continue;
+    const content = entry.message.content;
+    if (typeof content === "string") texts.push(content);
+    else if (Array.isArray(content)) texts.push((content as Array<{ type?: unknown; text?: unknown }>).filter(block => block.type === "text" && typeof block.text === "string").map(block => block.text as string).join("\n"));
+  }
+  return { ok: true, texts };
+}
+
+export function extractRecoveredPiReply(bytes: Uint8Array, expectedProviderSessionId: string): RecoveredReply {
+  const refuse = (reason: string): RecoveredReply => ({ ok: false, reason });
+  const parsed = parsePiActivePath(bytes, expectedProviderSessionId);
+  if (!parsed.ok) return parsed;
+  const path = parsed.path;
   const messages = path.filter(entry => entry.type === "message");
   const last = messages[messages.length - 1];
   if (!last || path[path.length - 1] !== last) return refuse("pi_session_last_entry_is_not_a_message");

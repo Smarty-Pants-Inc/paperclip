@@ -322,6 +322,7 @@ import {
   nativeRunResults,
 } from "@paperclipai/db";
 import { PaperclipControlPlanePort } from "./paperclip-control-plane-port.js";
+import { continuationPromptIsInterruptionNotice, proveInterruptionNoticeInKeptSession } from "./interruption-notice-proof.js";
 import { advanceLostBoxClaim, claimLostBoxCustody, isKeptContinuationCandidate, lostBoxOwnerAdmission, lostBoxOwnerAdmitted, lostBoxSettleIncomplete, readLostBoxClaim, recordLostBoxSettleFailure } from "./lost-box-owner.js";
 import { advanceLostBoxAttempt, captureLostBoxCustody, createLostBoxEventSink, lostBoxPiSessionStillHasPrefix, recordLostBoxEmptyDisposition, type LostBoxCustodyCapture } from "./lost-box-custody-capture.js";
 import { LOST_BOX_CUSTODY_ENTRY } from "./lost-box-custody.js";
@@ -15340,9 +15341,19 @@ async function executePaperclipNativeSessionAttempt(
             },
             // Resolve the actual state source before Runner parses/copies the
             // input. A recovered provider ID alone does not prove turn coverage.
-            input: runnerExecution.provider.kind === "pi_rpc" && "continuationPrompt" in runnerExecution && runnerExecution.continuationPrompt
-              ? await runnerdBackend?.prepareRetryInput?.(runnerExecution, existingWarmSession?.identity()) ?? runnerExecution
-              : runnerExecution,
+            input: await (async () => {
+              const prepared = runnerExecution.provider.kind === "pi_rpc" && "continuationPrompt" in runnerExecution && runnerExecution.continuationPrompt
+                ? await runnerdBackend?.prepareRetryInput?.(runnerExecution, existingWarmSession?.identity()) ?? runnerExecution
+                : runnerExecution;
+              // Ours: the interruption notice says the person's message is above in the kept session. After a lost-box settle the kept original of that session is on hand: the notice
+              // stands only if each message it names is a user entry there; otherwise the ordinary continuation prompt (every message in it) goes (interruption-notice-proof.ts).
+              if (!lostBoxCustody || prepared.provider.kind !== "pi_rpc" || !("continuationPrompt" in prepared) || !continuationPromptIsInterruptionNotice(prepared.continuationPrompt)) return prepared;
+              const proof = await proveInterruptionNoticeInKeptSession(input.db, { companyId: input.execution.binding.companyId, runId: input.execution.binding.runId,
+                custodyDirectory: lostBoxCustody.directory, providerSessionId: lostBoxCustody.piHeaderId });
+              if (proof.ok) return prepared;
+              await input.onLog?.("stderr", `[paperclip-runner] The interruption notice was not sent, the person's message goes in full: ${proof.reason}\n`);
+              return { ...prepared, continuationPrompt: null } as typeof prepared;
+            })(),
             startup: executionContext && (!usesPluginTask || executionContext.pluginSupported) ? executionContext : undefined,
             remoteCleanupScope: remoteCleanupLease ? remoteLeaseCleanupScope(remoteCleanupLease) : undefined,
             retainedRunnerReattachment: input.restartRecovery?.kind === "reattach_remote_runner"
