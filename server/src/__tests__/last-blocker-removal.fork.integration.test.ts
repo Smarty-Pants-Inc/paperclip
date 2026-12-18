@@ -117,7 +117,7 @@ describeAttentionEmbeddedPostgres("removing the last dependency of a blocked tas
     return { companyId, agentId, reviewerId, issueId, blockerId, heartbeat, wakes, blockerCards, completeBlocker, childCompletion, patch };
   }
 
-  it.each(["continue", "park", "park with comment"])("handles the deferred set_dependencies wake after the editing run ends: %s", async action => {
+  it.each(["continue", "park", "comment first", "comment last"])("handles the deferred set_dependencies wake after the editing run ends: %s", async action => {
     const { companyId, agentId, issueId, blockerId, heartbeat, wakes, blockerCards, completeBlocker } = await fixture("native");
     const commentId = randomUUID();
     let removalReceiptId: string;
@@ -136,27 +136,30 @@ describeAttentionEmbeddedPostgres("removing the last dependency of a blocked tas
     const child = spawn(process.execPath, ["-e", "process.stdin.resume()"]);
     const closed = once(child, "close");
     runningProcesses.set(runId, { child, graceSec: 1, processGroupId: null });
+    const saveComment = async () => {
+      await h.db.insert(issueComments).values({ id: commentId, companyId, issueId, authorType: "user",
+        authorUserId: userId, body: "Please review my new instructions." });
+      await heartbeat.wakeup(agentId, {
+        source: "on_demand", triggerDetail: "manual", reason: "issue_commented",
+        requestedByActorType: "user", requestedByActorId: userId, manualUserWake: true,
+        payload: { issueId, commentId }, contextSnapshot: { issueId, wakeCommentId: commentId },
+      });
+      const saved = await h.db.select().from(agentWakeupRequests).where(and(
+        eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.requestedByActorId, userId),
+        eq(agentWakeupRequests.status, "deferred_issue_execution"),
+      ));
+      expect.soft(saved.map(row => row.payload?.commentId)).toEqual([commentId]);
+    };
     try {
+      if (action === "comment first") await saveComment();
       await heartbeat.dispatchPendingNativeStatusWakeups({ companyId });
       const deferred = await h.db.select().from(agentWakeupRequests).where(and(
         eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.status, "deferred_issue_execution"),
+        eq(agentWakeupRequests.requestedByActorType, "system"),
       ));
       expect.soft(deferred).toMatchObject([{ runId: null, payload: { issueId, _paperclipWakeContext: { wakeReason: reason } } }]);
       removalReceiptId = deferred[0]!.id;
-      if (action === "park with comment") {
-        await h.db.insert(issueComments).values({ id: commentId, companyId, issueId, authorType: "user",
-          authorUserId: userId, body: "Please review my new instructions." });
-        await heartbeat.wakeup(agentId, {
-          source: "on_demand", triggerDetail: "manual", reason: "issue_commented",
-          requestedByActorType: "user", requestedByActorId: userId, manualUserWake: true,
-          payload: { issueId, commentId }, contextSnapshot: { issueId, wakeCommentId: commentId },
-        });
-        const saved = await h.db.select().from(agentWakeupRequests).where(and(
-          eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.requestedByActorId, userId),
-          eq(agentWakeupRequests.status, "deferred_issue_execution"),
-        ));
-        expect.soft(saved.map(row => row.payload?.commentId)).toEqual([commentId]);
-      }
+      if (action === "comment last") await saveComment();
       await completeBlocker();
     } finally {
       runningProcesses.delete(runId);
@@ -178,10 +181,16 @@ describeAttentionEmbeddedPostgres("removing the last dependency of a blocked tas
     const runs = await h.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, companyId));
     if (action !== "continue") {
       const [receipt] = await h.db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, removalReceiptId));
-      expect.soft(receipt).toMatchObject({ status: "cancelled", runId: null, finishedAt: expect.any(Date),
-        error: "The task no longer has this dependency wait" });
+      // A later manual comment takes ownership of the saved row. In the other
+      // order the system's removal is a separate receipt and must be closed.
+      if (action === "comment last") {
+        expect.soft(receipt).toMatchObject({ status: "completed", requestedByActorType: "user", requestedByActorId: userId });
+      } else {
+        expect.soft(receipt).toMatchObject({ status: "cancelled", runId: null, finishedAt: expect.any(Date),
+          error: "The task no longer has this dependency wait" });
+      }
       const followUps = runs.filter(run => run.id !== runId && run.contextSnapshot?.wakeReason);
-      if (action === "park with comment") {
+      if (action !== "park") {
         expect.soft(followUps.filter(run => run.contextSnapshot?.wakeReason === reason)).toHaveLength(0);
         expect(followUps.filter(run => run.contextSnapshot?.wakeReason === "issue_commented").map(run => ({
           agentId: run.agentId, status: run.status, commentId: run.contextSnapshot?.wakeCommentId,
