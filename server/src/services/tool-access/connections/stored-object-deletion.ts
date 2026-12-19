@@ -12,9 +12,9 @@ const OBJECT_RETRY_MS = 30_000;
 // check knows it (asset-content-access.ts, isRunnerApiResponseAsset): its object key is in the "runner-api" namespace,
 // or a capture reservation names the asset. Only "file" rows are deleted while connection content deletion is off
 // (keepTraces below).
-const runnerApiNamespaceSql = (objectKey: SQL) => sql`(split_part(${objectKey}, '/', 2) = 'runner-api'
+export const runnerApiNamespaceSql = (objectKey: SQL) => sql`(split_part(${objectKey}, '/', 2) = 'runner-api'
   or (split_part(${objectKey}, '/', 2) = 'assets' and split_part(${objectKey}, '/', 3) = 'runner-api'))`;
-const assetKindSql = sql`case when ${runnerApiNamespaceSql(sql`asset.object_key`)} or exists (select 1 from ${runnerApiResponseReservations} capture
+export const assetKindSql = sql`case when ${runnerApiNamespaceSql(sql`asset.object_key`)} or exists (select 1 from ${runnerApiResponseReservations} capture
   where capture.company_id = asset.company_id and capture.asset_id = asset.id) then 'saved_response' else 'file' end`;
 
 /** The queue kind of one stored asset, read before its record is removed: see assetKindSql. */
@@ -28,28 +28,28 @@ export async function storedAssetKind(tx: Pick<Db, "select">, asset: { companyId
 
 export async function requestIssueAttachmentObjectDeletion(tx: Db, input: { companyId: string; issueId: string }) {
   await notifyDeliveryWork(tx, DELIVERY_QUEUES.toolConnectionContentDeletion);
-  await tx.execute(sql`insert into ${storedObjectDeletions} (company_id, kind, object_key)
-    select asset.company_id, ${assetKindSql}, asset.object_key from ${assets} asset
+  await tx.execute(sql`insert into ${storedObjectDeletions} (company_id, kind, object_key, byte_size)
+    select asset.company_id, ${assetKindSql}, asset.object_key, asset.byte_size from ${assets} asset
       join issue_attachments link on link.asset_id = asset.id
       where link.company_id = ${input.companyId} and link.issue_id = ${input.issueId} and asset.company_id = ${input.companyId}`);
 }
 
 export async function requestCompanyStoredObjectDeletion(tx: Db, companyId: string) {
   await notifyDeliveryWork(tx, DELIVERY_QUEUES.toolConnectionContentDeletion);
-  await tx.execute(sql`insert into ${storedObjectDeletions} (company_id, kind, log_store, object_key)
-    select company_id, 'run_log', log_store, log_ref from ${heartbeatRuns}
+  await tx.execute(sql`insert into ${storedObjectDeletions} (company_id, kind, log_store, object_key, byte_size)
+    select company_id, 'run_log', log_store, log_ref, log_bytes from ${heartbeatRuns}
       where company_id = ${companyId} and log_ref is not null and log_store is not null
     union all
-    select asset.company_id, ${assetKindSql}, null, asset.object_key from ${assets} asset where asset.company_id = ${companyId}
+    select asset.company_id, ${assetKindSql}, null, asset.object_key, asset.byte_size from ${assets} asset where asset.company_id = ${companyId}
     union all
-    select company_id, 'saved_response', null, pending_delete_object_key from ${runnerApiResponseReservations}
+    select company_id, 'saved_response', null, pending_delete_object_key, reserved_bytes from ${runnerApiResponseReservations}
       where company_id = ${companyId} and pending_delete_object_key is not null`);
 }
 
 // Rows known not to be traces: only those queued as "file". A row queued as "asset" (before this kind existed) may be a
 // saved response whose record is already gone, so it is never taken for a file: it waits, like run logs and saved
 // responses, until deletion is switched on.
-const notTraceSql = sql`${storedObjectDeletions.kind} = 'file' and not ${runnerApiNamespaceSql(sql`${storedObjectDeletions.objectKey}`)}`;
+export const notTraceSql = sql`${storedObjectDeletions.kind} = 'file' and not ${runnerApiNamespaceSql(sql`${storedObjectDeletions.objectKey}`)}`;
 
 export function createStoredObjectDeletion(db: Db, deps: {
   runLogStore: () => RunLogStore;

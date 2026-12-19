@@ -9,6 +9,11 @@ export const companies = pgTable(
     name: text("name").notNull(),
     description: text("description"),
     status: text("status").notNull().default("active"),
+    // While connection content deletion is off: the bytes of saved responses a claimed company deletion's teardown will
+    // queue and keep, one entry per claim still running ({ claimId: bytes }). Each claim's teardown removes its own entry
+    // when it stops, and the teardown that finishes deletes the company row with them all; nothing else changes them.
+    // Counted against the kept-storage limit, whatever the company's status, at the largest entry (kept-storage.ts).
+    deletionReservations: jsonb("deletion_reservations").$type<Record<string, number>>(),
     pauseReason: text("pause_reason"),
     pausedAt: timestamp("paused_at", { withTimezone: true }),
     lastResumedAt: timestamp("last_resumed_at", { withTimezone: true }),
