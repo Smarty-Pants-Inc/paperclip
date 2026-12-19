@@ -107,7 +107,8 @@ child.on("exit", value => { process.exitCode = value ?? 1; });
     if (!typed) return;
     expect.soft(successors).toHaveLength(0);
     const [task] = await db.select().from(issues).where(eq(issues.id, issueId));
-    expect.soft(task).toMatchObject({ status: "blocked", unblockDescriptor: { owner: "board" } });
+    expect.soft(task).toMatchObject({ status: "blocked", unblockDescriptor: { owner: "board", action: expect.stringContaining(code) } });
+    expect.soft(failed!.error).toContain(code);
     const [newRun] = await db.insert(heartbeatRuns).values({ id: successorId, companyId, agentId, status: "running", runtimeMode: "native",
       nativeIssueId: issueId, nativeSessionId: native.normalizedSessionId, runnerInstanceId: native.runnerInstanceId,
       completionContractId: contract!.id, invocationSource: "on_demand", contextSnapshot: { issueId } }).returning();
