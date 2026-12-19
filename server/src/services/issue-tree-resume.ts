@@ -222,7 +222,8 @@ export async function resumeIfPauseAlreadyReleased(db: Db, input: {
  * already checked it. Arm the existing delivery worker in the receipt transaction.
  * There is no dispatcher to wait out: the first pass can claim it immediately. */
 export async function queueSettledPauseResume(db: Db, companyId: string, issueId: string, runId: string) {
-  const target = await issueTreeControlService(db).findOwedPauseResume(companyId, issueId);
+  // A concurrent Resume can see the old blocked task while we see its active hold.
+  const target = await issueTreeControlService(db).findOwedPauseResume(companyId, issueId, runId);
   if (target?.interruptedRunId !== runId || target.unfinished) return;
   await setResumeState(db, { companyId, runId,
     next: { holdId: target.holdId, state: "pending", claimedAt: new Date().toISOString(), awaitingDispatch: true } });
