@@ -1,4 +1,4 @@
-import { runWorkPreview } from "./heartbeat/run-work-preview.js";
+import { recentRunWorkPreview, runWorkPreview } from "./heartbeat/run-work-preview.js";
 import { runNativeAnswerCompletions } from "./heartbeat/run-answer-completions.js";
 import { dashboardActivityCondition, dashboardAuditConversationCondition } from "./responsibility-privacy.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
@@ -656,7 +656,7 @@ export function activityService(db: Db) {
       const runsQuery = db
         .select({
           runId: heartbeatRuns.id,
-          workPreview: runWorkPreview,
+          workPreview: limit === undefined && !selectedRunIds && !requestIds ? recentRunWorkPreview : runWorkPreview,
           nativeAnswerCompletions: runNativeAnswerCompletions,
           runtimeMode: heartbeatRuns.runtimeMode,
           wakeupRequestId: heartbeatRuns.wakeupRequestId,
