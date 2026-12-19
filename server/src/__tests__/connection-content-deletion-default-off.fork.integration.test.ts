@@ -767,8 +767,6 @@ describe.skipIf(!support.supported)("connection content deletion, left at its de
   }, 300_000);
 
   it("keeps ordinary storage cleanup running, and deletes no run log or saved response, when a company is deleted", async () => {
-    const { companyId, reader } = await company();
-    await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: "local-board", status: "active", membershipRole: "owner" });
     const storageRoot = join(home, "storage");
     const put = async (objectKey: string) => {
       await mkdir(dirname(join(storageRoot, objectKey)), { recursive: true });
@@ -776,23 +774,45 @@ describe.skipIf(!support.supported)("connection content deletion, left at its de
       return objectKey;
     };
     const exists = (objectKey: string) => stat(join(storageRoot, objectKey)).then(() => true, () => false);
-    // A file a member uploaded, and a runner API response a run saved.
+    const queued = (companyId: string) => db.select().from(storedObjectDeletions).where(eq(storedObjectDeletions.companyId, companyId));
+
+    // A company with run history is never deleted (fix-line's company deletion): its run log and saved response
+    // stay, and nothing is queued.
+    {
+      const { companyId, reader } = await company();
+      await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: "local-board", status: "active", membershipRole: "owner" });
+      const savedResponse = await put(`${companyId}/runner-api-responses/response.json`);
+      const [run] = await db.insert(heartbeatRuns).values({
+        companyId, agentId: reader.id, status: "succeeded", finishedAt: new Date(), logStore: "local_file", logRef: `${companyId}/run.ndjson`, logBytes: 64,
+      }).returning();
+      const [saved] = await db.insert(assets).values(
+        { companyId, provider: "local_disk", objectKey: savedResponse, contentType: "application/json", byteSize: READ.length, sha256: "saved" },
+      ).returning();
+      await db.insert(runnerApiResponseReservations).values({ companyId, runId: run!.id, assetId: saved!.id, reservedBytes: READ.length });
+      const refused = await server.api("DELETE", `/companies/${companyId}`);
+      expect(refused.status, JSON.stringify(refused.body)).toBe(409);
+      expect(await queued(companyId)).toEqual([]);
+      expect(await exists(savedResponse)).toBe(true);
+    }
+
+    // A company without run history is deleted: its uploaded file goes; its saved responses, which a run's capture
+    // left behind, stay.
+    const { companyId } = await company();
+    await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: "local-board", status: "active", membershipRole: "owner" });
+    // A file a member uploaded, and a runner API response a capture saved.
     const uploaded = await put(`${companyId}/uploads/notes.txt`);
     const savedResponse = await put(`${companyId}/runner-api-responses/response.json`);
     // A runner API response known only by its object key's namespace, as the asset-content access check knows it.
     const namespacedResponse = await put(`${companyId}/runner-api/namespaced.json`);
     // The same, in the namespace's other key form.
     const nestedResponse = await put(`${companyId}/assets/runner-api/nested.json`);
-    const [run] = await db.insert(heartbeatRuns).values({
-      companyId, agentId: reader.id, status: "succeeded", finishedAt: new Date(), logStore: "local_file", logRef: `${companyId}/run.ndjson`, logBytes: 64,
-    }).returning();
     const [, saved] = await db.insert(assets).values([
       { companyId, provider: "local_disk", objectKey: uploaded, contentType: "text/plain", byteSize: READ.length, sha256: "uploaded" },
       { companyId, provider: "local_disk", objectKey: savedResponse, contentType: "application/json", byteSize: READ.length, sha256: "saved" },
       { companyId, provider: "local_disk", objectKey: namespacedResponse, contentType: "application/json", byteSize: READ.length, sha256: "namespaced" },
       { companyId, provider: "local_disk", objectKey: nestedResponse, contentType: "application/json", byteSize: READ.length, sha256: "nested" },
     ]).returning();
-    await db.insert(runnerApiResponseReservations).values({ companyId, runId: run!.id, assetId: saved!.id, reservedBytes: READ.length });
+    await db.insert(runnerApiResponseReservations).values({ companyId, runId: null, assetId: saved!.id, reservedBytes: READ.length });
 
     // Queued before this change by the earlier writer, whose kind ("asset") cannot tell a file from a saved response,
     // for a company already deleted: nothing about it says it is safe to delete.
@@ -802,13 +822,12 @@ describe.skipIf(!support.supported)("connection content deletion, left at its de
 
     const removed = await server.api("DELETE", `/companies/${companyId}`);
     expect(removed.status, JSON.stringify(removed.body)).toBe(200);
-    const queued = () => db.select().from(storedObjectDeletions).where(eq(storedObjectDeletions.companyId, companyId));
     // The uploaded file is deleted by the server's own worker, with its queue row: both, under one deadline.
-    await until(async () => !(await exists(uploaded)) && !(await queued()).some((row) => row.objectKey === uploaded),
+    await until(async () => !(await exists(uploaded)) && !(await queued(companyId)).some((row) => row.objectKey === uploaded),
       "the uploaded file and its queue row deleted");
-    const left = await queued();
-    // The run log and the saved response stay queued, and the saved response's file stays.
-    expect(left.map((row) => row.objectKey).sort()).toEqual([`${companyId}/run.ndjson`, savedResponse, namespacedResponse, nestedResponse].sort());
+    const left = await queued(companyId);
+    // The saved responses stay queued, and their files stay.
+    expect(left.map((row) => row.objectKey).sort()).toEqual([savedResponse, namespacedResponse, nestedResponse].sort());
     expect(await exists(namespacedResponse)).toBe(true);
     expect(await exists(nestedResponse)).toBe(true);
     expect(await exists(savedResponse)).toBe(true);
