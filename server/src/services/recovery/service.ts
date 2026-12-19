@@ -5078,13 +5078,16 @@ export function recoveryService(
     return { latest: run, holder, workspaceWait, stopped, owed };
   }
 
+  function isWithheldFreshReview(run: LatestIssueRun) {
+    return run?.freshReviewWithheld && run.contextSnapshot?.retryReason === EXECUTION_REVIEW_PARTICIPANT_RECOVERY_REASON &&
+      run.contextSnapshot.source === "issue.execution_review_recovery";
+  }
+
   // A monitor or approval can withhold a workspace successor before or after
   // selection. A fresh review of the successful holder has no retry schedule.
   // Keep the withheld run as the budget source and restore the original guard.
   async function workspaceRecoverySource(issue: RecoveryIssue, run: LatestIssueRun, participantId?: string) {
-    const freshReview = participantId && run?.freshReviewWithheld &&
-      run.contextSnapshot?.retryReason === EXECUTION_REVIEW_PARTICIPANT_RECOVERY_REASON &&
-      run.contextSnapshot.source === "issue.execution_review_recovery";
+    const freshReview = participantId && isWithheldFreshReview(run);
     if (run?.status !== "cancelled" || run.errorCode !== "issue_waiting_for_response" ||
       run.contextSnapshot?.workspaceWaitIssueId !== issue.id || (issue.status === "in_review" && !participantId) ||
       (run.runtimeMode === "native" && participantId && run.scheduledRetryReason !== "transient_failure" && !freshReview)) {
@@ -6068,7 +6071,7 @@ export function recoveryService(
         // A withheld wake is not a failed review. Only the guarded scheduler
         // below can authorize its successor, after verifying no work started.
         if (
-          !(withheld && participantLatestRun.freshReviewWithheld) && didAutomaticRecoveryFail(
+          !(withheld && isWithheldFreshReview(participantLatestRun)) && didAutomaticRecoveryFail(
             participantLatestRun,
             EXECUTION_REVIEW_PARTICIPANT_RECOVERY_REASON,
           )
