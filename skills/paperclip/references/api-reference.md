@@ -1624,7 +1624,7 @@ POST /api/responsibilities/{responsibilityId}/status-report
 | GET    | `/api/agents/me/secret-proposals`   | List proposals created by the agent and incoming bindings targeting it |
 | DELETE | `/api/agents/me/secret-proposals/:id` | Withdraw one pending proposal created by the agent |
 | GET    | `/api/agents/me/secrets`             | List secrets accessible to the current run (metadata only) |
-| POST   | `/api/agents/me/secrets/:key/value`  | Fetch one granted secret value; request body is empty |
+| POST   | `/api/agents/me/secrets/:key/value`  | Fetch one granted secret value; `:key` is the `key` from `GET /api/agents/me/secrets`, not a binding alias; request body is empty |
 
 #### Agent secret proposals
 

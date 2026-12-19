@@ -906,7 +906,7 @@ export const runnerApiReference: Record<string, { section: string; description?:
   },
   "POST /api/agents/me/secrets/{}/value": {
     "section": "Secrets",
-    "description": "Fetch one granted secret value; request body is empty"
+    "description": "Fetch one granted secret value; `:key` is the `key` from `GET /api/agents/me/secrets`, not a binding alias; request body is empty"
   },
   "PATCH /api/issues/{}/kv-labels": {
     "section": "Issues (Tasks)",

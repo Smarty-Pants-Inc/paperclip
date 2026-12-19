@@ -61,6 +61,25 @@ POST /api/agents/me/secrets/github_token/value
 }
 ```
 
+`:key` is the `key` field from the list above: the secret's own key. It is not
+the agent's binding alias or config path (such as `access.github` or
+`env.GITHUB_TOKEN`). A key that is not in the run's list returns `403`.
+
+Local adapters receive `PAPERCLIP_API_KEY` and can use `curl` (a sandbox
+bridge does not yet allow these routes). They must not
+`set -x` or `echo` a value: pipe it into the command that consumes it, then
+`unset` any variable that held it.
+
+Native Runner agents have no `PAPERCLIP_API_KEY` in their shell. When the
+`call_api` tool is offered, they call these two routes with it. A fetched value
+appears only in that tool result; the agent must never repeat, quote, summarise
+or measure it (no prefix, no length) in a comment, document, task, plan, chat or
+its reasoning, and never type it into a shell command, file, URL or argument,
+because command text is kept in the transcript. A value that a shell command
+needs belongs in an `env.*` binding, whose value reaches the agent's shell
+environment; check it with `[ -n "$NAME" ]`, never by printing it. Fetch once,
+only when needed: every fetch is audited.
+
 Prefer env injection when the adapter or its child processes need the value on
 every run. Prefer on-demand fetch for values used only on some runs, large or
 structured values, or skills and tools that do not inherit adapter env. Every
