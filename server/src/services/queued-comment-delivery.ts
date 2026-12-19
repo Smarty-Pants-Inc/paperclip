@@ -3,6 +3,7 @@ import { activityLog, agentWakeupRequests, chatCompletionDeliveries, heartbeatRu
   issueThreadInteractions, type Db } from "@paperclipai/db";
 import { ANTIGRAVITY_SWARM_REQUESTED_ACTION } from "./antigravity-swarm-refusal.js";
 import { appendHeartbeatRunEvent } from "./heartbeat-run-events.js";
+import { PROSE_BESIDE_CARD_REPLY_KEY_PREFIX } from "./chat-prose-beside-card.js";
 import { agentDirectoryPreparationWaitPredicate } from "./pre-dispatch-execution-evidence.js";
 
 /** The wake reason an inbound chat message records (see chat inbound wakeups). */
@@ -498,6 +499,7 @@ function firstTurnJoinAnsweredSql(run: { id: SQL; companyId: SQL; agentId: SQL; 
           = coalesce(${run.contextSnapshot}->>'conversationSessionGeneration', chat.conversation_session_generation::text)
         and report_reply.created_at >= (${run.contextSnapshot}->'firstTurnQueuedInput'->>'claimedAt')::timestamptz
         and btrim(report_reply.body) <> ''
+        and coalesce(report_reply.client_request_id, '') not like ${PROSE_BESIDE_CARD_REPLY_KEY_PREFIX + '%'}
         and ${authoredReportReplySql(run, { id: sql`report_reply.id`, body: sql`report_reply.body` })}
         and report_reply.body <> 'Run completed. Agent did not post a summary comment this run (transcript withheld — see run log).'
         and not coalesce(${run.status} = 'failed'
