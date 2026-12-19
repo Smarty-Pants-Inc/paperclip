@@ -41,6 +41,8 @@ export interface DurableRecoveryCoreCommand {
    */
   status: "pending" | "completed" | "failed" | "rejected" | "indeterminate";
   result: Record<string, unknown> | null;
+  /** Private controller-side evidence only; never sent on the command wire. */
+  toolOutputHold?: Record<string, unknown>;
 }
 
 export interface DurableRecoveryCommittedEvent {

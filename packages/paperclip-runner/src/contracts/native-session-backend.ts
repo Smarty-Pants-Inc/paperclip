@@ -216,23 +216,28 @@ export function isNativeProviderRecoveryDeadlineError(error: unknown): error is 
 
 /** An authenticated, exactly bound runner event failed permanent integrity checks. */
 export class NativeSessionProtocolIntegrityError extends Error {
-  readonly code = "native_event_replay_conflict";
+  readonly code: "native_event_replay_conflict" | "tool_output_custody_refusal_unrecorded";
   readonly recovery = "operator_required";
 
   constructor(
     readonly reason:
       | "semantic_input_digest_mismatch"
       | "source_event_replay_conflict"
+      | "tool_output_custody_disposition_unmatched"
       | "runner_event_commit_stalled",
     readonly detail?: string,
   ) {
     super(
       reason === "semantic_input_digest_mismatch"
         ? "native_event_replay_conflict: authenticated runner semantic input failed integrity validation; automatic recovery is stopped."
+        : reason === "tool_output_custody_disposition_unmatched"
+          ? "tool_output_custody_refusal_unrecorded: tool_output_custody_disposition_unmatched: could not record the held output notice; automatic recovery is stopped."
         : reason === "runner_event_commit_stalled"
           ? `native_event_replay_conflict: runner_event_commit_stalled: runner events kept failing to commit without progress (last cause: ${detail ?? "unknown"}); automatic recovery is stopped.`
           : "native_event_replay_conflict: authenticated runner event conflicts with committed history; automatic recovery is stopped.",
     );
+    this.code = reason === "tool_output_custody_disposition_unmatched"
+      ? "tool_output_custody_refusal_unrecorded" : "native_event_replay_conflict";
     this.name = "NativeSessionProtocolIntegrityError";
   }
 }
