@@ -256,6 +256,22 @@ describe("semantic tool output custody", () => {
     } finally { peer?.close(); await core.stop(); rmSync(root,{recursive:true,force:true}); }
   });
 
+  it("a checkpoint writer's capability alone never opts another transport in", async () => {
+    const root = mkdtempSync(resolve(tmpdir(), "paperclip-unrelated-provider-"));
+    const projections: unknown[] = [];
+    const core = new DurablePrpControlPlane({ stateDirectory:root, identity, expectedRunnerVersion, expectedRunnerDigest,
+      onSemanticToolInput:async()=>({result:{ok:true}}) });
+    core.setCheckpointPersistence(async saved => { projections.push(...saved.toolOutputAdmissions ?? []); }, {toolOutputAdmissions:true});
+    let peer: Runner | undefined;
+    try {
+      await core.start();
+      peer = await connectRunner(core,core.issueBootstrapTicket());
+      peer.send(semanticInputEvent());
+      await acceptResult(core,peer,(await peer.nextCommand())!);
+      expect(projections).toEqual([]);
+    } finally { peer?.close(); await core.stop(); rmSync(root,{recursive:true,force:true}); }
+  });
+
   it("does not dispatch a custody-enabled turn if the server omitted persistence", async () => {
     const root = mkdtempSync(resolve(tmpdir(), "paperclip-no-projection-"));
     let calls = 0;
