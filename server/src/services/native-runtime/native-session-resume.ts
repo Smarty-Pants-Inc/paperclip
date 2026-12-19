@@ -960,6 +960,7 @@ export function buildNativeExecutionWithCheckpoint(input: {
   /** Resume only this exact session: a refused resume is reported, never answered by archiving it and opening a
    * replacement. A blocker continuation that kept its task session (no fresh-session request) sets this. */
   requireSameSession?: boolean;
+  vetoPiPromptComposition?: boolean;
   codeModeEnabled?: boolean;
   buildExecution: (options: {
     normalizedSessionId: string;
@@ -985,6 +986,7 @@ export function buildNativeExecutionWithCheckpoint(input: {
       const retainedCheckpoint = rebindNativeSessionCheckpoint({
         previousRun: input.previousRun,
         currentExecution: retainedFormat,
+        vetoPiPromptComposition: input.vetoPiPromptComposition,
         executionTargetKind: input.executionTargetKind,
         assignedRemoteRoot: input.assignedRemoteRoot,
         toolRefreshOnResume: input.toolRefreshOnResume,
@@ -1002,6 +1004,7 @@ export function buildNativeExecutionWithCheckpoint(input: {
     ? rebindNativeSessionCheckpoint({
         previousRun: input.previousRun,
         currentExecution: execution,
+        vetoPiPromptComposition: input.vetoPiPromptComposition,
         executionTargetKind: input.executionTargetKind,
         assignedRemoteRoot: input.assignedRemoteRoot,
         toolRefreshOnResume: input.toolRefreshOnResume,
@@ -1181,16 +1184,16 @@ export function piConnectionNoticeMoved(
   return { ...moved, aggregateDigest: canonicalNativeRuntimeContextDigest(moved) } as NativeRuntimeContextSnapshot;
 }
 
-function rebindRuntimeContextsMatch(previous: NativeExecutionInput, current: NativeExecutionInput, toolRefreshOnResume?: boolean,
-  allowPiSkillVersionChange?: boolean, allowPiInstructionChange?: boolean,
-  allowPiConnectionNotice?: ReadonlyArray<ConnectionInstructionOmission>): boolean {
+function rebindRuntimeContextsMatch(previous: NativeExecutionInput, current: NativeExecutionInput,
+  options: PiReplayAuthority & { allowPiConnectionNotice?: ReadonlyArray<ConnectionInstructionOmission>; vetoPiPromptComposition?: boolean }): boolean {
+  const { toolRefreshOnResume, allowPiSkillVersionChange, allowPiInstructionChange, allowPiConnectionNotice } = options;
   if (!("runtimeContext" in previous && "runtimeContext" in current)) return true;
   const pi = previous.provider.kind === "pi_rpc" && current.provider.kind === "pi_rpc";
   if (!pi) return nativeRuntimeContextsMatch(previous.runtimeContext, current.runtimeContext, toolRefreshOnResume);
   const authority = { toolRefreshOnResume, allowPiSkillVersionChange, allowPiInstructionChange };
   const matches = (saved: NativeExecutionInput & { runtimeContext: NativeRuntimeContextSnapshot }) =>
     piReplayMatches(saved.runtimeContext, current.runtimeContext, authority) ||
-    piRuntimePromptRefreshMatches(saved, current, saved === previous ? authority : undefined);
+    piRuntimePromptRefreshMatches(saved, current, saved === previous && !options.vetoPiPromptComposition ? authority : undefined);
   if (matches(previous)) return true;
   // The previous composition of this run's connection instructions, then every other rule on the rest as before.
   const moved = pi && allowPiConnectionNotice?.length
@@ -1228,6 +1231,7 @@ export function rebindNativeSessionCheckpoint(input: {
   /** Resume only this exact session: a refused resume is reported, never answered by archiving it and opening a
    * replacement. A blocker continuation that kept its task session (no fresh-session request) sets this. */
   requireSameSession?: boolean;
+  vetoPiPromptComposition?: boolean;
   codeModeEnabled?: boolean;
   lockedCurrentToolContractFingerprint?: unknown;
 }): PersistedNativeSession | null {
@@ -1354,8 +1358,7 @@ export function rebindNativeSessionCheckpoint(input: {
     !providerMatches ||
     previousExecution.schema !== current.schema ||
     ("homeMode" in previousExecution ? previousExecution.homeMode : "isolated") !== ("homeMode" in current ? current.homeMode : "isolated") ||
-    !rebindRuntimeContextsMatch(previousExecution, current, input.toolRefreshOnResume, input.allowPiSkillVersionChange,
-      input.allowPiInstructionChange, input.allowPiConnectionNotice)
+    !rebindRuntimeContextsMatch(previousExecution, current, input)
   ) {
     // TEST build only (smarty-dev#4605): original predicate order and null return stay intact.
     try {
@@ -1378,8 +1381,7 @@ export function rebindNativeSessionCheckpoint(input: {
         warnRefusal("home_mode", "homeMode" in current ? current.homeMode : "isolated", "homeMode" in previousExecution ? previousExecution.homeMode : "isolated");
       }
       else if ("runtimeContext" in previousExecution && "runtimeContext" in current &&
-          !rebindRuntimeContextsMatch(previousExecution, current, input.toolRefreshOnResume, input.allowPiSkillVersionChange,
-      input.allowPiInstructionChange, input.allowPiConnectionNotice)) {
+          !rebindRuntimeContextsMatch(previousExecution, current, input)) {
         warnRefusal("runtime_context_digest", current.runtimeContext.aggregateDigest, previousExecution.runtimeContext.aggregateDigest);
       }
     } catch { /* measuring only */ }
