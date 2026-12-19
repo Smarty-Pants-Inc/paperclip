@@ -157,6 +157,7 @@ export function cardMayReturnHeldInput(card: { kind: string; status: string; sou
  * chat that is gone or archived, in a new session (/new), or when the message is no longer owed (deleted, answered by a later
  * reply, or returned by a person's Stop). The source run's row lock, read again once taken, makes the restore once.
  * `mergeIntoWakeId` names a wake the same close already made for this chat: the held messages ride on it, not on a second wake.
+ * Without one, everything a card held comes back on one wake (the first one given back), in order: one successor for one close.
  * Returns the comment ids given back.
  */
 export async function restoreHeldOnClosedCards(tx: Tx, scope: { companyId: string; issueId?: string; cardId?: string; now?: Date;
@@ -176,6 +177,7 @@ export async function restoreHeldOnClosedCards(tx: Tx, scope: { companyId: strin
         where own.company_id = card.company_id and own.id = card.source_run_id
           and hold.value->>'cardId' = card.id::text and hold.value->'settled' is null)`) as unknown as Array<{ card_id: string; run_id: string }>;
   const restored: string[] = [];
+  const cardWake = new Map<string, string>();
   for (const runId of [...new Set(closed.map(row => row.run_id))]) {
     const cardIds = new Set(closed.filter(row => row.run_id === runId).map(row => row.card_id));
     const [run] = await tx.select({ id: heartbeatRuns.id, agentId: heartbeatRuns.agentId, resultJson: heartbeatRuns.resultJson,
@@ -199,9 +201,10 @@ export async function restoreHeldOnClosedCards(tx: Tx, scope: { companyId: strin
       if ((await unansweredHandedInputs(tx, scope.companyId, issueId!, [commentId])).length === 0) { settle({ skipped: "not_owed" }); continue; }
       const extra = { restoredFromCard: hold.cardId };
       let wakeId: string | null = null;
-      if (scope.mergeIntoWakeId) {
+      const mergeInto = scope.mergeIntoWakeId ?? cardWake.get(String(hold.cardId)) ?? null;
+      if (mergeInto) {
         const [into] = await tx.select({ id: agentWakeupRequests.id, payload: agentWakeupRequests.payload }).from(agentWakeupRequests)
-          .where(and(eq(agentWakeupRequests.id, scope.mergeIntoWakeId), eq(agentWakeupRequests.companyId, scope.companyId),
+          .where(and(eq(agentWakeupRequests.id, mergeInto), eq(agentWakeupRequests.companyId, scope.companyId),
             eq(agentWakeupRequests.status, "deferred_issue_execution"))).for("update");
         const [message] = into ? await tx.select({ id: issueComments.id }).from(issueComments).where(and(eq(issueComments.id, commentId),
           eq(issueComments.companyId, scope.companyId), isNull(issueComments.deletedAt))) : [];
@@ -221,6 +224,7 @@ export async function restoreHeldOnClosedCards(tx: Tx, scope: { companyId: strin
         wakeId = await releaseSteer(tx, { companyId: scope.companyId, runId: run.id, queueId: hold.queueId, commentId, now, extra });
       }
       if (!wakeId) { settle({ skipped: "input_gone" }); continue; }
+      if (!cardWake.has(String(hold.cardId))) cardWake.set(String(hold.cardId), wakeId);
       settle({ restored: wakeId });
       released[commentId] = { wakeId, at: now.toISOString(), card: hold.cardId };
       restored.push(commentId);
