@@ -61,7 +61,7 @@ describe("same-run handover for a blocked task's stall notification", () => {
     await db.insert(issues).values({ id: coBlocker, companyId, title: "Private second dependency", status: "todo",
       visibility: "private", responsibleUserId: member });
     await db.insert(issueAccessGrants).values({ issueId: coBlocker, subjectType: "agent", subjectId: agentId, source: "explicit" });
-    await db.insert(issueRelations).values([blocker, coBlocker].map(id => ({ companyId, issueId: id, relatedIssueId: issueId, type: "blocks" })));
+    await db.insert(issueRelations).values([blocker, coBlocker].map(id => ({ companyId, issueId: id, relatedIssueId: issueId, type: "blocks" as const })));
     await db.insert(issueRecoveryActions).values({ id: action, companyId, sourceIssueId: blocker, kind: "run_recovery",
       status: "resolved", outcome: "blocked", ownerType: "board", cause: "native_session_retry_exhausted",
       fingerprint: "stall", nextAction: "Retry", resolvedAt: new Date() });
