@@ -1,6 +1,6 @@
 import { and, eq, inArray, isNull, sql } from "drizzle-orm";
 import { queuedCommentIdsFromWakePayload, withQueuedCommentIdsInWakePayload } from "../lib/queued-comment-context.js";
-import { agentWakeupRequests, heartbeatRuns, issueComments, issues, type Db } from "@paperclipai/db";
+import { agentWakeupRequests, heartbeatRuns, issueComments, issues, issueThreadInteractions, type Db } from "@paperclipai/db";
 import { unansweredSteeredOpening } from "./conversation-owed-input.js";
 import { notifyDeferredExecutionWork } from "./deferred-execution-notifications.js";
 import { steeredReplyCoversSql } from "./steered-reply-coverage.js";
@@ -63,6 +63,17 @@ export async function releaseUncoveredSteeredWakes(db: Db, input: { companyId: s
       const covered = await tx.execute(sql`select ${steeredReplyCoversSql({ companyId: sql`${input.companyId}::uuid`, issueId: sql`${message.issueId}::uuid`, runId: sql`${run.id}::uuid`,
         agentId: sql`${run.agentId}::uuid`, commentId: sql`${ack.commentId}::text`, ackAt: sql`${ack.acknowledgedAt.toISOString()}::timestamptz` })} as covered`);
       if (covered[0]?.covered === true) continue;
+      // The run's own card asks about this message: the card takes it up, and its answer is the reply (as for a
+      // first-turn join, queued-comment-delivery.ts firstTurnJoinAnsweredSql). Sent again, it would be done twice.
+      const [ownCard] = await tx.select({ id: issueThreadInteractions.id }).from(issueThreadInteractions).where(and(
+        eq(issueThreadInteractions.companyId, input.companyId), eq(issueThreadInteractions.issueId, message.issueId), eq(issueThreadInteractions.sourceRunId, run.id),
+        eq(issueThreadInteractions.createdByAgentId, run.agentId), eq(issueThreadInteractions.sourceCommentId, ack.commentId),
+        // A dismissed card stays pending but asks nothing any more.
+        isNull(issueThreadInteractions.dismissedAt),
+        sql`((${issueThreadInteractions.kind} = 'ask_user_questions' and ${issueThreadInteractions.status} in ('pending', 'answered'))
+          or (${issueThreadInteractions.kind} in ('request_confirmation', 'request_checkbox_confirmation')
+            and ${issueThreadInteractions.status} in ('pending', 'accepted', 'rejected')))`)).limit(1);
+      if (ownCard) continue;
       const [wake] = await tx.select({ id: agentWakeupRequests.id, status: agentWakeupRequests.status, payload: agentWakeupRequests.payload }).from(agentWakeupRequests)
         .where(and(eq(agentWakeupRequests.id, ack.queueId), eq(agentWakeupRequests.companyId, input.companyId))).for("update");
       if (!wake || (wake.status !== "cancelled" && wake.status !== "deferred_issue_execution")) continue;

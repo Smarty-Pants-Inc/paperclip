@@ -10,6 +10,7 @@ import { releaseUncoveredSteeredWakes } from "../steered-wake-release.js";
 import { conversationOwedInputs } from "../conversation-owed-input.js";
 import { settleReportedChatCompletions } from "../chat-completion-delivery.js";
 import { readBoardQueuedComments } from "../../modules/wake-queue/index.js";
+import { queuedCommentIdsFromWakePayload } from "../../lib/queued-comment-context.js";
 
 const support = await getEmbeddedPostgresTestSupport();
 const suite = support.supported ? describe : describe.skip;
@@ -34,7 +35,7 @@ suite("the final text of a chat run that makes its own card or ends yielded", ()
   const COMMENTARY = "I checked both projects. Billing owns this, so I am asking you to confirm the move.";
 
   async function chatRun(input: { disposition: "done" | "yielded"; ownCard: boolean; steered?: boolean; setting?: string;
-    parked?: boolean; commentary?: string[]; replay?: boolean; ackedSteer?: "read" | "unread"; delivery?: boolean; cardAnswered?: boolean; cardAsksAbout?: "opening" | "steer"; finalThenSteer?: "before" | "after"; cardClosed?: "cancelled" | "expired" }) {
+    parked?: boolean; commentary?: string[]; replay?: boolean; ackedSteer?: "read" | "unread"; delivery?: boolean; cardAnswered?: boolean; cardAsksAbout?: "opening" | "steer"; finalThenSteer?: "before" | "after"; cardClosed?: "cancelled" | "expired" | "dismissed" }) {
     const companyId = randomUUID(), agentId = randomUUID(), issueId = randomUUID(), runId = randomUUID(), turnId = randomUUID(), sessionId = randomUUID(), userId = `user-${randomUUID()}`;
     await db.insert(authUsers).values({ id: userId, name: "Person", email: `${userId}@example.test`, createdAt: new Date(), updatedAt: new Date() });
     await db.insert(companies).values({ id: companyId, name: "Chat", issuePrefix: `C${companyId.slice(0, 7)}` });
@@ -162,7 +163,10 @@ suite("the final text of a chat run that makes its own card or ends yielded", ()
     }
     if (input.cardClosed && cardId) {
       // The card asks about the second message, and is closed with no answer.
-      await db.update(issueThreadInteractions).set({ status: input.cardClosed, sourceCommentId: steerId ?? openingId }).where(eq(issueThreadInteractions.id, cardId));
+      // A dismissed card stays pending, with its dismissal recorded (issue-thread-interactions.ts).
+      await db.update(issueThreadInteractions).set(input.cardClosed === "dismissed"
+        ? { sourceCommentId: steerId ?? openingId, dismissedAt: new Date(Date.now() - 10_000), dismissedByUserId: userId }
+        : { status: input.cardClosed, sourceCommentId: steerId ?? openingId }).where(eq(issueThreadInteractions.id, cardId));
     }
     const contractId = randomUUID(), resultId = randomUUID();
     await db.insert(completionContracts).values({ id: contractId, companyId, issueId, revision: 1, schemaVersion: "paperclip.completion-contract.v1", policyVersion: "test",
@@ -185,7 +189,7 @@ suite("the final text of a chat run that makes its own card or ends yielded", ()
     if (input.replay) await recoverCommittedNativeChatResponse(db, { companyId, issueId, runId });
     if (input.ownCard) {
       const cards = await db.select({ status: issueThreadInteractions.status }).from(issueThreadInteractions).where(eq(issueThreadInteractions.issueId, issueId));
-      expect(cards).toEqual([{ status: input.cardAnswered ? "answered" : input.cardClosed ?? "pending" }]);
+      expect(cards).toEqual([{ status: input.cardAnswered ? "answered" : input.cardClosed && input.cardClosed !== "dismissed" ? input.cardClosed : "pending" }]);
     }
     const comments = await db.select().from(issueComments).where(eq(issueComments.issueId, issueId)).orderBy(asc(issueComments.createdAt));
     const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
@@ -195,6 +199,10 @@ suite("the final text of a chat run that makes its own card or ends yielded", ()
     const [wakeAfter] = queueId ? await db.select({ status: agentWakeupRequests.status }).from(agentWakeupRequests).where(eq(agentWakeupRequests.id, queueId)) : [];
     // Whether the person's last message is still owed an answer (a reply of the run's agent that answers it retires it).
     const owed = (await conversationOwedInputs(db, companyId, [issueId])).has(issueId);
+    // The person messages the card answer's own wake names (question-response-delivery.ts saves the card's bound message there).
+    const [answerWake] = cardId ? await db.select({ payload: agentWakeupRequests.payload }).from(agentWakeupRequests)
+      .where(eq(agentWakeupRequests.idempotencyKey, `question-response:${cardId}`)) : [];
+    const answerWakeIds = answerWake ? queuedCommentIdsFromWakePayload(answerWake.payload) : null;
     const openingOwed = openingId ? (await conversationOwedInputs(db, companyId, [issueId], undefined, openingId)).has(issueId) : null;
     // What the chat's queue strip shows (the board's own read): an interaction entry for a waiting card answer, and a message entry per queued message.
     const [chatRow] = await db.select().from(issues).where(eq(issues.id, issueId));
@@ -205,7 +213,7 @@ suite("the final text of a chat run that makes its own card or ends yielded", ()
     const deferred = (await db.select({ key: agentWakeupRequests.idempotencyKey, status: agentWakeupRequests.status }).from(agentWakeupRequests)
       .where(eq(agentWakeupRequests.agentId, agentId)).orderBy(asc(agentWakeupRequests.createdAt)))
       .filter(wake => wake.status === "deferred_issue_execution" || wake.status === "queued").map(wake => wake.key);
-    return { cardId, deferred, openingOwed, strip, decisionAction: decision?.commentAction, decisionCommentId: decision?.commentId, owed, deliveryStatus: delivery?.status,
+    return { cardId, deferred, openingOwed, strip, answerWakeIds, decisionAction: decision?.commentAction, decisionCommentId: decision?.commentId, owed, deliveryStatus: delivery?.status,
       released, wakeStatus: wakeAfter?.status, steerId, openingId, bodies: comments.filter(comment => comment.authorAgentId === agentId).map(comment => comment.body),
       reasons: decision?.reasonCodes ?? [], chosenSource: decision?.chosenSource,
       chat: (await db.select({ status: issues.status, state: issues.conversationState }).from(issues).where(eq(issues.id, issueId)))[0] };
@@ -313,6 +321,29 @@ suite("the final text of a chat run that makes its own card or ends yielded", ()
     expect(settled.openingOwed).toBe(false);
     // Nothing comes back into the chat's queue strip as "Queued for next run": only the card's answer waits.
     expect(settled.strip).toEqual(["interaction"]);
+    // And no message goes twice: the answer's wake names only the message its card was bound to, as the answer saved it, never the opening.
+    expect(settled.answerWakeIds).toEqual([settled.steerId]);
+  }, 60_000);
+
+  it("control: the same final written after the second message entered does not answer the opening, which stays actionable; the card still takes up the message", async () => {
+    const settled = await chatRun({ disposition: "yielded", ownCard: true, cardAnswered: true, finalThenSteer: "after" });
+    expect(settled.openingOwed).toBe(true);
+    expect(settled.deferred).toEqual([`question-response:${settled.cardId}`, `conversation-comment:${settled.openingId}`]);
+  }, 60_000);
+
+  it.each(["cancelled", "expired", "dismissed"] as const)("control: a card that asks about the second message but is %s does not take it up: the message goes back to its wake", async closed => {
+    const settled = await chatRun({ disposition: "yielded", ownCard: true, finalThenSteer: "before", cardClosed: closed });
+    expect(settled.released).toEqual([settled.steerId]);
+    expect(settled.deferred).toEqual([`conversation-comment:${settled.steerId}`]);
+    expect(settled.openingOwed).toBe(false);
+  }, 60_000);
+
+  it("control: a second message that the run's own card does not ask about still goes back to its wake", async () => {
+    const settled = await chatRun({ disposition: "yielded", ownCard: true, cardAnswered: true, finalThenSteer: "before", cardAsksAbout: "opening" });
+    expect(settled.released).toEqual([settled.steerId]);
+    expect(settled.wakeStatus).toBe("deferred_issue_execution");
+    expect(settled.deferred).toEqual([`conversation-comment:${settled.steerId}`, `question-response:${settled.cardId}`]);
+    expect(settled.openingOwed).toBe(false);
   }, 60_000);
 
   it("every commentary item of the parked turn after the person's last message is posted as one comment, in order", async () => {
