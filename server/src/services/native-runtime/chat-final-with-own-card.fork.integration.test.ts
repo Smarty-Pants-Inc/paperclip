@@ -474,8 +474,9 @@ suite("the final text of a chat run that makes its own card or ends yielded", ()
     expect(await restoreHeldOnClosedCards(db, { companyId: settled.companyId, issueId: settled.issueId })).toEqual([]);
     expect(await wakesFor(settled.agentId, settled.steerId!)).toBe(1);
     const [run] = await db.select({ resultJson: heartbeatRuns.resultJson }).from(heartbeatRuns).where(eq(heartbeatRuns.id, settled.runId));
-    const result = run!.resultJson as Record<string, Record<string, { settled?: { restored?: string } }>>;
-    expect(result.cardHolds![settled.steerId!]!.settled?.restored).toBe(settled.queueId);
+    const result = run!.resultJson as Record<string, Record<string, { restored?: string }>>;
+    // The settlement has its own record: the run's held input, as the run recorded it when it ended, is never rewritten.
+    expect(result.cardHoldSettlements![settled.steerId!]?.restored).toBe(settled.queueId);
     // The message is owed again: the release is recorded, as for a run that gave it back at its end.
     expect(Object.keys(result.steeredWakeReleases ?? {})).toEqual([settled.steerId]);
   }, 60_000);
@@ -534,7 +535,7 @@ suite("the final text of a chat run that makes its own card or ends yielded", ()
     await closeUnanswered(settled, "dismiss");
     expect(await wakesFor(settled.agentId, settled.steerId!)).toBe(0);
     const [run] = await db.select({ resultJson: heartbeatRuns.resultJson }).from(heartbeatRuns).where(eq(heartbeatRuns.id, settled.runId));
-    expect((run!.resultJson as Record<string, Record<string, { settled?: { skipped?: string } }>>).cardHolds![settled.steerId!]!.settled?.skipped).toBe("not_owed");
+    expect((run!.resultJson as Record<string, Record<string, { skipped?: string }>>).cardHoldSettlements![settled.steerId!]?.skipped).toBe("not_owed");
   }, 60_000);
 
   it("a person who dismisses the card while the run's end decides: the end waits for the dismissal, finds the card closed, and gives the message back once", async () => {
@@ -680,7 +681,7 @@ suite("the final text of a chat run that makes its own card or ends yielded", ()
       .filter(row => row.id !== settled.runId && (row.contextSnapshot as Record<string, unknown> | null)?.issueId === settled.issueId);
     const waiting = all.filter(wake => ["deferred_issue_execution", "queued"].includes(wake.status) && !wake.runId && !wake.idempotencyKey?.startsWith("native-status:"));
     const [run] = await db.select({ resultJson: heartbeatRuns.resultJson }).from(heartbeatRuns).where(eq(heartbeatRuns.id, settled.runId));
-    const hold = (run!.resultJson as Record<string, Record<string, { settled?: { restored?: string; covered?: string } }>>).cardHolds![settled.steerId!]!;
+    const hold = ((run!.resultJson as Record<string, Record<string, { restored?: string; covered?: string }>>).cardHoldSettlements ?? {})[settled.steerId!];
     return { owners: runs.length + waiting.length, steerWakes: await wakesFor(settled.agentId, settled.steerId!), hold };
   }
 
@@ -689,7 +690,7 @@ suite("the final text of a chat run that makes its own card or ends yielded", ()
     const closed = await closeOverHttp(settled, how);
     expect(closed.owners).toBe(1);
     expect(closed.steerWakes).toBe(1);
-    expect(closed.hold.settled?.restored).toBe(settled.queueId);
+    expect(closed.hold?.restored).toBe(settled.queueId);
   }, 60_000);
 
   it.each(["reject", "cancel", "withdraw"] as const)("the route's later interaction wake fails after the close (%s): the held message still has its one owner", async how => {
@@ -703,6 +704,10 @@ suite("the final text of a chat run that makes its own card or ends yielded", ()
   async function holdsOf(settled: Awaited<ReturnType<typeof chatRun>>) {
     const [run] = await db.select({ resultJson: heartbeatRuns.resultJson }).from(heartbeatRuns).where(eq(heartbeatRuns.id, settled.runId));
     return ((run!.resultJson ?? {}) as { cardHolds?: Record<string, { covers?: boolean; settled?: Record<string, unknown> }> }).cardHolds ?? {};
+  }
+  async function settlementsOf(settled: Awaited<ReturnType<typeof chatRun>>) {
+    const [run] = await db.select({ resultJson: heartbeatRuns.resultJson }).from(heartbeatRuns).where(eq(heartbeatRuns.id, settled.runId));
+    return ((run!.resultJson ?? {}) as { cardHoldSettlements?: Record<string, Record<string, unknown>> }).cardHoldSettlements ?? {};
   }
 
   // A card retires only the input it is bound to (its source message). The rig's turn: the opening, a progress note, the second message read, and the card
@@ -719,9 +724,61 @@ suite("the final text of a chat run that makes its own card or ends yielded", ()
     expect(answered.freshIds).not.toContain(settled.steerId);
     expect(await wakesFor(settled.agentId, settled.openingId!)).toBe(0);
     expect((await conversationOwedInputs(db, settled.companyId, [settled.issueId], undefined, settled.openingId!)).has(settled.issueId)).toBe(true);
-    const holds = await holdsOf(settled);
-    expect(holds[settled.openingId!]?.settled?.carried).toBe(`question-response:${settled.cardId}`);
-    expect(holds[settled.steerId!]?.settled?.covered).toBe(`question-response:${settled.cardId}`);
+    const settlements = await settlementsOf(settled);
+    expect(settlements[settled.openingId!]?.carried).toBe(`question-response:${settled.cardId}`);
+    expect(settlements[settled.steerId!]?.covered).toBe(`question-response:${settled.cardId}`);
+  }, 60_000);
+
+  // The run's result as it was when the run ended is its record: a later close or answer adds its own record and changes no entry.
+  it.each(["answer", "dismiss", "cancel"] as const)("a later %s of the card leaves the ended run's record of held input as it was", async how => {
+    const settled = await chatRun({ disposition: "yielded", ownCard: true, parked: true, ackedSteer: "read", progressNote: true, parkedCardRecorded: true, drain: true });
+    const [ended] = await db.select({ resultJson: heartbeatRuns.resultJson }).from(heartbeatRuns).where(eq(heartbeatRuns.id, settled.runId));
+    const before = structuredClone(ended!.resultJson) as Record<string, unknown>;
+    if (how === "answer") await answerAndDeliver(settled);
+    else await closeUnanswered(settled, how);
+    const [after] = await db.select({ resultJson: heartbeatRuns.resultJson }).from(heartbeatRuns).where(eq(heartbeatRuns.id, settled.runId));
+    const now = after!.resultJson as Record<string, unknown>;
+    for (const [key, value] of Object.entries(before)) {
+      // Each key the run ended with keeps every entry it had, unchanged (a record such as the releases may gain entries).
+      if (value && typeof value === "object" && !Array.isArray(value)) expect(now[key]).toMatchObject(value as Record<string, unknown>);
+      else expect(now[key]).toEqual(value);
+    }
+    expect(now.cardHolds).toEqual(before.cardHolds);
+    expect(Object.keys(await settlementsOf(settled)).sort()).toEqual([settled.openingId, settled.steerId].sort());
+  }, 60_000);
+
+  /** The person answers the waiting card through the headless API's one-line answer (POST /issues/:id/approve), as the CLI and the SDK do. */
+  async function approveOverHttp(settled: Awaited<ReturnType<typeof chatRun>>) {
+    await db.insert(companyMemberships).values({ companyId: settled.companyId, principalId: settled.userId, principalType: "user", status: "active", membershipRole: "owner" });
+    await db.update(companies).set({ defaultResponsibleUserId: settled.userId }).where(eq(companies.id, settled.companyId));
+    await db.update(agents).set({ runtimeConfig: { heartbeat: { maxConcurrentRuns: 1 } } }).where(eq(agents.id, settled.agentId));
+    await db.update(issueThreadInteractions).set({ continuationPolicy: "wake_assignee" }).where(eq(issueThreadInteractions.id, settled.cardId!));
+    await db.insert(heartbeatRuns).values({ companyId: settled.companyId, agentId: settled.agentId, status: "running", invocationSource: "on_demand", startedAt: new Date() });
+    const app = express();
+    app.use(express.json(), (req, _res, next) => {
+      (req as unknown as { actor: unknown }).actor = { type: "board", userId: settled.userId, companyIds: [settled.companyId], source: "session", isInstanceAdmin: true };
+      next();
+    });
+    app.use("/api", headlessQueuesEventsRoutes(db, { deploymentMode: "authenticated" } as never), errorHandler);
+    const response = await request(app).post(`/api/issues/${settled.issueId}/approve`).send({ interactionId: settled.cardId, answer: "Yes, move it." });
+    expect(response.status).toBe(200);
+    // The delivery worker's turn (twice: a retried delivery).
+    const delivery = questionResponseDeliveryService(db, { heartbeat: heartbeatService(db) });
+    await delivery.deliver(settled.cardId!);
+    await delivery.deliver(settled.cardId!);
+  }
+
+  it("the rig's turn answered through the headless API: the same one successor, carrying the opening the card was not bound to", async () => {
+    const settled = await chatRun({ disposition: "yielded", ownCard: true, parked: true, ackedSteer: "read", progressNote: true, parkedCardRecorded: true, drain: true });
+    await approveOverHttp(settled);
+    const all = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.agentId, settled.agentId));
+    const waiting = all.filter(wake => ["deferred_issue_execution", "queued"].includes(wake.status) && !wake.idempotencyKey?.startsWith("native-status:"));
+    // One successor: the answer's own wake, which carries the opening and presents neither message.
+    expect(waiting.map(wake => wake.idempotencyKey)).toEqual([`question-response:${settled.cardId}`]);
+    const payload = waiting[0]!.payload as Record<string, unknown>;
+    expect(payload.carriedQuestionCommentIds).toEqual([settled.openingId]);
+    expect(queuedCommentIdsFromWakePayload(payload)).toEqual([]);
+    expect(Object.keys(await settlementsOf(settled)).sort()).toEqual([settled.openingId, settled.steerId].sort());
   }, 60_000);
 
   it("control: the answer to a card bound to the opening carries nothing besides it", async () => {
