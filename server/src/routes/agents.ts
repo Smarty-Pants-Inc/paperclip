@@ -2016,7 +2016,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
   }
 
   async function assertCanUpdateAgent(req: Request, targetAgent: { id: string; companyId: string },
-    primaryPeerOperation?: "profile" | "skills" | "pause" | "resume") {
+    primaryPeerOperation?: "profile" | "skills" | "pause") {
     if (!hasCompanyAccess(req, targetAgent.companyId)) {
       throw notFound("Agent not found");
     }
@@ -3037,6 +3037,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
   async function assertCanResumeAgent(
     req: Request,
     targetAgent: { id: string; companyId: string },
+    primaryPeerIntent?: "resume",
   ) {
     if (req.actor.type !== "agent") return;
 
@@ -3044,7 +3045,8 @@ function inlineAgentFileMimeType(filename: string): string | null {
       actor: req.actor,
       action: "agent_config:update",
       resource: { type: "agent", companyId: targetAgent.companyId, agentId: targetAgent.id },
-      scope: { requiresChangeGrant: true, primaryPeerOperation: "resume" },
+      scope: { requiresChangeGrant: true },
+      ...(primaryPeerIntent ? { primaryPeerIntent } : {}),
     });
     if (decision.allowed) return;
     throw forbidden(decision.explanation, authorizationDeniedDetails(decision));
@@ -6871,7 +6873,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
       return;
     }
     await assertMayControlPrimaryAgent(req, existing);
-    await assertCanResumeAgent(req, existing);
+    await assertCanResumeAgent(req, existing, "resume");
     if (existing.orgChainHealth?.status === "invalid_org_chain") {
       res.status(409).json({
         error: existing.orgChainHealth?.repairGuidance ?? "Repair this agent's reporting chain before resuming it",

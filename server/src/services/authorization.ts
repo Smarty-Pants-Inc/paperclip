@@ -2552,6 +2552,7 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
     action: AuthorizationAction;
     resource: AuthorizationResource;
     scope?: Record<string, unknown> | null;
+    primaryPeerIntent?: "resume";
   }, primaryRuleActor = input.actor, readActor?: AgentAuthorizationRow | null): Promise<AuthorizationDecision> {
     const permissionKey = permissionForAction(input.action);
     const companyId = companyIdForResource(input.resource);
@@ -3517,7 +3518,7 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
         sql`${agents.adapterConfig}->>'provider' = 'acpx' and ${agents.adapterConfig}->>'acpxAgent' = 'codex'`,
       )).limit(1) : [];
       if (!migration && (input.action !== "agent_config:update" || operation === "profile" || operation === "instructions"
-          || operation === "skills" || operation === "pause" || operation === "resume")) {
+          || operation === "skills" || operation === "pause" || input.primaryPeerIntent === "resume")) {
         return allow({ action: input.action, reason: "allow_primary_peer_management", explanation: "An owner's primary agent may manage a peer primary agent." });
       }
     }
@@ -3782,6 +3783,8 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
     action: AuthorizationAction;
     resource: AuthorizationResource;
     scope?: Record<string, unknown> | null;
+    /** Internal to the resume handler. Never part of the caller's permission scope. */
+    primaryPeerIntent?: "resume";
   }, options?: { interactionPolicy: "defer_to_mutation" }): Promise<AuthorizationDecision> {
     // Read the current primary binding in the same statement as the actor. Share the
     // result only within this batch, not across requests or with a delegated user.
