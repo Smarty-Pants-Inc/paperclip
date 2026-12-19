@@ -6,11 +6,13 @@ import { isTaskWithinLowTrustBoundary } from "./low-trust-runtime-containment.js
 import { resolveCoreTrustPreset } from "./trust-preset-resolver.js";
 import { taskWorkspaceProjectRequirements } from "./task-workspace-access.js";
 
+type Placement = { id?: string | null; projectId: string | null; parentId: string | null; executionPolicy?: unknown };
+
 /** Only a person's own assignment can direct an agent outside its boundary.
  * Check the effective task placement and disclose only projects the caller can read. */
 export async function assertAgentTaskInAssigneeTrustBoundary(
   db: Db, actor: AuthorizationActor, companyId: string, assigneeAgentId: string | null | undefined,
-  task: { id?: string | null; projectId: string | null; parentId: string | null; executionPolicy?: unknown },
+  task: Placement,
   point: "created" | "assigned" = "created",
 ) {
   if (actor.type !== "agent" || !assigneeAgentId) return;
@@ -26,29 +28,24 @@ export async function assertAgentTaskInAssigneeTrustBoundary(
 
 /** A recovery notice stays on the task. Never copy a private project name into it. */
 export async function describeAssignmentRefusal(db: Db, actor: AuthorizationActor | null, companyId: string,
-  assigneeAgentId: string, task: { id?: string | null; parentId: string | null; projectId: string | null; executionPolicy?: unknown },
+  assigneeAgentId: string, task: Placement,
   point: "before_assignment" | "shared_notice") {
   const [assignee] = await db.select({ companyId: agents.companyId, name: agents.name, permissions: agents.permissions })
     .from(agents).where(and(eq(agents.companyId, companyId), eq(agents.id, assigneeAgentId)));
   if (!assignee) return;
-  const [project] = task.projectId ? await db.select({ companyId: projects.companyId, executionWorkspacePolicy: projects.executionWorkspacePolicy })
+  const required = point === "shared_notice" && task.id
+    ? (await taskWorkspaceProjectRequirements(db, companyId, [task.id])).get(task.id) : undefined;
+  const [project] = !required && task.projectId ? await db.select({ companyId: projects.companyId, executionWorkspacePolicy: projects.executionWorkspacePolicy })
     .from(projects).where(and(eq(projects.companyId, companyId), eq(projects.id, task.projectId))) : [];
-  const trust = resolveCoreTrustPreset({ companyId, agent: assignee, project,
+  const trust = required?.trust ?? resolveCoreTrustPreset({ companyId, agent: assignee, project,
     issue: { companyId, executionPolicy: task.executionPolicy } });
   if (trust.kind !== "low_trust_review") return;
-  if (await isTaskWithinLowTrustBoundary(db, trust.boundary, { companyId, ...task })) {
-    if (point === "before_assignment" || !task.id) return;
-    // A repaired task grant can still leave the selected workspace's source outside it.
-    const required = (await taskWorkspaceProjectRequirements(db, companyId, [task.id])).get(task.id);
-    if (!required?.available) return;
-    const reads = await authorizationService(db).decideReads({ type: "agent", companyId, agentId: assigneeAgentId, source: "agent_key" },
-      required.projectIds.map(projectId => ({ type: "project" as const, companyId, projectId })));
-    if (!reads.some(decision => decision.reason === "deny_low_trust_boundary")) return;
-  }
+  if (await isTaskWithinLowTrustBoundary(db, trust.boundary, { companyId, ...task }) &&
+      !(required?.available && required.outsideBoundary.length)) return;
+  const access = authorizationService(db);
   const ids = actor ? trust.boundary.projectIds ?? [] : [];
   const boundaryProjects = ids.length ? await db.select({ id: projects.id, name: projects.name }).from(projects)
     .where(and(eq(projects.companyId, companyId), inArray(projects.id, ids), point === "shared_notice" ? eq(projects.visibility, "open") : undefined)) : [];
-  const access = authorizationService(db);
   const readableProjects: Array<{ id: string; name: string }> = [];
   for (const projectId of ids) {
     const candidate = boundaryProjects.find(row => row.id === projectId);

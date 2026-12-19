@@ -1330,7 +1330,8 @@ export async function taskInterruptionPresentations(
   const projectionInputs = new Map<string, ProjectionState>();
   for (const issue of selected) {
     const required = requirements.get(issue.id);
-    const denied = required?.projectIds.filter(projectId => currentAccess.get(`${issue.assigneeAgentId}:${projectId}`) !== true);
+    const denied = required?.projectIds.filter(projectId => required.outsideBoundary.includes(projectId) ||
+      currentAccess.get(`${issue.assigneeAgentId}:${projectId}`) !== true);
     const facts = { run: runMap.get(issue.id), action: actionMap.get(issue.id), wait: waitMap.get(issue.id),
       retryWait: retryWaitMap.get(issue.id) };
     const projectionInput: ProjectionState = { ...facts,

@@ -2,6 +2,8 @@ import { and, desc, eq, inArray, isNull, ne, or, sql } from "drizzle-orm";
 import { activityLog, agents, heartbeatRuns, issueRecoveryActions, issues, type Db } from "@paperclipai/db";
 import { evaluateAgentInvokabilityFromDb } from "../agent-invokability.js";
 import { describeAssignmentRefusal } from "../assignee-trust-boundary.js";
+import { taskWorkspaceProjectRequirements } from "../task-workspace-access.js";
+import { isTaskWithinLowTrustBoundary } from "../low-trust-runtime-containment.js";
 import { authorizationService } from "../authorization.js";
 import { parseHeartbeatPolicy } from "../heartbeat/timer-policy.js";
 import { boundRunIssueIdSql } from "../run-task-binding.js";
@@ -14,15 +16,24 @@ type Task = Omit<typeof issues.$inferSelect, "description">;
  * The run that made the assignment names the return task. The parent can be unrelated. */
 async function assignmentMaker(db: Db, task: Task, receivingRunId?: string) {
   const { companyId } = task;
+  const history = and(eq(activityLog.companyId, companyId), eq(activityLog.entityType, "issue"), eq(activityLog.entityId, task.id));
   const [assignment] = await db.select({ action: activityLog.action, actorType: activityLog.actorType, agentId: activityLog.agentId,
     runId: activityLog.runId, assignee: sql<string | null>`coalesce(${activityLog.details}#>>'{changes,assigneeAgentId,to}',
       ${activityLog.details}->>'assigneeAgentId')` }).from(activityLog).where(and(
-    eq(activityLog.companyId, companyId), eq(activityLog.entityType, "issue"), eq(activityLog.entityId, task.id),
+    history,
     or(inArray(activityLog.action, ["issue.created", "issue.assigned", "issue.unassigned", "issue.handed_off"]),
+      // Checkout can claim an unassigned task or keep its assignee. A release
+      // breaks the chain even if checkout later restores the same agent.
+      and(eq(activityLog.action, "issue.released"), sql`coalesce(${activityLog.details}->>'status', '') not in ('done', 'cancelled')`),
+      and(eq(activityLog.action, "issue.admin_force_release"), sql`${activityLog.details}->>'clearAssignee' = 'true'`),
+      and(eq(activityLog.action, "issue.checked_out"), sql`${activityLog.details}->>'agentId' is distinct from ${task.assigneeAgentId}`),
       and(eq(activityLog.action, "issue.reassigned"), sql`${activityLog.details}->>'changed' is distinct from 'false'`),
       and(eq(activityLog.action, "issue.updated"), sql`(${activityLog.details} ? 'assigneeAgentId' or
         ${activityLog.details}->'changes' ? 'assigneeAgentId')`)),
   )).orderBy(desc(activityLog.createdAt), desc(activityLog.id)).limit(1);
+  // Without an earlier assignment receipt a checkout cannot prove continuity.
+  if (!assignment && (await db.select({ id: activityLog.id }).from(activityLog)
+    .where(and(history, eq(activityLog.action, "issue.checked_out"))).limit(1)).length) return null;
   const fromCreation = !assignment || assignment.action === "issue.created";
   if (assignment && (assignment.actorType !== "agent" || assignment.assignee !== task.assigneeAgentId)) return null;
   const agentId = fromCreation ? task.createdByAgentId : assignment.agentId;
@@ -36,6 +47,13 @@ async function assignmentMaker(db: Db, task: Task, receivingRunId?: string) {
       ne(issues.id, task.id), eq(issues.assigneeAgentId, agentId), isNull(issues.hiddenAt),
       inArray(issues.status, ["todo", "in_progress", "in_review", "blocked"])));
   if (!origin || !parseHeartbeatPolicy(origin.agent).wakeOnDemand || !(await evaluateAgentInvokabilityFromDb(db, origin.agent)).invokable) return null;
+  // Before dispatch there is no receiving run. Its origin policy can already
+  // rule out reading the refused task, even for an otherwise standard agent.
+  if (!receivingRunId) {
+    const trust = (await taskWorkspaceProjectRequirements(db, companyId, [origin.task.id])).get(origin.task.id)?.trust;
+    if (!trust || trust.kind === "denied" || (trust.kind === "low_trust_review" &&
+        !await isTaskWithinLowTrustBoundary(db, trust.boundary, task))) return null;
+  }
   const actor = { type: "agent" as const, companyId, agentId, runId: receivingRunId, onBehalfOfUserId: origin.task.responsibleUserId };
   const access = authorizationService(db);
   for (const issue of [origin.task, task]) {
