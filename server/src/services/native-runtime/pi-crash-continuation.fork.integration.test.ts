@@ -27,7 +27,7 @@ import { models } from "@paperclipai/adapter-codex-local";
 // not sessionIdBefore, proves the requested thread. The release rig separately checks the installed Pi driver.
 describeEmbeddedPostgres("Pi provider crash at run.attach", () => {
   const fixture = nativeRestartFixture();
-  async function task(firstFault: "exit" | "timeout" = "exit", duringCrash?: "workspace" | "message" | "publication" | "reset" | "compact") {
+  async function task(firstFault: "exit" | "timeout" = "exit", duringCrash?: "workspace" | "message" | "publication" | "reset" | "compact" | "compact-ready" | "chat") {
     const { companyId, runtimeRoot, temporary } = fixture.current;
     const db = createDb(temporary.connectionString);
     const agentId = randomUUID(), issueId = randomUUID(), owner = randomUUID();
@@ -85,13 +85,14 @@ child.on('exit', code => process.exit(code ?? 0));
       createdAt: new Date(), updatedAt: new Date() });
     await db.update(companies).set({ defaultResponsibleUserId: owner }).where(eq(companies.id, companyId));
     await db.insert(companyMemberships).values({ companyId, principalId: owner, principalType: "user", status: "active", membershipRole: "owner" });
-    const model = duringCrash === "compact" ? models.map(m => `openai/${m.id}`).find(model => contextCompactionSupport({
+    const model = duringCrash?.startsWith("compact") ? models.map(m => `openai/${m.id}`).find(model => contextCompactionSupport({
       adapterType: "paperclip_runner", adapterConfig: { provider: "pi_rpc", model } }).supported) : "example/model";
     if (!model) throw new Error("No catalog model supports Pi compaction");
     await db.insert(agents).values({ id: agentId, companyId, name: "Worker", role: "engineer", status: "active", adapterType: "paperclip_runner",
       adapterConfig: { provider: "pi_rpc", model, lifecycleMode: "per_turn" }, runtimeConfig: {}, permissions: {} });
     await db.insert(issues).values({ id: issueId, companyId, title: "Check March", status: "in_progress", priority: "medium",
-      assigneeAgentId: agentId, responsibleUserId: owner, createdByUserId: owner });
+      assigneeAgentId: agentId, responsibleUserId: owner, createdByUserId: owner,
+      ...(duringCrash === "chat" ? { conversationAgentId: agentId, conversationUserId: owner, conversationState: "active" } : {}) });
     let earlyPass: Promise<{ pointer: string | null; owner: string }> | undefined;
     const transports: ReturnType<typeof createRunnerdCodexTransport>[] = [];
     async function driver(execution: NativeExecutionInput) {
@@ -116,13 +117,19 @@ child.on('exit', code => process.exit(code ?? 0));
         return bundle.transport;
       } });
     }
-    const edits: { beforeCheckout?: () => Promise<void>; beforeDispatch?: () => Promise<void> } = {};
+    const edits: { holdClaim?: boolean; beforeCheckout?: () => Promise<void>; beforeDispatch?: () => Promise<void>;
+      duringSetup?: () => Promise<void> } = {};
     const heartbeat = heartbeatService(db, {
+      runStartHandover: { isYielding: () => edits.holdClaim === true, refreshIfStale: () => null },
       beforeRunAttempt: async () => edits.beforeCheckout?.(),
       beforeNativeRuntimeSelection: async () => edits.beforeDispatch?.(),
       nativeSessionBackendFactory: execution => {
       const backend = driver(execution);
-      return { descriptor: async () => (await backend).descriptor(), openSession: async input => (await backend).openSession(input),
+      return { descriptor: async () => {
+        const descriptor = await (await backend).descriptor();
+        await edits.duringSetup?.();
+        return descriptor;
+      }, openSession: async input => (await backend).openSession(input),
         recoverSession: async (session, options) => {
           const result = await (await backend).recoverSession!(session, options);
           if (result.failureClass === "provider_process_crashed" && (duringCrash === "publication" || duringCrash === "reset")) {
@@ -182,7 +189,8 @@ child.on('exit', code => process.exit(code ?? 0));
     }
     const [first] = await wake();
     expect(first?.status, first?.error ?? "first turn").toBe("succeeded");
-    await db.update(issues).set({ status: "in_progress", completedAt: null }).where(eq(issues.id, issueId));
+    await db.update(issues).set({ status: "in_progress", completedAt: null,
+      ...(duringCrash === "chat" ? { conversationState: "active" } : {}) }).where(eq(issues.id, issueId));
     await writeFile(mode, firstFault);
     const compaction = duringCrash === "compact" ? await contextCompactionService(db, { wakeup: heartbeat.wakeup }).request({
       companyId, issue: { id: issueId, assigneeAgentId: agentId, status: "in_progress" }, userId: owner }) : null;
@@ -207,7 +215,7 @@ child.on('exit', code => process.exit(code ?? 0));
         continuationDelivery: "pending", freshContinuation: { session: "kept", sourceRunId: crashed!.id } } }]);
     };
     return { db, heartbeat, companyId, agentId, issueId, owner, first: first!, crashed: crashed!, holds, checkpoint, resume, status, cards, settle,
-      drain, edits, root, calls, earlyPass: await earlyPass,
+      drain, runs, edits, root, calls, earlyPass: await earlyPass,
       opens: async () => (await readFile(calls, "utf8")).trim().split("\n"),
       async recover(fault: string) {
         await writeFile(mode, fault);
@@ -265,6 +273,61 @@ child.on('exit', code => process.exit(code ?? 0));
       sessionId: t.checkpoint.sessionId, providerSessionId: t.checkpoint.providerSessionId } } });
   }, 120_000);
 
+  realProcessIt("run-detail Retry adopts the queued automatic crash successor unchanged", async () => {
+    const t = await task();
+    await t.settle();
+    t.edits.holdClaim = true;
+    await deliverReconciledExecutions(t.db, t.heartbeat.wakeup);
+    const queued = (await t.runs())[2]!;
+    expect(queued).toMatchObject({ status: "queued", retryOfRunId: t.crashed.id,
+      contextSnapshot: { requireSameSession: true, wakeReason: "issue_recovery_action_restored" } });
+    const retry = await t.heartbeat.wakeup(t.agentId, { source: "on_demand", triggerDetail: "manual", reason: "retry_failed_run",
+      failedRunId: t.crashed.id, requestedByActorType: "user", requestedByActorId: t.owner, payload: { issueId: t.issueId },
+      contextSnapshot: { triggeredBy: "board", actorId: t.owner, responsibleUserId: t.owner, forceFreshSession: false } });
+    const after = (await t.runs())[2]!;
+    t.edits.holdClaim = false;
+    const runs = await t.recover("ok");
+    expect({ adopted: retry?.id, status: runs[2]?.status, reset: after.contextSnapshot?.forceFreshSession === true,
+      calls: await t.opens(), attempts: runs.length }).toEqual({ adopted: queued.id, status: "succeeded", reset: false,
+      calls: ["thread/start:-", t.resume, t.resume], attempts: 3 });
+    expect(after.contextSnapshot).toEqual(queued.contextSnapshot);
+  }, 120_000);
+
+  realProcessIt("Agent Chat keeps a board block committed after automatic claim", async () => {
+    const t = await task("exit", "chat");
+    await t.settle();
+    const unblockDescriptor = { owner: { userId: t.owner }, action: "Wait for the April report." };
+    t.edits.beforeCheckout = async () => {
+      delete t.edits.beforeCheckout;
+      await issueService(t.db).update(t.issueId, { actorUserId: t.owner, status: "blocked", unblockDescriptor });
+    };
+    const runs = await t.recover("ok");
+    const [issue] = await t.db.select().from(issues).where(eq(issues.id, t.issueId));
+    expect({ status: issue!.status, unblockDescriptor: issue!.unblockDescriptor, run: runs[2]?.status, calls: await t.opens() })
+      .toEqual({ status: "blocked", unblockDescriptor, run: "cancelled", calls: ["thread/start:-", t.resume] });
+  }, 120_000);
+
+  realProcessIt("Compact now cannot take a pending task recovery or its saved Retry", async () => {
+    const t = await task("exit", "compact-ready");
+    await t.settle();
+    const retry = await requestTaskRetry({ db: t.db, companyId: t.companyId, issueId: t.issueId, actorId: t.owner,
+      actorSource: "local_implicit", observedRunId: t.crashed.id, retryAction: "move_forward", idempotencyKey: randomUUID() });
+    expect(retry.accepted).toBe(true);
+    const receipt = async () => (await t.db.select({ status: agentWakeupRequests.status, runId: agentWakeupRequests.runId })
+      .from(agentWakeupRequests).where(eq(agentWakeupRequests.id, retry.requestId!)))[0];
+    expect(await receipt()).toEqual({ status: "deferred_issue_execution", runId: null });
+    const compact = await contextCompactionService(t.db, { wakeup: t.heartbeat.wakeup }).request({ companyId: t.companyId,
+      issue: { id: t.issueId, assigneeAgentId: t.agentId, status: "in_progress" }, userId: t.owner }).catch(error => error.code);
+    await t.drain();
+    expect({ compact, receipt: await receipt(), delivery: (await t.holds())[0]!.evidence.continuationDelivery })
+      .toEqual({ compact: "agent_busy", receipt: { status: "deferred_issue_execution", runId: null }, delivery: "pending" });
+    const runs = await t.recover("ok");
+    expect(runs[2]).toMatchObject({ status: "succeeded", nativeSessionId: t.first.nativeSessionId });
+    expect(runs[2]!.contextSnapshot?.contextCompactionRequestId).toBeUndefined();
+    expect(await receipt()).toEqual({ status: "coalesced", runId: runs[2]!.id });
+    expect(await t.opens()).toEqual(["thread/start:-", t.resume, t.resume]);
+  }, 120_000);
+
   realProcessIt("Retry of a different failed run keeps its own source and implicit reset", async () => {
     const t = await task();
     const earlier = randomUUID();
@@ -291,7 +354,7 @@ child.on('exit', code => process.exit(code ?? 0));
       eq(agentTaskSessions.agentId, t.agentId), eq(agentTaskSessions.taskKey, t.issueId)))).toEqual([]);
   }, 120_000);
 
-  realProcessIt.each(["pending", "claimed", "selected"])("Reset Sessions wins over a %s Pi recovery", async phase => {
+  realProcessIt.each(["pending", "claimed", "selected", "backend setup"])("Reset Sessions wins over a %s Pi recovery", async phase => {
     const t = await task();
     await t.settle();
     const reset = async () => {
@@ -300,6 +363,7 @@ child.on('exit', code => process.exit(code ?? 0));
     };
     if (phase === "pending") await reset();
     else if (phase === "claimed") t.edits.beforeCheckout = reset;
+    else if (phase === "backend setup") t.edits.duringSetup = async () => { delete t.edits.duringSetup; await reset(); };
     else t.edits.beforeDispatch = reset;
     const runs = await t.recover("ok");
     expect(await t.opens()).toEqual(["thread/start:-", t.resume]);
