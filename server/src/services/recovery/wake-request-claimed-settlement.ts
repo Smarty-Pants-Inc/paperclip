@@ -48,13 +48,17 @@ export async function settleClaimedWakeRequest(db: Db, record: InProgressRecord,
       .for("update");
     if (!run) return { settled: false, reason: "owner_run_not_finished" };
     if (run.runtimeMode === "native") {
-      const [coordinator] = await tx.select({ phase: nativeRunFinalizations.phase }).from(nativeRunFinalizations)
-        .where(eq(nativeRunFinalizations.runId, run.id));
+      const [coordinator] = await tx.select({ phase: nativeRunFinalizations.phase, resultId: nativeRunFinalizations.resultId })
+        .from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, run.id));
       // The coordinator commits before the run row is projected; settle only
       // once the projection carried that final phase onto the run. A legacy
-      // `applied` row has no later projection.
+      // `applied` row has no later projection, and neither has a terminal
+      // failure without a result (a stopped retry): nothing can change the
+      // finished run's outcome that this claim records.
+      const nothingToProject = coordinator?.phase === "applied"
+        || (coordinator?.phase === "terminal_failure" && coordinator.resultId === null);
       if (coordinator && (!TERMINAL_PHASES.includes(coordinator.phase)
-        || (coordinator.phase !== "applied" && run.nativePhase !== coordinator.phase))) {
+        || (!nothingToProject && run.nativePhase !== coordinator.phase))) {
         return { settled: false, reason: "native_projection_pending" };
       }
     }
