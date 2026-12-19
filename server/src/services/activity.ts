@@ -1,4 +1,4 @@
-import { runWorkPreview } from "./heartbeat/run-work-preview.js";
+import { recentRunWorkPreview, runWorkPreview } from "./heartbeat/run-work-preview.js";
 import { runNativeAnswerCompletions } from "./heartbeat/run-answer-completions.js";
 import { dashboardActivityCondition, dashboardAuditConversationCondition, isDashboardActivity } from "./responsibility-privacy.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
@@ -527,8 +527,9 @@ export function activityService(db: Db) {
     ReadonlyMap<string, Awaited<ReturnType<typeof executionProjectionsForRuns>> extends Map<string, infer V> ? V : never>
   >;
 
-  const runProjectionRestColumns = (viewerUserId: string | null) => ({
-    workPreview: runWorkPreview, nativeAnswerCompletions: runNativeAnswerCompletions, runtimeMode: heartbeatRuns.runtimeMode,
+  const runProjectionRestColumns = (viewerUserId: string | null, recentPreviewsOnly = false) => ({
+    workPreview: recentPreviewsOnly ? recentRunWorkPreview : runWorkPreview,
+    nativeAnswerCompletions: runNativeAnswerCompletions, runtimeMode: heartbeatRuns.runtimeMode,
     wakeupRequestId: heartbeatRuns.wakeupRequestId, status: heartbeatRuns.status, agentId: heartbeatRuns.agentId,
     adapterType: agents.adapterType, startedAt: heartbeatRuns.startedAt, finishedAt: heartbeatRuns.finishedAt,
     createdAt: heartbeatRuns.createdAt, invocationSource: heartbeatRuns.invocationSource,
@@ -944,14 +945,16 @@ export function activityService(db: Db) {
         const query = db
           .select({
             runId: heartbeatRuns.id,
-            ...runProjectionRestColumns(viewerUserId),
+            ...runProjectionRestColumns(viewerUserId, limit === undefined && !selectedRunIds && !requestIds),
             ownRun,
           })
           .from(heartbeatRuns)
           .innerJoin(agents, and(eq(agents.id, heartbeatRuns.agentId), eq(agents.companyId, heartbeatRuns.companyId)))
-          .innerJoin(matchedRunsSubquery, sql`${heartbeatRuns.id} = matched_runs.run_id`)
           .where(and(
             eq(heartbeatRuns.companyId, companyId),
+            // Match the single task's distinct IDs once. A reorderable join can apply
+            // the comment filter to every agent's history even after the activity lookup is bounded.
+            sql`${heartbeatRuns.id} = any(array(select matched_runs.run_id from ${matchedRunsSubquery}))`,
             // With no inner limit the own-run rule filters here; with one it is read per row below.
             ...(limitPerIssue === undefined ? [ownRun] : []),
             ...(requestIds ? [sql`(${heartbeatRuns.contextSnapshot} ->> 'wakeCommentId' = any(${requestIds})
