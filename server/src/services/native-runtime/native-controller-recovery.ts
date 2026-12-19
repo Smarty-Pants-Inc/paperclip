@@ -1,6 +1,6 @@
 import { posix } from "node:path";
 import { and, eq, gte, inArray, isNull, ne, or, sql } from "drizzle-orm";
-import { environmentLeases, heartbeatRunEvents, heartbeatRuns, issues, nativeRunFinalizations, nativeRunnerCheckpoints, type Db } from "@paperclipai/db";
+import { environmentLeases, heartbeatRunEvents, heartbeatRuns, issues, nativeRunFinalizations, nativeRunnerCheckpoints, nativeRunResults, type Db } from "@paperclipai/db";
 import type { AdapterExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
 import { captureLegacyDurablePrpCheckpoint, parseNativeExecutionInput, type DurablePrpCheckpoint, type PersistedNativeSession } from "../../vendor/paperclip-runner/index.js";
 import { notifyNativeFinalizationWork } from "../native-finalization-notifications.js";
@@ -252,10 +252,16 @@ export async function endRefusedOwnerWaitAtBound(tx: Parameters<Parameters<Db["t
   if (hasPendingNativeRunStop(run) || RECORDED_STOP_RESULT_KEYS.some(key => record(run.resultJson)[key] != null)) return null;
   const waitedMs = now.getTime() - since;
   if (waitedMs < WARM_OWNER_HANDOVER_TIMEOUT_MS) return null;
-  // Only a waiter that holds no session of its own ends here: no provider work and no checkpoint authority of its own.
+  // Only a waiter that holds no session of its own ends here: no provider work, no turn the provider accepted or
+  // completed, no result and no checkpoint authority of its own.
   const [authority] = await tx.select({ runId: nativeRunnerCheckpoints.runId }).from(nativeRunnerCheckpoints)
     .where(and(eq(nativeRunnerCheckpoints.companyId, run.companyId), eq(nativeRunnerCheckpoints.runId, run.id))).limit(1);
-  if (authority || (await nativeSessionProviderEvidence(tx as unknown as Db, [run.id])).size) return null;
+  const [result] = await tx.select({ id: nativeRunResults.id }).from(nativeRunResults)
+    .where(and(eq(nativeRunResults.companyId, run.companyId), eq(nativeRunResults.runId, run.id))).limit(1);
+  const [turn] = await tx.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(
+    eq(heartbeatRunEvents.companyId, run.companyId), eq(heartbeatRunEvents.runId, run.id),
+    inArray(heartbeatRunEvents.eventType, ["turn.accepted", "turn.completed"]))).limit(1);
+  if (authority || result || turn || (await nativeSessionProviderEvidence(tx as unknown as Db, [run.id])).size) return null;
   const timeout = await endOwnerWaitAtBound(tx, { companyId: run.companyId, agentId: run.agentId, issueId: coordinator.issueId,
     runId: run.id, waitingForOwner: { runId: wait.runId, controllerBootId: wait.controllerBootId }, run,
     waitingSince: wait.since as string, waitedMs, now });
