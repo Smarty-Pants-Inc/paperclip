@@ -214,6 +214,43 @@ function expectNoContent(core: DurablePrpControlPlane, runner: Runner): void {
 }
 
 describe("semantic tool output custody", () => {
+  it.each([true, false])("binds the exact original input before first dispatch; projection succeeds: %s", async allowed => {
+    const root = mkdtempSync(resolve(tmpdir(), "paperclip-projection-"));
+    const seen: unknown[] = [];
+    let dispatches = 0;
+    const core = new DurablePrpControlPlane({ stateDirectory: root, identity, expectedRunnerVersion, expectedRunnerDigest,
+      onSemanticToolAdmission: async admission => {
+        seen.push(admission);
+        if (!allowed) throw new Error("projection_refused");
+      },
+      onSemanticToolInput: async () => { dispatches++; return { result: { ok:true } }; },
+    });
+    let peer: Runner | undefined;
+    try {
+      await core.start();
+      peer = await connectRunner(core, core.issueBootstrapTicket());
+      const frame = semanticInputEvent();
+      const semantic = (frame.payload as {payload:{semantic_tool:unknown}}).payload.semantic_tool;
+      peer.send(frame);
+      const command = await peer.nextCommand();
+      expect(seen).toEqual([{ runId:identity.runId, runnerInstanceId:identity.runnerInstanceId, normalizedSessionId:identity.normalizedSessionId,
+        turnId:identity.turnId, itemId:identity.itemId, callId:"call-oversized", operationId:"list_agents", sourceEventId:"semantic-event-1",
+        inputDigest:createHash("sha256").update("{}").digest("hex"),
+        inputEventSha256:createHash("sha256").update(durableRecoveryInternals.canonicalJson(semantic)).digest("hex") }]);
+      expect(dispatches).toBe(allowed ? 1 : 0);
+      if (!allowed) {
+        expect(command).toBeNull();
+        expect(core.store.state.ackedSourceSeq).toBe(0);
+      } else {
+        await acceptResult(core,peer,command!);
+        peer.send(frame);
+        await vi.waitFor(()=>expect(core.store.state.replayDeliveries).toBe(1));
+        expect(seen).toHaveLength(1);
+        expect(dispatches).toBe(1);
+      }
+    } finally { peer?.close(); await core.stop(); rmSync(root,{recursive:true,force:true}); }
+  });
+
   it("requires the controller's committed pin and original bytes before reporting a held failed command", async () => {
     const root = mkdtempSync(resolve(tmpdir(), "paperclip-custody-pin-"));
     const original = { z: "δ".repeat(1100), a: true };
