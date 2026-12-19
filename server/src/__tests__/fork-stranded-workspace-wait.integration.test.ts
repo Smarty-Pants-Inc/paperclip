@@ -326,7 +326,7 @@ describe("a stranded task waiting for a shared workspace", () => {
       }
       await issueApprovalService(db).unlink(f.issueId, approvalId);
       if (scenario === "new input") await db.insert(issueComments).values({ companyId: f.companyId,
-        issueId: f.issueId, authorUserId: "board", body: "Continue now." });
+        issueId: f.issueId, authorType: "user", authorUserId: "board", body: "Continue now." });
       if (scenario === "lock") await atIssueLock(f.issueId, sweep, { monitorNextCheckAt: check });
       else await sweep();
       await sweep();
@@ -335,6 +335,48 @@ describe("a stranded task waiting for a shared workspace", () => {
         .where(and(eq(heartbeatRuns.companyId, f.companyId), eq(heartbeatRuns.issueId, f.issueId),
           inArray(heartbeatRuns.status, ["queued", "running", "scheduled_retry"])));
       expect(work).toEqual(scenario === "clear" || scenario === "new input" ? [{ status: "scheduled_retry", previous: retry.id }] : []);
+      expect(await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, f.issueId))).toHaveLength(0);
+    });
+
+  it.each(["scheduler", "productive", "assigned", "late check", "holder Stop", "clear"] as const)(
+    "retains the cancelled assignee's workspace evidence at readmission: %s", async scenario => {
+      const f = await seed("retry");
+      const heartbeat = heartbeatService(db);
+      const sweep = () => heartbeat.reconcileStrandedAssignedIssues({ ...f, skipRelatedRecovery: true });
+      await occupyAgent(f);
+      if (scenario === "productive") await db.update(heartbeatRuns).set({ livenessState: "advanced", finishedAt: new Date() })
+        .where(eq(heartbeatRuns.id, f.holderId));
+      if (scenario === "assigned") await heartbeat.checkAssignedWorkInvariant(f);
+      else await sweep();
+      const work = () => db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, f.companyId),
+        eq(heartbeatRuns.issueId, f.issueId), inArray(heartbeatRuns.status, ["queued", "running", "scheduled_retry"])));
+      const [run] = await work();
+      const gate = createRunDispatch(db);
+      const approvalId = await linkAfterScheduling(f, "pending");
+      const cancelled = run.status === "scheduled_retry"
+        ? await gate.promoteScheduledRetry({ companyId: f.companyId, runId: run.id, now: run.scheduledRetryAt! })
+        : await gate.cancelStaleQueuedRun({ companyId: f.companyId, runId: run.id, expectedStatus: "queued" });
+      expect(cancelled).toMatchObject({ errorCode: "issue_waiting_for_response" });
+      // The backstop sees this after both the original due time and the settling grace.
+      await db.update(heartbeatRuns).set({ createdAt: new Date(Date.now() - 370_000), finishedAt: new Date(Date.now() - 300_000),
+        scheduledRetryAt: run.scheduledRetryAt ? new Date(Date.now() - 301_000) : null }).where(eq(heartbeatRuns.id, run.id));
+      await issueApprovalService(db).unlink(f.issueId, approvalId);
+      const check = () => db.update(issues).set({ monitorNextCheckAt: new Date(Date.now() + 86_400_000) }).where(eq(issues.id, f.issueId));
+      if (scenario === "holder Stop") await db.update(heartbeatRuns).set({ resultJson: { personStop: { userId: "board" } } })
+        .where(eq(heartbeatRuns.id, f.holderId));
+      else if (scenario !== "late check" && scenario !== "clear") await check();
+      if (scenario === "late check" || scenario === "holder Stop") {
+        const recovery = recoveryService(db, { enqueueWakeup: async (agentId, opts) => {
+          if (scenario === "late check") await check();
+          return heartbeat.wakeup(agentId, opts);
+        } });
+        const backstop = await recovery.assignedWork.checkIssue(f);
+        if (scenario === "late check") expect.soft(backstop?.outcome).toBe("enqueue_refused");
+        else expect.soft(backstop?.verdict).toMatchObject({ kind: "ok", reason: "user_stop" });
+      }
+      await sweep();
+      await sweep();
+      expect((await work()).map(r => [r.status, r.retryOfRunId])).toEqual(scenario === "clear" ? [["scheduled_retry", run.id]] : []);
       expect(await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, f.issueId))).toHaveLength(0);
     });
 
