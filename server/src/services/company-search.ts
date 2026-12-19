@@ -736,6 +736,7 @@ export function companySearchService(db: Db) {
         db,
         companyId,
         artifactContainsPattern,
+        { agentAuthoredOnly: true },
       );
 
       async function countArtifacts(filters: CompanySearchQuery = query) {

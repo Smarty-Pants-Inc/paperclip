@@ -2698,7 +2698,6 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
           dismissalByKey,
           resolveIssueAudienceContextMap,
           enrichAttentionItems,
-          attachIssueStatusProjections,
           interactionDetail,
           resolveBlockingIssue,
           issueImages,
