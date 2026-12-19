@@ -33,6 +33,7 @@ use crate::provider_bridge::{
 use crate::provider_events::{
     codex_context_usage, normalize_codex_notification, normalize_codex_notification_in,
     normalized_codex_terminal_event_type, with_terminal_outcome, NormalizedProviderEvent,
+    SMARTY_RULES_COUNTS_METHOD,
 };
 use crate::stable_identity::{is_stable_id, DURABLE_STABLE_ID_CHARS, SHORT_STABLE_ID_CHARS};
 
@@ -895,6 +896,10 @@ fn normalize_provider_notification(
             } else {
                 vec![]
             });
+        }
+        // Only the Pi proxy sends rule-check counts, and only for its running turn.
+        if method == SMARTY_RULES_COUNTS_METHOD && !bound_pi_turn {
+            return Ok(vec![]);
         }
         return Ok(
             normalize_codex_notification_in(method, params, Some(&state.config.cwd))

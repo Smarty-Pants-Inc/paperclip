@@ -179,6 +179,8 @@ function requestActions(details: unknown): string[] {
     : [];
 }
 
+const RULE_CHECK_COUNT_CODES = new Set(["smarty_rules_counts", "smarty_rules_counts_dropped"]);
+
 /**
  * Builds the ordered transcript. Order comes from the reducer timeline, which
  * is authoritative; nothing is re-sorted client-side.
@@ -263,6 +265,8 @@ export function buildTranscript(
       timelineEntry.eventType === "harness.diagnostic" ||
       timelineEntry.eventType === "runner.diagnostic"
     ) {
+      // The Pi rule-check counts are read from the run's events, never drawn.
+      if (RULE_CHECK_COUNT_CODES.has(payloadText(payload.code) ?? "")) continue;
       entries.push({
         kind: "diagnostic",
         key: `diagnostic:${timelineEntry.sourceEventId}`,

@@ -22,7 +22,9 @@ export function isRunLogOnlyProviderEvent(
   if (isProviderRateLimitNotice(eventType, payload)) return true;
   if (eventType === "harness.diagnostic") {
     // A Pi Stop's returned-message receipt is read from the run's result (personStop.returned), not drawn.
-    return payload.code === "codex_unrelated_information" || payload.code === "pi_stop_returned_input";
+    // The Pi rule-check counts are read from the run's events, never drawn.
+    return payload.code === "codex_unrelated_information" || payload.code === "pi_stop_returned_input"
+      || payload.code === "smarty_rules_counts" || payload.code === "smarty_rules_counts_dropped";
   }
   // The runner records the same receipt as a notice. The messages going back into
   // the input box are the person's signal, so the thread does not draw it again.
