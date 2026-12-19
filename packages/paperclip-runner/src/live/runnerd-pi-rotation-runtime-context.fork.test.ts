@@ -42,7 +42,7 @@ async function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T | "tim
 }
 
 /** A Pi session on this machine; each run's grant differs the way a run admitted later differs. */
-async function piSession() {
+async function piSession(...proxyOptions: string[]) {
   const root = await mkdtemp(join(tmpdir(), "runnerd-pi-rotation-context-"));
   const skills = join(root, "skills"), bundle = join(root, "bundle");
   await mkdir(skills, { recursive: true });
@@ -50,7 +50,7 @@ async function piSession() {
   await writeFile(join(bundle, "AGENTS.md"), "Work on the assigned task.\n");
   const calls = join(root, "calls.log");
   const proxy = join(root, "pi-proxy");
-  const providerArgs = [fakeCodex, ...fakeCodexArgs(root, "--call-log", calls, "--durable-turn-ids")];
+  const providerArgs = [fakeCodex, ...fakeCodexArgs(root, "--call-log", calls, "--durable-turn-ids", ...proxyOptions)];
   await writeFile(proxy, `#!/bin/sh\nexec ${providerArgs.map(arg => `'${arg.replaceAll("'", "'\\''")}'`).join(" ")}\n`, { mode: 0o700 });
   const first = assignedRuntimeContext(skills, bundle);
   const variant = (change: (context: Omit<NativeRuntimeContextSnapshot, "aggregateDigest">) => void, from: NativeRuntimeContextSnapshot) => {
@@ -90,6 +90,63 @@ async function piSession() {
   };
   return { root, contexts: { first, mcpChanged, skillChanged, promptChanged }, instructions, journal, count, open, turn, cleanup };
 }
+
+// The fixture delays the reply to thread/resume, where the Pi proxy reads the saved
+// history before starting Pi. The actual Runner, startup deadline and run.attach are live.
+it.each(["slow read", "silent", "stop"])("a settled Pi session during run.attach: %s", async scenario => {
+  const session = await piSession("--thread-resume-delay-ms", scenario === "silent" ? "70000" : "26000",
+    ...(scenario === "stop" ? ["--stall-first-thread-resume-ms", "70000"] : []));
+  const first = session.open("first", session.contexts.first);
+  let next: ReturnType<typeof session.open> | undefined;
+  try {
+    const { thread } = await first.transport.request("thread/start", { cwd: session.root, model: "example/model",
+      baseInstructions: session.instructions("first") }) as { thread: { id: string } };
+    await session.turn(first, "Save this turn.");
+    await first.transport.close();
+    next = session.open("second", session.contexts.first);
+    const resume = next.transport.request("thread/read", { threadId: thread.id });
+    if (scenario === "stop") {
+      // The fixture writes this marker only after the slow read, beyond the old deadline.
+      // A failed or completed attach before that point is not a Stop during the extension.
+      let settled = false;
+      const outcome = resume.catch((error: unknown) => error).finally(() => { settled = true; });
+      await vi.waitFor(async () => {
+        if (!settled) expect(await readFile(join(session.root, "fake-thread-resume-stalled"), "utf8")).toBe("stalled");
+      }, { timeout: 45_000, interval: 100 });
+      if (settled) throw new Error("run.attach ended before Stop", { cause: await outcome });
+      const closing = next.transport.close("stop during resume").catch(() => undefined);
+      // Admission must stop without waiting for the provider deadline. Process cleanup has its own grace.
+      expect(await withTimeout(outcome, 2_000)).toMatchObject({ message: expect.stringContaining("transport closed while waiting for run.attach") });
+      await closing;
+      expect(next.evidence().runnerExited).toBe(true);
+    } else if (scenario === "silent") {
+      await expect(resume).rejects.toThrow(/PRP command run.attach failed: .*Codex thread\/resume response timed out/);
+    } else {
+      expect((await resume).thread).toMatchObject({ id: thread.id });
+      expect((await session.journal()).commands).toContainEqual(expect.objectContaining({ type: "run.attach", status: "completed" }));
+    }
+    expect(await session.count("thread/resume")).toBe(1);
+    expect(await session.count("thread/start")).toBe(1);
+    expect(await session.count("turn/start")).toBe(1);
+  } finally {
+    await next?.transport.close().catch(() => undefined);
+    await first.transport.close().catch(() => undefined);
+    await session.cleanup();
+  }
+}, 100_000);
+
+it("does not grant a fresh Pi thread the resume budget", async () => {
+  const session = await piSession("--thread-start-delay-ms", "26000");
+  const first = session.open("first", session.contexts.first);
+  try {
+    await expect(first.transport.request("thread/start", { cwd: session.root, model: "example/model",
+      baseInstructions: session.instructions("first") })).rejects.toThrow(/Codex thread\/start response timed out/);
+    expect(await session.count("turn/start")).toBe(0);
+  } finally {
+    await first.transport.close().catch(() => undefined);
+    await session.cleanup();
+  }
+}, 65_000);
 
 it("carries each run's own runtime grant through three cold rotations of a kept Pi session, so the last run's restart re-attach matches", async () => {
   const session = await piSession();
