@@ -225,6 +225,43 @@ export async function deferNativeControllerRecovery(db: Db, input: {
 
 
 /**
+ * A run that waits on a named warm owner, past the hand-over bound, whose task refuses its resume claim (the task is
+ * not open, or held by another run). Only a claimed run reaches the bound in the executor, so a refused waiter ended
+ * nowhere: it stayed running and kept the task's execution lock for as long as the task refused it. It ends here as a
+ * claimed one ends at the bound: before any provider turn, the task keeping its session, the lock released.
+ * Written under the claim's row locks (task, coordinator, run); returns the ended run, or null when it does not apply.
+ */
+export async function endRefusedOwnerWaitAtBound(tx: Parameters<Parameters<Db["transaction"]>[0]>[0], input: {
+  run: typeof heartbeatRuns.$inferSelect; coordinator: typeof nativeRunFinalizations.$inferSelect; now: Date;
+}): Promise<typeof heartbeatRuns.$inferSelect | null> {
+  const { run, coordinator, now } = input;
+  const wait = record(record(coordinator.failureDetail).waitingForOwner);
+  const since = typeof wait.since === "string" ? Date.parse(wait.since) : Number.NaN;
+  if (run.status !== "running" || coordinator.phase !== "retryable_failure" || coordinator.resultId
+    || coordinator.failureCode !== NATIVE_RETAINED_OWNER_WAIT || typeof wait.runId !== "string"
+    || typeof wait.controllerBootId !== "string" || !Number.isFinite(since)) return null;
+  const waitedMs = now.getTime() - since;
+  if (waitedMs < WARM_OWNER_HANDOVER_TIMEOUT_MS) return null;
+  // Only a waiter that holds no session of its own ends here: no provider work and no checkpoint authority of its own.
+  const [authority] = await tx.select({ runId: nativeRunnerCheckpoints.runId }).from(nativeRunnerCheckpoints)
+    .where(and(eq(nativeRunnerCheckpoints.companyId, run.companyId), eq(nativeRunnerCheckpoints.runId, run.id))).limit(1);
+  if (authority || (await nativeSessionProviderEvidence(tx as unknown as Db, [run.id])).size) return null;
+  const timeout = await endOwnerWaitAtBound(tx, { companyId: run.companyId, agentId: run.agentId, issueId: coordinator.issueId,
+    runId: run.id, waitingForOwner: { runId: wait.runId, controllerBootId: wait.controllerBootId }, run,
+    waitingSince: wait.since as string, waitedMs, now });
+  const [ended] = await tx.update(heartbeatRuns).set({ status: "failed", finishedAt: now, errorCode: timeout.code,
+    error: timeout.message, nativePhase: "terminal_failure", nativePhaseUpdatedAt: now, updatedAt: now })
+    .where(and(eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.status, "running")))
+    .returning();
+  if (!ended) throw new Error("native_refused_owner_wait_run_changed");
+  await tx.update(issues).set({ executionRunId: null, executionAgentNameKey: null, executionLockedAt: null, updatedAt: now })
+    .where(and(eq(issues.id, coordinator.issueId), eq(issues.companyId, run.companyId), eq(issues.executionRunId, run.id)));
+  await tx.update(issues).set({ checkoutRunId: null, updatedAt: now })
+    .where(and(eq(issues.id, coordinator.issueId), eq(issues.companyId, run.companyId), eq(issues.checkoutRunId, run.id)));
+  return ended;
+}
+
+/**
  * Ends a run's wait on a warm owner that did not hand its session over within the bound: the run ends before any
  * provider turn, so the task keeps its session and its continuation resumes it. The owner is left to a person.
  * Written under the caller's row locks; the caller throws the returned error.
