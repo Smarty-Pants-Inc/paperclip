@@ -13098,6 +13098,11 @@ export function issueService(db: Db) {
           .for("update")
           .then((rows: Array<typeof issues.$inferSelect>) => rows[0] ?? null);
         if (!receiptExisting) return null;
+        // A descriptor-only PATCH may have validated while a release was
+        // uncommitted. Its action belongs only on a still-blocked task.
+        if (issueData.unblockDescriptor && (issueData.status ?? receiptExisting.status) !== "blocked") {
+          throw unprocessable("unblockDescriptor requires blocked status");
+        }
         if (Object.keys(issueData).length || nextLabelIds !== undefined || blockedByIssueIds !== undefined) await assertAgentInteraction(tx as unknown as Db, {
           companyId: receiptExisting.companyId, actorAgentId, operation: "edit", issueId: id,
           texts: [

@@ -901,7 +901,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         if (proof.kind === "unresolved" && stage === "claim") return null;
         const now = new Date();
         const stopped = proof.kind === "stopped";
-        const code = revoked ? "dependency_wait_superseded" : stopped
+        // A superseded unstarted removal is a stale queue decision, not
+        // an unknown interruption that must hold subsequent saved comments.
+        const code = revoked ? "issue_execution_lock_changed" : stopped
           ? CHAT_CONTROL_RECOVERY_STOP_CODE
           : CHAT_CONTROL_RECOVERY_UNRESOLVED_CODE;
         const error = revoked ? "The task no longer needs this dependency wake" : stopped
@@ -922,6 +924,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             finishedAt: now,
             resultJson: {
               ...parseObject(current.resultJson),
+              ...(revoked ? { stopReason: code, timeoutSource: "stale_queued_run_gate", timeoutFired: false } : {}),
               automaticRecovery: {
                 code,
                 providerDispatched: false,

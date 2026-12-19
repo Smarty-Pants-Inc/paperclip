@@ -222,14 +222,14 @@ export async function removalStillCurrent(db: Db, intent: Intent, issueId: strin
 
 /** At final dispatch distinguish a new durable wait from lost authority.
  * Only the former can put this run's own checkout back into blocked. */
-export type RemovalWait = { waitFor: "dependencies" | "interaction" | "requirement" | "approval"; blockerIssueIds: readonly string[] };
+export type RemovalWait = { waitFor: "dependencies" | "interaction" | "requirement" | "approval" | "unblock_action"; blockerIssueIds: readonly string[] };
 export async function removalReadiness(db: Db, intent: Intent, issueId: string, phase: "pending" | "dispatch"): Promise<boolean | RemovalWait> {
   const blockActivityId = intent.payload?.blockActivityId;
   if (typeof blockActivityId !== "string" || intent.payload?.issueId !== issueId) return false;
   // A fresh todo has no execution lock until claim. After checkout, only
   // the successor holding the transferred lock can continue the preparation.
   const checkedOut = phase === "dispatch" || intent.payload.removalCheckedOut === true;
-  const [task] = await db.select({ id: issues.id }).from(issues).where(and(
+  const [task] = await db.select({ descriptor: issues.unblockDescriptor }).from(issues).where(and(
     eq(issues.companyId, intent.companyId), eq(issues.id, issueId),
     eq(issues.status, checkedOut ? "in_progress" : "todo"),
     intent.payload.retryOfRunId && intent.runId ? or(eq(issues.executionRunId, intent.runId),
@@ -237,7 +237,8 @@ export async function removalReadiness(db: Db, intent: Intent, issueId: string, 
     eq(issues.assigneeAgentId, intent.agentId), isNull(issues.conversationAgentId),
   ));
   if (!task) return false;
-  const current = await readyRemovalBlock(db, intent.companyId, issueId, "delivery");
+  const current = task.descriptor ? { waitFor: "unblock_action", blockerIssueIds: [] } as const
+    : await readyRemovalBlock(db, intent.companyId, issueId, "delivery");
   if (!current) return false;
   const wait = "waitFor" in current;
   if (wait && phase !== "dispatch") return false;
