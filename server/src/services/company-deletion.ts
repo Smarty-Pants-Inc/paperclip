@@ -153,6 +153,10 @@ async function refuseWhileBoardNotesRetained(tx: DeletionTx, companyId: string) 
     eq(issueComments.companyId, companyId), or(isNotNull(issueComments.authorUserId), isNotNull(issueComments.onBehalfOfUserId)),
   )).limit(1);
   if (note) throw recordsRetained();
+  const [approvalNote] = await tx.select({ id: approvalComments.id }).from(approvalComments).where(and(
+    eq(approvalComments.companyId, companyId), isNotNull(approvalComments.authorUserId),
+  )).limit(1);
+  if (approvalNote) throw recordsRetained();
 }
 
 /**
@@ -250,10 +254,12 @@ async function tearDownAndDeleteCompany(db: Db, id: string, actorUserId?: string
         await tx.delete(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, id));
         await tx.delete(agentApiKeys).where(eq(agentApiKeys.companyId, id));
         await tx.delete(agentRuntimeState).where(eq(agentRuntimeState.companyId, id));
-        // Drain comment insertions through the issue FK before checking
-        // again. A comment committed during retirement is not swept.
+        // Drain both comment FKs before checking again. A board note
+        // committed during retirement is not swept.
         await tx.select({ id: issues.id }).from(issues)
           .where(eq(issues.companyId, id)).orderBy(issues.id).for("update");
+        await tx.select({ id: approvals.id }).from(approvals)
+          .where(eq(approvals.companyId, id)).orderBy(approvals.id).for("update");
         await refuseWhileBoardNotesRetained(tx, id);
         await tx.delete(issueComments).where(eq(issueComments.companyId, id));
         await tx.delete(approvalComments).where(eq(approvalComments.companyId, id));
