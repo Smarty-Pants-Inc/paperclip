@@ -4244,6 +4244,19 @@ export class DurablePrpControlPlane {
     return Math.max(0, now - this.#runnerDisconnectedAt);
   }
 
+  // Bind the private receipt to the exact semantic object that went to the
+  // event sink. API redaction drops the input and retains only this digest.
+  #toolInputProof(command: DurableRecoveryCoreCommand): string | undefined {
+    const source = command.payload.sourceEventId;
+    if (typeof source !== "string") return;
+    const event = this.#store.findCommittedEvent(source);
+    if (!event || event.eventType !== "semantic_tool.input" || unsettledSemanticInput(event, this.#store.state, "failed")) return;
+    const body = event.envelope.payload;
+    if (isRecord(body) && isRecord(body.payload) && isRecord(body.payload.semantic_tool)) {
+      return canonicalDigest(body.payload.semantic_tool);
+    }
+  }
+
   /** Evidence for a cold handoff only. A held failure is never a successful
    * delivery. The caller must flush the controller checkpoint before reading. */
   semanticToolResultsHeld(runId: string): boolean {
@@ -4256,7 +4269,7 @@ export class DurablePrpControlPlane {
       const held = new Set<string>();
       for (const command of state.commands) {
         if (command.status === "completed") continue;
-        if (!hasBoundToolOutputHold(state.identity, command)) return false;
+        if (!hasBoundToolOutputHold(state.identity, command, this.#toolInputProof(command))) return false;
         held.add(command.commandId);
       }
       if (!held.size) return false;
@@ -6198,7 +6211,7 @@ export class DurablePrpControlPlane {
       // Failure stays pinned even if the controller cannot stage the private
       // copy. Never return a proof then, and never retry the underlying tool.
       try {
-        const hold = persistToolOutputHold(this.#store.state.identity, command);
+        const hold = persistToolOutputHold(this.#store.state.identity, command, this.#toolInputProof(command));
         if (hold) command.toolOutputHold = hold;
       } catch { process.emitWarning("tool_output_custody_controller_write_failed"); }
     }

@@ -12,7 +12,8 @@ const hex = (v: unknown): v is string => typeof v === "string" && /^[0-9a-f]{64}
 const code = "tool_output_custody_write_failed";
 const manifest = "manifest-controller.jsonl";
 
-function evidence(origin: DurableRecoveryIdentity, command: DurableRecoveryCoreCommand) {
+function evidence(origin: DurableRecoveryIdentity, command: DurableRecoveryCoreCommand, inputEventSha256: string | undefined) {
+  if (!hex(inputEventSha256)) return;
   const { payload, result } = command;
   const failure = result?.result;
   if (command.type !== "semantic_tool.result" || command.status !== "failed" || result?.status !== "failed"
@@ -34,7 +35,7 @@ function evidence(origin: DurableRecoveryIdentity, command: DurableRecoveryCoreC
   const admissionKeySha256 = sha(JSON.stringify(identity, Object.keys(identity).sort()));
   const bytes = Buffer.from(JSON.stringify(payload.result));
   const fileName = `${admissionKeySha256}.${kind}.json`;
-  return { bytes, fileName, facts: { admissionKeySha256, identity, commandId: command.commandId, kind,
+  return { bytes, fileName, facts: { admissionKeySha256, identity, inputEventSha256, commandId: command.commandId, kind,
     runId, normalizedSessionId, operationId: payload.operationId, inputDigest: payload.inputDigest,
     representation: "js_json_stringify_v1", runnerDigest: { serdeBytes, serdeSha256 },
     bodyBytes: bytes.length, bodySha256: sha(bytes), pendingPath: `pending/${fileName}`, manifest, failure: "local_writer" } };
@@ -67,9 +68,9 @@ function append(dir: string, line: unknown) {
 
 /** Only this controller writes a hold. Never take one from a peer's command
  * result. Publish before the journal save so its flushed pin cannot precede the bytes. */
-export function persistToolOutputHold(origin: DurableRecoveryIdentity, command: DurableRecoveryCoreCommand) {
+export function persistToolOutputHold(origin: DurableRecoveryIdentity, command: DurableRecoveryCoreCommand, inputEventSha256: string | undefined) {
   if (process.env.PAPERCLIP_TOOL_OUTPUT_CUSTODY !== "1") return;
-  const proof = evidence(origin, command);
+  const proof = evidence(origin, command, inputEventSha256);
   if (!proof) return;
   const { facts, bytes, fileName } = proof;
   const home = process.env.PAPERCLIP_HOME;
@@ -77,10 +78,10 @@ export function persistToolOutputHold(origin: DurableRecoveryIdentity, command: 
   const dir = ["trace-custody", "tool-outputs-v1", sha(origin.normalizedSessionId), origin.runId].reduce(privateChild, home);
   const intentId = randomUUID(), stagedAt = new Date().toISOString();
   const hold = { ...facts, intentId, stagedAt, failedAt: stagedAt };
-  append(dir, { intentId, fileName, identity: facts.identity, state: "staging", bodyBytes: facts.bodyBytes,
+  append(dir, { intentId, fileName, identity: facts.identity, inputEventSha256, state: "staging", bodyBytes: facts.bodyBytes,
     bodySha256: facts.bodySha256, commandId: command.commandId, runnerDigest: facts.runnerDigest });
   const pending = privateChild(dir, "pending"), temporary = join(pending, `.${intentId}.tmp`);
-  const encoded = Buffer.from(JSON.stringify({ schema: "trace.tool-output.v1", ...facts.identity, disposition: "undelivered",
+  const encoded = Buffer.from(JSON.stringify({ schema: "trace.tool-output.v1", ...facts.identity, inputEventSha256, disposition: "undelivered",
     commandId: command.commandId, representation: facts.representation, bytes: facts.bodyBytes, sha256: facts.bodySha256,
     isError: command.payload.isError, recordedAt: command.issuedAt, body: bytes.toString("base64"), runnerDigest: facts.runnerDigest }));
   const fd = openSync(temporary, "wx", 0o600);
@@ -101,8 +102,8 @@ export function persistToolOutputHold(origin: DurableRecoveryIdentity, command: 
   return hold;
 }
 
-export function hasBoundToolOutputHold(origin: DurableRecoveryIdentity, command: DurableRecoveryCoreCommand) {
-  const hold = command.toolOutputHold, proof = evidence(origin, command);
+export function hasBoundToolOutputHold(origin: DurableRecoveryIdentity, command: DurableRecoveryCoreCommand, inputEventSha256: string | undefined) {
+  const hold = command.toolOutputHold, proof = evidence(origin, command, inputEventSha256);
   if (!hold || !proof || typeof hold.intentId !== "string" || !/^[a-f0-9-]{36}$/.test(hold.intentId)) return false;
   return Object.entries(proof.facts).every(([key, value]) => JSON.stringify(hold[key]) === JSON.stringify(value));
 }
