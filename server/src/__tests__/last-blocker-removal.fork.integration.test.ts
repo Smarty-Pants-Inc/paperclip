@@ -373,7 +373,18 @@ describeAttentionEmbeddedPostgres("removing the last dependency of a blocked tas
     expect((await issueService(h.db).getById(issueId))?.status).toBe("backlog");
   });
 
-  async function queuedRemoval(mode: string) {
+  // Wait for the competing transaction itself, not a guessed scheduling delay.
+  async function waitForRowWaiter(db: Db, blocker?: number) {
+    const deadline = Date.now() + 5000;
+    do {
+      const [waiting] = await db.execute(sql`select pid from pg_locks where not granted
+        and coalesce(${blocker ?? null}::int, pg_backend_pid()) = any(pg_blocking_pids(pid)) limit 1`);
+      if (waiting) return Number(waiting.pid);
+    } while (Date.now() < deadline);
+    throw new Error("writer did not reach the task lock");
+  }
+
+  async function queuedRemoval(mode: string, beforePromotion?: "comment" | "edge") {
     const task = await fixture();
     const { companyId, issueId, agentId, patch, heartbeat } = task;
     await h.db.update(agents).set({ runtimeConfig: { heartbeat: { wakeOnDemand: true, maxConcurrentRuns: 1 } } })
@@ -401,12 +412,26 @@ describeAttentionEmbeddedPostgres("removing the last dependency of a blocked tas
         : { status: "failed", runtimeMode: "native" as const, errorCode: "adapter_failed",
           resultJson: { failureCause: "40001", nativePreDispatchFailure: { version: 1, providerWorkStarted: false } } }),
       }).where(eq(heartbeatRuns.id, targetId));
-      const result = await heartbeat.scheduleBoundedRetry(targetId, { now,
+      const schedule = (service: typeof heartbeat) => service.scheduleBoundedRetry(targetId, { now,
         ...(busyWorkspace ? { retryReason: "workspace_busy", wakeReason: "workspace_busy_retry", delayMs: 60_000, maxAttempts: 1 }
           : { retryReason: "interrupted_preparation", preserveWakeContext: mode === "parked at checkout" }) });
+      let comment: Promise<unknown> | undefined;
+      const result = beforePromotion === "comment" ? await h.db.transaction(async tx => {
+        // The route reads the previous in-progress state. Its task write must
+        // wait behind the uncommitted scheduled retry, then enqueue normally.
+        const saved = await schedule(heartbeatService(tx as unknown as Db));
+        comment = patch({ comment: "Please use the revised instructions." });
+        await waitForRowWaiter(tx as unknown as Db);
+        return saved;
+      }) : await schedule(heartbeat);
+      await comment;
       expect(result, "reason" in result ? result.reason : undefined).toMatchObject({ outcome: "scheduled" });
       const [retry] = await h.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, targetId));
       targetId = retry!.id;
+      if (beforePromotion) {
+        expect(retry?.status).toBe("scheduled_retry");
+        break;
+      }
       expect((await heartbeat.promoteDueScheduledRetries(retry!.scheduledRetryAt!)).runIds).toContain(targetId);
     }
     return { ...task, targetId, busy };
@@ -438,13 +463,7 @@ describeAttentionEmbeddedPostgres("removing the last dependency of a blocked tas
     await h.db.transaction(async tx => {
       await issueService(h.db).update(issueId, { blockedByIssueIds: [], actorUserId: userId }, tx);
       edit = patch({ unblockDescriptor: { owner: "board", action: "Wait for sign-off" } }, h.db, 422);
-      const deadline = Date.now() + 5000;
-      do {
-        const [waiting] = await tx.execute(sql`select 1 from pg_locks where not granted
-          and pg_backend_pid() = any(pg_blocking_pids(pid)) limit 1`);
-        if (waiting) return;
-      } while (Date.now() < deadline);
-      throw new Error("descriptor did not reach the task lock");
+      await waitForRowWaiter(tx as unknown as Db);
     });
     await edit;
     expect(await issueService(h.db).getById(issueId)).toMatchObject({ status: "todo", unblockDescriptor: null });
@@ -583,15 +602,23 @@ describeAttentionEmbeddedPostgres("removing the last dependency of a blocked tas
     expect(runs.filter(r => r.contextSnapshot?.wakeReason === reason && r.stdoutExcerpt?.includes("dependency-ready"))).toHaveLength(1);
   });
 
-  it.each(["workspace busy", "after checkout", "no retry"])("preserves a real board PATCH comment beside queued removal: %s", async mode => {
-    const { companyId, issueId, agentId, patch, heartbeat, targetId, busy } = await queuedRemoval(mode);
-    await patch({ comment: "Please use the revised instructions." });
+  it.each(["workspace busy", "after checkout", "no retry", "scheduled workspace busy", "scheduled preparation"])(
+    "preserves a real board PATCH comment beside queued removal: %s", async mode => {
+    const scheduled = mode.startsWith("scheduled ");
+    const { companyId, issueId, agentId, patch, heartbeat, targetId, busy } = await queuedRemoval(
+      scheduled ? mode === "scheduled workspace busy" ? "workspace busy" : "after checkout" : mode,
+      scheduled ? "comment" : undefined);
+    if (!scheduled) await patch({ comment: "Please use the revised instructions." });
     await heartbeat.drainActiveRunExecutions();
     const [comment] = await h.db.select().from(issueComments).where(and(eq(issueComments.issueId, issueId), eq(issueComments.authorUserId, userId)));
     expect(comment).toBeDefined();
     const receipts = await h.db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, companyId),
       eq(agentWakeupRequests.requestedByActorId, userId)));
     expect.soft(receipts.map(r => [r.status, r.runId])).toEqual([["deferred_issue_execution", null]]);
+    if (scheduled) {
+      const [retry] = await h.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, targetId));
+      expect((await heartbeat.promoteDueScheduledRetries(retry!.scheduledRetryAt!)).runIds).toContain(targetId);
+    }
     await patch({ status: "backlog" });
     await h.db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, busy!.id));
     await heartbeat.resumeQueuedRunsForAgent(companyId, agentId);
@@ -605,6 +632,59 @@ describeAttentionEmbeddedPostgres("removing the last dependency of a blocked tas
     const delivered = runs.filter(r => r.stdoutExcerpt?.includes("dependency-ready") && r.contextSnapshot?.wakeReason !== "issue_disposition_repair");
     expect(delivered.map(r => [r.contextSnapshot?.wakeReason, r.contextSnapshot?.wakeCommentId, r.contextSnapshot?.nativeStatusWakeIntentId]))
       .toEqual([["issue_commented", comment!.id, undefined]]);
+  });
+
+  it.each(["checkout", "retry checkout", "workspace promotion", "preparation promotion", "admission"])(
+    "settles a prerequisite introduced before removal %s", async phase => {
+    const promotion = phase.endsWith("promotion");
+    const task = phase === "admission" ? await fixture() : await queuedRemoval(
+      phase === "checkout" ? "no retry" : phase === "workspace promotion" ? "workspace busy" : "after checkout",
+      promotion ? "edge" : undefined);
+    const { companyId, issueId, agentId, blockerId, patch, heartbeat } = task;
+    const add = () => patch({ blockedByIssueIds: [blockerId] });
+    if ("targetId" in task) {
+      const { targetId, busy } = task;
+      const worker = heartbeatService(h.db, { beforeRunAttempt: async id => {
+        if (id === targetId && !promotion) await add();
+      } });
+      if (promotion) {
+        await add();
+        const [retry] = await h.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, targetId));
+        expect((await worker.promoteDueScheduledRetries(retry!.scheduledRetryAt!)).runIds).not.toContain(targetId);
+      }
+      await h.db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, busy!.id));
+      await worker.resumeQueuedRunsForAgent(companyId, agentId);
+      await worker.drainActiveRunExecutions();
+      const [cancelled] = await h.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, targetId));
+      expect.soft(cancelled).toMatchObject({ status: "cancelled", errorCode: "issue_dependencies_blocked",
+        resultJson: { cancellation: { expected: true, initiator: { type: "system" } } } });
+      expect.soft(cancelled?.stdoutExcerpt ?? "").not.toContain("dependency-ready");
+    } else {
+      await patch({ blockedByIssueIds: [] });
+      let dispatch: Promise<unknown> | undefined, edit: Promise<unknown> | undefined;
+      await h.db.transaction(async tx => {
+        // Queue the outbox precheck, then the new edge. The latter owns the
+        // next task lock, before enqueueWakeup can admit the original intent.
+        await tx.select({ id: issues.id }).from(issues).where(eq(issues.id, issueId)).for("update");
+        dispatch = heartbeat.dispatchPendingNativeStatusWakeups({ companyId });
+        const first = await waitForRowWaiter(tx as unknown as Db);
+        edit = add();
+        await waitForRowWaiter(tx as unknown as Db, first);
+      });
+      await Promise.all([dispatch, edit]);
+      await heartbeat.drainActiveRunExecutions();
+      expect.soft((await task.wakes()).map(w => w.status)).toEqual(["skipped"]);
+    }
+    expect((await issueService(h.db).getRelationSummaries(issueId)).blockedBy.map(b => b.id)).toEqual([blockerId]);
+    const [held] = await h.db.select().from(issues).where(eq(issues.id, issueId));
+    expect.soft(held).toMatchObject({ status: "blocked", executionRunId: null, checkoutRunId: null });
+    expect.soft((await taskInterruptionPresentation(h.db, held!))?.canRetry).not.toBe(true);
+    expect.soft((await heartbeat.reconcileStrandedAssignedIssues({ companyId, issueId })).escalated).toBe(0);
+    await patch({ blockedByIssueIds: [] });
+    await heartbeat.dispatchPendingNativeStatusWakeups({ companyId });
+    await heartbeat.drainActiveRunExecutions();
+    const runs = await h.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.issueId, issueId));
+    expect(runs.filter(r => r.contextSnapshot?.wakeReason === reason && r.stdoutExcerpt?.includes("dependency-ready"))).toHaveLength(1);
   });
 
   it.each(["before", "after (board)", "after (assignee)"])("respects an independent action %s release", async when => {
