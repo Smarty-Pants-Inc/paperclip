@@ -109,7 +109,7 @@ import {
 } from "../packages/db/src/index.js";
 import { loadConfig } from "../server/src/config.js";
 import { companyService } from "../server/src/services/companies.js";
-import { claimCompanyForDeletion } from "../server/src/services/company-deletion.js";
+import { claimCompaniesForDeletion } from "../server/src/services/company-deletion.js";
 import { accessService } from "../server/src/services/access.js";
 import { issueService } from "../server/src/services/issues.js";
 import { issueThreadInteractionService } from "../server/src/services/issue-thread-interactions.js";
@@ -190,19 +190,13 @@ async function teardown(db: Db) {
     .select({ id: companiesTable.id })
     .from(companiesTable)
     .where(eq(companiesTable.name, DEMO_COMPANY_NAME));
-  // The demo's runs are saved run history, which deleting a company refuses to erase. Claim every demo company the way the
-  // deletion does, before the first write: the claim checks for runs and run events under the company's lock, and from then on no
-  // first run is admitted. A refusal changes nothing; a company left archived by a failed reseed is finished by the next one.
-  for (const company of existing) {
-    try {
-      await claimCompanyForDeletion(db, company.id);
-    } catch (error) {
-      if ((error as { details?: { code?: string } }).details?.code !== "company_run_history_retained") throw error;
-      throw new Error(
-        `The demo company ${company.id} has saved run history, which deleting a company never erases. ` +
-        "Nothing was changed. Seed into a fresh database instead.",
-      );
-    }
+  // Refuse the entire reseed before archiving any match or removing demo rows.
+  try {
+    await claimCompaniesForDeletion(db, existing.map(company => company.id));
+  } catch (error) {
+    const code = (error as { details?: { code?: string } }).details?.code;
+    if (code !== "company_run_history_retained" && code !== "company_records_retained") throw error;
+    throw new Error("A demo company has retained records. Nothing was changed. Seed into a fresh database instead.");
   }
   for (const company of existing) {
     // company-deletion.ts does not delete these tables, and decisions.origin_run_id

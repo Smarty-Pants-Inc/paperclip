@@ -1,6 +1,6 @@
 // test-budget:allow-standalone-db: fork-only caught RED; the upstream company-deletion suite must stay unchanged
 import { randomUUID } from "node:crypto";
-import { and, eq, sql } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
   agents, authUsers, chatEndpoints, companies, companySecrets, createDb, heartbeatRunEvents, heartbeatRuns, toolApplications, toolConnections, type Db,
@@ -131,7 +131,7 @@ const support = await getEmbeddedPostgresTestSupport();
     let release!: () => void;
     const hold = new Promise<void>(resolve => { release = resolve; });
     const claim = db.transaction(async tx => {
-      expect(await claimCompanyForDeletion(tx as unknown as Db, f.companyId)).toBe(true);
+      expect(await claimCompanyForDeletion(tx, f.companyId)).toBe(true);
       await hold;
     });
     const hb = heartbeat();

@@ -2,7 +2,7 @@
 import { randomUUID } from "node:crypto";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { eq, inArray, sql } from "drizzle-orm";
-import { activityLog, agents, companies, createDb, type Db } from "@paperclipai/db";
+import { activityLog, agents, companies, createDb } from "@paperclipai/db";
 import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
@@ -73,7 +73,7 @@ describeEmbeddedPostgres("company deletion with a concurrent activity writer, on
     return { companyId, agentId: agent!.id };
   }
 
-  function recordRecovery(runner: Db, companyId: string, entry: LateEntry = {}) {
+  function recordRecovery(runner: Parameters<typeof logActivity>[0], companyId: string, entry: LateEntry = {}) {
     return logActivity(runner, {
       companyId, actorType: "system", actorId: "system", action: "issue.updated", entityType: "issue", entityId: randomUUID(),
       ...entry, details: { source: "recovery.reconcile_stranded_assigned_issue" },
@@ -105,7 +105,7 @@ describeEmbeddedPostgres("company deletion with a concurrent activity writer, on
       let inserted!: () => void;
       const insertedSignal = new Promise<void>((resolve) => { inserted = resolve; });
       writer = db.transaction(async (tx) => {
-        await recordRecovery(tx as unknown as Db, seeded.companyId, entry);
+        await recordRecovery(tx, seeded.companyId, entry);
         inserted();
         await released;
       });

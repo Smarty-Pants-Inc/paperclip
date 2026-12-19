@@ -85,6 +85,16 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(responses).toEqual([[409,"company_run_history_retained"],[409,"company_run_history_retained"]]);
   });
 
+  it("also checks runs owned by the company's agent when the run names a different company", async () => {
+    const a = await fixture(), b = await fixture();
+    await db.insert(agents).values({id:a.agentId,companyId:a.companyId,name:"Worker",adapterType:"process",status:"idle"});
+    await db.insert(heartbeatRuns).values({companyId:b.companyId,agentId:a.agentId,status:"cancelled"});
+    const before = await Promise.all([snapshot(a.companyId),snapshot(b.companyId)]);
+    const response = await a.remove();
+    expect([response.status,response.body.code]).toEqual([409,"company_run_history_retained"]);
+    expect(await Promise.all([snapshot(a.companyId),snapshot(b.companyId)])).toEqual(before);
+  });
+
   it.each([false,true])("keeps a board note accepted before DELETE (dismissal present: %s)", async dismissed => {
     const {companyId,userId,postNote,remove} = await fixture();
     const issueId = randomUUID();

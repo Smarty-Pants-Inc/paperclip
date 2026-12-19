@@ -1,7 +1,6 @@
 import { preparePhotonCompanyDeletion } from "./chat-channels/imessage-photon/company-retirement.js";
 import { mcpCompanyDeletion } from "./public-mcp/company-deletion.js";
 import { conflict } from "../errors.js";
-
 import { notifyStatusCardEvaluation } from "./status-card-notifications.js";
 import { notifyExternalObjectRefresh } from "./external-object-refresh-notifications.js";
 import { notifyIssueRecovery } from "./issue-recovery-notifications.js";
@@ -22,7 +21,7 @@ import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notificatio
 import { agentObservabilityService } from "./agent-observability.js";
 import { withAccountHomeSecretMutationLock } from "@paperclipai/adapter-codex-local/server";
 import type { Db } from "@paperclipai/db";
-import { eq, inArray } from "drizzle-orm";
+import { and, eq, inArray, isNotNull, or, sql } from "drizzle-orm";
 import { createAgentLifecycle, processAgentLifecycle } from "./agent-lifecycle.js";
 import { requestRestorePointDeletion } from "./git-restore-point-ledger.js";
 import { requestCompanyStoredObjectDeletion } from "./tool-access/connections/stored-object-deletion.js";
@@ -120,34 +119,64 @@ function runHistoryRetained() {
   });
 }
 
-async function refuseWhileRunHistoryRetained(db: Pick<Db, "select">, companyId: string) {
-  const [retained] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(eq(heartbeatRuns.companyId, companyId)).limit(1);
-  if (retained) throw runHistoryRetained();
-  // An event can name a run of another company: the events are history as well, and the final transaction would refuse them
-  // after the external steps had run.
-  const [retainedEvent] = await db.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents)
-    .where(eq(heartbeatRunEvents.companyId, companyId)).limit(1);
-  if (retainedEvent) throw runHistoryRetained();
+function recordsRetained() {
+  return conflict("This company has saved messages or dependent records. Leave or pause the company instead of deleting it.", {
+    code: "company_records_retained",
+  });
+}
+
+async function refuseWhileRetained(tx: DeletionTx, companyId: string) {
+  // Without a cost or finalization row a cancelled run is still history. Check
+  // both owners: a mismatched run or event must not strand a terminated agent.
+  const ownedAgents = tx.select({ id: agents.id }).from(agents).where(eq(agents.companyId, companyId));
+  const [run] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(or(
+    eq(heartbeatRuns.companyId, companyId), inArray(heartbeatRuns.agentId, ownedAgents),
+  )).limit(1);
+  if (run) throw runHistoryRetained();
+  const [event] = await tx.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(or(
+    eq(heartbeatRunEvents.companyId, companyId), inArray(heartbeatRunEvents.agentId, ownedAgents),
+  )).limit(1);
+  if (event) throw runHistoryRetained();
+
+  // Preserve the records that blocked deletion in the catalog exercise.
+  // Removing a service's row, for example, does not stop its process.
+  const dependencies = [workspaceRuntimeServices, inboxDismissals, completionContracts, decisionArchiveNotificationOutbox,
+    secretAccessEvents, grokBotDispatches, grokBotRoutines, managedAgentProfiles];
+  const checks = dependencies.map(table => sql`exists (select 1 from ${table} where ${table.companyId} = ${companyId})`);
+  const [blocked] = await tx.execute(sql`select 1 where ${sql.join(checks, sql` or `)}`);
+  if (blocked) throw recordsRetained();
+  await refuseWhileBoardNotesRetained(tx, companyId);
+}
+
+async function refuseWhileBoardNotesRetained(tx: DeletionTx, companyId: string) {
+  const [note] = await tx.select({ id: issueComments.id }).from(issueComments).where(and(
+    eq(issueComments.companyId, companyId), or(isNotNull(issueComments.authorUserId), isNotNull(issueComments.onBehalfOfUserId)),
+  )).limit(1);
+  if (note) throw recordsRetained();
 }
 
 /**
- * The deletion's first step, before the Photon endpoints are retired and before the agents are terminated or anything is
- * removed. In one transaction on the company row, held FOR UPDATE: a company with a run or a run event is refused with nothing
- * changed, and any other company is archived (status, queued wakes cancelled, agents fenced: the archive upstream has). An
- * archived company admits no run: the unlocked status read before admission refuses it, and run admission re-reads the status
- * under a lock on this row (see `companyAdmitsRuns`), so a run admitted before this transaction is found by its check, and one
- * after it is refused. The steps that follow do not roll back, and a failure leaves the company archived, a state a person can
- * leave with Unarchive; deleting again resumes. Returns false when the company does not exist.
+ * Refuse protected companies before archive, Photon retirement or agent
+ * termination. The company lock drains earlier run inserts; first-run
+ * admission rechecks the archived status under KEY SHARE. A later failure
+ * during teardown can leave an eligible company archived for retry.
  */
-export async function claimCompanyForDeletion(db: Db, companyId: string): Promise<boolean> {
+export async function claimCompanyForDeletion(db: Pick<Db, "transaction">, companyId: string): Promise<boolean> {
+  return claimCompaniesForDeletion(db, [companyId]);
+}
+
+/** The demo can match several companies. Lock in stable order and preflight
+ * the whole batch before the first archive, not one commit per match. */
+export async function claimCompaniesForDeletion(db: Pick<Db, "transaction">, ids: string[]): Promise<boolean> {
+  if (!ids.length) return false;
   return db.transaction(async (tx) => {
-    const [company] = await tx.select({ id: companies.id, status: companies.status }).from(companies)
-      .where(eq(companies.id, companyId)).for("update");
-    if (!company) return false;
-    await refuseWhileRunHistoryRetained(tx, companyId);
-    if (company.status !== "archived") {
-      const { companyService } = await import("./companies.js");
-      await companyService(tx as unknown as Db).archiveInTransaction(tx, companyId);
+    const rows = await tx.select({ id: companies.id, status: companies.status }).from(companies)
+      .where(inArray(companies.id, ids)).orderBy(companies.id).for("update");
+    if (!rows.length) return false;
+    for (const row of rows) await refuseWhileRetained(tx, row.id);
+    const { archiveCompanyInTransaction } = await import("./companies.js");
+    for (const row of rows) {
+      if (row.status !== "archived") await archiveCompanyInTransaction(tx, row.id);
     }
     return true;
   });
@@ -178,8 +207,8 @@ async function tearDownAndDeleteCompany(db: Db, id: string, actorUserId?: string
         const [existing] = await tx.select({ id: companies.id }).from(companies)
           .where(eq(companies.id, id)).for("no key update");
         if (!existing) return null;
-        // A run created while the agents were being terminated still stops the deletion, before any of it.
-        await refuseWhileRunHistoryRetained(tx, id);
+        // A late write must still veto the transaction; never purge it.
+        await refuseWhileRetained(tx, id);
         await requestCompanyStoredObjectDeletion(tx as unknown as Db, id);
         await queueCompanyGoogleRevocations(tx as unknown as Db, id, "company_deleted");
         await mcpCompanyDeletion.deleteCompanyData(tx, id);
@@ -205,29 +234,8 @@ async function tearDownAndDeleteCompany(db: Db, id: string, actorUserId?: string
         // Cases retain task and agent references. Their dependent handoffs and
         // access sources cascade here before those task/agent records are removed.
         await tx.delete(cases).where(eq(cases.companyId, id));
-        // Rows that no parent's deletion removes and that keep a foreign key to the company, to an issue, an agent or a secret
-        // with no cascade: left in place they fail the last statement, after the steps that do not roll back. Found from the
-        // catalog by fork-company-delete-every-company-table.test.ts.
-        await tx.delete(inboxDismissals).where(eq(inboxDismissals.companyId, id));
-        await tx.delete(completionContracts).where(eq(completionContracts.companyId, id));
-        await tx.delete(decisionArchiveNotificationOutbox).where(eq(decisionArchiveNotificationOutbox.companyId, id));
-        await tx.delete(workspaceRuntimeServices).where(eq(workspaceRuntimeServices.companyId, id));
-        await tx.delete(secretAccessEvents).where(eq(secretAccessEvents.companyId, id));
-        await tx.delete(grokBotDispatches).where(eq(grokBotDispatches.companyId, id));
-        await tx.delete(grokBotRoutines).where(eq(grokBotRoutines.companyId, id));
-        await tx.delete(managedAgentProfiles).where(eq(managedAgentProfiles.companyId, id));
-        // Delete from child tables in dependency order
-        const companyRunIds = await tx
-          .select({ id: heartbeatRuns.id })
-          .from(heartbeatRuns)
-          .where(eq(heartbeatRuns.companyId, id));
-
-        // Fail closed: a run or event that appeared after the checks is never swept. Throwing here rolls back every
-        // delete of this transaction, so nothing of the company is lost.
-        if (companyRunIds.length > 0) throw runHistoryRetained();
-        if ((await tx.delete(heartbeatRunEvents).where(eq(heartbeatRunEvents.companyId, id)).returning({ id: heartbeatRunEvents.id })).length > 0) {
-          throw runHistoryRetained();
-        }
+        // No DELETE against run history, including late rows. Its foreign
+        // keys remain in force through the last company-row lock below.
         await tx.delete(agentTaskSessions).where(eq(agentTaskSessions.companyId, id));
         await tx.delete(activityLog).where(eq(activityLog.companyId, id));
         await tx.delete(runIdentityContexts).where(eq(runIdentityContexts.companyId, id));
@@ -239,15 +247,14 @@ async function tearDownAndDeleteCompany(db: Db, id: string, actorUserId?: string
         await notifyUnsafeWorkspaceExportRecovery(tx, { companyId: id });
         await executionAdmissionCompanyDeletion.deleteCompanyData(tx, id);
         await lockRunsAndSweepLateActivity(tx, id);
-        if ((await tx.delete(heartbeatRuns).where(eq(heartbeatRuns.companyId, id)).returning({ id: heartbeatRuns.id })).length > 0) {
-          throw runHistoryRetained();
-        }
         await tx.delete(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, id));
         await tx.delete(agentApiKeys).where(eq(agentApiKeys.companyId, id));
         await tx.delete(agentRuntimeState).where(eq(agentRuntimeState.companyId, id));
-        // Match receipt completion and comment deletion: task before comment.
+        // Drain comment insertions through the issue FK before checking
+        // again. A comment committed during retirement is not swept.
         await tx.select({ id: issues.id }).from(issues)
-          .where(eq(issues.companyId, id)).orderBy(issues.id).for("no key update");
+          .where(eq(issues.companyId, id)).orderBy(issues.id).for("update");
+        await refuseWhileBoardNotesRetained(tx, id);
         await tx.delete(issueComments).where(eq(issueComments.companyId, id));
         await tx.delete(approvalComments).where(eq(approvalComments.companyId, id));
         await notifyCompanyRetentionWork(tx, id);
@@ -276,6 +283,7 @@ async function tearDownAndDeleteCompany(db: Db, id: string, actorUserId?: string
         await agentLifecycleCompanyDeletion.deleteCompanyData(tx, id);
         await notifyToolConnectionHealth(tx, id);
         await lockCompanyAndSweepLateActivity(tx, id);
+        await refuseWhileRetained(tx, id);
         // An authorized activity writer can finish after the earlier audit
         // cleanup: its FK KEY SHARE intentionally remains compatible with our
         // NO KEY UPDATE fence. Roll back only this final statement, not the

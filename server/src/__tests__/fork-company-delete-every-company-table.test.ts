@@ -8,10 +8,8 @@ import { deleteCompany } from "../services/company-deletion.js";
 import { configureAgentLifecycle } from "../services/agent-lifecycle.js";
 
 // A company is deleted in one transaction after steps that do not roll back, so a table whose rows still point at the company
-// when its row is deleted fails the deletion at the very last statement. This case finds such tables from the catalog, so it
-// cannot go stale: for every table with a foreign key to companies it seeds one row of that table for a company and deletes
-// the company. A table that cannot be seeded from its columns alone (it needs a row of another table, or a value a check
-// constraint wants) is named in the skipped list and covered by the parent it cascades from.
+// when its row is deleted can fail the last statement. Probe the single-column company FKs; tables the generated fixture
+// cannot seed are listed separately and are not evidence of coverage.
 const support = await getEmbeddedPostgresTestSupport();
 (support.supported ? describe : describe.skip)("deleting a company that has a row in each table that points at it", () => {
   let database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
@@ -108,7 +106,7 @@ const support = await getEmbeddedPostgresTestSupport();
     }
   }
 
-  it("deletes the company whichever of its tables holds a row", async () => {
+  it("deletes or explicitly protects a company with a catalogued dependent row", async () => {
     const stranded: Array<{ table: string; error: string }> = [];
     const skipped: string[] = [];
     const refused: string[] = [];
@@ -122,7 +120,6 @@ const support = await getEmbeddedPostgresTestSupport();
       const seededRow = pk ? await seedRow(table, companyId, pk) : null;
       if (seededRow === null) {
         skipped.push(table);
-        await db.delete(companies).where(eq(companies.id, companyId)).catch(() => undefined);
         continue;
       }
       seeded += 1;
@@ -130,15 +127,24 @@ const support = await getEmbeddedPostgresTestSupport();
         await deleteCompany(db, companyId);
         if ((await db.select().from(companies).where(eq(companies.id, companyId))).length !== 0) stranded.push({ table, error: "company kept" });
       } catch (error) {
-        const cause = (error as { cause?: { constraint_name?: string; message?: string } }).cause;
-        const code = (error as { details?: { code?: string } }).details?.code;
-        // A row of run history is refused on purpose (some tables need a run as their parent): not a table that strands the deletion.
-        if (code === "company_run_history_retained") { refused.push(table); continue; }
-        stranded.push({ table, error: cause?.constraint_name ? `blocked by ${cause.constraint_name}` : (cause?.message ?? (error instanceof Error ? error.message : String(error))).slice(0, 200) });
+        const result = error as { status?: number; details?: { code?: string } };
+        const code = result.details?.code;
+        if (result.status === 409 && (code === "company_run_history_retained" || code === "company_records_retained")) {
+          const [company] = await db.select({ status:companies.status }).from(companies).where(eq(companies.id,companyId));
+          if (company?.status !== "active") stranded.push({ table, error: "changed before refusal" });
+          refused.push(table);
+          continue;
+        }
+        // Driver exceptions can include SQL parameters. Only static reasons and catalog names leave this fixture.
+        stranded.push({ table, error: "unexpected deletion failure" });
       }
     }
-    process.stderr.write(`CATALOG seeded=${seeded} refusedForRunHistory=${refused.length} skipped=${skipped.length}: ${skipped.join(", ")}\nSTRANDED: ${JSON.stringify(stranded, null, 1)}\n`);
+    process.stderr.write(`CATALOG seeded=${seeded} refused=${refused.length} skipped=${skipped.length}: ${skipped.join(", ")}\n`);
     expect(seeded).toBeGreaterThan(10);
+    expect(refused).toEqual(expect.arrayContaining([
+      "inbox_dismissals", "completion_contracts", "decision_archive_notification_outbox", "workspace_runtime_services",
+      "secret_access_events", "grok_bot_dispatches", "grok_bot_routines", "managed_agent_profiles",
+    ]));
     expect(stranded).toEqual([]);
   }, 600_000);
 });

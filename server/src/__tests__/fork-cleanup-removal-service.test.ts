@@ -1,7 +1,7 @@
 // test-budget:allow-standalone-db: fork-only copy of the upstream cases with run-free fixtures; the upstream file stays unchanged
 import { resolveExternalTestDatabaseUrl } from "./helpers/external-test-database.js";
 import { agentLifecycleCompanyDeletion } from "../modules/agent-lifecycle/company-deletion.js";
-import { createAgentLifecycle, configureAgentLifecycle } from "../services/agent-lifecycle.js";
+import { configureAgentLifecycle } from "../services/agent-lifecycle.js";
 import { randomUUID } from "node:crypto";
 import { eq, inArray } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
