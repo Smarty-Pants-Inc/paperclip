@@ -59,4 +59,31 @@ describe("environment row and allocation lock order", () => {
     expect(await first).toMatchObject({ environmentId, status: "active" });
     expect(await second).toMatchObject({ environmentId, status: peer === "cleanup" ? "pending_cleanup" : "active" });
   }, 20_000);
+
+  it.each(["cleanup", "bound"] as const)("a bound writer for another allocation does not wait behind a %s writer queued on dispatch", async queued => {
+    const service = environmentService(db);
+    const busy = { companyId, environmentId, provider: "fixture", providerLeaseId: randomUUID() };
+    const other = { companyId, environmentId, provider: "fixture", providerLeaseId: randomUUID() };
+    const blockedBy = (pid: number) => db.execute<{ pid: number }>(sql`select pid from pg_stat_activity
+      where datname = current_database() and ${pid} = any(pg_blocking_pids(pid))`);
+    // Dispatch holds allocation X; a writer for X queues behind it. A bound writer for allocation Y in the
+    // same environment must finish while dispatch still runs, not wait out the dispatch behind that queue.
+    const { matching, lease, settled } = await db.transaction(async tx => {
+      await lockLeaseAllocation(tx, busy);
+      const pid = (await tx.execute<{ pid: number }>(sql`select pg_backend_pid() as pid`))[0]!.pid;
+      const matching = queued === "cleanup" ? service.insertPendingCleanupLease({ ...busy, failureReason: "cleanup" })
+        : service.acquireLease({ ...busy, assertCompanyBinding: true });
+      await expect.poll(async () => (await blockedBy(pid)).length).toBe(1);
+      let done = false;
+      const lease = service.acquireLease({ ...other, assertCompanyBinding: true }).finally(() => { done = true; });
+      const settled = await expect.poll(() => done, { timeout: 5_000 }).toBe(true).then(() => true, () => false);
+      return { matching, lease, settled };
+    });
+    const results = await Promise.allSettled([matching, lease]);
+    for (const result of results) if (result.status === "rejected") throw result.reason;
+    expect(settled, "the other allocation's writer finished while dispatch held its own allocation").toBe(true);
+    expect(await lease).toMatchObject({ environmentId, providerLeaseId: other.providerLeaseId, status: "active" });
+    expect(await matching).toMatchObject({ environmentId, providerLeaseId: busy.providerLeaseId,
+      status: queued === "cleanup" ? "pending_cleanup" : "active" });
+  }, 20_000);
 });
