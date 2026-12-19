@@ -1,7 +1,7 @@
 // A failed box write leaves the controller holding the original command. Keep
 // its private copy independent of the ordinary session backup and display log.
 import { createHash, randomUUID } from "node:crypto";
-import { closeSync, constants, fstatSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, realpathSync,
+import { closeSync, constants, fchmodSync, fstatSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, realpathSync,
   unlinkSync, writeFileSync, writeSync } from "node:fs";
 import { isAbsolute, join, resolve } from "node:path";
 import type { DurableRecoveryCoreCommand, DurableRecoveryIdentity } from "./prp-transport-types.js";
@@ -46,15 +46,38 @@ function syncDirectory(path: string) {
   try { fsyncSync(fd); } finally { closeSync(fd); }
 }
 
+// A pre-provisioned setgid subtree grants the dedicated catch-up group
+// read-only access. Never widen trace-custody itself or an existing file.
 function privateChild(parent: string, name: string, create = true) {
   const path = join(parent, name);
+  const owner = lstatSync(parent);
+  const shared = name !== "trace-custody" && (owner.mode & 0o7777) === 0o2750;
   if (create) {
-    try { mkdirSync(path, { mode: 0o700 }); syncDirectory(parent); }
-    catch (error) { if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error; }
+    try {
+      mkdirSync(path, { mode: 0o700 });
+      if (shared) {
+        const fd = openSync(path, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
+        try {
+          if (fstatSync(fd).gid !== owner.gid) throw new Error(code);
+          fchmodSync(fd, 0o2750); fsyncSync(fd);
+        } finally { closeSync(fd); }
+      }
+      syncDirectory(parent);
+    } catch (error) { if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error; }
   }
-  const st = lstatSync(path);
-  if (!st.isDirectory() || (st.mode & 0o7777) !== 0o700 || st.uid !== process.geteuid?.()) throw new Error(code);
+  const st = lstatSync(path), mode = st.mode & 0o7777;
+  if (!st.isDirectory() || st.uid !== process.geteuid?.()) throw new Error(code);
+  if (name === "tool-outputs-v1" && mode === 0o2750) return path;
+  if (shared ? (mode !== 0o2750 || st.gid !== owner.gid) : mode !== 0o700) throw new Error(code);
   return path;
+}
+
+function fileMode(dir: string, fd: number, created = false) {
+  const parent = lstatSync(dir), st = fstatSync(fd);
+  const shared = (parent.mode & 0o7777) === 0o2750;
+  if (!st.isFile() || st.nlink !== 1 || st.uid !== process.geteuid?.() || (shared && st.gid !== parent.gid)) throw new Error(code);
+  if (created && shared) fchmodSync(fd, 0o640);
+  if ((fstatSync(fd).mode & 0o7777) !== (shared ? 0o640 : 0o600)) throw new Error(code);
 }
 
 function spool(session: string, runId: string, create = false) {
@@ -64,11 +87,17 @@ function spool(session: string, runId: string, create = false) {
 }
 
 function append(dir: string, line: unknown) {
-  const fd = openSync(join(dir, manifest), constants.O_CREAT | constants.O_WRONLY | constants.O_APPEND | constants.O_NOFOLLOW | constants.O_NONBLOCK, 0o600);
+  const path = join(dir, manifest), flags = constants.O_WRONLY | constants.O_APPEND | constants.O_NOFOLLOW | constants.O_NONBLOCK;
+  let fd: number, created = false;
+  try { fd = openSync(path, flags | constants.O_CREAT | constants.O_EXCL, 0o600); created = true; }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+    fd = openSync(path, flags);
+  }
   try {
-    const st = fstatSync(fd), bytes = Buffer.from(`${JSON.stringify(line)}\n`);
-    if (!st.isFile() || st.nlink !== 1 || st.uid !== process.geteuid?.() || (st.mode & 0o7777) !== 0o600
-      || writeSync(fd, bytes) !== bytes.length) throw new Error(code);
+    fileMode(dir, fd, created);
+    const bytes = Buffer.from(`${JSON.stringify(line)}\n`);
+    if (writeSync(fd, bytes) !== bytes.length) throw new Error(code);
     fsyncSync(fd);
   } finally { closeSync(fd); }
   syncDirectory(dir);
@@ -91,19 +120,21 @@ export function persistToolOutputHold(origin: DurableRecoveryIdentity, command: 
     commandId: command.commandId, representation: facts.representation, bytes: facts.bodyBytes, sha256: facts.bodySha256,
     isError: command.payload.isError, recordedAt: command.issuedAt, body: bytes.toString("base64"), runnerDigest: facts.runnerDigest }));
   const fd = openSync(temporary, "wx", 0o600);
-  try { writeFileSync(fd, encoded); fsyncSync(fd); } finally { closeSync(fd); }
+  try { fileMode(pending, fd, true); writeFileSync(fd, encoded); fsyncSync(fd); } finally { closeSync(fd); }
   try { linkSync(temporary, join(pending, fileName)); }
   catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
     const existing = openSync(join(pending, fileName), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
     try {
       const st = fstatSync(existing), previous = Buffer.alloc(encoded.length);
-      if (!st.isFile() || st.size !== encoded.length || st.uid !== process.geteuid?.() || (st.mode & 0o7777) !== 0o600
-        || readSync(existing, previous) !== encoded.length || !previous.equals(encoded)) throw new Error(code);
+      fileMode(pending, existing);
+      if (st.size !== encoded.length || readSync(existing, previous) !== encoded.length || !previous.equals(encoded)) throw new Error(code);
     } finally { closeSync(existing); }
   }
   syncDirectory(pending);
   unlinkSync(temporary);
+  syncDirectory(pending);
+  if (lstatSync(join(pending, fileName)).nlink !== 1) throw new Error(code);
   append(dir, { intentId, state: "staged", archivedJsonBytes: encoded.length, archivedJsonSha256: sha(encoded) });
   return hold;
 }
@@ -116,8 +147,8 @@ function journal(dir: string): Row[] {
   const fd = openSync(join(dir, manifest), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
     const st = fstatSync(fd);
-    if (!st.isFile() || st.nlink !== 1 || st.uid !== process.geteuid?.() || (st.mode & 0o7777) !== 0o600
-      || st.size > 16 * 1024 * 1024) throw new Error(code);
+    fileMode(dir,fd);
+    if (st.size > 16 * 1024 * 1024) throw new Error(code);
     const text = readFileSync(fd, "utf8");
     if (!text.endsWith("\n")) throw new Error(code);
     return text.slice(0, -1).split("\n").map(line => {
