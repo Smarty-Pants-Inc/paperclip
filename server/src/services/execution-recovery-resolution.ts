@@ -847,11 +847,20 @@ export async function handOffAgedNativeTerminalHolds(db: Db, now: Date) {
     await db.transaction(async tx => {
       // Match the disposition pass's lock order. A competing settlement or adoption wins before the last read.
       const [task] = await tx.select().from(issues).where(and(eq(issues.companyId, companyId), eq(issues.id, sourceIssueId))).for("update");
+      // A finalizer can commit after the settlement scan but before this issue lock.
+      const [coordinator] = await tx.select({ phase: nativeRunFinalizations.phase, leaseOwner: nativeRunFinalizations.leaseOwner,
+        runOnly: runOnlyCancellationCondition(tx as unknown as Db) }).from(nativeRunFinalizations).where(and(
+        eq(nativeRunFinalizations.companyId, companyId), eq(nativeRunFinalizations.issueId, sourceIssueId),
+        eq(nativeRunFinalizations.runId, runId))).for("update");
       const [run] = await tx.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId))).for("update");
       const [action] = await tx.select().from(issueRecoveryActions).where(and(due, eq(issueRecoveryActions.id, id),
         eq(issueRecoveryActions.companyId, companyId), eq(issueRecoveryActions.sourceIssueId, sourceIssueId),
         sql`${issueRecoveryActions.evidence}->>'runId' = ${runId}`)).for("update");
       if (!task || !run || !action || (run.nativeIssueId ?? run.contextSnapshot?.issueId) !== task.id) return;
+      if (coordinator?.phase === "committed" && !coordinator.runOnly) {
+        if (!coordinator.leaseOwner) await settleLockedCommittedHold(tx as unknown as Db, task, run, action, now);
+        return;
+      }
       if (!recoveryStillCurrent(task, run, action)) {
         const sourceTerminal = ["done", "cancelled"].includes(task.status);
         const settled = await issueRecoveryActionService(tx).resolveActiveForIssue({ companyId, sourceIssueId, actionId: id,
@@ -912,25 +921,30 @@ export async function settleCommittedResultNativeTerminalHolds(db: Db, now: Date
       const [held] = await tx.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, id)).for("update");
       if (!task || !run || !held || !["active", "escalated"].includes(held.status)
         || coordinator?.phase !== "committed" || coordinator.leaseOwner) return;
-      const note = "The run's result was committed; its status decision stands.";
-      await tx.update(issueRecoveryActions).set({ status: "resolved", outcome: "false_positive", resolvedAt: now,
-        updatedAt: now, nextAction: note, resolutionNote: note, wakePolicy: null, monitorPolicy: null })
-        .where(eq(issueRecoveryActions.id, held.id));
-      // A Blocked status a newer decision owns (for example the arbiter's own block) stays.
-      if (holdOwnsBlockedStatus(held, task, run)) {
-        await tx.update(issues).set({ status: "todo", blockedTransitionAt: null, blockedOwnerNotifiedAt: null, updatedAt: now })
-          .where(and(eq(issues.companyId, task.companyId), eq(issues.id, task.id)));
-        await persistActivity(tx as unknown as Db, { companyId: task.companyId, actorType: "system",
-          actorId: "execution-recovery", action: "issue.updated", entityType: "issue", entityId: task.id, runId: run.id,
-          details: { status: "todo", previousStatus: "blocked", reason: "native_result_committed",
-            _previous: { status: "blocked" } } });
-      }
-      await persistActivity(tx as unknown as Db, { companyId: task.companyId, actorType: "system",
-        actorId: "execution-recovery", action: "issue.execution_recovery_settled", entityType: "issue",
-        entityId: task.id, runId: run.id,
-        details: { recoveryActionId: held.id, outcome: "false_positive", reason: "native_result_committed" } });
+      await settleLockedCommittedHold(tx as unknown as Db, task, run, held, now);
     });
   }
+}
+
+async function settleLockedCommittedHold(tx: Db, task: typeof issues.$inferSelect, run: typeof heartbeatRuns.$inferSelect,
+  held: typeof issueRecoveryActions.$inferSelect, now: Date) {
+  const note = "The run's result was committed; its status decision stands.";
+  await tx.update(issueRecoveryActions).set({ status: "resolved", outcome: "false_positive", resolvedAt: now,
+    updatedAt: now, nextAction: note, resolutionNote: note, wakePolicy: null, monitorPolicy: null })
+    .where(eq(issueRecoveryActions.id, held.id));
+  // A Blocked status a newer decision owns (for example the arbiter's own block) stays.
+  if (holdOwnsBlockedStatus(held, task, run)) {
+    await tx.update(issues).set({ status: "todo", blockedTransitionAt: null, blockedOwnerNotifiedAt: null, updatedAt: now })
+      .where(and(eq(issues.companyId, task.companyId), eq(issues.id, task.id)));
+    await persistActivity(tx, { companyId: task.companyId, actorType: "system",
+      actorId: "execution-recovery", action: "issue.updated", entityType: "issue", entityId: task.id, runId: run.id,
+      details: { status: "todo", previousStatus: "blocked", reason: "native_result_committed",
+        _previous: { status: "blocked" } } });
+  }
+  await persistActivity(tx, { companyId: task.companyId, actorType: "system",
+    actorId: "execution-recovery", action: "issue.execution_recovery_settled", entityType: "issue",
+    entityId: task.id, runId: run.id,
+    details: { recoveryActionId: held.id, outcome: "false_positive", reason: "native_result_committed" } });
 }
 
 export function obsoleteExecutionConversationHold() {
