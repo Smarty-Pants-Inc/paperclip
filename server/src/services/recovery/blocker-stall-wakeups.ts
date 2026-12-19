@@ -299,26 +299,36 @@ async function makerWaiter(db: Db, stall: StallRow) {
       eq(issues.assigneeAgentId, stall.ownerAgentId), inArray(issues.status, WAKEABLE_WAITER_STATUSES), isNull(issues.hiddenAt)));
 }
 
-async function currentMakerStall(db: Db, stall: StallRow, originId: string, agentId: string | null | undefined) {
+async function currentMakerStall(db: Db, stall: StallRow, originId: string, agentId: string | null | undefined, runId?: string) {
   if (!agentId || stall.ownerAgentId !== agentId || stall.makerIssueId !== originId || !isAssignmentRefusal(stall.cause)) return null;
   const [task] = await db.select().from(issues).where(and(eq(issues.companyId, stall.companyId), eq(issues.id, stall.issueId),
     eq(issues.status, "blocked"), eq(issues.assigneeAgentId, stall.assigneeAgentId!), isNull(issues.hiddenAt)));
   if (!task) return null;
-  const route = await refusedAssignmentRoute(db, task);
+  const route = await refusedAssignmentRoute(db, task, runId);
+  if (!route?.maker && runId) {
+    // A run may carry a narrower boundary than its agent. Recheck under the
+    // recovery lock rather than leaving an undeliverable action agent-owned.
+    await recheckRefusedAssignment(db, { companyId: stall.companyId, sourceIssueId: stall.issueId,
+      id: stall.actionId, cause: stall.cause, ownerType: stall.ownerType }, { runId, agentId, originId });
+  }
   if (route?.maker?.agentId !== agentId || route.maker.issueId !== originId || route.maker.runId !== stall.makerRunId) return null;
-  return stallContext({ ...stall, title: task.title, identifier: task.identifier, nextAction: route.nextAction }, "blocker");
+  // The prepared wake can itself be saved on the origin run. Address the
+  // assignment by UUID, never by its potentially private title or identifier.
+  return { ...stallContext({ ...stall, nextAction: route.nextAction }, "blocker"), stalledIssueTitle: null, stalledIssueIdentifier: null };
 }
 
 /** A queued assignment instruction is a reference, not authority. Rebuild it on every
  * delivery, including resource retries. Dropping it leaves other wake input intact. */
 export async function currentBlockerStall(db: Db, companyId: string, issueId: string | null,
-  agentId: string | null | undefined, snapshot: unknown) {
+  agentId: string | null | undefined, snapshot: unknown, runId?: string | null) {
   const stall = snapshot as Partial<IssueBlockerStalledWakeContext> | undefined;
-  if (stall?.recoveryAction?.ownerType !== "agent" || !isAssignmentRefusal(stall.recoveryAction.cause)) return snapshot ?? null;
-  if (!issueId || !stall.stalledIssueId || !isUuidLike(stall.stalledIssueId)) return null;
+  const action = stall?.recoveryAction;
+  // Maker references have just the two IDs. Also recheck older full snapshots.
+  if (!action || (action.ownerType && !(action.ownerType === "agent" && isAssignmentRefusal(action.cause)))) return snapshot ?? null;
+  if (!issueId || !agentId || !runId || !stall?.stalledIssueId || !isUuidLike(stall.stalledIssueId)) return null;
   const [current] = await readStalls(db, { companyId, issueIds: [stall.stalledIssueId] }, 1);
-  if (!current || current.actionId !== stall.recoveryAction.id || current.ownerType !== "agent") return null;
-  return currentMakerStall(db, current, issueId, agentId);
+  if (!current || current.actionId !== action.id || current.ownerType !== "agent") return null;
+  return currentMakerStall(db, current, issueId, agentId, runId);
 }
 
 export async function wakeWaitersOfStalledIssues(db: Db, enqueueWakeup: BlockerStallWakeup,
@@ -405,7 +415,7 @@ export async function wakeWaitersOfStalledIssues(db: Db, enqueueWakeup: BlockerS
         const failedRuns = Number(failed?.runs ?? 0);
         if (failedRuns >= MAX_FAILED_STALL_DELIVERIES) {
           if (maker) await recheckRefusedAssignment(db, { companyId: stall.companyId, sourceIssueId: stall.issueId,
-            id: stall.actionId, cause: stall.cause, ownerType: stall.ownerType }, true);
+            id: stall.actionId, cause: stall.cause, ownerType: stall.ownerType }, "exhausted");
           else result.alreadyWoken += 1;
           continue;
         }
@@ -441,11 +451,14 @@ export async function wakeWaitersOfStalledIssues(db: Db, enqueueWakeup: BlockerS
         // A private stalled issue's details never reach an agent that cannot read it.
         const readable = await agentCanRead(waiter.assigneeAgentId!, waiter.responsibleUserId, stall);
         if (maker && !readable) { result.failed += 1; continue; } // Revalidate the maker on the next recovery pass.
-        const context = readable ? stallContext(stall, waiter.relation) : redactedStallContext(stall, waiter.relation);
+        // A reader of the origin run need not be able to read the refused task.
+        const context = maker ? { stalledIssueId: stall.issueId, recoveryAction: { id: stall.actionId } }
+          : readable ? stallContext(stall, waiter.relation) : redactedStallContext(stall, waiter.relation);
         try {
           const wake = await enqueueWakeup(waiter.assigneeAgentId!, {
             source: "automation", triggerDetail: "system", reason: ISSUE_BLOCKER_STALLED_WAKE_REASON,
-            payload: { issueId: waiter.id, ...context, ...(maker ? { recoveryActionId: stall.actionId } : {}) }, idempotencyKey,
+            payload: maker ? { issueId: waiter.id, stalledIssueId: stall.issueId, recoveryActionId: stall.actionId }
+              : { issueId: waiter.id, ...context }, idempotencyKey,
             requestedByActorType: "system", requestedByActorId: "issue-blocker-stall",
             contextSnapshot: { issueId: waiter.id, taskId: waiter.id, wakeReason: ISSUE_BLOCKER_STALLED_WAKE_REASON,
               // A top-level recoveryActionId would ask the maker to take over the refused task.
@@ -462,7 +475,8 @@ export async function wakeWaitersOfStalledIssues(db: Db, enqueueWakeup: BlockerS
             companyId: stall.companyId, actorType: "system", actorId: "issue-blocker-stall",
             action: "issue.blocker_stalled_wake", entityType: "issue", entityId: waiter.id,
             agentId: waiter.assigneeAgentId, issueId: waiter.id,
-            details: { stalledIssueId: stall.issueId, stalledIssueIdentifier: readable ? stall.identifier : null,
+            details: maker ? { stalledIssueId: stall.issueId, recoveryActionId: stall.actionId }
+              : { stalledIssueId: stall.issueId, stalledIssueIdentifier: readable ? stall.identifier : null,
               relation: waiter.relation, recoveryActionId: stall.actionId,
               recoveryActionKind: readable ? stall.kind : null, recoveryActionStatus: stall.status, detailsWithheld: !readable },
           });

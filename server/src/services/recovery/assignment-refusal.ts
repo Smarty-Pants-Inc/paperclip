@@ -12,7 +12,7 @@ type Task = Omit<typeof issues.$inferSelect, "description">;
 
 /** A new assignment replaces the creator's authority, including when a person made it.
  * The run that made the assignment names the return task. The parent can be unrelated. */
-async function assignmentMaker(db: Db, task: Task) {
+async function assignmentMaker(db: Db, task: Task, receivingRunId?: string) {
   const { companyId } = task;
   const [assignment] = await db.select({ action: activityLog.action, actorType: activityLog.actorType, agentId: activityLog.agentId,
     runId: activityLog.runId, assignee: sql<string | null>`coalesce(${activityLog.details}#>>'{changes,assigneeAgentId,to}',
@@ -36,7 +36,7 @@ async function assignmentMaker(db: Db, task: Task) {
       ne(issues.id, task.id), eq(issues.assigneeAgentId, agentId), isNull(issues.hiddenAt),
       inArray(issues.status, ["todo", "in_progress", "in_review", "blocked"])));
   if (!origin || !parseHeartbeatPolicy(origin.agent).wakeOnDemand || !(await evaluateAgentInvokabilityFromDb(db, origin.agent)).invokable) return null;
-  const actor = { type: "agent" as const, companyId, agentId, onBehalfOfUserId: origin.task.responsibleUserId };
+  const actor = { type: "agent" as const, companyId, agentId, runId: receivingRunId, onBehalfOfUserId: origin.task.responsibleUserId };
   const access = authorizationService(db);
   for (const issue of [origin.task, task]) {
     if (!(await access.decide({ actor, action: "issue:read", resource: { type: "issue", companyId, issueId: issue.id,
@@ -46,8 +46,8 @@ async function assignmentMaker(db: Db, task: Task) {
   return { actor, issueId: origin.task.id, agentId, runId };
 }
 
-export async function refusedAssignmentRoute(db: Db, task: Task) {
-  const maker = await assignmentMaker(db, task);
+export async function refusedAssignmentRoute(db: Db, task: Task, receivingRunId?: string) {
+  const maker = await assignmentMaker(db, task, receivingRunId);
   const boundary = task.assigneeAgentId && await describeAssignmentRefusal(db, maker?.actor ?? null, task.companyId,
     task.assigneeAgentId, task, "shared_notice");
   if (!boundary) return null;
@@ -59,7 +59,7 @@ export async function refusedAssignmentRoute(db: Db, task: Task) {
 /** The original assignment or the maker's ability to act can disappear before delivery. */
 export async function recheckRefusedAssignment(db: Db,
   prior: Pick<typeof issueRecoveryActions.$inferSelect, "companyId" | "sourceIssueId" | "id" | "cause" | "ownerType">,
-  deliveryExhausted = false) {
+  delivery?: "exhausted" | { runId: string; agentId: string; originId: string }) {
   const { companyId, sourceIssueId, id } = prior;
   return db.transaction(async tx => {
     const [task] = await tx.select().from(issues).where(and(eq(issues.companyId, companyId), eq(issues.id, sourceIssueId))).for("update");
@@ -69,16 +69,18 @@ export async function recheckRefusedAssignment(db: Db,
       eq(issueRecoveryActions.cause, prior.cause), eq(issueRecoveryActions.ownerType, prior.ownerType),
       sql`${issueRecoveryActions.evidence}->>'routingPolicy' = ${REFUSED_ASSIGNMENT_POLICY}`)).for("update");
     if (!current) return false;
+    const receiving = delivery === "exhausted" ? undefined : delivery;
+    if (receiving && (current.ownerAgentId !== receiving.agentId || current.evidence.makerIssueId !== receiving.originId)) return false;
     const actions = issueRecoveryActionService(tx);
     const route = task.assigneeAgentId === current.returnOwnerAgentId
-      ? await refusedAssignmentRoute(tx as unknown as Db, task) : null;
+      ? await refusedAssignmentRoute(tx as unknown as Db, task, receiving?.runId) : null;
     if (!route) {
       await actions.resolveActiveForIssue({ companyId, sourceIssueId, actionId: id, status: "resolved", outcome: "restored",
         resolutionNote: "The assignment changed or its boundary no longer refuses it." });
       return true;
     }
     if (current.ownerType !== "agent") return false;
-    if (!deliveryExhausted && route.maker && route.maker.agentId === current.ownerAgentId &&
+    if (delivery !== "exhausted" && route.maker && route.maker.agentId === current.ownerAgentId &&
         route.maker.issueId === current.evidence.makerIssueId && route.maker.runId === current.evidence.makerRunId) return false;
     await actions.upsertSourceScoped({ companyId, sourceIssueId, kind: "stranded_assigned_issue", cause: current.cause,
       ownerType: "board", previousOwnerAgentId: current.ownerAgentId, returnOwnerAgentId: current.returnOwnerAgentId,
