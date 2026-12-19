@@ -1205,9 +1205,11 @@ export function createSavedWorkspaceLoader(db: Db, storage: StorageService = get
     if (!saved) throw new Error("remote_workspace_snapshot_unavailable");
     const restoredBytes = saved.byteSize + (saved.gitObjectBytes ?? 0);
     if (restoredBytes > limits.maxArchiveBytes) throw unprocessable("Saved workspace is too large for Files", { code: "too_large" });
-    // Decryption can hold ciphertext, plaintext, and its atomic publication at
-    // once. Bound filesystem allocation overhead even for many tiny entries.
-    const reservation = 3 * restoredBytes + limits.maxEntries * 16 * 1024;
+    // While authenticating a delta's full base we hold its ciphertext and plaintext
+    // alongside the raw delta. The working tree may have shrunk since the base.
+    const base = saved.gitObjectBaseId ? await getWorkspaceSnapshot(db, { ...input, snapshotId: saved.gitObjectBaseId }) : null;
+    if (saved.gitObjectBaseId && !base) throw new Error("remote_workspace_snapshot_git_base_invalid");
+    const reservation = Math.max(3 * restoredBytes, saved.byteSize + 2 * (base?.byteSize ?? 0)) + limits.maxEntries * 16 * 1024;
     if (savedWorkspaceFileOpen >= limits.maxOpen || reservation > limits.maxScratchBytes - savedWorkspaceFileReservedBytes) {
       throw unprocessable("Saved workspace file extraction capacity is unavailable", { code: "workspace_unavailable" });
     }

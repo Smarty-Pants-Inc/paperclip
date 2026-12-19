@@ -23,6 +23,22 @@ function releasedRemoteLease(alias: string): string {
       OR (${verifiedResourceCleanup(alias, "lease")}))`;
 }
 
+function storedArchive(row: string): string {
+  return `${row}.object_key LIKE ${row}.company_id::text || '/workspace-snapshots/'
+    || ${row}.execution_workspace_id::text || '/' || ${row}.id::text || '/%'
+    AND ${row}.sha256 ~ '^[a-f0-9]{64}$'
+    AND ${row}.manifest_digest ~ '^[a-f0-9]{64}$'
+    AND ${row}.byte_size >= 35 AND jsonb_typeof(${row}.key) = 'object'
+    AND ${row}.key->>'scheme' = 'local_encrypted_v1'
+    AND jsonb_typeof(${row}.key->'iv') = 'string'
+    AND ${row}.key->>'iv' ~ '^[A-Za-z0-9+/]{16}$'
+    AND jsonb_typeof(${row}.key->'tag') = 'string'
+    AND ${row}.key->>'tag' ~ '^[A-Za-z0-9+/]{22}==$'
+    AND jsonb_typeof(${row}.key->'ciphertext') = 'string'
+    AND length(${row}.key->>'ciphertext') > 0
+    AND ${row}.key->>'ciphertext' ~ '^([A-Za-z0-9+/]{4})*([A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$'`;
+}
+
 /** Fixed SQL aliases only. A retained archive is data, not a running sandbox.
  * This proves only the workspace's saved state. Run, recovery, runtime-service,
  * operation and lease work still pass through their independent sleep checks. */
@@ -67,24 +83,22 @@ export function passiveRemoteWorkspace(alias: string): string {
         AND idle_remote_snapshot.company_id = ${alias}.company_id
         AND idle_remote_snapshot.execution_workspace_id = ${alias}.id
         AND idle_remote_snapshot.status = 'committed'
-        AND idle_remote_snapshot.format = 'paperclip.remote-workspace-archive.v1'
+        AND ((idle_remote_snapshot.format = 'paperclip.remote-workspace-archive.v1'
+              AND idle_remote_snapshot.metadata->>'gitObjectBaseId' IS NULL)
+          OR (idle_remote_snapshot.format = 'paperclip.remote-workspace-archive.v2'
+            AND EXISTS (SELECT 1 FROM execution_workspace_snapshots idle_base
+              WHERE idle_base.company_id = idle_remote_snapshot.company_id
+                AND idle_base.execution_workspace_id = idle_remote_snapshot.execution_workspace_id
+                AND idle_base.id::text = idle_remote_snapshot.metadata->>'gitObjectBaseId'
+                AND idle_base.generation < idle_remote_snapshot.generation
+                AND idle_base.status IN ('committed', 'superseded') AND idle_base.last_error IS NULL
+                AND idle_base.format = 'paperclip.remote-workspace-archive.v1'
+                AND idle_base.metadata->>'gitObjectBaseId' IS NULL AND ${storedArchive("idle_base")})))
         AND idle_remote_snapshot.generation > 0 AND idle_remote_snapshot.epoch > 0
         -- An unchanged final save can reuse an older committed snapshot.
         AND CASE WHEN jsonb_typeof(${authority}->'epoch') = 'number' THEN
           (${authority}->>'epoch')::numeric >= idle_remote_snapshot.epoch ELSE false END
-        AND idle_remote_snapshot.object_key LIKE idle_remote_snapshot.company_id::text || '/workspace-snapshots/'
-          || idle_remote_snapshot.execution_workspace_id::text || '/' || idle_remote_snapshot.id::text || '/%'
-        AND idle_remote_snapshot.sha256 ~ '^[a-f0-9]{64}$'
-        AND idle_remote_snapshot.manifest_digest ~ '^[a-f0-9]{64}$'
-        AND idle_remote_snapshot.byte_size >= 35 AND jsonb_typeof(idle_remote_snapshot.key) = 'object'
-        AND idle_remote_snapshot.key->>'scheme' = 'local_encrypted_v1'
-        AND jsonb_typeof(idle_remote_snapshot.key->'iv') = 'string'
-        AND idle_remote_snapshot.key->>'iv' ~ '^[A-Za-z0-9+/]{16}$'
-        AND jsonb_typeof(idle_remote_snapshot.key->'tag') = 'string'
-        AND idle_remote_snapshot.key->>'tag' ~ '^[A-Za-z0-9+/]{22}==$'
-        AND jsonb_typeof(idle_remote_snapshot.key->'ciphertext') = 'string'
-        AND length(idle_remote_snapshot.key->>'ciphertext') > 0
-        AND idle_remote_snapshot.key->>'ciphertext' ~ '^([A-Za-z0-9+/]{4})*([A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$'
+        AND ${storedArchive("idle_remote_snapshot")}
         AND idle_remote_snapshot.delete_after IS NULL AND idle_remote_snapshot.last_error IS NULL
         AND idle_remote_save.company_id = ${alias}.company_id
         AND idle_remote_save.execution_workspace_id = ${alias}.id

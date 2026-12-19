@@ -520,19 +520,29 @@ network checkout it compares the normalized object path, byte length and
 SHA-256 against the verified full snapshot. This includes the root checkout
 when its origin matches the Git source's `repoUrl`, as well as named repositories.
 The PCWS1 container's v2 manifest lists borrowed bodies under `gitObjectBase`
-and carries the rest, including the
-working tree, index, refs, new objects and local commits. Staged changes,
+and carries the rest, including the working tree, index, refs, new objects and
+local commits. The ledger's `format` records the inner archive version: v1 for
+a full save, v2 for a delta. Idle detection requires a matching, retained v1
+base for a saved v2 workspace. Staged changes,
 linked worktrees, in-progress operations, shallow repositories and submodules
 keep their normal full Git storage. Existing self-contained v1 saves still read
 without a dependency.
 
 The next changed save starts a fresh full base if an old pack disappears,
 new object bytes exceed half the base object bytes, the base reaches seven
-days, or its storage identity cannot be verified. `workspace_operations`
-records the decision, renewal reason and referenced and carried object bytes
-in `metadata.saveTiming.gitObjects`. A replacement or recovery attachment
-resolves the base offline and verifies each referenced body before publishing
-files. A missing or mismatched base fails with
+days, or its storage identity cannot be verified. A base over 2.5 GiB is
+ineligible (`budget`): the save stays full. `workspace_operations` records the
+decision, renewal reason and referenced and carried object bytes in
+`metadata.saveTiming.gitObjects`.
+
+A cold restore including recovery uses two object GETs for a delta instead of
+one for a full save, excluding retries. It downloads the complete delta and
+one complete base. `metadata.restoreTiming.bytes` counts both. This trades
+more bytes on cold restores for fewer on repeated saves. Before extraction,
+the controller authenticates both archives, checks the base manifest against
+its ledger digest and the delta, and hashes every base file, including those
+not borrowed. It copies only borrowed bytes from private scratch. A missing
+or mismatched base fails with
 `remote_workspace_snapshot_git_base_invalid`; it never triggers a fresh clone.
 
 The upload journal records `metadata.gitObjectBaseId` and `gitObjectBytes`
@@ -544,6 +554,12 @@ compatibility pin exists only on `remote_workspace_snapshot` operations, never
 on a migration. It has no worktree path. A renewed full save does not inherit
 it, and the next delta pins only its new base. Both workers disregard deleted
 dependents. Older readers still reject the v2 manifest before extraction.
+
+The seven-day renewal is a limit on **new reuse**, not a deletion deadline.
+Each chain can retain one extra full base (at most 2.5 GiB) for as long as any
+dependent survives, even for a dormant workspace. Multiple retained chains can
+coexist across renewals. The normal grace applies after the last pin releases.
+A hard expiry on a referenced base would make a retained save unrestorable.
 
 The current snapshot and active run/restore/recovery/unfinished-operation
 references pin saved data. Unreferenced superseded versions receive a seven-day

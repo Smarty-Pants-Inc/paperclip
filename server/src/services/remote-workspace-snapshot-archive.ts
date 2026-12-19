@@ -12,7 +12,7 @@ export const REMOTE_WORKSPACE_CAPTURE_POLICY_VERSION = 3;
 export type GitObjectFile = { path: string; type: "file"; mode: number; size: number; sha256: string };
 export type GitObjectBase = { snapshotId: string; manifestDigest: string; files: GitObjectFile[] };
 export type GitObjectPlan = GitObjectBase & { parentBytes?: number; repositories: Array<{ relativePath: string; originDigest: string }> };
-export type GitObjectTiming = { outcome: "reused" | "renewed"; reason?: "disabled" | "initial" | "age" | "unavailable" | "repack" | "threshold" | "unsupported";
+export type GitObjectTiming = { outcome: "reused" | "renewed"; reason?: "disabled" | "initial" | "age" | "budget" | "unavailable" | "repack" | "threshold" | "unsupported";
   referencedBytes: number; carriedBytes: number };
 
 /**
@@ -52,7 +52,7 @@ export async function workspaceArchive(input: {
    * afterwards; use this only for a disposable copy of a durably saved archive.
    */
   consumeArchive?: boolean;
-}): Promise<{ schema: "paperclip.remote-workspace-archive.v1"; manifestDigest: string; byteSize: number; sha256: string; entries: number; gitObjects?: GitObjectTiming }> {
+}): Promise<{ schema: "paperclip.remote-workspace-archive.v1" | "paperclip.remote-workspace-archive.v2"; manifestDigest: string; byteSize: number; sha256: string; entries: number; gitObjects?: GitObjectTiming }> {
   const fs = await import("node:fs/promises");
   const { createReadStream } = await import("node:fs");
   const path = await import("node:path");
@@ -60,6 +60,7 @@ export async function workspaceArchive(input: {
   const crypto = await import("node:crypto");
   const child = await import("node:child_process");
   const schema = "paperclip.remote-workspace-archive.v1" as const;
+  const deltaSchema = "paperclip.remote-workspace-archive.v2" as const;
   const magic = Buffer.from("PCWS1\n");
   const singlePass = input.singlePass === true || input.kind === "check";
   type Entry = { path: string; type: "directory" | "file" | "symlink"; mode?: number; size?: number; sha256?: string; target?: string };
@@ -850,8 +851,8 @@ export async function workspaceArchive(input: {
         }
       }
       const entries = omitted.size ? all.filter(entry => !omitted.has(entry.path)) : all;
-      const manifest = { ...full, schema: omitted.size ? "paperclip.remote-workspace-archive.v2" : schema, entries,
-        ...(omitted.size ? { gitObjectBase: { snapshotId: plan!.snapshotId, manifestDigest: plan!.manifestDigest, files: [...omitted.values()] } } : {}) };
+      const manifest = { ...full, schema: omitted.size ? deltaSchema : schema, entries,
+        ...(omitted.size ? { gitObjectBase: { snapshotId: plan!.snapshotId, manifestDigest: plan!.manifestDigest, files: [...omitted.values()] } } : {}) } as const;
       let body = Buffer.from(JSON.stringify(manifest));
       if (body.length > 64 * 1024 * 1024) fail("manifest_too_large");
       const length = Buffer.alloc(4); length.writeUInt32BE(body.length);
@@ -938,7 +939,7 @@ export async function workspaceArchive(input: {
       if (input.manifestPath) await fs.writeFile(input.manifestPath, body, { flag: "wx", mode: 0o600 });
       const content = await hashFile(input.archivePath);
       completed = true;
-      return { schema, manifestDigest: manifestHash(manifest), ...content, entries: all.length, ...(objectBytes ? { gitObjects } : {}) };
+      return { schema: manifest.schema, manifestDigest: manifestHash(manifest), ...content, entries: all.length, ...(objectBytes ? { gitObjects } : {}) };
     } finally {
       if (archiveCreated && !completed) await fs.rm(input.archivePath, { force: true });
       await fs.rm(scratch, { recursive: true, force: true });
@@ -961,7 +962,7 @@ export async function workspaceArchive(input: {
     check();
     const manifest = JSON.parse(bytes.toString("utf8")) as { schema: string; entries: Entry[]; gitObjectBase?: GitObjectBase };
     if (!Array.isArray(manifest.entries) || manifestHash(manifest) !== input.expectedManifestDigest) fail("manifest_mismatch");
-    if (manifest.schema === "paperclip.remote-workspace-archive.v2" && Array.isArray(manifest.gitObjectBase?.files) && manifest.gitObjectBase.files.length) {
+    if (manifest.schema === deltaSchema && Array.isArray(manifest.gitObjectBase?.files) && manifest.gitObjectBase.files.length) {
       // The controller appended these verified file bodies. The normal path, parent, size and digest checks below
       // also cover them before publishing. A raw delta alone cannot pass the size check.
       manifest.entries = manifest.entries.concat(manifest.gitObjectBase.files);
@@ -1027,7 +1028,7 @@ export async function workspaceArchive(input: {
     const content = consume ? { sha256: "", byteSize: archiveSize } : await hashFile(input.archivePath);
     check();
     await fs.rename(staging, input.targetDir!); staging = undefined;
-    return { schema, manifestDigest: input.expectedManifestDigest!, ...content, entries: manifest.entries.length };
+    return { schema: manifest.gitObjectBase ? deltaSchema : schema, manifestDigest: input.expectedManifestDigest!, ...content, entries: manifest.entries.length };
   } finally {
     await archive.close();
     if (staging) {
@@ -1162,13 +1163,13 @@ export async function readRemoteWorkspaceArchiveManifest(archivePath: string, ex
     if (crypto.createHash("sha256").update(bytes).digest("hex") !== expectedManifestDigest) {
       throw new Error("remote_workspace_archive_manifest_mismatch");
     }
-    const manifest = JSON.parse(bytes.toString()) as { schema: string; entries: Array<{ type: string; path: string }>; gitObjectBase?: GitObjectBase };
+    const manifest = JSON.parse(bytes.toString()) as { schema: string; entries: Array<GitObjectFile | { type: "symlink" | "directory"; path: string }>; gitObjectBase?: GitObjectBase };
     if (!Array.isArray(manifest.entries) || (manifest.gitObjectBase === undefined
       ? manifest.schema !== "paperclip.remote-workspace-archive.v1"
       : manifest.schema !== "paperclip.remote-workspace-archive.v2" || !manifest.gitObjectBase?.files?.length)) {
       throw new Error("remote_workspace_archive_manifest_mismatch");
     }
-    return manifest;
+    return { ...manifest, bodyOffset: 10 + size };
   } finally { await archive.close(); }
 }
 

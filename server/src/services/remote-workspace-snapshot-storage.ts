@@ -22,6 +22,8 @@ const SCHEMA = "paperclip.workspace-snapshot.v1";
 const KEY_SCHEMA = "paperclip.workspace-snapshot-key.v1";
 const MAGIC = Buffer.from("PCWSE1\n");
 const FORMAT = "paperclip.remote-workspace-archive.v1";
+// Limit the extra retained archive and the extra GET on a cold restore. Never expire an existing dependency.
+export const MAX_GIT_OBJECT_BASE_BYTES = 2.5 * 1024 ** 3;
 const DOWNLOAD_IDLE_TIMEOUT_MS = 5 * 60_000;
 type SnapshotRow = typeof executionWorkspaceSnapshots.$inferSelect;
 export interface WorkspaceSnapshotRef {
@@ -377,12 +379,16 @@ async function uploadVerifiedWorkspaceSnapshot(input: WorkspaceSnapshotUpload, v
           eq(workspaceOperations.id, current.sourceOperationId)));
         if (owner?.phase !== "remote_workspace_snapshot") failure("git_base_invalid");
         const [held] = await tx.select({ status: executionWorkspaceSnapshots.status, generation: executionWorkspaceSnapshots.generation,
+          format: executionWorkspaceSnapshots.format, byteSize: executionWorkspaceSnapshots.byteSize,
           digest: executionWorkspaceSnapshots.manifestDigest, metadata: executionWorkspaceSnapshots.metadata })
           .from(executionWorkspaceSnapshots).where(scope({ ...input, snapshotId: base.id })).for("update");
         if (!held || !["committed", "superseded"].includes(held.status) || held.generation >= current.generation
+          || held.format !== FORMAT || !held.byteSize || held.byteSize > MAX_GIT_OBJECT_BASE_BYTES
           || held.digest !== base.digest || held.metadata?.gitObjectBaseId) failure("git_base_invalid");
       }
-      await tx.update(executionWorkspaceSnapshots).set({ metadata: { ...current.metadata, uploads: [...previous, attempt],
+      // Journal the format with its dependency, including for a later recovery of this upload.
+      await tx.update(executionWorkspaceSnapshots).set({ format: base ? "paperclip.remote-workspace-archive.v2" : FORMAT,
+        metadata: { ...current.metadata, uploads: [...previous, attempt],
         // The prior retention worker only recognizes the workspace/snapshot pair in this array.
         // A fresh full row never inherits it. Both readers release the pin when this row is deleted.
         ...(base ? { gitObjectBaseId: base.id, gitObjectBytes: base.bytes,
