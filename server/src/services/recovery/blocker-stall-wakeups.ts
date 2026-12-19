@@ -39,6 +39,7 @@ import { recheckRefusedAssignment, refusedAssignmentRoute } from "./assignment-r
 import { parseHeartbeatPolicy } from "../heartbeat/timer-policy.js";
 import { authorizationService } from "../authorization.js";
 import { preparedStatements } from "../prepared-statements.js";
+import { awaitingWorkspaceAdoption } from "../workspace-recovery-source.js";
 import { readRemoteWorkspaceWriterHold, REMOTE_WORKSPACE_WRITER_PENDING_MESSAGE,
   remoteWorkspaceHoldRefusesStart } from "../remote-workspace-writer-hold.js";
 
@@ -82,6 +83,17 @@ export function issueBlockerStalledWakeKey(input: { waiterIssueId: string; stall
   return [ISSUE_BLOCKER_STALLED_WAKE_REASON, input.waiterIssueId, input.stalledIssueId, input.recoveryActionId].join(":");
 }
 
+/** Stop keeps its board watchdog for repair proof. Until adoption, a conservative
+ * file hold is not a request to Retry. Missing evidence (SQL UNKNOWN), proven
+ * copy-back failures and exhausted hand-backs must still reach the waiters. */
+function resolvedBoardStall() {
+  const pending = and(awaitingWorkspaceAdoption("restore"),
+    sql`${issueRecoveryActions.evidence}->>'workspaceRestoreFailure' = 'restore_failed'`,
+    sql`not (${issueRecoveryActions.evidence} ? 'filesNotPutBack')`);
+  return and(eq(issueRecoveryActions.status, "resolved"), eq(issueRecoveryActions.outcome, "blocked"),
+    eq(issueRecoveryActions.ownerType, "board"), sql`(${pending}) is not true`);
+}
+
 /**
  * Recovery-action rows that keep a company in the recovery-action sweep: open
  * actions, and a board action resolved as "blocked" on an issue that is still
@@ -91,8 +103,7 @@ export function issueBlockerStalledWakeKey(input: { waiterIssueId: string; stall
 export function recoveryActionSweepCondition() {
   return or(
     sql`${issueRecoveryActions.status} in ('active', 'escalated')`,
-    and(eq(issueRecoveryActions.status, "resolved"), eq(issueRecoveryActions.outcome, "blocked"),
-      eq(issueRecoveryActions.ownerType, "board"),
+    and(resolvedBoardStall(),
       sql`exists (select 1 from ${issues} stalled where stalled.id = ${issueRecoveryActions.sourceIssueId}
         and stalled.company_id = ${issueRecoveryActions.companyId} and stalled.status = 'blocked')`),
     // A legacy subtask moved to its own workspace whose wake is still owed.
@@ -136,8 +147,7 @@ async function readStalls(db: Db, filter: StallFilter, limit = MAX_STALLS_PER_PA
           // A final board refusal is not a request to the old maker via a parent edge.
           sql`${issueRecoveryActions.evidence}->>'routingPolicy' is distinct from ${REFUSED_ASSIGNMENT_POLICY}`,
           or(eq(issueRecoveryActions.ownerType, "board"), eq(issueRecoveryActions.status, "escalated"))),
-        and(eq(issueRecoveryActions.status, "resolved"), eq(issueRecoveryActions.outcome, "blocked"),
-          eq(issueRecoveryActions.ownerType, "board"), eq(issues.status, "blocked")),
+        and(resolvedBoardStall(), eq(issues.status, "blocked")),
       ),
       // Only the issue's latest action describes its current state.
       sql`not exists (select 1 from ${issueRecoveryActions} newer
