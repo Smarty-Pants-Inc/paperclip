@@ -1616,7 +1616,7 @@ const RUNNER_SUSPENSION_PROOF_SETTLE_MS = 3_000;
 const RUNNER_CLOSE_EXIT_PROBE_SLICE_MS = 5_000;
 const RUNNER_CONNECTED_EXIT_PROBE_SLICE_MS = 1_000;
 
-type CloseTimingStep = "exitProbe" | "barrierExitProbe" | "retainProbe" | "adoptedExitProbe" | "lateProofRead";
+type CloseTimingStep = "exitProbe" | "barrierExitProbe" | "retainProbe" | "adoptedExitProbe" | "lateProofRead" | "custodyFlush";
 type CloseTimings = Record<string, number>;
 
 async function closeStepWithin<T>(
@@ -6272,13 +6272,14 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
   async #drainSettledProviderEventsBeforeSuspend(
     timeoutMs = coldAdmissionTimeoutMs(this.options.provider, this.options.acpxAgent, false),
     providerStopConfirmed = false,
+    heldForColdClose?: () => boolean,
   ): Promise<boolean> {
     const core = this.#core;
     if (!core) return false;
     try {
       const drained = await awaitProviderDrainBarrier({
         readProviderState: () => this.#providerDrainState(),
-        semanticResultsSettled: () => core.semanticToolResultsSettled()
+        semanticResultsSettled: () => core.semanticToolResultsSettled() || heldForColdClose?.() === true
           || (this.options.recoveryPurpose === "stop_cleanup" && providerStopConfirmed),
         commands: () => core.store.state.commands,
         queueDrain: (commandId) => {
@@ -6608,6 +6609,9 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     let runnerSuspended = false;
     let providerDrained = false;
     let cleanupProviderStopConfirmed = false;
+    // Only a cold close can use a flushed, pinned controller hold. Never count it
+    // as delivery or use it for warm authority rotation, replay or pruning.
+    let heldForColdClose: (() => boolean) | undefined;
     let suspensionRequired = false;
     // runnerd exited on its own, unsuspended, while the session was open: it
     // was lost (killed or crashed), not stopped or broken by this close.
@@ -6672,6 +6676,17 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
           Date.now() < preparationDeadline
         ) {
           this.#pumpEventsSafely();
+          const core = this.#core;
+          const source = this.#eventIdentity?.runId;
+          if (!heldForColdClose && this.options.provider === "pi_rpc" && source && !this.#ownsRoot &&
+              "semanticToolResultsHeld" in core && typeof core.semanticToolResultsHeld === "function" &&
+              core.store.state.commands.some(c => c.type === "semantic_tool.result" && c.status === "failed")) {
+            const held = core.semanticToolResultsHeld.bind(core);
+            const flushed = await closeStepWithin(timings, "custodyFlush", () => core.flushCheckpoint(), preparationDeadline)
+              .catch(() => ({ answered: false as const }));
+            heldForColdClose = () => flushed.answered && this.#core === core && this.#eventIdentity?.runId === source && held(source) === true;
+          }
+          if (heldForColdClose?.()) break;
           await new Promise((resolveWait) => setTimeout(resolveWait, 5));
         }
         // The drain always needs one real command round trip to the runner
@@ -6689,6 +6704,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
           providerDrained = await this.#drainSettledProviderEventsBeforeSuspend(
             Math.min(5_000, Math.max(0, preparationDeadline - Date.now())),
             cleanupProviderStopConfirmed,
+            heldForColdClose,
           );
         }
         timings.drainMs = Date.now() - drainStartedAt;
@@ -6882,7 +6898,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     const settledApartFromSuspension = () =>
       preparationConfirmed &&
       providerDrained &&
-      (this.#core?.semanticToolResultsSettled() === true || cleanupProviderStopConfirmed) &&
+      (this.#core?.semanticToolResultsSettled() === true || heldForColdClose?.() === true || cleanupProviderStopConfirmed) &&
       (finalProviderState === null ||
         (finalProviderState !== "unreadable" &&
           finalProviderState.pendingEventCount === 0 &&

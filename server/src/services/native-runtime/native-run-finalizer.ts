@@ -38,6 +38,7 @@ import { hasPendingNativeChildCompletion } from "./native-child-completion-deliv
 import { settleExternalConversation } from "../slack-conversation-lifecycle.js";
 import { executionFailureRetryCount } from "../execution-recovery-attempt.js";
 import { isFailedTurnContinuationRun } from "./native-failed-turn-continuation.js";
+import { TOOL_OUTPUT_CUSTODY_FAILURE } from "./tool-output-custody.fork.js";
 import { readPersistedNativeFailureEvidence } from "./native-provider-failure-evidence.js";
 import { applyNativeAcceptedOutcome, nativeEffectiveTerminal, readNativeAcceptedOutcome } from "./native-accepted-outcome.js";
 import { NATIVE_TOOL_RECEIPT_LIMIT_CODE, cancelStoppedRunContinuation, nativeRunHasStopRequest, readPersistedNativeToolReceiptLimitStop } from "./native-tool-receipt-limit.js";
@@ -2192,7 +2193,9 @@ export async function finalizeNativeRun(input: {
       hasPendingChildCompletion,
       providerModelRejected: providerFailure?.errorCode === "native_provider_model_rejected" && ownsProviderFailureDecision,
       providerOverloaded: providerFailure?.errorCode === "native_provider_overloaded" && ownsProviderFailureDecision,
-      providerFailureSuperseded: providerFailure?.errorCode === "native_provider_overloaded" && !ownsProviderFailureDecision,
+      toolOutputCustodyFailed: providerFailure?.errorCode === TOOL_OUTPUT_CUSTODY_FAILURE && ownsProviderFailureDecision,
+      providerFailureSuperseded: !ownsProviderFailureDecision && (providerFailure?.errorCode === "native_provider_overloaded"
+        || providerFailure?.errorCode === TOOL_OUTPUT_CUSTODY_FAILURE),
       toolReceiptLimitStopped,
       environmentBlocker: terminalState === "succeeded" && ownsProviderFailureDecision && !reviewContext && !stopRequested
         && isNativeEnvironmentBlocker(result),
@@ -2411,6 +2414,7 @@ export async function finalizeNativeRun(input: {
           ? { agentId: run.agentId, reviewContext }
           : undefined,
         requireProviderFailureOwner: decision.reasonCode?.startsWith("native_provider_overloaded")
+          || decision.reasonCode === TOOL_OUTPUT_CUSTODY_FAILURE
           || decision.reasonCode === "native_run_failed_continuation_exhausted"
           || decision.reasonCode === NATIVE_TOOL_RECEIPT_LIMIT_CODE
           || decision.reasonCode === NATIVE_ENVIRONMENT_BLOCKER_CODE
