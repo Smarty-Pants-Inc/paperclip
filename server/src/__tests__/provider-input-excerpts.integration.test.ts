@@ -11,6 +11,7 @@ import { ensureNativeCompletionContract, nativeCompletionRequestsWithSources } f
 import { buildNativeSessionHandoff } from "../services/native-runtime/native-session-handoff.js";
 import { maskProviderInputAfterEnvironment } from "../services/provider-input-redaction.js";
 import { createRunOutputSecretStore } from "../services/run-secret-redaction.js";
+import { preparedContextSnapshot } from "../services/withheld-answers.js";
 import { describeEmbeddedPostgres, seedCompanyWithBoardAccess, useEmbeddedPostgres } from "./helpers/route-test-harness.js";
 
 describeEmbeddedPostgres("provider input excerpts", () => {
@@ -191,6 +192,71 @@ describeEmbeddedPostgres("provider input excerpts", () => {
       prefix: preview?.body === expected.slice(0, boardChatLimit) })
       .toEqual({ leaked: false, full: true, local: true, clipped: true, prefix: true });
   });
+
+  it("projects seeded registration orders and cut positions from the original text", async () => {
+    const seed = 0x28261200, count = 34;
+    console.info(`Provider excerpt seed=${seed}, cases=${count}`);
+    let state = seed;
+    const random = (limit: number) => Math.floor(((state = (Math.imul(state, 1664525) + 1013904223) >>> 0) / 2 ** 32) * limit);
+    const word = (length: number) => Array.from({ length }, () => String.fromCharCode(65 + random(26))).join("");
+    for (let index = 0; index < count; index++) {
+      const chat = index % 2 === 1;
+      const limit = chat ? boardChatLimit : 1_200;
+      const order = ["prefix", "suffix", "early", "late"][Math.floor(index / 2) % 4];
+      const name = index === 0 ? "annotation fits after early prefix" : index === 1 ? "preview ends in unrelated HTTPS scheme"
+        : `${limit} ${order} ${index}`;
+      const first = index === 1 ? "https://" + word(40) : word(index === 0 ? 64 : 16 + random(60));
+      const last = word(index < 2 ? 16 : 12 + random(20));
+      const value = first + last;
+      const lead = index === 1 ? "" : "x".repeat(index === 0 ? 1_150 : limit - random(first.length + last.length + 10));
+      const tail = index === 0 ? " end" : index === 1 ? "x".repeat(11_978) + "https://example.test/keep"
+        : "y".repeat(1 + random(115)) + " end";
+      const body = lead + value + tail, expected = lead + REDACTED_EVENT_VALUE + tail;
+      const f = await task(chat);
+      const { db } = ctx;
+      const { companyId, issueId } = f;
+      if (index !== 1 && order !== "late") await f.register(order === "prefix" ? first : order === "suffix" ? last : value);
+      const context: Record<string, unknown> = { issueId, taskId: issueId, conversationMode: chat, wakeReason: "issue_commented" };
+      if (chat) {
+        const [comment] = await db.insert(issueComments).values({ companyId, issueId, authorUserId: f.userId, authorType: "user", body }).returning();
+        Object.assign(context, { source: "issue.comment", wakeCommentId: comment!.id, wakeCommentIds: [comment!.id] });
+      } else {
+        const [doc] = await db.insert(documents).values({ companyId, latestBody: "Document" }).returning();
+        const documentId = doc!.id, documentKey = "notes";
+        await db.insert(issueDocuments).values({ companyId, issueId, documentId, key: documentKey });
+        const position = { normalizedStart: 0, normalizedEnd: 1, markdownStart: 0, markdownEnd: 1 };
+        const [thread] = await db.insert(documentAnnotationThreads).values({ companyId, issueId, documentId, documentKey,
+          originalRevisionNumber: 1, currentRevisionNumber: 1, selectedText: "D", ...position,
+          anchorSelector: { quote: { exact: "D", prefix: "", suffix: "ocument" }, position } }).returning();
+        const [annotation] = await db.insert(documentAnnotationComments).values({ companyId, issueId, documentId,
+          threadId: thread!.id, authorType: "user", authorUserId: f.userId, body }).returning();
+        context.annotationCommentId = annotation!.id;
+      }
+      const preparation = createHeartbeatRunPreparation(db);
+      const issue = await preparation.getIssueExecutionContext(companyId, issueId);
+      const prepared = await prepareHeartbeatTaskContext(db, {
+        run: { id: f.runId }, agent: f.agent, task: { issueRef: issue, issueContext: issue, context, taskSession: null },
+        policy: { trustPreset: { kind: "standard" }, experimentalInstanceSettings: {}, recovering: false },
+        services: { issuesSvc: issueService(db), getPinnedSkillTestContext: preparation.getPinnedSkillTestContext },
+      });
+      if (order !== "early") await f.register(value);
+      const { paperclipWakePayload, safeWakeComments, safeWakeCommentContext, refreshProviderExcerpts } = prepared;
+      const locals = await maskProviderInputAfterEnvironment(db, f.scope, context,
+        { paperclipWakePayload, safeWakeComments, safeWakeCommentContext }, refreshProviderExcerpts);
+      const snapshot = await preparedContextSnapshot(db, context, f.scope);
+      const { requests } = nativeCompletionRequestsWithSources(locals.safeWakeComments);
+      const projections = JSON.stringify([context, locals, snapshot, requests]);
+      const preview = (wake: typeof paperclipWakePayload) => chat ? wake?.comments[0]?.body
+        : wake?.documentReviewContext?.documents[0]?.threads[0]?.comments[0]?.body;
+      const cut = expected.slice(0, limit);
+      const full = (context.paperclipWakeComment as { body?: string } | undefined)?.body;
+      expect.soft({ leaks: [first, last, value].some(part => projections.includes(part)),
+        local: preview(locals.paperclipWakePayload) === cut, wake: preview(context.paperclipWake as typeof paperclipWakePayload) === cut,
+        stored: preview(snapshot.paperclipWake as typeof paperclipWakePayload) === cut,
+        complete: !chat || (full === expected && full.startsWith(cut) && requests[0] === cut) }, `${seed} ${name}`)
+        .toEqual({ leaks: false, local: true, wake: true, stored: true, complete: true });
+    }
+  }, 60_000);
 
   it("masks both edges of history before inserting the omission marker", async () => {
     const f = await task();
