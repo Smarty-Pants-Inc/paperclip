@@ -376,6 +376,9 @@ export function projectTaskInterruption(issue: ProjectionIssue, input: Projectio
     return { intentId: input.wait?.id ?? null, responsibility: "user", state: "waiting_for_user", userAction: "question",
       canRetry: presentation?.canRetry === true && presentation.retryAction !== "move_forward" && !input.wait && !input.retryWait && !input.paused,
       nextRetryAt: null, sourceRunIds: input.run ? [input.run.id] : [], observedRunId: input.run?.id ?? null };
+  if (presentation?.canRetry && input.run?.errorCode === "low_trust_boundary_mismatch" && input.run.agentId === issue.assigneeAgentId &&
+      (!input.projectAccessAllowed || !input.workspaceSelectionAvailable))
+    presentation = { ...presentation, canRetry: false };
   if (presentation?.canRetry && input.run?.errorCode === NATIVE_SESSION_CLEANUP_QUARANTINED && input.cleanupSettling)
     presentation = { ...presentation, canRetry: false };
   // An unchanged retry cannot make the same known input smaller. Carry a
@@ -1082,8 +1085,8 @@ export async function taskInterruptionPresentations(
   const settledIssueIds = activeRuns.filter(run => run.completedTurnCleanup).map(run => run.issueId);
   const parentIds = activeIssues.filter(issue => issue.status === "blocked" && runMap.get(issue.id)?.status === "succeeded"
     && queuedCommentIssueIds.has(issue.id)).map(issue => issue.id);
-  const deniedIssues = activeIssues.filter(issue => issue.assigneeAgentId
-    && deniedProjectId(issue, runMap.get(issue.id)) !== undefined);
+  const deniedIssues = activeIssues.filter(issue => issue.assigneeAgentId &&
+    (deniedProjectId(issue, runMap.get(issue.id)) !== undefined || runMap.get(issue.id)?.errorCode === "low_trust_boundary_mismatch"));
   const resumeCandidates = activeRuns.filter(run => run.nativeResumeAt);
   const cleanupEntries = activeRuns.flatMap(run => run.errorCode === NATIVE_SESSION_CLEANUP_QUARANTINED ? [{ issueId: run.issueId, run }] : []);
   const recoveryRuns = activeRuns.filter(run => {
@@ -1327,7 +1330,8 @@ export async function taskInterruptionPresentations(
   const projectionInputs = new Map<string, ProjectionState>();
   for (const issue of selected) {
     const required = requirements.get(issue.id);
-    const denied = required?.projectIds.filter(projectId => currentAccess.get(`${issue.assigneeAgentId}:${projectId}`) !== true);
+    const denied = required?.projectIds.filter(projectId => required.outsideBoundary.includes(projectId) ||
+      currentAccess.get(`${issue.assigneeAgentId}:${projectId}`) !== true);
     const facts = { run: runMap.get(issue.id), action: actionMap.get(issue.id), wait: waitMap.get(issue.id),
       retryWait: retryWaitMap.get(issue.id) };
     const projectionInput: ProjectionState = { ...facts,

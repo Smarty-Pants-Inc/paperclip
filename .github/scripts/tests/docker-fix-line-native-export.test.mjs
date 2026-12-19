@@ -28,7 +28,7 @@ test("fix-line exports the native Runner cache without delaying the image push",
   assert.match(exportStep, /^        if: steps\.native\.outputs\.export == 'true'$/m);
   assert.match(exportStep, /^          target: runner-artifacts-runnerd$/m);
   assert.match(exportStep, /^          outputs: type=cacheonly$/m);
-  assert.match(exportStep, /^          cache-to: type=registry,ref=\$\{\{ vars\.FIX_LINE_ECR_REGISTRY \}\}\/paperclip-v2:buildcache-runnerd,/m);
+  assert.match(exportStep, /^          cache-to: type=registry,ref=\$\{\{ steps\.cache\.outputs\.to \}\}:buildcache-runnerd,/m);
   assert.match(exportStep, /^          builder: &build-instance \$\{\{ steps\.builder\.outputs\.name \}\}$/m);
   assert.match(exportStep, /^          cache-from: &cache-import \|\n.*:buildcache-runnerd\n.*:buildcache\n/m);
 
