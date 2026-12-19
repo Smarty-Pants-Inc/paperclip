@@ -51,6 +51,17 @@ export function workspaceRecoveryActionEligible() {
         and ${issueRecoveryActions.evidence}#>>'{historicalWorkspaceSource,runId}' = ${runId}))))`;
 }
 
+/** An action the next adoption pass can take. Export-only actions are not restore holds. */
+export function awaitingWorkspaceAdoption(source: "restore" | "restore_or_export") {
+  const restore = sql`${issueRecoveryActions.evidence}->'workspaceRestoreRecovery'->>'schema' = 'paperclip.workspace-restore-recovery.v1'`;
+  return and(
+    workspaceRecoveryActionEligible(),
+    sql`not (${issueRecoveryActions.evidence} ? 'systemRecovery')`,
+    sql`${issueRecoveryActions.evidence}->>'runId' ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'`,
+    source === "restore" ? restore : or(restore, inArray(issueRecoveryActions.cause, workspaceExportCauses)),
+  )!;
+}
+
 export function workspaceRecoverySourceEligible(includeCompleted = false) {
   const actionEligible = workspaceRecoveryActionEligible();
   return and(

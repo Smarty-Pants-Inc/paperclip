@@ -56,6 +56,8 @@ overrides:
   # lockfile refresh's release-age check; widen them once newer ones qualify.
   "body-parser@>=2.0.0 <2.4.0": "^2.4.0"
   "follow-redirects@<1.16.2": "^1.16.2"
+  # Remove after 2026-12-21 02:15Z, when global-agent 4.1.11 qualifies for the three-day release-age policy.
+  global-agent: "4.1.10"
   "undici@>=6.0.0 <6.29.1": "^6.29.1"
   "undici@>=7.0.0 <7.30.1": "^7.30.1"
   "undici@>=8.0.0 <8.12.2": "^8.12.2"
