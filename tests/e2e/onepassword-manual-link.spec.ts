@@ -74,7 +74,14 @@ async function setVaultStatus(page: Page, vaultId: string, status: "ready" | "wa
   expect(patched.ok(), `vault update failed ${patched.status()}: ${await patched.text()}`).toBe(true);
   const read = await page.request.get(`/api/secret-provider-configs/${vaultId}`);
   expect(read.ok(), `vault read failed ${read.status()}: ${await read.text()}`).toBe(true);
-  expect(await read.json()).toMatchObject({ id: vaultId, provider: "onepassword", status });
+  expect(await read.json()).toMatchObject({ id: vaultId, status });
+}
+
+/** Removes a provider vault through the vault API, and reads back that it is gone. */
+async function removeVault(page: Page, vaultId: string) {
+  const removed = await page.request.delete(`/api/secret-provider-configs/${vaultId}`);
+  expect(removed.ok(), `vault removal failed ${removed.status()}: ${await removed.text()}`).toBe(true);
+  expect((await page.request.get(`/api/secret-provider-configs/${vaultId}`)).status()).toBe(404);
 }
 
 async function openNewSecret(page: Page, prefix: string) {
@@ -165,6 +172,183 @@ test("a 1Password vault is a link target only while it is ready: not in warning,
   await expect(dialog.getByLabel("Value", { exact: true })).toBeVisible();
   await expect(anyLinkShortcut(dialog)).toHaveCount(0);
   await expect(dialog.locator('option[value^="onepassword:"]')).toHaveCount(0);
+});
+
+/** A ready AWS vault, added through the vault API and read back: a vault that also takes links. */
+async function readyAwsVault(page: Page, companyId: string) {
+  const created = await page.request.post(`/api/companies/${companyId}/secret-provider-configs`, {
+    data: { provider: "aws_secrets_manager", displayName: "Team AWS", status: "ready", config: { region: "us-east-1" } },
+  });
+  expect(created.ok(), `AWS vault create failed ${created.status()}: ${await created.text()}`).toBe(true);
+  const id = (await created.json()).id as string;
+  const read = await page.request.get(`/api/secret-provider-configs/${id}`);
+  expect(await read.json()).toMatchObject({ id, provider: "aws_secrets_manager", status: "ready" });
+  return id;
+}
+
+/** Counts the requests that would create a secret for the company. */
+function watchCreations(page: Page, companyId: string) {
+  const creations: string[] = [];
+  page.on("request", (request) => {
+    if (request.method() === "POST" && new URL(request.url()).pathname === `/api/companies/${companyId}/secrets`) {
+      creations.push(request.url());
+    }
+  });
+  return creations;
+}
+
+/**
+ * Link secret is clicked on a choice that cannot take the link: the choice and its reason stay, no request is sent, and
+ * the company's catalog, read back through the API, is empty.
+ */
+async function expectBlockedChoice(page: Page, dialog: Locator, input: {
+  companyId: string; value: string; reason: string; creations: string[];
+}) {
+  const storedIn = dialog.getByLabel("Stored in", { exact: true });
+  const reason = dialog.getByRole("alert").filter({ hasText: input.reason });
+  await expect(storedIn).toHaveValue(input.value);
+  await expect(reason).toBeVisible();
+  await dialog.getByRole("button", { name: "Link secret" }).click();
+  await expect(storedIn).toHaveValue(input.value);
+  await expect(reason).toBeVisible();
+  const catalog = await page.request.get(`/api/companies/${input.companyId}/secrets/catalog`);
+  expect(catalog.ok(), `catalog read failed ${catalog.status()}`).toBe(true);
+  expect(await catalog.json()).toEqual([]);
+  expect(input.creations).toEqual([]);
+}
+
+/**
+ * The person's network drops and comes back: the page then reads its lists again, the vault list among them. Each
+ * change to a vault below is made through the vault API first, so this read is the one that brings it to the form.
+ */
+async function dropNetworkAndReturn(page: Page, companyId: string) {
+  const reread = page.waitForResponse((response) =>
+    response.request().method() === "GET" &&
+    new URL(response.url()).pathname === `/api/companies/${companyId}/secret-provider-configs`);
+  await page.context().setOffline(true);
+  await page.context().setOffline(false);
+  await reread;
+}
+
+const NOT_READY_REASON = "status is warning, and a 1Password link needs one that is ready";
+const GONE_REASON = "The vault you chose is no longer available.";
+
+test("beside an AWS vault, ready or not, a chosen 1Password vault that is ready is linked as 1Password", async ({ page }) => {
+  const company = await companyWithOnePasswordVault(page, "1Password vault ready beside AWS");
+  const awsVaultId = await readyAwsVault(page, company.id);
+  let dialog = await openNewSecret(page, company.prefix);
+  await dialog.getByLabel("Stored in", { exact: true }).selectOption(`onepassword:${company.vaultId}`);
+  await linkAndExpectServerRefusal(page, dialog, company);
+  // The AWS vault in warning changes nothing for the 1Password choice.
+  await setVaultStatus(page, awsVaultId, "warning");
+  dialog = await openNewSecret(page, company.prefix);
+  await dialog.getByLabel("Stored in", { exact: true }).selectOption(`onepassword:${company.vaultId}`);
+  await linkAndExpectServerRefusal(page, dialog, company);
+});
+
+test("a chosen 1Password vault that is not ready stays chosen beside an AWS vault, ready or not: it says why and creates nothing", async ({ page }) => {
+  const company = await companyWithOnePasswordVault(page, "1Password vault in warning beside AWS");
+  await setVaultStatus(page, company.vaultId, "warning");
+  const awsVaultId = await readyAwsVault(page, company.id);
+  const creations = watchCreations(page, company.id);
+  let dialog = await openNewSecret(page, company.prefix);
+  const value = `onepassword:${company.vaultId}`;
+  await expect(dialog.getByLabel("Stored in", { exact: true }).locator(`option[value="aws_secrets_manager:${awsVaultId}"]`)).toHaveCount(1);
+  // The person chooses the 1Password vault: it stays chosen, and the form says why it cannot take the link.
+  await dialog.getByLabel("Stored in", { exact: true }).selectOption(value);
+  await expect(dialog.getByLabel("Stored in", { exact: true })).toHaveValue(value);
+  await dialog.getByLabel(`Existing secret in ${VAULT_OPTION}`).fill(REFERENCE);
+  await expectBlockedChoice(page, dialog, { companyId: company.id, value, reason: NOT_READY_REASON, creations });
+  // The same with the AWS vault in warning: nothing else can take the link either.
+  await setVaultStatus(page, awsVaultId, "warning");
+  dialog = await openNewSecret(page, company.prefix);
+  await dialog.getByLabel("Stored in", { exact: true }).selectOption(value);
+  await dialog.getByLabel(`Existing secret in ${VAULT_OPTION}`).fill(REFERENCE);
+  await expectBlockedChoice(page, dialog, { companyId: company.id, value, reason: NOT_READY_REASON, creations });
+});
+
+test("a chosen 1Password vault that fails its health check stays chosen beside a ready AWS vault", async ({ page }) => {
+  const company = await companyWithOnePasswordVault(page, "1Password vault failing its health check");
+  // The server's own health check: this company is mapped to no 1Password vault here, so the check fails.
+  const checked = await page.request.post(`/api/secret-provider-configs/${company.vaultId}/health`);
+  expect(checked.ok(), `health check failed ${checked.status()}: ${await checked.text()}`).toBe(true);
+  expect(await checked.json()).toMatchObject({ status: "error", message: NOT_MAPPED });
+  const read = await page.request.get(`/api/secret-provider-configs/${company.vaultId}`);
+  expect(await read.json()).toMatchObject({ status: "ready", healthStatus: "error" });
+  await readyAwsVault(page, company.id);
+  const creations = watchCreations(page, company.id);
+  const dialog = await openNewSecret(page, company.prefix);
+  await expect(dialog.getByRole("button", { name: /^Link a field that already exists in .* instead$/ })).toHaveCount(0);
+  const value = `onepassword:${company.vaultId}`;
+  await dialog.getByLabel("Stored in", { exact: true }).selectOption(value);
+  await dialog.getByLabel(`Existing secret in ${VAULT_OPTION}`).fill(REFERENCE);
+  await expectBlockedChoice(page, dialog, { companyId: company.id, value, reason: NOT_MAPPED, creations });
+});
+
+test("a chosen 1Password vault that stops being ready while the form is open stays chosen beside a ready AWS vault", async ({ page }) => {
+  const company = await companyWithOnePasswordVault(page, "1Password vault changed while chosen");
+  await readyAwsVault(page, company.id);
+  const creations = watchCreations(page, company.id);
+  const value = `onepassword:${company.vaultId}`;
+  // Chosen in the vault list, then the vault turns warning and the page reads the vault list again.
+  let dialog = await openNewSecret(page, company.prefix);
+  await dialog.getByLabel("Stored in", { exact: true }).selectOption(value);
+  await dialog.getByLabel(`Existing secret in ${VAULT_OPTION}`).fill(REFERENCE);
+  await setVaultStatus(page, company.vaultId, "warning");
+  await dropNetworkAndReturn(page, company.id);
+  await expectBlockedChoice(page, dialog, { companyId: company.id, value, reason: NOT_READY_REASON, creations });
+  // Chosen by the value form's shortcut, then the vault is disabled and the page reads the vault list again.
+  await setVaultStatus(page, company.vaultId, "ready");
+  dialog = await openNewSecret(page, company.prefix);
+  await dialog.getByRole("button", { name: `Link a field that already exists in ${VAULT_OPTION} instead` }).click();
+  await dialog.getByLabel(`Existing secret in ${VAULT_OPTION}`).fill(REFERENCE);
+  await setVaultStatus(page, company.vaultId, "disabled");
+  await dropNetworkAndReturn(page, company.id);
+  await expectBlockedChoice(page, dialog, { companyId: company.id, value, reason: "This vault is disabled.", creations });
+});
+
+test("with no other vault ready for the link, a chosen 1Password vault that stops being ready or is removed while the form is open stays chosen", async ({ page }) => {
+  const company = await companyWithOnePasswordVault(page, "1Password vault changed with no other link target");
+  // An AWS vault in warning.
+  const awsVaultId = await readyAwsVault(page, company.id);
+  await setVaultStatus(page, awsVaultId, "warning");
+  const creations = watchCreations(page, company.id);
+  const value = `onepassword:${company.vaultId}`;
+  let dialog = await openNewSecret(page, company.prefix);
+  await dialog.getByLabel("Stored in", { exact: true }).selectOption(value);
+  await dialog.getByLabel(`Existing secret in ${VAULT_OPTION}`).fill(REFERENCE);
+  await setVaultStatus(page, company.vaultId, "warning");
+  await dropNetworkAndReturn(page, company.id);
+  await expectBlockedChoice(page, dialog, { companyId: company.id, value, reason: NOT_READY_REASON, creations });
+  // With no AWS vault at all, the chosen vault is removed: the form keeps it and says it is gone.
+  await removeVault(page, awsVaultId);
+  await setVaultStatus(page, company.vaultId, "ready");
+  dialog = await openNewSecret(page, company.prefix);
+  await dialog.getByLabel("Stored in", { exact: true }).selectOption(value);
+  await dialog.getByLabel(`Existing secret in ${VAULT_OPTION}`).fill(REFERENCE);
+  await removeVault(page, company.vaultId);
+  await dropNetworkAndReturn(page, company.id);
+  await expectBlockedChoice(page, dialog, { companyId: company.id, value, reason: GONE_REASON, creations });
+});
+
+test("a chosen 1Password vault removed while the form is open is not replaced by the company's other 1Password vault", async ({ page }) => {
+  const company = await companyWithOnePasswordVault(page, "Two 1Password vaults, one removed");
+  const other = await withDatabase(async (db) => {
+    const [vault] = await db.insert(companySecretProviderConfigs).values({
+      companyId: company.id, provider: "onepassword", displayName: "Second 1Password", status: "ready", config: { vaultId: "v".repeat(26) },
+    }).returning();
+    return vault!.id;
+  });
+  const creations = watchCreations(page, company.id);
+  const value = `onepassword:${company.vaultId}`;
+  const dialog = await openNewSecret(page, company.prefix);
+  const storedIn = dialog.getByLabel("Stored in", { exact: true });
+  await expect(storedIn.locator(`option[value="onepassword:${other}"]`)).toHaveCount(1);
+  await storedIn.selectOption(value);
+  await dialog.getByLabel(`Existing secret in ${VAULT_OPTION}`).fill(REFERENCE);
+  await removeVault(page, company.vaultId);
+  await dropNetworkAndReturn(page, company.id);
+  await expectBlockedChoice(page, dialog, { companyId: company.id, value, reason: GONE_REASON, creations });
 });
 
 test("a 1Password pointer offers no reference change, in its row menu or its details", async ({ page }) => {

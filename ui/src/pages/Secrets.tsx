@@ -826,6 +826,9 @@ export function Secrets() {
   const [createValueVisible, setCreateValueVisible] = useState(false);
   const [createMoreOpen, setCreateMoreOpen] = useState(false);
   const [createAttempted, setCreateAttempted] = useState(false);
+  // Whether the person chose the vault themselves. The form's fallback never replaces that choice, even when the vault
+  // cannot be used: the form keeps it, says why and blocks submit until another vault is chosen.
+  const [createVaultChosen, setCreateVaultChosen] = useState(false);
   const [createForm, setCreateForm] = useState({
     name: "",
     key: "",
@@ -980,12 +983,17 @@ export function Secrets() {
     () => providerConfigs.find((config) => config.id === rotateProviderConfigId) ?? null,
     [providerConfigs, rotateProviderConfigId],
   );
-  const createProviderBlockReason = getCreateProviderBlockReason(
-    selectedCreateProvider,
-    createMode,
-    providerHealthQuery.data ?? null,
-    selectedCreateProviderConfig,
-  ) ?? getProviderConfigBlockReason(selectedCreateProviderConfig);
+  // A vault the person chose that has since been removed stays chosen, and the form says it is gone.
+  const createChosenVaultGone =
+    createVaultChosen && Boolean(createForm.providerConfigId) && !selectedCreateProviderConfig;
+  const createProviderBlockReason = createChosenVaultGone
+    ? "The vault you chose is no longer available."
+    : getCreateProviderBlockReason(
+      selectedCreateProvider,
+      createMode,
+      providerHealthQuery.data ?? null,
+      selectedCreateProviderConfig,
+    ) ?? getProviderConfigBlockReason(selectedCreateProviderConfig);
   const rotateProviderBlockReason = getProviderConfigBlockReason(selectedRotateProviderConfig);
   const awsManagedPathPreview = getAwsManagedPathPreview({
     provider: selectedCreateProvider,
@@ -1019,6 +1027,7 @@ export function Secrets() {
       !option.blockReason && isLinkOnlyProvider(providers.find((provider) => provider.id === option.provider))) ?? null;
   function chooseCreateVault(option: CreateVaultOption) {
     // The vault and its mode change together, before the form's fallback for a vault the mode cannot use runs.
+    setCreateVaultChosen(true);
     setCreateMode((current) => createModeForVault(providers.find((provider) => provider.id === option.provider), current));
     setCreateForm((current) => ({
       ...current,
@@ -1281,6 +1290,7 @@ export function Secrets() {
     setCreateValueVisible(false);
     setCreateMoreOpen(false);
     setCreateAttempted(false);
+    setCreateVaultChosen(false);
   }
   function openCreateSecret() {
     const prefix = folderPath ? `${folderPath}/` : null;
@@ -1705,7 +1715,8 @@ export function Secrets() {
       providerHealthQuery.data ?? null,
       providerConfigs.find((config) => config.id === createForm.providerConfigId) ?? null,
     );
-    if (!currentBlockReason) return;
+    // A vault the person chose stays chosen: the form says why it cannot be used instead of switching to another one.
+    if (!currentBlockReason || createVaultChosen) return;
     const replacement = findCreateProviderReplacement({
       providers,
       providerConfigs,
@@ -1720,10 +1731,11 @@ export function Secrets() {
         providerConfigId: getDefaultProviderConfigId(providerConfigs, replacement.id),
       }));
     }
-  }, [createForm.provider, createMode, createOpen, providerConfigs, providerHealthQuery.data, providers]);
+  }, [createForm.provider, createMode, createOpen, createVaultChosen, providerConfigs, providerHealthQuery.data, providers]);
 
   useEffect(() => {
-    if (!createOpen) return;
+    // The default vault fills only a choice the person has not made: a chosen vault that is gone stays chosen.
+    if (!createOpen || createVaultChosen) return;
     const current = providerConfigs.find((config) => config.id === createForm.providerConfigId);
     if (current?.provider === createForm.provider) return;
     const nextProviderConfigId = getDefaultProviderConfigId(providerConfigs, createForm.provider);
@@ -1732,7 +1744,7 @@ export function Secrets() {
       ...form,
       providerConfigId: nextProviderConfigId,
     }));
-  }, [createForm.provider, createForm.providerConfigId, createOpen, providerConfigs]);
+  }, [createForm.provider, createForm.providerConfigId, createOpen, createVaultChosen, providerConfigs]);
 
   useEffect(() => {
     if (!rotateOpen || !selectedSecret) return;
@@ -3177,7 +3189,10 @@ export function Secrets() {
               </div>
             ) : null}
 
-            {secretValueProvider === "company" && createVaultOptions.length > 1 ? (
+            {secretValueProvider === "company" &&
+            // The list also stays when the person's chosen vault has left it, so they can choose another.
+            (createVaultOptions.length > 1 ||
+              (createVaultChosen && !createVaultOptions.some((option) => option.value === createVaultValue))) ? (
               <div className="flex flex-col gap-1.5">
                 <label className="text-sm font-medium" htmlFor="new-secret-vault">Stored in</label>
                 <select
