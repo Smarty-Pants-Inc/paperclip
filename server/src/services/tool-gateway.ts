@@ -5159,7 +5159,19 @@ export function createToolGatewayService(
     for (const ref of connection.credentialRefs ?? []) {
       if (ref.placement !== "header") continue;
       const grantRef = grantRefForCredential(grant, ref);
-      if (!grantRef) continue;
+      if (!grantRef) {
+        await markRemoteConnectionHealth(
+          connection,
+          "missing_secret",
+          "A configured credential secret could not be resolved.",
+        );
+        throw new ToolGatewayHttpError(
+          422,
+          "A configured credential secret could not be resolved.",
+          "mcp_remote_missing_secret",
+          { connectionId: connection.id },
+        );
+      }
       try {
         const value = await resolveGrantSecretValue(
           session,
