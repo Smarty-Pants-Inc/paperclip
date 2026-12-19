@@ -32,8 +32,9 @@ describeEmbeddedPostgres("Pi provider crash at run.attach", () => {
     const db = createDb(temporary.connectionString);
     const agentId = randomUUID(), issueId = randomUUID(), owner = randomUUID();
     const root = join(runtimeRoot, issueId), proxy = join(root, "pi-proxy"), report = join(root, "reply.json");
-    const calls = join(root, "calls"), mode = join(root, "mode");
+    const calls = join(root, "calls"), mode = join(root, "mode"), turns = join(root, "turns");
     await mkdir(root);
+    await writeFile(turns, "");
     await writeFile(mode, "ok");
     await writeFile(proxy, `#!${process.execPath}
 const { spawn } = require('node:child_process');
@@ -60,6 +61,7 @@ createInterface({input:child.stdout}).on('line', line => {
 createInterface({input:process.stdin}).on('line', line => {
   const {id, method, params} = JSON.parse(line);
   if (id !== undefined) requests.set(id, {method, params});
+  if (method === 'turn/start') appendFileSync(${JSON.stringify(turns)}, 'turn\\n');
   if (method === 'thread/start' || method === 'thread/resume') {
     appendFileSync(${JSON.stringify(calls)}, method + ':' + (params.threadId ?? '-') + '\\n');
     if (method === 'thread/resume') {
@@ -100,10 +102,13 @@ child.on('exit', code => process.exit(code ?? 0));
       const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
       const contract = execution.completionContract.contract;
       const environmentLeaseId = execution.binding.executionWorkspaceId!;
-      await writeFile(report, JSON.stringify({ schema: "paperclip.run_result.v1", reportedWorkDisposition: "done", summary: "March checked.",
+      const review = edits.awaitReview && run!.contextSnapshot?.requireSameSession === true;
+      await writeFile(report, JSON.stringify({ schema: "paperclip.run_result.v1", reportedWorkDisposition: review ? "needs_review" : "done",
+        summary: "March checked.",
         completionClaim: { contractRevision: contract.revision, objectiveSatisfied: true,
           criteria: contract.criteria.map(c => ({ criterionId: c.id, status: "satisfied", evidenceRefs: [] })), remainingWork: [] },
-        evidence: [], verification: [], artifacts: [], attentionRequests: [] }));
+        evidence: [], verification: [], artifacts: [], attentionRequests: review
+          ? [{ kind: "review", ownerClass: "human", summary: "Owner: approve the March report for publication." }] : [] }));
       return createNativeSessionBackend(execution, { runnerInstanceId: run!.runnerInstanceId!, codexTransportFactory: recovery => {
         const bundle = createRunnerdCodexTransport({ provider: "pi_rpc", piProxyPath: proxy, piRpcModel: model,
           runnerBinary: defaultCapabilityRunnerdBinary(), codexCommand: fakeCodexAppServer, codexArgs: [], stateDirectory: join(root, execution.session.normalizedSessionId!),
@@ -117,8 +122,8 @@ child.on('exit', code => process.exit(code ?? 0));
         return bundle.transport;
       } });
     }
-    const edits: { holdClaim?: boolean; beforeCheckout?: () => Promise<void>; beforeDispatch?: () => Promise<void>;
-      duringSetup?: () => Promise<void> } = {};
+    const edits: { holdClaim?: boolean; awaitReview?: boolean; beforeCheckout?: () => Promise<void>; beforeDispatch?: () => Promise<void>;
+      duringSetup?: () => Promise<void>; afterResume?: () => Promise<void> } = {};
     const heartbeat = heartbeatService(db, {
       runStartHandover: { isYielding: () => edits.holdClaim === true, refreshIfStale: () => null },
       beforeRunAttempt: async () => edits.beforeCheckout?.(),
@@ -132,6 +137,7 @@ child.on('exit', code => process.exit(code ?? 0));
       }, openSession: async input => (await backend).openSession(input),
         recoverSession: async (session, options) => {
           const result = await (await backend).recoverSession!(session, options);
+          if (result.recovered) await edits.afterResume?.();
           if (result.failureClass === "provider_process_crashed" && (duringCrash === "publication" || duringCrash === "reset")) {
             // Hold just this wake, not the issue or the session. failRun waits in setWakeupStatus
             // after the executor commits, so a second connection can run disposition first.
@@ -215,7 +221,7 @@ child.on('exit', code => process.exit(code ?? 0));
         continuationDelivery: "pending", freshContinuation: { session: "kept", sourceRunId: crashed!.id } } }]);
     };
     return { db, heartbeat, companyId, agentId, issueId, owner, first: first!, crashed: crashed!, holds, checkpoint, resume, status, cards, settle,
-      drain, runs, edits, root, calls, earlyPass: await earlyPass,
+      drain, runs, edits, root, calls, turns, earlyPass: await earlyPass,
       opens: async () => (await readFile(calls, "utf8")).trim().split("\n"),
       async recover(fault: string) {
         await writeFile(mode, fault);
@@ -271,6 +277,44 @@ child.on('exit', code => process.exit(code ?? 0));
     if (carrier === "/new") expect(next.nativeSessionId).not.toBe(t.first.nativeSessionId);
     else expect(next).toMatchObject({ nativeSessionId: t.first.nativeSessionId, runnerProfileJson: { sessionCheckpoint: {
       sessionId: t.checkpoint.sessionId, providerSessionId: t.checkpoint.providerSessionId } } });
+  }, 120_000);
+
+  realProcessIt.each(["duringSetup", "afterResume"] as const)("a board block before the first turn wins: %s", async phase => {
+    const t = await task();
+    await t.settle();
+    const unblockDescriptor = { owner: { userId: t.owner }, action: "Wait for the April report." };
+    t.edits[phase] = async () => {
+      delete t.edits[phase];
+      await issueService(t.db).update(t.issueId, { actorUserId: t.owner, status: "blocked", unblockDescriptor });
+    };
+    const runs = await t.recover("ok");
+    const [issue] = await t.db.select().from(issues).where(eq(issues.id, t.issueId));
+    expect({ opened: await t.opens(), turns: await readFile(t.turns, "utf8"), reserved: runs[2]?.resultJson?.firstTurnDispatchCommitted,
+      status: issue?.status, unblockDescriptor: issue?.unblockDescriptor }).toEqual({
+      opened: ["thread/start:-", t.resume, ...(phase === "afterResume" ? [t.resume] : [])], turns: "turn\n", reserved: undefined,
+      status: "blocked", unblockDescriptor });
+    expect((await t.holds()).filter(h => h.status === "active")).toHaveLength(0);
+    expect(await t.recover("ok")).toHaveLength(3);
+  }, 120_000);
+
+  realProcessIt("replaying an adopted run-detail Retry after release returns the same run", async () => {
+    const t = await task();
+    await t.settle();
+    t.edits.holdClaim = true;
+    t.edits.awaitReview = true;
+    await deliverReconciledExecutions(t.db, t.heartbeat.wakeup);
+    const click = () => t.heartbeat.wakeup(t.agentId, { source: "on_demand", triggerDetail: "manual", reason: "retry_failed_run",
+      failedRunId: t.crashed.id, requestedByActorType: "user", requestedByActorId: t.owner, payload: { issueId: t.issueId },
+      contextSnapshot: { triggeredBy: "board", actorId: t.owner, responsibleUserId: t.owner, forceFreshSession: false } });
+    const adopted = await click();
+    t.edits.holdClaim = false;
+    const runs = await t.recover("ok");
+    expect(runs[2], runs[2]?.error ?? "adopted").toMatchObject({ status: "succeeded", id: adopted!.id });
+    expect(await t.status()).toBe("in_review");
+    const replay = await click();
+    const after = await t.drain();
+    expect({ id: replay?.id, runs: after.length, calls: await t.opens() }).toEqual({ id: adopted!.id, runs: 3,
+      calls: ["thread/start:-", t.resume, t.resume] });
   }, 120_000);
 
   realProcessIt("run-detail Retry adopts the queued automatic crash successor unchanged", async () => {
@@ -337,7 +381,7 @@ child.on('exit', code => process.exit(code ?? 0));
     expect(await t.opens()).toEqual(["thread/start:-", t.resume, t.resume]);
   }, 120_000);
 
-  realProcessIt.each(["pending", "queued"])("Retry of a different failed run does not change the %s keep", async timing => {
+  realProcessIt.each(["pending", "queued", "promoted"])("Retry of a different failed run does not change the %s keep", async timing => {
     const t = await task();
     const earlier = randomUUID();
     await t.db.insert(heartbeatRuns).values({ companyId: t.companyId, agentId: t.agentId, id: earlier,
@@ -345,7 +389,8 @@ child.on('exit', code => process.exit(code ?? 0));
       errorCode: "adapter_failed", contextSnapshot: { issueId: t.issueId },
       resultJson: { executionRecovery: { kind: "bootstrap", providerWorkStarted: false } } });
     await t.settle();
-    if (timing === "queued") {
+    if (timing !== "pending") {
+      t.edits.awaitReview = timing === "promoted";
       t.edits.holdClaim = true;
       await deliverReconciledExecutions(t.db, t.heartbeat.wakeup);
     }
@@ -353,13 +398,19 @@ child.on('exit', code => process.exit(code ?? 0));
     const retry = await t.heartbeat.wakeup(t.agentId, { source: "on_demand", triggerDetail: "manual", reason: "retry_failed_run",
       failedRunId: earlier, requestedByActorType: "user", requestedByActorId: t.owner, payload: { issueId: t.issueId },
       contextSnapshot: { triggeredBy: "board", actorId: t.owner, responsibleUserId: t.owner, forceFreshSession: false } });
-    if (timing === "queued") {
+    if (timing !== "pending") {
       expect(queued?.retryOfRunId).toBe(t.crashed.id);
       expect(retry?.id).not.toBe(queued!.id);
       expect((await t.runs()).find(run => run.id === queued!.id)?.contextSnapshot).toEqual(queued!.contextSnapshot);
       t.edits.holdClaim = false;
       const runs = await t.recover("ok");
       expect(runs.find(run => run.id === queued!.id)).toMatchObject({ status: "succeeded", nativeSessionId: t.first.nativeSessionId });
+      if (timing === "promoted") {
+        const promoted = runs.find(run => run.contextSnapshot?.previousRunId === earlier);
+        expect(promoted, `status: ${await t.status()}, runs: ${runs.length}`).toMatchObject({ retryOfRunId: earlier,
+          contextSnapshot: { wakeReason: "retry_failed_run", forceFreshSession: true } });
+        return;
+      }
       expect(await t.opens()).toEqual(["thread/start:-", t.resume, t.resume]);
       return;
     }
