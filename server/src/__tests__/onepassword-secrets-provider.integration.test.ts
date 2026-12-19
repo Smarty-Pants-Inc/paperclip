@@ -38,6 +38,8 @@ const REFUSED_ITEM = "r".repeat(26);
 const FIXTURE_TOKEN = "integration-fixture-provider-token";
 const ref = (itemId: string, fieldId = "credential", vaultId = VAULT) => `op://${vaultId}/${itemId}/${fieldId}`;
 const sha256 = (text: string) => createHash("sha256").update(text, "utf8").digest("hex");
+const AWS_ARN = "arn:aws:secretsmanager:us-east-1:123456789012:secret:fixture-deploy-key";
+const ELSEWHERE = "This is a 1Password reference. Link it under a 1Password vault.";
 
 const REFUSALS = {
   linkOnly: "The 1Password provider is link-only in stage 1: link an existing field by its ids, and change values in 1Password.",
@@ -126,6 +128,10 @@ describe("onepassword secrets provider through the real routes", () => {
     const createVault = (vaultId = VAULT) => board("POST", `/companies/${companyId}/secret-provider-configs`, {
       provider: "onepassword", displayName: "Fixture 1Password vault", status: "ready", config: { vaultId },
     });
+    // A ready AWS provider vault. Linking under it reads nothing from AWS.
+    const createAwsVault = () => board("POST", `/companies/${companyId}/secret-provider-configs`, {
+      provider: "aws_secrets_manager", displayName: "Fixture AWS vault", status: "ready", config: { region: "us-east-1" },
+    });
     const link = (providerConfigId: string, externalRef: string, extra: Record<string, unknown> = {}) =>
       board("POST", `/companies/${companyId}/secrets`, {
         name: "A name the caller chose", provider: "onepassword", providerConfigId, managedMode: "external_reference", externalRef, ...extra,
@@ -158,7 +164,7 @@ describe("onepassword secrets provider through the real routes", () => {
       });
     const bindToProject = (secretId: string, version: number | "latest" = "latest") =>
       board("PATCH", `/projects/${fixture.projectId}`, { env: { FIXTURE_API_KEY: { type: "secret_ref", secretId, version } } });
-    return { ...fixture, companyId, board, agent, ready, createVault, link, listed, linkedEarlier, bindToAgent, bindToProject };
+    return { ...fixture, companyId, board, agent, ready, createVault, createAwsVault, link, listed, linkedEarlier, bindToAgent, bindToProject };
   }
 
   function expectRefusal(reply: Reply, status: number, code: string, message: string) {
@@ -298,6 +304,8 @@ describe("onepassword secrets provider through the real routes", () => {
     }), 422, "invalid_request", REFUSALS.linkOnly);
     // A reference by names or titles is refused; only ids link.
     expectRefusal(await f.link(vault.body.id, "op://Fixture Vault/Fixture Item/password"), 422, "invalid_request", REFUSALS.invalidReference);
+    // So is another provider's reference, such as an AWS ARN.
+    expectRefusal(await f.link(vault.body.id, AWS_ARN), 422, "invalid_request", REFUSALS.invalidReference);
     expect(await f.listed()).toEqual([]);
 
     const pointer = await f.linkedEarlier(vault.body.id);
@@ -312,6 +320,64 @@ describe("onepassword secrets provider through the real routes", () => {
     })]);
     // Listing a vault for import is the board's alone.
     expect((await f.agent("POST", `/companies/${f.companyId}/secrets/remote-import/preview`, { providerConfigId: vault.body.id })).status).toBe(403);
+  });
+
+  it("refuses a 1Password reference under any other provider that takes links, before any row is written", async () => {
+    const f = await company();
+    f.ready();
+    const onePasswordVault = await f.createVault();
+    const awsVault = await f.createAwsVault();
+    expect(awsVault.status, JSON.stringify(awsVault.body)).toBe(201);
+    const linkUnder = (provider: string, providerConfigId: string | null, externalRef: string) =>
+      f.board("POST", `/companies/${f.companyId}/secrets`, {
+        name: "Deploy key", provider, providerConfigId, managedMode: "external_reference", externalRef,
+      });
+    // Under a ready AWS vault: refused with the one fixed message, and no row, not even a reserved one, is written.
+    const underAws = await linkUnder("aws_secrets_manager", awsVault.body.id, ref(ITEM));
+    expect(underAws.status, JSON.stringify(underAws.body)).toBe(422);
+    expect(underAws.body).toMatchObject({ error: ELSEWHERE });
+    // Under Vault, which keeps any reference it is given as metadata: refused the same way.
+    const underStub = await linkUnder("vault", null, ref(ITEM));
+    expect(underStub.status, JSON.stringify(underStub.body)).toBe(422);
+    expect(underStub.body).toMatchObject({ error: ELSEWHERE });
+    // Paperclip's own store takes no link at all, and says so, as before.
+    const underLocal = await linkUnder("local_encrypted", null, ref(ITEM));
+    expect(underLocal.status, JSON.stringify(underLocal.body)).toBe(400);
+    expect(underLocal.body).toMatchObject({ error: "local_encrypted does not support external reference secrets" });
+    // A provider vault of another provider is refused for the one named, as before.
+    const crossed = await linkUnder("aws_secrets_manager", onePasswordVault.body.id, AWS_ARN);
+    expect(crossed.status, JSON.stringify(crossed.body)).toBe(422);
+    expect(crossed.body).toMatchObject({ error: "Provider vault must match the secret provider" });
+    expect(await server.db.select().from(companySecrets).where(eq(companySecrets.companyId, f.companyId))).toEqual([]);
+  });
+
+  it("refuses a 1Password reference as the new reference of another provider's link, and keeps the link as it was", async () => {
+    const f = await company();
+    f.ready();
+    const awsVault = await f.createAwsVault();
+    const linked = await f.board("POST", `/companies/${f.companyId}/secrets`, {
+      name: "Deploy key", provider: "aws_secrets_manager", providerConfigId: awsVault.body.id, managedMode: "external_reference",
+      externalRef: AWS_ARN,
+    });
+    expect(linked.status, JSON.stringify(linked.body)).toBe(201);
+    const rotated = await f.board("POST", `/secrets/${linked.body.id}/rotate`, { externalRef: ref(ITEM) });
+    expect(rotated.status, JSON.stringify(rotated.body)).toBe(422);
+    expect(rotated.body).toMatchObject({ error: ELSEWHERE });
+    const [kept] = await server.db.select().from(companySecrets).where(eq(companySecrets.id, linked.body.id));
+    expect(kept).toMatchObject({ provider: "aws_secrets_manager", externalRef: AWS_ARN, latestVersion: 1 });
+    const versions = await server.db.select().from(companySecretVersions).where(eq(companySecretVersions.secretId, linked.body.id));
+    expect(versions).toHaveLength(1);
+  });
+
+  it("refuses a link to the company's 1Password vault in warning, before any call", async () => {
+    const f = await company();
+    f.ready();
+    const vault = await f.createVault();
+    const warning = await f.board("PATCH", `/secret-provider-configs/${vault.body.id}`, { status: "warning" });
+    expect(warning.status, JSON.stringify(warning.body)).toBe(200);
+    expect((await f.board("GET", `/secret-provider-configs/${vault.body.id}`)).body).toMatchObject({ status: "warning" });
+    expectRefusal(await f.link(vault.body.id, ref(ITEM)), 503, "provider_unavailable", REFUSALS.vaultNotReady);
+    expect(await f.listed()).toEqual([]);
   });
 
   it("refuses a vault the company is not mapped to, before any call", async () => {

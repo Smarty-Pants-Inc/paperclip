@@ -900,6 +900,19 @@ export function normalizeSecretKey(input: string) {
     .slice(0, 120);
 }
 
+const ONEPASSWORD_REFERENCE_ELSEWHERE = "This is a 1Password reference. Link it under a 1Password vault.";
+
+/**
+ * An `op://` reference names a 1Password field. Under another provider that takes links it could never resolve, and it
+ * would show the field as that provider's secret, so it is refused with one fixed message before anything is written.
+ * A provider that takes no links refuses every link itself.
+ */
+function assertNoOnePasswordReferenceElsewhere(provider: SecretProvider, externalRef: string | null | undefined) {
+  if (provider === ONEPASSWORD_PROVIDER_ID) return;
+  if (getSecretProvider(provider).descriptor().supportsExternalReferences === false) return;
+  if (externalRef?.trim().toLowerCase().startsWith("op://")) throw unprocessable(ONEPASSWORD_REFERENCE_ELSEWHERE);
+}
+
 function deriveSecretNameFromExternalRef(externalRef: string) {
   const trimmed = externalRef.trim();
   const arnMatch = /^arn:[^:]+:secretsmanager:[^:]*:[^:]*:secret:(.+)$/i.exec(trimmed);
@@ -3187,6 +3200,7 @@ function createSecretService(db: Db | DbTransaction) {
     if (managedMode === "paperclip_managed" && !input.value?.trim()) {
       throw unprocessable("Managed secrets require value");
     }
+    if (managedMode === "external_reference") assertNoOnePasswordReferenceElsewhere(input.provider, input.externalRef);
     const providerWriteContext = {
       companyId,
       secretKey: key,
@@ -3435,6 +3449,7 @@ function createSecretService(db: Db | DbTransaction) {
     if (secret.managedMode !== "external_reference" && !input.value?.trim()) {
       throw unprocessable("Managed secrets require value");
     }
+    if (secret.managedMode === "external_reference") assertNoOnePasswordReferenceElsewhere(providerId, input.externalRef);
     const providerWriteContext = {
       companyId: secret.companyId,
       secretKey: secret.key,
