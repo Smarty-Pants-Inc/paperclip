@@ -27,6 +27,7 @@ describeEmbeddedPostgres("controller disposition refusal", () => {
     await db.update(heartbeatRuns).set({ driverKind: "pi_rpc" }).where(run);
     const before = await readRun();
     await expect(persistToolOutputRefusal(db, { ...owner, companyId: randomUUID() }, page)).rejects.toThrow();
+    await expect(persistToolOutputRefusal(db, { ...owner, generation: 2 }, page)).rejects.toThrow();
     await expect(persistToolOutputRefusal(db, owner, { ...page, runId: randomUUID() })).rejects.toThrow();
     await expect(persistToolOutputRefusal(db, owner, { ...page, ref: "not a digest" })).rejects.toThrow();
     expect(await pages()).toEqual([]);

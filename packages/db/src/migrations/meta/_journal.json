@@ -4019,6 +4019,13 @@
       "when": 1797662782769,
       "tag": "0579_native_tool_output_admissions",
       "breakpoints": true
+    },
+    {
+      "idx": 581,
+      "version": "7",
+      "when": 1797675254702,
+      "tag": "0581_tool_output_refusals",
+      "breakpoints": true
     }
   ]
 }
