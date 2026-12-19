@@ -7,7 +7,7 @@ import {
 } from "@paperclipai/shared";
 import { parseGrokAuthPayload } from "@paperclipai/adapter-grok-local/server";
 import type { Db } from "@paperclipai/db";
-import { assertAgySignInAllowed } from "./agy-sign-in.js";
+import { resolveAgySignIn } from "./agy-sign-in.js";
 
 type Observation = Pick<AiConnectionUsage, "source" | "planType" | "limits" | "overage">;
 type ObjectValue = Record<string, unknown>;
@@ -376,17 +376,17 @@ const messages: Record<NonNullable<AiConnectionUsage["errorCode"]>, string> = {
 };
 
 /** Keep the existing usage response fields, never the execution account or path. */
-export function usageMetadata({ agyOsUser, agyEnvironmentId, agyPath, ...metadata }: AiConnectionMetadata) {
+export function usageMetadata({ agyOsUser, agyEnvironmentId, agyPath, agyAgentId, ...metadata }: AiConnectionMetadata) {
   return metadata;
 }
 
 export function accountUsageSupported(metadata: AiConnectionMetadata, companyId?: string): boolean {
-  const { provider, method, agyOsUser, agyEnvironmentId, agyPath } = metadata;
+  const { provider, method, agyOsUser, agyEnvironmentId } = metadata;
   if (!supportsAiConnectionUsage(provider, method, agyOsUser)) return false;
   if (provider !== "google") return true;
   if (!companyId || !agyOsUser || agyEnvironmentId === undefined || metadata.routing || metadata.usePaidCredits !== false) return false;
   try {
-    assertAgySignInAllowed(companyId, { agyOsUser, agyEnvironmentId, agyPath });
+    resolveAgySignIn(companyId, metadata, metadata.agyAgentId);
     return true;
   } catch {
     // Stale assignments must not advertise usage after the operator disables them.
@@ -399,7 +399,7 @@ export async function probeAiConnectionUsage(
   credential: string,
   options: { request?: typeof fetch; db?: Db; companyId?: string } = {},
 ): Promise<Omit<AiConnectionUsage, "connectionId" | "grantId">> {
-  const { provider, agyOsUser, agyEnvironmentId, agyPath } = metadata;
+  const { provider, agyOsUser, agyEnvironmentId } = metadata;
   const base = { ...usageMetadata(metadata), checkedAt: new Date().toISOString(), source: null, planType: null, limits: [], overage: null };
   if (provider === "github" || !accountUsageSupported(metadata, options.companyId)) {
     return { ...base, status: "unsupported", errorCode: "unsupported", message: messages.unsupported };
@@ -410,7 +410,7 @@ export async function probeAiConnectionUsage(
         throw new ProbeFailure("connection_unavailable");
       }
       const { readAgyUsage } = await import("./agy-usage.js");
-      const stdout = await readAgyUsage(options.db, options.companyId, { agyOsUser, agyEnvironmentId, agyPath });
+      const stdout = await readAgyUsage(options.db, options.companyId, metadata);
       return { ...base, ...parseAgyUsage(stdout), status: "ok", checkedAt: new Date().toISOString() };
     }
     const observation = await probes[provider](credential, options.request ?? fetch);
