@@ -12,7 +12,7 @@ import { prepareHeartbeatTaskContext } from "../services/heartbeat/task-context.
 import { issueService } from "../services/issues.js";
 import { ensureNativeCompletionContract, nativeCompletionRequestsWithSources } from "../services/native-runtime/completion-contracts.js";
 import { buildNativeSessionHandoff } from "../services/native-runtime/native-session-handoff.js";
-import { maskProviderInputAfterEnvironment } from "../services/provider-input-redaction.js";
+import { maskProviderInputAfterEnvironment, providerInputRedactor } from "../services/provider-input-redaction.js";
 import { createDurableRunLogStore } from "../services/run-log-store.js";
 import { createRunOutputSecretStore, runContextWithRedactionHistory } from "../services/run-secret-redaction.js";
 import { preparedContextSnapshot } from "../services/withheld-answers.js";
@@ -305,17 +305,23 @@ describeEmbeddedPostgres("provider input excerpts", () => {
     expect(context.executionContinuation).toBeTruthy();
     const ref = { stalledIssueId: randomUUID(), recoveryAction: { id: randomUUID() } };
     const instruction = { recoveryAction: { ...ref.recoveryAction, ownerType: "agent", cause: "project_access_denied" } };
-    const live = { ...context, blockerStall: ref, paperclipWake: { ...context.paperclipWake as object, blockerStall: instruction } };
-    const snapshot = await preparedContextSnapshot(db, live, { ...f.scope, providerExcerpts: refreshProviderExcerpts?.sources });
+    const live = { ...context, blockerStall: ref,
+      paperclipWake: { ...context.paperclipWake as NonNullable<typeof paperclipWakePayload>, blockerStall: instruction } };
+    const scope = { ...f.scope, providerExcerpts: refreshProviderExcerpts?.sources };
+    const snapshot = await preparedContextSnapshot(db, live, scope);
+    const sent = (await providerInputRedactor(db, scope))(live.paperclipWake);
     const [row] = await db.update(heartbeatRuns).set({ contextSnapshot: runContextWithRedactionHistory(snapshot) })
       .where(eq(heartbeatRuns.id, f.runId)).returning();
     const stored = row!.contextSnapshot!;
     const wake = stored.paperclipWake as NonNullable<typeof paperclipWakePayload>;
     const full = REDACTED_EVENT_VALUE + tail;
+    const intact = (copy: Pick<typeof wake, "comments" | "truncated" | "fallbackFetchNeeded">) =>
+      copy.comments[0]?.body === full.slice(0, 4_000) &&
+      copy.comments[0]?.bodyTruncated === true && copy.truncated && copy.fallbackFetchNeeded;
     expect({ omitted: wake.blockerStall === null, live: live.paperclipWake.blockerStall === instruction,
-      ref: stored.blockerStall, masked: !JSON.stringify(stored).includes(value), clipped: wake.comments[0]?.bodyTruncated,
-      preview: wake.comments[0]?.body === full.slice(0, 4_000), complete: (stored.paperclipWakeComment as { body: string }).body === full })
-      .toEqual({ omitted: true, live: true, ref, masked: true, clipped: true, preview: true, complete: true });
+      ref: stored.blockerStall, masked: !JSON.stringify([stored, sent]).includes(value), sent: intact(sent), saved: intact(wake),
+      complete: (stored.paperclipWakeComment as { body: string }).body === full })
+      .toEqual({ omitted: true, live: true, ref, masked: true, sent: true, saved: true, complete: true });
   });
 
   it("masks both edges of history before inserting the omission marker", async () => {
