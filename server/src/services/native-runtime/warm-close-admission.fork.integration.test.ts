@@ -67,7 +67,7 @@ describeEmbeddedPostgres("admission during a warm close", () => {
   beforeAll(setupObjectLog);
   // The native CI lane promises the binaries. Missing binaries there are a failure, not a skip.
   const runCase = process.env.PAPERCLIP_CI_NATIVE_RUNNER_LANE === "1" ? it : realProcessIt;
-  const stopCases = ["heartbeat retry", "agent pause", "interrupting comment", "reopened dependency", "company pause", "released subtree pause"];
+  const stopCases = ["heartbeat retry", "agent pause", "interrupting comment", "reopened dependency", "company pause", "released subtree pause", "concurrent subtree resume"];
   runCase.each([...stopCases, "already closed", "failed turn", "idle timer"])("keeps the exact owner through collection: %s", async scenario => {
     const stopCase = stopCases.includes(scenario);
     const idle = scenario === "idle timer" || stopCase;
@@ -193,7 +193,8 @@ describeEmbeddedPostgres("admission during a warm close", () => {
           }
           const actor = { actorType: "user" as const, actorId: member, userId: member };
           const tree = issueTreeControlService(db);
-          const pause = scenario === "released subtree pause" ? await tree.createHold(companyId, issueId, { mode: "pause", actor }) : null;
+          const concurrent = scenario === "concurrent subtree resume";
+          const pause = scenario === "released subtree pause" || concurrent ? await tree.createHold(companyId, issueId, { mode: "pause", actor }) : null;
           if (pause) expect(pause.preview.activeRuns.map(run => run.id)).toEqual([waiter]);
           if (scenario === "company pause") {
             const [pausing] = await db.update(agents).set({ status: "paused", lifecycleState: "pausing", lifecycleHolds: ["company_paused"] })
@@ -241,12 +242,14 @@ describeEmbeddedPostgres("admission during a warm close", () => {
           }
           const restart = () => db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, companyId),
             eq(agentWakeupRequests.idempotencyKey, pauseResumeWakeKey(waiter))));
-          if (pause) {
-            await tree.releaseHold(companyId, issueId, pause.hold.id, { actor });
+          const liftPause = async () => {
+            expect((await task()).status).toBe("blocked");
+            await tree.releaseHold(companyId, issueId, pause!.hold.id, { actor });
             expect(await resumePauseInterruptedWork(db, { companyId, issueIds: [issueId], actor, wakeup: heartbeat.wakeup })).toEqual([]);
             expect(await restart()).toEqual([]);
             expect((await stopped()).resultJson?.treeHoldResume).toBeUndefined();
-          }
+          };
+          if (pause && !concurrent) await liftPause();
           const [savedWake] = await db.insert(agentWakeupRequests).values({ companyId, agentId, source: "issue",
             reason: "issue_commented", status: "deferred_issue_execution", payload: { issueId } }).returning();
           release();
@@ -307,7 +310,15 @@ describeEmbeddedPostgres("admission during a warm close", () => {
             const settle = (attemptId: string) => settleStopOnlyCleanup(db, claim!.snapshot, { attemptId, receipt });
             expect(await settle(randomUUID())).toBeNull();
             expect((await task()).status).toBe("blocked");
-            const result = await settle(claim!.attemptId).catch(error => error);
+            const result = concurrent ? await db.transaction(async tx => {
+              // The receipt transaction sees the active hold, then the release
+              // commits on another connection while the task still reads blocked.
+              const pending = await settleStopOnlyCleanup(tx as unknown as Db, claim!.snapshot, { attemptId: claim!.attemptId, receipt });
+              const [restored] = await tx.select().from(issues).where(eq(issues.id, issueId));
+              expect(restored!.status).not.toBe("blocked");
+              await liftPause();
+              return pending;
+            }) : await settle(claim!.attemptId).catch(error => error);
             const [released] = await db.select().from(environmentLeases).where(eq(environmentLeases.id, borrowed!.id));
             expect(released).toMatchObject({ status: "released", cleanupStatus: "success",
               metadata: { sandboxStopAndRetainReceipt: { runId: waiter, leaseId: borrowed!.id, providerLeaseId } } });
