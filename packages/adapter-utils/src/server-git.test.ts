@@ -714,7 +714,9 @@ describe("a repository that a command reaches from a task", () => {
       Object.assign(LINK_CHECK_LIMITS, usual);
       spy.mockRestore();
     }
-  });
+    // Two passes over a million entries are CPU-bound: about 2 s on a free
+    // core, past the 5 s default when the runner gives it a third of one.
+  }, 30_000);
 
   it("has one limit for all its folders together, because they are read at the same time", async () => {
     const opendir = fs.opendir.bind(fs);
