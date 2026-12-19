@@ -2348,6 +2348,24 @@ function inlineAgentFileMimeType(filename: string): string | null {
     return value as Record<string, unknown>;
   }
 
+  function assertValidBoardWakeCommentReferences(value: unknown): void {
+    const payload = asRecord(value);
+    if (!payload) return;
+    for (const key of ["commentId", "wakeCommentId"] as const) {
+      if (!Object.prototype.hasOwnProperty.call(payload, key) || payload[key] === undefined) continue;
+      const commentId = payload[key];
+      if (typeof commentId !== "string" || commentId !== commentId.trim() || !isUuidLike(commentId)) {
+        throw badRequest(`payload.${key} must be a UUID`);
+      }
+    }
+    if (!Object.prototype.hasOwnProperty.call(payload, "wakeCommentIds") || payload.wakeCommentIds === undefined) return;
+    const commentIds = payload.wakeCommentIds;
+    if (!Array.isArray(commentIds) || commentIds.some((commentId) =>
+      typeof commentId !== "string" || commentId !== commentId.trim() || !isUuidLike(commentId))) {
+      throw badRequest("payload.wakeCommentIds must be an array of UUIDs");
+    }
+  }
+
   function asNonEmptyString(value: unknown): string | null {
     if (typeof value !== "string") return null;
     const trimmed = value.trim();
@@ -7248,6 +7266,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
       });
       return;
     }
+    if (req.actor.type !== "agent") assertValidBoardWakeCommentReferences(req.body?.payload);
 
     let wakePayload = req.body.payload ?? null;
     let retryConversationContext: Record<string, unknown> = {};
@@ -7539,6 +7558,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
       triggerDetail: unknown;
       debug: unknown;
     }>;
+    if (req.actor.type !== "agent") assertValidBoardWakeCommentReferences(body.payload);
     const contextSnapshot: Record<string, unknown> = {
       triggeredBy: req.actor.type,
       originIdentityContextId: req.actor.identityContextId ?? null,
