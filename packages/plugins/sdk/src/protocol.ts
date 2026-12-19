@@ -725,6 +725,14 @@ export interface PluginEnvironmentResumeLeaseParams extends PluginEnvironmentDri
   providerLeaseId: string;
   leaseMetadata?: Record<string, unknown>;
   requestedCwd?: string;
+  /**
+   * Set only with `runId` when the host holds an open, authenticated Runner transport to this exact allocation and
+   * that Runner is idle (a live warm reply). The provider may hand the running allocation to `runId` from what the
+   * lease recorded, without waking or re-proving it, and finish its per-run duties after replying. It must never
+   * wake, create or replace an allocation on this path: when it cannot hand off, it performs this ordinary resume.
+   * A provider that does not know the flag performs this ordinary resume too.
+   */
+  liveHandoff?: boolean;
 }
 
 /** A resume may rebuild a dead allocation from older filesystem state. */

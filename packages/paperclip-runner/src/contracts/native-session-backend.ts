@@ -257,6 +257,8 @@ export interface NativeSession {
   /** Catalog and completion contract belong to the attaching run, not the retained session. */
   attachRun?(input: { identity: NativeRunIdentity; dynamicTools?: readonly Readonly<Record<string, unknown>>[]; currentRunGrant?: NativeRunRuntimeGrant; completionContract?: { revision: string; criterionIds: readonly string[] } }): Promise<void>;
   beginRunAttachment?(input: { identity: NativeRunIdentity }): boolean;
+  /** Positive evidence that a held Runner is connected and idle; absent means unknown. */
+  warmRunnerConnected?(): boolean;
   /** Return the confirmed released source, or false when active use was not released. */
   release?(): Promise<DurableRecoveryIdentity | false>;
   retireReleasedController?(): Promise<{ source: DurableRecoveryIdentity; runner: { version: string; digest: string } } | null>;

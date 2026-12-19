@@ -93,7 +93,7 @@ import type { NativeRestartRecoveryClaim } from "../native-runtime/index.js";
 import type { NativeChatWorkspaceScope } from "../native-runtime/native-chat-workspace.js";
 import type { TrustPresetResolution } from "../trust-preset-resolver.js";
 import type { environmentRunOrchestrator, PredecessorStopPlan } from "../environment-run-orchestrator.js";
-import type { PredecessorStopArbitration } from "../environment-runtime.js";
+import type { LiveRetainedLease, PredecessorStopArbitration } from "../environment-runtime.js";
 import type { instanceSettingsService } from "../instance-settings.js";
 import type { executionWorkspaceService, TaskWorkspaceBindingPatch } from "../execution-workspaces.js";
 import type { workspaceOperationService } from "../workspace-operations.js";
@@ -186,6 +186,12 @@ export interface HeartbeatWorkspacePreparationInput {
   };
   controllerLease: Pick<ReturnType<typeof watchLegacyControllerLease>, "assertOwned">;
   nativeRunnerPreparationSpans: NativeRunHistoricalSpan[];
+  /**
+   * Set by the caller only when this process holds the conversation's warm Runner idle and current
+   * (native-session-executor liveWarmNativeSession at this message's admission): the retained lease it runs on.
+   * Used only by an ordinary acquisition; a recovery, reattachment, placement or predecessor stop ignores it.
+   */
+  liveWarmLease?: LiveRetainedLease;
 }
 
 function readNonEmptyString(value: unknown): string | null {
@@ -1691,6 +1697,7 @@ async function prepareHeartbeatWorkspaceLocked(db: Db, input: HeartbeatWorkspace
     let acquiredEnvironment: Awaited<
       ReturnType<typeof envOrchestrator.acquireForRun>
     >;
+    let liveRetainedLease: LiveRetainedLease | undefined;
     try {
       await controllerLease.assertOwned();
       const remoteRecovery = runOptions.nativeRestartRecovery?.kind === "reattach_remote_runner"
@@ -1769,8 +1776,14 @@ async function prepareHeartbeatWorkspaceLocked(db: Db, input: HeartbeatWorkspace
           },
           resume: finishFromAcquisition } satisfies PredecessorStopDeferral;
       }
+      // A live warm Runner's retained lease applies to the plain acquisition only: this exact environment, no
+      // recovery, reattachment, retained-sandbox resume, Launcher placement or arbitrated predecessor stop.
+      liveRetainedLease = input.liveWarmLease && !workspaceAcquisition && !retainedSandbox && !predecessorStopArbitration
+        && !runOptions.nativeRestartRecovery && !runOptions.nativeLeaseOwner && !("reattachRemoteLease" in acquisitionRequest)
+        && input.liveWarmLease.environmentId === acquisitionRequest.selectedEnvironmentId ? input.liveWarmLease : undefined;
       acquiredEnvironment = workspaceAcquisition ?? await timeWorkspace("workspace_environment_acquire", () => acquireRetainedOrNew({
         ...acquisitionRequest, ...(predecessorStopArbitration ? { predecessorStopArbitration } : {}),
+        ...(liveRetainedLease ? { liveRetainedLease } : {}),
       })).catch(async (error: unknown) => {
         // The provider observed this claim's exact sandbox stopped or destroyed. A retired
         // Runner there cannot run: record that under the claim, then fail the reattachment
@@ -1789,7 +1802,8 @@ async function prepareHeartbeatWorkspaceLocked(db: Db, input: HeartbeatWorkspace
         parentName: "task.provider_session",
         startedAtMs: environmentAcquireStartedAtMs,
         endedAtMs: Date.now(),
-        attributes: { adapter: agent.adapterType },
+        attributes: { adapter: agent.adapterType, ...(liveRetainedLease
+          ? { leaseHandoff: acquiredEnvironment.lease.metadata?.liveHandoff === true ? "live" : "ordinary" } : {}) },
       });
     } catch (error) {
       nativeRunnerPreparationSpans.push({

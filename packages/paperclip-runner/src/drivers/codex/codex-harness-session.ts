@@ -126,6 +126,11 @@ export class CodexHarnessSession
     };
   }
 
+  warmRunnerConnected(): boolean {
+    return this.protocolIntegrityFailure === null && !this.turnStartPending && this.pendingRunAttachment === null
+      && this.transport.warmRunnerConnected?.() === true;
+  }
+
   beginRunAttachment(input: { runId: string }): boolean {
     if (this.protocolIntegrityFailure !== null || this.turnStartPending || this.pendingRunAttachment !== null || !input.runId) return false;
     return this.transport.beginRunAttachment?.(input) ?? false;

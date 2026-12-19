@@ -21,7 +21,7 @@
     "packages/plugins/sdk/src/index.ts": "633d776df5bd14e9340924190880a88e49207324",
     "packages/plugins/sdk/src/invocation-tracer.ts": "b28ac4aa4bc3e82658abac4a8081ed4508008696",
     "packages/plugins/sdk/src/protocol.duplex-channel.test.ts": "18255eb3d63038dc459240c111cbcb29fcba25cc",
-    "packages/plugins/sdk/src/protocol.ts": "984ccd4d8a010d3d616ae15ddb2f08c8ffd1b8d2",
+    "packages/plugins/sdk/src/protocol.ts": "74f9ae4b0709ac0193d2b78d8ca83a9bd5c1919b",
     "packages/plugins/sdk/src/testing.ts": "51f85e650a83411f6ce351f4318e57f13bc6202e",
     "packages/plugins/sdk/src/types.ts": "1391d1599de9da2c0a3e7c9cacaf1448cedf6dac",
     "packages/plugins/sdk/src/ui/clipboard.ts": "1f42069c97d731e636a6ad5481dad22d20c0ed63",
