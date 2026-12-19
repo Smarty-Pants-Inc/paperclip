@@ -54,6 +54,7 @@ type Case = {
   leaseChange?: "moved" | "otherHolder" | "differentBox" | "otherPolicy";
   publisher?: "A" | "B" | "third";
   race?: "cleanup" | "active" | "bound";
+  stopRace?: "cleanup" | "cancel" | "rollback";
   publicationConflict?: "digest" | "processIdentity" | "handoff" | "turn" | "exit" | "sourceBox" | "task" | "workReceipt";
   /** The retired Runner's exit was recorded by a successor (process_exit). */
   stopProven: boolean;
@@ -343,7 +344,7 @@ describe.skipIf(!support.supported)("reattach of a proven-exited retired Runner 
     const logs: string[] = [];
     let passedMigration = false, error: string | null = null, errorName: string | null = null, witness: string[] = [];
     let proof: Parameters<typeof ex.withRetiredAttachLaunch>[0]["receipt"] | undefined;
-    if (c.race) {
+    if (c.race || c.stopRace) {
       expect(claim?.kind).toBe("reattach_remote_runner");
       // The same conversion as leaveRetiredRunner, after the recorded exit. Use
       // migration's actual receipt at the launch fence, with a registered core.
@@ -401,6 +402,38 @@ describe.skipIf(!support.supported)("reattach of a proven-exited retired Runner 
           expect(holds({ ...state, ackedSourceSeq: 1 }, identity, attach)).toBe(false);
           expect(holds({ ...state, tickets: { used: { usedAt: at(0).toISOString() } } }, identity, attach)).toBe(false);
           expect(holds({ ...state, commands: [] }, identity, attach)).toBe(false);
+        }
+        if (c.stopRace && proof) {
+          const fence = { db, execution, root, receipt: proof, currentJournal: () => live.store.state as unknown as Record<string, unknown> };
+          const rollback = new Error("fixture writer rolls back");
+          const blocked = (pid: number) => db.execute<{ pid: number }>(sql`select pid from pg_stat_activity
+            where datname = current_database() and ${pid} = any(pg_blocking_pids(pid))`);
+          let starts = 0;
+          const { cleanup, launch } = await db.transaction(async stop => {
+            // Stop locks the task before B. The cleanup, holding the allocation, waits at its task FK.
+            await stop.execute(sql`set local deadlock_timeout = '10s'`);
+            await stop.select({ id: issues.id }).from(issues).where(eq(issues.id, issueId)).for("update");
+            const pid = (await stop.execute<{ pid: number }>(sql`select pg_backend_pid() as pid`))[0]!.pid;
+            const cleanup = db.transaction(async writer => {
+              await environmentService(writer as unknown as Db).insertPendingCleanupLease({ companyId, environmentId,
+                provider: "boat", providerLeaseId: boxB, issueId, failureReason: "orphan" });
+              if (c.stopRace !== "cleanup") throw rollback;
+            }).catch((error: unknown) => error);
+            await expect.poll(async () => (await blocked(pid)).length).toBe(1);
+            const writerPid = (await blocked(pid))[0]!.pid;
+            const launch = ex.withRetiredAttachLaunch(fence, async () => { starts++; }).catch((error: unknown) => error);
+            // Waiting for this writer while still holding B FOR SHARE would close the three-way cycle.
+            await expect.poll(async () => (await blocked(writerPid)).length).toBe(1);
+            await stop.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(eq(heartbeatRuns.id, b)).for("update");
+            if (c.stopRace === "cancel") await stop.update(heartbeatRuns).set({ status: "cancelled" }).where(eq(heartbeatRuns.id, b));
+            return { cleanup, launch };
+          });
+          const [written, launched] = await Promise.all([cleanup, launch]);
+          if (written && written !== rollback) throw written;
+          expect(written).toBe(c.stopRace === "cleanup" ? undefined : rollback);
+          if (c.stopRace === "rollback") expect(launched).toBeUndefined();
+          else expect(launched).toMatchObject({ message: expect.stringContaining("retired_attachment_source_changed") });
+          expect(starts).toBe(c.stopRace === "rollback" ? 1 : 0);
         }
         if (c.race && proof) {
           const fence = { db, execution, root, receipt: proof, currentJournal: () => live.store.state as unknown as Record<string, unknown> };
@@ -521,6 +554,12 @@ describe.skipIf(!support.supported)("reattach of a proven-exited retired Runner 
     expect(o.passedMigration).toBe(false);
     expect(o.error).toBe("runner_state_identity_mismatch: authority_indeterminate");
   }, 120_000);
+
+  it.each(["cleanup", "cancel", "rollback"] as const)("launch and same-task cleanup cannot deadlock Stop (%s)", async stopRace => {
+    const o = await runCase(`c${stopRace}`, { backupOwner: "A", stopProven: true, personStop: false, reusable: "handoff",
+      noIncarnation: true, publisher: "B", stopRace });
+    expect(o.dispatch?.live).toBe(true);
+  }, 60_000);
 
   it.each(["cleanup", "active", "bound"] as const)("holds the allocation through launch against a concurrent %s insert", async race => {
     const o = await runCase(`r${race}`, { backupOwner: "A", stopProven: true, personStop: false, reusable: "handoff",
