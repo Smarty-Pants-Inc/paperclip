@@ -1,170 +1,215 @@
-import { execFile } from "node:child_process";
-import { createHash, randomUUID } from "node:crypto";
-import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { randomBytes, randomUUID } from "node:crypto";
+import { existsSync } from "node:fs";
+import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { promisify } from "node:util";
+import { Writable } from "node:stream";
 import { eq } from "drizzle-orm";
 import express from "express";
+import pino from "pino";
 import request from "supertest";
 import { afterAll, beforeAll, expect, it, vi } from "vitest";
-import { agents, authUsers, companies, companyMemberships, createDb, environments, startEmbeddedPostgresTestDatabase, toolConnectionInstalls, toolConnections } from "@paperclipai/db";
-import { errorHandler } from "../middleware/index.js";
+import { buildSshEnvLabFixtureConfig, stopSshEnvLabFixture } from "@paperclipai/adapter-utils/ssh";
+import { activityLog, agents, companies, companyMemberships, createDb, environments, instanceUserRoles,
+  startEmbeddedPostgresTestDatabase, toolConnectionInstalls, toolConnections } from "@paperclipai/db";
+import { createBetterAuthHandler, createBetterAuthInstance, resolveBetterAuthSession } from "../auth/better-auth.js";
+import type { Config } from "../config.js";
+import { actorMiddleware } from "../middleware/auth.js";
+import { boardMutationGuard } from "../middleware/board-mutation-guard.js";
+import { errorHandler } from "../middleware/error-handler.js";
+import { HTTP_LOG_REDACT_PATHS } from "../middleware/http-log-redaction.js";
+import { createHttpLogger } from "../middleware/logger.js";
 import { aiConnectionRoutes } from "../routes/ai-connections.js";
+import { collectEnvironmentSecretRefs, normalizeEnvironmentConfigForPersistence } from "../services/environment-config.js";
+import { secretService } from "../services/secrets.js";
+import { installAgyPack, startAgyHost } from "./helpers/agy-ssh.fork.js";
 
-// test-budget:allow-standalone-db: the board must use the current installed grant, not a browser-supplied target.
-const companyId = randomUUID(), userId = randomUUID(), agentId = randomUUID(), other = randomUUID();
-const otherUser = randomUUID(), otherCompany = randomUUID();
-let actor = userId;
-const assignment = { companyId, agentId, agyOsUser: "test-seat", agyHome: "/home/test-seat", agyEnvironmentId: randomUUID(), agyPath: "/opt/test/agy" };
-const intent = { provider: "google", method: "subscription", name: "Test seat", ownership: "shared", agentIds: [agentId] };
+const companyId = randomUUID(), otherCompany = randomUUID(), agentId = randomUUID(), otherAgent = randomUUID();
 const base = `/api/companies/${companyId}/ai-connections`;
-const app = express();
-const home = await realpath(await mkdtemp(join(tmpdir(), "agy-seat-")));
+const root = await realpath(await mkdtemp(join(tmpdir(), "agy-board-")));
+const home = join(root, "account");
 const cli = join(home, ".gemini/antigravity-cli/settings.json");
 const shared = join(home, ".gemini/config/config.json");
-const path = join(home, "peer.cjs");
-const bus = join(home, "bus");
-const peer = `#!${process.execPath}
-if (process.argv[2] === '--version') { console.log('1.6.1'); process.exit(0); }
-if (process.argv[2] !== 'login') process.exit(17);
-const fs = require('node:fs');
-if (process.argv[3] === '--status') {
-  fs.appendFileSync('status-checks', '.');
-  console.log('private status output');
-  process.exit(fs.existsSync('signed-in') ? 0 : 1);
-}
-process.exit(18);
-`;
-const agy = { path, home, osUser: assignment.agyOsUser, size: Buffer.byteLength(peer), sha256: createHash("sha256").update(peer).digest("hex") };
-// Substitute only the external SSH destination. Run the pack entry point and
-// real descriptor-bound subprocesses with a disposable home, never an OS account.
-const entry = new URL("../../../packages/paperclip-runner/src/cli/agy-login.ts", import.meta.url).href;
+const canary = randomUUID();
+const origin = "http://127.0.0.1:3100";
+const app = express();
+const owner = request.agent(app).set("Origin", origin), second = request.agent(app).set("Origin", origin);
+const assignment = { companyId, agentId, agyOsUser: "test-account", agyHome: home, agyEnvironmentId: randomUUID(), agyPath: join(home, "agy") };
+const configure = (entries: unknown[]) => vi.stubEnv("PAPERCLIP_AGY_SIGN_INS", JSON.stringify(entries));
+const logs: string[] = [];
+const replies: string[] = [];
 let database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
 let db: ReturnType<typeof createDb>;
 let connectionId: string;
+let host: Awaited<ReturnType<typeof startAgyHost>> | undefined;
+let stored: Record<string, unknown>;
+let keyFragment: string;
+const supportsSsh = process.platform === "linux" && existsSync("/usr/sbin/sshd") && existsSync("/usr/bin/bwrap");
+
+async function member(browser: typeof owner, name: string) {
+  const res = await browser.post("/api/auth/sign-up/email").send({ name, email: `${name}@example.test`, password: randomUUID() }).expect(200);
+  browser.on("response", (reply: request.Response) => { replies.push(reply.text); });
+  return res.body.user.id as string;
+}
 
 beforeAll(async () => {
   database = await startEmbeddedPostgresTestDatabase("agy-login-", { localOnly: true });
   db = createDb(database.connectionString);
-  await db.insert(authUsers).values([userId, otherUser].map(id => ({ id, name: "Board", email: `${id}@example.test`, createdAt: new Date(), updatedAt: new Date() })));
+  vi.stubEnv("PAPERCLIP_SECRETS_MASTER_KEY", randomBytes(32).toString("hex"));
+  vi.stubEnv("BETTER_AUTH_SECRET", randomBytes(32).toString("hex"));
+  const auth = createBetterAuthInstance(db, { deploymentMode: "authenticated", deploymentExposure: "private",
+    authBaseUrlMode: "explicit", authPublicBaseUrl: origin, authDisableSignUp: false, allowedHostnames: ["127.0.0.1"], port: 3100 } as Config, [origin]);
+  app.all("/api/auth/{*authPath}", createBetterAuthHandler(auth));
+  app.use(express.json());
+  const stream = new Writable({ write(chunk, _encoding, callback) { logs.push(chunk.toString()); callback(); } });
+  app.use(createHttpLogger(pino({ redact: [...HTTP_LOG_REDACT_PATHS] }, stream)));
+  app.use(actorMiddleware(db, { deploymentMode: "authenticated", resolveSession: req => resolveBetterAuthSession(auth, req) }));
+  app.use("/api", boardMutationGuard(), aiConnectionRoutes(db));
+  app.use(errorHandler);
+  const userId = await member(owner, "creator"), otherUser = await member(second, "manager");
+  expect(await db.select({ role: instanceUserRoles.role }).from(instanceUserRoles)).toEqual([]);
   await db.insert(companies).values([
     { id: companyId, name: "Test", issuePrefix: "AGY", defaultResponsibleUserId: userId },
     { id: otherCompany, name: "Other", issuePrefix: "OTH", defaultResponsibleUserId: userId },
   ]);
-  await db.insert(companyMemberships).values({ companyId: otherCompany, principalType: "user", principalId: userId, membershipRole: "owner", status: "active" });
-  await db.insert(companyMemberships).values([userId, otherUser].map(principalId => ({ companyId, principalType: "user", principalId, membershipRole: "owner", status: "active" })));
-  await db.insert(agents).values([agentId, other].map((id, i) => ({ id, companyId, name: `Agent ${i}`, adapterType: "paperclip_runner" })));
-  await db.insert(environments).values({ id: assignment.agyEnvironmentId, driver: "ssh", name: "Test server",
-    config: { host: "target.invalid", username: assignment.agyOsUser, remoteWorkspacePath: "/workspace" } });
-  vi.stubEnv("PAPERCLIP_AGY_SIGN_INS", JSON.stringify([assignment]));
-  app.use(express.json());
-  app.use((req, _res, next) => {
-    req.actor = { type: "board", userId: actor, source: "local_implicit", isInstanceAdmin: true, companyIds: [companyId] };
-    next();
-  });
-  await mkdir(join(home, ".gemini/antigravity-cli"), { recursive: true });
-  await mkdir(join(home, ".gemini/config"));
-  await writeFile(path, peer, { mode: 0o500 });
-  app.use("/api", aiConnectionRoutes(db, { agyTarget: async (_, company, seat, action) => {
-    expect(company).toBe(companyId);
-    expect(seat.agyOsUser).toBe(assignment.agyOsUser);
-    expect(seat).not.toHaveProperty("signInCommand");
-    const result = await promisify(execFile)(process.execPath, ["--import", import.meta.resolve("tsx"), "--input-type=module", "-e",
-      `import {runAgyLogin} from ${JSON.stringify(entry)}; await runAgyLogin(${JSON.stringify(agy)}, ${JSON.stringify(action)}, ${JSON.stringify(bus)});`],
-      { timeout: 15_000 });
-    return result.stdout;
-  } }));
-  app.use(errorHandler);
-  const create = (id: string) => request(app).post(base).send({ ...intent, agentIds: [id], agyOsUser: assignment.agyOsUser,
-    agyEnvironmentId: assignment.agyEnvironmentId, agyAccountEmail: "seat@example.test" });
-  await request(app).get(`${base}/agy`).expect(200, [{ connectionId: null, environmentId: assignment.agyEnvironmentId,
-    agentId, osUser: "test-seat", agentName: "Agent 0", environmentName: "Test server" }]);
-  await create(other).expect(403);
+  await db.insert(companyMemberships).values([{ companyId, principalId: userId }, { companyId, principalId: otherUser },
+    { companyId: otherCompany, principalId: userId }].map(row => ({ ...row, principalType: "user", membershipRole: "owner", status: "active" })));
+  await db.insert(agents).values([agentId, otherAgent].map((id, i) => ({ id, companyId, name: `Agent ${i}`, adapterType: "paperclip_runner" })));
+  if (supportsSsh) {
+    host = await startAgyHost(root);
+    const config = await buildSshEnvLabFixtureConfig(host.sshd);
+    assignment.agyOsUser = config.username;
+    keyFragment = config.privateKey!.split("\n")[2]!.slice(0, 48);
+    stored = await normalizeEnvironmentConfigForPersistence({ db, companyId, driver: "ssh", environmentName: "Assigned host",
+      secretProvider: "local_encrypted", config: { ...config, useHostAuth: false } });
+    expect(stored.privateKey).toBeNull();
+    expect(Boolean(stored.privateKeySecretRef)).toBe(true);
+  } else {
+    stored = { host: "target.invalid", username: assignment.agyOsUser, remoteWorkspacePath: "/workspace" };
+  }
+  const [environment] = await db.insert(environments).values({ id: assignment.agyEnvironmentId,
+    driver: "ssh", name: "Assigned host", config: stored }).returning();
+  await secretService(db).replaceSecretRefsForInstanceTarget({ targetType: "environment", targetId: environment!.id },
+    await collectEnvironmentSecretRefs({ db, environment: { id: environment!.id, driver: "ssh", config: stored } }));
+  configure([assignment]);
+  const create = (id: string) => owner.post(base).send({ provider: "google", method: "subscription", name: "Test account",
+    ownership: "shared", agentIds: [id], agyOsUser: assignment.agyOsUser, agyEnvironmentId: assignment.agyEnvironmentId,
+    agyPath: assignment.agyPath, agyAccountEmail: "account@example.test" });
+  await create(otherAgent).expect(403);
   connectionId = (await create(agentId).expect(201)).body.connectionId;
 }, 90_000);
 
 afterAll(async () => {
-  vi.unstubAllEnvs();
-  await db?.$client.end();
-  await database?.cleanup();
-  await rm(home, { recursive: true, force: true });
-});
-
-it("lists only assigned accounts and does not send the home or any sign-in secrets", async () => {
-  const accounts = await request(app).get(`${base}/agy`).expect(200);
-  expect(accounts.body).toEqual([{ connectionId, agentId, agentName: "Agent 0", osUser: "test-seat", environmentName: "Test server", account: "seat@example.test",
-    terminalCommand: `ssh -t test-seat@target.invalid '/opt/test/agy login --no-browser'`, needsDirectAccess: true }]);
-  vi.stubEnv("PAPERCLIP_AGY_SIGN_INS", "[]");
   try {
-    await request(app).get(`${base}/agy`).expect(200, []);
-    await request(app).get(`${base}/${connectionId}/agy/status`).expect(403);
-  } finally { vi.stubEnv("PAPERCLIP_AGY_SIGN_INS", JSON.stringify([assignment])); }
-});
-
-it("uses the assigned SSH port and never offers a command for a malformed host", async () => {
-  const host = (name: string, port = 22) => db.update(environments).set({ config: {
-    host: name, port, username: assignment.agyOsUser, remoteWorkspacePath: "/workspace",
-  } }).where(eq(environments.id, assignment.agyEnvironmentId));
-  const command = async () => (await request(app).get(`${base}/agy`).expect(200)).body[0]?.terminalCommand;
-  try {
-    await host("other.invalid", 2201);
-    expect(await command()).toBe(`ssh -t -p 2201 test-seat@other.invalid '/opt/test/agy login --no-browser'`);
-    await host("not a host");
-    expect(await command()).toBeFalsy();
-  } finally { await host("target.invalid"); }
-});
-
-it("displays the operator’s Terminal line literally for the owner, without copying it to the grant", async () => {
-  const signInCommand = `ssh -t operator@target.invalid 'sudo -iu test-seat bash -lc "agy login --no-browser"'`;
-  vi.stubEnv("PAPERCLIP_AGY_SIGN_INS", JSON.stringify([{ ...assignment, signInCommand }]));
-  try {
-    const list = () => request(app).get(`${base}/agy`);
-    expect((await list().expect(200)).body[0]).toMatchObject({ terminalCommand: signInCommand, needsDirectAccess: false });
-    await request(app).get(`${base}/${connectionId}/agy/status`).expect(200);
-    const [saved] = await db.select().from(toolConnections).where(eq(toolConnections.id, connectionId));
-    expect(JSON.stringify(saved!.config)).not.toContain("operator@target.invalid");
-    actor = otherUser;
-    await list().expect(200, []);
-    actor = userId;
-    vi.stubEnv("PAPERCLIP_AGY_SIGN_INS", JSON.stringify([{ ...assignment, signInCommand: "not\none line" }]));
-    await list().expect(422);
+    if (host) await stopSshEnvLabFixture(host.sshd);
+    await rm(root, { recursive: true, force: true });
   } finally {
-    actor = userId;
-    vi.stubEnv("PAPERCLIP_AGY_SIGN_INS", JSON.stringify([assignment]));
+    await db?.$client.end();
+    await database?.cleanup();
+    vi.unstubAllEnvs();
   }
 });
 
-it("does not offer someone else’s account, a different agent’s install or a non-agy connection", async () => {
-  const check = () => request(app).get(`${base}/${connectionId}/agy/status`);
-  const elsewhere = `/api/companies/${otherCompany}/ai-connections`;
-  await request(app).get(`${elsewhere}/agy`).expect(200, []);
-  const crossCompany = await request(app).get(`${elsewhere}/${connectionId}/agy/status`);
-  expect([403, 404]).toContain(crossCompany.status);
-  actor = otherUser;
+const status = () => owner.get(`${base}/${connectionId}/agy/status`);
+const turnOff = () => owner.post(`${base}/${connectionId}/agy/credits-off`).send({});
+
+it("lists an unconnected assignment and creates the exact grant with the approved executable", async () => {
+  const pending = { ...assignment, agyOsUser: "pending-user", agyHome: join(root, "pending"), agyEnvironmentId: randomUUID(), agentId: otherAgent };
+  await db.insert(environments).values({ id: pending.agyEnvironmentId, name: "New account", driver: "ssh",
+    config: { username: pending.agyOsUser, host: "target.invalid", remoteWorkspacePath: "/workspace" } });
+  configure([pending]);
   try {
-    await request(app).get(`${base}/agy`).expect(200, []);
-    await check().expect(403);
-    await request(app).post(`${base}/${connectionId}/agy/credits-off`).send({}).expect(403);
-  } finally { actor = userId; }
-  const reassign = (targetId: string) => db.update(toolConnectionInstalls).set({ targetId }).where(eq(toolConnectionInstalls.connectionId, connectionId));
-  await reassign(other);
-  try { await check().expect(403); } finally { await reassign(agentId); }
-  const local = await request(app).post(base).send({
-    name: "Local", ownership: "shared", provider: "openai", method: "api_key", allAgents: true,
-    routing: { kind: "local", protocol: "responses", baseUrl: "http://localhost:5555", auth: "none" },
-  }).expect(201);
-  await request(app).get(`${base}/${local.body.connectionId}/agy/status`).expect(403);
+    await owner.get(`${base}/agy`).expect(200, [{ connectionId: null, environmentId: pending.agyEnvironmentId,
+      agentId: otherAgent, osUser: pending.agyOsUser, agentName: "Agent 1", environmentName: "New account" }]);
+    const created = await owner.post(base).send({ provider: "google", method: "subscription", name: "New account", ownership: "shared",
+      agentIds: [otherAgent], agyOsUser: pending.agyOsUser, agyEnvironmentId: pending.agyEnvironmentId, agyAccountEmail: "new@example.test" }).expect(201);
+    const [saved] = await db.select().from(toolConnections).where(eq(toolConnections.id, created.body.connectionId));
+    expect(saved!.config.ai).toMatchObject({ agyPath: pending.agyPath, agyAgentId: otherAgent });
+  } finally { configure([assignment]); }
 });
 
-it("reads the CLI exit code, requires both explicit booleans and preserves other account preferences", async () => {
-  const status = () => request(app).get(`${base}/${connectionId}/agy/status`);
-  const turnOff = () => request(app).post(`${base}/${connectionId}/agy/credits-off`).send({});
+it("uses the authenticated board identity and the current company, assignment and install", async () => {
+  await request(app).get(`${base}/agy`).expect(401);
+  const elsewhere = `/api/companies/${otherCompany}/ai-connections`;
+  await owner.get(`${elsewhere}/agy`).expect(200, []);
+  expect([403, 404]).toContain((await owner.get(`${elsewhere}/${connectionId}/agy/status`)).status);
+  await second.get(`${base}/agy`).expect(200, []);
+  await second.get(`${base}/${connectionId}/agy/status`).expect(403);
+  await second.post(`${base}/${connectionId}/agy/credits-off`).send({}).expect(403);
+  await owner.post(`${base}/${connectionId}/agy/credits-off`).set("Origin", "https://untrusted.invalid").send({}).expect(403);
+  configure([]);
+  try {
+    await owner.get(`${base}/agy`).expect(200, []);
+    await status().expect(403);
+    await turnOff().expect(403);
+  } finally { configure([assignment]); }
+  const reassign = (targetId: string) => db.update(toolConnectionInstalls).set({ targetId }).where(eq(toolConnectionInstalls.connectionId, connectionId));
+  await reassign(otherAgent);
+  try { await status().expect(403); } finally { await reassign(agentId); }
+  const local = await owner.post(base).send({ name: "Local", ownership: "shared", provider: "openai", method: "api_key", allAgents: true,
+    routing: { kind: "local", protocol: "responses", baseUrl: "http://localhost:5555", auth: "none" },
+  }).expect(201);
+  await owner.get(`${base}/${local.body.connectionId}/agy/status`).expect(403);
+});
+
+it("shows only the assigned terminal command and rejects invalid operator input", async () => {
+  const signInCommand = "ssh -t operator@target.invalid 'agy login --no-browser'";
+  configure([{ ...assignment, signInCommand }]);
+  try {
+    const list = await owner.get(`${base}/agy`).expect(200);
+    expect(list.body).toEqual([{ connectionId, agentId, agentName: "Agent 0", osUser: assignment.agyOsUser, environmentName: "Assigned host",
+      account: "account@example.test", terminalCommand: signInCommand, needsDirectAccess: false }]);
+    await second.get(`${base}/agy`).expect(200, []);
+    const [saved] = await db.select().from(toolConnections).where(eq(toolConnections.id, connectionId));
+    expect(JSON.stringify(saved!.config)).not.toContain("operator@target.invalid");
+    configure([{ ...assignment, signInCommand: "not\none line" }]);
+    await owner.get(`${base}/agy`).expect(422);
+  } finally { configure([assignment]); }
+  const setHost = (address: string) => db.update(environments).set({ config: { ...stored, host: address, port: 2201 } })
+    .where(eq(environments.id, assignment.agyEnvironmentId));
+  try {
+    await setHost("other.invalid");
+    const row = (await owner.get(`${base}/agy`).expect(200)).body[0];
+    expect(row.terminalCommand).toBe(`ssh -t -p 2201 ${assignment.agyOsUser}@other.invalid '${assignment.agyPath} login --no-browser'`);
+    await setHost("not a host");
+    expect((await owner.get(`${base}/agy`).expect(200)).body[0].terminalCommand).toBeNull();
+  } finally { await db.update(environments).set({ config: stored }).where(eq(environments.id, assignment.agyEnvironmentId)); }
+});
+
+it.runIf(supportsSsh)("uses the assigned SSH key, verifies the pack and account, and keeps the key and CLI output private", async () => {
+  const controller = join(root, "controller");
+  const pack = await installAgyPack(home, controller);
+  vi.stubEnv("PAPERCLIP_RUNNER_REMOTE_PROVIDER_PACK_PATH_BY_ENVIRONMENT", JSON.stringify({ [assignment.agyEnvironmentId]: controller }));
+  vi.stubEnv("PAPERCLIP_RUNNER_REMOTE_PROVIDER_PACK_PATH", join(root, "unassigned"));
+  await mkdir(join(home, ".gemini/antigravity-cli"), { recursive: true });
+  await mkdir(join(home, ".gemini/config"));
+  await symlink(join(pack, "node_modules/node/bin/node"), join(home, "node"));
+  await writeFile(assignment.agyPath, `#!${join(home, "node")}
+const fs = require('node:fs');
+const os = require('node:os');
+if (process.cwd() !== ${JSON.stringify(home)} || os.userInfo().homedir !== process.cwd() || process.env.HOME !== process.cwd()) process.exit(21);
+if (process.argv[2] === '--version') { console.log('1.6.1'); process.exit(0); }
+if (process.argv[2] === 'usage') {
+  console.log(JSON.stringify({status:'SUCCESS',command:{name:'usage',data:{groups:[{name:'Test',buckets:[{id:'test',window:'5h',remaining_fraction:0.75}]}]}}}));
+  process.exit(0);
+}
+if (process.argv[2] !== 'login' || process.argv[3] !== '--status') process.exit(22);
+fs.appendFileSync('status-checks', '.');
+console.log('${canary}'); console.error('${canary}');
+process.exit(fs.existsSync('signed-in') ? 0 : 1);
+`, { mode: 0o500 });
   await writeFile(cli, JSON.stringify({ useG1Credits: false, other: 3 }));
   await writeFile(shared, JSON.stringify({ userSettings: { useAiCredits: true, theme: "dark" }, unrelated: true }));
-  await status().expect(200, { signedIn: false, creditsOff: false });
-  await turnOff().expect(200, { signedIn: false, creditsOff: true });
+  const usage = await owner.get(`${base}/${connectionId}/usage`).expect(200);
+  expect(usage.body).toMatchObject({ status: "ok", source: "agy_usage", limits: [{ remainingPercent: 75 }] });
+  const denied = await second.post(`${base}/${connectionId}/agy/credits-off`).send({});
+  const initial = await status();
+  expect(JSON.parse(await readFile(shared, "utf8")).userSettings.useAiCredits).toBe(true);
+  const written = await turnOff();
+  expect({ otherManager: denied.status, status: initial.status, write: written.status }).toEqual({ otherManager: 403, status: 200, write: 200 });
+  expect(initial.body).toEqual({ signedIn: false, creditsOff: false });
+  expect(written.body).toEqual({ signedIn: false, creditsOff: true });
   expect(JSON.parse(await readFile(cli, "utf8"))).toEqual({ useG1Credits: false, other: 3 });
   expect(JSON.parse(await readFile(shared, "utf8"))).toEqual({ userSettings: { useAiCredits: false, theme: "dark" }, unrelated: true });
   await writeFile(cli, "{}");
@@ -178,11 +223,28 @@ it("reads the CLI exit code, requires both explicit booleans and preserves other
   await writeFile(join(home, "signed-in"), "fixture only");
   await status().expect(200, { signedIn: true, creditsOff: true });
   const checks = await readFile(join(home, "status-checks"), "utf8");
+  expect(checks.length).toBeGreaterThan(0);
   const socket = createServer();
-  await new Promise<void>((resolve, reject) => socket.on("error", reject).listen(bus, resolve));
-  try {
-    await status().expect(200, { signedIn: null, creditsOff: true });
-    expect(await readFile(join(home, "status-checks"), "utf8")).toBe(checks);
-  } finally { await new Promise<void>(resolve => socket.close(() => resolve())); }
+  await new Promise<void>((resolve, reject) => socket.on("error", reject).listen(host!.bus, resolve));
+  try { await status().expect(200, { signedIn: null, creditsOff: true }); }
+  finally { await new Promise<void>(resolve => socket.close(() => resolve())); }
+  const update = (config: Record<string, unknown>) => db.update(environments).set({ config }).where(eq(environments.id, assignment.agyEnvironmentId));
+  await update({ ...stored, privateKeySecretRef: { type: "secret_ref", secretId: randomUUID(), version: "latest" } });
+  try { await status().expect(422); } finally { await update(stored); }
+  configure([{ ...assignment, agyHome: join(root, "wrong-home") }]);
+  try { await turnOff().expect(422); } finally { configure([assignment]); }
+  const entry = join(pack, "dist/cli/agy-login.js");
+  const bytes = await readFile(entry);
+  await writeFile(entry, Buffer.concat([bytes, Buffer.from("\n")]));
+  try { await status().expect(422); } finally { await writeFile(entry, bytes); }
+  expect(await readFile(join(home, "status-checks"), "utf8")).toBe(checks);
   await status().expect(200, { signedIn: true, creditsOff: true });
-}, 30_000);
+  const sshLog = await readFile(host!.sshd.sshdLogPath, "utf8");
+  expect(sshLog.includes("Accepted publickey")).toBe(true);
+  expect(logs.some(line => line.includes("/agy/credits-off"))).toBe(true);
+  const activities = await db.select().from(activityLog).where(eq(activityLog.companyId, companyId));
+  expect(activities.some(row => row.action === "ai_connection.agy_credits_off")).toBe(true);
+  expect(replies.some(reply => reply.includes('"signedIn":true'))).toBe(true);
+  const output = [sshLog, ...logs, ...replies, JSON.stringify(activities)].join("\n");
+  for (const value of [canary, keyFragment, "BEGIN OPENSSH PRIVATE KEY"]) expect(output.includes(value)).toBe(false);
+}, 90_000);

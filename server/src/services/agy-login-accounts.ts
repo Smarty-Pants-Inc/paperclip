@@ -78,22 +78,16 @@ export async function assignedAgyAccount(db: Db, companyId: string, userId: stri
   return resolveAgySignIn(companyId, account.metadata, account.seat.agentId);
 }
 
-type Action = "status" | "credits-off";
-export async function agyCommandTarget(db: Db, companyId: string, seat: AgySignIn, action: Action) {
-  const { runner, root, command } = await prepareAgySsh(db, companyId, seat);
-  const result = await runner.execute({ command, args: [posix.join(root, "dist/cli/agy-login.js"),
-    action, seat.agyOsUser, seat.agyHome, ...(seat.agyPath ? [seat.agyPath] : [])] });
-  if (result.exitCode !== 0 || result.timedOut) throw new Error("Remote agy account check failed");
-  return result.stdout;
-}
-
 const status = z.object({ signedIn: z.boolean().nullable(), creditsOff: z.boolean() }).strict();
 
 /** The only reply is a bounded status record. Never include SSH or CLI output in an error. */
-export async function agyAccountStatus(db: Db, companyId: string, seat: AgySignIn, action: Action, target = agyCommandTarget) {
+export async function agyAccountStatus(db: Db, companyId: string, account: AgySignIn, action: "status" | "credits-off") {
   try {
-    const output = await target(db, companyId, seat, action);
-    return status.parse(JSON.parse(output));
+    const { runner, root, command } = await prepareAgySsh(db, companyId, account);
+    const result = await runner.execute({ command, args: [posix.join(root, "dist/cli/agy-login.js"),
+      action, account.agyOsUser, account.agyHome, ...(account.agyPath ? [account.agyPath] : [])] });
+    if (result.exitCode !== 0 || result.timedOut) throw new Error("Remote agy account check failed");
+    return status.parse(JSON.parse(result.stdout));
   } catch {
     throw unprocessable(action === "credits-off"
       ? "Could not confirm both credit settings. Check the account’s settings files and try again."

@@ -1,7 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { lstat, mkdir, realpath, rename, writeFile } from "node:fs/promises";
-import { dirname, join, resolve } from "node:path";
-import { pathToFileURL } from "node:url";
+import { dirname, join } from "node:path";
 import { accountCommand, agyVersion, assertAgyCreditsOff, installedAgy, settings, type InstalledAgy } from "../drivers/acpx/agy-sign-in.js";
 
 async function preference(home: string, directory: string, name: string) {
@@ -54,11 +53,12 @@ async function sessionBusPresent(path: string | undefined) {
   }
 }
 
-export async function runAgyLogin(agy: InstalledAgy, action: string, busPath?: string) {
+async function runAgyLogin(agy: InstalledAgy, action: string) {
   await agyVersion(agy);
   if (action === "credits-off") await turnCreditsOff(agy.home);
   else if (action !== "status") throw new Error("Invalid account action");
   let signedIn: boolean | null = null;
+  const busPath = process.platform === "linux" ? `/run/user/${process.getuid!()}/bus` : undefined;
   if (!await sessionBusPresent(busPath)) {
     try {
       await accountCommand(agy, "status");
@@ -72,14 +72,11 @@ export async function runAgyLogin(agy: InstalledAgy, action: string, busPath?: s
   process.stdout.write(JSON.stringify({ signedIn, creditsOff }) + "\n");
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
-  const [action, osUser, home, agyPath] = process.argv.slice(2);
-  try {
-    if (!action || !osUser || !home) throw new Error("Missing agy account");
-    const busPath = process.platform === "linux" ? `/run/user/${process.getuid!()}/bus` : undefined;
-    await runAgyLogin(await installedAgy(osUser, home, agyPath), action, busPath);
-  } catch {
-    // Never forward provider output, settings, or account paths to the board.
-    process.exitCode = 1;
-  }
+const [action, osUser, home, agyPath] = process.argv.slice(2);
+try {
+  if (!action || !osUser || !home) throw new Error("Missing agy account");
+  await runAgyLogin(await installedAgy(osUser, home, agyPath), action);
+} catch {
+  // Never forward provider output, settings, or account paths to the board.
+  process.exitCode = 1;
 }

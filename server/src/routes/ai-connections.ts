@@ -40,7 +40,7 @@ import { releaseProviderLimitWaits } from "../services/heartbeat/provider-limit-
 import { aiConnectionRouterService } from "../services/ai-connection-router.js";
 import { aiProviderPluginService } from "../services/ai-provider-plugin.js";
 import { aiConnectionService } from "../services/ai-connections.js";
-import { agyAccountStatus, assignedAgyAccount, listAgyAccounts, type agyCommandTarget } from "../services/agy-login-relay.js";
+import { agyAccountStatus, assignedAgyAccount, listAgyAccounts } from "../services/agy-login-accounts.js";
 import { agyAssignments } from "../services/agy-sign-in.js";
 import { assertCompanyAiBillingPolicyAllowsConnection } from "../services/ai-billing-policy.js";
 import { validate } from "../middleware/validate.js";
@@ -159,10 +159,7 @@ export async function canInstallSharedAiConnectionForNewAgent(
 }
 
 
-export function aiConnectionRoutes(db: Db, options: Parameters<typeof supportsLocalAiLogin>[0] & {
-  pluginWorkerManager?: PluginWorkerManager;
-  agyTarget?: typeof agyCommandTarget;
-} = {}) {
+export function aiConnectionRoutes(db: Db, options: Parameters<typeof supportsLocalAiLogin>[0] & { pluginWorkerManager?: PluginWorkerManager } = {}) {
   const localLoginAvailable = () => supportsLocalAiLogin(options);
   const hostedGoogleLoginAvailable = () => supportsHostedGoogleAiLogin(options);
   function assertLocalLoginAvailable(provider?: AiConnectionLoginIntent["provider"]) {
@@ -193,15 +190,15 @@ export function aiConnectionRoutes(db: Db, options: Parameters<typeof supportsLo
   });
   router.get("/companies/:companyId/ai-connections/:connectionId/agy/status", managementGuard("connections:read", "GET /companies/:companyId/ai-connections/:connectionId/agy/status"), async (req, res) => {
     const { companyId, userId } = await agyManager(req);
-    const seat = await assignedAgyAccount(db, companyId, userId, req.params.connectionId as string);
+    const account = await assignedAgyAccount(db, companyId, userId, req.params.connectionId as string);
     res.setHeader("Cache-Control", "no-store");
-    res.json(await agyAccountStatus(db, companyId, seat, "status", options.agyTarget));
+    res.json(await agyAccountStatus(db, companyId, account, "status"));
   });
   router.post("/companies/:companyId/ai-connections/:connectionId/agy/credits-off", managementGuard("connections:configure", "POST /companies/:companyId/ai-connections/:connectionId/agy/credits-off"), async (req, res) => {
     const { companyId, userId } = await agyManager(req);
     const connectionId = req.params.connectionId as string;
-    const seat = await assignedAgyAccount(db, companyId, userId, connectionId);
-    const result = await agyAccountStatus(db, companyId, seat, "credits-off", options.agyTarget);
+    const account = await assignedAgyAccount(db, companyId, userId, connectionId);
+    const result = await agyAccountStatus(db, companyId, account, "credits-off");
     await logActivity(db, { companyId, ...connectionRequestActor(req), action: "ai_connection.agy_credits_off",
       entityType: "tool_connection", entityId: connectionId, details: { creditsOff: result.creditsOff } });
     res.setHeader("Cache-Control", "no-store");
