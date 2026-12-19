@@ -30,6 +30,7 @@ import { loadNativeRunnerCheckpoint, restoreNativeRunnerCheckpoint } from "./nat
 import { buildNativeHarnessBackupManifestStreamed, closeWarmNativeSessionsForEnvironment, executePaperclipNativeSession,
   idleWarmNativeSessionOwners, readNativeSessionIdleWork, resolveNativeHarnessPersistenceProfile,
   scopedRunnerdStateRoot, syncRemoteRunnerDirectoryOut, verifyNativeHarnessBackupStreamed, WARM_IDLE_CLOSE_RETRY_MS } from "./native-session-executor.js";
+import { assertNativeHarnessCoverage, verifiedHarnessTree } from "./native-harness-backup-coverage.fork.js";
 import { verifyNativeHarnessBackupStampAsync } from "./native-harness-backup-stamp.js";
 import { nativeToolContractFingerprintForTarget } from "./native-session-resume.js";
 import { sha256DirectoryTreeStreamed, sha256FileStreamed } from "./off-loop-file-work.js";
@@ -308,7 +309,15 @@ describeEmbeddedPostgres("warm Pi capture during hand-over", () => {
           const owner = await nativeHarnessBackupOwner(db, { ...binding, bootId: currentControllerBootId() });
           const storage = createStorageService(createLocalDiskStorageProvider(join(workspace, "objects")));
           const scopeDigest = stamp.sessionScopeSha256;
-          const { providerSessionIdentity } = JSON.parse(await readFile(join(current, "manifest.json"), "utf8"));
+          // Keep every byte the same and change just one identity field at a time.
+          const signal = new AbortController().signal;
+          const tree = await verifiedHarnessTree(current, scopeDigest, undefined, signal);
+          await assertNativeHarnessCoverage(tree, tree, signal);
+          for (const mismatch of [{ providerKind: "codex" }, { normalizedSessionId: randomUUID() }]) {
+            await expect(assertNativeHarnessCoverage(tree, { ...tree, manifest: { ...tree.manifest, ...mismatch } }, signal))
+              .rejects.toThrow("native_harness_backup_not_covered");
+          }
+          const { providerSessionIdentity } = tree.manifest;
           const tail = join("runner", dirname(history), "turn-tail.jsonl");
           const pending = join("runner", "tool-outputs-v1", hash(native.normalizedSessionId), runId, "pending", "body.json");
           for (const step of ["original", "lost tail", "lost pending", "changed pending", "append"]) {
