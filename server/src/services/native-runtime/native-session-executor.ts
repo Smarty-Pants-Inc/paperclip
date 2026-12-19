@@ -314,7 +314,7 @@ import {
   type NativeSessionGoalControl,
 } from "../../vendor/paperclip-runner/index.js";
 import { adapterExecutionTargetEnablesSandboxDuplexBridge, bindPendingAnonymousLaunchers, type AdapterExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
-import { streamDirectoryToSsh, streamFileToSsh } from "@paperclipai/adapter-utils/ssh";
+import { createSshCommandManagedRuntimeRunner, streamDirectoryToSsh, streamFileToSsh } from "@paperclipai/adapter-utils/ssh";
 import { createNativeSshCommandRunner } from "./native-ssh-command-runner.js";
 import { createRemoteAttachmentStager } from "./remote-attachment-staging.js";
 import { createRunnerAttachmentGrant, runnerAttachmentDownloadUrl } from "./runner-attachment-download.js";
@@ -24173,7 +24173,10 @@ async function createRunnerdBackendWithinSessionClaim(
     let transientReadRefused = false;
     const providerBytes = warmBytes ? Buffer.from(warmBytes[1] ?? "", "base64").toString("utf8") : undefined;
     const readProviderState = async () => providerBytes !== undefined ? record(JSON.parse(providerBytes)) : readRemoteRunnerProviderState({
-      runner: activeRemoteCommandRunner,
+      // SSH sync supports files only. Keep it off the runner used for directory staging and backups.
+      runner: remoteTarget?.transport === "ssh"
+        ? createSshCommandManagedRuntimeRunner({ spec: remoteTarget.spec, fileSync: true })
+        : activeRemoteCommandRunner,
       stateDirectory: remoteStateDirectory,
       execution: input.execution,
     });
