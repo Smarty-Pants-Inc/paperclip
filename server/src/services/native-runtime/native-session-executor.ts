@@ -106,6 +106,8 @@ import {
 } from "./sandbox-runner-port-holders.js";
 import { AgentDirectoryOperationBusyError } from "../agent-directory-working-copies.js";
 import { agentDirectoryBusyRetryDelayMs } from "../heartbeat/agent-directory-busy.js";
+import { runPreparationSignal } from "../adapter-execution-control.js";
+import { waitForPredecessorClose, type WarmPreparationClose } from "./warm-close-admission.fork.js";
 import { NativeExecutionContext } from "./native-execution-context.js";
 import { NativeStartupCleanupPendingError, clearNativeStartupContext } from "./native-startup-cleanup.js";
 import { readUnreadSteeredMessages } from "./unread-steered-messages.js";
@@ -1314,6 +1316,7 @@ type WarmNativeSession = {
   sessionCheckpointPersisted?: (snapshot: PersistedNativeSession) => void;
   checkpointWarm?: (runId: string, isIdle: () => boolean) => Promise<boolean>;
   checkpointInFlight?: Promise<void>;
+  preparationClose?: WarmPreparationClose;
   /** Only the hand-over close waiting for this transfer may consume its unpublished directory. */
   handoverCapture?: { runId: string; ownerToken: symbol; epoch: SessionAuthorityEpoch; staging?: { root: string; publishMode?: number } };
   warmAttachState?: WarmAttachReusableState;
@@ -1911,14 +1914,24 @@ function listenForWarmOwnerHandover(db: Db): void {
  */
 export const warmSessionReleaseWait = { timeoutMs: 30_000, closeTimeoutMs: 120_000, pollMs: 25 };
 
-async function waitForWarmNativeSessionSettled(scope: string): Promise<void> {
+async function waitForWarmNativeSessionSettled(scope: string, preparingRunId?: string): Promise<void> {
   const startedAt = Date.now();
+  const signal = preparingRunId ? runPreparationSignal(preparingRunId) : undefined;
+  const owner = warmNativeSessions.get(scope);
   const deadline = startedAt + warmSessionReleaseWait.timeoutMs;
   // Wait while the owner's turn is over and it is releasing the session, until
   // it has handed every scope back (its execution's final cleanup), so the
   // follow-up's own admission does not meet the old owner's scopes either.
   while (settlingNativeSessionScopes.has(scope) && Date.now() < deadline) {
+    signal?.throwIfAborted();
     await new Promise(resolve => setTimeout(resolve, warmSessionReleaseWait.pollMs));
+  }
+  signal?.throwIfAborted();
+  if (preparingRunId && signal && owner && owner === warmNativeSessions.get(scope) && owner.preparationClose && owner.sandboxLeaseDb) {
+    return waitForPredecessorClose(owner.sandboxLeaseDb, {
+      runId: preparingRunId, companyId: owner.companyId, agentId: owner.agentId, predecessorRunId: owner.runId,
+      close: owner.preparationClose, signal, startedAt, boundMs: warmSessionReleaseWait.closeTimeoutMs,
+    });
   }
   const closing = closingWarmNativeSessions.get(scope);
   if (!closing) return;
@@ -1954,7 +1967,7 @@ export async function claimWarmNativeInstructionCopy(input: {
     })) || prior.workspace.cwd !== input.workspace.cwd) return null;
   const scope = nativeSessionScopeKey(prior);
   const busyEntry = warmNativeSessions.get(scope);
-  if (busyEntry?.busy || settlingNativeSessionScopes.has(scope) || closingWarmNativeSessions.has(scope)) await waitForWarmNativeSessionSettled(scope);
+  if (busyEntry?.busy || settlingNativeSessionScopes.has(scope) || closingWarmNativeSessions.has(scope)) await waitForWarmNativeSessionSettled(scope, input.runId);
   // Re-read after the wait: the release may have retired or replaced the session.
   const entry = warmNativeSessions.get(scope);
   if (!entry || !entry.instructionWorkingCopy?.runId || entry.environmentId !== input.environmentId) return null;
@@ -2019,7 +2032,7 @@ export async function reserveWarmNativeInstructionDirectory(input: {
   if (id === null) return null;
   const busyEntry = warmNativeSessions.get(id);
   if (busyEntry?.busy || settlingNativeSessionScopes.has(id) || closingWarmNativeSessions.has(id)) {
-    await waitForWarmNativeSessionSettled(id);
+    await waitForWarmNativeSessionSettled(id, input.runId);
   }
   // Re-read after the wait: the release or idle close may have retired or replaced the session.
   const entry = warmNativeSessions.get(id);
@@ -2059,10 +2072,11 @@ export async function reserveWarmNativeInstructionDirectory(input: {
 }
 
 /** Whether a host-held warm session lives on this sandbox, so a stop of it owes that session's close first.
- * With ownerRunId, only the session that run owns counts. */
-export function warmNativeSessionHeldOnSandbox(input: { environmentId: string; providerLeaseId: string; ownerRunId?: string }): boolean {
+ * With ownerRunId, only that owner counts; a borrower can instead check for a different owner. */
+export function warmNativeSessionHeldOnSandbox(input: { environmentId: string; providerLeaseId: string; ownerRunId?: string; exceptRunId?: string }): boolean {
   for (const entry of warmNativeSessions.values()) {
-    if (warmSessionMatchesCloseScope(entry, input) && (input.ownerRunId === undefined || entry.runId === input.ownerRunId)) return true;
+    if (entry.runId !== input.exceptRunId && warmSessionMatchesCloseScope(entry, input)
+      && (input.ownerRunId === undefined || entry.runId === input.ownerRunId)) return true;
   }
   return false;
 }
@@ -11466,12 +11480,18 @@ async function releaseWarmNativeSession(
     const requireCleanClose = entry.closeOnReleaseReason !== undefined;
     entry.closeOnReleaseReason ??= "warm native session failed";
     entry.busy = true;
+    // The caller's cleanup deadline can expire without ending this close.
+    const closing = closeWarmNativeSession(entry, entry.closeOnReleaseReason, failed ? "failed_turn" : "turn_release");
+    if (failed) entry.preparationClose = { kind: "failed_turn", done: closing };
     try {
-      await closeWarmNativeSession(entry, entry.closeOnReleaseReason, failed ? "failed_turn" : "turn_release");
+      await closing;
       forgetWarmNativeSession(sessionId, entry);
     } catch (error) {
       if (requireCleanClose) throw error;
-    } finally { entry.busy = false; }
+    } finally {
+      if (entry.preparationClose?.done === closing) entry.preparationClose = undefined;
+      entry.busy = false;
+    }
     return;
   }
   armWarmNativeSessionIdleTimer(sessionId, entry, warmIdleCloseDelay(idleTimeoutMs), "turn_release");
@@ -11550,6 +11570,7 @@ function armWarmNativeSessionIdleTimer(
           logger.warn({ runId: current.runId }, "warm hand-over staging cleanup failed");
         });
         current.busy = false;
+        if (current.preparationClose?.done === closing) current.preparationClose = undefined;
         if (closingWarmNativeSessions.get(sessionId) === closing) closingWarmNativeSessions.delete(sessionId);
         releaseIdleSessionToolAuthority(sessionId);
         // A timer that fires while cleanup still holds busy would drop the retry.
@@ -11559,6 +11580,7 @@ function armWarmNativeSessionIdleTimer(
         }
       });
     // Admission waits for this checkpoint like a restart sweep's close.
+    current.preparationClose = { kind: "idle_timer", done: closing };
     closingWarmNativeSessions.set(sessionId, closing);
   }, idleTimeoutMs);
   entry.idleTimer.unref();
@@ -13494,6 +13516,8 @@ export async function executePaperclipNativeSession({ clippedChatWakeComment, ..
   conversationMode?: boolean;
   /** Configured total turn bound; zero/unset is unlimited. */
   turnTimeoutMs?: number;
+  /** Caller wait only; expiry never cancels or releases the closing owner. */
+  postResultWarmReleaseTimeoutMs?: number;
   leaseOwner?: string;
   restartRecovery?: NativeRestartRecoveryClaim;
   /** Guarded admission (the dispatch fence under the final ownership locks) required before a reattach
@@ -18616,7 +18640,7 @@ async function executePaperclipNativeSessionAttempt(
                 && !nativeRunsDetachingForRestart.has(runId)) {
               await releaseWarmNativeSession(warmSessionId, warmSessionOwnerToken, lifecyclePolicy.idleTimeoutMs, true);
             }
-          });
+          }, input.postResultWarmReleaseTimeoutMs);
         }
         throw failure;
       });

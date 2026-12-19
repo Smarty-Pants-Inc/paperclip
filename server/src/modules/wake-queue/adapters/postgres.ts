@@ -4,6 +4,7 @@ import { authorizationService } from "../../../services/authorization.js";
 import { projectGitAuthorizationService } from "../../../services/project-git-authorization.js";
 import { notifyStrandedAgentStatus } from "../../../services/live-run-recovery-notifications.js";
 import { retireStoppedNativeStatusRetry } from "../../../services/native-runtime/native-status-retry-supersession.js";
+import { isLastBlockerRemoval, settleRemovalReadiness } from "../../../services/last-blocker-removal.fork.js";
 import { notifyDeferredExecutionWork } from "../../../services/deferred-execution-notifications.js";
 import { upsertParkedAgentMessageNotice, writeDeferredExecutionWait } from "../../../services/deferred-execution-wait.js";
 import { preserveWakeDispatchSlot, wakeDispatchOrder } from "../dispatch-order.js";
@@ -384,6 +385,15 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
           companyId, issueId, conversationId, queuedCommentIds: candidate.queuedCommentIds, payload: candidate.payload,
         })) continue;
         if (await retireStoppedNativeStatusRetry(tx, row)) continue;
+        // The task may have been parked since admission. Retire only the
+        // system's removal, then let the drain consider any saved user input.
+        if (row.requestedByActorType === "system" && row.requestedByActorId?.startsWith("native-status-wake-dispatch:") &&
+            isLastBlockerRemoval({ ...row, reason: candidate.wakeReason }) &&
+            await settleRemovalReadiness(tx, row, issueId, "pending") !== true) {
+          await this.cancelDeferredWake({ companyId, wakeId: row.id, agentId: row.agentId,
+            reason: "The task no longer has this dependency wait", now: new Date() });
+          continue;
+        }
         try {
           const authorizedFailedChatRetry = await authorizeFailedChatRunRetryWake(
             db,
@@ -1322,6 +1332,11 @@ export function createWakeAdmissionReader(rawTx: IssueAdmissionDbTransaction, ad
             // A passive handback cannot absorb a newly authorized request:
             // it joins that request's first turn instead of inheriting its start.
             sql`coalesce(${agentWakeupRequests.payload}->'preDispatchInputOnly', 'false'::jsonb) <> 'true'::jsonb`,
+            // A removal can expire independently. Never let it absorb the
+            // next request or leak its dependency trigger into a user comment.
+            sql`(${agentWakeupRequests.requestedByActorType} = 'system'
+              and ${agentWakeupRequests.requestedByActorId} like 'native-status-wake-dispatch:%'
+              and ${agentWakeupRequests.payload}->>'mutation' = 'blocker_removed') is not true`,
             // A saved card response (interaction receipt) never absorbs user
             // input. Skip it so a later message joins the existing message
             // wake instead of starting another one behind the receipt.
@@ -1401,6 +1416,10 @@ export function createWakeAdmissionWriter(rawTx: IssueAdmissionDbTransaction, ad
         [current] = await lockRun();
       }
       if (!current || current.status !== input.activeExecutionRunStatus || current.wakeupRequestId !== candidate.wakeupRequestId) return null;
+      // A park can still cancel a removal before or after retry promotion.
+      // Keep incoming work on its own deliverable receipt instead.
+      if ((current.status === "scheduled_retry" || current.status === "queued") &&
+          primary?.requestedByActorType === "system" && primary.payload?.mutation === "blocker_removed") return null;
       const commentIds = queuedCommentIdsFromRunContext(input.mergedContextSnapshot);
       // A reviewed chat run attests one conversation. Never fold a message
       // into a run that already holds another conversation's messages; the

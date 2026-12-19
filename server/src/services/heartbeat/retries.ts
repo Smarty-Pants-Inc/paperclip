@@ -1,4 +1,5 @@
 import { hasPendingRunCleanup } from "../execution-blocker.js";
+import { removalRetryPayload } from "../last-blocker-removal.fork.js";
 import { failedRunWorkspaceHoldRefusesStart, REMOTE_WORKSPACE_WRITER_PENDING_CODE, REMOTE_WORKSPACE_WRITER_PENDING_MESSAGE,
   runOwnerFenceHeldSql } from "../remote-workspace-writer-hold.js";
 import { AGENT_DIRECTORY_BUSY_ERROR_CODE, AGENT_DIRECTORY_BUSY_MAX_DEFERRALS, AGENT_DIRECTORY_BUSY_RETRY_REASON, AGENT_DIRECTORY_BUSY_RETRY_WAKE_REASON, agentDirectoryBusyRetryDelayMs, type AgentDirectoryPreparationDeferral } from "./agent-directory-busy.js";
@@ -1296,6 +1297,7 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
               {
                 ...(issueId ? { issueId } : {}),
                 retryOfRunId: run.id,
+                ...(issueId ? await removalRetryPayload(tx as unknown as Db, run, issueId) : undefined),
                 ...interactionContinuationPayload,
                 retryReason,
                 ...(transientRecovery

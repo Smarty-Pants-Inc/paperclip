@@ -5,6 +5,8 @@ import { antigravitySwarmQuotaScope } from "./antigravity-swarm.js";
 import { ConfigurationSupersededFailure } from "./heartbeat/execution-configuration-fence.js";
 import { CONFIGURATION_SUPERSEDED_EVENT, parkConfigurationSupersession, requeueConfigurationSupersession, recoverConfigurationSupersessions } from "./heartbeat/configuration-supersession.js";
 import { settlePreDispatchStopRecovery } from "./heartbeat/pre-dispatch-stop-settlement.js";
+import { readRunCancellation } from "./run-cancellation.js";
+import { isGovernancePauseStop } from "./governance-pause-stop.js";
 import { registerCompletedTurnCleanupResumer } from "./native-runtime/completed-turn-cleanup-hold-settlement.js";
 import { endStorageOutageWaitOn, reportStorageOutageWaitsTo, runInOwnStorageScope } from "../storage/storage-unavailable.js";
 import { createStorageWaitNotice } from "./heartbeat/storage-wait-notice.js";
@@ -510,6 +512,7 @@ import {
 } from "./workspace-runtime.js";
 
 import { issueService } from "./issues.js";
+import { removalForRun } from "./last-blocker-removal.fork.js";
 import {
   failRunnerGoalAction,
 } from "./runner-goals.js";
@@ -2691,11 +2694,11 @@ export function heartbeatService(
         && await isVerifiedDependencyInteractionResponse(db, { companyId: agent.companyId,
           issueId, agentId: agent.id, context });
       const automaticCrash = automaticCrashResume(context);
+      const removal = issueId ? await removalForRun(db, run) : null;
       if (
         issueId &&
         issueContext &&
-        !dependencyResponse &&
-        (automaticCrash || isResolvedInteractionContinuationWakeContext(context))
+        (removal || (!dependencyResponse && (automaticCrash || isResolvedInteractionContinuationWakeContext(context))))
       ) {
         let checkedOutIssue: Awaited<ReturnType<typeof issuesSvc.checkout>> | null = null;
         try {
@@ -2707,11 +2710,15 @@ export function heartbeatService(
           const issueStatus = issueContext.status;
           checkedOutIssue = await timePreparation("issue_checkout", async () => {
             if (automaticCrash) {
-              if (typeof context.crashStatusVersion !== "number" ||
+              if (removal || typeof context.crashStatusVersion !== "number" ||
                   !(context.crashStatusDecisionId === null || typeof context.crashStatusDecisionId === "string"))
                 throw new StaleExecutionContinuationError("continuation_task_ownership_changed");
               return issuesSvc.checkout(issueId, agent.id, ["in_progress"], run.id, { companyId: agent.companyId,
                 continuationState: { statusVersion: context.crashStatusVersion, lastStatusDecisionId: context.crashStatusDecisionId } });
+            }
+            if (removal) {
+              const status = removal.payload?.removalCheckedOut === true ? "in_progress" : "todo";
+              return issuesSvc.checkout(issueId, agent.id, [status], run.id, { removal, companyId: agent.companyId });
             }
             const startsUnstartedTask = issueStatus === "todo" &&
               await isUnstartedTaskQuestionAnswer(db, { companyId: agent.companyId, issueId, interactionId: context.interactionId });
@@ -2748,8 +2755,7 @@ export function heartbeatService(
       if (
         issueId &&
         issueContext &&
-        !automaticCrash &&
-        !isResolvedInteractionContinuationWakeContext(context) &&
+        !automaticCrash && !removal && !isResolvedInteractionContinuationWakeContext(context) &&
         shouldAutoCheckoutIssueForWake({
           contextSnapshot: context,
           issueStatus: issueContext.status,
@@ -3636,7 +3642,7 @@ export function heartbeatService(
           }
           return { dispatched: false };
         }
-        const enforceContinuationOwnership = Boolean(issueId && (automaticCrash || isFailedChatRunRetry || isResolvedInteractionContinuationWakeContext(context) ||
+        const enforceContinuationOwnership = Boolean(issueId && (automaticCrash || removal || isFailedChatRunRetry || isResolvedInteractionContinuationWakeContext(context) ||
           typeof context.workspaceReconstructionActionId === "string" ||
           ["native_safe_replacement", "native_provider_overloaded", "native_environment_blocker", "native_agent_blocker_continuation",
             "native_resume_refused_continuation"].includes(run.scheduledRetryReason ?? "")));
@@ -4474,6 +4480,11 @@ export function heartbeatService(
         if (err instanceof ConfigurationSupersededFailure ||
             (err instanceof StaleExecutionContinuationError && err.code === "continuation_provider_changed")) throw err;
         await persistUsageCaptureFailure?.();
+        if (err instanceof AgentDirectoryPreparationDeferral) {
+          await runOutput.closeDeferredAttempt(runLogStore).catch(() => {
+            logger.warn({ runId }, "failed to finalize run log before deferring preparation");
+          });
+        }
         let agentDirectoryDeferral: Awaited<ReturnType<typeof deferRunForBusyAgentDirectory>>;
         try {
           agentDirectoryDeferral = await deferRunForBusyAgentDirectory(db, {
@@ -5018,9 +5029,14 @@ export function heartbeatService(
           // Only this preparation owner knows the dispatch gate was never
           // entered. Persist that proof before releasing a reused allocation;
           // Stop must return the predecessor's box, not archive its session.
-          if (latestRun?.status === "cancelled" && latestRun.errorCode === "cancelled" &&
-              (latestRun.resultJson?.cancelledByActorType === "user" ||
-                parseObject(parseObject(latestRun.resultJson?.cancellation).initiator).type === "user") &&
+          const userStop = latestRun?.errorCode === "cancelled" &&
+            (latestRun.resultJson?.cancelledByActorType === "user" ||
+              parseObject(parseObject(latestRun.resultJson?.cancellation).initiator).type === "user");
+          const interruptedPreparation = latestRun?.runtimeMode === "legacy" &&
+            (latestRun.errorCode === "agent_paused" || latestRun.errorCode === "operator_interrupted" ||
+              (latestRun.errorCode === "cancelled" && isGovernancePauseStop(latestRun))) &&
+            readRunCancellation(latestRun.resultJson)?.expected === true;
+          if (latestRun?.status === "cancelled" && (userStop || interruptedPreparation) &&
               !legacyAdapterEntered && !nativeDispatchStarted && !nativeOwnershipHeld) {
             const [settled] = await db.update(heartbeatRuns).set({ resultJson:
               sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || ${JSON.stringify({ preDispatchCancellationSettledAt: new Date().toISOString() })}::jsonb`,
