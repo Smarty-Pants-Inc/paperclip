@@ -25,6 +25,7 @@ import { PLUGIN_RUNNER_AI_CONNECTION_REQUIRED, pluginEnvironmentRunnerTaskDriver
 import { agentEnvironmentTestService } from "../services/agent-environment-test.js";
 import { qualifyAgentRunner } from "../services/agent-runner-qualification.js";
 import { createAgentLifecycle, requestAgentHireInTransaction, scheduleAgentLifecycle } from "../services/agent-lifecycle.js";
+import { grantHiredAgentMembership } from "../services/agent-hiring.js";
 import { withAccountingTransaction } from "../services/accounting-transaction.js";
 import { INHERITABLE_PRIVACY_ENV_KEYS, plainValue, isPrivacyFalse } from "../lib/inheritable-privacy-env.js";
 import { isAgentSetupDraft } from "../modules/agent-lifecycle/index.js";
@@ -673,7 +674,9 @@ export function agentRoutes(
   const router = Router();
   const managementGuard = connectionManagementGuard(db, "ai");
   const svc = agentService(db, { cancelWorkForScope: scope => heartbeat.cancelBudgetScopeWork(scope) });
-  const svcLifecycle = createAgentLifecycle(db, { cancelWorkForScope: scope => heartbeat.cancelBudgetScopeWork(scope) });
+  // Hires through these routes commit the new agent's membership and tasks:assign grant with the agent row.
+  const svcLifecycle = createAgentLifecycle(db, { cancelWorkForScope: scope => heartbeat.cancelBudgetScopeWork(scope) },
+    { hiresGrantMembership: true });
   const access = accessService(db);
   const approvalsSvc = approvalService(db);
   const budgets = budgetService(db);
@@ -1514,20 +1517,15 @@ export function agentRoutes(
     };
   }
 
+  // The hire transaction already wrote these rows (the lifecycle service for its
+  // hires, the agent-actor hire below for its own). After commit this confirms
+  // them: the existing active membership is kept and the grant keeps its value.
   async function applyDefaultAgentTaskAssignGrant(
     companyId: string,
     agentId: string,
     grantedByUserId: string | null,
   ) {
-    await access.ensureMembership(companyId, "agent", agentId, "member", "active");
-    await access.setPrincipalPermission(
-      companyId,
-      "agent",
-      agentId,
-      "tasks:assign",
-      true,
-      grantedByUserId,
-    );
+    await grantHiredAgentMembership(access, companyId, agentId, grantedByUserId);
   }
 
   async function assertCanCreateAgentsForCompany(req: Request, companyId: string, options?: { hiring?: true }) {
@@ -5114,7 +5112,10 @@ export function agentRoutes(
             if (adapterConfig !== data.adapterConfig) {
               configurationWarnings.push(...await checkAgentProtectedEnvironmentKeys(tx, adapterConfig, data.defaultEnvironmentId));
             }
-            return requestAgentHireInTransaction(tx, publications, targetCompanyId, { ...data, adapterConfig }, options);
+            const hired = await requestAgentHireInTransaction(tx, publications, targetCompanyId, { ...data, adapterConfig }, options);
+            // The membership and tasks:assign grant commit or roll back with the hire.
+            await grantHiredAgentMembership(accessService(tx), targetCompanyId, hired.id, null);
+            return hired;
           });
           scheduleAgentLifecycle(db, agent.id);
           return agent;
