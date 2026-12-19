@@ -2,6 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { defineConfig } from "@playwright/test";
+import { SPLIT_ROLES_READY_LINE, splitRolesEnabled } from "./start-e2e-split-roles";
 
 // Use a dedicated port so e2e tests always start their own server in local_trusted mode,
 // even when the dev server is running on :3100 in authenticated mode.
@@ -175,6 +176,8 @@ export default defineConfig({
     // prebuilt server/ui-dist and opted in via PAPERCLIP_E2E_SKIP_UI_BUILD=1.
     command: WEB_SERVER_COMMAND,
     url: `${BASE_URL}/api/health`,
+    // Split roles: the launcher prints this line once all three processes answer health.
+    ...(splitRolesEnabled() ? { wait: { stdout: new RegExp(SPLIT_ROLES_READY_LINE) } } : {}),
     // Always boot a dedicated throwaway instance for e2e so browser tests
     // never attach to the developer's active Paperclip home/server.
     reuseExistingServer: false,
