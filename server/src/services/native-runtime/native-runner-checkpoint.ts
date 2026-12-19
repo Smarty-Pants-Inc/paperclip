@@ -1,3 +1,4 @@
+import { persistToolOutputAdmissions, type AdmissionCheckpoint } from "./native-tool-output-admission.fork.js";
 import { readNativeCheckpointRetirement } from "./native-runner-checkpoint-retirement.js";
 import { NATIVE_PREPARATION_FENCING_VERSION } from "./native-active-runs.js";
 import { notifyLiveRunRecovery } from "../live-run-recovery-notifications.js";
@@ -5,7 +6,7 @@ import { createHash } from "node:crypto";
 import { promisify } from "node:util";
 import { deflateRaw, inflateRaw, inflateRawSync } from "node:zlib";
 import { and, eq, exists, gt, isNotNull, isNull, lte, inArray, notExists, or, sql, type SQL } from "drizzle-orm";
-import { checkpointDb, heartbeatRunEvents, heartbeatRuns, issues, nativeRunFinalizations, nativeRunnerCheckpoints, nativeRunResults, primeDatabaseWorkTransactionId, type Db } from "@paperclipai/db";
+import { checkpointDb, heartbeatRunEvents, heartbeatRuns, issues, nativeRunFinalizations, nativeRunnerCheckpoints, nativeRunResults, primeDatabaseWorkTransactionId, toolOutputRefusals, type Db } from "@paperclipai/db";
 import { inspectDurablePrpCheckpointHeader, inspectUnauthenticatedBootstrapCheckpoint, inspectUnclaimedBootstrapCheckpoint, decodeDurablePrpCheckpoint, nativeRunnerCheckpointError, type DurablePrpCheckpoint, type DurablePrpControlPlane, type DurableRecoveryIdentity, type NativeRunnerCheckpointErrorCode } from "../../vendor/paperclip-runner/index.js";
 import { createLocalEncryptedCipher, deriveLocalEncryptedInstanceSecret } from "../../secrets/local-encrypted-provider.js";
 import { legacyControllerBootId } from "../legacy-controller-lease.js";
@@ -370,11 +371,11 @@ export function nativeRunnerCheckpointWriter(db: Db, owner: NativeRunnerCheckpoi
   const persistenceDb = checkpointDb(db);
   let previousWork = new Set<string>();
   let leaseExpiredOrSettled = false;
-  return async (checkpoint: DurablePrpCheckpoint): Promise<void> => {
+  return async (checkpoint: AdmissionCheckpoint): Promise<void> => {
     if (checkpoint.runId !== owner.runId) throw nativeRunnerCheckpointError("native_runner_checkpoint_binding_mismatch");
     const changed = await encryptParts(owner, checkpoint.changedRecords);
     const hasNewWork = checkpoint.workCommandIds.some(id => !previousWork.has(id));
-    if (!leaseExpiredOrSettled && changed.length > 0 && !checkpoint.reset && checkpoint.removedRecords.length === 0
+    if (!checkpoint.toolOutputAdmissions?.length && !leaseExpiredOrSettled && changed.length > 0 && !checkpoint.reset && checkpoint.removedRecords.length === 0
       && !checkpoint.changedRecords.has("header") && !checkpoint.predecessor && owner.runId === owner.authorityRunId) {
       const [saved] = await persistenceDb.$client.unsafe<{ owned: number; written: number }[]>(ROUTINE_CHECKPOINT_SAVE_SQL, [
         owner.companyId, owner.issueId, owner.authorityRunId, owner.bootId, String(owner.generation), owner.leaseOwner, owner.runId,
@@ -391,6 +392,7 @@ export function nativeRunnerCheckpointWriter(db: Db, owner: NativeRunnerCheckpoi
         await assertNativeSourceCheckpointConsumer(tx, owner, checkpoint);
       }
       const locked = await lockNativeRunnerCheckpointOwner(tx, owner);
+      if (checkpoint.toolOutputAdmissions?.length) await persistToolOutputAdmissions(tx, owner, checkpoint);
       const activeOwner = owner.leaseOwner !== null && locked.leaseOwner === owner.leaseOwner
         && locked.leaseExpiresAt !== null && locked.leaseExpiresAt > new Date(locked.now);
       if (!activeOwner) leaseExpiredOrSettled = true;
@@ -519,6 +521,26 @@ export function nativeRunnerCheckpointWriter(db: Db, owner: NativeRunnerCheckpoi
   };
 }
 
+type ToolOutputRefusal = { runId: string; code: "tool_output_custody_disposition_unmatched"; ref: string };
+
+/** The successor's checkpoint already committed. Record only the tuple digest
+ * under that same authority, independently of the run's mutable result. */
+export async function persistToolOutputRefusal(db: Db, owner: NativeRunnerCheckpointOwner, page: ToolOutputRefusal) {
+  const { companyId, issueId, runId } = owner;
+  const mismatch = () => nativeRunnerCheckpointError("native_runner_checkpoint_binding_mismatch");
+  if (page.runId !== runId || page.code !== "tool_output_custody_disposition_unmatched"
+    || typeof page.ref !== "string" || !/^[a-f0-9]{64}$/.test(page.ref)) throw mismatch();
+  await checkpointDb(db).transaction(async tx => {
+    await assertNativeRunnerCheckpointOwner(tx, owner, false);
+    const [bound] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+      eq(heartbeatRuns.id, runId), eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.nativeIssueId, issueId),
+      eq(heartbeatRuns.runtimeMode, "native"), eq(heartbeatRuns.driverKind, "pi_rpc"),
+    ));
+    if (!bound) throw mismatch();
+    await tx.insert(toolOutputRefusals).values({ companyId, runId, code: page.code, ref: page.ref }).onConflictDoNothing();
+  });
+}
+
 const authorities = new WeakMap<DurablePrpControlPlane, Map<string, { fence: string; owner: NativeRunnerCheckpointOwner;
   write: ReturnType<typeof nativeRunnerCheckpointWriter> }>>();
 
@@ -572,6 +594,15 @@ export async function registerNativeRunnerCheckpoint(input: {
       if (!writer) throw nativeRunnerCheckpointError("native_runner_checkpoint_owner_lost");
       await writer.write(snapshot);
     }, {
+      ...(process.env.PAPERCLIP_TOOL_OUTPUT_CUSTODY === "1" ? {
+        toolOutputAdmissions: true,
+        controllerSourceEnabled: process.env.HISTORY_PI_CATCHUP_CONTROLLER_SOURCE === "required",
+        onToolOutputRefusal: async (page: ToolOutputRefusal) => {
+          const writer = boundWriters.get(page.runId);
+          if (!writer) throw nativeRunnerCheckpointError("native_runner_checkpoint_owner_lost");
+          await persistToolOutputRefusal(input.db, writer.owner, page);
+        },
+      } : {}),
       // The control plane keeps an acknowledged tool answer as a digest in memory and rewrites the whole record from here.
       loadRecord: async (runId, part) => {
         const writer = boundWriters.get(runId);
