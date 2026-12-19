@@ -8,13 +8,16 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import { agents, agentTaskSessions, authUsers, companies, companyMemberships, createDb, heartbeatRuns, issues, principalPermissionGrants, toolConnectionInstalls, toolConnections, toolProfileBindings, toolProfiles } from "@paperclipai/db";
+import { agents, agentTaskSessions, authUsers, companies, companyMemberships, companySecretBindings, createDb, heartbeatRuns, issues, principalPermissionGrants, toolConnectionInstalls, toolConnections, toolProfileBindings, toolProfiles, type Db } from "@paperclipai/db";
 import { agentInstructionsService } from "../services/agent-instructions.js";
 import { agentInstructionRevisionService } from "../services/agent-instruction-revisions.js";
 import { connectionInstructionsWithUnavailableNotice, type ConnectionInstructionOmission } from "../services/connection-instructions.js";
 import { rebindNativeSessionCheckpoint, nativeToolContractFingerprintForTarget } from "../services/native-runtime/native-session-resume.js";
 import { matchesRemoteWarmExecution, piPackPredecessorMatches } from "../services/native-runtime/native-session-executor.js";
-import { readAgentInstructionsUpdateNotice } from "../services/heartbeat/runtime-selection.js";
+import { readAgentInstructionsUpdateNotice, selectHeartbeatRuntime } from "../services/heartbeat/runtime-selection.js";
+import { resolveHeartbeatNativeRuntimeMode } from "../services/native-runtime/runtime-mode.js";
+import { issueService } from "../services/issues.js";
+import { materializeNativeAgentBlockerContinuation, materializeNativeEnvironmentBlockerRetry } from "../services/native-runtime/native-provider-capacity-retry.js";
 import { buildNativeExecutionInput } from "../services/native-runtime/native-execution-input.js";
 import { nativeRuntimeContextFixture } from "../services/native-runtime/runtime-context.test-fixture.js";
 import { resolveNativeRuntimeMcpSnapshot } from "../services/native-runtime/runtime-context.js";
@@ -26,7 +29,7 @@ import { environmentService } from "../services/environments.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
 import { secretService } from "../services/secrets.js";
 import { prepareHeartbeatExecutionConfiguration } from "../services/heartbeat/execution-configuration.js";
-import { prepareHeartbeatSession } from "../services/heartbeat/session-preparation.js";
+import { prepareHeartbeatSession, resolveHeartbeatAdapterSession, type HeartbeatAdapterSessionInput } from "../services/heartbeat/session-preparation.js";
 import { createHeartbeatRunState, getAdapterSessionCodec } from "../services/heartbeat/run-state.js";
 import { appendHeartbeatRunEvent } from "../services/heartbeat-run-events.js";
 import {
@@ -104,10 +107,12 @@ describePostgres("a saved Pi task session, a skill version bump and an instructi
   }
 
   /** One heartbeat's real configuration and session selection; the provider is never started. */
-  async function prepareRun(f: Fixture, opts: { standing?: { text: string; digest: string } | null; omissions?: readonly ConnectionInstructionOmission[]; context?: Record<string, unknown>; save?: "delivered" | "failed" | "failed-before-the-debt-was-kept" } = {}) {
+  async function prepareRun(f: Fixture, opts: { retryId?: string; envChanged?: boolean; standing?: { text: string; digest: string } | null; omissions?: readonly ConnectionInstructionOmission[]; context?: Record<string, unknown>; save?: "delivered" | "failed" | "failed-before-the-debt-was-kept" } = {}) {
     const [agent] = await db.select().from(agents).where(eq(agents.id, f.agentId));
-    const [run] = await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, issueId: f.issueId,
-      scopeKind: "issue", status: "running", contextSnapshot: { issueId: f.issueId, taskKey: f.issueId } }).returning();
+    const [run] = opts.retryId
+      ? await db.update(heartbeatRuns).set({ status: "running", issueId: f.issueId, scopeKind: "issue" }).where(eq(heartbeatRuns.id, opts.retryId)).returning()
+      : await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, issueId: f.issueId,
+          scopeKind: "issue", status: "running", contextSnapshot: { issueId: f.issueId, taskKey: f.issueId } }).returning();
     const runState = createHeartbeatRunState(db);
     const environment = await environmentService(db).ensureLocalEnvironment();
     const resolvedInstanceSettings = await instanceSettingsService(db).get();
@@ -130,7 +135,7 @@ describePostgres("a saved Pi task session, a skill version bump and an instructi
     } as Parameters<typeof prepareHeartbeatExecutionConfiguration>[1]);
     if (!configured.prepared) throw new Error("configuration did not finish");
     const [taskSession] = await db.select().from(agentTaskSessions).where(eq(agentTaskSessions.agentId, f.agentId));
-    const context: Record<string, unknown> = { issueId: f.issueId, ...opts.context };
+    const context: Record<string, unknown> = { issueId: f.issueId, ...(opts.retryId ? run!.contextSnapshot : {}), ...opts.context };
     const session = await prepareHeartbeatSession(db, {
       run: run!, agent: agent!,
       task: { context, issueRef: { id: f.issueId }, issueContext: { updatedAt: new Date("2026-12-13T00:00:00Z") },
@@ -142,7 +147,8 @@ describePostgres("a saved Pi task session, a skill version bump and an instructi
           : { ...configured.runtimeConfig, paperclipConnectionInstructions: opts.standing },
         ...(opts.omissions ? { connectionInstructionOmissions: opts.omissions } : {}), agentIdentity: configured.agentIdentity, issueAssigneeOverrides: null,
         originalAiIssueOverrides: null, managedAiRuntime: undefined, aiBinding: undefined, requestedAiBinding: undefined,
-        secretManifest: configured.secretManifest, runtimeSkillEntries: configured.runtimeSkillEntries, routineEnvContext: { env: null } },
+        secretManifest: configured.secretManifest, runtimeSkillEntries: configured.runtimeSkillEntries,
+        routineEnvContext: { env: opts.envChanged ? { REGION: "updated" } : null } },
       workspace: { requestedExecutionWorkspaceMode: "shared_workspace", effectiveExecutionWorkspaceMode: "shared_workspace",
         projectExecutionWorkspacePolicy: null, issueExecutionWorkspaceSettings: null, executionPolicy: null,
         requestedReusableExecutionWorkspaceConfig: null, reusableExistingExecutionWorkspace: null },
@@ -150,6 +156,7 @@ describePostgres("a saved Pi task session, a skill version bump and an instructi
         selectedEnvironmentForConfig: environment },
       getLatestAgentConfigRevision: runState.getLatestAgentConfigRevision,
     } as unknown as Parameters<typeof prepareHeartbeatSession>[1]);
+    if (opts.retryId) return { run: run!, configured, session };
     // Settle the run, then save it as the run writer does: the task session keeps this run's fingerprint.
     await db.update(heartbeatRuns).set({ status: "succeeded" }).where(eq(heartbeatRuns.id, run!.id));
     // How the run's save is written: a run that delivered, a run that failed before its turn was dispatched (it records what it was to deliver
@@ -162,6 +169,92 @@ describePostgres("a saved Pi task session, a skill version bump and an instructi
       sessionParamsJson, sessionDisplayId: f.sessionId, lastRunId: run!.id, lastError: null });
     return { run: run!, configured, session };
   }
+
+  it.each([
+    ["environment", true, true, true], ["environment", false, true, true], ["environment", true, false, true],
+    ["agent", true, true, true], ["agent", false, true, true], ["agent", true, false, true],
+    ["environment", true, true, false], ["agent", true, true, false],
+    ["environment", "envBindings", true, true], ["environment", "envBindings", false, true],
+  ] as const)("Pi %s blocker retry: rotation %s, prompt %s, tools %s", async (lane, rotate, release, tools) => {
+    const f = await seed();
+    const { companyId, agentId, issueId, sessionId } = f;
+    const [original] = await db.select().from(agents).where(eq(agents.id, agentId));
+    const secrets = secretService(db);
+    const secret = await secrets.create(companyId, { name: "SERVICE_TOKEN", provider: "local_encrypted", value: randomUUID() });
+    const [agent] = await db.update(agents).set({ status: "running", adapterConfig: { ...original!.adapterConfig,
+      env: { SERVICE_TOKEN: { type: "secret_ref", secretId: secret.id } } } }).where(eq(agents.id, agentId)).returning();
+    await db.insert(companySecretBindings).values({ companyId, secretId: secret.id, targetType: "agent", targetId: agentId, configPath: "env.SERVICE_TOKEN" });
+    const [issue] = await db.select().from(issues).where(eq(issues.id, issueId));
+    const { connection } = await createRemoteMcpToolFixture(db, companyId);
+    const profileId = randomUUID();
+    await db.insert(toolConnectionInstalls).values({ companyId, connectionId: connection.id, targetType: "agent", targetId: agentId, createdByUserId: f.editorId });
+    await db.insert(toolProfiles).values({ id: profileId, companyId, name: "Read", profileKey: `read-${profileId}`, defaultAction: "allow", status: "active" });
+    await db.insert(toolProfileBindings).values({ companyId, profileId, targetType: "agent", targetId: agentId });
+    await db.update(toolConnections).set({ healthStatus: "error" }).where(eq(toolConnections.id, connection.id));
+    const prior = await prepareRun(f);
+    const select = async (run: typeof heartbeatRuns.$inferSelect, ready: typeof prior, freshness?: Record<string, unknown>) => {
+      const now = new Date();
+      return selectHeartbeatRuntime(db, {
+        run, agent: agent!, nativeRuntimeResolution: resolveHeartbeatNativeRuntimeMode({ persisted: run, enabled: true,
+          runtimeConfig: {}, adapterConfig: agent!.adapterConfig, agent: agent!, issue: issue!, target: null, workspaceId: null }),
+        task: { issueRef: issue!, issueContext: null, context: { ...run.contextSnapshot, paperclipTaskMarkdown: "Continue" },
+          executionContinuation: null, safeWakeComments: [], safeWakeCommentContext: null, paperclipWakePayload: null, acceptedPlanContinuationWake: false },
+        session: { persistedNativeExecutionInput: null, persistedRunnerProfile: {}, taskResumeSessionId: ready.session.taskResumeSessionId,
+          configFreshness: freshness, isFailedChatRunRetry: false, getFreshSessionHandoff: ready.session.getFreshSessionHandoff },
+        workspace: { persistedExecutionWorkspace: null, executionWorkspace: { cwd: home, repoUrl: null, repoRef: null, branchName: null },
+          executionTarget: null, isDotRun: false, projectRepositoryPaths: [], activeEnvironmentLease: { lease: { id: randomUUID(), companyId,
+            environmentId: null, executionWorkspaceId: null, issueId, heartbeatRunId: run.id, status: "active", leasePolicy: "ephemeral", provider: null,
+            providerLeaseId: null, acquiredAt: now, lastUsedAt: now, expiresAt: null, releasedAt: null, failureReason: null, cleanupStatus: null,
+            metadata: null, createdAt: now, updatedAt: now } } },
+        config: { runtimeConfig: ready.configured.runtimeConfig, runtimeSkillEntries: ready.configured.runtimeSkillEntries, runScopedMentionedSkillKeys: [],
+          instructionCopy: null, agentIdentity: undefined, issueAssigneeOverrides: null, resolvedConfig: {}, managedAiRuntime: undefined },
+        recovery: {}, trace: { providerTraceRequested: false, providerTraceCapture: null }, issuesSvc: issueService(db), runtimeEnv: {},
+        onAdapterEvent: async () => {}, onNativeLifecycleSelected() {}, onProviderResourceDisposition() {}, onNativeOwnershipHeld() {}, stopControllerLease() {},
+      });
+    };
+    const [running] = await db.update(heartbeatRuns).set({ status: "running", nativeSessionId: sessionId }).where(eq(heartbeatRuns.id, prior.run.id)).returning();
+    const selected = await select(running!, prior);
+    if (!selected.selected || !selected.nativeExecution || !("runtimeContext" in selected.nativeExecution)) throw new Error("No Pi execution");
+    const saved = selected.nativeExecution;
+    saved.session.normalizedSessionId = sessionId;
+    const text = `${saved.runtimeContext.prompt.text}\nEarlier release.`;
+    if (release) saved.runtimeContext.prompt = { revision: "paperclip-execution.v8", text, digest: createHash("sha256").update(text).digest("hex") };
+    if (tools) await db.update(toolConnections).set({ healthStatus: "healthy" }).where(eq(toolConnections.id, connection.id));
+    saved.runtimeContext.aggregateDigest = canonicalNativeRuntimeContextDigest(saved.runtimeContext);
+    const read = (id: string) => db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, id)).then(rows => rows[0]!);
+    const runId = prior.run.id;
+    await db.update(heartbeatRuns).set({ status: "succeeded", driverKind: "pi_rpc", nativeSessionId: sessionId, runnerProfileJson: {
+      ...(await read(runId)).runnerProfileJson, nativeExecutionInput: saved, sessionCheckpoint: { backendKind: "runner", driverKind: "pi_rpc",
+        sessionId: "retained-thread", providerSessionId: "retained-thread", identity: { ...saved.binding, sessionId } },
+    } }).where(eq(heartbeatRuns.id, runId));
+    if (rotate === true) await secrets.rotate(secret.id, { value: randomUUID(), preserveAiSessionEpoch: true });
+    const materialize = lane === "agent" ? materializeNativeAgentBlockerContinuation : materializeNativeEnvironmentBlockerRetry;
+    const retryId = await db.transaction(tx => materialize({ tx: tx as unknown as Db, companyId, agentId, issueId, runId }));
+    const retry = await prepareRun(f, { retryId, envChanged: rotate === "envBindings" });
+    expect(retry.run.contextSnapshot).not.toHaveProperty("forceFreshSession");
+    expect(retry.session.resetTaskSession).toBe(Boolean(rotate));
+    expect(retry.session.taskResumeSessionId).toBe(rotate ? null : sessionId);
+    const [taskSession] = await db.select().from(agentTaskSessions).where(eq(agentTaskSessions.agentId, agentId));
+    const { configFreshnessResultMetadata } = await resolveHeartbeatAdapterSession({
+      agent: agent!, task: { context: retry.run.contextSnapshot!, taskKey: issueId, issueId, continuationSummary: null, executionContinuation: null },
+      session: { runtime: { sessionId: null }, taskSession, sessionCodec: getAdapterSessionCodec("paperclip_runner"),
+        explicitResumeSessionDisplayId: null, runtimeSessionParams: null, managedAiRuntime: undefined, prepared: retry.session },
+      workspace: { latestWorkspaceConfigMetadata: {}, workspaceConfigFreshness: {}, resolvedWorkspaceReusePolicy: {}, workspaceReuseRequest: {},
+        runtimeWorkspaceWarnings: [] } as unknown as HeartbeatAdapterSessionInput["workspace"],
+      evaluateSessionCompaction: createHeartbeatRunState(db).evaluateSessionCompaction,
+    });
+    if (rotate) expect(configFreshnessResultMetadata.session.changedCategories).toContain(rotate === true ? "secrets" : "envBindings");
+    const next = await select(retry.run, retry, configFreshnessResultMetadata);
+    if (!next.selected || !next.nativeExecution || !("runtimeContext" in next.nativeExecution)) throw new Error("No retry execution");
+    expect(next.nativeExecution.runtimeContext.mcp.digest !== saved.runtimeContext.mcp.digest).toBe(tools);
+    expect(next.nativeExecution.runtimeContext.prompt.revision !== saved.runtimeContext.prompt.revision).toBe(release);
+    const persisted = await read(retryId);
+    const fresh = rotate && release && tools;
+    expect.soft(next.nativeExecution.session.normalizedSessionId === sessionId).toBe(!fresh);
+    expect.soft(persisted.nativeSessionId === sessionId).toBe(!fresh);
+    if (fresh) expect(persisted.runnerProfileJson?.sessionCheckpoint == null).toBe(true);
+    else expect(persisted.runnerProfileJson?.sessionCheckpoint).toMatchObject({ providerSessionId: "retained-thread" });
+  });
 
   const bumpSkill = (f: Fixture) => f.skills.updateFile(f.companyId, f.skill.id, "SKILL.md", `# Hiring models\nVersion ${randomUUID()}.\n`);
 
