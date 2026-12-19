@@ -219,12 +219,17 @@ describe("semantic tool output custody", () => {
     const seen: unknown[] = [];
     let dispatches = 0;
     const core = new DurablePrpControlPlane({ stateDirectory: root, identity, expectedRunnerVersion, expectedRunnerDigest,
-      onSemanticToolAdmission: async admission => {
-        seen.push(admission);
-        if (!allowed) throw new Error("projection_refused");
-      },
+      requireToolOutputAdmissions: true,
       onSemanticToolInput: async () => { dispatches++; return { result: { ok:true } }; },
     });
+    core.setCheckpointPersistence(async checkpoint => {
+      for (const admission of checkpoint.toolOutputAdmissions ?? []) {
+        expect(checkpoint.changedRecords.has("event:1")).toBe(true);
+        expect(dispatches).toBe(0);
+        seen.push(admission);
+        if (!allowed) throw new Error("projection_refused");
+      }
+    }, {toolOutputAdmissions:true});
     let peer: Runner | undefined;
     try {
       await core.start();
@@ -240,7 +245,7 @@ describe("semantic tool output custody", () => {
       expect(dispatches).toBe(allowed ? 1 : 0);
       if (!allowed) {
         expect(command).toBeNull();
-        expect(core.store.state.ackedSourceSeq).toBe(0);
+        expect(peer.received.some(frame => frame.kind === "event_ack")).toBe(false);
       } else {
         await acceptResult(core,peer,command!);
         peer.send(frame);
@@ -248,6 +253,21 @@ describe("semantic tool output custody", () => {
         expect(seen).toHaveLength(1);
         expect(dispatches).toBe(1);
       }
+    } finally { peer?.close(); await core.stop(); rmSync(root,{recursive:true,force:true}); }
+  });
+
+  it("does not dispatch a custody-enabled turn if the server omitted persistence", async () => {
+    const root = mkdtempSync(resolve(tmpdir(), "paperclip-no-projection-"));
+    let calls = 0;
+    const core = new DurablePrpControlPlane({stateDirectory:root,identity,expectedRunnerVersion,expectedRunnerDigest,
+      requireToolOutputAdmissions:true, onSemanticToolInput:async()=>{calls++;return {result:{}};}});
+    let peer: Runner | undefined;
+    try {
+      await core.start();
+      peer = await connectRunner(core,core.issueBootstrapTicket());
+      peer.send(semanticInputEvent());
+      expect(await peer.nextCommand()).toBeNull();
+      expect(calls).toBe(0);
     } finally { peer?.close(); await core.stop(); rmSync(root,{recursive:true,force:true}); }
   });
 
