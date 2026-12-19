@@ -33,6 +33,7 @@ import { ChartCard, RunActivityChart, PriorityChart, IssueStatusChart, SuccessRa
 import { PageSkeleton } from "../components/PageSkeleton";
 import { QueryErrorState, useQueryView } from "../components/QueryView";
 import { Card } from "@/components/ui/card";
+import { Skeleton } from "@/components/ui/skeleton";
 import { Button } from "@/components/ui/button";
 import { InlineBanner } from "../components/InlineBanner";
 import type { Agent, CompactIssue, Issue, IssueSummary } from "@paperclipai/shared";
@@ -182,7 +183,7 @@ export function Dashboard() {
   });
   usePublishSharedQueryData(sharedActivity, activity, activityUpdatedAt);
 
-  const { data: issues } = useQuery({
+  const { data: issues, isLoading: issuesLoading } = useQuery({
     queryKey: queryKeys.issues.listIndex(selectedCompanyId!),
     queryFn: ({ signal }) => issuesApi.listCompact(selectedCompanyId!, { projection: "index" }, { signal }),
     enabled: !!selectedCompanyId,
@@ -532,8 +533,10 @@ export function Dashboard() {
                 Recent Tasks
               </h3>
               {recentIssues.length === 0 ? (
-                <Card className="block p-4">
-                  <p className="text-sm text-muted-foreground">No tasks yet.</p>
+                // Until the first read answers, the card holds a loading line, never "No tasks yet."
+                <Card className="block p-4" aria-busy={issuesLoading || undefined}>
+                  {issuesLoading ? <Skeleton className="h-5 w-32" data-testid="dashboard-recent-tasks-loading" />
+                    : <p className="text-sm text-muted-foreground">No tasks yet.</p>}
                 </Card>
               ) : (
                 designSandbox ? <Card className="block overflow-hidden py-0">

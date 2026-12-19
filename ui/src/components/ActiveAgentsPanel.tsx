@@ -8,6 +8,7 @@ import type { TranscriptEntry } from "../adapters";
 import { issuesApi } from "../api/issues";
 import { queryKeys } from "../lib/queryKeys";
 import { cn, relativeTime } from "../lib/utils";
+import { Skeleton } from "@/components/ui/skeleton";
 import { Clock3 } from "lucide-react";
 import { StatusIcon } from "./StatusIcon";
 import { taskStatusIconProps, type TaskStatusPresentationInput } from "../lib/task-status-presentation";
@@ -71,7 +72,7 @@ export function ActiveAgentsPanel({
     enabled: !!companyId,
     leaderOnly: true,
   });
-  const { data: liveRuns, dataUpdatedAt: liveRunsUpdatedAt } = useQuery({
+  const { data: liveRuns, dataUpdatedAt: liveRunsUpdatedAt, isLoading: liveRunsLoading } = useQuery({
     queryKey: liveRunsQueryKey,
     queryFn: () => heartbeatsApi.liveRunsForCompany(companyId, {
       minCount: minRunCount,
@@ -135,8 +136,10 @@ export function ActiveAgentsPanel({
         {title}
       </h3>
       {runs.length === 0 ? (
-        <div className="rounded-xl border border-border p-4">
-          <p className="text-sm text-muted-foreground">{emptyMessage}</p>
+        // Until the first read answers, the box holds a loading line, never the empty message.
+        <div className="rounded-xl border border-border p-4" aria-busy={liveRunsLoading || undefined}>
+          {liveRunsLoading ? <Skeleton className="h-5 w-40" data-testid="active-agents-loading" />
+            : <p className="text-sm text-muted-foreground">{emptyMessage}</p>}
         </div>
       ) : (
         <div className={cn("grid grid-cols-1 items-start gap-2 sm:grid-cols-2 sm:gap-4 xl:grid-cols-4", gridClassName)}>
