@@ -371,6 +371,35 @@ describe.skipIf(!recoveryPostgresSupport.supported)("primary agents acting for d
     expect(await call(`/issues/${chat}/comments`, { body: "Restricted source" })).toBe(403);
   });
 
+  it("keeps scheduled chat activity within the current target audience", async () => {
+    const { companyId, chat, responseFor } = await conversation("owner", "private");
+    const { db } = server;
+    const reader = randomUUID();
+    await db.insert(authUsers).values({ id: reader, name: "Reader", email: `${reader}@example.invalid`,
+      emailVerified: true, createdAt: new Date(), updatedAt: new Date() });
+    await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: reader,
+      membershipRole: "member", status: "active" });
+    const cookie = await server.humanSession(reader);
+    const read = (path: string) => fetch(`${server.apiUrl}/api${path}`, { headers: { Cookie: cookie, Origin: server.apiUrl } });
+    const made = await responseFor(`/companies/${companyId}/schedules`, { target: chat, message: "Private reminder", in: "1h" });
+    expect(made.status).toBe(201);
+    const { id } = await made.json() as { id: string };
+    const feed = `/companies/${companyId}/activity`;
+    const includesSchedule = async (response: globalThis.Response) => {
+      expect(response.status).toBe(200);
+      const rows = await response.json() as Array<{ entityId: string }>;
+      return rows.some(row => row.entityId === id);
+    };
+    expect((await read(`/issues/${chat}`)).status).toBe(404);
+    for (const path of [feed, `${feed}?entityType=scheduled_board_post&entityId=${id}`]) {
+      expect.soft(await includesSchedule(await read(path)), "unrelated reader").toBe(false);
+      expect(await includesSchedule(await responseFor(path)), "authorized author").toBe(true);
+    }
+    // The feed follows the target's live audience, not a snapshot of who could read it at creation.
+    await db.update(issues).set({ visibility: "open", privacyRootIssueId: null }).where(eq(issues.id, chat));
+    expect(await includesSchedule(await read(feed))).toBe(true);
+  });
+
   it.each(["active", "worker", "terminated", "restricted"])("scheduled peer post from a %s author", async state => {
     const { companyId, agentId, chat, runId, sourceId, responseFor } = await conversation("member", "open", state !== "worker");
     const { db } = server;
