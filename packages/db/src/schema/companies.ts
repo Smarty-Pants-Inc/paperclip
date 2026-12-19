@@ -1,4 +1,9 @@
-import type { AgentIdentityPolicy, AiBillingPolicy, InteractionResolverGovernance } from "@paperclipai/shared";
+import type {
+  AgentIdentityPolicy,
+  AgentSecretBindingPolicyMode,
+  AiBillingPolicy,
+  InteractionResolverGovernance,
+} from "@paperclipai/shared";
 import { sql } from "drizzle-orm";
 import { check, numeric, pgTable, uuid, text, integer, timestamp, boolean, jsonb, uniqueIndex } from "drizzle-orm/pg-core";
 
@@ -47,6 +52,18 @@ export const companies = pgTable(
     feedbackDataSharingConsentByUserId: text("feedback_data_sharing_consent_by_user_id"),
     feedbackDataSharingTermsVersion: text("feedback_data_sharing_terms_version"),
     agentIdentityPolicy: text("agent_identity_policy").$type<AgentIdentityPolicy>(),
+    // Whether an agent's binding of a company secret onto itself or a report
+    // applies at once (`automatic`) or waits for a person (`approval`).
+    // Only company admins read or change it (routes/secrets.ts).
+    // Every company that existed when migration 0576 ran, and every company
+    // Paperclip creates (companies.ts, headless-identity.ts, auth.ts), is
+    // `automatic`. The column default is `approval`, so a writer that does not
+    // know the policy (an older release, a copied or raw row) leaves the
+    // decision with a person.
+    agentSecretBindingPolicy: text("agent_secret_binding_policy")
+      .$type<AgentSecretBindingPolicyMode>()
+      .notNull()
+      .default("approval"),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
     updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
   },
@@ -59,6 +76,10 @@ export const companies = pgTable(
     aiBillingPolicyCheck: check(
       "companies_ai_billing_policy_check",
       sql`${table.aiBillingPolicy} in ('allow_paid', 'subscription_only')`,
+    ),
+    agentSecretBindingPolicyCheck: check(
+      "companies_agent_secret_binding_policy_check",
+      sql`${table.agentSecretBindingPolicy} in ('automatic', 'approval')`,
     ),
   }),
 );

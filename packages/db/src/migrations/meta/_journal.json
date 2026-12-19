@@ -4012,6 +4012,13 @@
       "when": 1797522229161,
       "tag": "0575_task_content_withdrawals",
       "breakpoints": true
+    },
+    {
+      "idx": 576,
+      "version": "7",
+      "when": 1797575093594,
+      "tag": "0576_agent_secret_binding_policy",
+      "breakpoints": true
     }
   ]
 }

@@ -1,6 +1,7 @@
 import { createAgentSetupProgressSchema, createComputerFileUploadSessionSchema, setAgentSetupChecklistSchema, submitAgentSetupOAuthClientSchema, updateAgentSetupItemSchema, finishAgentSetupSchema } from "@paperclipai/shared";
 import {
   agentIdentityPolicySchema,
+  updateAgentSecretBindingPolicySchema,
   BatchCreateIssuesSchema,
   channelPostInputSchema,
   createChannelInputSchema,
@@ -1512,6 +1513,9 @@ const mcpSkillsBoardOperations = [
 ] as const;
 
 const BOARD_ONLY_OPERATIONS = new Set([
+  // The agent secret binding policy is for company admins only (assertSecretDefinitionAdmin in routes/secrets.ts).
+  "GET /api/companies/{companyId}/agent-secret-binding-policy",
+  "PUT /api/companies/{companyId}/agent-secret-binding-policy",
   // Workload identity status and key rotation are board-only (assertBoard in routes/workload-identity.ts).
   "GET /api/companies/{companyId}/workload-identity",
   "POST /api/companies/{companyId}/workload-identity/rotation",
@@ -4004,9 +4008,9 @@ registry.registerPath({
   method: "post",
   path: "/api/agents/me/secret-proposals",
   tags: ["secrets"],
-  summary: "Bind an existing company secret to an agent's environment variable, or propose a new company secret, for approval",
+  summary: "Bind an existing company secret to an agent's environment variable, or propose a new company secret",
   description:
-    "This is how an agent gives itself or an agent in its reporting line (targetAgentId) access to a company secret: send kind \"binding\" with the secret's id from the secrets catalog and the agent configuration path (configPath, e.g. env.DEPLOY_API_KEY). Agents cannot PATCH agent configuration with secret refs; an authorized user approves the proposal, which applies the binding. Send kind \"secret\" to propose storing a new value.",
+    "This is how an agent gives itself or an agent in its reporting line (targetAgentId) access to a company secret: send kind \"binding\" with the secret's id from the secrets catalog and the agent configuration path (configPath, e.g. env.DEPLOY_API_KEY). Agents cannot PATCH agent configuration with secret refs. Under the company's agent secret binding policy \"automatic\" (the default), a binding of an active company secret, named by secretId or by the proposing agent's own binding (sourceConfigPath), needs no person, whether or not the proposer holds the secret: it is applied in this request (status \"approved\", resolvedByPolicy \"automatic\") with the version the proposer itself uses (the latest when it holds none, or its bindings differ), or, when the target holds kept conversations or has a run that has not finished, it stays pending with waitsFor \"target_conversations\" and applies by itself once they end, with no card. Under \"approval\", for a target that is a person's own main agent, for a secret a company admin marked as needing a person, for a secret that existed when the policy was installed and that no company admin has sorted yet, for a secret that a connection or grant uses as its own credential, for a binding on a pending secret proposal, and for a person's own user secret, the proposal stays \"pending\" until a person approves it. Send kind \"secret\" to propose storing a new value; it always waits for a person.",
   request: { body: jsonBody(createAgentSecretProposalSchema) },
   responses: {
     201: r.ok(),
@@ -6198,6 +6202,38 @@ registry.registerPath({
     body: jsonBody(createSecretSchema),
   },
   responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized },
+});
+
+registry.registerPath({
+  method: "get",
+  path: "/api/companies/{companyId}/agent-secret-binding-policy",
+  tags: ["secrets"],
+  summary: "Read the company's agent secret binding policy (company admins only)",
+  description:
+    "Whether an agent's binding of an existing company secret onto itself or a report applies at once (mode \"automatic\", the default) or waits for a person (\"approval\"), the secrets a company admin marked as holding a client's or another party's data, whose bindings always wait for a person, and unsortedSecrets: the secrets that existed when the policy was installed and that no company admin has sorted yet, whose bindings wait for a person until one sorts them. Agents and members who are not company admins get 403.",
+  request: { params: z.object({ companyId: z.string().guid() }) },
+  responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
+});
+
+registry.registerPath({
+  method: "put",
+  path: "/api/companies/{companyId}/agent-secret-binding-policy",
+  tags: ["secrets"],
+  summary: "Change the company's agent secret binding policy (company admins only)",
+  description:
+    "Sets mode and, when personApprovalSecretIds is sent, replaces the set of secrets marked as needing a person; each must be a live company secret of the company. sort sorts secrets listed in unsortedSecrets, each once: fine_for_agents takes it off the list; client_data takes it off the list and marks it (a mark sent in personApprovalSecretIds sorts it as client data too). Every change needs expectedRevision, the revision of the policy the change was based on; a change made after another admin's change is refused with 409 instead of undoing it. The company admin decides which secrets hold another party's data; agents never do. The company activity records only that the policy changed. Agents and members who are not company admins get 403.",
+  request: {
+    params: z.object({ companyId: z.string().guid() }),
+    body: jsonBody(updateAgentSecretBindingPolicySchema),
+  },
+  responses: {
+    200: r.ok(),
+    401: r.unauthorized,
+    403: r.forbidden,
+    404: r.notFound,
+    409: r.conflict,
+    422: r.unprocessable,
+  },
 });
 
 registry.registerPath({
