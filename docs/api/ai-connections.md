@@ -28,7 +28,10 @@ for the required operator assignment and verified SSH provider pack.
 - `GET /api/companies/{companyId}/ai-connections/{connectionId}/agy/status`
   returns `{ signedIn, creditsOff }`. `signedIn` is true for exit zero and
   false for a failed CLI check. It is `null` if the Linux user bus is present
-  and status cannot be checked reliably. No CLI output or credentials are returned.
+  and status cannot be checked reliably. `creditsOff` checks only the two saved
+  preferences, not a running session. Google’s CLI can omit its default `false`
+  at startup. A `false` result means the files do not confirm both settings,
+  not that the agent can spend credits. No CLI output or credentials are returned.
 - `POST /api/companies/{companyId}/ai-connections/{connectionId}/agy/credits-off`
   takes `{}` and returns the same status after changing and checking both preferences.
   Only `creditsOff: true` confirms both settings. An unavailable host or a failed

@@ -56,9 +56,10 @@ export function AgyAccountSignIn({ companyId, userId }: { companyId: string; use
           </li>
         ))}
       </ul>
-      <p className="px-4 text-xs text-muted-foreground">
-        Agent runs start with telemetry off. Check the account setting in <code className="font-mono">/config</code> in agy.
-      </p>
+      <div className="grid gap-1 px-4 text-xs text-muted-foreground">
+        <p>Google’s CLI leaves paid credits off by default and can omit that setting when it starts. Paperclip requires credits off for every agent session.</p>
+        <p>Agent runs start with telemetry off. Check the account setting in <code className="font-mono">/config</code> in agy.</p>
+      </div>
     </section>
   );
 }
@@ -121,7 +122,7 @@ function Account({ companyId, userId, seat }: { companyId: string; userId: strin
             {status.data.signedIn === null ? "Sign-in unknown: this host user has a session bus"
               : status.data.signedIn ? "Signed in" : "Not signed in, or this host user has a session bus"}
           </Badge>
-          <Badge variant="secondary">{status.data.creditsOff ? "Credits off" : "Credits not confirmed off"}</Badge>
+          <Badge variant="secondary">Credits off at launch</Badge>
           <Badge variant="secondary">Telemetry off at launch</Badge>
         </div>
       )}
@@ -152,7 +153,10 @@ function Account({ companyId, userId, seat }: { companyId: string; userId: strin
       </OnboardingLoginCard>
       {credits.error && <p role="alert" className="text-destructive">{describeError(credits.error).body}</p>}
       {status.data && !status.data.creditsOff && (
-        <Button className="self-start" variant="outline" disabled={busy} onClick={() => credits.mutate()}>{credits.isPending ? "Setting credits off…" : "Set credits off"}</Button>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <p className="text-xs text-muted-foreground">Can’t confirm both saved credit settings are off.</p>
+          <Button variant="outline" disabled={busy} onClick={() => credits.mutate()}>{credits.isPending ? "Setting credits off…" : "Set credits off"}</Button>
+        </div>
       )}
     </>
   );
