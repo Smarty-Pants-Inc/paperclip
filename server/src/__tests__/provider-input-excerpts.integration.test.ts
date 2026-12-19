@@ -85,6 +85,22 @@ describeEmbeddedPostgres("provider input excerpts", () => {
       .toEqual({ password: false, registered: false, url: true, enclosing: true, plain: true });
   });
 
+  it("keeps instructions between overlapping and separate masks in one fresh history message", async () => {
+    const f = await task();
+    const inner = randomUUID(), rest = randomUUID(), other = randomUUID();
+    const url = `https://example:${inner}${rest}@example.test/path`;
+    const enclosing = `prefix-${randomUUID()}-https://user:${randomUUID()}@example.test/end`;
+    for (const value of [inner, other, enclosing]) await f.register(value);
+    const before = new Date();
+    const body = `Start ${other}. Check ${url} then send the report to the team. Use ${inner} and archive ${enclosing} today.`;
+    await ctx.db.insert(issueComments).values({ companyId: f.companyId, issueId: f.issueId, authorUserId: f.userId, body, createdAt: before });
+    const text = await buildNativeSessionHandoff({ db: ctx.db, ...f.scope, agentId: f.agent.id, before });
+    const marker = REDACTED_EVENT_VALUE;
+    const expected = `Start ${marker}. Check https://example:${marker}@example.test/path then send the report to the team. Use ${marker} and archive ${marker} today.`;
+    expect({ kept: text?.includes(expected), leaked: [inner, rest, other, "prefix-"].some(value => text?.includes(value)) })
+      .toEqual({ kept: true, leaked: false });
+  });
+
   it.each([false, true])("stores a whole-character completion when masking moves an emoji to the cut (late: %s)", async late => {
     const f = await task(true);
     const { db } = ctx;
