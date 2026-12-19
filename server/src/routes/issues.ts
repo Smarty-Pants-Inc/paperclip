@@ -106,6 +106,7 @@ import {
 import { isNativeWorkspaceExportRepairCause } from "@paperclipai/shared";
 import { resumeNativeWorkspaceAfterOwnerStop } from "../services/native-runtime/native-workspace-owner-recovery.js";
 import { enqueueOwnQuestionDismissalWake } from "../services/native-runtime/own-question-wait.js";
+import { cardMayReturnHeldInput, coverHeldInputByCardWake, heldInputRestoredForCard } from "../services/steered-wake-release.js";
 import { confirmNativeControllerStopped, NATIVE_CONTROLLER_HOST_UNVERIFIED } from "../services/native-runtime/native-controller-host-recovery.js";
 import { confirmOwnerGone, OWNER_UNPROVABLE_CAUSE } from "../services/recovery/owner-gone-attestation.js";
 import { OWNABLE_KINDS } from "../services/recovery/ownership-registry.js";
@@ -2672,6 +2673,11 @@ export async function withdrawIssueThreadInteractionAndNotify(input: {
     {
       allowClosedIssueForHuman: input.allowClosedIssueForHuman,
       afterResolveInTransaction: async (tx, resolved) => {
+        // A withdrawal by anyone but the assignee wakes the assignee with it below: that wake covers what the card held.
+        if (actor.agentId !== issue.assigneeAgentId && cardMayReturnHeldInput(resolved)
+          && resolvedInteractionWakesAssignee(issue, resolved)) {
+          await coverHeldInputByCardWake(tx as unknown as Db, { companyId: issue.companyId, cardId: resolved.id });
+        }
         if (resolved.kind !== "ask_user_questions") return;
         nativeRunId = await requestNativeQuestionRunCancellation(
           tx,
@@ -2755,6 +2761,17 @@ function buildRequestItemVerdictsWakeIdempotencyKey(args: {
   return `request_item_verdicts:${args.issueId}:${args.interactionId}:${bucket}`;
 }
 
+/** Whether a closed card's continuation wakes the assignee by its own policy (queueResolvedInteractionContinuationWakeup). */
+function resolvedInteractionWakesAssignee(
+  issue: { assigneeAgentId: string | null; status: string },
+  interaction: { status: string; continuationPolicy: string },
+) {
+  return Boolean(issue.assigneeAgentId) && !isClosedIssueStatus(issue.status) && interaction.status !== "expired"
+    && (interaction.continuationPolicy === "wake_assignee"
+      || (interaction.continuationPolicy === "wake_assignee_on_accept"
+        && (interaction.status === "accepted" || interaction.status === "answered")));
+}
+
 async function queueResolvedInteractionContinuationWakeup(input: {
   db: Db;
   heartbeat: ReturnType<typeof heartbeatService>;
@@ -2821,6 +2838,10 @@ async function queueResolvedInteractionContinuationWakeup(input: {
     !rejectedPlanNeedsRevision &&
     !reviewPathLost
   )
+    return;
+  // Input a chat turn held on this card already came back in the close: its wake is the one that wakes the agent.
+  if (!continuationPolicyAllowsWake && !rejectedPlanNeedsRevision && cardMayReturnHeldInput(input.interaction)
+    && await heldInputRestoredForCard(input.db, { companyId: input.issue.companyId, cardId: input.interaction.id }))
     return;
   if (input.interaction.status === "expired" && !reviewPathLost) return;
   // A normal interaction continuation is itself the durable recovery path.
@@ -21755,6 +21776,11 @@ export function issueRoutes(
         },
         {
           afterResolveInTransaction: async (tx, resolved) => {
+            // The continuation wake below tells the agent its question was cancelled: it carries the turn on, so what
+            // the card held is covered by it, not given back beside it (one owner).
+            if (cardMayReturnHeldInput(resolved) && resolvedInteractionWakesAssignee(issue, resolved)) {
+              await coverHeldInputByCardWake(tx as unknown as Db, { companyId: issue.companyId, cardId: resolved.id });
+            }
             if (resolved.kind !== "ask_user_questions") return;
             nativeRunId = await requestNativeQuestionRunCancellation(
               tx,

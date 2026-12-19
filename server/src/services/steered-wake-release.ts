@@ -61,6 +61,62 @@ async function ownCardTakingUp(tx: Tx, companyId: string, runId: string, comment
   return row ? { id: row.id, pending: row.pending === true } : null;
 }
 
+/**
+ * Whether this card, the run's own, took up this steered message (ownCardTakingUpSql, the steer arm). The card's answer then
+ * carries the turn on: it stays bound to the message (`sourceCommentId`), but the message is not fresh input again, as the
+ * model already read it and asked about it.
+ */
+export async function ownCardTookUpSteer(db: Pick<Db, "execute">, input: { companyId: string; runId: string; cardId: string; commentId: string }) {
+  const rows = await db.execute(sql`select 1 as taken ${ownCardTakingUpSql({ companyId: sql`${input.companyId}::uuid`, runId: sql`${input.runId}::uuid`,
+    commentId: sql`${input.commentId}::text`, state: "either" })}
+    and card.id = ${input.cardId}::uuid and card.source_comment_id::text = ${input.commentId}::text
+    and own.result_json->'queuedSteeringAcknowledgements'->(${input.commentId}::text)->>'status' = 'acknowledged' limit 1`);
+  return rows.length > 0;
+}
+
+/**
+ * A close that wakes the agent with the card's own outcome (a person's cancel or withdrawal, a declined question) carries
+ * the turn on: what the card held is settled as covered by that wake, in the close's transaction, so there is one owner.
+ * Call it before the close's own final-status work, which would otherwise give the held input back.
+ */
+export async function coverHeldInputByCardWake(tx: Tx, scope: { companyId: string; cardId: string; now?: Date }) {
+  const now = scope.now ?? new Date();
+  const [card] = await tx.execute(sql`select card.source_run_id::text as run_id from issue_thread_interactions card
+    where card.company_id = ${scope.companyId}::uuid and card.id = ${scope.cardId}::uuid and card.source_run_id is not null
+      and exists (select 1 from heartbeat_runs own cross join lateral jsonb_each(case when jsonb_typeof(own.result_json->'cardHolds') = 'object'
+          then own.result_json->'cardHolds' else '{}'::jsonb end) hold
+        where own.company_id = card.company_id and own.id = card.source_run_id
+          and hold.value->>'cardId' = card.id::text and hold.value->'settled' is null)`) as unknown as Array<{ run_id: string }>;
+  if (!card) return 0;
+  const [run] = await tx.select({ id: heartbeatRuns.id, resultJson: heartbeatRuns.resultJson }).from(heartbeatRuns)
+    .where(and(eq(heartbeatRuns.id, card.run_id), eq(heartbeatRuns.companyId, scope.companyId))).for("update");
+  if (!run) return 0;
+  const result = record(run.resultJson);
+  const holds = { ...record(result.cardHolds) };
+  let covered = 0;
+  for (const [commentId, value] of Object.entries(holds)) {
+    const hold = record(value);
+    if (hold.settled || hold.cardId !== scope.cardId) continue;
+    holds[commentId] = { ...hold, settled: { covered: "card_wake", at: now.toISOString() } };
+    covered += 1;
+  }
+  if (covered > 0) {
+    await tx.update(heartbeatRuns).set({ resultJson: { ...result, cardHolds: holds }, updatedAt: now })
+      .where(and(eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, scope.companyId)));
+  }
+  return covered;
+}
+
+/** Whether input a chat turn held on this card was given back when the card closed. */
+export async function heldInputRestoredForCard(db: Pick<Db, "execute">, scope: { companyId: string; cardId: string }) {
+  const rows = await db.execute(sql`select 1 as restored from issue_thread_interactions card
+    join heartbeat_runs own on own.company_id = card.company_id and own.id = card.source_run_id
+    cross join lateral jsonb_each(case when jsonb_typeof(own.result_json->'cardHolds') = 'object' then own.result_json->'cardHolds' else '{}'::jsonb end) hold
+    where card.company_id = ${scope.companyId}::uuid and card.id = ${scope.cardId}::uuid
+      and hold.value->>'cardId' = card.id::text and hold.value#>>'{settled,restored}' is not null limit 1`);
+  return rows.length > 0;
+}
+
 /** Whether a card of the run's own that still waits holds this input (the chat waits on that card). */
 export async function ownPendingCardHolds(db: Pick<Db, "execute">, companyId: string, runId: string, commentId: string) {
   const rows = await db.execute(sql`select 1 as held ${ownCardTakingUpSql({ companyId: sql`${companyId}::uuid`, runId: sql`${runId}::uuid`,

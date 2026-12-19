@@ -27,6 +27,7 @@ import { logActivity, publishActivity, type ActivityPublication } from "./activi
 import type { heartbeatService } from "./heartbeat.js";
 import { nativeSha256 } from "./native-runtime/canonical.js";
 import { crossProcessWorkEnabled } from "./cross-process-work.js";
+import { ownCardTookUpSteer } from "./steered-wake-release.js";
 import { DELIVERY_QUEUES } from "./delivery-work-notifications.js";
 import type { createDeliveryWorkCoordinator } from "./delivery-work-coordinator.js";
 
@@ -1014,6 +1015,14 @@ export function questionResponseDeliveryService(
           .then((rows) => rows[0]?.id ?? null)
       : null;
 
+    // A steered message this card took up (the model read it, then asked) is not fresh input to the answer's run: the
+    // answer stays bound to it (sourceCommentId), as the answer to a card asked during the turn does once its run ends.
+    const freshSourceCommentId = continuationSourceCommentId && interaction.sourceRunId
+      && ["ask_user_questions", "request_confirmation", "request_checkbox_confirmation"].includes(interaction.kind)
+      && await ownCardTookUpSteer(db, { companyId: interaction.companyId, runId: interaction.sourceRunId, cardId: interaction.id,
+        commentId: continuationSourceCommentId })
+      ? null : continuationSourceCommentId;
+
     const liveRuns = await db
       .select()
       .from(heartbeatRuns)
@@ -1312,10 +1321,10 @@ export function questionResponseDeliveryService(
                   sourceCommentId: continuationSourceCommentId,
                   sourceRunId: interaction.sourceRunId,
                   externalChatContinuation: externalChatBoundary,
-                  ...(continuationSourceCommentId
+                  ...(freshSourceCommentId
                     ? {
-                        wakeCommentId: continuationSourceCommentId,
-                        wakeCommentIds: [continuationSourceCommentId],
+                        wakeCommentId: freshSourceCommentId,
+                        wakeCommentIds: [freshSourceCommentId],
                       }
                     : {}),
                   mutation: "interaction",
@@ -1334,10 +1343,10 @@ export function questionResponseDeliveryService(
                   sourceCommentId: continuationSourceCommentId,
                   sourceRunId: interaction.sourceRunId,
                   externalChatContinuation: externalChatBoundary,
-                  ...(continuationSourceCommentId
+                  ...(freshSourceCommentId
                     ? {
-                        wakeCommentId: continuationSourceCommentId,
-                        wakeCommentIds: [continuationSourceCommentId],
+                        wakeCommentId: freshSourceCommentId,
+                        wakeCommentIds: [freshSourceCommentId],
                       }
                     : {}),
                   wakeReason: "issue_commented",
