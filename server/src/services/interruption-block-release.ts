@@ -1,6 +1,6 @@
 import { and, desc, eq, sql, type SQLWrapper } from "drizzle-orm";
 import { activityLog, heartbeatRuns, issueRecoveryActions, issueRelations, issues, type Db } from "@paperclipai/db";
-import { holdOwnsBlockedStatus } from "./recovery-hold-blocked-status.js";
+import { holdOwnsBlockedStatus, legacyBlockTime } from "./recovery-hold-blocked-status.js";
 import { persistActivity } from "./activity-log.js";
 
 export const BLOCK_ATTRIBUTION_WINDOW_MS = 10_000;
@@ -26,7 +26,7 @@ export function attributeBlock(entry: BlockEntry | undefined,
   return "system";
 }
 
-type SourceRun = Pick<typeof heartbeatRuns.$inferSelect, "id" | "finishedAt">;
+type SourceRun = Pick<typeof heartbeatRuns.$inferSelect, "id" | "finishedAt" | "errorCode">;
 
 export async function liftInterruptionBlock(db: Db, task: typeof issues.$inferSelect,
   actions: Array<typeof issueRecoveryActions.$inferSelect>, sources: SourceRun[], successorRunId: string) {
@@ -38,7 +38,10 @@ export async function liftInterruptionBlock(db: Db, task: typeof issues.$inferSe
     action.evidence.workspaceFinalizationBlock === undefined && action.evidence.nativeFailureBlock === undefined);
   const owned = actions.some(action => { const run = sourceFor(action); return run && holdOwnsBlockedStatus(action, task, run); })
     || (receiptless && task.lastStatusDecisionId === null && blockedAt !== undefined
-      && sources.some(run => run.finishedAt !== null && blockedAt >= run.finishedAt.getTime() - 1_000));
+      && sources.some(run => {
+        const failedAt = legacyBlockTime(run);
+        return failedAt !== null && blockedAt >= failedAt - 1_000;
+      }));
   if (!owned) return;
   const [blockEntry] = blockedAt === undefined ? [] : await db.select({ actorType: activityLog.actorType,
     actorId: activityLog.actorId, agentId: activityLog.agentId, details: activityLog.details }).from(activityLog).where(and(

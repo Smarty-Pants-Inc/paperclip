@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { eq } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { agents, authUsers, companies, companyMemberships, createDb, environments, heartbeatRuns, issues, nativeRunFinalizations } from "@paperclipai/db";
 import { createIsolatedTestHome } from "../../__tests__/helpers/isolated-test-home.js";
@@ -25,7 +25,7 @@ describe("a waiter for a warm owner whose resume claim is refused", () => {
     await db.insert(authUsers).values({ id: "test-board", name: "Test Board", email: "board@example.test", emailVerified: true,
       createdAt: new Date(), updatedAt: new Date() });
   }, 60_000);
-  afterAll(async () => { await temporary?.cleanup(); home?.cleanup(); vi.unstubAllEnvs(); });
+  afterAll(async () => { await db?.$client.end(); await temporary?.cleanup(); home?.cleanup(); vi.unstubAllEnvs(); });
 
   const checkpoint = { providerSessionId: "kept-provider-session", providerIdentity: { kind: "codex", id: "kept-provider-session" } };
 
@@ -42,7 +42,7 @@ describe("a waiter for a warm owner whose resume claim is refused", () => {
     await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, status: "running", runtimeMode: "native",
       nativeIssueId: issueId, issueId, scopeKind: "issue", contextSnapshot: { issueId }, invocationSource: "on_demand",
       runnerProfileJson: { nativeExecutionInput: { schema: "paperclip.native-execution-input.v1" }, sessionCheckpoint: checkpoint } });
-    if (input.executionRunIsWaiter !== false) await db.update(issues).set({ executionRunId: runId, executionLockedAt: new Date() }).where(eq(issues.id, issueId));
+    if (input.executionRunIsWaiter !== false) await db.update(issues).set({ executionRunId: runId, executionLockedAt: new Date() }).where(and(eq(issues.companyId, companyId), eq(issues.id, issueId)));
     const since = new Date(Date.now() - input.waitedMs).toISOString();
     await db.insert(nativeRunFinalizations).values({ runId, companyId, issueId, phase: "retryable_failure",
       nextAttemptAt: new Date(Date.now() - 1_000), failureCode: NATIVE_RETAINED_OWNER_WAIT, recoveryState: "resuming_session",
@@ -56,29 +56,27 @@ describe("a waiter for a warm owner whose resume claim is refused", () => {
   /** The per-run recheck of the live-recovery worker: it passes `deferIneligible: false` (heartbeat/recovery.ts). */
   const recheck = (runId: string, now = new Date()) =>
     claimNativeSessionResumptions({ db, runnerInstanceId: "worker", runIds: [runId], deferIneligible: false, now });
-  const read = async (runId: string, issueId: string) => {
-    const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
-    const [coordinator] = await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, runId));
-    const [issue] = await db.select().from(issues).where(eq(issues.id, issueId));
+  const read = async ({ companyId, runId, issueId }: Awaited<ReturnType<typeof waiter>>) => {
+    const [run] = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId)));
+    const [coordinator] = await db.select().from(nativeRunFinalizations).where(and(eq(nativeRunFinalizations.companyId, companyId), eq(nativeRunFinalizations.runId, runId)));
+    const [issue] = await db.select().from(issues).where(and(eq(issues.companyId, companyId), eq(issues.id, issueId)));
     return { run, coordinator, issue };
   };
 
   it.each([
     { waited: "2 min", waitedMs: 2 * 60_000, refusal: "the task is blocked", status: "blocked", executionRunIsWaiter: true },
-    { waited: "past 10 min", waitedMs: WARM_OWNER_HANDOVER_TIMEOUT_MS + 60_000, refusal: "the task is blocked", status: "blocked", executionRunIsWaiter: true },
     { waited: "2 min", waitedMs: 2 * 60_000, refusal: "another run holds the execution lock", status: "in_progress", executionRunIsWaiter: false },
-    { waited: "past 10 min", waitedMs: WARM_OWNER_HANDOVER_TIMEOUT_MS + 60_000, refusal: "another run holds the execution lock", status: "in_progress", executionRunIsWaiter: false },
   ])("is looked at again 30 seconds after a refusal, not dropped ($refusal, waited $waited), and is left as it is", async refusal => {
     const seeded = await waiter({ status: refusal.status, waitedMs: refusal.waitedMs, executionRunIsWaiter: refusal.executionRunIsWaiter });
     const otherRunId = randomUUID();
     if (!refusal.executionRunIsWaiter) {
       await db.insert(heartbeatRuns).values({ id: otherRunId, companyId: seeded.companyId, agentId: seeded.agentId, status: "scheduled_retry",
         runtimeMode: "native", nativeIssueId: seeded.issueId, issueId: seeded.issueId, contextSnapshot: { issueId: seeded.issueId }, invocationSource: "on_demand" });
-      await db.update(issues).set({ executionRunId: otherRunId }).where(eq(issues.id, seeded.issueId));
+      await db.update(issues).set({ executionRunId: otherRunId }).where(and(eq(issues.companyId, seeded.companyId), eq(issues.id, seeded.issueId)));
     }
     const before = Date.now();
     expect(await recheck(seeded.runId)).toEqual([]);
-    const { run, coordinator, issue } = await read(seeded.runId, seeded.issueId);
+    const { run, coordinator, issue } = await read(seeded);
     // Due again 30 seconds on: not dropped, and nothing else about the run or the task changes.
     expect(coordinator.nextAttemptAt!.getTime()).toBeGreaterThanOrEqual(before + 25_000);
     expect(coordinator.nextAttemptAt!.getTime()).toBeLessThanOrEqual(Date.now() + 31_000);
@@ -88,13 +86,34 @@ describe("a waiter for a warm owner whose resume claim is refused", () => {
     expect(run.runnerProfileJson?.sessionCheckpoint).toEqual(checkpoint);
   }, 30_000);
 
+  it("rechecks a refusal in the last 30 seconds at the bound, not a full interval later", async () => {
+    const f = await waiter({ status: "blocked", waitedMs: WARM_OWNER_HANDOVER_TIMEOUT_MS - 15_000 });
+    const { coordinator } = await read(f);
+    const wait = coordinator.failureDetail?.waitingForOwner as { since: string };
+    expect(await recheck(f.runId)).toEqual([]);
+    const after = await read(f);
+    expect(after.coordinator.nextAttemptAt?.getTime()).toBe(Date.parse(wait.since) + WARM_OWNER_HANDOVER_TIMEOUT_MS);
+    expect(after.run.status).toBe("running");
+  });
+
+  it("keeps the next check when the worker's clock reaches the deadline before the database", async () => {
+    const f = await waiter({ status: "blocked", waitedMs: 2 * 60_000 });
+    const nextAttemptAt = new Date(Date.now() + 20_000);
+    await db.update(nativeRunFinalizations).set({ nextAttemptAt }).where(and(eq(nativeRunFinalizations.companyId, f.companyId), eq(nativeRunFinalizations.runId, f.runId)));
+    const deferred: string[] = [];
+    expect(await claimNativeSessionResumptions({ db, runnerInstanceId: "fast-worker", runIds: [f.runId],
+      deferIneligible: false, now: new Date(Date.now() + 60_000), onDeferred: id => deferred.push(id) })).toEqual([]);
+    expect(deferred).toEqual([f.runId]);
+    expect((await read(f)).coordinator.nextAttemptAt).toEqual(nextAttemptAt);
+  });
+
   it("resumes the same session at the next re-check once the task is open again", async () => {
     const seeded = await waiter({ status: "blocked", waitedMs: 2 * 60_000 });
     expect(await recheck(seeded.runId)).toEqual([]);
-    await db.update(issues).set({ status: "in_progress" }).where(eq(issues.id, seeded.issueId));
+    await db.update(issues).set({ status: "in_progress" }).where(and(eq(issues.companyId, seeded.companyId), eq(issues.id, seeded.issueId)));
     const claims = await recheck(seeded.runId, new Date(Date.now() + 31_000));
     expect(claims.map(claim => claim.runId)).toEqual([seeded.runId]);
-    const { run, coordinator } = await read(seeded.runId, seeded.issueId);
+    const { run, coordinator } = await read(seeded);
     expect(run.status).toBe("running");
     expect(coordinator.phase).toBe("observed");
     expect(run.runnerProfileJson?.sessionCheckpoint).toEqual(checkpoint);
@@ -104,7 +123,7 @@ describe("a waiter for a warm owner whose resume claim is refused", () => {
     const seeded = await waiter({ status: "in_progress", waitedMs: WARM_OWNER_HANDOVER_TIMEOUT_MS + 60_000 });
     const claims = await recheck(seeded.runId);
     expect(claims.map(claim => claim.runId)).toEqual([seeded.runId]);
-    expect((await read(seeded.runId, seeded.issueId)).run.status).toBe("running");
+    expect((await read(seeded)).run.status).toBe("running");
   }, 30_000);
 
   // A Runner whose ownership the run holds is not proven gone: such a run is neither re-armed nor touched.
@@ -114,10 +133,10 @@ describe("a waiter for a warm owner whose resume claim is refused", () => {
   ]) {
     it(`leaves a refused waiter untouched while its Runner ownership is held (${held.name})`, async () => {
       const seeded = await waiter({ status: "blocked", waitedMs: WARM_OWNER_HANDOVER_TIMEOUT_MS + 60_000 });
-      await db.update(heartbeatRuns).set({ errorCode: held.errorCode, nativePhase: held.nativePhase }).where(eq(heartbeatRuns.id, seeded.runId));
-      const before = await read(seeded.runId, seeded.issueId);
+      await db.update(heartbeatRuns).set({ errorCode: held.errorCode, nativePhase: held.nativePhase }).where(and(eq(heartbeatRuns.companyId, seeded.companyId), eq(heartbeatRuns.id, seeded.runId)));
+      const before = await read(seeded);
       expect(await recheck(seeded.runId)).toEqual([]);
-      const after = await read(seeded.runId, seeded.issueId);
+      const after = await read(seeded);
       expect(after.run.status).toBe("running");
       expect(after.coordinator).toEqual(before.coordinator);
       expect(after.issue.executionRunId).toBe(seeded.runId);
@@ -126,9 +145,9 @@ describe("a waiter for a warm owner whose resume claim is refused", () => {
 
   it("never touches a waiter whose resume lease is live", async () => {
     const seeded = await waiter({ status: "blocked", waitedMs: WARM_OWNER_HANDOVER_TIMEOUT_MS + 60_000, leaseLive: true });
-    const before = await read(seeded.runId, seeded.issueId);
+    const before = await read(seeded);
     expect(await recheck(seeded.runId)).toEqual([]);
-    const after = await read(seeded.runId, seeded.issueId);
+    const after = await read(seeded);
     expect(after.run.status).toBe("running");
     expect(after.coordinator).toEqual(before.coordinator);
     expect(after.issue.executionRunId).toBe(seeded.runId);

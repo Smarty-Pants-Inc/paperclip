@@ -37,7 +37,7 @@ import { z } from "zod";
 import { and, desc, eq, gt, inArray, isNull, ne, not, or, sql, type SQL } from "drizzle-orm";
 import {
   agents, agentWakeupRequests, approvals, chatMessageLinks, issueApprovals, issueThreadInteractions,
-  environmentLeases, heartbeatRuns, issueComments, issueRecoveryActions,
+  environmentLeases, heartbeatRuns, heartbeatRunEvents, issueComments, issueRecoveryActions,
   issues, nativeRunFinalizations, nativeRunResults, type Db,
 } from "@paperclipai/db";
 import { executionBlockerPredicate, getExecutionBlocker, hasPendingRunCleanup, nativeExecutionRecoveryActionPredicate, restoreHoldPredicate, restoreHoldReleasedForCurrentOwnerPredicate } from "./execution-blocker.js";
@@ -49,6 +49,8 @@ import { activeIssueInteractionCondition } from "./issue-question-context.js";
 import { hasHermesGatewayTerminalStopProof } from "@paperclipai/hermes-paperclip-adapter/gateway/server";
 import { historicalAdapterType, isConversationAdapter } from "./conversation-continuation.js";
 import { queuedCommentIdsFromWakePayload } from "./issue-queued-comment-queue.js";
+import { NATIVE_WARM_OWNER_HANDOVER_TIMEOUT } from "./native-runtime/native-recovery-wait-codes.js";
+import { PROVIDER_WORK_EVENT_TYPES } from "./native-runtime/stopped-follower.js";
 import { CHAT_CONVERSATION_ID_KEY, DEFERRED_WAKE_CONTEXT_KEY, readWakeChatConversationId } from "../lib/queued-comment-context.js";
 import { chatRunSourceMessageId } from "./chat-channels/run-origin.js";
 import { HttpError } from "../errors.js";
@@ -137,6 +139,32 @@ function hasRequestedStopMark(run: Run): boolean {
     || nativeRunTurnStopRequested(result) || personStopOutcome(result) !== null
     || REQUESTED_STOP_MARKS.some(mark => isMarked(result?.[mark]))
     || REQUESTED_STOP_CONTEXT_MARKS.some(mark => isMarked(context?.[mark]));
+}
+
+/** An already admitted saved comment can keep the session of the exact refused waiter
+ * that held it. This is not admission authority: the normal Stop and cleanup checks run first. */
+export async function canKeepRefusedWaiterSession(db: Pick<Db, "select">, input: {
+  companyId: string; issueId: string; agentId: string; runId: string;
+}) {
+  const { companyId, issueId, agentId, runId } = input;
+  const [source] = await db.select(continuationRunFields).from(heartbeatRuns)
+    .innerJoin(nativeRunFinalizations, and(eq(nativeRunFinalizations.companyId, companyId),
+      eq(nativeRunFinalizations.runId, heartbeatRuns.id), eq(nativeRunFinalizations.issueId, issueId)))
+    .innerJoin(issues, and(eq(issues.companyId, companyId), eq(issues.id, issueId)))
+    .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId),
+      eq(heartbeatRuns.nativeIssueId, issueId), eq(heartbeatRuns.agentId, agentId),
+      eq(heartbeatRuns.status, "failed"), eq(heartbeatRuns.runtimeMode, "native"),
+      eq(heartbeatRuns.errorCode, NATIVE_WARM_OWNER_HANDOVER_TIMEOUT),
+      eq(nativeRunFinalizations.phase, "terminal_failure"), isNull(nativeRunFinalizations.resultId),
+      isNull(nativeRunFinalizations.leaseOwner), sql`${nativeRunFinalizations.failureDetail} ? 'refusedBy'`,
+      sql`${heartbeatRuns.resultJson}#>'{executionRecovery,providerWorkStarted}' = 'false'::jsonb`,
+      or(isNull(issues.conversationAgentId), sql`${heartbeatRuns.contextSnapshot}->'conversationSessionGeneration' = to_jsonb(${issues.conversationSessionGeneration})`),
+    )).limit(1);
+  if (!source || hasRequestedStopMark(source)) return false;
+  const [work] = await db.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(
+    eq(heartbeatRunEvents.companyId, companyId), eq(heartbeatRunEvents.runId, source.id),
+    inArray(heartbeatRunEvents.eventType, PROVIDER_WORK_EVENT_TYPES))).limit(1);
+  return !work;
 }
 
 function isUnrequestedNativeCancellation(run: Run, coordinator: typeof nativeRunFinalizations.$inferSelect): boolean {

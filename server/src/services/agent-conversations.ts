@@ -40,6 +40,7 @@ import { ONBOARDING_CHAT_GREETING_REASON } from "./onboarding-chat-prompt.js";
 import { ensureOnboardingWelcomeChoice } from "./onboarding-chat.js";
 
 import { isConversation, isWaitingConversation, type ConversationIdentity } from "../lib/conversation-wake-policy.js";
+import { referencesRefusedWaiter, waiterTaskUnavailable } from "./native-runtime/refused-waiter-admission.js";
 import { runContextWithRedactionHistory } from "./run-secret-redaction.js";
 export { isConversation, isWaitingConversation, isConversationExecutionWake, type ConversationIdentity } from "../lib/conversation-wake-policy.js";
 
@@ -173,6 +174,14 @@ export async function prepareConversationTurn(
       .from(issues)
       .where(and(eq(issues.id, issueId), eq(issues.companyId, run.companyId)))
       .for("update");
+    // A board edit can follow the worker claim. Check again under the lock used
+    // to open the conversation, before taking input or writing in_progress. An
+    // already-admitted native attempt is not a queued start and keeps its owner.
+    if (issue && run.runtimeMode === "legacy" && !run.runtimeModeResolvedAt
+      && waiterTaskUnavailable(issue, run.agentId, run.id)
+      && await referencesRefusedWaiter(tx, run.companyId, issueId, run.agentId, run)) {
+      return { context, reset: false, conversation: isConversation(issue), deferWaiterReply: true };
+    }
     const takeParked = async (from: Record<string, unknown>) => (await import("./native-runtime/native-predispatch-input.js"))
       .takeParkedInputIntoOpening(tx as unknown as Db, issue, run, from);
     const takenByTask = issue && !isConversation(issue) ? await takeParked(context) : null;

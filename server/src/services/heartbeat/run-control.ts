@@ -11,6 +11,7 @@ import { notifyChatInboundWakeNotices } from "../chat-inbound-wake-notice-notifi
 import { resumeDeferredChatWake } from "../durable-chat-wakeup.js";
 import { notifyEnvironmentCleanup } from "../environment-cleanup-notifications.js";
 import { readNativeStopExecutionEvidence } from "./native-stop-evidence-read.js";
+import { NATIVE_WARM_OWNER_HANDOVER_TIMEOUT } from "../native-runtime/native-recovery-wait-codes.js";
 import { LEASE_RELEASE_DEFERRAL_KEY, nativeRunNeverLaunchedRunner, readLeaseReleaseDeferral,
   settleUnchangedNativeWorkspace, wakeStoppingAgentLifecycle, nextLeaseReleaseTriggers, nextLeaseReleaseBootIds, nextLeaseReleaseRetryAt,
   type LeaseReleaseDeferral } from "../environment-lease-release-deferral.js";
@@ -1043,7 +1044,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       })
       .catch((err) => {
         logger.warn(
-          { err, runId: input.runId },
+          { reason: classifyRunStopFailure(err).reason, runId: input.runId, companyId: input.companyId },
           "failed to release environment leases for heartbeat run",
         );
         return null;
@@ -1051,7 +1052,8 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
     for (const releaseError of releaseResult?.errors ?? []) {
       logger.warn(
         {
-          err: releaseError.error,
+          reason: classifyRunStopFailure(releaseError.error).reason,
+          companyId: input.companyId,
           leaseId: releaseError.leaseId,
           runId: input.runId,
         },
@@ -1216,9 +1218,12 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
     if (!issueId) return;
     const currentRun = run.runtimeMode === "native" ? await readNativeStopExecutionEvidence(db, run.companyId, run.id) : null;
     const [coordinator] = currentRun ? await db.select({ phase: nativeRunFinalizations.phase,
+      refused: sql<boolean>`${nativeRunFinalizations.failureDetail} ? 'refusedBy'`,
       resultId: nativeRunFinalizations.resultId, leaseOwner: nativeRunFinalizations.leaseOwner }).from(nativeRunFinalizations).where(and(
       eq(nativeRunFinalizations.companyId, run.companyId), eq(nativeRunFinalizations.runId, run.id),
     )) : [];
+    // The recovery hold can replace the coordinator's failure code; the run keeps the timeout.
+    const refusedWaiter = run.errorCode === NATIVE_WARM_OWNER_HANDOVER_TIMEOUT && coordinator?.refused;
     // A Pi startup Stop can retain its idle session without terminating a
     // process. Once its executor has unwound, the durable admission fence and
     // absence of turn events prove that no input was dispatched. Re-enter
@@ -1297,6 +1302,8 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       if (wake.requestedByActorType !== "user") continue;
       if (readTaskRetryIntent(wake.payload)) { await resumeTaskRetry(wake.companyId, wake.id); continue; }
       let payload = parseObject(wake.payload);
+      // The timed-out opening joins the next permitted turn; it cannot start one itself.
+      if (refusedWaiter && payload.preDispatchInputOnly === true) continue;
       if (payload.queuedCommentInterrupt) {
         await resumeQueuedCommentInterrupt(wake.companyId, wake.id);
         continue;
@@ -1357,11 +1364,15 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       if (ownerLive) break;
       // Re-enter ordinary admission with the original user's authority. It
       // atomically adopts the deferred comments and still applies every gate.
-      await enqueueWakeup(run.agentId, { source: wake.source as WakeupOptions["source"], triggerDetail: (wake.triggerDetail ?? undefined) as WakeupOptions["triggerDetail"],
+      const replay: WakeupOptions = { source: wake.source as WakeupOptions["source"], triggerDetail: (wake.triggerDetail ?? undefined) as WakeupOptions["triggerDetail"],
         reason, payload, contextSnapshot: context,
         requestedByActorType: "user", requestedByActorId,
         queuedCommentRequestId: wake.id,
-        idempotencyKey: `remote-stop-comment:${run.id}:${wake.id}` }, wake.id);
+        idempotencyKey: `remote-stop-comment:${run.id}:${wake.id}` };
+      // A stop receipt clears the resource hold, not a board block. Only refused
+      // waiters need the extra admission context; keep ordinary Stop replay unchanged.
+      if (refusedWaiter) await enqueueWakeup(run.agentId, replay, wake.id, undefined, { waiterRunId: run.id });
+      else await enqueueWakeup(run.agentId, replay, wake.id);
       break;
     }
   }

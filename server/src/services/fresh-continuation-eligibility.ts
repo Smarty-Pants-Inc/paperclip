@@ -6,7 +6,7 @@ import { PERMANENT_SOURCE_RETRY_CLASSES, UNVERIFIABLE_SOURCE_CODES } from "./sys
 import { RESTART_CLASS_FAILURE_CODES, SETUP_FAILURE_CODES, continuationCauseIsSystemOwnedSql, continuesAutomaticallySql,
   recoveryRunSql } from "./continuation-cause.js";
 import { canonicalExecutionUuid } from "./execution-identity.js";
-import { holdOwnsBlockedStatus } from "./recovery-hold-blocked-status.js";
+import { holdOwnsBlockedStatus, legacyBlockTime } from "./recovery-hold-blocked-status.js";
 import { isPersonOwnWakeSql } from "./person-own-wake.js";
 
 const object = (value: unknown): Record<string, unknown> =>
@@ -25,16 +25,17 @@ export const BACKLOG_CONTINUATION_MAX_AGE_MS = 24 * 60 * 60_000;
 export const BACKLOG_CONTINUATION_SOURCE_CODES = RESTART_CLASS_FAILURE_CODES;
 type BlockFacts = { holds: Array<typeof issueRecoveryActions.$inferSelect>;
   issue: Pick<typeof issues.$inferSelect, "id" | "status" | "statusVersion" | "lastStatusDecisionId" | "blockedTransitionAt">;
-  run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "finishedAt"> };
+  run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "finishedAt" | "errorCode"> };
 
 export function failureOwnsBlock(holds: BlockFacts["holds"], issue: BlockFacts["issue"], run: BlockFacts["run"]) {
+  const failedAt = legacyBlockTime(run);
   const receipts = holds.filter(hold => hold.evidence.nativeFailureBlock !== undefined || hold.evidence.legacyCancellationBlock !== undefined
     || hold.evidence.nativeBootstrapFailureBlock !== undefined);
   return (receipts.length ? receipts : holds).some(hold => holdOwnsBlockedStatus(hold, issue, run))
     || receipts.some(hold => [hold.evidence.legacyCancellationBlock, hold.evidence.nativeBootstrapFailureBlock]
       .some(block => object(block).runId === run.id && object(block).statusVersion === Number(issue.statusVersion)))
-    || (!holds.length && issue.lastStatusDecisionId === null && issue.blockedTransitionAt !== null && run.finishedAt !== null
-      && issue.blockedTransitionAt.getTime() >= run.finishedAt.getTime() - 1_000);
+    || (!holds.length && issue.lastStatusDecisionId === null && issue.blockedTransitionAt !== null && failedAt !== null
+      && issue.blockedTransitionAt.getTime() >= failedAt - 1_000);
 }
 
 /** Holds the disposition pass (unresolvedExecutionDispositions) handles itself, whatever their age. */
@@ -126,7 +127,7 @@ export async function runsAwaitingSystemContinuation(db: Db, companyId: string, 
   if (!runKeys.length) return new Set();
   const [issueRows, runRows, holdRows] = await Promise.all([
     db.select().from(issues).where(and(eq(issues.companyId, companyId), inArray(issues.id, candidateIssueIds))),
-    db.select({ id: heartbeatRuns.id, finishedAt: heartbeatRuns.finishedAt }).from(heartbeatRuns)
+    db.select({ id: heartbeatRuns.id, finishedAt: heartbeatRuns.finishedAt, errorCode: heartbeatRuns.errorCode }).from(heartbeatRuns)
       .where(and(eq(heartbeatRuns.companyId, companyId), inArray(heartbeatRuns.id, runKeys))),
     db.select().from(issueRecoveryActions).where(and(eq(issueRecoveryActions.companyId, companyId),
       inArray(issueRecoveryActions.sourceIssueId, candidateIssueIds), inArray(heldRunIdSql(), candidateRunIds))),
