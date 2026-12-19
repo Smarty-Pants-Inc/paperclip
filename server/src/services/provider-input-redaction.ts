@@ -220,17 +220,21 @@ function maskProviderText<T>(value: T, values: string[], sources?: ProviderExcer
     if (ID_KEY.test(key) ? dataHoldsRegisteredValue(value, values) : holdsRegisteredValue(value, values)) throw new Error(PROVIDER_INPUT_ID_HOLDS_VALUE);
     return value;
   }
+  // Only schema fields can open a data map. Its keys (including a question named "metadata"
+  // or "answers") are data, not field names. An array at the same path contains records.
+  const dataMap = DATA_KEYED.has(key ?? "");
   if (Array.isArray(value)) return value.map(item => maskProviderText(item, values, sources,
-    key === "options" ? undefined : key, inMetadata)) as T;
+    dataMap ? undefined : key, inMetadata)) as T;
   if (value === null || typeof value !== "object" || value instanceof Date) return value;
   const fields = sources?.get(value);
   const copy = Object.fromEntries(Object.entries(value).map(([entryKey, entry]) => {
-    if ((inMetadata || DATA_KEYED.has(key ?? "") || !FIELD_NAME.test(entryKey)) && dataHoldsRegisteredValue(entryKey, values))
+    if ((inMetadata || dataMap || !FIELD_NAME.test(entryKey)) && dataHoldsRegisteredValue(entryKey, values))
       throw new Error(PROVIDER_INPUT_ID_HOLDS_VALUE);
     // Never treat a cut edge as the end of the source. Refresh even when this object is already a projection.
     const project = fields?.get(entryKey);
+    const field = dataMap ? undefined : entryKey;
     return [entryKey, project ? project(raw => maskProviderText(raw, values))
-      : maskProviderText(entry, values, sources, entryKey, inMetadata || entryKey === "metadata")];
+      : maskProviderText(entry, values, sources, field, inMetadata || field === "metadata")];
   }));
   if (fields) sources!.set(copy, fields);
   return copy as T;
