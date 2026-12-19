@@ -19699,7 +19699,7 @@ async function executePaperclipNativeSessionAttempt(
     providerUsageLimitObserved,
   });
   // Disk diagnostics only explain an otherwise unclassified failure; do not replace a provider limit.
-  const sandboxDiskFull = terminal.runTerminalState !== "succeeded" && !terminalFailureOutcome.errorCode
+  const sandboxDiskFull = terminalFailureOutcome.errorMessage !== null && !terminalFailureOutcome.errorCode
     && attemptDiagnosticLeases.some(lease => lease.sandboxDiskFullObserved());
   const adapterResult: AdapterExecutionResult = {
     exitCode: terminal.runTerminalState === "succeeded" ? 0 : 1,
