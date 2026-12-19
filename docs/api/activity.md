@@ -19,6 +19,25 @@ Query parameters:
 | `entityType` | Filter by entity type (`issue`, `agent`, `approval`) |
 | `entityId` | Filter by specific entity |
 
+## List runs for a task
+
+`GET /api/issues/{issueId}/runs` returns run summaries newest first. The default list, including the JSON from `issue runs`, includes `workPreview` only for the two newest runs. An omitted preview means the work was not read. An empty array means the preview has no work marks.
+
+For older work, request `GET /api/issues/{issueId}/runs?runIds={runId}`. Supply up to 100 comma-separated run UUIDs per request. Each matching run includes its preview. Use `?view=recent` for only the two newest summaries.
+
+## Create Activity
+
+```
+POST /api/companies/{companyId}/activity
+```
+
+Requires board access to the company. Records a custom activity entry for the company and returns `201`.
+
+Reserved plugin lifecycle events cannot be submitted directly through this endpoint and return `403`:
+
+- `entityType` equal to `plugin` (case-insensitive, trimmed)
+- `action` starting with `plugin.` (case-insensitive, trimmed)
+
 ## Activity Record
 
 Each entry includes:

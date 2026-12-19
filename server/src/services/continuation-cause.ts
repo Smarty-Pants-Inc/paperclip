@@ -1,5 +1,6 @@
 import { sql, type SQL } from "drizzle-orm";
 import type { heartbeatRuns } from "@paperclipai/db";
+import { readRunFailureCause } from "@paperclipai/shared";
 import { CLAUDE_CODE_VERSION_FAILURE } from "./claude-code-version-failure.js";
 import { TRUST_PRESET_DENY_REASONS } from "./trust-preset-resolver.js";
 import { WORKSPACE_PROVIDER_FAILED_CODE, WORKSPACE_RUNTIME_UPDATING_CODE } from "./workspace-provider-failure.js";
@@ -7,6 +8,9 @@ import { RUNNER_REVISION_MISMATCH_CODE } from "./runner-revision-mismatch.js";
 import { STORAGE_UNAVAILABLE_CODE } from "../storage/storage-unavailable.js";
 import { isProviderAccessActionRequired, providerAccessFailureSql } from "./ai-auth-failure.js";
 import { NATIVE_CHECKPOINT_RESUME_REFUSED, nativeCheckpointRefusalInText } from "./native-runtime/native-checkpoint-resume-stop.js";
+import { NATIVE_WARM_OWNER_HANDOVER_TIMEOUT } from "./native-runtime/native-recovery-wait-codes.js";
+import { NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE, readPredecessorRetirementFallback } from "./native-runtime/predecessor-retirement.js";
+import { NATIVE_REMOTE_RECOVERY_LEASE_MISMATCH } from "./native-runtime/remote-recovery-lease-mismatch.js";
 
 /**
  * Run failure codes that only a person can resolve (the test for each: did a
@@ -85,7 +89,9 @@ export const RESTART_CLASS_FAILURE_CODES = [
   "native_restart_recovery_blocked", "native_continuation_requires_reconciliation", "native_session_interrupted",
   "native_runner_process_exited", "server_shutdown_interrupted", "process_lost", "controller_lease_lost",
   "execution_finalization_deadline_exceeded", "local_runtime_api_listener_unavailable",
-  "runner_remote_process_identity_unavailable", "continuation_user_authorization_missing",
+  "runner_remote_process_identity_unavailable", "continuation_user_authorization_missing", "runner_harness_state_mismatch",
+  // A controller held the session warm and did not hand it over: nothing ran in the session.
+  NATIVE_WARM_OWNER_HANDOVER_TIMEOUT,
 ] as const;
 
 /**
@@ -119,7 +125,7 @@ type ClassifiedRun = Pick<typeof heartbeatRuns.$inferSelect, "status" | "errorCo
 const TRANSIENT_SETUP_FAILURE_CODES = [
   REUSABLE_SANDBOX_RESUME_FAILED, "remote_workspace_prepare_timeout", "environment_provider_unavailable",
   "workspace_git_scan_timeout", "workspace_git_scan_saturated", "repository_catalog_unavailable",
-  "managed_project_auth_check_unavailable",
+  "managed_project_auth_check_unavailable", "workspace_repository_busy", "workspace_repository_not_writable",
 ] as const;
 
 export const SETUP_FAILURE_CODES = ["setup_failed", ...TRANSIENT_SETUP_FAILURE_CODES] as const;
@@ -183,6 +189,36 @@ export function continuesAutomatically(run: ClassifiedRun): boolean {
 
 export function isRestartClassFailureCode(code: string | null | undefined): boolean {
   return typeof code === "string" && (RESTART_CLASS_FAILURE_CODES as readonly string[]).includes(code);
+}
+
+/** Context key set when a same-run retry's bounded preparation hand-backs ran out: each try failed in
+ * preparation, before the dispatch gate, so none of them touched the task's session. */
+export const RESUME_PREPARATION_EXHAUSTED_KEY = "resumePreparationExhausted" as const;
+
+/**
+ * A run that failed only because a controller's lease or hand-over did not complete: a hand-over that never came,
+ * a previous Runner whose retirement stayed unproven, a lost controller lease, a re-attachment that found another run's Runner or lease, or a same-run retry whose
+ * preparations all failed before dispatch. None of these is about the task's session, so resuming it is not the
+ * resubmission of a session that cannot resume (those fail inside the Runner and keep their fresh-session escape).
+ */
+export function failedOnlyOnControllerLease(run: { errorCode: string | null; error?: string | null;
+  contextSnapshot?: Record<string, unknown> | null; resultJson?: unknown }): boolean {
+  // The executor rethrows an unproven retirement before native classification. The heartbeat writer then
+  // records the typed cause under adapter_failed, before any optional sandbox replacement receipt. Both
+  // callers also require provider_not_started across the entire run, including earlier attempts.
+  if (run.errorCode === NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE ||
+      (run.errorCode === "adapter_failed" && readRunFailureCause(run.resultJson) === NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE)) {
+    const result = object(run.resultJson);
+    const started = object(result.executionRecovery).providerWorkStarted;
+    return (started === undefined || started === false) && result.retirementRetryStop == null
+      && (result.predecessorRetirementFallback === undefined || readPredecessorRetirementFallback(result) !== null);
+  }
+  // Whatever code the last preparation failure took (a setup or adapter failure), no try reached the session.
+  if (object(run.contextSnapshot)[RESUME_PREPARATION_EXHAUSTED_KEY] === true) return true;
+  if (!isRestartClassFailureCode(run.errorCode)) return false;
+  if (run.errorCode === NATIVE_WARM_OWNER_HANDOVER_TIMEOUT || run.errorCode === "controller_lease_lost") return true;
+  const error = run.error ?? "";
+  return error === NATIVE_REMOTE_RECOVERY_LEASE_MISMATCH || error.startsWith(`${NATIVE_REMOTE_RECOVERY_LEASE_MISMATCH}: `);
 }
 
 const list = (values: readonly string[]) => sql.join(values.map(value => sql`${value}`), sql`, `);

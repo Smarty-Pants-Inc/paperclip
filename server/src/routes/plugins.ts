@@ -27,6 +27,7 @@ import { randomUUID } from "node:crypto";
 import { pluginApiUpgrade, proxyPluginApiWebSocket } from "../realtime/plugin-api-ws.js";
 import { trustedBoardMutationOrigin } from "../middleware/board-mutation-guard.js";
 import { authorizationService } from "../services/authorization.js";
+import { clearDeclaredAgentSlotActivationsCache } from "../services/plugin-task-panels.js";
 import { fileURLToPath } from "node:url";
 import { Router } from "express";
 import type { Request, Response } from "express";
@@ -68,7 +69,7 @@ import type { PluginStreamBus } from "../services/plugin-stream-bus.js";
 import type { PluginToolDispatcher } from "../services/plugin-tool-dispatcher.js";
 import { ToolGatewayHttpError, type ToolGatewayService } from "../services/tool-gateway.js";
 import type { PluginPerformActionActorContext, ToolRunContext } from "@paperclipai/plugin-sdk";
-import { JsonRpcCallError, PLUGIN_RPC_ERROR_CODES } from "@paperclipai/plugin-sdk";
+import { JsonRpcCallError, PLUGIN_RPC_ERROR_CODES, readHostCallPolicyRefusal } from "@paperclipai/plugin-sdk";
 import { findPluginWorkerUnavailableError } from "../services/plugin-worker-unavailable-error.js";
 import {
   assertAuthenticated,
@@ -1289,6 +1290,7 @@ export function pluginRoutes(
           version: updated?.version ?? existingPlugin.version,
           source: isLocalPath ? "local_path" : "npm",
         });
+        clearDeclaredAgentSlotActivationsCache();
         publishGlobalLiveEvent({ type: "plugin.ui.updated", payload: { pluginId: existingPlugin.id, action: "installed" } });
         res.json(updated);
       } else {
@@ -1406,6 +1408,28 @@ export function pluginRoutes(
     };
   }
 
+  /**
+   * A worker action or data call that failed because Core refused one of its host calls for this person (the
+   * primary-agent rule): answer 403, not a worker fault, and log the failure content-free (status, route and a type
+   * marker; no request body, parameters text or refusal wording). Returns whether it answered.
+   */
+  function respondToHostCallRefusal(req: Request, res: Response, err: unknown): boolean {
+    if (readHostCallPolicyRefusal(err) !== "primary_agent_owner") return false;
+    (res as any).__errorContext = {
+      error: { name: "PluginHostCallRefused", message: "primary_agent_owner" },
+      method: req.method,
+      url: req.originalUrl,
+      reqBody: "[REDACTED]",
+      reqParams: req.params,
+    };
+    const body: PluginBridgeErrorResponse = {
+      code: "ACCESS_DENIED",
+      message: "Only the owner of that primary agent or an instance admin can do this.",
+    };
+    res.status(403).json(body);
+    return true;
+  }
+
   function attachPluginBridgeErrorContext(
     req: Request,
     res: Response,
@@ -1516,6 +1540,7 @@ export function pluginRoutes(
       );
       res.json({ data: result });
     } catch (err) {
+      if (respondToHostCallRefusal(req, res, err)) return;
       const bridgeError = mapRpcErrorToBridgeError(err);
       attachPluginBridgeErrorContext(req, res, err, bridgeError, {
         pluginId: plugin.id,
@@ -1609,6 +1634,7 @@ export function pluginRoutes(
       );
       res.json({ data: result });
     } catch (err) {
+      if (respondToHostCallRefusal(req, res, err)) return;
       const bridgeError = mapRpcErrorToBridgeError(err);
       attachPluginBridgeErrorContext(req, res, err, bridgeError, {
         pluginId: plugin.id,
@@ -1703,6 +1729,7 @@ export function pluginRoutes(
       );
       res.json({ data: result });
     } catch (err) {
+      if (respondToHostCallRefusal(req, res, err)) return;
       const bridgeError = mapRpcErrorToBridgeError(err);
       attachPluginBridgeErrorContext(req, res, err, bridgeError, {
         pluginId: plugin.id,
@@ -1793,6 +1820,7 @@ export function pluginRoutes(
       );
       res.json({ data: result });
     } catch (err) {
+      if (respondToHostCallRefusal(req, res, err)) return;
       const bridgeError = mapRpcErrorToBridgeError(err);
       attachPluginBridgeErrorContext(req, res, err, bridgeError, {
         pluginId: plugin.id,
@@ -2094,6 +2122,7 @@ export function pluginRoutes(
         pluginKey: plugin.pluginKey,
         purge,
       });
+      clearDeclaredAgentSlotActivationsCache();
       publishGlobalLiveEvent({ type: "plugin.ui.updated", payload: { pluginId: plugin.id, action: "uninstalled" } });
       res.json(result);
     } catch (err) {
@@ -2130,6 +2159,7 @@ export function pluginRoutes(
         pluginKey: plugin.pluginKey,
         version: result?.version ?? plugin.version,
       });
+      clearDeclaredAgentSlotActivationsCache();
       publishGlobalLiveEvent({ type: "plugin.ui.updated", payload: { pluginId: plugin.id, action: "enabled" } });
       res.json(result);
     } catch (err) {
@@ -2171,6 +2201,7 @@ export function pluginRoutes(
         pluginKey: plugin.pluginKey,
         reason: reason ?? null,
       });
+      clearDeclaredAgentSlotActivationsCache();
       publishGlobalLiveEvent({ type: "plugin.ui.updated", payload: { pluginId: plugin.id, action: "disabled" } });
       res.json(result);
     } catch (err) {
@@ -2350,6 +2381,7 @@ export function pluginRoutes(
         version: result?.version ?? plugin.version,
         targetVersion: version ?? null,
       });
+      clearDeclaredAgentSlotActivationsCache();
       publishGlobalLiveEvent({ type: "plugin.ui.updated", payload: { pluginId: plugin.id, action: "upgraded" } });
       res.json(result);
     } catch (err) {
@@ -2620,6 +2652,7 @@ export function pluginRoutes(
       }
 
       // Worker unavailable or other RPC errors
+      if (respondToHostCallRefusal(req, res, err)) return;
       const bridgeError = mapRpcErrorToBridgeError(err);
       res.status(502).json(bridgeError);
     }

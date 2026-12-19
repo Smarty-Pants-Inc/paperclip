@@ -1,17 +1,22 @@
 import { and, count, eq, isNotNull, isNull, ne, or, sql } from "drizzle-orm";
 import { agentTaskSessions, controllerInstances, heartbeatRuns, nativeRunFinalizations, type Db } from "@paperclipai/db";
+import { PAPERCLIP_RUNNER_IDLE_TIMEOUT_MAX_MS } from "@paperclipai/adapter-utils";
 import { publishDatabaseWorkSettled } from "@paperclipai/db/work-signals";
 import { currentControllerBootId } from "../controller-process-identity.js";
 import { crossProcessWorkEnabled } from "../cross-process-work.js";
 import { processMayOwnRuns } from "../server-process-role.js";
 import { DELIVERY_QUEUES } from "../delivery-work-notifications.js";
 import { deriveTaskKey } from "./run-preparation.js";
+import { memberOwnAgentSql, readReservedRunIds } from "./run-slot-admission.js";
 import { shouldResetTaskSessionForWake } from "./run-state.js";
 
-export const WARM_RUN_DISPATCH_AFFINITY_MS = 5_000;
+// The prior run can publish success before its workspace and lease settle. Its executor retries this
+// agent's queue after cleanup; let that pass claim the follow-up without waiting on an owner hand-over.
+export const WARM_RUN_DISPATCH_AFFINITY_MS = 12_000;
+const FULL_OWNER_GRACE_MS = 5_000;
 const MAX_PENDING_DISPATCH_SCOPES = 4_096;
 
-type DispatchScope = { companyId: string; agentId: string };
+type DispatchScope = { id: string; companyId: string; agentId: string };
 type Run = typeof heartbeatRuns.$inferSelect;
 
 function maxOwnedRunningRuns(): number | null {
@@ -53,21 +58,28 @@ function createProcessRunDispatch(db: Db) {
     publishDatabaseWorkSettled(db, DELIVERY_QUEUES.queuedRunDispatch, hint);
   }
 
-  async function atCapacity(limit: number) {
+  async function atCapacity(limit: number, controllerBootId = bootId) {
     const [row] = await db.select({ owned: count() }).from(heartbeatRuns)
       .leftJoin(nativeRunFinalizations, and(eq(nativeRunFinalizations.runId, heartbeatRuns.id),
         eq(nativeRunFinalizations.companyId, heartbeatRuns.companyId), eq(heartbeatRuns.runtimeMode, "native")))
-      .where(and(sql`${heartbeatRuns.status} = 'running'`, or(
-        and(eq(heartbeatRuns.runtimeMode, "legacy"), eq(heartbeatRuns.controllerBootId, bootId)),
+      // A member's own agent's runs do not count toward the limit (memberOwnAgentSql).
+      .where(and(sql`${heartbeatRuns.status} = 'running'`,
+        sql`not ${memberOwnAgentSql(heartbeatRuns.companyId, heartbeatRuns.agentId)}`, or(
+        and(eq(heartbeatRuns.runtimeMode, "legacy"), eq(heartbeatRuns.controllerBootId, controllerBootId)),
         and(eq(heartbeatRuns.runtimeMode, "native"), sql`coalesce(${nativeRunFinalizations.controllerBootId},
-          ${heartbeatRuns.controllerProcess}->>'bootId') = ${bootId}`),
+          ${heartbeatRuns.controllerProcess}->>'bootId') = ${controllerBootId}`),
       )));
     return row.owned >= limit;
   }
 
   return {
+    /** True when PAPERCLIP_SERVER_MAX_OWNED_RUNNING_RUNS limits this process's running runs. */
+    capped: cap !== null,
     async claim<T>(scope: DispatchScope, canClaim: () => boolean, attempt: () => Promise<T>) {
       if (cap === null) return { full: false as const, result: canClaim() ? await attempt() : null };
+      // A reserved run (reservedRunSql) passes whether or not there is room, so it does not wait behind other claims.
+      if ((await readReservedRunIds(db, [scope.id])).has(scope.id))
+        return { full: false as const, result: canClaim() ? await attempt() : null };
       const next = claims.then(async () => {
         if (!canClaim()) return { full: false as const, result: null };
         const generation = settlements;
@@ -97,7 +109,9 @@ function createProcessRunDispatch(db: Db) {
         shouldResetTaskSessionForWake(run.contextSnapshot)) return false;
       const taskKey = deriveTaskKey(run.contextSnapshot, null);
       if (!taskKey) return false;
-      const [prior] = await db.select({ finishedAt: heartbeatRuns.finishedAt })
+      const [prior] = await db.select({ finishedAt: heartbeatRuns.finishedAt, owner: controllerInstances.bootId,
+        dispatchUntil: controllerInstances.dispatchLeaseExpiresAt,
+        idleMs: sql<unknown>`${heartbeatRuns.runnerProfileJson} #> '{nativeExecutionInput,session,lifecyclePolicy,idleTimeoutMs}'` })
         .from(agentTaskSessions)
         .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.id, agentTaskSessions.lastRunId),
           eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.agentId, run.agentId)))
@@ -107,15 +121,29 @@ function createProcessRunDispatch(db: Db) {
         .where(and(eq(agentTaskSessions.companyId, run.companyId), eq(agentTaskSessions.agentId, run.agentId),
           eq(agentTaskSessions.adapterType, adapterType), eq(agentTaskSessions.taskKey, taskKey),
           ne(heartbeatRuns.id, run.id), eq(heartbeatRuns.runtimeMode, "native"), isNotNull(heartbeatRuns.finishedAt),
+          sql`${heartbeatRuns.nativeSessionId}::text = ${agentTaskSessions.sessionParamsJson}->>'sessionId'`,
           sql`${heartbeatRuns.runnerProfileJson} #>> '{nativeExecutionInput,session,lifecyclePolicy,mode}' = 'warm'`,
+          sql`${nativeRunFinalizations.failureDetail} #>> '{warmSessionClosed,controllerBootId}' is distinct from ${controllerInstances.bootId}`,
           ne(controllerInstances.bootId, bootId), isNotNull(controllerInstances.dispatchingAt),
-          sql`${controllerInstances.dispatchLeaseExpiresAt} > now()`,
-          isNull(controllerInstances.stoppedAt), isNull(controllerInstances.fencedAt)))
+          sql`${controllerInstances.dispatchLeaseExpiresAt} > clock_timestamp()`,
+          isNull(controllerInstances.stoppedAt), isNull(controllerInstances.fencedAt), isNull(controllerInstances.fencedByEpoch)))
         .limit(1);
-      if (!prior?.finishedAt || deadlineListeners.size === 0) return false;
-      const at = Math.max(run.createdAt.getTime(), prior.finishedAt.getTime()) + WARM_RUN_DISPATCH_AFFINITY_MS;
+      if (!prior?.finishedAt || !prior.dispatchUntil) return false;
+      const finished = prior.finishedAt.getTime();
+      const since = Math.max(run.createdAt.getTime(), finished);
+      let at = Math.min(since + WARM_RUN_DISPATCH_AFFINITY_MS,
+        finished + (typeof prior.idleMs === "number" ? prior.idleMs : PAPERCLIP_RUNNER_IDLE_TIMEOUT_MAX_MS),
+        prior.dispatchUntil.getTime());
       if (at <= Date.now()) return false;
-      if (!affinityDeadlines.has(run.id)) {
+      // Peers share the configured owned-run limit. This is a placement hint only: the owner still checks
+      // its own slots when it claims. A member's agent or personal chat can claim even on a full peer.
+      if (cap !== null && await atCapacity(cap, prior.owner) && !(await readReservedRunIds(db, [run.id])).has(run.id)) {
+        // A different run can fill the freed slot before environment release. Preserve the original grace:
+        // the peer cannot see the owner's in-process settling guard.
+        at = Math.min(at, since + FULL_OWNER_GRACE_MS);
+      }
+      if (deadlineListeners.size === 0 || at <= Date.now()) return false;
+      if ((affinityDeadlines.get(run.id)?.at ?? Infinity) > at) {
         affinityDeadlines.set(run.id, { at, hint: JSON.stringify({ companyId: run.companyId, runId: run.id }) });
         for (const listener of deadlineListeners) listener();
       }

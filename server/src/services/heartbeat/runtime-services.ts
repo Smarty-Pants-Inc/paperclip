@@ -5,10 +5,13 @@ import { parseObject } from "../../adapters/utils.js";
 import { assertLowTrustRuntimeServicesAllowed } from "../low-trust-runtime-containment.js";
 import {
   buildWorkspaceReadyComment, buildWorkspaceReadyMetadata, buildWorkspaceReadyPresentation,
-  ensureRuntimeServicesForRun, persistAdapterManagedRuntimeServices,
+  ensureRuntimeServicesForRun, listServicesNotStartedForRun, persistAdapterManagedRuntimeServices,
   type RealizedExecutionWorkspace, type RuntimeServiceRef,
 } from "../workspace-runtime.js";
 import { runContextWithRedactionHistory } from "../run-secret-redaction.js";
+import { preparedContextSnapshot } from "../withheld-answers.js";
+import type { ProviderExcerpts } from "../provider-input-redaction.js";
+import { clearPendingFolderNotice, postUnusedSettingNotice, readPendingFolderNotice, servicesNotStartedNotice, unusedFolderNotice, type UnusedSettingNotice } from "./unused-saved-settings.js";
 
 function readNonEmptyString(value: unknown): string | null {
   return typeof value === "string" && value.trim().length > 0 ? value : null;
@@ -20,6 +23,7 @@ type WorkspaceReadyCommentWriter = {
     body: string,
     actor: { agentId?: string; userId?: string; runId?: string | null },
     options?: {
+      authorType?: "system";
       presentation?: ReturnType<typeof buildWorkspaceReadyPresentation>;
       metadata?: ReturnType<typeof buildWorkspaceReadyMetadata>;
     },
@@ -57,6 +61,7 @@ interface RuntimeServiceContext {
   issueRef: (NonNullable<RuntimeInput["issue"]> & { executionWorkspaceId: string | null }) | null;
   executionWorkspace: RealizedExecutionWorkspace;
   context: Record<string, unknown>;
+  providerExcerpts?: ProviderExcerpts;
   issuesSvc: WorkspaceReadyCommentWriter;
   onLog: NonNullable<RuntimeInput["onLog"]>;
 }
@@ -91,7 +96,7 @@ export function prepareHeartbeatRuntimeServiceIntents(input: {
 }
 
 export async function startHeartbeatRuntimeServices(db: Db, input: RuntimeServiceContext & {
-  persistedExecutionWorkspace: { id: string } | null;
+  persistedExecutionWorkspace: { id: string; metadata?: Record<string, unknown> | null } | null;
   hostExecutionWorkspaceConfig: Record<string, unknown>;
   skipHostProvision?: boolean;
   adapterEnv: RuntimeInput["adapterEnv"];
@@ -119,6 +124,21 @@ export async function startHeartbeatRuntimeServices(db: Db, input: RuntimeServic
     onLog,
     recorder: workspaceOperationRecorder,
   });
+  const notStarted = servicesNotStartedNotice(await listServicesNotStartedForRun(hostExecutionWorkspaceConfig));
+  if (notStarted) await onLog("stderr", `[paperclip] ${notStarted.body.replaceAll("\n\n", " ")}\n`);
+  if (issueId) {
+    try {
+      const pending = readPendingFolderNotice(persistedExecutionWorkspace?.metadata, issueId);
+      const post = (notice: UnusedSettingNotice) => postUnusedSettingNotice(db, { companyId: agent.companyId, issueId, runId: run.id, notice, issuesSvc });
+      if (pending) {
+        await post(unusedFolderNotice(pending, executionWorkspace));
+        await clearPendingFolderNotice(db, agent.companyId, issueId);
+      }
+      if (notStarted) await post(notStarted);
+    } catch (err) {
+      await onLog("stderr", `[paperclip] Failed to post a notice about unused settings: ${err instanceof Error ? err.message : String(err)}\n`);
+    }
+  }
   if (runtimeServices.length > 0) {
     context.paperclipRuntimeServices = runtimeServices;
     context.paperclipRuntimePrimaryUrl =
@@ -127,7 +147,8 @@ export async function startHeartbeatRuntimeServices(db: Db, input: RuntimeServic
     await db
       .update(heartbeatRuns)
       .set({
-        contextSnapshot: runContextWithRedactionHistory(context),
+        contextSnapshot: runContextWithRedactionHistory(await preparedContextSnapshot(db, context,
+          { companyId: agent.companyId, issueId, runId: run.id, providerExcerpts: input.providerExcerpts })),
         updatedAt: new Date(),
       })
       .where(eq(heartbeatRuns.id, run.id));
@@ -190,7 +211,8 @@ export async function recordHeartbeatAdapterRuntimeServices(db: Db, input: Runti
     await db
       .update(heartbeatRuns)
       .set({
-        contextSnapshot: runContextWithRedactionHistory(context),
+        contextSnapshot: runContextWithRedactionHistory(await preparedContextSnapshot(db, context,
+          { companyId: agent.companyId, issueId, runId: run.id, providerExcerpts: input.providerExcerpts })),
         updatedAt: new Date(),
       })
       .where(eq(heartbeatRuns.id, run.id));

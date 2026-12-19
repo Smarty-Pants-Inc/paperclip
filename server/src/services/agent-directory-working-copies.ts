@@ -4,7 +4,8 @@ import path from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { and, eq, inArray, isNull, sql, type SQL } from "drizzle-orm";
 import { agents, environmentLeases, environments, agentInstructionWorkingCopies as copies, withDedicatedDbConnection, type Db } from "@paperclipai/db";
-import { syncDirectoryToSsh, restoreWorkspaceFromSshExecution } from "@paperclipai/adapter-utils/ssh";
+import { runSshCommand, syncDirectoryToSsh, restoreWorkspaceFromSshExecution } from "@paperclipai/adapter-utils/ssh";
+import { pointWorktreesToRun } from "@paperclipai/adapter-utils/worktree-run-paths";
 import { prepareAdapterExecutionTargetRuntime, runAdapterExecutionTargetShellCommand, type AdapterExecutionTarget, type PreparedAdapterExecutionTargetRuntime } from "@paperclipai/adapter-utils/execution-target";
 import { withDirectoryMergeLock, directorySnapshotSha256, parseDirectorySnapshot, serializeDirectorySnapshot, type DirectoryMergeLockOperation } from "@paperclipai/adapter-utils/workspace-restore-merge";
 import { AGENT_FILES_CONTRACT, AgentFileLimitError, agentFileStore, agentStorageWarning, inspectAgentDirectory } from "./agent-file-store.js";
@@ -95,16 +96,27 @@ export function agentDirectoryWorkingCopyService(db: Db, get: (companyId: string
     return store.locked(companyId, agentId, actor(row), false, async (_tx, _agent, root) =>
       directorySnapshotSha256(checkpointSnapshot(await cachedAgentFileManifest(root))) === row.baseHash);
   }
-  async function transport(row: Copy, target: AdapterExecutionTarget, recovering: boolean, tryPreparedBase = false) {
+  async function transport(row: Copy, target: AdapterExecutionTarget, recovering: boolean, tryPreparedBase = false,
+    notify?: (message: string) => Promise<void>) {
+    const onNotice = async (message: string) => {
+      const text = message.replace(/^\[paperclip\]\s*/, "").trim();
+      const write = (err?: unknown) => logger.warn({ err, runId: row.runId, agentId: row.agentId }, text);
+      if (notify) await notify(text).catch(write);
+      else write();
+    };
     if (target.kind !== "remote" || row.location !== `remote:${target.environmentId ?? ""}`) throw new Error("Agent directory environment changed");
     if (target.transport === "ssh") {
       // Reuse SSH's plain directory transfer without its task-workspace suffix
       // or Git-history discovery. The registered root is the exact writable root.
-      if (!recovering) await syncDirectoryToSsh({ spec: target.spec, localDir: row.localRoot, remoteDir: row.executionRoot, exclude: [".paperclip-runtime"] });
+      if (!recovering) {
+        await syncDirectoryToSsh({ spec: target.spec, localDir: row.localRoot, remoteDir: row.executionRoot, exclude: [".paperclip-runtime"] });
+        await pointWorktreesToRun({ localDir: row.localRoot, runDir: row.executionRoot, entries: baseline(row).entries, onNotice,
+          run: (command) => runSshCommand(target.spec, command, { timeoutMs: 15_000 }) });
+      }
       return { target, workspaceRemoteDir: row.executionRoot, runtimeRootDir: null,
         assetDirs: {}, additionalSourceDirs: {}, additionalSourceFailures: [], workspaceSyncSnapshot: null,
         restoreWorkspace: () => restoreWorkspaceFromSshExecution({ spec: target.spec, localDir: row.localRoot,
-          remoteDir: row.executionRoot, baselineSnapshot: { ...baseline(row), exclude: [".paperclip-runtime"] }, restoreGitHistory: false }) };
+          remoteDir: row.executionRoot, baselineSnapshot: { ...baseline(row), exclude: [".paperclip-runtime"] }, restoreGitHistory: false, onNotice }) };
     }
     const snapshot = baseline(row);
     const installed = !recovering && tryPreparedBase && await installPreparedAgentDirectory({
@@ -120,7 +132,7 @@ export function agentDirectoryWorkingCopyService(db: Db, get: (companyId: string
       // A verified install needs the same collector and baseline, not another inbound copy.
       syncWorkspace: true, workspaceInboundMode: recovering || installed ? "adopt_remote" : undefined,
       workspaceBaseline: snapshot, workspaceGitSnapshot: null, workspaceRepositories: [], workspaceFileMode: "all",
-      workspaceExclude: [".paperclip-runtime", ".paperclip-runtime/**"] });
+      workspaceExclude: [".paperclip-runtime", ".paperclip-runtime/**"], onNotice });
   }
   async function observe(row: Copy, target?: AdapterExecutionTarget | null) {
     if (row.location === "local") {
@@ -138,7 +150,7 @@ export function agentDirectoryWorkingCopyService(db: Db, get: (companyId: string
     if (!value || typeof value.digest !== "string" || !/^[a-f0-9]{64}$/.test(value.digest) || typeof value.identity !== "string") throw new Error("Invalid agent directory observation");
     return value as { digest: string; identity: string };
   }
-  async function prepareCopy(input: { companyId: string; agentId: string; runId: string; target?: AdapterExecutionTarget | null; cwd: string; warm?: boolean; reuseRunId?: string; onWarmHandoff?: (copy: Copy) => void }, serialHeld = false): Promise<Copy | null> {
+  async function prepareCopy(input: { companyId: string; agentId: string; runId: string; target?: AdapterExecutionTarget | null; cwd: string; warm?: boolean; reuseRunId?: string; onWarmHandoff?: (copy: Copy) => void; onNotice?: (message: string) => Promise<void> }, serialHeld = false): Promise<Copy | null> {
     const [agent] = await db.select().from(agents).where(and(eq(agents.id, input.agentId), eq(agents.companyId, input.companyId)));
     if (!agent) throw notFound("Agent not found");
     if (agentInstructionsBundleMode(agent) !== "managed") return null;
@@ -282,7 +294,7 @@ export function agentDirectoryWorkingCopyService(db: Db, get: (companyId: string
       if (input.target?.kind === "remote") {
         await excludeRuntimeFromRemoteGit(input.runId, input.target, "Could not exclude agent files from task Git staging");
         const runtime = await transport(row, input.target, false, freshCopy && agent.adapterType === "paperclip_runner" &&
-          (agent.adapterConfig as { provider?: unknown } | null)?.provider === "pi_rpc");
+          (agent.adapterConfig as { provider?: unknown } | null)?.provider === "pi_rpc", input.onNotice);
         transports.set(key(row), runtime);
         if (input.target.transport === "sandbox") {
           if (runtime.runtimeRootDir !== sandboxTransferRoot(row, input.target.remoteCwd)) throw new Error("Agent directory transfer scratch path changed");

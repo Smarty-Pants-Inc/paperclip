@@ -370,14 +370,17 @@ export function readCompletedAssistantMessageCandidate(input: {
   };
 }
 
-function readAcceptedSemanticSummary(resultJson: Record<string, unknown>) {
+function readAcceptedSemanticSummary(
+  resultJson: Record<string, unknown>,
+  allowYielded = false,
+) {
   const candidates = semanticResultCandidates(resultJson);
   for (const candidate of candidates) {
     if (candidate.schema !== "paperclip.run_result.v1") continue;
     // A yielded result is a control-plane liveness fact, not a final assistant
     // response. Its summary belongs in diagnostics/system state while the
     // durable interaction card remains the user-facing surface.
-    if (candidate.reportedWorkDisposition === "yielded") continue;
+    if (candidate.reportedWorkDisposition === "yielded" && !allowYielded) continue;
     const summary = readCommentText(candidate.summary);
     if (summary) return summary;
   }
@@ -550,10 +553,14 @@ function chooseHeartbeatRunResponse(input: {
   resultJson: Record<string, unknown> | null | undefined;
   /** Server-owned conversation finalization, after normal governance checks. */
   conversationTurnFinished?: boolean;
+  /** Server-owned Board comment response wait on an ordinary task, after confirming this run did not create a pending interaction card. */
+  boardResponseTurnFinished?: boolean;
   existingComment?: { id: string; body?: string | null } | null;
   interactionOwnsResponse?: boolean;
   preferFinalResponseOverExistingComment?: boolean;
   nativeConversationFinalResponse?: boolean;
+  /** A person's chat reads the model's final prose as the reply even when the run owns a pending card or ends yielded with its turn unfinished (the card stays the action). */
+  chatProseBesideCard?: boolean;
   /** A native run: its completed final answer is saved even after an earlier, different explicit comment. */
   nativeFinalAnswer?: boolean;
   /** The run's own comments, latest first. With `nativeFinalAnswer`, any of them that already holds the final
@@ -603,7 +610,10 @@ function chooseHeartbeatRunResponse(input: {
   const explicitProviderFinal = input.finalAgentMessage?.channel === "final";
   const compatibleTerminalAssistant =
     input.finalAgentMessage?.channel === "unknown";
-  const resolveCompletedUpstreamResponse = (allowCompatibility = true) => {
+  const resolveCompletedUpstreamResponse = (
+    allowCompatibility = true,
+    allowYieldedSemanticSummary = false,
+  ) => {
     if (
       explicitProviderFinal &&
       finalAgentText &&
@@ -651,7 +661,10 @@ function chooseHeartbeatRunResponse(input: {
       } satisfies ResolvedHeartbeatRunResponse;
     }
 
-    const semanticSummary = readAcceptedSemanticSummary(resultJson);
+    const semanticSummary = readAcceptedSemanticSummary(
+      resultJson,
+      allowYieldedSemanticSummary,
+    );
     if (semanticSummary) {
       return {
         text: semanticSummary,
@@ -722,7 +735,10 @@ function chooseHeartbeatRunResponse(input: {
         }),
       };
     }
-    const upstream = resolveCompletedUpstreamResponse();
+    const upstream = resolveCompletedUpstreamResponse(
+    true,
+    input.boardResponseTurnFinished === true,
+  );
     if (upstream) {
       return {
         ...upstream,
@@ -746,7 +762,10 @@ function chooseHeartbeatRunResponse(input: {
 
   const existingText = readCommentText(input.existingComment?.body);
   if (input.nativeConversationFinalResponse) {
-    if (input.interactionOwnsResponse || (hasYieldedSemanticResult(resultJson) && !input.conversationTurnFinished)) return {
+    // With chatProseBesideCard the model's final prose is the reply, even beside a pending card or a yielded unfinished turn; a run with no such prose (a card-only answer) leaves the
+    // card to present it. Without the flag, and for a task, the upstream rule holds.
+    const finalProse = input.chatProseBesideCard === true && explicitProviderFinal && !!finalAgentText && !isStructuredSemanticResultText(finalAgentText);
+    if (!finalProse && (input.interactionOwnsResponse || (hasYieldedSemanticResult(resultJson) && !input.conversationTurnFinished))) return {
       text: null,
       decision: decision("none", { commentAction: "none", reasonCodes: ["interaction_owns_conversation_response"] }),
     };
@@ -805,7 +824,11 @@ function chooseHeartbeatRunResponse(input: {
   // still emit terminal-looking prose while the control plane is yielding for
   // an interaction; keep that prose in activity and let the durable
   // interaction own the visible waiting state.
-  if (hasYieldedSemanticResult(resultJson) && !input.conversationTurnFinished) {
+  if (
+    hasYieldedSemanticResult(resultJson) &&
+    !input.conversationTurnFinished &&
+    !input.boardResponseTurnFinished
+  ) {
     return {
       text: null,
       decision: decision("none", {
@@ -815,7 +838,10 @@ function chooseHeartbeatRunResponse(input: {
     };
   }
 
-  const upstream = resolveCompletedUpstreamResponse();
+  const upstream = resolveCompletedUpstreamResponse(
+    true,
+    input.boardResponseTurnFinished === true,
+  );
   if (upstream) return upstream;
 
   const legacyText =

@@ -4,7 +4,7 @@ import type { QueryClient } from "@tanstack/react-query";
 import type { Agent, Issue } from "@paperclipai/shared";
 import { agentsApi } from "@/api/agents";
 import { agentChatsApi } from "@/api/agentChats";
-import { authApi } from "@/api/auth";
+import { accountSessionQueryOptions } from "@/api/companies-query";
 import { issuesApi } from "@/api/issues";
 import { mergeComposerRunSettings, type ComposerRunSettings } from "@/components/task-chat/composer-run-settings";
 import { useCompany } from "@/context/CompanyContext";
@@ -19,19 +19,25 @@ import { useAgentChatEnabled } from "./useAgentChatEnabled";
 export function useAgentChatNavigation() {
   const { selectedCompanyId: companyId } = useCompany();
   const { enabled, loaded } = useAgentChatEnabled();
-  const session = useQuery({ queryKey: queryKeys.auth.session, queryFn: () => authApi.getSession() });
+  const session = useQuery(accountSessionQueryOptions);
   const userId = session.data?.user?.id ?? session.data?.session?.userId ?? null;
   const agents = useQuery({
-    queryKey: queryKeys.agents.list(companyId!), queryFn: () => agentsApi.list(companyId!),
+    queryKey: queryKeys.agents.list(companyId!),
+    queryFn: ({ signal }) => agentsApi.list(companyId!, { signal }),
     enabled: enabled && !!companyId,
+    staleTime: 30_000,
+    refetchOnWindowFocus: false,
   });
   // The open chat whose read receipt is due counts as read in every list and badge.
   const readDue = useOpenChatReadDue();
   const seenAsRead = useCallback((list: Issue[]) => withOpenChatRead(list, readDue), [readDue]);
   const chats = useQuery({
-    queryKey: queryKeys.agentChats.list(companyId, userId), queryFn: () => agentChatsApi.list(companyId!),
+    queryKey: queryKeys.agentChats.list(companyId, userId),
+    queryFn: () => agentChatsApi.list(companyId!),
     enabled: enabled && !!companyId && session.isSuccess,
     select: seenAsRead,
+    staleTime: 30_000,
+    refetchOnWindowFocus: false,
   });
   return { companyId, userId, enabled, loaded, agents, chats, session };
 }

@@ -1,3 +1,4 @@
+import { GIT_CACHE_RESTORATION_FAILED_CODE } from "./git-workspace-restoration.js";
 import { and, desc, eq, inArray, isNull, notExists, or, sql, type SQL } from "drizzle-orm";
 import { alias, union } from "drizzle-orm/pg-core";
 import {
@@ -19,6 +20,10 @@ import { authorizationService } from "./authorization.js";
 import { ENVIRONMENT_PROVIDER_WAIT_KEY, ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON } from "./environment-provider-wait.js";
 import { isRestoreHoldCandidateRecoveryAction, restoreHoldCandidateSql } from "./execution-blocker.js";
 import { NATIVE_SESSION_CLEANUP_QUARANTINED } from "./native-runtime/completed-turn-cleanup.js";
+import {
+  NATIVE_RUN_CONFIGURATION_LIMIT_SQL_PATTERN,
+  NATIVE_RUN_PAYLOAD_TOO_LARGE,
+} from "./native-runtime/native-run-payload-too-large.js";
 import {
   exhaustedNativeFinalizationJoinedSql,
   savedResultRetryPendingJoinedSql,
@@ -150,13 +155,17 @@ export async function loadLatestInterruptionRuns(
   const selectedRunStatus = sql<string>`coalesce(${ownerRun.status}, ${legacyCandidate.status}, ${firstClassCandidate.status}, ${nativeCandidate.status})`;
   const activeSelectedRunId = sql<string | null>`case when ${requestedIsActive} then ${selectedRunId} else null end`;
 
-  const confirmedNativePersonStop = confirmedNativePersonStopSql({
+  const stopEvidence = confirmedNativePersonStopSql({
     companyId: heartbeatRuns.companyId,
     runId: heartbeatRuns.id,
     status: heartbeatRuns.status,
     runtimeMode: heartbeatRuns.runtimeMode,
     resultJson: heartbeatRuns.resultJson,
   });
+  // OFFSET 0 keeps PostgreSQL from inlining the same event lookup into
+  // each projection. This lateral SELECT always returns one boolean per run.
+  const stopTable = sql`lateral (select ${stopEvidence} as confirmed offset 0) as selected_stop`;
+  const confirmedNativePersonStop = sql<boolean>`selected_stop.confirmed`;
   const needsResultJson = sql`(${heartbeatRuns.id} is not null and (${heartbeatRuns.status} in ('failed', 'cancelled', 'timed_out', 'interrupted', 'scheduled_retry') or ${heartbeatRuns.livenessState} = 'blocked' or ${confirmedNativePersonStop}))`;
   const rjTable = sql`jsonb_to_record(case when ${needsResultJson} and jsonb_typeof(${heartbeatRuns.resultJson}) = 'object' then ${heartbeatRuns.resultJson} else null end) as rj(
     "cancellation" jsonb,
@@ -178,7 +187,8 @@ export async function loadLatestInterruptionRuns(
     "providerFailure" jsonb,
     "setupCommandFailure" jsonb,
     "workspaceRestoreFailure" jsonb,
-    "workspaceRestoreRecovery" jsonb
+    "workspaceRestoreRecovery" jsonb,
+    "failureCause" jsonb
   )`;
   const rjCol = (name: string) => sql.raw(`"rj"."${name}"`);
 
@@ -255,6 +265,11 @@ export async function loadLatestInterruptionRuns(
         when ${heartbeatRuns.errorCode} = 'claude_cli_version_incompatible'
           and ${heartbeatRuns.error} like ${`%${LEGACY_CLAUDE_CLI_VERSION_ERROR_MARKER}%`}
           then ${LEGACY_CLAUDE_CLI_VERSION_ERROR_MARKER}
+        when ${heartbeatRuns.errorCode} = ${NATIVE_RUN_PAYLOAD_TOO_LARGE}
+          or (${heartbeatRuns.status} = 'failed'
+            and ${heartbeatRuns.errorCode} in ('native_session_interrupted', 'provider_session_open_rejected', 'native_provider_terminal_failed')
+            and ${heartbeatRuns.error} ~* ${NATIVE_RUN_CONFIGURATION_LIMIT_SQL_PATTERN})
+          then left(${heartbeatRuns.error}, 1000)
         else null end`,
       errorCode: heartbeatRuns.errorCode,
       claudeExecutionPolicy: sql<unknown>`case when ${heartbeatRuns.errorCode} = 'claude_cli_version_incompatible'
@@ -281,10 +296,11 @@ export async function loadLatestInterruptionRuns(
         requestedUuid,
         requestedIssueId,
         issueStatus: reqIssue.status,
+        confirmedPersonStop: confirmedNativePersonStop,
       }),
       confirmedPersonStop: confirmedNativePersonStop,
-      stoppedRunPostedComment: stoppedRunPostedCommentSql({ requestedUuid }),
-      stoppedRunCommittedToolAction: stoppedRunCommittedToolActionSql(),
+      stoppedRunPostedComment: stoppedRunPostedCommentSql({ requestedUuid, confirmedPersonStop: confirmedNativePersonStop }),
+      stoppedRunCommittedToolAction: stoppedRunCommittedToolActionSql(confirmedNativePersonStop),
       nativeStopBeforeProviderTurn: sql<boolean>`coalesce(${rjCol("nativeCancellation")}->'beforeProviderTurn' = 'true'::jsonb, false)`,
       // The terminal attempt's own typed refusal (pi-chat-model-retry.ts); the run row keeps the first attempt's.
       piChatTerminalAttempt: sql<PiChatTerminalAttempt | null>`case when ${heartbeatRuns.errorCode} = 'native_provider_model_rejected'
@@ -358,7 +374,8 @@ export async function loadLatestInterruptionRuns(
         'providerFailure', coalesce(${rjCol("providerFailure")}, case when ${predNeedsProvider} then "pred_rj"."providerFailure" end),
         'setupCommandFailure', coalesce(${rjCol("setupCommandFailure")}, case when ${predNeedsSetup} then "pred_rj"."setupCommandFailure" end),
         'workspaceRestoreFailure', ${rjCol("workspaceRestoreFailure")},
-        'workspaceRestoreRecovery', ${rjCol("workspaceRestoreRecovery")}
+        'workspaceRestoreRecovery', ${rjCol("workspaceRestoreRecovery")},
+        'savedCommitsNotRestored', coalesce(${rjCol("failureCause")} = to_jsonb(${GIT_CACHE_RESTORATION_FAILED_CODE}::text), false)
       ) else '{}'::jsonb end`.as("result_json"),
     })
     .from(requested)
@@ -407,6 +424,7 @@ export async function loadLatestInterruptionRuns(
         eq(predecessorRun.id, heartbeatRuns.retryOfRunId),
       ),
     )
+    .leftJoin(stopTable, sql`true`)
     .leftJoin(sql`lateral ${rjTable}`, sql`true`)
     .leftJoin(sql`lateral ${predRjTable}`, sql`true`)
     .leftJoinLateral(agentBlockerDecision, sql`true`)
@@ -882,7 +900,7 @@ export async function loadDeniedProjectAccess(
   companyId: string,
   deniedIssues: ReadonlyArray<{ id: string; assigneeAgentId: string | null }>,
 ): Promise<{
-  requirements: Map<string, { projectIds: string[]; available: boolean }>;
+  requirements: Map<string, { projectIds: string[]; available: boolean; outsideBoundary: string[] }>;
   currentAccess: Map<string, boolean>;
 }> {
   const currentAccess = new Map<string, boolean>();

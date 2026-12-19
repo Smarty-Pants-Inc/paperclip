@@ -1,4 +1,5 @@
 import { notifyExecutionRunWork } from "../../../services/execution-control-notifications.js";
+import { removalForRun, settleRemovalReadiness, type RemovalWait } from "../../../services/last-blocker-removal.fork.js";
 import { wakeWorkspaceWaitersAfterCommit } from "../../../services/workspace-busy-wake-after-run-end.js";
 import { notifyDeferredExecutionWork, notifyDeferredWakesForIssue } from "../../../services/deferred-execution-notifications.js";
 import { hasRequiredWorkspaceRecovery } from "../../../services/workspace-restore-recovery-state.js";
@@ -12,9 +13,11 @@ import { notifyUnsafeWorkspaceExportRecovery } from "../../../services/unsafe-wo
 import { notifyCancelledWorkspacePreservation } from "../../../services/cancelled-workspace-preservation-notifications.js";
 import { notifyInstructionCollection } from "../../../services/instruction-collection-notifications.js";
 import { notifyScheduledRetryCancellation } from "../../../services/scheduled-retry-cancellation-notifications.js";
+import { savedStallNoticeDenied } from "../../../services/native-runtime/stall-notice-access.fork.js";
 import { readClaimedNativeStopRecovery } from "../../../services/native-runtime/native-cancellation-request.js";
+import { automaticCrashResume, crashDecisionCurrent, crashTurnStillOwned, crashTurnTaskFields } from "../../../services/native-runtime/native-terminal-hold.js";
 import { hasConversationContinuationPolicy } from "../../../services/conversation-continuation.js";
-import { recordedUserStop, userStopBoundaryAt } from "../../../services/run-cancellation.js";
+import { recordedUserStop, requestedRunCancellation, userStopBoundaryAt } from "../../../services/run-cancellation.js";
 import { getExecutionBlocker } from "../../../services/execution-blocker.js";
 import { continueFreshInTransaction, recordFreshContinuationCheck } from "../../../services/fresh-continuation-fallback.js";
 import { validateReconstructedWorkspaceDispatch } from "../../../services/native-runtime/native-workspace-reconstruction.js";
@@ -54,6 +57,7 @@ import { isHeartbeatWakeOnDemandEnabled } from "../../../services/heartbeat-poli
 import { notifyChatRunMilestones } from "../../../services/chat-run-milestone-notifications.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../../../services/delivery-work-notifications.js";
 import { connectionContinuationPendingResponse } from "../../../services/satisfied-connection-intents.js";
+import { hasPendingLinkedApproval } from "../../../services/issue-approvals.js";
 import { collectDispositionRepairSourceState } from "../../../services/recovery/disposition-repair.js";
 import { legacyDispositionEpisode, legacyDispositionFingerprint } from "../../../services/recovery/legacy-continuation.js";
 import { appendHeartbeatRunEvent } from "../../../services/heartbeat-run-events.js";
@@ -92,6 +96,8 @@ import {
 } from "../domain/wake-context.js";
 import type {
   CancelStaleQueuedRunInput,
+  AdmitReplacementRunnerLaunchInput,
+  AdmitReplacementRunnerLaunchOutcome,
   DispatchResolvedInteractionInput,
   DispatchResolvedInteractionOutcome,
   DueRetryRun,
@@ -110,8 +116,16 @@ import { RunDispatchApplicationError } from "../application/types.js";
 import { parkWorkspaceBusyRetryInTx } from "./workspace-busy-wait.js";
 import { parkEnvironmentProviderWaitInTx } from "./environment-provider-wait.js";
 import { runContextWithRedactionHistory } from "../../../services/run-secret-redaction.js";
+import { saveRefusedPersonMessages } from "./refused-person-messages.js";
 
 type HeartbeatRun = typeof heartbeatRuns.$inferSelect;
+
+// An uncorrelated board Stop commits executionCancellation before its
+// startup fence. Neither budget admission nor handoff may bridge that gap.
+function dispatchStopped(run: HeartbeatRun) {
+  return Boolean(run.resultJson?.cancellation || run.resultJson?.startupCancellation ||
+    (run.runtimeMode === "native" && run.resultJson?.executionCancellation));
+}
 type LoadGateFactsInput = {
   conversationContinuation: boolean;
   responsibleUserId: string | null;
@@ -127,6 +141,7 @@ type LoadGateFactsResult =
   | { agentFound: true; facts: ScheduledRetryFacts }
   | { agentFound: false; issueId: string | null };
 type LoadStalenessFactsInput = {
+  requiresRemovalCheckout: boolean;
   responsibleUserId: string | null;
   conversationContinuation: boolean;
   runId: string;
@@ -137,6 +152,7 @@ type LoadStalenessFactsInput = {
   scheduledRetryReason: string | null;
 };
 type CancelSuppressedRetryInput = {
+  removalWait?: RemovalWait;
   runId: string;
   companyId: string;
   now: Date;
@@ -272,8 +288,14 @@ export function createPostgresRunDispatchAdapter(
       // Already-admitted ordinary work owes the budget/run gate, not another
       // continuation or chat-control issue lock. Its authority is captured on
       // the run and reservation; protected recovery retains its admission.
-      const hintedIssueId = input.enforceContinuationOwnership === false ? null
-        : readNonEmptyString(parseObject(hint.contextSnapshot).issueId);
+      // A workspace successor needs the issue lock for approval links even
+      // when a distinct reviewer cannot own the assignee's execution lock.
+      const issueToLock = (snapshot: unknown) => {
+        const context = parseObject(snapshot);
+        const id = readNonEmptyString(context.issueId);
+        return input.enforceContinuationOwnership !== false || context.workspaceWaitIssueId === id ? id : null;
+      };
+      const hintedIssueId = issueToLock(hint.contextSnapshot);
 
       const locked = async (typedTx: Db, publications: ActivityPublication[]) => {
         // Configuration writers own config -> issue -> run. Never wait for a
@@ -311,8 +333,7 @@ export function createPostgresRunDispatchAdapter(
           .then((rows) => rows[0] ?? null);
         if (!run) return { kind: "missing" as const };
 
-        const lockedIssueId = input.enforceContinuationOwnership === false ? null
-          : readNonEmptyString(parseObject(run.contextSnapshot).issueId);
+        const lockedIssueId = issueToLock(run.contextSnapshot);
         if (lockedIssueId !== hintedIssueId) return { kind: "retry" as const };
         return { kind: "value" as const, value: await operation(typedTx, run, publications) };
       };
@@ -472,6 +493,9 @@ export function createPostgresRunDispatchAdapter(
     if (input.conversationContinuation || retryReason === "interrupted_preparation") {
       facts.pendingResponse = await connectionContinuationPendingResponse(dbOrTx as unknown as Db,
         issue, input.responsibleUserId, input.runId);
+    } else if (input.contextSnapshot.workspaceWaitIssueId === issueId &&
+      await hasPendingLinkedApproval(dbOrTx as unknown as Db, input.companyId, issueId)) {
+      facts.pendingResponse = "approval";
     }
     facts.reviewParticipant = await readNativeReviewParticipantFacts(dbOrTx, {
       companyId: input.companyId, issueId, agentId: input.agentId,
@@ -666,6 +690,8 @@ export function createPostgresRunDispatchAdapter(
         assigneeUserId: issues.assigneeUserId,
         responsibleUserId: issues.responsibleUserId,
         status: issues.status,
+        statusVersion: issues.statusVersion,
+        lastStatusDecisionId: issues.lastStatusDecisionId,
         assigneeAgentId: issues.assigneeAgentId,
         executionRunId: issues.executionRunId,
         checkoutRunId: issues.checkoutRunId,
@@ -755,6 +781,18 @@ export function createPostgresRunDispatchAdapter(
       ? null : replacementReadiness;
     const continuesNoWorkRun = retryReasonKind === "native_safe_replacement" && issue?.status === "blocked"
       && await continuesNoWorkRunOnBlockedTask(dbOrTx as unknown as Db, { companyId: input.companyId, runId: input.runId });
+    const [completedOnboardingHandoffWake, nativeReviewParticipant] = await Promise.all([
+      isCompletedOnboardingHandoffWake(dbOrTx, {
+        companyId: input.companyId, issueId, agentId: input.agentId,
+        reason: wakeReason, contextSnapshot: context,
+      }),
+      issue
+        ? readNativeReviewParticipantFacts(dbOrTx, {
+            companyId: input.companyId, issueId, agentId: input.agentId,
+            contextSnapshot: context,
+          })
+        : Promise.resolve(null),
+    ]);
     return {
       runId: input.runId,
       runAgentId: input.agentId,
@@ -767,12 +805,15 @@ export function createPostgresRunDispatchAdapter(
       } : null,
       pendingResponse: issue && (input.conversationContinuation || retryReason === "interrupted_preparation" || context.connectionIntentResolution === "existing_connection")
         ? await connectionContinuationPendingResponse(dbOrTx as unknown as Db, issue, input.responsibleUserId, input.runId)
-        : null,
+        : issue && context.workspaceWaitIssueId === issueId && await hasPendingLinkedApproval(dbOrTx as unknown as Db, input.companyId, issueId)
+          ? "approval" : null,
       issueFound: issue !== null,
+      continuationDecisionChanged: Boolean(issue && automaticCrashResume(context) && !crashDecisionCurrent(issue, context)),
       issueStatus: issue?.status ?? null,
       issueAssigneeAgentId: issue?.assigneeAgentId ?? null,
       issueExecutionRunId: issue?.executionRunId ?? null,
       issueCheckoutRunId: issue?.checkoutRunId ?? null,
+      requiresRemovalCheckout: input.requiresRemovalCheckout,
       isResolvedInteractionContinuation,
       isDependencyBlockedInteractionResponse: Boolean(isResolvedInteractionContinuation && issue?.status === "blocked"
         && context.dependencyBlockedInteraction === true
@@ -791,20 +832,14 @@ export function createPostgresRunDispatchAdapter(
       pendingAddressedCardId,
       resumeIntent,
       wakeCommentIdPresent: Boolean(wakeCommentId),
-      isCompletedOnboardingHandoffWake: await isCompletedOnboardingHandoffWake(dbOrTx, {
-        companyId: input.companyId, issueId, agentId: input.agentId,
-        reason: wakeReason, contextSnapshot: context,
-      }),
+      isCompletedOnboardingHandoffWake: completedOnboardingHandoffWake,
       continuationParkApplies,
       continuationParksExecutor,
       continuationSummaryBody,
       wakeReason,
       retryReason,
       reviewParticipant: issue
-        ? await readNativeReviewParticipantFacts(dbOrTx, {
-            companyId: input.companyId, issueId, agentId: input.agentId,
-            contextSnapshot: context,
-          }) ?? buildReviewParticipantFacts({
+        ? nativeReviewParticipant ?? buildReviewParticipantFacts({
             isInReview: issue.status === "in_review",
             executionState: issue.status === "in_review" ? parseIssueExecutionState(issue.executionState) : null,
           })
@@ -864,6 +899,15 @@ export function createPostgresRunDispatchAdapter(
     return { applied: true as const, run: row, postCommitEffects: [queuedEffect(row)] };
   }
 
+  // Both retry promotion and dispatch may discover the same new wait. Only
+  // a verified system receipt can restore it on the locked task.
+  async function settleRefusedRemoval(tx: Db, run: HeartbeatRun, issueId: string, phase: "pending" | "dispatch") {
+    const removal = await removalForRun(tx, run);
+    if (!removal) return;
+    const ready = await settleRemovalReadiness(tx, removal, issueId, phase);
+    if (typeof ready !== "boolean") return ready;
+  }
+
   async function cancelSuppressedRetryInTx(
     tx: Db,
     input: CancelSuppressedRetryInput,
@@ -894,8 +938,14 @@ export function createPostgresRunDispatchAdapter(
       .set({
         status: "cancelled",
         finishedAt: input.now,
-        error: input.reason,
+        error: input.removalWait ? null : input.reason,
         errorCode: input.errorCode,
+        ...(input.removalWait ? {
+          resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || ${JSON.stringify({
+            stopReason: input.errorCode, timeoutSource: "stale_queued_run_gate", timeoutFired: false,
+            cancellation: requestedRunCancellation(null, input.reason),
+          })}::jsonb`,
+        } : {}),
         ...(pauseSuppression ? {
           resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || ${JSON.stringify(pauseSuppression)}::jsonb`,
         } : {}),
@@ -1030,12 +1080,18 @@ export function createPostgresRunDispatchAdapter(
         factsResult.facts.retryReasonKind !== "native_safe_replacement";
 
       if (!gate.allowed && !isLegacyMissingIssueException) {
+        // A pending response can close the gate before dependency evaluation.
+        const removalWait = gate.issueId && (gate.errorCode === "issue_dependencies_blocked" || gate.errorCode === "issue_waiting_for_response")
+          ? await settleRefusedRemoval(tx, run, gate.issueId, "pending") : undefined;
+        const errorCode = removalWait ? "issue_dependencies_blocked" : gate.errorCode;
+        const reason = removalWait ? `Waiting for ${removalWait.waitFor} before starting work` : gate.reason;
         const cancelled = await cancelSuppressedRetryInTx(tx as unknown as Db, {
+          removalWait,
           runId: input.runId,
           companyId: input.companyId,
           now,
-          reason: gate.reason,
-          errorCode: gate.errorCode,
+          reason,
+          errorCode,
           issueId: gate.issueId,
           details: gate.details,
         });
@@ -1043,8 +1099,8 @@ export function createPostgresRunDispatchAdapter(
           ? {
               outcome: {
                 outcome: "gate_suppressed" as const,
-                reason: gate.reason,
-                errorCode: gate.errorCode,
+                reason,
+                errorCode,
               },
               telemetryRun: cancelled.run,
             }
@@ -1234,7 +1290,18 @@ export function createPostgresRunDispatchAdapter(
     expectedStatus: "queued" | "running",
     now: Date,
     providerDispatchNotStarted = false,
+    wait?: RemovalWait,
   ): Promise<CancelStaleQueuedRunOutcome> {
+      // A preparation retry can hit generic replacement staleness at either
+      // gate. Re-read the verified removal under the same issue → run locks.
+      // A refused checkout has not acquired checkout ownership yet.
+      if (!wait && (decision.errorCode === "issue_dependencies_blocked" || decision.errorCode === "issue_waiting_for_response" ||
+          (!providerDispatchNotStarted && decision.errorCode === "issue_execution_lock_changed"))) {
+        wait = await settleRefusedRemoval(tx, run, issueId, providerDispatchNotStarted ? "dispatch" : "pending");
+        if (wait) {
+          decision = { ...decision, errorCode: "issue_dependencies_blocked", reason: `Waiting for ${wait.waitFor} before starting work` };
+        }
+      }
       await notifyExecutionRunWork(tx, { companyId: run.companyId, agentId: run.agentId, runId: run.id });
       await notifyInstructionCollection(tx, { companyId: run.companyId, runId: run.id });
       await notifyExternalAgentSettlement(tx, { companyId: run.companyId, runId: run.id });
@@ -1247,11 +1314,12 @@ export function createPostgresRunDispatchAdapter(
         .set({
           status: "cancelled",
           finishedAt: now,
-          error: decision.reason,
+          error: wait ? null : decision.reason,
           errorCode: decision.errorCode,
           resultJson: {
             ...parseObject(run.resultJson),
             stopReason: decision.errorCode,
+            ...(wait ? { cancellation: requestedRunCancellation(null, decision.reason) } : {}),
             ...(providerDispatchNotStarted && decision.errorCode === "issue_waiting_for_response"
               ? { preDispatchResponseWait: { version: 1, providerWorkStarted: false } }
               : {}),
@@ -1260,7 +1328,7 @@ export function createPostgresRunDispatchAdapter(
               : {}),
             effectiveTimeoutSec: 0,
             timeoutConfigured: false,
-            timeoutSource: "stale_queued_run_gate",
+            timeoutSource: wait ? "dependency_handoff_gate" : "stale_queued_run_gate",
             timeoutFired: false,
           },
           updatedAt: now,
@@ -1283,6 +1351,8 @@ export function createPostgresRunDispatchAdapter(
 
       const deferredWakeRequestId = expectedStatus === "queued" && decision.errorCode === "execution_reconciliation_required"
         ? await deferUnstartedUserComment(tx, row, issueId, now) : null;
+      if (!deferredWakeRequestId && expectedStatus === "queued" && decision.errorCode === "execution_reconciliation_required")
+        await saveRefusedPersonMessages(tx, row, issueId, now);
       // A retry's system receipt still settles when its user's message was
       // saved on the originating user receipt.
       if (row.wakeupRequestId && deferredWakeRequestId !== row.wakeupRequestId) {
@@ -1314,21 +1384,10 @@ export function createPostgresRunDispatchAdapter(
         await notifyDeliveryWork(tx, DELIVERY_QUEUES.connection);
       }
 
-      await tx
-        .update(issues)
-        .set({
-          executionRunId: null,
-          executionAgentNameKey: null,
-          executionLockedAt: null,
-          updatedAt: now,
-        })
-        .where(
-          and(
-            eq(issues.companyId, row.companyId),
-            eq(issues.id, issueId),
-            eq(issues.executionRunId, row.id),
-          ),
-        );
+      await tx.update(issues).set({
+        executionRunId: null, executionAgentNameKey: null, executionLockedAt: null,
+        updatedAt: wait ? sql`statement_timestamp()` : now,
+      }).where(and(eq(issues.companyId, row.companyId), eq(issues.id, issueId), eq(issues.executionRunId, row.id)));
       if (decision.errorCode === "issue_assignee_changed" || decision.errorCode === "interaction_addressee_cannot_run") {
         await notifyDeferredWakesForIssue(tx, { companyId: row.companyId, issueId });
       }
@@ -1375,28 +1434,31 @@ export function createPostgresRunDispatchAdapter(
     }
     // A native run's own scheduled resume is not a hold against that run: the
     // same-run attempt is how its saved state (e.g. a governed wait) settles.
-    const recovery = await getExecutionBlocker(tx, run.companyId, issueId, {
-      conversationResetCommentId: deriveCommentId(contextSnapshot),
-      resumingNativeRunId: run.runtimeMode === "native" ? run.id : null,
-    });
+    const [recovery, facts] = await Promise.all([
+      getExecutionBlocker(tx, run.companyId, issueId, {
+        conversationResetCommentId: deriveCommentId(contextSnapshot),
+        resumingNativeRunId: run.runtimeMode === "native" ? run.id : null,
+      }),
+      loadStalenessFacts(
+        {
+          requiresRemovalCheckout: run.status === "running" && Boolean(await removalForRun(tx, run)),
+          runId: run.id,
+          companyId: run.companyId,
+          agentId: run.agentId,
+          responsibleUserId: run.responsibleUserId,
+          conversationContinuation: run.runtimeMode === "legacy" && hasConversationContinuationPolicy(run.resultJson),
+          issueId,
+          contextSnapshot,
+          scheduledRetryReason: run.scheduledRetryReason,
+        },
+        now,
+        tx,
+      ),
+    ]);
     if (recovery) return { issueId, facts: null, executionBlocker: recovery, decision: { stale: true as const,
       errorCode: "execution_reconciliation_required" as const, reason: recovery.nextAction,
       details: { issueId, recoveryActionId: recovery.recoveryActionId },
     } };
-    const facts = await loadStalenessFacts(
-      {
-        runId: run.id,
-        companyId: run.companyId,
-        agentId: run.agentId,
-        responsibleUserId: run.responsibleUserId,
-        conversationContinuation: run.runtimeMode === "legacy" && hasConversationContinuationPolicy(run.resultJson),
-        issueId,
-        contextSnapshot,
-        scheduledRetryReason: run.scheduledRetryReason,
-      },
-      now,
-      tx,
-    );
     return { issueId, facts, executionBlocker: null, decision: decideQueuedRunStaleness(facts, now) };
   }
 
@@ -1483,15 +1545,16 @@ export function createPostgresRunDispatchAdapter(
       const { issueId, facts, decision, executionBlocker } = await decideCurrentRunStaleness(tx, run, input.now, publications);
       if (!decision.stale || !issueId) {
         if (input.expectedStatus === "queued" && facts?.isInteractionWake) {
-          // Preserve the authority accepted under the issue/run locks. Later
-          // preflight reads can observe a reassignment; they must not turn an
-          // assignee comment into a non-assignee subscription-wait exception.
-          await tx.update(heartbeatRuns).set({
-            runnerProfileJson: {
-              ...parseObject(run.runnerProfileJson),
-              aiConnectionNonAssigneeCommentWake: facts.issueAssigneeAgentId !== run.agentId,
-            },
-          }).where(and(eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, run.companyId)));
+          const existingProfile = parseObject(run.runnerProfileJson);
+          const nextNonAssigneeCommentWake = facts.issueAssigneeAgentId !== run.agentId;
+          if (existingProfile.aiConnectionNonAssigneeCommentWake !== nextNonAssigneeCommentWake) {
+            await tx.update(heartbeatRuns).set({
+              runnerProfileJson: {
+                ...existingProfile,
+                aiConnectionNonAssigneeCommentWake: nextNonAssigneeCommentWake,
+              },
+            }).where(and(eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, run.companyId)));
+          }
         }
         return { outcome: "not_stale" as const };
       }
@@ -1519,9 +1582,20 @@ export function createPostgresRunDispatchAdapter(
   async function dispatchResolvedInteractionIfCurrent<T>(
     input: DispatchResolvedInteractionInput<T>,
   ): Promise<DispatchResolvedInteractionOutcome<T>> {
+    // Full continuation checks already include pendingResponse. For a plain
+    // workspace retry, check only the linked approval at both handoffs.
+    const cancelForApproval = async (tx: Db, run: HeartbeatRun) => {
+      const context = parseObject(run.contextSnapshot);
+      const issueId = readNonEmptyString(context.issueId);
+      if (!issueId || context.workspaceWaitIssueId !== issueId || !await hasPendingLinkedApproval(tx, run.companyId, issueId)) return null;
+      return cancelStaleRunInTx(tx, run, issueId, {
+        stale: true, errorCode: "issue_waiting_for_response", reason: "The task is waiting for a linked approval",
+        details: { issueId, pendingResponse: "approval" },
+      }, input.expectedStatus, input.now, true);
+    };
     const dispatchLockedRun = async (tx: Db, run: HeartbeatRun, publications: ActivityPublication[]) => {
       const stopRecovery = await readClaimedNativeStopRecovery(tx, run, input.recoveryLeaseOwner);
-      if (run.status !== input.expectedStatus || ((run.resultJson?.cancellation || run.resultJson?.startupCancellation) && !stopRecovery)) {
+      if (run.status !== input.expectedStatus || (dispatchStopped(run) && !stopRecovery)) {
         return { dispatched: false as const, cancellation: { outcome: "lost_race" as const } };
       }
       if (!stopRecovery && input.enforceContinuationOwnership !== false) {
@@ -1567,6 +1641,9 @@ export function createPostgresRunDispatchAdapter(
           );
           return { dispatched: false as const, cancellation };
         }
+      } else if (!stopRecovery) {
+        const cancellation = await cancelForApproval(tx, run);
+        if (cancellation) return { dispatched: false as const, cancellation };
       }
 
       const admissionBlockReason = await recheckRunBudgetReservationInTransaction(
@@ -1607,17 +1684,20 @@ export function createPostgresRunDispatchAdapter(
     // Accounting has committed. Close the separate issue/run ownership race
     // under short row locks, without reacquiring company accounting or awaiting
     // provider work. Mutating budget evaluation never runs in this second phase.
+    // The caller's configuration fence runs here, once, under these final locks
+    // and immediately before the handoff it certifies, for cold and warm turns.
     return withRunOwnershipLocks<DispatchResolvedInteractionOutcome<T>>(input, () => ({ dispatched: false as const,
       cancellation: { outcome: "lost_race" as const } }), async (tx, run) => {
       const claim = parseObject(parseObject(run.usageJson).budgetDispatch);
       const stopRecovery = await readClaimedNativeStopRecovery(tx, run, input.recoveryLeaseOwner);
-      if (run.status !== input.expectedStatus || run.costAccountedAt || ((run.resultJson?.cancellation || run.resultJson?.startupCancellation) && !stopRecovery)
+      if (run.status !== input.expectedStatus || run.costAccountedAt || (dispatchStopped(run) && !stopRecovery)
         || claim.reservationId !== admission.claim.reservationId || claim.recoveryLeaseOwner !== admission.claim.recoveryLeaseOwner
         || claim.admittedAt !== admission.claim.admittedAt || claim.handedOffAt)
         return { dispatched: false as const, cancellation: { outcome: "lost_race" as const } };
 
       const [scope] = await tx.select({ companyStatus: companies.status, agentStatus: agents.status,
         lifecycleState: agents.lifecycleState, reservationId: budgetReservations.id,
+        reservationAmountCents: budgetReservations.amountCents,
         projectId: budgetReservations.projectId, currentProjectId: projects.id, projectPausedAt: projects.pausedAt })
         .from(companies).innerJoin(agents, and(eq(agents.companyId, companies.id), eq(agents.id, run.agentId)))
         .leftJoin(budgetReservations, and(eq(budgetReservations.companyId, companies.id), eq(budgetReservations.runId, run.id),
@@ -1639,11 +1719,24 @@ export function createPostgresRunDispatchAdapter(
           // These facts read current issue authority. The reconstruction/source
           // coordinator validation remains in the accounting phase, avoiding a
           // source coordinator lock after issue/run in this final phase.
+          const removal = await removalForRun(tx, run);
           const facts = await loadStalenessFacts({ runId: run.id, companyId: run.companyId, agentId: run.agentId,
-            responsibleUserId: run.responsibleUserId,
+            requiresRemovalCheckout: Boolean(removal), responsibleUserId: run.responsibleUserId,
             conversationContinuation: run.runtimeMode === "legacy" && hasConversationContinuationPolicy(run.resultJson),
             issueId, contextSnapshot, scheduledRetryReason: run.scheduledRetryReason }, input.now, tx);
           const semantic = decideQueuedRunStaleness(facts, input.now);
+          // A new wait can leave both checkout and execution ownership intact.
+          if (!semantic.stale && removal) {
+            const ready = await settleRemovalReadiness(tx, removal, issueId, "dispatch");
+            if (ready !== true) {
+              const wait = ready === false ? undefined : ready;
+              return { dispatched: false as const, cancellation: await cancelStaleRunInTx(tx, run, issueId, {
+                stale: true, errorCode: "issue_dependencies_blocked",
+                reason: wait ? `Waiting for ${wait.waitFor} before starting work` : "The task is no longer ready for this dependency wake",
+                details: { issueId },
+              }, input.expectedStatus, input.now, true, wait) };
+            }
+          }
           const decision = semantic.stale || facts.issueExecutionRunId === run.id ? semantic : {
             stale: true as const, errorCode: "issue_execution_lock_changed" as const,
             reason: "Cancelled because continuation no longer owns the issue execution lock before adapter dispatch",
@@ -1652,9 +1745,13 @@ export function createPostgresRunDispatchAdapter(
           if (decision.stale) return { dispatched: false as const,
             cancellation: await cancelStaleRunInTx(tx, run, issueId, decision, input.expectedStatus, input.now, true) };
         }
+      } else if (!stopRecovery) {
+        const cancellation = await cancelForApproval(tx, run);
+        if (cancellation) return { dispatched: false as const, cancellation };
       }
       const budgetBlock = stopRecovery ? null : await recheckAdmittedRunBudgetReadOnly(tx, { companyId: run.companyId, agentId: run.agentId,
         runId: run.id, projectId: scope.projectId, reservationId: input.reservationId,
+        reservationAmountCents: scope.reservationAmountCents ?? undefined,
         admittedRecovery: Boolean(input.recoveryLeaseOwner) });
       if (budgetBlock) return { dispatched: false as const, admissionBlockReason: budgetBlock };
       if (input.recoveryLeaseOwner) {
@@ -1662,6 +1759,10 @@ export function createPostgresRunDispatchAdapter(
           eq(nativeRunFinalizations.companyId, run.companyId), eq(nativeRunFinalizations.runId, run.id),
           eq(nativeRunFinalizations.leaseOwner, input.recoveryLeaseOwner), sql`${nativeRunFinalizations.leaseExpiresAt} > clock_timestamp()`)) : [];
         if (!owner) return { dispatched: false as const, admissionBlockReason: "Native recovery no longer owns provider dispatch" };
+        // The budget wait can outlive the permission checked during preparation.
+        if (!stopRecovery && await savedStallNoticeDenied(tx, run)) {
+          return { dispatched: false as const, admissionBlockReason: "The saved notification is no longer permitted" };
+        }
       }
       await tx.update(heartbeatRuns).set({ usageJson: sql`coalesce(${heartbeatRuns.usageJson}, '{}'::jsonb)
         || ${JSON.stringify({ budgetDispatch: { ...claim, handedOffAt: new Date().toISOString() } })}::jsonb` })
@@ -1671,7 +1772,37 @@ export function createPostgresRunDispatchAdapter(
       catch (error) { resultPromise = Promise.reject(error); }
       void resultPromise.catch(() => {});
       return { dispatched: true as const, resultPromise };
-    }, "ownership");
+      // The ownership transaction keeps the database's default isolation, as it
+      // did before the fence moved here; only the fence argument is added.
+    }, "ownership", undefined, input.configurationFence);
+  }
+
+  /** Guarded admission for a replacement Runner launched after the handoff (see the port). It mutates
+   * nothing: it runs the caller's fence under the same final locks, then requires that this run is still
+   * handed off to the same recovery owner. A refusal leaves the launch to the caller's failure path. */
+  async function admitReplacementRunnerLaunch(input: AdmitReplacementRunnerLaunchInput): Promise<AdmitReplacementRunnerLaunchOutcome> {
+    return withRunOwnershipLocks<AdmitReplacementRunnerLaunchOutcome>(input,
+      () => ({ admitted: false as const, reason: "The run no longer exists" }), async (tx, run) => {
+        const claim = parseObject(parseObject(run.usageJson).budgetDispatch);
+        if (run.status !== input.expectedStatus || run.costAccountedAt || dispatchStopped(run) || !claim.handedOffAt
+          || (claim.recoveryLeaseOwner ?? null) !== (input.recoveryLeaseOwner ?? null))
+          return { admitted: false as const, reason: "Provider dispatch no longer owns this run" };
+        if (input.enforceContinuationOwnership && automaticCrashResume(run.contextSnapshot ?? {})) {
+          const [task] = await tx.select(crashTurnTaskFields).from(issues).where(and(
+            eq(issues.companyId, run.companyId), eq(issues.id, String(run.contextSnapshot?.issueId))));
+          if (!crashTurnStillOwned(task, run)) return { admitted: false as const, reason: "The task changed before Runner launch." };
+        }
+        if (input.recoveryLeaseOwner) {
+          const [owner] = run.runtimeMode === "native" ? await tx.select({ id: nativeRunFinalizations.runId }).from(nativeRunFinalizations).where(and(
+            eq(nativeRunFinalizations.companyId, run.companyId), eq(nativeRunFinalizations.runId, run.id),
+            eq(nativeRunFinalizations.leaseOwner, input.recoveryLeaseOwner), sql`${nativeRunFinalizations.leaseExpiresAt} > clock_timestamp()`)) : [];
+          if (!owner) return { admitted: false as const, reason: "Native recovery no longer owns provider dispatch" };
+          if (await savedStallNoticeDenied(tx, run)) {
+            return { admitted: false as const, reason: "The saved notification is no longer permitted" };
+          }
+        }
+        return { admitted: true as const };
+      }, "ownership", undefined, input.configurationFence);
   }
 
   return {
@@ -1680,6 +1811,7 @@ export function createPostgresRunDispatchAdapter(
     listDueRetries,
     cancelStaleQueuedRun,
     dispatchResolvedInteractionIfCurrent,
+    admitReplacementRunnerLaunch,
     promoteOrCancelDueRetry,
   };
 }

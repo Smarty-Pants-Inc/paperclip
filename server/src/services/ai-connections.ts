@@ -20,6 +20,7 @@ import {
   userSecretDefinitions,
   connectionGrants,
   connectionGrantMembers,
+  plugins,
   toolApplications,
   toolConnections,
   toolConnectionInstalls,
@@ -44,13 +45,15 @@ import {
 } from "@paperclipai/shared";
 import { conflict, forbidden, notFound, unprocessable } from "../errors.js";
 import { aiConnectionConfigurationFailure, aiConnectionCredentialNotSharedFailure } from "./ai-connection-configuration-failure.js";
+import { requireAgySignIn, resolveAgySignIn, type AgySignIn } from "./agy-sign-in.js";
+import { agyGrantLookup } from "./agy-login-accounts.js";
 import { assertCompanyAiBillingPolicyAllowsConnection, getCompanyAiBillingPolicy } from "./ai-billing-policy.js";
 import { quotaCredentialRecovery, quotaCredentialHash } from "./quota-credential-recovery.js";
 import { prepareAntigravityCredentialRecovery } from "./native-runtime/antigravity-runner-credentials.js";
 import { logger } from "../middleware/logger.js";
 import { logActivity } from "./activity-log.js";
 import { secretService } from "./secrets.js";
-import { probeAiConnectionUsage } from "./ai-connection-usage.js";
+import { accountUsageSupported, probeAiConnectionUsage, usageMetadata } from "./ai-connection-usage.js";
 import { probeAiAccountIdentity } from "./ai-account-identity.js";
 import { emitModelConnectedAfterCommit } from "./product-telemetry.js";
 
@@ -152,11 +155,13 @@ export function aiConnectionService(db: Db) {
           id: connection.id,
           grantId: grant.id,
           companyId,
-          ...metadata.data,
+          provider: metadata.data.provider,
+          method: metadata.data.method,
+          ...(metadata.data.routing ? { routing: metadata.data.routing } : {}),
           ...(metadata.data.provider === "google" && metadata.data.method === "subscription" && !metadata.data.routing
             ? { usePaidCredits: metadata.data.usePaidCredits !== false }
             : {}),
-          usageProbeSupported: supportsAiConnectionUsage(metadata.data.provider, metadata.data.method),
+          usageProbeSupported: accountUsageSupported(metadata.data, companyId),
           name: connection.name,
           accountLabel: grant.providerTenant?.name,
           ...(needsReconnect ? { unavailableReason: "Reconnect with a separate sign-in to protect your existing terminal login." } : {}),
@@ -247,14 +252,14 @@ export function aiConnectionService(db: Db) {
   /** On-demand account observation for either runner; never probes ambient CLI auth. */
   async function probeUsage(companyId: string, userId: string, connectionId: string, grantId?: string): Promise<AiConnectionUsage> {
     const { row, metadata } = await readableAccount(companyId, userId, connectionId, grantId);
-    const identity = { connectionId: row.connection.id, grantId: row.grant.id, ...metadata };
+    const identity = { connectionId: row.connection.id, grantId: row.grant.id, ...usageMetadata(metadata) };
     const empty = { ...identity, checkedAt: new Date().toISOString(), source: null, planType: null, limits: [], overage: null };
     if (row.grant.status !== "active" || !row.connection.enabled || row.connection.status !== "active" ||
       row.connection.healthStatus !== "ok" || aiSubscriptionNeedsIsolatedLogin(row.connection.config)) {
       return { ...empty, status: "unavailable", errorCode: "connection_unavailable", message: "Reconnect or enable this AI connection before checking usage." };
     }
-    if (!supportsAiConnectionUsage(metadata.provider, metadata.method)) {
-      return { ...identity, ...await probeAiConnectionUsage(metadata, "") };
+    if (metadata.provider === "google" || !supportsAiConnectionUsage(metadata.provider, metadata.method)) {
+      return { ...identity, ...await probeAiConnectionUsage(metadata, "", { db, companyId }) };
     }
     const value = await credential(row);
     return { ...identity, ...await probeAiConnectionUsage(metadata, value) };
@@ -407,6 +412,16 @@ export function aiConnectionService(db: Db) {
       if (userId) throw aiConnectionCredentialNotSharedFailure({ connectionName: connection.name, grantId: grant.id });
       throw forbidden("This credential is not shared with the responsible user");
     }
+    const agySignIn = metadata.data.agyOsUser ? resolveAgySignIn(companyId, metadata.data, agentId) : undefined;
+    if (agySignIn) {
+      // A hire's permission to install shared connections is not an agy assignment.
+      const installs = await db.select({ type: toolConnectionInstalls.targetType, id: toolConnectionInstalls.targetId })
+        .from(toolConnectionInstalls).where(and(eq(toolConnectionInstalls.companyId, companyId),
+          eq(toolConnectionInstalls.connectionId, connection.id))).limit(2);
+      if (installs.length !== 1 || installs[0]!.type !== "agent" || installs[0]!.id !== agentId) {
+        throw forbidden("Install this agy connection only on the assigned agent before using it.");
+      }
+    }
     if (
       !selection.installed &&
       !(
@@ -419,6 +434,7 @@ export function aiConnectionService(db: Db) {
     return {
       connection,
       grant,
+      agySignIn,
       attribution: {
         connectionId: connection.id,
         grantId: grant.id,
@@ -521,7 +537,9 @@ export function aiConnectionService(db: Db) {
         eq(connectionGrants.id, input.grantId), eq(toolConnections.connectionPurpose, "ai"))).limit(1);
     if (!row || row.grant.kind !== "organization") throw unprocessable("Shared AI connection unavailable", { code: "connection_unavailable" });
     const metadata = aiConnectionMetadataSchema.safeParse(row.connection.config.ai);
-    const provider = metadata.success && metadata.data.method === "api_key" ? metadata.data.provider : null;
+    const provider = metadata.success && metadata.data.method === "api_key" && metadata.data.routing?.kind !== "plugin"
+      ? metadata.data.provider
+      : null;
     if (!provider) throw unprocessable("Connection does not support fast responses", { code: "incompatible_connection" });
     await assertCompanyAiBillingPolicyAllowsConnection(db, input.companyId, {
       method: metadata.data!.method,
@@ -588,6 +606,12 @@ export function aiConnectionService(db: Db) {
   }
   async function credential(row: Pick<Awaited<ReturnType<typeof select>>, "connection" | "grant">, retry = 0, audit?: { responsibleUserId: string | null; actorType: "user" | "agent" | "system"; actorId: string; issueId?: string | null; heartbeatRunId?: string | null }): Promise<string> {
     const metadata = aiConnectionMetadataSchema.parse(row.connection.config.ai);
+    if (metadata.routing?.kind === "plugin") {
+      throw unprocessable("Plugin-managed AI connections obtain runtime credentials through their plugin.", {
+        code: "incompatible_connection",
+      });
+    }
+    if (metadata.agyOsUser) throw unprocessable("Only agy can access this sign-in.");
     if (metadata.routing?.auth === "none") return "";
     const ref = row.grant.credentialSecretRefs.find(
       (r) => r.configPath === "ai.credential",
@@ -676,11 +700,25 @@ export function aiConnectionService(db: Db) {
       : undefined;
     const isGoogleSubscription =
       input.provider === "google" && input.method === "subscription" && !routing;
+    const agy = "agyOsUser" in input && input.agyOsUser ? input : undefined;
+    let assignment: (AgySignIn & { agentId: string }) | undefined;
+    if (agy) {
+      if (!isGoogleSubscription || agy.ownership !== "shared" || !agy.agyAccountEmail || agy.agyEnvironmentId === undefined
+        || verifiedCredential || loginSession || input.connectionId) throw unprocessable("Invalid agy sign-in connection.");
+      if (agy.allAgents || agy.agentIds.length !== 1) throw unprocessable("Assign this agy sign-in to exactly one existing agent.");
+      const agentId = agy.agentIds[0]!;
+      assignment = { agentId, ...requireAgySignIn(companyId, agentId, {
+        agyOsUser: agy.agyOsUser!, agyEnvironmentId: agy.agyEnvironmentId, agyPath: agy.agyPath,
+      }) };
+    }
+    if (reconnect && (reconnect.connection.config.ai as AiConnectionMetadata).agyOsUser) {
+      throw unprocessable("Renew this sign-in directly with agy on its execution host.");
+    }
     const existingUsePaidCredits = reconnect
       ? (reconnect.connection.config.ai as AiConnectionMetadata).usePaidCredits
       : undefined;
     const effectiveUsePaidCredits = isGoogleSubscription
-      ? (await getCompanyAiBillingPolicy(db, companyId)) === "subscription_only"
+      ? agy || (await getCompanyAiBillingPolicy(db, companyId)) === "subscription_only"
         ? false
         : existingUsePaidCredits
       : "usePaidCredits" in input
@@ -707,7 +745,14 @@ export function aiConnectionService(db: Db) {
         input.provider
     )
       throw unprocessable("Reconnect cannot change providers");
-    if (reconnect && !isDeepStrictEqual((reconnect.connection.config.ai as AiConnectionMetadata).routing, routing))
+    const existingRouting = reconnect
+      ? (reconnect.connection.config.ai as AiConnectionMetadata).routing
+      : undefined;
+    const routingMatchesReconnect =
+      existingRouting?.kind === "plugin" && routing?.kind === "plugin"
+        ? existingRouting.pluginKey === routing.pluginKey && existingRouting.protocol === routing.protocol
+        : isDeepStrictEqual(existingRouting, routing);
+    if (reconnect && !routingMatchesReconnect)
       throw unprocessable("Reconnect must retain this connection’s routing. Create another connection to change its destination.");
     if (
       reconnect &&
@@ -836,7 +881,7 @@ export function aiConnectionService(db: Db) {
           )
         ).id;
       if (input.agentIds.length) {
-        const targets = await tx
+        const targetQuery = tx
           .select({ id: agents.id })
           .from(agents)
           .where(
@@ -845,11 +890,29 @@ export function aiConnectionService(db: Db) {
               inArray(agents.id, input.agentIds),
             ),
           );
+        // The assigned agent exists even before the first grant. Lock it before
+        // looking up a replay so two creators cannot both observe an empty slot.
+        const targets = await (assignment ? targetQuery.for("update") : targetQuery);
         if (targets.length !== new Set(input.agentIds).size)
           throw forbidden("Agent does not belong to this company");
+        if (assignment) {
+          const lookup = await agyGrantLookup(tx, companyId, userId, assignment.agyOsUser);
+          const existing = lookup(assignment);
+          if (!existing) throw forbidden("This Gemini account is already assigned and cannot be added again.");
+          if (existing.kind === "owned") return { connectionId: existing.connection.id, grantId: existing.grant.id };
+        }
       }
       const source = aiConnectionCatalogSlug(input.provider, routing);
-      const providerName = getAppStoreDefinition(source)?.name ?? AI_CONNECTION_CAPABILITIES[input.provider].name;
+      let pluginProviderName: string | undefined;
+      if (routing?.kind === "plugin" && routing.pluginKey) {
+        const [pluginRow] = await tx
+          .select({ manifestJson: plugins.manifestJson })
+          .from(plugins)
+          .where(eq(plugins.pluginKey, routing.pluginKey))
+          .limit(1);
+        pluginProviderName = pluginRow?.manifestJson?.aiProvider?.name;
+      }
+      const providerName = pluginProviderName ?? getAppStoreDefinition(source)?.name ?? AI_CONNECTION_CAPABILITIES[input.provider].name;
       const key = `app-gallery:${source}`;
       await tx
         .insert(toolApplications)
@@ -888,11 +951,14 @@ export function aiConnectionService(db: Db) {
             healthMessage: null,
             config: {
               ...reconnect.connection.config,
-              ...(isGoogleSubscription && effectiveUsePaidCredits !== undefined
+              ...(routing?.kind === "plugin" || (isGoogleSubscription && effectiveUsePaidCredits !== undefined)
                 ? {
                     ai: {
                       ...(reconnect.connection.config.ai as AiConnectionMetadata),
-                      usePaidCredits: effectiveUsePaidCredits,
+                      ...(routing?.kind === "plugin" ? { routing } : {}),
+                      ...(isGoogleSubscription && effectiveUsePaidCredits !== undefined
+                        ? { usePaidCredits: effectiveUsePaidCredits }
+                        : {}),
                     },
                   }
                 : {}),
@@ -924,6 +990,7 @@ export function aiConnectionService(db: Db) {
                 provider: input.provider,
                 method: input.method,
                 ...(routing ? { routing } : {}),
+                ...(agy ? { agyOsUser: agy.agyOsUser, agyEnvironmentId: agy.agyEnvironmentId, agyPath: agy.agyPath, agyAgentId: agy.agentIds[0] } : {}),
                 ...(isGoogleSubscription && effectiveUsePaidCredits !== undefined
                   ? { usePaidCredits: effectiveUsePaidCredits }
                   : {}),
@@ -932,8 +999,8 @@ export function aiConnectionService(db: Db) {
             },
             createdByUserId: userId,
           });
-      let accountLabel: string | undefined = input.provider === "google" ? verifiedAccountLabel : undefined;
-      if (input.method === "subscription" && input.provider !== "anthropic") {
+      let accountLabel: string | undefined = input.provider === "google" ? agy?.agyAccountEmail ?? verifiedAccountLabel : undefined;
+      if (!agy && input.method === "subscription" && input.provider !== "anthropic") {
         try {
           const credential = JSON.parse(verifiedCredential);
           const claims = credential.tokens?.id_token
@@ -1375,6 +1442,7 @@ export function aiConnectionService(db: Db) {
       throw unprocessable("Paid credit settings are only available for Google Antigravity sign-in connections");
     }
     if (input.usePaidCredits) {
+      if (metadata.data.agyOsUser) throw unprocessable("Paid credits must stay off for agy-managed sign-in.");
       await assertCompanyAiBillingPolicyAllowsConnection(db, companyId, {
         method: metadata.data.method,
         provider: metadata.data.provider,

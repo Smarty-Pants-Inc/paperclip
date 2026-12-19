@@ -1,4 +1,3 @@
-import { recordMcpAttachmentCleanup, type McpAttachmentCleanup } from "./public-mcp/upload-cleanup.js";
 import { assertAgentInteraction } from "./agent-interaction-policy.js";
 import { instancePublicOrigin, mayContainInventedHostLink, relativizeInventedHostLinks } from "./agent-invented-host-links.js";
 import { currentPluginInteractionOrigin } from "./plugin-interaction-context.js";
@@ -36,6 +35,7 @@ import { retryDeadlockVictim, retryTransientLockContention } from "./transient-l
 import { measureRunTransaction } from "./execution-transaction-timing.js";
 import { readNativeMonitorSource } from "./native-runtime/native-monitor-delivery.js";
 import { readNativeContinuationSource } from "./native-runtime/native-continuation-delivery.js";
+import { providerHoldRuns } from "./attention-provider-limits.js";
 import { measureRunPhase } from "./execution-preparation-timing.js";
 import { automaticReadRecoveryCleanupCondition, directHumanCommentCondition, humanCreatedIssueCondition, pendingUserRequestCondition, pendingUserRequestRowCondition, touchedByUserCondition, userParticipationActivityCondition } from "./issue-participation.js";
 import { ISSUE_LOCAL_INBOX_ACTIVITY_ACTIONS, inboxArchiveReactivatedCondition } from "./issue-participation-candidates.js";
@@ -53,7 +53,7 @@ import {
   evaluateAssigneeProjectStorageCompatibility,
   resolveEffectiveStorageProjectId,
 } from "./task-assignee-storage-compatibility.js";
-import { type AuthorizationActor, canActorReadIssuePrivacy, executionWorkspaceReadSqlCondition, projectReadSqlCondition } from "./authorization.js";
+import { type AuthorizationActor, agentPeerAccess, canActorReadIssuePrivacy, executionWorkspaceReadSqlCondition, projectReadSqlCondition } from "./authorization.js";
 import { assertExecutionWorkspaceRecordAccess, assertTaskWorkspaceSourceProjectAccess } from "./task-workspace-access.js";
 import { type TaskWorkspaceSelection, type TaskWorkspaceIntent } from "@paperclipai/shared";
 import {
@@ -79,6 +79,19 @@ import { documentService } from "./documents.js";
 import { emitArtifactCreatedAfterCommit, emitTaskCreatedAfterCommit, emitTaskStatusTransitionAfterCommit, emitChatStartedIfFirstOwnerTurn } from "./product-telemetry.js";
 import { resolveResponsibleUserIdForAssignmentUpdate } from "./issue-responsible-user.js";
 import { hasUnfinishedBlockers } from "./issue-dependency-wakeups.js";
+import {
+  activeBlockerRunStatusCondition,
+  blockerAttentionActiveWakeStatusCondition,
+  blockerHoldCoverage,
+  blockerHoldFields,
+  type BlockerHoldRuns,
+  liveBlockerWake,
+  liveBlockerWakeCondition,
+  explicitBlockerCandidateCondition,
+  openChildBlockerCondition,
+  probeBlockedRootsFastPath,
+} from "./issue-blocker-attention-probe.js";
+import { invalidateDependencyBlock, releaseAfterLastBlockerRemoval, removalStillCurrent } from "./last-blocker-removal.fork.js";
 import { parseTaskSearch, taskSearchCtes, taskSearchScore } from "./task-search.js";
 import { resolveActorSourceTrustForIssue } from "./source-trust.js";
 import {
@@ -141,6 +154,7 @@ import {
   authUsers,
   approvals,
   assets,
+  storedObjectDeletions,
   channels,
   companies,
   companyMemberships,
@@ -1488,6 +1502,7 @@ export async function resolveChatOriginPublicationBindings(
       contextSource !== "issue.interaction.accept" &&
       contextSource !== "issue.interaction.reject" &&
       contextSource !== "issue.interaction.verdicts" &&
+      contextSource !== "issue.interaction.decision" &&
       contextSource !== "issue.interaction.cancel" &&
       contextSource !== "issue.interaction.withdraw" &&
       contextSource !== "external_chat.interaction.resolve"
@@ -1538,11 +1553,16 @@ export async function resolveChatOriginPublicationBindings(
       (interaction.status === "accepted" || interaction.status === "rejected");
     const isCancelledSupportedInteraction =
       interaction.status === "cancelled" &&
-      ["ask_user_questions", "request_confirmation", "request_checkbox_confirmation", "request_item_verdicts", "suggest_tasks"].includes(interaction.kind);
+      ["ask_user_questions", "request_confirmation", "request_checkbox_confirmation", "request_item_verdicts", "request_decision_view", "suggest_tasks"].includes(interaction.kind);
+    const isDecisionViewResponse =
+      interaction.kind === "request_decision_view" &&
+      interaction.status === "answered" &&
+      contextSource === "issue.interaction.decision";
     const isItemVerdictResponse = interaction.kind === "request_item_verdicts" &&
       (interaction.status === "answered" || interaction.status === "pending") &&
       contextSource === "issue.interaction.verdicts";
     if (
+      !isDecisionViewResponse &&
       !isItemVerdictResponse &&
       !isAnsweredQuestion &&
       !isResolvedConfirmation &&
@@ -1958,6 +1978,7 @@ type IssueScheduledRetryRow = {
   scheduledRetryAt: Date | null;
   scheduledRetryAttempt: number;
   scheduledRetryReason: string | null;
+  quotaInputHeld?: boolean;
   retryExhaustedReason?: string | null;
   error?: string | null;
   errorCode?: string | null;
@@ -4098,9 +4119,6 @@ const ACTIVE_RUN_STATUSES = ["queued", "running"];
 const BLOCKER_ATTENTION_ACTIVE_RUN_STATUSES = ["queued", "running"];
 // Literal SQL subset of the `agent_wakeup_requests` active-wake partial index
 // predicate so PostgreSQL can prove index eligibility under generic prepared plans.
-function blockerAttentionActiveWakeStatusCondition() {
-  return sql`${agentWakeupRequests.status} IN ('queued', 'deferred_issue_execution')`;
-}
 const BLOCKER_ATTENTION_PENDING_INTERACTION_STATUSES = ["pending"];
 const BLOCKER_ATTENTION_PENDING_APPROVAL_STATUSES = [
   "pending",
@@ -4173,7 +4191,7 @@ type IssueBlockerAttentionInputNode = Pick<
   | "status"
   | "assigneeAgentId"
   | "assigneeUserId"
-> & { executionRunId?: string | null };
+> & { executionRunId?: string | null; hasOpenRecovery?: boolean };
 
 const blockerAttentionRootSelect = {
   id: issues.id,
@@ -4251,7 +4269,11 @@ export type PreloadedBlockerAttentionFacts = {
     ownerType: string;
     ownerAgentId: string | null;
     ownerUserId: string | null;
+    systemHeld: boolean;
+    makerHeld: boolean;
+    providerRunId: string | null;
   }[];
+  holdRuns?: BlockerHoldRuns;
   agents?: readonly IssueBlockerAttentionAgentRow[];
 };
 
@@ -4780,9 +4802,39 @@ async function readIssueBlockerAttentionBatch(
   const admittedRoots = roots.slice(0, BLOCKER_ATTENTION_MAX_NODES);
   for (const root of admittedRoots) nodesById.set(root.id, { ...root });
 
+  let graphRoots = admittedRoots;
+  const bareHeldRoots = new Set<string>();
+  if (!options?.preloaded && admittedRoots.length > 0) {
+    const probeById = await probeBlockedRootsFastPath(dbOrTx, companyId, admittedRoots);
+    const remainingGraphRoots: IssueBlockerAttentionInputNode[] = [];
+    for (const root of admittedRoots) {
+      const probe = probeById.get(root.id);
+      if (probe && !probe.has_blocker_edge && !probe.has_active_work && probe.has_open_recovery) {
+        bareHeldRoots.add(root.id);
+      } else if (probe && !probe.has_blocker_edge) {
+        attentionMap.set(
+          root.id,
+          probe.has_active_work
+            ? createIssueBlockerAttention({ state: "covered", blockingTreeLive: true })
+            : createIssueBlockerAttention({
+                state: "needs_attention",
+                reason: "attention_required",
+                terminalBlockerIssueId: root.id,
+              }),
+        );
+        continue;
+      }
+      remainingGraphRoots.push(root);
+    }
+    graphRoots = remainingGraphRoots;
+    if (graphRoots.length === 0 && deferredRootIds.size === 0) {
+      return result();
+    }
+  }
+
   type Traversal = { rootId: string; nodes: Set<string>; expanded: Set<string>; frontier: string[]; truncated: boolean };
-  const traversals = new Map<string, Traversal>(admittedRoots.map(root => [root.id, {
-    rootId: root.id, nodes: new Set([root.id]), expanded: new Set<string>(), frontier: [root.id], truncated: false,
+  const traversals = new Map<string, Traversal>(graphRoots.map(root => [root.id, {
+    rootId: root.id, nodes: new Set([root.id]), expanded: new Set<string>(), frontier: bareHeldRoots.has(root.id) ? [] : [root.id], truncated: false,
   }]));
   const expanded = new Set<string>();
   const queried = new Set<string>();
@@ -4841,7 +4893,7 @@ async function readIssueBlockerAttentionBatch(
             sql`${issueRelations.type} = 'blocks'`,
             inArray(issueRelations.relatedIssueId, chunk),
             eq(issues.companyId, companyId),
-            sql`(${issues.status} <> 'done' or ${issues.executionWorkspaceId} is not null)`,
+            explicitBlockerCandidateCondition(),
           ),
         )
         .orderBy(
@@ -4891,8 +4943,7 @@ async function readIssueBlockerAttentionBatch(
           and(
             eq(issues.companyId, companyId),
             inArray(issues.parentId, chunk),
-            isNull(issues.hiddenAt),
-            sql`${issues.status} not in ('done', 'cancelled')`,
+            openChildBlockerCondition(),
           ),
         )
         .limit(literalPositiveIntLimit(rowLimit));
@@ -5004,7 +5055,9 @@ async function readIssueBlockerAttentionBatch(
     if (traversal.frontier.length > 0) traversal.truncated = true;
   }
 
-  const evidenceNodes = new Map([...nodesById, ...observedNodes]);
+  const evidenceNodes = new Map<string, IssueBlockerAttentionNode>();
+  for (const root of graphRoots) evidenceNodes.set(root.id, nodesById.get(root.id) ?? root);
+  for (const [id, node] of observedNodes) evidenceNodes.set(id, node);
   const nodeIds = [...evidenceNodes.keys()];
   const activeIssueIds = new Set<string>();
   const agentIds = new Set<string>();
@@ -5018,12 +5071,13 @@ async function readIssueBlockerAttentionBatch(
   }
 
   // `classifyPath` and `pathHasLiveWork` only inspect downstream blocker/child
-  // nodes (`observedNodes`). When `edgeCount === 0` (`observedNodes.size === 0`),
-  // roots only check `activeIssueIds`, so all wait/recovery/agent queries skip.
+  // nodes (`observedNodes`). Bare roots also need their own recovery fact,
+  // but still skip the downstream interaction, approval and agent queries.
   const explicitWaitCandidateIds = [...observedNodes.values()]
     .filter((node) => node.status !== "done")
     .map((node) => node.id);
   const explicitWaitingIssueIds = new Set<string>();
+  const coveredByHoldIssueIds = new Set<string>();
 
   const preloaded = options?.preloaded;
   const nodeIdSet = new Set(nodeIds);
@@ -5069,7 +5123,7 @@ async function readIssueBlockerAttentionBatch(
                 .where(
                   and(
                     eq(heartbeatRuns.companyId, companyId),
-                    sql`${heartbeatRuns.status} in ('queued', 'running')`,
+                    activeBlockerRunStatusCondition(),
                     inArray(heartbeatRuns.id, chunk),
                   ),
                 )),
@@ -5081,8 +5135,7 @@ async function readIssueBlockerAttentionBatch(
       ? Promise.resolve(
           preloaded.activeWakes.flatMap((row) => {
             if (row.companyId !== companyId) return [];
-            if (row.status !== "queued" && row.status !== "deferred_issue_execution") return [];
-            if (row.runId !== null && !preloadedLiveRunIdSet.has(row.runId)) return [];
+            if (!liveBlockerWake(row, preloadedLiveRunIdSet)) return [];
             const payloadIssueId = row.payloadIssueId ?? null;
             if (!payloadIssueId || !nodeIdSet.has(payloadIssueId)) return [];
             return [{ issueId: payloadIssueId }];
@@ -5109,11 +5162,7 @@ async function readIssueBlockerAttentionBatch(
                 .where(
                   and(
                     eq(agentWakeupRequests.companyId, companyId),
-                    blockerAttentionActiveWakeStatusCondition(),
-                    or(
-                      sql`${agentWakeupRequests.runId} is null`,
-                      sql`${heartbeatRuns.status} in ('queued', 'running')`,
-                    ),
+                    liveBlockerWakeCondition(),
                     inArray(
                       sql<string>`${agentWakeupRequests.payload} ->> 'issueId'`,
                       chunk,
@@ -5233,7 +5282,7 @@ async function readIssueBlockerAttentionBatch(
             (row) =>
               row.companyId === companyId &&
               (row.status === "active" || row.status === "escalated") &&
-              explicitWaitCandidateIdSet.has(row.sourceIssueId),
+              nodeIdSet.has(row.sourceIssueId),
           ),
         )
       : (async () => {
@@ -5244,9 +5293,12 @@ async function readIssueBlockerAttentionBatch(
             ownerType: string;
             ownerAgentId: string | null;
             ownerUserId: string | null;
+            systemHeld: boolean;
+            makerHeld: boolean;
+            providerRunId: string | null;
           }> = [];
           for (const chunk of chunkList(
-            explicitWaitCandidateIds,
+            nodeIds,
             ISSUE_LIST_RELATED_QUERY_CHUNK_SIZE,
           )) {
             out.push(
@@ -5258,6 +5310,7 @@ async function readIssueBlockerAttentionBatch(
                   ownerType: issueRecoveryActions.ownerType,
                   ownerAgentId: issueRecoveryActions.ownerAgentId,
                   ownerUserId: issueRecoveryActions.ownerUserId,
+                  ...blockerHoldFields(),
                 })
                 .from(issueRecoveryActions)
                 .where(
@@ -5398,12 +5451,16 @@ async function readIssueBlockerAttentionBatch(
         }
       }
     }
+    const holdRuns = preloaded?.holdRuns ?? await providerHoldRuns(dbOrTx, companyId, recoveryActionRows.flatMap(row =>
+      row.providerRunId && CANONICAL_UUID_PATTERN.test(row.providerRunId) ? [row.providerRunId] : [],
+    ));
     for (const row of recoveryActionRows) {
-      const healthy =
-        (row.status === "escalated" && row.ownerType === "board") ||
-        Boolean(row.ownerUserId) ||
-        (Boolean(row.ownerAgentId) && liveRecoveryActionIds.has(row.id));
-      if (healthy) explicitWaitingIssueIds.add(row.sourceIssueId);
+      const coverage = blockerHoldCoverage(row, holdRuns);
+      if (coverage === "resumed") continue;
+      if (coverage === "covered") coveredByHoldIssueIds.add(row.sourceIssueId);
+      if (coverage === "covered" || row.ownerUserId || (row.ownerAgentId && liveRecoveryActionIds.has(row.id))) {
+        explicitWaitingIssueIds.add(row.sourceIssueId);
+      }
     }
   }
 
@@ -5628,6 +5685,7 @@ async function readIssueBlockerAttentionBatch(
   };
 
   for (const root of roots) {
+    if (attentionMap.has(root.id)) continue;
     const traversal = traversals.get(root.id)!;
     const topLevelEdges = (edgesByIssueId.get(root.id) ?? []).filter((edge) => {
       const blocker = nodesById.get(edge.blockerIssueId);
@@ -5636,8 +5694,9 @@ async function readIssueBlockerAttentionBatch(
         pendingFinalizeBlockerIssueIds.has(edge.blockerIssueId)
       );
     });
+    const rootCovered = activeIssueIds.has(root.id) || coveredByHoldIssueIds.has(root.id);
     if (topLevelEdges.length === 0) {
-      if (activeIssueIds.has(root.id)) {
+      if (rootCovered) {
         attentionMap.set(
           root.id,
           createIssueBlockerAttention({ state: "covered", blockingTreeLive: true }),
@@ -5703,7 +5762,11 @@ async function readIssueBlockerAttentionBatch(
 
     let state: IssueBlockerAttention["state"];
     let reason: IssueBlockerAttention["reason"];
-    if (attentionBlockerCount > 0) {
+    // Preserve counts and samples, and keep the graph's reason if all its paths are covered.
+    if (rootCovered && coveredBlockerCount < topLevelEdges.length) {
+      state = "covered";
+      reason = null;
+    } else if (attentionBlockerCount > 0) {
       state = "needs_attention";
       reason = "attention_required";
     } else if (stalledBlockerCount > 0) {
@@ -5739,7 +5802,7 @@ async function readIssueBlockerAttentionBatch(
           stalledEntry?.result.sampleStalledBlockerIdentifier ??
           sampleStalledFromChain ??
           null,
-        blockingTreeLive: observedChildHasLiveWork(root.id) || topLevelEdges.some((edge) =>
+        blockingTreeLive: rootCovered || observedChildHasLiveWork(root.id) || topLevelEdges.some((edge) =>
           pathHasLiveWork(edge.blockerIssueId, new Set([root.id]), traversal),
         ),
         directBlockerIssueId: sampleEntry?.edge.blockerIssueId ?? null,
@@ -6490,6 +6553,75 @@ export function blockedInboxReviewWaitIssueIds(
   return [...reached].filter((issueId) => statusById.get(issueId) === "in_review");
 }
 
+const blockedInboxGraphIssueSelection = {
+  id: issues.id,
+  companyId: issues.companyId,
+  identifier: issues.identifier,
+  title: issues.title,
+  status: issues.status,
+  priority: issues.priority,
+  projectId: issues.projectId,
+  goalId: issues.goalId,
+  parentId: issues.parentId,
+  assigneeAgentId: issues.assigneeAgentId,
+  assigneeUserId: issues.assigneeUserId,
+  createdByAgentId: issues.createdByAgentId,
+  createdByUserId: issues.createdByUserId,
+  conversationAgentId: issues.conversationAgentId,
+  conversationUserId: issues.conversationUserId,
+  conversationState: issues.conversationState,
+  executionPolicy: issues.executionPolicy,
+  executionState: issues.executionState,
+  monitorNextCheckAt: issues.monitorNextCheckAt,
+  monitorAttemptCount: issues.monitorAttemptCount,
+  originKind: issues.originKind,
+  originId: issues.originId,
+  updatedAt: issues.updatedAt,
+} as const;
+
+type BlockedInboxGraphIssueRow = Pick<
+  IssueRow,
+  keyof typeof blockedInboxGraphIssueSelection
+>;
+
+export const BLOCKED_INBOX_BLOCKER_ATTENTION_BATCH_SIZE = Math.max(
+  1,
+  Math.floor(BLOCKER_ATTENTION_MAX_NODES / 4),
+);
+
+export async function resolveBlockedInboxBlockerAttention<TRow extends { id: string }>(
+  remainingBlockedRows: readonly TRow[],
+  readBatch: (
+    rows: TRow[],
+  ) => Promise<{
+    attention: Map<string, IssueBlockerAttention>;
+    deferredRootIds: Set<string>;
+  }>,
+): Promise<Map<string, IssueBlockerAttention>> {
+  if (remainingBlockedRows.length === 0) return new Map();
+  const blockerAttention = new Map<string, IssueBlockerAttention>();
+  for (const chunk of chunkList(
+    [...remainingBlockedRows],
+    BLOCKED_INBOX_BLOCKER_ATTENTION_BATCH_SIZE,
+  )) {
+    const batch = await readBatch(chunk);
+    for (const [issueId, state] of batch.attention) {
+      if (!batch.deferredRootIds.has(issueId)) {
+        blockerAttention.set(issueId, state);
+      }
+    }
+    if (batch.deferredRootIds.size > 0) {
+      for (const row of chunk) {
+        if (!batch.deferredRootIds.has(row.id)) continue;
+        const single = await readBatch([row]);
+        const singleState = single.attention.get(row.id);
+        if (singleState) blockerAttention.set(row.id, singleState);
+      }
+    }
+  }
+  return blockerAttention;
+}
+
 async function listIssueBlockedInboxAttentionMap(
   dbOrTx: any,
   companyId: string,
@@ -6503,7 +6635,7 @@ async function listIssueBlockedInboxAttentionMap(
   const [graphIssueRows, graphRelationRows, companyAgentRows] =
     await Promise.all([
       dbOrTx
-        .select()
+        .select(blockedInboxGraphIssueSelection)
         .from(issues)
         .where(
           and(
@@ -6539,7 +6671,7 @@ async function listIssueBlockedInboxAttentionMap(
         .where(eq(agents.companyId, companyId)),
     ]);
 
-  const graphIssues = graphIssueRows as IssueRow[];
+  const graphIssues: BlockedInboxGraphIssueRow[] = graphIssueRows;
   const graphRelations = graphRelationRows as Array<{
     companyId: string;
     blockerIssueId: string;
@@ -6555,7 +6687,7 @@ async function listIssueBlockedInboxAttentionMap(
     reportsTo: string | null;
   }>;
   const graphIssueIds = graphIssues.map((issue) => issue.id);
-  const issuesById = new Map<string, IssueRow>(
+  const issuesById = new Map<string, BlockedInboxGraphIssueRow>(
     graphIssues.map((issue) => [issue.id, issue]),
   );
 
@@ -6860,6 +6992,8 @@ async function listIssueBlockedInboxAttentionMap(
     ),
   );
 
+  const remainingBlockedRows: BlockedInboxIssueRow[] = [];
+
   for (const row of issueRows) {
     if (
       row.companyId !== companyId ||
@@ -7106,36 +7240,42 @@ async function listIssueBlockedInboxAttentionMap(
       continue;
     }
 
-    const blockerAttention = await listIssueBlockerAttentionMap(
-      dbOrTx,
-      companyId,
-      [row],
+    if (row.status === "blocked") {
+      remainingBlockedRows.push(row);
+    }
+  }
+
+  if (remainingBlockedRows.length > 0) {
+    const blockerAttention = await resolveBlockedInboxBlockerAttention(
+      remainingBlockedRows,
+      (batchRows) => readIssueBlockerAttentionBatch(dbOrTx, companyId, batchRows),
     );
-    const blockerState = blockerAttention.get(row.id);
-    if (
-      row.status === "blocked" &&
-      (blockerState?.state === "needs_attention" ||
-        blockerState?.state === "stalled")
-    ) {
-      result.set(
-        row.id,
-        attentionBase({
-          state: "needs_attention",
-          reason: "blocked_chain_stalled",
-          severity: "high",
-          stoppedSinceAt: row.updatedAt,
-          owner: { type: "unknown", agentId: null, userId: null, label: null },
-          action: {
-            label: "Inspect blocker chain",
-            detail:
-              "Inspect the stalled blocker or review leaf and make the next owner/action explicit.",
-          },
-          sourceIssue: source,
-          sampleIssueIdentifier:
-            blockerState.sampleStalledBlockerIdentifier ??
-            blockerState.sampleBlockerIdentifier,
-        }),
-      );
+    for (const row of remainingBlockedRows) {
+      const blockerState = blockerAttention.get(row.id);
+      if (
+        blockerState?.state === "needs_attention" ||
+        blockerState?.state === "stalled"
+      ) {
+        result.set(
+          row.id,
+          attentionBase({
+            state: "needs_attention",
+            reason: "blocked_chain_stalled",
+            severity: "high",
+            stoppedSinceAt: row.updatedAt,
+            owner: { type: "unknown", agentId: null, userId: null, label: null },
+            action: {
+              label: "Inspect blocker chain",
+              detail:
+                "Inspect the stalled blocker or review leaf and make the next owner/action explicit.",
+            },
+            sourceIssue: issueRef(row),
+            sampleIssueIdentifier:
+              blockerState.sampleStalledBlockerIdentifier ??
+              blockerState.sampleBlockerIdentifier,
+          }),
+        );
+      }
     }
   }
 
@@ -7354,6 +7494,37 @@ async function blockedInboxIssueConditions(
   return { conditions, contextUserId };
 }
 
+async function blockedInboxCommentSearchIssueIds(
+  dbOrTx: any,
+  companyId: string,
+  issueIds: readonly string[],
+  rawSearchInput: string,
+): Promise<Set<string>> {
+  const matchedIssueIds = new Set<string>();
+  if (!rawSearchInput || issueIds.length === 0) return matchedIssueIds;
+  const containsPattern = `%${escapeLikePattern(rawSearchInput)}%`;
+  for (const issueIdChunk of chunkList(
+    [...issueIds],
+    ISSUE_LIST_RELATED_QUERY_CHUNK_SIZE,
+  )) {
+    const commentRows = await dbOrTx
+      .select({ issueId: issueComments.issueId })
+      .from(issueComments)
+      .where(
+        and(
+          eq(issueComments.companyId, companyId),
+          inArray(issueComments.issueId, issueIdChunk),
+          isNull(issueComments.deletedAt),
+          sql<boolean>`${issueComments.body} ILIKE ${containsPattern} ESCAPE '\\'`,
+        ),
+      );
+    for (const row of commentRows as Array<{ issueId: string }>) {
+      matchedIssueIds.add(row.issueId);
+    }
+  }
+  return matchedIssueIds;
+}
+
 async function listBlockedInboxIssues(
   dbOrTx: any,
   companyId: string,
@@ -7384,11 +7555,7 @@ async function listBlockedInboxIssues(
       .select(issueListSelect)
       .from(issues)
       .where(and(...conditions))
-      .orderBy(
-        desc(issueCanonicalLastActivityAtExpr(companyId)),
-        desc(issues.updatedAt),
-        desc(issues.id),
-      )
+      .orderBy(desc(issues.updatedAt), desc(issues.id))
   ).map((row: any) => ({
     ...row,
     description: decodeDatabaseTextPreview(
@@ -7396,18 +7563,56 @@ async function listBlockedInboxIssues(
       ISSUE_LIST_DESCRIPTION_MAX_CHARS,
     ),
   }));
-  const withLabels = await withIssueLabels(dbOrTx, rows);
+  if (rows.length === 0) return [];
+
+  // Both attention maps read external review waits for overlapping issues.
+  const readExternalReviewWaits = createExternalReviewWaitReader(dbOrTx, companyId);
+  const blockedInboxAttentionByIssueId = await listIssueBlockedInboxAttentionMap(
+    dbOrTx,
+    companyId,
+    rows,
+    readExternalReviewWaits,
+  );
+  const blockedRows = rows.filter((row: BlockedInboxIssueRow) =>
+    blockedInboxAttentionByIssueId.has(row.id),
+  );
+  if (blockedRows.length === 0) return [];
+
+  const rawSearchInput = filters?.q?.trim() ?? "";
+  const rawSearch = rawSearchInput.toLowerCase();
+  let matchedRows = blockedRows;
+  if (rawSearchInput) {
+    const textMatchedIds = new Set<string>();
+    const commentSearchCandidateIds: string[] = [];
+    for (const row of blockedRows) {
+      const blockedInboxAttention = blockedInboxAttentionByIssueId.get(row.id)!;
+      if (blockedInboxSearchText(blockedInboxAttention, row).includes(rawSearch)) {
+        textMatchedIds.add(row.id);
+      } else {
+        commentSearchCandidateIds.push(row.id);
+      }
+    }
+    const commentSearchMatchIssueIds = await blockedInboxCommentSearchIssueIds(
+      dbOrTx,
+      companyId,
+      commentSearchCandidateIds,
+      rawSearchInput,
+    );
+    matchedRows = blockedRows.filter(
+      (row: BlockedInboxIssueRow) =>
+        textMatchedIds.has(row.id) || commentSearchMatchIssueIds.has(row.id),
+    );
+    if (matchedRows.length === 0) return [];
+  }
+
+  const withLabels = await withIssueLabels(dbOrTx, matchedRows);
   const withRuns = withActiveRuns(
     withLabels,
     await activeRunMapForIssues(dbOrTx, withLabels),
   );
-  if (withRuns.length === 0) return [];
-
   const issueIds = withRuns.map((row) => row.id);
   const includeLiveDescendantSummary =
     filters?.includeLiveDescendantSummary === true;
-  // Both attention maps read external review waits for overlapping issues.
-  const readExternalReviewWaits = createExternalReviewWaitReader(dbOrTx, companyId);
   const [
     statsRows,
     readRows,
@@ -7415,7 +7620,6 @@ async function listBlockedInboxIssues(
     blockedByMap,
     blockerAttentionByIssueId,
     reviewAttentionByIssueId,
-    blockedInboxAttentionByIssueId,
     liveDescendantCountByIssueId,
   ] = await Promise.all([
     contextUserId
@@ -7426,38 +7630,15 @@ async function listBlockedInboxIssues(
       : Promise.resolve([]),
     lastActivityStatsForIssues(dbOrTx, companyId, issueIds),
     blockedByMapForIssues(dbOrTx, companyId, issueIds),
-    listIssueBlockerAttentionMap(dbOrTx, companyId, withRuns),
+    resolveBlockedInboxBlockerAttention(withRuns, (batchRows) =>
+      readIssueBlockerAttentionBatch(dbOrTx, companyId, batchRows),
+    ),
     listIssueReviewAttentionMap(dbOrTx, companyId, withRuns, readExternalReviewWaits),
-    listIssueBlockedInboxAttentionMap(dbOrTx, companyId, withRuns, readExternalReviewWaits),
     includeLiveDescendantSummary
       ? liveDescendantCountMapForIssues(dbOrTx, companyId, issueIds)
       : Promise.resolve(new Map<string, LiveDescendantCounts>()),
   ]);
 
-  const rawSearchInput = filters?.q?.trim() ?? "";
-  const rawSearch = rawSearchInput.toLowerCase();
-  const commentSearchMatchIssueIds = new Set<string>();
-  if (rawSearchInput) {
-    const containsPattern = `%${escapeLikePattern(rawSearchInput)}%`;
-    for (const issueIdChunk of chunkList(
-      issueIds,
-      ISSUE_LIST_RELATED_QUERY_CHUNK_SIZE,
-    )) {
-      const rows = await dbOrTx
-        .select({ issueId: issueComments.issueId })
-        .from(issueComments)
-        .where(
-          and(
-            eq(issueComments.companyId, companyId),
-            inArray(issueComments.issueId, issueIdChunk),
-            isNull(issueComments.deletedAt),
-            sql<boolean>`${issueComments.body} ILIKE ${containsPattern} ESCAPE '\\'`,
-          ),
-        );
-      for (const row of rows as Array<{ issueId: string }>)
-        commentSearchMatchIssueIds.add(row.issueId);
-    }
-  }
   const statsByIssueId = new Map(statsRows.map((row) => [row.issueId, row]));
   const readByIssueId = new Map(
     readRows.map((row) => [row.issueId, row.myLastReadAt]),
@@ -7470,14 +7651,6 @@ async function listBlockedInboxIssues(
     .flatMap((row) => {
       const blockedInboxAttention = blockedInboxAttentionByIssueId.get(row.id);
       if (!blockedInboxAttention) return [];
-      if (
-        rawSearch &&
-        !blockedInboxSearchText(blockedInboxAttention, row).includes(
-          rawSearch,
-        ) &&
-        !commentSearchMatchIssueIds.has(row.id)
-      )
-        return [];
 
       const activity = lastActivityByIssueId.get(row.id);
       const lastActivityAt =
@@ -7555,43 +7728,34 @@ async function countBlockedInboxIssues(
 
   const blockedInboxAttentionByIssueId =
     await listIssueBlockedInboxAttentionMap(dbOrTx, companyId, rows);
+  const blockedRows = rows.filter((row) =>
+    blockedInboxAttentionByIssueId.has(row.id),
+  );
+  if (blockedRows.length === 0) return 0;
+
   const rawSearchInput = filters?.q?.trim() ?? "";
+  if (!rawSearchInput) return blockedRows.length;
+
   const rawSearch = rawSearchInput.toLowerCase();
-  const commentSearchMatchIssueIds = new Set<string>();
-  if (rawSearchInput) {
-    const issueIds = rows.map((row) => row.id);
-    const containsPattern = `%${escapeLikePattern(rawSearchInput)}%`;
-    for (const issueIdChunk of chunkList(
-      issueIds,
-      ISSUE_LIST_RELATED_QUERY_CHUNK_SIZE,
-    )) {
-      const commentRows = await dbOrTx
-        .select({ issueId: issueComments.issueId })
-        .from(issueComments)
-        .where(
-          and(
-            eq(issueComments.companyId, companyId),
-            inArray(issueComments.issueId, issueIdChunk),
-            isNull(issueComments.deletedAt),
-            sql<boolean>`${issueComments.body} ILIKE ${containsPattern} ESCAPE '\\'`,
-          ),
-        );
-      for (const row of commentRows as Array<{ issueId: string }>)
-        commentSearchMatchIssueIds.add(row.issueId);
+  let matchedCount = 0;
+  const commentSearchCandidateIds: string[] = [];
+  for (const row of blockedRows) {
+    const attention = blockedInboxAttentionByIssueId.get(row.id)!;
+    if (blockedInboxSearchText(attention, row).includes(rawSearch)) {
+      matchedCount += 1;
+    } else {
+      commentSearchCandidateIds.push(row.id);
     }
   }
+  if (commentSearchCandidateIds.length === 0) return matchedCount;
 
-  return rows.reduce((count: number, row: IssueRow) => {
-    const attention = blockedInboxAttentionByIssueId.get(row.id);
-    if (!attention) return count;
-    if (
-      rawSearch &&
-      !blockedInboxSearchText(attention, row).includes(rawSearch) &&
-      !commentSearchMatchIssueIds.has(row.id)
-    )
-      return count;
-    return count + 1;
-  }, 0);
+  const commentSearchMatchIssueIds = await blockedInboxCommentSearchIssueIds(
+    dbOrTx,
+    companyId,
+    commentSearchCandidateIds,
+    rawSearchInput,
+  );
+  return matchedCount + commentSearchMatchIssueIds.size;
 }
 
 /** Share task-before-comment lock order with receipt completion and task deletion. */
@@ -7675,6 +7839,18 @@ export function issueStalledDependenciesQuery(companyId: string, issueId: string
   `;
 }
 
+/** A peer message can leave its originating task only while that task is public. */
+export async function assertPublicPeerCommentSource(tx: Db | DbTransaction, companyId: string, taskId: unknown) {
+  await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`issue-privacy-tree:${companyId}`}, 0))`);
+  const [source] = typeof taskId === "string" && isUuidLike(taskId)
+    ? await tx.select().from(issues).where(and(eq(issues.id, taskId), eq(issues.companyId, companyId)))
+    : [];
+  if (!source) throw forbidden("An agent can post in another agent's chat only from a task-bound run");
+  if (!(await canActorReadIssuePrivacy(tx, { type: "none" }, source))) {
+    throw forbidden("Restricted task content cannot be sent to a company-visible chat");
+  }
+}
+
 export function issueService(db: Db) {
   const instanceSettings = instanceSettingsService(db);
   const treeControlSvc = issueTreeControlService(db);
@@ -7751,23 +7927,30 @@ export function issueService(db: Db) {
     return enriched;
   }
 
+  const issueReadAccessContextColumns = {
+    id: issues.id,
+    companyId: issues.companyId,
+    identifier: issues.identifier,
+    projectId: issues.projectId,
+    parentId: issues.parentId,
+    assigneeAgentId: issues.assigneeAgentId,
+    assigneeUserId: issues.assigneeUserId,
+    status: issues.status,
+    updatedAt: issues.updatedAt,
+    lastStatusDecisionId: issues.lastStatusDecisionId,
+    statusVersion: issues.statusVersion,
+    originKind: issues.originKind,
+    originId: issues.originId,
+    responsibleUserId: issues.responsibleUserId,
+    executionPolicy: issues.executionPolicy,
+    executionWorkspaceId: issues.executionWorkspaceId,
+    conversationAgentId: issues.conversationAgentId,
+    conversationUserId: issues.conversationUserId,
+  };
+
   async function getIssueReadAccessContextByUuid(id: string) {
     return retryIdempotentDatabaseOperation(() => db
-      .select({
-        id: issues.id,
-        companyId: issues.companyId,
-        identifier: issues.identifier,
-        projectId: issues.projectId,
-        parentId: issues.parentId,
-        assigneeAgentId: issues.assigneeAgentId,
-        assigneeUserId: issues.assigneeUserId,
-        status: issues.status,
-        originKind: issues.originKind,
-        originId: issues.originId,
-        responsibleUserId: issues.responsibleUserId,
-        executionWorkspaceId: issues.executionWorkspaceId,
-        conversationAgentId: issues.conversationAgentId,
-      })
+      .select(issueReadAccessContextColumns)
       .from(issues)
       .where(eq(issues.id, id))
       .then((rows) => rows[0] ?? null));
@@ -7775,21 +7958,7 @@ export function issueService(db: Db) {
 
   async function getIssueReadAccessContextByIdentifier(identifier: string) {
     return retryIdempotentDatabaseOperation(() => db
-      .select({
-        id: issues.id,
-        companyId: issues.companyId,
-        identifier: issues.identifier,
-        projectId: issues.projectId,
-        parentId: issues.parentId,
-        assigneeAgentId: issues.assigneeAgentId,
-        assigneeUserId: issues.assigneeUserId,
-        status: issues.status,
-        originKind: issues.originKind,
-        originId: issues.originId,
-        responsibleUserId: issues.responsibleUserId,
-        executionWorkspaceId: issues.executionWorkspaceId,
-        conversationAgentId: issues.conversationAgentId,
-      })
+      .select(issueReadAccessContextColumns)
       .from(issues)
       .where(eq(issues.identifier, identifier.toUpperCase()))
       .then((rows) => rows[0] ?? null));
@@ -7921,6 +8090,7 @@ export function issueService(db: Db) {
         scheduledRetryAt: heartbeatRuns.scheduledRetryAt,
         scheduledRetryAttempt: heartbeatRuns.scheduledRetryAttempt,
         scheduledRetryReason: heartbeatRuns.scheduledRetryReason,
+        quotaInputHeld: sql<boolean>`${heartbeatRuns.resultJson}->'quotaInputHeld' = 'true'::jsonb`,
         wakeReason: sql<string | null>`${heartbeatRuns.contextSnapshot} ->> 'wakeReason'`,
         error: heartbeatRuns.error,
         errorCode: heartbeatRuns.errorCode,
@@ -7960,13 +8130,13 @@ export function issueService(db: Db) {
         status !== "running"
       )
         continue;
-      const { wakeReason, ...rest } = row;
+      const { wakeReason, quotaInputHeld, ...rest } = row;
       const scheduledRetryReason =
         row.scheduledRetryReason === "ai_connection_pool_wait" &&
         wakeReason === "provider_limit_retry"
           ? "provider_limit_wait"
           : row.scheduledRetryReason;
-      currentByIssueId.set(row.issueId, { ...rest, scheduledRetryReason, status });
+      currentByIssueId.set(row.issueId, { ...rest, scheduledRetryReason, status, ...(quotaInputHeld ? { quotaInputHeld } : {}) });
     }
     return currentByIssueId;
   }
@@ -8689,6 +8859,7 @@ export function issueService(db: Db) {
 
   async function clearExecutionRunIfTerminal(
     issueId: string,
+    expectedCompanyId?: string,
   ): Promise<boolean> {
     return db.transaction(async (tx) => {
       await tx.execute(
@@ -8699,7 +8870,7 @@ export function issueService(db: Db) {
         .from(issues)
         .where(eq(issues.id, issueId))
         .then((rows) => rows[0] ?? null);
-      if (!issue?.executionRunId) return false;
+      if (!issue?.executionRunId || (expectedCompanyId && issue.companyId !== expectedCompanyId)) return false;
 
       await tx.execute(
         sql`select ${heartbeatRuns.id} from ${heartbeatRuns} where ${heartbeatRuns.id} = ${issue.executionRunId} for no key update`,
@@ -8740,7 +8911,12 @@ export function issueService(db: Db) {
   // bundled execution lock cols) when the row's checkoutRunId points at a
   // heartbeat run that is terminal or no longer exists. No assignee/status
   // precondition. Explicit retry claims remain owned by queue-first settlement.
-  async function clearCheckoutRunIfTerminal(issueId: string): Promise<boolean> {
+  // A removal may already own execution while checkout still names the crashed editor.
+  async function clearCheckoutRunIfTerminal(
+    issueId: string,
+    expectedCompanyId?: string,
+    preserveExecutionRunId?: string | null,
+  ): Promise<boolean> {
     return db.transaction(async (tx) => {
       await tx.execute(
         sql`select ${issues.id} from ${issues} where ${issues.id} = ${issueId} for no key update`,
@@ -8755,7 +8931,7 @@ export function issueService(db: Db) {
         .from(issues)
         .where(eq(issues.id, issueId))
         .then((rows) => rows[0] ?? null);
-      if (!issue?.checkoutRunId) return false;
+      if (!issue?.checkoutRunId || (expectedCompanyId && issue.companyId !== expectedCompanyId)) return false;
 
       await tx.execute(
         sql`select ${heartbeatRuns.id} from ${heartbeatRuns} where ${heartbeatRuns.id} = ${issue.checkoutRunId} for no key update`,
@@ -8769,10 +8945,9 @@ export function issueService(db: Db) {
       if (isExplicitContinuationRetryClaim(issue, run) || await nativeManualAdmissionHoldsExecution(tx as unknown as Db,
         { companyId: issue.companyId, runId: issue.checkoutRunId, issueId })) return false;
 
-      if (
-        issue.executionRunId &&
-        issue.executionRunId !== issue.checkoutRunId
-      ) {
+      const keepExecution = preserveExecutionRunId != null && issue.executionRunId === preserveExecutionRunId &&
+        issue.executionRunId !== issue.checkoutRunId;
+      if (!keepExecution && issue.executionRunId && issue.executionRunId !== issue.checkoutRunId) {
         await tx.execute(
           sql`select ${heartbeatRuns.id} from ${heartbeatRuns} where ${heartbeatRuns.id} = ${issue.executionRunId} for no key update`,
         );
@@ -8796,9 +8971,7 @@ export function issueService(db: Db) {
         .update(issues)
         .set({
           checkoutRunId: null,
-          executionRunId: null,
-          executionAgentNameKey: null,
-          executionLockedAt: null,
+          ...(keepExecution ? {} : { executionRunId: null, executionAgentNameKey: null, executionLockedAt: null }),
           updatedAt: new Date(),
         })
         .where(
@@ -10550,7 +10723,7 @@ export function issueService(db: Db) {
       return listIssueReviewAttentionMap(dbOrTx, companyId, issueRows, options);
     },
 
-    listWakeableBlockedDependents: async (blockerIssueId: string) => {
+    listWakeableBlockedDependents: async (blockerIssueId: string, options?: { lockEdges: boolean }) => {
       const blockerIssue = await db
         .select({ id: issues.id, companyId: issues.companyId })
         .from(issues)
@@ -10564,7 +10737,7 @@ export function issueService(db: Db) {
         issueId: blockerIssueId,
       });
 
-      const directCandidates = await db
+      const edges = db
         .select({
           id: issues.id,
           assigneeAgentId: issues.assigneeAgentId,
@@ -10581,6 +10754,9 @@ export function issueService(db: Db) {
             isNull(issues.conversationAgentId),
           ),
         );
+      // Native completion already owns the child and then its parent. Serialize
+      // with removal's DELETE on the edge, never by locking the child from the parent.
+      const directCandidates = await (options?.lockEdges ? edges.for("key share", { of: issueRelations }) : edges);
 
       const reqCandidates =
         coordSatisfied.newlySatisfiedRecordRequirementIds.length > 0
@@ -12304,7 +12480,7 @@ export function issueService(db: Db) {
             projectRow?.executionWorkspacePolicy,
           );
           const defaultProjectWorkspaceId = await resolveConfiguredProjectDefaultWorkspaceId(tx, {
-            companyId, projectId, policy,
+            companyId, projectId,
           });
           const defaultExecutionWorkspaceSettings =
             defaultIssueExecutionWorkspaceSettingsForProject(
@@ -12836,38 +13012,6 @@ export function issueService(db: Db) {
       ) {
         throw unprocessable("in_progress issues require an assignee");
       }
-      if (patch.status === "in_progress") {
-        const dependencyReadiness =
-          blockedByIssueIds === undefined
-            ? (
-                await listIssueDependencyReadinessMap(
-                  dbOrTx,
-                  existing.companyId,
-                  [id],
-                )
-              ).get(id)
-            : null;
-        const unresolvedBlockerIssueIds =
-          blockedByIssueIds !== undefined
-            ? await listUnresolvedBlockerIssueIds(
-                dbOrTx,
-                existing.companyId,
-                blockedByIssueIds,
-              )
-            : (dependencyReadiness?.unresolvedBlockerIssueIds ?? []);
-        if (unresolvedBlockerIssueIds.length > 0) {
-          const unresolvedBlockers = await listUnresolvedBlockerDetails(
-            dbOrTx,
-            existing.companyId,
-            unresolvedBlockerIssueIds,
-            dependencyReadiness?.pendingFinalizeBlockerIssueIds,
-          );
-          throw unprocessable("Issue is blocked by unresolved blockers", {
-            unresolvedBlockerIssueIds,
-            unresolvedBlockers,
-          });
-        }
-      }
       const shouldValidateNextAssignee =
         Boolean(nextAssigneeAgentId) &&
         (issueData.assigneeAgentId !== undefined ||
@@ -12980,6 +13124,11 @@ export function issueService(db: Db) {
           .for("update")
           .then((rows: Array<typeof issues.$inferSelect>) => rows[0] ?? null);
         if (!receiptExisting) return null;
+        // A descriptor-only PATCH may have validated while a release was
+        // uncommitted. Its action belongs only on a still-blocked task.
+        if (issueData.unblockDescriptor && (issueData.status ?? receiptExisting.status) !== "blocked") {
+          throw unprocessable("unblockDescriptor requires blocked status");
+        }
         if (Object.keys(issueData).length || nextLabelIds !== undefined || blockedByIssueIds !== undefined) await assertAgentInteraction(tx as unknown as Db, {
           companyId: receiptExisting.companyId, actorAgentId, operation: "edit", issueId: id,
           texts: [
@@ -13036,6 +13185,28 @@ export function issueService(db: Db) {
         }
         if (beforeLockedUpdate) {
           await beforeLockedUpdate(tx, receiptExisting, patch);
+        }
+        // A run can gain a blocker before Stop saves its decision. Only a move
+        // into work needs clearance; distinguish it under the task row lock.
+        if (patch.status === "in_progress" && receiptExisting.status !== "in_progress") {
+          const dependencyReadiness = blockedByIssueIds === undefined
+            ? (await listIssueDependencyReadinessMap(tx, receiptExisting.companyId, [id])).get(id)
+            : null;
+          const unresolvedBlockerIssueIds = blockedByIssueIds !== undefined
+            ? await listUnresolvedBlockerIssueIds(tx, receiptExisting.companyId, blockedByIssueIds)
+            : (dependencyReadiness?.unresolvedBlockerIssueIds ?? []);
+          if (unresolvedBlockerIssueIds.length > 0) {
+            const unresolvedBlockers = await listUnresolvedBlockerDetails(
+              tx,
+              receiptExisting.companyId,
+              unresolvedBlockerIssueIds,
+              dependencyReadiness?.pendingFinalizeBlockerIssueIds,
+            );
+            throw unprocessable("Issue is blocked by unresolved blockers", {
+              unresolvedBlockerIssueIds,
+              unresolvedBlockers,
+            });
+          }
         }
         if (issueData.executionPolicy !== undefined) assertQualityReviewPolicyMutation({ previousPolicy: receiptExisting.executionPolicy, nextPolicy: issueData.executionPolicy, actorAgentId, actorUserId });
         if ((patch.status ?? receiptExisting.status) === "done" &&
@@ -13279,6 +13450,10 @@ export function issueService(db: Db) {
           || (patch.assigneeUserId !== undefined && patch.assigneeUserId !== receiptExisting.assigneeUserId);
         if (assigneeChanged) {
           patch.statusVersion = sql`${issues.statusVersion} + 1` as unknown as number;
+          if (receiptExisting.assigneeAgentId) {
+            const { invalidateReassignedCrash } = await import("./fresh-continuation-retry-fold.js");
+            await invalidateReassignedCrash(tx as unknown as Db, receiptExisting.companyId, id, receiptExisting.assigneeAgentId);
+          }
           // Invalidate human direction at the common assignment boundary, including
           // plugin/service writes that do not go through HTTP run cancellation.
           // Keep the requester attribution for audit; cancellation revokes its use.
@@ -13298,6 +13473,23 @@ export function issueService(db: Db) {
               sql`coalesce(${agentWakeupRequests.payload}->>'issueId', ${agentWakeupRequests.payload}->>'taskId',
                 ${agentWakeupRequests.payload}->'_paperclipWakeContext'->>'issueId',
                 ${agentWakeupRequests.payload}->'_paperclipWakeContext'->>'taskId') = ${id}`));
+        }
+        // Only an implicit final removal can release a dependency wait. Sync
+        // before the update so both the response and the status hooks see todo.
+        // Unlike an explicit status edit, keep the editing run's lease intact.
+        const clearWait = !assigneeChanged && receiptExisting.status === "blocked" && blockedByIssueIds?.length === 0 &&
+          patch.status === undefined && patch.unblockDescriptor == null;
+        if (clearWait) {
+          await syncBlockedByIssueIds(id, receiptExisting.companyId, [], {}, tx);
+          const release = await releaseAfterLastBlockerRemoval(tx, receiptExisting,
+            (previousRelationSummaries.get(id)?.blockedBy ?? []).map(row => row.id));
+          if (release) {
+            assertTransition(receiptExisting.status, release.status);
+            Object.assign(patch, release);
+          }
+        }
+        if (receiptExisting.status === "blocked" && issueData.status === "blocked" && !blockedByIssueIds?.length) {
+          await invalidateDependencyBlock(tx, receiptExisting, { userId: actorUserId, agentId: actorAgentId });
         }
         // Reasserting Blocked or changing its blockers is a fresh decision even
         // when the status string stays the same. Invalidate recovery's prior
@@ -13611,7 +13803,7 @@ export function issueService(db: Db) {
             tx,
           );
         }
-        if (blockedByIssueIds !== undefined) {
+        if (blockedByIssueIds !== undefined && !clearWait) {
           await syncBlockedByIssueIds(
             updated.id,
             existing.companyId,
@@ -13960,7 +14152,10 @@ export function issueService(db: Db) {
       checkoutRunId: string | null,
       options: {
         blockedState?: { lastStatusDecisionId: string; statusVersion: number };
+        continuationState?: { lastStatusDecisionId: string | null; statusVersion: number };
+        removal?: typeof agentWakeupRequests.$inferSelect;
         actorUserId?: string | null;
+        companyId?: string;
       } = {},
     ): Promise<
       Awaited<ReturnType<typeof withIssueLabels>>[number] & {
@@ -13969,25 +14164,28 @@ export function issueService(db: Db) {
         };
       }
     > => {
-      const issueCompany = await db
-        .select({ companyId: issues.companyId })
-        .from(issues)
-        .where(eq(issues.id, id))
-        .then((rows) => rows[0] ?? null);
-      if (!issueCompany) throw notFound("Issue not found");
-      await assertAssignableAgent(db, issueCompany.companyId, agentId, {
-        kind: "work",
-      });
-
+      const companyId =
+        options.companyId ??
+        (
+          await db
+            .select({ companyId: issues.companyId })
+            .from(issues)
+            .where(eq(issues.id, id))
+            .then((rows) => rows[0] ?? null)
+        )?.companyId;
+      if (!companyId) throw notFound("Issue not found");
       const now = new Date();
-      const activePauseHold = await treeControlSvc.getActivePauseHoldGate(
-        issueCompany.companyId,
-        id,
-      );
+      const [, activePauseHold, dependencyReadiness] = await Promise.all([
+        assertAssignableAgent(db, companyId, agentId, {
+          kind: "work",
+        }),
+        treeControlSvc.getActivePauseHoldGate(companyId, id),
+        listIssueDependencyReadinessMap(db, companyId, [id]),
+      ]);
       if (
         activePauseHold &&
         !(await isTreeHoldInteractionCheckoutAllowed(
-          issueCompany.companyId,
+          companyId,
           checkoutRunId,
           activePauseHold,
         ))
@@ -14005,21 +14203,18 @@ export function issueService(db: Db) {
         });
       }
 
-      await clearExecutionRunIfTerminal(id);
-      await clearCheckoutRunIfTerminal(id);
+      const clearedTerminalOwner = await clearExecutionRunIfTerminal(id, companyId);
+      await clearCheckoutRunIfTerminal(id, companyId, options.removal ? checkoutRunId : null);
 
-      const dependencyReadiness = await listIssueDependencyReadinessMap(
-        db,
-        issueCompany.companyId,
-        [id],
-      );
       const readiness = dependencyReadiness.get(id);
       const unresolvedBlockerIssueIds =
         readiness?.unresolvedBlockerIssueIds ?? [];
-      if (unresolvedBlockerIssueIds.length > 0) {
+      // Verified removals recheck the full graph under the checkout lock
+      // below. A conflict there settles the wait instead of failing setup.
+      if (!options.removal && unresolvedBlockerIssueIds.length > 0) {
         const unresolvedBlockers = await listUnresolvedBlockerDetails(
           db,
-          issueCompany.companyId,
+          companyId,
           unresolvedBlockerIssueIds,
           readiness?.pendingFinalizeBlockerIssueIds,
         );
@@ -14049,9 +14244,21 @@ export function issueService(db: Db) {
         : isNull(issues.executionRunId);
       const checkoutResult = await db.transaction(async tx => {
         await assertAgentInteraction(tx as unknown as Db, {
-          companyId: issueCompany.companyId, actorAgentId: agentId, operation: "assign",
+          companyId, actorAgentId: agentId, operation: "assign",
           issueId: id, targetAgentId: agentId, lock: true,
         });
+        if (options.removal) {
+          // Never adopt another checkout or undo a park between claim and start.
+          const [task] = await tx.select({ owner: issues.executionRunId }).from(issues).where(and(
+            eq(issues.companyId, companyId), eq(issues.id, id),
+          )).for("update");
+          // Only this checkout's terminal-owner cleanup can explain a vacant
+          // slot. Never adopt a different run's live claim or a new wait.
+          const canClaim = task?.owner === checkoutRunId || (clearedTerminalOwner && task?.owner === null);
+          if (!canClaim || !await removalStillCurrent(tx as unknown as Db, options.removal, id)) {
+            throw conflict("Issue checkout conflict");
+          }
+        }
         const checkoutPrevious = options.actorUserId
           ? await tx
               .select({
@@ -14063,7 +14270,7 @@ export function issueService(db: Db) {
                 originKind: issues.originKind,
               })
               .from(issues)
-              .where(eq(issues.id, id))
+              .where(and(eq(issues.id, id), eq(issues.companyId, companyId)))
               .for("update")
               .then((rows) => rows[0] ?? null)
           : null;
@@ -14080,13 +14287,15 @@ export function issueService(db: Db) {
               originKind: checkoutPrevious.originKind,
             })
           : undefined;
-        await notifyStatusCardIssueChange(tx, issueCompany.companyId);
-        await notifyIssueAttentionRetentionWork(tx, { companyId: issueCompany.companyId, issueId: id });
-        await notifyDeliveryWork(tx, DELIVERY_QUEUES.issueMonitors);
-        await notifyRunDispatch(tx, { companyId: issueCompany.companyId, issueId: id });
-        await notifyDeferredExecutionEligibility(tx, { companyId: issueCompany.companyId });
-        await notifyDeliveryWork(tx, DELIVERY_QUEUES.agentTimers);
-        await notifyRoutineExecutionStatus(tx, id);
+        await Promise.all([
+          notifyStatusCardIssueChange(tx, companyId),
+          notifyIssueAttentionRetentionWork(tx, { companyId, issueId: id }),
+          notifyDeliveryWork(tx, DELIVERY_QUEUES.issueMonitors),
+          notifyRunDispatch(tx, { companyId, issueId: id }),
+          notifyDeferredExecutionEligibility(tx, { companyId }),
+          notifyDeliveryWork(tx, DELIVERY_QUEUES.agentTimers),
+          notifyRoutineExecutionStatus(tx, id),
+        ]);
         const row = await tx
           .update(issues)
           .set({
@@ -14095,7 +14304,7 @@ export function issueService(db: Db) {
             checkoutRunId,
             executionRunId: checkoutRunId,
             status: "in_progress",
-            startedAt: now,
+            startedAt: options.continuationState ? issues.startedAt : now,
             updatedAt: now,
             ...(claimedResponsibleUserId !== undefined ? { responsibleUserId: claimedResponsibleUserId } : {}),
             ...(expectedStatuses.includes("blocked") ? {
@@ -14107,7 +14316,14 @@ export function issueService(db: Db) {
           .where(
             and(
               eq(issues.id, id),
+              eq(issues.companyId, companyId),
               inArray(issues.status, expectedStatuses),
+              options.continuationState ? and(
+                eq(issues.assigneeAgentId, agentId),
+                eq(issues.statusVersion, options.continuationState.statusVersion),
+                sql`${issues.lastStatusDecisionId} is not distinct from ${options.continuationState.lastStatusDecisionId}`,
+                sql`${issues.executionRunId} = ${checkoutRunId}`,
+              ) : undefined,
               options.blockedState ? or(
                 ne(issues.status, "blocked"),
                 and(eq(issues.lastStatusDecisionId, options.blockedState.lastStatusDecisionId),
@@ -14149,6 +14365,9 @@ export function issueService(db: Db) {
         }
         return enriched;
       }
+      // An automatic continuation cannot repair or adopt a newer checkout.
+      if (options.continuationState) throw conflict("Issue checkout conflict", { issueId: id });
+      if (options.removal) throw conflict("Issue checkout conflict");
 
       const current = await db
         .select({
@@ -14159,7 +14378,7 @@ export function issueService(db: Db) {
           executionRunId: issues.executionRunId,
         })
         .from(issues)
-        .where(eq(issues.id, id))
+        .where(and(eq(issues.id, id), eq(issues.companyId, companyId)))
         .then((rows) => rows[0] ?? null);
 
       if (!current) throw notFound("Issue not found");
@@ -14173,7 +14392,7 @@ export function issueService(db: Db) {
         checkoutRunId
       ) {
         const adopted = await db.transaction(async tx => {
-          await notifyStatusCardIssueChange(tx, issueCompany.companyId);
+          await notifyStatusCardIssueChange(tx, companyId);
           return tx
           .update(issues)
           .set({
@@ -14184,6 +14403,7 @@ export function issueService(db: Db) {
           .where(
             and(
               eq(issues.id, id),
+              eq(issues.companyId, companyId),
               eq(issues.status, "in_progress"),
               eq(issues.assigneeAgentId, agentId),
               isNull(issues.checkoutRunId),
@@ -14239,7 +14459,7 @@ export function issueService(db: Db) {
         const executionRun = await db.select().from(heartbeatRuns)
           .where(eq(heartbeatRuns.id, current.executionRunId)).then(rows => rows[0] ?? null);
         const stale = !executionRun || TERMINAL_HEARTBEAT_RUN_STATUSES.has(executionRun.status);
-        if (stale && !isExplicitContinuationRetryClaim({ ...current, companyId: issueCompany.companyId }, executionRun)) {
+        if (stale && !isExplicitContinuationRetryClaim({ ...current, companyId }, executionRun)) {
           const now = new Date();
           const adoptionSet: Record<string, unknown> = {
             assigneeAgentId: agentId,
@@ -14256,22 +14476,25 @@ export function issueService(db: Db) {
           const staleExecutionRunId = current.executionRunId;
           const adopted = await db.transaction(async tx => {
             await tx.execute(sql`select ${issues.id} from ${issues} where ${issues.id} = ${id}
-              and ${issues.companyId} = ${issueCompany.companyId} for update`);
+              and ${issues.companyId} = ${companyId} for update`);
             if (await nativeManualAdmissionHoldsExecution(tx as unknown as Db,
-              { companyId: issueCompany.companyId, runId: staleExecutionRunId, issueId: id })) return null;
-            await notifyStatusCardIssueChange(tx, issueCompany.companyId);
-            await notifyIssueAttentionRetentionWork(tx, { companyId: issueCompany.companyId, issueId: id });
-            await notifyDeliveryWork(tx, DELIVERY_QUEUES.issueMonitors);
-            await notifyRunDispatch(tx, { companyId: issueCompany.companyId });
-            await notifyDeferredExecutionEligibility(tx, { companyId: issueCompany.companyId });
-            await notifyDeliveryWork(tx, DELIVERY_QUEUES.agentTimers);
-            await notifyRoutineExecutionStatus(tx, id);
+              { companyId, runId: staleExecutionRunId, issueId: id })) return null;
+            await Promise.all([
+              notifyStatusCardIssueChange(tx, companyId),
+              notifyIssueAttentionRetentionWork(tx, { companyId, issueId: id }),
+              notifyDeliveryWork(tx, DELIVERY_QUEUES.issueMonitors),
+              notifyRunDispatch(tx, { companyId }),
+              notifyDeferredExecutionEligibility(tx, { companyId }),
+              notifyDeliveryWork(tx, DELIVERY_QUEUES.agentTimers),
+              notifyRoutineExecutionStatus(tx, id),
+            ]);
             return tx
               .update(issues)
               .set(adoptionSet)
               .where(
                 and(
                   eq(issues.id, id),
+                  eq(issues.companyId, companyId),
                   inArray(issues.status, expectedStatuses),
                   eq(issues.executionRunId, staleExecutionRunId),
                   or(
@@ -15123,6 +15346,8 @@ export function issueService(db: Db) {
         createdAt?: Date | string | null;
         clientRequestId?: string;
         proactiveChatMessage?: { sourceTaskId: string; userId: string };
+        /** The headless route owns the locked cursor and request-key check, not run/body deduplication. */
+        headlessPeerComment?: { id: string; actorProfile: string | null; noSync: boolean };
         /** Server-only: authenticated Paperclip messages also belong in the Slack thread. */
         mirrorToSlack?: boolean;
       },
@@ -15229,6 +15454,7 @@ export function issueService(db: Db) {
         throw forbidden("Chat message provenance is server-owned");
       }
       const peerChatMessage = Boolean(issue.conversationAgentId && actor.agentId && issue.conversationAgentId !== actor.agentId);
+      if (options?.headlessPeerComment && !peerChatMessage) throw conflict("The conversation target changed");
       // Plugin tool calls carrying a run remain run-authored output and must
       // pass cancellation/session fences. Only run-less ingress is input.
       const conversationAgentInput = options?.allowConversationAgentInput === true
@@ -15250,18 +15476,12 @@ export function issueService(db: Db) {
           if (run?.status !== "running" || run.agentId !== actor.agentId || run.companyId !== issue.companyId) {
             throw forbidden("An agent can post in another agent's chat only from its own running run");
           }
-          if (!run.responsibleUserId || run.responsibleUserId !== current.conversationUserId
-            || (actor.onBehalfOfUserId !== undefined && actor.onBehalfOfUserId !== current.conversationUserId)) {
+          const samePerson = run.responsibleUserId && run.responsibleUserId === current.conversationUserId
+            && (actor.onBehalfOfUserId === undefined || actor.onBehalfOfUserId === current.conversationUserId);
+          if (!samePerson && !await agentPeerAccess(dbOrTx, { type: "agent", companyId: run.companyId, agentId: run.agentId }, issue.companyId, "contact")) {
             throw forbidden("An agent can post in another agent's chat only while it acts for the person who owns that chat");
           }
-          await dbOrTx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`issue-privacy-tree:${issue.companyId}`}, 0))`);
-          const [source] = typeof runTaskId === "string" && isUuidLike(runTaskId)
-            ? await dbOrTx.select().from(issues).where(and(eq(issues.id, runTaskId), eq(issues.companyId, issue.companyId)))
-            : [];
-          if (!source) throw forbidden("An agent can post in another agent's chat only from a task-bound run");
-          if (!(await canActorReadIssuePrivacy(dbOrTx, { type: "none" }, source))) {
-            throw forbidden("Restricted task content cannot be sent to a company-visible chat");
-          }
+          await assertPublicPeerCommentSource(dbOrTx, issue.companyId, runTaskId);
         } else if (options?.proactiveChatMessage) {
           if (run?.status !== "running" || run.agentId !== actor.agentId || run.companyId !== issue.companyId
             || runTaskId !== options.proactiveChatMessage.sourceTaskId || runTaskId === issueId
@@ -15407,7 +15627,7 @@ export function issueService(db: Db) {
             : (options?.metadata ?? null),
         );
       let comment: typeof issueComments.$inferSelect | null = null;
-      if (createdByRunId && !options?.proactiveChatMessage && !(actor.userId && options?.clientRequestId)) {
+      if (createdByRunId && !options?.proactiveChatMessage && !options?.headlessPeerComment && !(actor.userId && options?.clientRequestId)) {
         const existing = await dbOrTx
           .select()
           .from(issueComments)
@@ -15523,6 +15743,11 @@ export function issueService(db: Db) {
           authorType,
           createdByRunId,
           body: redactedBody,
+          ...(options?.headlessPeerComment ? {
+            id: options.headlessPeerComment.id,
+            actorProfile: options.headlessPeerComment.actorProfile,
+            noSync: options.headlessPeerComment.noSync,
+          } : {}),
           clientRequestId: options?.clientRequestId ?? null,
           presentation,
           metadata,
@@ -16305,7 +16530,7 @@ export function issueService(db: Db) {
         .where(eq(issueAttachments.id, id))
         .then((rows) => rows[0] ?? null),
 
-    removeAttachment: async (id: string, options?: { mcpCleanup?: McpAttachmentCleanup | null; actorAgentId?: string | null }) =>
+    removeAttachment: async (id: string, options?: { actorAgentId?: string | null }) =>
       db.transaction(async (tx) => {
         const existing = await tx
           .select({
@@ -16335,14 +16560,16 @@ export function issueService(db: Db) {
         await assertAgentInteraction(tx, { companyId: existing.companyId, actorAgentId: options?.actorAgentId,
           operation: "edit", issueId: existing.issueId, lock: true });
         await notifyIssueGraphRecovery(tx, { companyId: existing.companyId, issueId: existing.issueId });
-        await tx.delete(issueAttachments).where(eq(issueAttachments.id, id));
-        await tx.delete(assets).where(eq(assets.id, existing.assetId));
-        if (options?.mcpCleanup?.id === existing.id && options.mcpCleanup.companyId === existing.companyId
-          && options.mcpCleanup.issueId === existing.issueId && options.mcpCleanup.provider === existing.provider
-          && options.mcpCleanup.objectKey === existing.objectKey) {
-          await recordMcpAttachmentCleanup(tx, options.mcpCleanup);
-        }
-        return existing;
+        const [removed] = await tx.delete(issueAttachments).where(and(eq(issueAttachments.companyId, existing.companyId),
+          eq(issueAttachments.id, id), eq(issueAttachments.assetId, existing.assetId))).returning({ id: issueAttachments.id });
+        if (!removed) return null;
+        await tx.delete(assets).where(and(eq(assets.companyId, existing.companyId), eq(assets.id, existing.assetId)));
+        // Never delete bytes before the metadata transaction commits. A cut request leaves the existing
+        // storage worker a durable cleanup record, or rolls back both the removal and that record.
+        await notifyDeliveryWork(tx, DELIVERY_QUEUES.toolConnectionContentDeletion);
+        const [cleanup] = await tx.insert(storedObjectDeletions).values({ companyId: existing.companyId,
+          kind: "asset", objectKey: existing.objectKey }).returning({ id: storedObjectDeletions.id });
+        return { ...existing, cleanupId: cleanup!.id };
       }),
 
     findMentionedAgents: async (companyId: string, body: string) => {
