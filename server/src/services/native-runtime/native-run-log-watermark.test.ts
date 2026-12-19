@@ -13,7 +13,8 @@ import { validatePrpEvent, type PrpEvent } from "../../vendor/paperclip-runner/i
 import { instanceSettingsService } from "../instance-settings.js";
 import type { CurrentUserRedactionOptions } from "../../log-redaction.js";
 import { createHeartbeatRunOutput } from "../heartbeat/run-output.js";
-import { compactRunLogChunk } from "../heartbeat/run-log.js";
+import { withPreBacktickAssignmentRule } from "@paperclipai/adapter-utils";
+import { compactRunLogChunk, redactCanonicalNativeRunLogChunk } from "../heartbeat/run-log.js";
 import { createObjectRunLogStore } from "../object-run-log-store.js";
 import { nativeSha256 } from "./canonical.js";
 import { createNativeRunLogCoverageVerifier, formatNativeRunLogEvent } from "./native-run-log-export.js";
@@ -222,6 +223,29 @@ describe.skipIf(!support.supported)("native run log source watermarks", () => {
     const chunk = compactRunLogChunk(formatNativeRunLogEvent(event), undefined, { redactInvitations: false });
     expect(chunk).toContain(token);
     expect(chunk).toContain("[paperclip truncated run log chunk: omitted ");
+    await store.append(handle, { stream: "stdout", ts: "legacy", seq: 1, sourceCursor: 2, chunk });
+    await store.finalize(handle);
+    const prefix = await readAll(store, handle);
+    await f.persist(f.event(2), 5);
+    await f.settle(handle.logRef);
+    const cold = f.store();
+    await recoverSettledNativeRunLog(db, cold, handle.logRef, async () => ({ enabled: false }));
+    const content = (await cold.read(handle)).content;
+    expect(content.startsWith(prefix)).toBe(true);
+    expect(content.trim().split("\n")).toHaveLength(2);
+  });
+
+  it.each(["compacted", "canonical"] as const)("cold-recovers a %s event that an earlier release wrote with a backtick-quoted secret in clear", async (kind) => {
+    // Written before backtick-quoted values were masked: the stored chunk keeps the value, and the release that
+    // masks it must still prove that prefix instead of refusing the run's log. The value is made up.
+    const f = await fixture(), store = f.store(), handle = await store.begin(f.binding);
+    const said = "Saved HANDOVER_TOKEN=`legacyBacktick42` for the next seat.";
+    const event = toolEvent(f, kind === "compacted" ? `${said} ${"retained output ".repeat(5000)}`.slice(0, 65_536) : said);
+    await f.persist(event, 2);
+    const chunk = withPreBacktickAssignmentRule(() => kind === "compacted"
+      ? compactRunLogChunk(formatNativeRunLogEvent(event))
+      : redactCanonicalNativeRunLogChunk(formatNativeRunLogEvent(event), { redactIdentity: value => value, currentUser: { enabled: false } }));
+    expect(chunk).toContain("legacyBacktick42");
     await store.append(handle, { stream: "stdout", ts: "legacy", seq: 1, sourceCursor: 2, chunk });
     await store.finalize(handle);
     const prefix = await readAll(store, handle);

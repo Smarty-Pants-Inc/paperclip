@@ -1,3 +1,5 @@
+import { withPreBacktickAssignmentRule } from "@paperclipai/adapter-utils";
+import { redactNativeResultText } from "../../redaction.js";
 import { notifyChatRunMilestones } from "../chat-run-milestone-notifications.js";
 import { notifyNativeFinalizationWork } from "../native-finalization-notifications.js";
 import { accessService } from "../access.js";
@@ -4107,6 +4109,17 @@ describe("native external-chat response wait", () => {
       ).toBe(false);
     },
   );
+
+  it("authorizes a committed response whose run kept a copy masked before backtick-quoted values were masked", async () => {
+    // A run finalized by the earlier release kept its result copy masked with that release's rule, so a
+    // backtick-quoted value is still in it; the response committed for it stays presentable after the upgrade.
+    const fixture = await seedWaitTurn("telegram", [], { summary: "Saved HANDOVER_TOKEN=`legacyBacktick42` and API_TOKEN=plainLegacy99 for the next seat." });
+    await seedPriorCompletionReview(fixture);
+    const resultJson = await finishReviewResponse(fixture);
+    resultJson.nativeResult = withPreBacktickAssignmentRule(() => redactNativeResultText(fixture.result)) as unknown as Record<string, unknown>;
+    expect(JSON.stringify(resultJson.nativeResult)).toContain("legacyBacktick42");
+    expect(await authorizeNativeChatReviewPresentation(db, { ...fixture, resultJson })).toBe(true);
+  });
 
   it.each([
     "gate_changed",

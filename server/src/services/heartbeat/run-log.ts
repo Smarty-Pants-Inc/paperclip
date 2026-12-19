@@ -1,3 +1,4 @@
+import { withPreBacktickAssignmentRule } from "@paperclipai/adapter-utils";
 import { appendWithByteCap, MAX_EXCERPT_BYTES, parseObject } from "../../adapters/utils.js";
 import { REDACTED_EVENT_VALUE, redactSensitiveText, sanitizeRecord } from "../../redaction.js";
 import { redactInvitationTokens } from "../../middleware/invitation-token-redaction.js";
@@ -177,15 +178,19 @@ export function redactCanonicalNativeRunLogChunk(chunk: string, options: Canonic
  */
 export function* canonicalNativeRunLogRedactionForms(chunk: string, options: CanonicalNativeLogRedaction) {
   // Current invite-token redaction first; logs written by an earlier release
-  // kept the token and must still verify after an upgrade.
-  for (const redactInvitations of [true, false]) {
-    for (const enabled of [false, true])
-      yield redactCanonicalNativeRunLogChunk(chunk, {
-        ...options, redactInvitations, currentUser: { ...options.currentUser, enabled },
-      });
-    for (const enabled of [false, true])
-      yield compactRunLogChunk(redactCurrentUserText(options.redactIdentity(chunk), {
-        ...options.currentUser, enabled,
-      }), Number.MAX_SAFE_INTEGER, { redactInvitations });
+  // kept the token and must still verify after an upgrade. Logs written before
+  // backtick-quoted values were masked come last, with that release's rule.
+  for (const preBacktick of [false, true]) {
+    const form = (write: () => string) => preBacktick ? withPreBacktickAssignmentRule(write) : write();
+    for (const redactInvitations of [true, false]) {
+      for (const enabled of [false, true])
+        yield form(() => redactCanonicalNativeRunLogChunk(chunk, {
+          ...options, redactInvitations, currentUser: { ...options.currentUser, enabled },
+        }));
+      for (const enabled of [false, true])
+        yield form(() => compactRunLogChunk(redactCurrentUserText(options.redactIdentity(chunk), {
+          ...options.currentUser, enabled,
+        }), Number.MAX_SAFE_INTEGER, { redactInvitations }));
+    }
   }
 }

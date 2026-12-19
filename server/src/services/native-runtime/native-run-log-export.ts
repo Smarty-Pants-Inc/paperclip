@@ -4,6 +4,7 @@ import { heartbeatRunEvents, type Db } from "@paperclipai/db";
 import { validatePrpEvent, type PrpEvent } from "../../vendor/paperclip-runner/index.js";
 import { nativeSha256 } from "./canonical.js";
 import type { RunLogHandle, RunLogStore } from "../run-log-store.js";
+import { withPreBacktickAssignmentRule } from "@paperclipai/adapter-utils";
 import { compactRunLogChunk } from "../heartbeat/run-log.js";
 import { MAX_RUN_LOG_RECORD_BYTES } from "../run-log-record-limits.js";
 import { logger } from "../../middleware/logger.js";
@@ -149,10 +150,12 @@ function restoreCompactedEvent(chunk: string, source: unknown): unknown {
     const encoded = JSON.stringify(value), end = leading.length + omitted;
     if (end >= encoded.length || !encoded.startsWith(leading) || !tail.startsWith(encoded.slice(end))) continue;
     const restored = head + encoded.slice(leading.length, end) + tail;
-    // Records written before invite tokens were redacted still hold the token;
-    // prove them with the compactor of that release.
-    if (![true, false].some(redactInvitations =>
-      compactRunLogChunk(restored, undefined, { redactInvitations }) === chunk)) continue;
+    // Records written before invite tokens, or backtick-quoted values, were
+    // redacted still hold them; prove them with the compactor of that release.
+    if (![true, false].some(redactInvitations => [false, true].some(preBacktick => {
+      const compact = () => compactRunLogChunk(restored, undefined, { redactInvitations });
+      return (preBacktick ? withPreBacktickAssignmentRule(compact) : compact()) === chunk;
+    }))) continue;
     try {
       const envelope = JSON.parse(restored);
       if (envelope.type === "paperclip.prp.event" && matchesPublishedEvent(source, envelope.event))
