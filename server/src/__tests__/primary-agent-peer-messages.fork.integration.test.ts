@@ -1,9 +1,10 @@
 // test-budget:allow-standalone-db: exercise the authenticated agent routes and the company and private project boundaries together.
 import { randomUUID } from "node:crypto";
-import { and, eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
-  agents, agentTaskSessions, agentWakeupRequests, authUsers, companyMemberships, heartbeatRunEvents, heartbeatRuns, instanceUserRoles,
+  activityLog, agentConfigRevisions, agents, agentTaskSessions, agentWakeupRequests, authUsers, companyMemberships,
+  heartbeatRunEvents, heartbeatRuns, instanceUserRoles,
   issueComments, issues, principalPermissionGrants, projects, userCompanyPreferences,
 } from "@paperclipai/db";
 import { createLocalAgentJwt } from "../agent-auth-jwt.js";
@@ -342,6 +343,23 @@ describe.skipIf(!recoveryPostgresSupport.supported)("primary agents acting for d
     expect([403, 404]).toContain(await call(`/issues/${foreign}/access-grants`));
   });
 
+  it("does not use owner-primary visibility to delete another person's private task or project", async () => {
+    const { companyId, person, responseFor } = await conversation("owner", "open");
+    const { db } = server;
+    const project = randomUUID(), task = randomUUID();
+    await db.insert(projects).values({ id: project, companyId, name: "Private project", visibility: "private", privacyOwnerUserId: person });
+    await db.insert(issues).values({ id: task, companyId, title: "Private task", visibility: "private",
+      privacyRootIssueId: task, responsibleUserId: person });
+    // Roll back even on a regression: reaching either foreign key is not an authorization refusal.
+    await db.execute(sql`create table test_keep_private_rows (
+      task uuid references issues(id) on delete restrict, project uuid references projects(id) on delete restrict)`);
+    await db.execute(sql`insert into test_keep_private_rows values (${task}, ${project})`);
+    for (const path of [`/issues/${task}`, `/projects/${project}`]) {
+      expect((await responseFor(path)).status, `read ${path}`).toBe(200);
+      expect.soft((await responseFor(path, undefined, "DELETE")).status, `delete ${path}`).toBe(404);
+    }
+  });
+
   const authorityCases = [
     ["owner", true, true], ["instance_admin", true, true], ["member", true, false], ["owner", false, false],
   ] as const;
@@ -407,19 +425,57 @@ describe.skipIf(!recoveryPostgresSupport.supported)("primary agents acting for d
     }
   });
 
+  it.each([false, true])("protects a peer's model, runner and adapter (configure grant=%s)", async granted => {
+    const { companyId, peer, chat, responseFor, sender, agentId } = await conversation("owner", "open");
+    const { db } = server;
+    if (granted) {
+      await db.insert(companyMemberships).values({ companyId, principalType: "agent", principalId: agentId,
+        status: "active", membershipRole: "member" }).onConflictDoNothing();
+      for (const [principalType, principalId] of [["agent", agentId], ["user", sender]] as const) {
+        await db.insert(principalPermissionGrants).values({ companyId, principalType, principalId,
+          permissionKey: "agents:configure" }).onConflictDoNothing();
+      }
+    }
+    const session = randomUUID(), revision = randomUUID();
+    await db.insert(agentConfigRevisions).values({ companyId, agentId: peer, id: revision, beforeConfig: {},
+      afterConfig: { adapterType: "paperclip_runner", adapterConfig: { model: "gpt-5.4" } } });
+    await db.insert(agentTaskSessions).values({ id: session, companyId, agentId: peer, taskKey: chat,
+      adapterType: "paperclip_runner", sessionDisplayId: randomUUID() });
+    await db.execute(sql`create table if not exists test_keep_session (saved uuid references agent_task_sessions(id) on delete restrict)`);
+    await db.execute(sql`insert into test_keep_session values (${session})`);
+    for (const patch of [
+      { adapterConfig: { model: "gpt-5.4" } },
+      { title: "Profile plus model", adapterConfig: { model: "gpt-5.4" } },
+      { adapterType: "process" },
+      { runner: "paperclip" },
+      { runtimeConfig: { heartbeat: { enabled: false } } },
+    ]) {
+      const response = await responseFor(`/agents/${peer}`, patch, "PATCH");
+      expect.soft(response.status, JSON.stringify(patch)).toBe(403);
+    }
+    expect.soft((await responseFor(`/agents/${peer}/config-revisions/${revision}/rollback`, {})).status, "rollback").toBe(403);
+    expect(await db.select({ id: agentTaskSessions.id }).from(agentTaskSessions)
+      .where(and(eq(agentTaskSessions.companyId, companyId), eq(agentTaskSessions.agentId, peer)))).toEqual([{ id: session }]);
+  });
+
   it.each(authorityCases)("%s, primary=%s: manage a peer without becoming the board", async (role, primary, allowed) => {
-    const { peer, responseFor } = await conversation(role, "open", primary);
+    const { companyId, agentId, runId, peer, responseFor } = await conversation(role, "open", primary);
     const changes = [
       ["PATCH", "", { title: "Test title" }],
       ["PUT", "/instructions-bundle/file", { path: "AGENTS.md", content: "Test instructions", baseRevisionId: null }],
       ["POST", "/skills/sync", { desiredSkills: [], mode: "replace" }],
       ["POST", "/pause", {}],
+      ["POST", "/resume", {}],
     ] as const;
     for (const [method, path, body] of changes) {
       const response = await responseFor(`/agents/${peer}${path}`, body, method);
       expect.soft(response.status, `${method} ${path}`).toBe(allowed ? 200 : 403);
       await response.body?.cancel();
     }
+    const pauses = await server.db.select({ type: activityLog.actorType, id: activityLog.actorId,
+      agentId: activityLog.agentId, runId: activityLog.runId }).from(activityLog).where(and(
+        eq(activityLog.companyId, companyId), eq(activityLog.entityId, peer), eq(activityLog.action, "agent.paused")));
+    expect(pauses).toEqual(allowed ? [{ type: "agent", id: agentId, agentId, runId }] : []);
     expect((await responseFor(`/agents/${peer}/runtime-state/reset-session`, {})).status).toBe(403);
   });
 });

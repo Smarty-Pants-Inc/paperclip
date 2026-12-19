@@ -2003,7 +2003,8 @@ function inlineAgentFileMimeType(filename: string): string | null {
     if (denial) throw forbidden(denial.explanation, authorizationDeniedDetails(denial));
   }
 
-  async function assertCanUpdateAgent(req: Request, targetAgent: { id: string; companyId: string }) {
+  async function assertCanUpdateAgent(req: Request, targetAgent: { id: string; companyId: string },
+    primaryPeerOperation?: "profile" | "skills" | "pause" | "resume") {
     if (!hasCompanyAccess(req, targetAgent.companyId)) {
       throw notFound("Agent not found");
     }
@@ -2012,13 +2013,14 @@ function inlineAgentFileMimeType(filename: string): string | null {
       actor: req.actor,
       action: "agent_config:update",
       resource: { type: "agent", companyId: targetAgent.companyId, agentId: targetAgent.id },
+      ...(primaryPeerOperation ? { scope: { primaryPeerOperation } } : {}),
     });
     if (decision.allowed) return;
     throw forbidden(decision.explanation, authorizationDeniedDetails(decision));
   }
 
   async function assertBoardOrOwnerPeerPause(req: Request, target: { id: string; companyId: string }) {
-    if (await canManagePrimaryPeer(db, req.actor, target)) return assertCanUpdateAgent(req, target);
+    if (await canManagePrimaryPeer(db, req.actor, target)) return assertCanUpdateAgent(req, target, "pause");
     assertBoard(req);
   }
 
@@ -2949,12 +2951,13 @@ function inlineAgentFileMimeType(filename: string): string | null {
     req: Request,
     targetAgent: { id: string; companyId: string },
     targetKeys: string[],
+    primaryPeerOperation: "instructions" | "profile",
   ) {
     if (!hasCompanyAccess(req, targetAgent.companyId)) {
       throw notFound("Agent not found");
     }
     assertCompanyAccess(req, targetAgent.companyId);
-    const changeScope = { requiresChangeGrant: true };
+    const changeScope = { requiresChangeGrant: true, primaryPeerOperation };
     const decision = await access.decide({
       actor: req.actor,
       action: "agent_config:update",
@@ -3000,6 +3003,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
       req,
       targetAgent,
       [agentInstructionsChangeTargetKey(targetAgent.id)],
+      "instructions",
     );
   }
 
@@ -3011,6 +3015,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
       req,
       targetAgent,
       [agentProfileChangeTargetKey(targetAgent.id)],
+      "profile",
     );
   }
 
@@ -3024,7 +3029,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
       actor: req.actor,
       action: "agent_config:update",
       resource: { type: "agent", companyId: targetAgent.companyId, agentId: targetAgent.id },
-      scope: { requiresChangeGrant: true },
+      scope: { requiresChangeGrant: true, primaryPeerOperation: "resume" },
     });
     if (decision.allowed) return;
     throw forbidden(decision.explanation, authorizationDeniedDetails(decision));
@@ -4414,7 +4419,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
       const id = req.params.id as string;
       const agent = await getAccessibleResource(req, res, svc.getById(id), "Agent not found");
       if (!agent) return;
-      await assertCanUpdateAgent(req, agent);
+      await assertCanUpdateAgent(req, agent, "skills");
 
       const previousDesiredSkills = new Set(
         readPaperclipSkillSyncPreference(agent.adapterConfig as Record<string, unknown>).desiredSkills,
@@ -6357,6 +6362,13 @@ function inlineAgentFileMimeType(filename: string): string | null {
       return;
     }
 
+    // Check the original validated keys before any runner options are consumed or normalized.
+    const primaryPeer = await canManagePrimaryPeer(db, req.actor, existing);
+    if (primaryPeer && Object.keys(req.body).some(key => key !== "expectedConfigurationRevision"
+        && !(key === "status" && (req.body.status === "paused" || req.body.status === "idle"))
+        && !(AGENT_PROFILE_CHANGE_CONSENT_FIELDS as readonly string[]).includes(key))) {
+      throw forbidden("A primary agent can change a peer's profile, pause it or resume it, but cannot change its execution settings.");
+    }
     const runtimeSettings = req.body.runtimeSettings;
     if (runtimeSettings) await assertCanConfigureAgentSetup(req, existing);
     const patchData = runtimeSettings
@@ -6370,7 +6382,8 @@ function inlineAgentFileMimeType(filename: string): string | null {
       throw conflict("Agent configuration changed while you were editing. Reload the saved configuration and apply your changes again.");
     }
     if (expectedConfigurationRevision) {
-      await assertCanConfigureAgentSetup(req, existing);
+      if (primaryPeer) await assertCanUpdateAgent(req, existing, "profile");
+      else await assertCanConfigureAgentSetup(req, existing);
       const displayed = redactAgentConfiguration(existing)!;
       for (const key of ["adapterConfig", "runtimeConfig", "metadata"] as const) {
         if (hasOwn(patchData, key)) {
@@ -6700,9 +6713,12 @@ function inlineAgentFileMimeType(filename: string): string | null {
     const profileOnlyChange = touchesProfileFields && Object.keys(patchData).every((key) =>
       (AGENT_PROFILE_CHANGE_CONSENT_FIELDS as readonly string[]).includes(key),
     );
+    // The lifecycle check above is sufficient only for a status-only peer change.
+    const peerStatusOnly = primaryPeer && (requestedStatus === "paused" || requestedStatus === "idle")
+      && Object.keys(patchData).length === 0;
     if (profileOnlyChange) {
       await assertCanApplyAgentProfileChange(req, existing);
-    } else {
+    } else if (!peerStatusOnly) {
       await assertCanConfigureAgentSetup(req, existing);
     }
 
@@ -6801,11 +6817,14 @@ function inlineAgentFileMimeType(filename: string): string | null {
       : unsettled.length ? { state: "stop_pending", runIds: unsettled.map(run => run.runId), runs: unsettled } : null;
     const stopPending = stop?.state === "stop_pending";
 
+    const actor = getActorInfo(req);
     await logActivity(db, {
       companyId: agent.companyId,
-      actorType: manager ? "agent" : "user",
-      actorId: manager ? manager.actorId : req.actor.userId ?? "board",
-      ...(manager ? { agentId: manager.agentId, runId: manager.runId, agentApiKeyId: manager.agentApiKeyId } : {}),
+      actorType: actor.actorType,
+      actorId: actor.actorId,
+      agentId: actor.agentId,
+      runId: actor.runId,
+      agentApiKeyId: actor.agentApiKeyId,
       action: "agent.paused",
       entityType: "agent",
       entityId: agent.id,
