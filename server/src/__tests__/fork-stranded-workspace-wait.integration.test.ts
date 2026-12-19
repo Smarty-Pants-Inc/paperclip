@@ -139,12 +139,14 @@ describe("a stranded task waiting for a shared workspace", () => {
     const heartbeat = heartbeatService(db);
     if (dispatch.dispatched) {
       await dispatch.resultPromise;
-      // A normal turn can settle. No recovery code gets to retire the inherited process.
+      expect(await db.select({ status: heartbeatRuns.status, pid: heartbeatRuns.processPid }).from(heartbeatRuns)
+        .where(eq(heartbeatRuns.id, run.id))).toEqual([{ status: "running", pid: 11_356 }]);
+      // Stand in for successful completion after dispatch, without starting a provider.
       await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, run.id));
       await db.update(nativeRunFinalizations).set({ phase: "committed" }).where(eq(nativeRunFinalizations.runId, run.id));
       await heartbeat.releaseEnvironmentLeasesForRun({ companyId: f.companyId, agentId: f.agentId, runId: run.id, status: "succeeded" });
     } else {
-      expect(dispatch.cancellation).toMatchObject({ outcome: "cancelled", errorCode: "issue_waiting_for_response" });
+      expect(dispatch).toMatchObject({ cancellation: { outcome: "cancelled", errorCode: "issue_waiting_for_response" } });
       await finishPreparation(f, run.id, false);
     }
     expect.soft(calls).toBe(1);

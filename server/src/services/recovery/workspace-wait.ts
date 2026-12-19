@@ -42,9 +42,12 @@ export async function originalWorkspaceWaiter(db: Db, companyId: string, issueId
   return waiter ?? null;
 }
 
-// A fresh wake may carry workspace context but has no backoff of its own.
+// A fresh wake has no backoff. Even before its first handoff a warm retry
+// can carry the prior session's process, which startup cleanup cannot retire.
 export const scheduledWorkspaceRetry = sql`${heartbeatRuns.scheduledRetryReason} = 'transient_failure'
-  and ${heartbeatRuns.scheduledRetryAt} is not null and ${heartbeatRuns.usageJson} #> '{budgetDispatch,handedOffAt}' is null`;
+  and ${heartbeatRuns.scheduledRetryAt} is not null and ${heartbeatRuns.usageJson} #> '{budgetDispatch,handedOffAt}' is null
+  and ${heartbeatRuns.processPid} is null and ${heartbeatRuns.processGroupId} is null and ${heartbeatRuns.processStartedAt} is null
+  and ${heartbeatRuns.runnerProfileJson}->>'inheritedProcessIdentityRunId' is null`;
 
 // Only an untouched selection can be settled after a monitor refusal. A
 // same-run resume may already hold a lease even at provider attempt zero.
