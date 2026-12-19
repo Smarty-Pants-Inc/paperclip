@@ -6,7 +6,7 @@ import { notifyDeferredExecutionWork } from "../../../services/deferred-executio
 import { upsertParkedAgentMessageNotice, writeDeferredExecutionWait } from "../../../services/deferred-execution-wait.js";
 import { preserveWakeDispatchSlot, wakeDispatchOrder } from "../dispatch-order.js";
 import { recordExecutionWait } from "../../../services/execution-wait.js";
-import type { ActivityPublication } from "../../../services/activity-log.js";
+import { logActivityAfterCommit, type ActivityPublication } from "../../../services/activity-log.js";
 import { notifyQueuedRunCommitted, notifyQueuedRunDispatch, notifyRunDispatch } from "../../../services/run-dispatch-notifications.js";
 import { notifyStatusCardIssueChange } from "../../../services/status-card-notifications.js";
 import { notifyExternalConversationSettlement } from "../../../services/external-conversation-settlement-notifications.js";
@@ -14,7 +14,6 @@ import { notifyNativeStatusReassessment } from "../../../services/native-status-
 import { notifyUnsafeWorkspaceExportRecovery } from "../../../services/unsafe-workspace-export-notifications.js";
 import { notifyChatInboundWakeNotices } from "../../../services/chat-inbound-wake-notice-notifications.js";
 import { notifyChatRunMilestones } from "../../../services/chat-run-milestone-notifications.js";
-import { DELIVERY_QUEUES, notifyDeliveryWork } from "../../../services/delivery-work-notifications.js";
 import { isAcknowledgedNativeReassignmentStop, isAcknowledgedNativeStop } from "../../../services/acknowledged-native-stop.js";
 import { readRunCancellation } from "../../../services/run-cancellation.js";
 import { nativeRunHasStopRequest } from "../../../services/native-runtime/native-tool-receipt-limit.js";
@@ -42,7 +41,6 @@ import type { Db } from "@paperclipai/db";
 import { deliveredQueuedCommentIds, EXTERNAL_CHAT_MESSAGE_WAKE_MUTATION, EXTERNAL_CHAT_MESSAGE_WAKE_REASON, undeliveredLegacyUserCommentIds } from "../../../services/queued-comment-delivery.js";
 import { extractIssueReferenceIdentifiers, isUuidLike } from "@paperclipai/shared";
 import {
-  activityLog,
   agentWakeupRequests,
   agents,
   chatActions,
@@ -1131,7 +1129,7 @@ async function recordNativeTerminalRecoveryIfNeeded(tx: Db, run: ReleaseRun, iss
   }
 
   const existing = await tx
-    .select({ id: issueRecoveryActions.id, evidence: issueRecoveryActions.evidence })
+    .select({ id: issueRecoveryActions.id, evidence: issueRecoveryActions.evidence, ownerType: issueRecoveryActions.ownerType })
     .from(issueRecoveryActions)
     .where(
       and(
@@ -1149,11 +1147,11 @@ async function recordNativeTerminalRecoveryIfNeeded(tx: Db, run: ReleaseRun, iss
     const projected = await issueService(tx).update(issue.id, { status: "blocked" }, tx);
     if (projected) {
       nativeFailureBlock = { runId: run.id, statusVersion: projected.statusVersion };
-      await notifyDeliveryWork(tx, DELIVERY_QUEUES.mcpEvents, `task:${issue.id}`);
-      await tx.insert(activityLog).values({
+      await logActivityAfterCommit(tx, {
         companyId: issue.companyId, actorType: "system", actorId: "execution-recovery",
         action: "issue.updated", entityType: "issue", entityId: issue.id, runId: run.id,
-        details: { status: "blocked", previousStatus: issue.status, reason: "native_continuation_requires_reconciliation" },
+        details: { status: "blocked", previousStatus: issue.status, reason: "native_continuation_requires_reconciliation",
+          unblockOwner: existing[0]?.ownerType ?? (committed ? "board" : "system") },
       });
     }
   }

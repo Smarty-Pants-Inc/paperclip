@@ -497,6 +497,7 @@ async function isUntouchedControllerLeaseFailure(db: Db, input: NativeSessionRes
   if (run.runtimeMode !== "native" || run.status !== "failed" || run.errorCode === NATIVE_PROVIDER_TERMINAL_FAILED) return false;
   const [evidence] = await db.select({
     errorCode: heartbeatRuns.errorCode, error: heartbeatRuns.error, contextSnapshot: heartbeatRuns.contextSnapshot,
+    resultJson: heartbeatRuns.resultJson,
     sessionIdAfter: heartbeatRuns.sessionIdAfter, processPid: heartbeatRuns.processPid, processGroupId: heartbeatRuns.processGroupId,
     processStartedAt: heartbeatRuns.processStartedAt, profile: heartbeatRuns.runnerProfileJson,
     providerWorkStarted: sql<unknown>`${heartbeatRuns.resultJson}#>'{executionRecovery,providerWorkStarted}'`,
@@ -959,6 +960,7 @@ export function buildNativeExecutionWithCheckpoint(input: {
   /** Resume only this exact session: a refused resume is reported, never answered by archiving it and opening a
    * replacement. A blocker continuation that kept its task session (no fresh-session request) sets this. */
   requireSameSession?: boolean;
+  vetoPiPromptComposition?: boolean;
   codeModeEnabled?: boolean;
   buildExecution: (options: {
     normalizedSessionId: string;
@@ -984,6 +986,7 @@ export function buildNativeExecutionWithCheckpoint(input: {
       const retainedCheckpoint = rebindNativeSessionCheckpoint({
         previousRun: input.previousRun,
         currentExecution: retainedFormat,
+        vetoPiPromptComposition: input.vetoPiPromptComposition,
         executionTargetKind: input.executionTargetKind,
         assignedRemoteRoot: input.assignedRemoteRoot,
         toolRefreshOnResume: input.toolRefreshOnResume,
@@ -1001,6 +1004,7 @@ export function buildNativeExecutionWithCheckpoint(input: {
     ? rebindNativeSessionCheckpoint({
         previousRun: input.previousRun,
         currentExecution: execution,
+        vetoPiPromptComposition: input.vetoPiPromptComposition,
         executionTargetKind: input.executionTargetKind,
         assignedRemoteRoot: input.assignedRemoteRoot,
         toolRefreshOnResume: input.toolRefreshOnResume,
@@ -1121,19 +1125,40 @@ export function piInstructionsOnlyChanged(
   }) === current.aggregateDigest;
 }
 
-/**
- * Fork (pi_rpc): a release that changes only the runtime prompt (its template revision and text). The prompt reaches a Pi session only as
- * the system text of each launch (composeNativeSystemInstructions), which a resumed Pi session takes at its next turn, as it does an edited
- * AGENTS.md. Strict and alone: both sides Pi with exactly the same provider (model and settings), and every other part of the runtime
- * context exactly equal (the tool set, skills, instructions and connection instructions). It never composes with another rule (tool refresh,
- * a skill or instructions replay, a Pi model change): a prompt change together with any other change still refuses.
- */
-export function piRuntimePromptOnlyChanged(previous: NativeExecutionInput, current: NativeExecutionInput): boolean {
+type PiReplayAuthority = {
+  toolRefreshOnResume?: boolean;
+  allowPiSkillVersionChange?: boolean;
+  allowPiInstructionChange?: boolean;
+};
+
+function piReplayMatches(saved: NativeRuntimeContextSnapshot, current: NativeRuntimeContextSnapshot,
+  { toolRefreshOnResume, allowPiSkillVersionChange, allowPiInstructionChange }: PiReplayAuthority): boolean {
+  return nativeRuntimeContextsMatch(saved, current, toolRefreshOnResume) ||
+    (allowPiSkillVersionChange === true && piSkillVersionsOnlyChanged(saved, current, toolRefreshOnResume)) ||
+    (allowPiInstructionChange === true && piInstructionsOnlyChanged(saved, current, toolRefreshOnResume)) ||
+    (allowPiSkillVersionChange === true && allowPiInstructionChange === true &&
+      piSkillVersionsAndInstructionsChanged(saved, current, toolRefreshOnResume));
+}
+
+/** Pi reads the release prompt at launch. Substitute only that part, then apply the same
+ * independent replay checks as a same-release turn. This never authorizes live process reuse. */
+export function piRuntimePromptRefreshMatches(previous: NativeExecutionInput, current: NativeExecutionInput,
+  authority?: PiReplayAuthority): boolean {
   if (!("runtimeContext" in previous && "runtimeContext" in current)) return false;
   if (previous.provider.kind !== "pi_rpc" || current.provider.kind !== "pi_rpc" || JSON.stringify(previous.provider) !== JSON.stringify(current.provider)) return false;
-  const { aggregateDigest: _previousDigest, ...parts } = previous.runtimeContext;
-  return !isDeepStrictEqual(previous.runtimeContext.prompt, current.runtimeContext.prompt) &&
-    canonicalNativeRuntimeContextDigest({ ...parts, prompt: current.runtimeContext.prompt }) === current.runtimeContext.aggregateDigest;
+  const saved = previous.runtimeContext, next = current.runtimeContext;
+  if (isDeepStrictEqual(saved.prompt, next.prompt)) return false;
+  const refreshed = { ...saved, prompt: next.prompt };
+  refreshed.aggregateDigest = canonicalNativeRuntimeContextDigest(refreshed);
+  // Preserve the existing prompt-only match. Composing other changes requires a different
+  // release and run of this exact session, never a model or connection-text change.
+  if (refreshed.aggregateDigest === next.aggregateDigest) return true;
+  return authority !== undefined && saved.prompt.revision !== next.prompt.revision &&
+    previous.binding.runId !== current.binding.runId && previous.binding.issueId === current.binding.issueId &&
+    previous.binding.agentId === current.binding.agentId && previous.binding.companyId === current.binding.companyId &&
+    previous.session.normalizedSessionId === current.session.normalizedSessionId &&
+    isDeepStrictEqual(saved.connectionInstructions, next.connectionInstructions) &&
+    piReplayMatches(refreshed, next, authority);
 }
 
 /**
@@ -1159,20 +1184,16 @@ export function piConnectionNoticeMoved(
   return { ...moved, aggregateDigest: canonicalNativeRuntimeContextDigest(moved) } as NativeRuntimeContextSnapshot;
 }
 
-function rebindRuntimeContextsMatch(previous: NativeExecutionInput, current: NativeExecutionInput, toolRefreshOnResume?: boolean,
-  allowPiSkillVersionChange?: boolean, allowPiInstructionChange?: boolean,
-  allowPiConnectionNotice?: ReadonlyArray<ConnectionInstructionOmission>): boolean {
+function rebindRuntimeContextsMatch(previous: NativeExecutionInput, current: NativeExecutionInput,
+  options: PiReplayAuthority & { allowPiConnectionNotice?: ReadonlyArray<ConnectionInstructionOmission>; vetoPiPromptComposition?: boolean }): boolean {
+  const { toolRefreshOnResume, allowPiSkillVersionChange, allowPiInstructionChange, allowPiConnectionNotice } = options;
   if (!("runtimeContext" in previous && "runtimeContext" in current)) return true;
   const pi = previous.provider.kind === "pi_rpc" && current.provider.kind === "pi_rpc";
+  if (!pi) return nativeRuntimeContextsMatch(previous.runtimeContext, current.runtimeContext, toolRefreshOnResume);
+  const authority = { toolRefreshOnResume, allowPiSkillVersionChange, allowPiInstructionChange };
   const matches = (saved: NativeExecutionInput & { runtimeContext: NativeRuntimeContextSnapshot }) =>
-    nativeRuntimeContextsMatch(saved.runtimeContext, current.runtimeContext, toolRefreshOnResume) ||
-    (allowPiSkillVersionChange === true && pi &&
-      piSkillVersionsOnlyChanged(saved.runtimeContext, current.runtimeContext, toolRefreshOnResume)) ||
-    (allowPiInstructionChange === true && pi &&
-      piInstructionsOnlyChanged(saved.runtimeContext, current.runtimeContext, toolRefreshOnResume)) ||
-    (allowPiSkillVersionChange === true && allowPiInstructionChange === true && pi &&
-      piSkillVersionsAndInstructionsChanged(saved.runtimeContext, current.runtimeContext, toolRefreshOnResume)) ||
-    piRuntimePromptOnlyChanged(saved, current);
+    piReplayMatches(saved.runtimeContext, current.runtimeContext, authority) ||
+    piRuntimePromptRefreshMatches(saved, current, saved === previous && !options.vetoPiPromptComposition ? authority : undefined);
   if (matches(previous)) return true;
   // The previous composition of this run's connection instructions, then every other rule on the rest as before.
   const moved = pi && allowPiConnectionNotice?.length
@@ -1210,6 +1231,7 @@ export function rebindNativeSessionCheckpoint(input: {
   /** Resume only this exact session: a refused resume is reported, never answered by archiving it and opening a
    * replacement. A blocker continuation that kept its task session (no fresh-session request) sets this. */
   requireSameSession?: boolean;
+  vetoPiPromptComposition?: boolean;
   codeModeEnabled?: boolean;
   lockedCurrentToolContractFingerprint?: unknown;
 }): PersistedNativeSession | null {
@@ -1336,8 +1358,7 @@ export function rebindNativeSessionCheckpoint(input: {
     !providerMatches ||
     previousExecution.schema !== current.schema ||
     ("homeMode" in previousExecution ? previousExecution.homeMode : "isolated") !== ("homeMode" in current ? current.homeMode : "isolated") ||
-    !rebindRuntimeContextsMatch(previousExecution, current, input.toolRefreshOnResume, input.allowPiSkillVersionChange,
-      input.allowPiInstructionChange, input.allowPiConnectionNotice)
+    !rebindRuntimeContextsMatch(previousExecution, current, input)
   ) {
     // TEST build only (smarty-dev#4605): original predicate order and null return stay intact.
     try {
@@ -1360,8 +1381,7 @@ export function rebindNativeSessionCheckpoint(input: {
         warnRefusal("home_mode", "homeMode" in current ? current.homeMode : "isolated", "homeMode" in previousExecution ? previousExecution.homeMode : "isolated");
       }
       else if ("runtimeContext" in previousExecution && "runtimeContext" in current &&
-          !rebindRuntimeContextsMatch(previousExecution, current, input.toolRefreshOnResume, input.allowPiSkillVersionChange,
-      input.allowPiInstructionChange, input.allowPiConnectionNotice)) {
+          !rebindRuntimeContextsMatch(previousExecution, current, input)) {
         warnRefusal("runtime_context_digest", current.runtimeContext.aggregateDigest, previousExecution.runtimeContext.aggregateDigest);
       }
     } catch { /* measuring only */ }
