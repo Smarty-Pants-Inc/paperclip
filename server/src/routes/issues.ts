@@ -416,6 +416,7 @@ import {
   SVG_CONTENT_TYPE,
 } from "../attachment-types.js";
 import { sanitizeSvgBuffer } from "./assets.js";
+import { streamStoredContent } from "./stream-stored-content.js";
 import { retainBacklogHumanAssignment } from "../services/human-directed-work.js";
 import { queueIssueAssignmentWakeup } from "../services/issue-assignment-wakeup.js";
 import { resolveResponsibleUserIdForAssignmentUpdate } from "../services/issue-responsible-user.js";
@@ -6317,8 +6318,8 @@ export function issueRoutes(
    */
   async function filterIssuesForActor<
     T extends Parameters<typeof decideIssueAccess>[1],
-  >(req: Request, rows: T[]) {
-    const decisions = await access.decideReads(req.actor, rows.map((issue) => ({
+  >(req: Request, rows: T[], reader = access) {
+    const decisions = await reader.decideReads(req.actor, rows.map((issue) => ({
       type: "issue" as const,
       companyId: issue.companyId,
       issueId: issue.id,
@@ -8953,29 +8954,16 @@ export function issueRoutes(
       issueReadSqlCondition(db, req.actor),
       actorCanReadCompanyScope(req, companyId),
     ]));
-    const rows = await timing.time("summaries", () =>
-      listIssueSummaries(db, companyId, parsed.data.ids, readCondition),
-    );
-    const visible = canReadCompanyScope
-      ? rows
-      : await timing.time("filter", () => filterIssuesForActor(req, rows));
-    const visibleIds = new Set(visible.map((row) => row.id));
-    // Blocked rows carry glyph-only blocker state so every task view resolves
-    // the same glyph (covered → "in queue") as the task pane. At most ISSUE_SUMMARIES_MAX_IDS IDs.
-    const [navigation, blockerAttention] = await Promise.all([
-      parsed.data.navigation
-        ? timing.time("navigation", () =>
-            listIssueNavigationState(
-              db,
-              companyId,
-              visible.map((row) => row.id),
-              readCondition,
-              getActorInfo(req).actorId,
-            ),
-          )
-        : Promise.resolve(null),
-      timing.time("blocker_attention", () =>
-        listIssueStatusBlockerAttention(db, companyId, visible, async (ids) => {
+    // The summary's open-hold hint and the blocker probe must describe the
+    // same snapshot. Keep authorization on that connection as well.
+    const { visible, blockerAttention } = await db.transaction(async transaction => {
+      const tx = transaction as unknown as Db;
+      const reader = accessService(tx);
+      const rows = await timing.time("summaries", () => listIssueSummaries(tx, companyId, parsed.data.ids, readCondition));
+      const visible = canReadCompanyScope ? rows : await timing.time("filter", () => filterIssuesForActor(req, rows, reader));
+      const visibleIds = new Set(visible.map((row) => row.id));
+      const blockerAttention = await timing.time("blocker_attention", () =>
+        listIssueStatusBlockerAttention(tx, companyId, visible, async (ids) => {
           const readable = new Set<string>();
           const remaining: string[] = [];
           for (const id of ids) {
@@ -8983,18 +8971,24 @@ export function issueRoutes(
             else remaining.push(id);
           }
           if (remaining.length > 0) {
-            const authzRows = await listIssueReadAuthzRows(db, companyId, remaining, readCondition);
+            const authzRows = await listIssueReadAuthzRows(tx, companyId, remaining, readCondition);
             const allowedRows = canReadCompanyScope
               ? authzRows
-              : await filterIssuesForActor(req, authzRows);
+              : await filterIssuesForActor(req, authzRows, reader);
             for (const row of allowedRows) {
               readable.add(row.id);
             }
           }
           return readable;
         }),
-      ),
-    ]);
+      );
+      return { visible, blockerAttention };
+    }, { isolationLevel: "repeatable read", accessMode: "read only" });
+    const navigation = parsed.data.navigation
+      ? await timing.time("navigation", () => listIssueNavigationState(
+          db, companyId, visible.map(row => row.id), readCondition, getActorInfo(req).actorId,
+        ))
+      : null;
     const summaries: IssueSummary[] = visible.map((row) => {
       const attention = blockerAttention.get(row.id);
       return {
@@ -23872,6 +23866,7 @@ export function issueRoutes(
     }
     if (!(await assertIssueReadAllowed(req, res, issue))) return;
 
+    if (res.destroyed || res.writableEnded) return;
     const parsedThumbnailSize = parseAttachmentThumbnailSizeQuery(req.query.size);
     if (!parsedThumbnailSize.ok) {
       res.status(400).json({ error: "Invalid size query parameter" });
@@ -23908,64 +23903,42 @@ export function issueRoutes(
       return;
     }
 
-    const object = await storage.getObject(
-      attachment.companyId,
-      attachment.objectKey,
-      range.kind === "range"
-        ? { range: { start: range.start, end: range.end } }
-        : undefined,
-    );
-    const responseContentType = resolveAttachmentResponseContentType({
-      storedContentType: attachment.contentType,
-      objectContentType: object.contentType,
-      originalFilename: attachment.originalFilename,
-    });
-    // Markdown bodies are stored as UTF-8; declare the charset so inline
-    // (raw) views do not mojibake. SVG/inline checks below stay on the bare type.
-    const isMarkdownResponse = isMarkdownAttachmentContent({
-      contentType: responseContentType,
-      originalFilename: attachment.originalFilename,
-    });
-    // Express formats filenames with an encoded Unicode parameter when needed.
-    res.attachment(attachment.originalFilename ?? "attachment");
-    res.setHeader(
-      "Content-Type",
-      isMarkdownResponse
-        ? `${responseContentType}; charset=utf-8`
-        : responseContentType,
-    );
-    res.setHeader("Cache-Control", "private, max-age=60");
-    res.setHeader("X-Content-Type-Options", "nosniff");
-    const inlineSafe = isInlineAttachmentContentType(responseContentType);
-    if (!inlineSafe) {
-      res.setHeader("Content-Security-Policy", "sandbox; default-src 'none'");
-    }
-    const disposition = forceDownload || !inlineSafe ? "attachment" : "inline";
-    res.setHeader(
-      "Content-Disposition",
-      String(res.getHeader("Content-Disposition")).replace(/^attachment;/, `${disposition};`),
-    );
-
-    object.stream.on("error", (err) => {
-      next(err);
-    });
-    if (range.kind === "range") {
-      const rangeLength = range.end - range.start + 1;
-      res.status(206);
-      res.setHeader("Content-Length", String(rangeLength));
+    await streamStoredContent(res, signal => storage.getObject(attachment.companyId, attachment.objectKey, {
+      signal,
+      range: range.kind === "range" ? { start: range.start, end: range.end } : undefined,
+    }), object => {
+      const responseContentType = resolveAttachmentResponseContentType({
+        storedContentType: attachment.contentType,
+        objectContentType: object.contentType,
+        originalFilename: attachment.originalFilename,
+      });
+      // Declare UTF-8 for Markdown; keep the bare type for inline checks.
+      const isMarkdownResponse = isMarkdownAttachmentContent({
+        contentType: responseContentType,
+        originalFilename: attachment.originalFilename,
+      });
+      // Express formats filenames with an encoded Unicode parameter when needed.
+      res.attachment(attachment.originalFilename ?? "attachment");
+      res.setHeader("Content-Type", isMarkdownResponse ? `${responseContentType}; charset=utf-8` : responseContentType);
+      res.setHeader("Cache-Control", "private, max-age=60");
+      res.setHeader("X-Content-Type-Options", "nosniff");
+      const inlineSafe = isInlineAttachmentContentType(responseContentType);
+      if (!inlineSafe) {
+        res.setHeader("Content-Security-Policy", "sandbox; default-src 'none'");
+      }
+      const disposition = forceDownload || !inlineSafe ? "attachment" : "inline";
       res.setHeader(
-        "Content-Range",
-        `bytes ${range.start}-${range.end}/${contentLength}`,
+        "Content-Disposition",
+        String(res.getHeader("Content-Disposition")).replace(/^attachment;/, `${disposition};`),
       );
-      object.stream.pipe(res);
-      return;
-    }
-
-    res.setHeader(
-      "Content-Length",
-      String(contentLength || object.contentLength || 0),
-    );
-    object.stream.pipe(res);
+      if (range.kind === "range") {
+        res.status(206);
+        res.setHeader("Content-Length", String(range.end - range.start + 1));
+        res.setHeader("Content-Range", `bytes ${range.start}-${range.end}/${contentLength}`);
+      } else {
+        res.setHeader("Content-Length", String(contentLength || object.contentLength || 0));
+      }
+    });
   });
 
   router.delete("/attachments/:attachmentId", async (req, res) => {

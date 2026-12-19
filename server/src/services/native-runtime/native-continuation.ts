@@ -97,8 +97,12 @@ export function buildNativeContinuationPrompt(input: {
   // Compact resumes bypass the full wake renderer. The native wake carries
   // only this turn's connection notices, never the standing instructions.
   const connectionNotices = asString(parseObject(rawWake.connectionInstructions).text, "").trim();
+  const held = rawWake.tasksHeldByOtherRuns;
   const events = {
     ...(connectionNotices ? { connectionNotices } : {}),
+    // The live task list replaces the previous one. A missing read is not evidence that all holds ended.
+    ...(typeof held === "string" ? { tasksHeldByOtherRuns: { state: "active", advisory: held } }
+      : held === null ? { tasksHeldByOtherRuns: { state: "cleared" } } : {}),
     // Resolving the last thread need not change the Plan revision or the assignment digest.
     ...(plan ? { reviewState: { plan: {
       latestRevisionId: plan.latestRevisionId, latestRevisionNumber: plan.latestRevisionNumber,
