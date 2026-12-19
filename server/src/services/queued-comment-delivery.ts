@@ -123,6 +123,7 @@ export async function deliveredQueuedCommentIds(tx: Pick<Db, "select">, input: {
     sql`(exists (select 1 from ${heartbeatRuns} delivered_run
       where delivered_run.company_id = ${companyId} and delivered_run.agent_id = ${input.agentId}
         and delivered_run.status = 'succeeded'
+        and ${canDeliverOutsideOpeningSql(sql`delivered_run.context_snapshot`)}
         and not coalesce(delivered_run.result_json->'steeredWakeReleases' ? ${issueComments.id}::text, false)
         and (delivered_run.native_issue_id = ${issueId} or delivered_run.context_snapshot->>'issueId' = ${issueId})
         and delivered_run.started_at > ${issueComments.createdAt}
@@ -229,6 +230,29 @@ export async function steeredInputDeliveryRecords(tx: Pick<Db, "select">, input:
  * can take the place of that reply if the task reopens and publication is refused. */
 function canDeliverOutsideOpeningSql(contextSnapshot: SQL) {
   return sql`(${contextSnapshot}->>'wakeReason' is distinct from 'chat_task_completed')`;
+}
+
+/** Runner can synthesize a successful result even for a silent provider. Its proposal cites
+ * provider:<id>:agent-message regardless of whether that message exists. Require the actual
+ * assistant item in that case. A separate authored semantic result can itself supply the answer.
+ * Use the same evidence for both the queued wake and the chat's outstanding question. */
+export function authoredReportReplySql(run: { id: SQL; companyId: SQL; agentId: SQL; status: SQL; resultJson: SQL },
+  reply: { id: SQL; body: SQL }) {
+  const payload = sql`authored.payload #> '{prpEvent,payload}'`;
+  const chosen = sql`${run.resultJson}->'presentationDecision'`;
+  return sql`exists (select 1 from ${heartbeatRunEvents} authored
+    where authored.company_id = ${run.companyId} and authored.run_id = ${run.id} and authored.agent_id = ${run.agentId}
+      and ((authored.event_type = 'item.completed'
+        and ${payload}->>'kind' in ('agentMessage', 'assistant_message')
+        and ${payload}->>'channel' in ('final', 'unknown')
+        and (btrim(${payload}->>'text') = btrim(${reply.body})
+          or (${chosen}->>'chosenSource' = 'final_agent_message' and ${chosen}->>'commentId' = ${reply.id}::text
+            and ${chosen}->>'sourceEventId' = authored.source_event_id)))
+      or (authored.event_type = 'run.result.accepted' and ${run.status} = 'succeeded'
+        and ${payload}#>>'{result,schema}' = 'paperclip.run_result.v1'
+        and btrim(${payload}#>>'{result,summary}') = btrim(${reply.body})
+        and jsonb_typeof(${payload}#>'{result,evidence}') = 'array'
+        and not jsonb_path_exists(${payload}, '$.result.evidence[*].ref ? (@ like_regex "^provider:.*:agent-message$")'))))`;
 }
 
 function steeredInputDeliveredSql(companyId: string, issueId: string, agentId: string) {
@@ -472,6 +496,7 @@ function firstTurnJoinAnsweredSql(run: { id: SQL; companyId: SQL; agentId: SQL; 
           = coalesce(${run.contextSnapshot}->>'conversationSessionGeneration', chat.conversation_session_generation::text)
         and report_reply.created_at >= (${run.contextSnapshot}->'firstTurnQueuedInput'->>'claimedAt')::timestamptz
         and btrim(report_reply.body) <> ''
+        and ${authoredReportReplySql(run, { id: sql`report_reply.id`, body: sql`report_reply.body` })}
         and report_reply.body <> 'Run completed. Agent did not post a summary comment this run (transcript withheld — see run log).'
         and not coalesce(${run.status} = 'failed'
           and ${run.resultJson}#>>'{presentationDecision,chosenSource}' = 'semantic_result_summary'

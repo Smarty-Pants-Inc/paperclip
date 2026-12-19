@@ -1,6 +1,7 @@
 import { and, asc, eq, inArray, sql } from "drizzle-orm";
 import { heartbeatRuns, issueComments, issues, type Db } from "@paperclipai/db";
 import { isUuidLike } from "@paperclipai/shared";
+import { authoredReportReplySql } from "./queued-comment-delivery.js";
 import { steeredReplyCoversSql } from "./steered-reply-coverage.js";
 
 /** A resource-recovery receipt is not a delivery receipt. Only committed work
@@ -119,7 +120,10 @@ export async function conversationOwedInputs(db: Pick<Db, "select">, companyId: 
             and (answer_run.context_snapshot->>'wakeReason' is distinct from 'chat_task_completed' or exists (
               select 1 from chat_completion_deliveries answered
               where answered.company_id = person.company_id and answered.target_run_id = answer_run.id
-                and answered.status = 'delivered' and answered.response_comment_id = reply.id))
+                and answered.status = 'delivered' and answered.response_comment_id = reply.id
+                and ${authoredReportReplySql({ id: sql`answer_run.id`, companyId: sql`answer_run.company_id`,
+                  agentId: sql`answer_run.agent_id`, status: sql`answer_run.status`, resultJson: sql`answer_run.result_json` },
+                  { id: sql`reply.id`, body: sql`reply.body` })}))
             and (answer_run.id is null or answer_run.context_snapshot->>'conversationSessionGeneration' is null
               or answer_run.context_snapshot->>'conversationSessionGeneration' = issues.conversation_session_generation::text)
             and coalesce(answer_run.native_issue_id::text, answer_run.issue_id::text, answer_run.context_snapshot->>'issueId',
