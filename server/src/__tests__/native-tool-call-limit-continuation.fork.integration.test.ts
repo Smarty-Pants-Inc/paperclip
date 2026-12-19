@@ -18,6 +18,7 @@ import { withNativeWorkspaceFinalizationOwnership } from "../services/native-run
 import { issueThreadInteractionService } from "../services/issue-thread-interactions.js";
 import { enqueueOwnQuestionDismissalWake } from "../services/native-runtime/own-question-wait.js";
 import { taskInterruptionPresentation } from "../services/task-interruption-presentation.js";
+import { HELD_RECOVERY_BOUND_MS } from "../services/held-recovery-stop-at.js";
 import { requestTaskRetry } from "../services/task-retry.js";
 import { attentionService } from "../services/attention.js";
 import { nativeCompletionFeedback } from "../services/native-runtime/native-completion-feedback.js";
@@ -71,6 +72,7 @@ describe("the Pi driver's per-run tool-call cap continues the task on the same s
   /** One finished Pi run of a task, its result and (optionally) the Runner's cap notice, appended through the real port. */
   async function capRun(options: { blocker?: Blocker; notice?: "bound" | "other_turn" | "none"; priorContinuations?: number;
     refusedFinishes?: "after" | "before" | "other_turn";
+    disconnectAfterCommit?: boolean;
     beforeFinish?: (issueId: string, runId: string) => Promise<void>;
     beforeFinalize?: (issueId: string, runId: string) => Promise<void>;
     /** The Runner's synthesized result for a turn that ended with a plain reply (provider_backend.rs terminal_events). */
@@ -163,7 +165,20 @@ describe("the Pi driver's per-run tool-call cap continues the task on the same s
     await port.completeRun({ result, terminal, turnId, callerResultId: `${runId}:result` });
     await db.update(heartbeatRuns).set({ status: options.failed ? "failed" : "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, runId));
     await options.beforeFinalize?.(issueId, runId);
-    await finalizeNativeRun({ db, runId, workspaceFinalizeStatus: "succeeded", projectRunStatus: true });
+    const finalize = (connection: typeof db) => finalizeNativeRun({ db: connection, runId, workspaceFinalizeStatus: "succeeded", projectRunStatus: true });
+    if (options.disconnectAfterCommit) {
+      // Drop the controller's pool after committing the decision, before its
+      // workspace-owner finally can retire the receipt. No release drain runs.
+      const controller = createDb(temporary.connectionString, { maxConnections: 6 });
+      try {
+        await expect(withNativeWorkspaceFinalizationOwnership({ db: controller, companyId, runId }, async () => {
+          await finalize(controller);
+          await controller.$client.end({ timeout: 1 });
+        })).rejects.toThrow();
+      } finally {
+        await controller.$client.end({ timeout: 1 });
+      }
+    } else await finalize(db);
     const [decision] = await db.select().from(statusDecisions).where(eq(statusDecisions.runId, runId));
     const retries = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.retryOfRunId, runId)));
     const [issue] = await db.select().from(issues).where(eq(issues.id, issueId));
@@ -466,12 +481,12 @@ describe("the Pi driver's per-run tool-call cap continues the task on the same s
       .toMatchObject([{ id: cap.id, status: "queued", wakeupRequestId: cap.wakeupRequestId }]);
   });
 
-  it.each(["clean", "settling", "live"])("recovers a missed checkout release after a board comment: %s predecessor", async state => {
+  it.each(["clean", "settling", "live", "orphaned"])("recovers a missed checkout release after a board comment: %s predecessor", async state => {
     const agentId = randomUUID();
     await db.insert(agents).values({ id: agentId, companyId, name: `Release worker ${state}`, status: "active",
       adapterType: "paperclip_runner", adapterConfig: { provider: "pi_rpc", model: "test-model" } });
     const { runId, issueId, retries, issue } = await capRun({ blocker: externalBlocker, refusedFinishes: "after",
-      beforeFinish: async (task, source) => {
+      disconnectAfterCommit: state === "orphaned", beforeFinish: async (task, source) => {
         await db.update(issues).set({ checkoutRunId: source }).where(eq(issues.id, task));
       } }, agentId);
     const successor = retries[0]!;
@@ -511,6 +526,37 @@ describe("the Pi driver's per-run tool-call cap continues the task on the same s
       .toMatchObject([{ id: successor.id, status: state === "clean" ? "queued" : "scheduled_retry", wakeupRequestId: successor.wakeupRequestId }]);
     expect(await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, successor.wakeupRequestId!)))
       .toMatchObject([{ status: "queued", runId: successor.id }]);
+    const later = (elapsed: number) => adapter.promoteOrCancelDueRetry({ ...due, now: new Date(due.now.getTime() + elapsed) });
+    if (state === "live") {
+      expect(await later(HELD_RECOVERY_BOUND_MS + 1)).toMatchObject({ outcome: "not_promoted" });
+      expect(await task()).toMatchObject({ ...split, status: "in_progress" });
+      return;
+    }
+    if (state === "orphaned") {
+      const predecessor = () => db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId)).then(rows => rows[0]!);
+      const owner = (await predecessor()).runnerProfileJson?.nativeWorkspaceFinalizationOwner;
+      expect(owner).toMatchObject({ token: expect.any(String) });
+      expect((await predecessor()).status).toBe("succeeded");
+      expect(await later(HELD_RECOVERY_BOUND_MS / 2)).toMatchObject({ outcome: "not_promoted" });
+      expect(await task()).toMatchObject({ ...split, status: "in_progress" });
+      expect.soft(await later(HELD_RECOVERY_BOUND_MS)).toMatchObject({ outcome: "gate_suppressed" });
+      const blocked = await task();
+      expect.soft(blocked).toMatchObject({ status: "blocked", unblockDescriptor: { owner: "board", action: externalBlocker.unblockAction } });
+      const presentation = await taskInterruptionPresentation(db, blocked);
+      expect.soft(presentation).toMatchObject({ canRetry: true, userAction: "unblock" });
+      expect.soft((await attentionService(db).list(companyId, { userId, view: "all" })).items
+        .filter(item => item.subject.id === issueId && item.dedupKey.startsWith("blocked-owner:"))).toHaveLength(1);
+      expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, runId)))
+        .toMatchObject([{ status: "cancelled", startedAt: null }]);
+      expect(await later(HELD_RECOVERY_BOUND_MS * 2)).toMatchObject({ outcome: "not_promoted" });
+      await heartbeat.resumeDeferredExecutionReceipts({ companyId, requestId: followup[0]!.id });
+      expect(await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, followup[0]!.id)))
+        .toMatchObject([{ status: "deferred_issue_execution", runId: null }]);
+      expect((await predecessor()).runnerProfileJson?.nativeWorkspaceFinalizationOwner).toEqual(owner);
+      expect(await requestTaskRetry({ db, companyId, issueId, actorId: userId, actorSource: "session",
+        idempotencyKey: randomUUID(), observedRunId: presentation!.observedRunId })).toMatchObject({ accepted: true, stale: false });
+      return;
+    }
     if (state !== "clean") return;
     const [worker] = await db.select().from(agents).where(eq(agents.id, agentId));
     await db.update(agents).set({ adapterType: "process", adapterConfig: { command: process.execPath,
