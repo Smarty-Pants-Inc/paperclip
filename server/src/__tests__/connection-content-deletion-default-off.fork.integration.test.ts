@@ -626,6 +626,14 @@ describe.skipIf(!support.supported)("connection content deletion, left at its de
       action: "tool_connection.content_deletion_case_owed", entityType: "connection_content_deletion_case", entityId,
       details: { reason: "requested", caseKey: historicalKey },
     })));
+    // A row of that shape whose entity id is free text, as posted activity could carry. The server logs that it is not
+    // sealed, without copying the row's own text into the log.
+    const marker = `historical-text-${randomUUID()}`;
+    const [freeText] = await db.insert(activityLog).values({
+      companyId: f.companyId, actorType: "system", actorId: "connection-content-deletion",
+      action: "tool_connection.content_deletion_case_owed", entityType: "connection_content_deletion_case", entityId: marker,
+      details: { reason: "requested", caseKey: randomUUID() },
+    }).returning({ id: activityLog.id });
     // A real case on a second connection of the company wakes the worker, whose pass reads every owed row.
     const other = { ...f, ...(await googleConnection(f.companyId, f.reader.id)) };
     expect((await server.api("POST", `${other.url}/stored-content/deletion`)).status).toBe(403);
@@ -637,6 +645,9 @@ describe.skipIf(!support.supported)("connection content deletion, left at its de
     expect.soft(server.lines.filter((line) => line.connectionId === strangerId && line.msg === RAISED_LOG)).toEqual([]);
     expect.soft(await tasksOf(f.companyId)).toHaveLength(2);
     expect(await recordedOn(f.connectionId, "tool_connection.content_deletion_case_repeated")).toEqual([]);
+    await server.waitForLines((line) => (line as LogLine & { rowId?: string }).rowId === freeText!.id
+      && line.msg === "An owed connection content deletion case row is not sealed by this server; it raises no task");
+    expect(server.lines.filter((line) => JSON.stringify(line).includes(marker))).toEqual([]);
   }, 120_000);
 
   it("raises the case to the agent named in the setting, whatever the letter case of its id", async () => {
