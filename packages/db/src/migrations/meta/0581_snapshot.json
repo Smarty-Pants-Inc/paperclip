@@ -1,6 +1,6 @@
 {
-  "id": "d94cf490-d852-455b-989c-f6741b72c894",
-  "prevId": "abe41d74-5ab3-45df-83ea-90874e456b39",
+  "id": "abe41d74-5ab3-45df-83ea-90874e456b39",
+  "prevId": "6878ef45-ffa5-4516-82d0-853ca310120c",
   "version": "7",
   "dialect": "postgresql",
   "tables": {
@@ -4819,6 +4819,28 @@
           ],
           "isUnique": false,
           "where": "\"agent_wakeup_requests\".\"requested_by_actor_type\" = 'system' AND \"agent_wakeup_requests\".\"requested_by_actor_id\" LIKE 'native-status-wake-dispatch:%'",
+          "concurrently": true,
+          "method": "btree",
+          "with": {}
+        },
+        "agent_wakeup_requests_company_idempotency_key_idx": {
+          "name": "agent_wakeup_requests_company_idempotency_key_idx",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "idempotency_key",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"agent_wakeup_requests\".\"idempotency_key\" IS NOT NULL",
           "concurrently": true,
           "method": "btree",
           "with": {}
@@ -69002,60 +69024,6 @@
         }
       },
       "compositePrimaryKeys": {},
-      "uniqueConstraints": {},
-      "policies": {},
-      "checkConstraints": {},
-      "isRLSEnabled": false
-    },
-    "public.task_content_withdrawals": {
-      "name": "task_content_withdrawals",
-      "schema": "",
-      "columns": {
-        "company_id": {
-          "name": "company_id",
-          "type": "uuid",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "issue_id": {
-          "name": "issue_id",
-          "type": "uuid",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "last_withdrawn_at": {
-          "name": "last_withdrawn_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "now()"
-        }
-      },
-      "indexes": {},
-      "foreignKeys": {
-        "task_content_withdrawals_company_id_companies_id_fk": {
-          "name": "task_content_withdrawals_company_id_companies_id_fk",
-          "tableFrom": "task_content_withdrawals",
-          "tableTo": "companies",
-          "columnsFrom": [
-            "company_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
-          "onDelete": "cascade",
-          "onUpdate": "no action"
-        }
-      },
-      "compositePrimaryKeys": {
-        "task_content_withdrawals_pk": {
-          "name": "task_content_withdrawals_pk",
-          "columns": [
-            "company_id",
-            "issue_id"
-          ]
-        }
-      },
       "uniqueConstraints": {},
       "policies": {},
       "checkConstraints": {},
