@@ -1,13 +1,18 @@
 import { randomUUID } from "node:crypto";
 import { eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import { agents, agentWakeupRequests, authUsers, companies, companyMemberships, createDb, heartbeatRunEvents,
-  heartbeatRuns, issueRecoveryActions, issueRelations, issues, nativeRunFinalizations, type Db } from "@paperclipai/db";
+import { agents, agentWakeupRequests, authUsers, companies, companyMemberships, createDb, environmentLeases, heartbeatRunEvents,
+  heartbeatRuns, issueComments, issueRecoveryActions, issueRelations, issues, nativeRunFinalizations, type Db } from "@paperclipai/db";
 import { createIsolatedTestHome } from "../../__tests__/helpers/isolated-test-home.js";
 import { startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
-import { heartbeatService } from "../heartbeat.js";
+import { heartbeatService, shouldAutoCheckoutIssueForWake } from "../heartbeat.js";
+import { hasPendingRunCleanup } from "../execution-blocker.js";
+import { issueService } from "../issues.js";
+import { closeProcessRunAdmission, resetProcessRunAdmissionForTests } from "../heartbeat/run-admission.js";
+import { describeReattachPreparationFailure } from "../heartbeat/reattach-preparation-failure.js";
+import { handBackFailedResumePreparation } from "./native-execution-lease.js";
 import { wakeWaitersOfStalledIssues } from "../recovery/blocker-stall-wakeups.js";
-import { deferNativeControllerRecovery, WARM_OWNER_HANDOVER_TIMEOUT_MS } from "./native-controller-recovery.js";
+import { deferNativeControllerRecovery, deferNativeRunForBusyAgentDirectory, WARM_OWNER_HANDOVER_TIMEOUT_MS } from "./native-controller-recovery.js";
 import { claimNativeSessionResumptions } from "./native-finalization-reconciler.js";
 import { recordWarmSessionOwnerClosed } from "./native-restart-recovery.js";
 import { findNativeSessionResumeRun } from "./native-session-resume.js";
@@ -113,6 +118,87 @@ describe("same-run handover for a blocked task's stall notification", () => {
     expect(await read(tx)).toMatchObject({ issue: { status: "blocked", executionRunId: runId },
       run: { status: "running", runnerProfileJson: { sessionCheckpoint: checkpoint }, contextSnapshot: { dependencyBlockedInteraction: true } },
       wake: { status: "claimed", runId }, owner: { phase: "observed", leaseOwner: claims[0]!.leaseOwner, attempt: 0 } });
+  }));
+
+  it("does not check out a blocked parent when its stalled child remains but its last explicit blocker is gone", () => withWaiter(async tx => {
+    await tx.update(issues).set({ parentId: issueId }).where(eq(issues.id, blocker));
+    await tx.delete(issueRelations).where(eq(issueRelations.issueId, blocker));
+    const [claim] = await due(tx);
+    expect(claim?.runId).toBe(runId);
+    const { issue, run } = await read(tx);
+    const service = issueService(tx);
+    const { isDependencyReady } = await service.getDependencyReadiness(issueId, tx);
+    expect(isDependencyReady).toBe(true);
+    const facts = { issueStatus: issue.status, issueAssigneeAgentId: issue.assigneeAgentId,
+      issueExecutionState: issue.executionState, isDependencyReady, agentId };
+    expect(shouldAutoCheckoutIssueForWake({ ...facts, contextSnapshot: { wakeReason: "issue_assigned" } })).toBe(true);
+    expect(shouldAutoCheckoutIssueForWake({ ...facts, contextSnapshot: { wakeReason: "issue_blocker_stalled" } })).toBe(true);
+    if (shouldAutoCheckoutIssueForWake({ ...facts, contextSnapshot: run.contextSnapshot })) {
+      await service.checkout(issueId, agentId, ["todo", "backlog", "blocked"], run.id, { companyId });
+    }
+    expect((await read(tx)).issue).toMatchObject({ status: "blocked", checkoutRunId: null, executionRunId: runId });
+  }));
+
+  it.each(["obsolete", "committed", "unrelated failure"])("drains a separate reply only after guarded release: %s", kind => withWaiter(async tx => {
+    const commentId = randomUUID();
+    await tx.insert(issueComments).values({ id: commentId, companyId, issueId, authorType: "user", authorUserId: member, body: "Please review." });
+    // Saved behind this execution, not coalesced into its system wake.
+    const [reply] = await tx.insert(agentWakeupRequests).values({ companyId, agentId, requestedByActorType: "user", requestedByActorId: member,
+      reason: "issue_commented", source: "on_demand", triggerDetail: "manual", status: "deferred_issue_execution", runId: null,
+      payload: { issueId, commentId, mutation: "comment", _paperclipWakeContext: { issueId, taskId: issueId, source: "issue.comment",
+        wakeReason: "issue_commented", wakeCommentId: commentId, wakeCommentIds: [commentId] } } }).returning();
+    const service = heartbeatService(tx);
+    const drain = () => service.resumeDeferredExecutionReceipts({ companyId, requestId: reply!.id, onError: error => { throw error; } });
+    const saved = async () => (await tx.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, reply!.id)))[0]!;
+    closeProcessRunAdmission();
+    try {
+      await drain();
+      expect(await saved()).toMatchObject({ status: "deferred_issue_execution", runId: null });
+      await tx.update(issueRecoveryActions).set({ status: "cancelled", outcome: "cancelled" }).where(eq(issueRecoveryActions.id, action));
+      await due(tx, new Date(Date.now() + WARM_OWNER_HANDOVER_TIMEOUT_MS + 1_000));
+      expect(await read(tx)).toMatchObject({ issue: { executionRunId: null }, owner: { phase: "terminal_failure" } });
+      if (kind !== "obsolete") await tx.update(nativeRunFinalizations).set({
+        phase: kind === "committed" ? "committed" : "terminal_failure", failureDetail: null,
+      }).where(eq(nativeRunFinalizations.runId, runId));
+      expect(await hasPendingRunCleanup(tx, companyId, runId)).toBe(true);
+      await drain();
+      expect(await saved()).toMatchObject({ status: "deferred_issue_execution", runId: null });
+      await tx.update(environmentLeases).set({ status: "released", cleanupStatus: "success", releasedAt: new Date() })
+        .where(eq(environmentLeases.heartbeatRunId, runId));
+      expect(await hasPendingRunCleanup(tx, companyId, runId)).toBe(false);
+      await drain();
+      await drain();
+      const next = await saved();
+      if (kind === "unrelated failure") {
+        expect(next).toMatchObject({ status: "deferred_issue_execution", runId: null });
+        return;
+      }
+      expect(next.runId).toBeTruthy();
+      const runs = await tx.select().from(heartbeatRuns).where(eq(heartbeatRuns.wakeupRequestId, reply!.id));
+      expect(runs).toMatchObject([{ id: next.runId, status: "queued", contextSnapshot: { wakeCommentId: commentId } }]);
+    } finally { resetProcessRunAdmissionForTests(); }
+  }));
+
+  it("does not defer the final stale check past the handover deadline", () => withWaiter(async tx => {
+    await tx.update(issueRecoveryActions).set({ outcome: "restored" }).where(eq(issueRecoveryActions.id, action));
+    const { waitingForOwner } = (await read(tx)).owner.failureDetail!;
+    const bound = Date.parse((waitingForOwner as { since: string }).since) + WARM_OWNER_HANDOVER_TIMEOUT_MS;
+    expect(await due(tx, new Date(bound - 1))).toEqual([]);
+    expect((await read(tx)).owner.nextAttemptAt!.getTime()).toBe(bound);
+    expect(await due(tx, new Date(bound))).toEqual([]);
+    expect((await read(tx)).run.status).toBe("cancelled");
+  }));
+
+  it.each(["preparation failure", "busy directory"])("revalidates the same notification after %s", kind => withWaiter(async tx => {
+    const [claim] = await due(tx);
+    if (kind === "busy directory") {
+      expect(await deferNativeRunForBusyAgentDirectory(tx, { companyId, runId, leaseOwner: claim!.leaseOwner,
+        maxDeferrals: 3, retryAt: new Date(0) })).toBe("deferred");
+    } else {
+      expect(await handBackFailedResumePreparation({ db: tx, companyId, ...claim!, nextAttemptAt: new Date(0),
+        failure: describeReattachPreparationFailure(new Error("agent_files_copy_insert_failed"), "instructions") })).toMatchObject({ outcome: "handed_back" });
+    }
+    expect((await due(tx)).map(c => c.runId)).toEqual([runId]);
   }));
 
   it.each(["restored", "cancelled"])("returns a %s stall without replay or an endless owner wait", outcome => withWaiter(async tx => {
