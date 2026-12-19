@@ -5,7 +5,7 @@
 // remote sandbox uses, and a real writer process that keeps writing while the proof is asked.
 import { execFile, spawn, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, readlinkSync, realpathSync } from "node:fs";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -262,8 +262,21 @@ if(mode==="tool_then_exit")process.exit(0);setInterval(()=>{},1000)`;
     }
     /** The version of runnerd's lineage journal and writer marker schemas. */
     const JOURNAL_VERSION = 1;
-    /** Every process of this case's sandboxes: each init and every process under it. */
-    const sandboxProcesses = () => new Set(inits.flatMap(init => [init, ...tree(init)]));
+    /** Every process of this case's sandboxes: each init and every process under it, and any process working in the
+     * sandbox directory, where the sandbox's commands run (an orphan the sandbox started is no longer under its init). */
+    const sandboxProcesses = () => {
+      const under = new Set(inits.flatMap(init => [init, ...tree(init)]));
+      const directory = realpathSync(root);
+      return { has: (pid: number) => {
+        if (under.has(pid)) return true;
+        try {
+          const cwd = readlinkSync(`/proc/${pid}/cwd`);
+          return cwd === directory || cwd.startsWith(directory + path.sep);
+        } catch { return false; }
+      } };
+    };
+    /** How many times this case's runner ran a reap, retries included. */
+    let reapAttempts = 0;
     // A real sandbox's process table holds only the sandbox's processes. Here the sandbox is a directory on the
     // machine running the suites, so the reap reads that machine's whole table. An orphan that another suite leaves
     // there after this Runner's last sample cannot be told from one of the Runner's tools, and the reap refuses it
@@ -278,7 +291,9 @@ if(mode==="tool_then_exit")process.exit(0);setInterval(()=>{},1000)`;
     const sandboxRunner: CommandManagedRuntimeRunner = { execute: async input => {
       for (let attempt = 1; ; attempt++) {
         const result = await runner.execute(input);
-        if (input.args?.[2] !== "paperclip-runner-lineage-reap" || attempt === 6) return result;
+        if (input.args?.[2] !== "paperclip-runner-lineage-reap") return result;
+        reapAttempts++;
+        if (attempt === 6) return result;
         let report: { reason?: unknown; remaining?: unknown };
         try { report = JSON.parse(result.stdout.trim().split("\n").pop() ?? ""); } catch { return result; }
         const remaining = Array.isArray(report.remaining) ? report.remaining.filter(pid => typeof pid === "number") : [];
@@ -395,6 +410,34 @@ if(mode==="tool_then_exit")process.exit(0);setInterval(()=>{},1000)`;
         expect(warn.mock.calls.map(call => call[0])).toContainEqual(expect.objectContaining({
           step: "reap_refused", runnerPid: box.runner.pid, runId, reason: "unrecognized", remaining: [4242] }));
       } finally { warn.mockRestore(); }
+    });
+
+    it("returns the refusal for an orphan of the sandbox itself on the first reap, and never samples again", async () => {
+      const box = await sandbox("idle");
+      const { companyId, runId } = await run("succeeded");
+      await recordRunnerWithJournal(box, runId);
+      // The sandbox starts a process after the Runner's last sample and leaves it orphaned: one its journal cannot
+      // account for, so the reap refuses it, and the refusal is the sandbox's own.
+      const started = await runner.execute({ command: "sh", args: ["-c", "sleep 30 >/dev/null 2>&1 & echo $!"] });
+      const orphan = Number(started.stdout.trim());
+      const journal = readdirSync(path.join(runtimeRoot, "sessions"), { recursive: true, encoding: "utf8" })
+        .find(entry => /process-lineage\/lineage-1\.json$/.test(entry))!;
+      const sampled = () => JSON.parse(readFileSync(path.join(runtimeRoot, "sessions", journal), "utf8")).sampled_through;
+      const before = sampled();
+      reapAttempts = 0;
+      const warn = vi.spyOn(logger, "warn");
+      try {
+        expect(await lineageEnded(companyId)).toBe(false);
+        expect(reapAttempts).toBe(1);
+        expect(sampled()).toBe(before);
+        expect(warn.mock.calls.map(call => call[0])).toContainEqual(expect.objectContaining({
+          step: "reap_refused", runId, reason: "unattributed_orphan", remaining: expect.arrayContaining([orphan]) }));
+        // A process the journal cannot account for is never signalled.
+        expect(alive(orphan)).toBe(true);
+      } finally {
+        warn.mockRestore();
+        try { process.kill(orphan, "SIGKILL"); } catch { /* already gone */ }
+      }
     });
 
     it.each(["running", "queued"])("stops nothing when the Runner's run is %s", async status => {
