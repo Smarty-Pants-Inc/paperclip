@@ -4,6 +4,7 @@ import { agentWakeupRequests, heartbeatRuns, issueComments, issues, type Db } fr
 import { inSavedOrder, unansweredHandedInputs, unansweredSteeredOpening } from "./conversation-owed-input.js";
 import { notifyDeferredExecutionWork } from "./deferred-execution-notifications.js";
 import { steeredReplyCoversSql } from "./steered-reply-coverage.js";
+import { returnedWakeCardClose } from "../modules/wake-queue/domain/context.js";
 
 const record = (value: unknown): Record<string, unknown> => (value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {});
 
@@ -260,6 +261,32 @@ export async function restoreHeldOnClosedCards(tx: Tx, scope: { companyId: strin
       .where(and(eq(agentWakeupRequests.id, wakeId), eq(agentWakeupRequests.companyId, scope.companyId)));
   }
   return restored;
+}
+
+/**
+ * When the messages leave the wake that gave them back after their card was cancelled or withdrawn by another way than a run (a Send now
+ * moves them to a new run; a person's Stop gives them back to the person), the card's close that wake carried gets its own wake: shaped and
+ * keyed as the serving release's close wake (`interaction:<card>:cancelled`), so it is saved once, requested now by the wake's person, and
+ * deferred behind whatever run holds the chat. Call it in the transaction that moves the messages, before they leave.
+ */
+export async function saveReturnedCardClose(tx: Db, wake: { companyId: string; agentId: string; requestedByActorId: string | null; payload: unknown },
+  source: string) {
+  const payload = record(wake.payload);
+  const close = returnedWakeCardClose(payload);
+  const issueId = typeof payload.issueId === "string" ? payload.issueId : null;
+  if (!close || !issueId || !wake.requestedByActorId) return false;
+  const key = `interaction:${String(close.interactionId)}:cancelled`;
+  const [saved] = await tx.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
+    eq(agentWakeupRequests.companyId, wake.companyId), eq(agentWakeupRequests.agentId, wake.agentId),
+    eq(agentWakeupRequests.idempotencyKey, key))).limit(1);
+  if (saved) return true;
+  await tx.insert(agentWakeupRequests).values({ companyId: wake.companyId, agentId: wake.agentId, source: "automation", triggerDetail: "system",
+    reason: "issue_commented", status: "deferred_issue_execution", requestedByActorType: "user", requestedByActorId: wake.requestedByActorId,
+    idempotencyKey: key,
+    payload: { issueId, interactionId: close.interactionId, interactionKind: close.interactionKind, interactionStatus: close.interactionStatus,
+      sourceCommentId: close.sourceCommentId, sourceRunId: close.sourceRunId, mutation: "interaction",
+      _paperclipWakeContext: { ...close, issueId, taskId: issueId, wakeReason: "issue_commented", source } } });
+  return true;
 }
 
 /**

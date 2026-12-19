@@ -4,7 +4,7 @@ import {
   decideQueuedCommentReorder,
 } from "../domain/policy.js";
 import { QUEUED_MESSAGE_DISCARD_REASON } from "../domain/values.js";
-import { hasInteractionContinuationWakeContext, isInteractionResolutionWakePayload } from "../domain/context.js";
+import { hasInteractionContinuationWakeContext, returnedWakeCardClose } from "../domain/context.js";
 import { DEFERRED_WAKE_CONTEXT_KEY } from "../../../lib/queued-comment-context.js";
 import type {
   QueuedCommentActivityPublication,
@@ -343,10 +343,8 @@ export type DiscardQueuedCommentResult = {
  * (a saved response or notice) is not such a wake.
  */
 function carriesCardClose(wake: QueuedCommentWakeRow, queueRun: QueuedCommentRunRow | null): boolean {
-  const { payload } = wake;
-  const context = payload[DEFERRED_WAKE_CONTEXT_KEY];
-  return isInteractionResolutionWakePayload(payload) && typeof payload.restoredFromCard === "string" &&
-    payload.interactionId === payload.restoredFromCard && payload.interactionStatus === "cancelled" && (
+  const context = wake.payload[DEFERRED_WAKE_CONTEXT_KEY];
+  return returnedWakeCardClose(wake.payload) !== null && (
     hasInteractionContinuationWakeContext(context && typeof context === "object" ? context as Record<string, unknown> : {}) ||
     hasInteractionContinuationWakeContext(queueRun?.contextSnapshot ?? {}));
 }
