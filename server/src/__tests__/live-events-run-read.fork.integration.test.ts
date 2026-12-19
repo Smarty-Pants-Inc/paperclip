@@ -134,8 +134,9 @@ describe("live-event run read boundaries (fork guards)", () => {
     });
     server.listen(0, "127.0.0.1");
     await once(server, "listening");
+    const host = `127.0.0.1:${(server.address() as AddressInfo).port}`;
     async function connect(headers: Record<string, string> = { "x-fixture-session": viewer }): Promise<RunReadClient> {
-      const socket = new WebSocket(`ws://127.0.0.1:${(server.address() as AddressInfo).port}/api/companies/${companyId}/events/ws`, { headers });
+      const socket = new WebSocket(`ws://${host}/api/companies/${companyId}/events/ws`, { origin: `http://${host}`, headers });
       const events: LiveEvent[] = [];
       socket.on("message", bytes => events.push(JSON.parse(bytes.toString())));
       await once(socket, "open");
