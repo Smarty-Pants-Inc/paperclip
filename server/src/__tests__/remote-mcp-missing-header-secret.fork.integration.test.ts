@@ -290,10 +290,10 @@ async function createSecret(db: Db, companyId: string, value: string) {
   });
 }
 
-function matchingRefs(secretId: string) {
+function matchingRefs(secretId: string, credentialName = "credentials.authorization") {
   return {
     credentialRefs: [{
-      name: "credentials.authorization",
+      name: credentialName,
       secretId,
       version: "latest" as const,
       placement: "header" as const,
@@ -303,7 +303,7 @@ function matchingRefs(secretId: string) {
     secretRef: {
       secretId,
       versionSelector: "latest" as const,
-      configPath: "credentials.authorization",
+      configPath: credentialName,
       required: true,
       label: "Synthetic MCP token",
     },
@@ -359,8 +359,10 @@ describeEmbeddedPostgres("remote MCP header credential resolution", () => {
     const agent = await createAgent(db, company.id);
     const { run } = await createIssueAndRun(db, company.id, agent.id);
     const secretValue = `synthetic-${randomUUID()}`;
+    const credentialMarker = `marker-${randomUUID()}`;
+    const credentialName = `credentials.authorization-${credentialMarker}`;
     const secret = await createSecret(db, company.id, secretValue);
-    const { credentialRefs, secretRef } = matchingRefs(secret.id);
+    const { credentialRefs, secretRef } = matchingRefs(secret.id, credentialName);
     const remote = await startRecordingMcpServer();
     try {
       const { connection } = await createRemoteMcpFixture(db, company.id, {
@@ -382,6 +384,7 @@ describeEmbeddedPostgres("remote MCP header credential resolution", () => {
       const tool = (await gateway.listToolsForSession(session.token))
         .find((entry) => entry.connectionId === connection.id);
       expect(tool).toBeTruthy();
+      const requestsAfterDiscovery = remote.requests.length;
 
       const response = await request(createRouteApp(db, gateway))
         .post("/api/tool-gateway/tools/call")
@@ -392,9 +395,10 @@ describeEmbeddedPostgres("remote MCP header credential resolution", () => {
       expect(response.body).toMatchObject({
         reasonCode: "mcp_remote_missing_secret",
         connectionId: connection.id,
-        credential: "credentials.authorization",
       });
-      expect(remote.requests.filter((entry) => entry.body?.method === "tools/call")).toHaveLength(0);
+      expect(response.body).not.toHaveProperty("credential");
+      expect(response.text).not.toContain(credentialMarker);
+      expect(remote.requests).toHaveLength(requestsAfterDiscovery);
       const [row] = await db
         .select({ healthStatus: toolConnections.healthStatus })
         .from(toolConnections)
