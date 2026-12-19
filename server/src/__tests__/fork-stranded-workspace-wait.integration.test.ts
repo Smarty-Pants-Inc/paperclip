@@ -36,6 +36,7 @@ describe("a stranded task waiting for a shared workspace", () => {
   beforeAll(async () => {
     temporary = await startEmbeddedPostgresTestDatabase("stranded-workspace-wait-");
     db = createDb(temporary.connectionString);
+    app.use(express.json());
     app.use((req, _res, next) => { req.actor = { type: "board", source: "local_implicit", userId: "board" }; next(); });
     app.use("/api", issueRoutes(db, {} as Parameters<typeof issueRoutes>[1]));
     app.use(errorHandler);
@@ -288,7 +289,54 @@ describe("a stranded task waiting for a shared workspace", () => {
   async function linkAfterScheduling(f: Awaited<ReturnType<typeof seed>>, status: string) {
     const [approval] = await db.insert(approvals).values({ companyId: f.companyId, type: "hire_agent", status, payload: {} }).returning();
     await issueApprovalService(db).link(f.issueId, approval.id, { userId: "board" });
+    return approval.id;
   }
+
+  it.each(["backoff", "queued", "lock", "stage changed", "assignee", "new input", "clear"] as const)(
+    "rechecks a workspace wait after approval cancels a preselection retry: %s", async scenario => {
+      const review = scenario === "assignee" ? null : await reviewFixture();
+      const f = review?.f ?? await seed("retry");
+      const policy = { mode: "normal", commentRequired: true, stages: review ? [{ id: review.executionState.currentStageId,
+        type: "review", approvalsNeeded: 1, participants: [{ id: randomUUID(), ...review.executionState.currentParticipant }] }] : [] };
+      // Policy-only PATCH also repairs a mismatched reviewer assignment. Keep it
+      // aligned so the board changes just the check, without a new assignment.
+      await db.update(issues).set({ executionPolicy: policy, assigneeAgentId: f.agentId }).where(eq(issues.id, f.issueId));
+      const sweep = () => heartbeatService(db).reconcileStrandedAssignedIssues({ ...f, skipRelatedRecovery: true });
+      await sweep();
+      const [retry] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, f.retryId));
+      expect(retry).toMatchObject({ status: "scheduled_retry", runtimeMode: "legacy", runtimeModeResolvedAt: null });
+      const gate = createRunDispatch(db);
+      const input = { runId: retry.id, companyId: f.companyId, now: retry.scheduledRetryAt! };
+      if (scenario === "queued") expect(await gate.promoteScheduledRetry(input)).toMatchObject({ outcome: "promoted" });
+      const approvalId = await linkAfterScheduling(f, "pending");
+      const refused = scenario === "queued" ? await gate.cancelStaleQueuedRun({ ...input, expectedStatus: "queued" })
+        : await gate.promoteScheduledRetry(input);
+      expect(refused).toMatchObject({ outcome: scenario === "queued" ? "cancelled" : "gate_suppressed", errorCode: "issue_waiting_for_response" });
+      await occupyAgent(f);
+      const check = new Date(Date.now() + 86_400_000);
+      if (scenario === "stage changed") {
+        await db.update(issues).set({ executionState: { ...review!.executionState, currentStageId: randomUUID() } }).where(eq(issues.id, f.issueId));
+      } else if (scenario !== "lock" && scenario !== "clear") {
+        const saved = await request(app).patch(`/api/issues/${f.issueId}`).send({ executionPolicy: { ...policy,
+          monitor: { nextCheckAt: check.toISOString(), notes: "Check again tomorrow." } } });
+        expect(saved.status, saved.body.error).toBe(200);
+        const [current] = await db.select().from(issues).where(eq(issues.id, f.issueId));
+        expect(current).toMatchObject({ monitorNextCheckAt: check, monitorScheduledBy: "board",
+          ...(review ? { executionState: { currentStageId: review.executionState.currentStageId } } : {}) });
+      }
+      await issueApprovalService(db).unlink(f.issueId, approvalId);
+      if (scenario === "new input") await db.insert(issueComments).values({ companyId: f.companyId,
+        issueId: f.issueId, authorUserId: "board", body: "Continue now." });
+      if (scenario === "lock") await atIssueLock(f.issueId, sweep, { monitorNextCheckAt: check });
+      else await sweep();
+      await sweep();
+      if (!review) await heartbeatService(db).checkAssignedWorkInvariant(f);
+      const work = await db.select({ status: heartbeatRuns.status, previous: heartbeatRuns.retryOfRunId }).from(heartbeatRuns)
+        .where(and(eq(heartbeatRuns.companyId, f.companyId), eq(heartbeatRuns.issueId, f.issueId),
+          inArray(heartbeatRuns.status, ["queued", "running", "scheduled_retry"])));
+      expect(work).toEqual(scenario === "clear" || scenario === "new input" ? [{ status: "scheduled_retry", previous: retry.id }] : []);
+      expect(await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, f.issueId))).toHaveLength(0);
+    });
 
   it.each(["backoff", "queued", "dispatch", "final handoff"] as const)("rechecks the workspace reviewer's approval at %s", async point => {
     for (const status of ["pending", "revision_requested", "approved"]) {
