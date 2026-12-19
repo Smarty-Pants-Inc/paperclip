@@ -6,6 +6,7 @@ import {
   agents, chatActions, chatConversations, chatDeliveries, createDb, heartbeatRuns, issues,
   EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, startEmbeddedPostgresTestDatabase,
 } from "@paperclipai/db";
+import { readGitHubResponseRuns } from "../services/chat-channels/github/response-run-state.js";
 import { registerGitHubTerminalResponseWork } from "../services/chat-channels/github/terminal-response-work.js";
 import { createDeliveryWorkCoordinator } from "../services/delivery-work-coordinator.js";
 import { seedGitHubReviewWait } from "./helpers/github-review-wait.js";
@@ -16,29 +17,31 @@ it("looks up each GitHub request by issue without walking the assigned agent's u
   try {
     const { companyId, agentId, endpointId, issueId: other } = await seedGitHubReviewWait(db);
     // Capture the company's real reconstruction page before seeding requests: nothing can be acknowledged.
-    const pages: { query: string; params: unknown[] }[] = [];
+    const requests = Array.from({ length: 32 }, () => ({ issueId: randomUUID(), conversationId: randomUUID(), deliveryId: randomUUID() }));
+    type Statement = { query: string; params: unknown[] };
+    const pages: Statement[] = [], batches: Statement[] = [];
     db.$client.options.debug = (_, query, params) => {
-      if (query.startsWith("select ") && query.includes("latest_issue_run") && params.includes(companyId)) {
-        pages.push({ query, params: [...params] });
-      }
+      if (!query.startsWith("select ")) return;
+      if (query.includes("latest_issue_run") && params.includes(companyId)) pages.push({ query, params: [...params] });
+      if (query.includes("latest_request_run")) batches.push({ query, params: [...params] });
     };
     const errors: unknown[] = [];
     const coordinator = createDeliveryWorkCoordinator({ owner: db, canRun: () => true, onError: error => errors.push(error) });
     try {
       const worker = registerGitHubTerminalResponseWork(db, coordinator, async () => {}, () => true);
       worker.invalidate(JSON.stringify({ companyId }));
+      worker.invalidate(JSON.stringify({ companyId, deliveryId: requests[0]!.deliveryId }));
       await worker.ready;
     } finally {
       await coordinator.stop();
     }
     expect(errors).toEqual([]);
-    expect(pages).toHaveLength(1);
-    const { query, params } = pages[0]!;
+    expect(pages).toHaveLength(2);
+    const [page, targeted] = pages as [Statement, Statement];
 
     // The serving schema can predate the ordered agent index installed by a later release.
     await db.execute(sql`create index if not exists heartbeat_runs_company_agent_created_id_idx
       on heartbeat_runs (company_id, agent_id, created_at desc, id desc)`);
-    const requests = Array.from({ length: 32 }, () => ({ issueId: randomUUID(), conversationId: randomUUID(), deliveryId: randomUUID() }));
     await db.insert(issues).values(requests.map(r => ({ companyId, id: r.issueId, title: "Review", status: "blocked" })));
     await db.insert(chatConversations).values(requests.map(r => ({ companyId, endpointId, id: r.conversationId,
       issueId: r.issueId, externalConversationId: r.conversationId, externalLabel: "Review" })));
@@ -72,22 +75,32 @@ it("looks up each GitHub request by issue without walking the assigned agent's u
     await db.execute(sql`analyze chat_actions`);
     await db.execute(sql`analyze chat_conversations`);
     await db.execute(sql`analyze chat_deliveries`);
-    const rows = await db.$client.unsafe(query, params as never[]).values();
+    const read = ({ query, params }: Statement) => db.$client.unsafe(query, params as never[]).values();
+    const rows = await read(page);
+    expect(await read(targeted)).toEqual(rows.filter(values => values.includes(requests[0]!.deliveryId)));
     expect(rows).toHaveLength(requests.length);
     for (const r of requests) {
       const row = rows.find(values => values.includes(r.deliveryId));
       const version = r.issueId === issueId ? `${higher}:succeeded:` : r.issueId === native ? `${nativeRun}:failed:` : "none|";
       expect(row).toContainEqual(expect.stringContaining(`|${version}`));
     }
-    const [explain] = await db.$client.unsafe(`EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ${query}`, params as never[]);
+    const states = await readGitHubResponseRuns(db, requests.map(({ issueId, deliveryId }) => ({
+      companyId, agentId, issueId, deliveryId, endpointId, sourceMessageId: null,
+    })));
+    expect(states.map(state => "latestRun" in state ? state.latestRun?.id : "forbidden"))
+      .toEqual(requests.map((_, i) => i === 0 ? higher : i === 1 ? nativeRun : undefined));
+    expect(batches).toHaveLength(1);
     type Plan = { "Relation Name"?: string; "Shared Hit Blocks": number; "Shared Read Blocks": number; Plans?: Plan[] };
     function runBuffers(node: Plan): number {
       if (node["Relation Name"] === "heartbeat_runs") return node["Shared Hit Blocks"] + node["Shared Read Blocks"];
       return (node.Plans ?? []).reduce((sum, child) => sum + runBuffers(child), 0);
     }
     // Even warm reads must not scale as requests multiplied by the agent's history.
-    const [{ Plan: plan }] = explain!["QUERY PLAN"] as [{ Plan: Plan }];
-    expect(runBuffers(plan)).toBeLessThan(10_000);
+    for (const { query, params } of [page, targeted, batches[0]!]) {
+      const [explain] = await db.$client.unsafe(`EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ${query}`, params as never[]);
+      const [{ Plan: plan }] = explain!["QUERY PLAN"] as [{ Plan: Plan }];
+      expect.soft(runBuffers(plan)).toBeLessThan(query === targeted.query ? 1_000 : 10_000);
+    }
   } finally {
     await db.$client.end();
     await postgres.cleanup();
