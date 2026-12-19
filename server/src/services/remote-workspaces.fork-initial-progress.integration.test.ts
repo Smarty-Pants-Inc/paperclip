@@ -1,7 +1,7 @@
 // test-budget:allow-standalone-db: observe the committed operation from a second connection before capture; the workspace suite is upstream.
 import { spawnSync } from "node:child_process";
 import { randomBytes, randomUUID } from "node:crypto";
-import { copyFile, mkdir, mkdtemp, rm, stat, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, mkdtemp, rename, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { and, eq } from "drizzle-orm";
@@ -10,13 +10,18 @@ import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/com
 import type { AdapterSandboxExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
 import type { EnvironmentLease } from "@paperclipai/shared";
 import { agents, companies, createDb, environmentLeases, environments, executionWorkspaces, executionWorkspaceSnapshots,
-  heartbeatRunEvents, heartbeatRuns, issues, startEmbeddedPostgresTestDatabase, workspaceOperations } from "@paperclipai/db";
+  heartbeatRunEvents, heartbeatRuns, issues, nativeRunFinalizations, startEmbeddedPostgresTestDatabase, workspaceOperations } from "@paperclipai/db";
 import { createLocalDiskStorageProvider } from "../storage/local-disk-provider.js";
 import { createStorageService } from "../storage/service.js";
+import { readFailedPreparationSettlement } from "./failed-preparation-settlement.js";
+import { appendHeartbeatRunEvent } from "./heartbeat-run-events.js";
+import { assertNativeSessionPreparationAuthority } from "./native-runtime/native-execution-lease.js";
+import { currentNativeControllerIdentity } from "./native-runtime/native-restart-recovery.js";
+import { runAsRunAttemptOwner, runInRunAttemptScope } from "./run-attempt-owner.js";
 import { executionStartedEventPredicate } from "./pre-dispatch-execution-evidence.js";
 import { prepareRemoteWorkspace, saveRemoteWorkspace } from "./remote-workspaces.js";
 
-it("shows the first workspace save before capture without claiming a turn or repeating the stage on replay", async () => {
+it.each(["first save", "takeover", "reopen", "failed preparation"])("shows one initial save before capture: %s", async scenario => {
   const postgres = await startEmbeddedPostgresTestDatabase("initial-save-progress-", { localOnly: true });
   const db = createDb(postgres.connectionString), reader = createDb(postgres.connectionString);
   const root = await mkdtemp(join(tmpdir(), "initial-save-progress-"));
@@ -71,17 +76,69 @@ it("shows the first workspace save before capture without claiming a turn or rep
       } },
     };
     const input = { db, storage, target, runId, lease: lease as EnvironmentLease };
-    const prepared = await prepareRemoteWorkspace({ ...input, workspace: workspace! });
+    const prepare = (assertOwned?: () => Promise<void>) => prepareRemoteWorkspace({ ...input, workspace: workspace!, assertOwned,
+      // A real archive refusal, before the provider opens. Repair the name only for the retry case.
+      provisionCommand: scenario === "reopen" || scenario === "failed preparation" ? "printf x > 'bad\\name'" : null });
+    if (scenario === "takeover") {
+      const controller = await currentNativeControllerIdentity(), leaseOwner = randomUUID();
+      await db.update(heartbeatRuns).set({ runtimeMode: "native", nativeIssueId: issueId }).where(eq(heartbeatRuns.id, runId));
+      await db.insert(nativeRunFinalizations).values({ runId, issueId, companyId, phase: "observed", controllerGeneration: 2,
+        controllerBootId: controller.bootId, controllerPid: controller.pid, controllerProcessStartedAt: controller.processStartedAt,
+        leaseOwner, leaseExpiresAt: new Date(Date.now() + 60_000) });
+      const check = (controllerGeneration: number) => () => assertNativeSessionPreparationAuthority({ db, companyId, runId,
+        leaseOwner, controllerGeneration });
+      await expect(prepare(check(1))).rejects.toThrow("native_session_lease_lost");
+      expect(await reader.select().from(workspaceOperations).where(eq(workspaceOperations.heartbeatRunId, runId))).toEqual([]);
+      expect(await timeline()).toEqual([]);
+      // A recovery attempt starts in its own scope, even when launched inside the outgoing attempt.
+      // It checks the preparation claim but has not yet bound a native event owner. A coordinator
+      // lock on another connection must not block the initial operation or the sequence allocation.
+      await reader.transaction(async tx => {
+        await tx.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, runId)).for("update");
+        await runAsRunAttemptOwner({ authorityRunId: runId, bootId: controller.bootId, generation: 1 },
+          () => runInRunAttemptScope(() => prepare(check(2))));
+      });
+    } else if (scenario === "first save") {
+      await prepare();
+    } else {
+      const failure = await prepare().then(() => null, (error: Error) => error);
+      expect(failure?.message).toContain("remote_workspace_archive_unsupported_filename");
+      const [failed] = await db.select().from(workspaceOperations).where(eq(workspaceOperations.id, observed!.operationId));
+      expect(failed?.status).toBe("failed");
+      if (scenario === "failed preparation") {
+        const settlement = async (id: string) => {
+          const source = { id, companyId, agentId, error: failure!.message };
+          const event = { runId: id, companyId, agentId, stream: "system" };
+          await appendHeartbeatRunEvent(db, { ...event, eventType: "error", level: "error", message: source.error });
+          await appendHeartbeatRunEvent(db, { ...event, eventType: "lifecycle", level: "info", message: "task.run.measured",
+            payload: { phase: "task.run.measured", outcome: "failed", durationMs: 1, durableSettlement: true } });
+          return readFailedPreparationSettlement(db, source);
+        };
+        expect.soft(observed!.events).toHaveLength(1);
+        expect(await settlement(runId)).not.toBeNull();
+        // The same event naming another run's operation is not proof of a safe preparation.
+        const other = randomUUID();
+        await db.insert(heartbeatRuns).values({ id: other, companyId, agentId, issueId, status: "failed" });
+        await appendHeartbeatRunEvent(db, { runId: other, companyId, agentId, stream: "system", eventType: "lifecycle", level: "info",
+          message: "Saving the initial workspace snapshot", payload: { phase: "workspace.remote.initial_save", operationId: failed!.id } });
+        expect(await settlement(other)).toBeNull();
+        return;
+      }
+    }
+    const [current] = await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, workspace!.id));
+    const remoteRoot = current!.cwd!;
+    if (scenario === "reopen") await rename(join(remoteRoot, "bad\\name"), join(remoteRoot, "valid"));
     expect(observed).toBeDefined();
     expect.soft(observed!.events).toMatchObject([{ companyId, agentId, eventType: "lifecycle", stream: "system",
       message: "Saving the initial workspace snapshot", payload: { phase: "workspace.remote.initial_save", operationId: observed!.operationId } }]);
-    const save = { ...input, workspace: prepared.workspace, assertOwned: async () => {
+    const save = { ...input, workspace: current!, assertOwned: async () => {
       const [row] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
       expect(row).toMatchObject({ status: "running", executionStage: "preparing", processPid: null });
     } };
     const replay = await saveRemoteWorkspace({ ...save, boundary: "initial" });
-    expect(replay.snapshotId).toBe(prepared.reference.snapshotId);
-    await writeFile(join(prepared.remoteRoot, "output.txt"), "new work");
+    const [snapshot] = await db.select().from(executionWorkspaceSnapshots).where(eq(executionWorkspaceSnapshots.id, replay.snapshotId));
+    expect(snapshot).toMatchObject({ sourceOperationId: observed!.operationId, status: "committed" });
+    await writeFile(join(remoteRoot, "output.txt"), "new work");
     expect((await saveRemoteWorkspace(save)).snapshotId).not.toBe(replay.snapshotId);
     expect(await timeline()).toEqual(observed!.events);
     expect(await reader.select().from(heartbeatRunEvents).where(and(eq(heartbeatRunEvents.runId, runId),
