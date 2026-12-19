@@ -40,7 +40,7 @@ import { releaseProviderLimitWaits } from "../services/heartbeat/provider-limit-
 import { aiConnectionRouterService } from "../services/ai-connection-router.js";
 import { aiProviderPluginService } from "../services/ai-provider-plugin.js";
 import { aiConnectionService } from "../services/ai-connections.js";
-import { agyAccountStatus, assignedAgyAccount, listAgyAccounts } from "../services/agy-login-accounts.js";
+import { agyAccountStatus, assignedAgyAccount, listAgyAccounts, setAgyCreditsOff } from "../services/agy-login-accounts.js";
 import { agyAssignments } from "../services/agy-sign-in.js";
 import { assertCompanyAiBillingPolicyAllowsConnection } from "../services/ai-billing-policy.js";
 import { validate } from "../middleware/validate.js";
@@ -192,15 +192,15 @@ export function aiConnectionRoutes(db: Db, options: Parameters<typeof supportsLo
     const { companyId, userId } = await agyManager(req);
     const account = await assignedAgyAccount(db, companyId, userId, req.params.connectionId as string);
     res.setHeader("Cache-Control", "no-store");
-    res.json(await agyAccountStatus(db, companyId, account, "status"));
+    res.json(await agyAccountStatus(db, companyId, account));
   });
   router.post("/companies/:companyId/ai-connections/:connectionId/agy/credits-off", managementGuard("connections:configure", "POST /companies/:companyId/ai-connections/:connectionId/agy/credits-off"), async (req, res) => {
     const { companyId, userId } = await agyManager(req);
     const connectionId = req.params.connectionId as string;
     const account = await assignedAgyAccount(db, companyId, userId, connectionId);
-    const result = await agyAccountStatus(db, companyId, account, "credits-off");
-    await logActivity(db, { companyId, ...connectionRequestActor(req), action: "ai_connection.agy_credits_off",
-      entityType: "tool_connection", entityId: connectionId, details: { creditsOff: result.creditsOff } });
+    const result = await setAgyCreditsOff(db, account, {
+      companyId, ...connectionRequestActor(req), entityType: "tool_connection", entityId: connectionId,
+    });
     res.setHeader("Cache-Control", "no-store");
     res.json(result);
   });

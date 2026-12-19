@@ -38,8 +38,12 @@ async function turnCreditsOff(home: string) {
   if (user !== undefined && (!user || typeof user !== "object" || Array.isArray(user))) throw new Error("Invalid user settings");
   cli.data.useG1Credits = false;
   shared.data.userSettings = { ...user, useAiCredits: false };
+  // Send a fixed receipt only after each commit, before the next fallible
+  // operation. Neither file contents nor provider output cross this boundary.
   await cli.save();
+  process.stdout.write("useG1Credits\n");
   await shared.save();
+  process.stdout.write("userSettings.useAiCredits\n");
 }
 
 /** agy can select a different session store in the presence of a user bus.

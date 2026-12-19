@@ -15,10 +15,12 @@ for the required operator assignment and verified SSH provider pack.
 
 - `GET /api/companies/{companyId}/ai-connections/agy` lists eligible SSH
   assignments: `osUser`, `agentId`, `agentName`, `environmentName` and
-  `connectionId`. A new seat has `connectionId: null` and `environmentId`;
+  `connectionId`. A new assignment has `connectionId: null` and `environmentId`;
   use the ordinary connection creation POST with that target, its one agent
   and an `agyAccountEmail` label. The server resolves the approved executable.
-  An existing seat includes `account` (the label, not a verified Google identity)
+  Repeating that POST as the owner returns the same `connectionId` and `grantId`
+  without changing the account label or creating another grant.
+  An existing account includes `account` (the label, not a verified Google identity)
   and is available only to its creator while installed on its assigned agent.
   `terminalCommand` is the optional single-line `signInCommand` from the operator
   assignment, or a direct SSH command for the assigned user when
@@ -36,6 +38,9 @@ for the required operator assignment and verified SSH provider pack.
   takes `{}` and returns the same status after changing and checking both preferences.
   Only `creditsOff: true` confirms both settings. An unavailable host or a failed
   settings edit returns `422`; an inaccessible assignment returns `403`.
+  Activity records the request before dispatch and each acknowledged preference
+  save, linked by `attemptId`. An unconfirmed outcome can mean a partial write
+  or a lost reply. Check status before assuming either setting changed.
 
 ## List AI Connections
 

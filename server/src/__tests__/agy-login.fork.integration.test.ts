@@ -1,9 +1,9 @@
 import { randomBytes, randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { Writable } from "node:stream";
 import { eq } from "drizzle-orm";
 import express from "express";
@@ -11,7 +11,7 @@ import pino from "pino";
 import request from "supertest";
 import { afterAll, beforeAll, expect, it, vi } from "vitest";
 import { buildSshEnvLabFixtureConfig, stopSshEnvLabFixture } from "@paperclipai/adapter-utils/ssh";
-import { activityLog, agents, companies, companyMemberships, createDb, environments, instanceUserRoles,
+import { activityLog, agents, companies, companyMemberships, connectionGrants, createDb, environments, instanceUserRoles,
   startEmbeddedPostgresTestDatabase, toolConnectionInstalls, toolConnections } from "@paperclipai/db";
 import { createBetterAuthHandler, createBetterAuthInstance, resolveBetterAuthSession } from "../auth/better-auth.js";
 import type { Config } from "../config.js";
@@ -114,7 +114,7 @@ afterAll(async () => {
 const status = () => owner.get(`${base}/${connectionId}/agy/status`);
 const turnOff = () => owner.post(`${base}/${connectionId}/agy/credits-off`).send({});
 
-it("lists an unconnected assignment and creates the exact grant with the approved executable", async () => {
+it("keeps one visible, owner-only grant when two forms submit the same assignment", async () => {
   const pending = { ...assignment, agyOsUser: "pending-user", agyHome: join(root, "pending"), agyEnvironmentId: randomUUID(), agentId: otherAgent };
   await db.insert(environments).values({ id: pending.agyEnvironmentId, name: "New account", driver: "ssh",
     config: { username: pending.agyOsUser, host: "target.invalid", remoteWorkspacePath: "/workspace" } });
@@ -122,10 +122,21 @@ it("lists an unconnected assignment and creates the exact grant with the approve
   try {
     await owner.get(`${base}/agy`).expect(200, [{ connectionId: null, environmentId: pending.agyEnvironmentId,
       agentId: otherAgent, osUser: pending.agyOsUser, agentName: "Agent 1", environmentName: "New account" }]);
-    const created = await owner.post(base).send({ provider: "google", method: "subscription", name: "New account", ownership: "shared",
-      agentIds: [otherAgent], agyOsUser: pending.agyOsUser, agyEnvironmentId: pending.agyEnvironmentId, agyAccountEmail: "new@example.test" }).expect(201);
+    const input = { provider: "google", method: "subscription", name: "New account", ownership: "shared",
+      agentIds: [otherAgent], agyOsUser: pending.agyOsUser, agyEnvironmentId: pending.agyEnvironmentId, agyAccountEmail: "new@example.test" };
+    const [created, repeated] = await Promise.all([owner.post(base).send(input).expect(201), owner.post(base).send(input).expect(201)]);
+    expect(repeated.body).toEqual(created.body);
+    await second.post(base).send(input).expect(403);
+    const grants = await db.select({ grantId: connectionGrants.id, connectionId: connectionGrants.connectionId })
+      .from(connectionGrants).innerJoin(toolConnectionInstalls, eq(toolConnectionInstalls.connectionId, connectionGrants.connectionId))
+      .where(eq(toolConnectionInstalls.targetId, otherAgent));
+    expect(grants).toEqual([created.body]);
+    const listed = await owner.get(`${base}/agy`).expect(200);
+    expect(listed.body).toMatchObject([{ connectionId: created.body.connectionId, account: input.agyAccountEmail }]);
     const [saved] = await db.select().from(toolConnections).where(eq(toolConnections.id, created.body.connectionId));
     expect(saved!.config.ai).toMatchObject({ agyPath: pending.agyPath, agyAgentId: otherAgent });
+    configure([{ ...pending, agyPath: join(root, "another-binary") }]);
+    await owner.post(base).send(input).expect(403);
   } finally { configure([assignment]); }
 });
 
@@ -212,6 +223,30 @@ process.exit(fs.existsSync('signed-in') ? 0 : 1);
   expect(written.body).toEqual({ signedIn: false, creditsOff: true });
   expect(JSON.parse(await readFile(cli, "utf8"))).toEqual({ useG1Credits: false, other: 3 });
   expect(JSON.parse(await readFile(shared, "utf8"))).toEqual({ userSettings: { useAiCredits: false, theme: "dark" }, unrelated: true });
+  const creditActivity = async () => (await db.select().from(activityLog).where(eq(activityLog.entityId, connectionId)))
+    .filter(row => row.action.startsWith("ai_connection.agy_credits_off"));
+  const success = await creditActivity();
+  const requestId = success.find(row => row.action === "ai_connection.agy_credits_off_requested")!.id;
+  expect(success).toHaveLength(3);
+  for (const preference of ["useG1Credits", "userSettings.useAiCredits"]) {
+    expect(success).toContainEqual(expect.objectContaining({ action: "ai_connection.agy_credits_off",
+      details: expect.objectContaining({ attemptId: requestId, preference, creditsOff: true }) }));
+  }
+
+  // Both files are readable, but the second directory cannot accept the rename.
+  await writeFile(cli, JSON.stringify({ useG1Credits: true, other: 3 }));
+  await writeFile(shared, JSON.stringify({ userSettings: { useAiCredits: true } }));
+  await chmod(dirname(shared), 0o500);
+  try { await turnOff().expect(422); } finally { await chmod(dirname(shared), 0o700); }
+  expect(JSON.parse(await readFile(cli, "utf8"))).toEqual({ useG1Credits: false, other: 3 });
+  expect(JSON.parse(await readFile(shared, "utf8"))).toEqual({ userSettings: { useAiCredits: true } });
+  const partial = (await creditActivity()).filter(row => !success.some(previous => previous.id === row.id));
+  const attempt = partial.find(row => row.action === "ai_connection.agy_credits_off_requested")!;
+  expect(partial.filter(row => row.action === "ai_connection.agy_credits_off")).toMatchObject([{
+    companyId, actorType: "user", actorId: attempt.actorId, details: { attemptId: attempt.id, preference: "useG1Credits", creditsOff: null },
+  }]);
+  expect(partial.filter(row => row.action === "ai_connection.agy_credits_off_unconfirmed"))
+    .toMatchObject([{ details: { attemptId: attempt.id } }]);
   await writeFile(cli, "{}");
   await status().expect(200, { signedIn: false, creditsOff: false });
   await writeFile(shared, "invalid");
