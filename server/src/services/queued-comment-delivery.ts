@@ -482,7 +482,9 @@ function firstTurnJoinAnsweredSql(run: { id: SQL; companyId: SQL; agentId: SQL; 
         and card.created_by_agent_id = ${run.agentId} and card.source_comment_id = ${commentId}
         and card.issue_id::text = coalesce(${run.nativeIssueId}::text, ${run.contextSnapshot}->>'issueId')
         and chat.conversation_session_generation::text = ${run.contextSnapshot}->>'conversationSessionGeneration'
-        and card.kind = 'ask_user_questions' and card.status in ('pending', 'answered')
+        and ((card.kind = 'ask_user_questions' and card.status in ('pending', 'answered'))
+          or (card.kind in ('request_confirmation', 'request_checkbox_confirmation')
+            and card.status in ('pending', 'accepted', 'rejected')))
         and card.created_at >= (${run.contextSnapshot}->'firstTurnQueuedInput'->>'claimedAt')::timestamptz))
     or exists (select 1 from ${chatCompletionDeliveries} answered
       join ${issueComments} report_reply on report_reply.company_id = answered.company_id

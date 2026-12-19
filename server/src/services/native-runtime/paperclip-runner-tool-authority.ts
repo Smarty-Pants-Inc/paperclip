@@ -4525,7 +4525,10 @@ export class PaperclipRunnerToolAuthority {
           kind,
           idempotencyKey,
           sourceRunId: this.binding.runId,
-          ...(kind === "ask_user_questions" ? { sourceCommentId: await nativeQuestionSourceCommentId(tx, this.binding) } : {}),
+          ...(kind === "ask_user_questions" ? { sourceCommentId: await nativeQuestionSourceCommentId(tx, this.binding) }
+            : context.run.contextSnapshot?.wakeReason === "chat_task_completed" && !targetRevisionId && !normalizedPayload.target &&
+              (interactionKind === "confirmation" || interactionKind === "checkbox")
+              ? { sourceCommentId: await nativeQuestionSourceCommentId(tx, { ...this.binding, joinedReportOnly: true }) } : {}),
           title: requiredString(input.title),
           summary: prompt,
           ...(input.resolverPolicy === undefined ? {} : { resolverPolicy: input.resolverPolicy }),
