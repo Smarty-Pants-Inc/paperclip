@@ -8,7 +8,11 @@ import { and, eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { agentWakeupRequests, agents, authUsers, companies, companyMemberships, completionContracts, createDb, heartbeatRuns,
   issueComments, issues, issueThreadInteractions, statusDecisions } from "@paperclipai/db";
-import { heartbeatService } from "../services/heartbeat.js";
+import { filterZombieCoalesceTarget, heartbeatService } from "../services/heartbeat.js";
+import { createHeartbeatRunPreparation, mergeCoalescedContextSnapshot, type WakeupOptions } from "../services/heartbeat/run-preparation.js";
+import { shouldDeferFollowupWakeForSameIssue, shouldQueueFollowupForRunningIssueWake } from "../services/heartbeat/queue.js";
+import { createWakeQueue } from "../modules/wake-queue/index.js";
+import { questionResponseDeliveryService } from "../services/question-response-delivery.js";
 import { issueThreadInteractionService } from "../services/issue-thread-interactions.js";
 import { enqueueOwnQuestionDismissalWake } from "../services/native-runtime/own-question-wait.js";
 import { taskInterruptionPresentation } from "../services/task-interruption-presentation.js";
@@ -22,7 +26,7 @@ import { CONTROL_PLANE_CONFORMANCE_RESULT, CONTROL_PLANE_CONFORMANCE_TERMINAL } 
 import { PaperclipControlPlanePort } from "../services/native-runtime/paperclip-control-plane-port.js";
 import { finalizeNativeRun } from "../services/native-runtime/native-run-finalizer.js";
 import { NATIVE_COMPLETION_CONTRACT_SCHEMA } from "../services/native-runtime/completion-contracts.js";
-import { shouldResetTaskSessionForWake } from "../services/heartbeat/run-state.js";
+import { createHeartbeatRunState, shouldResetTaskSessionForWake } from "../services/heartbeat/run-state.js";
 import { createPostgresRunDispatchAdapter } from "../modules/run-dispatch/adapters/postgres.js";
 
 const CAP = "pi_tool_call_limit_reached";
@@ -65,6 +69,7 @@ describe("the Pi driver's per-run tool-call cap continues the task on the same s
   /** One finished Pi run of a task, its result and (optionally) the Runner's cap notice, appended through the real port. */
   async function capRun(options: { blocker?: Blocker; notice?: "bound" | "other_turn" | "none"; priorContinuations?: number;
     refusedFinishes?: "after" | "before" | "other_turn";
+    beforeFinish?: (issueId: string, runId: string) => Promise<void>;
     beforeFinalize?: (issueId: string, runId: string) => Promise<void>;
     /** The Runner's synthesized result for a turn that ended with a plain reply (provider_backend.rs terminal_events). */
     plainReply?: boolean;
@@ -131,6 +136,7 @@ describe("the Pi driver's per-run tool-call cap continues the task on the same s
             criteria: [{ criterionId: "objective", status: "satisfied", evidenceRefs: ["provider:pi_rpc:agent-message"] }], remainingWork: [] },
           evidence: [{ ref: "provider:pi_rpc:agent-message" }], verification: [], attentionRequests: [] } as PrpStructuredRunResult
         : { ...CONTROL_PLANE_CONFORMANCE_RESULT, completionClaim: { ...CONTROL_PLANE_CONFORMANCE_RESULT.completionClaim, contractRevision: revision } };
+    await options.beforeFinish?.(issueId, runId);
     if (options.refusedFinishes) for (const n of [1, 2]) {
       const report: PrpStructuredRunResult = { ...result, reportedWorkDisposition: "yielded",
         continuation: { kind: "response_wake", idempotencyKey: `${runId}:wait:${n}`, summary: "Wait for a response." } };
@@ -384,6 +390,94 @@ describe("the Pi driver's per-run tool-call cap continues the task on the same s
     });
     expect(await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.idempotencyKey, `issue_question_dismissed:${id}`)))
       .toMatchObject([{ reason: "issue_question_dismissed", agentId, status: "queued" }]);
+  });
+
+  // Use the same release drain as heartbeat completion, not a hand-cleared execution lock.
+  async function release(runId: string) {
+    const prep = createHeartbeatRunPreparation(db);
+    const state = createHeartbeatRunState(db);
+    const unexpected = async (): Promise<never> => { throw new Error("Unexpected escalation on release"); };
+    return createWakeQueue(db, {
+      resolveResponsibleUserId: input => prep.resolveResponsibleUserIdForRunSeed({ ...input, issueContext: input.issue,
+        routineEnvContext: input.routineEnvContext as Awaited<ReturnType<typeof prep.getRoutineEnvForExecutionIssue>>,
+        source: input.source as WakeupOptions["source"], triggerDetail: input.triggerDetail as WakeupOptions["triggerDetail"] }),
+      getRoutineEnv: input => prep.getRoutineEnvForExecutionIssue(input.companyId, input.issue),
+      resolveSessionBeforeForWakeup: async input => {
+        const [agent] = await db.select().from(agents).where(and(eq(agents.companyId, input.companyId), eq(agents.id, input.agentId)));
+        return state.resolveSessionBeforeForWakeup(agent!, input.taskKey);
+      },
+      wakeAdmissionHelpers: { filterZombieCoalesceTarget, mergeCoalescedContextSnapshot,
+        shouldDeferFollowupWakeForSameIssue, shouldQueueFollowupForRunningIssueWake },
+      recovery: { escalateStrandedAssignedIssue: unexpected, escalateStrandedRecoveryIssueInPlace: unexpected },
+    }).releaseIssueExecution({ companyId, runId, now: new Date(), suppressImmediateRecovery: true });
+  }
+
+  it.each([0, 3])("delivers an answer after a capped external report with %i prior continuations", async priorContinuations => {
+    const id = randomUUID();
+    const { issueId, runId, decision, retries } = await capRun({ blocker: externalBlocker, refusedFinishes: "after", priorContinuations,
+      beforeFinish: async (task, sourceRunId) => {
+        await db.insert(issueThreadInteractions).values({ id, companyId, issueId: task, sourceRunId, createdByAgentId: agentId,
+          kind: "ask_user_questions", status: "pending", continuationPolicy: "wake_assignee", effectiveResolverPolicy: "human_only",
+          title: "Choose format", createdAt: new Date("2026-01-01T12:00:00Z"), payload: { version: 1, supersedeOnUserComment: false,
+            questions: [{ id: "format", prompt: "Which format?", selectionMode: "single", required: true,
+              options: [{ id: "text", label: "Text" }, { id: "pdf", label: "PDF" }] }] } });
+        await db.insert(issueComments).values({ companyId, issueId: task, authorType: "user", authorUserId: userId,
+          body: "Check the release notes.", createdAt: new Date("2026-01-01T12:01:00Z") });
+      } });
+    expect.soft(decision).toMatchObject({ reasonCode: "own_question_unanswered", toStatus: "in_review" });
+    expect.soft(retries).toHaveLength(0);
+    await release(runId);
+    const [worker] = await db.select().from(agents).where(eq(agents.id, agentId));
+    await db.update(agents).set({ adapterType: "process", adapterConfig: { command: process.execPath,
+      args: ["-e", "console.log('answer received')"], cwd: process.cwd() } }).where(eq(agents.id, agentId));
+    try {
+      await issueThreadInteractionService(db).answerQuestions({ companyId, id: issueId }, id,
+        { answers: [{ questionId: "format", optionIds: ["text"] }] }, { userId });
+      const heartbeat = heartbeatService(db);
+      const delivery = await questionResponseDeliveryService(db, { heartbeat }).deliver(id);
+      await heartbeat.drainActiveRunExecutions();
+      const runs = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.issueId, issueId));
+      expect(runs.filter(row => row.contextSnapshot?.interactionId === id)).toMatchObject([{ id: delivery!.targetRunId,
+        status: "succeeded", contextSnapshot: { interactionStatus: "answered" }, stdoutExcerpt: expect.stringContaining("answer received") }]);
+    } finally {
+      await db.update(agents).set({ adapterType: worker!.adapterType, adapterConfig: worker!.adapterConfig }).where(eq(agents.id, agentId));
+    }
+  });
+
+  it("keeps the due successor while its predecessor still owns execution, promoting it once after release", async () => {
+    const { runId, issue, retries } = await capRun({ blocker: externalBlocker, refusedFinishes: "after" });
+    expect(issue.executionRunId).toBe(runId);
+    const cap = retries[0]!;
+    const adapter = createPostgresRunDispatchAdapter(db);
+    const due = { companyId, runId: cap.id, now: cap.scheduledRetryAt! };
+    expect.soft(await adapter.promoteOrCancelDueRetry(due)).toMatchObject({ outcome: "not_promoted" });
+    const [waiting] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, runId));
+    expect.soft(waiting).toMatchObject({ id: cap.id, status: "scheduled_retry", scheduledRetryAttempt: 1 });
+    expect.soft(waiting!.scheduledRetryAt!.getTime()).toBeGreaterThan(due.now.getTime());
+    expect.soft(await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.runId, cap.id)))
+      .toMatchObject([{ status: "queued", id: cap.wakeupRequestId }]);
+    await release(runId);
+    const next = { ...due, now: waiting!.scheduledRetryAt! };
+    expect(await adapter.promoteOrCancelDueRetry(next)).toMatchObject({ outcome: "promoted" });
+    expect(await adapter.promoteOrCancelDueRetry(next)).toMatchObject({ outcome: "not_promoted" });
+    expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, runId)))
+      .toMatchObject([{ id: cap.id, status: "queued", wakeupRequestId: cap.wakeupRequestId }]);
+  });
+
+  it.each(["blocked", "reassigned", "other checkout", "Stop"])("honors %s while the cap predecessor is settling", async change => {
+    const { issueId, retries } = await capRun({ blocker: externalBlocker, refusedFinishes: "after" });
+    const cap = retries[0]!;
+    if (change === "blocked") await db.update(issues).set({ status: "blocked" }).where(eq(issues.id, issueId));
+    if (change === "reassigned") await db.update(issues).set({ assigneeAgentId: null, assigneeUserId: userId }).where(eq(issues.id, issueId));
+    if (change === "other checkout") {
+      const [other] = await db.insert(heartbeatRuns).values({ companyId, agentId, status: "succeeded" }).returning();
+      await db.update(issues).set({ checkoutRunId: other!.id }).where(eq(issues.id, issueId));
+    }
+    if (change === "Stop") await db.update(heartbeatRuns).set({ resultJson: { startupCancellation: { requestedByUserId: userId } } })
+      .where(eq(heartbeatRuns.id, cap.id));
+    const outcome = await createPostgresRunDispatchAdapter(db).promoteOrCancelDueRetry({ companyId, runId: cap.id, now: cap.scheduledRetryAt! });
+    expect(outcome).toMatchObject(change === "Stop" ? { outcome: "not_promoted" } : { outcome: "gate_suppressed",
+      errorCode: change === "blocked" ? "issue_blocked" : change === "reassigned" ? "issue_reassigned" : "issue_execution_lock_changed" });
   });
 
   it("offers a working Retry after an external cap block exhausts its continuations", async () => {
