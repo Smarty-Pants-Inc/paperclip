@@ -12,9 +12,11 @@ import { errorHandler } from "../middleware/index.js";
 import { buildPaperclipWakePayload, filterZombieCoalesceTarget } from "../services/heartbeat.js";
 import { closeProcessRunAdmission, resetProcessRunAdmissionForTests } from "../services/heartbeat/run-admission.js";
 import { createWakeQueue } from "../modules/wake-queue/index.js";
+
+type WakeQueueDeps = Parameters<typeof createWakeQueue>[1];
 import { claimFirstTurnQueuedInput } from "../services/native-runtime/first-turn-queued-input.js";
 import { createHeartbeatRunState } from "../services/heartbeat/run-state.js";
-import { createHeartbeatRunPreparation, mergeCoalescedContextSnapshot } from "../services/heartbeat/run-preparation.js";
+import { createHeartbeatRunPreparation, mergeCoalescedContextSnapshot, type WakeupOptions } from "../services/heartbeat/run-preparation.js";
 import { shouldDeferFollowupWakeForSameIssue, shouldQueueFollowupForRunningIssueWake } from "../services/heartbeat/queue.js";
 
 // Two people comment on a Google Antigravity agent's task before its run starts. With the quota fallback opted in, the
@@ -86,15 +88,17 @@ describe.skipIf(!support.supported)("two people's comments before an opted-in Ge
   async function openingAuthors(f: Fixture, run: typeof heartbeatRuns.$inferSelect) {
     const payload = await buildPaperclipWakePayload({ db, companyId: f.companyId, agentId: f.agentId, runId: run.id,
       contextSnapshot: run.contextSnapshot ?? {}, issueSummary: f.task });
-    return (payload?.comments ?? []).map((entry: { author: { id: string } }) => entry.author.id);
+    return (payload?.comments ?? []).map(entry => (entry.author as { id: string }).id);
   }
   /** End the run as a completed turn and run the wake queue's own release, which promotes the next saved wake. */
   async function finish(f: Fixture, run: typeof heartbeatRuns.$inferSelect) {
     const prep = createHeartbeatRunPreparation(db), state = createHeartbeatRunState(db);
     const queue = createWakeQueue(db, {
-      resolveResponsibleUserId: input => prep.resolveResponsibleUserIdForRunSeed({ ...input, issueContext: input.issue }),
-      getRoutineEnv: input => prep.getRoutineEnvForExecutionIssue(input.companyId, input.issue),
-      resolveSessionBeforeForWakeup: async input => state.resolveSessionBeforeForWakeup(
+      resolveResponsibleUserId: (input: Parameters<WakeQueueDeps["resolveResponsibleUserId"]>[0]) => prep.resolveResponsibleUserIdForRunSeed({ ...input, issueContext: input.issue,
+        routineEnvContext: input.routineEnvContext as Awaited<ReturnType<typeof prep.getRoutineEnvForExecutionIssue>>,
+        source: input.source as WakeupOptions["source"], triggerDetail: input.triggerDetail as WakeupOptions["triggerDetail"] }),
+      getRoutineEnv: (input: Parameters<WakeQueueDeps["getRoutineEnv"]>[0]) => prep.getRoutineEnvForExecutionIssue(input.companyId, input.issue),
+      resolveSessionBeforeForWakeup: async (input: Parameters<WakeQueueDeps["resolveSessionBeforeForWakeup"]>[0]) => state.resolveSessionBeforeForWakeup(
         (await db.select().from(agents).where(eq(agents.id, input.agentId)))[0]!, input.taskKey),
       wakeAdmissionHelpers: { filterZombieCoalesceTarget, mergeCoalescedContextSnapshot, shouldDeferFollowupWakeForSameIssue,
         shouldQueueFollowupForRunningIssueWake },
