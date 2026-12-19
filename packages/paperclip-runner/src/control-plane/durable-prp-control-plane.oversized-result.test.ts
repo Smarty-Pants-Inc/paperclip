@@ -184,7 +184,7 @@ async function acceptResult(core: DurablePrpControlPlane, runner: Runner, comman
   await vi.waitFor(() => expect(core.commandOutcome(String(payload.commandId))?.status).toBe("completed"));
 }
 
-function expectBoundedErrorResult(command: Frame | null): void {
+function expectBoundedErrorResult(command: Frame | null, custody: boolean): void {
   // Before the fix the controller sent nothing and closed the connection
   // (null here); the provider then waited on its own 300 s transport timer.
   expect(command).toMatchObject({ kind: "command", payload: { type: "semantic_tool.result", payload: {
@@ -197,9 +197,11 @@ function expectBoundedErrorResult(command: Frame | null): void {
   expect(result.error.message).toMatch(/^list_agents completed, but its result is larger than one tool result can carry/);
   expect(Buffer.byteLength(JSON.stringify(command))).toBeLessThan(4_096);
   const bytes = Buffer.from(JSON.stringify(oversizedResult()));
-  expect(((command!.payload as Frame).payload as Frame).originalNotReturned).toEqual({
+  const payload = (command!.payload as Frame).payload as Frame;
+  if (custody) expect(payload.originalNotReturned).toEqual({
     bytes: bytes.length, sha256: createHash("sha256").update(bytes).digest("hex"),
   });
+  else expect(payload).not.toHaveProperty("originalNotReturned");
 }
 
 function expectNoContent(core: DurablePrpControlPlane, runner: Runner): void {
@@ -245,7 +247,7 @@ describe("semantic tool output custody", () => {
       expect(dispatches).toBe(allowed ? 1 : 0);
       if (!allowed) {
         expect(command).toBeNull();
-        expect(peer.received.some(frame => frame.kind === "event_ack")).toBe(false);
+        expect(peer.received.some(frame => frame.kind === "ack")).toBe(false);
       } else {
         await acceptResult(core,peer,command!);
         peer.send(frame);
@@ -401,19 +403,22 @@ describe("semantic tool output custody", () => {
 });
 
 describe("oversized semantic tool result", () => {
-  it("answers the live call with a bounded error, without its content or a redispatch", async () => {
+  it.each([false,true])("answers the live call with a bounded error, without its content or a redispatch (custody %s)", async custody => {
     const root = mkdtempSync(resolve(tmpdir(), "paperclip-oversized-live-"));
     const dispatch = vi.fn(async () => ({ result: oversizedResult() }));
     const recover = vi.fn(async () => ({ result: oversizedResult() }));
     const core = new DurablePrpControlPlane({ stateDirectory: root, identity, expectedRunnerVersion, expectedRunnerDigest,
-      onSemanticToolInput: dispatch, recoverSemanticToolInput: recover });
+      requireToolOutputAdmissions:custody, onSemanticToolInput: dispatch, recoverSemanticToolInput: recover });
+    if (custody) core.setCheckpointPersistence(async cp => {
+      writeFileSync(resolve(root,"checkpoint.json"),JSON.stringify([...cp.records]));
+    },{toolOutputAdmissions:true});
     let runner: Runner | undefined;
     try {
       await core.start();
       runner = await connectRunner(core, core.issueBootstrapTicket());
       runner.send(semanticInputEvent());
       const command = await runner.nextCommand();
-      expectBoundedErrorResult(command);
+      expectBoundedErrorResult(command,custody);
       expect(core.store.state.commands).toHaveLength(1);
       expect(core.semanticToolSettlementDiagnostics()).toMatchObject({ persistenceFailed: false, failures: [] });
       // The runner stays connected; the error ends only this call.
@@ -434,7 +439,7 @@ describe("oversized semantic tool result", () => {
     }
   });
 
-  it("answers a recovered call with a bounded error, without its content or a redispatch", async () => {
+  it.each([false,true])("answers a recovered call with a bounded error, without its content or a redispatch (custody %s)", async custody => {
     const root = mkdtempSync(resolve(tmpdir(), "paperclip-oversized-recovery-"));
     const options = { stateDirectory: root, identity, expectedRunnerVersion, expectedRunnerDigest };
     // The first controller admits the call; it is replaced before the call returns.
@@ -450,7 +455,10 @@ describe("oversized semantic tool result", () => {
 
     const redispatch = vi.fn(async () => ({ result: { ok: true } }));
     const recover = vi.fn(async () => ({ result: oversizedResult() }));
-    const replacement = new DurablePrpControlPlane({ ...options, onSemanticToolInput: redispatch, recoverSemanticToolInput: recover });
+    const replacement = new DurablePrpControlPlane({ ...options, requireToolOutputAdmissions:custody, onSemanticToolInput: redispatch, recoverSemanticToolInput: recover });
+    if (custody) replacement.setCheckpointPersistence(async cp => {
+      writeFileSync(resolve(root,"checkpoint.json"),JSON.stringify([...cp.records]));
+    },{toolOutputAdmissions:true});
     let runner: Runner | undefined;
     try {
       await replacement.start();
@@ -459,7 +467,7 @@ describe("oversized semantic tool result", () => {
       await replacement.recoverPendingSemanticInputs();
       expect(recover).toHaveBeenCalledOnce();
       const command = await runner.nextCommand();
-      expectBoundedErrorResult(command);
+      expectBoundedErrorResult(command,custody);
       await acceptResult(replacement, runner, command!);
       expect(replacement.semanticToolResultsSettled()).toBe(true);
       await replacement.recoverPendingSemanticInputs();
