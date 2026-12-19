@@ -241,8 +241,8 @@ export async function openAntigravityAcpRuntime(
       durationMs: Math.max(0, performance.now() - startedAtMs),
     });
   };
-  const agy = options.agy;
-  const version = agy ? await checkAgySignIn(agy, options.signal) : ANTIGRAVITY_RUNTIME_VERSION;
+  const { agy, command } = options;
+  const version = agy ? await checkAgySignIn(agy, options.signal, command) : ANTIGRAVITY_RUNTIME_VERSION;
   options.signal?.throwIfAborted();
   const spawnStartedAtMs = performance.now();
   const savedSessionPromise = options.resumeIdentity !== undefined
@@ -251,7 +251,7 @@ export async function openAntigravityAcpRuntime(
   const lifetime = options.credentialFenceFds && options.activateCredentialFenceOwner
     ? { credentialFenceFds: options.credentialFenceFds, activateCredentialFenceOwner: options.activateCredentialFenceOwner }
     : undefined;
-  const child = options.command.spawn([], { cwd: options.cwd, env: { ...options.launchEnvironment } }, lifetime) as ChildProcessWithoutNullStreams;
+  const child = command.spawn([], { cwd: options.cwd, env: { ...options.launchEnvironment } }, lifetime) as ChildProcessWithoutNullStreams;
   const connection = new AntigravityAcpConnection(child, {
     createProcessLostError: () => new ProcessLostError(),
     createTimeoutError: method => new AntigravityAcpError("ANTIGRAVITY_RPC_TIMEOUT", `Antigravity did not answer ${method} in time.`),
@@ -557,8 +557,8 @@ export async function openAntigravityAcpRuntime(
         // A parked open may predate the hand update, even on its first prompt.
         await assertSameAgy(agy);
         if (firstPrompt) await agyVersion(agy, input.signal);
-        else await checkAgySignIn(agy, input.signal);
-        await assertAgyCreditsOff(agy.home);
+        else await checkAgySignIn(agy, input.signal, command);
+        await assertAgyCreditsOff(agy.home, command);
         if (cancelled || closed || input.signal?.aborted) return { status: "cancelled", stopReason: "cancelled" };
         firstPrompt = false;
       }

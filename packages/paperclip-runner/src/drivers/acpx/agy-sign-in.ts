@@ -7,7 +7,7 @@ import { isAbsolute, join } from "node:path";
 import { AntigravitySavedStateIncompatibleError } from "./antigravity-admission.js";
 import { MAX_ACPX_RUNTIME_EXECUTABLE_BYTES } from "./private-snapshot.js";
 import { retireAntigravityProcess } from "./antigravity-process.js";
-import { openInstalledNativeCommand, type VerifiedAcpxInstallation } from "./installation-integrity.js";
+import { openInstalledNativeCommand, type VerifiedAcpxCommandLease, type VerifiedAcpxInstallation } from "./installation-integrity.js";
 
 export const AGY_OS_USER = "PAPERCLIP_ACPX_ANTIGRAVITY_OS_USER";
 export const AGY_OS_HOME = "PAPERCLIP_ACPX_ANTIGRAVITY_OS_HOME";
@@ -39,18 +39,25 @@ async function settings(file: string): Promise<Record<string, unknown>> {
   } finally { await handle.close(); }
 }
 
-/** Google documents sparse defaults. A missing default is not a positive read-back. */
-export async function assertAgyCreditsOff(home: string): Promise<void> {
+/** Runner-owned launch policy. --settings is a top-level override, not an `acp` flag. */
+export function agyAcpArguments(args: readonly string[] = []): readonly string[] {
+  return ["--settings", '{"useG1Credits":false}', "acp", ...args];
+}
+
+/** Startup can remove a default-valued key. Only this command's sealed override can replace it. */
+export async function assertAgyCreditsOff(home: string, command?: VerifiedAcpxCommandLease): Promise<void> {
   try {
     const root = join(home, ".gemini");
     const cli = await settings(join(root, "antigravity-cli", "settings.json"));
-    if (cli.useG1Credits === false) {
+    const args = command?.fixedArguments;
+    const overridesDefault = args && agyAcpArguments().every((arg, i) => args[i] === arg);
+    if (cli.useG1Credits === false || (!Object.hasOwn(cli, "useG1Credits") && overridesDefault)) {
       const config = await settings(join(root, "config", "config.json"));
       const shared = config.userSettings as Record<string, unknown> | undefined;
       if (shared?.useAiCredits === false) return;
     }
   } catch { /* Never echo account file contents or a parse error. */ }
-  throw refusal("AGY_CREDITS_NOT_OFF", "Antigravity requires both useG1Credits and userSettings.useAiCredits to be explicitly false. Check the signed-in user's settings.");
+  throw refusal("AGY_CREDITS_NOT_OFF", "Check the signed-in user's settings. Antigravity requires useG1Credits and userSettings.useAiCredits off.");
 }
 
 export interface InstalledAgy {
@@ -88,7 +95,7 @@ export function agyInstallation(agy: InstalledAgy, args: () => string[]): Verifi
     agentServerPackageJsonPath: null, agentRuntimePackageJsonPath: null,
     async openCommand(options) {
       options?.signal?.throwIfAborted();
-      return openInstalledNativeCommand(agy.path, agy.sha256, agy.size, ["acp", ...args()]);
+      return openInstalledNativeCommand(agy.path, agy.sha256, agy.size, agyAcpArguments(args()));
     },
   };
 }
@@ -116,8 +123,8 @@ export async function runAgyAccountCommand(osUser: string, home: string, command
   return accountCommand(agy, command, signal);
 }
 
-export async function checkAgySignIn(agy: InstalledAgy, signal?: AbortSignal): Promise<string> {
-  await assertAgyCreditsOff(agy.home);
+export async function checkAgySignIn(agy: InstalledAgy, signal?: AbortSignal, command?: VerifiedAcpxCommandLease): Promise<string> {
+  await assertAgyCreditsOff(agy.home, command);
   const version = await agyVersion(agy, signal);
   await accountCommand(agy, "status", signal);
   return version;

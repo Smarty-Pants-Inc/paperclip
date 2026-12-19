@@ -5,7 +5,9 @@ import { join } from "node:path";
 import { expect, it } from "vitest";
 import { agyInstallation, assertAgyCreditsOff } from "./agy-sign-in.js";
 import { openAntigravityAcpRuntime } from "./antigravity-acp-runtime.js";
+import { createAcpxCommandLeaseOwner } from "./command-lease-owner.js";
 import { ANTIGRAVITY_RUNTIME_VERSION } from "./generated-profiles.js";
+import { openInstalledNativeCommand } from "./installation-integrity.js";
 import { QUALIFIED_ACPX_PROFILES } from "./qualified-profiles.js";
 import type { AcpxRuntimePortIdentity } from "./runtime-host.js";
 
@@ -15,6 +17,7 @@ if (process.argv[2] === '--version') { console.log('1.6.0'); process.exit(0); }
 if (process.argv[2] === 'login' && process.argv[3] === '--status') process.exit(0);
 const fs = require('node:fs');
 const store = process.argv[process.argv.indexOf('--gemini-dir') + 1];
+fs.writeFileSync(store + '/launch.json', JSON.stringify(process.argv.slice(2)));
 let pending;
 require('node:readline').createInterface({input: process.stdin}).on('line', line => {
   const {id, method, params} = JSON.parse(line);
@@ -35,7 +38,7 @@ require('node:readline').createInterface({input: process.stdin}).on('line', line
 });
 `;
 
-it("requires both credit readbacks and preserves the last resumable conversation on failed publication", async () => {
+it("binds sparse credit admission to the ACP launch and preserves the last resumable conversation on failed publication", async () => {
   const home = await realpath(await mkdtemp(join(tmpdir(), "agy-account-")));
   try {
     const store = join(home, ".gemini"), stateDirectory = join(home, "runner-state");
@@ -59,8 +62,12 @@ it("requires both credit readbacks and preserves the last resumable conversation
       sha256: createHash("sha256").update(peer).digest("hex") };
     await writeFile(agy.path, peer, { mode: 0o500 });
     const pointer = join(stateDirectory, "antigravity-session.json");
-    async function exercise(operatorOwned: boolean, resumeIdentity?: AcpxRuntimePortIdentity, prompt?: "stop" | "crash") {
-      const command = await agyInstallation(agy, () => ["--gemini-dir", store]).openCommand();
+    async function exercise(mode: "operator" | "unflagged" | "managed", resumeIdentity?: AcpxRuntimePortIdentity, prompt?: "stop" | "crash") {
+      const operatorOwned = mode !== "managed";
+      const open = () => mode === "operator"
+        ? agyInstallation(agy, () => ["--gemini-dir", store]).openCommand()
+        : openInstalledNativeCommand(agy.path, agy.sha256, agy.size, ["acp", "--gemini-dir", store]);
+      const { command } = createAcpxCommandLeaseOwner(await open(), open);
       try {
         const runtime = await openAntigravityAcpRuntime({
           profile: { ...QUALIFIED_ACPX_PROFILES.antigravity, reportedModelId: "gemini-4-argon-medium" },
@@ -82,18 +89,37 @@ it("requires both credit readbacks and preserves the last resumable conversation
         } finally { await runtime.close({ reason: "test" }); }
       } finally { await command.close(); }
     }
-    const identity = await exercise(true);
+    // Google removes defaults at startup. A standalone settings read, or even the
+    // same installed binary opened without the session flag, must still refuse.
+    await writeFile(cli, "{}");
+    await expect(assertAgyCreditsOff(home)).rejects.toMatchObject({ code: "AGY_CREDITS_NOT_OFF" });
+    await expect(exercise("unflagged")).rejects.toMatchObject({ code: "AGY_CREDITS_NOT_OFF" });
+    const identity = await exercise("operator");
+    const launch = async () => JSON.parse(await readFile(join(store, "launch.json"), "utf8"));
+    expect(await launch()).toEqual(["--settings", '{"useG1Credits":false}', "acp", "--gemini-dir", store]);
+    expect(await readFile(cli, "utf8")).toBe("{}");
+    await expect(exercise("unflagged")).rejects.toMatchObject({ code: "AGY_CREDITS_NOT_OFF" });
+    await writeFile(shared, "{}");
+    await expect(exercise("operator")).rejects.toMatchObject({ code: "AGY_CREDITS_NOT_OFF" });
+    await writeFile(shared, JSON.stringify({ userSettings: { useAiCredits: false } }));
+    for (const invalid of ['{"useG1Credits":true}', '{"useG1Credits":"false"}', '{"useG1Credits":null}', "{"]) {
+      await writeFile(cli, invalid);
+      await expect(exercise("operator")).rejects.toMatchObject({ code: "AGY_CREDITS_NOT_OFF" });
+    }
+    await writeFile(cli, JSON.stringify({ useG1Credits: false }));
     const prior = await readFile(pointer, "utf8");
     expect(JSON.parse(prior).sessionId).toBe(identity.backendSessionId);
     await mkdir(`${pointer}.tmp`); // real EISDIR before atomic replacement
-    await expect(exercise(true)).rejects.toMatchObject({ code: "AGY_SESSION_POINTER_WRITE_FAILED", retryable: false });
+    await expect(exercise("operator")).rejects.toMatchObject({ code: "AGY_SESSION_POINTER_WRITE_FAILED", retryable: false });
     // The existing managed path uses the same pointer and ACP lifecycle, without an OS account at prompt time.
     for (const prompt of ["stop", "crash"] as const) {
-      expect(await exercise(false, identity, prompt)).toEqual(identity);
+      expect(await exercise("managed", identity, prompt)).toEqual(identity);
       expect(await readFile(pointer, "utf8")).toBe(prior);
       expect(await readFile(join(store, identity.backendSessionId!), "utf8")).toBe("opened");
     }
-    expect(await exercise(true, identity)).toEqual(identity);
-    await exercise(false); // ordinary managed sign-ins still admit with a best-effort pointer
+    expect(await exercise("operator", identity)).toEqual(identity);
+    expect(await launch()).toEqual(["--settings", '{"useG1Credits":false}', "acp", "--gemini-dir", store]);
+    await exercise("managed"); // ordinary managed sign-ins still admit with a best-effort pointer
+    expect(await launch()).toEqual(["acp", "--gemini-dir", store]);
   } finally { await rm(home, { recursive: true, force: true }); }
 });
