@@ -191,11 +191,32 @@ export function mirrorCommittedHold(origin: DurableRecoveryIdentity, command: Du
   else if (pin.state !== "pinned" || pin.commandId !== command.commandId || pin.admissionKeySha256 !== hold.admissionKeySha256) throw new Error(code);
 }
 
-export function recordHeldExpiries(origin: DurableRecoveryIdentity, command: DurableRecoveryCoreCommand) {
+export type ToolOutputRefusal = {
+  runId: string; code: "tool_output_custody_disposition_unmatched"; ref: string;
+};
+
+// This evidence belongs to B, not A's debt. Never copy tool text or take an
+// intent id from the box. A replay of B's checkpoint reuses the same marker.
+function markUnmatched(origin: DurableRecoveryIdentity, ref: string) {
+  const dir = spool(origin.normalizedSessionId, origin.runId, true);
+  let rows: Row[];
+  try { rows = journal(dir); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    rows = [];
+  }
+  if (!rows.some(row => row.state === "held" && row.failure === "disposition_unmatched" && row.ref === ref)) {
+    append(dir, {state:"held",failure:"disposition_unmatched",intentId:randomUUID(),ref});
+  }
+}
+
+export function recordHeldExpiries(origin: DurableRecoveryIdentity, command: DurableRecoveryCoreCommand,
+  controllerSourceEnabled: boolean): ToolOutputRefusal[] {
   const result = command.result?.result;
   if (command.type !== "run.attach" || command.status !== "completed" || command.result?.status !== "completed"
     || command.result.commandId !== command.commandId || command.result.commandType !== command.type
-    || command.result.controllerSeq !== command.controllerSeq || !record(result) || !Array.isArray(result.expiredAfterHold)) return;
+    || command.result.controllerSeq !== command.controllerSeq || !record(result) || !Array.isArray(result.expiredAfterHold)) return [];
+  const unsaved = new Map<string, ToolOutputRefusal>();
   for (const expiry of result.expiredAfterHold) {
     try {
       if (!record(expiry) || expiry.disposition !== "expired_after_hold" || typeof expiry.runId !== "string" || expiry.runId === origin.runId) throw new Error(code);
@@ -225,10 +246,21 @@ export function recordHeldExpiries(origin: DurableRecoveryIdentity, command: Dur
       else if (prior.state !== "disposition" || prior.disposition !== "expired_after_hold" || prior.admissionKeySha256 !== admissionKeySha256
         || prior.runId !== expiry.runId || prior.commandId !== expiry.commandId) throw new Error(code);
     } catch {
-      // Never mutate A's debt or invalidate B's successful attachment on an unmatched claim.
-      process.emitWarning("tool_output_custody_disposition_unmatched");
+      // A stays held, B stays attached. An unavailable controller spool needs
+      // the independent, durable run-result channel, not just a log warning.
+      const ref = sha(JSON.stringify(record(expiry)
+        ? [expiry.runId,expiry.commandId,expiry.sourceEventId,expiry.callId,expiry.operationId]
+        : [origin.runId,command.commandId,"malformed"]));
+      try {
+        // Only the server knows if this installation scans controller files.
+        if (!controllerSourceEnabled) throw new Error(code);
+        markUnmatched(origin, ref);
+      } catch {
+        unsaved.set(ref,{runId:origin.runId,code:"tool_output_custody_disposition_unmatched",ref});
+      }
     }
   }
+  return [...unsaved.values()];
 }
 
 export function hasBoundToolOutputHold(origin: DurableRecoveryIdentity, command: DurableRecoveryCoreCommand, inputEventSha256: string | undefined) {
