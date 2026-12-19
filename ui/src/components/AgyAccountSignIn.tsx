@@ -28,7 +28,6 @@ export function AgyAccountSignIn({ companyId, userId }: { companyId: string; use
   const accounts = useQuery({
     queryKey: ["agy-accounts", companyId, userId],
     queryFn: ({ signal }) => api.get<(Available | Connected)[]>(`${accountsPath(companyId)}/agy`, { signal, fresh: true, cache: "no-store" }),
-    retry: false,
   });
   if (accounts.error) {
     if (accounts.error instanceof ApiError && accounts.error.status === 403) return null;
@@ -104,7 +103,7 @@ function Account({ companyId, userId, seat }: { companyId: string; userId: strin
   const path = `${accountsPath(companyId)}/${seat.connectionId}/agy`;
   const queryKey = ["agy-status", companyId, userId, seat.connectionId];
   const status = useQuery({
-    queryKey, retry: false, refetchOnWindowFocus: false,
+    queryKey, refetchOnWindowFocus: false,
     queryFn: ({ signal }) => api.get<AccountStatus>(`${path}/status`, { signal, fresh: true, cache: "no-store", timeoutMs: 50_000 }),
   });
   const credits = useMutation({
