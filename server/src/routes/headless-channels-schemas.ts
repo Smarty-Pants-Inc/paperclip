@@ -1,3 +1,4 @@
+import { notifyIssueRecovery } from "../services/issue-recovery-notifications.js";
 import {
   and,
   asc,
@@ -565,7 +566,7 @@ export function headlessChannelsSchemasRoutes(
         typeof b.clientRequestId === "string" &&
         b.clientRequestId.trim().length > 0 &&
         !isUuidLike(b.clientRequestId.trim());
-      const hasHeadlessBody =
+      const hasHeadlessBodyField =
         b.labels !== undefined ||
         b.blocks !== undefined ||
         b.schema !== undefined ||
@@ -573,8 +574,7 @@ export function headlessChannelsSchemasRoutes(
         b.afterCommentId !== undefined ||
         b.internal !== undefined ||
         b.idempotencyKey !== undefined ||
-        (b.text !== undefined && b.body === undefined) ||
-        hasNonUuidClientRequestId;
+        (b.text !== undefined && b.body === undefined);
       const hasCanonicalOnlyBody =
         b.kvLabels !== undefined ||
         b.schemaBlocks !== undefined ||
@@ -588,7 +588,6 @@ export function headlessChannelsSchemasRoutes(
         b.metadata !== undefined ||
         b.nativeCommand !== undefined;
       const hasProfileHeader = Boolean(req.header("x-paperclip-actor-profile"));
-      const isExplicitHeadless = hasHeadlessBody || hasProfileHeader;
 
       let targetIssue: Awaited<ReturnType<typeof resolveIssueCommentTarget>>;
       try {
@@ -600,6 +599,13 @@ export function headlessChannelsSchemasRoutes(
         next();
         return;
       }
+      // A chat message is the chat route's: its delivery wakes the agent and checks the chat's owner. A non-UUID
+      // clientRequestId alone must not divert it here, where the message was saved with no wake and waited for an
+      // unrelated recovery pass (14.5 min on a TEST stack). The chat route answers such an id with a 400 instead.
+      const chatMessageOnlyByClientRequestId = targetIssue.conversationAgentId !== null
+        && hasNonUuidClientRequestId && !hasHeadlessBodyField && !hasProfileHeader;
+      const hasHeadlessBody = hasHeadlessBodyField || (hasNonUuidClientRequestId && !chatMessageOnlyByClientRequestId);
+      const isExplicitHeadless = hasHeadlessBody || hasProfileHeader;
 
       const isHeadless =
         req.actor?.source !== "mcp_oauth" &&
@@ -793,6 +799,9 @@ export function headlessChannelsSchemasRoutes(
         }
 
         const now = new Date();
+        // As insertIssueComment does: recovery learns of the new comment in this commit, so a message this path
+        // saves without a wake is still reconsidered at once instead of after an unrelated broadcast.
+        await notifyIssueRecovery(tx, { companyId: targetIssue.companyId, issueId: targetIssue.id });
         const [inserted] = await tx
           .insert(issueComments)
           .values({
