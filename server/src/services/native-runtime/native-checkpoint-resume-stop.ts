@@ -169,8 +169,10 @@ export function nativeCheckpointRefusalInRecovery(result: {
 const RUNNER_SAVE_REFUSAL_TEXT = new RegExp([
   "\\bnative_runner_authority_(?:rotation_[a-z_]+|archive_(?:conflict|incomplete|unsafe))\\b",
   "\\bnative_runner_prp_run_rotation_unavailable\\b",
-  // Staging found no save this run can take (none verified for this execution).
+  // Staging found no save this run can take (none verified for this execution), or a resumed box holds none of the
+  // conversation (a held wake stopped before anything was copied to it). Neither is a usable conversation to resume.
   "\\brunner_harness_backup_unavailable\\b",
+  "\\brunner_harness_state_mismatch: resumed_unavailable\\b",
   "PRP recovery identity does not match the durable session binding",
   "PRP provider resume state is unavailable",
 ].join("|"));
