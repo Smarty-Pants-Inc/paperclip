@@ -353,6 +353,29 @@ describe.skipIf(!support.supported)("a chat's report run and the person's messag
     expect((await deferredWakes(f)).some(wake => JSON.stringify(wake.payload).includes(second))).toBe(true);
   }, 120_000);
 
+  it("keeps a targeted Interrupt in the promised first turn on an ordinary native task", async () => {
+    const f = await h.seedQueue();
+    const ids = f.commentIds;
+    await db.update(heartbeatRuns).set({ responsibleUserId: OWNER, nativeIssueId: f.issueId })
+      .where(and(eq(heartbeatRuns.companyId, f.companyId), eq(heartbeatRuns.id, f.runId)));
+    await db.update(agentWakeupRequests).set({ reason: "issue_commented" })
+      .where(and(eq(agentWakeupRequests.companyId, f.companyId), eq(agentWakeupRequests.id, f.wakeId)));
+    const client = h.app(f.companyId, OWNER);
+    const url = `/api/issues/${f.issueId}/queued-comments`;
+    const queue = await request(client).get(url).expect(200);
+    expect(queue.body.firstTurnCommentIds).toEqual(ids);
+    const target = queue.body.entries[0].comment;
+    const result = await request(client).post(`${url}/interrupt`).send({ queueId: f.wakeId, revision: queue.body.revision,
+      target: { commentId: target.id, revision: target.updatedAt, targetRunId: f.runId } });
+    expect(result.status, JSON.stringify(result.body)).toBe(200);
+    const [saved] = await db.select().from(issueComments).where(and(eq(issueComments.companyId, f.companyId), eq(issueComments.id, target.id)));
+    expect(saved!.chatDeliveryIntent?.mode).toBe("interrupt");
+    expect(result.body.executionWait.reason).toBe("first_turn_pending");
+    expect.soft(result.body.firstTurnCommentIds).toEqual(ids);
+    const prompt = await claimFirstTurnQueuedInput(db, f);
+    for (const id of ids) expect.soft(prompt).toContain(id);
+  }, 60_000);
+
   it.each(["queue", "interrupt", "reset"] as const)("keeps %s outside the report in both preview and seal", async mode => {
     vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", "true");
     const f = await chatWithQueuedReport();
