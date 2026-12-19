@@ -93,6 +93,7 @@ import {
   SemanticToolHandedOffError,
   SemanticToolNotDispatchedError,
   attachRoundTripSpans,
+  turnStartRoundTrip,
   durableRecoveryInternals,
   inspectWarmRunTransition,
   isRunnerRecoveryMaintenanceCommand,
@@ -5638,6 +5639,8 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         paperclipNextAuthority: { identity: desired, connection,
           ...(this.options.acpxCandidateAdmission?.agent === "kimi"
             ? { candidateAdmission: bindAcpxCandidateAdmission(this.options.acpxCandidateAdmission, desired) } : {}),
+          // Ask the Runner for its phase timings. It rides the authority boundary, outside the run's template.
+          ...(this.options.recordAttachTiming ? { performance: true } : {}),
         },
       };
       if (this.options.recordAttachTiming) core.timeCommand(commandId);
@@ -5658,7 +5661,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         throw new Error("native_runner_prp_run_rotation_failed");
       }
       const roundTrip = this.options.recordAttachTiming ? core.commandTiming(commandId) : null;
-      if (roundTrip) try { this.options.recordAttachTiming!(desired.runId, attachRoundTripSpans(roundTrip, Date.now())); } catch { /* Diagnostics only. */ }
+      if (roundTrip) try { this.options.recordAttachTiming!(desired.runId, attachRoundTripSpans(roundTrip, Date.now(), record(record(attached.result).result).timing as Record<string, unknown> | undefined)); } catch { /* Diagnostics only. */ }
 
       activationStarted = true;
       core.rotateRunIdentity(desired, runAttachTemplate);
@@ -8649,6 +8652,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         {
           ...(compactionPayload ?? { text: message }),
           ...(this.options.recordTimingReceipt ? {performance:true} : {}),
+          ...(this.options.recordAttachTiming ? { phaseTiming: true } : {}),
           ...((this.options.provider ?? "codex") === "codex" && params.effort !== undefined ? { effort: params.effort } : {}),
           ...(this.options.provider === "pi_rpc" && !compactionTurn ? {
             ...(this.options.piRpcModel === undefined ? {} : { model: this.options.piRpcModel }),
@@ -8851,6 +8855,8 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     const core = this.#core;
     if (core === null) throw new Error("PRP provider thread is not started");
     const commandId = `command_lab_${randomUUID().replaceAll("-", "")}`;
+    const timed = type === "turn.start" && payload.phaseTiming === true && this.options.recordAttachTiming !== undefined;
+    if (timed) core.timeCommand(commandId);
     core.queueCommand(type, payload, commandId, true);
     await this.#waitCommand(type, commandId, deadline, abortOnClose);
     const command = core.getCommand(commandId);
@@ -8858,6 +8864,9 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       throw new Error(`PRP command ${type} omitted its durable result`);
     }
     const result = record(record(command.result).result);
+    const roundTrip = timed ? core.commandTiming(commandId) : null;
+    if (roundTrip) try { this.options.recordAttachTiming!(core.store.state.identity.runId,
+      attachRoundTripSpans(roundTrip, Date.now(), record(result.phaseTiming), turnStartRoundTrip)); } catch { /* Diagnostics only. */ }
     const completion = this.#pendingWarmRecoveryCompletion;
     if (completion && type === "session.snapshot") {
       const expectation = this.#checkpointProviderIdentityExpectation;

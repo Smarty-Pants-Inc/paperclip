@@ -196,17 +196,35 @@ export interface CommandRoundTripTiming {
   flushes: Array<{ startedAt: number; endedAt: number }>;
 }
 
-/** Rows for a completed attachment's run.attach round trip, under runner.transport.attach. */
-export function attachRoundTripSpans(timing: CommandRoundTripTiming, completedAt: number) {
+/** Where a timed command's rows go, which Runner phases (whole microseconds in its result) it reports, and
+ * whether the Runner's reply ends at its first frame or at its result. A turn.start can send provider events
+ * before its result, so its reply ends at the result. */
+export const turnStartRoundTrip = { prefix: "runner.turn_start", parentName: "agent.turn",
+  phases: ["restore", "prepare", "save", "provider", "commit"], replyEndsAtResult: true };
+const runAttachRoundTrip = { prefix: "runner.attach", parentName: "runner.transport.attach",
+  phases: ["save", "ackSave", "restore", "attach", "open"], replyEndsAtResult: false };
+
+/** Rows for a timed command's round trip (by default a warm run.attach, under runner.transport.attach). */
+export function attachRoundTripSpans(timing: CommandRoundTripTiming, completedAt: number, runner?: Record<string, unknown>,
+  shape: typeof turnStartRoundTrip = runAttachRoundTrip) {
   const spans: Array<{ name: string; parentName: string; startedAtMs: number; endedAtMs: number }> = [];
   const add = (name: string, startedAtMs?: number, endedAtMs?: number) => {
     if (startedAtMs !== undefined && endedAtMs !== undefined && endedAtMs >= startedAtMs)
-      spans.push({ name: `runner.attach.${name}`, parentName: "runner.transport.attach", startedAtMs, endedAtMs });
+      spans.push({ name: `${shape.prefix}.${name}`, parentName: shape.parentName, startedAtMs, endedAtMs });
   };
   add("send", timing.queuedAt, timing.sentAt);
-  add("runner_reply", timing.sentAt, timing.firstFrameAt);
+  const replyEnd = shape.replyEndsAtResult ? timing.resultAt : timing.firstFrameAt;
+  add("runner_reply", timing.sentAt, replyEnd);
+  // The Runner's own phases (durations only), placed inside its reply with the network time split evenly.
+  const phases = shape.phases.map(key => [key, runner?.[`${key}Us`]] as const)
+    .filter((phase): phase is readonly [string, number] => Number.isSafeInteger(phase[1]) && (phase[1] as number) >= 0)
+    .map(([key, us]) => [key, us / 1000] as const);
+  if (phases.length && timing.sentAt !== undefined && replyEnd !== undefined) {
+    let at = timing.sentAt + Math.max(0, replyEnd - timing.sentAt - phases.reduce((sum, [, ms]) => sum + ms, 0)) / 2;
+    for (const [key, ms] of phases) add(`runner_${key.replace(/[A-Z]/g, letter => `_${letter.toLowerCase()}`)}`, at, (at += ms));
+  }
   for (const flush of timing.flushes) add("checkpoint_flush", flush.startedAt, flush.endedAt);
-  add("result", timing.firstFrameAt, timing.resultAt);
+  if (!shape.replyEndsAtResult) add("result", timing.firstFrameAt, timing.resultAt);
   add("observe", timing.resultAt, completedAt);
   return spans;
 }

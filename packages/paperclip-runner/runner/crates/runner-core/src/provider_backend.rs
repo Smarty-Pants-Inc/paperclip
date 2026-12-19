@@ -4497,6 +4497,17 @@ impl CodexCommandExecutor {
     }
 
     fn start_turn(&mut self, payload: &Value) -> Result<CommandExecution, DurableRunnerError> {
+        // A turn.start that asks for phase timing reports where its Runner time went, in whole
+        // microseconds (an integer serializes identically on both sides).
+        let mut phases = (payload.get("phaseTiming").and_then(Value::as_bool) == Some(true))
+            .then(|| (std::time::Instant::now(), serde_json::Map::new()));
+        let mut lap = |name: &str| {
+            if let Some((at, timing)) = phases.as_mut() {
+                let elapsed = u64::try_from(at.elapsed().as_micros()).unwrap_or(u64::MAX);
+                timing.insert(name.to_owned(), json!(elapsed));
+                *at = std::time::Instant::now();
+            }
+        };
         // Validate before recovery or marking dispatch ambiguous: malformed
         // selections must not launch a provider or poison a durable session.
         let skills: Vec<CodexSkillInput> =
@@ -4538,6 +4549,7 @@ impl CodexCommandExecutor {
             ));
         }
         self.restore_provider_if_needed()?;
+        lap("restoreUs");
         if reasoning_mode.is_some()
             && self
                 .state
@@ -4638,7 +4650,9 @@ impl CodexCommandExecutor {
                 .expect("Codex state remains available before turn/start dispatch");
             state.ambiguous_turn_start_pending = true;
         }
+        lap("prepareUs");
         self.save_state()?;
+        lap("saveUs");
         let run_id = self
             .event_identity
             .as_ref()
@@ -4671,6 +4685,7 @@ impl CodexCommandExecutor {
                 provider.take_rejected_accepted_turn(),
             )
         };
+        lap("providerUs");
         if let Err(error) = start_result {
             if let Some(rejected_accepted_turn) = rejected_accepted_turn {
                 // Codex accepted this work before disclosing a usable durable
@@ -4742,8 +4757,13 @@ impl CodexCommandExecutor {
         state.lifecycle = "turn_active".to_owned();
         let provider_label = state.config.provider.clone();
         self.save_state()?;
+        lap("commitUs");
+        let mut result = json!({"status": "accepted", "providerTurnId": provider_turn_id});
+        if let Some((_, timing)) = phases {
+            result["phaseTiming"] = Value::Object(timing);
+        }
         Ok(CommandExecution {
-            result: json!({"status": "accepted", "providerTurnId": provider_turn_id}),
+            result,
             events: vec![(
                 "turn.accepted".to_owned(),
                 EventPriority::P0,
@@ -6551,15 +6571,36 @@ impl CommandExecutor for CodexCommandExecutor {
         } else {
             None
         };
+        // A run.attach that asks for performance reports where its Runner time went, in whole
+        // microseconds: the result is hashed on both sides, and an integer serializes identically.
+        let mut attach_timing = (command.command_type == "run.attach"
+            && command
+                .payload
+                .pointer("/paperclipNextAuthority/performance")
+                .and_then(Value::as_bool)
+                == Some(true))
+        .then(|| (std::time::Instant::now(), serde_json::Map::new()));
+        let mut lap = |name: &str| {
+            if let Some((at, timing)) = attach_timing.as_mut() {
+                timing.insert(
+                    name.to_owned(),
+                    json!(u64::try_from(at.elapsed().as_micros()).unwrap_or(u64::MAX)),
+                );
+                *at = std::time::Instant::now();
+            }
+        };
         let outcome = (|| {
             self.save_before_provider_writes(false)?;
+            lap("saveUs");
             if command.command_type != "semantic_tool.result" {
                 // A tool result saves the state itself before its reply, and
                 // that save carries the trimmed queue. Every other command
                 // starts from a saved queue with no acknowledged event in it.
                 self.save_acknowledged_events()?;
             }
+            lap("ackSaveUs");
             self.restore()?;
+            lap("restoreUs");
             if self.awaiting_new_run_attach
                 && !matches!(
                     command.command_type.as_str(),
@@ -6610,7 +6651,9 @@ impl CommandExecutor for CodexCommandExecutor {
                         } else {
                             self.attach_run_with_persistence(&command.payload, false)?
                         };
+                    lap("attachUs");
                     let mut execution = self.open_session()?;
+                    lap("openUs");
                     if !expired.is_empty() {
                         execution.events.push((
                             "harness.diagnostic".to_owned(),
@@ -6663,6 +6706,14 @@ impl CommandExecutor for CodexCommandExecutor {
                 }))),
             }
         })();
+        let outcome = outcome.map(|mut execution| {
+            if let (Some((_, timing)), Some(result)) =
+                (attach_timing.take(), execution.result.as_object_mut())
+            {
+                result.insert("timing".to_owned(), Value::Object(timing));
+            }
+            execution
+        });
         self.startup_command = None;
         self.startup_terminal_result_ids = None;
         outcome
