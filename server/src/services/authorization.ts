@@ -962,14 +962,20 @@ const agentFields = {
 
 // A boolean lookup needs neither the owners' names nor one result per binding.
 // Correlate to the agent row being authorized, never to the person running it.
-const ownerPrimary = sql<boolean>`exists (
-  select 1 from ${userCompanyPreferences} p
+const ownerPrimaryRows = sql`
+  from ${userCompanyPreferences} p
   join ${companyMemberships} m on m.company_id = p.company_id and m.principal_type = 'user'
     and m.principal_id = p.user_id and m.status = 'active'
   where p.company_id = ${agents}.company_id and p.primary_agent_id = ${agents}.id
     and (m.membership_role = 'owner' or exists (
       select 1 from ${instanceUserRoles} r where r.user_id = p.user_id and r.role = 'instance_admin'
-    ))
+    ))`;
+const ownerPrimary = sql<boolean>`exists (select 1 ${ownerPrimaryRows})`;
+// A short-lived cache discriminator, not a durable version. Reassigning the same
+// agent changes the preference row version even if both edits share a timestamp.
+const ownerPrimaryGeneration = sql<string | null>`(
+  select string_agg(p.id::text || ':' || p.xmin::text || ':' || m.xmin::text, ',' order by p.id)
+  ${ownerPrimaryRows}
 )`;
 
 const authorizationLoadAgentStatement = preparedStatement((db: AuthorizationDb) =>
@@ -1189,11 +1195,20 @@ function ownerPrimaryCandidate(actor: AuthorizationActor, companyId: string) {
     && !actor.ignoreOwnerPrimary && (!actor.keyScope || actor.keyScope.kind === "standard") ? actor.agentId : null;
 }
 
+async function readOwnerPrimaryGeneration(db: AuthorizationDb, actor: AuthorizationActor, companyId: string) {
+  const agentId = ownerPrimaryCandidate(actor, companyId);
+  if (!agentId) return null;
+  return readOncePerRequest(`owner-primary:${companyId}:${agentId}`, async () => {
+    const [row] = await db.select({ ownerPrimaryGeneration }).from(agents)
+      .where(and(eq(agents.companyId, companyId), eq(agents.id, agentId)));
+    return row?.ownerPrimaryGeneration ?? null;
+  });
+}
+
 /** Company-scoped authority of an owner's actual primary agent. Never infer it from a run's
  * responsible person, and never extend it to a narrower tool scope or external authorizer. */
 export async function ownerPrimaryAccess(db: Db | DbTransaction, actor: AuthorizationActor, companyId: string) {
-  if (!ownerPrimaryCandidate(actor, companyId)) return false;
-  return readOncePerRequest(`owner-primary:${companyId}:${actor.agentId}`, () => agentPeerAccess(db, actor, companyId, "manage"));
+  return (await readOwnerPrimaryGeneration(db, actor, companyId)) !== null;
 }
 
 export async function canManagePrimaryPeer(db: Db | DbTransaction, actor: AuthorizationActor,
@@ -1229,9 +1244,19 @@ function primaryAgentControlTarget(action: AuthorizationAction, resource: Author
 }
 
 export async function issueReadSqlCondition(db: Db | DbTransaction, actor: AuthorizationActor): Promise<SQL<boolean>> {
-  if (actor.companyId && await ownerPrimaryAccess(db, actor, actor.companyId)) {
-    return sql<boolean>`${issues.companyId} = ${actor.companyId}`;
-  }
+  return (await issueListReadAccess(db, actor)).readCondition;
+}
+
+/** The predicate and the key used to share its results must come from the same read. */
+export async function issueListReadAccess(db: AuthorizationDb, actor: AuthorizationActor) {
+  const generation = actor.companyId ? await readOwnerPrimaryGeneration(db, actor, actor.companyId) : null;
+  const readCondition = generation !== null
+    ? sql<boolean>`${issues.companyId} = ${actor.companyId}`
+    : await ordinaryIssueReadCondition(db, actor);
+  return { readCondition, generation };
+}
+
+async function ordinaryIssueReadCondition(db: AuthorizationDb, actor: AuthorizationActor): Promise<SQL<boolean>> {
   const personal = dashboardConversationCondition(actor);
   if (actor.authorizingUserId) return sql<boolean>`(${personal} and ${issuePrivacyCondition(actor)})`;
   if (issuePrivacyMode() !== "enforce") return personal;
