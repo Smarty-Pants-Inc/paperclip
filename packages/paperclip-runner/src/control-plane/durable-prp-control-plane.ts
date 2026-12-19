@@ -376,6 +376,13 @@ export interface DurablePrpControlPlaneOptions {
     readonly warmTransitionId: string | null;
   }) => Promise<void>;
   semanticInputMode?: "dispatch" | "retain_only";
+  /** Server-owned idempotent admission, never a public event or a body.
+   * A restored controller can repeat this write but cannot alter its tuple. */
+  onSemanticToolAdmission?: (input: Readonly<{
+    runId: string; normalizedSessionId: string; runnerInstanceId: string;
+    sourceEventId: string; callId: string; operationId: string; turnId: string; itemId: string;
+    inputDigest: string; inputEventSha256: string;
+  }>) => Promise<void>;
   onSemanticToolInput?: (input: {
     readonly callId: string;
     readonly operationId: string;
@@ -3362,6 +3369,7 @@ export class DurablePrpControlPlane {
   #semanticInputMode: "dispatch" | "retain_only";
   #semanticInputSourceRunId: string | null;
   readonly #authorityRunId: () => string | undefined;
+  #onSemanticToolAdmission?: DurablePrpControlPlaneOptions["onSemanticToolAdmission"];
   #onSemanticToolInput?: DurablePrpControlPlaneOptions["onSemanticToolInput"];
   #onCommittedEvent?: DurablePrpControlPlaneOptions["onCommittedEvent"];
   #recoverSemanticToolInput?: DurablePrpControlPlaneOptions["recoverSemanticToolInput"];
@@ -3435,6 +3443,7 @@ export class DurablePrpControlPlane {
     this.#semanticInputMode = options.authorityRunId !== undefined && options.authorityRunId !== options.identity.runId
       ? "retain_only" : options.semanticInputMode ?? "dispatch";
     this.#semanticInputSourceRunId = this.#semanticInputMode === "retain_only" ? options.identity.runId : null;
+    this.#onSemanticToolAdmission = options.onSemanticToolAdmission;
     this.#onSemanticToolInput = options.onSemanticToolInput;
     this.#onCommittedEvent = options.onCommittedEvent;
     this.#recoverSemanticToolInput = options.recoverSemanticToolInput;
@@ -4099,6 +4108,19 @@ export class DurablePrpControlPlane {
     return pass;
   }
 
+  #projectAdmission(origin: DurableRecoveryIdentity, event: PrpEvent, semantic: Record<string, unknown>) {
+    if (event.eventType !== "semantic_tool.input" || !this.#onSemanticToolAdmission) return;
+    if (typeof semantic.callId !== "string" || typeof semantic.operationId !== "string"
+      || event.runId !== origin.runId || event.normalizedSessionId !== origin.normalizedSessionId
+      || event.sourceInstanceId !== origin.runnerInstanceId || event.turnId !== origin.turnId || event.itemId !== origin.itemId) {
+      throw new Error("tool_output_admission_mismatch");
+    }
+    const {runId, normalizedSessionId, runnerInstanceId, turnId, itemId} = origin;
+    return this.#onSemanticToolAdmission({ runId, normalizedSessionId, runnerInstanceId, turnId, itemId,
+      sourceEventId: event.sourceEventId, callId: semantic.callId, operationId: semantic.operationId,
+      inputDigest: canonicalDigest(semantic.input), inputEventSha256: canonicalDigest(semantic) });
+  }
+
   async #recoverPendingSemanticInputsOnce(): Promise<void> {
     if (this.#retainsSourceInputs() || !this.#recoverSemanticToolInput) return;
     const identity = this.#identity;
@@ -4124,6 +4146,10 @@ export class DurablePrpControlPlane {
             turnId: identity.turnId, itemId: event.itemId ?? identity.itemId } };
         const admission: SemanticInputAdmission = this.#liveDispatchedSemanticCalls.has(commandId)
           ? "this_controller" : "earlier_controller";
+        if (this.#onSemanticToolAdmission) {
+          await this.#projectAdmission(identity, event, semantic);
+          if (this.#identity !== identity || this.#semanticCallbacksRetired || this.#retainsSourceInputs() || this.#getCommand(commandId)) return;
+        }
         const outcome = await this.#recoverSemanticToolInput({ ...call, admission });
         if (this.#identity !== identity || this.#semanticCallbacksRetired || this.#retainsSourceInputs()) return;
         if (!outcome || this.#getCommand(commandId)) continue;
@@ -6520,6 +6546,10 @@ export class DurablePrpControlPlane {
     // then do we advance the cumulative cursor. Reversing this order can make
     // an uncommitted event disappear from the runner outbox permanently.
     try {
+      if (this.#onSemanticToolAdmission && !existing && isSemanticInput && semantic && !this.#retainsSourceInputs()) {
+        await this.#projectAdmission(identity, event, semantic);
+        if (this.#eventOwner !== connection || this.#identity !== identity || this.#semanticCallbacksRetired || this.#retainsSourceInputs()) return;
+      }
       await this.#onCommittedEvent?.(event);
     } catch (error) {
       if (this.#eventOwner !== connection || this.#identity !== identity) return;
