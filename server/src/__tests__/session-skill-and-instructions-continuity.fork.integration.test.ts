@@ -8,7 +8,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import { agents, agentTaskSessions, authUsers, companies, companyMemberships, createDb, heartbeatRuns, issues, principalPermissionGrants, toolConnections } from "@paperclipai/db";
+import { agents, agentTaskSessions, authUsers, companies, companyMemberships, createDb, heartbeatRuns, issues, principalPermissionGrants, toolConnectionInstalls, toolConnections, toolProfileBindings, toolProfiles } from "@paperclipai/db";
 import { agentInstructionsService } from "../services/agent-instructions.js";
 import { agentInstructionRevisionService } from "../services/agent-instruction-revisions.js";
 import { connectionInstructionsWithUnavailableNotice, type ConnectionInstructionOmission } from "../services/connection-instructions.js";
@@ -17,6 +17,7 @@ import { matchesRemoteWarmExecution, piPackPredecessorMatches } from "../service
 import { readAgentInstructionsUpdateNotice } from "../services/heartbeat/runtime-selection.js";
 import { buildNativeExecutionInput } from "../services/native-runtime/native-execution-input.js";
 import { nativeRuntimeContextFixture } from "../services/native-runtime/runtime-context.test-fixture.js";
+import { resolveNativeRuntimeMcpSnapshot } from "../services/native-runtime/runtime-context.js";
 import { removeNativeHarnessBackup } from "../services/native-runtime/native-harness-backup-cleanup.js";
 import { canonicalNativeRuntimeContextDigest } from "../vendor/paperclip-runner/index.js";
 import { createRemoteMcpToolFixture } from "./helpers/tool-gateway-service-harness.js";
@@ -480,9 +481,63 @@ describePostgres("a saved Pi task session, a skill version bump and an instructi
           activeTurnId: "old-turn", terminalTurns: [{ turnId: "old-turn", state: "completed" }], pendingRuntimeRequests: [], lineage: [{ threadId: "provider-thread-123" }] } } };
     return { source, current: now };
   }
-  type Authority = { allowPiConnectionNotice?: readonly ConnectionInstructionOmission[]; allowPiSkillVersionChange?: boolean; allowPiInstructionChange?: boolean };
+  type Authority = { toolRefreshOnResume?: boolean; allowPiConnectionNotice?: readonly ConnectionInstructionOmission[]; allowPiSkillVersionChange?: boolean; allowPiInstructionChange?: boolean };
   const resumes = (pair: ReturnType<typeof nativePair>, authority: Authority) =>
     rebindNativeSessionCheckpoint({ previousRun: pair.source as never, currentExecution: pair.current, ...authority })?.sessionId ?? null;
+
+  function savedOnPreviousRelease(input: ReturnType<typeof nativePair>) {
+    const prior = input.source.runnerProfileJson.nativeExecutionInput;
+    const text = `${prior.runtimeContext.prompt.text}\nEarlier release.`;
+    prior.runtimeContext.prompt = { revision: "paperclip-execution.v8", text, digest: createHash("sha256").update(text).digest("hex") };
+    prior.runtimeContext.aggregateDigest = canonicalNativeRuntimeContextDigest(prior.runtimeContext);
+    return prior;
+  }
+
+  it.each([["error", "healthy"], ["healthy", "error"]] as const)("resumes across a release and connection health %s to %s", async (from, to) => {
+    const { agentId, companyId, editorId } = await seed();
+    const { connection } = await createRemoteMcpToolFixture(db, companyId);
+    const profileId = randomUUID();
+    await db.insert(toolConnectionInstalls).values({ companyId, connectionId: connection.id, targetType: "agent", targetId: agentId, createdByUserId: editorId });
+    await db.insert(toolProfiles).values({ id: profileId, companyId, name: "Read", profileKey: `read-${profileId}`, defaultAction: "allow", status: "active" });
+    await db.insert(toolProfileBindings).values({ companyId, profileId, targetType: "agent", targetId: agentId });
+    const snapshot = async (healthStatus: "healthy" | "error") => {
+      await db.update(toolConnections).set({ healthStatus }).where(eq(toolConnections.id, connection.id));
+      const result = await resolveNativeRuntimeMcpSnapshot({ db, agent: { id: agentId, companyId }, runId: randomUUID() });
+      expect(result.bindingId !== null).toBe(healthStatus === "healthy");
+      return result;
+    };
+    const unchanged = { connection: standingBlock, skill: "v1", instructions: "one" };
+    const turn = nativePair(unchanged, unchanged);
+    turn.source.runnerProfileJson.nativeExecutionInput.runtimeContext.mcp = await snapshot(from);
+    const prior = savedOnPreviousRelease(turn);
+    turn.current.runtimeContext.mcp = await snapshot(to);
+    turn.current.runtimeContext.aggregateDigest = canonicalNativeRuntimeContextDigest(turn.current.runtimeContext);
+    expect(prior.runtimeContext.mcp.digest).not.toBe(turn.current.runtimeContext.mcp.digest);
+    expect(resumes(turn, {})).toBeNull();
+    expect(matchesRemoteWarmExecution(prior, turn.current, false)).toBe(false);
+    expect.soft(resumes(turn, { toolRefreshOnResume: true })).toBe("provider-thread-123");
+    expect(matchesRemoteWarmExecution(prior, turn.current, true)).toBe(true);
+  });
+
+  it("keeps the previous release's Pi session across an authorized instructions update", async () => {
+    const f = await seed();
+    await prepareRun(f);
+    await editInstructions(f);
+    const { session } = await prepareRun(f);
+    const [agent] = await db.select().from(agents).where(eq(agents.id, f.agentId));
+    const notice = await readAgentInstructionsUpdateNotice(db, agent!, agent!.adapterConfig, null);
+    expect(notice).toContain(f.lastInstructions());
+    expect(session.taskResumeSessionId).toBe(f.sessionId);
+    const allowPiInstructionChange = session.instructionsReplayed && notice !== null;
+    expect(allowPiInstructionChange).toBe(true);
+    const turn = nativePair({ connection: standingBlock, skill: "v1", instructions: "# Instructions\nVersion one.\n" },
+      { connection: standingBlock, skill: "v1", instructions: f.lastInstructions() });
+    const prior = savedOnPreviousRelease(turn);
+    expect(resumes(turn, {})).toBeNull();
+    expect(matchesRemoteWarmExecution(prior, turn.current, false)).toBe(false);
+    expect.soft(resumes(turn, { allowPiInstructionChange })).toBe("provider-thread-123");
+    expect(matchesRemoteWarmExecution(prior, turn.current, { allowPiInstructionChange, codeModeEnabled: false })).toBe(true);
+  });
 
   it("the native gate resumes the moved notice, the skill versions and the instructions edit only under each one's own authority", async () => {
     const { omissions, legacy } = await legacyNoticeFixture();
@@ -505,7 +560,7 @@ describePostgres("a saved Pi task session, a skill version bump and an instructi
     const otherText = { text: "## Connection instructions\n\nUse something else.", digest: createHash("sha256").update("x").digest("hex") };
     const differs = nativePair({ connection: legacy, skill: "v1", instructions: "one" }, { connection: otherText, skill: "v2", instructions: "two" });
     expect(resumes(differs, { allowPiConnectionNotice: notice, allowPiSkillVersionChange: true, allowPiInstructionChange: true })).toBeNull();
-    // Under both authorities, a skill bump with an edit still refuses beside a changed tool set, a release prompt change, or a skill whose
+    // Under both authorities, a skill bump with an edit still refuses beside an unapproved tool change, a same-revision prompt edit, or a skill whose
     // version is unchanged but whose bytes differ: the substituted context must equal the current one exactly (digest equality).
     const authority = { allowPiSkillVersionChange: true, allowPiInstructionChange: true };
     const bumpAndEdit = () => nativePair({ connection: standingBlock, skill: "v1", instructions: "one" }, { connection: standingBlock, skill: "v2", instructions: "two" });
@@ -514,6 +569,11 @@ describePostgres("a saved Pi task session, a skill version bump and an instructi
     (toolSet.current.runtimeContext.mcp as { digest: string }).digest = "d".repeat(64);
     toolSet.current.runtimeContext.aggregateDigest = canonicalNativeRuntimeContextDigest(toolSet.current.runtimeContext);
     expect(resumes(toolSet, authority)).toBeNull();
+    const release = bumpAndEdit();
+    savedOnPreviousRelease(release);
+    expect(resumes(release, { allowPiSkillVersionChange: true })).toBeNull();
+    expect(resumes(release, { allowPiInstructionChange: true })).toBeNull();
+    expect.soft(resumes(release, authority)).toBe("provider-thread-123");
     const newPrompt = bumpAndEdit();
     const text = `${newPrompt.current.runtimeContext.prompt.text}\nAn instruction this release added.`;
     newPrompt.current.runtimeContext.prompt = { revision: "paperclip-execution.v9", text, digest: createHash("sha256").update(text).digest("hex") };
