@@ -470,6 +470,7 @@ import { authorizeAgentInboxRead, recordAgentInboxRead } from "./agent-inbox-rea
 import {
   authorizationDeniedDetails,
   authorizationService,
+  ownerPrimaryAccess,
   issueReadSqlCondition,
   readInstanceAdmin,
   projectReadSqlCondition,
@@ -5940,6 +5941,7 @@ export function issueRoutes(
     res: Response,
     issue: { companyId: string; responsibleUserId: string | null; createdByUserId: string | null; assigneeUserId: string | null },
   ) {
+    if (await ownerPrimaryAccess(db, req.actor, issue.companyId)) return true;
     if (req.actor.type !== "board" || !req.actor.userId) {
       res.status(403).json({ error: "Only a responsible user, issue owner, or administrator can manage issue privacy" });
     return false;

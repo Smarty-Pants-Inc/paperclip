@@ -198,7 +198,7 @@ import type { AdapterAuthSignal, AdapterAuthSignalResponse, CodexAccountBindingC
 import { adapterSettingsService } from "../services/adapter-settings.js";
 import { skillVersionSelectionMap } from "../services/runtime-skill-selections.js";
 import { isFixedClaudeOAuthBinding, secretService } from "../services/secrets.js";
-import { agentPeerAccess, authorizationDeniedDetails, authorizationService, issueReadSqlCondition } from "../services/authorization.js";
+import { agentPeerAccess, authorizationDeniedDetails, authorizationService, canManagePrimaryPeer, issueReadSqlCondition } from "../services/authorization.js";
 import { skillAccessService } from "../services/skill-access.js";
 import { agentActivitySummaryQuerySchema, countAgentActivitySince } from "../services/agent-activity-summary.js";
 import { buildAgentSkillSnapshotPayload } from "./agent-skills-runtime-helpers.js";
@@ -2015,6 +2015,11 @@ function inlineAgentFileMimeType(filename: string): string | null {
     });
     if (decision.allowed) return;
     throw forbidden(decision.explanation, authorizationDeniedDetails(decision));
+  }
+
+  async function assertBoardOrOwnerPeerPause(req: Request, target: { id: string; companyId: string }) {
+    if (await canManagePrimaryPeer(db, req.actor, target)) return assertCanUpdateAgent(req, target);
+    assertBoard(req);
   }
 
   async function assertCanConfigureAgentSetup(req: Request, targetAgent: {
@@ -6379,7 +6384,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
     // Status changes are lifecycle commands. Apply the authority of the dedicated
     // routes (POST /terminate, /pause, /resume) so PATCH is never a way around them.
     if (requestedStatus === "terminated") await assertBoardCanTerminateAgent(req, existing);
-    if (requestedStatus === "paused") assertBoard(req);
+    if (requestedStatus === "paused") await assertBoardOrOwnerPeerPause(req, existing);
     if (requestedStatus === "idle") {
       await assertCanResumeAgent(req, existing);
       if (existing.orgChainHealth?.status === "invalid_org_chain") {
@@ -6773,7 +6778,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
     // for terminate, commit only if the stored row decided on is unchanged.
     const [stored] = req.actor.type === "agent" ? await db.select().from(agentsTable).where(eq(agentsTable.id, id)) : [];
     const manager = await isHiringManagerOf(db, req.actor, stored) ? getActorInfo(req) : null;
-    if (!manager) assertBoard(req);
+    if (!manager) await assertBoardOrOwnerPeerPause(req, existing);
     // A person's interaction settings (canConfigureOtherAgents) still bind a manager.
     else await assertAgentInteraction(db, { companyId: existing.companyId, actorAgentId: manager.agentId, operation: "configure", targetAgentId: id });
     const agent = manager && stored
