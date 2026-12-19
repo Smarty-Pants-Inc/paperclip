@@ -1,4 +1,5 @@
 import type { NativeConnectorYieldOverride, ServerInfoSnapshot } from "@paperclipai/shared";
+import { earlyAgentChat, takeEarlyShellRead } from "@/lib/issue-detail-preload-events";
 import { tenantSessionRecovery } from "@/lib/tenant-session-recovery";
 import { apiErrorFromResponse, apiFetch } from "./client";
 import { ApiUnavailableError, readApiJson } from "./response";
@@ -62,6 +63,10 @@ export type HealthStatus = {
 
 export const healthApi = {
   get: async (): Promise<HealthStatus> => {
+    if (earlyAgentChat()?.health) {
+      const early = await takeEarlyShellRead("health");
+      if (early?.status === "ok" && (early.deploymentMode === "authenticated" || early.deploymentMode === "local_trusted")) return early;
+    }
     const res = await apiFetch("/api/health", {
       credentials: "include",
       headers: { Accept: "application/json" },

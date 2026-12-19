@@ -1,5 +1,6 @@
 import type { Plugin } from "vite";
-import type { BoardBootstrapSession, Company, Issue } from "@paperclipai/shared";
+import type { BoardBootstrapSession, Company, InstanceExperimentalSettingsWithManaged, Issue } from "@paperclipai/shared";
+import type { HealthStatus } from "../api/health";
 import { LOCAL_OPERATOR_FRAGMENT_KEY } from "@paperclipai/shared/local-operator-constants";
 import { DEVICE_STORAGE_KEYS } from "./device-storage";
 import type { IssueChatBootstrapEntry } from "./issueChatBootstrapCache";
@@ -59,6 +60,8 @@ function startAgentChat(global: typeof EARLY_AGENT_CHAT_GLOBAL, operatorKey: str
     if (response.ok && load.current()) return response.json();
   };
   load.session = read<BoardBootstrapSession>("/api/auth/get-session").catch(() => undefined);
+  load.health = read<HealthStatus>("/api/health").catch(() => undefined);
+  load.experimental = read<InstanceExperimentalSettingsWithManaged>("/api/instance/settings/experimental").catch(() => undefined);
   load.chat = load.session.then(async (answer) => {
     const userId = answer?.user?.id;
     if (!userId || answer.session?.userId !== userId || !answer.session.id) return;

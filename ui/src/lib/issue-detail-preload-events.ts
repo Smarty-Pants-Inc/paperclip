@@ -1,4 +1,5 @@
-import type { BoardBootstrapSession, Company, Issue } from "@paperclipai/shared";
+import type { BoardBootstrapSession, Company, InstanceExperimentalSettingsWithManaged, Issue } from "@paperclipai/shared";
+import type { HealthStatus } from "../api/health";
 import type { QueryClient } from "@tanstack/react-query";
 import { hasUnverifiedSession } from "./cached-session";
 import { queryKeys } from "./queryKeys";
@@ -20,6 +21,8 @@ export interface EarlyAgentChat {
   agentRef: string;
   session?: Promise<BoardBootstrapSession | undefined>;
   account?: BoardBootstrapSession["session"];
+  health?: Promise<HealthStatus | undefined>;
+  experimental?: Promise<InstanceExperimentalSettingsWithManaged | undefined>;
   companies?: Promise<Company[] | undefined>;
   companyId?: string;
   chat?: Promise<Issue | null | undefined>;
@@ -35,6 +38,25 @@ declare global {
 export function earlyAgentChat() {
   const load = typeof window !== "undefined" && window[EARLY_AGENT_CHAT_GLOBAL];
   return load && load.current() ? load : undefined;
+}
+
+/** Allow a response queued behind bundle evaluation to finish parsing. Never
+ * wait out the entire document lease on a stalled speculative request. */
+export async function takeEarlyShellRead<K extends "health" | "experimental">(key: K) {
+  const load = earlyAgentChat();
+  if (!load) return;
+  const pending = load[key];
+  delete load[key];
+  let timeout: number | undefined;
+  try {
+    const deadline = new Promise<undefined>((resolve) => {
+      timeout = window.setTimeout(resolve, 200);
+    });
+    const answer = await Promise.race([pending, deadline]);
+    if (load.account && load.current()) return answer;
+  } finally {
+    window.clearTimeout(timeout);
+  }
 }
 
 /** Only the session actually adopted by this QueryClient can use the dependent reads. */
