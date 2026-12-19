@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { asc, eq } from "drizzle-orm";
+import { asc, eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { agents, agentWakeupRequests, authUsers, chatCompletionDeliveries, chatTaskHandoffs, companies, completionContracts, createDb, heartbeatRunEvents, heartbeatRuns, issueComments, issueThreadInteractions, issues,
   nativeRunFinalizations, nativeRunResults } from "@paperclipai/db";
@@ -35,7 +35,7 @@ suite("the final text of a chat run that makes its own card or ends yielded", ()
   const COMMENTARY = "I checked both projects. Billing owns this, so I am asking you to confirm the move.";
 
   async function chatRun(input: { disposition: "done" | "yielded"; ownCard: boolean; steered?: boolean; setting?: string;
-    parked?: boolean; commentary?: string[]; replay?: boolean; ackedSteer?: "read" | "unread"; delivery?: boolean; cardAnswered?: boolean; cardAsksAbout?: "opening" | "steer"; finalThenSteer?: "before" | "after"; cardClosed?: "cancelled" | "expired" | "dismissed" }) {
+    parked?: boolean; commentary?: string[]; replay?: boolean; ackedSteer?: "read" | "unread"; delivery?: boolean; cardAnswered?: boolean; cardAsksAbout?: "opening" | "steer"; finalThenSteer?: "before" | "after"; cardClosed?: "cancelled" | "expired" | "dismissed"; steerEnteredAfterCard?: boolean; cardLeftPending?: boolean }) {
     const companyId = randomUUID(), agentId = randomUUID(), issueId = randomUUID(), runId = randomUUID(), turnId = randomUUID(), sessionId = randomUUID(), userId = `user-${randomUUID()}`;
     await db.insert(authUsers).values({ id: userId, name: "Person", email: `${userId}@example.test`, createdAt: new Date(), updatedAt: new Date() });
     await db.insert(companies).values({ id: companyId, name: "Chat", issuePrefix: `C${companyId.slice(0, 7)}` });
@@ -103,6 +103,11 @@ suite("the final text of a chat run that makes its own card or ends yielded", ()
       if (input.finalThenSteer === "after") await answer();
       await event(7, `${turnId}:tool:card`, { kind: "dynamicToolCall", text: "" });
       await event(8, `${turnId}:interrupt:1`, { kind: "interrupt_acknowledgement" });
+      // When the second message entered the turn: before the card was made (the model read it, then made the card), or only after it (it was
+      // acknowledged while the model was making the card, so the card was bound to it unread).
+      await db.update(heartbeatRunEvents).set({ createdAt: new Date(Date.now() - (input.steerEnteredAfterCard ? 20_000 : 40_000)) })
+        .where(sql`${heartbeatRunEvents.runId} = ${runId} and ${heartbeatRunEvents.payload}->'prpEvent'->>'itemId' = ${`${turnId}:input:${steerId}`}`);
+      if (cardId) await db.update(issueThreadInteractions).set({ createdAt: new Date(Date.now() - 30_000) }).where(eq(issueThreadInteractions.id, cardId));
     } else if (input.parked) {
       // turn.started, the person's message entering the turn, the model's commentary prose, then the tool call that made the card. The turn is cut there: no final item follows.
       const [asked] = await db.insert(issueComments).values({ companyId, issueId, authorUserId: userId, authorType: "user", body: "Should this move to billing?", createdAt: new Date(Date.now() - 90_000) }).returning();
@@ -161,6 +166,10 @@ suite("the final text of a chat run that makes its own card or ends yielded", ()
         requestedByActorType: "user", requestedByActorId: userId, requestedAt: new Date(Date.now() - 20_000), idempotencyKey: `question-response:${cardId}`,
         payload: { ...wakeContext, externalChatContinuation: false, _paperclipWakeContext: { ...wakeContext, wakeReason: "issue_commented", source: "issue.interaction.respond" } } });
     }
+    if (input.cardLeftPending && cardId) {
+      // The card asks about the second message and is still open when the run ends.
+      await db.update(issueThreadInteractions).set({ sourceCommentId: steerId ?? openingId }).where(eq(issueThreadInteractions.id, cardId));
+    }
     if (input.cardClosed && cardId) {
       // The card asks about the second message, and is closed with no answer.
       // A dismissed card stays pending, with its dismissal recorded (issue-thread-interactions.ts).
@@ -213,7 +222,7 @@ suite("the final text of a chat run that makes its own card or ends yielded", ()
     const deferred = (await db.select({ key: agentWakeupRequests.idempotencyKey, status: agentWakeupRequests.status }).from(agentWakeupRequests)
       .where(eq(agentWakeupRequests.agentId, agentId)).orderBy(asc(agentWakeupRequests.createdAt)))
       .filter(wake => wake.status === "deferred_issue_execution" || wake.status === "queued").map(wake => wake.key);
-    return { cardId, deferred, openingOwed, strip, answerWakeIds, decisionAction: decision?.commentAction, decisionCommentId: decision?.commentId, owed, deliveryStatus: delivery?.status,
+    return { cardId, companyId, issueId, userId, queueId, deferred, openingOwed, strip, answerWakeIds, decisionAction: decision?.commentAction, decisionCommentId: decision?.commentId, owed, deliveryStatus: delivery?.status,
       released, wakeStatus: wakeAfter?.status, steerId, openingId, bodies: comments.filter(comment => comment.authorAgentId === agentId).map(comment => comment.body),
       reasons: decision?.reasonCodes ?? [], chosenSource: decision?.chosenSource,
       chat: (await db.select({ status: issues.status, state: issues.conversationState }).from(issues).where(eq(issues.id, issueId)))[0] };
@@ -329,6 +338,21 @@ suite("the final text of a chat run that makes its own card or ends yielded", ()
     const settled = await chatRun({ disposition: "yielded", ownCard: true, cardAnswered: true, finalThenSteer: "after" });
     expect(settled.openingOwed).toBe(true);
     expect(settled.deferred).toEqual([`question-response:${settled.cardId}`, `conversation-comment:${settled.openingId}`]);
+  }, 60_000);
+
+  it("a second message acknowledged while the model made the card, and entering the turn only after it, is not taken up by that card: it goes back to its wake", async () => {
+    const settled = await chatRun({ disposition: "yielded", ownCard: true, cardAnswered: true, finalThenSteer: "before", steerEnteredAfterCard: true });
+    expect(settled.released).toEqual([settled.steerId]);
+    expect(settled.wakeStatus).toBe("deferred_issue_execution");
+    expect(settled.deferred).toEqual([`conversation-comment:${settled.steerId}`, `question-response:${settled.cardId}`]);
+  }, 60_000);
+
+  it("a card still open at the run's end does not take up its message: dismissed afterwards, the message still has its wake", async () => {
+    const settled = await chatRun({ disposition: "yielded", ownCard: true, finalThenSteer: "before", cardLeftPending: true });
+    await db.update(issueThreadInteractions).set({ dismissedAt: new Date(), dismissedByUserId: settled.userId }).where(eq(issueThreadInteractions.id, settled.cardId!));
+    const [wake] = await db.select({ status: agentWakeupRequests.status }).from(agentWakeupRequests).where(eq(agentWakeupRequests.id, settled.queueId!));
+    expect(settled.released).toEqual([settled.steerId]);
+    expect(wake?.status).toBe("deferred_issue_execution");
   }, 60_000);
 
   it.each(["cancelled", "expired", "dismissed"] as const)("control: a card that asks about the second message but is %s does not take it up: the message goes back to its wake", async closed => {
