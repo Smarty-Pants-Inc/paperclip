@@ -14,6 +14,7 @@ import {
   instanceUserRoles,
   issueComments,
   issues,
+  issueQuestionResponseDeliveries,
   issueThreadInteractions,
   projects,
   scheduledBoardPosts,
@@ -28,6 +29,7 @@ import {
   ResolveInteractionInputSchema,
   SchedulePostSchema,
   splitMessageIntoTitleAndDescription,
+  type AskUserQuestionsInteraction,
   type AskUserQuestionsPayload,
   type AskUserQuestionsResult,
   type BoardEventView,
@@ -73,7 +75,8 @@ import {
   type HeadlessActorContext,
 } from "./headless-common.js";
 import { extractClaimToken, verifyClaimToken } from "./headless-task-queue.js";
-import { cardMayReturnHeldInput, cardReturnsHeldInput, restoreHeldOnClosedCards } from "./steered-wake-release.js";
+import { cardHoldsUnsettledInput, cardMayReturnHeldInput, cardReturnsHeldInput, restoreHeldOnClosedCards } from "./steered-wake-release.js";
+import { questionResponseDeliveryValues } from "./question-response-delivery.js";
 export {
   eventMatchesFiltersAndAccess,
   filterBoardEventsBatchForSubscriber,
@@ -1084,11 +1087,21 @@ async function resolveInteractionOnIssue(
     const restoredHere = cardReturnsHeldInput(updatedInteraction)
       && (await restoreHeldOnClosedCards(tx as unknown as Db, { companyId: updatedInteraction.companyId, cardId: updatedInteraction.id })).length > 0;
     const heldInputRestored = restoredHere && cardMayReturnHeldInput(updatedInteraction);
+    // A question its own chat turn held input on, answered here: the answer goes through the same durable delivery as the respond
+    // route, whose wake is the one successor and carries what the card held (settleHeldOnAnswer). The later wake below is not made.
+    const answerDelivered = isAsk && nextStatus === "answered" && Boolean(updatedInteraction.sourceRunId)
+      && await cardHoldsUnsettledInput(tx as unknown as Db, { companyId: updatedInteraction.companyId, cardId: updatedInteraction.id,
+        runId: updatedInteraction.sourceRunId! });
+    if (answerDelivered) {
+      await notifyDeliveryWork(tx as unknown as Db, DELIVERY_QUEUES.question);
+      await tx.insert(issueQuestionResponseDeliveries)
+        .values(questionResponseDeliveryValues(updatedInteraction as unknown as AskUserQuestionsInteraction));
+    }
 
     const lastCursor = events[events.length - 1]!.cursor;
     return {
       events,
-      wakeAssigneeAgentId: heldInputRestored ? null : wakeAssigneeAgentId,
+      wakeAssigneeAgentId: heldInputRestored || answerDelivered ? null : wakeAssigneeAgentId,
       interactionId: updatedInteraction.id,
       interactionKind: updatedInteraction.kind,
       interactionStatus: updatedInteraction.status,

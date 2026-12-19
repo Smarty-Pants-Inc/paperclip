@@ -2789,7 +2789,9 @@ async function queueResolvedInteractionContinuationWakeup(input: {
   if (cardMayReturnHeldInput(input.interaction)) {
     const restored = await heldInputRestoredForCard(input.db, { companyId: input.issue.companyId, cardId: input.interaction.id })
       .catch((err) => {
-        logger.warn({ err, issueId: input.issue.id, interactionId: input.interaction.id }, "could not read whether held input came back");
+        // Bounded and redacted: a database error can quote the values it was given.
+        logger.warn({ error: redactSensitiveText(err instanceof Error ? err.message : String(err)).slice(0, 500), issueId: input.issue.id,
+          interactionId: input.interaction.id }, "could not read whether held input came back");
         return false;
       });
     if (restored) return;

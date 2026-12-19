@@ -84,7 +84,7 @@ export async function heldInputRestoredForCard(db: Pick<Db, "execute">, scope: {
     join heartbeat_runs own on own.company_id = card.company_id and own.id = card.source_run_id
     cross join lateral jsonb_each(case when jsonb_typeof(own.result_json->'cardHolds') = 'object' then own.result_json->'cardHolds' else '{}'::jsonb end) hold
     where card.company_id = ${scope.companyId}::uuid and card.id = ${scope.cardId}::uuid
-      and hold.value->>'cardId' = card.id::text and hold.value#>>'{settled,restored}' is not null limit 1`);
+      and hold.value->>'cardId' = card.id::text and own.result_json#>>array['cardHoldSettlements', hold.key, 'restored'] is not null limit 1`);
   return rows.length > 0;
 }
 
@@ -127,7 +127,7 @@ async function releaseSteer(tx: Tx, input: { companyId: string; runId: string; q
   const payload = withQueuedCommentIdsInWakePayload({ ...record(wake.payload), steeredWakeReleasedFromRun: input.runId, ...input.extra }, live.map(row => row.id));
   await tx.update(agentWakeupRequests).set({
     status: "deferred_issue_execution", finishedAt: null, error: null, updatedAt: input.now, payload,
-  }).where(eq(agentWakeupRequests.id, wake.id));
+  }).where(and(eq(agentWakeupRequests.id, wake.id), eq(agentWakeupRequests.companyId, input.companyId)));
   await notifyDeferredExecutionWork(tx, { companyId: input.companyId, requestId: wake.id });
   return wake.id;
 }
@@ -175,7 +175,8 @@ export async function restoreHeldOnClosedCards(tx: Tx, scope: { companyId: strin
       and exists (select 1 from heartbeat_runs own cross join lateral jsonb_each(case when jsonb_typeof(own.result_json->'cardHolds') = 'object'
           then own.result_json->'cardHolds' else '{}'::jsonb end) hold
         where own.company_id = card.company_id and own.id = card.source_run_id
-          and hold.value->>'cardId' = card.id::text and hold.value->'settled' is null)`) as unknown as Array<{ card_id: string; run_id: string }>;
+          and hold.value->>'cardId' = card.id::text and hold.value->'settled' is null
+          and not coalesce(own.result_json->'cardHoldSettlements' ? hold.key, false))`) as unknown as Array<{ card_id: string; run_id: string }>;
   const restored: string[] = [];
   const cardWake = new Map<string, string>();
   for (const runId of [...new Set(closed.map(row => row.run_id))]) {
@@ -185,13 +186,15 @@ export async function restoreHeldOnClosedCards(tx: Tx, scope: { companyId: strin
       .from(heartbeatRuns).where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.companyId, scope.companyId))).for("update");
     if (!run) continue;
     const result = record(run.resultJson);
-    const holds = { ...record(result.cardHolds) };
+    const holds = record(result.cardHolds);
+    // The run's result as it ended is its record: a settlement is added in its own record, and no entry the run ended with changes.
+    const settlements = { ...record(result.cardHoldSettlements) };
     const released = { ...record(result.steeredWakeReleases) };
     let changed = false;
     for (const [commentId, value] of Object.entries(holds)) {
       const hold = record(value);
-      if (hold.settled || typeof hold.cardId !== "string" || !cardIds.has(hold.cardId)) continue;
-      const settle = (settled: Record<string, unknown>) => { holds[commentId] = { ...hold, settled: { ...settled, at: now.toISOString() } }; changed = true; };
+      if (hold.settled || settlements[commentId] || typeof hold.cardId !== "string" || !cardIds.has(hold.cardId)) continue;
+      const settle = (settled: Record<string, unknown>) => { settlements[commentId] = { ...settled, cardId: hold.cardId, at: now.toISOString() }; changed = true; };
       const issueId = typeof hold.issueId === "string" ? hold.issueId : null;
       const [chat] = issueId ? await tx.select({ hiddenAt: issues.hiddenAt, generation: issues.conversationSessionGeneration, agentId: issues.conversationAgentId })
         .from(issues).where(and(eq(issues.id, issueId), eq(issues.companyId, scope.companyId))) : [];
@@ -212,7 +215,7 @@ export async function restoreHeldOnClosedCards(tx: Tx, scope: { companyId: strin
           // In the order the person sent them: the run's record of held input is a JSON object, whose keys are not in that order.
           const ids = await inSavedOrder(tx, scope.companyId, issueId!, [...queuedCommentIdsFromWakePayload(into.payload), commentId]);
           await tx.update(agentWakeupRequests).set({ payload: withQueuedCommentIdsInWakePayload(record(into.payload), ids), updatedAt: now })
-            .where(eq(agentWakeupRequests.id, into.id));
+            .where(and(eq(agentWakeupRequests.id, into.id), eq(agentWakeupRequests.companyId, scope.companyId)));
           wakeId = into.id;
         }
       }
@@ -227,11 +230,11 @@ export async function restoreHeldOnClosedCards(tx: Tx, scope: { companyId: strin
       if (!wakeId) { settle({ skipped: "input_gone" }); continue; }
       if (!cardWake.has(String(hold.cardId))) cardWake.set(String(hold.cardId), wakeId);
       settle({ restored: wakeId });
-      released[commentId] = { wakeId, at: now.toISOString(), card: hold.cardId };
+      if (!released[commentId]) released[commentId] = { wakeId, at: now.toISOString(), card: hold.cardId };
       restored.push(commentId);
     }
     if (changed) {
-      await tx.update(heartbeatRuns).set({ resultJson: { ...result, cardHolds: holds, steeredWakeReleases: released }, updatedAt: now })
+      await tx.update(heartbeatRuns).set({ resultJson: { ...result, cardHoldSettlements: settlements, steeredWakeReleases: released }, updatedAt: now })
         .where(and(eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, scope.companyId)));
     }
   }
@@ -246,10 +249,21 @@ export async function restoreHeldOnClosedCards(tx: Tx, scope: { companyId: strin
 export async function heldInputCarriedByAnswer(db: Pick<Db, "select">, input: { companyId: string; cardId: string; runId: string }) {
   const [run] = await db.select({ resultJson: heartbeatRuns.resultJson }).from(heartbeatRuns)
     .where(and(eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId)));
+  const settlements = record(record(run?.resultJson).cardHoldSettlements);
   const held = Object.entries(record(record(run?.resultJson).cardHolds)).map(([commentId, value]) => ({ commentId, hold: record(value) }))
-    .filter(({ hold }) => hold.cardId === input.cardId && !hold.settled && hold.covers === false && typeof hold.issueId === "string");
+    .filter(({ commentId, hold }) => hold.cardId === input.cardId && !hold.settled && !settlements[commentId] && hold.covers === false
+      && typeof hold.issueId === "string");
   if (held.length === 0) return [];
   return unansweredHandedInputs(db, input.companyId, String(held[0]!.hold.issueId), held.map(row => row.commentId));
+}
+
+/** Whether the card's own turn still holds input on it (no settlement yet). */
+export async function cardHoldsUnsettledInput(db: Pick<Db, "select">, input: { companyId: string; cardId: string; runId: string }) {
+  const [run] = await db.select({ resultJson: heartbeatRuns.resultJson }).from(heartbeatRuns)
+    .where(and(eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId)));
+  const settlements = record(record(run?.resultJson).cardHoldSettlements);
+  return Object.entries(record(record(run?.resultJson).cardHolds))
+    .some(([commentId, value]) => record(value).cardId === input.cardId && !record(value).settled && !settlements[commentId]);
 }
 
 /**
@@ -267,17 +281,17 @@ export async function settleHeldOnAnswer(tx: Tx, input: { companyId: string; car
   const [run] = await tx.select({ resultJson: heartbeatRuns.resultJson }).from(heartbeatRuns)
     .where(and(eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId))).for("update");
   const result = record(run?.resultJson);
-  const holds = { ...record(result.cardHolds) };
+  const settlements = { ...record(result.cardHoldSettlements) };
   let changed = false;
-  for (const [commentId, value] of Object.entries(holds)) {
+  for (const [commentId, value] of Object.entries(record(result.cardHolds))) {
     const hold = record(value);
-    if (hold.cardId !== input.cardId || hold.settled) continue;
+    if (hold.cardId !== input.cardId || hold.settled || settlements[commentId]) continue;
     const settled = hold.covers === false ? (carried.includes(commentId) ? { carried: input.wakeKey } : { skipped: "not_owed" }) : { covered: input.wakeKey };
-    holds[commentId] = { ...hold, settled: { ...settled, at: now.toISOString() } };
+    settlements[commentId] = { ...settled, cardId: input.cardId, at: now.toISOString() };
     changed = true;
   }
   if (changed) {
-    await tx.update(heartbeatRuns).set({ resultJson: { ...result, cardHolds: holds }, updatedAt: now })
+    await tx.update(heartbeatRuns).set({ resultJson: { ...result, cardHoldSettlements: settlements }, updatedAt: now })
       .where(and(eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId)));
   }
   return [];
