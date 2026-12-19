@@ -37,7 +37,7 @@ describe("search_api hits through the runner tool authority", () => {
     expect(plain.results[0]!.requestBodyFields).toEqual(expect.any(Array));
     expect(plain.guidance).toMatch(/search an exact operationId to get the full schema/i);
     // Ten whole operations with their schemas came to 52,843 characters.
-    expect(JSON.stringify(plain).length).toBeLessThan(20_000);
+    expect(JSON.stringify(plain).length).toBeLessThan(10_000);
 
     const worded = await search({ query: "create an issue task in a company", limit: 5 });
     expect(worded.results.every(row => row.detail === "short")).toBe(true);

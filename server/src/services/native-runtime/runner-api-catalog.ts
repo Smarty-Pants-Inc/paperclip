@@ -73,10 +73,10 @@ export interface RunnerApiSearchHitParameter {
 /**
  * A plain-search hit: enough to choose an operation and to see who may call it
  * and on what terms. It is not a full operation. It carries the operation's own
- * description, authorization and restrictions, but no request, response or
- * parameter schemas and no skill examples: search the exact operationId for
- * those. The schema fields are declared absent so that a caller reading them
- * gets undefined from the type as well as at run time.
+ * description, authorization and non-default restrictions. The page guidance
+ * states the defaults. Search the exact operationId for request, response and
+ * parameter schemas and skill examples. The schema fields are declared absent
+ * so a caller reading them gets undefined from the type as well as at run time.
  */
 export interface RunnerApiShortHit {
   detail: "short";
@@ -102,6 +102,15 @@ export type RunnerApiFullHit = RunnerApiOperation & { detail: "full" };
 
 export type RunnerApiSearchHit = RunnerApiShortHit | RunnerApiFullHit;
 
+const ACTIVE_RUN_RESTRICTION = "Active run and assignment must remain authorized.";
+const HTTP_ROUTE_RESTRICTION = "The HTTP route enforces the same endpoint, payload, company, resource and approval permissions as agent REST access.";
+
+function hasDefaultRunnerRestrictions({ runnerRestrictions }: RunnerApiOperation): boolean {
+  return runnerRestrictions?.length === 2
+    && runnerRestrictions[0] === ACTIVE_RUN_RESTRICTION
+    && runnerRestrictions[1] === HTTP_ROUTE_RESTRICTION;
+}
+
 export function runnerApiShortHit(entry: RunnerApiOperation): RunnerApiShortHit {
   return {
     detail: "short",
@@ -114,7 +123,7 @@ export function runnerApiShortHit(entry: RunnerApiOperation): RunnerApiShortHit 
     transport: entry.transport,
     allowedModes: entry.allowedModes,
     dedicatedTools: entry.dedicatedTools,
-    ...(entry.runnerRestrictions ? { runnerRestrictions: entry.runnerRestrictions } : {}),
+    ...(entry.runnerRestrictions && !hasDefaultRunnerRestrictions(entry) ? { runnerRestrictions: entry.runnerRestrictions } : {}),
     ...(entry.skillReference ? {
       skillReference: {
         section: entry.skillReference.section,
@@ -211,10 +220,10 @@ export function buildRunnerApiCatalog(document: Json = buildOpenApiDocument()): 
           const descriptor = CAPABILITY_SEMANTIC_TOOL_CATALOG.find(tool => tool.operationId === name);
           return descriptor ? [{ name, description: descriptor.description, supportedParameters: Object.keys((descriptor.inputSchema as Json).properties ?? {}) }] : [];
         }),
-        runnerRestrictions: ["Active run and assignment must remain authorized.",
+        runnerRestrictions: [ACTIVE_RUN_RESTRICTION,
           conversationalConfirmation
             ? "This records an ordinary conversational confirmation under existing resolver permissions. It cannot decide governed approvals or impersonate the user."
-            : "The HTTP route enforces the same endpoint, payload, company, resource and approval permissions as agent REST access."],
+            : HTTP_ROUTE_RESTRICTION],
         dedicatedToolGuidance: dedicatedTools(method, path).includes("hire_agent")
           ? "Prefer hire_agent for native teammate identity and persona fields. It fixes the reportsTo and source task context and inherits the caller's native runtime for non-Pi hires. Pi hires require an explicit model and reasoning level; see the company skill hiring-models. For a worker on your Computer, omit defaultEnvironmentId so the worker inherits your environment. Do not send null. Only the Board can list environments. Additional API fields use the route's existing agent permissions."
           : "Prefer an available dedicated tool for its supported fields. call_api supports the route's other operations and fields under the same agent permissions.",
@@ -315,11 +324,14 @@ export function searchRunnerApi(value: unknown, options: RunnerApiSearchOptions 
     return { entry, score: terms.reduce((sum, word) => sum + (title.has(word) ? 5 : description.has(word) ? 1 : 0), 0) };
   }).filter(({ score }) => score > 0).sort((a, b) => b.score - a.score || a.entry.operationId.localeCompare(b.entry.operationId)).map(({ entry }) => entry);
   const page = matches.slice(offset, offset + limit);
+  const defaults = shortHits && !exact && page.some(hasDefaultRunnerRestrictions)
+    ? ` Default restrictions: ${ACTIVE_RUN_RESTRICTION} ${HTTP_ROUTE_RESTRICTION}`
+    : "";
   const guidance = "Prefer an available dedicated tool when it supports the required operation and parameters. API permissions still apply. Protocol endpoints require their existing clients. Ask and Plan permit reads and active-task title updates; Plan also permits conversational confirmation recording. Check each operation's allowedModes.";
   return {
     results: !shortHits ? page : page.map((entry): RunnerApiSearchHit => exact ? { ...entry, detail: "full" } : runnerApiShortHit(entry)),
     total: matches.length,
     nextCursor: offset + limit < matches.length ? `${fingerprint}:${offset + limit}` : null,
-    guidance: shortHits ? `${guidance} Hits are short; search an exact operationId to get the full schema.` : guidance,
+    guidance: shortHits ? `${guidance} Hits are short; search an exact operationId to get the full schema.${defaults}` : guidance,
   };
 }
