@@ -217,6 +217,22 @@ topics reports item counts and bytes, not items.
 
 ## Verification
 
+### Cross-process queue overflow
+
+Regression setup: use three publishers and one API receiver on one disposable
+PostgreSQL database. Open a visible primary chat without a plan or live run in
+one company and a second visible chat in another. Publish only log events for
+the first company. Each publisher sends eight 8 KiB chunks every 250 ms. For
+70 seconds, change the first publisher's interval to 30 ms, then restore it.
+Count the gap entries, WebSocket resyncs and plan GETs on both pages. The
+original run on `a3abff9e26` produced 67 gaps and refreshed both companies,
+although neither lost a state change. No socket reconnect was needed.
+
+The PostgreSQL integration check crosses the same limit in one burst. It also
+loses a comment notification before two consecutive overflows and checks that
+only its company refreshes. A gap from a publisher that does not identify the
+lost companies must still refresh every subscriber.
+
 The delivery tests cover legacy compatibility, authorization/redaction, revoked
 access, interest changes during authorization, item and byte bounds, and the
 congestion deadline. Browser-hook tests cover reference counting, acknowledgement
