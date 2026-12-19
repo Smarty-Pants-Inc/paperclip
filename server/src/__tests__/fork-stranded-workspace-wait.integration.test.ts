@@ -129,6 +129,34 @@ describe("a stranded task waiting for a shared workspace", () => {
       expect(await work()).toMatchObject([{ agentId: f.agentId, status: "queued" }]);
     });
 
+  it.each(["scheduled", "Check now"] as const)("keeps an inherited warm process on its original dispatch path: %s", async scenario => {
+    const { f, gate, run, input } = await selectedWorkspace(false, undefined, "assignee", true);
+    const budget = await reserveRunBudget(db, f.companyId, run.id, null);
+    await saveBoardCheck(f);
+    let calls = 0;
+    const dispatch = await gate.dispatchResolvedInteractionIfCurrent({ ...input, expectedStatus: "running", enforceContinuationOwnership: false,
+      reservationId: budget.id, dispatch: async () => { calls++; } });
+    const heartbeat = heartbeatService(db);
+    if (dispatch.dispatched) {
+      await dispatch.resultPromise;
+      // A normal turn can settle. No recovery code gets to retire the inherited process.
+      await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, run.id));
+      await db.update(nativeRunFinalizations).set({ phase: "committed" }).where(eq(nativeRunFinalizations.runId, run.id));
+      await heartbeat.releaseEnvironmentLeasesForRun({ companyId: f.companyId, agentId: f.agentId, runId: run.id, status: "succeeded" });
+    } else {
+      expect(dispatch.cancellation).toMatchObject({ outcome: "cancelled", errorCode: "issue_waiting_for_response" });
+      await finishPreparation(f, run.id, false);
+    }
+    expect.soft(calls).toBe(1);
+    await occupyAgent(f);
+    const [task] = await db.select().from(issues).where(eq(issues.id, f.issueId));
+    expect(task.monitorNextCheckAt).toBeTruthy();
+    if (scenario === "scheduled") expect((await heartbeat.tickIssueMonitors(task.monitorNextCheckAt!)).triggered).toBe(1);
+    else expect(await heartbeat.triggerIssueMonitor(f.issueId, { actorType: "user", actorId: "board" })).toMatchObject({ outcome: "triggered" });
+    expect(await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+      eq(heartbeatRuns.issueId, f.issueId), eq(heartbeatRuns.status, "queued")))).toHaveLength(1);
+  });
+
   it.each(["monitor", "failed"] as const)("keeps ordinary fresh reviewer dispatch and escalation: %s", async scenario => {
     const { f, stages, run, sweep, gate, input } = await selectedWorkspace(false, undefined, "fresh reviewer");
     const budget = await reserveRunBudget(db, f.companyId, run.id, null);
@@ -620,7 +648,7 @@ describe("a stranded task waiting for a shared workspace", () => {
     return { f, stages, executionState, gate, input, retry, sweep, ownerId, slot, agent };
   }
 
-  async function selectedWorkspace(spent: boolean, prior: Awaited<ReturnType<typeof reviewFixture>> | undefined, role: WorkspaceRole) {
+  async function selectedWorkspace(spent: boolean, prior: Awaited<ReturnType<typeof reviewFixture>> | undefined, role: WorkspaceRole, warm = false) {
     const queued = await queuedWorkspace(spent, prior, role);
     const { f, agent, gate, input, retry } = queued;
     expect(await gate.cancelStaleQueuedRun({ ...input, expectedStatus: "queued" })).toMatchObject({ outcome: "not_stale" });
@@ -632,12 +660,12 @@ describe("a stranded task waiting for a shared workspace", () => {
     const home = createIsolatedTestHome(), previous = process.env.PAPERCLIP_HOME;
     process.env.PAPERCLIP_HOME = home.home;
     try {
-      const selected = await selectHeartbeatRuntime(db, {
+      const select = (run: typeof heartbeatRuns.$inferSelect, lease: typeof environmentLeases.$inferSelect, taskResumeSessionId: string | null) => selectHeartbeatRuntime(db, {
         run, agent, nativeRuntimeResolution: resolveHeartbeatNativeRuntimeMode({ persisted: run, enabled: true,
           runtimeConfig: {}, adapterConfig: agent.adapterConfig, agent, issue, target: null, workspaceId: null }),
         task: { issueRef: issue, issueContext: null, context: { ...run.contextSnapshot, paperclipTaskMarkdown: issue.title },
           executionContinuation: null, safeWakeComments: [], safeWakeCommentContext: null, paperclipWakePayload: null, acceptedPlanContinuationWake: false },
-        session: { persistedNativeExecutionInput: null, persistedRunnerProfile: {}, taskResumeSessionId: null,
+        session: { persistedNativeExecutionInput: null, persistedRunnerProfile: {}, taskResumeSessionId,
           isFailedChatRunRetry: false, getFreshSessionHandoff: undefined },
         workspace: { persistedExecutionWorkspace: null, executionWorkspace: { cwd: home.home, repoUrl: null, repoRef: null, branchName: null },
           executionTarget: null, isDotRun: false, projectRepositoryPaths: [], activeEnvironmentLease: { lease: toEnvironmentLease(lease) } },
@@ -646,7 +674,29 @@ describe("a stranded task waiting for a shared workspace", () => {
         recovery: {}, trace: { providerTraceRequested: false, providerTraceCapture: null }, issuesSvc: issueService(db), runtimeEnv: {},
         onAdapterEvent: async () => {}, onNativeLifecycleSelected() {}, onProviderResourceDisposition() {}, onNativeOwnershipHeld() {}, stopControllerLease() {},
       });
+      let sessionId: string | null = null;
+      if (warm) {
+        const [holder] = await db.update(heartbeatRuns).set({ status: "running" }).where(eq(heartbeatRuns.id, f.holderId)).returning();
+        const [priorLease] = await db.insert(environmentLeases).values({ companyId: f.companyId, issueId: f.issueId,
+          heartbeatRunId: holder.id, environmentId, provider: "local" }).returning();
+        const prior = await select(holder, priorLease, null);
+        if (!prior.selected || !prior.nativeExecution) throw new Error("Expected warm selection");
+        expect(prior.nativeExecution.session.lifecyclePolicy?.mode).toBe("warm");
+        sessionId = prior.nativeExecution.session.normalizedSessionId;
+        const sessionCheckpoint = { backendKind: "runner", driverKind: "codex_app_server", sessionId: "retained-thread",
+          providerSessionId: "retained-thread", identity: { ...prior.nativeExecution.binding, sessionId } };
+        await db.update(heartbeatRuns).set({ status: "succeeded", processPid: 11_356, processGroupId: 11_356, processStartedAt: holder.startedAt,
+          runnerProfileJson: sql`${heartbeatRuns.runnerProfileJson} || ${JSON.stringify({ sessionCheckpoint })}::jsonb` }).where(eq(heartbeatRuns.id, holder.id));
+        await db.update(nativeRunFinalizations).set({ phase: "committed" }).where(eq(nativeRunFinalizations.runId, holder.id));
+        await environmentService(db).releaseLease(priorLease.id, "released", { cleanupStatus: "success" });
+      }
+      const selected = await select(run, lease, sessionId);
       expect(selected.selected).toBe(true);
+      if (warm) {
+        const [saved] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, run.id));
+        expect(saved).toMatchObject({ nativeSessionId: sessionId, processPid: 11_356, processGroupId: 11_356,
+          runnerProfileJson: { inheritedProcessIdentityRunId: f.holderId } });
+      }
     } finally {
       if (previous === undefined) delete process.env.PAPERCLIP_HOME;
       else process.env.PAPERCLIP_HOME = previous;
