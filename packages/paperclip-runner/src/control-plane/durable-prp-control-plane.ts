@@ -1,5 +1,5 @@
 import { safeErrorCauseCode } from "./safe-error-cause.js";
-import { hasBoundToolOutputHold, persistToolOutputHold } from "./tool-output-hold.js";
+import { hasBoundToolOutputHold, mirrorCommittedHold, persistToolOutputHold, recordHeldExpiries } from "./tool-output-hold.js";
 import { isNativeRunnerCheckpointOwnershipLossCode, nativeRunnerCheckpointError } from "./checkpoint-errors.js";
 import { AGENT_OBSERVABILITY_ENV_KEYS } from "../drivers/agent-observability.js";
 import { CERTIFICATE_ENVIRONMENT_KEYS, configuredEnvironment } from "../configured-environment.js";
@@ -3986,6 +3986,16 @@ export class DurablePrpControlPlane {
         const timing = this.#commandTiming, startedAt = Date.now();
         const timed = timing !== null && timing.resultAt === undefined && timing.flushes.length < 16;
         await persist(checkpoint);
+        if (process.env.PAPERCLIP_TOOL_OUTPUT_CUSTODY === "1") {
+          // Use only this committed snapshot, not the possibly newer working
+          // state. Cold successors have already rotated the old authority.
+          for (const [key, text] of checkpoint.changedRecords) {
+            if (!key.startsWith("command:") || (!text.includes('"toolOutputHold"') && !text.includes('"expiredAfterHold"'))) continue;
+            const command = JSON.parse(text) as DurableRecoveryCoreCommand;
+            if (command.toolOutputHold) mirrorCommittedHold(published.identity, command);
+            if (command.type === "run.attach") recordHeldExpiries(published.identity, command);
+          }
+        }
         if (timed) timing.flushes.push({ startedAt, endedAt: Date.now() });
         this.#lastCheckpointSnapshot = snapshot;
         this.#publishedState = published;
@@ -4262,7 +4272,7 @@ export class DurablePrpControlPlane {
   semanticToolResultsHeld(runId: string): boolean {
     const state = this.#store.state;
     if (this.#semanticResultPersistenceFailed || this.#checkpointPersistenceFailed || this.#pendingSemanticCalls.size
-      || (this.#persistCheckpoint && this.#persistedRevision !== this.#store.revision)
+      || !this.#persistCheckpoint || this.#persistedRevision !== this.#store.revision
       || state.identity.runId !== runId || this.#identity.runId !== runId || state.warmTransition) return false;
     try {
       this.#store.assertWritable();

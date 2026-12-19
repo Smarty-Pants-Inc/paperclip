@@ -1,7 +1,7 @@
 // A failed box write leaves the controller holding the original command. Keep
 // its private copy independent of the ordinary session backup and display log.
 import { createHash, randomUUID } from "node:crypto";
-import { closeSync, constants, fstatSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readSync, realpathSync,
+import { closeSync, constants, fstatSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, realpathSync,
   unlinkSync, writeFileSync, writeSync } from "node:fs";
 import { isAbsolute, join, resolve } from "node:path";
 import type { DurableRecoveryCoreCommand, DurableRecoveryIdentity } from "./prp-transport-types.js";
@@ -46,13 +46,21 @@ function syncDirectory(path: string) {
   try { fsyncSync(fd); } finally { closeSync(fd); }
 }
 
-function privateChild(parent: string, name: string) {
+function privateChild(parent: string, name: string, create = true) {
   const path = join(parent, name);
-  try { mkdirSync(path, { mode: 0o700 }); syncDirectory(parent); }
-  catch (error) { if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error; }
+  if (create) {
+    try { mkdirSync(path, { mode: 0o700 }); syncDirectory(parent); }
+    catch (error) { if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error; }
+  }
   const st = lstatSync(path);
   if (!st.isDirectory() || (st.mode & 0o7777) !== 0o700 || st.uid !== process.geteuid?.()) throw new Error(code);
   return path;
+}
+
+function spool(session: string, runId: string, create = false) {
+  const home = process.env.PAPERCLIP_HOME;
+  if (!home || !isAbsolute(home) || realpathSync(home) !== resolve(home) || !/^[a-f0-9-]{36}$/.test(runId)) throw new Error(code);
+  return ["trace-custody", "tool-outputs-v1", sha(session), runId].reduce((parent, name) => privateChild(parent, name, create), home);
 }
 
 function append(dir: string, line: unknown) {
@@ -73,9 +81,7 @@ export function persistToolOutputHold(origin: DurableRecoveryIdentity, command: 
   const proof = evidence(origin, command, inputEventSha256);
   if (!proof) return;
   const { facts, bytes, fileName } = proof;
-  const home = process.env.PAPERCLIP_HOME;
-  if (!home || !isAbsolute(home) || realpathSync(home) !== resolve(home) || !/^[a-f0-9-]{36}$/.test(origin.runId)) throw new Error(code);
-  const dir = ["trace-custody", "tool-outputs-v1", sha(origin.normalizedSessionId), origin.runId].reduce(privateChild, home);
+  const dir = spool(origin.normalizedSessionId, origin.runId, true);
   const intentId = randomUUID(), stagedAt = new Date().toISOString();
   const hold = { ...facts, intentId, stagedAt, failedAt: stagedAt };
   append(dir, { intentId, fileName, identity: facts.identity, inputEventSha256, state: "staging", bodyBytes: facts.bodyBytes,
@@ -100,6 +106,74 @@ export function persistToolOutputHold(origin: DurableRecoveryIdentity, command: 
   unlinkSync(temporary);
   append(dir, { intentId, state: "staged", archivedJsonBytes: encoded.length, archivedJsonSha256: sha(encoded) });
   return hold;
+}
+
+type Row = Record<string, unknown>;
+
+// On a cold attachment the old authority has already been archived. Read the
+// controller's journal, never a marker supplied by the box or a tool.
+function journal(dir: string): Row[] {
+  const fd = openSync(join(dir, manifest), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    const st = fstatSync(fd);
+    if (!st.isFile() || st.nlink !== 1 || st.uid !== process.geteuid?.() || (st.mode & 0o7777) !== 0o600
+      || st.size > 16 * 1024 * 1024) throw new Error(code);
+    const text = readFileSync(fd, "utf8");
+    if (!text.endsWith("\n")) throw new Error(code);
+    return text.slice(0, -1).split("\n").map(line => {
+      const row: unknown = JSON.parse(line);
+      if (!record(row)) throw new Error(code);
+      return row;
+    });
+  } finally { closeSync(fd); }
+}
+
+function keyFor(row: Row) {
+  if (!record(row.identity)) throw new Error(code);
+  return sha(JSON.stringify(row.identity, Object.keys(row.identity).sort()));
+}
+
+/** Call only after the persistence callback commits this exact command. A
+ * staging intent without that commit cannot authorize a later disposition. */
+export function mirrorCommittedHold(origin: DurableRecoveryIdentity, command: DurableRecoveryCoreCommand) {
+  const hold = command.toolOutputHold;
+  if (!hold || !hex(hold.inputEventSha256) || !hasBoundToolOutputHold(origin, command, hold.inputEventSha256)) throw new Error(code);
+  const dir = spool(origin.normalizedSessionId, origin.runId);
+  const rows = journal(dir).filter(row => row.intentId === hold.intentId);
+  const [start, staged, pin] = rows;
+  if (!start || start.state !== "staging" || start.commandId !== command.commandId || start.inputEventSha256 !== hold.inputEventSha256
+    || start.bodySha256 !== hold.bodySha256 || start.bodyBytes !== hold.bodyBytes || keyFor(start) !== hold.admissionKeySha256
+    || staged?.state !== "staged") throw new Error(code);
+  if (!pin) append(dir, { state: "pinned", intentId: hold.intentId, commandId: command.commandId, admissionKeySha256: hold.admissionKeySha256 });
+  else if (pin.state !== "pinned" || pin.commandId !== command.commandId || pin.admissionKeySha256 !== hold.admissionKeySha256) throw new Error(code);
+}
+
+export function recordHeldExpiries(origin: DurableRecoveryIdentity, command: DurableRecoveryCoreCommand) {
+  const result = command.result?.result;
+  if (command.type !== "run.attach" || command.status !== "completed" || command.result?.status !== "completed"
+    || command.result.commandId !== command.commandId || command.result.commandType !== command.type
+    || command.result.controllerSeq !== command.controllerSeq || !record(result) || !Array.isArray(result.expiredAfterHold)) return;
+  for (const expiry of result.expiredAfterHold) {
+    try {
+      if (!record(expiry) || expiry.disposition !== "expired_after_hold" || typeof expiry.runId !== "string" || expiry.runId === origin.runId) throw new Error(code);
+      const dir = spool(origin.normalizedSessionId, expiry.runId);
+      const rows = journal(dir);
+      const start = rows.find(row => row.state === "staging" && row.commandId === expiry.commandId && record(row.identity)
+        && row.identity.normalizedSessionId === origin.normalizedSessionId && row.identity.runId === expiry.runId
+        && row.identity.sourceEventId === expiry.sourceEventId && row.identity.callId === expiry.callId && row.identity.operationId === expiry.operationId);
+      if (!start) throw new Error(code);
+      const [intent, staged, pin, prior] = rows.filter(row => row.intentId === start.intentId);
+      const admissionKeySha256 = keyFor(start);
+      if (intent !== start || staged?.state !== "staged" || pin?.state !== "pinned" || pin.commandId !== expiry.commandId
+        || pin.admissionKeySha256 !== admissionKeySha256) throw new Error(code);
+      if (!prior) append(dir, { state: "disposition", intentId: start.intentId, commandId: expiry.commandId, runId: expiry.runId,
+        disposition: "expired_after_hold", admissionKeySha256, at: new Date().toISOString() });
+      else if (prior.state !== "disposition" || prior.disposition !== "expired_after_hold" || prior.admissionKeySha256 !== admissionKeySha256) throw new Error(code);
+    } catch {
+      // Never mutate A's debt or invalidate B's successful attachment on an unmatched claim.
+      process.emitWarning("tool_output_custody_disposition_unmatched");
+    }
+  }
 }
 
 export function hasBoundToolOutputHold(origin: DurableRecoveryIdentity, command: DurableRecoveryCoreCommand, inputEventSha256: string | undefined) {

@@ -281,7 +281,7 @@ describe("semantic tool output custody", () => {
         const expiry = { runId: identity.runId, commandId: command.commandId, sourceEventId: pinned.payload.sourceEventId,
           callId: pinned.payload.callId, operationId: pinned.payload.operationId, disposition: "expired_after_hold" };
         const attach = async (entries: Frame[], status = "completed") => {
-          const sent = successor.queueCommand("run.attach");
+          const sent = successor.queueCommand("run.attach", {}, undefined, true);
           const wire = (await peer!.nextCommand())!.payload as Frame;
           expect(wire.commandId).toBe(sent.commandId);
           peer!.send({protocol:"paperclip.runner",version:1,kind:"command_result",payload:{
