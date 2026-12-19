@@ -1382,7 +1382,24 @@ describe.skipIf(!support.supported)("another person's primary agent is read-only
     }
     const runRow = (runId: string) => server.db.select().from(routineRuns).where(eq(routineRuns.id, runId)).then(rows => rows[0]);
 
-    it.each(["member", "owner"])("a %s primary needs management to hand a paused routine to another primary", async role => {
+    it("keeps trigger edits on an existing peer routine separate from assigning a new target", async () => {
+      const sender = await mainAgent(member);
+      const recipient = await person("member", false);
+      const target = await agent(recipient);
+      const routine = await routineFor(member, target, { status: "paused" });
+      const created = await call(member, "POST", `/routines/${routine.id}/triggers`,
+        { kind: "schedule", cronExpression: "0 9 * * 1", timezone: "UTC" });
+      expect(created.status).toBe(201);
+      const { trigger } = await created.json() as { trigger: { id: string } };
+      // The responsible person already has this routine when its target becomes a primary.
+      await server.db.insert(userCompanyPreferences).values({ companyId, userId: recipient, primaryAgentId: target, primaryAgentInitialized: true });
+      const edit = await asAgent(await agentKey(sender, member), "PATCH", `/routine-triggers/${trigger.id}`,
+        { enabled: false }, await directedRun(sender, member));
+      expect(edit.status).toBe(200);
+      expect(await edit.json()).toMatchObject({ id: trigger.id, enabled: false });
+    });
+
+    it.each(["member", "owner"])("paused routine handoff to a peer primary: %s needs management", async role => {
       const user = role === "owner" ? owner : member;
       const sender = await mainAgent(user);
       const target = await mainAgent(await person("member", false));
