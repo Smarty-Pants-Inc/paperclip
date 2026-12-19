@@ -3,7 +3,7 @@ import { appendFile, readFile } from "node:fs/promises";
 import { eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { agents, agentWakeupRequests, authUsers, companies, companyMemberships, completionContracts, createDb, environmentLeases, heartbeatRunEvents,
-  heartbeatRuns, issueComments, issueRecoveryActions, issueRelations, issues, nativeRunFinalizations, statusDecisions, type Db } from "@paperclipai/db";
+  heartbeatRuns, issueAccessGrants, issueComments, issueRecoveryActions, issueRelations, issues, nativeRunFinalizations, statusDecisions, type Db } from "@paperclipai/db";
 import { CONTROL_PLANE_CONFORMANCE_OPEN, CONTROL_PLANE_CONFORMANCE_RESULT, CONTROL_PLANE_CONFORMANCE_TERMINAL } from "../../vendor/paperclip-runner/testing.js";
 import { providerTraceStore } from "../provider-trace-store.js";
 import { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
@@ -12,6 +12,7 @@ import { PaperclipControlPlanePort } from "./paperclip-control-plane-port.js";
 import { finalizeNativeRun } from "./native-run-finalizer.js";
 import { createIsolatedTestHome } from "../../__tests__/helpers/isolated-test-home.js";
 import { startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
+import { authorizationService } from "../authorization.js";
 import { heartbeatService, shouldAutoCheckoutIssueForWake } from "../heartbeat.js";
 import { hasPendingRunCleanup } from "../execution-blocker.js";
 import { issueService } from "../issues.js";
@@ -50,6 +51,8 @@ describe("same-run handover for a blocked task's stall notification", () => {
     await db.insert(issues).values([issueId, blocker].map(id => ({ id, companyId, title: id, status: "blocked",
       assigneeAgentId: id === issueId ? agentId : null, responsibleUserId: member,
       workspaceSelection: { version: 1 as const, source: "explicit" as const, selection: { kind: "task_directory" as const } } })));
+    await db.update(issues).set({ visibility: "private" }).where(eq(issues.id, blocker));
+    await db.insert(issueAccessGrants).values({ issueId: blocker, subjectType: "agent", subjectId: agentId, source: "explicit" });
     await db.insert(issueRelations).values({ companyId, issueId: blocker, relatedIssueId: issueId, type: "blocks" });
     await db.insert(issueRecoveryActions).values({ id: action, companyId, sourceIssueId: blocker, kind: "run_recovery",
       status: "resolved", outcome: "blocked", ownerType: "board", cause: "native_session_retry_exhausted",
@@ -68,7 +71,7 @@ describe("same-run handover for a blocked task's stall notification", () => {
     const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
     requestId = run!.wakeupRequestId!;
     expect(run).toMatchObject({ status: "running", contextSnapshot: { wakeReason: "issue_blocker_stalled",
-      blockerStall: { stalledIssueId: blocker, recoveryAction: { id: action } }, dependencyBlockedInteraction: true } });
+      blockerStall: { stalledIssueId: blocker, stalledIssueTitle: blocker, recoveryAction: { id: action } }, dependencyBlockedInteraction: true } });
     expect(await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, requestId)))
       .toMatchObject([{ runId, status: "claimed", requestedByActorType: "system" }]);
   }, 60_000);
@@ -88,7 +91,7 @@ describe("same-run handover for a blocked task's stall notification", () => {
       await db.transaction(async branch => {
         const tx = branch as unknown as Db;
         const identity = { companyId, issueId, agentId, sessionId: normalizedSessionId };
-        const nativeExecutionInput = { schema: "paperclip.native-execution-input.v1", session: { lifecyclePolicy: { mode: "warm", idleTimeoutMs: 300_000 } } };
+        const nativeExecutionInput = { schema: "paperclip.native-execution-input.v1", task: { prompt: `Dependency: ${blocker}` }, session: { lifecyclePolicy: { mode: "warm", idleTimeoutMs: 300_000 } } };
         const prior = new Date(Date.now() - 60_000);
         await tx.insert(heartbeatRuns).values({ companyId, agentId, issueId, id: owner.runId, invocationSource: "assignment",
           nativeIssueId: issueId, nativeSessionId: normalizedSessionId, runtimeMode: "native", status: "succeeded", createdAt: prior, finishedAt: prior,
@@ -116,6 +119,21 @@ describe("same-run handover for a blocked task's stall notification", () => {
     wake: (await tx.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, requestId)))[0]!,
     owner: (await tx.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, runId)))[0]!,
   });
+
+  it.each(["agent", "person"])("withholds a saved private title if the %s loses access during handover", role => withWaiter(async tx => {
+    const readable = async () => (await authorizationService(tx).decide({
+      actor: { type: "agent", companyId, agentId, onBehalfOfUserId: member }, action: "issue:read",
+      resource: { type: "issue", companyId, issueId: blocker, status: "blocked" },
+    })).allowed;
+    expect(await readable()).toBe(true);
+    if (role === "agent") await tx.update(issueAccessGrants).set({ revokedAt: new Date() }).where(eq(issueAccessGrants.issueId, blocker));
+    else await tx.update(issues).set({ responsibleUserId: null }).where(eq(issues.id, blocker));
+    expect(await readable()).toBe(false);
+    expect((await read(tx)).run.runnerProfileJson?.nativeExecutionInput).toMatchObject({ task: { prompt: `Dependency: ${blocker}` } });
+    expect(await due(tx)).toEqual([]);
+    expect(await due(tx, new Date(Date.now() + WARM_OWNER_HANDOVER_TIMEOUT_MS + 1_000))).toEqual([]);
+    expect(await read(tx)).toMatchObject({ issue: { status: "blocked", executionRunId: null }, run: { status: "cancelled" } });
+  }));
 
   it("reclaims only the same stalled notification, not the blocked deliverable", () => withWaiter(async tx => {
     const before = await read(tx);
