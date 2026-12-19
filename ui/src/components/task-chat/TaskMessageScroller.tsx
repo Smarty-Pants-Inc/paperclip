@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
-import { readThreadScrollAnchor, refreshThreadScrollAnchor, threadScrollAnchorDelta, type ThreadScrollAnchor } from "./scroll-anchor";
+import { findThreadScrollAnchorDelta, readThreadReadingAnchor, readThreadScrollAnchor, refreshThreadScrollAnchor, threadScrollAnchorDelta, type ThreadScrollAnchor } from "./scroll-anchor";
 import { cn } from "@/lib/utils";
 import { useStreamlinedTaskChatPresentation } from "./presentation-mode";
 import { ArrowDown } from "lucide-react";
@@ -63,6 +63,8 @@ export function TaskMessageScroller({ children, contentKey, followKey, className
   const pendingHashTarget = useRef(taskChatHashAnchor(navigation.hash ?? ""));
   const ref = useRef<HTMLDivElement>(null);
   const anchorRef = useRef<ThreadScrollAnchor | null>(null);
+  // The row at the reading line: it answers content that lands between the first visible row and the text being read.
+  const readingRef = useRef<ThreadScrollAnchor | null>(null);
   const pinnedRef = useRef(true);
   // The same fact for the rows below: a reader who is not following keeps the work they are reading drawn.
   const [readerAway, setReaderAway] = useState(false);
@@ -193,6 +195,10 @@ export function TaskMessageScroller({ children, contentKey, followKey, className
       const delta = threadScrollAnchorDelta(el, anchorRef.current, top);
       if (delta) el.scrollTop += delta;
       refreshThreadScrollAnchor(el, anchorRef.current, top);
+      // The reflow moved the row at the reading line, and a scroll made here is not recaptured as a reader's move.
+      // Read that row again at its new place, so the next content change is measured from here and not from
+      // before the rotation.
+      readingRef.current = readThreadReadingAnchor(el, top, el.getBoundingClientRect().bottom);
       return true;
     }
     if (
@@ -213,9 +219,11 @@ export function TaskMessageScroller({ children, contentKey, followKey, className
     if (pinnedRef.current) {
       // Following the bottom needs only an offset, not a scan of every old row.
       anchorRef.current = null;
+      readingRef.current = null;
     } else if (capture) {
       const rect = el.getBoundingClientRect();
       anchorRef.current = readThreadScrollAnchor(el, rect.top, rect.bottom);
+      readingRef.current = readThreadReadingAnchor(el, rect.top, rect.bottom);
     }
     if (initialPositionApplied.current) navigation.remember(el.scrollTop, anchorRef.current, pinnedRef.current);
   }, [navigation.key, navigation.hash, navigation.ready]);
@@ -235,9 +243,11 @@ export function TaskMessageScroller({ children, contentKey, followKey, className
     if (pinnedRef.current) scrollToBottom();
     else {
       const top = el.getBoundingClientRect().top;
-      const delta = threadScrollAnchorDelta(el, anchorRef.current, top);
+      // A content change is corrected at the reading line when that row is still drawn, else at the first row.
+      const delta = findThreadScrollAnchorDelta(el, readingRef.current, top) ?? threadScrollAnchorDelta(el, anchorRef.current, top);
       if (delta) el.scrollTop += delta;
       refreshThreadScrollAnchor(el, anchorRef.current, top);
+      refreshThreadScrollAnchor(el, readingRef.current, top);
     }
     // Compensation preserves the existing reading anchor. Recapture only when
     // the reader scrolls or navigation selects a different position.
