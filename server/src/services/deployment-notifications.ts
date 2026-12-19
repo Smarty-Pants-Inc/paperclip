@@ -1,5 +1,4 @@
 import { createDb, type Db } from "@paperclipai/db";
-import type { LiveEventType } from "@paperclipai/shared";
 import { DATABASE_WORK_CHANNEL, enableDatabaseWorkNotifications, publishDatabaseWorkHint,
   receiveDatabaseWorkNotification, reconcileDatabaseWorkNotifications, setDatabaseWorkReconnectHint,
   subscribeDatabaseWork } from "@paperclipai/db/work-signals";
@@ -7,7 +6,7 @@ import { DELIVERY_QUEUES } from "./delivery-work-notifications.js";
 import type { createDeliveryWorkCoordinator } from "./delivery-work-coordinator.js";
 import { activeNativeExecutionRunIds, subscribeActiveNativeExecutions } from "./native-runtime/native-active-runs.js";
 import { isIdleTaskDrainActive, subscribeTaskDrainChanges } from "./task-admission.js";
-import { subscribeAllCompanyLiveEvents } from "./live-events.js";
+import { STREAMING_ONLY_LIVE_EVENTS, subscribeAllCompanyLiveEvents } from "./live-events.js";
 import {
   isRunStartHandoverActive,
   resolveRunStartHandoverCohort,
@@ -15,17 +14,6 @@ import {
 } from "./run-start-handover.js";
 
 const LIVE_RECONNECT_HINT = "reconnect";
-
-// High-frequency per-run streaming events never invalidate REST queries in the
-// browser (and live.resync cannot forward transcript chunks). Narrower than
-// ATTENTION_NEUTRAL_LIVE_EVENT_TYPES because heartbeat.run.progress still
-// invalidates run progress queries; unknown event types fail closed and notify.
-const STREAMING_ONLY_LIVE_EVENTS: ReadonlySet<LiveEventType> = new Set<LiveEventType>([
-  "heartbeat.run.event",
-  "heartbeat.run.log",
-  "heartbeat.run.tool_progress",
-  "heartbeat.run.activity",
-]);
 
 /** Temporary overlap, not steady-state horizontal scaling. Listen while startup
  * and its 120-second handoff window are active, or while this process owns a

@@ -207,9 +207,15 @@ sending both for 15 seconds without announcing departure, surviving servers
 request catch-up on their next five-second check, even if no event follows the
 loss.
 
-PostgreSQL notifications are not a durable replay log. After a missed batch,
-listener reconnect, publisher loss, or full delivery queue, the existing socket
-recovery path asks browsers to catch up from authorized reads. Enable this mode
+PostgreSQL notifications are not a durable replay log. A publisher discards its
+backlog at 4,000 events or 1 MiB. Dropped log, run event, tool progress and
+activity frames alone do not require a full workspace refresh. A lost state
+change instead queues a gap for its company. Subsequent overflows retain the
+unpublished gap. A publisher reports the loss with counts and sizes, not event
+contents. Older receivers treat a scoped gap as an unknown packet and recover
+broadly. Legacy gaps, unrepresentable scopes, missing batches, listener
+reconnects, publisher loss and receiver backlog still request broad recovery
+from authorized reads. Enable this mode
 only with a trusted database: roles that can listen on the database can see
 inline notification payloads. Server logs never carry them: transport failures
 log only a PostgreSQL or driver error code, and work-signal debugging of these
