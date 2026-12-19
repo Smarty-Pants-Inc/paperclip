@@ -24,6 +24,10 @@ struct Rig {
 
 impl Rig {
     fn start() -> Self {
+        Self::with_calls(1)
+    }
+
+    fn with_calls(count: usize) -> Self {
         let dir = std::env::temp_dir().join(format!("output-{}", uuid::Uuid::new_v4()));
         fs::create_dir(&dir).unwrap();
         let config = DurableRunnerConfig {
@@ -67,7 +71,7 @@ impl Rig {
         rig.send("run.prepare", json!({
             "provider": {"provider":"pi_rpc", "driver":"pi_rpc", "providerVersion":"pi-rpc-v1",
                 "command":env!("CARGO_BIN_EXE_fake-codex-app-server"), "cwd":rig.dir, "model":"fixture/model",
-                "args":["--state-file",rig.dir.join("thread.json"),"--call-log",rig.dir.join("calls.log"),"--emit-tool-call"]},
+                "args":["--state-file",rig.dir.join("thread.json"),"--call-log",rig.dir.join("calls.log"),"--tool-burst-count",count.to_string()]},
             "authorizedTools":{"schema":TOOL_SET_SCHEMA,"schemaVersion":1,"catalogDigest":authorized_tool_catalog_digest(&tools).unwrap(),"operations":tools}
         }));
         rig.send("session.open", json!({}));
@@ -76,6 +80,14 @@ impl Rig {
     }
 
     fn send(&mut self, kind: &str, payload: Value) -> Value {
+        self.try_send(kind, payload).unwrap()
+    }
+
+    fn try_send(
+        &mut self,
+        kind: &str,
+        payload: Value,
+    ) -> Result<Value, paperclip_runner_core::durable::DurableRunnerError> {
         self.seq += 1;
         self.executor
             .execute(&Command {
@@ -88,27 +100,34 @@ impl Rig {
                 precondition: None,
                 payload,
             })
-            .unwrap()
-            .result
+            .map(|reply| reply.result)
     }
 
     fn reply(&mut self, body: Value) -> Value {
+        self.replies(body, 1).pop().unwrap()
+    }
+
+    fn replies(&mut self, body: Value, count: usize) -> Vec<Value> {
+        let mut replies = vec![];
         let deadline = Instant::now() + Duration::from_secs(15);
         while Instant::now() < deadline {
             let events = self.executor.poll_events().unwrap();
             self.executor.acknowledge_events(events.len()).unwrap();
-            if let Some(input) = events
+            for input in events
                 .into_iter()
-                .find(|e| e.event_type == "semantic_tool.input")
+                .filter(|e| e.event_type == "semantic_tool.input")
             {
                 let semantic = &input.payload["semantic_tool"];
                 let source = format!(
                     "paperclip.executor-event.v1\0{}\0{}",
                     self.config.runner_instance_id, input.executor_event_id
                 );
-                return json!({"sourceEventId":format!("event_executor_{:x}",Sha256::digest(source)),"sourceEventType":input.event_type,
+                replies.push(json!({"sourceEventId":format!("event_executor_{:x}",Sha256::digest(source)),"sourceEventType":input.event_type,
                     "correlation":semantic["correlation"], "callId":semantic["callId"],"operationId":semantic["operationId"],
-                    "inputDigest":semantic["content"]["digest"], "result":body, "isError":false});
+                    "inputDigest":semantic["content"]["digest"].as_str().unwrap().strip_prefix("sha256:").unwrap(), "result":body, "isError":false}));
+                if replies.len() == count {
+                    return replies;
+                }
             }
             std::thread::yield_now();
         }
@@ -171,4 +190,105 @@ fn preserves_a_late_large_result_once_across_restart_and_lost_ack() {
         STANDARD.decode(record["body"].as_str().unwrap()).unwrap(),
         bytes
     );
+}
+
+#[test]
+fn distinct_admissions_keep_identical_bytes_and_inline_results() {
+    let mut rig = Rig::with_calls(4);
+    let mut replies = rig.replies(json!({"ok":true,"data":"z".repeat(24_000)}), 4);
+    replies[2]["result"] = json!({"x":"x".repeat(1015)});
+    replies[3]["result"] = json!({"x":"x".repeat(1016)});
+    for reply in &replies {
+        assert_eq!(
+            rig.send("semantic_tool.result", reply.clone())["status"],
+            "delivered"
+        );
+    }
+    let records = rig.records();
+    assert_eq!(records.len(), 4);
+    for (reply, kind) in replies.iter().zip([
+        "bridge_result",
+        "bridge_result",
+        "inline_result",
+        "bridge_result",
+    ]) {
+        let r = records
+            .iter()
+            .find(|r| r["sourceEventId"] == reply["sourceEventId"])
+            .unwrap();
+        assert_eq!(r["kind"], kind);
+        assert_eq!(r["callId"], reply["callId"]);
+        assert_eq!(r["inputDigest"], reply["inputDigest"]);
+        assert_eq!(r["disposition"], "delivered");
+        assert_eq!(
+            STANDARD.decode(r["body"].as_str().unwrap()).unwrap(),
+            serde_json::to_vec(&reply["result"]).unwrap()
+        );
+    }
+}
+
+#[test]
+fn lost_spool_cannot_turn_a_completed_operation_into_a_provider_reply() {
+    let mut rig = Rig::start();
+    let reply = rig.reply(json!({"ok":true,"private":"do-not-log"}));
+    let path = rig.dir.join("tool-outputs-v1").join(&rig.config.run_id);
+    fs::create_dir_all(&path).unwrap();
+    fs::write(path.join("pending"), b"not a directory").unwrap();
+    let error = rig.try_send("semantic_tool.result", reply).unwrap_err();
+    assert!(error.to_string().contains("tool_output_custody"));
+    assert!(!error.to_string().contains("do-not-log"));
+    let saved: Value =
+        serde_json::from_slice(&fs::read(rig.dir.join("codex-provider-state.json")).unwrap())
+            .unwrap();
+    assert_eq!(saved["toolBridge"]["pending"].as_object().unwrap().len(), 1);
+}
+
+#[test]
+fn bounded_controller_error_carries_only_the_originals_fingerprint() {
+    let mut rig = Rig::start();
+    let mut reply=rig.reply(json!({"error":{"code":"semantic_tool_result_too_large","retryable":false,"message":"Too large"}}));
+    reply["isError"] = json!(true);
+    let raw = format!(r#"{{"z":"{}","a":0}}"#, "δ".repeat(600_000));
+    let digest = format!("{:x}", Sha256::digest(&raw));
+    reply["originalNotReturned"] = json!({"bytes":raw.len(),"sha256":digest});
+    assert_eq!(
+        rig.send("semantic_tool.result", reply)["status"],
+        "delivered"
+    );
+    let records = rig.records();
+    assert_eq!(records.len(), 2);
+    let marker = records
+        .iter()
+        .find(|r| r["kind"] == "original_not_returned")
+        .unwrap();
+    assert!(marker.get("body").is_none());
+    assert_eq!(marker["sha256"], digest);
+    assert_eq!(marker["bytes"], raw.len());
+    assert_eq!(marker["representation"], "js_json_stringify_v1");
+    assert!(records
+        .iter()
+        .any(|r| r["kind"] == "error_result" && r["isError"] == true));
+}
+
+#[test]
+fn keeps_the_unreturnable_body_and_the_distinct_failure() {
+    let mut rig = Rig::start();
+    let reply = rig.reply(json!("wrong shape for an object result"));
+    assert_eq!(
+        rig.send("semantic_tool.result", reply.clone())["status"],
+        "delivered"
+    );
+    let records = rig.records();
+    assert_eq!(records.len(), 2);
+    let original = records
+        .iter()
+        .find(|r| r["disposition"] == "replaced")
+        .unwrap();
+    assert_eq!(
+        STANDARD.decode(original["body"].as_str().unwrap()).unwrap(),
+        serde_json::to_vec(&reply["result"]).unwrap()
+    );
+    assert!(records
+        .iter()
+        .any(|r| r["kind"] == "error_result" && r["disposition"] == "delivered"));
 }
