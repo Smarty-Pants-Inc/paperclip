@@ -126,4 +126,6 @@ it("reads the CLI exit code, requires both explicit booleans and preserves other
   expect(await readFile(cli, "utf8")).toBe("{}");
   await writeFile(shared, "{}");
   await turnOff().expect(200, { signedIn: false, creditsOff: true });
+  await writeFile(join(home, "signed-in"), "fixture only");
+  await status().expect(200, { signedIn: true, creditsOff: true });
 }, 30_000);

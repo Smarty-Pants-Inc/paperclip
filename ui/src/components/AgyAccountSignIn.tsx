@@ -22,10 +22,10 @@ function accountsPath(companyId: string) {
   return `/companies/${companyId}/ai-connections`;
 }
 
-export function AgyAccountSignIn({ companyId }: { companyId: string }) {
+export function AgyAccountSignIn({ companyId, userId }: { companyId: string; userId: string }) {
   const accounts = useQuery({
-    queryKey: ["agy-accounts", companyId],
-    queryFn: ({ signal }) => api.get<(Available | Connected)[]>(`${accountsPath(companyId)}/agy`, { signal, cache: "no-store" }),
+    queryKey: ["agy-accounts", companyId, userId],
+    queryFn: ({ signal }) => api.get<(Available | Connected)[]>(`${accountsPath(companyId)}/agy`, { signal, fresh: true, cache: "no-store" }),
     retry: false,
   });
   if (accounts.error) {
@@ -50,7 +50,7 @@ export function AgyAccountSignIn({ companyId }: { companyId: string }) {
             </div>
             {seat.connectionId === null
               ? <AddAccount companyId={companyId} seat={seat} />
-              : <Account companyId={companyId} seat={seat} />}
+              : <Account companyId={companyId} userId={userId} seat={seat} />}
           </li>
         ))}
       </ul>
@@ -94,17 +94,17 @@ function AddAccount({ companyId, seat }: { companyId: string; seat: Available })
   );
 }
 
-function Account({ companyId, seat }: { companyId: string; seat: Connected }) {
+function Account({ companyId, userId, seat }: { companyId: string; userId: string; seat: Connected }) {
   const client = useQueryClient();
   const path = `${accountsPath(companyId)}/${seat.connectionId}/agy`;
-  const queryKey = ["agy-status", companyId, seat.connectionId];
+  const queryKey = ["agy-status", companyId, userId, seat.connectionId];
   const status = useQuery({
     queryKey, retry: false, refetchOnWindowFocus: false,
-    queryFn: ({ signal }) => api.get<AccountStatus>(`${path}/status`, { signal, cache: "no-store", timeoutMs: 50_000 }),
+    queryFn: ({ signal }) => api.get<AccountStatus>(`${path}/status`, { signal, fresh: true, cache: "no-store", timeoutMs: 50_000 }),
   });
   const credits = useMutation({
     mutationFn: () => api.post<AccountStatus>(`${path}/credits-off`, {}),
-    onSuccess: data => client.setQueryData(queryKey, data),
+    onSuccess: data => { client.setQueryData(queryKey, data); },
   });
   const busy = status.isFetching || credits.isPending;
   return (
@@ -121,7 +121,7 @@ function Account({ companyId, seat }: { companyId: string; seat: Connected }) {
       {credits.error && <p role="alert" className="text-destructive">{describeError(credits.error).body}</p>}
       {status.data && !status.data.signedIn && <p>Run <code className="font-mono">agy login --no-browser</code> as <code className="font-mono">{seat.osUser}</code> on {seat.environmentName}, then check the status again.</p>}
       <div className="flex flex-wrap items-center gap-2">
-        <Button variant="outline" disabled={busy} onClick={() => void status.refetch()}>Check status</Button>
+        <Button variant="outline" disabled={busy} onClick={() => { credits.reset(); void status.refetch(); }}>Check status</Button>
         {status.data && !status.data.creditsOff && (
           <Button variant="outline" disabled={busy} onClick={() => credits.mutate()}>{credits.isPending ? "Setting credits off…" : "Set credits off"}</Button>
         )}
