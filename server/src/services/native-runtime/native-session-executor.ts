@@ -11600,7 +11600,7 @@ export function cancelNativeSession(
     localExecutorExitedBeforeDispatch?: boolean;
     /** Internal: this claim recorded the exit of the run's retired Runner; that receipt is the dispatch. */
     retiredRunnerExit?: NativeRetiredRunnerExitReceipt;
-    /** How long to wait for another controller's acknowledgement (default 20 s; 0 reads it once). */
+    /** How long to wait for another controller's acknowledgement (default 20 s; 0 records the Stop and does not wait). */
     ackWaitMs?: number;
   },
 ): Promise<{
@@ -11624,7 +11624,7 @@ export async function cancelNativeSession(
     localExecutorExitedBeforeDispatch?: boolean;
     /** Internal: this claim recorded the exit of the run's retired Runner; that receipt is the dispatch. */
     retiredRunnerExit?: NativeRetiredRunnerExitReceipt;
-    /** How long to wait for another controller's acknowledgement (default 20 s; 0 reads it once). */
+    /** How long to wait for another controller's acknowledgement (default 20 s; 0 records the Stop and does not wait). */
     ackWaitMs?: number;
   },
 ): Promise<

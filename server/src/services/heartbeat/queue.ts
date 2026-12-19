@@ -165,6 +165,7 @@ import {
   notFound,
 } from "../../errors.js";
 import { logger } from "../../middleware/logger.js";
+import { boundedErrorDiagnostics } from "../../middleware/secret-sensitive-request-error.js";
 import { isUniqueViolation } from "../../db-errors.js";
 import { publishLiveEvent } from "../live-events.js";
 import { allocateHeartbeatRunEventSeq } from "../heartbeat-run-events.js";
@@ -430,6 +431,10 @@ export function shouldQueueFollowupForRunningIssueWake(input: {
 /** Agent Chat outbox receipts. The outbox, not a skipped receipt, owns a capped message. */
 const CONVERSATION_COMMENT_KEY_PREFIX = "conversation-comment:";
 const QUEUED_RUN_CLAIM_ATTEMPTS_PER_PASS = 24;
+/** A dispatch outside any request is logged by its caller. Dispatch on an agent that is not invokable stops its
+ * runs, and a failed Stop's database error binds a run's private text, so the caller gets only bounded facts. */
+const boundedDispatchFailure = (error: unknown) =>
+  Object.assign(new Error("Queued run dispatch failed"), { diagnostics: boundedErrorDiagnostics(error) });
 const QUEUED_RUN_CLAIM_BACKOFF_BASE_MS = 5_000;
 const QUEUED_RUN_CLAIM_BACKOFF_MAX_MS = 60_000;
 const QUEUED_PERSON_RUN_CLAIM_BACKOFF_MS = 2_000;
@@ -1164,7 +1169,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         if (pluginWorkerWaits.get(run.id) !== wait) return;
         pluginWorkerRedispatch.schedule(run.id, Date.now() + (ready ? 0 : PLUGIN_WORKER_REDISPATCH_DELAY_MS), () => {
           if (!clearWait()) return;
-          void startNextQueuedRunForAgent(run.agentId).catch(err => logger.warn({ err, runId: run.id },
+          void startNextQueuedRunForAgent(run.agentId).catch(err => logger.warn({ err: boundedDispatchFailure(err), runId: run.id },
             "Could not redispatch run waiting for the local plugin worker"));
         });
       });
@@ -2931,7 +2936,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
 
     const agentIds = [...new Set(queuedRuns.map((r) => r.agentId))];
     for (const agentId of agentIds) {
-      await startNextQueuedRunForAgent(agentId, true, true);
+      await startNextQueuedRunForAgent(agentId, true, true).catch(error => { throw boundedDispatchFailure(error); });
     }
   }
 
