@@ -5,6 +5,7 @@ import { normalizedContentHash } from "@paperclipai/shared/portability-hash";
 import { publishActivity, type ActivityPublication } from "./activity-log.js";
 import { PROVIDER_INPUT_ANSWER_WITHHELD, PROVIDER_INPUT_ID_HOLDS_VALUE, providerInputRedactor, writeUnmaskableAnswerNotice, type ProviderExcerpts } from "./provider-input-redaction.js";
 import { carriedAnswerInteractionIds, failRefusedWakeAnswers } from "./question-response-delivery.js";
+import { isAssignmentRefusal } from "./project-access-denial.js";
 
 /** The marker a continuation carries in place of answers it leaves out. Fixed text: no id, no value. */
 export const WITHHELD_ANSWER_NOTE = "An answer was withheld: one of its question or choice ids holds one of this task's "
@@ -203,7 +204,14 @@ function record(value: unknown) {
 
 /** Project a fresh copy for each whole-context write. The live envelope still owns the original message revisions. */
 export async function preparedContextSnapshot(db: Db, context: Record<string, unknown>, scope: RunScope & { providerExcerpts?: ProviderExcerpts }) {
-  const wake = record(context.paperclipWake);
+  let wake = record(context.paperclipWake);
+  const action = record(record(wake?.blockerStall)?.recoveryAction);
+  if (action?.ownerType === "agent" && isAssignmentRefusal(action.cause)) {
+    // Origin readers may not read the refused task. Keep its two IDs in
+    // context.blockerStall, not a second copy of the live maker instruction.
+    wake = { ...wake, blockerStall: null };
+    context = { ...context, paperclipWake: wake };
+  }
   if (!context.executionContinuation && !wake?.executionContinuation) return context;
   const projection = await maskedProjection(db, scope);
   return { ...context,
