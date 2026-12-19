@@ -5,6 +5,7 @@ import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { agentWakeupRequests, agents, authUsers, chatCompletionDeliveries, chatTaskHandoffs, companies, companyMemberships,
   heartbeatRunEvents, heartbeatRuns, issueComments, issues } from "@paperclipai/db";
 import { acknowledgeChatCompletionReply } from "../services/chat-completion-delivery.js";
+import { findCommentaryBeforeOwnCard } from "../services/chat-prose-beside-card.js";
 import { issueService } from "../services/issues.js";
 import { resolveHeartbeatRunResponse } from "../services/heartbeat-run-summary.js";
 import { deliverConversationComments, settleConversationTurn } from "../services/agent-conversations.js";
@@ -500,8 +501,10 @@ describe.skipIf(!support.supported)("a chat's report run and the person's messag
     expect(await runsTaking(f, message)).toHaveLength(answersOpening ? 0 : 1);
   }, 60_000);
 
-  it.each([true, false])("only a question card bound to the joined input prevents re-promotion (bound=%s)", async bound => {
+  it.each([[true, false], [false, false], [true, true], [false, true]] as const)(
+    "only a question card bound to the joined input prevents re-promotion (bound=%s, display prose=%s)", async (bound, display) => {
     vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", "true");
+    vi.stubEnv("PAPERCLIP_CHAT_PROSE_BESIDE_CARD", display ? "1" : "0");
     const f = await chatWithQueuedReport();
     const message = await send(f, "Export March, please");
     await seal(f);
@@ -516,7 +519,27 @@ describe.skipIf(!support.supported)("a chat's report run and the person's messag
         selectionMode: "single", options: [{ id: "csv", label: "CSV" }, { id: "pdf", label: "PDF" }] }] },
     }, { agentId: f.agentId, runId: f.reportRunId });
     expect(card).toMatchObject({ status: "pending", sourceCommentId: bound ? message : null });
+    if (display) {
+      const sessionId = randomUUID(), summary = "I am checking the format.";
+      await appendHeartbeatRunEvent(db, { companyId: f.companyId, runId: f.reportRunId, agentId: f.agentId,
+        eventType: "item.completed", stream: "system", level: "info", payload: { prpEvent: { runId: f.reportRunId,
+          normalizedSessionId: sessionId, turnId: "turn-1", itemId: "note", payload: { kind: "agentMessage",
+            channel: "progress", providerPhase: "commentary", text: summary } } } });
+      const note = await findCommentaryBeforeOwnCard(db, { ...f, runId: f.reportRunId, sessionId, resultJson: {} });
+      expect(note?.replyKey).toBeTruthy();
+      const shown = await issueService(db).addComment(f.issueId, note!.text, { agentId: f.agentId, runId: f.reportRunId },
+        { authorizationReason: "paperclip_runner_protocol", clientRequestId: note!.replyKey });
+      // Even if a later result repeats the commentary and a stale acknowledgement points at
+      // that row, it is a display comment. Only the exact card may consume this wake.
+      await appendHeartbeatRunEvent(db, { companyId: f.companyId, runId: f.reportRunId, agentId: f.agentId,
+        eventType: "run.result.accepted", stream: "system", level: "info", payload: { prpEvent: { payload: { result: {
+          schema: "paperclip.run_result.v1", reportedWorkDisposition: "yielded", summary, evidence: [],
+        } } } } });
+      await acknowledgeChatCompletionReply(db, f.reportRunId, shown.id);
+    }
     await endReport(f, "succeeded");
+    if (display && !bound) expect((await conversationOwedInputs(db, f.companyId, [f.issueId])).get(f.issueId)?.commentId).toBe(message);
+    expect.soft([...await firstTurnDeliveredCommentIds(db, { ...f, commentIds: [message] })]).toEqual(bound ? [message] : []);
     await releaseReportRun(f);
     expect(await delivered(f, [message])).toEqual(bound ? [message] : []);
     expect(await runsTaking(f, message)).toHaveLength(bound ? 0 : 1);
