@@ -510,6 +510,7 @@ import {
 } from "./workspace-runtime.js";
 
 import { issueService } from "./issues.js";
+import { removalForRun } from "./last-blocker-removal.fork.js";
 import {
   failRunnerGoalAction,
 } from "./runner-goals.js";
@@ -2683,11 +2684,11 @@ export function heartbeatService(
         && context.dependencyBlockedInteraction === true
         && await isVerifiedDependencyInteractionResponse(db, { companyId: agent.companyId,
           issueId, agentId: agent.id, context });
+      const removal = issueId ? await removalForRun(db, run) : null;
       if (
         issueId &&
         issueContext &&
-        !dependencyResponse &&
-        isResolvedInteractionContinuationWakeContext(context)
+        (removal || (!dependencyResponse && isResolvedInteractionContinuationWakeContext(context)))
       ) {
         let checkedOutIssue: Awaited<ReturnType<typeof issuesSvc.checkout>> | null = null;
         try {
@@ -2698,6 +2699,10 @@ export function heartbeatService(
           // that has never started has nothing parked, so it may start here.
           const issueStatus = issueContext.status;
           checkedOutIssue = await timePreparation("issue_checkout", async () => {
+            if (removal) {
+              const status = removal.payload?.removalCheckedOut === true ? "in_progress" : "todo";
+              return issuesSvc.checkout(issueId, agent.id, [status], run.id, { removal, companyId: agent.companyId });
+            }
             const startsUnstartedTask = issueStatus === "todo" &&
               await isUnstartedTaskQuestionAnswer(db, { companyId: agent.companyId, issueId, interactionId: context.interactionId });
             const blockedState = issueStatus === "blocked"
@@ -2733,7 +2738,7 @@ export function heartbeatService(
       if (
         issueId &&
         issueContext &&
-        !isResolvedInteractionContinuationWakeContext(context) &&
+        !removal && !isResolvedInteractionContinuationWakeContext(context) &&
         shouldAutoCheckoutIssueForWake({
           contextSnapshot: context,
           issueStatus: issueContext.status,
@@ -3620,7 +3625,7 @@ export function heartbeatService(
           }
           return { dispatched: false };
         }
-        const enforceContinuationOwnership = Boolean(issueId && (isFailedChatRunRetry || isResolvedInteractionContinuationWakeContext(context) ||
+        const enforceContinuationOwnership = Boolean(issueId && (removal || isFailedChatRunRetry || isResolvedInteractionContinuationWakeContext(context) ||
           typeof context.workspaceReconstructionActionId === "string" ||
           ["native_safe_replacement", "native_provider_overloaded", "native_environment_blocker", "native_agent_blocker_continuation",
             "native_resume_refused_continuation"].includes(run.scheduledRetryReason ?? "")));
