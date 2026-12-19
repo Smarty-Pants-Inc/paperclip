@@ -1476,7 +1476,8 @@ async function recoverCommittedNativeChatResponseInScope(
             eq(issueComments.issueId, input.issueId),
             eq(issueComments.createdByRunId, run.id),
           )).orderBy(desc(issueComments.createdAt), desc(issueComments.id));
-        const existingComment = findHeartbeatRunCompletionComment(comments, run.resultJson, finalAgentMessage?.replyKey);
+        const existingComment = findHeartbeatRunCompletionComment(comments, { ...record(run.resultJson), nativeResult: result },
+          finalAgentMessage?.replyKey);
         const responseInput = {
           // Chosen from the accepted result as written; the resolver masks the text it posts.
           resultJson: { ...record(run.resultJson), nativeResult: result },
