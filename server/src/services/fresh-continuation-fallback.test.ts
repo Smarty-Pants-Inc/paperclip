@@ -945,8 +945,11 @@ suite("fresh-continuation fallback", () => {
   // task, so the fallback must still continue it rather than count the
   // cancelled run as a successor (live: a task left in progress, comments
   // parked, and no run).
-  it.each([true, false])("continues a task whose only later runs were cancelled before they started (workspace-busy first: %s)", async busyFirst => {
-    const f = await unfinishedRun({ runtime: "native", errorCode: "native_restart_recovery_blocked" });
+  it.each([
+    { busyFirst: true, hold: "active" }, { busyFirst: false, hold: "active" },
+    { busyFirst: true, hold: "settled_blocked" }, { busyFirst: false, hold: "settled_blocked" },
+  ] as const)("continues a task whose only later runs were cancelled before they started (workspace-busy first: $busyFirst, hold $hold)", async ({ busyFirst, hold }) => {
+    const f = await unfinishedRun({ runtime: "native", errorCode: "native_restart_recovery_blocked", hold });
     const source = (await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId)))[0]!;
     await db.update(issues).set({ status: "in_progress" }).where(eq(issues.id, f.issueId));
     const busyAt = new Date(source.finishedAt!.getTime() - 5 * 60_000);
