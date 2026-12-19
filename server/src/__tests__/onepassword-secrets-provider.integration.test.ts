@@ -369,6 +369,83 @@ describe("onepassword secrets provider through the real routes", () => {
     expect(versions).toHaveLength(1);
   });
 
+  it("refuses a 1Password reference as a personal value under another provider, before any row is written", async () => {
+    const f = await company();
+    f.ready();
+    const awsVault = await f.createAwsVault();
+    expect(awsVault.status, JSON.stringify(awsVault.body)).toBe(201);
+    const defineUnder = async (key: string, provider: string, providerConfigId: string | null) => {
+      const definition = await f.board("POST", `/companies/${f.companyId}/user-secret-definitions`, {
+        key, name: "Personal key", provider, providerConfigId, managedMode: "external_reference",
+      });
+      expect(definition.status, JSON.stringify(definition.body)).toBe(201);
+      return definition.body.id as string;
+    };
+    const setValue = (definitionId: string, externalRef: string) =>
+      f.board("POST", `/companies/${f.companyId}/me/user-secrets`, { definitionId, externalRef });
+    const rowsOf = (definitionId: string) => server.db.select().from(companySecrets).where(and(
+      eq(companySecrets.companyId, f.companyId),
+      eq(companySecrets.ownerUserId, f.responsibleUserId!),
+      eq(companySecrets.userSecretDefinitionId, definitionId),
+    ));
+    const versionsOfCompany = () => server.db.select({ id: companySecretVersions.id }).from(companySecretVersions)
+      .innerJoin(companySecrets, eq(companySecretVersions.secretId, companySecrets.id))
+      .where(eq(companySecrets.companyId, f.companyId));
+
+    // An external-reference definition under a ready AWS vault: refused with the one fixed message, and no row, not even
+    // a reserved one, and no version is written for this owner and definition.
+    const underAws = await defineUnder("FIXTURE_AWS_PERSONAL_KEY", "aws_secrets_manager", awsVault.body.id);
+    const refused = await setValue(underAws, ref(ITEM));
+    expect(refused.status, JSON.stringify(refused.body)).toBe(422);
+    expect(refused.body).toMatchObject({ error: ELSEWHERE });
+    expect(await rowsOf(underAws)).toEqual([]);
+    expect(await versionsOfCompany()).toEqual([]);
+    // Under Vault, which keeps any reference it is given as metadata: refused the same way.
+    const underStub = await defineUnder("FIXTURE_STUB_PERSONAL_KEY", "vault", null);
+    const refusedStub = await setValue(underStub, ref(ITEM));
+    expect(refusedStub.status, JSON.stringify(refusedStub.body)).toBe(422);
+    expect(refusedStub.body).toMatchObject({ error: ELSEWHERE });
+    expect(await rowsOf(underStub)).toEqual([]);
+    expect(await versionsOfCompany()).toEqual([]);
+    // The refusal left nothing behind: the same owner can still set the same definition to an AWS reference.
+    const accepted = await setValue(underAws, AWS_ARN);
+    expect(accepted.status, JSON.stringify(accepted.body)).toBe(201);
+    expect(await rowsOf(underAws)).toEqual([expect.objectContaining({ externalRef: AWS_ARN, provider: "aws_secrets_manager", latestVersion: 1 })]);
+  });
+
+  it("refuses a 1Password reference in an import commit under another provider as that row's error, and writes nothing for it", async () => {
+    const f = await company();
+    f.ready();
+    const awsVault = await f.createAwsVault();
+    expect(awsVault.status, JSON.stringify(awsVault.body)).toBe(201);
+    const commit = (secrets: Array<Record<string, unknown>>) =>
+      f.board("POST", `/companies/${f.companyId}/secrets/remote-import`, { providerConfigId: awsVault.body.id, secrets });
+    const rowsWith = (externalRef: string) => server.db.select().from(companySecrets)
+      .where(and(eq(companySecrets.companyId, f.companyId), eq(companySecrets.externalRef, externalRef)));
+    // One row, an `op://` reference: its own error with the fixed message, nothing imported and nothing written.
+    const only = await commit([{ externalRef: ref(ITEM) }]);
+    expect(only.status, JSON.stringify(only.body)).toBe(200);
+    expect(only.body).toMatchObject({
+      importedCount: 0, skippedCount: 0, errorCount: 1,
+      results: [{ externalRef: ref(ITEM), status: "error", reason: ELSEWHERE, secretId: null }],
+    });
+    expect(await rowsWith(ref(ITEM))).toEqual([]);
+    expect(await server.db.select().from(companySecrets).where(eq(companySecrets.companyId, f.companyId))).toEqual([]);
+    // Beside it, the other rows behave as they do today: an AWS reference is imported.
+    const mixed = await commit([{ externalRef: ref(OTHER_ITEM) }, { externalRef: AWS_ARN }]);
+    expect(mixed.status, JSON.stringify(mixed.body)).toBe(200);
+    expect(mixed.body).toMatchObject({
+      importedCount: 1, skippedCount: 0, errorCount: 1,
+      results: [
+        { externalRef: ref(OTHER_ITEM), status: "error", reason: ELSEWHERE, secretId: null },
+        { externalRef: AWS_ARN, status: "imported", reason: null },
+      ],
+    });
+    expect(await rowsWith(ref(OTHER_ITEM))).toEqual([]);
+    expect(await rowsWith(AWS_ARN)).toEqual([expect.objectContaining({ provider: "aws_secrets_manager", providerConfigId: awsVault.body.id })]);
+    expect(await server.db.select().from(companySecrets).where(eq(companySecrets.companyId, f.companyId))).toHaveLength(1);
+  });
+
   it("refuses a link to the company's 1Password vault in warning, before any call", async () => {
     const f = await company();
     f.ready();

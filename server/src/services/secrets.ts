@@ -913,6 +913,19 @@ function assertNoOnePasswordReferenceElsewhere(provider: SecretProvider, externa
   if (externalRef?.trim().toLowerCase().startsWith("op://")) throw unprocessable(ONEPASSWORD_REFERENCE_ELSEWHERE);
 }
 
+/**
+ * The one door every link of a reference from a request passes (create, rotate, a personal value, the import preview
+ * and the import commit): it refuses an `op://` reference under another provider, then asks the provider to link it.
+ * Linking writes nothing, so a caller that calls this before its first write has refused before any write.
+ */
+async function linkExternalReference(
+  provider: SecretProviderModule,
+  input: Parameters<SecretProviderModule["linkExternalSecret"]>[0],
+): Promise<PreparedSecretVersion> {
+  assertNoOnePasswordReferenceElsewhere(provider.id, input.externalRef);
+  return provider.linkExternalSecret(input);
+}
+
 function deriveSecretNameFromExternalRef(externalRef: string) {
   const trimmed = externalRef.trim();
   const arnMatch = /^arn:[^:]+:secretsmanager:[^:]*:[^:]*:secret:(.+)$/i.exec(trimmed);
@@ -3200,13 +3213,32 @@ function createSecretService(db: Db | DbTransaction) {
     if (managedMode === "paperclip_managed" && !input.value?.trim()) {
       throw unprocessable("Managed secrets require value");
     }
-    if (managedMode === "external_reference") assertNoOnePasswordReferenceElsewhere(input.provider, input.externalRef);
     const providerWriteContext = {
       companyId,
       secretKey: key,
       secretName: input.name,
       version: 1,
     };
+    // A link writes nothing, so it is made, and refused if it must be, before the reserve row is inserted.
+    let linked: PreparedSecretVersion | null = null;
+    if (managedMode === "external_reference") {
+      try {
+        linked = await linkExternalReference(provider, {
+          externalRef: input.externalRef ?? "",
+          providerVersionRef: input.providerVersionRef ?? null,
+          providerConfig,
+          context: providerWriteContext,
+        });
+      } catch (error) {
+        throw remoteProviderWriteHttpError(error, {
+          companyId,
+          provider: provider.id,
+          providerConfigId: input.providerConfigId ?? null,
+          providerConfig,
+          operation: "secret.create",
+        });
+      }
+    }
     const reservedSecret = await db
       .insert(companySecrets)
       .values({
@@ -3235,19 +3267,13 @@ function createSecretService(db: Db | DbTransaction) {
     let prepared: PreparedSecretVersion;
     try {
       prepared =
-        managedMode === "external_reference"
-          ? await provider.linkExternalSecret({
-              externalRef: input.externalRef ?? "",
-              providerVersionRef: input.providerVersionRef ?? null,
-              providerConfig,
-              context: providerWriteContext,
-            })
-          : await provider.createSecret({
-              value: input.value ?? "",
-              externalRef: null,
-              providerConfig,
-              context: providerWriteContext,
-            });
+        linked ??
+        (await provider.createSecret({
+          value: input.value ?? "",
+          externalRef: null,
+          providerConfig,
+          context: providerWriteContext,
+        }));
     } catch (error) {
       throw await throwProviderWriteOrReservedRowRollbackError({
         error,
@@ -3449,7 +3475,6 @@ function createSecretService(db: Db | DbTransaction) {
     if (secret.managedMode !== "external_reference" && !input.value?.trim()) {
       throw unprocessable("Managed secrets require value");
     }
-    if (secret.managedMode === "external_reference") assertNoOnePasswordReferenceElsewhere(providerId, input.externalRef);
     const providerWriteContext = {
       companyId: secret.companyId,
       secretKey: secret.key,
@@ -3466,7 +3491,7 @@ function createSecretService(db: Db | DbTransaction) {
             context: providerWriteContext,
           })
         : secret.managedMode === "external_reference"
-          ? await provider.linkExternalSecret({
+          ? await linkExternalReference(provider, {
               externalRef: input.externalRef ?? secret.externalRef ?? "",
               providerVersionRef: input.providerVersionRef ?? null,
               providerConfig,
@@ -4067,6 +4092,26 @@ function createSecretService(db: Db | DbTransaction) {
       secretName: definition.name,
       version: 1,
     };
+    // A link writes nothing, so it is made, and refused if it must be, before the reserve row is inserted.
+    let linked: PreparedSecretVersion | null = null;
+    if (managedMode === "external_reference") {
+      try {
+        linked = await linkExternalReference(provider, {
+          externalRef: input.externalRef ?? "",
+          providerVersionRef: input.providerVersionRef ?? null,
+          providerConfig,
+          context: providerWriteContext,
+        });
+      } catch (error) {
+        throw remoteProviderWriteHttpError(error, {
+          companyId,
+          provider: provider.id,
+          providerConfigId,
+          providerConfig,
+          operation: "secret.create",
+        });
+      }
+    }
     let reservedSecret: typeof companySecrets.$inferSelect;
     try {
       reservedSecret = await db
@@ -4101,19 +4146,13 @@ function createSecretService(db: Db | DbTransaction) {
     let prepared: PreparedSecretVersion;
     try {
       prepared =
-        managedMode === "external_reference"
-          ? await provider.linkExternalSecret({
-              externalRef: input.externalRef ?? "",
-              providerVersionRef: input.providerVersionRef ?? null,
-              providerConfig,
-              context: providerWriteContext,
-            })
-          : await provider.createSecret({
-              value: input.value ?? "",
-              externalRef: null,
-              providerConfig,
-              context: providerWriteContext,
-            });
+        linked ??
+        (await provider.createSecret({
+          value: input.value ?? "",
+          externalRef: null,
+          providerConfig,
+          context: providerWriteContext,
+        }));
     } catch (error) {
       throw await throwProviderWriteOrReservedRowRollbackError({
         error,
@@ -5971,7 +6010,7 @@ function createSecretService(db: Db | DbTransaction) {
         let canonicalExternalRef = externalRef;
         const conflicts: RemoteSecretImportConflict[] = [];
         try {
-          const prepared = await provider.linkExternalSecret({
+          const prepared = await linkExternalReference(provider, {
             externalRef,
             providerVersionRef: remote.providerVersionRef ?? null,
             providerConfig: runtimeConfig,
@@ -6115,7 +6154,7 @@ function createSecretService(db: Db | DbTransaction) {
         }
         if (conflicts.length === 0) {
           try {
-            prepared = await provider.linkExternalSecret({
+            prepared = await linkExternalReference(provider, {
               externalRef,
               providerVersionRef: selection.providerVersionRef ?? null,
               providerConfig: runtimeConfig,
@@ -6171,7 +6210,7 @@ function createSecretService(db: Db | DbTransaction) {
 
         try {
           if (!prepared) {
-            prepared = await provider.linkExternalSecret({
+            prepared = await linkExternalReference(provider, {
               externalRef,
               providerVersionRef: selection.providerVersionRef ?? null,
               providerConfig: runtimeConfig,
