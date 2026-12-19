@@ -205,7 +205,7 @@ import {
   isDependencyResolvedWakePayload,
   dependencyResolvedWakePayloadSql,
 } from "../issue-dependency-wakeups.js";
-import { isLastBlockerRemoval, removalForRun, removalOwnsDependencyWake, removalStillCurrent } from "../last-blocker-removal.fork.js";
+import { isLastBlockerRemoval, removalForRun, removalOwnsDependencyWake, settleRemovalReadiness } from "../last-blocker-removal.fork.js";
 import { resumeIfPauseAlreadyReleased } from "../issue-tree-resume.js";
 import {
   ISSUE_PAUSED_ERROR_CODE,
@@ -875,7 +875,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         // This is the final task → receipt → run lock before a queued
         // automation run starts. An intervening decision revokes the claim.
         const removal = stage === "claim" && proof.kind === "clear" ? await removalForRun(tx as unknown as Db, current) : null;
-        const revoked = removal && !await removalStillCurrent(tx as unknown as Db, removal, issueId);
+        const ready = removal ? await settleRemovalReadiness(tx as unknown as Db, removal, issueId, "pending") : true;
+        const revoked = ready !== true;
         if (proof.kind === "clear" && !revoked) {
           if (stage === "claim" || admission === "required")
             await tx
@@ -903,7 +904,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         const stopped = proof.kind === "stopped";
         // A superseded unstarted removal is a stale queue decision, not
         // an unknown interruption that must hold subsequent saved comments.
-        const code = revoked ? "issue_execution_lock_changed" : stopped
+        const code = typeof ready !== "boolean" ? "issue_dependencies_blocked" : revoked ? "issue_execution_lock_changed" : stopped
           ? CHAT_CONTROL_RECOVERY_STOP_CODE
           : CHAT_CONTROL_RECOVERY_UNRESOLVED_CODE;
         const error = revoked ? "The task no longer needs this dependency wake" : stopped
@@ -6963,7 +6964,12 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           reason: candidate.reason, contextSnapshot: wakeContext,
         });
         if (onboardingResultReport) dispatchGuard = { assigneeAgentId: candidate.agentId, statuses: ["done"], statusVersion: targetIssue!.statusVersion };
-        const staleRemoval = removal && !await removalStillCurrent(db, candidate, issueId);
+        const staleRemoval = removal && await db.transaction(async tx => {
+          await tx.select({ id: issues.id }).from(issues).where(and(
+            eq(issues.companyId, candidate.companyId), eq(issues.id, issueId),
+          )).for("update");
+          return await settleRemovalReadiness(tx as unknown as Db, candidate, issueId, "pending") !== true;
+        });
         if (removal) dispatchGuard = { assigneeAgentId: candidate.agentId, statuses: ["todo"] };
         if (
           !targetIssue || staleRemoval ||

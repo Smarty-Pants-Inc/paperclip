@@ -232,8 +232,9 @@ export async function removalReadiness(db: Db, intent: Intent, issueId: string, 
   const [task] = await db.select({ descriptor: issues.unblockDescriptor }).from(issues).where(and(
     eq(issues.companyId, intent.companyId), eq(issues.id, issueId),
     eq(issues.status, checkedOut ? "in_progress" : "todo"),
-    intent.payload.retryOfRunId && intent.runId ? or(eq(issues.executionRunId, intent.runId),
-      checkedOut ? undefined : isNull(issues.executionRunId)) : undefined,
+    phase === "dispatch" && intent.runId ? and(eq(issues.executionRunId, intent.runId), eq(issues.checkoutRunId, intent.runId))
+      : intent.payload.retryOfRunId && intent.runId ? or(eq(issues.executionRunId, intent.runId),
+        checkedOut ? undefined : isNull(issues.executionRunId)) : undefined,
     eq(issues.assigneeAgentId, intent.agentId), isNull(issues.conversationAgentId),
   ));
   if (!task) return false;
@@ -241,7 +242,6 @@ export async function removalReadiness(db: Db, intent: Intent, issueId: string, 
     : await readyRemovalBlock(db, intent.companyId, issueId, "delivery");
   if (!current) return false;
   const wait = "waitFor" in current;
-  if (wait && phase !== "dispatch") return false;
   const block = wait ? await latestBlock(db, intent.companyId, issueId) : current;
   if (block?.id !== blockActivityId) return false;
   // The scheduler dispatches one request ID at a time. Leave a pending
@@ -249,6 +249,29 @@ export async function removalReadiness(db: Db, intent: Intent, issueId: string, 
   const { hasUnstartedChildReport } = await import("./native-runtime/native-child-completion-delivery.js");
   if (await hasUnstartedChildReport(db, { companyId: intent.companyId, issueId, agentId: intent.agentId })) return false;
   return wait ? current : true;
+}
+
+/** The caller owns the task lock. A real wait must survive the loss of its
+ * wake, or stranded-work recovery can mistake the released todo for new work.
+ * Pending delivery never takes the editing run's checkout or execution lease. */
+export async function settleRemovalReadiness(tx: Db, intent: Intent, issueId: string, phase: "pending" | "dispatch") {
+  const ready = await removalReadiness(tx, intent, issueId, phase);
+  if (typeof ready === "boolean") return ready;
+  const previousStatus = phase === "dispatch" || intent.payload?.removalCheckedOut === true ? "in_progress" : "todo";
+  const [task] = await tx.update(issues).set({
+    status: "blocked", blockedOwnerNotifiedAt: null, updatedAt: sql`statement_timestamp()`,
+    blockedTransitionAt: sql`coalesce(${issues.blockedTransitionAt}, statement_timestamp())`,
+    ...(phase === "dispatch" ? { checkoutRunId: null } : {}),
+  }).where(and(eq(issues.companyId, intent.companyId), eq(issues.id, issueId), eq(issues.status, previousStatus),
+    eq(issues.assigneeAgentId, intent.agentId),
+    intent.runId ? or(eq(issues.executionRunId, intent.runId), phase === "pending" ? isNull(issues.executionRunId) : undefined) : undefined,
+  )).returning({ blockedAt: issues.blockedTransitionAt });
+  if (!task?.blockedAt) return false;
+  await tx.insert(activityLog).values({ companyId: intent.companyId, entityType: "issue", entityId: issueId,
+    action: "issue.updated", actorType: "system", actorId: "run-dispatch", runId: intent.runId, createdAt: sql`statement_timestamp()`,
+    details: { source: "dependency_wake_wait", previousStatus, status: "blocked",
+      blockedTransitionAt: task.blockedAt.toISOString(), waitFor: ready.waitFor, blockedByIssueIds: ready.blockerIssueIds } });
+  return ready;
 }
 
 /** A backstop can have read the ready set before removal took the task lock.

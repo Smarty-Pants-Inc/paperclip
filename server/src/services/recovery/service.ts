@@ -2463,6 +2463,8 @@ export function recoveryService(
       source: "assignment",
       triggerDetail: "system",
       reason: "issue_assigned",
+      // A new wait can commit after the sweep selected this todo.
+      issueStateGuard: { statuses: ["todo"], assigneeAgentId: agentId },
       payload: withRecoveryContext(
         {
           issueId: issue.id,

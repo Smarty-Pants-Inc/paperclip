@@ -1,5 +1,5 @@
 import { notifyExecutionRunWork } from "../../../services/execution-control-notifications.js";
-import { removalForRun, removalReadiness, type RemovalWait } from "../../../services/last-blocker-removal.fork.js";
+import { removalForRun, settleRemovalReadiness, type RemovalWait } from "../../../services/last-blocker-removal.fork.js";
 import { wakeWorkspaceWaitersAfterCommit } from "../../../services/workspace-busy-wake-after-run-end.js";
 import { notifyDeferredExecutionWork, notifyDeferredWakesForIssue } from "../../../services/deferred-execution-notifications.js";
 import { hasRequiredWorkspaceRecovery } from "../../../services/workspace-restore-recovery-state.js";
@@ -23,7 +23,6 @@ import { getNativeReviewAssignment } from "../../../services/native-runtime/nati
 import { and, asc, eq, gte, inArray, isNull, lte, or, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
-  activityLog,
   agentWakeupRequests,
   agents,
   budgetReservations,
@@ -1249,6 +1248,20 @@ export function createPostgresRunDispatchAdapter(
     providerDispatchNotStarted = false,
     wait?: RemovalWait,
   ): Promise<CancelStaleQueuedRunOutcome> {
+      // A preparation retry can hit generic replacement staleness at either
+      // gate. Re-read the verified removal under the same issue → run locks.
+      // A refused checkout has not acquired checkout ownership yet.
+      if (!wait && (decision.errorCode === "issue_dependencies_blocked" || decision.errorCode === "issue_waiting_for_response" ||
+          (!providerDispatchNotStarted && decision.errorCode === "issue_execution_lock_changed"))) {
+        const removal = await removalForRun(tx, run);
+        if (removal) {
+          const ready = await settleRemovalReadiness(tx, removal, issueId, providerDispatchNotStarted ? "dispatch" : "pending");
+          if (typeof ready !== "boolean") {
+            wait = ready;
+            decision = { ...decision, errorCode: "issue_dependencies_blocked", reason: `Waiting for ${wait.waitFor} before starting work` };
+          }
+        }
+      }
       await notifyExecutionRunWork(tx, { companyId: run.companyId, agentId: run.agentId, runId: run.id });
       await notifyInstructionCollection(tx, { companyId: run.companyId, runId: run.id });
       await notifyExternalAgentSettlement(tx, { companyId: run.companyId, runId: run.id });
@@ -1331,23 +1344,10 @@ export function createPostgresRunDispatchAdapter(
         await notifyDeliveryWork(tx, DELIVERY_QUEUES.connection);
       }
 
-      // A new wait found at handoff is not a failed run. Put only our own
-      // checkout back on the graph before recovery can observe the cancellation.
-      const release = tx.update(issues).set({
+      await tx.update(issues).set({
         executionRunId: null, executionAgentNameKey: null, executionLockedAt: null,
         updatedAt: wait ? sql`statement_timestamp()` : now,
-        ...(wait ? { status: "blocked", checkoutRunId: null, blockedOwnerNotifiedAt: null,
-          blockedTransitionAt: sql`coalesce(${issues.blockedTransitionAt}, statement_timestamp())` } : {}),
-      }).where(and(eq(issues.companyId, row.companyId), eq(issues.id, issueId), eq(issues.executionRunId, row.id),
-        wait ? and(eq(issues.status, "in_progress"), eq(issues.checkoutRunId, row.id), eq(issues.assigneeAgentId, row.agentId)) : undefined));
-      if (wait) {
-        const [task] = await release.returning({ blockedAt: issues.blockedTransitionAt });
-        if (!task?.blockedAt) throw new Error("Dependency wake lost its locked checkout");
-        await tx.insert(activityLog).values({ companyId: row.companyId, entityType: "issue", entityId: issueId,
-          action: "issue.updated", actorType: "system", actorId: "run-dispatch", runId: row.id, createdAt: sql`statement_timestamp()`,
-          details: { source: "dependency_wake_wait", previousStatus: "in_progress", status: "blocked",
-            blockedTransitionAt: task.blockedAt.toISOString(), waitFor: wait.waitFor, blockedByIssueIds: wait.blockerIssueIds } });
-      } else await release;
+      }).where(and(eq(issues.companyId, row.companyId), eq(issues.id, issueId), eq(issues.executionRunId, row.id)));
       if (decision.errorCode === "issue_assignee_changed" || decision.errorCode === "interaction_addressee_cannot_run") {
         await notifyDeferredWakesForIssue(tx, { companyId: row.companyId, issueId });
       }
@@ -1673,7 +1673,7 @@ export function createPostgresRunDispatchAdapter(
           const semantic = decideQueuedRunStaleness(facts, input.now);
           // A new wait can leave both checkout and execution ownership intact.
           if (!semantic.stale && removal) {
-            const ready = await removalReadiness(tx, removal, issueId, "dispatch");
+            const ready = await settleRemovalReadiness(tx, removal, issueId, "dispatch");
             if (ready !== true) {
               const wait = ready === false ? undefined : ready;
               return { dispatched: false as const, cancellation: await cancelStaleRunInTx(tx, run, issueId, {
