@@ -376,13 +376,8 @@ export interface DurablePrpControlPlaneOptions {
     readonly warmTransitionId: string | null;
   }) => Promise<void>;
   semanticInputMode?: "dispatch" | "retain_only";
-  /** Server-owned idempotent admission, never a public event or a body.
-   * A restored controller can repeat this write but cannot alter its tuple. */
-  onSemanticToolAdmission?: (input: Readonly<{
-    runId: string; normalizedSessionId: string; runnerInstanceId: string;
-    sourceEventId: string; callId: string; operationId: string; turnId: string; itemId: string;
-    inputDigest: string; inputEventSha256: string;
-  }>) => Promise<void>;
+  /** The enabled Pi transport may not dispatch without a server checkpoint writer. */
+  requireToolOutputAdmissions?: boolean;
   onSemanticToolInput?: (input: {
     readonly callId: string;
     readonly operationId: string;
@@ -431,6 +426,13 @@ export interface DurablePrpControlPlaneOptions {
 export type SemanticInputAdmission = "this_controller" | "earlier_controller";
 
 export interface DurablePrpCheckpoint {
+  /** Persist in the same transaction as the changed input records. The
+   * controller supplies the original identity, not a public event mapping. */
+  readonly toolOutputAdmissions?: readonly Readonly<{
+    runId: string; normalizedSessionId: string; runnerInstanceId: string;
+    sourceEventId: string; callId: string; operationId: string; turnId: string; itemId: string;
+    inputDigest: string; inputEventSha256: string;
+  }>[];
   /** Read-only protocol evidence. Does not grant attachment or execution authority. */
   readonly recoveryEvidence: {
     readonly runnerInstanceId: string;
@@ -3369,7 +3371,8 @@ export class DurablePrpControlPlane {
   #semanticInputMode: "dispatch" | "retain_only";
   #semanticInputSourceRunId: string | null;
   readonly #authorityRunId: () => string | undefined;
-  #onSemanticToolAdmission?: DurablePrpControlPlaneOptions["onSemanticToolAdmission"];
+  readonly #requireToolOutputAdmissions: boolean;
+  #toolOutputAdmissions = false;
   #onSemanticToolInput?: DurablePrpControlPlaneOptions["onSemanticToolInput"];
   #onCommittedEvent?: DurablePrpControlPlaneOptions["onCommittedEvent"];
   #recoverSemanticToolInput?: DurablePrpControlPlaneOptions["recoverSemanticToolInput"];
@@ -3443,7 +3446,7 @@ export class DurablePrpControlPlane {
     this.#semanticInputMode = options.authorityRunId !== undefined && options.authorityRunId !== options.identity.runId
       ? "retain_only" : options.semanticInputMode ?? "dispatch";
     this.#semanticInputSourceRunId = this.#semanticInputMode === "retain_only" ? options.identity.runId : null;
-    this.#onSemanticToolAdmission = options.onSemanticToolAdmission;
+    this.#requireToolOutputAdmissions = options.requireToolOutputAdmissions === true;
     this.#onSemanticToolInput = options.onSemanticToolInput;
     this.#onCommittedEvent = options.onCommittedEvent;
     this.#recoverSemanticToolInput = options.recoverSemanticToolInput;
@@ -3890,13 +3893,14 @@ export class DurablePrpControlPlane {
   }
 
   setCheckpointPersistence(persist: (checkpoint: DurablePrpCheckpoint) => Promise<void>,
-    options?: { loadRecord?: (runId: string, part: string) => Promise<string | null> }): void {
+    options?: { loadRecord?: (runId: string, part: string) => Promise<string | null>; toolOutputAdmissions?: boolean }): void {
     if (this.#connections.size > 0 || this.#persistCheckpoint !== null) {
       throw new Error("runner_controller_persistence_already_active");
     }
     this.#store.useExternalPersistence();
     this.#persistCheckpoint = persist;
     this.#loadPersistedRecord = options?.loadRecord ?? null;
+    this.#toolOutputAdmissions = options?.toolOutputAdmissions === true;
     this.#publishedState = this.#captureCheckpointAndPublication().published;
     const core = this;
     this.#publishedStore = { path: this.#store.path, get state() { return core.#visibleState(); } };
@@ -3994,6 +3998,10 @@ export class DurablePrpControlPlane {
       try {
         const timing = this.#commandTiming, startedAt = Date.now();
         const timed = timing !== null && timing.resultAt === undefined && timing.flushes.length < 16;
+        if (this.#toolOutputAdmissions && !this.#retainsSourceInputs() && checkpoint.runId === published.identity.runId) {
+          const admissions = this.#checkpointAdmissions(published.identity, checkpoint, base?.ackedSourceSeq ?? 0);
+          if (admissions.length) Object.assign(checkpoint, { toolOutputAdmissions: admissions });
+        }
         await persist(checkpoint);
         if (process.env.PAPERCLIP_TOOL_OUTPUT_CUSTODY === "1") {
           // Use only this committed snapshot, not the possibly newer working
@@ -4108,17 +4116,29 @@ export class DurablePrpControlPlane {
     return pass;
   }
 
-  #projectAdmission(origin: DurableRecoveryIdentity, event: PrpEvent, semantic: Record<string, unknown>) {
-    if (event.eventType !== "semantic_tool.input" || !this.#onSemanticToolAdmission) return;
-    if (typeof semantic.callId !== "string" || typeof semantic.operationId !== "string"
-      || event.runId !== origin.runId || event.normalizedSessionId !== origin.normalizedSessionId
-      || event.sourceInstanceId !== origin.runnerInstanceId || event.turnId !== origin.turnId || event.itemId !== origin.itemId) {
-      throw new Error("tool_output_admission_mismatch");
-    }
+  #checkpointAdmissions(origin: DurableRecoveryIdentity, checkpoint: DurablePrpCheckpoint, through: number) {
+    const admissions = [];
     const {runId, normalizedSessionId, runnerInstanceId, turnId, itemId} = origin;
-    return this.#onSemanticToolAdmission({ runId, normalizedSessionId, runnerInstanceId, turnId, itemId,
-      sourceEventId: event.sourceEventId, callId: semantic.callId, operationId: semantic.operationId,
-      inputDigest: canonicalDigest(semantic.input), inputEventSha256: canonicalDigest(semantic) });
+    for (const [key, text] of checkpoint.changedRecords) {
+      if (!key.startsWith("event:") || !text.includes('"semantic_tool.input"')) continue;
+      const saved = JSON.parse(text) as DurableRecoveryCommittedEvent;
+      if (saved.eventType !== "semantic_tool.input" || (!checkpoint.reset && saved.sourceSeq <= through)) continue;
+      const event = saved.envelope.payload as PrpEvent;
+      // A retained source input is evidence for its prior owner, not a new
+      // dispatch by the target. Never derive the owner from the current box.
+      if (event.runId !== runId) continue;
+      const semantic = (event.payload as Record<string, unknown>).semantic_tool;
+      if (!isRecord(semantic) || typeof semantic.callId !== "string" || typeof semantic.operationId !== "string"
+        || event.normalizedSessionId !== normalizedSessionId || event.sourceInstanceId !== runnerInstanceId
+        || event.turnId !== turnId || event.itemId !== itemId || saved.sourceEventId !== event.sourceEventId
+        || !isRecord(semantic.content) || !matchesSemanticInputDigest(semantic.input, semantic.content.digest)) {
+        throw new Error("tool_output_admission_mismatch");
+      }
+      admissions.push({ runId, normalizedSessionId, runnerInstanceId, turnId, itemId,
+        sourceEventId: event.sourceEventId, callId: semantic.callId, operationId: semantic.operationId,
+        inputDigest: canonicalDigest(semantic.input), inputEventSha256: canonicalDigest(semantic) });
+    }
+    return admissions;
   }
 
   async #recoverPendingSemanticInputsOnce(): Promise<void> {
@@ -4146,8 +4166,9 @@ export class DurablePrpControlPlane {
             turnId: identity.turnId, itemId: event.itemId ?? identity.itemId } };
         const admission: SemanticInputAdmission = this.#liveDispatchedSemanticCalls.has(commandId)
           ? "this_controller" : "earlier_controller";
-        if (this.#onSemanticToolAdmission) {
-          await this.#projectAdmission(identity, event, semantic);
+        if (this.#requireToolOutputAdmissions && !this.#toolOutputAdmissions) throw new Error("tool_output_admission_writer_missing");
+        if (this.#toolOutputAdmissions) {
+          await this.flushCheckpoint();
           if (this.#identity !== identity || this.#semanticCallbacksRetired || this.#retainsSourceInputs() || this.#getCommand(commandId)) return;
         }
         const outcome = await this.#recoverSemanticToolInput({ ...call, admission });
@@ -6546,9 +6567,8 @@ export class DurablePrpControlPlane {
     // then do we advance the cumulative cursor. Reversing this order can make
     // an uncommitted event disappear from the runner outbox permanently.
     try {
-      if (this.#onSemanticToolAdmission && !existing && isSemanticInput && semantic && !this.#retainsSourceInputs()) {
-        await this.#projectAdmission(identity, event, semantic);
-        if (this.#eventOwner !== connection || this.#identity !== identity || this.#semanticCallbacksRetired || this.#retainsSourceInputs()) return;
+      if (isSemanticInput && this.#requireToolOutputAdmissions && !this.#toolOutputAdmissions && !this.#retainsSourceInputs()) {
+        throw new Error("tool_output_admission_writer_missing");
       }
       await this.#onCommittedEvent?.(event);
     } catch (error) {
