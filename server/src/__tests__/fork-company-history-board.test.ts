@@ -10,9 +10,10 @@ import { eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
   agents, agentApiKeys, authUsers, boardApiKeys, companies, companyMemberships, createDb, heartbeatRunEvents, heartbeatRuns,
-  approvalComments, approvals, executionWorkspaces, inboxDismissals, issues, projects, projectWorkspaces, workspaceRuntimeServices, type Db,
+  approvalComments, approvals, environmentLeases, executionWorkspaces, inboxDismissals, issues, projects, projectWorkspaces, workspaceRuntimeServices, type Db,
 } from "@paperclipai/db";
 import { actorMiddleware } from "../middleware/auth.js";
+import { claimCompanyForDeletion } from "../services/company-deletion.js";
 import { errorHandler } from "../middleware/error-handler.js";
 import { approvalRoutes } from "../routes/approvals.js";
 import { companyRoutes } from "../routes/companies.js";
@@ -129,6 +130,31 @@ const support = await getEmbeddedPostgresTestSupport();
     await db.insert(approvals).values({ companyId, type:"request_board_approval", requestedByUserId:userId, payload:{} });
     expect((await remove()).status).toBe(200);
     expect(await snapshot(companyId)).toEqual([]);
+  });
+
+  it("keeps Stop available for a saved agent's sandbox Test lease without a run", async () => {
+    const { companyId, agentId, remove } = await fixture();
+    await db.insert(agents).values({ companyId, id: agentId, name: "Worker", adapterType: "process", status: "idle" });
+    // Test acquisitions are ephemeral, have no heartbeatRunId, and identify the agent in metadata.
+    await db.insert(environmentLeases).values({
+      companyId, status: "active", provider: "sandbox", providerLeaseId: randomUUID(),
+      leasePolicy: "ephemeral", heartbeatRunId: null, metadata: { agentId, driver: "sandbox" },
+    });
+    const before = await snapshot(companyId);
+    await expect(claimCompanyForDeletion(db, companyId)).rejects.toMatchObject({
+      status: 409, details: { code: "company_records_retained" },
+    });
+    const response = await remove();
+    expect([response.status, response.body.code]).toEqual([409, "company_records_retained"]);
+    expect(await snapshot(companyId)).toEqual(before);
+  });
+
+  it("still archives a saved agent's never-run company without a lease", async () => {
+    const { companyId, agentId } = await fixture();
+    await db.insert(agents).values({ companyId, id: agentId, name: "Worker", adapterType: "process", status: "idle" });
+    expect(await claimCompanyForDeletion(db, companyId)).toBe(true);
+    expect(await db.select({ status: companies.status }).from(companies).where(eq(companies.id, companyId)))
+      .toEqual([{ status: "archived" }]);
   });
 
   it("does not orphan a manual workspace service when there is no run", async () => {
