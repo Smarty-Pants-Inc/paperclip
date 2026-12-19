@@ -38,6 +38,8 @@ import { crossProcessWorkEnabled } from "../cross-process-work.js";
 import { bindRunAttemptOwner, captureRunAttemptScope, runAttemptOwner, RunAttemptOwnerLostError } from "../run-attempt-owner.js";
 import { notifyNativeCommandOwnerAttached } from "./native-command-delivery.js";
 import { hasPendingNativeRunStop, readClaimedNativeStopRecovery } from "./native-cancellation-request.js";
+import { INTERACTION_DELIVERY_DENIED } from "../agent-interaction-delivery.js";
+import { savedStallNoticeDenied } from "./stall-notice-access.fork.js";
 import { publishNativeHarnessBackup } from "./native-harness-backup-publication.js";
 import { SANDBOX_ALLOCATION_HOLDER_STATUSES } from "../sandbox-stop-and-retain.js";
 import { lockLeaseAllocation, retiredReusableLeasePredecessors } from "../environment-lease-handoff.js";
@@ -100,6 +102,7 @@ import {
 import { findNativeFailedBeforeProviderTurn, NATIVE_FAILED_BEFORE_PROVIDER_TURN_CODE, NativeFailedBeforeProviderTurnError } from "./failed-before-provider-turn.js";
 import { materializeNativeResumeRefusedContinuation } from "./native-provider-capacity-retry.js";
 import { nativeResumeRefusedMessage } from "./native-resume-refused-continuation.js";
+import { crashTurnStillOwned, crashTurnTaskFields, firstPiCrashSession, readKeptPiCrash, type KeptPiCrash } from "./native-terminal-hold.js";
 import { findNativeCheckpointResumeRefusal, NATIVE_CHECKPOINT_RESUME_REFUSED, NATIVE_CHECKPOINT_RESUME_REFUSED_ACTION,
   nativeCheckpointRefusalInRecovery, NativeCheckpointResumeRefusedError } from "./native-checkpoint-resume-stop.js";
 import { findNativePredecessorRetirementUnproven, NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE, NativePredecessorRetirementDirectoryBusyError, NativePredecessorRetirementUnprovenError } from "./predecessor-retirement.js";
@@ -311,7 +314,7 @@ import {
   type NativeSessionGoalControl,
 } from "../../vendor/paperclip-runner/index.js";
 import { adapterExecutionTargetEnablesSandboxDuplexBridge, bindPendingAnonymousLaunchers, type AdapterExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
-import { streamDirectoryToSsh, streamFileToSsh } from "@paperclipai/adapter-utils/ssh";
+import { createSshCommandManagedRuntimeRunner, streamDirectoryToSsh, streamFileToSsh } from "@paperclipai/adapter-utils/ssh";
 import { createNativeSshCommandRunner } from "./native-ssh-command-runner.js";
 import { createRemoteAttachmentStager } from "./remote-attachment-staging.js";
 import { createRunnerAttachmentGrant, runnerAttachmentDownloadUrl } from "./runner-attachment-download.js";
@@ -543,6 +546,11 @@ type ActiveNativeSession = {
   cancellationSettled?: Promise<void>;
   restartDetach?: Promise<void>;
 };
+
+const STALL_NOTICE_DENIED_ACTION = "The saved notification was withheld. Check access to its dependencies before requesting a new notification.";
+class StallNoticeDeniedError extends Error {
+  constructor() { super("The saved notification is no longer permitted"); }
+}
 
 class NativeResultPendingFinalizationError extends Error {
   constructor() {
@@ -11996,6 +12004,7 @@ export function nativeSessionFailureDisposition(
     // A same-run retry would meet the same unretired owner on the same sandbox;
     // the next run starts on a fresh one instead.
     sourceFailureCode === NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE ||
+    sourceFailureCode === INTERACTION_DELIVERY_DENIED ||
     sourceFailureCode === "runner_task_admission_rejected" ||
     sourceFailureCode === "runner_ingress_access_rejected" ||
     sourceFailureCode === "native_provider_runtime_missing" ||
@@ -12061,19 +12070,29 @@ export function nativeSessionRecoveryProjection(input: {
   phase: "retryable_failure" | "terminal_failure";
   failureCode: string;
   agentId: string;
+  /** Only a first crash with a saved Pi checkpoint can be continued. */
+  sessionKeptOnContinuation?: boolean;
 }) {
   const exhausted = input.phase === "terminal_failure";
+  // The next run on the saved session resumes it (NATIVE_PROVIDER_PROCESS_CRASHED): the run ended, the work did not, and
+  // the system's own pass continues the task. So the hold stays the system's, and nobody is asked, until the same
+  // hand-off as any system-held native terminal hold (native-terminal-hold.ts) gives it to the board.
+  const systemContinues = exhausted && input.failureCode === NATIVE_PROVIDER_PROCESS_CRASHED && input.sessionKeptOnContinuation === true;
   return {
     exhausted,
     issueStatus:
-      exhausted &&
+      exhausted && !systemContinues &&
       input.failureCode !== NATIVE_ADOPTED_RUNNER_AUTHENTICATION_TIMEOUT
         ? ("blocked" as const)
         : null,
-    recoveryOwner: exhausted
+    recoveryOwner: systemContinues
+      ? { kind: "agent" as const, agentId: input.agentId }
+      : exhausted
       ? { kind: "board" as const }
       : { kind: "agent" as const, agentId: input.agentId },
-    recoveryActionOwnerType: exhausted
+    recoveryActionOwnerType: systemContinues
+      ? ("system" as const)
+      : exhausted
       ? ("board" as const)
       : ("agent" as const),
     recoveryActionOwnerAgentId: exhausted ? null : input.agentId,
@@ -12266,6 +12285,7 @@ function classifyNativeSessionFailure(
   error: unknown,
 ):
   | typeof NATIVE_TURN_PROMPT_EXCEEDS_COMMAND_BOUND
+  | typeof INTERACTION_DELIVERY_DENIED
   | "native_permission_declined"
   | typeof NATIVE_RUN_PAYLOAD_TOO_LARGE
   | "native_provider_output_without_result"
@@ -12340,6 +12360,7 @@ function classifyNativeSessionFailure(
   if (retryableWorkspaceCode) return retryableWorkspaceCode;
   const permanentWorkspaceCode = findPermanentWorkspaceProviderFailureCode(error);
   if (permanentWorkspaceCode) return permanentWorkspaceCode;
+  if (error instanceof StallNoticeDeniedError) return INTERACTION_DELIVERY_DENIED;
   if (error instanceof NativePermissionDeclinedError) return "native_permission_declined";
   // A saved connection its target cannot use: no provider work began, and a
   // retry would meet the same configuration.
@@ -15168,6 +15189,9 @@ async function executePaperclipNativeSessionAttempt(
   let claimedStartupContext: NativeExecutionContext | undefined;
   let freshClaimAttempt: number | undefined;
   let scheduledResumeContinuation = false;
+  let requireSameSession = false;
+  let keptCrash: KeptPiCrash | null = null;
+  let crashResumeOpened = false;
   const startupContextBeforeClaim = nativeSessionStartups.get(input.execution.binding.runId)?.executionContext;
   try {
     attempt = await trace.measure(
@@ -15216,6 +15240,7 @@ async function executePaperclipNativeSessionAttempt(
           const boundRun = await tx
             .select({
               retryOfRunId: heartbeatRuns.retryOfRunId,
+              requireSameSession: sql<boolean>`coalesce(${heartbeatRuns.contextSnapshot}->'requireSameSession' = 'true'::jsonb, false)`,
               scheduledRetryReason: heartbeatRuns.scheduledRetryReason,
               agentId: heartbeatRuns.agentId,
               companyId: heartbeatRuns.companyId,
@@ -15239,12 +15264,13 @@ async function executePaperclipNativeSessionAttempt(
           ) {
             throw new Error("native_execution_binding_changed");
           }
+          requireSameSession = boundRun.requireSameSession === true;
           // A cancellation can win after heartbeat dispatch admission but
           // before this claim. Never revive a terminal run or a settled startup.
           const stopRecovery = input.restartRecovery?.kind === "reattach_remote_runner"
             && await readClaimedNativeStopRecovery(tx as unknown as Db, { ...boundRun, id: input.execution.binding.runId }, leaseOwner);
-          if ((cleanupOnly && !stopRecovery) || boundRun.status !== "running" || (boundRun.resultJson?.startupCancellation && !stopRecovery) ||
-              coordinator.phase === "terminal_failure") {
+          if (boundRun.status !== "running" || coordinator.phase === "terminal_failure" ||
+              (!stopRecovery && (cleanupOnly || boundRun.resultJson?.startupCancellation || boundRun.resultJson?.executionCancellation))) {
             throw new NativeCancellationPendingRecoveryError();
           }
           const cancellationIntent = record(
@@ -16476,6 +16502,15 @@ async function executePaperclipNativeSessionAttempt(
         }
       : input.execution;
   try {
+    if (requireSameSession) {
+      keptCrash = await readKeptPiCrash(input.db, input.execution.binding);
+      const checkpoint = await controlPlane.loadSessionCheckpoint();
+      if (!keptCrash || input.execution.provider.kind !== "pi_rpc" || nativeSessionKey(input.execution) !== keptCrash.nativeSessionId
+        || checkpoint?.sessionId !== keptCrash.sessionId || checkpoint.providerSessionId !== keptCrash.providerSessionId
+        || checkpoint.providerRecoveryPolicy !== "same_session_only") {
+        throw new NativeCheckpointResumeRefusedError("pi_crash_resume_refused", "The saved Pi conversation could not be resumed exactly after a provider crash.");
+      }
+    }
     const usesPluginTask = input.runnerExecutionTarget?.kind === "remote" && input.runnerExecutionTarget.transport === "sandbox" && !!input.runnerExecutionTarget.runnerTask;
     const prepareRunnerEnvironment = async () => {
       if (needsCoreGitHubAccess(input) && input.execution.schema !== "paperclip.native-execution-input.v6" && input.execution.schema !== "paperclip.native-execution-input.v8") {
@@ -17265,7 +17300,15 @@ async function executePaperclipNativeSessionAttempt(
         const providerTurnWait = nativeProviderStartedTurns(input.execution.provider)
           ? await nativeProviderTurnWaitOptions(input.db, input.execution.binding) : undefined;
         const runExecution = () => runAsCallingRun(input.execution.binding.runId, trace, async () => {
-          const stateLossCheckpoint = priorOwnerRetired && !existingWarmSession
+          if (keptCrash) {
+            const checkpoint = persistedWarmSession ?? await controlPlane.loadSessionCheckpoint();
+            if (existingWarmSession || checkpoint?.sessionId !== keptCrash.sessionId || checkpoint.providerSessionId !== keptCrash.providerSessionId
+              || checkpoint.identity.sessionId !== keptCrash.nativeSessionId) {
+              throw new NativeCheckpointResumeRefusedError("pi_crash_resume_refused", "The saved Pi conversation changed before dispatch.");
+            }
+            persistedWarmSession = { ...checkpoint, providerRecoveryPolicy: "same_session_only" };
+          }
+          const stateLossCheckpoint = !requireSameSession && priorOwnerRetired && !existingWarmSession
             ? (persistedWarmSession ?? await controlPlane.loadSessionCheckpoint())
             : null;
           return executeNativeSession({
@@ -17289,7 +17332,7 @@ async function executePaperclipNativeSessionAttempt(
               // Commit settlement before throwing so returned input survives.
               const admitted = await input.db.transaction(async tx => {
                 const binding = input.execution.binding;
-                await tx.select({ id: issues.id }).from(issues).where(and(
+                const [task] = await tx.select(crashTurnTaskFields).from(issues).where(and(
                   eq(issues.id, binding.issueId), eq(issues.companyId, binding.companyId))).for("update");
                 const [run] = await tx.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.id, binding.runId),
                   eq(heartbeatRuns.companyId, binding.companyId), eq(heartbeatRuns.agentId, binding.agentId))).for("update");
@@ -17301,17 +17344,27 @@ async function executePaperclipNativeSessionAttempt(
                   });
                   return null;
                 }
+                if (run && !crashTurnStillOwned(task, run)) {
+                  throw new NativeCheckpointResumeRefusedError("pi_crash_resume_refused", "The task changed before the resumed turn could start.");
+                }
                 const [reserved] = await tx.update(heartbeatRuns).set({
                   resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || '{"firstTurnDispatchCommitted":true}'::jsonb`,
                 }).where(and(
                   eq(heartbeatRuns.id, binding.runId), eq(heartbeatRuns.companyId, binding.companyId),
                   eq(heartbeatRuns.agentId, binding.agentId), eq(heartbeatRuns.status, "running"),
                   sql`${heartbeatRuns.resultJson}->'startupCancellation' is null`,
+                  sql`${heartbeatRuns.resultJson}->'executionCancellation' is null`,
                   sql`${heartbeatRuns.resultJson}->'personStopHeld' is null`,
                   sql`(${heartbeatRuns.resultJson}->'personStop' is null or ${heartbeatRuns.resultJson}->'firstTurnDispatchCommitted' = 'true'::jsonb)`,
                   sql`not (coalesce(${heartbeatRuns.resultJson}#>>'{nativeCancellation,scope}', '') = 'run'
                     and coalesce(${heartbeatRuns.resultJson}#>>'{nativeCancellation,dispatchState}', '') in ('pending', 'acknowledged'))`,
                 )).returning({ id: heartbeatRuns.id });
+                // Opening the session can outlast a read grant. Reauthorize the
+                // saved prompt under the same locks, before committing delivery
+                // or consuming queued input. A denial rolls the reservation back.
+                if (reserved && run && await savedStallNoticeDenied(tx as unknown as Db, run)) {
+                  throw new StallNoticeDeniedError();
+                }
                 return reserved && { ...reserved, parkedOpening: run ? parkedInputOpeningIds(run).length > 0 : false };
               }).then(reserved => (input.afterFirstTurnAdmitted?.(Boolean(reserved)), reserved), // outside the run-row lock
                 error => { input.afterFirstTurnAdmitted?.(false); throw error; });
@@ -17332,6 +17385,15 @@ async function executePaperclipNativeSessionAttempt(
               if (existingWarmSession) runnerdBackend?.bindDiagnosticSession?.(existingWarmSession);
               // A new Runner receives the consumed environment now, not at the gate: re-admit it first.
               else await input.admitFreshRunnerLaunch?.();
+              // Backend setup can outlast a Reset Sessions. Recheck the live writer
+              // at Runner admission, without holding a database lock over provider I/O.
+              if (keptCrash) {
+                const current = await readKeptPiCrash(input.db, input.execution.binding);
+                if (!current || current.sourceRunId !== keptCrash.sourceRunId || current.nativeSessionId !== keptCrash.nativeSessionId
+                  || current.sessionId !== keptCrash.sessionId || current.providerSessionId !== keptCrash.providerSessionId) {
+                  throw new NativeCheckpointResumeRefusedError("pi_crash_resume_refused", "The saved Pi conversation changed before Runner launch.");
+                }
+              }
               // Invalidate prior stop evidence before a backend can spawn.
               await appendHeartbeatRunEvent(input.db, {
                 companyId: input.execution.binding.companyId,
@@ -17547,6 +17609,7 @@ async function executePaperclipNativeSessionAttempt(
               );
             },
             onSession: async (session) => {
+              if (session && requireSameSession) crashResumeOpened = true;
               // Publication proves that the successor Runner started successfully.
               // Persist before a held run can survive another server restart. A new
               // provider generation differs from this exact key and remains a loss.
@@ -17814,7 +17877,7 @@ async function executePaperclipNativeSessionAttempt(
                   throw new NativeCancellationPendingRecoveryError();
                 }
                 if (!currentRun || currentRun.status !== "running" ||
-                    currentRun.resultJson?.startupCancellation ||
+                    currentRun.resultJson?.startupCancellation || currentRun.resultJson?.executionCancellation ||
                     (cancellation.scope === "run" &&
                       ["pending", "acknowledged"].includes(String(cancellation.dispatchState)))) {
                   if (input.restartRecovery?.kind === "reattach_remote_runner") {
@@ -18227,7 +18290,13 @@ async function executePaperclipNativeSessionAttempt(
       }).where(and(eq(heartbeatRuns.id, input.execution.binding.runId), eq(heartbeatRuns.companyId, input.execution.binding.companyId),
         eq(heartbeatRuns.status, "running"), sql`not (coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) ? 'sandboxDiskFull')`))
         .catch(() => undefined);
-      const startupClassifiedFailureCode = nativeSessionFailureSourceCode(error, sandboxDiskFullObserved);
+      const startupFailure = nativeSessionFailureSourceCode(error, sandboxDiskFullObserved);
+      // The Runner may refuse run.attach without a typed provider failure. This is the one
+      // authorized attempt, not an interrupted turn to retry or a request for a fresh provider.
+      const startupClassifiedFailureCode = requireSameSession && !crashResumeOpened && (
+        startupFailure === "native_session_interrupted" || startupFailure === NATIVE_PROVIDER_STATE_INCOMPATIBLE
+        || startupFailure === "provider_session_open_rejected" || startupFailure === "provider_session_open_timeout"
+      ) ? NATIVE_CHECKPOINT_RESUME_REFUSED : startupFailure;
       // A timed-out session.open may still have opened a provider session
       // before its runner stopped. The same-run retry must not reuse it.
       const classifiedFailureCode = startupClassifiedFailureCode === "provider_session_open_timeout" &&
@@ -18379,10 +18448,16 @@ async function executePaperclipNativeSessionAttempt(
           return null;
         })
         : null;
+      // A continuation submits a task opening. Never turn a maintenance control into task work.
+      const crashSession = phase === "terminal_failure" && failureCode === NATIVE_PROVIDER_PROCESS_CRASHED
+        && !input.sessionCompaction && !input.sessionGoalControl && !input.resumeSessionGoalHeartbeat
+        && input.execution.provider.kind === "pi_rpc" && !requireSameSession
+        ? await firstPiCrashSession(input.db, input.execution.binding) : null;
       const recoveryProjection = nativeSessionRecoveryProjection({
         phase,
         failureCode,
         agentId: input.execution.binding.agentId,
+        sessionKeptOnContinuation: crashSession !== null,
       });
       const { exhausted } = recoveryProjection;
       const integrityFailure =
@@ -18605,6 +18680,8 @@ async function executePaperclipNativeSessionAttempt(
                   ? providerLimit.nextAction
                   : sourceFailureCode === "native_provider_output_without_result"
                   ? "The provider produced output but no complete answer could be saved. This question remains unanswered. Automatic retries are stopped; nothing was re-sent."
+                  : sourceFailureCode === INTERACTION_DELIVERY_DENIED
+                  ? STALL_NOTICE_DENIED_ACTION
                   : sourceFailureCode === "native_permission_declined"
                   ? "Provider permission was declined. Inspect the task and give explicit direction before starting further provider work. Automatic recovery is stopped."
                   : sourceFailureCode === "native_provider_approval_required"
@@ -18739,13 +18816,14 @@ async function executePaperclipNativeSessionAttempt(
           terminalRunToReport = updatedRun;
         }
         const stillOwnsTask =
+          (updatedRun.resultJson?.firstTurnDispatchCommitted === true || crashTurnStillOwned(failureTask, updatedRun)) &&
           failureTask?.assigneeAgentId === input.execution.binding.agentId &&
           ["in_progress", "in_review"].includes(failureTask.status) &&
           (!failureTask.executionRunId ||
             failureTask.executionRunId === input.execution.binding.runId) &&
           (!failureTask.checkoutRunId ||
             failureTask.checkoutRunId === input.execution.binding.runId);
-        const resumeRefusedSuccessor = !ownershipUnverified && stillOwnsTask && phase === "terminal_failure"
+        const resumeRefusedSuccessor = !requireSameSession && !ownershipUnverified && stillOwnsTask && phase === "terminal_failure"
           && (sourceFailureCode === "runner_task_admission_rejected" || providerRefusedResume)
           // Ours (T11c): never a fresh session after a refused stale or missing checkpoint, however wrapped.
           && !findNativeCheckpointResumeRefusal(error)
@@ -18826,6 +18904,8 @@ async function executePaperclipNativeSessionAttempt(
               statusVersion: failureBlockStatusVersion,
             } } : {}),
             coordinatorAttempt: attempt,
+            ...(crashSession ? { crashSession, crashStatusVersion: failureTask!.statusVersion,
+              crashStatusDecisionId: failureTask!.lastStatusDecisionId } : {}),
             sourceFailureCode,
             ...(remoteRunnerRecovery ? { remoteRunnerRecovery } : {}),
             ...(pluginTaskError ? { pluginTaskError } : {}),
@@ -18847,6 +18927,8 @@ async function executePaperclipNativeSessionAttempt(
               ? providerLimit.nextAction
               : sourceFailureCode === "native_provider_output_without_result"
               ? "The provider produced output but no complete answer could be saved. This question remains unanswered. Automatic retries are stopped; nothing was re-sent."
+              : sourceFailureCode === INTERACTION_DELIVERY_DENIED
+              ? STALL_NOTICE_DENIED_ACTION
               : sourceFailureCode === "native_permission_declined"
               ? "Provider permission was declined. Inspect the task and give explicit direction before starting further provider work. Automatic recovery is stopped."
               : sourceFailureCode === "native_provider_approval_required"
@@ -24091,7 +24173,10 @@ async function createRunnerdBackendWithinSessionClaim(
     let transientReadRefused = false;
     const providerBytes = warmBytes ? Buffer.from(warmBytes[1] ?? "", "base64").toString("utf8") : undefined;
     const readProviderState = async () => providerBytes !== undefined ? record(JSON.parse(providerBytes)) : readRemoteRunnerProviderState({
-      runner: activeRemoteCommandRunner,
+      // SSH sync supports files only. Keep it off the runner used for directory staging and backups.
+      runner: remoteTarget?.transport === "ssh"
+        ? createSshCommandManagedRuntimeRunner({ spec: remoteTarget.spec, fileSync: true })
+        : activeRemoteCommandRunner,
       stateDirectory: remoteStateDirectory,
       execution: input.execution,
     });
@@ -26558,7 +26643,8 @@ async function createRunnerdBackendWithinSessionClaim(
             sql`${heartbeatRuns.id} <> ${input.execution.binding.runId}`,
           )).orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(allowed);
           const crashesBefore = nativeProviderCrashesOnSandbox(earlier, providerLeaseId);
-          const repeated = crashesBefore >= allowed;
+          // A kept session has no replacement budget, including on a host without a sandbox lease.
+          const repeated = crashesBefore >= allowed && snapshot.providerRecoveryPolicy !== "same_session_only";
           logger.warn({ runId: input.execution.binding.runId, nativeSessionId: snapshot.identity.sessionId,
             providerLeaseId, providerFailureCode: result.providerFailure?.providerCode ?? null,
             providerFailedStage: result.providerFailedStage ?? null,

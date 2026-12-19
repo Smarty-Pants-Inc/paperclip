@@ -109,6 +109,7 @@ import {
 } from "../packages/db/src/index.js";
 import { loadConfig } from "../server/src/config.js";
 import { companyService } from "../server/src/services/companies.js";
+import { claimCompaniesForDeletion } from "../server/src/services/company-deletion.js";
 import { accessService } from "../server/src/services/access.js";
 import { issueService } from "../server/src/services/issues.js";
 import { issueThreadInteractionService } from "../server/src/services/issue-thread-interactions.js";
@@ -189,6 +190,14 @@ async function teardown(db: Db) {
     .select({ id: companiesTable.id })
     .from(companiesTable)
     .where(eq(companiesTable.name, DEMO_COMPANY_NAME));
+  // Refuse the entire reseed before archiving any match or removing demo rows.
+  try {
+    await claimCompaniesForDeletion(db, existing.map(company => company.id));
+  } catch (error) {
+    const code = (error as { details?: { code?: string } }).details?.code;
+    if (code !== "company_run_history_retained" && code !== "company_records_retained") throw error;
+    throw new Error("A demo company has retained records. Nothing was changed. Seed into a fresh database instead.");
+  }
   for (const company of existing) {
     // company-deletion.ts does not delete these tables, and decisions.origin_run_id
     // keeps a FK onto heartbeat_runs that blocks the standard delete. Remove the

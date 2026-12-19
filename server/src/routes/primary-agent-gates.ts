@@ -3,7 +3,7 @@ import { eq, type SQL } from "drizzle-orm";
 import { issues, type Db } from "@paperclipai/db";
 import { isUuidLike, normalizeIssueIdentifier, type DecisionOption } from "@paperclipai/shared";
 import { forbidden, notFound } from "../errors.js";
-import { authorizationDeniedDetails, authorizationService, primaryAgentRuleAlwaysAllows } from "../services/authorization.js";
+import { authorizationDeniedDetails, authorizationService, ownerPrimaryAccess, primaryAgentRuleAlwaysAllows } from "../services/authorization.js";
 import { primaryAgentService } from "../services/primary-agent.js";
 import { hasCompanyAccess } from "./authz.js";
 
@@ -197,6 +197,9 @@ export function primaryConversationWriteGate(db: Db) {
     if (primaryAgentRuleAlwaysAllows(req.actor)) return next();
     const issue = await gatedIssueByReference(db, req.params.id as string);
     if (issue && narrowsOwnConversation(req, issue)) return next();
+    // The grant routes still verify the issue and the grant subject under company scope.
+    if (issue && req.method === "POST" && /^\/access-grants(?:\/[^/]+\/revoke)?\/?$/i.test(req.path)
+        && await ownerPrimaryAccess(db, req.actor, issue.companyId)) return next();
     // Peer messaging does not grant PATCH, file, document or hold changes.
     await assertMayWriteConversation(db, req, issue, req.method === "POST" && /^\/comments\/?$/i.test(req.path));
     next();

@@ -3,7 +3,7 @@ import { issueComments, issues, issueThreadInteractions, type Db } from "@paperc
 import type { ExecutionContinuationEnvelope } from "@paperclipai/shared";
 import { normalizedContentHash } from "@paperclipai/shared/portability-hash";
 import { publishActivity, type ActivityPublication } from "./activity-log.js";
-import { PROVIDER_INPUT_ANSWER_WITHHELD, PROVIDER_INPUT_ID_HOLDS_VALUE, providerInputRedactor, writeUnmaskableAnswerNotice } from "./provider-input-redaction.js";
+import { PROVIDER_INPUT_ANSWER_WITHHELD, PROVIDER_INPUT_ID_HOLDS_VALUE, providerInputRedactor, writeUnmaskableAnswerNotice, type ProviderExcerpts } from "./provider-input-redaction.js";
 import { carriedAnswerInteractionIds, failRefusedWakeAnswers } from "./question-response-delivery.js";
 import { isAssignmentRefusal } from "./project-access-denial.js";
 
@@ -203,7 +203,7 @@ function record(value: unknown) {
 }
 
 /** Project a fresh copy for each whole-context write. The live envelope still owns the original message revisions. */
-export async function preparedContextSnapshot(db: Db, context: Record<string, unknown>, scope: RunScope) {
+export async function preparedContextSnapshot(db: Db, context: Record<string, unknown>, scope: RunScope & { providerExcerpts?: ProviderExcerpts }) {
   let wake = record(context.paperclipWake);
   const action = record(record(wake?.blockerStall)?.recoveryAction);
   if (action?.ownerType === "agent" && isAssignmentRefusal(action.cause)) {

@@ -656,6 +656,19 @@ describe.skipIf(!support.supported)("another person's primary agent is read-only
     expect(await listIds({ Cookie: cookies.get(member)! }), "control: the member").toContain(byMember!.id);
   });
 
+  // Older servers saved these reminders without proving the originating run.
+  async function oldAgentReminder(agentId: string, chatId: string, message: string) {
+    return server.db.transaction(async tx => {
+      const nextRunAt = new Date(Date.now() + 3_600_000);
+      const [post] = await tx.insert(scheduledBoardPosts).values({ companyId, target: chatId, issueId: chatId,
+        message, nextRunAt, status: "scheduled", authorAgentId: agentId }).returning();
+      await tx.insert(activityLog).values({ companyId, actorType: "agent", actorId: agentId, agentId,
+        responsibleUserId: owner, runId: null, action: "schedule.created", entityType: "scheduled_board_post",
+        entityId: post!.id, details: { target: chatId, nextRunAt: nextRunAt.toISOString(), intervalMs: null } });
+      return post!.id;
+    });
+  }
+
   it("(3m) an agent sees no receipt, acting for nobody or for the owner, nor one with no record of whom it was for", async () => {
     const agentId = await mainAgent(owner);
     const chatId = await chatWith(owner, agentId);
@@ -679,11 +692,7 @@ describe.skipIf(!support.supported)("another person's primary agent is read-only
       await setDefault(owner);
       // The shared agent, acting for the owner, schedules a private note into the owner's chat, which the owner then
       // makes private.
-      const made = await fetch(`${server.apiUrl}/api/companies/${companyId}/schedules`, { method: "POST",
-        headers: { "Content-Type": "application/json", Authorization: `Bearer ${ownerKey}` },
-        body: JSON.stringify({ target: chatId, message: "The owner's private note", in: "1h" }) });
-      expect(made.status, await made.clone().text()).toBe(201);
-      const scheduleId = ((await made.json()) as { id: string }).id;
+      const scheduleId = await oldAgentReminder(shared, chatId, "The owner's private note");
       expect(await status(owner, "PATCH", `/issues/${chatId}`, { visibility: "private" })).toBe(200);
       expect.soft(await listIds(forNobody), "acting for nobody, the default person being the owner").not.toContain(scheduleId);
       expect(await listIds(ownerKey), "nor an agent acting for the owner").not.toContain(scheduleId);
@@ -722,10 +731,13 @@ describe.skipIf(!support.supported)("another person's primary agent is read-only
     };
     try {
       await setDefault(owner);
-      // The unattended run is attributed to the company's default person, the owner, and schedules a note into their chat.
-      const made = await api("POST", `/companies/${companyId}/schedules`, { target: chatId, message: "A note from an unattended run", in: "1h" });
-      expect(made.status, await made.clone().text()).toBe(201);
-      const scheduleId = ((await made.json()) as { id: string }).id;
+      // An unattended timer has no originating task. Only the older, already saved schedule exists.
+      const message = "A note from an unattended run";
+      const made = await api("POST", `/companies/${companyId}/schedules`, { target: chatId, message, in: "1h" });
+      expect.soft(made.status).toBe(403);
+      expect.soft(await server.db.select({ id: scheduledBoardPosts.id }).from(scheduledBoardPosts)
+        .where(eq(scheduledBoardPosts.issueId, chatId))).toHaveLength(0);
+      const scheduleId = await oldAgentReminder(shared, chatId, message);
       expect(await status(owner, "PATCH", `/issues/${chatId}`, { visibility: "private" }), "the owner makes the chat private").toBe(200);
       expect.soft(await listIds(), "no receipt for a target it cannot read, by an inferred identity").not.toContain(scheduleId);
       // Nor is it delivered into the owner's chat as the owner when due.
@@ -793,7 +805,7 @@ describe.skipIf(!support.supported)("another person's primary agent is read-only
       .where(and(eq(activityLog.entityId, id), eq(activityLog.action, action)));
     // A series the member scheduled into the owner's chat before the rule; the owner then makes the chat private.
     const [made] = await server.db.insert(scheduledBoardPosts).values({ companyId, target: chatId, issueId: chatId, intervalMs: 3_600_000,
-      message: "A series from before", nextRunAt: new Date(Date.now() - 5_000), status: "scheduled", authorUserId: member }).returning();
+      message: "A series from before", nextRunAt: new Date(Date.now() + 3_600_000), status: "scheduled", authorUserId: member }).returning();
     expect(await status(owner, "PATCH", `/issues/${chatId}`, { visibility: "private" }), "the owner makes the chat private").toBe(200);
     const wakes: string[] = [];
     const tick = async () => {
