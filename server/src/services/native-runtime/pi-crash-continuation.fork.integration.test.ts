@@ -27,7 +27,7 @@ import { models } from "@paperclipai/adapter-codex-local";
 // not sessionIdBefore, proves the requested thread. The release rig separately checks the installed Pi driver.
 describeEmbeddedPostgres("Pi provider crash at run.attach", () => {
   const fixture = nativeRestartFixture();
-  async function task(firstFault: "exit" | "timeout" = "exit", duringCrash?: "workspace" | "message" | "publication" | "compact") {
+  async function task(firstFault: "exit" | "timeout" = "exit", duringCrash?: "workspace" | "message" | "publication" | "reset" | "compact") {
     const { companyId, runtimeRoot, temporary } = fixture.current;
     const db = createDb(temporary.connectionString);
     const agentId = randomUUID(), issueId = randomUUID(), owner = randomUUID();
@@ -125,7 +125,7 @@ child.on('exit', code => process.exit(code ?? 0));
       return { descriptor: async () => (await backend).descriptor(), openSession: async input => (await backend).openSession(input),
         recoverSession: async (session, options) => {
           const result = await (await backend).recoverSession!(session, options);
-          if (result.failureClass === "provider_process_crashed" && duringCrash === "publication") {
+          if (result.failureClass === "provider_process_crashed" && (duringCrash === "publication" || duringCrash === "reset")) {
             // Hold just this wake, not the issue or the session. failRun waits in setWakeupStatus
             // after the executor commits, so a second connection can run disposition first.
             let releaseDriver!: () => void;
@@ -139,6 +139,10 @@ child.on('exit', code => process.exit(code ?? 0));
               const [saved] = await tx.select().from(agentTaskSessions).where(and(eq(agentTaskSessions.companyId, companyId),
                 eq(agentTaskSessions.agentId, agentId), eq(agentTaskSessions.taskKey, issueId)));
               await settleUnrecoverableExecutions(db, new Date());
+              if (duringCrash === "reset") {
+                const reset = await heartbeat.resetRuntimeSession(agentId, { taskKey: issueId });
+                expect(reset?.clearedTaskSessions).toBe(1);
+              }
               return { pointer: saved!.lastRunId, owner: (await holds())[0]!.ownerType };
             });
             await Promise.race([locked, earlyPass]);
@@ -240,6 +244,8 @@ child.on('exit', code => process.exit(code ?? 0));
     const runs = await t.recover("ok");
     expect(runs).toHaveLength(3);
     const next = runs[2]!;
+    if (carrier === "run-detail Retry") expect(next).toMatchObject({ retryOfRunId: t.crashed.id,
+      contextSnapshot: { wakeReason: "retry_failed_run", requireSameSession: true } });
     expect(next.contextSnapshot?.forceFreshSession === true).toBe(carrier === "/new");
     if (carrier === "move_forward") {
       // Retry on this projectless task selects an isolated workspace. With the implicit reset
@@ -259,6 +265,32 @@ child.on('exit', code => process.exit(code ?? 0));
       sessionId: t.checkpoint.sessionId, providerSessionId: t.checkpoint.providerSessionId } } });
   }, 120_000);
 
+  realProcessIt("Retry of a different failed run keeps its own source and implicit reset", async () => {
+    const t = await task();
+    const earlier = randomUUID();
+    await t.db.insert(heartbeatRuns).values({ companyId: t.companyId, agentId: t.agentId, id: earlier,
+      status: "failed", createdAt: new Date(t.first.createdAt.getTime() - 1), finishedAt: t.first.createdAt,
+      errorCode: "adapter_failed", contextSnapshot: { issueId: t.issueId },
+      resultJson: { executionRecovery: { kind: "bootstrap", providerWorkStarted: false } } });
+    await t.settle();
+    const retry = await t.heartbeat.wakeup(t.agentId, { source: "on_demand", triggerDetail: "manual", reason: "retry_failed_run",
+      failedRunId: earlier, requestedByActorType: "user", requestedByActorId: t.owner, payload: { issueId: t.issueId },
+      contextSnapshot: { triggeredBy: "board", actorId: t.owner, responsibleUserId: t.owner, forceFreshSession: false } });
+    const runs = await t.recover("ok");
+    expect(runs.find(run => run.id === retry?.id)).toMatchObject({ retryOfRunId: earlier, status: "succeeded",
+      contextSnapshot: { forceFreshSession: true } });
+    expect(await t.opens()).toEqual(["thread/start:-", t.resume, "thread/start:-"]);
+  }, 120_000);
+
+  realProcessIt("Reset Sessions during the publication wait cannot be undone by failure completion", async () => {
+    const t = await task("exit", "reset");
+    expect(t.earlyPass).toEqual({ pointer: t.first.id, owner: "system" });
+    const runs = await t.recover("ok");
+    expect({ calls: await t.opens(), runs: runs.length }).toEqual({ calls: ["thread/start:-", t.resume], runs: 2 });
+    expect(await t.db.select({ id: agentTaskSessions.id }).from(agentTaskSessions).where(and(eq(agentTaskSessions.companyId, t.companyId),
+      eq(agentTaskSessions.agentId, t.agentId), eq(agentTaskSessions.taskKey, t.issueId)))).toEqual([]);
+  }, 120_000);
+
   realProcessIt.each(["pending", "claimed", "selected"])("Reset Sessions wins over a %s Pi recovery", async phase => {
     const t = await task();
     await t.settle();
@@ -274,7 +306,26 @@ child.on('exit', code => process.exit(code ?? 0));
     expect(await t.db.select({ id: agentTaskSessions.id }).from(agentTaskSessions).where(and(eq(agentTaskSessions.companyId, t.companyId),
       eq(agentTaskSessions.agentId, t.agentId), eq(agentTaskSessions.taskKey, t.issueId)))).toEqual([]);
     expect((await t.holds()).filter(h => h.status === "active")).toMatchObject([{ ownerType: "board" }]);
+    if (phase === "pending") {
+      expect(runs).toHaveLength(2);
+      expect((await t.holds())[0]!.evidence.continuationDelivery).toBe("invalidated");
+    }
     expect(await t.recover("ok")).toHaveLength(runs.length);
+  }, 120_000);
+
+  realProcessIt("a different session writer cannot authorize a kept crash even with the same session id", async () => {
+    const t = await task();
+    await t.settle();
+    t.edits.beforeDispatch = async () => {
+      await t.db.update(agentTaskSessions).set({ lastRunId: t.first.id }).where(and(eq(agentTaskSessions.companyId, t.companyId),
+        eq(agentTaskSessions.agentId, t.agentId), eq(agentTaskSessions.taskKey, t.issueId)));
+    };
+    await t.recover("ok");
+    expect(await t.opens()).toEqual(["thread/start:-", t.resume]);
+    expect(await t.db.select({ lastRunId: agentTaskSessions.lastRunId }).from(agentTaskSessions).where(and(
+      eq(agentTaskSessions.companyId, t.companyId), eq(agentTaskSessions.agentId, t.agentId), eq(agentTaskSessions.taskKey, t.issueId))))
+      .toEqual([{ lastRunId: t.first.id }]);
+    expect((await t.holds()).filter(h => h.status === "active")).toMatchObject([{ ownerType: "board" }]);
   }, 120_000);
 
   realProcessIt("Compact now cannot turn into task work after a Pi crash", async () => {

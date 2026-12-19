@@ -2,7 +2,7 @@ import { and, desc, eq, inArray, isNull, or, sql } from "drizzle-orm";
 import { agentWakeupRequests, heartbeatRuns, issueRecoveryActions, issues, type Db } from "@paperclipai/db";
 import { queuedCommentIdsFromRunContext, queuedCommentIdsFromWakePayload, withQueuedCommentIdsInRunContext, withQueuedCommentIdsInWakePayload } from "./issue-queued-comment-queue.js";
 import { FRESH_CONTINUATION_SCHEMA, freshContinuationKeepsSession, requiresCrashResume, settleCoalescedFreshContinuationHolds } from "./fresh-continuation-fallback.js";
-import { crashDecisionCurrent, NATIVE_PROVIDER_CRASH_HOLD_CAUSE } from "./native-runtime/native-terminal-hold.js";
+import { crashDecisionCurrent, crashSourceStillSaved, NATIVE_PROVIDER_CRASH_HOLD_CAUSE } from "./native-runtime/native-terminal-hold.js";
 import { inSavedOrder, unansweredHandedInputs } from "./conversation-owed-input.js";
 
 const LIVE_CONTINUATION_STATUSES = ["queued", "running"];
@@ -172,6 +172,7 @@ export async function undeliveredContinuation(tx: Db, input: { companyId: string
   const fresh = record.evidence.freshContinuation as { recordedAt?: unknown; isolation?: unknown } | undefined;
   const sourceRunId = (record.evidence.executionReconciliation as { runId?: unknown } | undefined)?.runId;
   if (typeof sourceRunId !== "string" || typeof fresh?.recordedAt !== "string") return null;
+  if (requiresCrashResume(record.evidence) && !await crashSourceStillSaved(tx, { ...input, runId: sourceRunId })) return null;
   const [intervening] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
     eq(heartbeatRuns.companyId, input.companyId), sql`${heartbeatRuns.id}::text <> ${sourceRunId}`,
     or(eq(heartbeatRuns.nativeIssueId, input.issueId), eq(heartbeatRuns.issueId, input.issueId),

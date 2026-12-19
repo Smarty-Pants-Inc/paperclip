@@ -1,5 +1,5 @@
 import { and, desc, eq, exists, inArray, ne, notExists, sql } from "drizzle-orm";
-import { heartbeatRuns, issueRecoveryActions, nativeRunFinalizations, nativeRunResults, statusDecisions, type Db } from "@paperclipai/db";
+import { agentTaskSessions, heartbeatRuns, issueRecoveryActions, nativeRunFinalizations, nativeRunResults, statusDecisions, type Db } from "@paperclipai/db";
 import { nativeCancelledTerminalCondition } from "./native-accepted-outcome.js";
 import { HELD_RECOVERY_BOUND_MS } from "../held-recovery-stop-at.js";
 
@@ -59,6 +59,19 @@ export async function firstPiCrashSession(db: Db, binding: RunBinding): Promise<
   return { nativeSessionId: run.nativeSessionId, sessionId: checkpoint.sessionId, providerSessionId: checkpoint.providerSessionId };
 }
 
+/** Admission holds the task lock. Serialize the handoff with a session reset;
+ * a historical checkpoint alone must never grant a wake. */
+export async function crashSourceStillSaved(tx: Db, binding: RunBinding) {
+  const [saved] = await tx.select({ id: agentTaskSessions.id }).from(agentTaskSessions).innerJoin(heartbeatRuns, and(
+    eq(heartbeatRuns.companyId, agentTaskSessions.companyId), eq(heartbeatRuns.agentId, agentTaskSessions.agentId),
+    eq(heartbeatRuns.id, agentTaskSessions.lastRunId), eq(heartbeatRuns.nativeIssueId, binding.issueId),
+    sql`${agentTaskSessions.sessionParamsJson}->>'sessionId' = ${heartbeatRuns.runnerProfileJson}#>>'{sessionCheckpoint,identity,sessionId}'`,
+  )).where(and(eq(agentTaskSessions.companyId, binding.companyId), eq(agentTaskSessions.agentId, binding.agentId),
+    eq(agentTaskSessions.adapterType, "paperclip_runner"), eq(agentTaskSessions.taskKey, binding.issueId),
+    eq(agentTaskSessions.lastRunId, binding.runId))).for("share", { of: agentTaskSessions });
+  return Boolean(saved);
+}
+
 /** A wake can demand an exact resume, but only the watchdog's committed delivery can authorize one.
  * In particular an unrelated wake naming a resolved hold cannot use its predecessor. */
 export async function readKeptPiCrash(db: Db, binding: RunBinding): Promise<KeptPiCrash | null> {
@@ -70,6 +83,11 @@ export async function readKeptPiCrash(db: Db, binding: RunBinding): Promise<Kept
       eq(issueRecoveryActions.cause, NATIVE_PROVIDER_CRASH_HOLD_CAUSE),
       sql`${issueRecoveryActions.id}::text = ${heartbeatRuns.contextSnapshot}->>'recoveryActionId'`,
       sql`${issueRecoveryActions.evidence}->>'continuationRunId' = ${heartbeatRuns.id}::text`,
+    )).innerJoin(agentTaskSessions, and(
+      eq(agentTaskSessions.companyId, heartbeatRuns.companyId), eq(agentTaskSessions.agentId, heartbeatRuns.agentId),
+      eq(agentTaskSessions.taskKey, binding.issueId), eq(agentTaskSessions.adapterType, "paperclip_runner"),
+      eq(agentTaskSessions.lastRunId, heartbeatRuns.retryOfRunId),
+      sql`${agentTaskSessions.sessionParamsJson}->>'sessionId' = ${issueRecoveryActions.evidence}#>>'{crashSession,nativeSessionId}'`,
     )).where(and(eq(heartbeatRuns.companyId, binding.companyId), eq(heartbeatRuns.id, binding.runId),
       eq(heartbeatRuns.agentId, binding.agentId), sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${binding.issueId}`));
   const fresh = row?.evidence.freshContinuation as { session?: string; failureCode?: string; sourceRunId?: string } | undefined;

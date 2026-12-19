@@ -19,7 +19,8 @@ import {
   type ReattachHoldScope,
 } from "./run-admission.js";
 import { continueFreshInTransaction, freshContinuationKeepsSession, recoveryOwnsAutomaticWake, isFreshIsolatedContinuationWake, requiresCrashResume, nativeSessionUntouchedBySourceRun, settleCoalescedFreshContinuationHolds } from "../fresh-continuation-fallback.js";
-import { crashDecisionCurrent } from "../native-runtime/native-terminal-hold.js";
+import { crashDecisionCurrent, crashSourceStillSaved } from "../native-runtime/native-terminal-hold.js";
+import { blockForProviderCrash } from "../native-interruption-continuation.js";
 import { continueBackedOffTaskForPersonInput, savedInputContinuationSource } from "../fresh-continuation-fallback.js";
 import { deliverContinuationAsRun, foldWaitingRetriesIntoContinuation, foldWaitingRetriesIntoRecordedContinuation, undeliveredContinuation,
   undeliveredContinuationContext } from "../fresh-continuation-retry-fold.js";
@@ -5064,6 +5065,13 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             }
             reconciledSourceRunId = sourceRunId;
             if (keptCrash) {
+              if (!await crashSourceStillSaved(tx as unknown as Db, { companyId: issue.companyId, issueId: issue.id,
+                agentId, runId: sourceRunId })) {
+                await blockForProviderCrash(tx as unknown as Db, issue, action, sourceRunId, "session_changed", new Date());
+                await settleCoalescedFreshContinuationHolds(tx as unknown as Db, { companyId: issue.companyId,
+                  primaryId: action.id, delivery: "invalidated" });
+                return { kind: "skipped" as const };
+              }
               // The task lock validated this watchdog's receipt. Carry it through checkout and final dispatch.
               enrichedContextSnapshot.crashStatusVersion = issue.statusVersion;
               enrichedContextSnapshot.crashStatusDecisionId = issue.lastStatusDecisionId;
@@ -5136,12 +5144,15 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             });
             return { kind: "skipped" as const };
           }
-          const continuationToDeliver = !systemWake && !executionReconciliationWake && !executionBlocker
+          const pendingContinuation = !systemWake && !executionReconciliationWake && !executionBlocker
             ? await undeliveredContinuation(tx as unknown as Db, { companyId: issue.companyId, issueId: issue.id, agentId }) : null;
+          // Run detail names one failed run. Never substitute another run's crash decision.
+          const continuationToDeliver = pendingContinuation?.requireSameSession && opts.failedRunId &&
+            opts.failedRunId !== pendingContinuation.sourceRunId ? null : pendingContinuation;
           if (continuationToDeliver) {
             Object.assign(enrichedContextSnapshot, undeliveredContinuationContext(continuationToDeliver, enrichedContextSnapshot));
-            // Move forward now carries the recorded decision. Withdraw only Retry's implicit reset, not /new.
-            if (continuationToDeliver.requireSameSession && opts.taskRetryRequestId && !opts.failedRunId && !failedChatRetry
+            // Move Forward and run-detail Retry both request fresh implicitly. Never withdraw /new.
+            if (continuationToDeliver.requireSameSession && (opts.taskRetryRequestId || opts.failedRunId) && !failedChatRetry
               && personRetryQuestionSource?.sourceRunId === continuationToDeliver.sourceRunId && opts.contextSnapshot?.forceFreshSession !== true)
               delete enrichedContextSnapshot.forceFreshSession;
             const explicitReset = opts.requestedByActorType === "user" && !opts.taskRetryRequestId && opts.contextSnapshot?.forceFreshSession === true;

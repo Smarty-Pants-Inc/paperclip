@@ -17972,7 +17972,9 @@ async function executePaperclipNativeSessionAttempt(
           return null;
         })
         : null;
+      // A continuation submits a task opening. Never turn a maintenance control into task work.
       const crashSession = phase === "terminal_failure" && failureCode === NATIVE_PROVIDER_PROCESS_CRASHED
+        && !input.sessionCompaction && !input.sessionGoalControl && !input.resumeSessionGoalHeartbeat
         && input.execution.provider.kind === "pi_rpc" && !requireSameSession
         ? await firstPiCrashSession(input.db, input.execution.binding) : null;
       const recoveryProjection = nativeSessionRecoveryProjection({

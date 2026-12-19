@@ -70,15 +70,20 @@ export async function handOffChangedCrashProvider(db: Db, run: typeof heartbeatR
   });
 }
 
-async function blockForProviderCrash(tx: Db, task: typeof issues.$inferSelect, action: typeof issueRecoveryActions.$inferSelect,
-  runId: string, reason: string, now: Date) {
+/** Caller holds the task and exact watchdog locks and has checked the status decision. */
+export async function blockForProviderCrash(tx: Db, task: Pick<typeof issues.$inferSelect, "id" | "companyId" | "status">,
+  action: typeof issueRecoveryActions.$inferSelect, runId: string, reason: string, now: Date) {
   const { companyId, id: issueId } = task;
   const blocked = await issueService(tx).update(issueId, { status: "blocked" }, tx);
   if (blocked?.status !== "blocked") throw new Error("provider_crash_block_not_recorded");
   await tx.update(issueRecoveryActions).set({ ownerType: "board", updatedAt: now,
-    ...(reason === "provider_changed" ? { status: "active", outcome: null, resolvedAt: null, resolutionNote: null,
-      nextAction: "The agent's provider changed. Restore the Pi provider before retrying the saved conversation." } : {}),
-    evidence: { ...action.evidence, nativeFailureBlock: { runId, statusVersion: blocked.statusVersion } },
+    ...(reason === "provider_changed" || reason === "session_changed" ? {
+      status: "active", outcome: null, resolvedAt: null, resolutionNote: null,
+      nextAction: reason === "session_changed"
+        ? "The saved conversation changed or was reset. Review the task before retrying."
+        : "The agent's provider changed. Restore the Pi provider before retrying the saved conversation." } : {}),
+    evidence: { ...action.evidence, nativeFailureBlock: { runId, statusVersion: blocked.statusVersion },
+      ...(reason === "session_changed" ? { continuationDelivery: "invalidated", continuationInvalidatedReason: reason } : {}) },
   }).where(eq(issueRecoveryActions.id, action.id));
   const { publication } = await persistActivity(tx, { companyId, actorType: "system", actorId: "execution-recovery",
     action: "issue.updated", entityType: "issue", entityId: issueId, runId,

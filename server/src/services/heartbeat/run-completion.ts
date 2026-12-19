@@ -60,6 +60,7 @@ import { isStorageUnavailableError, STORAGE_CREDENTIALS_REJECTED_MESSAGE, STORAG
 import { type RunSessionOutcome, resolveNextSessionState, normalizeUsageTotals, resolveCacheAdjustedCostUsd, resolveLedgerBiller, resolveLedgerCostStatus, normalizeLedgerBillingType, shouldResetTaskSessionForWake } from "./run-state.js";
 import { expediteFreshContinuationChecks, nativeSessionUntouchedByRun } from "../fresh-continuation-fallback.js";
 import { NATIVE_PROVIDER_CRASH_HOLD_CAUSE } from "../native-runtime/native-terminal-hold.js";
+import { NATIVE_CHECKPOINT_RESUME_REFUSED } from "../native-runtime/native-checkpoint-resume-stop.js";
 import { readGitConnectionFailure } from "../git-connection-failure.js";
 import { CONFIGURATION_INCOMPLETE_FAILURE_CODE, ConfigurationIncompleteFailure } from "./run-preparation.js";
 import { isWorkspaceValidationFailedRun, isWorkspaceValidationFailure, attachPaperclipSessionMetadataToSessionParams, sessionConfigMetadataOwingNotice } from "./workspaces.js";
@@ -2072,9 +2073,12 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
         // A native run that failed only on a controller's lease or hand-over, before any provider turn, ran nothing in
         // the task's session. The session the task names stays as it is, whatever this attempt prepared, unless the
         // run's own wake asked for a fresh session.
-        const sessionUntouched = taskKey && !goalCheckpointSession.current
+        // A refused crash resume never opened a turn. Re-publishing the pointer
+        // from preparation would undo a concurrent Reset Sessions or a new writer.
+        const sessionUntouched = (livenessRun.contextSnapshot?.requireSameSession === true &&
+          nativeTerminalFailureCode === NATIVE_CHECKPOINT_RESUME_REFUSED) || (taskKey && !goalCheckpointSession.current
           && !shouldResetTaskSessionForWake(livenessRun.contextSnapshot)
-          && await nativeSessionUntouchedByRun(db, { ...livenessRun, errorCode: failureErrorCode }).catch(() => false);
+          && await nativeSessionUntouchedByRun(db, { ...livenessRun, errorCode: failureErrorCode }).catch(() => false));
         if (
           taskKey && !sessionUntouched &&
           (goalCheckpointSession.current ||
@@ -2087,6 +2091,8 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
             agentId: agent.id,
             adapterType: agent.adapterType,
             taskKey,
+            ...(nativeTerminalFailureCode === NATIVE_PROVIDER_CRASH_HOLD_CAUSE && livenessRun.driverKind === "pi_rpc" && taskSession
+              ? { expectedSession: { id: taskSession.id, lastRunId: taskSession.lastRunId } } : {}),
             // A goal checkpoint's record was taken mid-run; the run's record is taken now, over all of its people.
             sessionParamsJson: attachPaperclipSessionMetadataToSessionParams(
               goalCheckpointSession.current?.params ?? previousSessionParams,
