@@ -100,7 +100,9 @@ describeEmbeddedPostgres("first-turn admission during a warm Codex launch", () =
       if (denied) {
         expect.soft(run!.errorCode).toBe(INTERACTION_DELIVERY_DENIED);
         const [owner] = await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, runId));
-        expect(owner).toMatchObject({ phase: "terminal_failure", failureCode: INTERACTION_DELIVERY_DENIED, nextAttemptAt: null });
+        expect(owner).toMatchObject({ phase: "terminal_failure", failureCode: INTERACTION_DELIVERY_DENIED, nextAttemptAt: null,
+          failureDetail: { nextAction: expect.stringContaining("Check access") } });
+        for (const { title } of summaries) expect(JSON.stringify(owner!.failureDetail)).not.toContain(title);
       }
     } finally {
       await closeIdleWarmNativeSessionsForRestart();
