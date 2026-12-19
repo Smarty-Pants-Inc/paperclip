@@ -2326,12 +2326,14 @@ export async function finalizeNativeRun(input: {
     else if (stoppedStatusOverride || stoppedContinuation)
       proposedDecision = { ...proposedDecision, statusAction: "preserve", toStatus: authoritativeStatus(authoritativeIssue.status),
         reasonCode: NATIVE_RESPONSE_WAKE_WAITING_REASON, unblockDescriptor: null, effects: [{ kind: "release_checkout" }] };
-    // A same-run stall notice can answer its wake, not start the blocked
-    // deliverable. A child escalation need not have an explicit blocker edge.
-    if (authoritativeIssue.status === "blocked" && proposedDecision.statusAction === "in_progress" &&
-        run.wakeupRequestId && coordinator.recoveryHistory?.some(entry => record(entry).blockerStallWakeId === run.wakeupRequestId)) {
+    // A verified stall notice owns no task transition, even when its result
+    // would request review, completion or a different blocker. Keep governance
+    // and workspace repair, never schedule more work from the notification.
+    if (authoritativeIssue.status === "blocked" && run.wakeupRequestId &&
+        coordinator.recoveryHistory?.some(entry => record(entry).blockerStallWakeId === run.wakeupRequestId)) {
       proposedDecision = { ...proposedDecision, statusAction: "preserve", toStatus: "blocked", unblockDescriptor: null,
-        effects: proposedDecision.effects.map(effect => effect.kind === "enqueue_continuation" ? { kind: "release_checkout" } : effect) };
+        effects: proposedDecision.effects.filter(effect => effect.kind === "create_interaction" || effect.kind === "release_checkout" ||
+          effect.kind === "release_run_resources" || (effect.kind === "record_finalization_error" && effect.cause === "workspace_finalization_failed")) };
     }
     proposedDecision = gateDoneOnConfiguredReview(proposedDecision, reviewStage, run.agentId);
     let decision = conversationNativeDecision({

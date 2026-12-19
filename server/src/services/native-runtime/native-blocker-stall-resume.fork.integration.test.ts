@@ -162,6 +162,14 @@ describe("same-run handover for a blocked task's stall notification", () => {
     });
     expect(sent).toBe(!revoked);
     expect(result.dispatched).toBe(!revoked);
+    if (!revoked) {
+      await tx.update(issueAccessGrants).set({ revokedAt: new Date() }).where(eq(issueAccessGrants.issueId, blocker));
+      const launch = await createPostgresRunDispatchAdapter(tx).admitReplacementRunnerLaunch!({
+        companyId, runId, recoveryLeaseOwner: claim!.leaseOwner, expectedStatus: "running", enforceContinuationOwnership: false,
+        configurationFence: async (_tx, _id, lockIssue) => lockIssue(),
+      });
+      expect(launch).toMatchObject({ admitted: false, reason: "The saved notification is no longer permitted" });
+    }
   }));
 
   it("reclaims only the same stalled notification, not the blocked deliverable", () => withWaiter(async tx => {
