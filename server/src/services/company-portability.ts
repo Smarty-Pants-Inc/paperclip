@@ -6217,16 +6217,13 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
       if (include.issues) {
         const routines = routineService(db);
 
-        // Labels resolved before the import's other writes may have been deleted while those were written (company,
-        // skills, agents, projects). The task writes would then fail on a missing label after them, so a deleted
-        // label is resolved again by name here, as an import that resolves its labels at this point does.
-        let resolvedLabels = importLabels;
-        if (resolvedLabels && (include.company || include.skills || include.agents || include.projects)) {
-          const currentLabelIds = new Set((await issues.listLabels(targetCompany.id)).map((label) => label.id));
-          const resolvedIds = [...resolvedLabels.labelIdByName.values(), ...resolvedLabels.existingTargetLabelIds];
-          if (resolvedIds.some((labelId) => !currentLabelIds.has(labelId))) resolvedLabels = null;
-        }
-        const { labelIdByName, existingTargetLabelIds, keptColorNames } = resolvedLabels ?? await resolveImportLabels(targetCompany.id);
+        // Labels resolved before the import's other writes can change while those are written (company, skills,
+        // agents, projects): a label deleted, renamed or given another label's name. An import that wrote any of
+        // them resolves its labels again here, by name against the catalog as it is now, as an import that resolves
+        // its labels only at this point does. The earlier pass still refused a label it cannot use before those writes.
+        const wroteSinceLabels = include.company || include.skills || include.agents || include.projects;
+        const resolvedLabels = importLabels && !wroteSinceLabels ? importLabels : await resolveImportLabels(targetCompany.id);
+        const { labelIdByName, existingTargetLabelIds, keptColorNames } = resolvedLabels;
         if (keptColorNames.length > 0) {
           warnings.push(`Existing label color${keptColorNames.length === 1 ? " was" : "s were"} kept for ${keptColorNames.join(", ")}; the imported bundle used different colors.`);
         }
