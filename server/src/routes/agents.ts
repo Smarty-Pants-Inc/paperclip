@@ -198,7 +198,7 @@ import type { AdapterAuthSignal, AdapterAuthSignalResponse, CodexAccountBindingC
 import { adapterSettingsService } from "../services/adapter-settings.js";
 import { skillVersionSelectionMap } from "../services/runtime-skill-selections.js";
 import { isFixedClaudeOAuthBinding, secretService } from "../services/secrets.js";
-import { authorizationDeniedDetails, authorizationService, issueReadSqlCondition } from "../services/authorization.js";
+import { agentPeerAccess, authorizationDeniedDetails, authorizationService, issueReadSqlCondition } from "../services/authorization.js";
 import { skillAccessService } from "../services/skill-access.js";
 import { agentActivitySummaryQuerySchema, countAgentActivitySince } from "../services/agent-activity-summary.js";
 import { buildAgentSkillSnapshotPayload } from "./agent-skills-runtime-helpers.js";
@@ -5087,7 +5087,12 @@ function inlineAgentFileMimeType(filename: string): string | null {
 
   // This only authorizes session reads. Session resets and adapter logins keep their board gates.
   async function canReadAgentSessions(req: Request, res: Response, agent: { id: string; companyId: string }) {
-    if (req.actor.type === "agent") return assertAgentReadAllowed(req, res, agent);
+    if (req.actor.type === "agent") {
+      if (!await agentPeerAccess(db, req.actor, agent.companyId, "session_read")) {
+        throw forbidden("Session state requires an owner's primary agent");
+      }
+      return assertAgentReadAllowed(req, res, agent);
+    }
     await assertBoardCanManageAgentsForCompany(req, agent.companyId);
     return true;
   }

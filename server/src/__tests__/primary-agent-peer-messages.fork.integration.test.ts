@@ -36,9 +36,10 @@ describe.skipIf(!recoveryPostgresSupport.supported)("primary agents acting for d
     else process.env.PAPERCLIP_CROSS_PROCESS_WORK = oldSplit;
   });
 
-  async function conversation(role: "member" | "owner" | "instance_admin", kind: "dashboard" | "private" | "open") {
+  async function conversation(role: "member" | "owner" | "instance_admin" | "unattended", kind: "dashboard" | "private" | "open",
+    primary = true) {
     const { db } = server;
-    const f = await server.fixture({ conversation: true, disableWakeOnDemand: true });
+    const f = await server.fixture({ conversation: role !== "unattended", disableWakeOnDemand: true });
     const { companyId, agentId, runId, foreignCompanyId } = f;
     const sender = f.responsibleUserId!;
     const person = randomUUID(), peer = randomUUID(), chat = randomUUID();
@@ -55,7 +56,7 @@ describe.skipIf(!recoveryPostgresSupport.supported)("primary agents acting for d
     await db.insert(agents).values({ companyId, id: peer, name: "Recipient's agent", createdByUserId: person,
       adapterType: "paperclip_runner", runtimeConfig: { heartbeat: { enabled: false, wakeOnDemand: false } }, status: "idle" });
     await db.insert(userCompanyPreferences).values([
-      { companyId, userId: sender, primaryAgentId: agentId, primaryAgentInitialized: true },
+      ...(primary && sender ? [{ companyId, userId: sender, primaryAgentId: agentId, primaryAgentInitialized: true }] : []),
       { companyId, userId: person, primaryAgentId: peer, primaryAgentInitialized: true },
     ]);
     await db.insert(issues).values({ companyId, id: chat, title: "Recipient's chat", responsibleUserId: person,
@@ -135,7 +136,70 @@ describe.skipIf(!recoveryPostgresSupport.supported)("primary agents acting for d
     }
   });
 
-  it.each(["member", "owner"] as const)("%s's agent reads open chat events and redacted session state", async role => {
+  it.each(["member", "owner", "instance_admin"] as const)("worker acting for a different %s cannot direct another person's primary agent", async role => {
+    const { call, companyId, peer, chat, agentId, runId, sender } = await conversation(role, "open", false);
+    const access = authorizationService(server.db);
+    for (const action of ["agent_config:update", "agent_instructions:update", "skill_config:update"] as const) {
+      const refusal = await access.decidePrimaryAgentControl({ actor: { type: "agent", agentId, companyId, runId,
+        source: "agent_jwt", onBehalfOfUserId: sender }, action, companyId, agentId: peer });
+      expect.soft(refusal?.reason, action).toBe("deny_primary_agent_owner");
+    }
+    expect.soft(await call(`/agents/${peer}/pause`, {})).toBe(403);
+    expect.soft(await call(`/issues/${chat}/comments`, { body: "Not a primary agent" })).toBe(403);
+    expect.soft(await call(`/agents/${peer}/wakeup`, { source: "on_demand" })).toBe(403);
+    expect.soft(await call(`/agents/${peer}/heartbeat/invoke`, {})).toBe(403);
+    expect.soft(await call(`/companies/${companyId}/issues`, { title: "Not authorized to direct this peer", assigneeAgentId: peer })).toBe(403);
+    expect.soft(await call(`/agents/${peer}/task-sessions`)).toBe(403);
+    expect.soft(await call(`/agents/${peer}/runtime-state`)).toBe(403);
+  });
+
+  it("a worker acting for the target's own person can still create work for that person's primary agent", async () => {
+    const f = await server.fixture({ connectionScenario: "fresh", disableWakeOnDemand: true });
+    const { companyId } = f;
+    const userId = f.responsibleUserId!, peer = randomUUID();
+    await server.db.update(companyMemberships).set({ membershipRole: "owner" }).where(and(
+      eq(companyMemberships.companyId, companyId), eq(companyMemberships.principalType, "user"),
+      eq(companyMemberships.principalId, userId)));
+    await server.db.insert(agents).values({ id: peer, companyId, name: "Owner's agent", createdByUserId: userId,
+      status: "idle", adapterType: "paperclip_runner", runtimeConfig: { heartbeat: { wakeOnDemand: false } } });
+    await server.db.insert(userCompanyPreferences).values({ companyId, userId, primaryAgentId: peer, primaryAgentInitialized: true });
+    const title = `Assigned by intake ${randomUUID()}`;
+    const receipt = await f.authority.execute({ tool: "create_task", callId: randomUUID(), arguments: {
+      idempotencyKey: randomUUID(), title, assigneeActorId: peer, status: "todo" } });
+    expect(receipt).toMatchObject({ task: { assigneeActorId: peer } });
+    expect(await server.db.select({ assigned: issues.assigneeAgentId }).from(issues)
+      .where(and(eq(issues.companyId, companyId), eq(issues.title, title)))).toEqual([{ assigned: peer }]);
+  });
+
+  it("an unattended worker retains assignment but gets no peer wake, message or session read", async () => {
+    const { call, companyId, peer, chat } = await conversation("unattended", "open", false);
+    expect(await call(`/companies/${companyId}/issues`, { title: "Existing assignment", assigneeAgentId: peer })).toBe(201);
+    expect(await call(`/issues/${chat}/comments`, { body: "Worker" })).toBe(403);
+    expect(await call(`/agents/${peer}/wakeup`, { source: "on_demand" })).toBe(403);
+    expect(await call(`/agents/${peer}/task-sessions`)).toBe(403);
+  });
+
+  it.each(["private", "dashboard"] as const)("only the owner's primary agent reads a peer's redacted %s session", async kind => {
+    const { call, companyId, sender, peer, chat, responseFor } = await conversation("owner", kind);
+    const marker = randomUUID(), privateValue = randomUUID();
+    await server.db.insert(agentTaskSessions).values({ companyId, agentId: peer, taskKey: chat, adapterType: "paperclip_runner",
+      sessionDisplayId: marker, sessionParamsJson: { sessionId: marker, apiKey: privateValue } });
+    for (const read of ["task-sessions", "runtime-state"]) {
+      const response = await responseFor(`/agents/${peer}/${read}`);
+      expect(response.status).toBe(200);
+      const text = await response.text();
+      expect(text.includes(marker)).toBe(true);
+      expect(text.includes(privateValue)).toBe(false);
+    }
+    // The same run, no longer the primary agent of an owner. No stale request authority.
+    await server.db.update(companyMemberships).set({ membershipRole: "member" }).where(and(
+      eq(companyMemberships.companyId, companyId), eq(companyMemberships.principalType, "user"),
+      eq(companyMemberships.principalId, sender)));
+    expect.soft(await call(`/agents/${peer}/task-sessions`)).toBe(403);
+    expect.soft(await call(`/agents/${peer}/runtime-state`)).toBe(403);
+  });
+
+  it.each(["owner", "instance_admin"] as const)("%s's agent reads open chat events and redacted session state", async role => {
     const { companyId, peer, chat, responseFor, call } = await conversation(role, "open");
     const targetRunId = randomUUID(), marker = randomUUID(), privateValue = randomUUID();
     const scope = { companyId, agentId: peer };

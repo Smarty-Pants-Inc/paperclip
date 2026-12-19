@@ -1142,22 +1142,27 @@ export async function readInstanceAdmin(db: Db | DbTransaction, userId: string):
 }
 
 /** The active company members whose primary agent this is (`user_company_preferences.primary_agent_id`). */
-export async function primaryAgentOwners(db: Db | DbTransaction, companyId: string, agentId: string) {
+export async function primaryAgentOwners(db: Db | DbTransaction, companyId: string, agentId: string, ownersOnly = false) {
   return db.select({ userId: userCompanyPreferences.userId, name: authUsers.name })
     .from(userCompanyPreferences)
     .innerJoin(companyMemberships, and(eq(companyMemberships.companyId, userCompanyPreferences.companyId),
       eq(companyMemberships.principalType, "user"), eq(companyMemberships.principalId, userCompanyPreferences.userId),
       eq(companyMemberships.status, "active")))
     .leftJoin(authUsers, eq(authUsers.id, userCompanyPreferences.userId))
-    .where(and(eq(userCompanyPreferences.companyId, companyId), eq(userCompanyPreferences.primaryAgentId, agentId)));
+    .where(and(eq(userCompanyPreferences.companyId, companyId), eq(userCompanyPreferences.primaryAgentId, agentId),
+      ownersOnly ? or(eq(companyMemberships.membershipRole, "owner"), sql`exists (select 1 from ${instanceUserRoles}
+        where ${instanceUserRoles.userId} = ${userCompanyPreferences.userId} and ${instanceUserRoles.role} = 'instance_admin')`) : undefined));
 }
 
-/**
- * The actors the primary-agent rule always lets through, known from the actor alone: no actor (the route answers),
- * an agent under its own grants with no person behind it, the local board, and a signed-in instance admin. The
- * rule's decisions below return null for each of them; routes ask this first so they look nothing up for them.
- * (An instance admin without the flag on the actor is found by the decisions' own lookup.)
- */
+/** Resolve the agent's current primary binding, never the person who happened to start its run.
+ * Management and redacted session reads additionally require the primary agent of an owner or admin. */
+export async function agentPeerAccess(db: Db | DbTransaction, actor: AuthorizationActor, companyId: string,
+  operation: "contact" | "session_read" | "manage") {
+  if (actor.type !== "agent" || !actor.agentId || actor.companyId !== companyId) return false;
+  return (await primaryAgentOwners(db, companyId, actor.agentId, operation !== "contact")).length > 0;
+}
+
+/** Only actors known to pass without a lookup. Agent access depends on a primary binding. */
 export function primaryAgentRuleAlwaysAllows(actor: AuthorizationActor): boolean {
   if (actor.type === "none") return true;
   if (actor.type === "agent") return !actor.onBehalfOfUserId?.trim();
@@ -1481,9 +1486,8 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
   }
 
   /**
-   * The primary-agent restriction on people does not stop agents in a company from communicating
-   * or assigning work. For changes to a peer, check the acting person's current role. This only
-   * lifts the primary-agent restriction; ordinary permissions and interaction policy still apply.
+   * Primary agents may communicate and assign work to peers. Changing a primary agent needs
+   * an owner's primary agent. Ordinary permissions and interaction policy still apply.
    */
   async function decidePrimaryAgentControl(input: {
     actor: AuthorizationActor;
@@ -1495,14 +1499,14 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
     if (input.actor.type === "agent" && input.actor.agentId === input.agentId) return null;
     const person = primaryAgentRulePerson(input.actor);
     if (input.actor.type === "agent" && !person) return null;
-    if (input.actor.type === "agent" && input.actor.agentId && input.actor.companyId === input.companyId && person) {
-      if (input.action === "agent:wake" || input.action === "tasks:assign" || input.action === "issue:comment") return null;
-      const membership = await getActiveMembership(input.companyId, "user", person);
-      if (membership?.membershipRole === "owner" || await isInstanceAdmin(person)) return null;
-    }
     if (await exemptFromPrimaryAgentRule(input.actor)) return null;
     const owners = await primaryAgentOwners(db, input.companyId, input.agentId);
+    // Keep the existing right to direct one's own primary agent, including through a worker.
     if (owners.length === 0 || owners.some((owner) => owner.userId === person)) return null;
+    if (input.actor.type === "agent") {
+      const contact = input.action === "agent:wake" || input.action === "tasks:assign" || input.action === "issue:comment";
+      if (await agentPeerAccess(db, input.actor, input.companyId, contact ? "contact" : "manage")) return null;
+    }
     return deny({
       action: input.action,
       reason: "deny_primary_agent_owner",
@@ -1543,18 +1547,19 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
   }
 
   /**
-   * A company agent can message a peer. A person still needs to own the conversation or be an
+   * A primary agent can message a peer. A person still needs to own the conversation or be an
    * instance admin. The ordinary issue and privacy checks apply to both.
    */
   async function decidePrimaryConversationWrite(
     actor: AuthorizationActor,
     conversation: { companyId: string; conversationAgentId: string | null; conversationUserId: string | null },
+    postingComment = false,
   ): Promise<AuthorizationDecision | null> {
     const { companyId, conversationAgentId, conversationUserId } = conversation;
     if (!conversationAgentId || !conversationUserId || actor.type === "none") return null;
-    if (actor.type === "agent" && actor.agentId && actor.companyId === companyId) return null;
-    const person = primaryAgentRulePerson(actor);
-    if (person === conversationUserId || (actor.type === "agent" && !person)) return null;
+    if (actor.type === "agent" && (actor.agentId === conversationAgentId || !actor.onBehalfOfUserId?.trim())) return null;
+    if (primaryAgentRulePerson(actor) === conversationUserId) return null;
+    if (postingComment && await agentPeerAccess(db, actor, companyId, "contact")) return null;
     if (await exemptFromPrimaryAgentRule(actor)) return null;
     const owner = (await primaryAgentOwners(db, companyId, conversationAgentId)).find((row) => row.userId === conversationUserId);
     if (!owner) return null;
@@ -3044,6 +3049,12 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
       });
     }
 
+    // Waking a different agent used to be self-only, including for unattended workers.
+    if (input.action === "agent:wake" && input.resource.type === "agent" && input.resource.agentId !== actorAgentId
+        && !await agentPeerAccess(db, input.actor, companyId, "contact")) {
+      return deny({ action: input.action, reason: "deny_scope", explanation: "Only a primary agent may wake a peer." });
+    }
+
     if (isConnectionManagementAction(input.action) &&
         (input.actor.keyScope?.kind === "skill_test" || input.actor.keyScope?.kind === "task_bridge")) {
       return deny({ action: input.action, reason: "deny_scope", explanation: "Scoped test and task bridge credentials cannot administer connections." });
@@ -3381,7 +3392,7 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
       }
       const target = await loadAgent(input.resource.agentId);
       if (target?.companyId === companyId && isSimpleAssignableAgentStatus(actorAgent.status)) {
-        return allow({ action: input.action, reason: "allow_company_agent", explanation: "Agents can wake peers in the same company." });
+        return allow({ action: input.action, reason: "allow_company_agent", explanation: "Primary agents may wake peers in the same company." });
       }
     }
 
