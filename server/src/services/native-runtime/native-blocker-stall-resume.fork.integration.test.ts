@@ -14,6 +14,8 @@ import { createIsolatedTestHome } from "../../__tests__/helpers/isolated-test-ho
 import { startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
 import { authorizationService } from "../authorization.js";
 import { preparedRunInteractionDeliveryDenied } from "../agent-interaction-delivery.js";
+import { reserveRunBudget } from "../budget-reservations.js";
+import { createPostgresRunDispatchAdapter } from "../../modules/run-dispatch/adapters/postgres.js";
 import { heartbeatService, shouldAutoCheckoutIssueForWake } from "../heartbeat.js";
 import { hasPendingRunCleanup } from "../execution-blocker.js";
 import { issueService } from "../issues.js";
@@ -144,6 +146,22 @@ describe("same-run handover for a blocked task's stall notification", () => {
     await tx.update(issueAccessGrants).set({ revokedAt: new Date() }).where(eq(issueAccessGrants.issueId, blocker));
     expect(await preparedRunInteractionDeliveryDenied(tx, run)).toBe(true);
     expect((await read(tx)).run.runnerProfileJson).toEqual(run.runnerProfileJson);
+  }));
+
+  it.each([true, false])("rechecks access at the final dispatch handoff, revoked = %s", revoked => withWaiter(async tx => {
+    const [claim] = await due(tx);
+    const { run } = await read(tx);
+    expect(await preparedRunInteractionDeliveryDenied(tx, run)).toBe(false);
+    const reservation = await reserveRunBudget(tx, companyId, runId, null, {}, claim!.leaseOwner, agentId);
+    if (revoked) await tx.update(issueAccessGrants).set({ revokedAt: new Date() }).where(eq(issueAccessGrants.issueId, blocker));
+    let sent = false;
+    const result = await createPostgresRunDispatchAdapter(tx).dispatchResolvedInteractionIfCurrent({
+      companyId, runId, recoveryLeaseOwner: claim!.leaseOwner, reservationId: reservation.id,
+      expectedStatus: "running", enforceContinuationOwnership: false, now: new Date(),
+      dispatch: async () => { sent = true; },
+    });
+    expect(sent).toBe(!revoked);
+    expect(result.dispatched).toBe(!revoked);
   }));
 
   it("reclaims only the same stalled notification, not the blocked deliverable", () => withWaiter(async tx => {
