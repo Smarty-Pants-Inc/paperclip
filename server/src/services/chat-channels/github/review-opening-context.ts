@@ -1,13 +1,17 @@
-import type { Db } from "@paperclipai/db";
+import { and, eq } from "drizzle-orm";
+import { chatConversations, chatMessageLinks, heartbeatRuns, type Db } from "@paperclipai/db";
 import { logger } from "../../../middleware/logger.js";
+import { chatRunSourceMessageId } from "../run-origin.js";
 
 /**
  * A review conversation's first reads, carried in its first prompt: the pull request's metadata, its
  * changed files with their line counts (never a patch) and its newest conversation comments. Paperclip makes them as
  * the run's own `read_pull_request` calls through the tool gateway when the run starts: the same tool lookup, policy
  * decision, audit and result validation (sensitive-text redaction, content screening) as the reviewer's own call.
- * It reads only when that call is allowed outright, so it never asks anyone for approval. Every registered value is
- * masked in the whole read before anything is cut. It changes nothing in what a review reads, checks or scores: the
+ * It reads only on a pull request's conversation (never an issue's), and each call only when the policy allows that
+ * call, with its exact arguments, outright: it never asks anyone for approval. Every registered value and the run's
+ * resolved secrets are masked in GitHub's answer before the gateway validates or stores it, and the durable-safe
+ * result (no live transfer grants) is what the prompt gets. It changes nothing in what a review reads, checks or scores: the
  * review tools still answer every read.
  *
  * The section is bounded. Its JSON is at most GITHUB_REVIEW_OPENING_MAX_BYTES (12,000 bytes of UTF-8), far inside
@@ -26,7 +30,7 @@ const MAX_PATH = 300;
 const MAX_COMMENT = 600;
 const MAX_NAME = 140;
 
-/** What the review's own read tool returned, after the gateway's policy, audit and result validation. */
+/** What the review's own read tool returned, after the gateway's policy, masking, audit and result validation. */
 export type GitHubReviewOpeningReads = {
   pull: Record<string, unknown>;
   /** read_pull_request(files) page 1: the review policy's excluded paths are already left out. */
@@ -170,20 +174,39 @@ const NEWEST_COMMENTS = 10;
 type Scope = { companyId: string; agentId: string; issueId: string; runId: string };
 const asRecord = (value: unknown) => record(value);
 
+/** A pull request's conversation thread (`github:owner/repo:418`, or a reply in one), never an issue's. */
+const PULL_REQUEST_THREAD = /^github:[^:]+:[1-9][0-9]*(?::rc:[1-9][0-9]*)?$/;
+
+/** Whether this run answers a pull request's conversation, found as the review tools find it (the run's source message). */
+async function answersPullRequest(db: Db, scope: Scope) {
+  const [run] = await db.select().from(heartbeatRuns)
+    .where(and(eq(heartbeatRuns.id, scope.runId), eq(heartbeatRuns.companyId, scope.companyId)));
+  const commentId = run ? await chatRunSourceMessageId(db, run, { allowLegacyWakeComment: true, provider: "github" }) : null;
+  if (typeof commentId !== "string") return false;
+  const [link] = await db.select({ thread: chatConversations.externalThreadId }).from(chatMessageLinks)
+    .innerJoin(chatConversations, eq(chatConversations.id, chatMessageLinks.conversationId))
+    .where(and(eq(chatMessageLinks.companyId, scope.companyId), eq(chatMessageLinks.commentId, commentId),
+      eq(chatConversations.issueId, scope.issueId)));
+  return typeof link?.thread === "string" && PULL_REQUEST_THREAD.test(link.thread);
+}
+
 /**
  * The run's own first reads, through the tool gateway. Null, and the run starts as before, whenever the reviewer's
- * own call would not answer now: no enabled read tool on this run, a call that is not allowed outright, a refusal,
- * a blocked result, an error or the deadline.
+ * own call would not answer now: not a pull request's conversation, no enabled read tool on this run, a call that is
+ * not allowed outright with its arguments, a refusal, a blocked result, an error or the deadline. `mask` masks
+ * GitHub's answer before the gateway validates and stores it.
  */
 export async function readGitHubReviewOpening(
   db: Db,
   scope: Scope,
-  options: { timeoutMs?: number } = {},
+  options: { timeoutMs?: number; mask: <T>(value: T) => T },
 ): Promise<GitHubReviewOpeningReads | null> {
   const timeoutMs = options.timeoutMs ?? GITHUB_REVIEW_OPENING_TIMEOUT_MS;
   const deadline = AbortSignal.timeout(timeoutMs);
   let timer: ReturnType<typeof setTimeout> | undefined;
   const read = async (): Promise<GitHubReviewOpeningReads | null> => {
+    // An issue's conversation has no pull request to read: no call, so no refused call on its record.
+    if (!await answersPullRequest(db, scope)) return null;
     const [{ createToolGatewayService }, { githubBotToolsForSession }] = await Promise.all([
       import("../../tool-gateway.js"), import("../../chat-github-tools.js")]);
     // The read tool as this run's discovery lists it: enabled, on this task's PR conversation, for its bot.
@@ -191,14 +214,20 @@ export async function readGitHubReviewOpening(
     if (!tool) return null;
     const gateway = createToolGatewayService(db);
     const session = await gateway.createSession({ ...scope, ttlMs: Math.max(timeoutMs * 2, 30_000) });
-    const decision = await gateway.decideToolForSession(session.token, tool.name);
-    if (!decision.allowed) return null;
+    // Each call is decided with its exact arguments before it is made; one that is not allowed outright stops the
+    // opening before it reads anything more (the gateway refuses it too, without an approval request, if a rule changes).
+    const allowed = async (parameters: Record<string, unknown>) =>
+      (await gateway.decideToolForSession(session.token, tool.name, parameters)).allowed;
     const call = async (parameters: Record<string, unknown>) => {
-      const outcome = await gateway.executeTool({ sessionToken: session.token, tool: tool.name, parameters, timeoutMs, signal: deadline });
+      if (!await allowed(parameters)) throw new Error("read_not_allowed_outright");
+      const outcome = await gateway.executeTool({ sessionToken: session.token, tool: tool.name, parameters, timeoutMs,
+        signal: deadline, serverRead: { mask: options.mask } });
       if (outcome.status !== "completed") throw new Error(`read_${String(outcome.status)}`);
-      // The validated result, as the reviewer's call returns it.
+      // The masked, validated, durable-safe result.
       return asRecord(asRecord(outcome.result).data ?? outcome.result);
     };
+    const first = [{ section: "metadata" }, { section: "files", page: 1 }, { section: "comments", page: 1 }];
+    if (!(await Promise.all(first.map(allowed))).every(Boolean)) return null;
     const metadata = await call({ section: "metadata" });
     const pull = asRecord(metadata.pull);
     if (!Object.keys(pull).length) return null;

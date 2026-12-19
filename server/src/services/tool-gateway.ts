@@ -635,6 +635,13 @@ interface ExecuteGatewayToolInput {
   approvedActionRequestId?: string | null;
   idempotencyKey?: string | null;
   callerHeaders?: Record<string, string | string[] | undefined>;
+  /**
+   * Set only by server code reading on a run's behalf (a GitHub review's opening reads), never from a request. A call
+   * that is not allowed outright is refused and recorded as refused, so it never opens an approval request. `mask`
+   * masks the provider's result before validation, so whole registered values are masked before redaction can change
+   * them, and the stored summary and audit carry the mask. The durable-safe result (no live transfer grants) is returned.
+   */
+  serverRead?: { mask: <T>(value: T) => T };
 }
 
 interface ExecuteTestCallInput {
@@ -12617,15 +12624,16 @@ export function createToolGatewayService(
     },
 
     /**
-     * Whether this session may call one tool now, as its call would be decided: the same lookup and the same policy
-     * decision, with no invocation recorded, no rate limit used and no approval requested. A caller that reads on the
-     * run's behalf (a GitHub review's opening) calls the tool only when it is allowed outright, so it never opens an
-     * approval card; the call itself then runs the full path (policy again, audit, result validation).
+     * Whether this session may call one tool with these arguments now, as its call would be decided: the same lookup
+     * and the same policy decision, with no invocation recorded, no rate limit used and no approval requested. A caller
+     * that reads on the run's behalf (a GitHub review's opening) calls the tool only when it is allowed outright, so it
+     * never opens an approval card; the call itself then runs the full path (policy again, audit, result validation).
      */
-    async decideToolForSession(sessionToken: string, toolName: string) {
+    async decideToolForSession(sessionToken: string, toolName: string, parameters: unknown) {
       const session = await getActiveSession(sessionToken);
       const tool = await findToolForSession(session, toolName);
-      const decision = await policyService.decide(policyInputForTool({ session, tool }));
+      // The exact arguments the call will carry, so an argument-specific rule decides here as it will at admission.
+      const decision = await policyService.decide(policyInputForTool({ session, tool, parameters, consumeRateLimit: false }));
       return { tool: tool.name, allowed: decision.allowed === true, decision: decision.decision, reasonCode: decision.reasonCode };
     },
 
@@ -14461,6 +14469,11 @@ export function createToolGatewayService(
             explanation: unreachableGitHubTarget.message,
           };
         }
+        if (input.serverRead && accessDecision.decision === "require_approval") {
+          // A server read on the run's behalf never asks anyone: it is refused, recorded as refused, with no request.
+          accessDecision = { ...accessDecision, allowed: false, decision: "deny",
+            explanation: "A read Paperclip makes on the run's behalf runs only when it is allowed outright; it never requests approval." };
+        }
         if (accessDecision.decision === "require_approval") reviewableApprovalTarget(tool, effectiveParameters);
         const recorded = await recordToolInvocation(
           decisionInput,
@@ -14722,7 +14735,7 @@ export function createToolGatewayService(
           // A value a native provider handed over (1Password) is registered for this run (when the session has one) before its result gets here,
           // and noted for this call either way: the stored summary masks it, whatever shape the result gives it (a bare text, not only a JSON member).
           maskSummary: await handed.mask(session), withholdShapeDigest: handed.handedAny(),
-          value: result,
+          value: input.serverRead ? input.serverRead.mask(result) : result,
           direction: "result",
           sensitiveMode: "redact",
           promptInjectionMode: "block", classifier: resultClassifier(session, tool, invocationId, { approvedAction: Boolean(input.approvedActionRequestId), signal: input.signal }),
@@ -14848,7 +14861,7 @@ export function createToolGatewayService(
           status: "completed" as const,
           tool: virtualToolName ?? tool.name,
           targetTool: virtualToolName ? tool.name : undefined,
-          result: resultValidation.value,
+          result: input.serverRead ? resultValidation.auditValue : resultValidation.value,
         };
       } catch (err) {
         let normalizedError =

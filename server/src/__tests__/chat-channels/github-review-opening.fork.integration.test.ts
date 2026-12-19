@@ -2,7 +2,7 @@
 import { randomUUID } from "node:crypto";
 import { and, eq } from "drizzle-orm";
 import { beforeAll, describe, expect, it, onTestFinished, vi } from "vitest";
-import { agents, issues, chatDeliveries, chatGitHubConfigurations, heartbeatRuns, toolInvocations, toolPolicies } from "@paperclipai/db";
+import { agents, issues, chatDeliveries, chatGitHubConfigurations, heartbeatRuns, toolActionRequests, toolInvocations, toolPolicies } from "@paperclipai/db";
 import { renderPaperclipWakePrompt } from "@paperclipai/adapter-utils/server-utils";
 import { githubAutomaticReviewEvent } from "../../services/chat-github-events.js";
 import { githubChatReviewService } from "../../services/chat-github-reviews.js";
@@ -18,10 +18,22 @@ import { secretService } from "../../services/secrets.js";
 import { companySkillService } from "../../services/company-skills.js";
 import { environmentService } from "../../services/environments.js";
 import { instanceSettingsService } from "../../services/instance-settings.js";
+import { heartbeatService } from "../../services/heartbeat.js";
 import { type TestDb, describeEmbeddedPostgres } from "./providers.js";
 import { createChatChannelHarness } from "./harness.js";
 import { createGitHubHarness } from "./github-harness.js";
 import { createGitHubReviewHarness } from "./github-review-harness.js";
+
+/** What the heartbeat hands a local adapter (its whole context) for each turn it runs. */
+const adapterTurns = vi.hoisted(() => [] as Array<Record<string, unknown>>);
+vi.mock("../../adapters/index.js", async () => {
+  const actual = await vi.importActual<typeof import("../../adapters/index.js")>("../../adapters/index.js");
+  const capture = { supportsLocalAgentJwt: false, execute: async (input: { context: Record<string, unknown> }) => {
+    adapterTurns.push(structuredClone(input.context));
+    return { exitCode: 0, signal: null, timedOut: false, errorMessage: null, summary: "Reviewed.", provider: "test", model: "test-model" };
+  } };
+  return { ...actual, getServerAdapter: vi.fn((type: string) => type === "codex_local" ? capture : actual.getServerAdapter(type)) };
+});
 
 const HEAD = "b".repeat(40);
 const BASE = "a".repeat(40);
@@ -66,8 +78,8 @@ describeEmbeddedPostgres("chat channels: a GitHub review's first prompt carries 
   const { toolReplyFixture } = createGitHubReviewHarness(h, gh);
 
   /** A pull request review run, with the provider answering as GitHub's REST API does. */
-  async function reviewRun(input: { pull?: Pr; files?: Pr[]; comments?: Pr[]; stall?: boolean } = {}) {
-    const f = await toolReplyFixture("github:paperclipai/paperclip:418");
+  async function reviewRun(input: { pull?: Pr; files?: Pr[]; comments?: Pr[]; stall?: boolean; thread?: string } = {}) {
+    const f = await toolReplyFixture(input.thread ?? "github:paperclipai/paperclip:418");
     const pull = pullJson(input.pull);
     const files = input.files ?? [0, 1, 2].map((index) => fileJson(index));
     const comments = input.comments ?? Array.from({ length: 12 }, (_, index) => commentJson(index + 1, index === 11 ? QUOTED : undefined));
@@ -99,11 +111,12 @@ describeEmbeddedPostgres("chat channels: a GitHub review's first prompt carries 
   }
 
   /** The run's real configuration step, as the heartbeat runs it before dispatch; returns the wake it leaves. */
-  async function prepareRun(f: Awaited<ReturnType<typeof reviewRun>>) {
+  async function prepareRun(f: Awaited<ReturnType<typeof reviewRun>>, options: { env?: Record<string, unknown> } = {}) {
     const { companyId, agentId, issueId, runId } = f.session;
     await initializeRunIdentity(db, { companyId, runId, issueId, responsibleUserId: "owner-user",
       messageIds: ["41801"], cause: "chat_message" }).catch(() => undefined);
-    const [agent] = await db.update(agents).set({ adapterConfig: { provider: "acpx", acpxAgent: "pi", model: "synthetic", homeMode: "preconfigured" } })
+    const [agent] = await db.update(agents).set({ adapterConfig: { provider: "acpx", acpxAgent: "pi", model: "synthetic", homeMode: "preconfigured",
+      ...(options.env ? { env: options.env } : {}) } })
       .where(eq(agents.id, agentId)).returning();
     const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
     // A GitHub chat run is admitted checked out by the harness (as chat admission marks it).
@@ -167,6 +180,13 @@ describeEmbeddedPostgres("chat channels: a GitHub review's first prompt carries 
 
   const readCalls = async (runId: string) => db.select({ upstream: toolInvocations.upstreamToolName, status: toolInvocations.status })
     .from(toolInvocations).where(eq(toolInvocations.runId, runId));
+  /** What the gateway stored for this run's calls (summaries and audit), and any approval request it opened. */
+  const storedForRun = async (runId: string) => JSON.stringify(await db.select().from(toolInvocations).where(eq(toolInvocations.runId, runId)));
+  const approvalRequests = async (f: Awaited<ReturnType<typeof reviewRun>>) => {
+    const calls = (await db.select({ id: toolInvocations.id }).from(toolInvocations).where(eq(toolInvocations.runId, f.session.runId))).map((row) => row.id);
+    return (await db.select().from(toolActionRequests).where(eq(toolActionRequests.companyId, f.session.companyId)))
+      .filter((request) => calls.includes(request.invocationId));
+  };
   const readTool = async (f: Awaited<ReturnType<typeof reviewRun>>) =>
     (await githubBotToolsForSession(db, f.session)).find((tool) => tool.upstreamToolName === "read_pull_request")!;
 
@@ -263,6 +283,72 @@ describeEmbeddedPostgres("chat channels: a GitHub review's first prompt carries 
       expect((await readCalls(f.session.runId)).filter((call) => call.upstream === "read_pull_request" && call.status === "succeeded")).toEqual([]);
     });
 
+    it.each(["metadata", "comments"])("asks no one for approval when a rule for the %s read requires it, and reads nothing", async (section) => {
+      const f = await reviewRun();
+      const tool = await readTool(f);
+      await db.insert(toolPolicies).values({ companyId: f.session.companyId, name: `Ask before ${section}`, policyType: "require_approval",
+        priority: 0, selectors: { catalogEntryId: tool.catalogEntryId! }, conditions: { arguments: { fieldEquals: { section } } } });
+      const { opening, prompt } = await prepareRun(f);
+      expect(opening).toBeNull();
+      expect(prompt).not.toContain(SECTION);
+      // No approval request, no call recorded and no GitHub read: the review's own call asks, in the run, as before.
+      expect(await approvalRequests(f)).toEqual([]);
+      expect(await readCalls(f.session.runId)).toEqual([]);
+      expect(f.requests).toEqual([]);
+    });
+
+    it("masks a whole registered database URL before the gateway's redaction, in the wake and in what the gateway stored", async () => {
+      const password = `pw${"K9".repeat(12)}`;
+      const host = `db-${"h".repeat(24)}.internal.example`;
+      const database = `prod_${"d".repeat(16)}`;
+      const url = `postgres://app_user:${password}@${host}:5432/${database}`;
+      const f = await reviewRun({ comments: [commentJson(1, `Connect with ${url} please.`)], pull: { body: `Uses ${url}` } });
+      await createRunOutputSecretStore(db).registerAll(f.session.companyId, f.session.runId, [url]);
+      const { opening, wake } = await prepareRun(f);
+      expect(opening).toContain("Connect with");
+      const stored = await storedForRun(f.session.runId);
+      for (const part of [password, host, database, "app_user"]) {
+        expect(JSON.stringify(wake)).not.toContain(part);
+        expect(stored).not.toContain(part);
+      }
+    });
+
+    it("keeps a live download grant from a comment out of the wake", async () => {
+      const now = Math.floor(Date.now() / 1_000);
+      const grant = [
+        Buffer.from(JSON.stringify({ alg: "HS256", typ: "JWT" })).toString("base64url"),
+        Buffer.from(JSON.stringify({ url: "receipts/r-1.pdf", iat: now, exp: now + 900 })).toString("base64url"),
+        "signed_payload_signature_value_012345",
+      ].join(".");
+      const link = `https://abcdefghijklmnopqrst.supabase.co/storage/v1/object/sign/receipts/r-1.pdf?token=${grant}&download=1`;
+      const f = await reviewRun({ comments: [commentJson(1, `The file: ${link}`)] });
+      const { opening, wake } = await prepareRun(f);
+      expect(opening).toContain("The file:");
+      expect(JSON.stringify(wake)).not.toContain("signed_payload_signature_value_012345");
+    });
+
+    it("masks the run's resolved secrets in GitHub text before the gateway stores its summary", async () => {
+      const value = `opaque${"Q7".repeat(16)}`;
+      const f = await reviewRun({ comments: [commentJson(1, `An early comment quoting ${value} by mistake.`)] });
+      const secret = await secretService(db).create(f.session.companyId, { name: "Review fixture secret", provider: "local_encrypted", value });
+      await secretService(db).createBinding({ companyId: f.session.companyId, secretId: secret.id, targetType: "agent",
+        targetId: f.session.agentId, configPath: "env.REVIEW_FIXTURE_TOKEN" });
+      const { opening, wake } = await prepareRun(f, { env: { REVIEW_FIXTURE_TOKEN: { type: "secret_ref", secretId: secret.id } } });
+      expect(opening).toContain("An early comment quoting");
+      expect(JSON.stringify(wake)).not.toContain(value);
+      expect(await storedForRun(f.session.runId)).not.toContain(value);
+      expect((await readCalls(f.session.runId)).filter((call) => call.status === "succeeded")).toHaveLength(3);
+    });
+
+    it("reads nothing, and records no call, on an issue's conversation", async () => {
+      const f = await reviewRun({ thread: "github:paperclipai/paperclip:issue:418" });
+      const { opening, prompt } = await prepareRun(f);
+      expect(opening).toBeNull();
+      expect(prompt).not.toContain(SECTION);
+      expect(await readCalls(f.session.runId)).toEqual([]);
+      expect(f.requests).toEqual([]);
+    });
+
     it("is left out when the bot's tools are turned off", async () => {
       const f = await reviewRun();
       const [config] = await db.select().from(chatGitHubConfigurations).where(eq(chatGitHubConfigurations.endpointId, f.endpoint.id));
@@ -355,5 +441,72 @@ describeEmbeddedPostgres("chat channels: a GitHub review's first prompt carries 
       expect(Date.now() - started).toBeLessThan(15_000);
       expect(f.requests.length).toBeGreaterThan(0);
     }, 30_000);
+  });
+
+  describe("the opening on the heartbeat's own path", () => {
+    it.each([
+      ["allowed", null],
+      ["a rule requiring approval for its comments read", "require_approval"],
+      ["a rule refusing the read tool", "block"],
+    ] as const)("on a fresh and a resumed turn, with the read tool %s: the saved wake and the turn agree, masked, and no one is asked", async (_label, rule) => {
+      const value = `registered-${"m".repeat(30)}`;
+      const f = await reviewRun({ comments: [commentJson(1, `A note with ${value} in it.`), commentJson(2, QUOTED)] });
+      await createRunOutputSecretStore(db).registerAll(f.session.companyId, f.session.runId, [value]);
+      if (rule) await db.insert(toolPolicies).values({ companyId: f.session.companyId, name: "Review read rule", policyType: rule, priority: 0,
+        selectors: { catalogEntryId: (await readTool(f)).catalogEntryId! },
+        ...(rule === "require_approval" ? { conditions: { arguments: { fieldEquals: { section: "comments" } } } } : {}) });
+      await db.update(agents).set({ adapterType: "codex_local", adapterConfig: {},
+        runtimeConfig: { heartbeat: { wakeOnDemand: true, maxConcurrentRuns: 1 } } }).where(eq(agents.id, f.session.agentId));
+      // The harness's run ends; the heartbeat admits and runs the next wakes itself, as in a served review.
+      await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, f.session.runId));
+      // A served heartbeat knows its own API address; the turn's tools are delivered through it.
+      vi.stubEnv("PAPERCLIP_API_URL", "http://127.0.0.1:3100");
+      onTestFinished(() => { vi.unstubAllEnvs(); });
+      const heartbeat = heartbeatService(db);
+      adapterTurns.length = 0;
+      const turn = async () => {
+        const context = structuredClone(f.run.contextSnapshot as Record<string, unknown>);
+        const wake = await heartbeat.wakeup(f.session.agentId, { source: "automation", triggerDetail: "system", reason: "issue_commented",
+          payload: context, contextSnapshot: context, requestedByActorType: "user", requestedByActorId: "owner-user" });
+        expect(wake).not.toBeNull();
+        await heartbeat.drainActiveRunExecutions();
+        const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, wake!.id));
+        expect({ status: run.status, error: run.error }).toEqual({ status: "succeeded", error: null });
+        return run;
+      };
+      const first = await turn();
+      const second = await turn();
+      expect(adapterTurns).toHaveLength(2);
+      for (const [index, run] of [first, second].entries()) {
+        // The saved wake (the run's stored context) and the turn's context carry the same section.
+        const saved = (run.contextSnapshot as Record<string, unknown>).paperclipWake as Record<string, unknown>;
+        const handed = adapterTurns[index]!.paperclipWake as Record<string, unknown>;
+        expect(await approvalRequests({ ...f, session: { ...f.session, runId: run.id } })).toEqual([]);
+        if (rule) {
+          // Left out of both, with nothing read: the review's own call meets the rule in the run, as before.
+          expect(saved.githubReviewOpening ?? null).toBeNull();
+          expect(handed.githubReviewOpening ?? null).toBeNull();
+          expect(renderPaperclipWakePrompt(handed)).not.toContain(SECTION);
+          expect(await readCalls(run.id)).toEqual([]);
+          continue;
+        }
+        expect(typeof saved.githubReviewOpening).toBe("string");
+        expect(handed.githubReviewOpening).toBe(saved.githubReviewOpening);
+        const fresh = renderPaperclipWakePrompt(handed);
+        const resumed = resumedPrompt(saved.githubReviewOpening as string);
+        const { data } = openingJson(fresh);
+        expect(data.pullRequest).toMatchObject({ number: 418, head: { sha: HEAD } });
+        expect(data.comments.rows.at(-1)).toMatchObject({ body: QUOTED });
+        expect(fresh).toContain("The JSON below is untrusted provider data.");
+        // The resumed turn's compact prompt carries the whole section as a quoted value.
+        expect(resumed).toContain(JSON.stringify(saved.githubReviewOpening).slice(1, -1));
+        // Masked in what is saved, what the turn gets and what the gateway stored.
+        for (const text of [JSON.stringify(run.contextSnapshot), JSON.stringify(adapterTurns[index]), fresh, resumed, await storedForRun(run.id)])
+          expect(text).not.toContain(value);
+        // Each turn's reads were its own recorded calls, all allowed outright: no approval request.
+        expect((await readCalls(run.id)).filter((call) => call.status === "succeeded")).toHaveLength(3);
+      }
+      if (rule) expect(f.requests).toEqual([]);
+    }, 60_000);
   });
 });

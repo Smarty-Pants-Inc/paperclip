@@ -15,7 +15,7 @@ import { readPaperclipSkillSyncPreference, resolvePaperclipDesiredSkillNames, re
 import { parseObject } from "../../adapters/utils.js";
 import { logger } from "../../middleware/logger.js";
 import { AI_CONNECTION_BUSY_RETRY_REASON, extractWakeCommentIds, isNonAssigneeWorkspaceBusyRetry } from "../../modules/run-dispatch/index.js";
-import { createAgentIdentityRedactor, secretEnvironmentValues } from "../agent-identity-redaction.js";
+import { createAgentIdentityRedactor, secretEnvironmentValues, secretOutputForms } from "../agent-identity-redaction.js";
 import { attachRunOutputRedactor } from "../run-protected-text.js";
 import { agentIdentityService, supportsManagedAgentIdentity } from "../agent-identity.js";
 import { readAiConnectionConfigurationFailure, readAiCredentialAccessFailure } from "../ai-connection-configuration-failure.js";
@@ -47,6 +47,7 @@ import { createHeartbeatPreparationTiming } from "./preparation-timing.js";
 import { mcpAppViewsService, renderMcpAppRunContext } from "../mcp-app-views.js";
 import { readGitHubReviewOpening, renderMaskedGitHubReviewOpening } from "../chat-channels/github/review-opening-context.js";
 import { providerInputRedactor } from "../provider-input-redaction.js";
+import { createRunOutputSecretStore } from "../run-secret-redaction.js";
 import {
   ConfigurationIncompleteFailure, applyRunScopedMentionedSkillKeys, connectionsLeftOutForHealth, resolveExecutionRunAdapterConfig,
   resolveRunScopedMentionedSkillKeys, type createHeartbeatRunPreparation, type resolveAcceptedPlanWakeRoutingDecision,
@@ -477,19 +478,31 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
       })
     : Promise.resolve(null);
   // A GitHub review run's first reads (the PR's metadata, changed files with line counts, newest comments), made
-  // beside the other preparation as the run's own read_pull_request calls through the tool gateway (policy, audit,
-  // result validation). Masked and bounded below, once the run's secrets are known; it never fails or holds up the run.
+  // beside the other preparation as the run's own read_pull_request calls through the tool gateway (policy with each
+  // call's arguments, audit, result validation). It never fails or holds up the run.
   const githubReviewOpeningScope = { companyId: agent.companyId, agentId: agent.id, issueId: context.issueId as string, runId: run.id };
-  const githubReviewOpeningReads = typeof context.issueId === "string" &&
-    parseObject(context.paperclipWake).externalChatProvider === "github"
-    ? time("configuration_github_review_opening", () => readGitHubReviewOpening(db, githubReviewOpeningScope))
-    : Promise.resolve(null);
-  // Every value registered for the issue's runs (both registries) and this run's resolved secrets and identity, masked
-  // in the whole read before any cut, so no cut leaves a part of a value behind.
-  const githubReviewOpeningSection = () => githubReviewOpeningReads.then(async (reads) => reads && renderMaskedGitHubReviewOpening(reads, [
+  // Every value registered for the issue's runs (both registries) and this run's resolved secrets and identity.
+  const githubReviewOpeningMasks = async (): Promise<Array<<T>(value: T) => T>> => [
     await providerInputRedactor(db, { companyId: agent.companyId, runId: run.id, issueId: githubReviewOpeningScope.issueId }),
     (value) => identityRedactor.redact(value),
-  ], new Date())).catch(() => null);
+  ];
+  const githubReviewOpeningReads = typeof context.issueId === "string" &&
+    parseObject(context.paperclipWake).externalChatProvider === "github"
+    ? time("configuration_github_review_opening", async () => {
+        // The values this run resolved are registered before the first read (the heartbeat registers them again after
+        // configuration), so the gateway's stored summary of each call masks them as well.
+        await createRunOutputSecretStore(db).registerAll(agent.companyId, run.id,
+          identityRedactor.secretSources.filter((value) => secretOutputForms([value]).length > 0));
+        const masks = await githubReviewOpeningMasks();
+        // Masked in GitHub's answer before the gateway validates or stores it, so whole values are masked before
+        // redaction or any cut can change them.
+        return readGitHubReviewOpening(db, githubReviewOpeningScope,
+          { mask: <T>(value: T) => masks.reduce<T>((masked, mask) => mask(masked), value) });
+      }).catch(() => null)
+    : Promise.resolve(null);
+  // Masked once more with everything known by now (identity values added after the read), then bounded and rendered.
+  const githubReviewOpeningSection = () => githubReviewOpeningReads.then(async (reads) =>
+    reads && renderMaskedGitHubReviewOpening(reads, await githubReviewOpeningMasks(), new Date())).catch(() => null);
   // Approved skills from connected apps load beside company skills. A skill
   // that cannot load now is left out with a warning; it never fails the run.
   const mcpSkillsPreparation = preconfiguredHome ? Promise.resolve(null)
