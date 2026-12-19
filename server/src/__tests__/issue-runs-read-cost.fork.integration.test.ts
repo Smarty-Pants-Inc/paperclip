@@ -109,9 +109,11 @@ it("checks chat ownership on the distinct activity candidates, not every agent's
     await db.execute(sql`insert into heartbeat_runs (company_id, agent_id, issue_id, status)
       select ${companyId}, (${sql.param(writers.map(w => w.id))}::uuid[])[1 + n % 55], ${other}, 'succeeded'
       from generate_series(1, 46526) n`);
+    const commentId = randomUUID();
     const ids = Array.from({ length: 172 }, () => randomUUID()).sort().reverse();
     await db.insert(heartbeatRuns).values(ids.map((id, i) => ({ id, companyId, agentId, issueId, status: "succeeded",
-      contextSnapshot: { issueId }, createdAt: new Date(Date.UTC(2026, 0, 1, 0, 0, 172 - Math.max(i, 1))) })));
+      contextSnapshot: { issueId, wakeCommentIds: i === 1 ? [commentId] : [] },
+      createdAt: new Date(Date.UTC(2026, 0, 1, 0, 0, 172 - Math.max(i, 1))) })));
     // Recreate legacy activity-only rows after the scope trigger fills issue_id. Tie the newest one with a direct run.
     await db.execute(sql`update heartbeat_runs set issue_id = null where id = any(${sql.param(ids.filter((_, i) => i % 2 === 1))}::uuid[])`);
     const conflicting = randomUUID(), unbound = randomUUID();
@@ -120,25 +122,36 @@ it("checks chat ownership on the distinct activity candidates, not every agent's
     await db.execute(sql`insert into activity_log (company_id, actor_type, actor_id, action, entity_type, entity_id, run_id)
       select ${companyId}, 'agent', ${agentId}, 'issue.updated', 'issue', ${issueId},
         (${sql.param([...ids, conflicting, unbound])}::uuid[])[1 + n % 174] from generate_series(1, 3000) n`);
+    // Without other tasks' activity, the planner knows the table has only 174 distinct run IDs.
+    await db.execute(sql`insert into activity_log (company_id, actor_type, actor_id, action, entity_type, entity_id, run_id)
+      select company_id, 'agent', agent_id::text, 'issue.updated', 'issue', issue_id::text, id
+      from heartbeat_runs where company_id = ${companyId} and issue_id = ${other} limit 6000`);
     await db.execute(sql`analyze heartbeat_runs`);
     await db.execute(sql`analyze agents`);
     await db.execute(sql`analyze activity_log`);
     const queries: { query: string; parameters: unknown[] }[] = [];
     db.$client.options.debug = (_, query, parameters) => {
-      if (query.includes("from heartbeat_run_events e")) queries.push({ query, parameters: [...parameters] });
+      if (query.startsWith("select ") && query.includes("from heartbeat_run_events e")) {
+        queries.push({ query, parameters: [...parameters] });
+      }
     };
     const recent = await activityService(db).runsForIssue(companyId, issueId, null, 2, undefined, { skipLivenessBackfill: true });
     expect(recent.map(run => run.runId)).toEqual(ids.slice(0, 2));
-    expect(queries).toHaveLength(1);
-    const statement = queries[0]!;
-    const [explain] = await db.$client.unsafe(`EXPLAIN (ANALYZE, FORMAT JSON) ${statement.query}`, statement.parameters as never[]);
+    const requested = await activityService(db).runsForIssue(companyId, issueId, null, undefined, undefined,
+      { skipLivenessBackfill: true, requestCommentIds: [commentId] });
+    expect(requested).toEqual([recent[1]]);
+    expect(queries).toHaveLength(2);
     function runRows(node: Plan & { "Rows Removed by Filter"?: number }): number {
       const rows = node["Relation Name"] === "heartbeat_runs"
         ? node["Actual Loops"] * (node["Actual Rows"] + (node["Rows Removed by Filter"] ?? 0)) : 0;
       return rows + (node.Plans ?? []).reduce((sum, child) => sum + runRows(child), 0);
     }
     // Room for both arms and the final projection, not a scan of the company or one lookup per activity.
-    expect(runRows((explain!["QUERY PLAN"] as { Plan: Plan }[])[0]!.Plan)).toBeLessThan(1000);
+    for (const [index, statement] of queries.entries()) {
+      const [explain] = await db.$client.unsafe(`EXPLAIN (ANALYZE, FORMAT JSON) ${statement.query}`, statement.parameters as never[]);
+      const examined = runRows((explain!["QUERY PLAN"] as { Plan: Plan }[])[0]!.Plan);
+      expect.soft(examined, index === 0 ? "latest runs" : "request comments").toBeLessThan(1000);
+    }
   } finally {
     await db.$client.end();
     await postgres.cleanup();
