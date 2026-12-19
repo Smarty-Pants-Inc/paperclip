@@ -962,7 +962,7 @@ jobs:
       # Seven S3-backed run-log and run-evidence suites skip unless both PAPERCLIP_ variables below are set. This step runs them
       # against a real Postgres database whose name ends in _test and a real S3-compatible server, rclone serve s3
       # (https://rclone.org/commands/rclone_serve_s3/ and https://rclone.org/install/#docker, read 2026-12-18).
-      # Two of them fail on fix-line today, so they report without failing the job until they are fixed; the other five must pass.
+      # All seven must pass; any failure fails the job.
       - name: Run the S3-backed run-log and run-evidence suites
         if: ${{ !cancelled() }}
         env:
@@ -993,13 +993,9 @@ jobs:
             src/services/provider-trace-retention.integration.test.ts \
             src/services/run-evidence-migration-work.integration.test.ts \
             src/services/run-evidence-storage.integration.test.ts
-          # Report-only until fixed: native-run-log-export fails all 9 cases, and run-evidence-migration fails
-          # "migrates a digest-verified large native event while blocking unproven and corrupt files".
-          if ! pnpm exec vitest run \
+          pnpm exec vitest run \
             src/services/native-runtime/native-run-log-export.integration.test.ts \
-            src/services/run-evidence-migration.integration.test.ts; then
-            echo "::warning title=S3-backed suites (report-only)::native-run-log-export or run-evidence-migration failed; see the log above"
-          fi
+            src/services/run-evidence-migration.integration.test.ts
 
       - name: Upload CI profile timings
         continue-on-error: true
