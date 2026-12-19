@@ -5,6 +5,7 @@ import { agentRunWritesRevoked } from "../../agent-run-cancellation.js";
 import { INTERRUPTED_PREPARATION_RETRY_MAX_ATTEMPTS, INTERRUPTED_PREPARATION_RETRY_REASON } from "../execution-recovery-attempt.js";
 import { resolveHeartbeatRunResponse } from "../heartbeat-run-summary.js";
 import { directHumanCommentCondition } from "../issue-participation.js";
+import { NATIVE_ACCEPTED_OUTCOME_KEY, nativeSuccessfulTerminalCondition } from "./native-accepted-outcome.js";
 import { directBoardWake, readBoundBoardFinal } from "./native-board-response-wait.js";
 import { lockNativeGovernanceSources, pendingNativeGovernance } from "./native-governance.js";
 import { nativeRunHasStopRequest } from "./native-tool-receipt-limit.js";
@@ -84,9 +85,11 @@ export async function readInterruptedPreparationReply(tx: Db, issue: typeof issu
   )).where(and(
     eq(results.id, input.resultId), eq(results.runId, runId), eq(results.companyId, companyId), eq(results.issueId, issueId),
     eq(results.completionContractId, contractId), eq(results.schemaStatus, "accepted"),
+    // Only done reports can have an accepted override. Never let one authorize a yielded reply.
+    sql`not (${results.resultJson} ? ${NATIVE_ACCEPTED_OUTCOME_KEY})`,
+    nativeSuccessfulTerminalCondition(results.resultJson),
     sql`${results.resultJson} @> '{"result":{"schema":"paperclip.run_result.v1","reportedWorkDisposition":"yielded",
-      "continuation":{"kind":"response_wake"}},"terminal":{"runTerminalState":"succeeded","turnTerminalState":"completed",
-      "reportedWorkDisposition":"yielded"}}'::jsonb`,
+      "continuation":{"kind":"response_wake"}},"terminal":{"reportedWorkDisposition":"yielded"}}'::jsonb`,
     sql`jsonb_typeof(${results.resultJson}#>'{result,continuation,idempotencyKey}') = 'string'`,
     sql`btrim(${results.resultJson}#>>'{result,continuation,idempotencyKey}') <> ''`,
     sql`${results.resultJson}#>'{result,attentionRequests}' = '[]'::jsonb`,
