@@ -1,4 +1,6 @@
 import { randomUUID } from "node:crypto";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { eq } from "drizzle-orm";
 import express from "express";
 import request from "supertest";
@@ -10,6 +12,9 @@ import {
 } from "@paperclipai/db";
 import { startRecoveryPostgres } from "../../__tests__/helpers/recovery-postgres.js";
 import { agentRoutes } from "../../routes/agents.js";
+import { issueRoutes } from "../../routes/issues.js";
+import { createLocalDiskStorageProvider } from "../../storage/local-disk-provider.js";
+import { createStorageService } from "../../storage/service.js";
 import { authorizationService } from "../authorization.js";
 import { addAgentProjectAccess } from "../agent-project-access.js";
 import { attentionService } from "../attention.js";
@@ -47,7 +52,8 @@ describe("assignment refused at the low-trust boundary", () => {
   });
 
   async function recover(maker: Maker, errorCode: string, blockedOrigin = false, oldRun = false, privateBoundary = false,
-    change?: "assign" | "handoff" | "repaired" | "no access" | "retained source" | "private task") {
+    change?: "assign" | "handoff" | "repaired" | "no access" | "retained source" | "private task" |
+      "release checkout" | "same owner checkout" | "issue scope" | "source scope" | "origin scope") {
     const companyId = randomUUID(), creator = randomUUID(), reviewer = randomUUID(), userId = randomUUID();
     const makerId = maker === "assigner" ? randomUUID() : creator;
     let issueId: string = randomUUID();
@@ -93,6 +99,24 @@ describe("assignment refused at the low-trust boundary", () => {
         if (change === "assign") await assignTask(db, issueId, actor, { assigneeAgentId: reviewer, keepStatus: true });
         else await handoffTask(db, issueId, actor, { assignee: reviewer });
       }
+      if (change === "release checkout" || change === "same owner checkout") {
+        // Exercise the actual board activity writers without starting a provider.
+        await db.update(agents).set({ runtimeConfig: { heartbeat: { wakeOnDemand: false } } }).where(eq(agents.id, reviewer));
+        const app = express();
+        app.use(express.json());
+        app.use((req, _res, next) => {
+          req.actor = { type: "board", source: "session", userId, companyIds: [companyId], isInstanceAdmin: true };
+          next();
+        });
+        app.use("/api", issueRoutes(db, createStorageService(createLocalDiskStorageProvider(join(tmpdir(), randomUUID())))));
+        if (change === "release checkout") {
+          const released = await request(app).post(`/api/issues/${issueId}/release`).expect(200);
+          expect(released.body.assigneeAgentId).toBeNull();
+        }
+        const checkout = await request(app).post(`/api/issues/${issueId}/checkout`)
+          .send({ agentId: reviewer, expectedStatuses: ["backlog"] }).expect(200);
+        expect(checkout.body.assigneeAgentId).toBe(reviewer);
+      }
       await db.update(agents).set({ permissions: agent!.permissions }).where(eq(agents.id, reviewer));
       await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: earlier }).where(eq(heartbeatRuns.id, originRunId));
       await db.update(issues).set({ executionRunId: null }).where(eq(issues.id, originId));
@@ -107,6 +131,21 @@ describe("assignment refused at the low-trust boundary", () => {
       await db.update(issues).set({ visibility: "private", privacyRootIssueId: issueId }).where(eq(issues.id, issueId));
       await db.insert(issueAccessGrants).values({ issueId, subjectType: "agent", subjectId: makerId, source: "explicit", grantedByUserId: userId });
     }
+    if (change === "origin scope") await db.update(issues).set({ executionPolicy: { authorizationPolicy: {
+      trustBoundary: { mode: "low_trust_review", companyId, issueIds: [originId] },
+    } } }).where(eq(issues.id, originId));
+    const scoped = change === "issue scope" || change === "source scope";
+    const sourceProjectId = change === "source scope" ? inside : outside;
+    if (scoped) {
+      const policy = { authorizationPolicy: { trustBoundary: { mode: "low_trust_review", companyId, issueIds: [issueId] } } };
+      await db.update(agents).set({ permissions: {} }).where(eq(agents.id, reviewer));
+      const [source] = await db.insert(projectWorkspaces).values({ companyId, projectId: sourceProjectId,
+        name: "Configured source", cwd: "/workspace/review" }).returning();
+      if (change === "source scope") await db.update(projects).set({ executionWorkspacePolicy: policy }).where(eq(projects.id, inside));
+      await db.update(issues).set({ executionPolicy: change === "issue scope" ? policy : null,
+        projectWorkspaceId: source!.id, workspaceSelection: { version: 1, source: "explicit", selection: {
+          kind: "configured_source", projectWorkspaceId: source!.id, mode: "managed_isolated" } } }).where(eq(issues.id, issueId));
+    }
     const [task] = await db.select().from(issues).where(eq(issues.id, issueId));
     if (blockedOrigin) await db.insert(issueRelations).values({ companyId, issueId, relatedIssueId: originId, type: "blocks" });
     if (maker === "assigner" || maker === "person assigned") await db.insert(activityLog).values({ companyId,
@@ -117,15 +156,22 @@ describe("assignment refused at the low-trust boundary", () => {
       await expect(assertLowTrustWorkspaceIsolation({ db, resolution: resolveCoreTrustPreset({ companyId, agent }), issue: task!,
         isolatedWorkspacesEnabled: true, effectiveExecutionWorkspaceMode: "isolated_workspace", selectedEnvironmentDriver: "plugin",
         adapterType: "paperclip_runner" })).rejects.toMatchObject({ status: 422, details: { code: errorCode } });
-    } else if (errorCode === denied) {
-      await expect(assertTaskWorkspaceSourceProjectAccess(db, { type: "agent", agentId: reviewer, companyId, onBehalfOfUserId: userId },
-        companyId, outside)).rejects.toBeInstanceOf(ProjectAccessDeniedError);
     }
-    await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId: reviewer, issueId, status: "failed", errorCode,
+    await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId: reviewer, issueId, status: "running", responsibleUserId: userId,
       runtimeMode: "legacy", invocationSource: "assignment", triggerDetail: "system", contextSnapshot: { issueId, wakeReason: "issue_assigned" },
+      startedAt: earlier, createdAt: earlier, updatedAt: earlier });
+    if (errorCode === denied) {
+      if (scoped) {
+        const [source] = await db.select().from(projects).where(eq(projects.id, sourceProjectId));
+        await resolveAndRetainRunTrustPreset(db, { companyId, runId, agentId: reviewer, issue: task, workspaceSourceProject: source });
+        await assertTaskWorkspaceSourceProjectAccess(db, { type: "agent", agentId: reviewer, companyId }, companyId, outside);
+      }
+      await expect(assertTaskWorkspaceSourceProjectAccess(db, { type: "agent", agentId: reviewer, companyId, runId, onBehalfOfUserId: userId },
+        companyId, sourceProjectId)).rejects.toBeInstanceOf(ProjectAccessDeniedError);
+    }
+    await db.update(heartbeatRuns).set({ status: "failed", errorCode, finishedAt: earlier, updatedAt: earlier,
       resultJson: { ...(oldRun ? {} : { executionRecovery: { kind: "bootstrap", providerWorkStarted: false } }),
-        ...(errorCode === denied ? { projectAccessDenied: { projectId: outside } } : {}) },
-      startedAt: earlier, finishedAt: earlier, createdAt: earlier, updatedAt: earlier });
+        ...(errorCode === denied ? { projectAccessDenied: { projectId: sourceProjectId } } : {}) } }).where(eq(heartbeatRuns.id, runId));
     const restore = () => addAgentProjectAccess(db, { type: "board", source: "local_implicit" }, companyId, reviewer, [outside]);
     const revoke = () => db.update(agents).set({ permissions: { trustPreset: "low_trust_review", authorizationPolicy: {
       trustBoundary: { mode: "low_trust_review", companyId, issueIds: [originId] },
@@ -287,6 +333,31 @@ describe("assignment refused at the low-trust boundary", () => {
     expect(f.action).toMatchObject({ ownerType: "board", ownerAgentId: null });
     expect(f.wakes.filter(w => w.agentId === f.makerId)).toHaveLength(0);
     expect(f.cards.map(c => c.sourceKind)).toEqual(["recovery_action"]);
+  });
+
+  it.each(["release checkout", "origin scope"] as const)("routes to the board instead of reviving a maker after %s", async change => {
+    const f = await recover("creator", denied, false, false, false, change);
+    expect.soft(f.action).toMatchObject({ ownerType: "board", ownerAgentId: null });
+    expect.soft(f.wakes.filter(w => w.agentId === f.makerId)).toHaveLength(0);
+    expect(f.cards.map(c => c.sourceKind)).toEqual(["recovery_action"]);
+  });
+
+  it("keeps the proven maker for a checkout that did not change ownership", async () => {
+    const f = await recover("creator", denied, false, false, false, "same owner checkout");
+    expect(f.action).toMatchObject({ ownerType: "agent", ownerAgentId: f.makerId });
+    expect(f.wakes.filter(w => w.agentId === f.makerId)).toHaveLength(1);
+  });
+
+  it.each(["issue scope", "source scope"] as const)("retains a real workspace refusal under the effective %s until repaired", async change => {
+    const f = await recover("creator", denied, false, false, false, change);
+    expect(f.action).toMatchObject({ status: "active", cause: denied, ownerType: "agent", ownerAgentId: f.makerId });
+    expect(f.wakes.filter(w => w.agentId === f.makerId)).toHaveLength(1);
+    expect.soft(f.presentation?.canRetry).not.toBe(true);
+    await db.update(issues).set({ executionPolicy: null }).where(eq(issues.id, f.issueId));
+    await db.update(projects).set({ executionWorkspacePolicy: null }).where(eq(projects.companyId, f.companyId));
+    await f.sweep();
+    const [action] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, f.action.id));
+    expect(action?.status).toBe("resolved");
   });
 
   it.each([denied, mismatch])("does not ask anyone to cancel a repaired %s assignment", async code => {
