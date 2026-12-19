@@ -2280,11 +2280,14 @@ export async function finalizeNativeRun(input: {
       proposedDecision = supersedeStaleOwnerCompletion(proposedDecision, authoritativeIssue, run.agentId, run.id);
       if (!reviewContext) proposedDecision = supersedeHandedOffDecision(proposedDecision, authoritativeIssue);
     }
-    // A capped plain reply is not Done, but it still owes the same question
-    // wait. Dismissal releases that decision, not an automatic retry.
+    // A later comment can make a pending question historical for governance,
+    // but its answer still needs the review wait, even at cap exhaustion.
     const capDecision = (reason: string | null) => reason === NATIVE_TOOL_CALL_LIMIT_CODE || reason === NATIVE_TOOL_CALL_LIMIT_EXHAUSTED_CODE;
-    if ((proposedDecision.statusAction === "done" || (result.reportedWorkDisposition === "done" && capDecision(proposedDecision.reasonCode))) &&
-        !isConversation(authoritativeIssue) && reportsOnlyProviderMessage(result) && await pendingOwnQuestionId(input.db, {
+    const capReport = capDecision(proposedDecision.reasonCode);
+    const providerReply = (proposedDecision.statusAction === "done" || (capReport && result.reportedWorkDisposition === "done"))
+      && reportsOnlyProviderMessage(result);
+    if ((providerReply || (capReport && result.reportedWorkDisposition === "blocked")) &&
+        !isConversation(authoritativeIssue) && await pendingOwnQuestionId(input.db, {
           companyId: run.companyId, issueId: authoritativeIssue.id, agentId: run.agentId,
         })) {
       proposedDecision = { ...proposedDecision, statusAction: "in_review", toStatus: "in_review",
