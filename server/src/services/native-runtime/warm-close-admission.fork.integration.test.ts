@@ -257,6 +257,22 @@ describeEmbeddedPostgres("admission during a warm close", () => {
               throw rollback;
             })).rejects.toBe(rollback);
           }
+          if (prerequisite) {
+            // Even an unrelated settlement failure must surface without losing the
+            // stop receipt. Roll back this control, then deliver the real receipt.
+            const rollback = new Error("control");
+            await expect(db.transaction(async tx => {
+              await tx.execute(sql.raw(`alter table heartbeat_runs add constraint refuse_correction
+                check (id <> '${waiter}' or result_json->'executionRecovery' is null) not valid`));
+              await expect(settleStopOnlyCleanup(tx as unknown as Db, claim!.snapshot,
+                { attemptId: claim!.attemptId, receipt })).rejects.toMatchObject({ cause: { code: "23514" } });
+              const [kept] = await tx.select().from(environmentLeases).where(eq(environmentLeases.id, borrowed!.id));
+              expect(kept).toMatchObject({ status: "released", cleanupStatus: "success" });
+              const [unresolved] = await tx.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, waiter));
+              expect(unresolved!.resultJson?.executionRecovery).toBeUndefined();
+              throw rollback;
+            })).rejects.toBe(rollback);
+          }
           const notices: unknown[] = [];
           const unsubscribe = subscribeDatabaseWork(db, DELIVERY_QUEUES.deferredExecutionReceipts, (event, hints) => {
             if (event === "settled") for (const hint of hints ?? []) {

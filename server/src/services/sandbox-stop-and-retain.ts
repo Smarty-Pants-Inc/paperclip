@@ -260,7 +260,8 @@ export async function settleStopOnlyCleanup(db: Db, lease: Lease, options: { att
   // receipt transaction (task → run → lease), whether release or the cleanup sweep delivered it.
   const { lockWorkspaceRunParents } = await import("./remote-workspaces.js");
   const { settleCancelledLegacyPreparation } = await import("./legacy-execution-recovery.js");
-  return db.transaction(async tx => {
+  let settlementFailure: { error: unknown } | undefined;
+  const result = await db.transaction(async tx => {
     await lockWorkspaceRunParents(tx, lease.companyId, runId);
     const connection = tx as unknown as Db;
     const released = await record(connection);
@@ -270,10 +271,16 @@ export async function settleStopOnlyCleanup(db: Db, lease: Lease, options: { att
       eq(heartbeatRuns.status, "cancelled")));
     const proof = run?.resultJson?.preDispatchCancellationSettledAt;
     if (run && typeof proof === "string" && Number.isFinite(Date.parse(proof))) {
-      await settleCancelledLegacyPreparation(connection, { run, providerDispatchStarted: false });
+      // Settlement has its own savepoint. Surface a failed correction only after
+      // committing the provider receipt: it must never cause another stop RPC.
+      try {
+        await settleCancelledLegacyPreparation(connection, { run, providerDispatchStarted: false });
+      } catch (error) { settlementFailure = { error }; }
     }
     return released;
   });
+  if (settlementFailure) throw settlementFailure.error;
+  return result;
 }
 
 async function recordStopOnlyReceipt(db: Db, lease: Lease, options: { attemptId: string },

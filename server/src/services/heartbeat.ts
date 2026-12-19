@@ -5,6 +5,7 @@ import { antigravitySwarmQuotaScope } from "./antigravity-swarm.js";
 import { ConfigurationSupersededFailure } from "./heartbeat/execution-configuration-fence.js";
 import { CONFIGURATION_SUPERSEDED_EVENT, parkConfigurationSupersession, requeueConfigurationSupersession, recoverConfigurationSupersessions } from "./heartbeat/configuration-supersession.js";
 import { settlePreDispatchStopRecovery } from "./heartbeat/pre-dispatch-stop-settlement.js";
+import { readRunCancellation } from "./run-cancellation.js";
 import { registerCompletedTurnCleanupResumer } from "./native-runtime/completed-turn-cleanup-hold-settlement.js";
 import { endStorageOutageWaitOn, reportStorageOutageWaitsTo, runInOwnStorageScope } from "../storage/storage-unavailable.js";
 import { createStorageWaitNotice } from "./heartbeat/storage-wait-notice.js";
@@ -4991,9 +4992,13 @@ export function heartbeatService(
           // Only this preparation owner knows the dispatch gate was never
           // entered. Persist that proof before releasing a reused allocation;
           // Stop must return the predecessor's box, not archive its session.
-          if (latestRun?.status === "cancelled" && latestRun.errorCode === "cancelled" &&
-              (latestRun.resultJson?.cancelledByActorType === "user" ||
-                parseObject(parseObject(latestRun.resultJson?.cancellation).initiator).type === "user") &&
+          const userStop = latestRun?.errorCode === "cancelled" &&
+            (latestRun.resultJson?.cancelledByActorType === "user" ||
+              parseObject(parseObject(latestRun.resultJson?.cancellation).initiator).type === "user");
+          const interruptedPreparation = latestRun?.runtimeMode === "legacy" &&
+            (latestRun.errorCode === "agent_paused" || latestRun.errorCode === "operator_interrupted") &&
+            readRunCancellation(latestRun.resultJson)?.expected === true;
+          if (latestRun?.status === "cancelled" && (userStop || interruptedPreparation) &&
               !legacyAdapterEntered && !nativeDispatchStarted && !nativeOwnershipHeld) {
             const [settled] = await db.update(heartbeatRuns).set({ resultJson:
               sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || ${JSON.stringify({ preDispatchCancellationSettledAt: new Date().toISOString() })}::jsonb`,

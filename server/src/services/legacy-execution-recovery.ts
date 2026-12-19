@@ -40,6 +40,7 @@ import { isReplacedPreparation } from "./server-replacement-interruption.js";
 import { logActivity } from "./activity-log.js";
 import { isSupersededConversationRun } from "./agent-conversations.js";
 import { issueService } from "./issues.js";
+import { HttpError } from "../errors.js";
 import { isInterruptedNativePreparation, isInterruptedNativePreparationCandidate } from "./cancelled-native-startup.js";
 import { hasVerifiedWorkspaceRepair } from "./workspace-recovery-receipt.js";
 import { recordLegacyShutdownBeforeDispatch, SERVER_SHUTDOWN_INTERRUPTED_CODE } from "./legacy-shutdown-before-dispatch.js";
@@ -598,8 +599,17 @@ export async function settleCancelledLegacyPreparation(
         ["todo", "in_progress", "in_review"].includes(String(receipt.previousStatus)));
     if (task.status === "blocked" && ownedBlock && task.assigneeAgentId === run.agentId &&
         !isSupersededConversationRun(task, run) && !task.executionRunId && !task.checkoutRunId) {
-      // Restore only the unchanged projection made by this exact incident.
-      await issueService(tx as unknown as Db).update(task.id, { status: String(ownedBlock.previousStatus) }, tx);
+      // A reopened prerequisite still blocks work, not proof that preparation stopped.
+      // Isolate the projection so its refusal cannot undo the cancellation receipt.
+      try {
+        await tx.transaction(async restore => {
+          await issueService(restore as unknown as Db).update(task.id, { status: String(ownedBlock.previousStatus) }, restore);
+        });
+      } catch (error) {
+        const blockers = error instanceof HttpError && error.status === 422
+          ? (error.details as { unresolvedBlockerIssueIds?: unknown } | undefined)?.unresolvedBlockerIssueIds : null;
+        if (ownedBlock.previousStatus !== "in_progress" || !Array.isArray(blockers) || !blockers.length) throw error;
+      }
     }
     const resolved = holds.length ? await tx.update(issueRecoveryActions).set({ status: "resolved", outcome: "false_positive",
       resolutionNote: "The run was stopped before its adapter started; there are no provider actions to reconcile.",
