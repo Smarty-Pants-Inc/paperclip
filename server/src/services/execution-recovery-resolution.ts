@@ -1084,7 +1084,9 @@ export async function settleUnrecoverableExecutions(
           const [hold] = resumeHold ? await supersedingNativeWorkspaceHold(tx as unknown as Db, {
             companyId: run.companyId, issueId: task.id, runId: run.id,
           }).limit(1).for("update") : [];
-          if (!hold) return void await continueNativeInterruption(tx as unknown as Db, { action, run, coordinator, now });
+          if (!hold) return void await continueNativeInterruption(tx as unknown as Db, {
+            action, run, coordinator, now, current: recoveryStillCurrent(task, run, action),
+          });
           await notifyExecutionRunWork(tx, { companyId: run.companyId, runId: run.id });
           const note = "Exact session recovery stopped. The recorded workspace recovery holds this execution without replaying its actions.";
           await tx.update(issueRecoveryActions).set({ status: "cancelled", outcome: "cancelled",

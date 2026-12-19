@@ -5,6 +5,9 @@ import { LEGACY_LAUNCH_UNPREPARED_FAILURE, RESTART_CLASS_FAILURE_CODES, isLegacy
 import { canonicalExecutionUuid } from "./execution-identity.js";
 import { continueFreshInTransaction, recordFreshContinuationCheck } from "./fresh-continuation-fallback.js";
 import { nativeReplacementPending } from "./native-runtime/native-safe-replacement.js";
+import { isAmbiguousNativeInterruption, systemHeldNativeTerminalHoldCondition } from "./native-runtime/native-terminal-hold.js";
+import { logRecoveryAssignment } from "./issue-recovery-actions.js";
+import { notifyIssueGraphRecovery } from "./issue-recovery-notifications.js";
 
 export function nativeInterruptionHold() {
   return and(
@@ -21,6 +24,7 @@ export async function continueNativeInterruption(tx: Db, input: {
   action: typeof issueRecoveryActions.$inferSelect;
   run: typeof heartbeatRuns.$inferSelect;
   coordinator: typeof nativeRunFinalizations.$inferSelect | undefined;
+  current: boolean;
   now: Date;
 }): Promise<boolean> {
   const { action, run, coordinator, now } = input;
@@ -29,6 +33,17 @@ export async function continueNativeInterruption(tx: Db, input: {
     return false;
   const fresh = await continueFreshInTransaction(tx, { companyId: action.companyId, runId: run.id, trigger: "recovery_refused", now });
   await recordFreshContinuationCheck(tx, { companyId: action.companyId, actionId: action.id }, fresh, now);
+  // A changed task can itself cause a refusal. Only hand off a hold the
+  // stopped run still owns, under the disposition pass's task and run locks.
+  if (input.current && action.ownerType === "system" && isAmbiguousNativeInterruption(action.cause, action.evidence.recoveryMode) &&
+      (fresh.kind === "person_owned" || fresh.kind === "dependency_wait" || fresh.kind === "not_applicable")) {
+    const [assigned] = await tx.update(issueRecoveryActions).set({ ownerType: "board", updatedAt: now })
+      .where(and(eq(issueRecoveryActions.id, action.id), systemHeldNativeTerminalHoldCondition())).returning();
+    if (assigned) {
+      await notifyIssueGraphRecovery(tx, { companyId: action.companyId, issueId: action.sourceIssueId });
+      await logRecoveryAssignment(tx, assigned, action, "recovery_refused");
+    }
+  }
   return true;
 }
 

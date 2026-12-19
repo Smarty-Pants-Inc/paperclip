@@ -14,6 +14,7 @@ import { isGovernancePauseStop } from "../governance-pause-stop.js";
 import { retryTransientLockContention } from "../transient-lock-contention.js";
 import { HEARTBEAT_RUN_TERMINAL_STATUSES } from "../heartbeat/run-terminal-statuses.js";
 import { nativeLeaseHolder, notifyNativeTokenLeaseClaimed } from "./native-token-lease-settlement.js";
+import { isAmbiguousNativeInterruption } from "./native-terminal-hold.js";
 import { captureRemoteNativeProviderArtifacts, shareNativeProviderArtifactCapture } from "./native-provider-artifact-capture.js";
 import { NativeSessionDiagnostics, nativeSessionDiagnostics, type NativeDiagnosticLease, type WarmNativeCloseOrigin } from "./native-session-diagnostics.js";
 import { NATIVE_SANDBOX_DISK_FULL, NATIVE_SANDBOX_DISK_FULL_ACTION, NATIVE_SANDBOX_DISK_FULL_TURN_MESSAGE, nativeSandboxDiskFullSourceCode } from "./native-sandbox-disk-full.js";
@@ -11658,9 +11659,12 @@ export function nativeUnansweredRunnerReplacementDisposition(
 export function nativeSessionRecoveryProjection(input: {
   phase: "retryable_failure" | "terminal_failure";
   failureCode: string;
+  recoveryMode?: NativeRecoveryMode;
   agentId: string;
 }) {
   const exhausted = input.phase === "terminal_failure";
+  // Same-session attempts are over, but saved-work recovery can still continue the task.
+  const terminalOwner = isAmbiguousNativeInterruption(input.failureCode, input.recoveryMode) ? "system" as const : "board" as const;
   return {
     exhausted,
     issueStatus:
@@ -11669,11 +11673,9 @@ export function nativeSessionRecoveryProjection(input: {
         ? ("blocked" as const)
         : null,
     recoveryOwner: exhausted
-      ? { kind: "board" as const }
+      ? { kind: terminalOwner }
       : { kind: "agent" as const, agentId: input.agentId },
-    recoveryActionOwnerType: exhausted
-      ? ("board" as const)
-      : ("agent" as const),
+    recoveryActionOwnerType: exhausted ? terminalOwner : ("agent" as const),
     recoveryActionOwnerAgentId: exhausted ? null : input.agentId,
     recoveryActionCause: input.failureCode,
     supersedeOnIdentityChange: true as const,
@@ -17968,6 +17970,7 @@ async function executePaperclipNativeSessionAttempt(
       const recoveryProjection = nativeSessionRecoveryProjection({
         phase,
         failureCode,
+        recoveryMode: recoveryEvidence.recoveryMode,
         agentId: input.execution.binding.agentId,
       });
       const { exhausted } = recoveryProjection;
@@ -18353,7 +18356,8 @@ async function executePaperclipNativeSessionAttempt(
             const { publication } = await persistActivity(tx as unknown as Db, {
               companyId: input.execution.binding.companyId, actorType: "system", actorId: "execution-recovery",
               action: "issue.updated", entityType: "issue", entityId: input.execution.binding.issueId, runId: input.execution.binding.runId,
-              details: { status: "blocked", previousStatus: failureTask?.status ?? null, reason: failureCode, unblockOwner: "board" },
+              details: { status: "blocked", previousStatus: failureTask?.status ?? null, reason: failureCode,
+                unblockOwner: recoveryProjection.recoveryActionOwnerType },
             });
             failurePublications.push(publication);
           }
