@@ -59,6 +59,39 @@ export async function providerInputRedactor(db: Db, input: {
   return Object.assign(<T>(value: T): T => maskProviderText(value, values), { values });
 }
 
+// Each detector substitutes a marker for a source range. Keep an intervening literal only if it
+// has the same position scanning from both ends. An ambiguous match (including a literal marker
+// in the input) cannot prove a gap is safe, but does not erase other, independently located gaps.
+function maskedSourceRanges(source: string, output: string) {
+  const parts = output.split(REDACTED_EVENT_VALUE);
+  const prefix = parts[0]!, suffix = parts.at(-1)!;
+  const all = [{ start: 0, end: source.length }];
+  if (parts.length < 2 || !source.startsWith(prefix) || !source.endsWith(suffix)) return all;
+  const end = source.length - suffix.length;
+  const latest: number[] = [];
+  let right = end;
+  for (let i = parts.length - 2; i > 0; i--) {
+    const gap = parts[i]!;
+    right = source.lastIndexOf(gap, right - gap.length);
+    if (right < prefix.length) return all;
+    latest[i] = right;
+  }
+  const ranges: typeof all = [];
+  let start = prefix.length, left = start;
+  for (let i = 1; i < parts.length - 1; i++) {
+    const gap = parts[i]!;
+    const at = source.indexOf(gap, left);
+    if (at < 0 || at > latest[i]!) return all;
+    left = at + gap.length;
+    if (at !== latest[i] || !gap) continue;
+    ranges.push({ start, end: at });
+    start = left;
+  }
+  if (left > end) return all;
+  ranges.push({ start, end });
+  return ranges;
+}
+
 /** Both detectors must see the original. A marker inside a URL password can otherwise hide its remaining bytes
  * from the shape detector; masking the password first can likewise break a longer registered match. */
 export function maskProviderCredentials(source: string, mask: (text: string) => string, redact: (text: string) => string) {
@@ -69,15 +102,14 @@ export function maskProviderCredentials(source: string, mask: (text: string) => 
   const combined = mask(shaped);
   if (combined === redact(registered)) return combined;
 
-  // Overlapping substitutions disagree. Keep only the unchanged edges outside both masks. Never guess which
-  // part of a credential a marker replaced, including when the source itself contains a marker.
-  const first = Math.min(registered.indexOf(REDACTED_EVENT_VALUE), shaped.indexOf(REDACTED_EVENT_VALUE));
-  const trailing = (text: string) => text.length - text.lastIndexOf(REDACTED_EVENT_VALUE) - REDACTED_EVENT_VALUE.length;
-  const last = source.length - Math.min(trailing(registered), trailing(shaped));
-  if (first < 0 || last <= first) return REDACTED_EVENT_VALUE;
-  const prefix = source.slice(0, first), suffix = source.slice(last);
-  if (![registered, shaped].every(text => text.startsWith(prefix) && text.endsWith(suffix))) return REDACTED_EVENT_VALUE;
-  return prefix + REDACTED_EVENT_VALUE + suffix;
+  const ranges = [...maskedSourceRanges(source, registered), ...maskedSourceRanges(source, shaped)]
+    .sort((a, b) => a.start - b.start);
+  let result = "", cursor = 0;
+  for (const { start, end } of ranges) {
+    if (start >= cursor) result += source.slice(cursor, start) + REDACTED_EVENT_VALUE;
+    cursor = Math.max(cursor, end);
+  }
+  return result + source.slice(cursor);
 }
 
 /** The budget is in UTF-16 units. Never send half a character to the JSONB writer. */
