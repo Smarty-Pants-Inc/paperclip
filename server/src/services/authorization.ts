@@ -2799,10 +2799,10 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
       }
       const primaryAgentId = primaryAgentControlTarget(input.action, input.resource);
       if (primaryAgentId) {
-        // The peer exception is for a different agent. Keep the person's original check
-        // for self-assignment and self-edits; waking oneself is still allowed.
-        const actor = primaryRuleActor.type === "agent" && primaryRuleActor.agentId === primaryAgentId
-          && input.action !== "agent:wake" ? input.actor : primaryRuleActor;
+        // Dedicated peer management already passed its own intersection. Ordinary
+        // configure grants and self-edits must still pass the person's primary check.
+        const actor = input.action === "agent_config:update" || (primaryRuleActor.type === "agent"
+          && primaryRuleActor.agentId === primaryAgentId && input.action !== "agent:wake") ? input.actor : primaryRuleActor;
         const denial = await decidePrimaryAgentControl({ actor, action: input.action, companyId, agentId: primaryAgentId });
         if (denial) return denial;
       }
@@ -3493,16 +3493,13 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
         && (input.action === "agent_config:read" || input.action === "agent_config:update"
           || input.action === "agent_instructions:update" || input.action === "skill_config:update")
         && await canManagePrimaryPeer(db, input.actor, { companyId, id: input.resource.agentId })) {
-      // Only the dedicated handlers name these operations. Generic configuration changes
-      // (including rollback) can replace the runner and discard the peer's task sessions.
-      if (input.action === "agent_config:update") {
-        const operation = input.scope?.primaryPeerOperation;
-        if (operation !== "profile" && operation !== "instructions" && operation !== "skills"
-            && operation !== "pause" && operation !== "resume") {
-          return deny({ action: input.action, reason: "deny_scope", explanation: "A primary agent cannot replace a peer's execution settings." });
-        }
+      // Only the dedicated handlers name these operations. Other configuration
+      // requests need the ordinary grants below, never the peer exception.
+      const operation = input.scope?.primaryPeerOperation;
+      if (input.action !== "agent_config:update" || operation === "profile" || operation === "instructions"
+          || operation === "skills" || operation === "pause" || operation === "resume") {
+        return allow({ action: input.action, reason: "allow_primary_peer_management", explanation: "An owner's primary agent may manage a peer primary agent." });
       }
-      return allow({ action: input.action, reason: "allow_primary_peer_management", explanation: "An owner's primary agent may manage a peer primary agent." });
     }
 
     if (

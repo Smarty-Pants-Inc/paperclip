@@ -6367,7 +6367,8 @@ function inlineAgentFileMimeType(filename: string): string | null {
     if (primaryPeer && Object.keys(req.body).some(key => key !== "expectedConfigurationRevision"
         && !(key === "status" && (req.body.status === "paused" || req.body.status === "idle"))
         && !(AGENT_PROFILE_CHANGE_CONSENT_FIELDS as readonly string[]).includes(key))) {
-      throw forbidden("A primary agent can change a peer's profile, pause it or resume it, but cannot change its execution settings.");
+      // No peer operation here: require the same independent authority as a non-peer.
+      await assertCanUpdateAgent(req, existing);
     }
     const runtimeSettings = req.body.runtimeSettings;
     if (runtimeSettings) await assertCanConfigureAgentSetup(req, existing);
