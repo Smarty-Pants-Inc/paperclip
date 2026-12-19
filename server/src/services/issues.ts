@@ -13450,6 +13450,10 @@ export function issueService(db: Db) {
           || (patch.assigneeUserId !== undefined && patch.assigneeUserId !== receiptExisting.assigneeUserId);
         if (assigneeChanged) {
           patch.statusVersion = sql`${issues.statusVersion} + 1` as unknown as number;
+          if (receiptExisting.assigneeAgentId) {
+            const { invalidateReassignedCrash } = await import("./fresh-continuation-retry-fold.js");
+            await invalidateReassignedCrash(tx as unknown as Db, receiptExisting.companyId, id, receiptExisting.assigneeAgentId);
+          }
           // Invalidate human direction at the common assignment boundary, including
           // plugin/service writes that do not go through HTTP run cancellation.
           // Keep the requester attribution for audit; cancellation revokes its use.
@@ -14148,6 +14152,7 @@ export function issueService(db: Db) {
       checkoutRunId: string | null,
       options: {
         blockedState?: { lastStatusDecisionId: string; statusVersion: number };
+        continuationState?: { lastStatusDecisionId: string | null; statusVersion: number };
         removal?: typeof agentWakeupRequests.$inferSelect;
         actorUserId?: string | null;
         companyId?: string;
@@ -14299,7 +14304,7 @@ export function issueService(db: Db) {
             checkoutRunId,
             executionRunId: checkoutRunId,
             status: "in_progress",
-            startedAt: now,
+            startedAt: options.continuationState ? issues.startedAt : now,
             updatedAt: now,
             ...(claimedResponsibleUserId !== undefined ? { responsibleUserId: claimedResponsibleUserId } : {}),
             ...(expectedStatuses.includes("blocked") ? {
@@ -14313,6 +14318,12 @@ export function issueService(db: Db) {
               eq(issues.id, id),
               eq(issues.companyId, companyId),
               inArray(issues.status, expectedStatuses),
+              options.continuationState ? and(
+                eq(issues.assigneeAgentId, agentId),
+                eq(issues.statusVersion, options.continuationState.statusVersion),
+                sql`${issues.lastStatusDecisionId} is not distinct from ${options.continuationState.lastStatusDecisionId}`,
+                sql`${issues.executionRunId} = ${checkoutRunId}`,
+              ) : undefined,
               options.blockedState ? or(
                 ne(issues.status, "blocked"),
                 and(eq(issues.lastStatusDecisionId, options.blockedState.lastStatusDecisionId),
@@ -14354,6 +14365,8 @@ export function issueService(db: Db) {
         }
         return enriched;
       }
+      // An automatic continuation cannot repair or adopt a newer checkout.
+      if (options.continuationState) throw conflict("Issue checkout conflict", { issueId: id });
       if (options.removal) throw conflict("Issue checkout conflict");
 
       const current = await db

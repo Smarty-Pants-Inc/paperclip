@@ -15,6 +15,7 @@ import { notifyInstructionCollection } from "../../../services/instruction-colle
 import { notifyScheduledRetryCancellation } from "../../../services/scheduled-retry-cancellation-notifications.js";
 import { savedStallNoticeDenied } from "../../../services/native-runtime/stall-notice-access.fork.js";
 import { readClaimedNativeStopRecovery } from "../../../services/native-runtime/native-cancellation-request.js";
+import { automaticCrashResume, crashDecisionCurrent, crashTurnStillOwned, crashTurnTaskFields } from "../../../services/native-runtime/native-terminal-hold.js";
 import { hasConversationContinuationPolicy } from "../../../services/conversation-continuation.js";
 import { recordedUserStop, requestedRunCancellation, userStopBoundaryAt } from "../../../services/run-cancellation.js";
 import { getExecutionBlocker } from "../../../services/execution-blocker.js";
@@ -689,6 +690,8 @@ export function createPostgresRunDispatchAdapter(
         assigneeUserId: issues.assigneeUserId,
         responsibleUserId: issues.responsibleUserId,
         status: issues.status,
+        statusVersion: issues.statusVersion,
+        lastStatusDecisionId: issues.lastStatusDecisionId,
         assigneeAgentId: issues.assigneeAgentId,
         executionRunId: issues.executionRunId,
         checkoutRunId: issues.checkoutRunId,
@@ -805,6 +808,7 @@ export function createPostgresRunDispatchAdapter(
         : issue && context.workspaceWaitIssueId === issueId && await hasPendingLinkedApproval(dbOrTx as unknown as Db, input.companyId, issueId)
           ? "approval" : null,
       issueFound: issue !== null,
+      continuationDecisionChanged: Boolean(issue && automaticCrashResume(context) && !crashDecisionCurrent(issue, context)),
       issueStatus: issue?.status ?? null,
       issueAssigneeAgentId: issue?.assigneeAgentId ?? null,
       issueExecutionRunId: issue?.executionRunId ?? null,
@@ -1783,6 +1787,11 @@ export function createPostgresRunDispatchAdapter(
         if (run.status !== input.expectedStatus || run.costAccountedAt || dispatchStopped(run) || !claim.handedOffAt
           || (claim.recoveryLeaseOwner ?? null) !== (input.recoveryLeaseOwner ?? null))
           return { admitted: false as const, reason: "Provider dispatch no longer owns this run" };
+        if (input.enforceContinuationOwnership && automaticCrashResume(run.contextSnapshot ?? {})) {
+          const [task] = await tx.select(crashTurnTaskFields).from(issues).where(and(
+            eq(issues.companyId, run.companyId), eq(issues.id, String(run.contextSnapshot?.issueId))));
+          if (!crashTurnStillOwned(task, run)) return { admitted: false as const, reason: "The task changed before Runner launch." };
+        }
         if (input.recoveryLeaseOwner) {
           const [owner] = run.runtimeMode === "native" ? await tx.select({ id: nativeRunFinalizations.runId }).from(nativeRunFinalizations).where(and(
             eq(nativeRunFinalizations.companyId, run.companyId), eq(nativeRunFinalizations.runId, run.id),

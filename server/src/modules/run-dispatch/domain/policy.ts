@@ -136,6 +136,7 @@ export type QueuedRunFacts = {
   /** A running removal may proceed only through its own todo checkout. */
   requiresRemovalCheckout?: boolean;
   pendingResponse?: "interaction" | "approval" | null;
+  continuationDecisionChanged?: boolean;
   continuesNoWorkRunOnBlockedTask?: boolean;
   /** Rechecked for automatic native replacements immediately before dispatch. */
   dependenciesBlocked?: DependencyBlockFacts | null;
@@ -524,6 +525,12 @@ export function decideQueuedRunStaleness(
       reason: "Cancelled because the target issue no longer exists",
       details: { issueId: facts.issueId },
     };
+  }
+
+  if (facts.continuationDecisionChanged) {
+    return { stale: true, errorCode: "issue_not_in_progress",
+      reason: "Cancelled because a newer task decision superseded the automatic continuation",
+      details: { issueId: facts.issueId, currentStatus: facts.issueStatus } };
   }
 
   if (facts.isResolvedInteractionContinuation || facts.isConnectionContinuation) {
