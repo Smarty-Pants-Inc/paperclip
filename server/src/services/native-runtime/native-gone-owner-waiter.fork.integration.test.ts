@@ -8,6 +8,7 @@ import { startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embed
 import { claimNativeSessionResumptions } from "./native-finalization-reconciler.js";
 import { WARM_OWNER_HANDOVER_TIMEOUT_MS } from "./native-controller-recovery.js";
 import { NATIVE_RETAINED_OWNER_WAIT } from "./native-recovery-wait-codes.js";
+import { readRunCancellation, requestedRunCancellation } from "../run-cancellation.js";
 
 // A run waiting on a warm owner (native_controller_recovery_waiting_for_owner) whose controller boot is gone: the boot
 // that held the waiter's own row shut down gracefully (its recovery state is awaiting_runner_reattach) and the boot
@@ -181,6 +182,30 @@ describe("a waiter whose owner's boot is gone, past the bound", () => {
     const context = next[0].contextSnapshot as Record<string, unknown> | null;
     expect([context?.wakeCommentId, ...((context?.wakeCommentIds as unknown[] | undefined) ?? [])]).toContain(comment.id);
     await service.drainActiveRunExecutions?.();
+  }, 60_000);
+
+  // A person's Stop is fenced on the run before its cancellation is dispatched (heartbeat/run-control.ts). A re-check in
+  // that gap must not end the run at the bound: the Stop settles as the person's Stop.
+  it("leaves a person's Stop fenced on the run to settle as that Stop, past the bound", async () => {
+    const { heartbeatService } = await import("../heartbeat.js");
+    const seeded = await waiter({ status: "blocked", namesOwner: true });
+    const attribution = { cancelledByActorType: "user", cancelledByUserId: "test-board" };
+    // The Stop's fence as run-control commits it, before the cancellation is dispatched.
+    const [current] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, seeded.runId));
+    await db.update(heartbeatRuns).set({ resultJson: { ...(current.resultJson ?? {}), ...attribution,
+      cancellation: requestedRunCancellation(attribution, "Stopped from the board"),
+      startupCancellation: { requestedAt: new Date().toISOString(), errorCode: "cancelled", beforeNativeSelection: false } } })
+      .where(eq(heartbeatRuns.id, seeded.runId));
+    expect(await recheck(seeded.runId)).toEqual([]);
+    const fenced = await read(seeded.runId, seeded.issueId);
+    expect({ runStatus: fenced.run.status, lock: fenced.issue.executionRunId === seeded.runId }, `${fenced.run.errorCode}`)
+      .toEqual({ runStatus: "running", lock: true });
+    // The Stop goes on and settles as the person's.
+    await heartbeatService(db).cancelRun(seeded.runId, "Stopped from the board", { resultJson: attribution });
+    const { run, coordinator, issue } = await read(seeded.runId, seeded.issueId);
+    expect({ runStatus: run.status, timeout: [run.errorCode, coordinator.failureCode].includes("native_warm_owner_handover_timeout"),
+      lock: issue.executionRunId === seeded.runId }).toEqual({ runStatus: "cancelled", timeout: false, lock: false });
+    expect(readRunCancellation(run.resultJson)).toMatchObject({ source: "operator", initiator: { type: "user", id: "test-board" } });
   }, 60_000);
 
   it("ends on a person's Stop and frees the task's execution lock", async () => {
