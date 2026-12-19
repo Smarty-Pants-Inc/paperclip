@@ -723,7 +723,9 @@ export function activityService(db: Db) {
       skillCondition,
       ...(needsDashboardActivityFilter ? [dashboardActivityCondition(filters.dashboardUserId)] : []),
       ...(needsConversationFilter ? [dashboardAuditConversationCondition(filters.dashboardUserId, { joinedIssues: joinsIssues })] : []),
-      ...(!filters.entityType ? [sql<boolean>`${activityLog.entityType} <> 'case'`] : []),
+      // Connection content deletion case rows (content-deletion-case.ts) carry a connection's full id and its case
+      // task; like case rows, they are not company activity.
+      ...(!filters.entityType ? [sql<boolean>`${activityLog.entityType} not in ('case', 'connection_content_deletion_case')`] : []),
     ];
     if (filters.agentId) conditions.push(eq(activityLog.agentId, filters.agentId));
     if (filters.entityType) conditions.push(eq(activityLog.entityType, filters.entityType));
@@ -759,7 +761,7 @@ export function activityService(db: Db) {
 
   return {
     list: async (filters: ActivityFilters) => {
-      if (filters.entityType === "case") return [];
+      if (filters.entityType === "case" || filters.entityType === "connection_content_deletion_case") return [];
       const matchedSubquery = await buildMatchedActivitySubquery(filters);
       return db.select({ activityLog }).from(activityLog)
         .innerJoin(matchedSubquery, sql`${activityLog.id} = matched.matched_id`)
@@ -769,7 +771,7 @@ export function activityService(db: Db) {
     },
 
     listWithActorNames: async (filters: ActivityFilters) => {
-      if (filters.entityType === "case") return [];
+      if (filters.entityType === "case" || filters.entityType === "connection_content_deletion_case") return [];
       const matchedSubquery = await buildMatchedActivitySubquery(filters);
       const actorAgentUuid = sql<string | null>`case when ${activityLog.actorType} = 'agent' then ${textAsUuid(sql`lower(${activityLog.actorId})`)} else null end`;
       return db.select({ activityLog, agentName: agents.name, userName: authUsers.name })

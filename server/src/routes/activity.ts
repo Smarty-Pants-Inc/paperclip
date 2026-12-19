@@ -12,6 +12,7 @@ import {
   issueService,
 } from "../services/index.js";
 import { redactUnauthorizedRecordActivityRows } from "../services/records/activity-redaction.js";
+import { withoutHiddenDraftConnectionActivity } from "../services/tool-access/connections/draft-connection-activity.js";
 import { sanitizeRecord } from "../redaction.js";
 import { badRequest, forbidden } from "../errors.js";
 import { agentActionAuditService } from "../services/agent-action-audit.js";
@@ -159,7 +160,9 @@ export function activityRoutes(db: Db) {
   async function listAudit(req: import("express").Request, query: Omit<Parameters<typeof agentAudit.list>[0], "dashboardUserId">) {
     const page = await agentAudit.list({ ...query, dashboardUserId: req.actor.type === "board" ? req.actor.userId : null });
     const withoutGoogle = await withoutGoogleActivityDetailsForSupportSession(db, req.actor, query.companyId, page.items);
-    const items = await redactUnauthorizedRecordActivityRows(db, req.actor, query.companyId, withoutGoogle);
+    const redacted = await redactUnauthorizedRecordActivityRows(db, req.actor, query.companyId, withoutGoogle);
+    // The all-actors list and its export name connections as the company feed does: same rule for hidden drafts.
+    const items = await withoutHiddenDraftConnectionActivity(db, req.actor, query.companyId, redacted);
     return { ...page, items };
   }
 
@@ -291,7 +294,7 @@ export function activityRoutes(db: Db) {
     }
     const withoutGoogle = await withoutGoogleActivityDetailsForSupportSession(db, req.actor, companyId, listed);
     const sanitized = await redactUnauthorizedRecordActivityRows(db, req.actor, companyId, withoutGoogle);
-    res.json(sanitized);
+    res.json(await withoutHiddenDraftConnectionActivity(db, req.actor, companyId, sanitized));
   });
 
   router.get("/companies/:companyId/audit/agent-actions", async (req, res) => {
@@ -405,6 +408,10 @@ export function activityRoutes(db: Db) {
     const normalizedAction = typeof req.body.action === "string" ? req.body.action.trim().toLowerCase() : "";
     if (normalizedEntityType === "plugin" || normalizedAction.startsWith("plugin.")) {
       throw forbidden("Plugin lifecycle activity events cannot be submitted directly");
+    }
+    // Connection content deletion case rows are the server's own record of a case (content-deletion-case.ts).
+    if (normalizedEntityType === "connection_content_deletion_case" || normalizedAction.startsWith("tool_connection.content_deletion_case")) {
+      throw forbidden("Connection content deletion case events cannot be submitted directly");
     }
     const event = await svc.create({
       companyId,
