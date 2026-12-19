@@ -1,5 +1,6 @@
 import { markServerEnvironment, setRemoteCommandEnvironmentReporter } from "@paperclipai/adapter-utils/remote-command-environment";
 import { installManagedSandboxFloor } from "./services/managed-sandbox-host-floor.js";
+import { takeOnePasswordProviderToken } from "./secrets/onepassword-token.js";
 import { finishServerReplacements } from "@paperclipai/adapter-utils/server-git-replace";
 import { tailscaleNetworks } from "./services/connectors/tailscale/network.js";
 import { agentSetupProgressService } from "./services/agent-setup-progress.js";
@@ -365,6 +366,8 @@ async function startServerWithDatabaseTeardown(
   startupDatabase: StartupDatabaseTeardown,
 ): Promise<StartedServer> {
   setStartupRecoveryPhase("starting");
+  // Before the server starts any process: the 1Password provider's token leaves the environment that children inherit.
+  takeOnePasswordProviderToken();
   markServerEnvironment();
   setRemoteCommandEnvironmentReporter((entry) => logger.warn(entry, "Removed inherited settings from a remote command"));
   warnIfUnsupportedNodeVersion(process.versions.node, (message) => logger.warn(message));

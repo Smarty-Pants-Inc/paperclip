@@ -355,11 +355,17 @@ export const vaultProviderConfigSchema = z.object({
   secretPathPrefix: optionalSafeShortText,
 }).strict();
 
+/** A 1Password provider vault names its vault by id only (26 letters and digits), never by title. */
+export const onePasswordProviderConfigSchema = z.object({
+  vaultId: z.string().trim().regex(/^[a-z0-9]{26}$/i, "Enter the vault's 26-character id"),
+}).strict();
+
 export const secretProviderConfigPayloadSchema = z.discriminatedUnion("provider", [
   z.object({ provider: z.literal("local_encrypted"), config: localEncryptedProviderConfigSchema }),
   z.object({ provider: z.literal("aws_secrets_manager"), config: awsSecretsManagerProviderConfigSchema }),
   z.object({ provider: z.literal("gcp_secret_manager"), config: gcpSecretManagerProviderConfigSchema }),
   z.object({ provider: z.literal("vault"), config: vaultProviderConfigSchema }),
+  z.object({ provider: z.literal("onepassword"), config: onePasswordProviderConfigSchema }),
 ]);
 
 export const createSecretProviderConfigSchema = z.object({

@@ -61,13 +61,17 @@ interface DraftSelection {
 const KEY_PATTERN = /^[a-z0-9_.-]+$/;
 const PAGE_SIZE = 50;
 
-function isAwsSelectable(config: CompanySecretProviderConfig) {
-  if (config.provider !== "aws_secrets_manager") return false;
+// Providers whose vaults list their entries for import. A 1Password vault is used only in the `ready` state.
+const IMPORT_PROVIDERS: ReadonlySet<string> = new Set(["aws_secrets_manager", "onepassword"]);
+
+function isImportSelectable(config: CompanySecretProviderConfig) {
+  if (!IMPORT_PROVIDERS.has(config.provider)) return false;
+  if (config.provider === "onepassword") return config.status === "ready";
   return config.status === "ready" || config.status === "warning";
 }
 
 function eligibleVaults(configs: CompanySecretProviderConfig[]): CompanySecretProviderConfig[] {
-  return configs.filter(isAwsSelectable);
+  return configs.filter(isImportSelectable);
 }
 
 function pickDefaultVault(
@@ -82,8 +86,13 @@ function pickDefaultVault(
   return (eligible.find((vault) => vault.isDefault) ?? eligible[0]).id;
 }
 
-function awsVaultOptions(configs: CompanySecretProviderConfig[]): CompanySecretProviderConfig[] {
-  return configs.filter((vault) => vault.provider === "aws_secrets_manager");
+/** Whether the chosen vault's provider names imported secrets itself (1Password: from the field's ids). */
+function fixedIdentityProvider(configs: CompanySecretProviderConfig[], vaultId: string | null): boolean {
+  return configs.find((vault) => vault.id === vaultId)?.provider === "onepassword";
+}
+
+function importVaultOptions(configs: CompanySecretProviderConfig[]): CompanySecretProviderConfig[] {
+  return configs.filter((vault) => IMPORT_PROVIDERS.has(vault.provider));
 }
 
 function formatRelativeShort(value: string | null | undefined): string {
@@ -130,6 +139,17 @@ function isPermissionError(error: unknown): boolean {
     message.includes("access denied") ||
     message.includes("not authorized")
   );
+}
+
+/** The provider an error names in its safe details, if any. */
+function errorProvider(error: unknown): string | null {
+  if (!(error instanceof ApiError)) return null;
+  const body = error.body;
+  if (!body || typeof body !== "object") return null;
+  const details = (body as Record<string, unknown>).details;
+  if (!details || typeof details !== "object" || Array.isArray(details)) return null;
+  const provider = (details as Record<string, unknown>).provider;
+  return typeof provider === "string" ? provider : null;
 }
 
 function isThrottlingError(error: unknown): boolean {
@@ -262,7 +282,7 @@ export function ImportFromVaultDialog({
 }: ImportFromVaultDialogProps) {
   const queryClient = useQueryClient();
   const toast = useToastActions();
-  const awsVaults = useMemo(() => awsVaultOptions(providerConfigs), [providerConfigs]);
+  const awsVaults = useMemo(() => importVaultOptions(providerConfigs), [providerConfigs]);
   const eligible = useMemo(() => eligibleVaults(providerConfigs), [providerConfigs]);
   const noEligibleVaults = eligible.length === 0;
 
@@ -385,14 +405,21 @@ export function ImportFromVaultDialog({
 
   const draftList = useMemo(() => Array.from(selection.values()), [selection]);
 
+  // A 1Password secret's name and key are built by the server from the field's ids, so they are shown, not edited.
+  const fixedIdentity = fixedIdentityProvider(providerConfigs, vaultId);
   const reviewErrors = useMemo<Map<string, DraftError>>(() => {
     const errors = new Map<string, DraftError>();
     for (const draft of draftList) {
-      const error = validateDraftRow(draft, existingSecrets, draftList);
+      // A name and key the person cannot edit are not theirs to fix; only the description is checked.
+      const error = fixedIdentity
+        ? draft.description.length > 500
+          ? { field: "description" as const, message: "Use 500 characters or fewer for the description." }
+          : null
+        : validateDraftRow(draft, existingSecrets, draftList);
       if (error) errors.set(draft.candidate.externalRef, error);
     }
     return errors;
-  }, [draftList, existingSecrets]);
+  }, [draftList, existingSecrets, fixedIdentity]);
 
   const blockedReviewCount = reviewErrors.size;
   const vaultName =
@@ -605,7 +632,9 @@ export function ImportFromVaultDialog({
     step === "select"
       ? "Import secrets from a vault"
       : step === "review"
-        ? `Name ${draftList.length} ${secretNoun(draftList.length)}`
+        ? fixedIdentity
+          ? `Link ${draftList.length} ${secretNoun(draftList.length)}`
+          : `Name ${draftList.length} ${secretNoun(draftList.length)}`
         : importedTotal > 0
           ? `${importedTotal} ${secretNoun(importedTotal)} imported`
           : "Nothing new was imported";
@@ -613,7 +642,9 @@ export function ImportFromVaultDialog({
     step === "select"
       ? "Paperclip links to the secrets you pick. Their values stay in your vault."
       : step === "review"
-        ? "These are the names your team and agents will see in Paperclip."
+        ? fixedIdentity
+          ? "Paperclip names a 1Password secret from its vault, item and field ids. You can add a description."
+          : "These are the names your team and agents will see in Paperclip."
         : importedTotal > 0
           ? "They are linked to your vault and ready to use."
           : "These secrets were already in Paperclip.";
@@ -691,6 +722,7 @@ export function ImportFromVaultDialog({
               updateDraft={updateDraft}
               removeDraft={removeDraft}
               importing={importing}
+              fixedIdentity={fixedIdentity}
             />
           )}
           {step === "result" && <ResultList rows={completedRows} />}
@@ -1019,6 +1051,31 @@ function PreviewError({
 }) {
   const isPermission = isPermissionError(error);
   const isThrottling = isThrottlingError(error);
+  if (errorProvider(error) === "onepassword") {
+    return (
+      <div role="alert" className="flex flex-col gap-2" data-testid="preview-error-banner">
+        <p className="flex items-start gap-2 text-sm text-destructive">
+          <TriangleAlert className="mt-0.5 size-4 shrink-0" aria-hidden />
+          <span>
+            {isPermission
+              ? "This vault can't be listed: the company is not mapped to it on this server, or 1Password denied the read."
+              : isThrottling
+                ? "1Password is limiting requests right now. Wait a moment, then try again."
+                : "Paperclip couldn't load the items in this vault."}{" "}
+            {isPermission && onManageVaults && (
+              <button type="button" className="underline underline-offset-4" onClick={onManageVaults}>
+                Check it in Vaults
+              </button>
+            )}
+          </span>
+        </p>
+        <p className="text-xs text-muted-foreground">{readableErrorMessage(error)}</p>
+        <Button type="button" variant="outline" size="sm" className="self-start" onClick={onRetry}>
+          Try again
+        </Button>
+      </div>
+    );
+  }
   return (
     <div role="alert" className="flex flex-col gap-2" data-testid="preview-error-banner">
       <p className="flex items-start gap-2 text-sm text-destructive">
@@ -1080,6 +1137,8 @@ interface ReviewStepProps {
   updateDraft: (externalRef: string, patch: Partial<DraftSelection>) => void;
   removeDraft: (externalRef: string) => void;
   importing: boolean;
+  /** The server names these secrets itself: the name and key are shown, and only the description is edited. */
+  fixedIdentity?: boolean;
 }
 
 function ReviewStep({
@@ -1091,6 +1150,7 @@ function ReviewStep({
   updateDraft,
   removeDraft,
   importing,
+  fixedIdentity = false,
 }: ReviewStepProps) {
   const [detailsOpen, setDetailsOpen] = useState(false);
   const [doneOpen, setDoneOpen] = useState(false);
@@ -1164,17 +1224,27 @@ function ReviewStep({
                       <span className="min-w-0 flex-1 truncate font-mono text-xs text-muted-foreground">
                         {remoteName}
                       </span>
-                      <Input
-                        value={draft.name}
-                        onChange={(e) => updateDraft(ref, { name: e.target.value })}
-                        className="sm:w-64"
-                        spellCheck={false}
-                        autoComplete="off"
-                        aria-label={`Name for ${remoteName}`}
-                        aria-invalid={rowProblem?.field === "name"}
-                        disabled={importing}
-                        data-testid={`review-name-${ref}`}
-                      />
+                      {fixedIdentity ? (
+                        <span
+                          className="min-w-0 truncate font-mono text-xs sm:w-64"
+                          aria-label={`Name for ${remoteName}`}
+                          data-testid={`review-name-${ref}`}
+                        >
+                          {draft.name}
+                        </span>
+                      ) : (
+                        <Input
+                          value={draft.name}
+                          onChange={(e) => updateDraft(ref, { name: e.target.value })}
+                          className="sm:w-64"
+                          spellCheck={false}
+                          autoComplete="off"
+                          aria-label={`Name for ${remoteName}`}
+                          aria-invalid={rowProblem?.field === "name"}
+                          disabled={importing}
+                          data-testid={`review-name-${ref}`}
+                        />
+                      )}
                     </div>
                     <Button
                       type="button"
@@ -1190,22 +1260,31 @@ function ReviewStep({
                   </div>
                   {showDetails && (
                     <div className="grid gap-2 sm:grid-cols-2">
-                      <label className="flex flex-col gap-1 text-xs text-muted-foreground">
-                        Key
-                        <Input
-                          value={draft.key}
-                          onChange={(e) => updateDraft(ref, { key: e.target.value })}
-                          onBlur={(e) =>
-                            updateDraft(ref, { key: normalizeDraftKey(e.target.value) })
-                          }
-                          className="font-mono text-foreground"
-                          spellCheck={false}
-                          autoComplete="off"
-                          aria-invalid={rowProblem?.field === "key"}
-                          disabled={importing}
-                          data-testid={`review-key-${ref}`}
-                        />
-                      </label>
+                      {fixedIdentity ? (
+                        <div className="flex flex-col gap-1 text-xs text-muted-foreground">
+                          Key
+                          <span className="truncate font-mono text-foreground" data-testid={`review-key-${ref}`}>
+                            {draft.key}
+                          </span>
+                        </div>
+                      ) : (
+                        <label className="flex flex-col gap-1 text-xs text-muted-foreground">
+                          Key
+                          <Input
+                            value={draft.key}
+                            onChange={(e) => updateDraft(ref, { key: e.target.value })}
+                            onBlur={(e) =>
+                              updateDraft(ref, { key: normalizeDraftKey(e.target.value) })
+                            }
+                            className="font-mono text-foreground"
+                            spellCheck={false}
+                            autoComplete="off"
+                            aria-invalid={rowProblem?.field === "key"}
+                            disabled={importing}
+                            data-testid={`review-key-${ref}`}
+                          />
+                        </label>
+                      )}
                       <label className="flex flex-col gap-1 text-xs text-muted-foreground">
                         Description (optional)
                         <Input

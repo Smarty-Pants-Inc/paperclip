@@ -64,6 +64,11 @@ export const companySecrets = pgTable(
     userDefinitionOwnerUq: uniqueIndex("company_secrets_user_definition_owner_uq")
       .on(table.companyId, table.userSecretDefinitionId, table.ownerUserId)
       .where(sql`${table.scope} = 'user' and ${table.deletedAt} is null`),
+    // One live company pointer per 1Password field: every writer of a link meets this index.
+    onePasswordReferenceUq: uniqueIndex("company_secrets_onepassword_reference_uq")
+      .on(table.companyId, table.externalRef)
+      .where(sql`${table.provider} = 'onepassword' and ${table.scope} = 'company' and ${table.deletedAt} is null`)
+      .concurrently(),
     scopeShapeCheck: check(
       "company_secrets_scope_shape_check",
       sql`(
