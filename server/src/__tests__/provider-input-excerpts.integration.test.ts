@@ -114,6 +114,37 @@ describeEmbeddedPostgres("provider input excerpts", () => {
       .toEqual({ saved: true, request: true, wake: true, full: true });
   });
 
+  it("keeps the full board chat supplement when an environment value contains a previously masked value", async () => {
+    const f = await task(true);
+    const { db } = ctx;
+    const earlier = randomUUID();
+    const late = `prefix-${earlier}-suffix`;
+    const tail = " Keep the last instruction.";
+    const padding = "x".repeat(boardChatLimit);
+    await f.register(earlier);
+    const [comment] = await db.insert(issueComments).values({ companyId: f.companyId, issueId: f.issueId,
+      authorUserId: f.userId, authorType: "user", body: `Use ${late} ${padding}${tail}` }).returning();
+    const context: Record<string, unknown> = { issueId: f.issueId, taskId: f.issueId, conversationMode: true,
+      wakeReason: "issue_commented", source: "issue.comment", wakeCommentId: comment!.id, wakeCommentIds: [comment!.id] };
+    const preparation = createHeartbeatRunPreparation(db);
+    const issue = await preparation.getIssueExecutionContext(f.companyId, f.issueId);
+    const prepared = await prepareHeartbeatTaskContext(db, {
+      run: { id: f.runId }, agent: f.agent, task: { issueRef: issue, issueContext: issue, context, taskSession: null },
+      policy: { trustPreset: { kind: "standard" }, experimentalInstanceSettings: {}, recovering: false },
+      services: { issuesSvc: issueService(db), getPinnedSkillTestContext: preparation.getPinnedSkillTestContext },
+    });
+    await f.register(late);
+    const { paperclipWakePayload, safeWakeComments, safeWakeCommentContext, refreshProviderExcerpts } = prepared;
+    const locals = await maskProviderInputAfterEnvironment(db, f.scope, context,
+      { paperclipWakePayload, safeWakeComments, safeWakeCommentContext }, refreshProviderExcerpts);
+    const full = (context.paperclipWakeComment as { body: string }).body;
+    const preview = (context.paperclipWake as { comments: { body: string }[] }).comments[0]!.body;
+    const expected = `Use ${REDACTED_EVENT_VALUE} ${padding}${tail}`;
+    expect({ full: full === expected, local: locals.safeWakeCommentContext?.body === expected,
+      exact: preview === expected.slice(0, boardChatLimit), supplement: full.startsWith(preview) && full.endsWith(tail) })
+      .toEqual({ full: true, local: true, exact: true, supplement: true });
+  });
+
   it("masks both edges of history before inserting the omission marker", async () => {
     const f = await task();
     const value = `Z${randomUUID()}Q`;
