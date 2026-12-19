@@ -139,7 +139,7 @@ async function accountCommand(agy: InstalledAgy, command: "status" | "usage" | "
     signal?.throwIfAborted();
     const child = lease.spawn([], { cwd: home, env: {
       HOME: home, GEMINI_HOME: home, PATH: "/usr/bin:/bin", BROWSER: "/usr/bin/true",
-      AGY_CLI_DISABLE_AUTO_UPDATE: "1", NO_COLOR: "1",
+      AGY_CLI_DISABLE_AUTO_UPDATE: "true", NO_COLOR: "1",
     } }) as ChildProcessWithoutNullStreams;
     const closed = new Promise<void>(resolve => child.once("close", () => resolve()));
     const deadline = AbortSignal.timeout(15_000);

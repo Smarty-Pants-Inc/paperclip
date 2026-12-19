@@ -555,7 +555,7 @@ export async function prepareAcpxRuntimeSandbox(input: {
     ...(input.agent === "antigravity" ? {
       GEMINI_HOME: agyHome ?? agentHomeDirectory,
       ...(agyHome ? {} : { AGY_ACP_FORCE_FILE_STORAGE: "1", AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "1" }),
-      AGY_CLI_DISABLE_AUTO_UPDATE: "1",
+      AGY_CLI_DISABLE_AUTO_UPDATE: "true",
     } : {}),
     ...(input.agent === "grok" ? { GROK_HOME: agentHomeDirectory, NO_BROWSER: "1", GROK_DISABLE_AUTOUPDATER: "1" } : {}),
     ...(input.agent === "pi"

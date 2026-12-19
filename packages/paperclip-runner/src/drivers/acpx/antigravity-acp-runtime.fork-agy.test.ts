@@ -8,14 +8,17 @@ import { openAntigravityAcpRuntime } from "./antigravity-acp-runtime.js";
 import { createAcpxCommandLeaseOwner } from "./command-lease-owner.js";
 import { ANTIGRAVITY_RUNTIME_VERSION } from "./generated-profiles.js";
 import { openInstalledNativeCommand } from "./installation-integrity.js";
-import { QUALIFIED_ACPX_PROFILES } from "./qualified-profiles.js";
+import { resolveQualifiedAcpxProfile } from "./qualified-profiles.js";
+import { createAcpxRecoveryBinding } from "./recovery-identity.js";
 import type { AcpxRuntimePortIdentity } from "./runtime-host.js";
+import { prepareAcpxRuntimeSandbox } from "./runtime-sandbox.js";
 
 // External ACP peer only. Use the real command lease, admission, JSON-RPC, process retirement and files.
 const peer = `#!${process.execPath}
+const fs = require('node:fs');
+fs.appendFileSync('update-policy', process.argv[2] + ':' + process.env.AGY_CLI_DISABLE_AUTO_UPDATE + '\\n');
 if (process.argv[2] === '--version') { console.log('1.6.0'); process.exit(0); }
 if (process.argv[2] === 'login' && process.argv[3] === '--status') process.exit(0);
-const fs = require('node:fs');
 const store = process.argv[process.argv.indexOf('--gemini-dir') + 1];
 fs.writeFileSync(store + '/launch.json', JSON.stringify(process.argv.slice(2)));
 let pending;
@@ -62,6 +65,11 @@ it("binds sparse credit admission to the ACP launch and preserves the last resum
       sha256: createHash("sha256").update(peer).digest("hex") };
     await writeFile(agy.path, peer, { mode: 0o500 });
     const pointer = join(stateDirectory, "antigravity-session.json");
+    const model = "gemini-4-argon-medium";
+    const profile = resolveQualifiedAcpxProfile("antigravity", model);
+    const binding = await createAcpxRecoveryBinding({ runtimeDirectory: stateDirectory, normalizedSessionId: "agy-test",
+      workingDirectory: home, profile, requestedModel: model, permissionMode: "approve-all" });
+    const { launchEnvironment } = await prepareAcpxRuntimeSandbox({ binding, agent: "antigravity" });
     async function exercise(mode: "operator" | "unflagged" | "managed", resumeIdentity?: AcpxRuntimePortIdentity, prompt?: "stop" | "crash") {
       const operatorOwned = mode !== "managed";
       const open = () => mode === "operator"
@@ -70,9 +78,8 @@ it("binds sparse credit admission to the ACP launch and preserves the last resum
       const { command } = createAcpxCommandLeaseOwner(await open(), open);
       try {
         const runtime = await openAntigravityAcpRuntime({
-          profile: { ...QUALIFIED_ACPX_PROFILES.antigravity, reportedModelId: "gemini-4-argon-medium" },
-          cwd: home, stateDirectory, command, resumeIdentity, ...(operatorOwned ? { agy } : {}),
-          launchEnvironment: { TEST_VERSION: operatorOwned ? "1.6.0" : ANTIGRAVITY_RUNTIME_VERSION },
+          profile, cwd: home, stateDirectory, command, resumeIdentity, ...(operatorOwned ? { agy } : {}),
+          launchEnvironment: { ...launchEnvironment, TEST_VERSION: operatorOwned ? "1.6.0" : ANTIGRAVITY_RUNTIME_VERSION },
           permissionMode: "approve-all", permissionPolicy: { defaultAction: "approve" }, providerSessionKey: "test",
           credentialFenceFds: null, activateCredentialFenceOwner: null, systemInstructions: "", mcpServers: [],
           retainFailedAdmissionCleanup: () => {},
@@ -95,6 +102,8 @@ it("binds sparse credit admission to the ACP launch and preserves the last resum
     await expect(assertAgyCreditsOff(home)).rejects.toMatchObject({ code: "AGY_CREDITS_NOT_OFF" });
     await expect(exercise("unflagged")).rejects.toMatchObject({ code: "AGY_CREDITS_NOT_OFF" });
     const identity = await exercise("operator");
+    expect((await readFile(join(home, "update-policy"), "utf8")).trim().split("\n"))
+      .toEqual(["--version:true", "login:true", "--settings:true"]);
     const launch = async () => JSON.parse(await readFile(join(store, "launch.json"), "utf8"));
     expect(await launch()).toEqual(["--settings", '{"useG1Credits":false}', "acp", "--gemini-dir", store]);
     expect(await readFile(cli, "utf8")).toBe("{}");
