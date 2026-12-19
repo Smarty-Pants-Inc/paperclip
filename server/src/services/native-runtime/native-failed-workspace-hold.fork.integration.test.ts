@@ -6,13 +6,19 @@
 //  - reach the board, with the hold's words, when the automatic recovery is spent.
 // Real Postgres; the entry is the one the lease release calls (preserveNativeFailedWorkspace).
 import { randomUUID } from "node:crypto";
-import { eq, sql } from "drizzle-orm";
+import express from "express";
+import request from "supertest";
+import { and, eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
-import { agents, applyPendingMigrations, companies, completionContracts, createDb, environmentLeases, environments, executionWorkspaces,
-  heartbeatRuns, issueRecoveryActions, issues, nativeRunFinalizations, nativeRunResults, workspaceOperations } from "@paperclipai/db";
+import { agents, agentWakeupRequests, applyPendingMigrations, authUsers, companies, companyMemberships, completionContracts, createDb, environmentLeases, environments, executionWorkspaces,
+  heartbeatRuns, issueRecoveryActions, issueRelations, issues, nativeRunFinalizations, nativeRunResults, workspaceOperations } from "@paperclipai/db";
 import { startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
 import { resolveExternalTestDatabaseUrl } from "../../__tests__/helpers/external-test-database.js";
+import { attentionRoutes } from "../../routes/attention.js";
 import { getExecutionBlocker } from "../execution-blocker.js";
+import { heartbeatService } from "../heartbeat.js";
+import { recoveryActionSweepCondition, wakeWaitersOfStalledIssues, type BlockerStallWakeup } from "../recovery/blocker-stall-wakeups.js";
+import { adoptHistoricalWorkspaceRecoveries } from "../workspace-recovery-backfill.js";
 import { workspaceOperationService } from "../workspace-operations.js";
 import { markAdapterCopyBackFailure, recordRequiredWorkspaceRestoreFailure, terminalizeLegacyExecution,
   UNRESTORED_FILES_NEXT_ACTION } from "../legacy-execution-recovery.js";
@@ -92,6 +98,78 @@ describe("a stopped run's retained files are held for the right owner with the r
     expect(hold).toMatchObject({ ownerType: "board", status: "resolved", outcome: "blocked" });
     expect(hold.evidence.systemRecovery).toBeUndefined();
   });
+
+  it.each([
+    ["before adoption", 0], ["after adoption", 0], ["not blocked", 0], ["failed run", 0],
+    ["missing policy", 2], ["invalid run ID", 2], ["sibling", 2], ["copy-back failed", 2], ["exhausted", 2],
+  ] as const)("stall sweep for a retained workspace: %s", async (phase, expected) => {
+    const failed = phase === "failed run" || phase === "exhausted";
+    const f = phase === "copy-back failed" ? await stoppedDuringCopyBackRetry({ transfer: "inline_failed" })
+      : await stoppedNativeRun({ status: failed ? "failed" : "cancelled" });
+    const { companyId, issueId, runId } = f;
+    const userId = randomUUID();
+    await db.insert(authUsers).values({ id: userId, name: "Owner", email: `${userId}@example.invalid`, createdAt: new Date(), updatedAt: new Date() });
+    await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: userId, status: "active", membershipRole: "owner" });
+    await db.update(companies).set({ defaultDecisionOwnerUserId: userId }).where(eq(companies.id, companyId));
+    const [parent, dependent] = await db.insert(agents).values(["Parent", "Dependent"].map(name => ({
+      companyId, name, status: "idle" as const, adapterType: "process" as const, adapterConfig: { command: "true" },
+    }))).returning();
+    const [parentTask, dependentTask] = await db.insert(issues).values([parent!, dependent!].map(agent => ({
+      companyId, title: agent.name, assigneeAgentId: agent.id, createdByUserId: userId, responsibleUserId: userId, status: "blocked" as const,
+    }))).returning();
+    await db.update(issues).set({ parentId: parentTask!.id, status: phase === "not blocked" ? "in_progress" : "blocked" })
+      .where(eq(issues.id, issueId));
+    await db.insert(issueRelations).values({ companyId, issueId, type: "blocks", relatedIssueId: dependentTask!.id });
+    expect(await preserveNativeFailedWorkspace(db, f.run, failed ? {} : { allowPreterminal: true, requireCancelledStop: true })).toBeTruthy();
+    const hold = await holdOf(issueId);
+    expect(hold).toMatchObject({ status: "resolved", outcome: "blocked", ownerType: failed ? "system" : "board" });
+    if (phase === "missing policy" || phase === "invalid run ID" || phase === "sibling") {
+      const evidence = phase === "missing policy" ? sql`${issueRecoveryActions.evidence} #- '{automaticRecovery,policy}'`
+        : phase === "sibling" ? sql`${issueRecoveryActions.evidence} || '{"siblingWorkspaceRecovery":{}}'::jsonb`
+        : sql`jsonb_set(${issueRecoveryActions.evidence}, '{automaticRecovery,runId}', '"invalid"') || '{"runId":"invalid"}'::jsonb`;
+      await db.update(issueRecoveryActions).set({ evidence }).where(eq(issueRecoveryActions.id, hold.id));
+    }
+    if (phase === "copy-back failed") expect(hold.evidence.filesNotPutBack).toBe(true);
+    if (phase === "exhausted") {
+      const previous = readSystemRecovery(hold.evidence)!;
+      const spent = failSystemRecovery(previous, new SystemRecoveryFailure("source_unavailable", "use_alternative_strategy"));
+      expect(await updateSystemRecovery(db, { companyId, issueId, runId, actionId: hold.id }, previous, spent)).toBe(true);
+    }
+    if (phase === "after adoption") await adoptHistoricalWorkspaceRecoveries(db);
+    if (!expected) {
+      const app = express();
+      app.use((req, _res, next) => {
+        req.actor = { type: "board", source: "session", userId, companyIds: [companyId], isInstanceAdmin: true };
+        next();
+      });
+      app.use("/api", attentionRoutes(db));
+      const feed = await request(app).get(`/api/companies/${companyId}/attention?view=company&all=true`).expect(200);
+      expect(feed.body.items).not.toContainEqual(expect.objectContaining({ sourceKind: "recovery_action", sourceId: hold.id }));
+    }
+    const selected = await db.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions)
+      .where(and(eq(issueRecoveryActions.id, hold.id), recoveryActionSweepCondition()));
+    const heartbeat = heartbeatService(db);
+    try {
+      const wake = heartbeat.wakeup as unknown as BlockerStallWakeup;
+      const errors: unknown[] = [];
+      const sweep = await wakeWaitersOfStalledIssues(db, async (id, input) => {
+        try { return await wake(id, input); } catch (error) { errors.push(error); throw error; }
+      }, { companyId });
+      expect(errors).toEqual([]);
+      const wakes = await db.select({ agentId: agentWakeupRequests.agentId }).from(agentWakeupRequests)
+        .where(and(eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.reason, "issue_blocker_stalled")));
+      expect.soft(sweep).toMatchObject({ woken: expected, failed: 0, deferred: 0 });
+      expect.soft(wakes.map(w => w.agentId).sort()).toEqual(expected ? [parent!.id, dependent!.id].sort() : []);
+      expect.soft(selected).toEqual(expected ? [{ id: hold.id }] : []);
+      if (phase === "before adoption") {
+        expect((await holdOf(issueId)).ownerType).toBe("board");
+        await adoptHistoricalWorkspaceRecoveries(db);
+      }
+      if (phase === "before adoption" || phase === "after adoption" || phase === "failed run") {
+        expect(await holdOf(issueId)).toMatchObject({ ownerType: "system", evidence: { systemRecovery: { sourceRunId: runId } } });
+      }
+    } finally { await heartbeat.drainActiveRunExecutions(); }
+  }, 60_000);
 
   it("an exhausted automatic recovery hands the hold to the board with the words that say what to do", async () => {
     const f = await stoppedNativeRun();

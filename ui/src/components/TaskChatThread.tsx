@@ -216,6 +216,8 @@ import { TaskChatPresentationProvider } from "@/components/task-chat/presentatio
 import { isRunStopConfirmed } from "@/lib/wait-for-stopped-runs";
 import { safeNavigableUrl } from "@/lib/safe-url";
 import { taskStatusIconProps } from "@/lib/task-status-presentation";
+import { RUN_STARTUP_STAGE_LABELS, runStartupStageLabel, useHeldLabel } from "@/components/task-chat/run-startup-stage";
+import { NATIVE_PRE_TURN_ACTIVITY_LABELS } from "@/components/transcript/native-run-events";
 
 const EMPTY_BROWSERS: TaskBrowser[] = [];
 const EMPTY_DOCUMENTS: NonNullable<TaskChatThreadProps["documents"]> = [];
@@ -1403,14 +1405,23 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       </>
     ) : undefined;
 
+  type LinkedRun = NonNullable<TaskChatThreadProps["linkedRuns"]>[number];
+  const inspectionScope = JSON.stringify([companyId, currentUserId ?? reasoningViewerId, issueId]);
+  const [inspectedHistory, setInspectedHistory] = useState({
+    scope: inspectionScope, previews: new Map<string, LinkedRun["workPreview"]>(),
+  });
+  const inspected = inspectedHistory.scope === inspectionScope ? inspectedHistory.previews : null;
+  const inspectedRunIds = inspected ?? EMPTY_RUN_IDS;
   const linkedRunMetaById = useMemo(() => {
-    const map = new Map<
-      string,
-      NonNullable<TaskChatThreadProps["linkedRuns"]>[number]
-    >();
-    for (const run of linkedRuns ?? []) map.set(run.runId, run);
+    const map = new Map<string, LinkedRun>();
+    for (const run of linkedRuns ?? []) {
+      // More messages omits older previews. Keep the open disclosure's label and boundaries,
+      // but never replace an explicit preview (including an empty one) or restore a missing run.
+      const preview = run.workPreview === undefined ? inspected?.get(run.runId) : undefined;
+      map.set(run.runId, preview ? { ...run, workPreview: preview } : run);
+    }
     return map;
-  }, [linkedRuns]);
+  }, [linkedRuns, inspected]);
   // A saved answer ends where its native answer ended: the runner's emit time of the item.completed
   // that produced it, which the run window projects by saved reply. The live transcript reads the
   // same event, so every view of an answer has one clock.
@@ -1765,13 +1776,14 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   const slowTranscriptsForIssue = slowTranscripts && slowTranscripts.issueId === issueId ? slowTranscripts : null;
   const slowTranscriptRunIds = slowTranscriptsForIssue?.ids ?? EMPTY_RUN_IDS;
   const slowSettledTranscriptRunIds = slowTranscriptsForIssue?.deferred ?? EMPTY_RUN_IDS;
-  const [inspectedHistory, setInspectedHistory] = useState({ issueId, ids: new Set<string>() });
-  const inspectedRunIds = inspectedHistory.issueId === issueId ? inspectedHistory.ids : EMPTY_RUN_IDS;
   const inspectRun = useCallback((id: string) => {
-    setInspectedHistory(previous => previous.issueId === issueId && previous.ids.has(id) ? previous : {
-      issueId, ids: new Set(previous.issueId === issueId ? previous.ids : []).add(id),
+    const preview = linkedRunMetaById.get(id)?.workPreview;
+    setInspectedHistory(previous => {
+      const prior = previous.scope === inspectionScope ? previous.previews : undefined;
+      if (prior?.has(id) && prior.get(id) === preview) return previous;
+      return { scope: inspectionScope, previews: new Map(prior).set(id, preview) };
     });
-  }, [issueId]);
+  }, [inspectionScope, linkedRunMetaById]);
   const compactTranscriptDeferral = Boolean(props.compactHistory && !conversationMode && props.onExpandHistory && !scrollNavigation.hash);
   // Persistent agent chats also open with a bounded comment window whose older
   // completed turns already have saved replies; skip fetching their historical
@@ -1815,7 +1827,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         pendingInteractionRunIds.has(run.id)) continue;
       if (hasIndexedVisibleRunAnswer(visibleAgentCommentIdsByRun, run.id, meta?.resultJson)) deferred.add(run.id);
     }
-    for (const id of inspectedRunIds) deferred.delete(id);
+    for (const id of inspectedRunIds.keys()) deferred.delete(id);
     for (const id of placedWorkRunIds) if (id) deferred.delete(id);
     return deferred;
   }, [inspectedRunIds, placedWorkRunIds, issueId, runs, visibleAgentCommentIdsByRun, linkedRunMetaById, interactions, compactTranscriptDeferral, deferSavedCompletedTranscripts, slowSettledTranscriptRunIds, openedAt]);
@@ -1863,6 +1875,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   const {
     transcriptByRun: nativeTranscriptByRun,
     activityLabelByRun: nativeActivityLabelByRun,
+    environmentStartupByRun: nativeEnvironmentStartupByRun,
     errorsByRun: nativeTranscriptErrorsByRun,
     catchingUpRunIds: nativeCatchingUpRunIds,
     isInitialHydrating: nativeEventsAreInitiallyHydrating,
@@ -3660,7 +3673,11 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         const hasRetrySuccessor = [...runChainIdsById].some(([id, chain]) => id !== source.id && chain.includes(source.id));
         // Whether the run did work comes from the run (its work preview), not from which of its rows are
         // loaded: a compact read after a reload leaves its tool rows out, and must draw the same ending.
-        const keepFailure = (parsedSource.length > 0 || (meta?.workPreview?.length ?? 0) > 0) && (!historical || hasRetrySuccessor);
+        // A failed full read and an omitted preview are not evidence that the run did no work.
+        const unreadableFailure = !props.compactHistory && source.status === "failed" && meta &&
+          meta.workPreview === undefined && nativeTranscriptErrorsByRun.has(source.id);
+        const keepFailure = (parsedSource.length > 0 || (meta?.workPreview?.length ?? 0) > 0 || unreadableFailure) &&
+          (!historical || hasRetrySuccessor);
         settledRunIds.add(source.id);
         const code =
           meta?.errorCode ??
@@ -4676,6 +4693,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     providerRefusalByRun,
     inspectedRunIds,
     inspectRun,
+    props.compactHistory,
     nativeTranscriptErrorsByRun,
     retryNativeEvents,
     retryLogs,
@@ -5273,27 +5291,62 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     return steersIntoLiveReply(item.id) || (item.optimistic === "pending" && plainSendSteersIntoLiveReply)
       ? "Sending into this reply" : undefined;
   }, [commentsById, knownHeldMessage, steersIntoLiveReply, plainSendSteersIntoLiveReply]);
+  // Before the agent's turn starts, the line names the run's startup step (run-startup-stage.ts), the words the run's
+  // tail shows where no line owns the status. A computer the startup receipt says was reused is never named as starting.
+  // Any receipt past the startup ones (the turn started, or later work) ends the startup words.
+  const statusLineNativeLabel = statusLineRun ? nativeActivityLabelByRun?.get(statusLineRun.id) : undefined;
+  const statusLineSteering = Boolean(statusLineRun && statusLineFreshTurn && statusLineRun.status === "running" &&
+    statusLineInputAt != null && statusLineInputAt > toMs(statusLineRun.createdAt));
+  const statusLineBeforeTurn = Boolean(statusLineRun && statusLineRun.id === tailRunId && tailBeforeTurn && !statusLineSteering &&
+    (statusLineNativeLabel === undefined || NATIVE_PRE_TURN_ACTIVITY_LABELS.has(statusLineNativeLabel)));
+  // A queued run names no stage, as the tail does (runnerStartupLabel): the server reports one only for a claimed run.
+  const statusLineStage = statusLineBeforeTurn && statusLineRun?.status === "running" && "startupStage" in statusLineRun
+    ? statusLineRun.startupStage ?? null : null;
+  // The computer is named as starting only while no receipt says it was reused. A run this page reads in compact
+  // form (it was already under way when the page opened) has no receipt unless one arrived live, so it names no
+  // computer starting then unless a receipt said fresh. A held 'Waking up' never outlives the news of a reuse.
+  const statusLineEnvironment = statusLineRun ? nativeEnvironmentStartupByRun?.get(statusLineRun.id) : undefined;
+  const statusLineNamesComputerStart = statusLineEnvironment !== "reused" &&
+    (!statusLineRun || !compactNativeRunIds.has(statusLineRun.id) || statusLineEnvironment === "fresh");
+  const statusLineStageWords = statusLineStage === "starting_environment" && !statusLineNamesComputerStart
+    ? null : runStartupStageLabel(statusLineStage, Boolean(statusLineRun && "startupSessionResumed" in statusLineRun && statusLineRun.startupSessionResumed === true));
+  const statusLineHeldWords = useHeldLabel(statusLineStageWords);
+  // A held 'Waking up' the reuse made untrue gives way to the line's usual words, not to the next step at once: that
+  // step still waits its show delay.
+  const statusLineStartupWords = statusLineHeldWords === RUN_STARTUP_STAGE_LABELS.starting_environment && !statusLineNamesComputerStart
+    ? null : statusLineHeldWords;
+  // The queued strip shows its own messages' delivery (each row's words and its Steer). While the message this line
+  // follows is still one of those rows, the line says what the reply is doing, with the reply's clock, rather than
+  // repeat the row: the line is the conversation's live state; the strip and the composer are where messages wait.
+  const statusLineRepeatsQueuedRow = statusLineFreshTurn && Boolean(statusLineFollowup && showComposer && !composerPause &&
+    queuedCommentIds.has(statusLineFollowup.id));
+  const statusLineReplyItems = useMemo(() => statusLineRepeatsQueuedRow && statusLineRun
+    ? transcriptToTaskChatItems(transcriptByRun.get(statusLineRun.id) ?? [], { runId: statusLineRun.id, running: true })
+    : statusLineItems, [statusLineRepeatsQueuedRow, statusLineRun, transcriptByRun, statusLineItems]);
+  const statusLineAwaitsInput = statusLineFreshTurn && !statusLineRepeatsQueuedRow;
   const runStatusLine = statusLineRun && !statusLineFinished ? <TaskChatStatusLine
     agent={agentMap?.get(statusLineRun.agentId ?? linkedRunMetaById.get(statusLineRun.id)?.agentId ?? "")}
     clockKey={`${statusLineRun.id}:${statusLineClock?.startedAtMs ?? ""}`}
     clockScope={stoppingTurnClock ? "turn" : "run"}
-    startedAtMs={conversationMode && statusLineDeferred && !statusLineHeard && !stoppingReply
+    startedAtMs={conversationMode && statusLineDeferred && !statusLineHeard && !stoppingReply && !statusLineRepeatsQueuedRow
       ? null : statusLineClock?.startedAtMs ?? null}
     finishedAtMs={statusLineClock?.finishedAtMs}
     state={taskChatLineState({
-      status: statusLineFreshTurn ? "queued" : statusLineRun.status,
+      status: statusLineAwaitsInput ? "queued" : statusLineRun.status,
       execution: liveExecution,
       // A steered message is already in this reply; the agent reads it after its current step.
-      activityLabel: statusLineFreshTurn ? (statusLineRun.status === "running" && statusLineInputAt != null &&
+      activityLabel: statusLineAwaitsInput ? (statusLineRun.status === "running" && statusLineInputAt != null &&
         statusLineInputAt > toMs(statusLineRun.createdAt)
         ? statusLineFollowup?.steeredIntoRunId === statusLineRun.id ? "Sent into this reply"
           : statusLineFollowup?.deliveryPreview === "steer" || (latestUserComment && steersIntoLiveReply(latestUserComment.id))
             ? "Sending into this reply…" : "Message on its way"
         : undefined) : (selectedNativeRunIds.has(statusLineRun.id) && !nativeTranscriptErrorsByRun.has(statusLineRun.id)
-        ? nativeActivityLabelByRun?.get(statusLineRun.id) : undefined) ?? taskChatActivityLabel(statusLineItems) ?? tailPreparationLabel,
-      items: statusLineItems,
+        ? nativeActivityLabelByRun?.get(statusLineRun.id) : undefined) ?? taskChatActivityLabel(statusLineReplyItems) ?? tailPreparationLabel,
+      items: statusLineReplyItems,
       stopping: stoppingReply,
       reconnecting: Boolean(companyId && openedStatusSocket.current === companyId && !statusSocketConnected),
+      // A run sent back to the queue names no step, not even one still held for reading.
+      startupLabel: statusLineBeforeTurn && statusLineRun.status === "running" ? statusLineStartupWords : null,
     })}
   /> : null;
 
@@ -6661,6 +6714,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                       className="relative isolate flex flex-col"
                       data-testid="task-chat-composer-stack"
                     >
+                      {/* The reply's live state leads the stack, so the queued strip stays fused to the composer below it. */}
+                      {statusLine}
                       {!composerPause ? (
                         <TaskChatQueuedMessages
                           agentStarting={tailBeforeTurn && queuedMessageQueue?.targetRunId === tailRunId}
@@ -6731,7 +6786,6 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                         />
                       ) : null}
                       <div className="relative z-10">
-                        {statusLine}
                         <TaskChatComposer
                           composerRef={composerRef}
                           onAdd={handleThreadAdd}

@@ -438,6 +438,22 @@ function resolveEntries() {
 }
 
 /**
+ * Every secret value registered for ANY run of the company, under both registries: the values registered for a run
+ * (paperclipSecretRedactions) and the values its environment's secrets resolved to (paperclipOutputSecretRedactions).
+ * It is for a reader whose text can quote a value that another run registered. A raw trace passage of one run can
+ * carry a secret registered on a different run.
+ *
+ * The values are decrypted on each call and not kept. A malformed registry fails the whole read (readBothRegistries).
+ */
+export async function companyRegisteredSecretValues(db: Db, companyId: string): Promise<string[]> {
+  const resolve = resolveEntries();
+  const entries = new Map((await readBothRegistries(db, companyId, null)).flatMap((row) => row.entries)
+    .map((entry) => [entry.fingerprintSha256, entry] as const));
+  const values = await Promise.all([...entries.values()].map(resolve));
+  return values.sort((left, right) => right.length - left.length);
+}
+
+/**
  * The values registered for each of these runs under BOTH registries, of any length, for masking a run's own text
  * in one pass. The run-events read masks only paperclipSecretRedactions at read time, because the product masked
  * the output registry's values when it wrote that output. A raw trace was never written that way. A malformed

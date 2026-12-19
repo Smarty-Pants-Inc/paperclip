@@ -232,7 +232,7 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
   const reportedStalledRuns = new Set<string>();
   const sweepTreeControl = issueTreeControlService(db);
 
-  async function runOwner(run: RunRow, at: Date, proveOwners = true): Promise<RunOwnerVerdict> {
+  async function runOwner(run: RunRow, at: Date, proveOwners = true, goneOwners?: Map<string, string>): Promise<RunOwnerVerdict> {
     if (run.status !== "running") return "alive";
     if (deps.liveRunExecutions?.has(run.id)) return "alive";
     // Native runs are owned through the native coordinator's fenced claims,
@@ -241,8 +241,12 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
     // A held lease is a live owner, including another server during a deploy overlap.
     if (run.controllerLeaseExpiresAt && run.controllerLeaseExpiresAt.getTime() > at.getTime()) return "alive";
     const stamp = legacyControllerOwnerStamp(run);
-    if (!stamp || !proveOwners) return "unprovable";
+    if (!stamp) return "unprovable";
+    // Reuse a proof of exit only for the same run and exact controller identity in this check.
+    // A new owner or renewed lease must keep the lock, even if the prior owner was gone.
+    if (!proveOwners) return goneOwners?.get(run.id) === JSON.stringify(stamp) ? "gone" : "unprovable";
     const proof = await proveOwner(stamp);
+    if (proof.verdict === "gone") goneOwners?.set(run.id, JSON.stringify(stamp));
     return proof.verdict;
   }
 
@@ -250,9 +254,9 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
    * transaction, so the re-check holds no second pool connection while the
    * task row is locked and sees exactly what the lock protects. Owner proofs
    * that reach other connections are skipped there (`proveOwners: false`):
-   * a lapsed-lease run is then treated as live, which only stops the repair. */
+   * a lapsed lease still counts as live unless this check already proved its owner gone. */
   async function loadFacts(companyId: string, issueRows: IssueRow[],
-    options: { database?: Db; proveOwners?: boolean } = {}): Promise<Map<string, AssignedWorkFacts>> {
+    options: { database?: Db; proveOwners?: boolean; goneOwners?: Map<string, string> } = {}): Promise<Map<string, AssignedWorkFacts>> {
     const database = options.database ?? db;
     const proveOwners = options.proveOwners ?? true;
     const treeControl = database === db ? sweepTreeControl : issueTreeControlService(database);
@@ -526,7 +530,7 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
       const ownedRuns: AssignedWorkFacts["activeRuns"] = [];
       for (const run of activeRuns.filter(row => row.issueId === issue.id)) {
         ownedRuns.push({ id: run.id, status: run.status, scheduledRetryAt: run.scheduledRetryAt,
-          owner: stalledRunIds.has(run.id) && run.status === "running" ? "stalled" : await runOwner(run as RunRow, at, proveOwners),
+          owner: stalledRunIds.has(run.id) && run.status === "running" ? "stalled" : await runOwner(run as RunRow, at, proveOwners, options.goneOwners),
           queuedStall: run.stalledQueued ? { personWork: personQueuedIds.has(run.id) || Boolean(run.explicitUserContinuation),
             replacement: Boolean(run.replacesStalledRunId), queuedSince: new Date(run.createdAt) } : null });
       }
@@ -751,10 +755,11 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
     onDeferredDeadline?: (at: number, detail?: { unchanged: boolean }) => void }): Promise<AssignedWorkCheck | null> {
     const [issue] = await loadIssues(scope.companyId, scope.issueId, 1);
     if (!issue) return null;
-    const facts = (await loadFacts(scope.companyId, [issue])).get(issue.id)!;
+    const goneOwners = new Map<string, string>();
+    const facts = (await loadFacts(scope.companyId, [issue], { goneOwners })).get(issue.id)!;
     const at = now();
     const verdict = evaluateAssignedWork(facts, at);
-    const check = await act(issue, facts, verdict, at);
+    const check = await act(issue, facts, verdict, at, goneOwners);
     if (check.retryAt) scope.onDeferredDeadline?.(check.retryAt.getTime(), {
       unchanged: check.outcome === "waiting_unchanged" || check.outcome === "enqueue_refused",
     });
@@ -765,7 +770,8 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
   const personInputWaits = async (issue: IssueRow) => Boolean(issue.assigneeAgentId)
     && personInputAwaitsContinuation(db, { companyId: issue.companyId, issueId: issue.id, agentId: issue.assigneeAgentId! });
 
-  async function act(issue: IssueRow, facts: AssignedWorkFacts, verdict: AssignedWorkVerdict, at: Date): Promise<AssignedWorkCheck> {
+  async function act(issue: IssueRow, facts: AssignedWorkFacts, verdict: AssignedWorkVerdict, at: Date,
+    goneOwners: Map<string, string>): Promise<AssignedWorkCheck> {
     // A queued saved-work recovery is pending only for its bound: look again
     // when the bound ends, so an overdue recovery is started even if nothing
     // else wakes this task.
@@ -777,7 +783,7 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
     if (verdict.reason === "saved_work_recovery_overdue") return startSavedWorkRecovery(issue, facts, verdict, at);
     if (isReattachPhaseActive()) return { verdict, outcome: "deferred_reattach_phase", retryAt: reattachPhaseRecheckAt(at.getTime()) };
     if (verdict.reason === "blocked_with_live_run") {
-      return { verdict, outcome: await liftBlockBehindLiveRun(issue, at) ? "repaired" : "changed", retryAt: null };
+      return { verdict, outcome: await liftBlockBehindLiveRun(issue, at, goneOwners) ? "repaired" : "changed", retryAt: null };
     }
     // A task blocked under an active recovery hold is re-continued by the
     // hold's owner (the fresh-continuation fallback, same per-task cap). The
@@ -1106,16 +1112,17 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
     });
   }
 
-  async function liftBlockBehindLiveRun(issue: IssueRow, at: Date): Promise<boolean> {
+  async function liftBlockBehindLiveRun(issue: IssueRow, at: Date, goneOwners: Map<string, string>): Promise<boolean> {
     const publications: ActivityPublication[] = [];
     const lifted = await db.transaction(async tx => {
       const [current] = await tx.select(issueColumns).from(issues)
         .where(and(eq(issues.companyId, issue.companyId), eq(issues.id, issue.id))).for("update");
       if (!current || current.status !== "blocked" || current.statusVersion !== issue.statusVersion) return false;
-      const fresh = (await loadFacts(issue.companyId, [current], { database: tx as unknown as Db, proveOwners: false })).get(current.id)!;
+      const fresh = (await loadFacts(issue.companyId, [current], { database: tx as unknown as Db, proveOwners: false, goneOwners })).get(current.id)!;
       const verdict = evaluateAssignedWork(fresh, at);
       if (verdict.kind !== "violation" || verdict.reason !== "blocked_with_live_run") return false;
-      const running = fresh.activeRuns.some(run => run.id === verdict.runId && run.status === "running");
+      // The first live row may be queued. A todo write would clear the running owner's execution lock.
+      const running = fresh.activeRuns.some(run => run.status === "running" && run.owner !== "gone" && run.owner !== "stalled");
       const status = running ? "in_progress" : "todo";
       await issueService(tx as unknown as Db).update(issue.id, { status }, tx);
       await logActivity(tx as unknown as Db, {

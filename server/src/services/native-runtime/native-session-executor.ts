@@ -369,6 +369,7 @@ import { RepeatedToolFailureGuard, ToolCallLoopError, toolCallLoopContinuationKe
 import { lockSourceRecoveryCoordinators } from "./native-source-recovery-ownership.js";
 import { inspectPriorRemoteSandboxLeases, nativeRunNeverOpened, nativeRunStartNeverReachedRunner } from "./native-never-opened-run.js";
 import { nativeToolTelemetryOperation, PaperclipRunnerToolAuthority } from "./paperclip-runner-tool-authority.js";
+import { traceSearchReady } from "./trace-search-tool.js";
 import {
   dispatchToolCallback, recoverToolCallback, toolCallbackRunningInThisProcess, type SemanticInputAdmission,
 } from "../../vendor/paperclip-runner/index.js";
@@ -396,7 +397,7 @@ import {
   NATIVE_PROVIDER_PROCESS_CRASHED, NATIVE_PROVIDER_SIDE_EFFECT_PENDING, NATIVE_PROVIDER_STATE_INCOMPATIBLE,
   matchesNativeSessionProviderLevelVariant, nativeRuntimeContextsMatch, nativeRuntimeContractForProvider, piSkillVersionsOnlyChanged, piConnectionNoticeMoved,
   piInstructionsOnlyChanged, piSkillVersionsAndInstructionsChanged,
-  nativeSessionProvidersMatchAcrossPiSelections, nativeToolContractFingerprintForTarget, piRuntimePromptOnlyChanged,
+  nativeSessionProvidersMatchAcrossPiSelections, nativeToolContractFingerprintForTarget, piRuntimePromptRefreshMatches,
   resolveValidLockedToolContractFingerprint,
   type NativeToolExecutionTargetKind,
 } from "./native-session-resume.js";
@@ -456,6 +457,7 @@ import { createNativeHarnessBackupStamp, readNativeHarnessBackupStamp, verifyNat
 import { readNativeRunWakeRequestedAtMs } from "./native-run-wake-anchor.js";
 import { noteNativeRunnerEvidence } from "./native-runner-evidence-signal.js";
 import { removeNativeHarnessBackup } from "./native-harness-backup-cleanup.js";
+import { applyWarmSnapshotMode, tryWarmHandoverCapture } from "./warm-handover-capture.js";
 import { registerLiveRunnerGoalController } from "../runner-goal-control-broker.js";
 import { applyRunnerGoalPrpEvent } from "../runner-goals.js";
 import { currentControllerProcessStamp, currentProcessSpaceHash } from "../controller-process-identity.js";
@@ -1311,6 +1313,8 @@ type WarmNativeSession = {
   sessionCheckpointPersisted?: (snapshot: PersistedNativeSession) => void;
   checkpointWarm?: (runId: string, isIdle: () => boolean) => Promise<boolean>;
   checkpointInFlight?: Promise<void>;
+  /** Only the hand-over close waiting for this transfer may consume its unpublished directory. */
+  handoverCapture?: { runId: string; ownerToken: symbol; epoch: SessionAuthorityEpoch; staging?: { root: string; publishMode?: number } };
   warmAttachState?: WarmAttachReusableState;
   pluginTaskId?: string;
   /** The sandbox that holds this owner's Runner, when it runs in one. */
@@ -1769,6 +1773,16 @@ function warmHarnessCheckpointEnabled(execution: NativeExecutionInput, target?: 
   return process.env.PAPERCLIP_EXPERIMENTAL_WARM_CHECKPOINT === "true"
     && execution.provider.kind === "pi_rpc" && execution.session.lifecyclePolicy.mode === "warm"
     && target?.kind === "remote" && target.transport === "sandbox" && !!target.runner && !target.runnerTask;
+}
+
+function currentHandoverCapture(scope: string) {
+  const entry = warmNativeSessions.get(scope);
+  const capture = entry?.handoverCapture;
+  if (!entry || !capture || entry.ownerToken !== capture.ownerToken || entry.runId !== capture.runId
+    || sessionToolAuthorityEpochs.get(scope) !== capture.epoch || capture.epoch.runId !== capture.runId
+    || !entry.busy || entry.released || entry.controllerDetachedForRestart || entry.preparingRunId
+    || entry.instructionPreparationRunId || executingRunnerdSessionScopes.has(scope) || !closingWarmNativeSessions.has(scope)) return;
+  return capture;
 }
 
 function startWarmNativeCheckpoint(scope: string, entry: WarmNativeSession): void {
@@ -9536,14 +9550,16 @@ type NativeSessionContinuationMatchOptions = {
   recordedCurrentToolContractFingerprint?: string;
   /** The checkpoint selection's own authorization (runtime-selection allowPiConnectionNotice): this run's verified omissions. */
   allowPiConnectionNotice?: ReadonlyArray<ConnectionInstructionOmission>;
-  /** The checkpoint selection's own authorization for an edited instructions entry. */
+  /** The checkpoint selection's own authorizations for replay at the next launch. */
   allowPiInstructionChange?: boolean;
+  allowPiSkillVersionChange?: boolean;
 };
 
 function matchesNativeSessionContinuation(
   previous: NativeExecutionInput,
   current: NativeExecutionInput,
   options: NativeSessionContinuationMatchOptions,
+  originalContext = true,
 ): boolean {
   if (nativeSessionScopeKey(previous) !== nativeSessionScopeKey(current)) return false;
   const { executionTargetKind, toolRefreshOnResume, allowPiConnectionNotice } = options;
@@ -9582,10 +9598,10 @@ function matchesNativeSessionContinuation(
     (piInstructionsOnlyChanged(saved.runtimeContext, current.runtimeContext, toolRefreshOnResume) ||
       piSkillVersionsAndInstructionsChanged(saved.runtimeContext, current.runtimeContext, toolRefreshOnResume)) &&
     nativeSessionConfigDigest({ ...saved, runtimeContext: current.runtimeContext } as NativeExecutionInput, previousOptions) === currentDigest) return true;
-  // Fork (pi_rpc): the checkpoint selection's own strict exception (only the runtime prompt changed, the same provider, everything else
-  // exactly equal), so a warm recovery accepts the predecessor the selection accepted. The process is still not reused: its digest differs.
+  // Match the checkpoint selector against the original provider, not the model-normalized
+  // variant. Replaying a release prompt never makes the old process reusable.
   if (previous.binding.runId !== current.binding.runId && previous.binding.issueId === current.binding.issueId &&
-    piRuntimePromptOnlyChanged(previous, current) && "runtimeContext" in current &&
+    piRuntimePromptRefreshMatches(previous, current, originalContext ? options : undefined) && "runtimeContext" in current &&
     nativeSessionConfigDigest({ ...previous, runtimeContext: current.runtimeContext } as NativeExecutionInput, previousOptions) === currentDigest) return true;
   // Fork (pi_rpc): the checkpoint selection's connection-notice rule, under the selection's own authorization only (this run's
   // verified omissions, carried here): the saved block is exactly this run's standing block plus this run's notice. Every other
@@ -9595,7 +9611,7 @@ function matchesNativeSessionContinuation(
     previous.binding.issueId === current.binding.issueId) {
     const moved = piConnectionNoticeMoved(saved.runtimeContext, current.runtimeContext, allowPiConnectionNotice);
     if (moved && matchesNativeSessionContinuation({ ...saved, runtimeContext: moved } as NativeExecutionInput, current,
-      { ...options, allowPiConnectionNotice: undefined })) return true;
+      { ...options, allowPiConnectionNotice: undefined }, false)) return true;
   }
   return toolRefreshOnResume === true && "runtimeContext" in saved && "runtimeContext" in current &&
     nativeRuntimeContextsMatch(saved.runtimeContext, current.runtimeContext, toolRefreshOnResume) &&
@@ -11479,7 +11495,12 @@ function armWarmNativeSessionIdleTimer(
     }
     current.busy = true;
     const released = current.released === true;
+    if (armOrigin === "handover" && current.checkpointInFlight && !released && !current.closeOnReleaseReason) {
+      const epoch = sessionToolAuthorityEpochs.get(sessionId);
+      if (epoch) current.handoverCapture = { runId: current.runId, ownerToken: current.ownerToken, epoch };
+    }
     if (!released) current.closeOnReleaseReason = "warm native session idle timeout";
+    let retry: "agent_directory_busy" | "close_retry" | undefined;
     const closing = (released ? detachReleasedWarmNativeSession(current) : closeWarmNativeSession(current, current.closeOnReleaseReason!, "idle_timer"))
       .then(async () => {
         forgetWarmNativeSession(sessionId, current);
@@ -11490,7 +11511,7 @@ function armWarmNativeSessionIdleTimer(
       .catch(error => {
         if (released) current.closeOnReleaseReason = "released Runner local detach is unconfirmed";
         if (!released && error instanceof AgentDirectoryOperationBusyError) {
-          armWarmNativeSessionIdleTimer(sessionId, current, agentDirectoryBusyRetryDelayMs(), "agent_directory_busy");
+          retry = "agent_directory_busy";
           return;
         }
         logger.warn({ runId: current.runId, issueId: current.issueId, environmentId: current.environmentId,
@@ -11518,13 +11539,23 @@ function armWarmNativeSessionIdleTimer(
             "idle warm native session close returned its earlier failure; stopped retrying it");
             return;
           }
-          armWarmIdleCloseRetry(sessionId, current);
+          retry = "close_retry";
         });
       })
-      .finally(() => {
+      .finally(async () => {
+        const staging = current.handoverCapture?.staging?.root;
+        delete current.handoverCapture;
+        if (staging) await removeNativeHarnessBackup(staging).catch(() => {
+          logger.warn({ runId: current.runId }, "warm hand-over staging cleanup failed");
+        });
         current.busy = false;
         if (closingWarmNativeSessions.get(sessionId) === closing) closingWarmNativeSessions.delete(sessionId);
         releaseIdleSessionToolAuthority(sessionId);
+        // A timer that fires while cleanup still holds busy would drop the retry.
+        if (retry === "close_retry") armWarmIdleCloseRetry(sessionId, current);
+        else if (retry === "agent_directory_busy" && warmNativeSessions.get(sessionId) === current) {
+          armWarmNativeSessionIdleTimer(sessionId, current, agentDirectoryBusyRetryDelayMs(), retry);
+        }
       });
     // Admission waits for this checkpoint like a restart sweep's close.
     closingWarmNativeSessions.set(sessionId, closing);
@@ -13442,6 +13473,7 @@ export async function executePaperclipNativeSession({ clippedChatWakeComment, ..
   /** The checkpoint selection's authorization for a session saved with this run's availability notice (verified omissions). */
   allowPiConnectionNotice?: ReadonlyArray<ConnectionInstructionOmission>;
   allowPiInstructionChange?: boolean;
+  allowPiSkillVersionChange?: boolean;
   db: Db;
   execution: NativeExecutionInput;
   /** Private server preparation proof; never persisted or accepted from a tool. */
@@ -14609,6 +14641,7 @@ async function executePaperclipNativeSessionAttempt(
             recordedPreviousToolContractFingerprint: recordedToolContractFingerprintFromProfile(previousProfile),
             allowPiConnectionNotice: input.allowPiConnectionNotice,
             allowPiInstructionChange: input.allowPiInstructionChange,
+            allowPiSkillVersionChange: input.allowPiSkillVersionChange,
           },
         ),
         loadCheckpoint: (previous, previousProfile) => loadWarmNativeCheckpoint(
@@ -20188,6 +20221,8 @@ export async function retryTransientRemoteCheckpointRead<T>(
  */
 export async function syncRemoteRunnerDirectoryOut(input: {
   onArchiveFailure?: (error: Error) => void;
+  /** Defer a provider's file-mode mapping only for a private warm snapshot. */
+  onDeferredMode?: (mode: number) => void;
   runner: CommandManagedRuntimeRunner;
   sourcePath: string;
   targetPath: string;
@@ -20232,7 +20267,8 @@ export async function syncRemoteRunnerDirectoryOut(input: {
             `trap "rm -f '${escapedArchive}'" EXIT; ` +
             `tar ${excludeArgs} -cf '${escapedArchive}' -C '${escapedSource}' .; ` +
             `printf '\\n${CHECKPOINT_ARCHIVE_BYTES_PREFIX}%s\\n' "$(wc -c < '${escapedArchive}' | tr -d '[:space:]')"; ` +
-            `tar -xf '${escapedArchive}' -C '${escapedSnapshot}'`,
+            // Preserve child modes for comparison, but never widen the 0700 staging root.
+            `tar ${input.onDeferredMode ? "--no-overwrite-dir -xpf" : "-xf"} '${escapedArchive}' -C '${escapedSnapshot}'`,
         ],
         bypassSession: true,
         timeoutMs: REMOTE_RUNNER_STAGE_TIMEOUT_MS,
@@ -20279,7 +20315,7 @@ export async function syncRemoteRunnerDirectoryOut(input: {
                 sourcePath: syncSourcePath,
                 targetPath: input.targetPath,
                 kind: "directory",
-                mode: input.mode,
+                ...(snapshotPath && input.onDeferredMode ? {} : { mode: input.mode }),
                 ...(providerExclude ? { exclude: providerExclude } : {}),
                 ...(input.providerSnapshot ? { preserveSourceEntries: true } : {}),
               },
@@ -20294,6 +20330,7 @@ export async function syncRemoteRunnerDirectoryOut(input: {
         }
         throw error;
       });
+      if (snapshotPath) input.onDeferredMode?.(input.mode);
     } finally {
       if (snapshotPath) {
         await removeRemoteCheckpointSnapshot(input.runner, snapshotPath);
@@ -21781,6 +21818,7 @@ export async function createRunnerdBackend(input: {
   /** The checkpoint selection's authorization for a session saved with this run's availability notice (verified omissions). */
   allowPiConnectionNotice?: ReadonlyArray<ConnectionInstructionOmission>;
   allowPiInstructionChange?: boolean;
+  allowPiSkillVersionChange?: boolean;
   db: Db;
   providerPackAdmissionSource?: NativeProviderPackAdmissionSource;
   controllerPersistence?: { bootId: string; runnerArtifact?: { version: string; digest: string };
@@ -22266,6 +22304,8 @@ async function createRunnerdBackendWithinSessionClaim(
   const remoteWorkspaceBindings = !pluginTask && remoteTarget && remoteCommandRunner
     ? createRemoteWorkspaceBindings(remoteTarget.remoteCwd, remoteCommandRunner)
     : undefined;
+  // The tool catalog is fixed when the session starts, so trace search loads first when it is enabled.
+  await traceSearchReady();
   const authority = new PaperclipRunnerToolAuthority(input.db, {
     // Hiring follows the saved configuration, not a pool's runtime override.
     hireProvider: nativeRunnerHireProvider(savedCaller?.config),
@@ -22392,6 +22432,7 @@ async function createRunnerdBackendWithinSessionClaim(
                   recordedPreviousToolContractFingerprint,
                   allowPiConnectionNotice: input.allowPiConnectionNotice,
                   allowPiInstructionChange: input.allowPiInstructionChange,
+                  allowPiSkillVersionChange: input.allowPiSkillVersionChange,
                 })
               : matchesNativeSessionContinuation(previous, input.execution, {
                   executionTargetKind: target.kind,
@@ -22399,6 +22440,7 @@ async function createRunnerdBackendWithinSessionClaim(
                   recordedPreviousToolContractFingerprint,
                   allowPiConnectionNotice: input.allowPiConnectionNotice,
                   allowPiInstructionChange: input.allowPiInstructionChange,
+                  allowPiSkillVersionChange: input.allowPiSkillVersionChange,
                 });
         },
       })
@@ -23613,7 +23655,8 @@ async function createRunnerdBackendWithinSessionClaim(
       runnerState,
       providerSessionIdentity,
       incompleteReason: null,
-      ...(accept !== "suspended" ? { runnerBytes, providerBytes } : {}),
+      ...(accept !== "suspended" ? { runnerBytes, providerBytes }
+        : currentHandoverCapture(sessionScopeId)?.staging ? { runnerBytes } : {}),
     };
   };
 
@@ -24520,6 +24563,7 @@ async function createRunnerdBackendWithinSessionClaim(
     const inspectCheckpointState = () => inspectRemoteHarnessState("live", warm ? "idle_ready" : "suspended", activeRemoteRunner);
     const durableStorage = warm ? null : durableNativeHarnessStorage();
     const currentAuthority = sessionToolAuthorityEpochs.get(sessionScopeId) ?? authorityEpoch;
+    const captureToken = warm?.custody ? warmNativeSessions.get(sessionScopeId)?.ownerToken : undefined;
     const backupOwner = durableStorage
       ? sessionHarnessBackupOwners.get(currentAuthority) ?? sessionHarnessBackupOwners.get(authorityEpoch) ?? null
       : null;
@@ -24592,7 +24636,10 @@ async function createRunnerdBackendWithinSessionClaim(
               // read. Without this, one reset loses the only copy of the
               // provider session when the per-turn sandbox is released.
               let completedAt: string | undefined;
+              let handedOver = false;
               const captureSettledState = async () => {
+                let publishMode: number | undefined;
+                const mapsFileModes = warm?.custody && remoteTarget?.transport === "sandbox" && remoteTarget.providerKey === "boat";
                 failedTransfer = undefined;
                 if (warm && !warm.isIdle()) throw new Error("runner_warm_checkpoint_owner_changed");
                 rmSync(pendingRoot, { recursive: true, force: true });
@@ -24611,7 +24658,24 @@ async function createRunnerdBackendWithinSessionClaim(
                   if (!sourcePath)
                     throw new Error("runner_harness_state_mismatch: checkpoint_source_unavailable");
                   const targetPath = resolve(pendingRoot, directory.name);
+                  const owner = !warm && directory.location === "runner" ? warmNativeSessions.get(sessionScopeId) : undefined;
+                  const handover = owner?.handoverCapture;
+                  if (handover?.staging && handover.ownerToken === owner?.ownerToken && handover.epoch === currentAuthority) {
+                    if (settlement === "settled" && currentHandoverCapture(sessionScopeId) === handover
+                      && verified.runnerState.runId === handover.runId && verified.runnerBytes && await tryWarmHandoverCapture({
+                        runner: activeRemoteRunner, remote: sourcePath, excludeArgs: archiveExcludeArgs(directory.excludeEntries),
+                        staging: handover.staging.root, publishMode: handover.staging.publishMode,
+                        target: targetPath, suspendedJournal: verified.runnerBytes,
+                        current: () => currentHandoverCapture(sessionScopeId) === handover,
+                      })) continue;
+                    // A rejected private copy must not compete with the replacement for disk space.
+                    await removeNativeHarnessBackup(handover.staging.root);
+                    delete handover.staging;
+                  }
                   await syncRemoteRunnerDirectoryOut({
+                    // Boat maps every regular file to 0700. Preserve the original modes until we
+                    // know whether this private transfer must match the suspended source.
+                    onDeferredMode: mapsFileModes && directory.location === "runner" ? mode => { publishMode = mode; } : undefined,
                     onArchiveFailure: error => {
                       if (warm && !warm.custody && checkpointable.runnerBytes === verified.runnerBytes &&
                           checkpointable.providerBytes === verified.providerBytes) failedTransfer = { error, state: verified };
@@ -24634,10 +24698,21 @@ async function createRunnerdBackendWithinSessionClaim(
                 if (warm) {
                   const after = await inspectCheckpointState();
                   completedAt = new Date().toISOString();
-                  if (!warm.isIdle() || !after.complete || after.runnerBytes !== verified.runnerBytes || after.providerBytes !== verified.providerBytes
+                  // The hand-over timer reserves this owner before awaiting its copy. That reservation
+                  // is not a new turn. It can take the staging, but never bypass either journal check.
+                  const waiting = warm.custody ? currentHandoverCapture(sessionScopeId) : undefined;
+                  const handover = waiting && waiting.runId === warm.runId && waiting.ownerToken === captureToken
+                    && waiting.epoch === currentAuthority && (!mapsFileModes || publishMode !== undefined) ? waiting : undefined;
+                  if ((!warm.isIdle() && !handover) || !after.complete || after.runnerBytes !== verified.runnerBytes || after.providerBytes !== verified.providerBytes
                     || readBoundedNativeFile(resolve(pendingRoot, "runner", "runner-state.json"), NATIVE_RUNNER_STATE_MAX_BYTES, "runner_state_too_large").toString("utf8") !== verified.runnerBytes
                     || readBoundedNativeFile(resolve(pendingRoot, "runner", runnerProviderStateFilename(input.execution)), REMOTE_RUNNER_PROVIDER_STATE_MAX_BYTES, "provider_state_too_large").toString("utf8") !== verified.providerBytes) {
                     throw new Error("runner_warm_checkpoint_state_changed");
+                  }
+                  if (handover) {
+                    handover.staging = { root: pendingRoot, publishMode };
+                    handedOver = true;
+                  } else if (publishMode !== undefined) {
+                    await applyWarmSnapshotMode(resolve(pendingRoot, "runner"), publishMode);
                   }
                 }
                 return verified.providerSessionIdentity;
@@ -24650,6 +24725,8 @@ async function createRunnerdBackendWithinSessionClaim(
                     `[paperclip-runner] remote checkpoint read interrupted (attempt ${attempt} of ${attempts}); reading the settled state again\n`,
                   ),
                 );
+                // Only the real suspended save publishes a transferred directory.
+                if (handedOver) return;
                 const effectiveCheckpointLeaseId = runCtx.remoteLeaseId ?? remoteTarget?.leaseId;
                 const manifest = await buildNativeHarnessBackupManifestStreamed({
                   backupRoot: pendingRoot,
@@ -24743,7 +24820,7 @@ async function createRunnerdBackendWithinSessionClaim(
                   });
                 }
               } finally {
-                await removeNativeHarnessBackup(pendingRoot);
+                if (!handedOver) await removeNativeHarnessBackup(pendingRoot);
                 if (custodyRoot) await removeNativeHarnessBackup(custodyRoot);
               }
             },
