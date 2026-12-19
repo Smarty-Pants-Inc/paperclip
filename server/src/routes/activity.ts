@@ -12,6 +12,7 @@ import {
   issueService,
 } from "../services/index.js";
 import { redactUnauthorizedRecordActivityRows } from "../services/records/activity-redaction.js";
+import { withoutHiddenDraftConnectionActivity } from "../services/tool-access/connections/draft-connection-activity.js";
 import { sanitizeRecord } from "../redaction.js";
 import { badRequest, forbidden } from "../errors.js";
 import { agentActionAuditService } from "../services/agent-action-audit.js";
@@ -287,7 +288,7 @@ export function activityRoutes(db: Db) {
     }
     const withoutGoogle = await withoutGoogleActivityDetailsForSupportSession(db, req.actor, companyId, listed);
     const sanitized = await redactUnauthorizedRecordActivityRows(db, req.actor, companyId, withoutGoogle);
-    res.json(sanitized);
+    res.json(await withoutHiddenDraftConnectionActivity(db, req.actor, companyId, sanitized));
   });
 
   router.get("/companies/:companyId/audit/agent-actions", async (req, res) => {

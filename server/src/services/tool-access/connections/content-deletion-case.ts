@@ -353,7 +353,8 @@ export function createContentDeletionCaseDelivery(db: Db) {
         if (retryAt.has(row.id) || unsealed.has(row.id)) continue;
         if (!isSealed(row)) {
           unsealed.add(row.id);
-          logger.error({ companyId: row.companyId, connectionId: row.connectionId, rowId: row.id },
+          // Only the row's own id and company: its entity id and details were written by whoever posted it, unverified.
+          logger.error({ companyId: row.companyId, rowId: row.id },
             "An owed connection content deletion case row is not sealed by this server; it raises no task");
           continue;
         }
