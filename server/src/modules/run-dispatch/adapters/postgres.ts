@@ -493,8 +493,9 @@ export function createPostgresRunDispatchAdapter(
     if (input.conversationContinuation || retryReason === "interrupted_preparation") {
       facts.pendingResponse = await connectionContinuationPendingResponse(dbOrTx as unknown as Db,
         issue, input.responsibleUserId, input.runId);
+    } else {
+      facts.pendingResponse = await workspaceDispatchWait(dbOrTx, input.companyId, issueId, input.agentId, input.runId, input.contextSnapshot, now);
     }
-    facts.pendingResponse ??= await workspaceDispatchWait(dbOrTx, input.companyId, issueId, input.agentId, input.contextSnapshot, now);
     facts.reviewParticipant = await readNativeReviewParticipantFacts(dbOrTx, {
       companyId: input.companyId, issueId, agentId: input.agentId,
       contextSnapshot: input.contextSnapshot,
@@ -791,8 +792,6 @@ export function createPostgresRunDispatchAdapter(
           })
         : Promise.resolve(null),
     ]);
-    const response = issue && (input.conversationContinuation || retryReason === "interrupted_preparation" || context.connectionIntentResolution === "existing_connection")
-      ? await connectionContinuationPendingResponse(dbOrTx, issue, input.responsibleUserId, input.runId) : null;
     return {
       runId: input.runId,
       runAgentId: input.agentId,
@@ -803,7 +802,9 @@ export function createPostgresRunDispatchAdapter(
         unresolvedBlockerIssueIds: readiness.unresolvedBlockerIssueIds,
         unresolvedBlockerCount: readiness.unresolvedBlockerCount,
       } : null,
-      pendingResponse: issue ? response ?? await workspaceDispatchWait(dbOrTx, input.companyId, issueId, input.agentId, context, now) : null,
+      pendingResponse: issue && (input.conversationContinuation || retryReason === "interrupted_preparation" || context.connectionIntentResolution === "existing_connection")
+        ? await connectionContinuationPendingResponse(dbOrTx, issue, input.responsibleUserId, input.runId)
+        : issue ? await workspaceDispatchWait(dbOrTx, input.companyId, issueId, input.agentId, input.runId, context, now) : null,
       issueFound: issue !== null,
       continuationDecisionChanged: Boolean(issue && automaticCrashResume(context) && !crashDecisionCurrent(issue, context)),
       issueStatus: issue?.status ?? null,
@@ -1585,7 +1586,7 @@ export function createPostgresRunDispatchAdapter(
       const context = parseObject(run.contextSnapshot);
       const issueId = readNonEmptyString(context.issueId);
       if (!issueId) return null;
-      const pendingResponse = await workspaceDispatchWait(tx, run.companyId, issueId, run.agentId, context, input.now);
+      const pendingResponse = await workspaceDispatchWait(tx, run.companyId, issueId, run.agentId, run.id, context, input.now);
       if (!pendingResponse) return null;
       return cancelStaleRunInTx(tx, run, issueId, {
         stale: true, errorCode: "issue_waiting_for_response",

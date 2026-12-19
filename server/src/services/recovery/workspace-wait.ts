@@ -10,7 +10,7 @@ import { nativeRunHasNoProviderWork } from "../native-runtime/native-session-res
 import { lockSourceCoordinator } from "../source-coordinator-lock.js";
 import { hasRequiredWorkspaceRecovery } from "../workspace-restore-recovery-state.js";
 import { isUuidLike } from "@paperclipai/shared";
-import { and, eq, gt, sql } from "drizzle-orm";
+import { and, eq, gt, inArray, isNull, or, sql, type SQL } from "drizzle-orm";
 import { recordedUserStop, userStopBoundaryAt } from "../run-cancellation.js";
 import { hasUnansweredInputSinceStart } from "../native-runtime/native-response-wake-wait.js";
 import { personStopOutcome } from "../person-stop-result.js";
@@ -42,16 +42,37 @@ export async function originalWorkspaceWaiter(db: Db, companyId: string, issueId
   return waiter ?? null;
 }
 
+// A fresh wake may carry workspace context but has no backoff of its own.
+export const scheduledWorkspaceRetry = sql`${heartbeatRuns.scheduledRetryReason} = 'transient_failure'
+  and ${heartbeatRuns.scheduledRetryAt} is not null and ${heartbeatRuns.usageJson} #> '{budgetDispatch,handedOffAt}' is null`;
+
+// Only an untouched selection can be settled after a monitor refusal. A
+// same-run resume may already hold a lease even at provider attempt zero.
+export const unclaimedWorkspaceStartup = and(eq(nativeRunFinalizations.phase, "observed"), eq(nativeRunFinalizations.attempt, 0),
+  eq(nativeRunFinalizations.controllerGeneration, 0), isNull(nativeRunFinalizations.controllerBootId),
+  isNull(nativeRunFinalizations.controllerPid), isNull(nativeRunFinalizations.leaseOwner), isNull(nativeRunFinalizations.leaseExpiresAt),
+  isNull(nativeRunFinalizations.resultId), isNull(nativeRunFinalizations.recoveryState), isNull(nativeRunFinalizations.nextAttemptAt),
+  isNull(nativeRunFinalizations.failureCode));
+
 // The scheduler's admission can predate a new board check. Reuse the same
 // input receipts at promotion, queue claim and handoff, under the task lock.
 export async function workspaceDispatchWait(db: Db, companyId: string, issueId: string, agentId: string,
-  context: Record<string, unknown>, now: Date): Promise<"approval" | "monitor" | null> {
+  runId: string, context: Record<string, unknown>, now: Date): Promise<"approval" | "monitor" | null> {
   if (context.workspaceWaitIssueId !== issueId) return null;
   if (await hasPendingLinkedApproval(db, companyId, issueId)) return "approval";
+  // A monitor can withhold the first handoff, never an existing native claim.
+  // Read the durable attempt, not a retry reason inherited in wake context.
   const [issue] = await db.select({ id: issues.id, companyId: issues.companyId, conversationAgentId: issues.conversationAgentId,
-    conversationSessionGeneration: issues.conversationSessionGeneration }).from(issues).where(and(
-    eq(issues.companyId, companyId), eq(issues.id, issueId), gt(issues.monitorNextCheckAt, now),
-  ));
+    conversationSessionGeneration: issues.conversationSessionGeneration }).from(issues)
+    .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.companyId, issues.companyId),
+      eq(heartbeatRuns.issueId, issues.id), eq(heartbeatRuns.agentId, agentId)))
+    .leftJoin(nativeRunFinalizations, and(eq(nativeRunFinalizations.runId, heartbeatRuns.id),
+      eq(nativeRunFinalizations.companyId, heartbeatRuns.companyId), eq(nativeRunFinalizations.issueId, issues.id))).where(and(
+      eq(issues.companyId, companyId), eq(issues.id, issueId), gt(issues.monitorNextCheckAt, now),
+      scheduledWorkspaceRetry, inArray(heartbeatRuns.status, ["scheduled_retry", "queued", "running"]),
+      or(and(eq(heartbeatRuns.runtimeMode, "legacy"), isNull(nativeRunFinalizations.runId)),
+        and(eq(heartbeatRuns.runtimeMode, "native"), eq(heartbeatRuns.nativeIssueId, issueId), unclaimedWorkspaceStartup)),
+    ));
   if (!issue) return null;
   const waiter = await originalWorkspaceWaiter(db, companyId, issueId, agentId, context.workspaceWaiterId);
   const holderId = staleWorkspaceHolderId(waiter?.resultJson?.configurationIncomplete);
@@ -79,18 +100,19 @@ export async function verifiedNativeWorkspaceWait(tx: Db, scope: {
   companyId: string; issueId: string; agentId: string; runId: string; version: string;
 }) {
   const { busy, coordinator } = await lockSourceCoordinator(tx, scope.companyId, scope.runId);
-  return !busy && !!coordinator && coordinator.issueId === scope.issueId && unstartedWorkspaceWait(tx, scope, coordinator);
+  return !busy && !!coordinator && coordinator.issueId === scope.issueId &&
+    unstartedWorkspaceWait(tx, scope, coordinator, eq(recoveryRunVersionColumn, scope.version));
 }
 
 async function unstartedWorkspaceWait(tx: Db, scope: {
-  companyId: string; issueId: string; agentId: string; runId: string; version?: string;
-}, coordinator: typeof nativeRunFinalizations.$inferSelect) {
+  companyId: string; issueId: string; agentId: string; runId: string;
+}, coordinator: typeof nativeRunFinalizations.$inferSelect, fence: SQL) {
   const { companyId, issueId, agentId, runId } = scope;
   const [run] = await tx.select().from(heartbeatRuns).where(and(
     eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, agentId), eq(heartbeatRuns.id, runId),
     eq(heartbeatRuns.issueId, issueId), eq(heartbeatRuns.nativeIssueId, issueId),
     eq(heartbeatRuns.runtimeMode, "native"), eq(heartbeatRuns.status, "cancelled"),
-    eq(heartbeatRuns.errorCode, "issue_waiting_for_response"), scope.version ? eq(recoveryRunVersionColumn, scope.version) : undefined,
+    eq(heartbeatRuns.errorCode, "issue_waiting_for_response"), fence,
   )).for("update");
   const result = run?.resultJson;
   const receipt = result?.preDispatchResponseWait as { version?: unknown; providerWorkStarted?: unknown } | undefined;
@@ -114,10 +136,9 @@ export async function settleNativeWorkspaceWait(db: Db, scope: {
       eq(issues.companyId, companyId), eq(issues.id, issueId))).for("update");
     if (!task) return;
     const binding = and(eq(nativeRunFinalizations.companyId, companyId), eq(nativeRunFinalizations.runId, runId),
-      eq(nativeRunFinalizations.issueId, issueId), eq(nativeRunFinalizations.phase, "observed"));
+      eq(nativeRunFinalizations.issueId, issueId), unclaimedWorkspaceStartup);
     const [coordinator] = await tx.select().from(nativeRunFinalizations).where(binding).for("update");
-    if (!coordinator || coordinator.recoveryState || coordinator.nextAttemptAt || coordinator.failureCode ||
-      !await unstartedWorkspaceWait(tx, scope, coordinator)) return;
+    if (!coordinator || !await unstartedWorkspaceWait(tx, scope, coordinator, scheduledWorkspaceRetry)) return;
     await notifyExecutionRunWork(tx, scope);
     await notifyNativeFinalizationWork(tx, scope);
     await notifyDeliveryWork(tx, DELIVERY_QUEUES.accounting, companyId);

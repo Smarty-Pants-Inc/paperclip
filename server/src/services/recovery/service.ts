@@ -367,7 +367,6 @@ type LatestIssueRun =
     > & {
       resultJson?: unknown;
       rowVersion?: string;
-      freshReviewWithheld?: boolean;
       finishedAt?: Date | null;
       retryOfRunId?: string | null;
       scheduledRetryReason?: string | null;
@@ -1238,12 +1237,7 @@ export function recoveryService(
         contextSnapshot: recoveryRunContextColumn,
         rowVersion: recoveryRunVersionColumn,
         runtimeMode: heartbeatRuns.runtimeMode,
-        retryOfRunId: heartbeatRuns.retryOfRunId,
         scheduledRetryReason: heartbeatRuns.scheduledRetryReason,
-        freshReviewWithheld: sql<boolean>`${heartbeatRuns.runtimeMode} = 'native' and ${heartbeatRuns.scheduledRetryReason} is null
-          and ${heartbeatRuns.status} = 'cancelled' and ${heartbeatRuns.errorCode} = 'issue_waiting_for_response'
-          and ${heartbeatRuns.resultJson} @> '{"stopReason":"issue_waiting_for_response","timeoutSource":"stale_queued_run_gate",
-            "preDispatchResponseWait":{"version":1,"providerWorkStarted":false}}'::jsonb`,
         livenessState: heartbeatRuns.livenessState,
         resultJson: recoveryRunResultColumn,
         startedAt: heartbeatRuns.startedAt,
@@ -5078,19 +5072,13 @@ export function recoveryService(
     return { latest: run, holder, workspaceWait, stopped, owed };
   }
 
-  function isWithheldFreshReview(run: LatestIssueRun) {
-    return run?.freshReviewWithheld && run.contextSnapshot?.retryReason === EXECUTION_REVIEW_PARTICIPANT_RECOVERY_REASON &&
-      run.contextSnapshot.source === "issue.execution_review_recovery";
-  }
-
-  // A monitor or approval can withhold a workspace successor before or after
-  // selection. A fresh review of the successful holder has no retry schedule.
-  // Keep the withheld run as the budget source and restore the original guard.
+  // Approval can cancel a workspace successor before or after runtime selection.
+  // Keep that successor as the budget source, but recover the original wait for
+  // the locked check. A missing binding never falls through to ordinary retry.
   async function workspaceRecoverySource(issue: RecoveryIssue, run: LatestIssueRun, participantId?: string) {
-    const freshReview = participantId && isWithheldFreshReview(run);
     if (run?.status !== "cancelled" || run.errorCode !== "issue_waiting_for_response" ||
       run.contextSnapshot?.workspaceWaitIssueId !== issue.id || (issue.status === "in_review" && !participantId) ||
-      (run.runtimeMode === "native" && participantId && run.scheduledRetryReason !== "transient_failure" && !freshReview)) {
+      (run.runtimeMode === "native" && participantId && run.scheduledRetryReason !== "transient_failure")) {
       return strandedWorkspaceRun(issue, run, participantId);
     }
     const { id: runId, rowVersion: version, agentId, contextSnapshot } = run;
@@ -5102,8 +5090,6 @@ export function recoveryService(
     const original = await strandedWorkspaceRun(issue, waiter, participantId);
     const guard = original.workspaceWait;
     if (!guard || original.stopped) return skip;
-    const holder = original.holder ?? original.latest;
-    if (freshReview && (holder?.id !== run.retryOfRunId || holder?.status !== "succeeded" || holder.agentId !== participantId)) return skip;
     const verify = run.runtimeMode === "native" ? verifiedNativeWorkspaceWait : verifiedLegacyWorkspaceWait;
     const workspaceWait: StrandedWorkspaceRetry = { ...guard, stillNeeded: async tx =>
       await guard.stillNeeded(tx) && await verify(tx, { companyId: issue.companyId, issueId: issue.id, agentId, runId, version }) };
@@ -6068,10 +6054,8 @@ export function recoveryService(
           continue;
         }
 
-        // A withheld wake is not a failed review. Only the guarded scheduler
-        // below can authorize its successor, after verifying no work started.
         if (
-          !(withheld && isWithheldFreshReview(participantLatestRun)) && didAutomaticRecoveryFail(
+          didAutomaticRecoveryFail(
             participantLatestRun,
             EXECUTION_REVIEW_PARTICIPANT_RECOVERY_REASON,
           )

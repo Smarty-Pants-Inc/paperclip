@@ -1736,7 +1736,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         return { ownsIssue, blocked: true };
       };
       // An approval or scheduled check can land between the staleness gate and this claim.
-      if (issueId && await workspaceDispatchWait(tx, run.companyId, issueId, run.agentId, context, claimedAt)) {
+      if (issueId && await workspaceDispatchWait(tx, run.companyId, issueId, run.agentId, run.id, context, claimedAt)) {
         return declined("issue_waiting_for_response");
       }
       if (ownsIssue && ["native_safe_replacement", "native_provider_overloaded"].includes(run.scheduledRetryReason ?? "") &&

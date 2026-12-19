@@ -10,7 +10,7 @@ import { readNativeWorkspaceSyncReference } from "./native-workspace-sync.js";
 import { hasRemoteTerminationReceipt } from "../remote-execution-termination.js";
 import { hasConfirmedSandboxStopAndRetain } from "../sandbox-stop-and-retain.js";
 import { settleStoppedObservedWorkspace } from "./native-observed-workspace-preservation.js";
-import { settleNativeWorkspaceWait } from "../recovery/workspace-wait.js";
+import { scheduledWorkspaceRetry, settleNativeWorkspaceWait, unclaimedWorkspaceStartup } from "../recovery/workspace-wait.js";
 
 type Run = Pick<typeof heartbeatRuns.$inferSelect, "runnerProfileJson" | "resultJson">;
 export function nativeEnvironmentSettlementDisposition(run: Run, succeeded: boolean): ProviderResourceDisposition {
@@ -54,9 +54,8 @@ export function nativeEnvironmentSettlementWork(db: Db, settle: (input: Settleme
           exists(db.select({ id: environmentLeases.id }).from(environmentLeases).where(and(
             eq(environmentLeases.companyId, heartbeatRuns.companyId), eq(environmentLeases.heartbeatRunId, heartbeatRuns.id),
             pendingRunLeaseReleaseCondition(true))))),
-          and(eq(heartbeatRuns.status, "cancelled"), eq(heartbeatRuns.errorCode, "issue_waiting_for_response"),
-            eq(nativeRunFinalizations.phase, "observed"), eq(nativeRunFinalizations.attempt, 0),
-            isNull(nativeRunFinalizations.resultId), isNull(nativeRunFinalizations.leaseOwner),
+          and(scheduledWorkspaceRetry, unclaimedWorkspaceStartup,
+            eq(heartbeatRuns.status, "cancelled"), eq(heartbeatRuns.errorCode, "issue_waiting_for_response"),
             sql`${heartbeatRuns.contextSnapshot}->>'workspaceWaitIssueId' = ${nativeRunFinalizations.issueId}::text`,
             sql`${heartbeatRuns.resultJson} ? 'startupPreparationSettledAt'`),
           and(eq(heartbeatRuns.status, "failed"), eq(nativeRunFinalizations.phase, "observed"),
