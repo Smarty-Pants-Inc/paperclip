@@ -5,6 +5,15 @@ import type { LiveEvent, LiveEventType } from "@paperclipai/shared";
 type LiveEventPayload = Record<string, unknown>;
 type LiveEventListener = (event: LiveEvent) => void;
 export type LiveEventSource = { activityId: string } | { runEventId: number };
+
+// Neither controller handoff nor a full publication queue needs to refresh REST
+// queries for lost transcript chunks. Progress and unknown types still need it.
+export const STREAMING_ONLY_LIVE_EVENTS: ReadonlySet<LiveEventType> = new Set<LiveEventType>([
+  "heartbeat.run.event",
+  "heartbeat.run.log",
+  "heartbeat.run.tool_progress",
+  "heartbeat.run.activity",
+]);
 type CompanyPublicationListener = (event: LiveEvent, source?: LiveEventSource) => void;
 
 export type LiveEventResyncReason =
