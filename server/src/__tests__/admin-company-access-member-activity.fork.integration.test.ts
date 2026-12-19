@@ -1,8 +1,8 @@
 import { randomUUID } from "node:crypto";
 import express from "express";
 import request from "supertest";
-import { and, eq } from "drizzle-orm";
-import { beforeAll, describe, expect, it } from "vitest";
+import { and, eq, sql } from "drizzle-orm";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { authUsers, companies, companyMemberships, createDb, instanceUserRoles } from "@paperclipai/db";
 import { accessRoutes } from "../routes/access.js";
 import { activityRoutes } from "../routes/activity.js";
@@ -50,8 +50,12 @@ type ActivityRow = {
       role: "instance_admin",
     }).onConflictDoNothing();
   }, 60_000);
+  afterAll(async () => {
+    await db?.$client.end({ timeout: 1 });
+    await temp?.cleanup();
+  });
 
-  const app = (companyIds: string[]) => {
+  const app = (companyIds: string[], database = db) => {
     const result = express();
     result.use(express.json());
     result.use((req, _res, next) => {
@@ -70,13 +74,13 @@ type ActivityRow = {
       next();
     });
     result.use(requestAttribution());
-    result.use("/api", accessRoutes(db, {
+    result.use("/api", accessRoutes(database, {
       deploymentMode: "authenticated",
       deploymentExposure: "private",
       bindHost: "127.0.0.1",
       allowedHostnames: [],
     }));
-    result.use("/api", activityRoutes(db));
+    result.use("/api", activityRoutes(database));
     result.use(errorHandler);
     return result;
   };
@@ -127,8 +131,8 @@ type ActivityRow = {
     return after.filter((row) => !seen.has(row.id));
   };
 
-  async function putCompanyAccess(companyIds: string[], userId: string, targetCompanyIds: string[]) {
-    return request(app(companyIds))
+  async function putCompanyAccess(companyIds: string[], userId: string, targetCompanyIds: string[], database = db) {
+    return request(app(companyIds, database))
       .put(`/api/admin/users/${userId}/company-access`)
       .send({ companyIds: targetCompanyIds });
   }
@@ -238,6 +242,82 @@ type ActivityRow = {
       const added = newRows(rows, await activity(all, companyId))
         .filter((row) => row.action.startsWith("company_member."));
       expect(added).toHaveLength(0);
+    }
+  });
+
+  it("(f) a lock timeout on one attempt publishes activity only for memberships that committed", async () => {
+    const userId = `person-${randomUUID()}`;
+    await person(userId);
+    const companyA = await company("Retry A");
+    const companyB = await company("Retry B");
+    const all = [companyA, companyB];
+
+    const lockedUrl = new URL(temp.connectionString);
+    lockedUrl.searchParams.set(
+      "options",
+      [lockedUrl.searchParams.get("options"), "-c lock_timeout=2000"].filter(Boolean).join(" "),
+    );
+    const writerDb = createDb(lockedUrl.toString(), { maxConnections: 1 });
+    const [lockSetting] = await writerDb.execute(sql`show lock_timeout`) as unknown as Array<{ lock_timeout: string }>;
+    expect(lockSetting?.lock_timeout).toBe("2s");
+
+    const holder = await db.$client.reserve();
+    let holderReleased = false;
+    try {
+      await holder`begin`;
+      const [holderRow] = await holder<{ pid: number }[]>`select pg_backend_pid() as pid`;
+      const holderPid = holderRow!.pid;
+      await holder`select id from companies where id = ${companyB} for update`;
+
+      const [rollbackRow] = await db.execute(sql`select xact_rollback from pg_stat_database where datname = current_database()`) as unknown as Array<{ xact_rollback: string | number }>;
+      const rollbacksBefore = Number(rollbackRow?.xact_rollback ?? 0);
+
+      const responsePromise = putCompanyAccess(all, userId, all, writerDb);
+      const blockedBy = async (pid: number) =>
+        ((await db.execute(sql`select pid from pg_stat_activity
+          where datname = current_database() and ${pid} = any(pg_blocking_pids(pid))`)) as unknown as Array<{ pid: number }>)
+          .map((row) => row.pid);
+
+      await expect.poll(async () => (await blockedBy(holderPid)).length, { timeout: 10_000 }).toBeGreaterThan(0);
+      await expect.poll(async () => {
+        const [row] = await db.execute(sql`select xact_rollback from pg_stat_database where datname = current_database()`) as unknown as Array<{ xact_rollback: string | number }>;
+        return Number(row?.xact_rollback ?? 0);
+      }, { timeout: 10_000 }).toBeGreaterThan(rollbacksBefore);
+
+      await holder`commit`;
+      holderReleased = true;
+
+      const response = await responsePromise;
+      expect(response.status, JSON.stringify(response.body)).toBe(200);
+    } finally {
+      if (!holderReleased) {
+        try { await holder`rollback`; } catch {}
+      }
+      holder.release();
+      await writerDb.$client.end({ timeout: 1 });
+    }
+
+    const stored = await db.select().from(companyMemberships).where(and(
+      eq(companyMemberships.principalType, "user"),
+      eq(companyMemberships.principalId, userId),
+    ));
+    expect(stored).toHaveLength(all.length);
+    for (const companyId of all) {
+      const rows = (await activity(all, companyId)).filter((row) => row.action.startsWith("company_member."));
+      const storedHere = stored.filter((row) => row.companyId === companyId);
+      expect(rows).toHaveLength(storedHere.length);
+      for (const membership of storedHere) {
+        const events = rows.filter((row) => row.entityId === membership.id);
+        expect(events).toHaveLength(1);
+        expect(events[0]).toMatchObject({
+          action: "company_member.updated",
+          actorType: "user",
+          actorId: adminId,
+          entityType: "company_membership",
+          entityId: membership.id,
+          details: { membershipRole: "operator", status: "active" },
+        });
+      }
     }
   });
 

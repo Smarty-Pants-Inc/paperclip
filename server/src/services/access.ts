@@ -850,13 +850,13 @@ export function accessService(db: Db) {
     options: { actorUserId?: string | null } = {},
   ) {
     const target = new Set(companyIds);
-    const changes: {
-      archived: MembershipRow[];
-      reactivated: MembershipRow[];
-      inserted: MembershipRow[];
-    } = { archived: [], reactivated: [], inserted: [] };
 
-    await memberAccessTransaction(async (tx) => {
+    return memberAccessTransaction(async (tx) => {
+      const changes: {
+        archived: MembershipRow[];
+        reactivated: MembershipRow[];
+        inserted: MembershipRow[];
+      } = { archived: [], reactivated: [], inserted: [] };
       // Serialize every company-access removal/reactivation with personal OAuth
       // completion, which locks the same membership row before writing secrets.
       const existing = await tx
@@ -954,9 +954,9 @@ export function accessService(db: Db) {
         }).returning();
         if (insertedRow) changes.inserted.push(insertedRow);
       }
-    });
 
-    return changes;
+      return changes;
+    });
   }
 
   async function ensureMembership(
