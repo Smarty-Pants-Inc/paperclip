@@ -9,7 +9,7 @@ import { isStorageUnavailableError } from "../storage/storage-unavailable.js";
 import { readRemoteWorkspaceArchiveManifest, type GitObjectBase, type GitObjectFile, type GitObjectPlan,
   type GitObjectTiming } from "./remote-workspace-snapshot-archive.js";
 import { getWorkspaceSnapshot, loadWorkspaceSnapshotArchive, MAX_GIT_OBJECT_BASE_BYTES, openWorkspaceSnapshotRanges,
-  verifyWorkspaceSnapshotObject, type WorkspaceSnapshotRef } from "./remote-workspace-snapshot-storage.js";
+  verifyWorkspaceSnapshotObject, withinGitBaseBudget, type WorkspaceSnapshotRef } from "./remote-workspace-snapshot-storage.js";
 
 // One hop, within the same workspace. The store's authenticated manifest, never a ref in the sandbox,
 // tells us which bytes are available. Only immutable Git object paths can be borrowed, never a working file.
@@ -75,7 +75,9 @@ export async function planWorkspaceGitObjects(db: Db, storage: StorageService, s
     const prior = parent?.metadata?.gitObjectBaseId;
     const base = typeof prior === "string" ? await read(prior) : parent;
     if (!base || base.metadata?.gitObjectBaseId) return { reason: "unavailable" };
-    if (base.byteSize && base.byteSize > MAX_GIT_OBJECT_BASE_BYTES) return { reason: "budget" };
+    if ((base.byteSize ?? 0) > MAX_GIT_OBJECT_BASE_BYTES || !await withinGitBaseBudget(db, companyId, workspaceId, base.id)) {
+      return { reason: "budget" };
+    }
     if (Date.now() - base.createdAt.getTime() >= 7 * 86_400_000) return { reason: "age" };
     const { ref, files, plaintextBytes } = await baseIndex(db, storage, { companyId, workspaceId, snapshotId: base.id },
       AbortSignal.timeout(60_000), base.metadata?.verifiedEtag);

@@ -530,8 +530,8 @@ without a dependency.
 
 The next changed save starts a fresh full base if an old pack disappears,
 new object bytes exceed half the base object bytes, the base reaches seven
-days, or its storage identity cannot be verified. A base over 2.5 GiB is
-ineligible (`budget`): the save stays full. `workspace_operations` records the
+days, or its storage identity cannot be verified. A base over 2.5 GiB or a
+third distinct retained base is ineligible (`budget`): the save stays full. `workspace_operations` records the
 decision, renewal reason and referenced and carried object bytes in
 `metadata.saveTiming.gitObjects`.
 
@@ -556,10 +556,14 @@ it, and the next delta pins only its new base. Both workers disregard deleted
 dependents. Older readers still reject the v2 manifest before extraction.
 
 The seven-day renewal is a limit on **new reuse**, not a deletion deadline.
-Each chain can retain one extra full base (at most 2.5 GiB) for as long as any
-dependent survives, even for a dormant workspace. Multiple retained chains can
-coexist across renewals. The normal grace applies after the last pin releases.
-A hard expiry on a referenced base would make a retained save unrestorable.
+A workspace can pin at most two distinct full bases for deltas (5 GiB total).
+The writer counts other bases before reading one and rechecks under the workspace
+lock before recording the dependency. More deltas can reuse either held base.
+In dry-run mode a workspace can keep writing full saves indefinitely because
+old dependents are not deleted. A dormant workspace keeps its base for as long
+as any dependent survives. A hard expiry would make a retained save unrestorable.
+The seven-day grace starts at supersession. Pinning preserves the original
+deadline, so an overdue base can be reclaimed on the first scan after release.
 
 The current snapshot and active run/restore/recovery/unfinished-operation
 references pin saved data. Unreferenced superseded versions receive a seven-day

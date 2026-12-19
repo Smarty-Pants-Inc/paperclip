@@ -11,7 +11,7 @@ import { pipeline } from "node:stream/promises";
 import { pipeline as streamPipeline, Readable, Transform } from "node:stream";
 import { isDeepStrictEqual } from "node:util";
 import { and, eq, sql } from "drizzle-orm";
-import { executionWorkspaceSnapshots, workspaceOperations, type Db } from "@paperclipai/db";
+import { executionWorkspaces, executionWorkspaceSnapshots, workspaceOperations, type Db } from "@paperclipai/db";
 import { localEncryptedProvider } from "../secrets/local-encrypted-provider.js";
 import type { StoredSecretVersionMaterial } from "../secrets/types.js";
 import type { StorageService } from "../storage/types.js";
@@ -24,6 +24,17 @@ const MAGIC = Buffer.from("PCWSE1\n");
 const FORMAT = "paperclip.remote-workspace-archive.v1";
 // Limit the extra retained archive and the extra GET on a cold restore. Never expire an existing dependency.
 export const MAX_GIT_OBJECT_BASE_BYTES = 2.5 * 1024 ** 3;
+
+// Two distinct bases at most, not two deltas. Match retention through delete_requested.
+// Reuse of either held base is free. Only the workspace lock makes admission authoritative.
+export async function withinGitBaseBudget(db: Pick<Db, "select">, companyId: string, workspaceId: string, baseId: string) {
+  const base = sql<string>`${executionWorkspaceSnapshots.metadata}->>'gitObjectBaseId'`;
+  const others = await db.select({ base }).from(executionWorkspaceSnapshots).where(and(
+    eq(executionWorkspaceSnapshots.companyId, companyId), eq(executionWorkspaceSnapshots.executionWorkspaceId, workspaceId),
+    sql`${executionWorkspaceSnapshots.status} <> 'deleted' AND ${base} <> ${baseId}`)).groupBy(base).limit(2);
+  return others.length < 2;
+}
+
 const DOWNLOAD_IDLE_TIMEOUT_MS = 5 * 60_000;
 type SnapshotRow = typeof executionWorkspaceSnapshots.$inferSelect;
 export interface WorkspaceSnapshotRef {
@@ -362,6 +373,12 @@ async function uploadVerifiedWorkspaceSnapshot(input: WorkspaceSnapshotUpload, v
       if (recovered) return publish(recovered);
     }
     const recorded = await input.db.transaction(async tx => {
+      // Follow the save's workspace → snapshot lock order. A concurrent save of the same
+      // parent can only choose the same base; a stale parent cannot publish a different pin.
+      const base = input.gitObjectBase;
+      const [workspace] = base ? await tx.select({ parent: sql<string>`${executionWorkspaces.metadata}->'remoteWorkspace'->>'snapshotId'` })
+        .from(executionWorkspaces).where(and(eq(executionWorkspaces.companyId, input.companyId),
+          eq(executionWorkspaces.id, input.workspaceId))).for("update") : [];
       const [current] = await tx.select().from(executionWorkspaceSnapshots).where(scope(input)).for("update");
       if (!current || current.status !== "pending") return null;
       const previous = Array.isArray(current.metadata?.uploads) ? current.metadata.uploads as UploadAttempt[] : [];
@@ -371,8 +388,9 @@ async function uploadVerifiedWorkspaceSnapshot(input: WorkspaceSnapshotUpload, v
       } else if (previous.some(saved => saved.manifestDigest !== input.manifestDigest)) failure("operation_content_changed");
       await notifyRemoteWorkspaceSnapshots(tx, `workspace:${input.workspaceId}`);
       // Pin before an upload can become durable. The base lock serializes this check with retention's claim.
-      const base = input.gitObjectBase;
       if (base) {
+        if (!workspace || workspace.parent !== current.parentSnapshotId) throw new Error("remote_workspace_publication_fenced");
+        if (!await withinGitBaseBudget(tx, current.companyId, current.executionWorkspaceId, base.id)) failure("git_base_invalid");
         // Never put a compatibility tag on a migration's worktree inventory.
         const [owner] = await tx.select({ phase: workspaceOperations.phase }).from(workspaceOperations).where(and(
           eq(workspaceOperations.companyId, current.companyId), eq(workspaceOperations.executionWorkspaceId, current.executionWorkspaceId),
