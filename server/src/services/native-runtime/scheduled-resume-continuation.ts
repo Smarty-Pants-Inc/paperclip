@@ -25,6 +25,8 @@ export function sameRunResumeClaimEntry(input: {
       successorRunId: detail.successorRunId ?? null,
       replacementDenied: detail.replacementDenied ?? null,
       waitingForOwner: detail.waitingForOwner ?? null,
+      // When the run began waiting on any owner, carried to its next owner wait (deferNativeControllerRecovery).
+      ...(typeof detail.waitingSince === "string" ? { waitingSince: detail.waitingSince } : {}),
     },
   };
 }
