@@ -7,6 +7,8 @@ import { notifyNativeFinalizationWork } from "../native-finalization-notificatio
 import { readRunCancellation } from "../run-cancellation.js";
 import { hasPendingNativeRunStop } from "./native-cancellation-request.js";
 import { settleNativeTerminalWake } from "./native-run-projection.js";
+import { notifyDeferredWakesForIssue } from "../deferred-execution-notifications.js";
+import { REFUSED_WAITER_ENDED_AT_BOUND } from "./refused-waiter-end-receipt.js";
 import { crossProcessWorkEnabled } from "../cross-process-work.js";
 import { currentSameRunResumeClaim, dueWithinOwnerWaitBound, FROM_SAME_RUN_CLAIM_KEY, sameRunClaimOwnerWait } from "./same-run-resume-disposition.js";
 import { OWN_PROCESS_START_EVENT_TYPES } from "../native-process-start-events.js";
@@ -271,12 +273,19 @@ export async function endRefusedOwnerWaitAtBound(tx: Parameters<Parameters<Db["t
     .where(and(eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.status, "running")))
     .returning();
   if (!ended) throw new Error("native_refused_owner_wait_run_changed");
+  // It decided nothing for the task: the saved-receipt worker reads this mark and hands on what waited behind it.
+  await tx.update(nativeRunFinalizations).set({
+    failureDetail: sql`coalesce(${nativeRunFinalizations.failureDetail}, '{}'::jsonb) || ${JSON.stringify({ [REFUSED_WAITER_ENDED_AT_BOUND]: true })}::jsonb`,
+  }).where(and(eq(nativeRunFinalizations.runId, run.id), eq(nativeRunFinalizations.companyId, run.companyId)));
   // Its own claimed wake ends with it, as a run's end settles it.
   await settleNativeTerminalWake(tx as unknown as Db, ended);
   await tx.update(issues).set({ executionRunId: null, executionAgentNameKey: null, executionLockedAt: null, updatedAt: now })
     .where(and(eq(issues.id, coordinator.issueId), eq(issues.companyId, run.companyId), eq(issues.executionRunId, run.id)));
   await tx.update(issues).set({ checkoutRunId: null, updatedAt: now })
     .where(and(eq(issues.id, coordinator.issueId), eq(issues.companyId, run.companyId), eq(issues.checkoutRunId, run.id)));
+  // What waited behind it (a person's saved message) is the task's next turn: hint each saved wake, as an obsolete
+  // stall notification's end does, so none waits for a status change that may never wake the assignee.
+  await notifyDeferredWakesForIssue(tx, { companyId: run.companyId, issueId: coordinator.issueId });
   return ended;
 }
 
