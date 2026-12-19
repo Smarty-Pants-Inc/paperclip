@@ -3,7 +3,8 @@ import { copyFile, mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { eq, sql } from "drizzle-orm";
 import { expect } from "vitest";
-import { completionContracts, environmentLeases, environments, heartbeatRunEvents, heartbeatRuns, nativeRunFinalizations } from "@paperclipai/db";
+import { completionContracts, environmentLeases, environments, heartbeatRunEvents, heartbeatRuns, nativeHarnessBackups, nativeRunFinalizations } from "@paperclipai/db";
+import { heartbeatService } from "../heartbeat.js";
 import { environmentRuntimeService } from "../environment-runtime.js";
 import { leaseReleaseStatusForRunStatus } from "../heartbeat/run-control.js";
 import { WARM_CLOSE_HOLD_MS } from "../warm-close-owed.js";
@@ -131,7 +132,7 @@ describeEmbeddedPostgres("admission during a warm close", () => {
           }
           if (action === (idle ? "stop" : "deadline")) {
             const [cancelled] = await db.update(heartbeatRuns).set({ status: "cancelled", finishedAt: new Date(),
-              errorCode: idle ? "cancelled" : "agent_directory_busy", resultJson: idle ? { cancelledByActorType: "user" }
+              controllerLeaseExpiresAt: null, errorCode: idle ? "cancelled" : "agent_directory_busy", resultJson: idle ? { cancelledByActorType: "user" }
                 : { executionRecovery: { kind: "agent_directory_wait", providerWorkStarted: false } } })
               .where(eq(heartbeatRuns.id, next)).returning();
             const [borrowed, unrelated] = await db.insert(environmentLeases).values([providerLeaseId, randomUUID()].map(box => ({
@@ -149,6 +150,10 @@ describeEmbeddedPostgres("admission during a warm close", () => {
             expect(held.metadata?.sandboxStopAndRetain).toBeUndefined();
             await teardown();
             expect((await row(held.id)).metadata?.warmCloseOwed).toEqual(held.metadata?.warmCloseOwed);
+            const heartbeat = heartbeatService(db, { environmentRuntime: runtime });
+            const sweep = () => heartbeat.sweepOrphanedActiveLeases({ backoffMs: 0, companyId, leaseId: held.id });
+            await sweep();
+            expect((await row(held.id)).status).toBe("active");
             const expectStopOnly = async () => {
               await teardown();
               expect((await row(held.id)).metadata?.sandboxStopAndRetain).toMatchObject({ runId: next, providerLeaseId });
@@ -158,7 +163,14 @@ describeEmbeddedPostgres("admission during a warm close", () => {
               const since = new Date(Date.now() - WARM_CLOSE_HOLD_MS).toISOString();
               await db.update(environmentLeases).set({ metadata: sql`jsonb_set(${environmentLeases.metadata},
                 '{warmCloseOwed,since}', to_jsonb(${since}::text))` }).where(eq(environmentLeases.id, held.id));
-              await expectStopOnly();
+              const [pending] = await db.insert(nativeHarnessBackups).values({ companyId, issueId, runId,
+                scopeDigest: runId, manifestSha256: "a".repeat(64), reference: {} }).returning();
+              await sweep();
+              const expired = await row(held.id);
+              expect(expired.metadata?.sandboxStopAndRetain).toMatchObject({ runId: next, providerLeaseId });
+              expect(expired.metadata?.nativeHarnessBackup).toBeUndefined();
+              expect(await db.select().from(nativeHarnessBackups).where(eq(nativeHarnessBackups.id, pending!.id)))
+                .toMatchObject([{ status: "pending" }]);
               expect(collected).toBe(false);
             } else retryRelease = expectStopOnly;
           }
