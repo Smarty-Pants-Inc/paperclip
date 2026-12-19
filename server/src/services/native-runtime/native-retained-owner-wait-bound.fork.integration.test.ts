@@ -233,4 +233,22 @@ describe("a retained-owner wait whose task refuses it", () => {
     expect([context?.wakeCommentId, ...((context?.wakeCommentIds as unknown[] | undefined) ?? [])]).toContain(comment.id);
     await service.drainActiveRunExecutions?.();
   }, 60_000);
+
+  // An earlier attempt of the waiter may have opened a raw provider trace capture (the debug trace setting). Its
+  // teardown leaves the capture open while a same-run resume is scheduled, so the run's end is the capture's terminal
+  // boundary: the end settles the capture's record, and never deletes it or its file.
+  it("settles an open raw provider trace capture when it ends, and keeps the trace", async () => {
+    const { existsSync } = await import("node:fs");
+    const { providerTraceStore } = await import("../provider-trace-store.js");
+    const seeded = await retainedOwnerWaiter();
+    await db.update(issues).set({ status: "blocked" }).where(eq(issues.id, seeded.issueId));
+    const store = providerTraceStore(db);
+    const capture = await store.prepare({ runId: seeded.runId, companyId: seeded.companyId, provider: "codex", requestedBy: "test-board" });
+    expect(capture.metadata.status).toBe("capturing");
+    expect(await recheck(seeded.runId, new Date(Date.now() + 28 * 3_600_000))).toEqual([]);
+    expect((await read(seeded.runId, seeded.issueId)).run.status).toBe("failed");
+    const settled = await store.getByRun(seeded.runId, seeded.companyId);
+    expect({ status: settled?.status, deleted: settled?.deletedAt ?? null, file: existsSync(capture.path) })
+      .toEqual({ status: expect.not.stringMatching(/^capturing$/), deleted: null, file: true });
+  }, 30_000);
 });
