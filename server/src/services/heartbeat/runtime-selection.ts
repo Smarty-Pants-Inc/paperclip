@@ -145,6 +145,7 @@ export interface HeartbeatRuntimeSelectionInput {
     instructionsReplayed?: boolean;
     /** The fingerprint kept the saved session under its previous connection-instruction composition: this run's omissions. */
     connectionNoticeReplayed?: ReadonlyArray<{ id: string; name: string; reason: string }>;
+    connectorCarry?: import("../connector-continuity.fork.js").ConnectorCarry;
     /** Fork: the authorizations for a saved native context whose digest differs from this run's (session-preparation.ts). */
     authorizeSavedContext?: (digests: { saved: string | null | undefined; current: string | null | undefined; savedRunId: string | null | undefined }) => Promise<{
       connectionNoticeReplayed: ReadonlyArray<{ id: string; name: string; reason: string }>;

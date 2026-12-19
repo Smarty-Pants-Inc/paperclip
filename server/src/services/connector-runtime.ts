@@ -1,3 +1,4 @@
+import { rememberConnectorInputs, rememberConnectorMaterial } from "./connector-continuity.fork.js";
 import { SPEKO_SKILL } from "./voice/speko-skill.js";
 import { spekoAssignedResources } from "./voice/speko-agent-tools.js";
 import { SLACK_TOOLS } from "@paperclipai/shared";
@@ -201,7 +202,7 @@ export function withConnectorResources(
     "```json\n" + JSON.stringify(resources, null, 2).replaceAll("`", "\\u0060") + "\n```",
     instructions?.text,
   ].filter(Boolean).join("\n\n");
-  return { text, digest: createHash("sha256").update(text).digest("hex") };
+  return rememberConnectorInputs({ text, digest: createHash("sha256").update(text).digest("hex") }, instructions, assignments);
 }
 
 const reserved = new Set(connectors.flatMap(connector => [
@@ -236,6 +237,7 @@ export async function applyConnectorSkills(
   const assigned = await Promise.all(assignments.map(async assignment => {
     const connector = connectors.find(entry => entry.key === assignment.key)!;
     const materialized = options.materialize === false ? null : await materializeConnectorSkill(connector, assignment.tools);
+    if (materialized) rememberConnectorMaterial(assignment, materialized);
     return { assignment, runtimeName: connector.skillName, materialized };
   }));
   for (const { assignment, runtimeName, materialized } of assigned) {

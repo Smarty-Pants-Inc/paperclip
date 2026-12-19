@@ -213,6 +213,7 @@ import { selectRemotePiCompanion } from "./remote-pi-companion.js";
 import { scheduledResumeContinuationAllowed } from "./scheduled-resume-continuation.js";
 import { readNativeLocalProcessStop, recordedLocalExecutionStopped, PRIOR_OWNER_FENCE_REFUSED, PROCESS_IDENTITY_RECORDED, PROCESS_START_REQUESTED, withReleasedNativeRunProcess } from "../native-local-process-stop.js";
 import { hasRemoteTerminationReceipt, remoteLeaseCleanupScope, resolveRemoteTerminationLease } from "../remote-execution-termination.js";
+import { carryAcrossAttachmentPrompt, matchesPriorConnectorContext, reboundConnectorCarry } from "../connector-continuity.fork.js";
 import { connectorToolDefinitionsForSkills } from "../connector-runtime.js";
 import { NATIVE_PREPARATION_FENCING_VERSION, setNativeExecutionActive } from "./native-active-runs.js";
 import { preserveNativeFailedWorkspace } from "./native-failed-workspace-recovery.js";
@@ -9476,6 +9477,13 @@ function matchesNativeSessionContinuation(
     codeModeEnabled: options.codeModeEnabled,
     recordedToolContractFingerprint: options.recordedPreviousToolContractFingerprint,
   };
+  // The selected checkpoint may continue cold. Never substitute the old
+  // context for the separate live process digest / reuse check.
+  const connectorCarry = reboundConnectorCarry(current);
+  if (connectorCarry && previous.binding.runId !== current.binding.runId) {
+    return "runtimeContext" in current && matchesPriorConnectorContext(previous, current, toolRefreshOnResume, connectorCarry) &&
+      nativeSessionConfigDigest({ ...previous, runtimeContext: current.runtimeContext } as NativeExecutionInput, previousOptions) === currentDigest;
+  }
   if (nativeSessionConfigDigest(previous, previousOptions) === currentDigest) return true;
   // The matcher proves both providers are Pi, so the substitution preserves the admitted schema.
   const saved = previous.binding.runId !== current.binding.runId &&
@@ -13741,6 +13749,7 @@ export async function executePaperclipNativeSession({ clippedChatWakeComment, ..
           ...input.execution,
           task: { ...input.execution.task, prompt: `${input.execution.task.prompt}\n\n${stagedPrompt}` },
         });
+        carryAcrossAttachmentPrompt(input.execution, preparedExecution);
         preparedInput = {
           ...preparedInput,
           execution: preparedExecution,

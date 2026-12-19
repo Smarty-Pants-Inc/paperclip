@@ -1,3 +1,4 @@
+import { priorConnectorComposition, type ConnectorCarry } from "../connector-continuity.fork.js";
 import { isNativeSessionId } from "../native-runtime/index.js";
 import { and, desc, eq } from "drizzle-orm";
 import { agentConfigRevisions, heartbeatRuns, type Db, type agents, type agentTaskSessions, type issues, type projects } from "@paperclipai/db";
@@ -320,6 +321,23 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
       && compatibleConfigMetadata[index]!.fingerprint === storedConfig.fingerprint));
   const configuredModel =
     readConfiguredModelFromAdapterConfig(runtimeConfig);
+  // #28243: replay just the pre-b81fb509 delivery, never a combination of
+  // exceptions. Always publish the current metadata, even on a match.
+  const savedId = readNonEmptyString(taskSessionDecodedParams?.sessionId);
+  let priorConnector: ConnectorCarry | undefined;
+  if (piSession && issueRef && taskSession?.lastRunId && taskSession.lastRunId !== run.id && savedId && isNativeSessionId(savedId)
+    && storedConfig && storedConfig.version === sessionConfigMetadata.version && storedFingerprintDiffers && !explicitResume) {
+    const prior = priorConnectorComposition(runtimeConfig, runtimeSkillEntries);
+    if (prior) {
+      const metadata = await buildEffectiveRunSessionConfigMetadata({ ...sessionConfigMetadataInput,
+        effectiveAdapterConfig: prior.effectiveAdapterConfig, runtimeSkills: prior.runtimeSkills });
+      if (metadata.fingerprint === storedConfig.fingerprint && metadata.fingerprint !== sessionConfigMetadata.fingerprint) {
+        compatibleConfigMetadata.push(metadata);
+        priorConnector = { ...prior.projection, companyId: agent.companyId, agentId: agent.id, issueId: issueRef.id,
+          runId: run.id, priorRunId: taskSession.lastRunId, sessionId: savedId };
+      }
+    }
+  }
   if (willForceFreshForToolRefresh) {
     context.forceFreshSession = true;
   }
@@ -428,9 +446,9 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
   // A real stored identity change must let stock choose a new native session.
   const credentialIdentityResetRunId = taskSession?.sessionParamsJson?.paperclipAiCredentialIdentity != null &&
     !taskSessionCredentialCompatible ? run.id : null;
-  const taskSessionId = readNonEmptyString(taskSessionDecodedParams?.sessionId);
   const taskResumeSessionId = taskSessionCredentialCompatible && taskSessionForRun?.lastRunId &&
-    taskSessionForRun.lastRunId !== run.id && isNativeSessionId(taskSessionId) ? taskSessionId : null;
+    taskSessionForRun.lastRunId !== run.id && isNativeSessionId(savedId) ? savedId : null;
+  const connectorCarry = taskResumeSessionId ? priorConnector : undefined;
   const getFreshSessionHandoff = issueRef ? createNativeSessionHandoffLoader({
     db, companyId: agent.companyId, issueId: issueRef.id, agentId: agent.id, before: run.createdAt,
     throughCommentId: readNonEmptyString(context.conversationReplayThroughCommentId) ?? (context.interactionKind ? null : wakeCommentId),
@@ -461,7 +479,7 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
     if (handoff) context.paperclipFreshSessionHandoffMarkdown = handoff;
   }
   return { sessionConfigMetadata, configuredModel, sessionConfigFreshness, resetTaskSession, sessionResetReason, sessionResetReasons, taskSessionForRun,
-    skillVersionsReplayed, instructionsReplayed, connectionNoticeReplayed, authorizeSavedContext, taskSessionCredentialCompatible, credentialIdentityResetRunId, taskResumeSessionId, getFreshSessionHandoff, previousSessionParams };
+    skillVersionsReplayed, instructionsReplayed, connectionNoticeReplayed, connectorCarry, authorizeSavedContext, taskSessionCredentialCompatible, credentialIdentityResetRunId, taskResumeSessionId, getFreshSessionHandoff, previousSessionParams };
 }
 
 export interface HeartbeatAdapterSessionInput {
