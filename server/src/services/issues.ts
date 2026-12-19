@@ -15393,10 +15393,8 @@ export function issueService(db: Db) {
           if (run?.status !== "running" || run.agentId !== actor.agentId || run.companyId !== issue.companyId) {
             throw forbidden("An agent can post in another agent's chat only from its own running run");
           }
-          if (!run.responsibleUserId || run.responsibleUserId !== current.conversationUserId
-            || (actor.onBehalfOfUserId !== undefined && actor.onBehalfOfUserId !== current.conversationUserId)) {
-            throw forbidden("An agent can post in another agent's chat only while it acts for the person who owns that chat");
-          }
+          // The sender is the peer agent, not the recipient's person. Verify the source task below
+          // even when the two agents act for different people.
           await dbOrTx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`issue-privacy-tree:${issue.companyId}`}, 0))`);
           const [source] = typeof runTaskId === "string" && isUuidLike(runTaskId)
             ? await dbOrTx.select().from(issues).where(and(eq(issues.id, runTaskId), eq(issues.companyId, issue.companyId)))
