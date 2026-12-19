@@ -1481,9 +1481,9 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
   }
 
   /**
-   * Another person's primary agent: only its owner and instance admins may change, pause, wake or assign
-   * work to it. Returns the denial, or null where the rule allows the actor or does not apply: the agent is
-   * nobody's primary agent, it acts on itself, or an agent acts under its own grants with no person behind it.
+   * The primary-agent restriction on people does not stop agents in a company from communicating
+   * or assigning work. For changes to a peer, check the acting person's current role. This only
+   * lifts the primary-agent restriction; ordinary permissions and interaction policy still apply.
    */
   async function decidePrimaryAgentControl(input: {
     actor: AuthorizationActor;
@@ -1495,6 +1495,11 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
     if (input.actor.type === "agent" && input.actor.agentId === input.agentId) return null;
     const person = primaryAgentRulePerson(input.actor);
     if (input.actor.type === "agent" && !person) return null;
+    if (input.actor.type === "agent" && input.actor.agentId && input.actor.companyId === input.companyId && person) {
+      if (input.action === "agent:wake" || input.action === "tasks:assign" || input.action === "issue:comment") return null;
+      const membership = await getActiveMembership(input.companyId, "user", person);
+      if (membership?.membershipRole === "owner" || await isInstanceAdmin(person)) return null;
+    }
     if (await exemptFromPrimaryAgentRule(input.actor)) return null;
     const owners = await primaryAgentOwners(db, input.companyId, input.agentId);
     if (owners.length === 0 || owners.some((owner) => owner.userId === person)) return null;
@@ -1538,8 +1543,8 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
   }
 
   /**
-   * A person's conversation with their own primary agent: company members may read it (subject to the
-   * ordinary issue:read and privacy decision); only that person and instance admins may write to it.
+   * A company agent can message a peer. A person still needs to own the conversation or be an
+   * instance admin. The ordinary issue and privacy checks apply to both.
    */
   async function decidePrimaryConversationWrite(
     actor: AuthorizationActor,
@@ -1547,7 +1552,7 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
   ): Promise<AuthorizationDecision | null> {
     const { companyId, conversationAgentId, conversationUserId } = conversation;
     if (!conversationAgentId || !conversationUserId || actor.type === "none") return null;
-    if (actor.type === "agent" && actor.agentId === conversationAgentId) return null;
+    if (actor.type === "agent" && actor.agentId && actor.companyId === companyId) return null;
     const person = primaryAgentRulePerson(actor);
     if (person === conversationUserId || (actor.type === "agent" && !person)) return null;
     if (await exemptFromPrimaryAgentRule(actor)) return null;
@@ -2505,7 +2510,7 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
     action: AuthorizationAction;
     resource: AuthorizationResource;
     scope?: Record<string, unknown> | null;
-  }): Promise<AuthorizationDecision> {
+  }, primaryRuleActor = input.actor): Promise<AuthorizationDecision> {
     const permissionKey = permissionForAction(input.action);
     const companyId = companyIdForResource(input.resource);
     if (input.action === "project:write_workspace" && (input.resource.type !== "issue" || !input.resource.projectId)) {
@@ -2764,7 +2769,7 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
       }
       const primaryAgentId = primaryAgentControlTarget(input.action, input.resource);
       if (primaryAgentId) {
-        const denial = await decidePrimaryAgentControl({ actor: input.actor, action: input.action, companyId, agentId: primaryAgentId });
+        const denial = await decidePrimaryAgentControl({ actor: primaryRuleActor, action: input.action, companyId, agentId: primaryAgentId });
         if (denial) return denial;
       }
       if (input.action === "attention:route") {
@@ -3370,12 +3375,14 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
       });
     }
 
-    if (input.action === "agent:wake" && input.resource.type === "agent" && input.resource.agentId === actorAgentId) {
-      return allow({
-        action: input.action,
-        reason: "allow_self",
-        explanation: "Allowed because the actor is waking itself.",
-      });
+    if (input.action === "agent:wake" && input.resource.type === "agent" && input.resource.agentId) {
+      if (input.resource.agentId === actorAgentId) {
+        return allow({ action: input.action, reason: "allow_self", explanation: "Allowed because the actor is waking itself." });
+      }
+      const target = await loadAgent(input.resource.agentId);
+      if (target?.companyId === companyId && isSimpleAssignableAgentStatus(actorAgent.status)) {
+        return allow({ action: input.action, reason: "allow_company_agent", explanation: "Agents can wake peers in the same company." });
+      }
     }
 
     if (taskAssignmentAction) {
@@ -3605,7 +3612,7 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
             ignoreInstanceAdmin: true,
             source: "session",
           },
-        })
+        }, input.actor) // Check the person's permissions without mistaking an agent operation for a board click.
       : deny({
           action: input.action,
           reason: "deny_missing_membership",

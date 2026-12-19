@@ -1642,8 +1642,9 @@ function inlineAgentFileMimeType(filename: string): string | null {
     throw forbidden(decision.explanation, authorizationDeniedDetails(decision));
   }
 
-  async function assertBoardCanWakeAgent(req: Request, agent: { id: string; companyId: string }) {
-    assertBoard(req);
+  async function assertMayWakeAgent(req: Request, agent: { id: string; companyId: string }) {
+    if (req.actor.type !== "agent") assertBoard(req);
+    else if (req.actor.agentId === agent.id) return;
     if (!hasCompanyAccess(req, agent.companyId)) throw notFound("Agent not found");
     assertCompanyAccess(req, agent.companyId);
     const decision = await access.decide({
@@ -5084,28 +5085,38 @@ function inlineAgentFileMimeType(filename: string): string | null {
     res.json({ ...redactAgentRowForResponse(updated), ...(rollbackWarnings.length ? { configurationWarnings: rollbackWarnings } : {}) });
   });
 
+  // This only authorizes session reads. Session resets and adapter logins keep their board gates.
+  async function canReadAgentSessions(req: Request, res: Response, agent: { id: string; companyId: string }) {
+    if (req.actor.type === "agent") return assertAgentReadAllowed(req, res, agent);
+    await assertBoardCanManageAgentsForCompany(req, agent.companyId);
+    return true;
+  }
+
   router.get("/agents/:id/runtime-state", async (req, res) => {
-    assertBoard(req);
+    if (req.actor.type !== "agent") assertBoard(req);
     const id = req.params.id as string;
     const agent = await getAccessibleResource(req, res, svc.getRuntimeScopeById(id), "Agent not found");
-    if (!agent) return;
-    await assertBoardCanManageAgentsForCompany(req, agent.companyId);
+    if (!agent || !(await canReadAgentSessions(req, res, agent))) return;
 
     const state = await heartbeat.getRuntimeState(id, { preloadedAgent: agent });
-    res.json(state && withoutSavedRunTextForSupportSession(req.actor, state));
+    res.json(state && withoutSavedRunTextForSupportSession(req.actor, req.actor.type === "agent" ? {
+      ...state, lastError: null, stateJson: redactEventPayload(state.stateJson),
+      sessionParamsJson: redactEventPayload(state.sessionParamsJson),
+    } : state));
   });
 
   router.get("/agents/:id/task-sessions", async (req, res) => {
-    assertBoard(req);
+    if (req.actor.type !== "agent") assertBoard(req);
     const id = req.params.id as string;
     const agent = await getAccessibleResource(req, res, svc.getById(id), "Agent not found");
-    if (!agent) return;
-    await assertBoardCanManageAgentsForCompany(req, agent.companyId);
+    if (!agent || !(await canReadAgentSessions(req, res, agent))) return;
 
     const sessions = (await heartbeat.listTaskSessions(id)).map((session) => withoutSavedRunTextForSupportSession(req.actor, session));
     res.json(
       sessions.map((session) => ({
         ...session,
+        ...(req.actor.type === "agent" ? { lastError: null, goalJson: redactEventPayload(session.goalJson),
+          goalCapabilityJson: redactEventPayload(session.goalCapabilityJson) } : {}),
         sessionParamsJson: redactEventPayload(session.sessionParamsJson ?? null),
       })),
     );
@@ -7169,14 +7180,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
     const agent = await getAccessibleResource(req, res, svc.getById(id), "Agent not found");
     if (!agent) return;
 
-    if (req.actor.type === "agent") {
-      if (req.actor.agentId !== id) {
-        res.status(403).json({ error: "Agent can only invoke itself" });
-        return;
-      }
-    } else {
-      await assertBoardCanWakeAgent(req, agent);
-    }
+    await assertMayWakeAgent(req, agent);
     if (req.body.debug?.providerTrace === "raw") {
       assertInstanceAdmin(req);
     }
@@ -7452,14 +7456,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
     const agent = await getAccessibleResource(req, res, svc.getById(id), "Agent not found");
     if (!agent) return;
 
-    if (req.actor.type === "agent") {
-      if (req.actor.agentId !== id) {
-        res.status(403).json({ error: "Agent can only invoke itself" });
-        return;
-      }
-    } else {
-      await assertBoardCanWakeAgent(req, agent);
-    }
+    await assertMayWakeAgent(req, agent);
     const providerTraceRequested = req.body?.debug?.providerTrace === "raw";
     if (providerTraceRequested) {
       assertInstanceAdmin(req);
