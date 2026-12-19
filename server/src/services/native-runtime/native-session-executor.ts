@@ -24560,12 +24560,25 @@ async function createRunnerdBackendWithinSessionClaim(
   // file that differs from the verified backup, so a missing or changed provider state or Pi history keeps the refusal.
   // On success the launch is fenced by the same receipt (retiredAttachLaunch).
   let retiredAttachLaunch: { dispatch: RetiredAttachLaunchFence } | undefined;
-  // The receipt serves this run's first dispatch only. Until that dispatch has started the Runner, no failure may
-  // replace the session; afterwards, later Runner recovery within the run follows the ordinary rules.
+  // The receipt protects the kept session until B's one pending run.attach has left 'pending' in the live journal: the
+  // Runner took it and the control plane saved its answer. A start that returned a process identity is not enough: the
+  // Runner can exit before it authenticates, and the attachment is then still unsent. Until then no failure may replace
+  // the session; afterwards, later Runner recovery within the run follows the ordinary rules.
   let retiredAttachConsumed = false;
   // Set just before the receipt's first dispatch starts a Runner, whatever that start then returns.
   let retiredAttachStartCalled = false;
-  const unsentAttachPending = () => !!input.unsentAttachAfterRetiredRunnerExit && !retiredAttachConsumed;
+  const retiredAttachDelivered = () => {
+    const attach = input.unsentAttachAfterRetiredRunnerExit?.attach;
+    if (!attach || !retiredAttachStartCalled || !runnerControlPlane) return false;
+    const live = record(runnerControlPlane.store.state);
+    const command = (Array.isArray(live.commands) ? live.commands.map(record) : []).find(entry => entry.commandId === attach.commandId);
+    return !!command && (command.status !== "pending" || command.result != null);
+  };
+  const unsentAttachPending = () => {
+    if (!input.unsentAttachAfterRetiredRunnerExit || retiredAttachConsumed) return false;
+    if (retiredAttachDelivered()) retiredAttachConsumed = true;
+    return !retiredAttachConsumed;
+  };
   const ownRotationArchiveOfPredecessor = async (receipt: UnsentAttachProof): Promise<string | null> => {
     if (!remoteCommandRunner || !remoteStateDirectory || !remoteSessionRoot) return null;
     const { companyId, issueId } = input.execution.binding;
@@ -24615,9 +24628,7 @@ async function createRunnerdBackendWithinSessionClaim(
       retiredAttachLaunch = { dispatch: (start, ticketDeadline) => withRetiredAttachLaunch({ db: input.db, execution: input.execution, root, receipt, ticketDeadline,
         currentJournal: () => runnerControlPlane ? record(runnerControlPlane.store.state) : null }, async () => {
         retiredAttachStartCalled = true;
-        const started = await start(cut);
-        if (started) retiredAttachConsumed = true;
-        return started;
+        return start(cut);
       }) };
       await input.onLog?.("stdout", "[paperclip-runner] Resuming the unsent attachment from the predecessor state this run's "
         + "first attempt archived on this box; it matches the verified backup.\n").catch(() => undefined);
