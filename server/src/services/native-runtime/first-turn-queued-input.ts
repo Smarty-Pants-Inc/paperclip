@@ -278,13 +278,14 @@ export function renderFirstTurnQueuedInput(messages: readonly QueuedMessage[]): 
  * prompt carries text only; a message with files keeps its own delivery, which
  * stages those files for the turn that reads it.
  */
-function firstTurnEligibleComment(input: { companyId: string; issueId: string; responsibleUserId: string }) {
+function firstTurnEligibleComment(input: { companyId: string; issueId: string; responsibleUserId: string; chat: boolean }) {
   return and(
     eq(issueComments.companyId, input.companyId), eq(issueComments.issueId, input.issueId),
     eq(issueComments.authorUserId, input.responsibleUserId),
     isNull(issueComments.authorAgentId), isNull(issueComments.createdByRunId), isNull(issueComments.deletedAt),
-    // Queue and Interrupt are saved on the comment before the wake has its interrupt marker.
-    isNull(issueComments.chatDeliveryIntent),
+    // A chat saves Queue or Interrupt before planning. On a task the route can instead
+    // promise this first turn, then record the Interrupt without cancelling the run.
+    input.chat ? isNull(issueComments.chatDeliveryIntent) : undefined,
     sql`btrim(${issueComments.body}) <> '/new'`,
     sql`not exists (select 1 from ${issueAttachments} where ${issueAttachments.companyId} = ${input.companyId}
       and ${issueAttachments.issueCommentId} = ${issueComments.id})`);
@@ -524,7 +525,8 @@ export async function firstTurnQueuedCommentIds(
   const eligible = await tx.select({ id: issueComments.id, ...(row.conversationAgentId ? { body: issueComments.body } : {}) })
     .from(issueComments).where(and(
     inArray(issueComments.id, wakeIds),
-    firstTurnEligibleComment({ companyId: input.companyId, issueId: input.issueId, responsibleUserId: run.responsibleUserId })));
+    firstTurnEligibleComment({ companyId: input.companyId, issueId: input.issueId, responsibleUserId: run.responsibleUserId,
+      chat: Boolean(row.conversationAgentId) })));
   const ids = new Set(eligible.filter(comment => !comment.body || !isConversationReset(comment.body)).map(comment => comment.id));
   return wakeIds.filter(id => ids.has(id));
 }
@@ -541,7 +543,7 @@ export async function firstTurnTakesAllQueuedComments(
   if (input.commentIds.length === 0 || !input.responsibleUserId) return false;
   const rows = await tx.select({
     id: issueComments.id,
-    eligible: sql<boolean>`coalesce((${firstTurnEligibleComment({ ...input, responsibleUserId: input.responsibleUserId })}), false)`,
+    eligible: sql<boolean>`coalesce((${firstTurnEligibleComment({ ...input, responsibleUserId: input.responsibleUserId, chat: false })}), false)`,
   }).from(issueComments).where(and(eq(issueComments.companyId, input.companyId), eq(issueComments.issueId, input.issueId),
     inArray(issueComments.id, input.commentIds), isNull(issueComments.deletedAt)));
   return rows.length > 0 && rows.every(row => row.eligible === true);
