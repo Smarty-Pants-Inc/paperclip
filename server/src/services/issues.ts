@@ -7839,6 +7839,18 @@ export function issueStalledDependenciesQuery(companyId: string, issueId: string
   `;
 }
 
+/** A peer message can leave its originating task only while that task is public. */
+export async function assertPublicPeerCommentSource(tx: Db | DbTransaction, companyId: string, taskId: unknown) {
+  await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`issue-privacy-tree:${companyId}`}, 0))`);
+  const [source] = typeof taskId === "string" && isUuidLike(taskId)
+    ? await tx.select().from(issues).where(and(eq(issues.id, taskId), eq(issues.companyId, companyId)))
+    : [];
+  if (!source) throw forbidden("An agent can post in another agent's chat only from a task-bound run");
+  if (!(await canActorReadIssuePrivacy(tx, { type: "none" }, source))) {
+    throw forbidden("Restricted task content cannot be sent to a company-visible chat");
+  }
+}
+
 export function issueService(db: Db) {
   const instanceSettings = instanceSettingsService(db);
   const treeControlSvc = issueTreeControlService(db);
@@ -13438,6 +13450,10 @@ export function issueService(db: Db) {
           || (patch.assigneeUserId !== undefined && patch.assigneeUserId !== receiptExisting.assigneeUserId);
         if (assigneeChanged) {
           patch.statusVersion = sql`${issues.statusVersion} + 1` as unknown as number;
+          if (receiptExisting.assigneeAgentId) {
+            const { invalidateReassignedCrash } = await import("./fresh-continuation-retry-fold.js");
+            await invalidateReassignedCrash(tx as unknown as Db, receiptExisting.companyId, id, receiptExisting.assigneeAgentId);
+          }
           // Invalidate human direction at the common assignment boundary, including
           // plugin/service writes that do not go through HTTP run cancellation.
           // Keep the requester attribution for audit; cancellation revokes its use.
@@ -14136,6 +14152,7 @@ export function issueService(db: Db) {
       checkoutRunId: string | null,
       options: {
         blockedState?: { lastStatusDecisionId: string; statusVersion: number };
+        continuationState?: { lastStatusDecisionId: string | null; statusVersion: number };
         removal?: typeof agentWakeupRequests.$inferSelect;
         actorUserId?: string | null;
         companyId?: string;
@@ -14287,7 +14304,7 @@ export function issueService(db: Db) {
             checkoutRunId,
             executionRunId: checkoutRunId,
             status: "in_progress",
-            startedAt: now,
+            startedAt: options.continuationState ? issues.startedAt : now,
             updatedAt: now,
             ...(claimedResponsibleUserId !== undefined ? { responsibleUserId: claimedResponsibleUserId } : {}),
             ...(expectedStatuses.includes("blocked") ? {
@@ -14301,6 +14318,12 @@ export function issueService(db: Db) {
               eq(issues.id, id),
               eq(issues.companyId, companyId),
               inArray(issues.status, expectedStatuses),
+              options.continuationState ? and(
+                eq(issues.assigneeAgentId, agentId),
+                eq(issues.statusVersion, options.continuationState.statusVersion),
+                sql`${issues.lastStatusDecisionId} is not distinct from ${options.continuationState.lastStatusDecisionId}`,
+                sql`${issues.executionRunId} = ${checkoutRunId}`,
+              ) : undefined,
               options.blockedState ? or(
                 ne(issues.status, "blocked"),
                 and(eq(issues.lastStatusDecisionId, options.blockedState.lastStatusDecisionId),
@@ -14342,6 +14365,8 @@ export function issueService(db: Db) {
         }
         return enriched;
       }
+      // An automatic continuation cannot repair or adopt a newer checkout.
+      if (options.continuationState) throw conflict("Issue checkout conflict", { issueId: id });
       if (options.removal) throw conflict("Issue checkout conflict");
 
       const current = await db
@@ -15456,14 +15481,7 @@ export function issueService(db: Db) {
           if (!samePerson && !await agentPeerAccess(dbOrTx, { type: "agent", companyId: run.companyId, agentId: run.agentId }, issue.companyId, "contact")) {
             throw forbidden("An agent can post in another agent's chat only while it acts for the person who owns that chat");
           }
-          await dbOrTx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`issue-privacy-tree:${issue.companyId}`}, 0))`);
-          const [source] = typeof runTaskId === "string" && isUuidLike(runTaskId)
-            ? await dbOrTx.select().from(issues).where(and(eq(issues.id, runTaskId), eq(issues.companyId, issue.companyId)))
-            : [];
-          if (!source) throw forbidden("An agent can post in another agent's chat only from a task-bound run");
-          if (!(await canActorReadIssuePrivacy(dbOrTx, { type: "none" }, source))) {
-            throw forbidden("Restricted task content cannot be sent to a company-visible chat");
-          }
+          await assertPublicPeerCommentSource(dbOrTx, issue.companyId, runTaskId);
         } else if (options?.proactiveChatMessage) {
           if (run?.status !== "running" || run.agentId !== actor.agentId || run.companyId !== issue.companyId
             || runTaskId !== options.proactiveChatMessage.sourceTaskId || runTaskId === issueId

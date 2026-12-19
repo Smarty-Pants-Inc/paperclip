@@ -48,7 +48,7 @@ import { personInputAwaitsContinuation } from "./recovery/person-input-awaiting-
 import { continuationDeliveryDue, deferContinuationDelivery, deferForUnwakeableAssignee, followsFailedSameRunRetry, recordContinuationDeliveryAttempt } from "./recovery/continuation-delivery-attempt.js";
 import { continueFreshInTransaction, continueHeldExecutions, freshContinuationCheckDue, freshContinuationKeepsSession,
   recordFreshContinuationCheck, settleCoalescedFreshContinuationHolds } from "./fresh-continuation-fallback.js";
-import { continueNativeInterruption, nativeInterruptionHold } from "./native-interruption-continuation.js";
+import { continueNativeInterruption, handOffProviderCrash, nativeInterruptionHold } from "./native-interruption-continuation.js";
 import { alias } from "drizzle-orm/pg-core";
 import { RECOVERY_BACKLOG_AGE_MS, RECOVERY_WAKE_REASONS } from "./heartbeat/queued-run-dispatch-order.js";
 import { agentRecoveryQueueIsFull } from "./recovery-queue-admission.js";
@@ -62,7 +62,7 @@ import { queuedCommentIdsFromRunContext, withQueuedCommentIdsInRunContext, withQ
 import { readFirstTurnQueuedInputReceipt } from "./native-runtime/first-turn-queued-input.js";
 import { notifyIssueGraphRecovery } from "./issue-recovery-notifications.js";
 import {
-  NATIVE_HANDOFF_CAUSES, NATIVE_TERMINAL_HOLD_CAUSE, NATIVE_TERMINAL_HOLD_HANDOFF_MS,
+  NATIVE_HANDOFF_CAUSES, NATIVE_PROVIDER_CRASH_HOLD_CAUSE, NATIVE_TERMINAL_HOLD_CAUSE, NATIVE_TERMINAL_HOLD_HANDOFF_MS,
   runOnlyCancellationCondition, systemHeldNativeTerminalHoldCondition,
 } from "./native-runtime/native-terminal-hold.js";
 import { holdOwnsBlockedStatus } from "./recovery-hold-blocked-status.js";
@@ -882,6 +882,10 @@ export async function handOffAgedNativeTerminalHolds(db: Db, now: Date) {
           details: { recoveryActionId: id, outcome: settled.outcome, reason: "recovery_no_longer_current" },
         });
         return;
+      }
+      if (action.cause === NATIVE_PROVIDER_CRASH_HOLD_CAUSE) {
+        // A crash left the task in progress. Block only if the original task decision still stands.
+        return handOffProviderCrash(tx as unknown as Db, action, "recovery_time_bound", now);
       }
       await tx.update(issueRecoveryActions).set({ ownerType: "board", updatedAt: now }).where(eq(issueRecoveryActions.id, id));
       await notifyIssueGraphRecovery(tx, { companyId, issueId: sourceIssueId });
