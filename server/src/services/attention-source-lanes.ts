@@ -261,6 +261,7 @@ type ActiveRecoveryActionFact = {
   id: string; companyId: string; issueId: string; sourceIssueId: string; status: string;
   ownerType: string; ownerAgentId: string | null; ownerUserId: string | null; createdAt: Date;
   systemHeld: boolean;
+  makerHeld: boolean;
   providerRunId: string | null;
 };
 
@@ -319,7 +320,7 @@ async function loadRecoveryLane(options: AttentionSourceLaneOptions) {
     activeRecoveryActionFacts.push({
       id: row.id, companyId, issueId: row.sourceIssueId, sourceIssueId: row.sourceIssueId, status: row.status,
       ownerType: row.ownerType, ownerAgentId: row.ownerAgentId, ownerUserId: row.ownerUserId, createdAt: row.createdAt,
-      systemHeld: row.systemHeld, providerRunId: row.providerRunId,
+      systemHeld: row.systemHeld, makerHeld: row.makerHeld, providerRunId: row.providerRunId,
     });
     if (HUMAN_RECOVERY_OWNER_SET.has(row.ownerType)) recoveryRows.push(row);
   }

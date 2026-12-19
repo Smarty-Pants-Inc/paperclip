@@ -3367,7 +3367,9 @@ function renderPaperclipWakePromptBody(
     const stall = normalized.blockerStall;
     const label = stall.stalledIssueIdentifier ?? stall.stalledIssueId ?? "unknown";
     const action = stall.recoveryAction;
-    lines.push(
+    if (action.ownerType === "agent" && (action.cause === "low_trust_boundary_mismatch" || action.cause === "project_access_denied")) {
+      lines.push("", "## Assignment refused", "", `You assigned ${label} from this task. ${action.nextAction}`);
+    } else lines.push(
       "",
       "## Stalled dependency",
       "",

@@ -392,6 +392,10 @@ export async function preparedRunInteractionDeliveryDenied(db: Db, run: Run): Pr
     )).orderBy(asc(agentWakeupRequests.id)),
   ]);
   if (acceptedRows[0]) return false;
+  if (run.contextSnapshot?.wakeReason === "issue_blocker_stalled" && run.runnerProfileJson?.nativeExecutionInput) {
+    const { savedStallNoticeDenied } = await import("./native-runtime/stall-notice-access.fork.js");
+    if (await savedStallNoticeDenied(db, run)) return true;
+  }
   const allowed = issueId && inputIds.length
     ? await filterRunMessageInteractionDelivery(db, { companyId: run.companyId, runId: run.id, issueId, commentIds: inputIds })
     : new Set<string>();

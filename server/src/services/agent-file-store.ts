@@ -300,7 +300,7 @@ export function agentFileStore(db: Db) {
     read: (companyId: string, agentId: string, relative: string, actor: AuthorizationActor) =>
       locked(companyId, agentId, actor, false, (_tx, _agent, root) => readAgentFile(root, instructionPath(relative))),
     rename: (input: { companyId: string; agentId: string; path: string; renameTo: string; bytes: Buffer; baseHash: string | null }, actor: AuthorizationActor) =>
-      locked(input.companyId, input.agentId, actor, true, async (tx, agent, root, bound, onRollback) => {
+      locked(input.companyId, input.agentId, { ...actor, ignoreOwnerPrimary: true }, true, async (tx, agent, root, bound, onRollback) => {
         const source = agentFilePath(input.path);
         const target = agentFilePath(input.renameTo);
         if (source === target) throw unprocessable("Choose a different file name");
@@ -340,7 +340,8 @@ export function agentFileStore(db: Db) {
         await audit(tx, agent, bound, { path: target, contentHash: fileHash(input.bytes), created: true, renamedFrom: source });
       }, [input.bytes.toString("utf8")]),
     write: (input: { companyId: string; agentId: string; path: string; bytes: Buffer | null; baseHash: string | null }, actor: AuthorizationActor) =>
-      locked(input.companyId, input.agentId, actor, true, async (tx, agent, root, bound) => {
+      locked(input.companyId, input.agentId, input.bytes === null ? { ...actor, ignoreOwnerPrimary: true } : actor,
+        true, async (tx, agent, root, bound) => {
         const relative = agentFilePath(input.path);
         if (input.bytes) assertFileSize(input.bytes.length, relative);
         const previous = await inspectAgentFile(root, relative);

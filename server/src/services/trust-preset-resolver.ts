@@ -355,6 +355,16 @@ export function resolveCoreTrustPreset(input: ResolveCoreTrustPresetInput): Trus
   };
 }
 
+/** An exact issue grant does not grant its project's files. A root grant does. */
+export function isProjectWithinLowTrustBoundary(
+  boundary: LowTrustBoundary & { companyId: string },
+  projectId: string,
+  root?: { id: string; companyId: string; projectId?: string | null } | null,
+): boolean {
+  return boundary.projectIds?.includes(projectId) === true || Boolean(root && root.id === boundary.rootIssueId &&
+    root.companyId === boundary.companyId && root.projectId === projectId);
+}
+
 export function isIssueWithinLowTrustBoundary(
   boundary: LowTrustBoundary & { companyId: string },
   issue: { companyId: string; id?: string | null; projectId?: string | null },
