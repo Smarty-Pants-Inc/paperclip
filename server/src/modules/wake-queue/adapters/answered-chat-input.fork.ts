@@ -31,6 +31,12 @@ export async function remainingChatInput(tx: Db, issueId: string, wake: Deferred
       and coalesce(reply.client_request_id, '') not like ${PROSE_BESIDE_CARD_REPLY_KEY_PREFIX + '%'}
     join heartbeat_runs answered on answered.id = reply.created_by_run_id and answered.company_id = chat.company_id
       and answered.native_issue_id = chat.id and answered.agent_id = chat.conversation_agent_id and answered.status = 'succeeded'
+      -- Match arrivedAfterSql in queued-comment-delivery: a later edit needs a new turn.
+      -- An interrupt can touch updated_at alone; saving unchanged text logs an edit alone.
+      and answered.started_at is not null and not (person.updated_at > answered.started_at and exists (
+        select 1 from activity_log edited where edited.company_id = chat.company_id
+          and edited.entity_type = 'issue' and edited.entity_id = chat.id::text and edited.action = 'issue.queued_comment_edited'
+          and edited.details->>'commentId' = person.id::text and edited.created_at > answered.started_at))
       and answered.context_snapshot->>'conversationSessionGeneration' = chat.conversation_session_generation::text
       and answered.result_json#>>'{presentationDecision,chosenSource}' = 'final_agent_message'
       and answered.result_json#>>'{presentationDecision,commentId}' = reply.id::text
