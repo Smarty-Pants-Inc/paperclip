@@ -272,6 +272,9 @@ pub struct ProviderToolBridge {
     catalog_operations: Vec<AuthorizedTool>,
     catalog_digest: Option<String>,
     pending: BTreeMap<String, PendingToolCall>,
+    // New Pi admissions only. A recovered legacy call has no provable input event id.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) output_admissions: BTreeMap<String, crate::provider_backend::tool_output::Admission>,
     // A provider stopping is not evidence that a dispatched server operation
     // failed. Keep its input and identity pending until the authority replies.
     #[serde(default)]
@@ -440,6 +443,7 @@ impl ProviderToolBridge {
         self.turn_closed = false;
         self.completed.clear();
         self.settled_results.clear();
+        self.output_admissions.clear();
         self.retained_result_bytes = 0;
         self.settled_call_ids.clear();
         self.settled_call_filter = DurableReplayFilter::default();
@@ -721,6 +725,7 @@ impl ProviderToolBridge {
         // recovered legacy filter until the owning provider process is reaped.
         self.turn_closed = false;
         self.settled_results.clear();
+        self.output_admissions.clear();
         self.retained_result_bytes = 0;
         self.durable_run_receipt_limit_reached = self.replay_history_blocks_admission();
         Ok(())
@@ -869,6 +874,16 @@ impl ProviderToolBridge {
         {
             return None;
         }
+        // A call id can be reused after run.attach. Do not overwrite a prior
+        // Pi body's only remaining file; the normal inline fallback still works.
+        if self.output_admissions.contains_key(&result.call_id)
+            && directory
+                .join(stored_result_file_name(&result.call_id))
+                .try_exists()
+                .unwrap_or(true)
+        {
+            return None;
+        }
         if let Err(error) = write_stored_result(directory, &result.call_id, &bytes) {
             eprintln!(
                 "paperclip-runnerd: tool result body kept in memory, store write failed: {error}"
@@ -879,6 +894,20 @@ impl ProviderToolBridge {
             sha256: sha256_digest(&bytes),
             bytes: bytes.len(),
         })
+    }
+
+    pub(crate) fn custody_kind(&self, result: &ToolResult) -> &'static str {
+        let entry = self
+            .completed
+            .get(&result.call_id)
+            .or_else(|| self.settled_results.get(&result.call_id));
+        if entry.map_or(result.is_error, |e| e.result.is_error) {
+            "error_result"
+        } else if entry.is_some_and(|e| e.stored_result.is_some()) {
+            "bridge_result"
+        } else {
+            "inline_result"
+        }
     }
 
     pub fn has_completed_call(&self, call_id: &str) -> bool {

@@ -2577,6 +2577,20 @@ fn process_command<E: CommandExecutor>(
             });
             if let Some(classification) = error.classification() {
                 failure["classification"] = json!(classification);
+                if classification == "tool_output_custody_write_failed"
+                    && command.command_type == "semantic_tool.result"
+                {
+                    use sha2::{Digest, Sha256};
+                    if let Some(body) = command.payload.get("result") {
+                        let bytes = serde_json::to_vec(body).map_err(|_| {
+                            DurableRunnerError::invalid("tool_output_custody_digest_failed")
+                        })?;
+                        failure["runnerDigest"] = json!({
+                            "serdeBytes": bytes.len(),
+                            "serdeSha256": format!("{:x}", Sha256::digest(&bytes)),
+                        });
+                    }
+                }
             }
             if let Some(provider_failure) = error.provider_failure() {
                 failure["providerFailure"] = provider_failure;

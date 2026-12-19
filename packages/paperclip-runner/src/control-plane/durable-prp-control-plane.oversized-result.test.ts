@@ -4,7 +4,7 @@
 // dispatched again. Kept apart from durable-prp-control-plane.test.ts so that
 // file stays as upstream ships it.
 import { createCipheriv, createDecipheriv, createHash, createHmac } from "node:crypto";
-import { mkdtempSync, rmSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 
@@ -26,7 +26,7 @@ const expectedRunnerDigest = `sha256:${"a".repeat(64)}`;
 
 // Over one PRP command (maxCommandBytes, 522,240 bytes with its envelope).
 const marker = "PRIVATE-OVERSIZED-RESULT-";
-const oversizedResult = () => ({ privateContent: marker.repeat(Math.ceil(600_000 / marker.length)) });
+const oversizedResult = () => ({ z: "λ", privateContent: marker.repeat(Math.ceil(600_000 / marker.length)), a: 1 });
 
 type Frame = Record<string, unknown>;
 
@@ -63,7 +63,7 @@ interface Runner {
 
 // Synthetic runner process boundary; authentication and the encrypted wire are
 // real. Kept local to this file rather than exported from the controller.
-async function connectRunner(core: DurablePrpControlPlane, token: string, acknowledgedSourceSeq = 0): Promise<Runner> {
+async function connectRunner(core: DurablePrpControlPlane, token: string, acknowledgedSourceSeq = 0, origin = identity): Promise<Runner> {
   const credential = Buffer.from(token);
   const authKey = digest("paperclip-runner-auth-key-v1", [credential]);
   const credentialId = `sha256:${digest("paperclip-runner-credential-id-v1", [credential]).toString("hex")}`;
@@ -92,7 +92,7 @@ async function connectRunner(core: DurablePrpControlPlane, token: string, acknow
     credentialId, clientNonce: "client-nonce-oversized-result", protocolMin: 1, protocolMax: 1,
     warmTransitionVersion: 1, recoveryCursorVersion: 1,
     resume: { ackedSourceSeq: acknowledgedSourceSeq, nextSourceEventSeq: acknowledgedSourceSeq + 1 },
-    ...identity, runnerVersion: expectedRunnerVersion, runnerDigest: expectedRunnerDigest,
+    ...origin, runnerVersion: expectedRunnerVersion, runnerDigest: expectedRunnerDigest,
   } }));
   const challenge = (await nextRaw())!.payload as Frame;
   const { serverProof, ...challengeFields } = challenge;
@@ -184,7 +184,7 @@ async function acceptResult(core: DurablePrpControlPlane, runner: Runner, comman
   await vi.waitFor(() => expect(core.commandOutcome(String(payload.commandId))?.status).toBe("completed"));
 }
 
-function expectBoundedErrorResult(command: Frame | null): void {
+function expectBoundedErrorResult(command: Frame | null, custody: boolean): void {
   // Before the fix the controller sent nothing and closed the connection
   // (null here); the provider then waited on its own 300 s transport timer.
   expect(command).toMatchObject({ kind: "command", payload: { type: "semantic_tool.result", payload: {
@@ -196,6 +196,12 @@ function expectBoundedErrorResult(command: Frame | null): void {
   expect(Object.keys(result.error).sort()).toEqual(["code", "message", "retryable"]);
   expect(result.error.message).toMatch(/^list_agents completed, but its result is larger than one tool result can carry/);
   expect(Buffer.byteLength(JSON.stringify(command))).toBeLessThan(4_096);
+  const bytes = Buffer.from(JSON.stringify(oversizedResult()));
+  const payload = (command!.payload as Frame).payload as Frame;
+  if (custody) expect(payload.originalNotReturned).toEqual({
+    bytes: bytes.length, sha256: createHash("sha256").update(bytes).digest("hex"),
+  });
+  else expect(payload).not.toHaveProperty("originalNotReturned");
 }
 
 function expectNoContent(core: DurablePrpControlPlane, runner: Runner): void {
@@ -209,20 +215,210 @@ function expectNoContent(core: DurablePrpControlPlane, runner: Runner): void {
   }
 }
 
+describe("semantic tool output custody", () => {
+  it.each([true, false])("binds the exact original input before first dispatch; projection succeeds: %s", async allowed => {
+    const root = mkdtempSync(resolve(tmpdir(), "paperclip-projection-"));
+    const seen: unknown[] = [];
+    let dispatches = 0;
+    const core = new DurablePrpControlPlane({ stateDirectory: root, identity, expectedRunnerVersion, expectedRunnerDigest,
+      requireToolOutputAdmissions: true,
+      onSemanticToolInput: async () => { dispatches++; return { result: { ok:true } }; },
+    });
+    core.setCheckpointPersistence(async checkpoint => {
+      for (const admission of checkpoint.toolOutputAdmissions ?? []) {
+        expect(checkpoint.changedRecords.has("event:1")).toBe(true);
+        expect(dispatches).toBe(0);
+        seen.push(admission);
+        if (!allowed) throw new Error("projection_refused");
+      }
+    }, {toolOutputAdmissions:true});
+    let peer: Runner | undefined;
+    try {
+      await core.start();
+      peer = await connectRunner(core, core.issueBootstrapTicket());
+      const frame = semanticInputEvent();
+      const semantic = (frame.payload as {payload:{semantic_tool:unknown}}).payload.semantic_tool;
+      peer.send(frame);
+      const command = await peer.nextCommand();
+      expect(seen).toEqual([{ runId:identity.runId, runnerInstanceId:identity.runnerInstanceId, normalizedSessionId:identity.normalizedSessionId,
+        turnId:identity.turnId, itemId:identity.itemId, callId:"call-oversized", operationId:"list_agents", sourceEventId:"semantic-event-1",
+        inputDigest:createHash("sha256").update("{}").digest("hex"),
+        inputEventSha256:createHash("sha256").update(durableRecoveryInternals.canonicalJson(semantic)).digest("hex") }]);
+      expect(dispatches).toBe(allowed ? 1 : 0);
+      if (!allowed) {
+        expect(command).toBeNull();
+        expect(peer.received.some(frame => frame.kind === "ack")).toBe(false);
+      } else {
+        await acceptResult(core,peer,command!);
+        peer.send(frame);
+        await vi.waitFor(()=>expect(core.store.state.replayDeliveries).toBe(1));
+        expect(seen).toHaveLength(1);
+        expect(dispatches).toBe(1);
+      }
+    } finally { peer?.close(); await core.stop(); rmSync(root,{recursive:true,force:true}); }
+  });
+
+  it("a checkpoint writer's capability alone never opts another transport in", async () => {
+    const root = mkdtempSync(resolve(tmpdir(), "paperclip-unrelated-provider-"));
+    const projections: unknown[] = [];
+    const core = new DurablePrpControlPlane({ stateDirectory:root, identity, expectedRunnerVersion, expectedRunnerDigest,
+      onSemanticToolInput:async()=>({result:{ok:true}}) });
+    core.setCheckpointPersistence(async saved => { projections.push(...saved.toolOutputAdmissions ?? []); }, {toolOutputAdmissions:true});
+    let peer: Runner | undefined;
+    try {
+      await core.start();
+      peer = await connectRunner(core,core.issueBootstrapTicket());
+      peer.send(semanticInputEvent());
+      await acceptResult(core,peer,(await peer.nextCommand())!);
+      expect(projections).toEqual([]);
+    } finally { peer?.close(); await core.stop(); rmSync(root,{recursive:true,force:true}); }
+  });
+
+  it("does not dispatch a custody-enabled turn if the server omitted persistence", async () => {
+    const root = mkdtempSync(resolve(tmpdir(), "paperclip-no-projection-"));
+    let calls = 0;
+    const core = new DurablePrpControlPlane({stateDirectory:root,identity,expectedRunnerVersion,expectedRunnerDigest,
+      requireToolOutputAdmissions:true, onSemanticToolInput:async()=>{calls++;return {result:{}};}});
+    let peer: Runner | undefined;
+    try {
+      await core.start();
+      peer = await connectRunner(core,core.issueBootstrapTicket());
+      peer.send(semanticInputEvent());
+      expect(await peer.nextCommand()).toBeNull();
+      expect(calls).toBe(0);
+    } finally { peer?.close(); await core.stop(); rmSync(root,{recursive:true,force:true}); }
+  });
+
+  it.each([false, true])("requires the controller's committed pin and original bytes before cold reuse (group reader: %s)", async group => {
+    const root = mkdtempSync(resolve(tmpdir(), "paperclip-custody-pin-"));
+    const outputs = resolve(root, "trace-custody/tool-outputs-v1");
+    if (group) {
+      mkdirSync(outputs, {recursive:true,mode:0o700});
+      chmodSync(outputs,0o2750);
+    }
+    const original = { z: "δ".repeat(1100), a: true };
+    const originalBytes = Buffer.from(JSON.stringify(original));
+    const serde = Buffer.from(JSON.stringify({ a: true, z: original.z }));
+    const runnerDigest = { serdeBytes: serde.length, serdeSha256: createHash("sha256").update(serde).digest("hex") };
+    const before = { home: process.env.PAPERCLIP_HOME, enabled: process.env.PAPERCLIP_TOOL_OUTPUT_CUSTODY };
+    process.env.PAPERCLIP_HOME = root;
+    process.env.PAPERCLIP_TOOL_OUTPUT_CUSTODY = "1";
+    const core = new DurablePrpControlPlane({ stateDirectory: resolve(root, "plane"), identity, expectedRunnerVersion, expectedRunnerDigest,
+      requireToolOutputAdmissions:true, onSemanticToolInput: async () => ({ result: original }) });
+    let started!: () => void, release!: () => void;
+    const writing = new Promise<void>(resolve => { started = resolve; });
+    const released = new Promise<void>(resolve => { release = resolve; });
+    core.setCheckpointPersistence(async checkpoint => {
+      const text = checkpoint.records.get("command:1");
+      if (text && JSON.parse(text).status === "failed") {
+        started(); await released;
+        writeFileSync(resolve(root, "stored.json"), text, {mode:0o600});
+      }
+    }, {toolOutputAdmissions:true});
+    let runner: Runner | undefined;
+    try {
+      await core.start();
+      runner = await connectRunner(core, core.issueBootstrapTicket());
+      runner.send(semanticInputEvent());
+      const command = (await runner.nextCommand())!.payload as Frame;
+      runner.send({ protocol: "paperclip.runner", version: 1, kind: "command_result", payload: {
+        commandId: command.commandId, commandType: command.type, controllerSeq: command.controllerSeq,
+        status: "failed", result: { code: "command_execution_failed", classification: "tool_output_custody_write_failed",
+          message: "tool_output_custody_write_failed", runnerDigest },
+      } });
+      await writing;
+      expect(core.semanticToolResultsHeld?.(identity.runId) ?? false).toBe(false);
+      const dir = resolve(root, "trace-custody/tool-outputs-v1", createHash("sha256").update(identity.normalizedSessionId).digest("hex"), identity.runId);
+      const ledger = () => readFileSync(resolve(dir, "manifest-controller.jsonl"), "utf8").trim().split("\n").map(line => JSON.parse(line));
+      expect(ledger().map(line => line.state)).toEqual(["staging", "staged"]);
+      release(); await core.flushCheckpoint();
+      const pinned = JSON.parse(readFileSync(resolve(root, "stored.json"), "utf8"));
+      const event = semanticInputEvent().payload as {payload: {semantic_tool: unknown}};
+      const inputEventSha256 = createHash("sha256").update(durableRecoveryInternals.canonicalJson(event.payload.semantic_tool)).digest("hex");
+      expect(pinned.status).toBe("failed");
+      expect(pinned.payload.result).toEqual(original);
+      expect(pinned.toolOutputHold).toMatchObject({ failure: "local_writer", runId: identity.runId, commandId: command.commandId,
+        inputEventSha256, representation: "js_json_stringify_v1", runnerDigest, bodyBytes: originalBytes.length,
+        bodySha256: createHash("sha256").update(originalBytes).digest("hex") });
+      expect(statSync(resolve(root,"trace-custody")).mode & 0o7777).toBe(0o700);
+      // A setgid directory with the wrong group is not a custody-reader grant.
+      const shared = group && statSync(outputs).gid === 2701;
+      for (const path of [dir, resolve(dir,"pending"), resolve(dir,"manifest-controller.jsonl"),resolve(dir,pinned.toolOutputHold.pendingPath)]) {
+        const st = statSync(path);
+        expect(st.mode & 0o7777).toBe(st.isDirectory() ? (shared ? 0o2750 : 0o700) : (shared ? 0o640 : 0o600));
+        if (shared) expect(st.gid).toBe(2701);
+      }
+      const record = JSON.parse(readFileSync(resolve(dir,pinned.toolOutputHold.pendingPath),"utf8"));
+      expect(Buffer.from(record.body,"base64").equals(originalBytes)).toBe(true);
+      expect(record.inputEventSha256).toBe(inputEventSha256);
+      const manifest = ledger();
+      expect(manifest[0].inputEventSha256).toBe(inputEventSha256);
+      expect(manifest[0].identity).not.toHaveProperty("inputEventSha256");
+      expect(manifest.map(line=>line.state)).toEqual(["staging","staged","pinned"]);
+      expect(manifest.every(line=>line.intentId===pinned.toolOutputHold.intentId)).toBe(true);
+      expect(core.semanticToolResultsHeld(identity.runId)).toBe(true);
+      expect(core.semanticToolResultsHeld("another-run")).toBe(false);
+      expect(core.semanticToolResultsSettled()).toBe(false);
+
+      // A cold successor has its own authority and no access to A's bearer.
+      const next = { ...identity, runId: "00000000-0000-4000-8000-000000000125", runnerInstanceId: "next-runner" };
+      const successor = new DurablePrpControlPlane({ stateDirectory: resolve(root, "next"), identity: next, expectedRunnerVersion, expectedRunnerDigest, requireToolOutputAdmissions:true });
+      successor.setCheckpointPersistence(async cp => writeFileSync(resolve(root, "next-header"), cp.records.get("header")!), {toolOutputAdmissions:true});
+      let peer: Runner | undefined;
+      try {
+        await successor.start();
+        peer = await connectRunner(successor, successor.issueBootstrapTicket(), 0, next);
+        const expiry = { runId: identity.runId, commandId: command.commandId, sourceEventId: pinned.payload.sourceEventId,
+          callId: pinned.payload.callId, operationId: pinned.payload.operationId, disposition: "expired_after_hold" };
+        const attach = async (entries: Frame[], status = "completed") => {
+          const sent = successor.queueCommand("run.attach", {}, undefined, true);
+          const wire = (await peer!.nextCommand())!.payload as Frame;
+          expect(wire.commandId).toBe(sent.commandId);
+          peer!.send({protocol:"paperclip.runner",version:1,kind:"command_result",payload:{
+            commandId: sent.commandId, commandType: sent.type, controllerSeq: sent.controllerSeq,
+            status, result:{expiredAfterHold:entries},
+          }});
+          await vi.waitFor(() => expect(successor.commandOutcome(sent.commandId)?.status).toBe(status));
+          await successor.flushCheckpoint();
+        };
+        await attach([expiry], "failed");
+        await attach([{ ...expiry, sourceEventId: "different" }]);
+        expect(ledger()).toEqual(manifest);
+        await attach([expiry, expiry]);
+        const disposition = ledger().slice(manifest.length);
+        expect(disposition).toHaveLength(1);
+        expect(disposition[0]).toEqual({state:"disposition",intentId:pinned.toolOutputHold.intentId,
+          runId:identity.runId,commandId:command.commandId,admissionKeySha256:pinned.toolOutputHold.admissionKeySha256,
+          disposition:"expired_after_hold",at:expect.any(String)});
+        expect(core.semanticToolResultsHeld(identity.runId)).toBe(true);
+        expect(core.semanticToolResultsSettled()).toBe(false);
+      } finally { peer?.close(); await successor.stop(); }
+    } finally {
+      release(); runner?.close(); await core.stop();
+      if (before.home === undefined) delete process.env.PAPERCLIP_HOME; else process.env.PAPERCLIP_HOME=before.home;
+      if (before.enabled === undefined) delete process.env.PAPERCLIP_TOOL_OUTPUT_CUSTODY; else process.env.PAPERCLIP_TOOL_OUTPUT_CUSTODY=before.enabled;
+      rmSync(root,{ recursive:true, force:true });
+    }
+  });
+});
+
 describe("oversized semantic tool result", () => {
-  it("answers the live call with a bounded error, without its content or a redispatch", async () => {
+  it.each([false,true])("answers the live call with a bounded error, without its content or a redispatch (custody %s)", async custody => {
     const root = mkdtempSync(resolve(tmpdir(), "paperclip-oversized-live-"));
     const dispatch = vi.fn(async () => ({ result: oversizedResult() }));
     const recover = vi.fn(async () => ({ result: oversizedResult() }));
     const core = new DurablePrpControlPlane({ stateDirectory: root, identity, expectedRunnerVersion, expectedRunnerDigest,
-      onSemanticToolInput: dispatch, recoverSemanticToolInput: recover });
+      requireToolOutputAdmissions:custody, onSemanticToolInput: dispatch, recoverSemanticToolInput: recover });
+    if (custody) core.setCheckpointPersistence(async cp => {
+      writeFileSync(resolve(root,"checkpoint.json"),JSON.stringify([...cp.records]));
+    },{toolOutputAdmissions:true});
     let runner: Runner | undefined;
     try {
       await core.start();
       runner = await connectRunner(core, core.issueBootstrapTicket());
       runner.send(semanticInputEvent());
       const command = await runner.nextCommand();
-      expectBoundedErrorResult(command);
+      expectBoundedErrorResult(command,custody);
       expect(core.store.state.commands).toHaveLength(1);
       expect(core.semanticToolSettlementDiagnostics()).toMatchObject({ persistenceFailed: false, failures: [] });
       // The runner stays connected; the error ends only this call.
@@ -243,7 +439,7 @@ describe("oversized semantic tool result", () => {
     }
   });
 
-  it("answers a recovered call with a bounded error, without its content or a redispatch", async () => {
+  it.each([false,true])("answers a recovered call with a bounded error, without its content or a redispatch (custody %s)", async custody => {
     const root = mkdtempSync(resolve(tmpdir(), "paperclip-oversized-recovery-"));
     const options = { stateDirectory: root, identity, expectedRunnerVersion, expectedRunnerDigest };
     // The first controller admits the call; it is replaced before the call returns.
@@ -259,7 +455,10 @@ describe("oversized semantic tool result", () => {
 
     const redispatch = vi.fn(async () => ({ result: { ok: true } }));
     const recover = vi.fn(async () => ({ result: oversizedResult() }));
-    const replacement = new DurablePrpControlPlane({ ...options, onSemanticToolInput: redispatch, recoverSemanticToolInput: recover });
+    const replacement = new DurablePrpControlPlane({ ...options, requireToolOutputAdmissions:custody, onSemanticToolInput: redispatch, recoverSemanticToolInput: recover });
+    if (custody) replacement.setCheckpointPersistence(async cp => {
+      writeFileSync(resolve(root,"checkpoint.json"),JSON.stringify([...cp.records]));
+    },{toolOutputAdmissions:true});
     let runner: Runner | undefined;
     try {
       await replacement.start();
@@ -268,7 +467,7 @@ describe("oversized semantic tool result", () => {
       await replacement.recoverPendingSemanticInputs();
       expect(recover).toHaveBeenCalledOnce();
       const command = await runner.nextCommand();
-      expectBoundedErrorResult(command);
+      expectBoundedErrorResult(command,custody);
       await acceptResult(replacement, runner, command!);
       expect(replacement.semanticToolResultsSettled()).toBe(true);
       await replacement.recoverPendingSemanticInputs();
