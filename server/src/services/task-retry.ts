@@ -67,6 +67,7 @@ const taskRetryIntentSchema = z.object({
   schema: z.literal("paperclip.task-retry.v1"), generationId: z.string().uuid(), sourceRunId: z.string().uuid(),
   actorId: z.string().min(1), actorSource: z.enum(["local_implicit", "session", "board_key", "cloud_tenant"]).default("session"), strategy: z.enum(["evaluate", "continue", "fresh_isolated_workspace", "finalize_result"]),
   chatActionId: z.string().uuid().optional(), canonicalIntentId: z.string().uuid().optional(),
+  parkedByPause: z.literal(true).optional(),
   queuedChatRequestId: z.string().uuid().optional(),
   modelCorrection: z.lazy(() => piChatModelRetrySelectionSchema).optional(),
   initiatedBy: z.enum(["restart_recovery", "provider_limit_reset", "person_comment"]).optional(),
@@ -321,13 +322,13 @@ function isTaskRetryContention(error: unknown) {
   return error instanceof NativeChatReviewPresentationContentionError || isExternalChatWaitAuthorizationContention(error);
 }
 
-/** A task under a board hold (a paused subtree on it or an ancestor, such as a custody hold)
- * refuses every Retry by code, a click or an automatic one, and names the hold: Retry never
- * touches work the hold keeps stopped. The page shows the same words (task-interruption-presentation). */
-export async function assertTaskNotHeld(db: Db, issue: { id: string; companyId: string }) {
-  const { readTaskRetryHold, taskRetryHoldMessage, TASK_RETRY_HELD_CODE, visibleTaskRetryHold } = await import("./task-retry-hold.js");
-  const hold = await readTaskRetryHold(db, issue);
+/** Refuse protected work before even creating a recovery generation. Only an
+ * ordinary manual click can leave a receipt for the existing release drain. */
+export async function assertTaskNotHeld(db: Db, issue: { id: string; companyId: string }, personRetry = false) {
+  const { taskRetryAdmission, taskRetryHoldMessage, TASK_RETRY_HELD_CODE, visibleTaskRetryHold } = await import("./task-retry-hold.js");
+  const { hold, parked } = await taskRetryAdmission(db, issue, personRetry);
   if (hold) throw conflict(taskRetryHoldMessage(hold), { code: TASK_RETRY_HELD_CODE, hold: visibleTaskRetryHold(hold) });
+  return parked;
 }
 
 /** Persist a deliberate click under dispatch's issue-first lock order. This
@@ -354,7 +355,9 @@ function admitTaskRetry(input: TaskRetryRequest) {
     const [issue] = await tx.select().from(issues).where(and(eq(issues.companyId, input.companyId),
       eq(issues.id, input.issueId))).for("update");
     if (!issue) throw notFound("Task not found");
-    await assertTaskNotHeld(db, issue);
+    // Delegated agent Retry also uses board_key; it is not a person's click.
+    const parkedByPause = await assertTaskNotHeld(db, issue, !input.initiatedBy && !input.retryAction && !input.modelCorrection &&
+      ["session", "local_implicit", "cloud_tenant"].includes(input.actorSource ?? "session") && !!input.observedRunId);
     // R53: a refused Git-state Retry already restored the last saved files; a turn
     // with no new message would repeat the last request. The person's message continues.
     const [restored] = await tx.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions).where(and(
@@ -544,6 +547,7 @@ function admitTaskRetry(input: TaskRetryRequest) {
       ...(active && activeIntent?.chatActionId ? { chatActionId: activeIntent.chatActionId } : {}),
       ...(active && activeIntent?.queuedChatRequestId ? { queuedChatRequestId: activeIntent.queuedChatRequestId } : {}),
       ...(active ? { canonicalIntentId: active.id } : {}),
+      ...(parkedByPause && !active && !busy ? { parkedByPause: true as const } : {}),
       ...(modelCorrection ? { modelCorrection } : {}),
       ...(input.initiatedBy ? { initiatedBy: input.initiatedBy } : {}) };
     if (intent.initiatedBy === "restart_recovery" && input.restartCommentIds?.length) {
