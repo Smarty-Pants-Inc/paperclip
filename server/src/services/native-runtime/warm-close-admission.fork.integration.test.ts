@@ -77,7 +77,45 @@ describeEmbeddedPostgres("admission during a warm close", () => {
   // The native CI lane promises the binaries. Missing binaries there are a failure, not a skip.
   const runCase = process.env.PAPERCLIP_CI_NATIVE_RUNNER_LANE === "1" ? it : realProcessIt;
   const stopCases = ["heartbeat retry", "agent pause", "interrupting comment", "reopened dependency", "company pause", "released subtree pause", "concurrent subtree resume",
-    "explicit resume worker first", "explicit resume route first", "explicit resume second pause worker first"];
+    "explicit resume worker first", "explicit resume route first", "explicit resume second pause worker first",
+    "explicit resume second pause blocked preflight worker first"];
+  runCase("resumes a queued child moved outside the subtree after the pause", async () => {
+    const { companyId, agentId } = fixture.current;
+    const { db, issueId: parent, runId } = await fixture.seedRun("MOVED");
+    const member = randomUUID(), issueId = randomUUID();
+    await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, runId));
+    await db.update(issues).set({ executionRunId: null, assigneeAgentId: null }).where(eq(issues.id, parent));
+    await db.insert(authUsers).values({ id: member, name: "Owner", email: `${member}@example.invalid`, createdAt: new Date(), updatedAt: new Date() });
+    await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: member, membershipRole: "owner", status: "active" });
+    await db.insert(issues).values({ companyId, id: issueId, parentId: parent, title: "Interrupted child", status: "todo",
+      assigneeAgentId: agentId, responsibleUserId: member });
+    const actor = { actorType: "user" as const, actorId: member, userId: member };
+    const tree = issueTreeControlService(db), heartbeat = heartbeatService(db);
+    closeProcessRunAdmission();
+    try {
+      const child = await heartbeat.wakeup(agentId, { source: "on_demand", triggerDetail: "manual", reason: "manual",
+        payload: { issueId }, contextSnapshot: { issueId, taskId: issueId } });
+      expect(child?.status).toBe("queued");
+      const pause = await tree.createHold(companyId, parent, { mode: "pause", actor });
+      expect(pause.preview.activeRuns.map(r => r.id)).toContain(child!.id);
+      await heartbeat.cancelRun(child!.id, "Cancelled by a user's subtree pause", {
+        resultJson: { cancelledByActorType: "user", cancelledByUserId: member },
+      });
+      await db.update(issues).set({ parentId: null }).where(eq(issues.id, issueId));
+      const { routeApp } = await import("../../__tests__/helpers/route-test-harness.js");
+      const { issueTreeControlRoutes } = await import("../../routes/issue-tree-control.js");
+      const app = routeApp(db, { type: "board", source: "session", userId: member, companyIds: [companyId],
+        memberships: [{ companyId, membershipRole: "owner", status: "active" }], isInstanceAdmin: true }, issueTreeControlRoutes);
+      const reply = await request(app).post(`/api/issues/${parent}/tree-holds/${pause.hold.id}/release`)
+        .send({ metadata: { wakeAgents: true } });
+      expect(reply.status, reply.body.error).toBe(200);
+      expect(reply.body.wakeFailures).toBeUndefined();
+      await deliverPendingPauseResumes(db, heartbeat.wakeup);
+      const wakes = await db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, companyId),
+        eq(agentWakeupRequests.reason, "issue_tree_resumed"), sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`));
+      expect(wakes).toMatchObject([{ idempotencyKey: pauseResumeWakeKey(child!.id), payload: { interruptedRunId: child!.id } }]);
+    } finally { resetProcessRunAdmissionForTests(); }
+  });
   runCase.each([...stopCases, "already closed", "failed turn", "idle timer"])("keeps the exact owner through collection: %s", async scenario => {
     const stopCase = stopCases.includes(scenario);
     const idle = scenario === "idle timer" || stopCase;
@@ -394,6 +432,8 @@ describeEmbeddedPostgres("admission during a warm close", () => {
             const settle = (attemptId: string) => settleStopOnlyCleanup(db, claim!.snapshot, { attemptId, receipt });
             expect(await settle(randomUUID())).toBeNull();
             expect((await task()).status).toBe("blocked");
+            const blockedPreflight = scenario.includes("blocked preflight");
+            const settleAndCheck = async () => {
             const result = concurrent ? await db.transaction(async tx => {
               // The receipt transaction sees the active hold, then the release
               // commits on another connection while the task still reads blocked.
@@ -415,8 +455,10 @@ describeEmbeddedPostgres("admission during a warm close", () => {
             if (prerequisite) expect((await task()).status).toBe("blocked");
             else expect((await task()).status).not.toBe("blocked");
             expect(notices).toEqual([{ companyId, requestId: savedWake!.id, immediate: true }]);
+            if (pause && explicit) expect((await stopped()).resultJson?.treeHoldResume).toMatchObject({ state: "pending", holdId: pause.hold.id });
+            };
+            if (!blockedPreflight) await settleAndCheck();
             if (pause && explicit) {
-              expect((await stopped()).resultJson?.treeHoldResume).toMatchObject({ state: "pending", holdId: pause.hold.id });
               const { routeApp } = await import("../../__tests__/helpers/route-test-harness.js");
               const { issueTreeControlRoutes } = await import("../../routes/issue-tree-control.js");
               const app = routeApp(db, { type: "board", source: "session", userId: member, companyIds: [companyId],
@@ -446,6 +488,11 @@ describeEmbeddedPostgres("admission during a warm close", () => {
                     response = resume();
                     await expect.poll(async () => (await db.execute(sql`select exists (select from pg_stat_activity
                       where ${Number(lock!.pid)} = any(pg_blocking_pids(pid))) as waiting`))[0]?.waiting, { timeout: 8_000 }).toBe(true);
+                    if (blockedPreflight) {
+                      expect((await task()).status).toBe("blocked");
+                      expect((await stopped()).resultJson?.treeHoldResume).toBeUndefined();
+                      await settleAndCheck();
+                    }
                     resetProcessRunAdmissionForTests();
                     await deliverPendingPauseResumes(db, heartbeat.wakeup);
                     await heartbeat.resumeQueuedRuns();
