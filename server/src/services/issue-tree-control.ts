@@ -1325,7 +1325,7 @@ export function issueTreeControlService(db: Db) {
    * must be executable by the same agent, and the claim marker makes the
    * resume happen at most once. Execution blockers are the caller's.
    */
-  async function findOwedPauseResume(companyId: string, issueId: string) {
+  async function findOwedPauseResume(companyId: string, issueId: string, queueWhilePausedForRunId?: string) {
     const [issue] = await db.select({
       status: issues.status, assigneeAgentId: issues.assigneeAgentId, assigneeUserId: issues.assigneeUserId,
     }).from(issues).where(and(eq(issues.companyId, companyId), eq(issues.id, issueId)));
@@ -1378,7 +1378,9 @@ export function issueTreeControlService(db: Db) {
       if (run.status !== "cancelled" && hold?.id !== turnStopHoldId) hold = undefined;
     }
     if (!hold) return null;
-    if (await getActivePauseHoldGate(companyId, issueId)) return null;
+    // The receipt transaction can queue this exact obligation even while the
+    // pause is visible. Only the worker may dispatch it, after checking every hold.
+    if (queueWhilePausedForRunId !== run.id && await getActivePauseHoldGate(companyId, issueId)) return null;
     return { issueId, agentId: run.agentId, interruptedRunId: run.id, holdId: hold.id, unfinished: !run.finishedAt, turnStopped };
   }
 

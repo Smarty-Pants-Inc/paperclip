@@ -3,6 +3,7 @@ import { HEARTBEAT_RUN_TERMINAL_STATUSES } from "./terminal-status.js";
 import { isRunHandedOffForShutdown, admittedRunCallsSettled, markRunHandedOffForShutdown } from "./shutdown-handoff.js";
 import { ORPHANED_RUN_LEASE_FAILURE_REASON } from "../environment-run-lease-settlement.js";
 import { ENVIRONMENT_LEASE_CONTROLLER_KEY } from "../environment-lease-controller.js";
+import { readWarmCloseOwed, WARM_CLOSE_HOLD_MS } from "../warm-close-owed.js";
 import { leaseReleaseRetryDueAt, readLeaseReleaseDeferral, wakeStoppingAgentLifecycle } from "../environment-lease-release-deferral.js";
 import { readNativeStartupCleanup, readNativeStartupContext } from "../native-runtime/native-startup-cleanup.js";
 import { legacyWorkspaceRecoveryNotMigrated } from "../legacy-workspace-recovery-migration.js";
@@ -1798,7 +1799,9 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
       controllerLeaseExpiresAt: heartbeatRuns.controllerLeaseExpiresAt })
       .from(heartbeatRuns).where(and(eq(heartbeatRuns.id, lease.heartbeatRunId), eq(heartbeatRuns.companyId, lease.companyId)));
     if (!run || !HEARTBEAT_RUN_TERMINAL_STATUSES.some(status => status === run.status)) return false;
-    if (!deferral && !(run.runtimeMode === "native" && run.status === "cancelled")) return false;
+    // A cancelled preparation can still be legacy: it never entered native dispatch.
+    const borrowedClose = readWarmCloseOwed(lease)?.borrowedCloseBootId;
+    if (!deferral && !borrowedClose && !(run.runtimeMode === "native" && run.status === "cancelled")) return false;
     const [owner] = await db.select({ leaseOwner: nativeRunFinalizations.leaseOwner, leaseExpiresAt: nativeRunFinalizations.leaseExpiresAt })
       .from(nativeRunFinalizations).where(and(eq(nativeRunFinalizations.runId, run.id), eq(nativeRunFinalizations.companyId, run.companyId)));
     const heldUntil = Math.max(run.controllerLeaseExpiresAt?.getTime() ?? 0,
@@ -1809,12 +1812,16 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
     }
     await releaseEnvironmentLeasesForRun({ runId: run.id, companyId: run.companyId, agentId: run.agentId,
       status: run.status, failureReason: run.error ?? undefined,
-      providerResourceDisposition: deferral ? deferral.providerResourceDisposition ?? undefined : "destroy" });
+      providerResourceDisposition: deferral ? deferral.providerResourceDisposition ?? undefined : borrowedClose ? undefined : "destroy" });
     const [after] = await db.select({ status: environmentLeases.status, metadata: environmentLeases.metadata })
       .from(environmentLeases).where(eq(environmentLeases.id, lease.id));
     if (after?.status !== "active") return true;
     const next = readLeaseReleaseDeferral(after.metadata);
     if (next) onDeferredDeadline?.(Date.parse(next.retryAt));
+    const owed = readWarmCloseOwed({ id: lease.id, metadata: after.metadata });
+    if (owed?.borrowedCloseBootId && Date.parse(owed.since) + WARM_CLOSE_HOLD_MS > Date.now()) {
+      onDeferredDeadline?.(Math.min(Date.now() + 30_000, Date.parse(owed.since) + WARM_CLOSE_HOLD_MS));
+    }
     return false;
   }
 
