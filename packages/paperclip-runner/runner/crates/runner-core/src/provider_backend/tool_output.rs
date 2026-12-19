@@ -109,6 +109,26 @@ struct Publication {
     detached: bool,
 }
 
+fn record_identity(record: &Value) -> std::collections::BTreeMap<&'static str, &Value> {
+    [
+        "runId",
+        "normalizedSessionId",
+        "runnerInstanceId",
+        "turnId",
+        "itemId",
+        "sourceEventId",
+        "sourceEventType",
+        "callId",
+        "operationId",
+        "inputDigest",
+        "callEpoch",
+        "kind",
+    ]
+    .into_iter()
+    .map(|key| (key, &record[key]))
+    .collect()
+}
+
 impl Admission {
     pub(super) fn new(
         identity: &ProviderEventIdentity,
@@ -256,23 +276,7 @@ impl Admission {
         let base = root(state, &self.identity.normalized_session_id)?;
         let run_dir = private_child(&base, run).map_err(|_| failure())?;
         let pending = private_child(&run_dir, "pending");
-        let identity: std::collections::BTreeMap<_, _> = [
-            "runId",
-            "normalizedSessionId",
-            "runnerInstanceId",
-            "turnId",
-            "itemId",
-            "sourceEventId",
-            "sourceEventType",
-            "callId",
-            "operationId",
-            "inputDigest",
-            "callEpoch",
-            "kind",
-        ]
-        .into_iter()
-        .map(|key| (key, &record[key]))
-        .collect();
+        let identity = record_identity(&record);
         let canonical = serde_json::to_vec(&identity).map_err(|_| failure())?;
         let stem = format!("{:x}.{kind}", Sha256::digest(canonical));
         // Pick the immutable name before writing the intent. Another delivery
@@ -381,6 +385,21 @@ fn private_bytes(path: &Path, limit: u64) -> Result<Vec<u8>, DurableRunnerError>
     Ok(data)
 }
 
+fn read_manifest(dir: &Path) -> Result<Vec<u8>, DurableRunnerError> {
+    let bytes = private_bytes(&dir.join("manifest-runner.jsonl"), 16 << 20)?;
+    if !bytes.ends_with(b"\n") {
+        return Err(failure());
+    }
+    Ok(bytes)
+}
+
+fn valid_disposition(record: &Value) -> bool {
+    matches!(
+        record["disposition"].as_str(),
+        Some("delivered" | "undelivered" | "settled_after_turn" | "orphan" | "replaced")
+    )
+}
+
 impl Publication {
     /// Reconcile the original intent only. A crash after linking but before
     /// appending `staged` must preserve the bytes (and known disposition)
@@ -404,10 +423,7 @@ impl Publication {
         let pending = dir.join("pending");
         verify_private_directory(&dir).map_err(|_| failure())?;
         verify_private_directory(&pending).map_err(|_| failure())?;
-        let journal = private_bytes(&dir.join("manifest-runner.jsonl"), 16 << 20)?;
-        if !journal.ends_with(b"\n") {
-            return Err(failure());
-        }
+        let journal = read_manifest(&dir)?;
         let mut rows = Vec::new();
         for line in journal
             .split(|b| *b == b'\n')
@@ -442,9 +458,9 @@ impl Publication {
         let bytes = private_bytes(if linked { &destination } else { &unresolved }, 8 << 20)?;
         let mut record: Value = serde_json::from_slice(&bytes).map_err(|_| failure())?;
         if !record.is_object()
-            || !identity
-                .as_object()
-                .is_some_and(|fields| fields.iter().all(|(k, v)| record[k] == *v))
+            || (linked && !valid_disposition(&record))
+            || (!linked && record["disposition"] != "unresolved")
+            || *identity != json!(record_identity(&record))
             || start["bodyBytes"] != record["bytes"]
             || start["bodySha256"] != record["sha256"]
             || start["inputEventSha256"] != record["inputEventSha256"]
@@ -533,13 +549,65 @@ pub(super) enum Staged {
 fn same_record(path: &Path, record: &Value) -> Result<bool, DurableRunnerError> {
     let bytes = private_bytes(path, 8 << 20)?;
     let mut existing: Value = serde_json::from_slice(&bytes).map_err(|_| failure())?;
+    if !valid_disposition(&existing) {
+        return Err(failure());
+    }
     let fields = existing.as_object_mut().ok_or_else(failure)?;
     // A replay has the same original bytes even if this process saw the
     // terminal on a different side of the transport write.
     for key in ["recordedAt", "disposition"] {
         fields.insert(key.to_owned(), record[key].clone());
     }
-    Ok(existing == *record)
+    if existing != *record {
+        return Ok(false);
+    }
+    // The original marker and the rejected body are published *before* the
+    // provider checkpoint. After a crash the file can be visible without its
+    // staged line. Match its intent and commit those very bytes, not a new
+    // timestamp or an inferred delivery outcome.
+    let pending = path.parent().ok_or_else(failure)?;
+    let dir = pending.parent().ok_or_else(failure)?;
+    let name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or_else(failure)?;
+    let mut intent = None;
+    let mut staged = false;
+    let journal = read_manifest(dir)?;
+    for line in journal
+        .split(|b| *b == b'\n')
+        .filter(|line| !line.is_empty())
+    {
+        let row: Value = serde_json::from_slice(line).map_err(|_| failure())?;
+        if row["state"] == "staging"
+            && row["fileName"] == name
+            && row["bodySha256"] == record["sha256"]
+        {
+            if intent.is_some()
+                || row["bodyBytes"] != record["bytes"]
+                || row["inputEventSha256"] != record["inputEventSha256"]
+                || row["identity"] != json!(record_identity(record))
+            {
+                return Err(failure());
+            }
+            let id = row["intentId"].as_str().ok_or_else(failure)?;
+            uuid::Uuid::parse_str(id).map_err(|_| failure())?;
+            intent = Some(id.to_owned());
+        } else if let Some(id) = intent.as_deref() {
+            if row["intentId"] == id {
+                if staged || row != staged_line(id, &bytes) {
+                    return Err(failure());
+                }
+                staged = true;
+            }
+        }
+    }
+    let id = intent.ok_or_else(failure)?;
+    if !staged {
+        sync_dir(pending).map_err(|_| failure())?;
+        manifest(dir, staged_line(&id, &bytes))?;
+    }
+    Ok(true)
 }
 
 impl Staged {
