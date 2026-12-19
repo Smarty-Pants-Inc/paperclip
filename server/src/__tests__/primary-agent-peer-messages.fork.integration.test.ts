@@ -615,6 +615,39 @@ describe.skipIf(!recoveryPostgresSupport.supported)("primary agents acting for d
       .where(and(eq(agentTaskSessions.companyId, companyId), eq(agentTaskSessions.agentId, peer)))).toEqual([{ id: session }]);
   });
 
+  it("does not replace a newer model or its session when peer skill sync was already in flight", async () => {
+    const { companyId, peer, chat, responseFor } = await conversation("owner", "open");
+    const { db } = server;
+    const target = and(eq(agents.companyId, companyId), eq(agents.id, peer));
+    const sync = () => responseFor(`/agents/${peer}/skills/sync`, { desiredSkills: [], mode: "replace" });
+    const session = randomUUID();
+    await db.update(agents).set({ adapterConfig: { provider: "pi_rpc", model: "fixture/first" } }).where(target);
+    let inFlight!: Promise<Response>;
+    await db.transaction(async tx => {
+      // The writer holds the row while the sync reads the previous committed configuration.
+      await tx.update(agents).set({ adapterConfig: { provider: "pi_rpc", model: "fixture/second" } }).where(target);
+      const [holder] = await tx.execute(sql`select pg_backend_pid() as pid`);
+      inFlight = sync();
+      await expect.poll(async () => {
+        const [waiting] = await tx.execute(sql`select exists (select 1 from pg_stat_activity
+          where ${Number(holder!.pid)} = any(pg_blocking_pids(pid))) as blocked`);
+        return waiting?.blocked;
+      }, { timeout: 20_000 }).toBe(true);
+      await tx.insert(agentTaskSessions).values({ id: session, companyId, agentId: peer, taskKey: chat,
+        adapterType: "paperclip_runner", sessionDisplayId: randomUUID() });
+    });
+    const stale = await inFlight;
+    expect.soft(stale.status).toBe(409);
+    await stale.body?.cancel();
+    const fresh = await sync();
+    expect.soft(fresh.status).toBe(200);
+    await fresh.body?.cancel();
+    const [agent] = await db.select().from(agents).where(target);
+    expect.soft(agent!.adapterConfig).toMatchObject({ provider: "pi_rpc", model: "fixture/second" });
+    expect(await db.select({ id: agentTaskSessions.id }).from(agentTaskSessions)
+      .where(and(eq(agentTaskSessions.companyId, companyId), eq(agentTaskSessions.agentId, peer)))).toEqual([{ id: session }]);
+  }, 45_000);
+
   it.each([false, true])("keeps a legacy ACPX Codex peer on its provider with its session intact (configure grant=%s)", async granted => {
     const { companyId, peer, chat, responseFor, agentId, sender } = await conversation("owner", "open");
     const { db } = server;
