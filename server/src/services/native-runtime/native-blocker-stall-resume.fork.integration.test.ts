@@ -8,6 +8,7 @@ import { startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embed
 import { heartbeatService, shouldAutoCheckoutIssueForWake } from "../heartbeat.js";
 import { hasPendingRunCleanup } from "../execution-blocker.js";
 import { issueService } from "../issues.js";
+import { settleStartupStop } from "../person-stop-before-turn.js";
 import { closeProcessRunAdmission, resetProcessRunAdmissionForTests } from "../heartbeat/run-admission.js";
 import { describeReattachPreparationFailure } from "../heartbeat/reattach-preparation-failure.js";
 import { handBackFailedResumePreparation } from "./native-execution-lease.js";
@@ -139,7 +140,37 @@ describe("same-run handover for a blocked task's stall notification", () => {
     expect((await read(tx)).issue).toMatchObject({ status: "blocked", checkoutRunId: null, executionRunId: runId });
   }));
 
-  it.each(["obsolete", "committed", "unrelated failure", "wrong receipt", "Stop", "later owner"])("drains a separate reply only after guarded release: %s", kind => withWaiter(async tx => {
+  it.each(["current", "obsolete"])("a board Stop wins before the second cancellation fence: %s", kind => withWaiter(async tx => {
+    if (kind === "obsolete") await tx.update(issueRecoveryActions).set({ outcome: "restored" }).where(eq(issueRecoveryActions.id, action));
+    const stop = { pressedAt: new Date().toISOString(), userId: member };
+    expect(await settleStartupStop(tx, (await read(tx)).run, stop, undefined, true)).toBeNull();
+    // Exercise the two writes made by the request-id-free board route. Abort only
+    // the second savepoint so the due pass sees exactly the first durable fence.
+    await tx.execute(sql`create function pg_temp.stop_after_revocation() returns trigger language plpgsql as $$
+      begin
+        if old.result_json#>>'{executionCancellation,state}' = 'requested' and new.result_json ? 'startupCancellation' then
+          raise exception 'second stop fence';
+        end if;
+        return new;
+      end $$`);
+    await tx.execute(sql`create trigger stop_after_revocation before update on heartbeat_runs
+      for each row execute function pg_temp.stop_after_revocation()`);
+    const error = await heartbeatService(tx).cancelRun(runId, "Cancelled by a user", {
+      resultJson: { cancelledByActorType: "user", cancelledByUserId: member },
+    }).then(() => null, (err: unknown) => err);
+    expect(String((error as Error)?.cause ?? error)).toContain("second stop fence");
+    const before = await read(tx);
+    expect(before.run.resultJson).toMatchObject({ executionCancellation: { state: "requested" }, cancelledByUserId: member });
+    expect(before.run.resultJson?.startupCancellation).toBeUndefined();
+    expect(await due(tx, new Date(Date.now() + WARM_OWNER_HANDOVER_TIMEOUT_MS + 1))).toEqual([]);
+    const after = await read(tx);
+    expect(after.run).toEqual(before.run);
+    expect(after.wake).toEqual(before.wake);
+    expect(after.issue).toEqual(before.issue);
+    expect(after.owner).toMatchObject({ phase: "retryable_failure", leaseOwner: null });
+  }));
+
+  it.each(["obsolete", "committed", "unrelated failure", "wrong receipt", "Stop", "Stop requested", "later owner"])("drains a separate reply only after guarded release: %s", kind => withWaiter(async tx => {
     const commentId = randomUUID();
     await tx.insert(issueComments).values({ id: commentId, companyId, issueId, authorType: "user", authorUserId: member, body: "Please review." });
     // Saved behind this execution, not coalesced into its system wake.
@@ -163,7 +194,9 @@ describe("same-run handover for a blocked task's stall notification", () => {
       if (kind === "wrong receipt") await tx.update(nativeRunFinalizations).set({
         failureDetail: sql`jsonb_set(${nativeRunFinalizations.failureDetail}, '{obsoleteStallWakeId}', to_jsonb(${randomUUID()}::text))`,
       }).where(eq(nativeRunFinalizations.runId, runId));
-      if (kind === "Stop") await tx.update(heartbeatRuns).set({ resultJson: { executionCancellation: { state: "acknowledged" } } })
+      if (kind.startsWith("Stop")) await tx.update(heartbeatRuns).set({ resultJson: {
+        executionCancellation: { state: kind === "Stop" ? "acknowledged" : "requested" },
+      } })
         .where(eq(heartbeatRuns.id, runId));
       if (kind === "later owner") await tx.update(issues).set({ executionRunId: owner.runId }).where(eq(issues.id, issueId));
       expect(await hasPendingRunCleanup(tx, companyId, runId)).toBe(true);
@@ -224,12 +257,14 @@ describe("same-run handover for a blocked task's stall notification", () => {
     expect(source?.id).toBe(owner.runId);
   }));
 
-  it.each(["other actor", "other owner", "Stop", "provider work", "ordinary blocked task", "wrong action", "missing action",
+  it.each(["other actor", "other owner", "Stop", "Stop acknowledged", "provider work", "ordinary blocked task", "wrong action", "missing action",
     "with a comment", "unrelated grant", "other wake", "turn accepted", "paused", "other checkout", "other request",
     "foreign checkpoint", "competing run", "unproven hand-back", "dropped edge"])("keeps the fence: %s", reason => withWaiter(async tx => {
     if (reason === "other actor") await tx.update(agentWakeupRequests).set({ requestedByActorType: "agent" }).where(eq(agentWakeupRequests.id, requestId));
     if (reason === "other owner") await tx.update(issues).set({ executionRunId: null }).where(eq(issues.id, issueId));
     if (reason === "Stop") await tx.update(heartbeatRuns).set({ resultJson: { nativeCancellation: { scope: "run", dispatchState: "pending" } } }).where(eq(heartbeatRuns.id, runId));
+    if (reason === "Stop acknowledged") await tx.update(heartbeatRuns).set({ resultJson: { executionCancellation: { state: "acknowledged" } } })
+      .where(eq(heartbeatRuns.id, runId));
     if (reason === "provider work") await tx.insert(heartbeatRunEvents).values({ companyId, agentId, runId, seq: 999, eventType: "turn.started" });
     if (reason === "turn accepted") await tx.insert(heartbeatRunEvents).values({ companyId, agentId, runId, seq: 999, eventType: "turn.accepted" });
     if (reason === "paused") await tx.update(agents).set({ status: "paused" }).where(eq(agents.id, agentId));
