@@ -84,6 +84,16 @@ type RestoreTreeStatusResult = TreeStatusUpdateResult & {
 };
 
 const TERMINAL_ISSUE_STATUSES = new Set<IssueStatus>(["done", "cancelled"]);
+
+// Only the canonical receipt saved by the board-pause admission, never a
+// coalesced click, unrelated deferred work or an already-dispatched run.
+const parkedPauseRetry = and(
+  eq(agentWakeupRequests.status, "deferred_issue_execution"), isNull(agentWakeupRequests.runId),
+  eq(agentWakeupRequests.reason, "task_retry"), eq(agentWakeupRequests.requestedByActorType, "user"),
+  sql`${agentWakeupRequests.payload}#>>'{taskRetry,generationId}' = ${agentWakeupRequests.id}::text`,
+  sql`${agentWakeupRequests.payload}#>>'{taskRetry,actorId}' = ${agentWakeupRequests.requestedByActorId}`,
+  sql`${agentWakeupRequests.payload}#>'{taskRetry,parkedByPause}' = 'true'::jsonb`,
+);
 export const ISSUE_TREE_RESUME_EXECUTABLE_STATUSES = ["todo", "in_progress", "in_review"];
 
 /** The error code a dispatch gate records when an active pause hold refuses a run. */
@@ -1274,6 +1284,8 @@ export function issueTreeControlService(db: Db) {
       metadata?: Record<string, unknown> | null;
       actor: ActorInput;
     },
+    // Internal release result for the route only; never put member identities on the wire.
+    retryOwners?: Map<string, string>,
   ) {
     const existing = await db
       .select()
@@ -1289,6 +1301,20 @@ export function issueTreeControlService(db: Db) {
     }
 
     const [updated] = await db.transaction(async tx => {
+      if (retryOwners && existing.mode === "pause") {
+        // Serialize with Retry's issue-first admission. Read after locking, before
+        // promotion: by the time the HTTP route runs the worker may have finished.
+        const members = await tx.select({ id: issues.id }).from(issues)
+          .innerJoin(issueTreeHoldMembers, eq(issueTreeHoldMembers.issueId, issues.id))
+          .where(and(eq(issues.companyId, companyId), eq(issueTreeHoldMembers.companyId, companyId),
+            eq(issueTreeHoldMembers.holdId, holdId))).orderBy(issues.id).for("update", { of: issues });
+        const task = sql<string>`${agentWakeupRequests.payload}->>'issueId'`;
+        if (members.length) {
+          const parked = await tx.select({ issueId: task, agentId: agentWakeupRequests.agentId }).from(agentWakeupRequests)
+            .where(and(eq(agentWakeupRequests.companyId, companyId), inArray(task, members.map(row => row.id)), parkedPauseRetry));
+          for (const row of parked) retryOwners.set(row.issueId, row.agentId);
+        }
+      }
       await promoteDeferredWorkIntents(tx, { companyId, trigger: "tree_hold_released" });
       return tx
       .update(issueTreeHolds)
@@ -1393,7 +1419,7 @@ export function issueTreeControlService(db: Db) {
     return { issueId, agentId: run.agentId, interruptedRunId: run.id, holdId: hold.id, unfinished: !run.finishedAt, turnStopped };
   }
 
-  async function cancelUnclaimedWakeupsForTree(companyId: string, rootIssueId: string, reason: string) {
+  async function cancelUnclaimedWakeupsForTree(companyId: string, rootIssueId: string, reason: string, mode: "pause" | "cancel" = "pause") {
     const treeIssues = await listTreeIssues(companyId, rootIssueId);
     const issueIds = treeIssues.map((issue) => issue.id);
     if (issueIds.length === 0) return [];
@@ -1402,6 +1428,7 @@ export function issueTreeControlService(db: Db) {
       const unclaimed = and(
         eq(agentWakeupRequests.companyId, companyId), inArray(agentWakeupRequests.status, ["queued", "deferred_issue_execution"]),
         isNull(agentWakeupRequests.runId), inArray(sql<string | null>`${agentWakeupRequests.payload} ->> 'issueId'`, issueIds),
+        mode === "pause" ? sql`(${parkedPauseRetry}) is not true` : undefined,
       );
       // With routed Stops: one set, locked in a routed Stop's order (by id), written by id; a wake that
       // starts to match during the cancel is treated as one that arrived just after it.

@@ -77,7 +77,7 @@ export async function personRetryHolds(db: Db, companyId: string, issueIds: stri
       and not exists (select 1 from environment_leases l where l.company_id = i.company_id and l.issue_id = i.id)
       and not exists (select 1 from chat_conversations c where c.company_id = i.company_id and c.issue_id = i.id)
     group by i.id
-    having bool_and((r.issue_id = i.id and r.agent_id = i.assignee_agent_id and r.runtime_mode = 'legacy'
+    having count(*) = 1 and bool_and((r.issue_id = i.id and r.agent_id = i.assignee_agent_id and r.runtime_mode = 'legacy'
       and r.status = 'failed' and r.finished_at is not null and r.error_code in ('process_failed','setup_failed')
       and r.native_issue_id is null and r.native_session_id is null
       and r.session_id_before is null and r.session_id_after is null and r.runner_instance_id is null
@@ -85,13 +85,17 @@ export async function personRetryHolds(db: Db, companyId: string, issueIds: stri
       and r.driver_kind is null and r.native_phase is null and r.retry_of_run_id is null
       and r.external_run_id is null and r.process_group_id is null and r.last_output_seq = 0
       and r.stdout_excerpt is null and r.stderr_excerpt is null and r.last_output_at is null
-      and r.exit_code is null and r.signal is null and (r.usage_json is null or r.usage_json = '{}'::jsonb)
+      and r.exit_code is null and r.signal is null
+      and (r.usage_json is null or r.usage_json = '{}'::jsonb or (r.error_code = 'setup_failed'
+        and jsonb_typeof(r.usage_json->'ledgerScope') = 'object' and r.usage_json - 'ledgerScope' = '{}'::jsonb))
       and (r.runner_profile_json is null or r.runner_profile_json = '{"adapterDispatch":{"adapterType":"process"}}'::jsonb)
       and case when jsonb_typeof(r.result_json->'executionRecovery') = 'object' then
         (r.result_json->'executionRecovery') - 'preparationSettledAt' = '{"kind":"bootstrap","providerWorkStarted":false}'::jsonb
         and (not (r.result_json ? 'stopReason') or r.result_json->>'stopReason' = 'adapter_failed')
+        and (not (r.result_json ? 'failureCause') or (r.error_code = 'setup_failed'
+          and jsonb_typeof(r.result_json->'failureCause') = 'string'))
         and r.result_json - array['executionRecovery','effectiveTimeoutSec','stopReason','timeoutConfigured',
-          'timeoutFired','timeoutSource'] = '{}'::jsonb
+          'timeoutFired','timeoutSource','failureCause'] = '{}'::jsonb
       else false end
       and r.context_snapshot->>'issueId' = i.id::text
       and not (r.context_snapshot ?| array['executionWorkspaceId','executionWorkspace','workspaceId','sessionId',
@@ -106,14 +110,20 @@ export async function personRetryHolds(db: Db, companyId: string, issueIds: stri
 }
 
 /** Automatic callers, including quota fallback, always respect the full hold. */
-export async function readTaskRetryHold(db: Db, issue: { id: string; companyId: string }, personRetry = false): Promise<TaskRetryHold | null> {
+export async function readTaskRetryHold(db: Db, issue: { id: string; companyId: string }): Promise<TaskRetryHold | null> {
+  return (await taskRetryAdmission(db, issue, false)).hold;
+}
+
+export async function taskRetryAdmission(db: Db, issue: { id: string; companyId: string }, personRetry: boolean):
+  Promise<{ hold: TaskRetryHold | null; parked: boolean }> {
   const { issueTreeControlService } = await import("./issue-tree-control.js");
-  const gate = personRetry ? (await personRetryHolds(db, issue.companyId, [issue.id])).holds.get(issue.id)
+  const person = personRetry ? await personRetryHolds(db, issue.companyId, [issue.id]) : null;
+  const gate = person ? person.holds.get(issue.id)
     : await issueTreeControlService(db).getActivePauseHoldGate(issue.companyId, issue.id);
-  if (!gate) return null;
+  if (!gate) return { hold: null, parked: person?.parkable.has(issue.id) ?? false };
   const [root] = await db.select({ identifier: issues.identifier }).from(issues)
     .where(and(eq(issues.companyId, issue.companyId), eq(issues.id, gate.rootIssueId)));
   const placers = await treeHoldPlacers(db, issue.companyId, [gate.holdId]);
-  return { kind: "tree_hold", holdId: gate.holdId, rootIssueId: gate.rootIssueId, rootIdentifier: root?.identifier ?? null,
-    ownTask: gate.rootIssueId === issue.id, reason: gate.reason ?? null, placedBy: placers.get(gate.holdId) ?? null };
+  return { parked: false, hold: { kind: "tree_hold", holdId: gate.holdId, rootIssueId: gate.rootIssueId, rootIdentifier: root?.identifier ?? null,
+    ownTask: gate.rootIssueId === issue.id, reason: gate.reason ?? null, placedBy: placers.get(gate.holdId) ?? null } };
 }

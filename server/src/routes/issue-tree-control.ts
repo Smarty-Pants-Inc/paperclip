@@ -262,13 +262,11 @@ export function issueTreeControlRoutes(
         runCancellationTasks.push(cancellationTask);
       }
 
-      const cancelledWakeups = await treeControlSvc.cancelUnclaimedWakeupsForTree(
-        root.companyId,
-        root.id,
-        result.hold.mode === "pause"
-          ? "Cancelled because an active subtree pause hold was created"
-          : "Cancelled because a subtree cancel operation was applied",
-      );
+      const cancelledWakeups = result.hold.mode === "pause"
+        ? await treeControlSvc.cancelUnclaimedWakeupsForTree(root.companyId, root.id,
+          "Cancelled because an active subtree pause hold was created")
+        : await treeControlSvc.cancelUnclaimedWakeupsForTree(root.companyId, root.id,
+          "Cancelled because a subtree cancel operation was applied", "cancel");
       for (const wakeup of cancelledWakeups) {
         await logActivity(db, {
           companyId: root.companyId,
@@ -520,6 +518,7 @@ export function issueTreeControlRoutes(
         }
       }
       const actor = getActorInfo(req);
+      const retryOwners = req.body.metadata?.wakeAgents === true ? new Map<string, string>() : undefined;
       const hold = await treeControlSvc.releaseHold(
         root.companyId,
         root.id,
@@ -534,6 +533,7 @@ export function issueTreeControlRoutes(
             runId: actor.runId,
           },
         },
+        retryOwners,
       );
       await logActivity(db, {
         companyId: root.companyId,
@@ -570,6 +570,7 @@ export function issueTreeControlRoutes(
               continue;
             // The snapshot may predate reopening a task or releasing another
             // pause. Current task state and remaining holds govern execution.
+            if (retryOwners?.get(issue.id) === issue.assigneeAgentId) continue;
             if (await treeControlSvc.getActivePauseHoldGate(root.companyId, issue.id)) continue;
             const interruptedRunId = pendingAtRelease.get(issue.id) ?? member.activeRunId;
             const owed = await treeControlSvc.findOwedPauseResume(root.companyId, issue.id);
