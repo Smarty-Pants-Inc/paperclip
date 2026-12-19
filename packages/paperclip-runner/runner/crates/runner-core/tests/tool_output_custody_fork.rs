@@ -295,6 +295,70 @@ fn preserves_a_late_large_result_once_across_restart_and_lost_ack() {
 }
 
 #[test]
+fn an_interrupted_publication_must_be_repaired_before_duplicate_success() {
+    if !opted_in() {
+        return;
+    }
+    let mut rig = Rig::start();
+    let reply = rig.reply(json!({"text":"kept".repeat(1024)}));
+    rig.send("turn.interrupt", json!({"reason":"stop"}));
+    // Occupy only this fixture's 32 publication slots. This leaves a real
+    // persisted completion and its staging intent but no final JSON file.
+    let pending = rig.output_dir().join("pending");
+    let mut dirs = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        dirs.mode(0o700);
+    }
+    dirs.recursive(true).create(&pending).unwrap();
+    let slot = |i| pending.join(format!(".runner-state.json.{}.{i}.tmp", std::process::id()));
+    for i in 0..32 {
+        fs::write(slot(i), b"occupied").unwrap();
+    }
+    let failure = rig
+        .try_send("semantic_tool.result", reply.clone())
+        .unwrap_err();
+    assert_eq!(
+        failure.classification(),
+        Some("tool_output_custody_write_failed")
+    );
+    let original = rig.manifest();
+    assert_eq!(original.len(), 1);
+    assert_eq!(original[0]["state"], "staging");
+    let path = pending.join(original[0]["fileName"].as_str().unwrap());
+    assert!(!path.exists());
+    for i in 0..32 {
+        fs::remove_file(slot(i)).unwrap();
+    }
+    rig.executor = CodexCommandExecutor::with_runner_config(&rig.dir, &rig.config);
+    for _ in 0..2 {
+        assert_eq!(
+            rig.send("semantic_tool.result", reply.clone())["status"],
+            "duplicate"
+        );
+        let ledger = rig.manifest();
+        assert_eq!(ledger.len(), 2, "duplicate success bypassed publication");
+        assert_eq!(ledger[1]["intentId"], original[0]["intentId"]);
+        assert_eq!(ledger[1]["state"], "staged");
+        let bytes = fs::read(&path).unwrap();
+        assert_eq!(
+            ledger[1]["archivedJsonSha256"],
+            format!("{:x}", Sha256::digest(&bytes))
+        );
+        let record: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(record["disposition"], "settled_after_turn");
+        assert_eq!(
+            record["body"],
+            STANDARD.encode(serde_json::to_vec(&reply["result"]).unwrap())
+        );
+    }
+    let calls = fs::read_to_string(rig.dir.join("calls.log")).unwrap();
+    assert_eq!(calls.lines().filter(|s| *s == "turn/start").count(), 1);
+    assert!(!calls.contains("tool-burst-"));
+}
+
+#[test]
 fn distinct_admissions_keep_identical_bytes_and_inline_results() {
     if !opted_in() {
         return;
