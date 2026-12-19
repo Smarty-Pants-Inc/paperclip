@@ -79,6 +79,8 @@ import { listCompanyLiveRuns } from "../services/company-live-runs.js";
 import { issueRunPresenceService } from "../services/issue-run-presence.js";
 import { createIssueLiveRunsReadTiming, createLiveRunsReadTiming } from "../services/live-runs-timing.js";
 import { runModelColumn } from "../services/heartbeat/run-model.js";
+import { deriveTaskKey } from "../services/heartbeat/run-preparation.js";
+import { shouldResetTaskSessionForWake } from "../services/heartbeat/run-state.js";
 import { returnStoppedWaitingTaskToTodo } from "../services/heartbeat/stopped-waiting-task.js";
 import { handleListCompanyHeartbeatRuns } from "./heartbeat-runs-list-helpers.js";
 import {
@@ -1652,6 +1654,16 @@ function inlineAgentFileMimeType(filename: string): string | null {
       resource: { type: "agent", companyId: agent.companyId, agentId: agent.id },
     });
     if (!decision.allowed) throw forbidden(decision.explanation, authorizationDeniedDetails(decision));
+    // Both wake routes allow contact, not control of a peer's saved session.
+    // Use the same reason and task-scope policy as session preparation.
+    if (req.actor.type === "agent") {
+      const payload = asRecord(req.body?.payload);
+      if (shouldResetTaskSessionForWake({
+        forceFreshSession: req.body?.forceFreshSession === true || payload?.forceFreshSession === true,
+        wakeReason: req.body?.reason,
+        taskKey: deriveTaskKey(null, payload),
+      })) throw forbidden("A peer wake cannot request a fresh session");
+    }
   }
 
   async function assertCanManageAdapterLogin(
