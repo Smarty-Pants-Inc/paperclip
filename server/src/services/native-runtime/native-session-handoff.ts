@@ -1,4 +1,5 @@
 import { redactNativeReplyText } from "../../redaction.js";
+import { CHAT_CARD_WAIT_NOTICE_KEY_PREFIX } from "../chat-card-wait-notice.js";
 import { and, asc, desc, eq, isNull, lte, notInArray, or, sql, type SQL } from "drizzle-orm";
 import { agentWakeupRequests, documents, heartbeatRunEvents, heartbeatRuns, issueComments, issueDocuments, issues, issueThreadInteractions, type Db } from "@paperclipai/db";
 import { WAKE_DISPATCH_SLOT } from "../../modules/wake-queue/index.js";
@@ -101,6 +102,9 @@ export async function buildNativeSessionHandoff(input: {
   };
   const commentScope = and(eq(issueComments.companyId, companyId), eq(issueComments.issueId, issueId), isNull(issueComments.deletedAt),
     isNull(issueComments.conversationSessionGeneration),
+    // Ours: the card-wait line is the product's pointer to a card, not conversation history (it has no author and would
+    // read as the user's message here). The card itself is in the handoff.
+    sql`coalesce(${issueComments.clientRequestId}, '') not like ${`${CHAT_CARD_WAIT_NOTICE_KEY_PREFIX}%`}`,
     lte(issueComments.createdAt, input.before),
     input.excludeCommentIds?.length ? notInArray(issueComments.id, input.excludeCommentIds) : undefined,
     // A message moved to a later slot may be older than the active prompt.
