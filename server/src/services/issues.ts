@@ -53,7 +53,7 @@ import {
   evaluateAssigneeProjectStorageCompatibility,
   resolveEffectiveStorageProjectId,
 } from "./task-assignee-storage-compatibility.js";
-import { type AuthorizationActor, canActorReadIssuePrivacy, executionWorkspaceReadSqlCondition, projectReadSqlCondition } from "./authorization.js";
+import { type AuthorizationActor, agentPeerAccess, canActorReadIssuePrivacy, executionWorkspaceReadSqlCondition, projectReadSqlCondition } from "./authorization.js";
 import { assertExecutionWorkspaceRecordAccess, assertTaskWorkspaceSourceProjectAccess } from "./task-workspace-access.js";
 import { type TaskWorkspaceSelection, type TaskWorkspaceIntent } from "@paperclipai/shared";
 import {
@@ -15405,8 +15405,9 @@ export function issueService(db: Db) {
           if (run?.status !== "running" || run.agentId !== actor.agentId || run.companyId !== issue.companyId) {
             throw forbidden("An agent can post in another agent's chat only from its own running run");
           }
-          if (!run.responsibleUserId || run.responsibleUserId !== current.conversationUserId
-            || (actor.onBehalfOfUserId !== undefined && actor.onBehalfOfUserId !== current.conversationUserId)) {
+          const samePerson = run.responsibleUserId && run.responsibleUserId === current.conversationUserId
+            && (actor.onBehalfOfUserId === undefined || actor.onBehalfOfUserId === current.conversationUserId);
+          if (!samePerson && !await agentPeerAccess(dbOrTx, { type: "agent", companyId: run.companyId, agentId: run.agentId }, issue.companyId, "contact")) {
             throw forbidden("An agent can post in another agent's chat only while it acts for the person who owns that chat");
           }
           await dbOrTx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`issue-privacy-tree:${issue.companyId}`}, 0))`);
