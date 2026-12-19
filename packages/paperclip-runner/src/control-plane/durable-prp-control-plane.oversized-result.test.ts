@@ -303,11 +303,13 @@ describe("semantic tool output custody", () => {
     process.env.PAPERCLIP_TOOL_OUTPUT_CUSTODY = "1";
     const core = new DurablePrpControlPlane({ stateDirectory: resolve(root, "plane"), identity, expectedRunnerVersion, expectedRunnerDigest,
       requireToolOutputAdmissions:true, onSemanticToolInput: async () => ({ result: original }) });
-    const writing = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+    let started!: () => void, release!: () => void;
+    const writing = new Promise<void>(resolve => { started = resolve; });
+    const released = new Promise<void>(resolve => { release = resolve; });
     core.setCheckpointPersistence(async checkpoint => {
       const text = checkpoint.records.get("command:1");
       if (text && JSON.parse(text).status === "failed") {
-        writing.resolve(); await release.promise;
+        started(); await released;
         writeFileSync(resolve(root, "stored.json"), text, {mode:0o600});
       }
     }, {toolOutputAdmissions:true});
@@ -322,12 +324,12 @@ describe("semantic tool output custody", () => {
         status: "failed", result: { code: "command_execution_failed", classification: "tool_output_custody_write_failed",
           message: "tool_output_custody_write_failed", runnerDigest },
       } });
-      await writing.promise;
+      await writing;
       expect(core.semanticToolResultsHeld?.(identity.runId) ?? false).toBe(false);
       const dir = resolve(root, "trace-custody/tool-outputs-v1", createHash("sha256").update(identity.normalizedSessionId).digest("hex"), identity.runId);
       const ledger = () => readFileSync(resolve(dir, "manifest-controller.jsonl"), "utf8").trim().split("\n").map(line => JSON.parse(line));
       expect(ledger().map(line => line.state)).toEqual(["staging", "staged"]);
-      release.resolve(); await core.flushCheckpoint();
+      release(); await core.flushCheckpoint();
       const pinned = JSON.parse(readFileSync(resolve(root, "stored.json"), "utf8"));
       const event = semanticInputEvent().payload as {payload: {semantic_tool: unknown}};
       const inputEventSha256 = createHash("sha256").update(durableRecoveryInternals.canonicalJson(event.payload.semantic_tool)).digest("hex");
@@ -390,7 +392,7 @@ describe("semantic tool output custody", () => {
         expect(core.semanticToolResultsSettled()).toBe(false);
       } finally { peer?.close(); await successor.stop(); }
     } finally {
-      release.resolve(); runner?.close(); await core.stop();
+      release(); runner?.close(); await core.stop();
       if (before.home === undefined) delete process.env.PAPERCLIP_HOME; else process.env.PAPERCLIP_HOME=before.home;
       if (before.enabled === undefined) delete process.env.PAPERCLIP_TOOL_OUTPUT_CUSTODY; else process.env.PAPERCLIP_TOOL_OUTPUT_CUSTODY=before.enabled;
       rmSync(root,{ recursive:true, force:true });

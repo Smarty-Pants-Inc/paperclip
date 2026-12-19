@@ -11,6 +11,9 @@ const record = (v: unknown): v is Record<string, unknown> => v !== null && typeo
 const hex = (v: unknown): v is string => typeof v === "string" && /^[0-9a-f]{64}$/.test(v);
 const code = "tool_output_custody_write_failed";
 const manifest = "manifest-controller.jsonl";
+// Only this pre-provisioned reader group may receive a copy, never the
+// controller process's default group or the group of an arbitrary mount.
+const readerGid = 2701;
 
 function evidence(origin: DurableRecoveryIdentity, command: DurableRecoveryCoreCommand, inputEventSha256: string | undefined) {
   if (!hex(inputEventSha256)) return;
@@ -51,15 +54,16 @@ function syncDirectory(path: string) {
 function privateChild(parent: string, name: string, create = true) {
   const path = join(parent, name);
   const owner = lstatSync(parent);
-  const shared = name !== "trace-custody" && (owner.mode & 0o7777) === 0o2750;
+  const inherited = name !== "trace-custody" && (owner.mode & 0o7777) === 0o2750;
+  const shared = inherited && owner.gid === readerGid;
   if (create) {
     try {
       mkdirSync(path, { mode: 0o700 });
-      if (shared) {
+      if (inherited) {
         const fd = openSync(path, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
         try {
           if (fstatSync(fd).gid !== owner.gid) throw new Error(code);
-          fchmodSync(fd, 0o2750); fsyncSync(fd);
+          fchmodSync(fd, shared ? 0o2750 : 0o700); fsyncSync(fd);
         } finally { closeSync(fd); }
       }
       syncDirectory(parent);
@@ -67,14 +71,17 @@ function privateChild(parent: string, name: string, create = true) {
   }
   const st = lstatSync(path), mode = st.mode & 0o7777;
   if (!st.isDirectory() || st.uid !== process.geteuid?.()) throw new Error(code);
-  if (name === "tool-outputs-v1" && mode === 0o2750) return path;
+  if (name === "tool-outputs-v1" && mode === 0o2750) {
+    if (st.gid !== readerGid && create) process.emitWarning("tool_output_custody_reader_group_mismatch");
+    return path;
+  }
   if (shared ? (mode !== 0o2750 || st.gid !== owner.gid) : mode !== 0o700) throw new Error(code);
   return path;
 }
 
 function fileMode(dir: string, fd: number, created = false) {
   const parent = lstatSync(dir), st = fstatSync(fd);
-  const shared = (parent.mode & 0o7777) === 0o2750;
+  const shared = (parent.mode & 0o7777) === 0o2750 && parent.gid === readerGid;
   if (!st.isFile() || st.nlink !== 1 || st.uid !== process.geteuid?.() || (shared && st.gid !== parent.gid)) throw new Error(code);
   if (created && shared) fchmodSync(fd, 0o640);
   if ((fstatSync(fd).mode & 0o7777) !== (shared ? 0o640 : 0o600)) throw new Error(code);
