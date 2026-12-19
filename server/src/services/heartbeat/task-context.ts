@@ -15,7 +15,7 @@ import { leaveOutRefusedSelection, withholdUnsendableAnswers } from "../withheld
 import { getIssueContinuationSummaryDocument } from "../issue-continuation-summary.js";
 import type { issueService } from "../issues.js";
 import { createRunSecretRedactionRegistry } from "../run-secret-redaction.js";
-import { maskProviderContext } from "../provider-input-redaction.js";
+import { bindProviderField, maskProviderContext, type ProviderExcerpts } from "../provider-input-redaction.js";
 import { isLowTrustQuarantined, redactQuarantinedBodyForHigherTrust, sanitizeQuarantinedCommentForHigherTrust } from "../source-trust.js";
 import { getTaskPlanContext } from "../task-plan-context.js";
 import { loadResponsibilityBarGuidance } from "../responsibility-bar-guidance.js";
@@ -156,6 +156,7 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
   // Fork: the native continuation read state and the parked-input opening are written to the run's own context.
   delete context.nativeContinuationReadState;
   let parkedWithheld: string[] = [];
+  const providerExcerpts: ProviderExcerpts = new WeakMap();
   const loadContinuationAndWake = async () => {
     const [summaryRead, wakeCommentsRead, pinnedRead] = await Promise.allSettled([
       summaryPromise,
@@ -220,6 +221,7 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
       executionContinuationPromise,
       buildPaperclipWakePayload({
         db,
+        providerExcerpts,
         companyId: agent.companyId,
         agentId: agent.id,
         runId: run.id,
@@ -529,6 +531,15 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
           ]
         : [],
   );
+  for (const comment of paperclipWakePayload?.comments ?? []) {
+    const body = providerExcerpts.get(comment)?.get("body");
+    const copy = safeWakeComments.find(row => row.id === comment.id);
+    if (copy && body) bindProviderField(providerExcerpts, copy, "body", body);
+  }
+  if (safeWakeCommentContext) {
+    const source = safeWakeCommentContext.body;
+    bindProviderField(providerExcerpts, safeWakeCommentContext, "body", mask => mask(source));
+  }
   // Always replace caller-supplied context with the immutable, company-scoped
   // conversation snapshot. It belongs only to the endpoint's assigned agent.
   context.paperclipTaskCommunicationGuidance =
@@ -720,7 +731,7 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
     // comment is the copy a Pi chat receives whole when its preview was clipped, so it takes the same mask as the
     // preview; an unreadable registry fails the preparation rather than sending an unmasked copy.
     await maskProviderContext(db, { companyId: agent.companyId, issueId: issueRef.id, runId: input.run.id,
-      extraValues: issueRedactionValues }, context);
+      extraValues: issueRedactionValues, providerExcerpts }, context);
   }
   if (issueRef) {
     const digest = (value: string | null | undefined) =>
@@ -752,7 +763,51 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
   }
   const pinnedSkillTest = pinnedSkillTestContext
     ? { key: pinnedSkillTestContext.skillKey, versionId: pinnedSkillTestContext.skillVersionId } : null;
-  if (parkedWithheld.includes(String(safeWakeCommentContext?.id)))
-    return { continuationSummary, executionContinuation, paperclipWakePayload, safeWakeComments, safeWakeCommentContext: null, pinnedSkillTest };
-  return { continuationSummary, executionContinuation, paperclipWakePayload, safeWakeComments, safeWakeCommentContext, pinnedSkillTest };
+  // A comment preview is also embedded inside fenced markdown, not just at a string edge. Rebuild from the
+  // same rows, without fetching a later edit or losing a workspace note appended during environment selection.
+  const variants = {
+    paperclipTaskMarkdown: {},
+    paperclipTaskMarkdownCompact: { includeDescription: false, includePlanBody: compactPlanBody },
+    paperclipTaskMarkdownAssignment: { includeWakeComments: false },
+    paperclipTaskMarkdownAssignmentCompact: { includeDescription: false, includePlanBody: compactPlanBody, includeWakeComments: false },
+  };
+  const rendered = Object.entries(variants).map(([key, options]) => ({ key, options, before: context[key] }));
+  const refreshMarkdown = (mask: <T>(value: T) => T) => {
+    if (!paperclipWakePayload || (!safeWakeComments.length && !paperclipWakePayload.addressedInteraction)) return;
+    taskMarkdownInput.wakeComments = mask(safeWakeComments);
+    taskMarkdownInput.addressedInteraction = mask(paperclipWakePayload.addressedInteraction);
+    rendered.forEach(({ key, before, options }) => {
+      const current = context[key];
+      if (typeof before !== "string" || typeof current !== "string") return;
+      const prefix = before.trimEnd();
+      if (!current.startsWith(prefix)) throw new Error("provider_input_markdown_changed");
+      const updated = markdown(options);
+      context[key] = updated.trimEnd() + current.slice(prefix.length);
+    });
+  };
+  // A replacement can grow as well as shrink. Derive completeness from the projected fields,
+  // preserving omissions caused by row and attachment budgets rather than by text limits.
+  const refreshCompleteness = (value: unknown) => {
+    const wake = value as typeof paperclipWakePayload;
+    if (!wake) return;
+    const updateReview = (review: Pick<NonNullable<typeof wake.planReviewContext>, "totals" | "threads" | "truncated">) => {
+      review.truncated = review.totals.omittedThreadCount > 0 || review.totals.omittedCommentCount > 0 || review.threads.some(thread =>
+        thread.selectedTextTruncated || thread.prefixTextTruncated || thread.suffixTextTruncated || thread.commentsTruncated ||
+        thread.comments.some(comment => comment.bodyTruncated));
+    };
+    if (wake.planReviewContext) updateReview(wake.planReviewContext);
+    const review = wake.documentReviewContext;
+    if (review) {
+      review.documents.forEach(updateReview);
+      review.truncated = review.documents.some(document => document.truncated);
+    }
+    const window = wake.commentWindow;
+    wake.truncated = window.missingCount > 0 || window.cutCount > 0 || window.cutAttachmentCount > 0 ||
+      wake.comments.some(comment => comment.bodyTruncated === true) || wake.issue?.descriptionTruncated === true ||
+      wake.planReviewContext?.truncated === true || review?.truncated === true;
+    wake.fallbackFetchNeeded = wake.truncated;
+  };
+  const refreshProviderExcerpts = { sources: providerExcerpts, refreshMarkdown, refreshCompleteness };
+  return { continuationSummary, executionContinuation, paperclipWakePayload, safeWakeComments, refreshProviderExcerpts,
+    safeWakeCommentContext: parkedWithheld.includes(String(safeWakeCommentContext?.id)) ? null : safeWakeCommentContext, pinnedSkillTest };
 }

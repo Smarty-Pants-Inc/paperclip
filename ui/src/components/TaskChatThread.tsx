@@ -1543,6 +1543,25 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     return byRun;
   }, [projectedComments]);
 
+  // A saved answer to a question card waits in the queue as a receipt until a run reads it, while its answered bubble
+  // already shows in the thread. The status line does not call it a message on its way, and its queue row says what
+  // it is rather than reading like another sent message.
+  const { waitingAnswerIds, waitingAnswerCommentIds } = useMemo(() => {
+    const bubbles = new Set(projectedComments.map(comment => comment.id));
+    const waitingAnswerIds = new Set<string>();
+    const waitingAnswerCommentIds = new Set<string>();
+    for (const { source, comment } of [...(queuedMessageQueue?.entries ?? []), ...(queuedMessageQueue?.pendingQueue?.entries ?? [])]) {
+      if (source?.kind !== "interaction" || source.interactionKind !== "ask_user_questions") continue;
+      // IssueDetail reconciles the queue comment into the thread even when only the answer bubble is visible.
+      // Neither copy is a new send. Only relabel the row when its bubble is present.
+      const bubbleId = `interaction-response:${source.interactionId}`;
+      waitingAnswerCommentIds.add(comment.id);
+      waitingAnswerCommentIds.add(bubbleId);
+      if (bubbles.has(bubbleId)) waitingAnswerIds.add(source.interactionId);
+    }
+    return { waitingAnswerIds, waitingAnswerCommentIds };
+  }, [projectedComments, queuedMessageQueue]);
+  const answerReaderName = (issueAssigneeAgentId ? agentMap?.get(issueAssigneeAgentId)?.name : null) ?? "the agent";
   const commentItems = useMemo(
     () =>
       commentsToTaskChatItems(projectedComments, {
@@ -2641,7 +2660,29 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     return `${runId}:turn:${slot ? `question:${slot.id}` : index}`;
   }, [steeringSlotsByRun]);
 
-  const visibleQueuedMessageQueue = queuedMessageQueue ?? emptyQueuedCommentQueue;
+  const visibleQueuedMessageQueue = useMemo(() => {
+    if (!queuedMessageQueue || waitingAnswerIds.size === 0) return queuedMessageQueue ?? emptyQueuedCommentQueue;
+    // The row keeps its id and every action; only its words change. A Stop-held answer keeps the queue's own
+    // instruction, which says what the person must do, so its row does not promise the next turn.
+    const stopHeld = queuedMessageQueue.executionWait?.reason === "person_stop_answer";
+    const relabel = (entry: IssueQueuedCommentQueue["entries"][number]): IssueQueuedCommentQueue["entries"][number] => {
+      const { source } = entry;
+      if (source?.kind !== "interaction" || !waitingAnswerIds.has(source.interactionId)) return entry;
+      // The card's title comes from the receipt's own line ("Answered: <title>"). Without one the row keeps its
+      // readable line; it is never replaced by a generic label.
+      const line = source.summary?.trim() || entry.comment.body.split("\n")[0]?.trim() || "";
+      const title = /^Answered:\s*\S/.test(line) ? line.replace(/^Answered:\s*/, "") : "";
+      if (!title) return entry;
+      // "Your" only for the person who answered; anyone else reads whose answers they are not.
+      const answers = `${entry.comment.authorUserId != null && entry.comment.authorUserId === currentUserId ? "your answers" : "answers"} to “${title}”`;
+      // Who reads it comes first: a long card title is what the row's length limit cuts.
+      return { ...entry, source: { ...source, summary: stopHeld ? `${answers[0]!.toUpperCase()}${answers.slice(1)}`
+        : `Waiting for ${answerReaderName}’s next turn: ${answers}` } };
+    };
+    const { pendingQueue } = queuedMessageQueue;
+    return { ...queuedMessageQueue, entries: queuedMessageQueue.entries.map(relabel),
+      pendingQueue: pendingQueue ? { ...pendingQueue, entries: pendingQueue.entries.map(relabel) } : pendingQueue };
+  }, [queuedMessageQueue, emptyQueuedCommentQueue, waitingAnswerIds, answerReaderName, currentUserId]);
 
   // A diagnostic, once per message per page load: a message whose visible pin is 15 s old while a run linked to it
   // (by the run-history row or by the run's own snapshot) has drawn work. The clock starts when the pinned row is
@@ -5152,6 +5193,12 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     .filter(comment => !comment.deletedAt && comment.authorUserId && !comment.authorAgentId && !comment.createdByRunId)
     .reduce<(typeof comments)[number] | null>((latest, comment) =>
       !latest || toMs(comment.createdAt) >= toMs(latest.createdAt) ? comment : latest, null), [comments]);
+  // Only the live reply's activity line skips the waiting answer. Other readers still need the latest user comment.
+  const statusUserComment = useMemo(() => waitingAnswerCommentIds.size === 0 ? latestUserComment : comments
+    .filter(comment => !comment.deletedAt && comment.authorUserId && !comment.authorAgentId && !comment.createdByRunId &&
+      !waitingAnswerCommentIds.has(comment.id))
+    .reduce<(typeof comments)[number] | null>((latest, comment) =>
+      !latest || toMs(comment.createdAt) >= toMs(latest.createdAt) ? comment : latest, null), [comments, latestUserComment, waitingAnswerCommentIds]);
   // Submission may settle as soon as the comment is saved, while the preceding
   // run is still closing. Keep the send's identity independently of that run.
   const [statusSend, setStatusSend] = useState<{
@@ -5177,12 +5224,12 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   // can still describe live work; an earlier answer cannot own this send's line.
   // A remote run can arrive before its opening comment. An older send is not
   // a follow-up unless it explicitly belongs to this run.
-  const statusLineFollowup = statusLineRun && latestUserComment &&
-    !openingInputsByRun.get(statusLineRun.id)?.questionIds.has(latestUserComment.id) &&
-    (latestUserComment.consumedByRunId === statusLineRun.id ||
-      latestUserComment.steeredIntoRunId === statusLineRun.id ||
-      toMs(latestUserComment.createdAt) >= toMs(statusLineRun.createdAt))
-    ? latestUserComment : null;
+  const statusLineFollowup = statusLineRun && statusUserComment &&
+    !openingInputsByRun.get(statusLineRun.id)?.questionIds.has(statusUserComment.id) &&
+    (statusUserComment.consumedByRunId === statusLineRun.id ||
+      statusUserComment.steeredIntoRunId === statusLineRun.id ||
+      toMs(statusUserComment.createdAt) >= toMs(statusLineRun.createdAt))
+    ? statusUserComment : null;
   // Working time belongs to the run. When stopping its current reply, use
   // the same turn's start as the stopped footer, not a previous send's clock.
   const stoppingTurnClock = stoppingReply && statusLineRun?.id === tailRunId && tailClock?.startedAtMs != null
@@ -5338,7 +5385,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       activityLabel: statusLineAwaitsInput ? (statusLineRun.status === "running" && statusLineInputAt != null &&
         statusLineInputAt > toMs(statusLineRun.createdAt)
         ? statusLineFollowup?.steeredIntoRunId === statusLineRun.id ? "Sent into this reply"
-          : statusLineFollowup?.deliveryPreview === "steer" || (latestUserComment && steersIntoLiveReply(latestUserComment.id))
+          : statusLineFollowup?.deliveryPreview === "steer" || (statusUserComment && steersIntoLiveReply(statusUserComment.id))
             ? "Sending into this reply…" : "Message on its way"
         : undefined) : (selectedNativeRunIds.has(statusLineRun.id) && !nativeTranscriptErrorsByRun.has(statusLineRun.id)
         ? nativeActivityLabelByRun?.get(statusLineRun.id) : undefined) ?? taskChatActivityLabel(statusLineReplyItems) ?? tailPreparationLabel,

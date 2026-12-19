@@ -573,9 +573,9 @@ export function headlessQueuesEventsRoutes(
     });
     const schedule = await createSchedule(db, companyId, actor, req.body, {
       authActor: req.actor,
-      // A post into a person's chat with their primary agent is theirs to write (asked again at delivery).
+      // An issue schedule posts a comment, not a task edit. Delivery rechecks access.
       ...(primaryAgentRuleAlwaysAllows(req.actor) ? {} : {
-        assertMayPostToIssue: async (issueId: string) => assertMayWriteConversation(db, req, await gatedIssueById(db, issueId)),
+        assertMayPostToIssue: async (issueId: string) => assertMayWriteConversation(db, req, await gatedIssueById(db, issueId), true),
       }),
     });
     res.status(201).json(schedule);
