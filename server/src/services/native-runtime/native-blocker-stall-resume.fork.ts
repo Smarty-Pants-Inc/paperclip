@@ -1,4 +1,4 @@
-import { and, eq, inArray, isNull, ne } from "drizzle-orm";
+import { and, eq, inArray, isNull, ne, sql } from "drizzle-orm";
 import { agentWakeupRequests, heartbeatRunEvents, heartbeatRuns, issues, nativeRunFinalizations, nativeRunnerCheckpoints, nativeRunResults, type Db } from "@paperclipai/db";
 import { ISSUE_BLOCKER_STALLED_WAKE_REASON } from "@paperclipai/shared";
 import { parseObject } from "../../adapters/utils.js";
@@ -16,6 +16,7 @@ import { NATIVE_AGENT_DIRECTORY_BUSY_WAIT, NATIVE_RESUME_PREPARATION_FAILED, NAT
 import { FROM_SAME_RUN_CLAIM_KEY, sameRunClaimOwnerWait } from "./same-run-resume-disposition.js";
 import { settleNativeTerminalWake } from "./native-run-projection.js";
 import { nativeSessionProviderEvidence } from "./native-session-resume.js";
+import { nativeRunHasStopRequest } from "./native-tool-receipt-limit.js";
 
 type Run = typeof heartbeatRuns.$inferSelect;
 type Task = Pick<typeof issues.$inferSelect, "id" | "companyId" | "executionRunId" | "checkoutRunId" | "assigneeAgentId" | "status">;
@@ -48,7 +49,7 @@ export async function readStallWaiter(tx: Db, task: Task, run: Run, owner: typeo
       !run.nativeSessionId || identity.sessionId !== run.nativeSessionId || identity.runId !== run.id ||
       identity.companyId !== run.companyId || identity.agentId !== run.agentId || identity.issueId !== task.id ||
       typeof checkpoint.providerSessionId !== "string" || !checkpoint.providerSessionId || checkpoint.activeTurnId != null ||
-      run.resultJson?.cancellation || run.resultJson?.nativeCancellation || owner.leaseOwner || owner.attempt !== 0 ||
+      run.resultJson?.cancellation || nativeRunHasStopRequest(run.resultJson) || owner.leaseOwner || owner.attempt !== 0 ||
       (owner.failureCode !== NATIVE_RETAINED_OWNER_WAIT && !carriedStallWait(run, owner)) || owner.recoveryState !== "resuming_session" ||
       detail?.recoveryMode !== "same_session_resume" || detail.restartOnlyRouting || detail.providerEventsExist !== false ||
       detail.providerSessionEstablished !== false || typeof wait.since !== "string" || !Number.isFinite(Date.parse(wait.since))) return null;
@@ -90,11 +91,16 @@ export async function hasObsoleteStallReceipt(tx: Db, run: Pick<Run,
   "companyId" | "id" | "nativeIssueId" | "wakeupRequestId" | "errorCode" | "status" | "runtimeMode">, issueId: string | null) {
   if (run.runtimeMode !== "native" || run.status !== "cancelled" || run.errorCode !== "issue_dependencies_blocked" ||
       !run.wakeupRequestId || !issueId || run.nativeIssueId !== issueId) return false;
-  const [receipt] = await tx.select({ detail: nativeRunFinalizations.failureDetail }).from(nativeRunFinalizations).where(and(
-    eq(nativeRunFinalizations.companyId, run.companyId), eq(nativeRunFinalizations.issueId, issueId),
-    eq(nativeRunFinalizations.runId, run.id), eq(nativeRunFinalizations.phase, "terminal_failure"),
-    eq(nativeRunFinalizations.failureCode, run.errorCode), isNull(nativeRunFinalizations.resultId), isNull(nativeRunFinalizations.leaseOwner),
-  ));
+  // The drain read its run before locking the task. Recheck Stop under that lock:
+  // the first board write revokes execution before the second records cancellation.
+  const [receipt] = await tx.select({ detail: nativeRunFinalizations.failureDetail }).from(nativeRunFinalizations)
+    .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.id, nativeRunFinalizations.runId), eq(heartbeatRuns.companyId, run.companyId),
+      eq(heartbeatRuns.nativeIssueId, issueId), eq(heartbeatRuns.wakeupRequestId, run.wakeupRequestId),
+      sql`${heartbeatRuns.resultJson}->'executionCancellation' is null`))
+    .where(and(eq(nativeRunFinalizations.companyId, run.companyId), eq(nativeRunFinalizations.issueId, issueId),
+      eq(nativeRunFinalizations.runId, run.id), eq(nativeRunFinalizations.phase, "terminal_failure"),
+      eq(nativeRunFinalizations.failureCode, run.errorCode), isNull(nativeRunFinalizations.resultId), isNull(nativeRunFinalizations.leaseOwner),
+    ));
   return receipt?.detail?.obsoleteStallWakeId === run.wakeupRequestId && receipt.detail.providerEventsExist === false &&
     receipt.detail.providerSessionEstablished === false;
 }
