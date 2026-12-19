@@ -80,6 +80,7 @@ describe("the Pi driver's per-run tool-call cap continues the task on the same s
   async function capRun(options: { blocker?: Blocker; notice?: "bound" | "other_turn" | "none"; priorContinuations?: number;
     refusedFinishes?: "after" | "before" | "other_turn";
     disconnectAfterCommit?: boolean;
+    projectLater?: boolean;
     aroundFinalize?: (issueId: string, commit: () => Promise<void>) => Promise<void>;
     beforeFinish?: (issueId: string, runId: string) => Promise<void>;
     beforeFinalize?: (issueId: string, runId: string) => Promise<void>;
@@ -171,10 +172,10 @@ describe("the Pi driver's per-run tool-call cap continues the task on the same s
       ? { ...CONTROL_PLANE_CONFORMANCE_TERMINAL, turnTerminalState: "failed", runTerminalState: "failed", reportedWorkDisposition: "needs_review" }
       : { ...CONTROL_PLANE_CONFORMANCE_TERMINAL, reportedWorkDisposition: blocked ? "blocked" : "done" };
     await port.completeRun({ result, terminal, turnId, callerResultId: `${runId}:result` });
-    await db.update(heartbeatRuns).set({ status: options.failed ? "failed" : "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, runId));
+    if (!options.projectLater) await db.update(heartbeatRuns).set({ status: options.failed ? "failed" : "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, runId));
     await options.beforeFinalize?.(issueId, runId);
     const finalize = (connection: typeof db) => {
-      const commit = async () => { await finalizeNativeRun({ db: connection, runId, workspaceFinalizeStatus: "succeeded", projectRunStatus: true }); };
+      const commit = async () => { await finalizeNativeRun({ db: connection, runId, workspaceFinalizeStatus: "succeeded", projectRunStatus: !options.projectLater }); };
       return options.aroundFinalize ? options.aroundFinalize(issueId, commit) : commit();
     };
     if (options.disconnectAfterCommit) {
@@ -762,13 +763,13 @@ describe("the Pi driver's per-run tool-call cap continues the task on the same s
     }, 60_000);
   });
 
-  async function pendingCap(label: string, orphaned = false) {
+  async function pendingCap(label: string, orphaned = false, projectLater = false) {
     const worker = randomUUID();
     await db.insert(agents).values({ id: worker, companyId, name: `Worker ${label}`, status: "active",
       adapterType: "paperclip_runner", adapterConfig: { provider: "pi_rpc", model: "test-model" },
       runtimeConfig: { heartbeat: { maxConcurrentRuns: 1 } } });
     const { issueId, runId, retries } = await capRun({ blocker: externalBlocker, refusedFinishes: "after", claimPolicy: true,
-      disconnectAfterCommit: orphaned, beforeFinish: async (task, source) => {
+      disconnectAfterCommit: orphaned, projectLater, beforeFinish: async (task, source) => {
         await db.update(issues).set({ checkoutRunId: source }).where(eq(issues.id, task));
       } }, worker);
     const cap = retries[0]!;
@@ -822,7 +823,7 @@ describe("the Pi driver's per-run tool-call cap continues the task on the same s
 
   // Finish the actual admitted wake through the native port and release drain,
   // without a provider. No delivery of a deferred comment is simulated here.
-  async function finishAdmitted(issueId: string, worker: string, runId: string) {
+  async function finishAdmitted(issueId: string, worker: string, runId: string, duringTurn?: () => Promise<void>) {
     const [contract] = await db.select().from(completionContracts).where(eq(completionContracts.issueId, issueId));
     const sessionId = randomUUID(), runnerInstanceId = randomUUID();
     await db.update(heartbeatRuns).set({ status: "running", startedAt: new Date(), runtimeMode: "native", driverKind: "pi_rpc",
@@ -833,6 +834,16 @@ describe("the Pi driver's per-run tool-call cap continues the task on the same s
     const port = new PaperclipControlPlanePort(db, { ...identity, completionContractId: contract!.id,
       completionContractSha256: contract!.canonicalSha256, sourceInstanceId: runnerInstanceId, controlPlaneSourceInstanceId: "cap-done" });
     await port.openRun({ identity, backendKind: "mock", sourceInstanceId: runnerInstanceId });
+    if (duringTurn) {
+      let sourceSeq = 0;
+      for (const eventType of ["turn.submitted", "turn.started", "turn.accepted"] as const) {
+        sourceSeq++;
+        await port.appendEvent({ schema: "paperclip.prp.event.v1", schemaVersion: 1, sourceKind: "runner", sourceInstanceId: runnerInstanceId,
+          sourceEventId: `${runnerInstanceId}:${sourceSeq}`, sourceSeq, runId, normalizedSessionId: sessionId, turnId: `turn-${runId}`,
+          eventType, priority: 0, emittedAt: new Date().toISOString(), payload: {} });
+      }
+      await duringTurn();
+    }
     await port.completeRun({ result: CONTROL_PLANE_CONFORMANCE_RESULT, terminal: CONTROL_PLANE_CONFORMANCE_TERMINAL,
       turnId: `turn-${runId}`, callerResultId: `${runId}:result` });
     await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, runId));
@@ -840,6 +851,58 @@ describe("the Pi driver's per-run tool-call cap continues the task on the same s
     expect(await db.select().from(statusDecisions).where(eq(statusDecisions.runId, runId))).toMatchObject([{ toStatus: "done" }]);
     await release(runId);
   }
+
+  it.each(["peer", "email"])("delivers fresh %s input arriving after the cap turn opened, even after Done", async kind => {
+    const { worker, issueId, runId, cap, routes, runs, due, processWorker } = await pendingCap(`live ${kind}`);
+    await release(runId);
+    const send = async () => kind === "peer" ? routes.agentComment(issueId, true) : (await routes.channel(issueId, true)).commentId;
+    let id: string;
+    expect(await due()).toMatchObject({ outcome: "promoted" });
+    await finishAdmitted(issueId, worker, cap.id, async () => { id = await send(); });
+    await processWorker();
+    await routes.heartbeat.resumeQueuedRunsForAgent(companyId, worker);
+    await routes.heartbeat.drainActiveRunExecutions();
+    expect.soft((await runs()).filter(row => row.status === "succeeded" && row.contextSnapshot?.wakeCommentId === id!))
+      .toMatchObject([{ stdoutExcerpt: expect.stringContaining("received"), contextSnapshot: { wakeCommentIds: [id!] } }]);
+    expect(await deliveredQueuedCommentIds(db, { companyId, issueId, agentId: worker, commentIds: [id!] })).toEqual(new Set([id!]));
+    expect(await db.select().from(issues).where(eq(issues.id, issueId))).toMatchObject([{ status: "done" }]);
+  });
+
+  it("keeps the peer receipt separate when cap scheduling precedes terminal projection", async () => {
+    const { worker, issueId, runId, cap, routes, wakes, runs, due, processWorker } = await pendingCap("before projection", true, true);
+    expect(await db.select().from(issues).where(eq(issues.id, issueId))).toMatchObject([{ executionRunId: runId }]);
+    expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId))).toMatchObject([{ status: "running" }]);
+    const id = await routes.agentComment(issueId, true);
+    const receipt = (await wakes()).find(row => row.payload?.commentId === id)!;
+    expect.soft(receipt).toMatchObject({ status: "deferred_issue_execution", payload: { deferredBehindCapRunId: cap.id } });
+    await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, runId));
+    await due();
+    expect(await due(HELD_RECOVERY_BOUND_MS)).toMatchObject({ outcome: "gate_suppressed" });
+    await processWorker();
+    const retry = await requestTaskRetry({ db, companyId, issueId, actorId: userId, actorSource: "session",
+      idempotencyKey: randomUUID(), observedRunId: cap.id });
+    await routes.heartbeat.resumeTaskRetry(companyId, retry.requestId!);
+    await routes.heartbeat.drainActiveRunExecutions();
+    expect.soft((await runs()).filter(row => row.wakeupRequestId === receipt.id))
+      .toMatchObject([{ status: "succeeded", contextSnapshot: { wakeCommentIds: [id] } }]);
+    expect(await deliveredQueuedCommentIds(db, { companyId, issueId, agentId: worker, commentIds: [id] })).toEqual(new Set([id]));
+  });
+
+  it("keeps a taskKey-only agent wake off the cancellable cap attempt", async () => {
+    const { worker, issueId, runId, cap, routes, wakes, processWorker } = await pendingCap("matching task key");
+    await release(runId);
+    await processWorker();
+    const [caller] = await db.insert(heartbeatRuns).values({ companyId, agentId: worker, responsibleUserId: userId,
+      status: "running", startedAt: new Date(), contextSnapshot: {} }).returning();
+    const next = await routes.wakeByKey(issueId, caller!.id);
+    expect.soft(next).not.toBe(cap.id);
+    await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, caller!.id));
+    await routes.heartbeat.resumeQueuedRunsForAgent(companyId, worker);
+    await routes.heartbeat.drainActiveRunExecutions();
+    expect((await wakes()).filter(w => w.reason === "request_followup")).toMatchObject([{ runId: next, requestedByActorType: "agent" }]);
+    expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, next))).toMatchObject([{ agentId: worker,
+      status: "succeeded", contextSnapshot: { taskKey: issueId, wakeReason: "request_followup" } }]);
+  });
 
   describe.each(["chat", "email"])("mixed native Done: %s", kind => {
     it.each(["user first", "channel first"])("%s, timeout then Retry", async order => {
@@ -870,10 +933,8 @@ describe("the Pi driver's per-run tool-call cap continues the task on the same s
         await routes.heartbeat.resumeDeferredExecutionReceipts({ companyId, requestId: channel.receipt.id });
         await routes.heartbeat.resumeQueuedRunsForAgent(companyId, worker);
         await routes.heartbeat.drainActiveRunExecutions();
-        // Only a person's chat request has authority to reopen on Done.
-        if (kind === "email") expect((await wakes()).find(row => row.id === channel.receipt.id)).toMatchObject({
-          status: "cancelled", error: "Deferred execution wake no longer applies to a terminal task" });
-        const expected = kind === "email" ? [person] : [person, channel.commentId];
+        const expected = [person, channel.commentId];
+        if (kind === "email") expect(await db.select().from(issues).where(eq(issues.id, issueId))).toMatchObject([{ status: "done" }]);
         const delivered = (await runs()).filter(r => r.status === "succeeded").flatMap(r => r.contextSnapshot?.wakeCommentIds ?? []);
         expect.soft(delivered.sort()).toEqual(expected.sort());
         expect(await deliveredQueuedCommentIds(db, { companyId, issueId, agentId: worker,
@@ -884,14 +945,14 @@ describe("the Pi driver's per-run tool-call cap continues the task on the same s
 
   describe.each(["peer", "email"])("terminal policy: %s", origin => {
     it.each(["Retry", "comment"])("timeout then %s then native Done", async action => {
-      const { worker, issueId, cap, routes, due, wakes, runs } = await pendingCap(`${origin} ${action}`, true);
+      const { worker, issueId, cap, routes, due, wakes, runs, processWorker } = await pendingCap(`${origin} ${action}`, true);
       const id = origin === "peer" ? await routes.agentComment(issueId, true) : (await routes.channel(issueId, true)).commentId;
       const receipt = (await wakes()).find(w => w.payload?.commentId === id)!;
       expect.soft(receipt).toMatchObject({ status: "deferred_issue_execution", runId: null });
       await due();
       expect(await due(HELD_RECOVERY_BOUND_MS)).toMatchObject({ outcome: "gate_suppressed" });
       // Occupy the sole slot so the admitted run can use the native conformance port.
-      await db.insert(heartbeatRuns).values({ companyId, agentId: worker, status: "running", startedAt: new Date(), contextSnapshot: {} });
+      const [slot] = await db.insert(heartbeatRuns).values({ companyId, agentId: worker, status: "running", startedAt: new Date(), contextSnapshot: {} }).returning();
       if (action === "Retry") {
         const retry = await requestTaskRetry({ db, companyId, issueId, actorId: userId, actorSource: "session",
           idempotencyKey: randomUUID(), observedRunId: cap.id });
@@ -900,9 +961,13 @@ describe("the Pi driver's per-run tool-call cap continues the task on the same s
       const next = (await runs()).find(r => r.status === "queued")!;
       expect(next).toMatchObject({ contextSnapshot: { wakeReason: action === "Retry" ? "task_retry" : "issue_commented" } });
       await finishAdmitted(issueId, worker, next.id);
-      expect((await wakes()).find(w => w.id === receipt.id)).toMatchObject({ status: "cancelled", runId: null,
-        error: "Deferred execution wake no longer applies to a terminal task" });
-      expect(await deliveredQueuedCommentIds(db, { companyId, issueId, agentId: worker, commentIds: [id] })).toEqual(new Set());
+      await processWorker();
+      await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, slot!.id));
+      await routes.heartbeat.resumeQueuedRunsForAgent(companyId, worker);
+      await routes.heartbeat.drainActiveRunExecutions();
+      expect.soft((await runs()).filter(row => row.wakeupRequestId === receipt.id))
+        .toMatchObject([{ status: "succeeded", contextSnapshot: { wakeCommentIds: [id] } }]);
+      expect(await deliveredQueuedCommentIds(db, { companyId, issueId, agentId: worker, commentIds: [id] })).toEqual(new Set([id]));
       expect(await db.select().from(issues).where(eq(issues.id, issueId))).toMatchObject([{ status: "done" }]);
     });
   });

@@ -8,6 +8,7 @@ import { and, eq, sql } from "drizzle-orm";
 import { agents, agentWakeupRequests, chatActions, chatConversations, chatDeliveries, chatEndpoints, chatExternalPrincipals,
   chatIdentityLinks, chatMessageLinks, heartbeatRuns, issueComments, toolApplications, toolConnections, type Db } from "@paperclipai/db";
 import { issueRoutes } from "../../routes/issues.js";
+import { agentRoutes } from "../../routes/agents.js";
 import { errorHandler } from "../../middleware/error-handler.js";
 import { createLocalDiskStorageProvider } from "../../storage/local-disk-provider.js";
 import { createStorageService } from "../../storage/service.js";
@@ -40,6 +41,21 @@ export function capWakeRoutes(db: Db, companyId: string, agentId: string, userId
     app.use("/api", issueRoutes(db, createStorageService(createLocalDiskStorageProvider(join(tmpdir(), companyId)))));
     app.use(errorHandler);
     return request(app);
+  };
+  const wakeByKey = async (taskKey: string, runId: string) => {
+    const app = express();
+    app.use(express.json());
+    app.use((req, _res, next) => {
+      req.actor = { type: "agent", source: "agent_jwt", companyId, agentId, runId, onBehalfOfUserId: userId,
+        onBehalfOfMemberships: [{ companyId, membershipRole: "owner", status: "active" }] };
+      next();
+    });
+    app.use("/api", agentRoutes(db));
+    app.use(errorHandler);
+    const reply = await request(app).post(`/api/agents/${agentId}/wakeup`).send({ source: "on_demand",
+      reason: "request_followup", idempotencyKey: randomUUID(), payload: { taskKey } });
+    expect(reply.status, JSON.stringify(reply.body)).toBe(202);
+    return reply.body.id as string;
   };
   const boardInput = async (issueId: string, method: string) => {
     const body = `Continue with the ${method} request.`;
@@ -145,10 +161,9 @@ export function capWakeRoutes(db: Db, companyId: string, agentId: string, userId
       await chat.processPendingDeliveries(1, deliveryId, false);
     }
     const [receipt] = await db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, companyId),
-      eq(agentWakeupRequests.agentId, agentId), eq(agentWakeupRequests.status, "deferred_issue_execution"),
-      sql`${agentWakeupRequests.idempotencyKey} like ${mail ? "email:%" : "chat-inbound:%"}`));
+      eq(agentWakeupRequests.agentId, agentId), sql`${agentWakeupRequests.idempotencyKey} like ${mail ? "email:%" : "chat-inbound:%"}`));
     expect(receipt).toMatchObject({ idempotencyKey: expect.stringMatching(mail ? /^email:/ : /^chat-inbound:/) });
     return { commentId, receipt: receipt! };
   }
-  return { heartbeat, boardRace, boardInput, agentComment, relay, channel, close: async () => chat?.shutdown() };
+  return { heartbeat, boardRace, boardInput, agentComment, relay, channel, wakeByKey, close: async () => chat?.shutdown() };
 }
