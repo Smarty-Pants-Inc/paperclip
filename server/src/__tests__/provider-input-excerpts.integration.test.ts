@@ -201,7 +201,7 @@ describeEmbeddedPostgres("provider input excerpts", () => {
     const basePath = await mkdtemp(join(tmpdir(), "provider-excerpt-log-"));
     onTestFinished(() => rm(basePath, { recursive: true, force: true }));
     const logs = createDurableRunLogStore({ basePath });
-    const seed = 0x28261200, count = 34;
+    const seed = 0x28261200, count = 36;
     console.info(`Provider excerpt seed=${seed}, cases=${count}`);
     let state = seed;
     const random = (limit: number) => Math.floor(((state = (Math.imul(state, 1664525) + 1013904223) >>> 0) / 2 ** 32) * limit);
@@ -209,14 +209,16 @@ describeEmbeddedPostgres("provider input excerpts", () => {
     for (let index = 0; index < count; index++) {
       const chat = index % 2 === 1;
       const limit = chat ? boardChatLimit : 1_200;
-      const order = ["prefix", "suffix", "early", "late"][Math.floor(index / 2) % 4];
+      const growth = index >= 34;
+      const order = growth ? "late" : ["prefix", "suffix", "early", "late"][Math.floor(index / 2) % 4];
       const name = index === 0 ? "annotation fits after early prefix" : index === 1 ? "preview ends in unrelated HTTPS scheme"
-        : `${limit} ${order} ${index}`;
-      const first = index === 1 ? "https://" + word(40) : word(index === 0 ? 64 : 16 + random(60));
-      const last = word(index < 2 ? 16 : 12 + random(20));
-      const value = first + last;
-      const lead = index === 1 ? "" : "x".repeat(index === 0 ? 1_150 : limit - random(first.length + last.length + 10));
-      const tail = index === 0 ? " end" : index === 1 ? "x".repeat(11_978) + "https://example.test/keep"
+        : growth ? `mask grows past ${limit}` : `${limit} ${order} ${index}`;
+      const first = growth ? word(8) : index === 1 ? "https://" + word(40) : word(index === 0 ? 64 : 16 + random(60));
+      const last = growth ? first : word(index < 2 ? 16 : 12 + random(20));
+      const value = growth ? first : first + last;
+      const lead = growth || index === 1 ? "" : "x".repeat(index === 0 ? 1_150 : limit - random(first.length + last.length + 10));
+      const tail = growth ? "x".repeat(limit - 14) + " HOLD"
+        : index === 0 ? " end" : index === 1 ? "x".repeat(11_978) + "https://example.test/keep"
         : "y".repeat(1 + random(115)) + " end";
       const body = lead + value + tail, expected = lead + REDACTED_EVENT_VALUE + tail;
       const f = await task(chat);
@@ -264,6 +266,15 @@ describeEmbeddedPostgres("provider input excerpts", () => {
         : wake?.documentReviewContext?.documents[0]?.threads[0]?.comments[0]?.body;
       const cut = expected.slice(0, limit);
       const full = (context.paperclipWakeComment as { body?: string } | undefined)?.body;
+      if (growth) {
+        for (const wake of [locals.paperclipWakePayload, context.paperclipWake, snapshot.paperclipWake] as typeof paperclipWakePayload[]) {
+          const review = wake?.documentReviewContext;
+          const field = chat ? wake?.comments[0] : review?.documents[0]?.threads[0]?.comments[0];
+          expect.soft({ clipped: field?.bodyTruncated, fetch: wake?.fallbackFetchNeeded, truncated: wake?.truncated,
+            review: chat || (review?.truncated && review.documents[0]?.truncated) }, name)
+            .toEqual({ clipped: true, fetch: true, truncated: true, review: true });
+        }
+      }
       expect.soft({ leaks: !clear(projections) || !clear(JSON.stringify(saved)) || !clear(logged.content),
         local: preview(locals.paperclipWakePayload) === cut, wake: preview(context.paperclipWake as typeof paperclipWakePayload) === cut,
         stored: preview(snapshot.paperclipWake as typeof paperclipWakePayload) === cut,
