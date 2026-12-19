@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { and, eq, inArray } from "drizzle-orm";
+import { and, eq, inArray, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
   activityLog, agents, companies, completionContracts, createDb, heartbeatRuns, issueRecoveryActions, issues,
@@ -114,7 +114,8 @@ const handedOff = "issue.execution_recovery_handed_off";
       reason: mode === "timed" ? "recovery_time_bound" : "recovery_refused" } }]);
   });
 
-  it.each(["failed", "cancelled"])("rechecks a %s result committed between the settlement scan and the timer", async terminal => {
+  it.each(["failed", "cancelled", "committing"])("rechecks a %s result committed between the settlement scan and the timer", async state => {
+    const terminal = state === "committing" ? "failed" : state;
     const { companyId, issueId, runId } = await nativeRun("observed");
     const [contract] = await db.insert(completionContracts).values({ companyId, issueId, revision: 1,
       schemaVersion: NATIVE_COMPLETION_CONTRACT_SCHEMA, policyVersion: "test", risk: "standard",
@@ -134,13 +135,37 @@ const handedOff = "issue.execution_recovery_handed_off";
     const due = new Date(initial.createdAt.getTime() + NATIVE_TERMINAL_HOLD_HANDOFF_MS);
     await settleCommittedResultNativeTerminalHolds(db, due);
     // The finalizer commits after the scan. The owner stays the same and neither run lock remains.
-    await db.update(nativeRunFinalizations).set({ phase: "committed", leaseOwner: null }).where(eq(nativeRunFinalizations.runId, runId));
+    await db.transaction(async committer => {
+      const [before] = await committer.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, runId)).for("update");
+      if (state === "committing") {
+        // A second connection must finish its pass while the committer still owns the coordinator.
+        // Bound a regression with a database lock timeout, not a sleep or a race between timers.
+        await db.transaction(async timer => {
+          await timer.execute(sql`set local lock_timeout = '500ms'`);
+          await handOffAgedNativeTerminalHolds(timer as unknown as typeof db, due);
+        });
+        expect(await hold()).toMatchObject({ ownerType: "system", status: "active" });
+        expect(received(issueId, assigned)).toEqual([]);
+      }
+      await committer.select({ id: issues.id }).from(issues).where(eq(issues.id, issueId)).for("update", { noWait: true });
+      const [committed] = await committer.update(nativeRunFinalizations).set({ phase: "committed", leaseOwner: null })
+        .where(eq(nativeRunFinalizations.runId, runId)).returning();
+      expect(committed).toMatchObject({ phase: "committed", attempt: before!.attempt, failureCode: before!.failureCode });
+    });
     await handOffAgedNativeTerminalHolds(db, due);
     const runOnly = terminal === "cancelled";
     expect(received(issueId, assigned)).toHaveLength(runOnly ? 1 : 0);
     expect(await rows(issueId, handedOff)).toHaveLength(runOnly ? 1 : 0);
     expect(await hold()).toMatchObject(runOnly ? { status: "active", ownerType: "board" }
       : { status: "resolved", outcome: "false_positive", ownerType: "system" });
+  });
+
+  it("still hands off an aged hold whose run has no coordinator", async () => {
+    const { runId, issueId } = await nativeRun("observed");
+    await heartbeatService(db).cancelRun(runId, "The controller stopped", { errorCode: "cancelled", suppressImmediateRecovery: true });
+    await db.delete(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, runId));
+    await handOffAgedNativeTerminalHolds(db, new Date(Date.now() + NATIVE_TERMINAL_HOLD_HANDOFF_MS));
+    expect(received(issueId, assigned)).toHaveLength(1);
   });
 
   it.each(["cancelled", "done", "reassigned"] as const)("retires a backed-off hold when the task is %s just before handoff", async change => {
