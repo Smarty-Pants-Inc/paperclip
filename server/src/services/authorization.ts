@@ -2801,8 +2801,9 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
       if (primaryAgentId) {
         // Dedicated peer management already passed its own intersection. Ordinary
         // configure grants and self-edits must still pass the person's primary check.
-        const actor = input.action === "agent_config:update" || (primaryRuleActor.type === "agent"
-          && primaryRuleActor.agentId === primaryAgentId && input.action !== "agent:wake") ? input.actor : primaryRuleActor;
+        const actor = input.action === "agent_config:update" || input.action === "agent_instructions:update"
+          || (primaryRuleActor.type === "agent" && primaryRuleActor.agentId === primaryAgentId && input.action !== "agent:wake")
+          ? input.actor : primaryRuleActor;
         const denial = await decidePrimaryAgentControl({ actor, action: input.action, companyId, agentId: primaryAgentId });
         if (denial) return denial;
       }
@@ -3496,8 +3497,15 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
       // Only the dedicated handlers name these operations. Other configuration
       // requests need the ordinary grants below, never the peer exception.
       const operation = input.scope?.primaryPeerOperation;
-      if (input.action !== "agent_config:update" || operation === "profile" || operation === "instructions"
-          || operation === "skills" || operation === "pause" || operation === "resume") {
+      // Saving skills or binding instructions can normalize legacy ACPX Codex to
+      // native Codex and clear the peer's sessions. A migration needs ordinary grants.
+      const writesAdapter = input.action === "agent_instructions:update" || operation === "instructions" || operation === "skills";
+      const [migration] = writesAdapter ? await db.select({ id: agents.id }).from(agents).where(and(
+        eq(agents.companyId, companyId), eq(agents.id, input.resource.agentId), eq(agents.adapterType, "paperclip_runner"),
+        sql`${agents.adapterConfig}->>'provider' = 'acpx' and ${agents.adapterConfig}->>'acpxAgent' = 'codex'`,
+      )).limit(1) : [];
+      if (!migration && (input.action !== "agent_config:update" || operation === "profile" || operation === "instructions"
+          || operation === "skills" || operation === "pause" || operation === "resume")) {
         return allow({ action: input.action, reason: "allow_primary_peer_management", explanation: "An owner's primary agent may manage a peer primary agent." });
       }
     }
