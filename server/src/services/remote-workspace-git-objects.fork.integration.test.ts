@@ -8,7 +8,7 @@ import os from "node:os";
 import path from "node:path";
 import { buffer } from "node:stream/consumers";
 import { promisify } from "node:util";
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/command-managed-runtime";
 import type { AdapterExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
@@ -19,6 +19,7 @@ import { startEmbeddedPostgresTestDatabase } from "../__tests__/helpers/embedded
 import { createLocalDiskStorageProvider } from "../storage/local-disk-provider.js";
 import { createStorageService } from "../storage/service.js";
 import { managedProjectCheckoutName } from "./managed-project-checkout-name.js";
+import { passiveRemoteWorkspace } from "./remote-workspace-idle-proof.js";
 import { inspectImportedWorkspaceSourcePaths, prepareNestedWorkspaceImports } from "./remote-workspace-migration-tree.js";
 import { attachPreservedRemoteWorkspaceSnapshots } from "./remote-workspace-recovery-attachments.js";
 import { createSavedWorkspaceArchiveOpener } from "./saved-workspace-archive.js";
@@ -100,7 +101,7 @@ describe("registered project repository saves (fork)", () => {
   let db: ReturnType<typeof createDb>;
   let root: string, origin: Awaited<ReturnType<typeof source>>;
   beforeAll(async () => {
-    temporary = await startEmbeddedPostgresTestDatabase("git-object-snapshots-");
+    temporary = await startEmbeddedPostgresTestDatabase("git-object-snapshots-", { localOnly: true });
     db = createDb(temporary.connectionString);
     vi.stubEnv("DATABASE_URL", temporary.connectionString);
     vi.stubEnv("PAPERCLIP_SECRETS_MASTER_KEY", randomBytes(32).toString("hex"));
@@ -203,6 +204,7 @@ describe("registered project repository saves (fork)", () => {
     const saved = await f.save("checkpoint"), delta = await f.inspect(saved.snapshotId);
     // The v1 reader rejects any other schema before extraction. Never disguise a partial body as v1.
     expect(delta.schema).toBe("paperclip.remote-workspace-archive.v2");
+    expect.soft((await f.snapshot(saved.snapshotId)).format).toBe(delta.schema);
     expect(delta.gitObjectBase?.snapshotId).toBe(f.baseId);
     vi.stubEnv(writes, "off");
     const restored = await createSavedWorkspaceLoader(db, f.storage)(f.scope(saved.snapshotId));
@@ -210,9 +212,24 @@ describe("registered project repository saves (fork)", () => {
     finally { await restored.cleanup(); }
     const final = await f.save(), full = await f.inspect(final.snapshotId);
     expect(full.schema).toBe("paperclip.remote-workspace-archive.v1");
+    expect((await f.snapshot(final.snapshotId)).format).toBe(full.schema);
     expect(full.gitObjectBase).toBeUndefined();
     expect(packs(full).length).toBeGreaterThan(0);
     expect(await git((await f.replace()).repo, "rev-parse", "HEAD")).toBe(head);
+  }, 90_000);
+
+  it("counts a clean v2 workspace as passive only with its own live full base", async () => {
+    const f = await fixture(); await edit(f.repo);
+    const saved = await f.save();
+    await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, f.runId));
+    await db.update(executionWorkspaces).set({ metadata: sql`jsonb_set(metadata, '{remoteWorkspace,location}', 'null')` })
+      .where(eq(executionWorkspaces.id, f.workspaceId));
+    await db.update(executionWorkspaceSnapshots).set({ deleteAfter: null }).where(eq(executionWorkspaceSnapshots.id, saved.snapshotId));
+    const passive = async () => (await db.execute(sql`SELECT (${sql.raw(passiveRemoteWorkspace("w"))}) AS ok
+      FROM execution_workspaces w WHERE w.id = ${f.workspaceId}`))[0]!.ok;
+    expect(await passive()).toBe(true);
+    await db.update(executionWorkspaceSnapshots).set({ status: "delete_requested" }).where(eq(executionWorkspaceSnapshots.id, f.baseId));
+    expect(await passive()).toBe(false);
   }, 90_000);
 
   it("does not create a delta for an untouched full generation", async () => {
@@ -234,7 +251,15 @@ describe("registered project repository saves (fork)", () => {
     }
     console.info("Registered Git roots (bytes)", { layout, base: base.bytes, delta: delta.bytes });
     expect.soft(delta.bytes).toBeLessThan(base.bytes - roots.length * 1024 * 1024 + 65_536);
+    const reads: number[] = [], get = f.storage.getObject;
+    f.storage.getObject = async (...args) => {
+      const result = await get(...args);
+      reads.push(result.contentLength!);
+      return result;
+    };
     const restored = await f.replace();
+    console.info("Offline restore GETs (bytes)", { layout, reads });
+    expect.soft(reads).toEqual([(await f.snapshot(saved.snapshotId)).byteSize, (await f.snapshot(f.baseId)).byteSize]);
     for (const [prefix, head] of heads) {
       const repo = path.join(restored.remoteRoot, prefix);
       expect(await git(repo, "rev-parse", "HEAD")).toBe(head);
@@ -422,13 +447,19 @@ describe("registered project repository saves (fork)", () => {
     expect(await retention.tick()).toMatchObject({ checked: 1, pinned: 0, failed: 0, deleted: 0 });
   }, 90_000);
 
-  it.each(["missing", "corrupt"] as const)("never publishes a partial replacement when the base is %s", async fault => {
+  it.each(["missing", "corrupt", "bad tag", "wrong manifest digest", "damaged unborrowed file"] as const)("never publishes a partial replacement when the base is %s", async fault => {
     const f = await fixture(); await edit(f.repo);
     const saved = await f.save(), base = await f.snapshot(f.baseId);
     const file = path.join(root, "objects", base.objectKey!);
     if (fault === "missing") await fs.rename(file, `${file}.held`);
-    else {
-      const bytes = await fs.readFile(file); bytes[Math.floor(bytes.length / 2)]! ^= 1; await fs.writeFile(file, bytes);
+    else if (fault === "wrong manifest digest") {
+      await db.update(executionWorkspaceSnapshots).set({ manifestDigest: "0".repeat(64) }).where(eq(executionWorkspaceSnapshots.id, base.id));
+    } else {
+      const bytes = await fs.readFile(file);
+      // The 16-byte tag follows the final, non-Git working file. Neither is in the borrowed ranges.
+      if (fault === "damaged unborrowed file") expect((await f.inspect(f.baseId)).entries.at(-1)?.path).toMatch(/packed\.bin$/);
+      bytes[fault === "bad tag" ? bytes.length - 1 : fault === "damaged unborrowed file" ? bytes.length - 17 : Math.floor(bytes.length / 2)]! ^= 1;
+      await fs.writeFile(file, bytes);
     }
     await expect.soft(createSavedWorkspaceLoader(db, f.storage)(f.scope(saved.snapshotId)).then(async result => result.cleanup()))
       .rejects.toThrow("remote_workspace_snapshot_git_base_invalid");
