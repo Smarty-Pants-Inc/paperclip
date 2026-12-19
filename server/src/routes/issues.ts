@@ -5734,7 +5734,7 @@ export function issueRoutes(
     action: "issue:comment" | "issue:read" | "issue:mutate",
   ) {
     return access.decide({
-      actor: req.actor,
+      actor: req.method === "DELETE" ? { ...req.actor, ignoreOwnerPrimary: true } : req.actor,
       action,
       resource: {
         type: "issue",
