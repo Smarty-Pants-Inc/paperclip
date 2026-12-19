@@ -6,10 +6,12 @@
 import { randomUUID } from "node:crypto";
 import { and, eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { agentWakeupRequests, agents, companies, completionContracts, createDb, heartbeatRuns, issues, statusDecisions } from "@paperclipai/db";
+import { agentWakeupRequests, agents, authUsers, companies, companyMemberships, completionContracts, createDb, heartbeatRuns, issues, statusDecisions } from "@paperclipai/db";
+import { attentionService } from "../services/attention.js";
+import { nativeCompletionFeedback } from "../services/native-runtime/native-completion-feedback.js";
 import { harnessCheckoutStatuses } from "../services/native-runtime/native-tool-call-limit.js";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
-import type { PrpEvent, PrpStructuredRunResult, PrpTerminalState } from "../vendor/paperclip-runner/index.js";
+import { PRP_RESPONSE_WAKE_WITHOUT_WAIT_REFUSAL, type PrpEvent, type PrpStructuredRunResult, type PrpTerminalState } from "../vendor/paperclip-runner/index.js";
 import { CONTROL_PLANE_CONFORMANCE_RESULT, CONTROL_PLANE_CONFORMANCE_TERMINAL } from "../vendor/paperclip-runner/testing.js";
 import { PaperclipControlPlanePort } from "../services/native-runtime/paperclip-control-plane-port.js";
 import { finalizeNativeRun } from "../services/native-runtime/native-run-finalizer.js";
@@ -24,10 +26,14 @@ describe("the Pi driver's per-run tool-call cap continues the task on the same s
   let temporary: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
   let db: ReturnType<typeof createDb>;
   const companyId = randomUUID(), agentId = randomUUID(), agentName = "Shipping worker";
+  const userId = randomUUID(), reviewer = "Release reviewer", otherAgent = "Workspace maintainer";
   beforeAll(async () => {
     temporary = await startEmbeddedPostgresTestDatabase("native-tool-call-limit-");
     db = createDb(temporary.connectionString);
-    await db.insert(companies).values({ id: companyId, name: "Tool-call cap", issuePrefix: "TCC" });
+    await db.insert(authUsers).values({ id: userId, name: reviewer, email: `${userId}@example.invalid`, createdAt: new Date(), updatedAt: new Date() });
+    await db.insert(companies).values({ id: companyId, name: "Tool-call cap", issuePrefix: "TCC", defaultDecisionOwnerUserId: userId });
+    await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: userId, status: "active", membershipRole: "owner" });
+    await db.insert(agents).values({ id: randomUUID(), companyId, name: otherAgent, status: "active", adapterType: "process" });
     await db.insert(agents).values({ id: agentId, companyId, name: agentName, status: "active", adapterType: "paperclip_runner",
       adapterConfig: { provider: "pi_rpc", model: "test-model" } });
   }, 180_000);
@@ -47,8 +53,12 @@ describe("the Pi driver's per-run tool-call cap continues the task on the same s
   const personBlocker: Blocker = { owner: { kind: "user", name: "board" }, scope: "task_wide", reasonCode: "credential_missing",
     unblockAction: "Add the deploy credential to the company secrets." };
 
+  const externalBlocker: Blocker = { owner: { kind: "external", name: "The workspace and release leads" },
+    scope: "task_wide", reasonCode: "work_incomplete", unblockAction: "Confirm the release environment before continuing." };
+
   /** One finished Pi run of a task, its result and (optionally) the Runner's cap notice, appended through the real port. */
   async function capRun(options: { blocker?: Blocker; notice?: "bound" | "other_turn" | "none"; priorContinuations?: number;
+    refusedWaits?: number;
     /** The Runner's synthesized result for a turn that ended with a plain reply (provider_backend.rs terminal_events). */
     plainReply?: boolean;
     /** A low-risk contract whose agent claim completes the task (completionAuthority agent_claim_policy). */
@@ -63,7 +73,7 @@ describe("the Pi driver's per-run tool-call cap continues the task on the same s
     const contractSha256 = `contract-${contractId}`, turnId = `turn-${runId}`;
     const revision = CONTROL_PLANE_CONFORMANCE_RESULT.completionClaim.contractRevision;
     await db.insert(issues).values({ id: issueId, companyId, title: "Ship the release notes", status: "in_progress", workMode: "standard",
-      assigneeAgentId: agentId });
+      assigneeAgentId: agentId, createdByUserId: userId, responsibleUserId: userId });
     await db.insert(completionContracts).values({ id: contractId, companyId, issueId, revision: 1,
       schemaVersion: NATIVE_COMPLETION_CONTRACT_SCHEMA, policyVersion: "tool-call-cap",
       risk: options.claimPolicy ? "low" : "standard", completionAuthority: options.claimPolicy ? "agent_claim_policy" : "server_arbiter",
@@ -110,6 +120,12 @@ describe("the Pi driver's per-run tool-call cap continues the task on the same s
             criteria: [{ criterionId: "objective", status: "satisfied", evidenceRefs: ["provider:pi_rpc:agent-message"] }], remainingWork: [] },
           evidence: [{ ref: "provider:pi_rpc:agent-message" }], verification: [], attentionRequests: [] } as PrpStructuredRunResult
         : { ...CONTROL_PLANE_CONFORMANCE_RESULT, completionClaim: { ...CONTROL_PLANE_CONFORMANCE_RESULT.completionClaim, contractRevision: revision } };
+    for (let n = 0; n < (options.refusedWaits ?? 0); n++) {
+      const report: PrpStructuredRunResult = { ...result, reportedWorkDisposition: "yielded",
+        continuation: { kind: "response_wake", idempotencyKey: `${runId}:wait:${n}`, summary: "Wait for a response." } };
+      delete report.blocker;
+      await expect(nativeCompletionFeedback(db, runId, report)).rejects.toThrow(PRP_RESPONSE_WAKE_WITHOUT_WAIT_REFUSAL);
+    }
     if (options.failed) Object.assign(result, { reportedWorkDisposition: "needs_review", summary: "The provider failed before the run finished.",
       completionClaim: { contractRevision: revision, objectiveSatisfied: false, criteria: [{ criterionId: "objective", status: "unknown", evidenceRefs: [] }],
         remainingWork: [{ description: "Finish the release notes", blocksCompletion: true }] }, evidence: [], verification: [], attentionRequests: [] });
@@ -124,6 +140,29 @@ describe("the Pi driver's per-run tool-call cap continues the task on the same s
     const [issue] = await db.select().from(issues).where(eq(issues.id, issueId));
     return { decision: decision!, retries, issue: issue!, issueId, runId };
   }
+
+  it.each(["external", "no cap", "other turn", "person", "person reason", "another agent"])(
+    "after two refused finishes preserves the right owner for a task-wide block: %s", async scenario => {
+      const blocker: Blocker = scenario === "person" ? { ...externalBlocker, owner: { kind: "user", name: reviewer } }
+        : scenario === "another agent" ? { ...externalBlocker, owner: { kind: "agent", name: otherAgent } }
+        : scenario === "person reason" ? { ...externalBlocker, reasonCode: "credential_missing" } : externalBlocker;
+      const { issue, retries, decision } = await capRun({ blocker, refusedWaits: 2,
+        notice: scenario === "no cap" ? "none" : scenario === "other turn" ? "other_turn" : "bound" });
+      const feed = await attentionService(db).list(companyId, { userId, view: "all" });
+      const cards = feed.items.filter(item => item.sourceKind === "blocker_attention" && item.subject.id === issue.id);
+      if (scenario === "external") {
+        expect.soft(cards).toHaveLength(0);
+        expect.soft(issue).toMatchObject({ status: "in_progress", unblockDescriptor: null });
+        expect.soft(decision.reasonCode).toBe(CAP);
+        expect(retries).toMatchObject([{ status: "scheduled_retry", scheduledRetryReason: CAP, scheduledRetryAttempt: 1 }]);
+        expect(shouldResetTaskSessionForWake(retries[0]!.contextSnapshot as Record<string, unknown>)).toBe(false);
+      } else {
+        expect(issue).toMatchObject({ status: "blocked", assigneeAgentId: agentId,
+          unblockDescriptor: { owner: scenario === "person" ? { userId } : "board", action: blocker.unblockAction } });
+        expect(cards.filter(card => card.dedupKey.startsWith("blocked-owner:"))).toHaveLength(1);
+        expect(retries).toEqual([]);
+      }
+    }, 120_000);
 
   it("turns the agent's own block on the cap into a continuation on the same session, not a board item", async () => {
     const { decision, retries, issue } = await capRun({ blocker: selfBlocker });
