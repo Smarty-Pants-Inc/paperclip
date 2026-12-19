@@ -13,6 +13,8 @@ import { createHeartbeatRunPreparation, mergeCoalescedContextSnapshot, type Wake
 import { shouldDeferFollowupWakeForSameIssue, shouldQueueFollowupForRunningIssueWake } from "../services/heartbeat/queue.js";
 import { createWakeQueue } from "../modules/wake-queue/index.js";
 import { questionResponseDeliveryService } from "../services/question-response-delivery.js";
+import { deliveredQueuedCommentIds } from "../services/queued-comment-delivery.js";
+import { withNativeWorkspaceFinalizationOwnership } from "../services/native-runtime/native-workspace-finalization-ownership.js";
 import { issueThreadInteractionService } from "../services/issue-thread-interactions.js";
 import { enqueueOwnQuestionDismissalWake } from "../services/native-runtime/own-question-wait.js";
 import { taskInterruptionPresentation } from "../services/task-interruption-presentation.js";
@@ -80,12 +82,12 @@ describe("the Pi driver's per-run tool-call cap continues the task on the same s
     /** The blocked report also asks a person for a review (an actionable attention request). */
     reviewRequest?: boolean;
     /** The run failed before reporting (a provider failure), with no cap notice of its own. */
-    failed?: boolean; }) {
+    failed?: boolean; }, workerId = agentId) {
     const issueId = randomUUID(), runId = randomUUID(), sessionId = randomUUID(), runnerInstanceId = randomUUID(), contractId = randomUUID();
     const contractSha256 = `contract-${contractId}`, turnId = `turn-${runId}`;
     const revision = CONTROL_PLANE_CONFORMANCE_RESULT.completionClaim.contractRevision;
     await db.insert(issues).values({ id: issueId, companyId, title: "Ship the release notes", status: "in_progress", workMode: "standard",
-      assigneeAgentId: agentId, createdByUserId: userId, responsibleUserId: userId });
+      assigneeAgentId: workerId, createdByUserId: userId, responsibleUserId: userId });
     await db.insert(completionContracts).values({ id: contractId, companyId, issueId, revision: 1,
       schemaVersion: NATIVE_COMPLETION_CONTRACT_SCHEMA, policyVersion: "tool-call-cap",
       risk: options.claimPolicy ? "low" : "standard", completionAuthority: options.claimPolicy ? "agent_claim_policy" : "server_arbiter",
@@ -93,7 +95,7 @@ describe("the Pi driver's per-run tool-call cap continues the task on the same s
       contractJson: { revision, objective: "Ship the release notes", criteria: [{ id: "objective", requirement: "Complete the task" }] },
       canonicalSha256: contractSha256, createdByActorType: "system", createdByActorId: "test" });
     const prior = options.priorContinuations ?? 0;
-    await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, status: "running", runtimeMode: "native", driverKind: "pi_rpc",
+    await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId: workerId, status: "running", runtimeMode: "native", driverKind: "pi_rpc",
       nativeIssueId: issueId, nativeSessionId: sessionId, runnerInstanceId, completionContractId: contractId, completionContractSha256: contractSha256,
       contextSnapshot: { issueId, taskId: issueId, taskKey: issueId, wakeReason: prior > 0 ? CAP : "issue_assigned" },
       ...(prior > 0 ? { scheduledRetryReason: CAP, scheduledRetryAttempt: prior } : {}),
@@ -102,9 +104,9 @@ describe("the Pi driver's per-run tool-call cap continues the task on the same s
       issueId, taskId: issueId, taskKey: issueId, wakeReason: "workspace_busy", executionRetryAccounting: { version: 1, failureRetries: 0,
         maxTurnContinuations: 0, toolCallLimitContinuations: options.capContinuationsBeforeWait } } }).where(eq(heartbeatRuns.id, runId));
     await db.update(issues).set({ executionRunId: runId }).where(eq(issues.id, issueId));
-    const port = new PaperclipControlPlanePort(db, { companyId, issueId, runId, agentId, sessionId, completionContractId: contractId,
+    const port = new PaperclipControlPlanePort(db, { companyId, issueId, runId, agentId: workerId, sessionId, completionContractId: contractId,
       completionContractSha256: contractSha256, sourceInstanceId: runnerInstanceId, controlPlaneSourceInstanceId: "tool-call-cap-test" });
-    await port.openRun({ identity: { companyId, agentId, issueId, runId, sessionId }, backendKind: "mock", sourceInstanceId: runnerInstanceId });
+    await port.openRun({ identity: { companyId, agentId: workerId, issueId, runId, sessionId }, backendKind: "mock", sourceInstanceId: runnerInstanceId });
     let sourceSeq = 0;
     const appendNotice = async () => {
       if (options.notice === "none") return;
@@ -465,10 +467,13 @@ describe("the Pi driver's per-run tool-call cap continues the task on the same s
   });
 
   it.each(["clean", "settling", "live"])("recovers a missed checkout release after a board comment: %s predecessor", async state => {
+    const agentId = randomUUID();
+    await db.insert(agents).values({ id: agentId, companyId, name: `Release worker ${state}`, status: "active",
+      adapterType: "paperclip_runner", adapterConfig: { provider: "pi_rpc", model: "test-model" } });
     const { runId, issueId, retries, issue } = await capRun({ blocker: externalBlocker, refusedFinishes: "after",
       beforeFinish: async (task, source) => {
         await db.update(issues).set({ checkoutRunId: source }).where(eq(issues.id, task));
-      } });
+      } }, agentId);
     const successor = retries[0]!;
     expect(issue).toMatchObject({ executionRunId: runId, checkoutRunId: runId });
     const heartbeat = heartbeatService(db);
@@ -481,14 +486,16 @@ describe("the Pi driver's per-run tool-call cap continues the task on the same s
     const task = () => db.select().from(issues).where(eq(issues.id, issueId)).then(rows => rows[0]!);
     const split = { executionRunId: successor.id, checkoutRunId: runId };
     expect(await task()).toMatchObject(split);
-    if (state === "settling") await db.update(heartbeatRuns).set({ runnerProfileJson: { nativeWorkspaceFinalizationOwner: "executor" } })
-      .where(eq(heartbeatRuns.id, runId));
     if (state === "live") await db.update(heartbeatRuns).set({ status: "running", finishedAt: null }).where(eq(heartbeatRuns.id, runId));
     // The old controller never drains. Sweep the split as a new controller, then run normal promotion.
     await heartbeat.sweepStaleIssueLocks({ companyId, issueId });
     const adapter = createPostgresRunDispatchAdapter(db);
     const due = { companyId, runId: successor.id, now: successor.scheduledRetryAt! };
-    const result = await adapter.promoteOrCancelDueRetry(due);
+    const promote = () => adapter.promoteOrCancelDueRetry(due);
+    const outcome = state === "settling" ? await withNativeWorkspaceFinalizationOwnership({ db, companyId, runId }, promote)
+      : { acquired: true as const, value: await promote() };
+    if (!outcome.acquired) throw new Error(outcome.reason);
+    const result = outcome.value;
     if (state === "clean") {
       expect.soft(result).toMatchObject({ outcome: "promoted" });
       expect.soft(await task()).toMatchObject({ executionRunId: successor.id, checkoutRunId: null });
@@ -512,9 +519,14 @@ describe("the Pi driver's per-run tool-call cap continues the task on the same s
       await heartbeat.resumeQueuedRunsForAgent(companyId, agentId);
       await heartbeat.drainActiveRunExecutions();
       const runs = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.issueId, issueId));
-      expect(runs.filter(row => row.id === successor.id)).toMatchObject([{ status: "succeeded" }]);
-      expect(runs.filter(row => row.contextSnapshot?.wakeCommentId === commentId)).toMatchObject([
-        { status: "succeeded", stdoutExcerpt: expect.stringContaining("continued") }]);
+      // A retry reads the thread. Its successful delivery retires the saved
+      // comment; that comment must not also launch a second turn of its own.
+      expect(runs.find(row => row.id === successor.id)).toMatchObject({ status: "succeeded", stdoutExcerpt: expect.stringContaining("continued"),
+        contextSnapshot: { executionContinuation: { messages: expect.arrayContaining([expect.objectContaining({ id: commentId })]) } } });
+      expect(await deliveredQueuedCommentIds(db, { companyId, issueId, agentId, commentIds: [commentId] })).toEqual(new Set([commentId]));
+      expect(await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, followup[0]!.id)))
+        .toMatchObject([{ status: "cancelled", error: "Queued messages were already delivered to a completed run", runId: null }]);
+      expect(runs.filter(row => row.contextSnapshot?.wakeCommentId === commentId)).toHaveLength(0);
     } finally {
       await db.update(agents).set({ adapterType: worker!.adapterType, adapterConfig: worker!.adapterConfig }).where(eq(agents.id, agentId));
     }
