@@ -331,6 +331,28 @@ describe.skipIf(!recoveryPostgresSupport.supported)("primary agents acting for d
     expect(Object.keys(receipt).sort()).toEqual(["id", "status"]);
   });
 
+  it.each(["wakeup", "heartbeat/invoke"])("distinguishes a saved peer wake from an actual skip via %s", async path => {
+    const { companyId, peer, chat, responseFor } = await conversation("member", "open");
+    const { db } = server;
+    await db.update(agents).set({ runtimeConfig: { heartbeat: { wakeOnDemand: true } } })
+      .where(and(eq(agents.companyId, companyId), eq(agents.id, peer)));
+    const wake = async () => {
+      const response = await responseFor(`/agents/${peer}/${path}`, { source: "on_demand", payload: { issueId: chat } });
+      expect(response.status).toBe(202);
+      return response.json();
+    };
+    const saved = () => db.select({ status: agentWakeupRequests.status, runId: agentWakeupRequests.runId })
+      .from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.agentId, peer)));
+    await db.update(issues).set({ status: "in_review", conversationState: "waiting" }).where(eq(issues.id, chat));
+    expect.soft(await wake()).toEqual({ status: "skipped", reason: "heartbeat.not_admitted" });
+    expect(await saved()).toHaveLength(0);
+    await db.update(issues).set({ status: "in_progress", conversationState: "active" }).where(eq(issues.id, chat));
+    expect(await wake()).toEqual({ id: expect.any(String), status: "queued" });
+    const second = await wake();
+    expect(await saved()).toContainEqual({ status: "deferred_issue_execution", runId: null });
+    expect(second).toEqual({ status: "skipped", reason: "heartbeat.deferred_issue_execution", deferred: true });
+  });
+
   it("keeps the original self wake response", async () => {
     const { companyId, agentId, responseFor, assigned } = await conversation("member", "open");
     await server.db.update(agents).set({ runtimeConfig: { heartbeat: { wakeOnDemand: true } } })
