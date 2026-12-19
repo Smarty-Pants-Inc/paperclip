@@ -4,12 +4,11 @@ import { join } from "node:path";
 import { and, eq, sql } from "drizzle-orm";
 import { subscribeDatabaseWork } from "@paperclipai/db/work-signals";
 import { DELIVERY_QUEUES } from "../delivery-work-notifications.js";
-import { expect, it, vi } from "vitest";
+import { beforeAll, expect, it, vi } from "vitest";
 import { agents, agentWakeupRequests, authUsers, companies, companyMemberships, completionContracts, environmentLeases, environments,
-  heartbeatRunEvents, heartbeatRuns, issueRecoveryActions, issues, nativeHarnessBackups, nativeRunFinalizations, type Db } from "@paperclipai/db";
+  heartbeatRunEvents, heartbeatRuns, issueRecoveryActions, issueRelations, issues, nativeHarnessBackups, nativeRunFinalizations, type Db } from "@paperclipai/db";
 import { getRunLogStore } from "../run-log-store.js";
 import { createMaintenanceS3Boundary } from "../../__tests__/helpers/maintenance/s3-boundary.js";
-import { withMaintenanceProvider } from "../../__tests__/helpers/maintenance/server-harness.js";
 import { heartbeatService } from "../heartbeat.js";
 import { environmentRuntimeService } from "../environment-runtime.js";
 import { leaseReleaseStatusForRunStatus } from "../heartbeat/run-control.js";
@@ -25,7 +24,7 @@ import { closeIdleWarmNativeSessionsForRestart, executePaperclipNativeSession, r
 
 // Always exercise the object writer. CI uses the repository's loopback SDK boundary;
 // the isolated storage rig supplies a versioned bucket. Neither path uses local logs.
-async function withObjectLog(run: () => Promise<void>) {
+async function setupObjectLog() {
   const { PAPERCLIP_TEST_S3_ENDPOINT: endpoint, PAPERCLIP_TEST_S3_BUCKET: bucket } = process.env;
   vi.stubEnv("PAPERCLIP_STORAGE_PROVIDER", "s3");
   vi.stubEnv("PAPERCLIP_STORAGE_S3_FORCE_PATH_STYLE", "true");
@@ -33,27 +32,41 @@ async function withObjectLog(run: () => Promise<void>) {
     if (!endpoint || !bucket) throw new Error("Supply both the isolated S3 endpoint and bucket");
     vi.stubEnv("PAPERCLIP_STORAGE_S3_ENDPOINT", endpoint);
     vi.stubEnv("PAPERCLIP_STORAGE_S3_BUCKET", bucket);
-    return run();
+    return () => { vi.unstubAllEnvs(); };
   }
-  const fixture = createMaintenanceS3Boundary();
-  await withMaintenanceProvider(fixture.server, async origin => {
-    vi.stubEnv("AWS_ACCESS_KEY_ID", "owned-fixture");
-    vi.stubEnv("AWS_SECRET_ACCESS_KEY", "owned-fixture");
-    vi.stubEnv("AWS_SESSION_TOKEN", undefined);
-    vi.stubEnv("PAPERCLIP_STORAGE_S3_ENDPOINT", origin);
-    vi.stubEnv("PAPERCLIP_STORAGE_S3_BUCKET", "maintenance-test");
-    await run();
-    expect(fixture.snapshot().errors).toEqual([]);
+  // getRunLogStore caches one writer configuration for the whole process.
+  const { server, snapshot } = createMaintenanceS3Boundary();
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", () => { server.off("error", reject); resolve(); });
   });
+  const address = server.address();
+  if (!address || typeof address === "string") throw new Error("Expected loopback object storage");
+  vi.stubEnv("AWS_ACCESS_KEY_ID", "owned-fixture");
+  vi.stubEnv("AWS_SECRET_ACCESS_KEY", "owned-fixture");
+  vi.stubEnv("AWS_SESSION_TOKEN", undefined);
+  vi.stubEnv("PAPERCLIP_STORAGE_S3_ENDPOINT", `http://127.0.0.1:${address.port}`);
+  vi.stubEnv("PAPERCLIP_STORAGE_S3_BUCKET", "maintenance-test");
+  return async () => {
+    vi.unstubAllEnvs();
+    await new Promise<void>((resolve, reject) => {
+      server.close(error => error ? reject(error) : resolve());
+      server.closeAllConnections();
+    });
+    expect(snapshot().errors).toEqual([]);
+  };
 }
 
 // Same real Runner, socket, Core, database and deterministic provider as the warm retirement trace fixture.
 describeEmbeddedPostgres("admission during a warm close", () => {
   const fixture = nativeRestartFixture();
+  beforeAll(setupObjectLog);
   // The native CI lane promises the binaries. Missing binaries there are a failure, not a skip.
   const runCase = process.env.PAPERCLIP_CI_NATIVE_RUNNER_LANE === "1" ? it : realProcessIt;
-  runCase.each(["heartbeat retry", "already closed", "failed turn", "idle timer"])("keeps the exact owner through collection: %s", async scenario => {
-    const idle = scenario === "idle timer" || scenario === "heartbeat retry";
+  const stopCases = ["heartbeat retry", "agent pause", "interrupting comment", "reopened dependency"];
+  runCase.each([...stopCases, "already closed", "failed turn", "idle timer"])("keeps the exact owner through collection: %s", async scenario => {
+    const stopCase = stopCases.includes(scenario);
+    const idle = scenario === "idle timer" || stopCase;
     const first = await fixture.seedRun(`CLOSE-${randomUUID().slice(0, 8)}`);
     const { db, issueId, runId, native } = first;
     const { companyId, agentId, runtimeRoot } = fixture.current;
@@ -121,7 +134,7 @@ describeEmbeddedPostgres("admission during a warm close", () => {
       const [accepted] = await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, runId));
       expect(accepted!.resultId).toBeTruthy();
       expect(accepted!.leaseOwner).toBeNull();
-      if (scenario === "heartbeat retry") {
+      if (stopCase) {
         const member = randomUUID();
         await db.insert(authUsers).values({ id: member, name: "Member", email: `${member}@example.invalid`, createdAt: new Date(), updatedAt: new Date() });
         await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: member, membershipRole: "owner", status: "active" });
@@ -132,7 +145,7 @@ describeEmbeddedPostgres("admission during a warm close", () => {
         await db.update(issues).set({ status: "todo", executionRunId: null, checkoutRunId: null, responsibleUserId: member,
           workspaceSelection: { version: 1, source: "explicit", selection: { kind: "task_directory" } } }).where(eq(issues.id, issueId));
         warmSessionReleaseWait.closeTimeoutMs = 250;
-        await withObjectLog(async () => {
+        {
           // Invoke the actual reservation while the heartbeat holds its pre-admission run and log writer.
           const heartbeat = heartbeatService(db, { beforeNativeRuntimeSelection: async next => {
             await reserveWarmNativeInstructionDirectory({ companyId, agentId, runId: next, previousRunId: runId,
@@ -167,16 +180,37 @@ describeEmbeddedPostgres("admission during a warm close", () => {
             heartbeatRunId: waiter, provider: "test-only", providerLeaseId, leasePolicy: "reuse_by_environment",
             metadata: { driver: "sandbox", agentId, pluginId: randomUUID(), sandboxLeaseAcquisition: { outcome: "resumed", providerLeaseId } },
           }).returning();
-          await heartbeat.cancelRun(waiter, "Cancelled while preparing", {
-            resultJson: { cancelledByActorType: "user", cancelledByUserId: member },
-          });
+          const prerequisite = scenario === "reopened dependency" ? randomUUID() : null;
+          if (prerequisite) {
+            await db.update(issues).set({ status: "in_progress" }).where(eq(issues.id, issueId));
+            await db.insert(issues).values({ id: prerequisite, companyId, title: "Prerequisite", status: "done" });
+            await db.insert(issueRelations).values({ companyId, issueId: prerequisite, relatedIssueId: issueId, type: "blocks" });
+          }
+          if (scenario === "agent pause") {
+            await db.update(agents).set({ status: "paused" }).where(eq(agents.id, agentId));
+            await heartbeat.cancelActiveForAgent(agentId);
+          } else if (scenario === "interrupting comment") {
+            await heartbeat.cancelRun(waiter, "Interrupted by a user comment", {
+              errorCode: "operator_interrupted", resultJson: { operatorInterrupted: true,
+                interruptionSource: "issue_comment_interrupt", interruptedIssueId: issueId,
+                interruptedByActorType: "user", interruptedByActorId: member,
+                cancelledByActorType: "user", cancelledByUserId: member },
+            });
+          } else {
+            await heartbeat.cancelRun(waiter, "Cancelled while preparing", {
+              resultJson: { cancelledByActorType: "user", cancelledByUserId: member },
+            });
+          }
           await heartbeat.drainActiveRunExecutions();
           const stopped = async () => (await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, waiter)))[0]!;
           const hold = async () => (await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.fingerprint,
             `legacy-execution:${waiter}`)))[0];
           const task = async () => (await db.select().from(issues).where(eq(issues.id, issueId)))[0]!;
           expect(await stopped()).toMatchObject({ status: "cancelled", executionStage: "settled", runtimeMode: "legacy",
-            resultJson: { preDispatchCancellationSettledAt: expect.any(String) } });
+            errorCode: scenario === "agent pause" ? "agent_paused" : scenario === "interrupting comment" ? "operator_interrupted" : "cancelled" });
+          expect.soft((await stopped()).resultJson?.preDispatchCancellationSettledAt).toEqual(expect.any(String));
+          if (scenario === "agent pause") expect((await stopped()).resultJson?.cancellation)
+            .toMatchObject({ expected: true, source: "control_plane" });
           expect((await stopped()).resultJson?.executionRecovery).toBeUndefined();
           expect((await db.select().from(environmentLeases).where(eq(environmentLeases.id, borrowed!.id)))[0])
             .toMatchObject({ status: "active", metadata: { warmCloseOwed: { leaseId: borrowed!.id } } });
@@ -186,10 +220,15 @@ describeEmbeddedPostgres("admission during a warm close", () => {
           await settleUnrecoverableExecutions(db);
           expect(await hold()).toMatchObject({ status: "resolved", outcome: "blocked" });
           expect((await task()).status).toBe("blocked");
+          if (prerequisite) {
+            expect((await hold())?.evidence.legacyCancellationBlock).toMatchObject({ previousStatus: "in_progress" });
+            await db.update(issues).set({ status: "todo" }).where(eq(issues.id, prerequisite));
+          }
           const [savedWake] = await db.insert(agentWakeupRequests).values({ companyId, agentId, source: "issue",
             reason: "issue_commented", status: "deferred_issue_execution", payload: { issueId } }).returning();
           release();
           await expect.poll(() => collected).toBe(true);
+          expect(await readFile(saved, "utf8")).toBe("instruction data");
           await heartbeat.sweepOrphanedActiveLeases({ backoffMs: 0, companyId, leaseId: borrowed!.id });
           const claim = await runtime.claimPredecessorStopOnly({ companyId, leaseId: borrowed!.id, heartbeatRunId: waiter });
           expect(claim).toBeTruthy();
@@ -229,15 +268,21 @@ describeEmbeddedPostgres("admission during a warm close", () => {
             const settle = (attemptId: string) => settleStopOnlyCleanup(db, claim!.snapshot, { attemptId, receipt });
             expect(await settle(randomUUID())).toBeNull();
             expect((await task()).status).toBe("blocked");
-            expect(await settle(claim!.attemptId)).toMatchObject({ status: "released", cleanupStatus: "success" });
+            const result = await settle(claim!.attemptId).catch(error => error);
+            const [released] = await db.select().from(environmentLeases).where(eq(environmentLeases.id, borrowed!.id));
+            expect(released).toMatchObject({ status: "released", cleanupStatus: "success",
+              metadata: { sandboxStopAndRetainReceipt: { runId: waiter, leaseId: borrowed!.id, providerLeaseId } } });
+            expect(result).toMatchObject({ status: "released", cleanupStatus: "success" });
             expect(await settle(claim!.attemptId)).toBeNull();
-            expect((await stopped()).resultJson).toMatchObject({ executionRecovery: { kind: "bootstrap", providerWorkStarted: false },
-              executionCancellation: { state: "acknowledged", proof: "preparation_settled" } });
+            expect((await stopped()).resultJson?.executionRecovery).toMatchObject({ kind: "bootstrap", providerWorkStarted: false });
+            if (scenario !== "agent pause") expect((await stopped()).resultJson?.executionCancellation)
+              .toMatchObject({ state: "acknowledged", proof: "preparation_settled" });
             expect((await hold())?.outcome).toBe("false_positive");
-            expect((await task()).status).not.toBe("blocked");
+            if (prerequisite) expect((await task()).status).toBe("blocked");
+            else expect((await task()).status).not.toBe("blocked");
             expect(notices).toEqual([{ companyId, requestId: savedWake!.id, immediate: true }]);
           } finally { unsubscribe(); }
-        });
+        }
         return;
       }
       const check = async (action: "finish" | "deadline" | "stop" | "lease_lost") => {
@@ -349,7 +394,6 @@ describeEmbeddedPostgres("admission during a warm close", () => {
       expect(await readFile(saved, "utf8")).toBe("instruction data");
       await retryRelease?.();
     } finally {
-      if (scenario === "heartbeat retry") vi.unstubAllEnvs();
       warmSessionReleaseWait.closeTimeoutMs = original;
       release();
       await closeIdleWarmNativeSessionsForRestart();
