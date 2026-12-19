@@ -793,7 +793,7 @@ describe.skipIf(!support.supported)("another person's primary agent is read-only
       .where(and(eq(activityLog.entityId, id), eq(activityLog.action, action)));
     // A series the member scheduled into the owner's chat before the rule; the owner then makes the chat private.
     const [made] = await server.db.insert(scheduledBoardPosts).values({ companyId, target: chatId, issueId: chatId, intervalMs: 3_600_000,
-      message: "A series from before", nextRunAt: new Date(Date.now() - 5_000), status: "scheduled", authorUserId: member }).returning();
+      message: "A series from before", nextRunAt: new Date(Date.now() + 3_600_000), status: "scheduled", authorUserId: member }).returning();
     expect(await status(owner, "PATCH", `/issues/${chatId}`, { visibility: "private" }), "the owner makes the chat private").toBe(200);
     const wakes: string[] = [];
     const tick = async () => {
