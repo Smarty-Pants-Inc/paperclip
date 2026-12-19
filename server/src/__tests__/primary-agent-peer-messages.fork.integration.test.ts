@@ -438,19 +438,27 @@ describe.skipIf(!recoveryPostgresSupport.supported)("primary agents acting for d
     await db.select({ id: scheduledBoardPosts.id }).from(scheduledBoardPosts).where(eq(scheduledBoardPosts.id, id)).for("share");
   }
 
-  it.each(["current", "missing", "plugin", "duplicate", "wrong author", "unbound", "terminated"])(
+  it.each(["current", "missing", "no run", "plugin", "duplicate", "wrong author", "unbound", "recipient changed", "both changed", "new primary", "terminated"])(
     "scheduled peer delivery requires current contact and one creation record: %s", async state => {
       const { companyId, agentId, peer, chat, runId } = await conversation("member", "open");
       const { db } = server;
       const [post] = await db.insert(scheduledBoardPosts).values({ companyId, issueId: chat, target: chat,
         authorAgentId: agentId, message: "Scheduled reminder", status: "scheduled", nextRunAt: new Date(Date.now() + 3600000) }).returning();
-      const created = { companyId, actorType: "agent", actorId: agentId, agentId, runId, action: "schedule.created",
+      const created = { companyId, actorType: "agent", actorId: agentId, agentId, runId: state === "no run" ? null : runId, action: "schedule.created",
         entityType: "scheduled_board_post", entityId: post!.id };
       if (state !== "missing") await db.insert(activityLog).values({ ...created,
         actorType: state === "plugin" ? "plugin" : "agent", actorId: state === "wrong author" ? peer : agentId });
       if (state === "duplicate") await db.insert(activityLog).values(created);
-      if (state === "unbound") await db.update(userCompanyPreferences).set({ primaryAgentId: null })
+      if (state === "unbound" || state === "both changed") await db.update(userCompanyPreferences).set({ primaryAgentId: null })
         .where(and(eq(userCompanyPreferences.companyId, companyId), eq(userCompanyPreferences.primaryAgentId, agentId)));
+      if (state === "recipient changed" || state === "both changed") await db.update(userCompanyPreferences).set({ primaryAgentId: null })
+        .where(and(eq(userCompanyPreferences.companyId, companyId), eq(userCompanyPreferences.primaryAgentId, peer)));
+      if (state === "new primary") {
+        const replacement = randomUUID();
+        await db.insert(agents).values({ id: replacement, companyId, name: "Replacement", adapterType: "paperclip_runner" });
+        await db.update(userCompanyPreferences).set({ primaryAgentId: replacement })
+          .where(and(eq(userCompanyPreferences.companyId, companyId), eq(userCompanyPreferences.primaryAgentId, peer)));
+      }
       if (state === "terminated") await db.update(agents).set({ status: "terminated" }).where(eq(agents.id, agentId));
       await deliverSchedule(post!.id);
       const comments = await db.select({ agent: issueComments.authorAgentId }).from(issueComments).where(eq(issueComments.issueId, chat));
