@@ -8455,10 +8455,13 @@ async function migrateRunnerdStateRoot(input: {
       if (verification === "terminal_state_indeterminate" && !input.retainedWarmOwnerRunId
         && (!input.restartRecovery || input.restartRecovery.kind === "bootstrap_incomplete")
         && await piConversationReplacedAfterUnprovenRetirement(input.db, input.execution, input.runnerExecutionTarget)) {
-        if (harnessBackupCandidates(scoped).some(candidate => existsSync(resolve(candidate, "manifest.json")))) return;
+        // Only a save staging can take for THIS execution (the same verification: a Pi model change since the save,
+        // for example, changes its fingerprint). A manifest alone is not one.
+        if (await verifyNativeHarnessBackupStreamed({ db: input.db, root: scoped, execution: input.execution,
+          runnerInstanceId: identity.runnerInstanceId })) return;
         throw new NativeCheckpointResumeRefusedError("pi_history_resume_refused",
           "pi_history_resume_refused: this conversation's box was replaced after its previous run could not be retired, and "
-          + "the store holds no save to restore onto the new box; not replaced by a new conversation",
+          + "the store holds no save this run can restore onto the new box; not replaced by a new conversation",
           { conversationHold: NATIVE_CONVERSATION_HOLD_CAUSE });
       }
       // Name the failed retirement proof: the shared error otherwise hides
