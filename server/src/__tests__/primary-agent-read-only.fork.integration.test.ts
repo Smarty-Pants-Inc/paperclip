@@ -38,7 +38,7 @@ describe.skipIf(!support.supported)("another person's primary agent is read-only
 
   beforeAll(async () => {
     process.env.PAPERCLIP_AGENT_JWT_SECRET = randomUUID();
-    server = await startRunnerApiTestServer({ humanSessions: true });
+    server = await startRunnerApiTestServer({ humanSessions: true, manualScheduledPosts: true });
     await instanceSettingsService(server.db).updateExperimental({ enableAgentChat: true });
     companyId = (await server.fixture({ connectionScenario: "fresh", disableWakeOnDemand: true })).companyId;
     // One sign-in each: the auth endpoint rate-limits repeated sign-ins.
