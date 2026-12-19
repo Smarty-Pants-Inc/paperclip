@@ -9477,20 +9477,20 @@ function matchesNativeSessionContinuation(
     codeModeEnabled: options.codeModeEnabled,
     recordedToolContractFingerprint: options.recordedPreviousToolContractFingerprint,
   };
-  // The selected checkpoint may continue cold. Never substitute the old
-  // context for the separate live process digest / reuse check.
-  const connectorCarry = reboundConnectorCarry(current);
-  if (connectorCarry && previous.binding.runId !== current.binding.runId) {
-    return "runtimeContext" in current && matchesPriorConnectorContext(previous, current, toolRefreshOnResume, connectorCarry) &&
-      nativeSessionConfigDigest({ ...previous, runtimeContext: current.runtimeContext } as NativeExecutionInput, previousOptions) === currentDigest;
-  }
-  if (nativeSessionConfigDigest(previous, previousOptions) === currentDigest) return true;
   // The matcher proves both providers are Pi, so the substitution preserves the admitted schema.
   const saved = previous.binding.runId !== current.binding.runId &&
     previous.binding.issueId === current.binding.issueId &&
     nativeSessionProvidersMatchAcrossPiSelections(previous.provider, current.provider)
     ? { ...previous, provider: current.provider } as NativeExecutionInput
     : previous;
+  // Verify the original checkpoint. Apply the same cross-turn Pi selection as
+  // cold rebind only to the continuation digest, never to live process reuse.
+  const connectorCarry = reboundConnectorCarry(current);
+  if (connectorCarry && previous.binding.runId !== current.binding.runId) {
+    return "runtimeContext" in current && matchesPriorConnectorContext(previous, current, toolRefreshOnResume, connectorCarry) &&
+      nativeSessionConfigDigest({ ...saved, runtimeContext: current.runtimeContext } as NativeExecutionInput, previousOptions) === currentDigest;
+  }
+  if (nativeSessionConfigDigest(previous, previousOptions) === currentDigest) return true;
   if (saved !== previous && nativeSessionConfigDigest(saved, previousOptions) === currentDigest) return true;
   // smarty-dev#25608: a new version of the same selected skills continues a Pi
   // session. The process is still not reused (its digest differs), so a new Pi

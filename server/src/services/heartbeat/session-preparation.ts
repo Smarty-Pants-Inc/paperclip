@@ -321,7 +321,7 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
       && compatibleConfigMetadata[index]!.fingerprint === storedConfig.fingerprint));
   const configuredModel =
     readConfiguredModelFromAdapterConfig(runtimeConfig);
-  // #28243: replay just the pre-b81fb509 delivery, never a combination of
+  // Replay just the pre-b81fb509 delivery, never a combination of
   // exceptions. Always publish the current metadata, even on a match.
   const savedId = readNonEmptyString(taskSessionDecodedParams?.sessionId);
   let priorConnector: ConnectorCarry | undefined;

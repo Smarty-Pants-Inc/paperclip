@@ -1,4 +1,4 @@
-// #28243: remove after the last session saved before b81fb509 is gone.
+// Remove once no resumable session saved before b81fb509 remains.
 // No old content is published. Reconstruct only the identity of the old files,
 // from this preparation's authorized assignments and trusted connector assets.
 import { Buffer } from "node:buffer";
