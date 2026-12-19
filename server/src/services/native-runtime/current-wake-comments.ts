@@ -628,6 +628,12 @@ function buildPage(
   };
 }
 
+// Fork: lock the task before the joined run, as automatic steering and wake admission do.
+async function lockWakeIssue(tx: Pick<Db, "select">, { companyId, issueId }: { companyId: string; issueId: string }) {
+  await tx.select({ id: issues.id }).from(issues)
+    .where(and(eq(issues.id, issueId), eq(issues.companyId, companyId))).for("update");
+}
+
 export async function readCurrentWakeComments(
   db: Db,
   binding: CurrentWakeCommentsBinding,
@@ -647,6 +653,7 @@ export async function readCurrentWakeComments(
   const inputCursor = request.cursor ?? null;
 
   return db.transaction(async (tx) => {
+    await lockWakeIssue(tx, binding);
     const locked = await tx
       .select({
         run: heartbeatRuns,
@@ -776,6 +783,7 @@ export async function assertCurrentWakeCommentsRead(
   expectedBinding?: CurrentWakeCommentsBinding | null,
 ): Promise<void> {
   await db.transaction(async (tx) => {
+    await lockWakeIssue(tx, input);
     const locked = await tx
       .select({
         resultJson: heartbeatRuns.resultJson,
