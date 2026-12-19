@@ -36,7 +36,7 @@ import { personRetryOwedQuestionIds } from "../fresh-continuation-retry-fold.js"
 import { materializeNativeInteractionResponses } from "./native-interaction-bridge.js";
 import { buildNativeExecutionInput } from "./native-execution-input.js";
 import { nativeRuntimeContextFixture } from "./runtime-context.test-fixture.js";
-import { buildNativeCompletionContract } from "./completion-contracts.js";
+import { buildNativeCompletionContract, NATIVE_COMPLETION_CONTRACT_SCHEMA } from "./completion-contracts.js";
 import { settleReportedChatCompletions } from "../chat-completion-delivery.js";
 import { readBoardQueuedComments } from "../../modules/wake-queue/index.js";
 import { queuedCommentIdsFromRunContext, queuedCommentIdsFromWakePayload } from "../../lib/queued-comment-context.js";
@@ -1268,7 +1268,7 @@ suite("the final text of a chat run that makes its own card or ends yielded", ()
     const native = buildNativeExecutionInput({ companyId, agentId, runId: runs[0]!.id, issue: issue!, taskPrompt: "", wakePayload, interactionResponses,
       conversationMode: true, resumedSession: true, provider: "pi_rpc", normalizedSessionId: randomUUID(), runtimeContext: nativeRuntimeContextFixture(),
       workspace: { id: runs[0]!.id, cwd: "/workspace", repoUrl: null, repoRef: null, branchName: null },
-      completionContract: { id: randomUUID(), sha256: `sha256:${"a".repeat(64)}`, schemaVersion: "paperclip.completion-contract.v1",
+      completionContract: { id: randomUUID(), sha256: `sha256:${"a".repeat(64)}`, schemaVersion: NATIVE_COMPLETION_CONTRACT_SCHEMA,
         contract: buildNativeCompletionContract(issue!, { revision: 1 }) } });
     expect(native.interactionResponses.map(item => [item.interactionId, item.response.status])).toEqual([[settled.cardId, "cancelled"]]);
     for (const text of ["Should this move to billing?", "And also check billing.", THIRD]) expect(native.task.prompt).not.toContain(text);
