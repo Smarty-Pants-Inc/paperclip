@@ -3,7 +3,7 @@ import request from "supertest";
 import { and, eq } from "drizzle-orm";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { agentWakeupRequests, agents, authUsers, chatCompletionDeliveries, chatTaskHandoffs, companies, companyMemberships,
-  heartbeatRunEvents, heartbeatRuns, issueComments, issues } from "@paperclipai/db";
+  heartbeatRunEvents, heartbeatRuns, issueComments, issueQuestionResponseDeliveries, issues } from "@paperclipai/db";
 import { acknowledgeChatCompletionReply } from "../services/chat-completion-delivery.js";
 import { findCommentaryBeforeOwnCard } from "../services/chat-prose-beside-card.js";
 import { issueService } from "../services/issues.js";
@@ -14,6 +14,7 @@ import { createHeartbeatRunState } from "../services/heartbeat/run-state.js";
 import { PaperclipRunnerToolAuthority } from "../services/native-runtime/paperclip-runner-tool-authority.js";
 import { issueThreadInteractionService } from "../services/issue-thread-interactions.js";
 import { nativeQuestionSourceCommentId } from "../services/native-runtime/native-question-source.js";
+import { projectNativeRuntimeRequest } from "../services/native-runtime/native-question-bridge.js";
 import { appendHeartbeatRunEvent } from "../services/heartbeat-run-events.js";
 import { claimFirstTurnQueuedInput, readFirstTurnQueuedInputReceipt } from "../services/native-runtime/first-turn-queued-input.js";
 import { deliveredQueuedCommentIds, firstTurnDeliveredCommentIds, recordTaskHistoryRead } from "../services/queued-comment-delivery.js";
@@ -499,6 +500,42 @@ describe.skipIf(!support.supported)("a chat's report run and the person's messag
     await releaseReportRun(f);
     expect.soft(await delivered(f, [message])).toEqual(answersOpening ? [message] : []);
     expect(await runsTaking(f, message)).toHaveLength(answersOpening ? 0 : 1);
+  }, 60_000);
+
+  it.each([true, false])("a live clarification is not a handoff when the report resumes (published=%s)", async published => {
+    const f = await chatWithQueuedReport();
+    await db.update(agents).set({ adapterConfig: { provider: "codex" } })
+      .where(and(eq(agents.companyId, f.companyId), eq(agents.id, f.agentId)));
+    const message = await send(f, "Export March, please");
+    await seal(f);
+    await accept(f);
+    const runId = f.reportRunId, normalizedSessionId = randomUUID(), sourceInstanceId = randomUUID();
+    const card = await projectNativeRuntimeRequest({ db, binding: { ...f, runId, normalizedSessionId, runnerSourceInstanceId: sourceInstanceId },
+      event: { schema: "paperclip.prp.event.v1", schemaVersion: 1, sourceEventId: randomUUID(), sourceSeq: 1, priority: 0,
+        sourceKind: "runner", sourceInstanceId, normalizedSessionId, runId, turnId: "turn-1", emittedAt: new Date().toISOString(),
+        eventType: "runtime_request.created", payload: { request: { schema: "paperclip.runtime_request.v2", requestId: randomUUID(),
+          requestKind: "runtime", type: "input", status: "pending", input: { schema: "paperclip.question_set.v1",
+            questions: [{ id: "format", prompt: "Which format?", required: true, answerMode: "single_select",
+              options: [{ id: "csv", label: "CSV" }, { id: "pdf", label: "PDF" }] }] } } } } });
+    expect(card).toMatchObject({ continuationPolicy: "none", sourceCommentId: message, sourceRunId: runId });
+    const answered = await issueThreadInteractionService(db).answerQuestions({ companyId: f.companyId, id: f.issueId }, card!.id,
+      { answers: [{ questionId: "format", optionIds: ["csv"] }] }, { userId: OWNER });
+    expect(answered.status).toBe("answered");
+    // Persist the delivery receipt of request.resolve, not a new continuation wake. The
+    // person answered the provider's clarification, not the other way around.
+    const d = issueQuestionResponseDeliveries;
+    expect(await db.update(d).set({ status: "delivered", deliveryMode: "steered", targetRunId: runId, acknowledgedAt: new Date() })
+      .where(and(eq(d.companyId, f.companyId), eq(d.issueId, f.issueId), eq(d.interactionId, card!.id), eq(d.sourceRunId, runId)))
+      .returning({ id: d.id })).toHaveLength(1);
+    if (published) await reply(f, "Here is the March export in CSV.");
+    else await supersede(f);
+    await endReport(f, "succeeded");
+    expect.soft([...await firstTurnDeliveredCommentIds(db, { ...f, commentIds: [message] })]).toEqual(published ? [message] : []);
+    await releaseReportRun(f);
+    expect.soft(await delivered(f, [message])).toEqual(published ? [message] : []);
+    expect.soft(await runsTaking(f, message)).toHaveLength(published ? 0 : 1);
+    expect((await conversationOwedInputs(db, f.companyId, [f.issueId])).get(f.issueId))
+      .toEqual(published ? undefined : expect.objectContaining({ commentId: message, deliveryOwner: true }));
   }, 60_000);
 
   it.each([[true, false], [false, false], [true, true], [false, true]] as const)(
