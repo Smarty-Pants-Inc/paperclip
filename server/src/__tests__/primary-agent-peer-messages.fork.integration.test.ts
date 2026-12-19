@@ -4,7 +4,7 @@ import { and, eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
   agentConfigRevisions, agents, agentTaskSessions, agentWakeupRequests, authUsers, companyMemberships,
-  heartbeatRunEvents, heartbeatRuns, instanceUserRoles,
+  heartbeatRunEvents, heartbeatRuns, instanceUserRoles, issueRecoveryActions,
   issueComments, issues, principalPermissionGrants, projects, userCompanyPreferences,
 } from "@paperclipai/db";
 import type { Request } from "express";
@@ -351,6 +351,26 @@ describe.skipIf(!recoveryPostgresSupport.supported)("primary agents acting for d
     const second = await wake();
     expect(await saved()).toContainEqual({ status: "deferred_issue_execution", runId: null });
     expect(second).toEqual({ status: "skipped", reason: "heartbeat.deferred_issue_execution", deferred: true });
+  });
+
+  it.each(["wakeup", "heartbeat/invoke"])("does not promise a saved peer wake for a recovery diagnostic via %s", async path => {
+    const { companyId, peer, chat, responseFor } = await conversation("member", "open");
+    const { db } = server;
+    await db.update(agents).set({ runtimeConfig: { heartbeat: { wakeOnDemand: true } } }).where(eq(agents.id, peer));
+    await db.update(issues).set({ status: "in_progress" }).where(eq(issues.id, chat));
+    const runId = randomUUID();
+    await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId: peer, issueId: chat,
+      status: "failed", invocationSource: "on_demand", finishedAt: new Date() });
+    await db.insert(issueRecoveryActions).values({ companyId, sourceIssueId: chat, kind: "active_run_watchdog",
+      cause: "native_continuation_requires_reconciliation", fingerprint: `native:${runId}`, status: "active",
+      ownerType: "system", attemptCount: 1, nextAction: "Confirm the prior run", evidence: { runId } });
+    const response = await responseFor(`/agents/${peer}/${path}`, { source: "on_demand", payload: { issueId: chat } });
+    expect(response.status).toBe(202);
+    const rows = await db.select({ status: agentWakeupRequests.status, reason: agentWakeupRequests.reason,
+      finishedAt: agentWakeupRequests.finishedAt, runId: agentWakeupRequests.runId }).from(agentWakeupRequests)
+      .where(and(eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.agentId, peer)));
+    expect(rows).toEqual([{ status: "skipped", reason: "execution_reconciliation_required", finishedAt: expect.any(Date), runId: null }]);
+    expect(await response.json()).toEqual({ status: "skipped", reason: "heartbeat.not_admitted" });
   });
 
   it("keeps the original self wake response", async () => {
