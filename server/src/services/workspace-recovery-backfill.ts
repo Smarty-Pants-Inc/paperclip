@@ -1,13 +1,17 @@
 import { and, asc, eq, inArray, sql } from "drizzle-orm";
 import { agentWakeupRequests, environmentLeases, heartbeatRuns, issues, issueRecoveryActions, type Db } from "@paperclipai/db";
 import { adoptSystemRecovery } from "./system-recovery.js";
+import { settledSupersededReviewHoldSql } from "./superseded-review-guard.js";
 import { awaitingWorkspaceAdoption, terminalWorkspaceRunStates, workspaceExportCauses } from "./workspace-recovery-source.js";
 
 /** Progress lives on each source, so restarts and additional servers neither
  * restart a global scan nor grant a second policy-adoption budget. */
 export async function adoptHistoricalWorkspaceRecoveries(db: Db) {
-  const rows = await db.select().from(issueRecoveryActions).where(awaitingWorkspaceAdoption("restore_or_export"))
-    .orderBy(asc(issueRecoveryActions.id)).limit(50);
+  // Exclude settled reviews before the limit so they cannot fill the page on every pass.
+  const rows = await db.select().from(issueRecoveryActions).where(and(
+    awaitingWorkspaceAdoption("restore_or_export"),
+    sql`not ${settledSupersededReviewHoldSql()}`,
+  )).orderBy(asc(issueRecoveryActions.id)).limit(50);
   for (const action of rows) await adoptSystemRecovery(db, {
     companyId: action.companyId, issueId: action.sourceIssueId, actionId: action.id, runId: String(action.evidence.runId),
   });
@@ -73,7 +77,9 @@ export async function adoptHistoricalWorkspaceRecoveries(db: Db) {
     }).returning())[0];
     if (existing && !existing.evidence.historicalWorkspaceSource) await tx.update(issueRecoveryActions).set({
       evidence: sql`${issueRecoveryActions.evidence} || ${JSON.stringify({ historicalWorkspaceSource })}::jsonb`,
-    }).where(eq(issueRecoveryActions.id, action.id));
+    }).where(and(eq(issueRecoveryActions.id, action.id),
+      // Ours: a superseded review's settled hold (either receipt) stays exactly as settled: it is never given a source again.
+      sql`not ${settledSupersededReviewHoldSql()}`));
     await adoptSystemRecovery(tx as unknown as Db, { companyId: run.companyId, issueId: issue.id, runId: run.id, actionId: action.id });
     const adoption = { policyVersion: 1, actionId: action.id };
     await tx.update(heartbeatRuns).set({ resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) ||

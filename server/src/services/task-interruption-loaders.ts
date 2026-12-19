@@ -446,6 +446,7 @@ export type BatchedRecoveryActionRow = {
   continuationDelivery: string | null;
   continuationRunId: string | null;
   hasSystemRecovery: boolean;
+  supersededReviewSettledRunId: string | null;
   systemRecovery: unknown;
   systemRecoveryState: string | null;
   systemRecoveryActiveAt: unknown;
@@ -566,6 +567,9 @@ export async function loadBatchedRecoveryActions(
       continuationDelivery: sql<string | null>`${issueRecoveryActions.evidence}->>'continuationDelivery'`,
       continuationRunId: sql<string | null>`${issueRecoveryActions.evidence}->>'continuationRunId'`,
       hasSystemRecovery: sql<boolean>`${issueRecoveryActions.evidence} ? 'systemRecovery'`,
+      // Ours: a superseded review's settlement (either receipt) names the run it settled.
+      supersededReviewSettledRunId: sql<string | null>`coalesce(${issueRecoveryActions.evidence}#>>'{supersededReviewSettlement,runId}',
+        ${issueRecoveryActions.evidence}#>>'{supersededReview,runId}')`,
       systemRecovery: sql<unknown>`${issueRecoveryActions.evidence}->'systemRecovery'`,
       systemRecoveryState: sql<string | null>`${issueRecoveryActions.evidence}#>>'{systemRecovery,state}'`,
       systemRecoveryActiveAt: sql<unknown>`${issueRecoveryActions.evidence}->'systemRecoveryActiveAt'`,
@@ -632,7 +636,14 @@ export function deriveRecoveryActionViews(params: {
 
   const actionMap = new Map<string, Pick<typeof issueRecoveryActions.$inferSelect, "updatedAt" | "evidence">>();
   for (const row of recoveryRows) {
+    // Ours: a superseded review's settlement of the run is its outcome, and wins the projection (no Retry of the stopped review).
+    if (row.supersededReviewSettledRunId && row.supersededReviewSettledRunId === row.runId && runIdSet.has(row.runId)) {
+      actionMap.set(row.sourceIssueId, { updatedAt: row.updatedAt, evidence: {
+        ...(row.hasSystemRecovery ? { systemRecovery: row.systemRecovery } : {}), supersededReviewSettledRunId: row.runId } });
+      continue;
+    }
     if (!row.hasSystemRecovery || !row.runId || !runIdSet.has(row.runId)) continue;
+    if (actionMap.get(row.sourceIssueId)?.evidence.supersededReviewSettledRunId === row.runId) continue;
     // R53: the hold left active as the person's wait after a restore wins the projection.
     const restoredWait = row.gitStateRestored !== null && ["active", "escalated"].includes(row.status);
     if (!actionMap.has(row.sourceIssueId) || restoredWait) {

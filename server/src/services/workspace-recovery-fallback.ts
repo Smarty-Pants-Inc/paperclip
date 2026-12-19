@@ -3,16 +3,15 @@ import { createReadStream } from "node:fs";
 import { mkdtemp, readdir, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { and, eq, inArray, ne, or, sql } from "drizzle-orm";
+import { and, eq, inArray, isNull, ne, or, sql } from "drizzle-orm";
 import {
   agentWakeupRequests, assets, environmentLeases, environments, executionWorkspaces, executionWorkspaceSnapshots, heartbeatRuns,
-  issueAttachments, issueRecoveryActions, issues, nativeRunFinalizations, statusDecisionEffects, toolInvocations, workspaceOperations, type Db,
+  issueAttachments, issueRecoveryActions, issues, nativeRunFinalizations, statusDecisionEffects, workspaceOperations, type Db,
 } from "@paperclipai/db";
 import { readRemoteWorkspaceAuthority, remoteWorkspaceRunReferenceSchema, type Environment, type EnvironmentLease, type ExecutionReconciliation } from "@paperclipai/shared";
 import { createTarballFromDirectory } from "@paperclipai/adapter-utils/sandbox-managed-runtime";
 import { logger } from "../middleware/logger.js";
 import { assertWorkspaceFilePathAllowed } from "./workspace-file-resources.js";
-import { getSecretProvider } from "../secrets/provider-registry.js";
 import { getStorageService } from "../storage/index.js";
 import { adapterExecutionControls } from "./adapter-execution-control.js";
 import { persistActivity, publishActivity } from "./activity-log.js";
@@ -25,6 +24,9 @@ import { hasRecoveredCleanupStopReceipt, hasRemoteTerminationReceipt } from "./r
 import { abandonUnverifiedRemoteWorkspaceEpoch } from "./remote-workspace-epoch-abandonment.js";
 import { hasStopOnlyCleanup, prepareHistoricalSandboxStopVerification, prepareSandboxStopAndRetain, restoreSandboxStopAfterFailedRestart, settleStopOnlyCleanup } from "./sandbox-stop-and-retain.js";
 import { holdOwnsBlockedStatus } from "./recovery-hold-blocked-status.js";
+import { isServerSupersededGitHubReview, isServerSupersessionCancellation, supersededReviewPersonStop } from "./explicit-native-continuation.js";
+import { personVetoOnTask, SUPERSEDED_REVIEW_REPLAY, supersededReviewSettleVerdict, uncertainExternalAction } from "./superseded-review-guard.js";
+import { promoteDeferredWorkIntents } from "./work-intent-outbox.js";
 import { withNativeWorkspaceFinalizationOwnership } from "./native-runtime/native-workspace-finalization-ownership.js";
 import { NATIVE_NO_REPLAY_HOLD_CAUSE, PERMANENT_SOURCE_RETRY_CLASSES, RETAINED_SOURCE_FALLBACK_CHECK_KEY, UNVERIFIABLE_SOURCE_CODES, isRetainedFileHold,
   isSupersededWorkspaceExportHold, retainedHoldFallbackEligible } from "./workspace-recovery-fallback-discovery.js";
@@ -52,7 +54,7 @@ const FALLBACK_RECHECK_MS = 5 * 60_000;
 const FALLBACK_MAX_CHECKS = 12;
 const outOfScopeReasons = ["not_unverifiable_source_hold", "not_remote_workspace_source"];
 const transientReasons = ["writer_active", "workspace_operation_running", "execution_not_stopped", "side_effect_pending",
-  "allocation_in_use", "ownership_busy", "fallback_failed", "source_changed"];
+  "person_stop_settling", "allocation_in_use", "ownership_busy", "fallback_failed", "source_changed"];
 const object = (value: unknown): Record<string, unknown> => value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
 
 type Source = { companyId: string; issueId: string; runId: string; actionId: string };
@@ -76,28 +78,8 @@ export function retainedSourceFallbackNote(input: { runId: string; snapshotId: s
     + "Its completed external actions remain recorded and must not be repeated.";
 }
 
-async function uncertainExternalAction(db: Db, run: typeof heartbeatRuns.$inferSelect) {
-  for (const receipt of Object.values(object(run.resultJson?.apiToolReceipts)).map(object)) {
-    let result = object(receipt.result);
-    if (receipt.encryptedResult) {
-      try {
-        result = object(JSON.parse(await getSecretProvider("local_encrypted").resolveVersion({ material: object(receipt.encryptedResult), externalRef: null })));
-      } catch { return true; }
-    }
-    if (receipt.state !== "completed" || result.outcome === "unknown" || result.error === "api_outcome_unknown") return true;
-    // A definite client rejection had no effect. Anything else that is not ok is unknown.
-    const definiteRejection = result.ok === false && typeof result.status === "number" && result.status >= 400 && result.status < 500 && result.status !== 408;
-    if (result.ok !== true && !definiteRejection) return true;
-  }
-  // Semantic control-plane receipts are written in the same transaction as
-  // their effect, so they are never uncertain. Upstream tool calls can be.
-  const [invocation] = await db.select({ id: toolInvocations.id }).from(toolInvocations).where(and(
-    eq(toolInvocations.companyId, run.companyId), eq(toolInvocations.runId, run.id),
-    sql`${toolInvocations.riskLevel} is distinct from 'read'`,
-    inArray(toolInvocations.status, ["executing", "failed", "timed_out"]),
-    sql`${toolInvocations.startedAt} is not null`)).limit(1);
-  return Boolean(invocation);
-}
+// The run's writes whose outcome is unknown: the guard owns the check, shared with the following-work settlement.
+export { uncertainExternalAction };
 
 /** Every fact the fallback depends on, read in the existing lock order:
  * task, coordinator, run, recovery action, then workspace. */
@@ -300,6 +282,10 @@ async function confirmSourceAllocationStopped(db: Db, input: Source & { environm
 const STOPPED_RUN_MESSAGE_ROUTE =
   "Send a message to continue this task from the last saved version. You stopped the run, so it does not continue by itself.";
 
+/** The person's route on a superseded review's kept block: nothing continues the task by itself. */
+const SUPERSEDED_REVIEW_WAIT_ROUTE =
+  "Send a message to continue this task. A newer review replaced the stopped one, so nothing continues it by itself.";
+
 /** The person's route on a superseded review's kept block: the stopped review is never continued by itself. */
 const SUPERSEDED_REVIEW_MESSAGE_ROUTE =
   "Send a message to continue this task from the last saved version. A newer review replaced the stopped one, so it does not continue by itself.";
@@ -319,6 +305,8 @@ export async function continueFromLastSavedWorkspace(input: Source & {
   const { db } = input;
   const initial = await inspectFallback(db, input, false);
   if (initial.kind !== "eligible") return initial;
+  // A server-superseded review whose person's Pi Stop is still settling is decided once that press settles.
+  if (await preparedOnlySupersededReviewState(db, initial.run) === "defer") return { kind: "ineligible", reason: "person_stop_settling" };
   // An unstopped source in a sandbox another lease holds waits; nothing is read or stopped.
   const [sourceLease] = await db.select().from(environmentLeases).where(and(eq(environmentLeases.companyId, input.companyId),
     eq(environmentLeases.id, initial.reference.leaseId), eq(environmentLeases.heartbeatRunId, input.runId)));
@@ -335,6 +323,8 @@ export async function continueFromLastSavedWorkspace(input: Source & {
     if (current.system.generationId !== initial.system.generationId || current.system.revision !== initial.system.revision)
       return { result: { kind: "ineligible" as const, reason: "source_changed" }, publication: null };
     const { issue, run, action, reference } = current;
+    if (await preparedOnlySupersededReviewState(tx as unknown as Db, run) === "defer")
+      return { result: { kind: "ineligible" as const, reason: "person_stop_settling" }, publication: null };
     const abandoned = await abandonUnverifiedRemoteWorkspaceEpoch(tx, { companyId: input.companyId, workspaceId: reference.workspaceId,
       runId: run.id, epoch: reference.epoch, snapshotId: reference.snapshotId, location: current.authority.location! });
     const [waitingInput] = await tx.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
@@ -363,19 +353,38 @@ export async function continueFromLastSavedWorkspace(input: Source & {
     const supersededReview = run.status === "cancelled" && run.errorCode === "github_review_superseded";
     // A person's Stop is kept the same way: its files are settled, and nothing restarts the task by itself.
     const stopped = isStoppedOnRequest(run);
-    const heldForPerson = supersededReview || stopped;
-    const dispatchable = !heldForPerson && (issue.status !== "blocked" || ownsBlock);
+    // The server's own supersession of a review whose workspace never left 'prepared' had nothing to keep: it is never
+    // continued. Its task stays blocked with the message route: a person's message continues it, and a replacement review
+    // waiting behind it waits behind the block like any other automatic work.
+    const serverSuperseded = await isPreparedOnlyServerSupersededReview(tx as unknown as Db, run);
+    const heldForPerson = (supersededReview && !serverSuperseded) || stopped;
+    const dispatchable = !heldForPerson && !serverSuperseded && (issue.status !== "blocked" || ownsBlock);
+    // A server-superseded review keeps the hold's fence (replay blocked) while its task stays blocked, under a person's veto
+    // or not, and lifts nothing: no automatic work starts on the task until a person acts. A task that is not blocked has
+    // nothing to fence: its no-replay record names it superseded (never replayed).
+    const personVeto = serverSuperseded && issue.status === "blocked" && await personVetoOnTask(tx as unknown as Db, action, issue, run);
+    // The block stays and names the message route; nothing lifts it.
+    const waitsForMessage = serverSuperseded && !personVeto && issue.status === "blocked";
     // A superseded export's files were not unverifiable: saving them kept failing.
     const could = isSupersededWorkspaceExportHold(action.evidence) ? "could not save" : "could not verify";
     const continues = stopped
       ? `Paperclip ${could} the stopped run's unsaved files. You stopped it, so the task does not continue by itself; a message continues it from the last saved version.`
+      : serverSuperseded
+      ? `${SUPERSEDED_REVIEW_SETTLED_TEXT}${waitsForMessage ? ` ${SUPERSEDED_REVIEW_WAIT_TEXT}`
+        : personVeto ? ` ${SUPERSEDED_REVIEW_VETO_TEXT}` : ""}`
       : supersededReview
       ? `Paperclip ${could} the stopped review's unsaved files. A newer review replaced this one, so it does not continue by itself; a message continues the task from the last saved version.`
       : `Paperclip ${could} the previous run's unsaved files, so the task continues from the last saved version.`;
     const userText = quarantine.state === "captured"
       ? `${continues} Those files are attached to the task, unapplied.`
       : `${continues} Those files could not be read.`;
-    const evidence = { ...action.evidence, automaticRecovery: undefined, [RETAINED_SOURCE_FALLBACK_CHECK_KEY]: undefined,
+    const automatic = action.evidence.automaticRecovery as Record<string, unknown> | undefined;
+    const evidence = { ...action.evidence,
+      automaticRecovery: serverSuperseded && automatic
+        ? { ...automatic, replay: personVeto || waitsForMessage ? "blocked" : SUPERSEDED_REVIEW_REPLAY } : undefined,
+      ...(serverSuperseded ? { supersededReviewSettlement: { schema: "paperclip.superseded-review-settlement.v1", runId: run.id,
+        outcome: RETAINED_SOURCE_FALLBACK_OUTCOME, personVeto, blockKept: waitsForMessage, recordedAt: now.toISOString() } } : {}),
+      [RETAINED_SOURCE_FALLBACK_CHECK_KEY]: undefined,
       retainedSourceFallback: { ...fallback, failureCode: current.system.failure?.code ?? null, recordedAt: now.toISOString() },
       workspaceRecovery: { ...(readWorkspaceRecovery(action.evidence) ?? {}), message: userText, retryable: false },
       executionReconciliation: { ...decision, actorId: "workspace-recovery", recordedAt: now.toISOString() },
@@ -392,7 +401,14 @@ export async function continueFromLastSavedWorkspace(input: Source & {
     await tx.update(nativeRunFinalizations).set({ failureDetail: sql`coalesce(${nativeRunFinalizations.failureDetail}, '{}'::jsonb)
       || ${JSON.stringify({ replacementDenied: RETAINED_SOURCE_FALLBACK_OUTCOME })}::jsonb` }).where(and(
       eq(nativeRunFinalizations.companyId, input.companyId), eq(nativeRunFinalizations.runId, run.id)));
-    if (ownsBlock && !heldForPerson) {
+    if (serverSuperseded && waitsForMessage && ownsBlock) {
+      await nameSupersededReviewWait(tx as unknown as Db, issue, action.id, now);
+    } else if (serverSuperseded && !personVeto && issue.status !== "blocked") {
+      // Not blocked: the settled hold releases its lock, as any other.
+      await promoteDeferredWorkIntents(tx, { companyId: input.companyId, trigger: "lock_released", issueId: issue.id });
+    } else if (serverSuperseded) {
+      // A person's veto: the block, its description and the fence stay, and nothing is released.
+    } else if (ownsBlock && !heldForPerson) {
       await tx.update(issues).set({ status: "todo", unblockDescriptor: null, blockedTransitionAt: null,
         blockedOwnerNotifiedAt: null, updatedAt: now }).where(eq(issues.id, issue.id));
     }
@@ -418,6 +434,145 @@ export async function continueFromLastSavedWorkspace(input: Source & {
     try { publishActivity(outcome.publication.publication); } catch { logger.warn({ runId: input.runId }, "Recovery activity delivery deferred"); }
   }
   return outcome.result;
+}
+
+/**
+ * A GitHub review the server superseded (isServerSupersededGitHubReview) whose workspace never left 'prepared': the run saved
+ * nothing of its workspace. Its unsaved scratch is outdated by design (the newer review starts from the head), and it is not
+ * deleted: the epoch's files stay under its abandoned-epoch receipt and retention. A review that saved its workspace keeps the
+ * full recovery.
+ */
+export async function isPreparedOnlyServerSupersededReview(db: Db, run: typeof heartbeatRuns.$inferSelect): Promise<boolean> {
+  return isServerSupersededGitHubReview(run) && await preparedOnlyReviewWorkspace(db, run);
+}
+
+/** Whether the review's workspace never left 'prepared': no sync, and no save of its work at a run boundary ('final'). The
+ * 'initial' seed a first review's preparation writes is not the review's work. */
+async function preparedOnlyReviewWorkspace(db: Db, run: typeof heartbeatRuns.$inferSelect) {
+  const reference = remoteWorkspaceRunReferenceSchema.safeParse(run.runnerProfileJson?.remoteWorkspace);
+  if (!reference.success || reference.data.state !== "prepared" || run.runnerProfileJson?.nativeWorkspaceSync != null) return false;
+  const [saved] = await db.select({ id: workspaceOperations.id }).from(workspaceOperations).where(and(
+    eq(workspaceOperations.companyId, run.companyId), eq(workspaceOperations.heartbeatRunId, run.id),
+    eq(workspaceOperations.phase, "remote_workspace_snapshot"), eq(workspaceOperations.status, "succeeded"),
+    sql`${workspaceOperations.metadata}->>'boundary' = 'final'`)).limit(1);
+  return !saved;
+}
+
+/** A prepared-only review the server superseded: settle it ("settle"), wait for a person's Pi Stop that is still settling
+ * ("defer"), or neither: a person stopped it, or it saved its work. */
+async function preparedOnlySupersededReviewState(db: Db, run: typeof heartbeatRuns.$inferSelect): Promise<"settle" | "defer" | null> {
+  if (!isServerSupersessionCancellation(run)) return null;
+  const stop = supersededReviewPersonStop(run);
+  if (stop === "stopped" || !await preparedOnlyReviewWorkspace(db, run)) return null;
+  return stop === "settling" ? "defer" : "settle";
+}
+
+/** A superseded review's block, kept: it names the person's message route. The update names the status version it read,
+ * so a block or description set since is kept. */
+async function nameSupersededReviewWait(tx: Db, issue: typeof issues.$inferSelect, holdId: string, now: Date) {
+  await tx.update(issues).set({ unblockDescriptor: { owner: "board", action: SUPERSEDED_REVIEW_WAIT_ROUTE }, updatedAt: now })
+    .where(and(eq(issues.companyId, issue.companyId), eq(issues.id, issue.id), eq(issues.status, "blocked"),
+      eq(issues.statusVersion, issue.statusVersion)));
+  // The block was kept for a person's message: one already saved behind the hold (written before or after the Stop,
+  // including one refused as older than the Stop) continues the task. Its wait names this settled hold again, so the
+  // resolved-hold resumer sends it once, through normal admission (supersededReviewKeptBlock); it is never told to send a
+  // new message. A linked chat's saved message keeps its own reauthorization.
+  await tx.update(agentWakeupRequests).set({ updatedAt: now, payload: sql`jsonb_set(${agentWakeupRequests.payload}, '{executionWait}',
+    ${JSON.stringify({ reason: "execution_recovery", recoveryActionId: holdId })}::jsonb)` }).where(and(
+    eq(agentWakeupRequests.companyId, issue.companyId), eq(agentWakeupRequests.status, "deferred_issue_execution"),
+    isNull(agentWakeupRequests.runId), eq(agentWakeupRequests.requestedByActorType, "user"),
+    sql`${agentWakeupRequests.payload}->>'issueId' = ${issue.id}`,
+    sql`${agentWakeupRequests.payload}->'executionWait'->>'recoveryActionId' = ${holdId}`,
+    sql`coalesce(${agentWakeupRequests.idempotencyKey}, '') not like 'chat-inbound:%'`,
+    sql`${agentWakeupRequests.payload}->'queuedCommentInterrupt' is null`,
+    sql`coalesce(${agentWakeupRequests.payload}->'preDispatchInputOnly', 'false'::jsonb) <> 'true'::jsonb`));
+}
+
+/** What a settled hold of a prepared-only superseded review says: there was nothing to keep. */
+const SUPERSEDED_REVIEW_NOTHING_TO_RECOVER = "superseded_review_nothing_to_recover";
+const SUPERSEDED_REVIEW_SETTLED_TEXT = "A newer review replaced this one before it saved any files, so there was nothing to keep. The stopped review is not continued.";
+/** What a superseded review's settlement adds: the task stays blocked (as it was left, under a person's veto). */
+const SUPERSEDED_REVIEW_WAIT_TEXT = "The task stays blocked; a message continues it.";
+const SUPERSEDED_REVIEW_VETO_TEXT = "The task stays blocked as it was left; a message continues it.";
+
+/**
+ * The retained-file hold of a prepared-only review the server superseded, whose prepared workspace epoch was already set aside
+ * (its files stay under the epoch's own abandoned-epoch receipt and retention). Verifying that source can only fail
+ * (source_unavailable), and the last-save fallback cannot take an epoch the workspace has already left, so the hold would wait for
+ * the board. It has nothing to recover: it settles here, by the system, before any attempt, when the shared guard
+ * (supersededReviewSettleVerdict, stage `retired_epoch`) says so. The stopped review is never continued or replayed: its no-replay
+ * record names it superseded. A block the hold owns stays, and names the message route: a person's message continues the
+ * task, and a replacement review waiting behind it waits behind the block like any other automatic work. Under a person's
+ * veto (a block or description someone else made theirs) the hold also keeps its fence: nothing is released until that
+ * person acts. Either way the settlement's receipt takes the hold out of the recovery worker's hands.
+ * Returns whether the hold is settled (now or by an earlier pass), or waits for a person's Pi Stop that is still settling: either
+ * way, this pass attempts nothing.
+ */
+export async function settleSupersededReviewRetiredHold(db: Db, input: Source): Promise<boolean> {
+  // Already settled by an earlier pass: it stays settled, and nothing is attempted again.
+  const [settledBefore] = await db.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions).where(and(
+    eq(issueRecoveryActions.companyId, input.companyId), eq(issueRecoveryActions.id, input.actionId),
+    sql`${issueRecoveryActions.evidence}->'supersededReviewSettlement'->>'runId' = ${input.runId}`)).limit(1);
+  if (settledBefore) return true;
+  const settled = await db.transaction(async raw => {
+    const tx = raw as unknown as Db;
+    const [issue] = await tx.select().from(issues).where(and(eq(issues.companyId, input.companyId), eq(issues.id, input.issueId))).for("update");
+    const [run] = await tx.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, input.companyId),
+      eq(heartbeatRuns.id, input.runId))).for("update");
+    const [hold] = await tx.select().from(issueRecoveryActions).where(and(eq(issueRecoveryActions.companyId, input.companyId),
+      eq(issueRecoveryActions.sourceIssueId, input.issueId), eq(issueRecoveryActions.id, input.actionId))).for("update");
+    if (!issue || !run || !hold || hold.evidence.runId !== run.id || !isRetainedFileHold(hold) || hold.evidence.retainedSourceFallback
+      || !(["active", "escalated"].includes(hold.status) || (hold.status === "resolved" && hold.outcome === "blocked"))) return null;
+    const verdict = await supersededReviewSettleVerdict(tx, { hold, run, issue, stage: "retired_epoch" });
+    // A person's Pi Stop still settling: decided on a later pass, once it settles. Nothing is attempted meanwhile.
+    if (verdict.kind === "defer") return "deferred" as const;
+    if (verdict.kind !== "settle") return null;
+    const automatic = hold.evidence.automaticRecovery as Record<string, unknown> | undefined;
+    // A kept block needs the hold's fence to hold the task (under a person's veto or not); a hold without a no-replay record
+    // stays with the worker.
+    if ((verdict.personVeto || issue.status === "blocked") && !automatic) return null;
+    const now = new Date();
+    const veto = verdict.personVeto;
+    // The block stays and names the message route; nothing lifts it.
+    const waitsForMessage = !veto && issue.status === "blocked";
+    const text = veto ? `${SUPERSEDED_REVIEW_SETTLED_TEXT} ${SUPERSEDED_REVIEW_VETO_TEXT}`
+      : waitsForMessage ? `${SUPERSEDED_REVIEW_SETTLED_TEXT} ${SUPERSEDED_REVIEW_WAIT_TEXT}`
+      : SUPERSEDED_REVIEW_SETTLED_TEXT;
+    await tx.update(issueRecoveryActions).set({ status: "resolved", outcome: veto ? "blocked" : "cancelled", resolvedAt: now, updatedAt: now,
+      ownerType: "system", ownerAgentId: null, ownerUserId: null, returnOwnerAgentId: hold.returnOwnerAgentId ?? run.agentId,
+      resolutionNote: SUPERSEDED_REVIEW_NOTHING_TO_RECOVER, nextAction: text, wakePolicy: null, monitorPolicy: null,
+      evidence: { ...hold.evidence,
+        // The stopped review is never replayed: superseded, or still blocked while the task stays blocked (a person's veto,
+        // or the block kept for a person's message).
+        ...(automatic ? { automaticRecovery: { ...automatic, replay: veto || waitsForMessage ? "blocked" : SUPERSEDED_REVIEW_REPLAY } } : {}),
+        continuationDelivery: "not_requested",
+        supersededReviewSettlement: { schema: "paperclip.superseded-review-settlement.v1", runId: run.id, outcome: SUPERSEDED_REVIEW_NOTHING_TO_RECOVER,
+          personVeto: veto, blockKept: waitsForMessage, recordedAt: now.toISOString() },
+        // Ended, not recovered: the queued progress adoption wrote never finishes, and no save is claimed.
+        workspaceRecovery: { ...(readWorkspaceRecovery(hold.evidence) ?? {}), status: "blocked", message: text, retryable: false } },
+    }).where(and(eq(issueRecoveryActions.companyId, input.companyId), eq(issueRecoveryActions.id, hold.id)));
+    // The abandoned source is never replayed or replaced automatically.
+    await tx.update(nativeRunFinalizations).set({ failureDetail: sql`coalesce(${nativeRunFinalizations.failureDetail}, '{}'::jsonb)
+      || ${JSON.stringify({ replacementDenied: SUPERSEDED_REVIEW_NOTHING_TO_RECOVER })}::jsonb` }).where(and(
+      eq(nativeRunFinalizations.companyId, input.companyId), eq(nativeRunFinalizations.runId, run.id)));
+    if (waitsForMessage) {
+      await nameSupersededReviewWait(tx, issue, hold.id, now);
+    } else if (!veto && issue.status !== "blocked") {
+      // Not blocked: the settled hold releases its lock, as any other.
+      await promoteDeferredWorkIntents(tx, { companyId: input.companyId, trigger: "lock_released", issueId: issue.id });
+    }
+    await notifyDeliveryWork(tx, DELIVERY_QUEUES.issueMonitors);
+    await notifyStatusCardIssueChange(tx, input.companyId);
+    await notifyRoutineExecutionStatus(tx, issue.id, input.companyId);
+    return persistActivity(tx, { companyId: input.companyId, actorType: "system", actorId: "workspace-recovery",
+      action: "issue.workspace_recovery_not_needed", entityType: "issue", entityId: issue.id, runId: run.id,
+      details: { recoveryActionId: hold.id, reason: SUPERSEDED_REVIEW_NOTHING_TO_RECOVER, personVeto: veto } });
+  });
+  if (!settled) return false;
+  if (settled === "deferred") return true;
+  try { publishActivity(settled.publication); } catch { logger.warn({ runId: input.runId }, "Recovery activity delivery deferred"); }
+  logger.info({ runId: input.runId, recoveryActionId: input.actionId }, "Superseded review's workspace hold settled: nothing to recover");
+  return true;
 }
 
 /** Records why the fallback could not settle this generation yet. A transient
