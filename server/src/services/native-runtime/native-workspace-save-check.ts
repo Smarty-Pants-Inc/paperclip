@@ -123,10 +123,14 @@ const OPERATION_REPAIR: Record<NonNullable<RemoteWorkspaceSaveCheck["operation"]
  */
 export function workspaceSaveCheckFeedback(check: RemoteWorkspaceSaveCheck): string | null {
   const reason = /^remote_workspace_archive_([a-z_]+)/.exec(check.refusal)?.[1];
-  const repoPath = check.repository?.startsWith("repo=") ? check.repository.slice("repo=".length) : null;
+  const named = check.repository?.startsWith("repo=") ? check.repository.slice("repo=".length) : null;
+  // Ours: a repository whose path the save does not print is named by its place in the save's order (#2 of 3).
+  const ordinal = named?.startsWith("#") ? named : null;
+  const repoPath = ordinal ? null : named;
   const repo = repoPath ?? "<repository>", root = repoPath === ".";
   const where = root ? "the Git repository at the workspace root"
-    : repoPath ? `the Git repository at ${repoPath}` : "a Git repository in the workspace";
+    : repoPath ? `the Git repository at ${repoPath}`
+    : ordinal ? `the workspace's Git repository ${ordinal}, whose path is not shown` : "a Git repository in the workspace";
   const setting = /\bkey=(\S+) reason=([a-z_]+)$/.exec(check.refusal);
   const file = /\bfile=(\S+) reason=([a-z_]+)$/.exec(check.refusal);
   // A file the refusal names under objects/ is in the repository's Git directory.

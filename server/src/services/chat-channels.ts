@@ -246,7 +246,7 @@ import { projectSafeChatPublication } from "./chat-publication-projection.js";
 import {
   githubAttachmentLimitOmissions,
 } from "./chat-github-attachments.js";
-import { getExternalChannelBindingSummary } from "./chat-channel-binding.js";
+import { getExternalChannelBindingSummary, getExternalChannelBindingWithEndpointAuth } from "./chat-channel-binding.js";
 
 
 
@@ -2623,15 +2623,25 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
           })
           .where(eq(chatConversations.id, conversation!.id));
         await notifyChatConnectionHealth(taskTx, taskEndpoint);
+        const [currentConnection] = await taskTx
+          .select({
+            status: toolConnections.status,
+            enabled: toolConnections.enabled,
+            healthStatus: toolConnections.healthStatus,
+          })
+          .from(toolConnections)
+          .where(eq(toolConnections.id, taskEndpoint.connectionId))
+          .limit(1);
+        const connectionHealthNow = new Date();
         await taskTx
           .update(toolConnections)
           .set({
-            status: "active",
-            enabled: true,
-            healthStatus: "healthy",
+            ...(!currentConnection || currentConnection.status !== "active" ? { status: "active" } : {}),
+            ...(!currentConnection || currentConnection.enabled !== true ? { enabled: true } : {}),
+            ...(!currentConnection || currentConnection.healthStatus !== "healthy" ? { healthStatus: "healthy" } : {}),
             healthMessage: "Connected",
-            lastHealthAt: new Date(),
-            updatedAt: new Date(),
+            lastHealthAt: connectionHealthNow,
+            updatedAt: connectionHealthNow,
           })
           .where(eq(toolConnections.id, taskEndpoint.connectionId));
         if (endpoint.provider === "github") {
@@ -3710,17 +3720,9 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
     return deadlines.length ? Math.min(...deadlines) : null;
   }
 
-  async function getIssueBinding(
-    issueId: string,
-  ): Promise<ExternalChannelBindingSummary | null> {
-    const companyId = await db
-      .select({ companyId: issues.companyId })
-      .from(issues)
-      .where(eq(issues.id, issueId))
-      .then((rows) => rows[0]?.companyId ?? null);
-    return companyId
-      ? getExternalChannelBindingSummary(db, companyId, issueId)
-      : null;
+  async function getIssueBinding(issueId: string): Promise<ExternalChannelBindingSummary | null> {
+    const companyId = await db.select({ companyId: issues.companyId }).from(issues).where(eq(issues.id, issueId)).then((rows) => rows[0]?.companyId ?? null);
+    return companyId ? getExternalChannelBindingSummary(db, companyId, issueId) : null;
   }
 
   const slackCloudEnrollment = createSlackCloudEnrollment(db, { resolveCredentials, runtimeGeneration,
@@ -3979,6 +3981,7 @@ return {
     processPendingSlackSessionStops,
     processPendingSlackSessionSyncs,
     getIssueBinding,
+    getIssueBindingWithEndpointAuth: (companyId: string, issueId: string) => getExternalChannelBindingWithEndpointAuth(db, companyId, issueId),
     shutdown: async () => {
       shuttingDown = true;
       unregisterPhotonRemoval();

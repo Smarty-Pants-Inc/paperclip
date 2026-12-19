@@ -85,6 +85,7 @@ COPY packages/paperclip-runner/package.json packages/paperclip-runner/
 COPY packages/skills-catalog/package.json packages/skills-catalog/
 COPY packages/tailscale-https-broker/package.json packages/tailscale-https-broker/
 COPY packages/teams-catalog/package.json packages/teams-catalog/
+COPY packages/trace-search/package.json packages/trace-search/
 COPY packages/adapters/claude-local/package.json packages/adapters/claude-local/
 COPY packages/adapters/codex-local/package.json packages/adapters/codex-local/
 COPY packages/adapters/cursor-cloud/package.json packages/adapters/cursor-cloud/
@@ -111,7 +112,10 @@ COPY server/src/services/copilot-connection-probe.ts server/src/services/
 
 # CI owns repository lock updates. Resolve manifest changes in the image's
 # private build tree, then install from that exact generated lock.
-RUN pnpm install --resolution-only --ignore-scripts --no-frozen-lockfile && pnpm install --frozen-lockfile
+# ONNXRUNTIME_NODE_INSTALL=skip keeps onnxruntime-node to the CPU runtime its
+# package ships; without it, its postinstall downloads the CUDA providers
+# (about 270 MB) that the CPU-only embedder never loads (script/install.js).
+RUN pnpm install --resolution-only --ignore-scripts --no-frozen-lockfile && ONNXRUNTIME_NODE_INSTALL=skip pnpm install --frozen-lockfile
 
 # The production image ships runtime dependencies only. This stage reinstalls
 # the workspace with `--prod` from the same lockfile, offline from the store

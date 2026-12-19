@@ -1,3 +1,4 @@
+import { providerInputRedactor } from "../provider-input-redaction.js";
 import { createHash } from "node:crypto";
 import { and, asc, eq, inArray, isNull, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
@@ -6,7 +7,6 @@ import type { SourceTrustMetadata } from "@paperclipai/shared";
 
 import { queuedCommentIdsFromWakePayload } from "../issue-queued-comment-queue.js";
 import { deliveredQueuedCommentIds } from "../queued-comment-delivery.js";
-import { createRunSecretRedactionRegistry } from "../run-secret-redaction.js";
 import { sanitizeQuarantinedCommentForHigherTrust } from "../source-trust.js";
 import { PROVIDER_TURN_ACCEPTED_EVENT_TYPES } from "./provider-attempt-outcome.js";
 
@@ -44,6 +44,9 @@ export type FirstTurnQueuedInputReceipt = {
   commentIds: string[];
   /** Card answers are typed receipts, not editable issue comments. Optional for v1 readers. */
   interactionIds?: string[];
+  /** The sealed comments the turn carried whole (not cut at the per-message or total limit). Absent on older receipts:
+   * none counts as carried whole. */
+  wholeCommentIds?: string[];
   claimedAt: string;
 };
 
@@ -74,6 +77,7 @@ export function readFirstTurnQueuedInputReceipt(run: { id: string; contextSnapsh
     wakeupRequestIds: stringIds(receipt.wakeupRequestIds),
     commentIds: stringIds(receipt.commentIds),
     interactionIds: stringIds(receipt.interactionIds),
+    ...(Array.isArray(receipt.wholeCommentIds) ? { wholeCommentIds: stringIds(receipt.wholeCommentIds) } : {}),
     claimedAt,
   };
 }
@@ -108,6 +112,21 @@ export class ParkedOpeningNotSealedError extends Error {
   }
 }
 
+/** A quota retry belongs to the people whose input it holds, even if fallback
+ * is disabled after parking. Check the same saved input at admission and at
+ * the first-turn seal: the responsible user need not be the questioner. */
+export function quotaInputHasOtherAuthor(companyId: string, issueId: string, user: string | typeof heartbeatRuns.responsibleUserId) {
+  const context = heartbeatRuns.contextSnapshot;
+  return sql<boolean>`case when ${heartbeatRuns.resultJson}->'quotaInputHeld' = 'true'::jsonb then
+    coalesce(${context}->>'annotationReactionUserId' <> ${user}, false) or exists (
+      select 1 from ${issueComments} where ${issueComments.companyId} = ${companyId}
+      and ${issueComments.issueId} = ${issueId} and ${issueComments.authorType} = 'user'
+      and ${issueComments.authorUserId} is distinct from ${user}
+      and (${context}->'wakeCommentIds' ? ${issueComments.id}::text
+        or ${issueComments.id}::text in (${context}->>'wakeCommentId', ${context}->>'commentId'))
+    ) else false end`;
+}
+
 /**
  * Whether a deferred wake is plain user input that the run's first turn may
  * take. Interaction answers, interrupt intents, independent continuations and
@@ -123,7 +142,7 @@ export class ParkedOpeningNotSealedError extends Error {
  */
 export function deferredWakeJoinsFirstTurn(
   wake: { agentId: string; status: string; requestedByActorType: string | null; requestedByActorId: string | null; reason: string | null; payload: unknown },
-  run: { agentId: string; responsibleUserId: string | null },
+  run: { agentId: string; responsibleUserId: string | null; otherQuotaAuthor?: boolean },
   issue?: { conversationAgentId: string | null; conversationUserId: string | null; conversationSessionGeneration: number | null },
 ): boolean {
   const payload = record(wake.payload);
@@ -134,7 +153,7 @@ export function deferredWakeJoinsFirstTurn(
     : wake.requestedByActorType === "system" || wake.requestedByActorType === null;
   return wake.status === DEFERRED_WAKE_STATUS &&
     wake.agentId === run.agentId &&
-    Boolean(run.responsibleUserId) && requester &&
+    Boolean(run.responsibleUserId) && requester && !run.otherQuotaAuthor &&
     !issue?.conversationAgentId && payload.preDispatchInputOnly !== true &&
     reason !== null && COMMENT_WAKE_REASONS.has(reason) &&
     !payload.interactionId && !context.interactionId && !context.interactionStatus &&
@@ -188,6 +207,16 @@ function ownsFirstTurnIssue(issue: { executionRunId: string | null; assigneeAgen
   return Boolean(issue && issue.executionRunId === run.id && issue.assigneeAgentId === run.agentId &&
     (!issue.conversationAgentId || (issue.conversationAgentId === run.agentId && issue.conversationState === "active" &&
       record(run.contextSnapshot).conversationSessionGeneration === issue.conversationSessionGeneration)));
+}
+
+/** The messages the rendered first-turn input carries whole: each within its own limit and the total that remains. */
+export function firstTurnWholeMessageIds(messages: readonly Pick<QueuedMessage, "id" | "body">[]): string[] {
+  let remaining = MAX_TOTAL_CHARS;
+  return messages.flatMap(message => {
+    const limit = Math.max(0, Math.min(MAX_COMMENT_CHARS, remaining));
+    remaining -= Math.min(message.body.length, limit);
+    return message.body.length > limit ? [] : [message.id];
+  });
 }
 
 export function renderFirstTurnQueuedInput(messages: readonly QueuedMessage[]): string | null {
@@ -260,8 +289,9 @@ export async function claimFirstTurnQueuedInput(
   return db.transaction(async (tx) => {
     // Redact on this transaction's own connection: a second pool connection
     // while the seal holds its locks can wait forever on a one-connection pool.
+    // Ours: the union of both registries of the issue's runs and this run, read strictly (provider-input-redaction.ts).
     const redact = async (messages: QueuedMessage[]) => messages.length === 0 ? [] :
-      createRunSecretRedactionRegistry(tx as unknown as Db).redactForIssue(binding.companyId, binding.issueId,
+      (await providerInputRedactor(tx as unknown as Db, { companyId: binding.companyId, issueId: binding.issueId, runId: binding.runId }))(
         [...new Map(messages.map(message => [message.id, message])).values()].sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime()));
     // Lock in the queue routes' order (task, queue, run) so a concurrent
     // Interrupt and this seal serialize instead of deadlocking.
@@ -279,6 +309,7 @@ export async function claimFirstTurnQueuedInput(
       runtimeMode: heartbeatRuns.runtimeMode, responsibleUserId: heartbeatRuns.responsibleUserId,
       contextSnapshot: heartbeatRuns.contextSnapshot,
       resultJson: heartbeatRuns.resultJson,
+      otherQuotaAuthor: quotaInputHasOtherAuthor(binding.companyId, binding.issueId, heartbeatRuns.responsibleUserId),
     }).from(heartbeatRuns).where(and(
       eq(heartbeatRuns.id, binding.runId), eq(heartbeatRuns.companyId, binding.companyId),
       eq(heartbeatRuns.agentId, binding.agentId))).for("update").limit(1);
@@ -328,6 +359,7 @@ export async function claimFirstTurnQueuedInput(
       wakeupRequestIds: joining.filter(wake => queuedCommentIdsFromWakePayload(wake.payload)
         .some(id => selected.some(message => message.id === id))).map(wake => wake.id),
       commentIds: [...new Set([...opening, ...selected.map(message => message.id)])],
+      wholeCommentIds: firstTurnWholeMessageIds(selected),
       claimedAt: new Date().toISOString(),
     };
     await tx.update(heartbeatRuns).set({
@@ -423,6 +455,7 @@ export async function firstTurnQueuedCommentIds(
     id: heartbeatRuns.id, companyId: heartbeatRuns.companyId, agentId: heartbeatRuns.agentId,
     status: heartbeatRuns.status, runtimeMode: heartbeatRuns.runtimeMode,
     runtimeModeResolvedAt: heartbeatRuns.runtimeModeResolvedAt, responsibleUserId: heartbeatRuns.responsibleUserId,
+    otherQuotaAuthor: quotaInputHasOtherAuthor(input.companyId, input.issueId, heartbeatRuns.responsibleUserId),
     dispatchAdapterType: sql<string | null>`${heartbeatRuns.runnerProfileJson}->'adapterDispatch'->>'adapterType'`,
     receipt: sql<unknown>`${heartbeatRuns.contextSnapshot}->${FIRST_TURN_QUEUED_INPUT_KEY}`,
     swarmCommentId: sql<unknown>`${heartbeatRuns.contextSnapshot}->'antigravitySwarmCommentId'`,

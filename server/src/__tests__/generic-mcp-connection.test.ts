@@ -882,7 +882,7 @@ describeEmbeddedPostgres("generic remote MCP connections", () => {
       const newEntry = afterRefresh.catalog.find((item) => item.toolName === "fixture_new_read");
       expect(newEntry).toMatchObject({
         status: "quarantined",
-        quarantineReason: "pending_review",
+        quarantineReason: "new_write_tool",
         riskLevel: "write",
       });
       await expect(gateway.executeTestCall({ companyId: company.id, connectionId: connected.connectionId, agentId: agent!.id, userId: "board-user", toolName: "fixture_new_read", parameters: {} }))

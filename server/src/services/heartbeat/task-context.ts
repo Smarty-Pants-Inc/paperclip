@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { logger } from "../../middleware/logger.js";
 import { and, eq, inArray, ne, or, sql } from "drizzle-orm";
 import { companies, heartbeatRuns as heartbeatRunsTable, issues as issuesTable } from "@paperclipai/db";
 import { readOnboardingWelcomeAnswer } from "../onboarding-interview.js";
@@ -10,9 +11,11 @@ import { isConversation } from "../agent-conversations.js";
 import { chatCompletionInstruction } from "../chat-completion-delivery.js";
 import { getConversationConfirmationContext } from "../conversation-confirmation-context.js";
 import { buildExecutionContinuation } from "../execution-continuation.js";
+import { leaveOutRefusedSelection, withholdUnsendableAnswers } from "../withheld-answers.js";
 import { getIssueContinuationSummaryDocument } from "../issue-continuation-summary.js";
 import type { issueService } from "../issues.js";
-import { createRunSecretRedactionRegistry, redactRegisteredSecretValues } from "../run-secret-redaction.js";
+import { createRunSecretRedactionRegistry } from "../run-secret-redaction.js";
+import { maskProviderContext } from "../provider-input-redaction.js";
 import { isLowTrustQuarantined, redactQuarantinedBodyForHigherTrust, sanitizeQuarantinedCommentForHigherTrust } from "../source-trust.js";
 import { getTaskPlanContext } from "../task-plan-context.js";
 import { loadResponsibilityBarGuidance } from "../responsibility-bar-guidance.js";
@@ -25,15 +28,21 @@ import type { TrustPresetResolution } from "../trust-preset-resolver.js";
 import { liveVoiceExecutionGuidance } from "../voice/voice-execution-guidance.js";
 import { buildPaperclipWakePayload, ConfigurationIncompleteFailure, readHeartbeatWakeComments, PAPERCLIP_WAKE_PAYLOAD_KEY, type createHeartbeatRunPreparation } from "./run-preparation.js";
 import { buildPaperclipTaskMarkdown } from "./task-markdown.js";
+import { PROMPT_SECTIONS_BEYOND_TASK_KEY, promptSectionsBeyondTask } from "../managed-ai-session-personal-use.js";
 import { deriveCommentId, extractWakeCommentIds } from "../../modules/run-dispatch/index.js";
 import { workspacePreferenceService } from "../workspace-preferences.js";
+import { heartbeatExternalProvider } from "./external-provider.js";
+import { readNativeReviewAssignmentContext } from "../native-runtime/native-review-participant.js";
+import { runPaperclipScriptEnabled } from "../native-runtime/run-paperclip-script-switch.js";
 
 type RunPreparation = ReturnType<typeof createHeartbeatRunPreparation>;
 type IssueContext = NonNullable<Awaited<ReturnType<RunPreparation["getIssueExecutionContext"]>>>;
 
 export interface HeartbeatTaskContextInput {
-  run: Pick<typeof heartbeatRuns.$inferSelect, "id">;
-  agent: Pick<typeof agents.$inferSelect, "id" | "companyId" | "adapterType"> & Partial<Pick<typeof agents.$inferSelect, "adapterConfig">>;
+  run: Pick<typeof heartbeatRuns.$inferSelect, "id"> &
+    Partial<Pick<typeof heartbeatRuns.$inferSelect, "runtimeMode" | "runnerProfileJson">>;
+  agent: Pick<typeof agents.$inferSelect, "id" | "companyId" | "adapterType"> &
+    Partial<Pick<typeof agents.$inferSelect, "adapterConfig">>;
   task: {
     issueRef: Pick<IssueContext,
       "id" | "identifier" | "title" | "status" | "priority" | "workMode" |
@@ -45,7 +54,7 @@ export interface HeartbeatTaskContextInput {
   policy: {
     recovering?: boolean;
     trustPreset: Pick<TrustPresetResolution, "kind">;
-    experimentalInstanceSettings: { enableSimplifiedEnglishInteractions?: boolean; enableConferenceRoomChat?: boolean; enableStatusCards?: boolean; enableResponsibilities?: boolean };
+    experimentalInstanceSettings: { enableSimplifiedEnglishInteractions?: boolean; enableConferenceRoomChat?: boolean; enableStatusCards?: boolean; enableResponsibilities?: boolean; enableCodeMode?: boolean };
   };
   services: {
     issuesSvc: Pick<ReturnType<typeof issueService>, "getAncestors">;
@@ -62,10 +71,9 @@ function readNonEmptyString(value: unknown): string | null {
   return typeof value === "string" && value.trim().length > 0 ? value : null;
 }
 
-/** Tasks that another live run of the same agent holds while this run starts.
- * That run may change them meanwhile, so this run re-reads before reporting. */
+/** Name the tasks to re-read, not the internal runs holding them. */
 async function tasksHeldByOtherRuns(db: Db, input: { companyId: string; agentId: string; runId: string; issueId: string | null }) {
-  const rows = await db.select({ identifier: issuesTable.identifier, id: issuesTable.id, runId: heartbeatRunsTable.id })
+  const rows = await db.select({ identifier: issuesTable.identifier, id: issuesTable.id })
     .from(issuesTable)
     .innerJoin(heartbeatRunsTable, or(eq(heartbeatRunsTable.id, issuesTable.executionRunId), eq(heartbeatRunsTable.id, issuesTable.checkoutRunId)))
     .where(and(eq(issuesTable.companyId, input.companyId), eq(heartbeatRunsTable.companyId, input.companyId),
@@ -76,7 +84,7 @@ async function tasksHeldByOtherRuns(db: Db, input: { companyId: string; agentId:
   if (!rows.length) return null;
   return [
     "Tasks another run of yours holds (server-generated):",
-    ...rows.map(row => `- ${row.identifier ?? row.id}: run ${row.runId} holds it and may change it while you work.`),
+    ...rows.map(row => `- ${row.identifier ?? row.id}: another run may change it while you work.`),
     "Your own change to such a task can be refused, and that run may take the same step itself. Before you tell anyone what was or was not done on one of these tasks, read the task again and report what it shows now.",
   ].join("\n");
 }
@@ -165,6 +173,9 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
       continuationSummaryValue && !exposeLowTrustRaw
         ? redactQuarantinedBodyForHigherTrust(continuationSummaryValue)
         : continuationSummaryValue;
+    // A checkbox confirmation's selection whose option ids hold a registered value is left out, as its card is, before any
+    // copy of the context is built or masked.
+    if (issueRef) await leaveOutRefusedSelection(db, { companyId: agent.companyId, issueId: issueRef.id, runId: run.id }, context);
     const continuationContext: Record<string, unknown> = { ...context };
     if (continuationSummaryValue) {
       continuationContext.paperclipContinuationSummary = {
@@ -186,9 +197,9 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
     } else {
       delete continuationContext.paperclipSkillTest;
     }
-    const executionContinuation =
+    const executionContinuationPromise =
       issueRef && !isConversation(issueContext) && issueContext?.assigneeAgentId === agent.id
-        ? await buildExecutionContinuation({
+        ? buildExecutionContinuation({
             db,
             companyId: agent.companyId,
             issueId: issueRef.id,
@@ -201,40 +212,51 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
             summary: safeContinuationSummaryValue?.body ?? null,
             exposeLowTrustRaw,
             ...(agent.adapterType === "paperclip_runner" ? { onNativeReadState: state => { context.nativeContinuationReadState = state; } } : {}),
-          })
-        : null;
+          // Ours: an answer whose question or choice id holds a registered value is left out, with an id-free marker, so
+          // the task keeps running (withheld-answers.ts). The wake payload awaits this same promise.
+          }).then(built => withholdUnsendableAnswers(db, built, { companyId: agent.companyId, issueId: issueRef.id, runId: run.id }))
+        : Promise.resolve(null);
+    const [executionContinuationRes, paperclipWakePayloadRes] = await Promise.allSettled([
+      executionContinuationPromise,
+      buildPaperclipWakePayload({
+        db,
+        companyId: agent.companyId,
+        agentId: agent.id,
+        runId: run.id,
+        contextSnapshot: continuationContext,
+        executionContinuationPromise,
+        wakeCommentRows: wakeCommentsRead.value,
+        // Fork (c8abfb0a): a failed start's parked messages open the turn that runs.
+        onParkedInputOpening: ({ withheldCommentIds, ...opening }) => {
+          context.parkedInputOpening = { runId: run.id, ...opening };
+          parkedWithheld = withheldCommentIds;
+        },
+        continuationSummary: continuationSummaryValue,
+        issueSummary: issueRef
+          ? {
+              id: issueRef.id,
+              identifier: issueRef.identifier,
+              title: issueRef.title,
+              description: issueContext?.description ?? null,
+              status: issueRef.status,
+              priority: issueRef.priority,
+              workMode: issueRef.workMode,
+              projectId: issueRef.projectId,
+              executionPolicy: issueContext?.executionPolicy ?? null,
+              originKind: issueContext?.originKind ?? null,
+            }
+          : null,
+        exposeLowTrustRaw,
+        simplifiedEnglishInteractions:
+          experimentalInstanceSettings.enableSimplifiedEnglishInteractions ===
+          true,
+      }),
+    ]);
+    if (executionContinuationRes.status === "rejected") throw executionContinuationRes.reason;
+    if (paperclipWakePayloadRes.status === "rejected") throw paperclipWakePayloadRes.reason;
+    const executionContinuation = executionContinuationRes.value;
     continuationContext.executionContinuation = executionContinuation;
-    const paperclipWakePayload = await buildPaperclipWakePayload({
-      db,
-      companyId: agent.companyId,
-      agentId: agent.id,
-      runId: run.id,
-      contextSnapshot: continuationContext,
-      wakeCommentRows: wakeCommentsRead.value,
-      onParkedInputOpening: ({ withheldCommentIds, ...opening }) => {
-        context.parkedInputOpening = { runId: run.id, ...opening };
-        parkedWithheld = withheldCommentIds;
-      },
-      continuationSummary: continuationSummaryValue,
-      issueSummary: issueRef
-        ? {
-            id: issueRef.id,
-            identifier: issueRef.identifier,
-            title: issueRef.title,
-            description: issueContext?.description ?? null,
-            status: issueRef.status,
-            priority: issueRef.priority,
-            workMode: issueRef.workMode,
-            projectId: issueRef.projectId,
-            executionPolicy: issueContext?.executionPolicy ?? null,
-            originKind: issueContext?.originKind ?? null,
-          }
-        : null,
-      exposeLowTrustRaw,
-      simplifiedEnglishInteractions:
-        experimentalInstanceSettings.enableSimplifiedEnglishInteractions ===
-        true,
-    });
+    const paperclipWakePayload = paperclipWakePayloadRes.value;
     return { executionContinuation, paperclipWakePayload };
   };
 
@@ -258,6 +280,7 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
     taskPlanResult,
     standingChecksResult,
     issueRedactionValuesResult,
+    heldElsewhereResult,
   ] = await Promise.allSettled([
     summaryPromise,
     ancestorsPromise,
@@ -383,6 +406,7 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
       ? loadStandingCheckGuidance(db, { companyId: agent.companyId, agentId: agent.id })
       : Promise.resolve(null),
     issueRedactionValuesPromise,
+    tasksHeldByOtherRuns(db, { companyId: agent.companyId, agentId: agent.id, runId: run.id, issueId: issueRef?.id ?? null }),
   ]);
   if (summary.status === "rejected") throw summary.reason;
   if (ancestors.status === "rejected") throw ancestors.reason;
@@ -456,12 +480,13 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
   const conversationConfirmations = unwrapSettled(conversationConfirmationsResult);
   const taskPlan = unwrapSettled(taskPlanResult);
   const standingChecks = unwrapSettled(standingChecksResult);
+  // Only a successful empty read (null) clears prior advice. Omit a failed read from both openings.
+  const heldElsewhere = heldElsewhereResult.status === "fulfilled" ? heldElsewhereResult.value : undefined;
+  if (heldElsewhereResult.status === "rejected") logger.warn({ runId: run.id, err: heldElsewhereResult.reason }, "The tasks other runs hold could not be read; the prompt leaves them out");
   const issueRedactionValues = unwrapSettled(issueRedactionValuesResult);
-  if (paperclipWakePayload) {
-    context[PAPERCLIP_WAKE_PAYLOAD_KEY] = paperclipWakePayload;
-  } else {
-    delete context[PAPERCLIP_WAKE_PAYLOAD_KEY];
-  }
+  if (!paperclipWakePayload) delete context[PAPERCLIP_WAKE_PAYLOAD_KEY];
+  else context[PAPERCLIP_WAKE_PAYLOAD_KEY] = agent.adapterType === "paperclip_runner" && heldElsewhere !== undefined
+    ? { ...paperclipWakePayload, tasksHeldByOtherRuns: heldElsewhere } : paperclipWakePayload;
   const safeWakeComments = (paperclipWakePayload?.comments ?? []).flatMap(
     (comment) =>
       typeof comment.id === "string" && typeof comment.body === "string"
@@ -528,6 +553,25 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
     : null;
   if (personTimeZone) context.paperclipConversationTimeZone = personTimeZone;
   else delete context.paperclipConversationTimeZone;
+  const isNativeReview = readNativeReviewAssignmentContext(context) !== null;
+  const isMuseRuntime =
+    heartbeatExternalProvider({
+      run: {
+        runtimeMode: run.runtimeMode ?? null,
+        runnerProfileJson: run.runnerProfileJson,
+      },
+      agent: {
+        adapterType: agent.adapterType,
+        adapterConfig: agent.adapterConfig,
+      },
+    }) === "muse";
+  // Ours: the deployment switch (run-paperclip-script-switch.ts) is the outer gate of upstream's Code Mode setting.
+  const codeModeOn = runPaperclipScriptEnabled() && experimentalInstanceSettings.enableCodeMode === true;
+  const codeModeToolAvailable =
+    codeModeOn &&
+    agent.adapterType === "paperclip_runner" &&
+    !isMuseRuntime &&
+    !isNativeReview;
   const taskMarkdownInput = {
     companyPrefix: chatCompany?.issuePrefix,
     coordinatorWorkspace: Boolean(coordinatorWorkspace),
@@ -535,6 +579,8 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
     conferenceRoomEnabled: experimentalInstanceSettings.enableConferenceRoomChat === true,
     statusCardsEnabled: experimentalInstanceSettings.enableStatusCards === true,
     responsibilitiesEnabled: experimentalInstanceSettings.enableResponsibilities === true,
+    codeModeEnabled: codeModeOn,
+    codeModeToolAvailable,
     // Work a routine created, the onboarding task, bar and automation conversations and status update requests are never offered as routines.
     routineSuggestionsEnabled: experimentalInstanceSettings.enableResponsibilities === true
       && issueContext?.originKind !== "routine_execution"
@@ -603,20 +649,31 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
   // must also reach resumed turns. Rebuild it from server records each wake.
   const liveVoiceTaskPrefix = liveVoiceGuidance ? `${liveVoiceGuidance}\n\n` : "";
   context.paperclipResponsibilitiesEnabled = experimentalInstanceSettings.enableResponsibilities === true;
+  context.paperclipCodeModeEnabled = codeModeOn;
   const assignmentPrefix = liveVoiceTaskPrefix;
   // Experimental standing checks (enableResponsibilities): a timer wake with
   // no task carries the agent's active standing checks, rebuilt each wake.
-  const heldElsewhere = await tasksHeldByOtherRuns(db, { companyId: agent.companyId, agentId: agent.id, runId: run.id, issueId: issueRef?.id ?? null });
+  // Keep other tasks in the shared-connection read record even when their notice travels in compact events.
+  const sectionsBeyondTask = promptSectionsBeyondTask({ ...taskMarkdownInput, taskPlan, tasksHeldByOtherRuns: heldElsewhere, standingChecks,
+    liveVoiceGuidance });
+  if (sectionsBeyondTask.length > 0) context[PROMPT_SECTIONS_BEYOND_TASK_KEY] = sectionsBeyondTask;
+  else delete context[PROMPT_SECTIONS_BEYOND_TASK_KEY];
   // A wake with no task builds no task markdown; never let that read as "null".
   const compactPlanBody = !exposeLowTrustRaw && isLowTrustQuarantined(taskPlan?.sourceTrust);
-  const markdown = (options: { includeDescription?: boolean; includeWakeComments?: boolean; includePlanBody?: boolean }) =>
+  const markdown = (options: { includeDescription?: boolean; includeWakeComments?: boolean; includePlanBody?: boolean }
+    & Partial<Pick<Parameters<typeof buildPaperclipTaskMarkdown>[0], "wakeComment" | "wakeComments" | "attachmentOmissions">>,
+    otherTasks = heldElsewhere) =>
     assignmentPrefix
-      + [buildPaperclipTaskMarkdown({ ...taskMarkdownInput, taskPlan, ...options }), heldElsewhere, standingChecks].filter(Boolean).join("\n\n")
+      + [buildPaperclipTaskMarkdown({ ...taskMarkdownInput, taskPlan, ...options }), otherTasks, standingChecks].filter(Boolean).join("\n\n")
       + chatCompletionInstruction(context);
   let taskMarkdown = markdown({});
   let taskMarkdownAssignment = markdown({ includeWakeComments: false });
   const taskMarkdownCompact = markdown({ includeDescription: false, includePlanBody: compactPlanBody });
   const taskMarkdownAssignmentCompact = markdown({ includeDescription: false, includePlanBody: compactPlanBody, includeWakeComments: false });
+  // Comments and other live runs are per-wake events, not changes to the assignment. Keep both in the full opening.
+  const taskBriefSha256 = taskMarkdownAssignment
+    ? createHash("sha256").update(markdown({ includeWakeComments: false, wakeComment: null, wakeComments: [], attachmentOmissions: [] }, null)).digest("hex")
+    : null;
   if (issueRef) {
     context.paperclipIssue = {
       id: issueRef.id,
@@ -644,6 +701,8 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
   } else {
     delete context.paperclipTaskMarkdownAssignment;
   }
+  if (taskBriefSha256) context.paperclipTaskBriefSha256 = taskBriefSha256;
+  else delete context.paperclipTaskBriefSha256;
   if (taskMarkdownCompact && taskMarkdownCompact !== taskMarkdown) {
     context.paperclipTaskMarkdownCompact = taskMarkdownCompact;
   } else {
@@ -656,40 +715,12 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
   }
   context.paperclipTaskCommunicationGuidance = [context.paperclipTaskCommunicationGuidance, FAST_RESPONSE_AGENT_GUIDANCE].filter(Boolean).join("\n\n");
   if (issueRef) {
-    const redactedWakeContext = redactRegisteredSecretValues(
-      {
-        paperclipIssue: context.paperclipIssue,
-        paperclipWakeComment: context.paperclipWakeComment,
-        paperclipTaskCommunicationGuidance: context.paperclipTaskCommunicationGuidance,
-        paperclipTaskMarkdown: context.paperclipTaskMarkdown,
-        paperclipTaskMarkdownCompact: context.paperclipTaskMarkdownCompact,
-        paperclipTaskMarkdownAssignment: context.paperclipTaskMarkdownAssignment,
-        paperclipTaskMarkdownAssignmentCompact: context.paperclipTaskMarkdownAssignmentCompact,
-      },
-      issueRedactionValues,
-    );
-    context.paperclipIssue = redactedWakeContext.paperclipIssue;
-    context.paperclipTaskCommunicationGuidance = redactedWakeContext.paperclipTaskCommunicationGuidance;
-    if (redactedWakeContext.paperclipWakeComment) {
-      context.paperclipWakeComment =
-        redactedWakeContext.paperclipWakeComment;
-    }
-    if (redactedWakeContext.paperclipTaskMarkdown) {
-      context.paperclipTaskMarkdown =
-        redactedWakeContext.paperclipTaskMarkdown;
-    }
-    if (redactedWakeContext.paperclipTaskMarkdownCompact) {
-      context.paperclipTaskMarkdownCompact =
-        redactedWakeContext.paperclipTaskMarkdownCompact;
-    }
-    if (redactedWakeContext.paperclipTaskMarkdownAssignment) {
-      context.paperclipTaskMarkdownAssignment =
-        redactedWakeContext.paperclipTaskMarkdownAssignment;
-    }
-    if (redactedWakeContext.paperclipTaskMarkdownAssignmentCompact) {
-      context.paperclipTaskMarkdownAssignmentCompact =
-        redactedWakeContext.paperclipTaskMarkdownAssignmentCompact;
-    }
+    // Ours: one longest-first pass over the union of the issue's values read above (in the same wave as the other reads)
+    // and both registries of the issue's runs and this run, read strictly (provider-input-redaction.ts). The full wake
+    // comment is the copy a Pi chat receives whole when its preview was clipped, so it takes the same mask as the
+    // preview; an unreadable registry fails the preparation rather than sending an unmasked copy.
+    await maskProviderContext(db, { companyId: agent.companyId, issueId: issueRef.id, runId: input.run.id,
+      extraValues: issueRedactionValues }, context);
   }
   if (issueRef) {
     const digest = (value: string | null | undefined) =>

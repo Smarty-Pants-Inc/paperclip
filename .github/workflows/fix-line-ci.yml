@@ -692,7 +692,10 @@ jobs:
     needs: [gate, test_selection]
     if: ${{ always() && !cancelled() && needs.gate.result == 'success' && needs.gate.outputs.full_ci == 'true' && ((needs.test_selection.outputs.plan || needs.gate.outputs.plan) == '' || fromJSON((needs.test_selection.outputs.plan || needs.gate.outputs.plan)).jobs.general_tests.run) }}
     runs-on: ${{ needs.gate.outputs.runner }}
-    timeout-minutes: 20
+    # Hosted server shards average about 800 s and reach about 1,140 s on a loaded pool, so a
+    # limit of 20 cancelled the slowest ones with their files unread. The stalled-file reporter
+    # still stops a file that makes no progress, so this limit only bounds a slow healthy shard.
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       max-parallel: ${{ needs.gate.outputs.runner == 'ubuntu-latest' && 4 || 256 }}
@@ -951,6 +954,48 @@ jobs:
         run: |
           ulimit -c 0
           node scripts/test-sandbox-providers.mjs
+
+      # Seven S3-backed run-log and run-evidence suites skip unless both PAPERCLIP_ variables below are set. This step runs them
+      # against a real Postgres database whose name ends in _test and a real S3-compatible server, rclone serve s3
+      # (https://rclone.org/commands/rclone_serve_s3/ and https://rclone.org/install/#docker, read 2026-12-18).
+      # Two of them fail on fix-line today, so they report without failing the job until they are fixed; the other five must pass.
+      - name: Run the S3-backed run-log and run-evidence suites
+        if: ${{ !cancelled() }}
+        env:
+          PAPERCLIP_RUN_EVIDENCE_MIGRATION_DATABASE_URL: postgres://postgres:ci@127.0.0.1:55432/paperclip_test
+          PAPERCLIP_LOG_TEST_S3_ENDPOINT: http://127.0.0.1:59000
+          AWS_ACCESS_KEY_ID: ci-s3-access
+          AWS_SECRET_ACCESS_KEY: ci-s3-test-only
+          AWS_REGION: us-east-1
+        run: |
+          docker run -d --rm --name ci-s3-postgres -e POSTGRES_PASSWORD=ci -e POSTGRES_DB=paperclip_test -p 127.0.0.1:55432:5432 \
+            postgres:17-alpine@sha256:84962f84a57fd2e6333de040999ad81cb6497e10bbf428579955fec06c5db325
+          docker run -d --rm --name ci-s3-server -p 127.0.0.1:59000:8080 \
+            rclone/rclone:1.76.1@sha256:62dae32d3bf7a5d665b6bdb184ae8a154f94a4ef3481de0172d9f25768166134 \
+            serve s3 --auth-key "$AWS_ACCESS_KEY_ID,$AWS_SECRET_ACCESS_KEY" --addr :8080 /data
+          deadline=$((SECONDS + 120))
+          until docker exec ci-s3-postgres pg_isready -U postgres -d paperclip_test >/dev/null 2>&1 && curl -s -o /dev/null http://127.0.0.1:59000/; do
+            if [ "$SECONDS" -ge "$deadline" ]; then
+              docker logs ci-s3-postgres; docker logs ci-s3-server
+              echo "::error title=S3-backed suites::Postgres or the S3 server did not answer within 120 s"
+              exit 1
+            fi
+            sleep 1
+          done
+          cd server
+          pnpm exec vitest run \
+            src/services/provider-trace-cancellation.integration.test.ts \
+            src/services/provider-trace-object-store.test.ts \
+            src/services/provider-trace-retention.integration.test.ts \
+            src/services/run-evidence-migration-work.integration.test.ts \
+            src/services/run-evidence-storage.integration.test.ts
+          # Report-only until fixed: native-run-log-export fails all 9 cases, and run-evidence-migration fails
+          # "migrates a digest-verified large native event while blocking unproven and corrupt files".
+          if ! pnpm exec vitest run \
+            src/services/native-runtime/native-run-log-export.integration.test.ts \
+            src/services/run-evidence-migration.integration.test.ts; then
+            echo "::warning title=S3-backed suites (report-only)::native-run-log-export or run-evidence-migration failed; see the log above"
+          fi
 
       - name: Upload CI profile timings
         continue-on-error: true
@@ -1316,6 +1361,23 @@ jobs:
           args: '[]'
           partition: ${{ strategy.job-index || 0 }}
           force: ${{ needs.gate.outputs.profile_ci == 'true' || needs.gate.outputs.plan == '' || fromJSON(needs.gate.outputs.plan).mode != 'enabled' || fromJSON(needs.gate.outputs.plan).forceReason != null }}
+
+      # Fork: the native server group's beforeAll hooks each run their own release
+      # cargo build of the Runner: dot-runner.test.ts builds paperclip-runnerd under a
+      # 300 s timeout, plugin-runner-probe and native-codex-runner build
+      # paperclip-runnerd and fake-codex-app-server, and native-usage-delivery builds
+      # the recovery-fixture example under CI. On a cold release cache they start in
+      # parallel and queue on cargo's build-directory lock, so dot-runner's budget
+      # pays for the others' compiles and its beforeAll fails with spawnSync cargo
+      # ETIMEDOUT. Build those units once here, with the hooks' own arguments, so
+      # each hook finds them fresh. The upstream lane script and its plan guard stay
+      # unchanged.
+      - name: Prebuild the native group's release Runner units
+        if: contains(matrix.command, '--native-server')
+        working-directory: packages/paperclip-runner
+        run: |
+          cargo build --release --locked --manifest-path runner/Cargo.toml -p paperclip-runner-core --bin paperclip-runnerd --bin fake-codex-app-server
+          cargo build --release --locked --manifest-path runner/Cargo.toml -p paperclip-runner-core --example recovery-fixture
 
       - name: Verify Paperclip Runner
         if: matrix.command != 'check:runner' || hashFiles('turbo.json') == ''

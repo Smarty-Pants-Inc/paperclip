@@ -3,6 +3,7 @@ import { RelationalQueryBuilder } from "drizzle-orm/pg-core/query-builders/query
 import { drizzle, type PostgresJsDatabase } from "drizzle-orm/postgres-js";
 import type { TableRelationalConfig } from "drizzle-orm";
 import type postgres from "postgres";
+import { requestFencedClient, runRequestTransaction } from "./request-fence.js";
 import { statementCountingLogger } from "./statement-count.js";
 
 type Callback = (tx: Transaction) => unknown;
@@ -35,12 +36,14 @@ type Transaction = {
 export function drizzleWithLazyTransactionQueries<TSchema extends Record<string, unknown>, TClient extends postgres.Sql<any>>(
   client: TClient,
   schema: TSchema,
+  control: () => postgres.Sql,
 ): PostgresJsDatabase<TSchema> & { $client: TClient } {
-  const db = drizzle(client, { schema, logger: statementCountingLogger });
+  const driver = requestFencedClient(client, control) as TClient;
+  const db = drizzle(driver, { schema, logger: statementCountingLogger });
   const tables = db._.schema;
   if (!tables) return db;
   const { fullSchema, tableNamesMap } = db._;
-  const transactions = drizzle(client, { logger: statementCountingLogger }) as unknown as Transaction;
+  const transactions = drizzle(driver, { logger: statementCountingLogger }) as unknown as Transaction;
   const dialect = new PgDialect();
   const resolved = (value: unknown): PropertyDescriptor => ({ value, writable: true, enumerable: true, configurable: true });
   const lazyQuery: PropertyDescriptor = {
@@ -71,6 +74,7 @@ export function drizzleWithLazyTransactionQueries<TSchema extends Record<string,
     };
     return callback(tx);
   };
-  (db as unknown as Transaction).transaction = (callback, ...rest) => transactions.transaction(within(callback), ...rest);
+  (db as unknown as Transaction).transaction = (callback, ...rest) => runRequestTransaction<Transaction>(control,
+    work => transactions.transaction(within(work), ...rest), callback);
   return db;
 }

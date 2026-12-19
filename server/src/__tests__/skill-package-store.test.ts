@@ -17,7 +17,23 @@ import * as storageModule from "../storage/index.js";
 import { createStorageService } from "../storage/service.js";
 import { createLocalDiskStorageProvider } from "../storage/local-disk-provider.js";
 import { companySkillService } from "../services/company-skills.js";
-import { createPackageIoQueue, SKILL_PACKAGE_COLD_RESPONSE_CONCURRENCY, SKILL_PACKAGE_COLD_RESPONSE_MAX_BYTES, SKILL_PACKAGE_INVENTORY_IO_CONCURRENCY, SKILL_PACKAGE_STORAGE_IO_CONCURRENCY, skillPackageStore, skillPackagePaths, skillPackageStorageIoDepth, withPackageIo, withSkillPackageReadScope } from "../services/skill-package-store.js";
+import {
+  createPackageIoQueue,
+  createVersionFileLruCache,
+  flushPendingSkillPackageCacheTrims,
+  shutdownSkillPackageCacheTrims,
+  SKILL_PACKAGE_CACHE_TRIM_CONCURRENCY,
+  SKILL_PACKAGE_COLD_RESPONSE_CONCURRENCY,
+  SKILL_PACKAGE_COLD_RESPONSE_MAX_BYTES,
+  SKILL_PACKAGE_INVENTORY_IO_CONCURRENCY,
+  SKILL_PACKAGE_STORAGE_IO_CONCURRENCY,
+  SKILL_PACKAGE_VERSION_FILE_CACHE_MAX_ENTRY_BYTES,
+  skillPackageStore,
+  skillPackagePaths,
+  skillPackageStorageIoDepth,
+  withPackageIo,
+  withSkillPackageReadScope,
+} from "../services/skill-package-store.js";
 import { skillPackageMaintenance } from "../services/skill-package-maintenance.js";
 import { skillPackageManifest, validateSkillPackageManifest, writeSkillPackageArchive, extractSkillPackageArchive,
   verifySkillPackageDirectory } from "../services/skill-package-files.js";
@@ -52,8 +68,12 @@ describe.skipIf(!support.supported)("external skill packages", () => {
     process.env.PAPERCLIP_HOME = home;
     storage = createStorageService(createLocalDiskStorageProvider(path.join(home, "objects")));
   });
-  afterEach(() => vi.restoreAllMocks());
+  afterEach(async () => {
+    await flushPendingSkillPackageCacheTrims(db);
+    vi.restoreAllMocks();
+  });
   afterAll(async () => {
+    await flushPendingSkillPackageCacheTrims();
     if (previousHome === undefined) delete process.env.PAPERCLIP_HOME;
     else process.env.PAPERCLIP_HOME = previousHome;
     await db?.$client.end({ timeout: 1 });
@@ -279,9 +299,9 @@ describe.skipIf(!support.supported)("external skill packages", () => {
 
   it("automatically converts legacy rows, clears verified payloads and preserves version identities", async () => {
     const companyId = await company();
-    const [snapshot] = await db.insert(snapshots).values({ companyId, contentHash: skillSnapshotHash(files), fileInventory: files }).returning();
+    const [snapshot] = await db.insert(snapshots).values({ companyId, migrationAt: new Date(0), contentHash: skillSnapshotHash(files), fileInventory: files }).returning();
     const [skill] = await db.insert(companySkills).values({ companyId, key: "legacy", slug: "legacy", name: "Legacy", markdown: files[0]!.content }).returning();
-    const [version] = await db.insert(companySkillVersions).values({ companyId, companySkillId: skill!.id, revisionNumber: 7,
+    const [version] = await db.insert(companySkillVersions).values({ companyId, companySkillId: skill!.id, revisionNumber: 7, migrationAt: new Date(0),
       repositorySnapshotId: snapshot!.id, repositorySkillPath: files[0]!.path,
       fileInventory: [{ ...files[0]!, path: "SKILL.md" }] }).returning();
     const work = skillPackageWork(db, storage);
@@ -682,27 +702,32 @@ describe.skipIf(!support.supported)("external skill packages", () => {
     }
   });
 
-  it("honors caller cancellation during post-fill cleanup without aborting a peer reader", async () => {
+  it("honors caller cancellation during a shared cold fill without aborting a peer reader", async () => {
     const f = await fixture();
-    let enteredTrim!: () => void;
-    const trimStarted = new Promise<void>(resolve => { enteredTrim = resolve; });
-    let releaseTrim!: () => void;
-    const trimBlocked = new Promise<void>(resolve => { releaseTrim = resolve; });
-    vi.spyOn(packageCache, "trimSkillPackageCache").mockImplementation(async () => {
-      enteredTrim();
-      await trimBlocked;
+    const receipt = (await f.store.descriptor(f.companyId, f.id)).storage!;
+    const originalGet = storage.getObject.bind(storage);
+    let enteredDownload!: () => void;
+    const downloadStarted = new Promise<void>(resolve => { enteredDownload = resolve; });
+    let releaseDownload!: () => void;
+    const downloadBlocked = new Promise<void>(resolve => { releaseDownload = resolve; });
+    vi.spyOn(storage, "getObject").mockImplementation(async (...args) => {
+      if (args[1] === receipt.archiveKey) {
+        enteredDownload();
+        await downloadBlocked;
+      }
+      return originalGet(...args);
     });
     const cancellation = new AbortController();
     const cancelled = f.store.versionFiles(f.skills[0]!.version, true, cancellation.signal).catch(error => error);
     const peer = f.store.versionFiles(f.skills[1]!.version);
     try {
-      await trimStarted;
-      cancellation.abort(new Error("Caller cancelled during trim"));
-      expect((await cancelled).message).toBe("Caller cancelled during trim");
-      releaseTrim();
+      await downloadStarted;
+      cancellation.abort(new Error("Caller cancelled during cold fill"));
+      expect((await cancelled).message).toBe("Caller cancelled during cold fill");
+      releaseDownload();
       expect(await peer).toEqual([{ path: "SKILL.md", kind: "skill", content: files[1]!.content }]);
     } finally {
-      releaseTrim();
+      releaseDownload();
       await Promise.allSettled([cancelled, peer]);
     }
   });
@@ -791,37 +816,45 @@ describe.skipIf(!support.supported)("external skill packages", () => {
       await f.store.versionFiles(f.skills[0]!.version);
       release();
       expect((await reading)[0]!.content).toBe(changed[0]!.content);
+      await flushPendingSkillPackageCacheTrims(db);
       expect((await fs.stat(paths.directory)).isDirectory()).toBe(true);
     } finally { clearTimeout(timeout); release(); await Promise.allSettled([reading, warming]); }
   });
 
-  it("bounds cold response lifetimes while cleanup is waiting without blocking warm preparation", async () => {
+  it("bounds concurrent cold fills without blocking warm preparation", async () => {
+    const warm = await fixture();
+    await warm.resolve();
     const fixtures = await Promise.all(
       Array.from({ length: SKILL_PACKAGE_COLD_RESPONSE_CONCURRENCY + 1 }, () => fixture()),
     );
+    const activeArchiveKeys = new Set(await Promise.all(
+      fixtures.slice(0, SKILL_PACKAGE_COLD_RESPONSE_CONCURRENCY).map(async f => (await f.store.descriptor(f.companyId, f.id)).storage!.archiveKey),
+    ));
+    const originalGet = storage.getObject.bind(storage);
     let allEntered!: () => void;
     const started = new Promise<void>(resolve => { allEntered = resolve; });
     let release!: () => void;
     const blocked = new Promise<void>(resolve => { release = resolve; });
-    let decoded = 0;
-    const trim = vi.spyOn(packageCache, "trimSkillPackageCache").mockImplementation(async () => {
-      if (++decoded === SKILL_PACKAGE_COLD_RESPONSE_CONCURRENCY) allEntered();
-      await blocked;
+    let activeFills = 0;
+    const storageRead = vi.spyOn(storage, "getObject").mockImplementation(async (...args) => {
+      if (activeArchiveKeys.has(args[1])) {
+        if (++activeFills === SKILL_PACKAGE_COLD_RESPONSE_CONCURRENCY) allEntered();
+        await blocked;
+      }
+      return originalGet(...args);
     });
     const reads = fixtures.slice(0, SKILL_PACKAGE_COLD_RESPONSE_CONCURRENCY).map(f => f.store.versionFiles(f.skills[0]!.version));
-    const storageRead = vi.spyOn(storage, "getObject");
     try {
       await started;
       const queuedFixture = fixtures[SKILL_PACKAGE_COLD_RESPONSE_CONCURRENCY]!;
       reads.push(queuedFixture.store.versionFiles(queuedFixture.skills[0]!.version));
-      expect((await fixtures[0]!.resolve()).every(entry => entry.sourceStatus === "available")).toBe(true);
+      expect((await warm.resolve()).every(entry => entry.sourceStatus === "available")).toBe(true);
       await new Promise(resolve => setTimeout(resolve, 50));
-      expect(decoded).toBe(SKILL_PACKAGE_COLD_RESPONSE_CONCURRENCY);
+      expect(activeFills).toBe(SKILL_PACKAGE_COLD_RESPONSE_CONCURRENCY);
       const queuedStorage = (await queuedFixture.store.descriptor(queuedFixture.companyId, queuedFixture.id)).storage!;
       expect(storageRead.mock.calls.filter(call => call[1] === queuedStorage.archiveKey)).toHaveLength(0);
       release();
-      expect((await Promise.all(reads)).every(files => files[0]!.path === "SKILL.md")).toBe(true);
-      expect(trim).toHaveBeenCalledTimes(SKILL_PACKAGE_COLD_RESPONSE_CONCURRENCY + 1);
+      expect((await Promise.all(reads)).every(entries => entries[0]!.path === "SKILL.md")).toBe(true);
     } finally { release(); await Promise.allSettled(reads); }
   });
 
@@ -1051,7 +1084,7 @@ describe.skipIf(!support.supported)("external skill packages", () => {
     try {
       await started;
       reads.push(f.store.versionFiles(version));
-      preview = f.store.readVersionFile(version, files[0]!.path);
+      preview = f.store.readVersionFile(version, files[2]!.path);
       reads.push(...Array.from({ length: 30 }, () => f.store.versionFiles(version)));
       // These queries share the one-connection pool, so the extra inventory has
       // loaded its descriptor by the time preparation finishes. Its byte read
@@ -1062,7 +1095,7 @@ describe.skipIf(!support.supported)("external skill packages", () => {
       expect(storageRead).not.toHaveBeenCalled();
       release();
       expect(await Promise.all(reads)).toEqual(reads.map(() => files));
-      expect(await preview).toMatchObject(files[0]!);
+      expect(await preview).toMatchObject(files[2]!);
     } finally { release(); await Promise.allSettled([...reads, preview]); }
   });
 
@@ -1101,7 +1134,10 @@ describe.skipIf(!support.supported)("external skill packages", () => {
     put.mockRestore();
     const [pending] = await db.select().from(snapshots).where(eq(snapshots.companyId, companyId));
     expect(pending!.storage).toBeNull();
-    expect(new Date(pending!.upload!.expiresAt).getTime()).toBeLessThanOrEqual(Date.now());
+    // The claim and the retry predicate both use the database clock.
+    const [clock] = await db.select({ expired: sql<boolean>`(${snapshots.upload}->>'expiresAt')::timestamptz <= now()` })
+      .from(snapshots).where(eq(snapshots.id, pending!.id));
+    expect(clock!.expired).toBe(true);
     const id = await store.prepare(companyId, files);
     expect(id).toBe(pending!.id);
     const receipt = (await store.descriptor(companyId, id)).storage!;
@@ -1118,7 +1154,8 @@ describe.skipIf(!support.supported)("external skill packages", () => {
   });
 
   it("cancels queued and active uploads without publishing or leaking I/O capacity", async () => {
-    const ids = await Promise.all([company(), company(), company()]);
+    const limit = SKILL_PACKAGE_STORAGE_IO_CONCURRENCY;
+    const ids = await Promise.all(Array.from({ length: limit + 1 }, company));
     const active = new AbortController();
     const queued = new AbortController();
     const put = vi.spyOn(storage, "putFile").mockImplementation(async input => {
@@ -1129,15 +1166,15 @@ describe.skipIf(!support.supported)("external skill packages", () => {
       throw new Error("Unreachable cancelled upload");
     });
     const store = skillPackageStore(db, storage);
-    const running = ids.slice(0, 2).map(id => store.prepare(id!, files, false, active.signal).catch(error => error));
+    const running = ids.slice(0, limit).map(id => store.prepare(id!, files, false, active.signal).catch(error => error));
     try {
-      await vi.waitFor(() => expect(put).toHaveBeenCalledTimes(2));
-      const waiting = store.prepare(ids[2]!, files, false, queued.signal).catch(error => error);
+      await vi.waitFor(() => expect(put).toHaveBeenCalledTimes(limit));
+      const waiting = store.prepare(ids[limit]!, files, false, queued.signal).catch(error => error);
       await vi.waitFor(async () => expect(await db.select({ id: snapshots.id }).from(snapshots)
-        .where(eq(snapshots.companyId, ids[2]!))).toHaveLength(1));
+        .where(eq(snapshots.companyId, ids[limit]!))).toHaveLength(1));
       queued.abort(new Error("queued cancellation"));
       expect((await waiting).message).toBe("queued cancellation");
-      expect(put).toHaveBeenCalledTimes(2);
+      expect(put).toHaveBeenCalledTimes(limit);
     } finally {
       active.abort(new Error("active cancellation"));
       await Promise.all(running);
@@ -1306,5 +1343,213 @@ describe.skipIf(!support.supported)("external skill packages", () => {
     const remaining = (await fs.readdir(paths.parent)).filter(name => /^[a-f0-9-]{36}$/i.test(name));
     expect(remaining).toContain(f.id);
     expect(remaining.length).toBeLessThan(66);
+  });
+
+  it("returns readVersionFile immediately without waiting on slow post-fill cache trim and coalesces concurrent trims", async () => {
+    const f = await fixture();
+    const secondFiles = files.map((file, index) => index ? file : { ...file, content: `${file.content}Second\n` });
+    const secondId = await f.store.prepare(f.companyId, secondFiles);
+    const [secondVersion] = await db.insert(companySkillVersions).values({
+      companyId: f.companyId,
+      companySkillId: f.skills[0]!.skill.id,
+      revisionNumber: 2,
+      packageSnapshotId: secondId,
+      migrationAt: null,
+      packageFileMap: f.skills[0]!.version.packageFileMap,
+    }).returning();
+
+    let enteredTrim!: () => void;
+    const trimStarted = new Promise<void>(resolve => { enteredTrim = resolve; });
+    let releaseTrim!: () => void;
+    const trimBlocked = new Promise<void>(resolve => { releaseTrim = resolve; });
+    const trimSpy = vi.spyOn(packageCache, "trimSkillPackageCache").mockImplementation(async () => {
+      enteredTrim();
+      await trimBlocked;
+    });
+
+    try {
+      const firstResult = await Promise.race([
+        f.store.readVersionFile(f.skills[0]!.version, "SKILL.md"),
+        new Promise<never>((_resolve, reject) => setTimeout(() => reject(new Error("readVersionFile waited on trimSkillPackageCache")), 1_000)),
+      ]);
+      expect(firstResult).toMatchObject({ path: "SKILL.md", content: files[0]!.content });
+      await trimStarted;
+
+      const secondResult = await Promise.race([
+        f.store.readVersionFile(secondVersion!, "SKILL.md"),
+        new Promise<never>((_resolve, reject) => setTimeout(() => reject(new Error("second readVersionFile waited on trimSkillPackageCache")), 1_000)),
+      ]);
+      expect(secondResult).toMatchObject({ path: "SKILL.md", content: secondFiles[0]!.content });
+      // Concurrent cold fills for the same company serialize onto one active background trim
+      // (no parallel trim storm) and run a follow-up pass sequentially after it finishes.
+      expect(trimSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      releaseTrim();
+      await flushPendingSkillPackageCacheTrims(db);
+    }
+    expect(trimSpy).toHaveBeenCalledTimes(2);
+
+    // Background trim failures are swallowed cleanly with zero unhandled rejections.
+    const thirdFiles = files.map((file, index) => index ? file : { ...file, content: `${file.content}Third\n` });
+    const thirdId = await f.store.prepare(f.companyId, thirdFiles);
+    const [thirdVersion] = await db.insert(companySkillVersions).values({
+      companyId: f.companyId,
+      companySkillId: f.skills[0]!.skill.id,
+      revisionNumber: 3,
+      packageSnapshotId: thirdId,
+      migrationAt: null,
+      packageFileMap: f.skills[0]!.version.packageFileMap,
+    }).returning();
+    trimSpy.mockRejectedValueOnce(new Error("transient trim failure"));
+    const thirdResult = await f.store.readVersionFile(thirdVersion!, "SKILL.md");
+    expect(thirdResult).toMatchObject({ path: "SKILL.md", content: thirdFiles[0]!.content });
+    await flushPendingSkillPackageCacheTrims(db);
+  });
+
+  it("caches immutable stored version files per company in a bounded LRU without redundant DB or storage reads", async () => {
+    const f1 = await fixture();
+    const f2 = await fixture();
+
+    // First read populates disk cache and bounded in-memory LRU cache.
+    const first = await f1.store.readVersionFile(f1.skills[0]!.version, "SKILL.md");
+    expect(first).toMatchObject({ path: "SKILL.md", content: files[0]!.content, encoding: "utf8" });
+
+    let dbQueries = 0;
+    const prevDebug = db.$client.options.debug;
+    db.$client.options.debug = () => { dbQueries++; };
+    const storageSpy = vi.spyOn(storage, "getObject");
+    const openSpy = vi.spyOn(fs, "open");
+    try {
+      const second = await f1.store.readVersionFile(f1.skills[0]!.version, "SKILL.md");
+      expect(second).toEqual(first);
+      expect(dbQueries).toBe(0);
+      expect(storageSpy).not.toHaveBeenCalled();
+      expect(openSpy).not.toHaveBeenCalled();
+
+      // Size bounds are still enforced on cache hits.
+      await expect(f1.store.readVersionFile(f1.skills[0]!.version, "SKILL.md", true, 1)).rejects.toThrow(/byte|size|large/i);
+    } finally {
+      db.$client.options.debug = prevDebug;
+    }
+
+    // Strict company isolation: another company cannot read f1's cached snapshot.
+    await expect(
+      f2.store.readVersionFile({ ...f1.skills[0]!.version, companyId: f2.companyId }, "SKILL.md"),
+    ).rejects.toThrow(/unavailable/i);
+
+    // Oversized files (> SKILL_PACKAGE_VERSION_FILE_CACHE_MAX_ENTRY_BYTES) are not cached in memory.
+    const largeContent = "a".repeat(SKILL_PACKAGE_VERSION_FILE_CACHE_MAX_ENTRY_BYTES + 128);
+    const largeFiles: CompanySkillVersionFileInventoryEntry[] = [
+      { path: "SKILL.md", kind: "skill", content: largeContent },
+    ];
+    const largeId = await f1.store.prepare(f1.companyId, largeFiles);
+    const [largeVersion] = await db.insert(companySkillVersions).values({
+      companyId: f1.companyId,
+      companySkillId: f1.skills[0]!.skill.id,
+      revisionNumber: 2,
+      packageSnapshotId: largeId,
+      migrationAt: null,
+      packageFileMap: [{ path: "SKILL.md", kind: "skill", sourcePath: "SKILL.md" }],
+    }).returning();
+    expect(await f1.store.readVersionFile(largeVersion!, "SKILL.md")).toMatchObject({ content: largeContent });
+    openSpy.mockClear();
+    expect(await f1.store.readVersionFile(largeVersion!, "SKILL.md")).toMatchObject({ content: largeContent });
+    expect(openSpy).toHaveBeenCalled();
+
+    // Non-storage (legacy) snapshots are not cached in the immutable LRU.
+    const [legacySnapshot] = await db.insert(snapshots).values({
+      companyId: f1.companyId,
+      contentHash: skillSnapshotHash([{ path: "SKILL.md", kind: "skill", content: "# Legacy\n" }]),
+      fileInventory: [{ path: "SKILL.md", kind: "skill", content: "# Legacy\n" }],
+    }).returning();
+    const [legacyVersion] = await db.insert(companySkillVersions).values({
+      companyId: f1.companyId,
+      companySkillId: f1.skills[0]!.skill.id,
+      revisionNumber: 3,
+      packageSnapshotId: legacySnapshot!.id,
+      migrationAt: null,
+      packageFileMap: [{ path: "SKILL.md", kind: "skill", sourcePath: "SKILL.md" }],
+    }).returning();
+    expect(await f1.store.readVersionFile(legacyVersion!, "SKILL.md")).toMatchObject({ content: "# Legacy\n" });
+    openSpy.mockClear();
+    expect(await f1.store.readVersionFile(legacyVersion!, "SKILL.md")).toMatchObject({ content: "# Legacy\n" });
+    expect(openSpy).toHaveBeenCalled();
+  });
+
+  it("enforces LRU recency promotion, entry-count, byte-budget, and encoded per-entry caps", () => {
+    const cache = createVersionFileLruCache(16, 24, 2);
+    const make = (content: string, size = Buffer.byteLength(content, "utf8"), encoding: "utf8" | "base64" = "utf8") => ({
+      size,
+      kind: "skill" as const,
+      encoding,
+      executable: false,
+      content,
+    });
+
+    // Rejects entries whose encoded string exceeds maxEntryBytes (e.g. base64 expansion).
+    expect(cache.set("too-big-base64", make("A".repeat(20), 15, "base64"))).toBe(false);
+    expect(cache.entries.size).toBe(0);
+    expect(cache.bytes).toBe(0);
+
+    expect(cache.set("a", make("1234567890"))).toBe(true); // 10 bytes
+    expect(cache.set("b", make("abcdefghij"))).toBe(true); // 10 bytes -> total 20
+    expect(cache.bytes).toBe(20);
+
+    // Accessing "a" promotes it above "b" so inserting "c" evicts "b" (entry cap = 2).
+    expect(cache.get("a")?.content).toBe("1234567890");
+    expect(cache.set("c", make("1234567890"))).toBe(true);
+    expect(cache.get("b")).toBeUndefined();
+    expect(cache.get("a")?.content).toBe("1234567890");
+    expect(cache.bytes).toBe(20);
+
+    // Replacing an existing key updates byte accounting accurately.
+    expect(cache.set("c", make("12345678901234"))).toBe(true); // 14 bytes -> total 24
+    expect(cache.bytes).toBe(24);
+
+    // Exceeding byte budget evicts oldest ("a") to fit "d" (12 bytes).
+    expect(cache.set("d", make("123456789012"))).toBe(true); // 12 + 14 > 24 -> evicts "a", wait "c" is newest so "a" evicted: 14 + 12 = 26 > 24 -> evicts "c" too -> 12
+    expect(cache.get("a")).toBeUndefined();
+    expect(cache.get("c")).toBeUndefined();
+    expect(cache.get("d")?.content).toBe("123456789012");
+    expect(cache.bytes).toBe(12);
+  });
+
+  it("bounds concurrent background cache trims across companies and cancels them cleanly on shutdown", async () => {
+    const fixtures = await Promise.all(
+      Array.from({ length: SKILL_PACKAGE_CACHE_TRIM_CONCURRENCY + 1 }, () => fixture()),
+    );
+    let inFlight = 0;
+    let maxInFlight = 0;
+    let reachedCap!: () => void;
+    const capReached = new Promise<void>(resolve => { reachedCap = resolve; });
+    const trimSignals: AbortSignal[] = [];
+    vi.spyOn(packageCache, "trimSkillPackageCache").mockImplementation(async (_db, _companyId, _dir, _verify, _remove, signal) => {
+      inFlight++;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      if (signal) trimSignals.push(signal);
+      if (inFlight === SKILL_PACKAGE_CACHE_TRIM_CONCURRENCY) reachedCap();
+      try {
+        await new Promise<void>(resolve => {
+          if (signal?.aborted) { resolve(); return; }
+          signal?.addEventListener("abort", () => resolve(), { once: true });
+        });
+      } finally {
+        inFlight--;
+      }
+    });
+
+    const results = await Promise.all(
+      fixtures.map(f => f.store.readVersionFile(f.skills[0]!.version, "SKILL.md")),
+    );
+    expect(results.every(entry => entry?.content === files[0]!.content)).toBe(true);
+    await capReached;
+    await new Promise(resolve => setTimeout(resolve, 30));
+    expect(maxInFlight).toBe(SKILL_PACKAGE_CACHE_TRIM_CONCURRENCY);
+    expect(inFlight).toBe(SKILL_PACKAGE_CACHE_TRIM_CONCURRENCY);
+
+    await shutdownSkillPackageCacheTrims(db);
+    expect(inFlight).toBe(0);
+    expect(trimSignals.length).toBe(SKILL_PACKAGE_CACHE_TRIM_CONCURRENCY);
+    expect(trimSignals.every(signal => signal.aborted)).toBe(true);
   });
 });
