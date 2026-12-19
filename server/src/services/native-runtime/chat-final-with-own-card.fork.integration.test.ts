@@ -479,9 +479,10 @@ suite("the final text of a chat run that makes its own card or ends yielded", ()
     expect(Object.keys(result.steeredWakeReleases ?? {})).toEqual([settled.steerId]);
   }, 60_000);
 
-  it("a parked turn's held opening and message both come back once when the card is dismissed", async () => {
+  it("a parked turn's held opening and message both come back once when the card is dismissed, on one wake", async () => {
     const settled = await chatRun({ disposition: "yielded", ownCard: true, parked: true, ackedSteer: "read", parkedCardRecorded: true, drain: true });
     await closeUnanswered(settled, "dismiss");
+    expect(await successorsOf(settled)).toEqual({ successors: 1, opening: 1, steer: 1, outcomeWakes: 0 });
     expect(await wakesFor(settled.agentId, settled.openingId!)).toBe(1);
     expect(await wakesFor(settled.agentId, settled.steerId!)).toBe(1);
     expect(await restoreHeldOnClosedCards(db, { companyId: settled.companyId, issueId: settled.issueId })).toEqual([]);
@@ -740,8 +741,18 @@ suite("the final text of a chat run that makes its own card or ends yielded", ()
       ? await request(app).post(`/api/issues/${settled.issueId}/reject`).send({ interactionId: settled.cardId })
       : await request(app).post(`/api/issues/${settled.issueId}/interactions/${settled.cardId}/${how}`).send({});
     expect(response.status).toBe(200);
+    return successorsOf(settled);
+  }
+
+  /** The chat's successors once a card closed: each run or waiting wake for it (not the turn's own status notice), and how many of them present each message. */
+  async function successorsOf(settled: Awaited<ReturnType<typeof chatRun>>) {
     const all = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.agentId, settled.agentId));
-    return { openingWakes: await wakesFor(settled.agentId, settled.openingId!), steerWakes: await wakesFor(settled.agentId, settled.steerId!),
+    const runs = (await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, settled.agentId)))
+      .filter(row => row.id !== settled.runId && (row.contextSnapshot as Record<string, unknown> | null)?.issueId === settled.issueId);
+    const waiting = all.filter(wake => ["deferred_issue_execution", "queued"].includes(wake.status) && !wake.runId && !wake.idempotencyKey?.startsWith("native-status:"));
+    const presented = [...runs.map(row => queuedCommentIdsFromRunContext(row.contextSnapshot)), ...waiting.map(wake => queuedCommentIdsFromWakePayload(wake.payload))];
+    const presentedIn = (id: string | null) => presented.filter(ids => id && ids.includes(id)).length;
+    return { successors: runs.length + waiting.length, opening: presentedIn(settled.openingId), steer: presentedIn(settled.steerId),
       outcomeWakes: all.filter(wake => wake.idempotencyKey?.startsWith("interaction:")).length };
   }
 
@@ -752,16 +763,17 @@ suite("the final text of a chat run that makes its own card or ends yielded", ()
       cardKind: "request_confirmation", cardPolicy: "wake_assignee_on_accept", cardUnbound: unbound });
     expect(settled.otherRuns).toBe(0);
     expect(Object.keys(settled.holds).sort()).toEqual([settled.openingId, settled.steerId].sort());
+    // One successor, which presents each message once; the rejection makes no wake of its own.
     const decided = await decideOverHttp(settled, how);
-    expect(decided).toEqual({ openingWakes: 1, steerWakes: 1, outcomeWakes: 0 });
+    expect(decided).toEqual({ successors: 1, opening: 1, steer: 1, outcomeWakes: 0 });
     expect(await restoreHeldOnClosedCards(db, { companyId: settled.companyId, issueId: settled.issueId })).toEqual([]);
   }, 60_000);
 
-  it("an accepted confirmation retires nothing it held: each message comes back once, beside the acceptance's own wake (two owners, never none)", async () => {
+  it("an accepted confirmation retires nothing it held: both messages come back once on one wake, and the acceptance keeps its own wake (two runs)", async () => {
     const settled = await chatRun({ disposition: "yielded", ownCard: true, parked: true, ackedSteer: "read", progressNote: true, parkedCardRecorded: true, drain: true,
       cardKind: "request_confirmation", cardPolicy: "wake_assignee_on_accept", cardUnbound: true });
     const decided = await decideOverHttp(settled, "accept");
-    expect(decided).toEqual({ openingWakes: 1, steerWakes: 1, outcomeWakes: 1 });
+    expect(decided).toEqual({ successors: 2, opening: 1, steer: 1, outcomeWakes: 1 });
   }, 60_000);
 
   it("control: a message that entered the turn only after the waiting card's tool call is not held: it goes back to its wake and the drain starts its run", async () => {
