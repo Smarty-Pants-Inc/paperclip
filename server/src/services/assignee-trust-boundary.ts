@@ -4,6 +4,7 @@ import { unprocessable } from "../errors.js";
 import { authorizationService, type AuthorizationActor } from "./authorization.js";
 import { isTaskWithinLowTrustBoundary } from "./low-trust-runtime-containment.js";
 import { resolveCoreTrustPreset } from "./trust-preset-resolver.js";
+import { taskWorkspaceProjectRequirements } from "./task-workspace-access.js";
 
 /** Only a person's own assignment can direct an agent outside its boundary.
  * Check the effective task placement and disclose only projects the caller can read. */
@@ -35,7 +36,15 @@ export async function describeAssignmentRefusal(db: Db, actor: AuthorizationActo
   const trust = resolveCoreTrustPreset({ companyId, agent: assignee, project,
     issue: { companyId, executionPolicy: task.executionPolicy } });
   if (trust.kind !== "low_trust_review") return;
-  if (point === "before_assignment" && await isTaskWithinLowTrustBoundary(db, trust.boundary, { companyId, ...task })) return;
+  if (await isTaskWithinLowTrustBoundary(db, trust.boundary, { companyId, ...task })) {
+    if (point === "before_assignment" || !task.id) return;
+    // A repaired task grant can still leave the selected workspace's source outside it.
+    const required = (await taskWorkspaceProjectRequirements(db, companyId, [task.id])).get(task.id);
+    if (!required?.available) return;
+    const reads = await authorizationService(db).decideReads({ type: "agent", companyId, agentId: assigneeAgentId, source: "agent_key" },
+      required.projectIds.map(projectId => ({ type: "project" as const, companyId, projectId })));
+    if (!reads.some(decision => decision.reason === "deny_low_trust_boundary")) return;
+  }
   const ids = actor ? trust.boundary.projectIds ?? [] : [];
   const boundaryProjects = ids.length ? await db.select({ id: projects.id, name: projects.name }).from(projects)
     .where(and(eq(projects.companyId, companyId), inArray(projects.id, ids), point === "shared_notice" ? eq(projects.visibility, "open") : undefined)) : [];

@@ -2919,6 +2919,8 @@ export function recoveryService(
     });
     const refusal = isAssignmentRefusal(recoveryCause) && input.latestRun?.agentId === input.issue.assigneeAgentId
       ? await refusedAssignmentRoute(database as Db, input.issue) : null;
+    // The persisted failure is historical. A repaired assignment needs no corrective instruction.
+    if (isAssignmentRefusal(recoveryCause) && !refusal) return null;
     const isProviderQuotaWait = recoveryCause === "provider_quota";
     const isEnvironmentProviderWait = recoveryCause === ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE;
     const now = new Date();
@@ -2956,7 +2958,7 @@ export function recoveryService(
           summarizeRunFailureForIssueComment(input.latestRun)?.trim() ?? null,
       },
       evidenceOnCreate: refusal
-        ? { routingPolicy: REFUSED_ASSIGNMENT_POLICY, makerIssueId: refusal.maker?.issueId ?? null }
+        ? { routingPolicy: REFUSED_ASSIGNMENT_POLICY, makerIssueId: refusal.maker?.issueId ?? null, makerRunId: refusal.maker?.runId ?? null }
         : isProviderQuotaWait || isEnvironmentProviderWait ? {} : { routingPolicy: STRANDED_BOARD_ESCALATION_POLICY },
       nextAction: refusal ? refusal.nextAction
         : isClaudeCodeVersionFailure(input.latestRun)
@@ -3915,7 +3917,6 @@ export function recoveryService(
         continue;
       }
       if (isAssignmentRefusal(action.cause) && action.evidence.routingPolicy === REFUSED_ASSIGNMENT_POLICY &&
-          (action.ownerType === "agent" || action.returnOwnerAgentId !== issue.assigneeAgentId) &&
           await recheckRefusedAssignment(db, action)) {
         result.resolved += 1;
         result.issueIds.push(issue.id);
@@ -4498,6 +4499,7 @@ export function recoveryService(
       recoveryCause,
       successfulRunHandoffEvidence: input.successfulRunHandoffEvidence,
     }, tx);
+    if (!recoveryAction) return null;
     const executionBlocker = await getExecutionBlocker(tx as unknown as Db, input.issue.companyId, input.issue.id);
     const refused = isAssignmentRefusal(recoveryAction.cause);
     const retryOffered = !refused && !(executionBlocker && executionBlocker.canRetry === false);

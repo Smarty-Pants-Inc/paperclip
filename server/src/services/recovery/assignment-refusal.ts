@@ -18,7 +18,7 @@ async function assignmentMaker(db: Db, task: Task) {
     runId: activityLog.runId, assignee: sql<string | null>`coalesce(${activityLog.details}#>>'{changes,assigneeAgentId,to}',
       ${activityLog.details}->>'assigneeAgentId')` }).from(activityLog).where(and(
     eq(activityLog.companyId, companyId), eq(activityLog.entityType, "issue"), eq(activityLog.entityId, task.id),
-    or(eq(activityLog.action, "issue.created"),
+    or(inArray(activityLog.action, ["issue.created", "issue.assigned", "issue.unassigned", "issue.handed_off"]),
       and(eq(activityLog.action, "issue.reassigned"), sql`${activityLog.details}->>'changed' is distinct from 'false'`),
       and(eq(activityLog.action, "issue.updated"), sql`(${activityLog.details} ? 'assigneeAgentId' or
         ${activityLog.details}->'changes' ? 'assigneeAgentId')`)),
@@ -43,21 +43,23 @@ async function assignmentMaker(db: Db, task: Task) {
       projectId: issue.projectId, parentIssueId: issue.parentId, status: issue.status,
       assigneeAgentId: issue.assigneeAgentId, assigneeUserId: issue.assigneeUserId } })).allowed) return null;
   }
-  return { actor, issueId: origin.task.id, agentId };
+  return { actor, issueId: origin.task.id, agentId, runId };
 }
 
 export async function refusedAssignmentRoute(db: Db, task: Task) {
   const maker = await assignmentMaker(db, task);
   const boundary = task.assigneeAgentId && await describeAssignmentRefusal(db, maker?.actor ?? null, task.companyId,
     task.assigneeAgentId, task, "shared_notice");
-  const reason = boundary ? `${boundary.description}. This assignment is outside that boundary.`
-    : "The assigned agent cannot access the task or its workspace project.";
+  if (!boundary) return null;
+  const reason = `${boundary.description}. This assignment or its workspace is outside that boundary.`;
   return { maker, nextAction: `${reason} The same assignment would be refused again. ` +
     "Reassign the task to an agent that may work there, or cancel it." };
 }
 
 /** The original assignment or the maker's ability to act can disappear before delivery. */
-export async function recheckRefusedAssignment(db: Db, prior: typeof issueRecoveryActions.$inferSelect) {
+export async function recheckRefusedAssignment(db: Db,
+  prior: Pick<typeof issueRecoveryActions.$inferSelect, "companyId" | "sourceIssueId" | "id" | "cause" | "ownerType">,
+  deliveryExhausted = false) {
   const { companyId, sourceIssueId, id } = prior;
   return db.transaction(async tx => {
     const [task] = await tx.select().from(issues).where(and(eq(issues.companyId, companyId), eq(issues.id, sourceIssueId))).for("update");
@@ -68,17 +70,19 @@ export async function recheckRefusedAssignment(db: Db, prior: typeof issueRecove
       sql`${issueRecoveryActions.evidence}->>'routingPolicy' = ${REFUSED_ASSIGNMENT_POLICY}`)).for("update");
     if (!current) return false;
     const actions = issueRecoveryActionService(tx);
-    if (task.assigneeAgentId !== current.returnOwnerAgentId) {
+    const route = task.assigneeAgentId === current.returnOwnerAgentId
+      ? await refusedAssignmentRoute(tx as unknown as Db, task) : null;
+    if (!route) {
       await actions.resolveActiveForIssue({ companyId, sourceIssueId, actionId: id, status: "resolved", outcome: "restored",
-        resolutionNote: "The refused assignment changed." });
+        resolutionNote: "The assignment changed or its boundary no longer refuses it." });
       return true;
     }
     if (current.ownerType !== "agent") return false;
-    const maker = await assignmentMaker(tx as unknown as Db, task);
-    if (maker && maker.agentId === current.ownerAgentId && maker.issueId === current.evidence.makerIssueId) return false;
+    if (!deliveryExhausted && route.maker && route.maker.agentId === current.ownerAgentId &&
+        route.maker.issueId === current.evidence.makerIssueId && route.maker.runId === current.evidence.makerRunId) return false;
     await actions.upsertSourceScoped({ companyId, sourceIssueId, kind: "stranded_assigned_issue", cause: current.cause,
       ownerType: "board", previousOwnerAgentId: current.ownerAgentId, returnOwnerAgentId: current.returnOwnerAgentId,
-      fingerprint: current.fingerprint, nextAction: current.nextAction, attemptCount: current.attemptCount,
+      fingerprint: current.fingerprint, nextAction: route.nextAction, attemptCount: current.attemptCount,
       wakePolicy: { type: "board_escalation", reason: current.cause, preservesSourceAssignee: true } });
     return false;
   });
