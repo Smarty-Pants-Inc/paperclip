@@ -166,6 +166,7 @@ export type AuthorizationDecision = {
     | "allow_instance_admin"
     | "allow_explicit_grant"
     | "allow_role_default"
+    | "allow_primary_peer_management"
     | "allow_user_inbox_policy"
     | "allow_direct_change"
     | "allow_consented_change"
@@ -3492,7 +3493,16 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
         && (input.action === "agent_config:read" || input.action === "agent_config:update"
           || input.action === "agent_instructions:update" || input.action === "skill_config:update")
         && await canManagePrimaryPeer(db, input.actor, { companyId, id: input.resource.agentId })) {
-      return allow({ action: input.action, reason: "allow_role_default", explanation: "An owner's primary agent may manage a peer primary agent." });
+      // Only the dedicated handlers name these operations. Generic configuration changes
+      // (including rollback) can replace the runner and discard the peer's task sessions.
+      if (input.action === "agent_config:update") {
+        const operation = input.scope?.primaryPeerOperation;
+        if (operation !== "profile" && operation !== "instructions" && operation !== "skills"
+            && operation !== "pause" && operation !== "resume") {
+          return deny({ action: input.action, reason: "deny_scope", explanation: "A primary agent cannot replace a peer's execution settings." });
+        }
+      }
+      return allow({ action: input.action, reason: "allow_primary_peer_management", explanation: "An owner's primary agent may manage a peer primary agent." });
     }
 
     if (
@@ -3633,7 +3643,7 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
         ? "RESPONSIBLE_USER_UNAUTHORIZED"
         : "RESPONSIBLE_USER_UNAVAILABLE";
 
-    if (agentDecision.reason === "allow_role_default" && input.resource.type === "agent"
+    if (agentDecision.reason === "allow_primary_peer_management" && input.resource.type === "agent"
         && (input.action === "agent_config:read" || input.action === "agent_config:update"
           || input.action === "agent_instructions:update" || input.action === "skill_config:update")
         && snapshot.userExists && snapshot.activeMembership && snapshot.activeMembership.membershipRole !== "viewer") {
