@@ -1,5 +1,5 @@
-//! Private output custody is separate from provider replay. Neither a terminal
-//! transcript nor a file written by a same-UID client is an archive receipt.
+//! Private Pi output custody. The replay cache and the ordinary harness backup
+//! are not the archive. No local acknowledgement authorizes a prune.
 use super::{provider_event_id, ProviderEventIdentity};
 use crate::durable::{
     create_private_temporary_file, open_private_regular_file, verify_private_directory,
@@ -14,12 +14,73 @@ use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
+pub(super) const FAILURE: &str = "tool_output_custody_write_failed";
+pub(super) fn enabled(provider: &str) -> bool {
+    provider == "pi_rpc" && std::env::var("PAPERCLIP_TOOL_OUTPUT_CUSTODY").as_deref() == Ok("1")
+}
 fn failure() -> DurableRunnerError {
-    DurableRunnerError::invalid("tool_output_custody_write_failed")
+    DurableRunnerError::invalid(FAILURE).with_classification(FAILURE)
 }
 
-/// Saved with the input before its event can leave the outbox. The event may
-/// be long gone by the time a controller returns the result after recovery.
+fn sync_dir(dir: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    fs::File::open(dir)?.sync_all()?;
+    Ok(())
+}
+
+fn private_child(parent: &Path, name: &str) -> io::Result<PathBuf> {
+    let path = parent.join(name);
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    match builder.create(&path) {
+        Ok(()) => sync_dir(parent)?,
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(error),
+    }
+    verify_private_directory(&path).map_err(|_| io::ErrorKind::PermissionDenied)?;
+    Ok(path)
+}
+
+pub(super) fn validate_root(
+    state: &Path,
+    cwd: &str,
+    session_id: &str,
+) -> Result<(), DurableRunnerError> {
+    if state.ancestors().nth(3)
+        != Some(
+            Path::new(cwd)
+                .join(".paperclip-runtime/paperclip-runner")
+                .as_path(),
+        )
+    {
+        return Err(failure());
+    }
+    root(state, session_id).map(|_| ())
+}
+
+/// Only the remote layout qualifies. Never derive a destination from tool text,
+/// HOME, the current working directory of a shell, or a supplied spill path.
+pub(super) fn root(state: &Path, session_id: &str) -> Result<PathBuf, DurableRunnerError> {
+    let hash = format!("{:x}", Sha256::digest(session_id));
+    let runtime = state.ancestors().nth(3).ok_or_else(failure)?;
+    if !state.is_absolute()
+        || !runtime.ends_with(".paperclip-runtime/paperclip-runner")
+        || state != runtime.join("sessions").join(&hash).join("runner")
+        || fs::canonicalize(runtime).map_err(|_| failure())? != runtime
+        || fs::canonicalize(state).map_err(|_| failure())? != state
+    {
+        return Err(failure());
+    }
+    let base = private_child(runtime, "tool-outputs-v1").map_err(|_| failure())?;
+    private_child(&base, &hash).map_err(|_| failure())
+}
+
+/// Saved with the input before it can leave the outbox. Reattachment can
+/// change the active identity before a call expires.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Admission {
@@ -57,7 +118,7 @@ impl Admission {
         Ok(())
     }
 
-    fn record(&self, result: &ToolResult, kind: &str, disposition: &str) -> Value {
+    fn record(&self, result: &ToolResult, kind: &str) -> Value {
         json!({
             "schema":"trace.tool-output.v1", "runId":self.identity.run_id,
             "normalizedSessionId":self.identity.normalized_session_id,
@@ -66,30 +127,29 @@ impl Admission {
             "sourceEventId":self.source_event_id, "sourceEventType":"semantic_tool.input",
             "callId":result.call_id, "operationId":self.operation_id,
             "inputDigest":self.input_digest, "callEpoch":self.source_event_id,
-            "kind":kind, "disposition":disposition, "isError":result.is_error,
+            "kind":kind, "disposition":"unresolved", "isError":result.is_error,
             "recordedAt":crate::provider_rate_limits::now_iso(),
         })
     }
 
     pub(super) fn stage(
         &self,
-        root: &Path,
+        state: &Path,
         result: &ToolResult,
         kind: &str,
-        disposition: &str,
     ) -> Result<Staged, DurableRunnerError> {
         let bytes = serde_json::to_vec(&result.result).map_err(|_| failure())?;
-        let mut record = self.record(result, kind, disposition);
+        let mut record = self.record(result, kind);
         record["representation"] = json!("serde_json_result_v1");
         record["bytes"] = json!(bytes.len());
         record["sha256"] = json!(format!("{:x}", Sha256::digest(&bytes)));
         record["body"] = json!(STANDARD.encode(bytes));
-        self.write(root, kind, record)
+        self.write(state, kind, record)
     }
 
     pub(super) fn marker(
         &self,
-        root: &Path,
+        state: &Path,
         result: &ToolResult,
         payload: &Value,
     ) -> Result<(), DurableRunnerError> {
@@ -110,14 +170,15 @@ impl Admission {
                 "tool_output_custody_marker_invalid",
             ));
         }
-        let mut record = self.record(result, "original_not_returned", "replaced");
+        let mut record = self.record(result, "original_not_returned");
         record["representation"] = json!("js_json_stringify_v1");
         record["bytes"] = original["bytes"].clone();
         record["sha256"] = original["sha256"].clone();
-        self.write(root, "original_not_returned", record)?.publish()
+        self.write(state, "original_not_returned", record)?
+            .publish("replaced")
     }
 
-    fn write(&self, root: &Path, kind: &str, record: Value) -> Result<Staged, DurableRunnerError> {
+    fn write(&self, state: &Path, kind: &str, record: Value) -> Result<Staged, DurableRunnerError> {
         let run = &self.identity.run_id;
         if !crate::stable_identity::is_stable_id(
             run,
@@ -126,90 +187,84 @@ impl Admission {
         {
             return Err(failure());
         }
-        let mut dir = root.to_owned();
-        verify_private_directory(&dir).map_err(|_| failure())?;
-        for part in ["tool-outputs-v1", run, "pending"] {
-            dir = private_child(&dir, part).map_err(|_| failure())?;
-        }
-        // The durable input id already binds the runner and executor event.
-        // Never place an arbitrary tool name or call id in the filesystem path.
+        let base = root(state, &self.identity.normalized_session_id)?;
+        let dir = private_child(&base, run)
+            .and_then(|dir| private_child(&dir, "pending"))
+            .map_err(|_| failure())?;
         let stem = format!(
             "{:x}.{kind}",
             Sha256::digest(self.source_event_id.as_bytes())
         );
-        let path = dir.join(format!("{stem}.json"));
-        Staged::write(path, record)
-    }
-}
-
-fn sync_dir(dir: &Path) -> io::Result<()> {
-    #[cfg(unix)]
-    fs::File::open(dir)?.sync_all()?;
-    Ok(())
-}
-
-fn private_child(parent: &Path, name: &str) -> io::Result<PathBuf> {
-    let path = parent.join(name);
-    let mut builder = fs::DirBuilder::new();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
-    }
-    match builder.create(&path) {
-        Ok(()) => sync_dir(parent)?,
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-        Err(error) => return Err(error),
-    }
-    verify_private_directory(&path).map_err(|_| io::ErrorKind::PermissionDenied)?;
-    Ok(path)
-}
-
-/// The exporter only consumes published .json files. Keep an interrupted
-/// publication's synced temporary file for recovery; never report a delivery
-/// to the exporter before the provider transport has accepted the reply.
-pub(super) struct Staged {
-    temporary: PathBuf,
-    destination: PathBuf,
-    record: Value,
-}
-
-impl Staged {
-    fn write(destination: PathBuf, record: Value) -> Result<Self, DurableRunnerError> {
-        let (temporary, mut file) =
-            create_private_temporary_file(&destination).map_err(|_| failure())?;
-        serde_json::to_writer(&mut file, &record).map_err(|_| failure())?;
-        file.flush()
-            .and_then(|_| file.sync_all())
-            .and_then(|_| sync_dir(destination.parent().unwrap()))
+        let destination = dir.join(format!("{stem}.json"));
+        // More calls can expire together than the state writer's temporary
+        // name budget. Use a unique name for each unresolved admission.
+        let unresolved = dir.join(format!(".{}.unresolved", uuid::Uuid::new_v4()));
+        let mut create = fs::OpenOptions::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            create.mode(0o600);
+        }
+        let mut file = create
+            .write(true)
+            .create_new(true)
+            .open(&unresolved)
             .map_err(|_| failure())?;
-        Ok(Self {
-            temporary,
+        let bytes = serde_json::to_vec(&record).map_err(|_| failure())?;
+        file.write_all(&bytes)
+            .and_then(|_| file.sync_all())
+            .and_then(|_| sync_dir(&dir))
+            .map_err(|_| failure())?;
+        Ok(Staged {
+            unresolved,
             destination,
             record,
         })
     }
+}
 
-    pub(super) fn undelivered(mut self) -> Result<(), DurableRunnerError> {
-        self.record["disposition"] = json!("undelivered");
-        Self::write(self.destination, self.record)?.publish()
+pub(super) struct Staged {
+    unresolved: PathBuf,
+    destination: PathBuf,
+    record: Value,
+}
+
+fn same_record(path: &Path, record: &Value) -> Result<bool, DurableRunnerError> {
+    let meta = fs::symlink_metadata(path).map_err(|_| failure())?;
+    if !meta.is_file() || meta.len() > 8 * 1024 * 1024 {
+        return Err(failure());
     }
+    let mut bytes = Vec::new();
+    open_private_regular_file(path)
+        .and_then(|f| f.take(8 * 1024 * 1024).read_to_end(&mut bytes))
+        .map_err(|_| failure())?;
+    let mut existing: Value = serde_json::from_slice(&bytes).map_err(|_| failure())?;
+    let fields = existing.as_object_mut().ok_or_else(failure)?;
+    // A replay has the same original bytes even if this process saw the
+    // terminal on a different side of the transport write.
+    for key in ["recordedAt", "disposition"] {
+        fields.insert(key.to_owned(), record[key].clone());
+    }
+    Ok(existing == *record)
+}
 
-    pub(super) fn publish(self) -> Result<(), DurableRunnerError> {
+impl Staged {
+    pub(super) fn publish(mut self, disposition: &str) -> Result<(), DurableRunnerError> {
         let parent = self.destination.parent().unwrap();
+        self.record["disposition"] = json!(disposition);
+        let (temporary, mut file) =
+            create_private_temporary_file(&self.destination).map_err(|_| failure())?;
+        let bytes = serde_json::to_vec(&self.record).map_err(|_| failure())?;
+        file.write_all(&bytes)
+            .and_then(|_| file.sync_all())
+            .map_err(|_| failure())?;
+        drop(file);
         let mut path = self.destination.clone();
         loop {
-            match fs::hard_link(&self.temporary, &path) {
+            match fs::hard_link(&temporary, &path) {
                 Ok(()) => break,
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                    let mut bytes = Vec::new();
-                    open_private_regular_file(&path)
-                        .and_then(|f| f.take(8 * 1024 * 1024).read_to_end(&mut bytes))
-                        .map_err(|_| failure())?;
-                    let mut existing: Value =
-                        serde_json::from_slice(&bytes).map_err(|_| failure())?;
-                    existing["recordedAt"] = self.record["recordedAt"].clone();
-                    if existing == self.record {
+                    if same_record(&path, &self.record)? {
                         break;
                     }
                     if path != self.destination {
@@ -224,8 +279,11 @@ impl Staged {
             }
         }
         sync_dir(parent).map_err(|_| failure())?;
-        // Only the temporary name, after the immutable record is durable.
-        fs::remove_file(self.temporary).map_err(|_| failure())?;
+        // Retire only redundant staging names after the immutable publication
+        // is durable. No pending .json record is removed, even on replay.
+        fs::remove_file(temporary)
+            .and_then(|_| fs::remove_file(self.unresolved))
+            .map_err(|_| failure())?;
         Ok(())
     }
 }

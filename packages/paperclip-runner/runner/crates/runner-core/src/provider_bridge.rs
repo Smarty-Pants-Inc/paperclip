@@ -896,11 +896,18 @@ impl ProviderToolBridge {
         })
     }
 
-    pub(crate) fn stored_body(&self, call_id: &str) -> bool {
-        self.completed
-            .get(call_id)
-            .or_else(|| self.settled_results.get(call_id))
-            .is_some_and(|entry| entry.stored_result.is_some())
+    pub(crate) fn custody_kind(&self, result: &ToolResult) -> &'static str {
+        let entry = self
+            .completed
+            .get(&result.call_id)
+            .or_else(|| self.settled_results.get(&result.call_id));
+        if entry.map_or(result.is_error, |e| e.result.is_error) {
+            "error_result"
+        } else if entry.is_some_and(|e| e.stored_result.is_some()) {
+            "bridge_result"
+        } else {
+            "inline_result"
+        }
     }
 
     pub fn has_completed_call(&self, call_id: &str) -> bool {

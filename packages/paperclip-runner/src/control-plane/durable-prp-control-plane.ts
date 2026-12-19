@@ -6796,6 +6796,11 @@ function runnerEnvironment(
         if (explicitSource[key] !== undefined) environment[key] = explicitSource[key];
       }
     }
+    // Only a trusted controller launch opts Pi in; never honor a task's
+    // configured environment or a stale provider-side marker as approval.
+    if (explicitSource.PAPERCLIP_PI_RUNTIME_DIR && process.env.PAPERCLIP_TOOL_OUTPUT_CUSTODY === "1") {
+      environment.PAPERCLIP_TOOL_OUTPUT_CUSTODY = "1";
+    }
     // Pi custom-provider references and direct cloud credentials cross only
     // under the controller's exact run/session credential binding.
     const marker = explicitSource[ACPX_CREDENTIAL_BINDING_ENV];

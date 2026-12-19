@@ -3525,7 +3525,7 @@ impl CodexCommandExecutor {
         }
         state.validate()?;
         self.write_state_bytes(&bytes)?;
-        if state.config.provider != "pi_rpc" {
+        if !tool_output::enabled(&state.config.provider) {
             state.tool_bridge.prune_result_store();
         }
         self.unsaved_frame_state.set(false);
@@ -3588,7 +3588,7 @@ impl CodexCommandExecutor {
         self.write_state_bytes(&bytes)?;
         // For Pi, losing replay reachability is not a custody receipt. The
         // runner never accepts a same-user local acknowledgement as one.
-        if state.config.provider != "pi_rpc" {
+        if !tool_output::enabled(&state.config.provider) {
             state.tool_bridge.prune_result_store();
         }
         // Every saved state is the current one or its successor, so it
@@ -3656,6 +3656,13 @@ impl CodexCommandExecutor {
         config
             .validate()
             .map_err(|error| DurableRunnerError::invalid(error.to_string()))?;
+        if tool_output::enabled(&config.provider) {
+            tool_output::validate_root(
+                &self.state_dir,
+                &config.cwd,
+                &self.event_identity()?.normalized_session_id,
+            )?;
+        }
         let provider_name = config.provider.clone();
         let driver = config.driver.clone();
         let opencode_launch_profile_digest = self.bind_opencode_launch_profile(&config)?;
@@ -4109,17 +4116,6 @@ impl CodexCommandExecutor {
         };
         let completion_contract = completion_contract(payload)?;
         let tool_set = authorized_tool_set(payload)?;
-        for expired in &expired_tool_calls {
-            if let Some(origin) = next_state
-                .tool_bridge
-                .output_admissions
-                .get(&expired.call_id)
-            {
-                origin
-                    .stage(&self.state_dir, expired, "error_result", "undelivered")?
-                    .publish()?;
-            }
-        }
         next_state
             .tool_bridge
             .attach_run(tool_set)
@@ -4227,6 +4223,19 @@ impl CodexCommandExecutor {
         // (no live provider shut down, no expired tool calls), begin_startup()
         // persists this rebound state together with the pre-spawn intent fence
         // before any process starts.
+        let mut staged_expiry = Vec::new();
+        if tool_output::enabled(&next_state.config.provider) {
+            let old = &self
+                .state
+                .as_ref()
+                .expect("previous attachment")
+                .tool_bridge;
+            for expired in &expired_tool_calls {
+                if let Some(origin) = old.output_admissions.get(&expired.call_id) {
+                    staged_expiry.push(origin.stage(&self.state_dir, expired, "error_result")?);
+                }
+            }
+        }
         if persist_cold_prepared
             || had_live_provider
             || retained_provider
@@ -4236,6 +4245,10 @@ impl CodexCommandExecutor {
         }
         self.state = Some(next_state);
         self.awaiting_new_run_attach = false;
+        // Only a committed rebind expires the predecessor's open calls.
+        for staged in staged_expiry {
+            staged.publish("undelivered")?;
+        }
         Ok(expired_tool_calls)
     }
 
@@ -5568,7 +5581,7 @@ impl CodexCommandExecutor {
                     .expect("Codex state remains available while accepting a tool call");
                 let sequence = state.next_provider_event_seq;
                 state.push_event(semantic_input_event(&identity, &call)?)?;
-                if state.config.provider == "pi_rpc" {
+                if tool_output::enabled(&state.config.provider) {
                     state.tool_bridge.output_admissions.insert(
                         call.call_id.clone(),
                         tool_output::Admission::new(&identity, sequence, &call),
@@ -5612,7 +5625,7 @@ impl CodexCommandExecutor {
         let origin = self
             .state
             .as_ref()
-            .filter(|s| s.config.provider == "pi_rpc")
+            .filter(|s| tool_output::enabled(&s.config.provider))
             .and_then(|s| {
                 s.tool_bridge
                     .output_admissions
@@ -5675,12 +5688,18 @@ impl CodexCommandExecutor {
                             )],
                         });
                     }
+                    if let Some(admission) = &origin {
+                        let kind = next_state.tool_bridge.custody_kind(&result);
+                        admission
+                            .stage(&self.state_dir, &result, kind)?
+                            .publish("undelivered")?;
+                    }
                     return Err(rejected);
                 }
                 if let Some(admission) = &origin {
                     admission
-                        .stage(&self.state_dir, &result, "bridge_result", "replaced")?
-                        .publish()?;
+                        .stage(&self.state_dir, &result, "bridge_result")?
+                        .publish("replaced")?;
                 }
                 match next_state.tool_bridge.settle_undeliverable_result(&result) {
                     Ok(Some(settlement)) => {
@@ -5724,23 +5743,16 @@ impl CodexCommandExecutor {
             admit_terminal_tool_authority(&mut next_state, &operation_id, &input, result.is_error)?;
         }
         next_state.push_event(semantic_result_event(&identity, &result))?;
-        let staged = if let Some(admission) = &origin {
-            let kind = if result.is_error {
-                "error_result"
-            } else if next_state.tool_bridge.stored_body(&result.call_id) {
-                "bridge_result"
-            } else {
-                "inline_result"
-            };
-            let disposition = if delivery_detached {
-                "settled_after_turn"
-            } else {
-                "delivered"
-            };
-            Some(admission.stage(&self.state_dir, &result, kind, disposition)?)
-        } else {
-            None
-        };
+        let staged = origin
+            .as_ref()
+            .map(|admission| {
+                admission.stage(
+                    &self.state_dir,
+                    &result,
+                    next_state.tool_bridge.custody_kind(&result),
+                )
+            })
+            .transpose()?;
         self.persist_state(&next_state)?;
         self.state = Some(next_state);
         let diagnostics = undeliverable
@@ -5755,7 +5767,7 @@ impl CodexCommandExecutor {
             .collect::<Vec<_>>();
         if delivery_detached {
             if let Some(staged) = staged {
-                staged.publish()?;
+                staged.publish("settled_after_turn")?;
             }
             return Ok(CommandExecution {
                 result: json!({
@@ -5782,11 +5794,11 @@ impl CodexCommandExecutor {
             })
         });
         if let Some(staged) = staged {
-            if delivery.is_ok() {
-                staged.publish()?;
+            staged.publish(if delivery.is_ok() {
+                "delivered"
             } else {
-                staged.undelivered()?;
-            }
+                "undelivered"
+            })?;
         }
         delivery?;
         Ok(CommandExecution {
@@ -5796,6 +5808,30 @@ impl CodexCommandExecutor {
             }),
             events: diagnostics,
         })
+    }
+
+    fn custody_failure(&mut self) -> Result<(), DurableRunnerError> {
+        let Some(state) = self.state.as_ref() else {
+            return Ok(());
+        };
+        if state.tool_bridge.turn_closed() || state.active_provider_result_fingerprint.is_some() {
+            return Ok(());
+        }
+        let Some(turn_id) = state.active_provider_turn_id.clone() else {
+            return Ok(());
+        };
+        // No second turn or invented reply: fence the exact owned process,
+        // retain its thread and hand the typed failure to the durable FIFO.
+        self.stop_turn_for_suspension(tool_output::FAILURE)?;
+        let state = self.state.as_mut().expect("suspended provider");
+        state.push_terminal_event(NormalizedProviderEvent {
+            event_type: "turn.failed".into(), priority: EventPriority::P0,
+            payload: json!({"provider":"pi_rpc","providerTurnId":turn_id,"status":"failed",
+                "error":{"code":tool_output::FAILURE,"message":tool_output::FAILURE,
+                "providerFailure":{"schema":"paperclip.provider-failure.v1","provider":"pi_rpc","phase":"turn",
+                    "category":"invalid_request","providerCode":tool_output::FAILURE,"message":tool_output::FAILURE,"retryability":"requires_action"}}}),
+        })?;
+        self.save_state()
     }
 
     fn stop_owned_provider(&mut self) -> Result<(), DurableRunnerError> {
@@ -6777,7 +6813,16 @@ impl CommandExecutor for CodexCommandExecutor {
                 ),
                 "turn.stop" => self.stop_turn_for_suspension(&command.command_type),
                 "request.resolve" => self.resolve_request(&command.payload),
-                "semantic_tool.result" => self.deliver_semantic_result(&command.payload),
+                "semantic_tool.result" => {
+                    let result = self.deliver_semantic_result(&command.payload);
+                    if result
+                        .as_ref()
+                        .is_err_and(|e| e.classification() == Some(tool_output::FAILURE))
+                    {
+                        self.custody_failure()?;
+                    }
+                    result
+                }
                 "session.snapshot" => self.snapshot(&command.payload),
                 "session.close" | "session.destroy" => self.close_session(),
                 "runner.drain" | "runner.suspend" | "runner.shutdown" => {
