@@ -565,6 +565,23 @@ describe.skipIf(!recoveryPostgresSupport.supported)("primary agents acting for d
     expect.soft((await responseFor(path, { adapterConfig: { model: "gpt-5.4" } }, "PATCH")).status).toBe(allowed ? 200 : 403);
   });
 
+  it.each(["owner", "member"] as const)("keeps a %s's peer resume separate from ordinary grant scope", async role => {
+    const { companyId, agentId, runId, sender, peer, responseFor } = await conversation(role, "open");
+    const { db } = server;
+    const actor = { type: "agent" as const, source: "agent_jwt" as const, companyId, agentId, runId, onBehalfOfUserId: sender };
+    const ordinary = await authorizationService(db).decide({ actor, action: "agent_config:update",
+      resource: { type: "agent", companyId, agentId: peer }, scope: { requiresChangeGrant: true, primaryPeerOperation: "resume" } });
+    expect.soft(ordinary.allowed, "ordinary grant scope is not resume authority").toBe(false);
+    const patch = await responseFor(`/agents/${peer}`, { runtimeConfig: { heartbeat: { enabled: true } }, primaryPeerIntent: "resume" }, "PATCH");
+    expect.soft(patch.status, "client metadata cannot grant configuration rights").toBe(403);
+    await patch.body?.cancel();
+    const [saved] = await db.select().from(agents).where(eq(agents.id, peer));
+    expect(saved?.runtimeConfig).toMatchObject({ heartbeat: { enabled: false } });
+    const resume = await responseFor(`/agents/${peer}/resume`, {});
+    expect(resume.status).toBe(role === "owner" ? 200 : 403);
+    await resume.body?.cancel();
+  });
+
   it("keeps role and hiring permissions separate from a peer's title edits", async () => {
     const { companyId, peer, responseFor } = await conversation("owner", "open");
     const { db } = server;
