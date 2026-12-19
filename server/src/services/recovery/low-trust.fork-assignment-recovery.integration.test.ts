@@ -18,6 +18,9 @@ import { createStorageService } from "../../storage/service.js";
 import { authorizationService } from "../authorization.js";
 import { addAgentProjectAccess } from "../agent-project-access.js";
 import { attentionService } from "../attention.js";
+import { logActivity } from "../activity-log.js";
+import { approvalService } from "../approvals.js";
+import { issueApprovalService } from "../issue-approvals.js";
 import { assignTask, handoffTask } from "../headless-task-workflows.js";
 import { heartbeatService } from "../heartbeat.js";
 import { buildPaperclipWakePayload } from "../heartbeat/run-preparation.js";
@@ -53,15 +56,17 @@ describe("assignment refused at the low-trust boundary", () => {
 
   async function recover(maker: Maker, errorCode: string, blockedOrigin = false, oldRun = false, privateBoundary = false,
     change?: "assign" | "handoff" | "repaired" | "no access" | "retained source" | "private task" |
-      "release checkout" | "same owner checkout" | "issue scope" | "source scope" | "origin scope") {
+      "release checkout" | "same owner checkout" | "issue scope" | "source scope" | "origin scope" |
+      "edit" | "patch assignment" | "legacy edit" | "legacy assignment" | "pending approval") {
     const companyId = randomUUID(), creator = randomUUID(), reviewer = randomUUID(), userId = randomUUID();
     const makerId = maker === "assigner" ? randomUUID() : creator;
+    const editorId = randomUUID(), editorOriginId = randomUUID(), editorRunId = randomUUID();
     let issueId: string = randomUUID();
     const parentId = randomUUID(), originId = randomUUID(), originRunId = randomUUID(), runId = randomUUID();
     const inside = randomUUID(), outside = randomUUID(), now = new Date(), earlier = new Date(Date.now() - 20 * 60_000);
     await db.insert(authUsers).values({ id: userId, name: "Owner", email: `${userId}@example.test`, createdAt: now, updatedAt: now });
     await db.insert(companies).values({ id: companyId, name: "Assignment", issuePrefix: `T${companyId.slice(0, 7)}`, defaultResponsibleUserId: userId });
-    await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: userId, membershipRole: "owner", status: "active" });
+    const memberships = await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: userId, membershipRole: "owner", status: "active" }).returning();
     await db.insert(projects).values([{ id: inside, companyId, name: "Allowed", status: "in_progress", visibility: privateBoundary ? "private" : "open" },
       { id: outside, companyId, name: "Elsewhere", status: "in_progress" }]);
     const [agent] = await db.insert(agents).values({ id: reviewer, companyId, name: "Reviewer", role: "engineer", status: "idle",
@@ -87,10 +92,46 @@ describe("assignment refused at the low-trust boundary", () => {
       await db.update(issues).set({ executionRunId: originRunId }).where(eq(issues.id, originId));
       const tools = new PaperclipRunnerToolAuthority(db, { companyId, agentId: makerId, issueId: originId, runId: originRunId,
         enqueueWakeup: heartbeat.wakeup });
+      const editorAssigned = change === "patch assignment" || change === "legacy assignment";
+      if (editorAssigned || change === "edit" || change === "legacy edit") {
+        await db.insert(agents).values({ id: editorId, companyId, name: "Editor", role: "ceo", status: "running",
+          adapterType: "paperclip_runner", runtimeConfig: { heartbeat: { wakeOnDemand: true, maxConcurrentRuns: 1 } } });
+        await db.insert(issues).values({ id: editorOriginId, companyId, projectId: outside, title: "Triage", status: "in_progress",
+          assigneeAgentId: editorId, responsibleUserId: userId });
+        await db.insert(heartbeatRuns).values({ id: editorRunId, companyId, agentId: editorId, issueId: editorOriginId,
+          status: "running", responsibleUserId: userId, contextSnapshot: { issueId: editorOriginId }, startedAt: now });
+      }
       const receipt = await tools.execute({ tool: "create_task", callId: randomUUID(), arguments: {
-        title: "Outside review", assigneeActorId: reviewer, projectId: outside, status: "backlog", idempotencyKey: "review" } });
+        title: "Outside review", assigneeActorId: editorAssigned ? editorId : reviewer,
+        projectId: outside, status: "backlog", idempotencyKey: "review" } });
       expect(receipt).toMatchObject({ disposition: "applied" });
       issueId = (receipt as { task: { id: string } }).task.id;
+      if (change === "edit" || change === "patch assignment") {
+        const app = express();
+        app.use(express.json());
+        app.use((req, _res, next) => {
+          req.actor = { type: "agent", source: "agent_jwt", companyId, agentId: editorId, runId: editorRunId,
+            onBehalfOfUserId: userId, onBehalfOfMemberships: memberships };
+          next();
+        });
+        app.use("/api", issueRoutes(db, createStorageService(createLocalDiskStorageProvider(join(tmpdir(), randomUUID())))));
+        const patch = await request(app).patch(`/api/issues/${issueId}`).send({ priority: "high", assigneeAgentId: reviewer });
+        expect(patch.status, patch.body.error).toBe(200);
+        const history = await db.select().from(activityLog).where(eq(activityLog.entityId, issueId));
+        const event = history.find(row => row.action === "issue.updated" && row.runId === editorRunId);
+        expect(event?.details).toMatchObject({ assigneeAgentId: reviewer, changes: { priority: { to: "high" } } });
+        if (change === "edit") expect(event?.details?.changes).not.toHaveProperty("assigneeAgentId");
+        else expect(event?.details?.changes).toMatchObject({ assigneeAgentId: { from: editorId, to: reviewer } });
+      }
+      if (change === "legacy edit" || change === "legacy assignment") {
+        const service = issueService(db);
+        const previous = await service.getById(issueId);
+        const updated = await service.update(issueId, { assigneeAgentId: reviewer, priority: "high" });
+        // The older activity shape has before/after fields, not a changes object.
+        await logActivity(db, { companyId, actorType: "agent", actorId: editorId, agentId: editorId, runId: editorRunId,
+          action: "issue.updated", entityType: "issue", entityId: issueId,
+          details: { assigneeAgentId: updated!.assigneeAgentId, _previous: { assigneeAgentId: previous!.assigneeAgentId } } });
+      }
       if (change === "assign" || change === "handoff") {
         const actor = { companyId, companyName: "Assignment", companyPrefix: `T${companyId.slice(0, 7)}`,
           agentIdentityPolicy: "open_local_profiles" as const, principalType: "local_trusted" as const, userId,
@@ -185,6 +226,15 @@ describe("assignment refused at the low-trust boundary", () => {
     }
     if (change === "repaired") await restore();
     if (change === "no access") await revoke();
+    if (change === "pending approval") {
+      // Production runs the stranded pass separately from the action/wake pass.
+      await heartbeat.reconcileStrandedAssignedIssues({ companyId, issueId, skipRelatedRecovery: true });
+      const [held] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, issueId));
+      expect(held).toMatchObject({ ownerAgentId: makerId, status: "active" });
+      expect(await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, companyId))).toHaveLength(0);
+      const approval = await approvalService(db).create(companyId, { type: "hire_agent", status: "pending", requestedByUserId: userId, payload: {} });
+      await issueApprovalService(db).link(issueId, approval!.id, { userId });
+    }
     const sweep = () => heartbeat.reconcileStrandedAssignedIssues({ companyId, issueId });
     await sweep();
     await sweep();
@@ -202,7 +252,7 @@ describe("assignment refused at the low-trust boundary", () => {
     const attention = (await issueService(db).listBlockerAttention(companyId, [current!])).get(issueId);
     const queued = async () => (await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.wakeupRequestId, wakes[0]!.id)))[0]!;
     return { companyId, issueId, reviewer, makerId, originId, action: actions[0]!, comments, wakes, cards, mine, presentation, attention,
-      sweep, restore, revoke, queued, aboutTask };
+      sweep, restore, revoke, queued, aboutTask, editorId, editorOriginId };
   }
 
   it.each([
@@ -335,6 +385,30 @@ describe("assignment refused at the low-trust boundary", () => {
     expect(f.action).toMatchObject({ ownerType: "board", ownerAgentId: null });
     expect(f.wakes.filter(w => w.agentId === f.makerId)).toHaveLength(0);
     expect(f.cards.map(c => c.sourceKind)).toEqual(["recovery_action"]);
+  });
+
+  it.each(["edit", "patch assignment", "legacy edit", "legacy assignment"] as const)("routes to the actual maker after an issue update: %s", async change => {
+    const f = await recover("creator", denied, false, false, false, change);
+    const unchanged = change === "edit" || change === "legacy edit";
+    const agentId = unchanged ? f.makerId : f.editorId;
+    const issueId = unchanged ? f.originId : f.editorOriginId;
+    expect.soft(f.action).toMatchObject({ status: "active", ownerType: "agent", ownerAgentId: agentId });
+    expect(f.wakes.filter(w => w.reason === "issue_blocker_stalled")).toMatchObject([{ agentId, payload: { issueId } }]);
+  });
+
+  it("keeps a maker refusal through a pending approval and resolves it only when the grant is restored", async () => {
+    const f = await recover("creator", denied, false, false, false, "pending approval");
+    expect.soft(f.action).toMatchObject({ status: "active", ownerAgentId: f.makerId });
+    expect(f.wakes).toMatchObject([{ reason: "issue_blocker_stalled", agentId: f.makerId, payload: { issueId: f.originId } }]);
+    const run = await f.queued();
+    const build = () => buildPaperclipWakePayload({ db, companyId: f.companyId, runId: run.id, agentId: f.makerId, contextSnapshot: run.contextSnapshot! });
+    expect(renderPaperclipWakePrompt(await build())).toContain(f.action.nextAction);
+    await f.restore();
+    await f.sweep();
+    const [action] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, f.action.id));
+    expect(action?.status).toBe("resolved");
+    expect((await build())?.blockerStall).toBeNull();
+    expect(await issueApprovalService(db).listApprovalsForIssue(f.issueId)).toMatchObject([{ status: "pending" }]);
   });
 
   it.each(["release checkout", "origin scope"] as const)("routes to the board instead of reviving a maker after %s", async change => {
