@@ -79,7 +79,8 @@ export async function assertMayWriteConversation(db: Db, req: Request, issue: Ga
   if (!issue?.conversationAgentId || !hasCompanyAccess(req, issue.companyId)) return;
   const authorization = authorizationService(db);
   const denial = await authorization.decidePrimaryConversationWrite(req.actor, issue, postingComment)
-    ?? await authorization.decidePrimaryAgentControl({ actor: req.actor, action: "issue:comment",
+    ?? await authorization.decidePrimaryAgentControl({ actor: req.actor,
+      action: postingComment ? "issue:comment" : "issue:mutate",
       companyId: issue.companyId, agentId: issue.conversationAgentId });
   if (!denial) return;
   const read = await authorization.decide({ actor: req.actor, action: "issue:read", resource: {
