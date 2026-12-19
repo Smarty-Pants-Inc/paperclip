@@ -1902,6 +1902,12 @@ function inlineAgentFileMimeType(filename: string): string | null {
     return decision.allowed;
   }
 
+  function peerWakeWithoutRun(deferred: boolean, reason: string | null) {
+    return deferred
+      ? { status: "skipped", reason: "heartbeat.deferred_issue_execution", deferred: true }
+      : { status: "skipped", reason: reason ?? "heartbeat.not_admitted" };
+  }
+
   async function buildSkippedWakeupResponse(
     agent: NonNullable<Awaited<ReturnType<typeof svc.getById>>>,
     payload: Record<string, unknown> | null | undefined,
@@ -7409,8 +7415,11 @@ function inlineAgentFileMimeType(filename: string): string | null {
         ),
       );
     }
+    const peerWake = req.actor.type === "agent" && req.actor.agentId !== agent.id;
     let wakeSkipReason: string | null = null;
+    let deferred = false;
     const run = await heartbeat.wakeup(id, {
+      ...(peerWake ? { onDeferredIssueWake: () => { deferred = true; } } : {}),
       failedRunId: req.body.failedRunId ?? null,
       ...(req.actor.type === "board" && !req.body.failedRunId ? { manualUserWake: true } : {}),
       onSkip: (skipReason) => {
@@ -7448,9 +7457,8 @@ function inlineAgentFileMimeType(filename: string): string | null {
       },
     });
 
-    const peerWake = req.actor.type === "agent" && req.actor.agentId !== agent.id;
     if (!run) {
-      res.status(202).json(peerWake ? { status: "skipped", reason: wakeSkipReason }
+      res.status(202).json(peerWake ? peerWakeWithoutRun(deferred, wakeSkipReason)
         : await opts.skippedResponse(agent, wakePayload, wakeSkipReason));
       return;
     }
@@ -7550,8 +7558,12 @@ function inlineAgentFileMimeType(filename: string): string | null {
     }
     const peerWake = req.actor.type === "agent" && req.actor.agentId !== agent.id;
     let skipReason: string | null = null;
+    let deferred = false;
     const wakeOpts: Parameters<typeof heartbeat.wakeup>[1] = {
-      ...(peerWake ? { onSkip: (reason: string) => { skipReason = reason; } } : {}),
+      ...(peerWake ? {
+        onSkip: (reason: string) => { skipReason = reason; },
+        onDeferredIssueWake: () => { deferred = true; },
+      } : {}),
       ...(req.actor.type === "board" ? { manualUserWake: true } : {}),
       source: "on_demand",
       triggerDetail: typeof body.triggerDetail === "string" ? body.triggerDetail as "manual" | "system" | "ping" | "callback" : "manual",
@@ -7573,7 +7585,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
     const run = await heartbeat.wakeup(id, wakeOpts);
 
     if (!run) {
-      res.status(202).json(peerWake ? { status: "skipped", reason: skipReason } : { status: "skipped" });
+      res.status(202).json(peerWake ? peerWakeWithoutRun(deferred, skipReason) : { status: "skipped" });
       return;
     }
 

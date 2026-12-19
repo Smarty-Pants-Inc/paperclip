@@ -894,7 +894,7 @@ export async function loadDeniedProjectAccess(
   companyId: string,
   deniedIssues: ReadonlyArray<{ id: string; assigneeAgentId: string | null }>,
 ): Promise<{
-  requirements: Map<string, { projectIds: string[]; available: boolean }>;
+  requirements: Map<string, { projectIds: string[]; available: boolean; outsideBoundary: string[] }>;
   currentAccess: Map<string, boolean>;
 }> {
   const currentAccess = new Map<string, boolean>();
