@@ -6083,6 +6083,8 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
               color: labelColorByName.get(name) ?? DEFAULT_IMPORTED_LABEL_COLOR,
             });
             labelIdByName.set(name, created.id);
+            // A later bundle name in another form of the same tag reuses this label.
+            if (!created.labelValue) targetTagByKey.set(effectiveLabelCatalogKey(created), created);
           }
           if (keptColorNames.length > 0) {
             warnings.push(`Existing label color${keptColorNames.length === 1 ? " was" : "s were"} kept for ${keptColorNames.join(", ")}; the imported bundle used different colors.`);
