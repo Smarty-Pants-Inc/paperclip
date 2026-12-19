@@ -37,6 +37,24 @@ export const companySecretProposals = pgTable(
     originRunId: uuid("origin_run_id").notNull().references(() => heartbeatRuns.id, { onDelete: "cascade" }),
     interactionId: uuid("interaction_id").references(() => issueThreadInteractions.id, { onDelete: "set null" }),
     resolvedByUserId: text("resolved_by_user_id"),
+    // The company policy that approved the proposal; null when a person decided.
+    resolvedByPolicy: text("resolved_by_policy"),
+    // Set while the company policy will apply a pending binding by itself once
+    // its target holds no kept conversation; null when a person decides.
+    waitsFor: text("waits_for"),
+    // Set when a binding that waited for its target turns into a person's card
+    // (the policy no longer applies it): the card keeps the hold, so a person's
+    // approval writes the binding only once the target holds no kept
+    // conversation or unfinished run; null otherwise.
+    approvalWaitsFor: text("approval_waits_for"),
+    // The proposer's own binding a policy request named by sourceConfigPath:
+    // its config path, and the version it selected when the policy decided.
+    // A waiting binding applies at that version while the proposer's
+    // configuration still binds the same secret at that path with that
+    // version, however often it is saved meanwhile; once the path is gone or
+    // names another secret or version, a person decides.
+    sourceConfigPath: text("source_config_path"),
+    sourceVersionSelector: text("source_version_selector"),
     resolvedAt: timestamp("resolved_at", { withTimezone: true }),
     resolutionReason: text("resolution_reason"),
     createdSecretId: uuid("created_secret_id").references(() => companySecrets.id, { onDelete: "set null" }),
@@ -55,6 +73,18 @@ export const companySecretProposals = pgTable(
     kindCheck: check("company_secret_proposals_kind_check", sql`${table.kind} in ('secret', 'binding')`),
     statusCheck: check("company_secret_proposals_status_check", sql`${table.status} in ('pending', 'approved', 'rejected', 'withdrawn', 'expired')`),
     projectionCheck: check("company_secret_proposals_projection_check", sql`${table.projectionClass} = 'unclassified'`),
+    resolvedByPolicyCheck: check(
+      "company_secret_proposals_resolved_by_policy_check",
+      sql`${table.resolvedByPolicy} is null or ${table.resolvedByPolicy} = 'automatic'`,
+    ),
+    waitsForCheck: check(
+      "company_secret_proposals_waits_for_check",
+      sql`${table.waitsFor} is null or ${table.waitsFor} = 'target_conversations'`,
+    ),
+    approvalWaitsForCheck: check(
+      "company_secret_proposals_approval_waits_for_check",
+      sql`${table.approvalWaitsFor} is null or ${table.approvalWaitsFor} = 'target_conversations'`,
+    ),
     shapeCheck: check("company_secret_proposals_shape_check", sql`(
       ${table.kind} = 'secret'
       and ${table.proposedName} is not null

@@ -1,5 +1,6 @@
 import type { AgentAppearance } from "../agent-appearance.js";
 import type {
+  AgentSecretBindingPolicyMode,
   SecretAccessOutcome,
   SecretBindingTargetType,
   SecretManagedMode,
@@ -426,6 +427,29 @@ export interface SecretProposalView {
 
   // --- resolution (terminal statuses only) ---
   resolvedByUserId: string | null;
+  /**
+   * The company policy that approved the proposal, when no person did:
+   * `automatic` means the agent secret binding policy applied the binding,
+   * in the proposing request or once its target's conversations ended. Null
+   * when a person decided or it is still pending. Optional, like `waitsFor`, so a
+   * view without it reads as no policy decision.
+   */
+  resolvedByPolicy?: AgentSecretBindingPolicyMode | null;
+  /**
+   * `target_conversations` while the company policy holds a pending binding
+   * until its target has no kept conversation left; it then applies by itself
+   * (no person decides, and nothing starts over). Null otherwise.
+   */
+  waitsFor?: "target_conversations" | null;
+  /**
+   * `target_conversations` on a person's card for a binding that waited for its
+   * target before the policy stopped applying it: a person's approval succeeds
+   * only once the target holds no kept conversation or unfinished run (409
+   * before then), so none of them starts over. Null otherwise.
+   */
+  approvalWaitsFor?: "target_conversations" | null;
+  /** Plain words for `waitsFor`, returned to the proposer and readable by the target. */
+  waitingNote?: string | null;
   resolvedAt: string | null;
   resolutionReason: string | null;
   createdSecretId: string | null;
@@ -444,6 +468,30 @@ export interface SecretProposalView {
 }
 
 /** Approve body: cascade a proposed dependency secret and/or re-folder/rename before landing. */
+/**
+ * `GET`/`PUT /api/companies/:companyId/agent-secret-binding-policy`, for company
+ * admins only. `personApprovalSecrets` are the live company secrets an admin
+ * marked as holding a client's or another party's data.
+ */
+export interface AgentSecretBindingPolicyView {
+  companyId: string;
+  mode: AgentSecretBindingPolicyMode;
+  personApprovalSecrets: Array<{ id: string; name: string; key: string }>;
+  /**
+   * Live company secrets that existed when the policy was installed and that
+   * no company admin has sorted yet. A binding of one waits for a person until
+   * an admin sorts it once, as fine for agents or as client data. A secret
+   * made after the install is never listed.
+   */
+  unsortedSecrets: Array<{ id: string; name: string; key: string }>;
+  /**
+   * Names this mode, set of marks and list of secrets not yet sorted. A change
+   * sends it back as `expectedRevision`; if another admin changed the policy
+   * meanwhile, the change is refused with 409 instead of undoing theirs.
+   */
+  revision: string;
+}
+
 export interface ApproveSecretProposalInput {
   /** Approve a pending dependency secret proposal in the same transaction. */
   cascade?: boolean;

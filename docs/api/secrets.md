@@ -100,11 +100,128 @@ Omit `targetAgentId` to target the proposing agent; under the default policy a
 manager may instead target one of its reports. `configPath` accepts
 `env.<KEY>` for environment injection or `access.<ALIAS>` for API-only access.
 
-For a run with a checked-out origin issue, a successful proposal automatically
-creates a human-only **Confirm secret binding** card in that issue. API clients
-must not create a second interaction. The card contains only non-secret
-metadata: the source label, target agent, new config path, justification, and
-expiry.
+### Agent secret binding policy
+
+Each company has a policy for these binding requests. It is `automatic` unless
+a company admin changed it, for every company, current and new.
+
+Under `automatic`, the policy may apply a binding request by itself when all of
+these hold:
+
+- it names an active company-scope secret, by `secretId` or by the proposing
+  agent's own binding (`sourceConfigPath`); the proposing agent need not hold
+  the secret itself (a `secretProposalId` and a person's own user secret still
+  wait for a person);
+- the target is the proposing agent or one of its reports, and not a person's
+  own main agent (their primary agent), whose bindings always go to a person;
+- no company admin marked the secret as needing a person;
+- the secret is not one that already existed when the policy was installed and
+  that no company admin has sorted yet (below); a secret made after the
+  install, and every secret of a company made after it, needs no sorting;
+- no connection or grant uses the secret as its own credential (in its
+  credential references, or as a binding onto the connection), whatever the
+  path: holding a connection is no right to its raw key.
+
+The target gets the version the proposer itself uses: that of the binding the
+request named by `sourceConfigPath`, or else the one version all of the
+proposer's own bindings of the secret select. A proposer pinned to version 3
+passes on version 3, and one on `latest` passes on `latest`. When the proposer
+holds no binding of the secret, or its bindings select different versions, the
+target gets the latest version, as a person's approval gives. A waiting binding
+applied later reads the proposer's configuration again. One that named its
+source by `sourceConfigPath` applies at the version that source selected when
+the request was raised, as long as the proposer's configuration still binds the
+same secret at that path with that version, however often it is saved
+meanwhile (an unrelated alias added, the configuration saved again); once that
+path is gone or names another secret or version, a person decides.
+
+If the target holds no kept conversation, the binding is applied in the same
+request. If it holds some (a task session, saved or still being started, on a
+task that is not done or cancelled, or a run of the target that has not
+finished, since a live first turn saves its session only when it ends),
+applying would start each of them over, so the binding stays
+`pending` with `waitsFor: "target_conversations"` and no card, and the policy
+applies it by itself once the target has none left: it checks again when a run
+of the target ends, and every ten minutes while it waits. The response's
+`waitingNote` says this in plain words; the target sees the same proposal on its
+own `GET /api/agents/me/secret-proposals`. If the policy no longer allows it
+by then (for example the company turned to `approval`, the secret was marked as
+holding another party's data, or the secret became a connection's credential),
+it gets a person's card, and the card keeps the hold (`approvalWaitsFor:
+"target_conversations"`): a person's approval is refused with `409`
+(`secret_binding_target_busy`), and writes nothing, until the target's kept
+conversations and unfinished runs have ended, so none of them starts over. A
+card that never waited keeps today's behaviour. If the write fails, it is
+rejected with the reason. A waiting binding still
+expires 14 days after it was raised (`expiresAt`), like any pending proposal: a
+target that always holds an open conversation ends `expired`, not applied, and
+nothing errors. The agent may raise it again then.
+
+The request runs the same checks and the same write as a person's approval:
+the chain-of-command check, the agent configuration write, `agent.updated`, and
+`secret.binding.created` when the reference is new. The `201` response has
+`status: "approved"`, `resolvedByPolicy: "automatic"`, `resolvedByUserId: null`
+and `appliedBindingConfigPath`. The activity log records
+`secret.proposal.approved` with actor `system` / `agent_secret_binding_policy`.
+No card is made. If the write fails (for example the path already holds another
+value, `409`), the whole request is undone and nothing is left pending. An
+`access.*` binding can be fetched at once; an `env.*` binding reaches the agent's
+environment from its next run.
+
+Under `approval`, and for the requests above that do not qualify (for example
+a marked secret, a secret not sorted yet, a connection's own credential, or a
+person's own main agent as the target), the proposal
+stays `pending` until a person decides. A proposal of a new secret value (kind
+`secret`) always waits for a person.
+
+Only a company admin (owner or admin member, or an instance admin) reads or
+changes the policy; other members and every agent get `403`:
+
+```
+GET /api/companies/{companyId}/agent-secret-binding-policy
+PUT /api/companies/{companyId}/agent-secret-binding-policy
+{ "mode": "approval", "personApprovalSecretIds": ["<secret id>"], "expectedRevision": "<revision>" }
+{ "sort": [{ "secretId": "<secret id>", "as": "fine_for_agents" }], "expectedRevision": "<revision>" }
+```
+
+Both return `{ companyId, mode, personApprovalSecrets: [{ id, name, key }], unsortedSecrets: [{ id, name, key }], revision }`.
+Send only what changes. `personApprovalSecretIds`, when sent, replaces the set
+of marked secrets; each must be a live company secret of the company (`422`
+otherwise). Every change needs `expectedRevision`, the `revision` of the policy
+the change was based on (`422` without it). A change is
+refused with `409` if another admin changed the policy since that read, so a
+stale view never undoes their change: read the policy again and retry. The mark
+is for secrets that hold a client's or another party's data. The admin decides
+it, for the secrets the company has and each one it adds; agents never classify
+them, and an empty list does not mean none exist.
+
+`unsortedSecrets` lists the live company secrets that already existed when the
+policy was installed (migration 0576 records them once) and that no company
+admin has sorted yet. A binding of one of them waits for a person, in
+`automatic` too, until an admin sorts it once with `sort`: `fine_for_agents`
+takes it off the list, so the policy treats it like any other secret;
+`client_data` takes it off the list and marks it, so its bindings always wait
+for a person. Marking a secret in `personApprovalSecretIds` sorts it as client
+data too. Each id must be on the list (`422` otherwise), and a change that
+sorts a secret differently from the marks it sends is refused (`422`). A sorted
+secret can be marked or unmarked later like any other. The revision covers
+the list, so a sort from a stale view is refused with `409`. The decision is
+made from these stored rows only, never from a secret's name or key.
+
+Each change is logged as `company.agent_secret_binding_policy_updated` with no
+details: the company activity that every member and agent reads, and its live
+event, show only who changed the policy and when. The mode, the marks and the
+secrets not yet sorted are read only through this route. Settings, Secrets,
+Requests shows the same setting to company admins, with the two choices beside
+each secret not yet sorted.
+
+### Waiting proposals
+
+For a run with a checked-out origin issue, a waiting binding proposal
+automatically creates a human-only **Confirm secret binding** card in that
+issue. API clients must not create a second interaction. The card contains only
+non-secret metadata: the source label, target agent, new config path,
+justification, and expiry.
 
 Selecting **Create binding** accepts the card and then triggers a separate,
 freshly authorized binding write. Card acceptance is not execution. Read

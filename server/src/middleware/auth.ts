@@ -1108,6 +1108,7 @@ async function insertCloudTenantCompany(
           description: null,
           status: "active",
           issuePrefix: `${base}${issuePrefixSuffixForAttempt(attempt)}`,
+          agentSecretBindingPolicy: "automatic",
           updatedAt: input.now,
         })
         .onConflictDoNothing({

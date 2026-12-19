@@ -6,7 +6,7 @@ import type { createSecretProposalsService } from "./secret-proposals.js";
 
 export function registerSecretProposalExpiryWork(
   coordinator: ReturnType<typeof createDeliveryWorkCoordinator>,
-  service: Pick<ReturnType<typeof createSecretProposalsService>, "sweepExpiredForCompany" | "expiryDeadlines">,
+  service: Pick<ReturnType<typeof createSecretProposalsService>, "sweepExpiredForCompany" | "expiryDeadlines" | "settleWaitingBindings">,
   canRun: () => boolean,
 ) {
   return registerScopedDeadlineWork(coordinator, {
@@ -20,6 +20,12 @@ export function registerSecretProposalExpiryWork(
     load: async (companyId?: string) => (await service.expiryDeadlines(companyId))
       .map(row => ({ ...row, id: row.companyId })),
     check: async entry => {
+      // Bindings the company policy holds until their target's kept
+      // conversations end: apply the ones whose target has none left.
+      const settled = await service.settleWaitingBindings(entry.companyId);
+      if (settled.applied + settled.card + settled.rejected > 0) {
+        logger.info({ companyId: entry.companyId, ...settled }, "secret proposal waiting bindings settled");
+      }
       const expired = await service.sweepExpiredForCompany(entry.companyId);
       if (expired > 0) logger.warn({ companyId: entry.companyId, expired }, "secret proposal expiry scrubbed proposals");
       const [next] = await service.expiryDeadlines(entry.companyId);
