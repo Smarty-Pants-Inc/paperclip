@@ -1,5 +1,5 @@
 import { HELD_RECOVERY_BOUND_MS } from "./held-recovery-stop-at.js";
-import { and, asc, desc, eq, gt, inArray, isNull, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gt, inArray, isNotNull, isNull, or, sql } from "drizzle-orm";
 import {
   agentWakeupRequests, agents, approvals, companies, documentRevisions, documents, executionWorkspaces, heartbeatRuns, issueApprovals,
   issueComments, issueRecoveryActions, issueThreadInteractions, issues, nativeRunFinalizations, toolInvocations, type Db,
@@ -614,26 +614,24 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
       retryAt: new Date(Math.min(retryAt.getTime(), now.getTime() + step)) };
 
   // (a) Something already follows this run: a newer run of the task, a linked
-  // replacement, or an operator's continuation.
+  // replacement, or an operator's continuation, that started or can still run.
+  // A run that ended before it started, for any reason (workspace busy, a
+  // changed lock or assignee, the execution gate), never continued the task.
   const [newer] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
     eq(heartbeatRuns.companyId, companyId), sql`${heartbeatRuns.id} <> ${run.id}`,
     or(eq(heartbeatRuns.nativeIssueId, issue.id), eq(heartbeatRuns.issueId, issue.id),
       sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issue.id}`),
-    sql`not coalesce(${heartbeatRuns.status} = 'cancelled' and ${heartbeatRuns.startedAt} is null
-      and ${heartbeatRuns.errorCode} = 'execution_reconciliation_required', false)`,
-    or(inArray(heartbeatRuns.status, LIVE_RUN_STATUSES),
-      sql`(${heartbeatRuns.createdAt}, ${heartbeatRuns.id}) > (${run.createdAt.toISOString()}::timestamptz, ${run.id}::uuid)`))).limit(1);
+    or(inArray(heartbeatRuns.status, LIVE_RUN_STATUSES), and(isNotNull(heartbeatRuns.startedAt),
+      sql`(${heartbeatRuns.createdAt}, ${heartbeatRuns.id}) > (${run.createdAt.toISOString()}::timestamptz, ${run.id}::uuid)`)))).limit(1);
   // A successor the run recorded (e.g. a refused resume's fresh session) only
-  // follows it while that successor can still run: one the execution gate
-  // cancelled before it started never continued the task.
+  // follows it while that successor started or can still run, by the same rule.
   const recordedSuccessorId = object(coordinator?.failureDetail).successorRunId;
   const [recordedSuccessor] = typeof recordedSuccessorId === "string" && isUuidLike(recordedSuccessorId)
-    ? await tx.select({ status: heartbeatRuns.status, startedAt: heartbeatRuns.startedAt, errorCode: heartbeatRuns.errorCode })
+    ? await tx.select({ status: heartbeatRuns.status, startedAt: heartbeatRuns.startedAt })
       .from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, recordedSuccessorId))).limit(1)
     : [];
   const recordedSuccessorFollows = typeof recordedSuccessorId === "string" && !(recordedSuccessor
-    && recordedSuccessor.status === "cancelled" && !recordedSuccessor.startedAt
-    && recordedSuccessor.errorCode === "execution_reconciliation_required");
+    && !recordedSuccessor.startedAt && !LIVE_RUN_STATUSES.includes(recordedSuccessor.status));
   if (newer || recordedSuccessorFollows
     || holds.some(hold => hold.evidence.executionReconciliation && ["pending", "delivered", "delegated"]
       .includes(String(hold.evidence.continuationDelivery)))) return { kind: "successor_exists" };

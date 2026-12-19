@@ -945,23 +945,20 @@ suite("fresh-continuation fallback", () => {
   // task, so the fallback must still continue it rather than count the
   // cancelled run as a successor (live: a task left in progress, comments
   // parked, and no run).
-  it.each([
-    { busyFirst: true, hold: "active" }, { busyFirst: false, hold: "active" },
-    { busyFirst: true, hold: "settled_blocked" }, { busyFirst: false, hold: "settled_blocked" },
-  ] as const)("continues a task whose only later runs were cancelled before they started (workspace-busy first: $busyFirst, hold $hold)", async ({ busyFirst, hold }) => {
-    const f = await unfinishedRun({ runtime: "native", errorCode: "native_restart_recovery_blocked", hold });
+  async function strandedBehindCancelledRuns(seed: { hold: "active" | "settled_blocked"; busy: "none" | "never_started" | "started" }) {
+    const f = await unfinishedRun({ runtime: "native", errorCode: "native_restart_recovery_blocked", hold: seed.hold });
     const source = (await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId)))[0]!;
     await db.update(issues).set({ status: "in_progress" }).where(eq(issues.id, f.issueId));
     const busyAt = new Date(source.finishedAt!.getTime() - 5 * 60_000);
-    const [busy] = await db.insert(heartbeatRuns).values({ companyId, agentId, invocationSource: "automation", issueId: f.issueId,
-      runtimeMode: "legacy", status: "cancelled", errorCode: "workspace_busy", error: "workspace_busy",
+    const [busy] = seed.busy === "none" ? [] : await db.insert(heartbeatRuns).values({ companyId, agentId, invocationSource: "automation",
+      issueId: f.issueId, runtimeMode: "legacy", status: "cancelled", errorCode: "workspace_busy", error: "workspace_busy",
       createdAt: busyAt, finishedAt: new Date(busyAt.getTime() + 3_000), responsibleUserId: userId,
+      ...(seed.busy === "started" ? { startedAt: new Date(busyAt.getTime() + 1_000) } : {}),
       resultJson: { stopReason: "workspace_busy" },
       contextSnapshot: { issueId: f.issueId, wakeReason: "issue_blockers_resolved" } }).returning();
-    let previous: typeof busy | undefined = busyFirst ? busy! : undefined;
-    if (!busyFirst) await db.delete(heartbeatRuns).where(eq(heartbeatRuns.id, busy!.id));
+    let previous = busy;
     for (const [index, reason] of ["workspace_busy_retry", "transient_failure_retry", "transient_failure_retry"].entries()) {
-      const at = new Date(source.finishedAt!.getTime() + (index + 1) * 30_000);
+      const at = new Date(source.finishedAt!.getTime() + (index + 1) * 10_000);
       [previous] = await db.insert(heartbeatRuns).values({ companyId, agentId, invocationSource: "automation", issueId: f.issueId,
         runtimeMode: "legacy", status: "cancelled", errorCode: "execution_reconciliation_required", error: "The run stopped before it finished.",
         retryOfRunId: previous?.id ?? null, scheduledRetryReason: reason, scheduledRetryAttempt: index + 1,
@@ -969,9 +966,67 @@ suite("fresh-continuation fallback", () => {
         resultJson: { stopReason: "execution_reconciliation_required", timeoutSource: "stale_queued_run_gate" },
         contextSnapshot: { issueId: f.issueId, wakeReason: "issue_blockers_resolved" } }).returning();
     }
+    return f;
+  }
+
+  it.each([
+    { busy: "never_started", hold: "active" }, { busy: "none", hold: "active" },
+    { busy: "never_started", hold: "settled_blocked" }, { busy: "none", hold: "settled_blocked" },
+  ] as const)("continues a task whose only later runs were cancelled before they started (workspace-busy run: $busy, hold $hold)", async seed => {
+    const f = await strandedBehindCancelledRuns(seed);
     expect(await ensureFreshContinuation(db, { companyId, runId: f.runId, trigger: "held_recovery" }))
       .toMatchObject({ kind: "continued" });
     expect(await getExecutionBlocker(db, companyId, f.issueId)).toBeNull();
+  }, 60_000);
+
+  it("still counts a later run that started as the task's successor", async () => {
+    const f = await strandedBehindCancelledRuns({ hold: "active", busy: "started" });
+    expect(await ensureFreshContinuation(db, { companyId, runId: f.runId, trigger: "held_recovery" }))
+      .toEqual({ kind: "successor_exists" });
+  }, 60_000);
+
+  it("still waits on a later run that can still run, and starts no second one", async () => {
+    const f = await strandedBehindCancelledRuns({ hold: "active", busy: "never_started" });
+    const [queued] = await db.insert(heartbeatRuns).values({ companyId, agentId, invocationSource: "automation", issueId: f.issueId,
+      runtimeMode: "legacy", status: "queued", responsibleUserId: userId,
+      contextSnapshot: { issueId: f.issueId, wakeReason: "issue_commented" } }).returning();
+    expect(await ensureFreshContinuation(db, { companyId, runId: f.runId, trigger: "held_recovery" }))
+      .toEqual({ kind: "successor_exists" });
+    await occupySlot();
+    await deliver();
+    const runs = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.issueId, f.issueId),
+      inArray(heartbeatRuns.status, ["queued", "running"])));
+    expect(runs.map(run => run.id)).toEqual([queued!.id]);
+  }, 60_000);
+
+  it("settles the hold and delivers the parked message once after the cancelled runs", async () => {
+    const f = await strandedBehindCancelledRuns({ hold: "active", busy: "never_started" });
+    const [comment] = await db.insert(issueComments).values({ companyId, issueId: f.issueId, authorType: "user",
+      authorUserId: userId, body: "Any news?" } as typeof issueComments.$inferInsert).returning();
+    const heartbeat = heartbeatService(db);
+    await heartbeat.wakeup(agentId, { source: "automation", triggerDetail: "system", reason: "issue_commented",
+      payload: { issueId: f.issueId, commentId: comment!.id, mutation: "comment" },
+      requestedByActorType: "user", requestedByActorId: userId,
+      contextSnapshot: { issueId: f.issueId, taskId: f.issueId, commentId: comment!.id, wakeCommentId: comment!.id,
+        source: "issue.comment", wakeReason: "issue_commented" } });
+    const wakes = () => db.select().from(agentWakeupRequests).where(sql`${agentWakeupRequests.payload}->>'issueId' = ${f.issueId}`);
+    expect((await wakes()).map(w => w.status)).toEqual(["deferred_issue_execution"]);
+    expect(await ensureFreshContinuation(db, { companyId, runId: f.runId, trigger: "held_recovery" }))
+      .toMatchObject({ kind: "continued" });
+    expect(await getExecutionBlocker(db, companyId, f.issueId)).toBeNull();
+    await occupySlot();
+    await deliver();
+    await heartbeat.resumeQueuedRuns();
+    await deliver();
+    const runs = await db.select().from(heartbeatRuns).where(and(
+      sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${f.issueId}`, sql`${heartbeatRuns.id} <> ${f.runId}`,
+      sql`${heartbeatRuns.status} <> 'cancelled'`));
+    const saved = await wakes();
+    expect(runs, JSON.stringify({ wakes: saved.map(w => ({ status: w.status, error: w.error, runId: w.runId })) })).toHaveLength(1);
+    expect(runs[0]!.contextSnapshot?.wakeCommentIds).toContain(comment!.id);
+    // The person's parked wake is folded into the one continuation run; nothing stays parked.
+    expect(saved.map(w => [w.requestedByActorType, w.status, w.runId === runs[0]!.id]).sort())
+      .toEqual([["system", "queued", true], ["user", "coalesced", true]]);
   }, 60_000);
 
   it("still waits on a recorded successor that can run", async () => {
