@@ -242,7 +242,9 @@ export async function restoreHeldOnClosedCards(tx: Tx, scope: { companyId: strin
     }
   }
   // A person's cancel or withdrawal woke the agent with the card's own close, which the native run presents as the typed close (its id, kind and
-  // status, bound to its message). The held messages' wake is the agent's one wake for that close, so it carries the same close.
+  // status, bound to its message). The held messages' wake is the agent's one wake for that close, so it carries the same close, marked as that
+  // wake was (`mutation: "interaction"`, and in the context for a question card, as run preparation marks it): a wake not so marked loses the
+  // close when it becomes a run (wake-queue/domain/context.ts).
   for (const [cardId, wakeId] of cardWake) {
     const card = closed.find(row => row.card_id === cardId);
     if (!card || card.status !== "cancelled" || card.outcome === "skipped" || !card.by_user) continue;
@@ -252,8 +254,9 @@ export async function restoreHeldOnClosedCards(tx: Tx, scope: { companyId: strin
     const close = { interactionId: cardId, interactionKind: card.kind, interactionStatus: card.status, sourceCommentId: card.source_comment_id,
       sourceRunId: card.run_id };
     const payload = record(wake.payload);
-    await tx.update(agentWakeupRequests).set({ updatedAt: now, payload: { ...payload, ...close,
-      _paperclipWakeContext: { ...record(payload._paperclipWakeContext), ...close } } })
+    await tx.update(agentWakeupRequests).set({ updatedAt: now, payload: { ...payload, ...close, mutation: "interaction",
+      _paperclipWakeContext: { ...record(payload._paperclipWakeContext), ...close,
+        ...(card.kind === "ask_user_questions" ? { mutation: "interaction" } : {}) } } })
       .where(and(eq(agentWakeupRequests.id, wakeId), eq(agentWakeupRequests.companyId, scope.companyId)));
   }
   return restored;
