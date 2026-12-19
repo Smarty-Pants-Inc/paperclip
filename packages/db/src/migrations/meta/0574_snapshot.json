@@ -1,6 +1,6 @@
 {
-  "id": "854fa2c8-1885-4ac5-810c-4eb4659fd312",
-  "prevId": "ff29040d-a2ec-4799-9774-9671504a4a06",
+  "id": "ad1b7804-6399-432f-9c80-5f916210740a",
+  "prevId": "cbe04295-ecac-4387-9e6d-83e87a276740",
   "version": "7",
   "dialect": "postgresql",
   "tables": {
@@ -4561,28 +4561,6 @@
           "isUnique": true,
           "where": "\"agent_wakeup_requests\".\"idempotency_key\" LIKE 'connection-intent:%' AND \"agent_wakeup_requests\".\"status\" NOT IN ('skipped', 'failed', 'cancelled')",
           "concurrently": false,
-          "method": "btree",
-          "with": {}
-        },
-        "agent_wakeup_requests_github_review_return_uq": {
-          "name": "agent_wakeup_requests_github_review_return_uq",
-          "columns": [
-            {
-              "expression": "company_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "idempotency_key",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": true,
-          "where": "\"agent_wakeup_requests\".\"idempotency_key\" LIKE 'github-review-return:%' AND \"agent_wakeup_requests\".\"status\" NOT IN ('skipped', 'failed', 'cancelled')",
-          "concurrently": true,
           "method": "btree",
           "with": {}
         },
@@ -12811,13 +12789,6 @@
           "notNull": true,
           "default": "'{}'::jsonb"
         },
-        "authority_revision": {
-          "name": "authority_revision",
-          "type": "bigint",
-          "primaryKey": false,
-          "notNull": true,
-          "default": 0
-        },
         "created_at": {
           "name": "created_at",
           "type": "timestamp with time zone",
@@ -16678,12 +16649,6 @@
           "primaryKey": false,
           "notNull": false
         },
-        "publication_sequence": {
-          "name": "publication_sequence",
-          "type": "bigint",
-          "primaryKey": false,
-          "notNull": false
-        },
         "publication_receipts": {
           "name": "publication_receipts",
           "type": "jsonb",
@@ -16801,40 +16766,6 @@
           ],
           "isUnique": false,
           "concurrently": false,
-          "method": "btree",
-          "with": {}
-        },
-        "chat_github_reviews_publication_sequence_uq": {
-          "name": "chat_github_reviews_publication_sequence_uq",
-          "columns": [
-            {
-              "expression": "endpoint_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "repository_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "pull_number",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "publication_sequence",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": true,
-          "where": "\"chat_github_reviews\".\"publication_sequence\" IS NOT NULL",
-          "concurrently": true,
           "method": "btree",
           "with": {}
         },
@@ -23965,6 +23896,12 @@
           "primaryKey": false,
           "notNull": true,
           "default": "now()"
+        },
+        "repository_wrapper": {
+          "name": "repository_wrapper",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
         }
       },
       "indexes": {
@@ -41183,6 +41120,28 @@
           "concurrently": true,
           "method": "btree",
           "with": {}
+        },
+        "heartbeat_runs_company_late_receipt_pending_idx": {
+          "name": "heartbeat_runs_company_late_receipt_pending_idx",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "agent_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "(\"heartbeat_runs\".\"usage_json\"->>'accountingLateReceiptPending') = 'true'",
+          "concurrently": true,
+          "method": "btree",
+          "with": {}
         }
       },
       "foreignKeys": {
@@ -48384,12 +48343,6 @@
           "primaryKey": false,
           "notNull": false
         },
-        "registration_provenance": {
-          "name": "registration_provenance",
-          "type": "jsonb",
-          "primaryKey": false,
-          "notNull": false
-        },
         "created_at": {
           "name": "created_at",
           "type": "timestamp with time zone",
@@ -48505,28 +48458,6 @@
           ],
           "isUnique": false,
           "concurrently": false,
-          "method": "btree",
-          "with": {}
-        },
-        "issue_work_products_company_pr_url_hash_idx": {
-          "name": "issue_work_products_company_pr_url_hash_idx",
-          "columns": [
-            {
-              "expression": "company_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "hashtextextended(\"url\", 0)",
-              "asc": true,
-              "isExpression": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
-          "where": "\"issue_work_products\".\"type\" = 'pull_request' AND \"issue_work_products\".\"url\" IS NOT NULL",
-          "concurrently": true,
           "method": "btree",
           "with": {}
         }

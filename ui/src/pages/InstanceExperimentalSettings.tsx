@@ -270,7 +270,6 @@ export function InstanceExperimentalSettings() {
   const enableQueuedMessageSteerCountdown =
     experimentalQuery.data?.enableQueuedMessageSteerCountdown === true;
   const enableCodeMode = experimentalQuery.data?.enableCodeMode === true;
-  const enableSmokeLab = experimentalQuery.data?.enableSmokeLab === true;
   const autoRestartDevServerWhenIdle = experimentalQuery.data?.autoRestartDevServerWhenIdle === true;
   const isVisible = (key: InstanceFeatureKey) => !hiddenSettings.has(experimentalSettingKey(key));
   const showWorktreeRunExecution = inWorktree && isVisible("enableWorktreeRunExecution");
@@ -279,7 +278,6 @@ export function InstanceExperimentalSettings() {
     "enableManagedSandboxOnly",
     "enablePaperclipDeveloperMode",
     "enableServerInfoDebugView",
-    "enableSmokeLab",
     "enableIssuePlanDecompositions",
   ] satisfies InstanceFeatureKey[]).some(isVisible);
   const showLegacySection = isVisible("enableClassicTaskInterface") || isVisible("enableGoalsSidebarLink");
@@ -884,17 +882,6 @@ export function InstanceExperimentalSettings() {
             settingKey="enableServerInfoDebugView"
             managed={managedKeys.enableServerInfoDebugView}
             ariaLabel="Toggle server info debug view experimental setting"
-          />
-
-          <ExperimentalToggleCard
-            title="Smoke Lab"
-            description='Add a "Smoke Lab" tab under Apps → Developer and an "Integration smoke" card on the dashboard for exercising every integration path against deterministic local fixtures (fake OAuth provider + loopback MCP servers). Private (non-public) deployments only.'
-            checked={enableSmokeLab}
-            onCheckedChange={(checked) => toggleMutation.mutate({ enableSmokeLab: checked })}
-            disabled={toggleMutation.isPending}
-            settingKey="enableSmokeLab"
-            managed={managedKeys.enableSmokeLab}
-            ariaLabel="Toggle smoke lab experimental setting"
           />
 
           <ExperimentalToggleCard
