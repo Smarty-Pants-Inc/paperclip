@@ -282,6 +282,8 @@ describe("assignment refused at the low-trust boundary", () => {
     const prepared = await request(app).get(`/api/heartbeat-runs/${run.id}`).expect(200);
     expect.soft(prepared.text).not.toContain("Outside review");
     expect.soft(prepared.text).not.toContain(identifier);
+    expect.soft(prepared.text).not.toContain("refused again");
+    expect(renderPaperclipWakePrompt(paperclipWake)).toBe(prompt);
   });
 
   it("hands the refusal to the board when the receiving run can read only its own task", async () => {
