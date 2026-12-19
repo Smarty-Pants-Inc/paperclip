@@ -12616,6 +12616,19 @@ export function createToolGatewayService(
       return tools;
     },
 
+    /**
+     * Whether this session may call one tool now, as its call would be decided: the same lookup and the same policy
+     * decision, with no invocation recorded, no rate limit used and no approval requested. A caller that reads on the
+     * run's behalf (a GitHub review's opening) calls the tool only when it is allowed outright, so it never opens an
+     * approval card; the call itself then runs the full path (policy again, audit, result validation).
+     */
+    async decideToolForSession(sessionToken: string, toolName: string) {
+      const session = await getActiveSession(sessionToken);
+      const tool = await findToolForSession(session, toolName);
+      const decision = await policyService.decide(policyInputForTool({ session, tool }));
+      return { tool: tool.name, allowed: decision.allowed === true, decision: decision.decision, reasonCode: decision.reasonCode };
+    },
+
     async listPluginToolsForAgent(input: {
       companyId: string;
       agentId: string;

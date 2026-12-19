@@ -45,6 +45,8 @@ import type { createHeartbeatRetries } from "./retries.js";
 import type { createHeartbeatLifecycle } from "./run-lifecycle.js";
 import { createHeartbeatPreparationTiming } from "./preparation-timing.js";
 import { mcpAppViewsService, renderMcpAppRunContext } from "../mcp-app-views.js";
+import { readGitHubReviewOpening, renderMaskedGitHubReviewOpening } from "../chat-channels/github/review-opening-context.js";
+import { providerInputRedactor } from "../provider-input-redaction.js";
 import {
   ConfigurationIncompleteFailure, applyRunScopedMentionedSkillKeys, connectionsLeftOutForHealth, resolveExecutionRunAdapterConfig,
   resolveRunScopedMentionedSkillKeys, type createHeartbeatRunPreparation, type resolveAcceptedPlanWakeRoutingDecision,
@@ -474,6 +476,20 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
         return null;
       })
     : Promise.resolve(null);
+  // A GitHub review run's first reads (the PR's metadata, changed files with line counts, newest comments), made
+  // beside the other preparation as the run's own read_pull_request calls through the tool gateway (policy, audit,
+  // result validation). Masked and bounded below, once the run's secrets are known; it never fails or holds up the run.
+  const githubReviewOpeningScope = { companyId: agent.companyId, agentId: agent.id, issueId: context.issueId as string, runId: run.id };
+  const githubReviewOpeningReads = typeof context.issueId === "string" &&
+    parseObject(context.paperclipWake).externalChatProvider === "github"
+    ? time("configuration_github_review_opening", () => readGitHubReviewOpening(db, githubReviewOpeningScope))
+    : Promise.resolve(null);
+  // Every value registered for the issue's runs (both registries) and this run's resolved secrets and identity, masked
+  // in the whole read before any cut, so no cut leaves a part of a value behind.
+  const githubReviewOpeningSection = () => githubReviewOpeningReads.then(async (reads) => reads && renderMaskedGitHubReviewOpening(reads, [
+    await providerInputRedactor(db, { companyId: agent.companyId, runId: run.id, issueId: githubReviewOpeningScope.issueId }),
+    (value) => identityRedactor.redact(value),
+  ], new Date())).catch(() => null);
   // Approved skills from connected apps load beside company skills. A skill
   // that cannot load now is left out with a warning; it never fails the run.
   const mcpSkillsPreparation = preconfiguredHome ? Promise.resolve(null)
@@ -532,6 +548,7 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
     ...parseObject(context.paperclipWake),
     connectorSkillInstructions: connectorDelivery.instructions,
     mcpAppContext: await mcpAppContextPreparation,
+    githubReviewOpening: await githubReviewOpeningSection(),
   };
   let runtimeConfig = await prepareConnectionInstructionDelivery({
     resolve: async () => preparedInstructions.value.snapshot,
