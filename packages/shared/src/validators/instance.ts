@@ -31,6 +31,8 @@ export const instanceGeneralSettingsSchema = z.object({
   // Execution policy. Absent/"any" = unrestricted; "kubernetes" forces the
   // Kubernetes sandbox provider and denies local/ssh execution (cloud_tenant).
   executionMode: z.enum(["kubernetes", "any"]).optional(),
+  // A theme the served page offers (its paperclip-ui-themes meta tag); null is the build's own look.
+  uiTheme: z.string().regex(/^[a-z0-9][a-z0-9-]{0,31}$/).nullable().default(null),
 }).strict();
 
 export const patchInstanceGeneralSettingsSchema = z

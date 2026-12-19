@@ -228,3 +228,17 @@ export function applyUiBranding(html: string, env: NodeJS.ProcessEnv = process.e
     renderRuntimeBrandingMeta(branding),
   );
 }
+
+const UI_THEME_ID = /^[a-z0-9][a-z0-9-]{0,31}$/;
+const UI_THEMES_TAG = /<meta\b[^>]*\bname=["']paperclip-ui-themes["']/i;
+
+/** True when the page carries the build's theme list; a page without it is never marked. */
+export function pageOffersUiThemes(html: string): boolean {
+  return UI_THEMES_TAG.test(html);
+}
+
+/** Marks the page with the instance's UI theme so the build's theme styles apply before first paint. */
+export function applyUiTheme(html: string, uiTheme: string | null | undefined): string {
+  if (!uiTheme || !UI_THEME_ID.test(uiTheme)) return html;
+  return html.replace(/<html\b/i, `<html data-ui-theme="${uiTheme}"`);
+}
