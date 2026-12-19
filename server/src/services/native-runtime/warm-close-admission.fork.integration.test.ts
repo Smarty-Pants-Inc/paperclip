@@ -6,6 +6,7 @@ import { expect } from "vitest";
 import { completionContracts, environmentLeases, environments, heartbeatRunEvents, heartbeatRuns, nativeRunFinalizations } from "@paperclipai/db";
 import { environmentRuntimeService } from "../environment-runtime.js";
 import { leaseReleaseStatusForRunStatus } from "../heartbeat/run-control.js";
+import { WARM_CLOSE_HOLD_MS } from "../warm-close-owed.js";
 import type { NativeExecutionInputV1 } from "@paperclipai/paperclip-runner";
 import { createNativeSessionBackend, createRunnerdCodexTransport } from "../../vendor/paperclip-runner/index.js";
 import { describeEmbeddedPostgres, fakeCodexAppServer, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
@@ -146,10 +147,20 @@ describeEmbeddedPostgres("admission during a warm close", () => {
             expect(held.metadata?.warmCloseOwed).toMatchObject({ leaseId: borrowed!.id });
             expect(held.status).toBe("active");
             expect(held.metadata?.sandboxStopAndRetain).toBeUndefined();
-            retryRelease = async () => {
+            await teardown();
+            expect((await row(held.id)).metadata?.warmCloseOwed).toEqual(held.metadata?.warmCloseOwed);
+            const expectStopOnly = async () => {
               await teardown();
-              expect((await row(borrowed!.id)).metadata?.sandboxStopAndRetain).toMatchObject({ runId: next, providerLeaseId });
+              expect((await row(held.id)).metadata?.sandboxStopAndRetain).toMatchObject({ runId: next, providerLeaseId });
             };
+            if (idle) {
+              // A hung close cannot renew the persisted 300-second hold. The provider still has no destroy intent.
+              const since = new Date(Date.now() - WARM_CLOSE_HOLD_MS).toISOString();
+              await db.update(environmentLeases).set({ metadata: sql`jsonb_set(${environmentLeases.metadata},
+                '{warmCloseOwed,since}', to_jsonb(${since}::text))` }).where(eq(environmentLeases.id, held.id));
+              await expectStopOnly();
+              expect(collected).toBe(false);
+            } else retryRelease = expectStopOnly;
           }
         } finally { unregister(); }
       };

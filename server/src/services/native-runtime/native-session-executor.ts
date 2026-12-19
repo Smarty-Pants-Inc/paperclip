@@ -2058,10 +2058,11 @@ export async function reserveWarmNativeInstructionDirectory(input: {
 }
 
 /** Whether a host-held warm session lives on this sandbox, so a stop of it owes that session's close first.
- * With ownerRunId, only the session that run owns counts. */
-export function warmNativeSessionHeldOnSandbox(input: { environmentId: string; providerLeaseId: string; ownerRunId?: string }): boolean {
+ * With ownerRunId, only that owner counts; a borrower can instead check for a different owner. */
+export function warmNativeSessionHeldOnSandbox(input: { environmentId: string; providerLeaseId: string; ownerRunId?: string; exceptRunId?: string }): boolean {
   for (const entry of warmNativeSessions.values()) {
-    if (warmSessionMatchesCloseScope(entry, input) && (input.ownerRunId === undefined || entry.runId === input.ownerRunId)) return true;
+    if (entry.runId !== input.exceptRunId && warmSessionMatchesCloseScope(entry, input)
+      && (input.ownerRunId === undefined || entry.runId === input.ownerRunId)) return true;
   }
   return false;
 }
