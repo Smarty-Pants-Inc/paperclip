@@ -6038,7 +6038,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
     }
 
     const actor = getActorInfo(req);
-    const { bundle, adapterConfig } = await instructions.updateBundle(existing, req.body);
+    const { bundle, adapterConfig } = await instructions.updateBundle(existing, req.body, peerRevision);
     const normalizedAdapterConfig = await secretsSvc.normalizeAdapterConfigForPersistence(
       existing.companyId,
       adapterConfig,
