@@ -64,27 +64,40 @@ export async function releaseUncoveredSteeredWakes(db: Db, input: { companyId: s
       const covered = await tx.execute(sql`select ${steeredReplyCoversSql({ companyId: sql`${input.companyId}::uuid`, issueId: sql`${message.issueId}::uuid`, runId: sql`${run.id}::uuid`,
         agentId: sql`${run.agentId}::uuid`, commentId: sql`${ack.commentId}::text`, ackAt: sql`${ack.acknowledgedAt.toISOString()}::timestamptz` })} as covered`);
       if (covered[0]?.covered === true) continue;
-      // The run's own card was made after the model read this message, and the person has answered it: the card took the
+      // The run's own card was asked after the model read this message, and the person has answered it: the card took the
       // message up, and its answer is the reply (as for a first-turn join, queued-comment-delivery.ts firstTurnJoinAnsweredSql).
-      // Sent again, it would be done twice. Only typed records count:
-      // - the message's own entry into the turn (its userMessage item, keyed to its acknowledgement) is strictly older than the
-      //   card: a message acknowledged while the model made the card, and read only after it, was never what the card asked;
-      // - only an answered card: an open card can still be dismissed, cancelled or expire unanswered, and nothing would then bring
-      //   the message back, so it is given back as before.
-      const enteredBeforeCard = sql`exists (select 1 from heartbeat_run_events entered
-        where entered.company_id = ${input.companyId} and entered.run_id = ${run.id} and entered.event_type = 'item.started'
-          and entered.payload#>>'{prpEvent,payload,kind}' = 'userMessage'
-          and entered.payload#>>'{prpEvent,itemId}' = ${`${ack.turnId ?? ""}:input:${ack.commentId}`}
-          and entered.created_at < ${issueThreadInteractions.createdAt})`;
-      const [ownCard] = ack.turnId ? await tx.select({ id: issueThreadInteractions.id }).from(issueThreadInteractions).where(and(
-        eq(issueThreadInteractions.companyId, input.companyId), eq(issueThreadInteractions.issueId, message.issueId), eq(issueThreadInteractions.sourceRunId, run.id),
-        eq(issueThreadInteractions.createdByAgentId, run.agentId), eq(issueThreadInteractions.sourceCommentId, ack.commentId),
-        isNull(issueThreadInteractions.dismissedAt),
-        sql`((${issueThreadInteractions.kind} = 'ask_user_questions' and ${issueThreadInteractions.status} = 'answered')
-          or (${issueThreadInteractions.kind} in ('request_confirmation', 'request_checkbox_confirmation')
-            and ${issueThreadInteractions.status} in ('accepted', 'rejected')))`,
-        enteredBeforeCard)).limit(1) : [];
-      if (ownCard) continue;
+      // Sent again, it would be done twice. Only the run's own typed records count:
+      // - the model read the message before it asked: the message's entry into the turn (its userMessage item, keyed to its
+      //   acknowledgement) has a lower event seq than the tool call that made the card (named by the card's receipt);
+      // - the card is answered: an open card can still be dismissed, cancelled or expire unanswered, and nothing would then
+      //   bring the message back, so it is given back as before.
+      // A card with no recorded tool call (made before calls were recorded, or by another path) takes up nothing.
+      const cards = ack.turnId ? await tx.select({ id: issueThreadInteractions.id, idempotencyKey: issueThreadInteractions.idempotencyKey })
+        .from(issueThreadInteractions).where(and(
+          eq(issueThreadInteractions.companyId, input.companyId), eq(issueThreadInteractions.issueId, message.issueId), eq(issueThreadInteractions.sourceRunId, run.id),
+          eq(issueThreadInteractions.createdByAgentId, run.agentId), eq(issueThreadInteractions.sourceCommentId, ack.commentId),
+          isNull(issueThreadInteractions.dismissedAt),
+          sql`((${issueThreadInteractions.kind} = 'ask_user_questions' and ${issueThreadInteractions.status} = 'answered')
+            or (${issueThreadInteractions.kind} in ('request_confirmation', 'request_checkbox_confirmation')
+              and ${issueThreadInteractions.status} in ('accepted', 'rejected')))`)) : [];
+      const toolReceipts = record(result.semanticToolReceipts);
+      let takenByCard = false;
+      for (const card of cards) {
+        const receipt = record(card.idempotencyKey ? toolReceipts[card.idempotencyKey] : undefined);
+        const callId = receipt.operationId === "request_human_input" && record(record(receipt.result).interaction).id === card.id
+          && typeof receipt.callId === "string" && receipt.callId.length > 0 ? receipt.callId : null;
+        if (!callId) continue;
+        const readFirst = await tx.execute(sql`select 1 as read_first from heartbeat_run_events entered
+          join heartbeat_run_events asked on asked.company_id = entered.company_id and asked.run_id = entered.run_id
+          where entered.company_id = ${input.companyId} and entered.run_id = ${run.id} and entered.event_type = 'item.started'
+            and entered.payload#>>'{prpEvent,payload,kind}' = 'userMessage'
+            and entered.payload#>>'{prpEvent,itemId}' = ${`${ack.turnId}:input:${ack.commentId}`}
+            and asked.event_type = 'item.started' and asked.payload#>>'{prpEvent,itemId}' = ${callId}
+            and entered.seq < asked.seq
+          limit 1`);
+        if (readFirst.length > 0) { takenByCard = true; break; }
+      }
+      if (takenByCard) continue;
       const [wake] = await tx.select({ id: agentWakeupRequests.id, status: agentWakeupRequests.status, payload: agentWakeupRequests.payload }).from(agentWakeupRequests)
         .where(and(eq(agentWakeupRequests.id, ack.queueId), eq(agentWakeupRequests.companyId, input.companyId))).for("update");
       if (!wake || (wake.status !== "cancelled" && wake.status !== "deferred_issue_execution")) continue;
