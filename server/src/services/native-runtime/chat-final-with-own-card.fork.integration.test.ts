@@ -15,6 +15,10 @@ import { questionResponseDeliveryService } from "../question-response-delivery.j
 import { heartbeatService } from "../heartbeat.js";
 import { buildPaperclipWakePayload } from "../heartbeat/run-preparation.js";
 import { headlessQueuesEventsRoutes } from "../../routes/headless-queues-events.js";
+import { issueRoutes } from "../../routes/issues.js";
+import { createStorageService } from "../../storage/service.js";
+import { createLocalDiskStorageProvider } from "../../storage/local-disk-provider.js";
+import { tmpdir } from "node:os";
 import { errorHandler } from "../../middleware/index.js";
 import express from "express";
 import request from "supertest";
@@ -628,26 +632,62 @@ suite("the final text of a chat run that makes its own card or ends yielded", ()
     expect(presented).toBe(true);
   }, 60_000);
 
-  it("a question declined through the headless API wakes the agent once: that wake covers the held message, which does not come back beside it", async () => {
-    const settled = await chatRun({ disposition: "yielded", ownCard: true, finalThenSteer: "before", cardLeftPending: true, drain: true });
+  /**
+   * The person closes the waiting card over HTTP, through the real route: a question declined through the headless API, or
+   * cancelled or withdrawn on the issue. With `laterWakeFails`, the database refuses the route's later interaction wake (as
+   * a failed insert after the close commits would). Returns every owner the chat then has for its next run.
+   */
+  async function closeOverHttp(settled: Awaited<ReturnType<typeof chatRun>>, how: "reject" | "cancel" | "withdraw", laterWakeFails = false) {
     await db.update(issueThreadInteractions).set({ continuationPolicy: "wake_assignee" }).where(eq(issueThreadInteractions.id, settled.cardId!));
     await db.insert(companyMemberships).values({ companyId: settled.companyId, principalId: settled.userId, principalType: "user", status: "active", membershipRole: "owner" });
-    const app = express();
-    app.use(express.json(), (req, _res, next) => {
-      (req as unknown as { actor: unknown }).actor = { type: "board", userId: settled.userId, companyIds: [settled.companyId], source: "session", isInstanceAdmin: true };
-      next();
-    });
-    app.use("/api", headlessQueuesEventsRoutes(db, { deploymentMode: "authenticated" } as never), errorHandler);
-    const response = await request(app).post(`/api/issues/${settled.issueId}/reject`).send({ interactionId: settled.cardId });
-    expect(response.status).toBe(200);
+    await db.update(companies).set({ defaultResponsibleUserId: settled.userId }).where(eq(companies.id, settled.companyId));
+    // The agent's one run slot is taken, so a wake made here is queued and not started on a Runner.
+    await db.update(agents).set({ runtimeConfig: { heartbeat: { maxConcurrentRuns: 1 } } }).where(eq(agents.id, settled.agentId));
+    await db.insert(heartbeatRuns).values({ companyId: settled.companyId, agentId: settled.agentId, status: "running", invocationSource: "on_demand", startedAt: new Date() });
+    const trigger = `refuse_${randomUUID().replace(/-/g, "")}`;
+    if (laterWakeFails) {
+      await db.execute(sql.raw(`create function ${trigger}() returns trigger language plpgsql as $$ begin raise exception 'refused for the test'; end $$;
+        create trigger ${trigger} before insert on agent_wakeup_requests for each row when (new.idempotency_key like 'interaction:%' and new.company_id = '${settled.companyId}')
+        execute function ${trigger}()`));
+    }
+    try {
+      const app = express();
+      app.use(express.json(), (req, _res, next) => {
+        (req as unknown as { actor: unknown }).actor = { type: "board", userId: settled.userId, companyIds: [settled.companyId], source: "session", isInstanceAdmin: true };
+        next();
+      });
+      app.use("/api", how === "reject" ? headlessQueuesEventsRoutes(db, { deploymentMode: "authenticated" } as never)
+        : issueRoutes(db, createStorageService(createLocalDiskStorageProvider(`${tmpdir()}/${settled.companyId}`))), errorHandler);
+      const response = how === "reject"
+        ? await request(app).post(`/api/issues/${settled.issueId}/reject`).send({ interactionId: settled.cardId })
+        : await request(app).post(`/api/issues/${settled.issueId}/interactions/${settled.cardId}/${how}`).send({});
+      expect(response.status).toBe(200);
+    } finally {
+      if (laterWakeFails) await db.execute(sql.raw(`drop trigger ${trigger} on agent_wakeup_requests; drop function ${trigger}()`));
+    }
     const all = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.agentId, settled.agentId));
-    const runs = (await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, settled.agentId))).filter(row => row.id !== settled.runId);
+    const runs = (await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, settled.agentId)))
+      .filter(row => row.id !== settled.runId && (row.contextSnapshot as Record<string, unknown> | null)?.issueId === settled.issueId);
     const waiting = all.filter(wake => ["deferred_issue_execution", "queued"].includes(wake.status) && !wake.runId && !wake.idempotencyKey?.startsWith("native-status:"));
-    // One owner: the decline's own wake (a run, or a wake waiting for one); the message's own wake stays closed.
-    expect(runs.length + waiting.length).toBe(1);
-    expect(await wakesFor(settled.agentId, settled.steerId!)).toBe(0);
     const [run] = await db.select({ resultJson: heartbeatRuns.resultJson }).from(heartbeatRuns).where(eq(heartbeatRuns.id, settled.runId));
-    expect((run!.resultJson as Record<string, Record<string, { settled?: { covered?: string } }>>).cardHolds![settled.steerId!]!.settled?.covered).toBe("card_wake");
+    const hold = (run!.resultJson as Record<string, Record<string, { settled?: { restored?: string; covered?: string } }>>).cardHolds![settled.steerId!]!;
+    return { owners: runs.length + waiting.length, steerWakes: await wakesFor(settled.agentId, settled.steerId!), hold };
+  }
+
+  it.each(["reject", "cancel", "withdraw"] as const)("the person closes the waiting card over HTTP (%s): the held message comes back in the close's own transaction, as the one owner", async how => {
+    const settled = await chatRun({ disposition: "yielded", ownCard: true, finalThenSteer: "before", cardLeftPending: true, drain: true });
+    const closed = await closeOverHttp(settled, how);
+    expect(closed.owners).toBe(1);
+    expect(closed.steerWakes).toBe(1);
+    expect(closed.hold.settled?.restored).toBe(settled.queueId);
+  }, 60_000);
+
+  it.each(["reject", "cancel", "withdraw"] as const)("the route's later interaction wake fails after the close (%s): the held message still has its one owner", async how => {
+    const settled = await chatRun({ disposition: "yielded", ownCard: true, finalThenSteer: "before", cardLeftPending: true, drain: true });
+    const closed = await closeOverHttp(settled, how, true);
+    expect(closed.owners).toBe(1);
+    expect(closed.steerWakes).toBe(1);
+    expect(await releaseUncoveredSteeredWakes(db, { companyId: settled.companyId, runId: settled.runId })).toEqual([]);
   }, 60_000);
 
   it("control: a message that entered the turn only after the waiting card's tool call is not held: it goes back to its wake and the drain starts its run", async () => {
