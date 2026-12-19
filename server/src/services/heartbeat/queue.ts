@@ -97,7 +97,7 @@ import { deferRunStartPluginEvent, takeDeferredRunStart } from "./run-lifecycle.
 import { canRetryStoppedRun } from "../cancelled-native-startup.js";
 import { getExecutionBlocker, hasPendingRunCleanup } from "../execution-blocker.js";
 import { quotaInputHasOtherAuthor } from "../native-runtime/first-turn-queued-input.js";
-import { undeliveredPreProviderInput } from "../pre-provider-input-carry.js";
+import { carriesInput, undeliveredPreProviderInput } from "../pre-provider-input-carry.js";
 import { nativeManualAdmissionHoldsExecution, nativePendingResumeHoldsExecution } from "../native-runtime/native-runner-ownership.js";
 import { taskChatRetrySourceCleanupPending } from "../chat-channels/task-retry-authority.js";
 import { githubBoardRetryOrigin } from "../chat-channels/github/task-retry-authorization.js";
@@ -6445,15 +6445,21 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           const retryQuestionCommentIds = owedBySource ?? [];
           // A task's source run stopped before provider work (a native startup refusal, a quota stop) never
           // delivered its person's input. The person's own Retry is that input's next turn.
+          // It then takes only that person's saved comments; another person's comment keeps its own turn.
+          let heldInputAuthorId: string | undefined;
           if (opts.taskRetryRequestId && taskRetryActorId && personRetryQuestionSource && !owedBySource && !failedChatRetry) {
             const [source] = await tx.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, issue.companyId),
               eq(heartbeatRuns.id, personRetryQuestionSource.sourceRunId), eq(heartbeatRuns.agentId, agentId)));
-            const { wakeCommentIds, wakeCommentId: _latest, commentId: _comment, ...question } = source
+            const carried = source
               ? await undeliveredPreProviderInput(tx as unknown as Db, { run: source, issueId: issue.id, author: taskRetryActorId }) : {};
-            for (const id of Array.isArray(wakeCommentIds) ? wakeCommentIds as string[] : []) {
-              if (!retryQuestionCommentIds.includes(id)) retryQuestionCommentIds.push(id);
+            if (carriesInput(carried)) {
+              const { wakeCommentIds, wakeCommentId: _latest, commentId: _comment, ...question } = carried;
+              for (const id of Array.isArray(wakeCommentIds) ? wakeCommentIds as string[] : []) {
+                if (!retryQuestionCommentIds.includes(id)) retryQuestionCommentIds.push(id);
+              }
+              Object.assign(enrichedContextSnapshot, question);
+              heldInputAuthorId = taskRetryActorId;
             }
-            Object.assign(enrichedContextSnapshot, question);
           }
           let liveRestartIds: string[] = [];
           let heldRunId: string | null = null;
@@ -6519,6 +6525,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             queuedCommentRequestId: opts.queuedCommentRequestId,
             boardRetryReceiptId: failedChatRetry ? undefined : opts.taskRetryRequestId,
             retryQuestionCommentIds,
+            heldInputAuthorId,
             interruptedFollowupCommentId,
             failedChatRetryReceiptId: failedChatRetry ? opts.taskRetryRequestId : undefined,
             ownsReconstructionContinuation: Boolean(ownsReconstructionContinuation),

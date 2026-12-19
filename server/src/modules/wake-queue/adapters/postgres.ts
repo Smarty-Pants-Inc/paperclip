@@ -37,7 +37,7 @@ import { hasObsoleteStallReceipt } from "../../../services/native-runtime/native
 import { runOnlyCancellationCondition } from "../../../services/native-runtime/native-terminal-hold.js";
 import { and, asc, eq, inArray, isNotNull, isNull, ne, notInArray, or, sql, type SQL } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
-import { undeliveredPreProviderInput } from "../../../services/pre-provider-input-carry.js";
+import { carriesInput, QUOTA_INPUT_HELD, undeliveredPreProviderInput } from "../../../services/pre-provider-input-carry.js";
 import { readReleaseRun, type ReleaseRun } from "./release-run-read.js";
 import { isGovernancePauseStop } from "../../../services/governance-pause-stop.js";
 import { agentRunSupersededByFreshContinuation } from "../../../agent-run-cancellation.js";
@@ -1005,8 +1005,10 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
       // A run stopped before provider work never delivered the person's input it held. The recovery is its next turn.
       const [stopped] = await tx.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId),
         eq(heartbeatRuns.id, finishingRun.id), eq(heartbeatRuns.agentId, recoveryAgent.id)));
-      if (stopped) contextSnapshot = { ...contextSnapshot,
-        ...await undeliveredPreProviderInput(tx as unknown as Db, { run: stopped, issueId: issue.id }) };
+      const carried = stopped ? await undeliveredPreProviderInput(tx as unknown as Db, { run: stopped, issueId: issue.id }) : {};
+      // The carried input belongs to one person; the marker keeps another person's input out of this run.
+      const held = carriesInput(carried);
+      if (held) contextSnapshot = { ...contextSnapshot, ...carried };
       const wakeupRequest = await tx
         .insert(agentWakeupRequests)
         .values({
@@ -1035,6 +1037,7 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
           status: "queued",
           wakeupRequestId: wakeupRequest.id,
           contextSnapshot,
+          ...(held ? { resultJson: { ...QUOTA_INPUT_HELD } } : {}),
           responsibleUserId,
           sessionIdBefore: sessionBefore,
           retryOfRunId: finishingRun.id,
@@ -2088,6 +2091,8 @@ export function createFreshIssueRunStore(
             reason: agentWakeupRequests.reason,
             idempotencyKey: agentWakeupRequests.idempotencyKey,
             payload: agentWakeupRequests.payload,
+            requestedByActorType: agentWakeupRequests.requestedByActorType,
+            requestedByActorId: agentWakeupRequests.requestedByActorId,
           }).from(agentWakeupRequests).where(and(
             eq(agentWakeupRequests.companyId, companyId),
             inArray(agentWakeupRequests.agentId, handoff ? [agentId, handoff.agentId] : [agentId]),

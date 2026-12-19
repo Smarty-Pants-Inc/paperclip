@@ -25,6 +25,8 @@ type QueuedRunSeed = {
   continuationAttempt: number;
   scheduledRetryAttempt?: number;
   scheduledRetryReason?: "transient_failure";
+  /** The server-owned held-input marker; see heldInputAuthorId. */
+  resultJson?: { quotaInputHeld: true };
 };
 
 type SaveWakeReceipt =
@@ -36,6 +38,8 @@ type DeferredCommentCandidate = {
   reason: string | null;
   idempotencyKey: string | null;
   payload: unknown;
+  requestedByActorType?: string | null;
+  requestedByActorId?: string | null;
 };
 
 export type FreshIssueRunStore<Run> = {
@@ -73,6 +77,9 @@ type FreshIssueRunInput = {
   boardRetryReceiptId?: string;
   /** Server-validated source questions still owed by this person's Retry, not undelivered legacy input. */
   retryQuestionCommentIds?: string[];
+  /** The run carries this person's input from a run stopped before provider work. It takes no other person's saved
+   * comment (that comment keeps its own turn) and is marked as holding input, so later admission keeps it to one person. */
+  heldInputAuthorId?: string;
   /** The new comment that won admission over an interrupted, ordered batch. */
   interruptedFollowupCommentId?: string;
   failedChatRetryReceiptId?: string;
@@ -147,7 +154,8 @@ export function createFreshIssueRunAdmission<Run extends { id: string }>(store: 
     const { handoffAgentId, candidates } = await readCandidates();
     const adopted = candidates.filter((wake) => wake.id === executionWaitRequestId ||
       wake.id === input.queuedCommentInterruptId || wake.id === input.queuedCommentRequestId ||
-      wake.id === input.boardRetryReceiptId || (!input.retryOnlySource && isOrdinaryBoardComment(wake)));
+      wake.id === input.boardRetryReceiptId || (!input.retryOnlySource && isOrdinaryBoardComment(wake) &&
+        (!input.heldInputAuthorId || (wake.requestedByActorType === "user" && wake.requestedByActorId === input.heldInputAuthorId))));
     const adoptedWakeIds = adopted.map((wake) => wake.id);
     if (requiredReceiptId && !adoptedWakeIds.includes(requiredReceiptId)) return undefined;
 
@@ -198,6 +206,7 @@ export function createFreshIssueRunAdmission<Run extends { id: string }>(store: 
         scheduledRetryAttempt: input.reconciledRestoreRetryCount,
         scheduledRetryReason: "transient_failure",
       } : {}),
+      ...(input.heldInputAuthorId ? { resultJson: { quotaInputHeld: true } as const } : {}),
     });
     await input.recordContinuationDelivery(run.id);
     await store.bindReceipts({

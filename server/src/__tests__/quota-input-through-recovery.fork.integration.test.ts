@@ -42,7 +42,7 @@ describe.skipIf(!support.supported)("a person's input through recovery and Retry
     await temporary?.cleanup();
   });
 
-  async function seed() {
+  async function seed(optedIn = true) {
     const companyId = randomUUID(), agentId = randomUUID(), fallbackId = randomUUID();
     const userA = `user-a-${randomUUID()}`, userB = `user-b-${randomUUID()}`;
     await db.insert(companies).values({ id: companyId, name: "Recovery", issuePrefix: `V${companyId.replaceAll("-", "").slice(0, 7)}`,
@@ -55,7 +55,7 @@ describe.skipIf(!support.supported)("a person's input through recovery and Retry
     await db.insert(agents).values({ id: fallbackId, companyId, name: "Fallback", status: "idle" });
     await db.insert(agents).values({ id: agentId, companyId, name: "Gemini", status: "idle", adapterType: "paperclip_runner",
       adapterConfig: { provider: "acpx", acpxAgent: "antigravity", model: "gemini-4-neon-high" },
-      runtimeConfig: { quotaFallbackAgentId: fallbackId } });
+      runtimeConfig: optedIn ? { quotaFallbackAgentId: fallbackId } : {} });
     const [task] = await db.insert(issues).values({ companyId, title: "Recover input", status: "in_progress", assigneeAgentId: agentId,
       responsibleUserId: userA }).returning();
     const app = express();
@@ -67,7 +67,7 @@ describe.skipIf(!support.supported)("a person's input through recovery and Retry
     });
     app.use("/api", issueRoutes(db, {} as never));
     app.use(errorHandler);
-    return { companyId, agentId, userA, userB, task: task!, app };
+    return { companyId, agentId, fallbackId, userA, userB, task: task!, app };
   }
   type Fixture = Awaited<ReturnType<typeof seed>>;
   type Run = typeof heartbeatRuns.$inferSelect;
@@ -106,14 +106,23 @@ describe.skipIf(!support.supported)("a person's input through recovery and Retry
         shouldQueueFollowupForRunningIssueWake },
     } as never).releaseIssueExecution({ companyId: f.companyId, runId, now: new Date() });
   }
+  async function finishAndRelease(f: Fixture, run: Run) {
+    const now = new Date();
+    await db.update(heartbeatRuns).set({ status: "succeeded", startedAt: now, finishedAt: now }).where(eq(heartbeatRuns.id, run.id));
+    if (run.wakeupRequestId) {
+      await db.update(agentWakeupRequests).set({ status: "completed", finishedAt: now }).where(eq(agentWakeupRequests.id, run.wakeupRequestId));
+    }
+    return release(f, run.id);
+  }
   /** What the quota wait writes when it stops a run before dispatch; a crash then skips its scheduled retry. */
-  async function stopBeforeProviderWork(run: Run, providerWorkStarted: boolean) {
+  async function stopBeforeProviderWork(run: Run, providerWorkStarted: boolean,
+    wait: Record<string, unknown> = { grantId: randomUUID(), resetReported: true, category: "quota_exhausted" }) {
     const now = new Date();
     await db.update(heartbeatRuns).set({ status: "cancelled", startedAt: now, finishedAt: now, errorCode: "provider_limit_wait",
       error: "Antigravity quota exhausted before dispatch.",
       resultJson: { executionRecovery: { kind: "ai_connection_wait", providerWorkStarted },
         // The reported reset is known, so the wait was never parked: no saved predecessor input is recovered later.
-        providerLimitWait: { grantId: randomUUID(), resetReported: true, category: "quota_exhausted" } } })
+        providerLimitWait: wait } })
       .where(eq(heartbeatRuns.id, run.id));
     if (run.wakeupRequestId) {
       await db.update(agentWakeupRequests).set({ status: "cancelled", finishedAt: now }).where(eq(agentWakeupRequests.id, run.wakeupRequestId));
@@ -168,6 +177,40 @@ describe.skipIf(!support.supported)("a person's input through recovery and Retry
       const [recovery] = await live(f);
       expect(inputOf(recovery!)).not.toContain(asked);
     });
+
+    it("leaves an agent without the setting as before after a temporary rate-limit wait", async () => {
+      const f = await seed(false);
+      await comment(f, f.userA, "A asks");
+      const [first] = await live(f);
+      await stopBeforeProviderWork(first!, false, { grantId: randomUUID(), resetReported: true, category: "rate_limited" });
+      const released = await release(f, first!.id);
+      expect(released.outcome?.kind).toBe("queued_recovery");
+      const other = await comment(f, f.userB, "B asks");
+      const [recovery, ...rest] = await live(f);
+      expect(rest).toEqual([]);
+      // As on the base: the blank recovery takes B's comment alone, never A's with it.
+      expect(inputOf(recovery!)).toEqual([other]);
+    });
+
+    it("keeps the one-person rule on a carried recovery after the setting is cleared", async () => {
+      const f = await seed();
+      const asked = await comment(f, f.userA, "A asks");
+      const [first] = await live(f);
+      // An opted-in Gemini quota episode: the quota wait recorded its own run as the episode.
+      await stopBeforeProviderWork(first!, false, { grantId: randomUUID(), resetReported: false, category: "quota_exhausted",
+        episodeRunId: first!.id });
+      await db.update(agents).set({ runtimeConfig: {} }).where(eq(agents.id, f.agentId));
+      const released = await release(f, first!.id);
+      expect(released.outcome?.kind).toBe("queued_recovery");
+      const [recovery] = await live(f);
+      expect(inputOf(recovery!)).toEqual([asked]);
+      const other = await comment(f, f.userB, "B asks");
+      const [again] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, recovery!.id));
+      expect(inputOf(again!)).toEqual([asked]);
+      const [saved] = await db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, f.companyId),
+        sql`${agentWakeupRequests.payload}->>'commentId' = ${other}`));
+      expect(saved!.status).toBe("deferred_issue_execution");
+    });
   });
 
   describe("task Retry after a native startup refusal", () => {
@@ -187,6 +230,51 @@ describe.skipIf(!support.supported)("a person's input through recovery and Retry
     }
     const retry = (f: Fixture, userId: string, observedRunId: string) => request(f.app).post(`/api/issues/${f.task.id}/retry`)
       .set("x-user", userId).send({ idempotencyKey: randomUUID(), observedRunId });
+
+    /** A's run started, a comment arrived behind it, then the quota wait stopped it before provider work, with no retry scheduled. */
+    async function quotaStoppedWithSavedComment(f: Fixture, laterAuthor: string) {
+      const asked = await comment(f, f.userA, "A asks");
+      const [first] = await live(f);
+      await db.update(heartbeatRuns).set({ status: "running", startedAt: new Date() }).where(eq(heartbeatRuns.id, first!.id));
+      const later = await comment(f, laterAuthor, "Later comment");
+      const [saved] = await db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, f.companyId),
+        sql`${agentWakeupRequests.payload}->>'commentId' = ${later}`));
+      expect(saved!.status).toBe("deferred_issue_execution");
+      await stopBeforeProviderWork(first!, false, { grantId: randomUUID(), resetReported: false, category: "quota_exhausted",
+        episodeRunId: first!.id });
+      await db.update(issues).set({ executionRunId: null, executionLockedAt: null, status: "blocked" }).where(eq(issues.id, f.task.id));
+      return { asked, later, first: first!, savedId: saved!.id };
+    }
+
+    it("keeps another person's saved comment out of the Retry that carries a quota-stopped person's input", async () => {
+      const f = await seed();
+      const s = await quotaStoppedWithSavedComment(f, f.userB);
+      const res = await retry(f, f.userA, s.first.id);
+      expect(res.status, JSON.stringify(res.body)).toBe(202);
+      const [next, ...rest] = await live(f);
+      expect(rest).toEqual([]);
+      expect(inputOf(next!)).toEqual([s.asked]);
+      expect(await authors(f, next!)).toEqual([f.userA]);
+      expect((await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, s.savedId)))[0]!.status)
+        .toBe("deferred_issue_execution");
+      // B's comment then gets its own turn, once.
+      await finishAndRelease(f, next!);
+      const [own, ...others] = await live(f);
+      expect(others).toEqual([]);
+      expect(inputOf(own!)).toEqual([s.later]);
+      const carrying = (await runs(f)).filter(run => inputOf(run).includes(s.later));
+      expect(carrying.map(run => run.id)).toEqual([own!.id]);
+    });
+
+    it("still joins the same person's saved comment into their Retry", async () => {
+      const f = await seed();
+      const s = await quotaStoppedWithSavedComment(f, f.userA);
+      const res = await retry(f, f.userA, s.first.id);
+      expect(res.status, JSON.stringify(res.body)).toBe(202);
+      const [next, ...rest] = await live(f);
+      expect(rest).toEqual([]);
+      expect(inputOf(next!)).toEqual([s.asked, s.later]);
+    });
 
     it("carries the person's undelivered comment into the Retry run, and keeps another person's comment apart", async () => {
       const f = await seed();

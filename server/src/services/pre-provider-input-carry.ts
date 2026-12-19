@@ -5,6 +5,14 @@ import { queuedCommentIdsFromRunContext } from "../lib/queued-comment-context.js
 import { readFailedBeforeProviderTurnRecord } from "./native-runtime/failed-before-provider-turn.js";
 import { deliveredQueuedCommentIds } from "./queued-comment-delivery.js";
 
+/** The server-owned marker of a run that holds a person's saved input (heartbeat/retries.ts sets it on a quota retry). */
+export const QUOTA_INPUT_HELD = { quotaInputHeld: true } as const;
+
+/** Whether carried input names any comment or question. */
+export function carriesInput(carried: Record<string, unknown>): boolean {
+  return Array.isArray(carried.wakeCommentIds) && carried.wakeCommentIds.length > 0 || typeof carried.annotationCommentId === "string";
+}
+
 type StoppedRun = Pick<typeof heartbeatRuns.$inferSelect,
   "id" | "companyId" | "agentId" | "status" | "contextSnapshot" | "resultJson" | "runnerProfileJson">;
 
@@ -20,9 +28,13 @@ const text = (value: unknown) => typeof value === "string" && value.trim() ? val
  *
  * Only a run with proof that no provider work started qualifies: the pre-dispatch stop's own
  * `executionRecovery.providerWorkStarted === false`, or the native before-turn proof a startup refusal records.
- * Only an opted-in Google Antigravity agent's run, or a run a quota wait stopped, is carried, so other agents keep
- * their recovery as it is. Each comment is checked against delivery receipts; a comment already delivered, deleted
- * or not a person's is dropped. With `author`, only that person's input is carried.
+ * Only an opted-in Google Antigravity agent's run, a quota-held retry, or a run its Gemini quota episode stopped
+ * (recorded only while the fallback was set) is carried. Any other provider wait, such as a temporary rate limit,
+ * keeps its recovery as it is. Each comment is checked against delivery receipts; a comment already delivered,
+ * deleted or not a person's is dropped. With `author`, only that person's input is carried.
+ *
+ * A run that receives this input must carry `QUOTA_INPUT_HELD`, so the one-person check
+ * (`quotaInputHasOtherAuthor`) keeps another person's input out of it even after the setting is cleared.
  */
 export async function undeliveredPreProviderInput(db: Pick<Db, "select">, input: {
   run: StoppedRun; issueId: string; author?: string | null;
@@ -35,7 +47,8 @@ export async function undeliveredPreProviderInput(db: Pick<Db, "select">, input:
   const context = object(run.contextSnapshot);
   if (text(context.issueId) !== issueId) return {};
   const wait = object(result.providerLimitWait);
-  if (!Object.keys(wait).length && result.quotaInputHeld !== true) {
+  const quotaHeld = result.quotaInputHeld === true || (typeof wait.episodeRunId === "string" && isUuidLike(wait.episodeRunId));
+  if (!quotaHeld) {
     const [agent] = await db.select({ adapterType: agents.adapterType, adapterConfig: agents.adapterConfig,
       runtimeConfig: agents.runtimeConfig }).from(agents)
       .where(and(eq(agents.companyId, run.companyId), eq(agents.id, run.agentId)));
