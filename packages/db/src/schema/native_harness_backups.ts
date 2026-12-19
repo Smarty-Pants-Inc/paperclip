@@ -9,6 +9,9 @@ export const nativeHarnessBackups = pgTable("native_harness_backups", {
   scopeDigest: text("scope_digest").notNull(),
   manifestSha256: text("manifest_sha256").notNull(),
   status: text("status").notNull().default("pending"),
+  // A failed run's save of the harness it restored, unchanged (no provider session opened, same
+  // provider session identity and Pi settle claim): the restored backup's manifest. Written by code; null otherwise.
+  restoredFromManifestSha256: text("restored_from_manifest_sha256"),
   reference: jsonb("reference").$type<Record<string, unknown>>().notNull(),
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
   updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
