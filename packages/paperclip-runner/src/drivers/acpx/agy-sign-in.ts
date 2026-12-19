@@ -10,16 +10,17 @@ import { retireAntigravityProcess } from "./antigravity-process.js";
 import { openInstalledNativeCommand, type VerifiedAcpxInstallation } from "./installation-integrity.js";
 
 export const AGY_OS_USER = "PAPERCLIP_ACPX_ANTIGRAVITY_OS_USER";
+export const AGY_OS_HOME = "PAPERCLIP_ACPX_ANTIGRAVITY_OS_HOME";
 
 function refusal(code: string, message: string): Error {
   return Object.assign(new Error(`${code}: ${message}`), { code, retryable: false });
 }
 
 /** Resolve on the execution host, never from the controller's HOME or task env. */
-export function agyAccountHome(osUser: string): string {
+export function agyAccountHome(osUser: string, assignedHome: string | undefined): string {
   const account = userInfo();
-  if (account.username !== osUser || !isAbsolute(account.homedir) || account.homedir === "/") {
-    throw new Error("Run Antigravity as the OS user assigned to this connection.");
+  if (account.username !== osUser || account.homedir !== assignedHome || !isAbsolute(account.homedir) || account.homedir === "/") {
+    throw refusal("AGY_ACCOUNT_MISMATCH", "Run Antigravity as the OS user with the home assigned to this connection.");
   }
   return account.homedir;
 }
@@ -44,16 +45,12 @@ export async function assertAgyCreditsOff(home: string): Promise<void> {
     const root = join(home, ".gemini");
     const cli = await settings(join(root, "antigravity-cli", "settings.json"));
     if (cli.useG1Credits === false) {
-      // Older installations may also carry the shared app's credit preference.
-      const config = await settings(join(root, "config", "config.json")).catch(error => {
-        if (error.code === "ENOENT") return undefined;
-        throw error;
-      });
-      const shared = config?.userSettings as Record<string, unknown> | undefined;
-      if (shared?.useAiCredits === undefined || shared.useAiCredits === false) return;
+      const config = await settings(join(root, "config", "config.json"));
+      const shared = config.userSettings as Record<string, unknown> | undefined;
+      if (shared?.useAiCredits === false) return;
     }
   } catch { /* Never echo account file contents or a parse error. */ }
-  throw refusal("AGY_CREDITS_NOT_OFF", "Antigravity requires useG1Credits: false and no enabled AI credit setting. Check the signed-in user's settings.");
+  throw refusal("AGY_CREDITS_NOT_OFF", "Antigravity requires both useG1Credits and userSettings.useAiCredits to be explicitly false. Check the signed-in user's settings.");
 }
 
 export interface InstalledAgy {
@@ -65,8 +62,11 @@ export interface InstalledAgy {
 }
 
 /** Bind the account's hand-installed executable, not a pack copy or a PATH lookup. */
-export async function installedAgy(osUser: string, agyPath?: string): Promise<InstalledAgy> {
-  const home = agyAccountHome(osUser);
+export async function installedAgy(osUser: string, assignedHome: string | undefined, agyPath?: string): Promise<InstalledAgy> {
+  const home = agyAccountHome(osUser, assignedHome);
+  if (await realpath(home).catch(() => null) !== home) {
+    throw refusal("AGY_ACCOUNT_MISMATCH", "The assigned agy home must be the OS user's canonical home.");
+  }
   const path = agyPath ?? join(home, ".local/bin/agy");
   if (!isAbsolute(path) || await realpath(path) !== path) throw new Error("Invalid installed agy path.");
   const file = await open(path, constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW);
@@ -94,7 +94,7 @@ export function agyInstallation(agy: InstalledAgy, args: () => string[]): Verifi
 }
 
 export async function assertSameAgy(agy: InstalledAgy): Promise<void> {
-  const current = await installedAgy(agy.osUser, agy.path);
+  const current = await installedAgy(agy.osUser, agy.home, agy.path);
   if (current.sha256 !== agy.sha256 || current.home !== agy.home) {
     throw new AntigravitySavedStateIncompatibleError("agy binary changed: fresh session");
   }
@@ -110,8 +110,8 @@ export async function agyVersion(agy: InstalledAgy, signal?: AbortSignal): Promi
   return version;
 }
 
-export async function runAgyAccountCommand(osUser: string, command: "status" | "usage", signal?: AbortSignal, agyPath?: string): Promise<string> {
-  const agy = await installedAgy(osUser, agyPath);
+export async function runAgyAccountCommand(osUser: string, home: string, command: "status" | "usage", signal?: AbortSignal, agyPath?: string): Promise<string> {
+  const agy = await installedAgy(osUser, home, agyPath);
   await agyVersion(agy, signal);
   return accountCommand(agy, command, signal);
 }

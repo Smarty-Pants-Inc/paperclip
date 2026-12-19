@@ -137,11 +137,18 @@ async function readSavedSession(stateDirectory: string): Promise<SavedAntigravit
   }
 }
 
-async function writeSavedSession(stateDirectory: string, saved: SavedAntigravitySession): Promise<void> {
-  const target = join(stateDirectory, SESSION_RECORD_FILE);
+async function writeSavedSession(options: AcpxRuntimePortOpenOptions, saved: SavedAntigravitySession): Promise<void> {
+  const target = join(options.stateDirectory, SESSION_RECORD_FILE);
   const tmp = `${target}.tmp`;
-  await writeFile(tmp, `${JSON.stringify(saved)}\n`, { mode: 0o600 });
-  await rename(tmp, target);
+  try {
+    await writeFile(tmp, `${JSON.stringify(saved)}\n`, { mode: 0o600, flush: !!options.agy });
+    await rename(tmp, target);
+  } catch {
+    // Managed credentials retain their existing best-effort behavior. Never prompt
+    // an operator-owned account without a pointer back to its conversation.
+    if (options.agy) throw new AntigravityAcpError("AGY_SESSION_POINTER_WRITE_FAILED",
+      "Could not save the Antigravity session pointer. Check the runner state directory before retrying.");
+  }
 }
 
 async function applyModelSelection(
@@ -438,7 +445,7 @@ export async function openAntigravityAcpRuntime(
       savedSession.model === nextSavedSession.model &&
       savedSession.readOnly === nextSavedSession.readOnly;
     if (!savedUnchanged) {
-      await writeSavedSession(options.stateDirectory, nextSavedSession).catch(() => undefined);
+      await writeSavedSession(options, nextSavedSession);
     }
     emitBootSpan("acpx.session_open", sessionOpenStartedAtMs);
   } catch (error) {
@@ -650,13 +657,13 @@ export async function openAntigravityAcpRuntime(
         connection, sessionId, normalized, requestTimeoutMs, readbackTimeoutMs,
         selections, mergeSelections, waitForSelection,
       );
-      currentModel = normalized;
-      await writeSavedSession(options.stateDirectory, {
+      await writeSavedSession(options, {
         sessionId,
         cwd: options.cwd,
-        model: currentModel,
+        model: normalized,
         readOnly: options.readOnly === true,
-      }).catch(() => undefined);
+      });
+      currentModel = normalized;
     },
     startTurn(input: AcpxRuntimeTurnInput): AcpxRuntimeTurn {
       if (closed) throw new Error("The Antigravity session is closed");

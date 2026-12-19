@@ -21,7 +21,7 @@ import { assertAcpxProfileEnvironment, assertAcpxProfileWorkspace, classifyAcpxP
 import { createAcpxRuntimeSkillLease } from "./runtime-skill-lease.js";
 import { stageManagedGrokCredential } from "./grok-credentials.js";
 import { supportsAcpxCredentialFile, validateCodexAuthDocument } from "./credential-file.js";
-import { AGY_OS_USER, agyInstallation, installedAgy, type InstalledAgy } from "./agy-sign-in.js";
+import { AGY_OS_HOME, AGY_OS_USER, agyInstallation, installedAgy, type InstalledAgy } from "./agy-sign-in.js";
 import { AntigravitySavedStateIncompatibleError } from "./antigravity-admission.js";
 import { stageManagedAntigravityCredential } from "./antigravity-credentials.js";
 import { verifyAntigravityInstallation } from "./antigravity-installation.js";
@@ -488,7 +488,7 @@ export class AcpxRuntimeHost {
       if (preconfigured || typeof options.providerPolicy?.readOnly !== "boolean") throw new Error("ACPX candidate requires a fresh isolated session and explicit task policy");
     }
     if (agyOsUser) assertAcpxExecutionAdmission(profile, options.candidateAdmission);
-    const agy = agyOsUser ? await installedAgy(agyOsUser, options.environment?.PAPERCLIP_ACPX_ANTIGRAVITY_CLI_PATH) : undefined;
+    const agy = agyOsUser ? await installedAgy(agyOsUser, options.environment?.[AGY_OS_HOME], options.environment?.PAPERCLIP_ACPX_ANTIGRAVITY_CLI_PATH) : undefined;
     const binding = await runAbortableAdmissionStage(
       options.signal,
       () =>

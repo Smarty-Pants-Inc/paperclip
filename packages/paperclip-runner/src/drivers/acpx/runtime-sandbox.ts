@@ -34,7 +34,7 @@ import {
 
 import { createSanitizedAcpxSpawnInput } from "./environment.js";
 import { ANTIGRAVITY_CLI_TOKEN_DIR } from "./antigravity-auth.js";
-import { AGY_OS_USER, agyAccountHome } from "./agy-sign-in.js";
+import { AGY_OS_HOME, AGY_OS_USER, agyAccountHome } from "./agy-sign-in.js";
 import { antigravityUsePaidCredits } from "./antigravity-swarm-route.js";
 import { cursorInstructionBinding } from "./cursor-instructions.js";
 import { CLAUDE_SELF_SCHEDULING_TOOLS, claudePaperclipPermissionRules } from "./permission-policy.js";
@@ -356,7 +356,7 @@ export async function prepareAcpxRuntimeSandbox(input: {
     throw new Error("Pi admission requires an explicit task execution policy");
   }
   const agyUser = input.agent === "antigravity" ? input.environment?.[AGY_OS_USER] : undefined;
-  const agyHome = agyUser ? agyAccountHome(agyUser) : undefined;
+  const agyHome = agyUser ? agyAccountHome(agyUser, input.environment?.[AGY_OS_HOME]) : undefined;
   const policy = await validateProviderPolicy(input.providerPolicy, input.agent);
   const expectedRoot = input.binding.runtimeRoot;
   if (resolve(expectedRoot) !== expectedRoot) {
@@ -606,6 +606,7 @@ export async function prepareAcpxRuntimeSandbox(input: {
       : {}),
   });
   delete launchEnvironment[AGY_OS_USER];
+  delete launchEnvironment[AGY_OS_HOME];
   delete launchEnvironment.PAPERCLIP_ACPX_ANTIGRAVITY_CLI_PATH;
   validateEnvironmentSize(launchEnvironment);
   const persistedEnvironment = Object.fromEntries(

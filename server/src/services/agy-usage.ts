@@ -4,7 +4,8 @@ import { assertHostProcessAllowed } from "@paperclipai/adapter-utils/host-proces
 import { createSshCommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/ssh";
 import type { Db } from "@paperclipai/db";
 import { runAgyAccountCommand } from "../vendor/paperclip-runner/index.js";
-import { assertAgySignInAllowed, type AgySignIn } from "./agy-sign-in.js";
+import type { AiConnectionMetadata } from "@paperclipai/shared";
+import { resolveAgySignIn } from "./agy-sign-in.js";
 import { parseRemoteExecutableCandidate } from "./native-runtime/codex-model-fallback.js";
 import { providerPackPathForEnvironment } from "./native-runtime/provider-pack-path.js";
 import { useVerifiedPreinstalledRemoteProviderPack } from "./native-runtime/remote-provider-pack.js";
@@ -13,12 +14,11 @@ import { normalizeSha256Hex, SSH_PROVIDER_PACK_CACHE_DISCOVER_SCRIPT } from "./n
 
 /** Only the selected execution host can observe this sign-in. Never fall back
  * to a local account when the assigned SSH environment is unavailable. */
-export async function readAgyUsage(db: Db, companyId: string, signIn: AgySignIn): Promise<string> {
-  assertAgySignInAllowed(companyId, signIn);
-  const { agyOsUser, agyEnvironmentId, agyPath } = signIn;
+export async function readAgyUsage(db: Db, companyId: string, metadata: AiConnectionMetadata): Promise<string> {
+  const { agyOsUser, agyHome, agyEnvironmentId, agyPath } = resolveAgySignIn(companyId, metadata, metadata.agyAgentId);
   if (agyEnvironmentId === null) {
     await assertHostProcessAllowed();
-    return runAgyAccountCommand(agyOsUser, "usage", AbortSignal.timeout(15_000), agyPath);
+    return runAgyAccountCommand(agyOsUser, agyHome, "usage", AbortSignal.timeout(15_000), agyPath);
   }
 
   const deadline = Date.now() + 15_000;
@@ -61,7 +61,7 @@ export async function readAgyUsage(db: Db, companyId: string, signIn: AgySignIn)
   if (!root) throw new Error("No matching Antigravity provider pack on SSH target");
   const result = await runner.execute({
     command: posix.join(root, manifest.payload.artifacts.nodeCommand.path),
-    args: [posix.join(root, "dist/cli/agy-usage.js"), agyOsUser, ...(agyPath ? [agyPath] : [])],
+    args: [posix.join(root, "dist/cli/agy-usage.js"), agyOsUser, agyHome, ...(agyPath ? [agyPath] : [])],
   });
   if (result.exitCode !== 0 || result.timedOut) throw new Error("Remote agy usage failed");
   return result.stdout;
