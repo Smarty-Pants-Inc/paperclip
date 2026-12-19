@@ -4,7 +4,7 @@
 // dispatched again. Kept apart from durable-prp-control-plane.test.ts so that
 // file stays as upstream ships it.
 import { createCipheriv, createDecipheriv, createHash, createHmac } from "node:crypto";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 
@@ -212,6 +212,64 @@ function expectNoContent(core: DurablePrpControlPlane, runner: Runner): void {
     expect(text).not.toContain("privateContent");
   }
 }
+
+describe("semantic tool output custody", () => {
+  it("requires the controller's committed pin and original bytes before reporting a held failed command", async () => {
+    const root = mkdtempSync(resolve(tmpdir(), "paperclip-custody-pin-"));
+    const original = { z: "δ".repeat(1100), a: true };
+    const originalBytes = Buffer.from(JSON.stringify(original));
+    const serde = Buffer.from(JSON.stringify({ a: true, z: original.z }));
+    const runnerDigest = { serdeBytes: serde.length, serdeSha256: createHash("sha256").update(serde).digest("hex") };
+    const before = { home: process.env.PAPERCLIP_HOME, enabled: process.env.PAPERCLIP_TOOL_OUTPUT_CUSTODY };
+    process.env.PAPERCLIP_HOME = root;
+    process.env.PAPERCLIP_TOOL_OUTPUT_CUSTODY = "1";
+    const core = new DurablePrpControlPlane({ stateDirectory: resolve(root, "plane"), identity, expectedRunnerVersion, expectedRunnerDigest,
+      onSemanticToolInput: async () => ({ result: original }) });
+    const writing = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+    core.setCheckpointPersistence(async checkpoint => {
+      const text = checkpoint.records.get("command:1");
+      if (text && JSON.parse(text).status === "failed") {
+        writing.resolve(); await release.promise;
+        writeFileSync(resolve(root, "stored.json"), text, {mode:0o600});
+      }
+    });
+    let runner: Runner | undefined;
+    try {
+      await core.start();
+      runner = await connectRunner(core, core.issueBootstrapTicket());
+      runner.send(semanticInputEvent());
+      const command = (await runner.nextCommand())!.payload as Frame;
+      runner.send({ protocol: "paperclip.runner", version: 1, kind: "command_result", payload: {
+        commandId: command.commandId, commandType: command.type, controllerSeq: command.controllerSeq,
+        status: "failed", result: { code: "command_execution_failed", classification: "tool_output_custody_write_failed",
+          message: "tool_output_custody_write_failed", runnerDigest },
+      } });
+      await writing.promise;
+      expect(core.semanticToolResultsHeld?.(identity.runId) ?? false).toBe(false);
+      release.resolve(); await core.flushCheckpoint();
+      const pinned = JSON.parse(readFileSync(resolve(root, "stored.json"), "utf8"));
+      expect(pinned.status).toBe("failed");
+      expect(pinned.payload.result).toEqual(original);
+      expect(pinned.toolOutputHold).toMatchObject({ failure: "local_writer", runId: identity.runId, commandId: command.commandId,
+        representation: "js_json_stringify_v1", runnerDigest, bodyBytes: originalBytes.length,
+        bodySha256: createHash("sha256").update(originalBytes).digest("hex") });
+      const dir = resolve(root, "trace-custody/tool-outputs-v1", createHash("sha256").update(identity.normalizedSessionId).digest("hex"), identity.runId);
+      const record = JSON.parse(readFileSync(resolve(dir,pinned.toolOutputHold.pendingPath),"utf8"));
+      expect(Buffer.from(record.body,"base64").equals(originalBytes)).toBe(true);
+      const manifest = readFileSync(resolve(dir,"manifest-controller.jsonl"),"utf8").trim().split("\n").map(line => JSON.parse(line));
+      expect(manifest.map(line=>line.state)).toEqual(["staging","staged"]);
+      expect(manifest.every(line=>line.intentId===pinned.toolOutputHold.intentId)).toBe(true);
+      expect(core.semanticToolResultsHeld(identity.runId)).toBe(true);
+      expect(core.semanticToolResultsHeld("another-run")).toBe(false);
+      expect(core.semanticToolResultsSettled()).toBe(false);
+    } finally {
+      release.resolve(); runner?.close(); await core.stop();
+      if (before.home === undefined) delete process.env.PAPERCLIP_HOME; else process.env.PAPERCLIP_HOME=before.home;
+      if (before.enabled === undefined) delete process.env.PAPERCLIP_TOOL_OUTPUT_CUSTODY; else process.env.PAPERCLIP_TOOL_OUTPUT_CUSTODY=before.enabled;
+      rmSync(root,{ recursive:true, force:true });
+    }
+  });
+});
 
 describe("oversized semantic tool result", () => {
   it("answers the live call with a bounded error, without its content or a redispatch", async () => {
