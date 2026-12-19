@@ -653,6 +653,21 @@ export function activityService(db: Db) {
       // One array bind, whatever the number of comments (as inUuidArray does for run ids).
       const requestIds = requestCommentIds ? sql`${sql.param(requestCommentIds)}::text[]` : null;
       if (!options.skipLivenessBackfill) scheduleRunLivenessBackfill(companyId, issueId);
+      // Start at this task's distinct candidate ids. Keep each unique lookup lateral so
+      // ownership and comment predicates cannot be evaluated on every agent's history.
+      const candidates = sql`(
+        select hr.id as run_id from ${heartbeatRuns} hr
+        where hr.company_id = ${companyId} and hr.issue_id = ${issueId}
+        union
+        select al.run_id from ${activityLog} al
+        where al.company_id = ${companyId}
+          and al.entity_type = 'issue'
+          and al.entity_id = ${issueId}
+          and al.run_id is not null
+      ) matched_runs`;
+      const candidateRun = db.select().from(heartbeatRuns)
+        .where(and(eq(heartbeatRuns.companyId, companyId), sql`${heartbeatRuns.id} = matched_runs.run_id`))
+        .limit(1).as("heartbeat_runs");
       const runsQuery = db
         .select({
           runId: heartbeatRuns.id,
@@ -703,7 +718,8 @@ export function activityService(db: Db) {
           // A person's Task Retry links its saved request here instead of retryOfRunId.
           taskRetryRequestId: sql<string | null>`${heartbeatRuns.contextSnapshot} ->> 'taskRetryRequestId'`,
         })
-        .from(heartbeatRuns)
+        .from(candidates)
+        .innerJoinLateral(candidateRun, sql`true`)
         .innerJoin(
           agents,
           and(
@@ -713,7 +729,6 @@ export function activityService(db: Db) {
         )
         .where(
           and(
-            eq(heartbeatRuns.companyId, companyId),
             // A run whose own task is another task is not one of this task's runs, even when it wrote this
             // task's activity (a parent's run that created this child). An older task run with no own task
             // is still found through the task's activity; a chat's runs must always be its own.
@@ -723,24 +738,11 @@ export function activityService(db: Db) {
                 ${heartbeatRuns.contextSnapshot} ->> 'issueId', ${heartbeatRuns.contextSnapshot} ->> 'taskId') is null
                 and not exists (select 1 from ${issues} where ${issues.id} = ${issueId}
                   and ${issues.companyId} = ${companyId} and ${issues.conversationAgentId} is not null)))`,
-            ...(selectedRunIds ? [inUuidArray(heartbeatRuns.id, selectedRunIds)] : []),
+            ...(selectedRunIds ? [inUuidArray(sql`matched_runs.run_id`, selectedRunIds)] : []),
             ...(requestIds ? [sql`(${heartbeatRuns.contextSnapshot} ->> 'wakeCommentId' = any(${requestIds})
               or ${heartbeatRuns.contextSnapshot} ->> 'commentId' = any(${requestIds})
               or jsonb_exists_any(case when jsonb_typeof(${heartbeatRuns.contextSnapshot} -> 'wakeCommentIds') = 'array'
                 then ${heartbeatRuns.contextSnapshot} -> 'wakeCommentIds' else '[]'::jsonb end, ${requestIds}))`] : []),
-            // The task's runs: linked directly, or through the task's activity.
-            // Collect the candidate ids first, each half by its own index. An
-            // OR with a per-run EXISTS walks every run of the company instead.
-            sql`${heartbeatRuns.id} in (
-              select hr.id from ${heartbeatRuns} hr
-              where hr.company_id = ${companyId} and hr.issue_id = ${issueId}
-              union
-              select al.run_id from ${activityLog} al
-              where al.company_id = ${companyId}
-                and al.entity_type = 'issue'
-                and al.entity_id = ${issueId}
-                and al.run_id is not null
-            )`,
           ),
         )
         .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id));
