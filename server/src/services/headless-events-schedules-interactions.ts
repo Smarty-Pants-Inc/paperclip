@@ -73,7 +73,7 @@ import {
   type HeadlessActorContext,
 } from "./headless-common.js";
 import { extractClaimToken, verifyClaimToken } from "./headless-task-queue.js";
-import { cardMayReturnHeldInput, coverHeldInputByCardWake, restoreHeldOnClosedCards } from "./steered-wake-release.js";
+import { cardMayReturnHeldInput, restoreHeldOnClosedCards } from "./steered-wake-release.js";
 export {
   eventMatchesFiltersAndAccess,
   filterBoardEventsBatchForSubscriber,
@@ -1078,17 +1078,15 @@ async function resolveInteractionOnIssue(
     if (policyAllowsAssigneeResume && issue.assigneeAgentId && issue.status !== "done" && issue.status !== "cancelled") {
       wakeAssigneeAgentId = issue.assigneeAgentId;
     }
-    // A question declined here closes unanswered. When this resolution wakes the agent with it, that wake carries the turn
-    // on and covers what the card held (one owner); otherwise the held input comes back once.
-    if (cardMayReturnHeldInput(updatedInteraction)) {
-      if (wakeAssigneeAgentId) await coverHeldInputByCardWake(tx as unknown as Db, { companyId: updatedInteraction.companyId, cardId: updatedInteraction.id });
-      else await restoreHeldOnClosedCards(tx as unknown as Db, { companyId: updatedInteraction.companyId, cardId: updatedInteraction.id });
-    }
+    // A question declined here closes unanswered: input a chat turn held on it comes back once, in this transaction. Its
+    // restored wake is then the agent's one wake for this close, so the later wake below is not made beside it.
+    const heldInputRestored = cardMayReturnHeldInput(updatedInteraction)
+      && (await restoreHeldOnClosedCards(tx as unknown as Db, { companyId: updatedInteraction.companyId, cardId: updatedInteraction.id })).length > 0;
 
     const lastCursor = events[events.length - 1]!.cursor;
     return {
       events,
-      wakeAssigneeAgentId,
+      wakeAssigneeAgentId: heldInputRestored ? null : wakeAssigneeAgentId,
       interactionId: updatedInteraction.id,
       interactionKind: updatedInteraction.kind,
       interactionStatus: updatedInteraction.status,
