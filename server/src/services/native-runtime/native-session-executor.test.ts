@@ -10944,6 +10944,15 @@ describe("native startup restart detachment", () => {
   });
 
   it("detaches a remote sandbox run for restart when the local runtime API listener closes during shutdown", async () => {
+    // Changing runId does not isolate the saved session from earlier backend fixtures.
+    const root = await mkdtemp(join(tmpdir(), "paperclip-remote-listener-"));
+    const previous = process.env.PAPERCLIP_RUNNER_STATE_DIR;
+    onTestFinished(async () => {
+      if (previous === undefined) delete process.env.PAPERCLIP_RUNNER_STATE_DIR;
+      else process.env.PAPERCLIP_RUNNER_STATE_DIR = previous;
+      await rm(root, { recursive: true, force: true });
+    });
+    process.env.PAPERCLIP_RUNNER_STATE_DIR = root;
     const restarting = structuredClone(execution);
     restarting.binding.runId = "restart-remote-listener-closed";
     state.localRuntimeApiUrl.mockImplementationOnce(() => {
