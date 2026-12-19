@@ -205,7 +205,7 @@ import {
   isDependencyResolvedWakePayload,
   dependencyResolvedWakePayloadSql,
 } from "../issue-dependency-wakeups.js";
-import { isLastBlockerRemoval, removalForRun, removalOwnsDependencyWake, settleRemovalReadiness } from "../last-blocker-removal.fork.js";
+import { isLastBlockerRemoval, removalForRun, removalOwnsDependencyWake, removalStillCurrent, settleRemovalReadiness } from "../last-blocker-removal.fork.js";
 import { resumeIfPauseAlreadyReleased } from "../issue-tree-resume.js";
 import {
   ISSUE_PAUSED_ERROR_CODE,
@@ -5930,6 +5930,25 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             // a second deferred wake that loses its exact receipt-binding authority.
             if (opts.queuedCommentInterruptId || opts.queuedCommentRequestId || opts.taskRetryRequestId) {
               return { kind: "deferred" as const };
+            }
+
+            // A new prerequisite can finish while a removal is waiting to start.
+            // It signals the same readiness, not a second turn. Keep the original
+            // run's provenance intact; comments and child reports still queue separately.
+            if (reason === ISSUE_BLOCKERS_RESOLVED_WAKE_REASON && source === "automation" && triggerDetail === "system" &&
+                payload?.mutation !== "blocker_removed" && !receiptRequest && !executionWaitRequestId && !opts.manualUserWake &&
+                !hasIndependentConversationWakeCause() && !continuationToDeliver &&
+                dependencyReadiness?.isDependencyReady && typeof payload?.resolvedBlockerIssueId === "string" &&
+                dependencyReadiness.blockerIssueIds.includes(payload.resolvedBlockerIssueId) &&
+                activeExecutionRun.agentId === agentId && ["queued", "scheduled_retry"].includes(activeExecutionRun.status)) {
+              const removal = await removalForRun(tx as unknown as Db, activeExecutionRun);
+              if (removal && await removalStillCurrent(tx as unknown as Db, removal, issue.id)) {
+                await tx.insert(agentWakeupRequests).values({ companyId: issue.companyId, agentId, source, triggerDetail,
+                  reason, payload, status: "coalesced", coalescedCount: 1, runId: activeExecutionRun.id, finishedAt: new Date(),
+                  requestedByActorType: opts.requestedByActorType ?? null, requestedByActorId: opts.requestedByActorId ?? null,
+                  idempotencyKey: opts.idempotencyKey ?? null });
+                return { kind: "coalesced" as const, run: activeExecutionRun };
+              }
             }
 
             // Offer the input to the active external agent, but keep a durable queued wake
