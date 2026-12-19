@@ -658,6 +658,46 @@ describe.skipIf(!recoveryPostgresSupport.supported)("primary agents acting for d
       .where(and(eq(agentTaskSessions.companyId, companyId), eq(agentTaskSessions.agentId, peer)))).toEqual([{ id: session }]);
   });
 
+  it("preserves a model and session saved between peer bundle projection and configuration commit", async () => {
+    const { companyId, peer, chat, responseFor } = await conversation("owner", "open");
+    const { db } = server;
+    const target = and(eq(agents.companyId, companyId), eq(agents.id, peer));
+    const patch = () => responseFor(`/agents/${peer}/instructions-bundle`, { mode: "managed" }, "PATCH");
+    const session = randomUUID();
+    await db.update(agents).set({ adapterConfig: { provider: "pi_rpc", model: "fixture/initial" } }).where(target);
+    const waiter = async (pid: number) => {
+      const [row] = await db.execute(sql`select pid from pg_stat_activity where ${pid} = any(pg_blocking_pids(pid))`);
+      return Number(row?.pid ?? 0);
+    };
+    let request!: Promise<Response>, change!: Promise<unknown>;
+    await db.transaction(async tx => {
+      // Queue the model save immediately behind the bundle's projection lock. Its
+      // commit then precedes the separate configuration write, without a timer.
+      await tx.select({ id: agents.id }).from(agents).where(target).for("update");
+      const [holder] = await tx.execute(sql`select pg_backend_pid() as pid`);
+      request = patch();
+      let projectionPid = 0;
+      await expect.poll(async () => (projectionPid = await waiter(Number(holder!.pid))), { timeout: 20_000 }).toBeGreaterThan(0);
+      change = db.transaction(async writer => {
+        await writer.update(agents).set({ adapterConfig: { provider: "pi_rpc", model: "fixture/current" } }).where(target);
+        await writer.insert(agentTaskSessions).values({ id: session, companyId, agentId: peer, taskKey: chat,
+          adapterType: "paperclip_runner", sessionDisplayId: randomUUID() });
+      });
+      await expect.poll(() => waiter(projectionPid), { timeout: 20_000 }).toBeGreaterThan(0);
+    });
+    await change;
+    const stale = await request;
+    expect.soft(stale.status).toBe(409);
+    await stale.body?.cancel();
+    const fresh = await patch();
+    expect.soft(fresh.status).toBe(200);
+    await fresh.body?.cancel();
+    const [kept] = await db.select().from(agents).where(target);
+    expect.soft(kept!.adapterConfig).toMatchObject({ provider: "pi_rpc", model: "fixture/current" });
+    expect(await db.select({ id: agentTaskSessions.id }).from(agentTaskSessions)
+      .where(and(eq(agentTaskSessions.companyId, companyId), eq(agentTaskSessions.agentId, peer)))).toEqual([{ id: session }]);
+  }, 60_000);
+
   it("does not replace a newer model or its session when peer skill sync was already in flight", async () => {
     const { companyId, peer, chat, responseFor } = await conversation("owner", "open");
     const { db } = server;
