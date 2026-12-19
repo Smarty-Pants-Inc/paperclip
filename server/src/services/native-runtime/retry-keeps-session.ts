@@ -1,6 +1,7 @@
 import { and, eq, sql } from "drizzle-orm";
 import { agentTaskSessions, agentWakeupRequests, chatConversations, heartbeatRunEvents, heartbeatRuns, nativeHarnessBackups,
   statusDecisionEffects, statusDecisions, type Db } from "@paperclipai/db";
+import { NATIVE_CHECKPOINT_RESUME_REFUSED, nativeCheckpointRefusalInText } from "./native-checkpoint-resume-stop.js";
 import { currentRunFailureText } from "./native-exact-resume-failure.js";
 import { isFailedTurnContinuationRun } from "./native-failed-turn-continuation.js";
 import { isPiChatStartupModelRejection, readPiChatTerminalAttempt } from "./pi-chat-model-retry.js";
@@ -16,6 +17,15 @@ const RUNNER_PROCESS_LOST_CODES = new Set(["native_runner_process_exited", "proc
 /** The Pi driver's own failed turn when its Pi process died on a signal (paperclip-pi-driver pi-rpc-driver.ts). An
  * exit code is not process loss: Pi can exit on its own for a session or provider error. */
 const PI_KILLED_ON_SIGNAL = "^Pi exited unexpectedly \\(SIG[A-Z0-9]+\\)$";
+
+/** the run stopped, held, because a kept Pi conversation's history could not be restored (or its
+ * save taken) onto its box. The conversation is not shown unusable, so every person's Retry reruns that restore: the
+ * one-resume-per-chain rule and an earlier refused exact resume do not make the next Retry fresh. Only an explicit new
+ * conversation (the agent's session reset) starts over. */
+function heldPiRestore(run: typeof heartbeatRuns.$inferSelect): boolean {
+  return run.errorCode === NATIVE_CHECKPOINT_RESUME_REFUSED
+    && nativeCheckpointRefusalInText(currentRunFailureText(run)) === "pi_history_resume_refused";
+}
 
 function keptSessionOnRetry(context: Record<string, unknown> | null) {
   return typeof context?.taskRetryRequestId === "string" && context.forceFreshSession !== true;
@@ -72,11 +82,12 @@ export async function retryKeepsSession(tx: Db, input: {
   const [source] = await tx.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, input.companyId),
     eq(heartbeatRuns.id, input.sourceRunId), eq(heartbeatRuns.agentId, input.agentId))).limit(1);
   const sessionId = source?.nativeSessionId;
+  const held = source ? heldPiRestore(source) : false;
   if (!source || !sessionId || source.status !== "failed" || source.driverKind !== "pi_rpc"
       || (source.nativeIssueId ?? source.issueId) !== input.issueId
       || SESSION_CANNOT_CONTINUE_CODES.has(source.errorCode ?? "")
       // An exact resume of this session was already refused; `error` then holds a composite text, the refusal is kept apart.
-      || record(source.resultJson).nativeExactResumeRefusal !== undefined
+      || (!held && record(source.resultJson).nativeExactResumeRefusal !== undefined)
       || currentRunFailureText(source)?.trim() === RETAINED_BINDING_MISSING) return false;
   const checkpoint = record(record(record(source.runnerProfileJson).sessionCheckpoint).identity);
   if (checkpoint.runId !== source.id || checkpoint.sessionId !== sessionId) return false;
@@ -89,8 +100,8 @@ export async function retryKeepsSession(tx: Db, input: {
   // One exception (smarty-dev#23133): this person's Retry may resume after the automatic continuation when that
   // continuation ended by process loss with its session backup current; a lost process does not show the session
   // is unusable. Only a person's Retry reaches this check; automatic retries stay fresh.
-  if (keptSessionOnRetry(source.contextSnapshot)) return false;
-  if (await isFailedTurnContinuationRun(tx, source, input.issueId)
+  if (!held && keptSessionOnRetry(source.contextSnapshot)) return false;
+  if (!held && await isFailedTurnContinuationRun(tx, source, input.issueId)
       && !await canResumeLostContinuation(tx, source, input.issueId)) return false;
   // A task bound to an external chat continues a Board Retry in a fresh session as the person who pressed it, never
   // with the external requester's authority (doc/connections/GITHUB.md): it stays stock.
