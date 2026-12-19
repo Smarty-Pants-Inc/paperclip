@@ -188,14 +188,56 @@ impl Admission {
             return Err(failure());
         }
         let base = root(state, &self.identity.normalized_session_id)?;
-        let dir = private_child(&base, run)
-            .and_then(|dir| private_child(&dir, "pending"))
-            .map_err(|_| failure())?;
+        let run_dir = private_child(&base, run).map_err(|_| failure())?;
+        let pending = private_child(&run_dir, "pending");
         let stem = format!(
             "{:x}.{kind}",
             Sha256::digest(self.source_event_id.as_bytes())
         );
-        let destination = dir.join(format!("{stem}.json"));
+        // Pick the immutable name before writing the intent. Another delivery
+        // of the same call never replaces a different body or consumes its key.
+        let mut name = format!("{stem}.json");
+        if let Ok(dir) = &pending {
+            if dir.join(&name).try_exists().map_err(|_| failure())? {
+                if same_record(&dir.join(&name), &record)? {
+                    return Ok(Staged::Existing);
+                }
+                let digest = record["sha256"].as_str().ok_or_else(failure)?;
+                name = format!("{stem}.conflict-{digest}.json");
+                if dir.join(&name).try_exists().map_err(|_| failure())? {
+                    return if same_record(&dir.join(&name), &record)? {
+                        Ok(Staged::Existing)
+                    } else {
+                        Err(failure())
+                    };
+                }
+            }
+        }
+        let seq = uuid::Uuid::new_v4().to_string();
+        let mut identity = serde_json::Map::new();
+        for field in [
+            "runId",
+            "normalizedSessionId",
+            "runnerInstanceId",
+            "turnId",
+            "itemId",
+            "sourceEventId",
+            "sourceEventType",
+            "callId",
+            "operationId",
+            "inputDigest",
+            "callEpoch",
+            "kind",
+        ] {
+            identity.insert(field.to_owned(), record[field].clone());
+        }
+        manifest(
+            &run_dir,
+            json!({"seq":seq,"state":"staging","fileName":name,"identity":identity,
+            "bodyBytes":record["bytes"],"bodySha256":record["sha256"]}),
+        )?;
+        let dir = pending.map_err(|_| failure())?;
+        let destination = dir.join(name);
         // More calls can expire together than the state writer's temporary
         // name budget. Use a unique name for each unresolved admission.
         let unresolved = dir.join(format!(".{}.unresolved", uuid::Uuid::new_v4()));
@@ -215,7 +257,8 @@ impl Admission {
             .and_then(|_| file.sync_all())
             .and_then(|_| sync_dir(&dir))
             .map_err(|_| failure())?;
-        Ok(Staged {
+        Ok(Staged::New {
+            seq,
             unresolved,
             destination,
             record,
@@ -223,10 +266,52 @@ impl Admission {
     }
 }
 
-pub(super) struct Staged {
-    unresolved: PathBuf,
-    destination: PathBuf,
-    record: Value,
+// Runner and Pi append to this journal independently. One append syscall per
+// line, no shared read/modify/write counter, and no body in the journal.
+fn manifest(dir: &Path, line: Value) -> Result<(), DurableRunnerError> {
+    let mut bytes = serde_json::to_vec(&line).map_err(|_| failure())?;
+    bytes.push(b'\n');
+    let mut options = fs::OpenOptions::new();
+    #[cfg(unix)]
+    {
+        use rustix::fs::OFlags;
+        use std::os::unix::fs::OpenOptionsExt;
+        options
+            .mode(0o600)
+            .custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits() as i32);
+    }
+    let mut file = options
+        .create(true)
+        .append(true)
+        .open(dir.join("manifest.jsonl"))
+        .map_err(|_| failure())?;
+    let meta = file.metadata().map_err(|_| failure())?;
+    if !meta.is_file() {
+        return Err(failure());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.mode() & 0o7777 != 0o600 || meta.nlink() != 1 {
+            return Err(failure());
+        }
+    }
+    if file.write(&bytes).map_err(|_| failure())? != bytes.len() {
+        return Err(failure());
+    }
+    file.sync_all()
+        .and_then(|_| sync_dir(dir))
+        .map_err(|_| failure())
+}
+
+pub(super) enum Staged {
+    Existing,
+    New {
+        seq: String,
+        unresolved: PathBuf,
+        destination: PathBuf,
+        record: Value,
+    },
 }
 
 fn same_record(path: &Path, record: &Value) -> Result<bool, DurableRunnerError> {
@@ -249,40 +334,37 @@ fn same_record(path: &Path, record: &Value) -> Result<bool, DurableRunnerError> 
 }
 
 impl Staged {
-    pub(super) fn publish(mut self, disposition: &str) -> Result<(), DurableRunnerError> {
-        let parent = self.destination.parent().unwrap();
-        self.record["disposition"] = json!(disposition);
+    pub(super) fn publish(self, disposition: &str) -> Result<(), DurableRunnerError> {
+        let Self::New {
+            seq,
+            unresolved,
+            destination,
+            mut record,
+        } = self
+        else {
+            return Ok(());
+        };
+        let parent = destination.parent().unwrap();
+        record["disposition"] = json!(disposition);
         let (temporary, mut file) =
-            create_private_temporary_file(&self.destination).map_err(|_| failure())?;
-        let bytes = serde_json::to_vec(&self.record).map_err(|_| failure())?;
+            create_private_temporary_file(&destination).map_err(|_| failure())?;
+        let bytes = serde_json::to_vec(&record).map_err(|_| failure())?;
         file.write_all(&bytes)
             .and_then(|_| file.sync_all())
             .map_err(|_| failure())?;
         drop(file);
-        let mut path = self.destination.clone();
-        loop {
-            match fs::hard_link(&temporary, &path) {
-                Ok(()) => break,
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                    if same_record(&path, &self.record)? {
-                        break;
-                    }
-                    if path != self.destination {
-                        return Err(failure());
-                    }
-                    let digest = self.record["sha256"].as_str().ok_or_else(failure)?;
-                    path = self
-                        .destination
-                        .with_extension(format!("conflict-{digest}.json"));
-                }
-                Err(_) => return Err(failure()),
-            }
-        }
-        sync_dir(parent).map_err(|_| failure())?;
+        fs::hard_link(&temporary, &destination)
+            .and_then(|_| sync_dir(parent))
+            .map_err(|_| failure())?;
+        manifest(
+            parent.parent().unwrap(),
+            json!({"seq":seq,"state":"staged",
+            "archivedJsonBytes":bytes.len(),"archivedJsonSha256":format!("{:x}",Sha256::digest(&bytes))}),
+        )?;
         // Retire only redundant staging names after the immutable publication
         // is durable. No pending .json record is removed, even on replay.
         fs::remove_file(temporary)
-            .and_then(|_| fs::remove_file(self.unresolved))
+            .and_then(|_| fs::remove_file(unresolved))
             .map_err(|_| failure())?;
         Ok(())
     }
