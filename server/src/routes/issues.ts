@@ -19737,8 +19737,14 @@ export function issueRoutes(
     return redactForIssue(issue.id, payload);
   }
 
-  async function recordCommentRead(req: Request, task: Pick<IssueRouteSnapshot, "companyId" | "id" | "status" | "statusVersion">) {
+  async function recordCommentRead(
+    req: Request,
+    task: Pick<IssueRouteSnapshot, "companyId" | "id" | "status" | "statusVersion">,
+    comments: readonly Pick<IssueComment, "deletedAt">[],
+  ) {
     if (req.actor.type !== "agent" || !req.actor.agentId || !req.actor.runId || !isUuidLike(req.actor.runId)) return;
+    // A page of deleted placeholders carries no report to read.
+    if (!comments.some(comment => !comment.deletedAt)) return;
     await recordHandoffCommentRead(db, { companyId: task.companyId, agentId: req.actor.agentId, runId: req.actor.runId, task })
       .catch(error => logger.warn({ err: error, runId: req.actor.runId }, "could not record the completed handoff a run read through comments"));
   }
@@ -19747,7 +19753,7 @@ export function issueRoutes(
     const issue = await getAccessibleResource(req, res, getIssueById(req, req.params.id as string), "Issue not found");
     if (!issue || !(await assertIssueReadAllowed(req, res, issue))) return;
     const recent = await readRecentComments(issue);
-    if (recent.comments.length) await recordCommentRead(req, issue);
+    await recordCommentRead(req, issue, recent.comments);
     res.json(recent);
   });
 
@@ -19795,7 +19801,7 @@ export function issueRoutes(
       issue.id,
       applyAntigravitySwarmMarkers(comments, swarmMarkers),
     );
-    if (result.length) await recordCommentRead(req, issue);
+    await recordCommentRead(req, issue, result);
     res.json(result);
   });
 
@@ -21833,7 +21839,7 @@ export function issueRoutes(
     }
     const [marked] = await withAntigravitySwarmMarkers(db, issue.companyId, issue.id, [comment]);
     const result = await runRedactions.redactForIssue(issue.companyId, issue.id, marked);
-    await recordCommentRead(req, issue);
+    await recordCommentRead(req, issue, [result]);
     res.json(result);
   });
 
