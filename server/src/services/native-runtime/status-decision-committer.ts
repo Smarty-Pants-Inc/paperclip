@@ -117,6 +117,7 @@ import { NATIVE_AGENT_BLOCKER_CONTINUATION_CODE, NATIVE_AGENT_BLOCKER_HANDOFF_CO
 import { NATIVE_PROVIDER_OVERLOADED_CODE } from "./native-provider-failure.js";
 import { NATIVE_TOOL_RECEIPT_LIMIT_CODE, nativeRunHasStopRequest } from "./native-tool-receipt-limit.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../delivery-work-notifications.js";
+import { restoreHeldOnClosedCards } from "../steered-wake-release.js";
 
 export class NativeStatusRaceError extends Error {
   readonly code = "native_status_race" as const;
@@ -1144,6 +1145,7 @@ async function materializeDecisionEffect(input: {
         updatedAt: new Date(),
       })
       .where(eq(issueThreadInteractions.id, interaction.id));
+    await restoreHeldOnClosedCards(input.tx as Db, { companyId: input.companyId, cardId: interaction.id });
     const cause = "attention_expired";
     const recovery = await issueRecoveryActionService(
       input.tx,
@@ -1291,6 +1293,9 @@ async function materializeDecisionEffect(input: {
             interactionRows.map((row) => row.id),
           ),
         );
+      for (const row of interactionRows) {
+        await restoreHeldOnClosedCards(input.tx as Db, { companyId: input.companyId, cardId: row.id });
+      }
     }
     const [existingRun] = await input.tx
       .select({ resultJson: heartbeatRuns.resultJson, status: heartbeatRuns.status })

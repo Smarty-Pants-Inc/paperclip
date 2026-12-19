@@ -73,6 +73,7 @@ import {
   type HeadlessActorContext,
 } from "./headless-common.js";
 import { extractClaimToken, verifyClaimToken } from "./headless-task-queue.js";
+import { cardMayReturnHeldInput, restoreHeldOnClosedCards } from "./steered-wake-release.js";
 export {
   eventMatchesFiltersAndAccess,
   filterBoardEventsBatchForSubscriber,
@@ -944,6 +945,10 @@ async function resolveInteractionOnIssue(
       throw conflict("Interaction is already resolved", {
         code: "interaction_already_resolved",
       });
+    }
+    // An ask declined here closes unanswered: input a chat turn held on it comes back once.
+    if (cardMayReturnHeldInput(updatedInteraction)) {
+      await restoreHeldOnClosedCards(tx as unknown as Db, { companyId: updatedInteraction.companyId, cardId: updatedInteraction.id });
     }
 
     // In a chat, the owner's one-line answer or confirmation decision is a

@@ -1,11 +1,191 @@
-import { and, eq, inArray, isNull, sql } from "drizzle-orm";
+import { and, eq, inArray, isNull, sql, type SQL } from "drizzle-orm";
 import { queuedCommentIdsFromWakePayload, withQueuedCommentIdsInWakePayload } from "../lib/queued-comment-context.js";
-import { agentWakeupRequests, heartbeatRuns, issueComments, issues, issueThreadInteractions, type Db } from "@paperclipai/db";
+import { agentWakeupRequests, heartbeatRuns, issueComments, issues, type Db } from "@paperclipai/db";
 import { unansweredSteeredOpening } from "./conversation-owed-input.js";
 import { notifyDeferredExecutionWork } from "./deferred-execution-notifications.js";
 import { steeredReplyCoversSql } from "./steered-reply-coverage.js";
 
 const record = (value: unknown): Record<string, unknown> => (value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {});
+
+/** A database or an open transaction. */
+type Tx = Pick<Db, "select" | "insert" | "update" | "execute">;
+
+const ANSWERED_CARD = sql`((card.kind = 'ask_user_questions' and card.status = 'answered')
+  or (card.kind in ('request_confirmation', 'request_checkbox_confirmation') and card.status in ('accepted', 'rejected')))`;
+
+/**
+ * `from ... where ...` for the run's own cards that took a person's input up. A card takes the input up only by the run's
+ * own typed records:
+ * - the card is this run's, made by this agent through `request_human_input`, and its receipt names the tool call
+ *   (`callId`); the run has that call's `dynamicToolCall` `item.started` event;
+ * - the input is the run's opening, in the card's chat; or it is a steered message the card is bound to, whose entry into
+ *   the turn (its `userMessage` `item.started`, keyed to its acknowledgement) has a lower seq than that tool call: the
+ *   model read it before it asked.
+ * A dismissed card takes nothing up. `state` picks cards that still wait (`pending`), answered ones, or both.
+ */
+export function ownCardTakingUpSql(input: { companyId: SQL; runId: SQL; commentId: SQL; state: "pending" | "answered" | "either" }): SQL {
+  const state = input.state === "pending" ? sql`card.status = 'pending'` : input.state === "answered" ? ANSWERED_CARD
+    : sql`(card.status = 'pending' or ${ANSWERED_CARD})`;
+  const receipt = sql`own.result_json->'semanticToolReceipts'->(card.idempotency_key)`;
+  return sql`from issue_thread_interactions card
+    join heartbeat_runs own on own.company_id = card.company_id and own.id = card.source_run_id and own.agent_id = card.created_by_agent_id
+    join heartbeat_run_events asked on asked.company_id = own.company_id and asked.run_id = own.id and asked.event_type = 'item.started'
+      and asked.payload#>>'{prpEvent,payload,kind}' = 'dynamicToolCall' and asked.payload#>>'{prpEvent,itemId}' = ${receipt}->>'callId'
+    where card.company_id = ${input.companyId} and own.id = ${input.runId} and card.dismissed_at is null
+      and card.kind in ('ask_user_questions', 'request_confirmation', 'request_checkbox_confirmation') and ${state}
+      and ${receipt}->>'operationId' = 'request_human_input' and ${receipt}#>>'{result,interaction,id}' = card.id::text
+      and ((${input.commentId} = own.context_snapshot->>'wakeCommentId'
+          and card.issue_id::text = coalesce(own.native_issue_id::text, own.issue_id::text, own.context_snapshot->>'issueId'))
+        or (card.source_comment_id::text = ${input.commentId} and exists (select 1 from heartbeat_run_events entered
+          where entered.company_id = own.company_id and entered.run_id = own.id and entered.event_type = 'item.started'
+            and entered.payload#>>'{prpEvent,payload,kind}' = 'userMessage'
+            and own.result_json->'queuedSteeringAcknowledgements'->(${input.commentId})->>'status' = 'acknowledged'
+            and entered.payload#>>'{prpEvent,itemId}' = (own.result_json->'queuedSteeringAcknowledgements'->(${input.commentId})->>'turnId')
+              || ':input:' || ${input.commentId}
+            and entered.seq < asked.seq)))`;
+}
+
+/** The run's own card that took the input up, an answered one first; null when none did. */
+async function ownCardTakingUp(tx: Tx, companyId: string, runId: string, commentId: string, state: "pending" | "either" = "either") {
+  const rows = await tx.execute(sql`select card.id::text as id, card.status = 'pending' as pending
+    ${ownCardTakingUpSql({ companyId: sql`${companyId}::uuid`, runId: sql`${runId}::uuid`, commentId: sql`${commentId}::text`, state })}
+    order by (card.status = 'pending'), card.created_at, card.id limit 1`);
+  const row = rows[0] as { id: string; pending: boolean } | undefined;
+  return row ? { id: row.id, pending: row.pending === true } : null;
+}
+
+/** Whether a card of the run's own that still waits holds this input (the chat waits on that card). */
+export async function ownPendingCardHolds(db: Pick<Db, "execute">, companyId: string, runId: string, commentId: string) {
+  const rows = await db.execute(sql`select 1 as held ${ownCardTakingUpSql({ companyId: sql`${companyId}::uuid`, runId: sql`${runId}::uuid`,
+    commentId: sql`${commentId}::text`, state: "pending" })} limit 1`);
+  return rows.length > 0;
+}
+
+/** Give the run's opening back as one normal deferred request (the run consumed its own wake). */
+async function releaseOpening(tx: Tx, input: { companyId: string; agentId: string; runId: string; issueId: string; commentId: string; userId: string;
+  now: Date; extra?: Record<string, unknown> }) {
+  const { issueId, commentId } = input;
+  const [wake] = await tx.insert(agentWakeupRequests).values({
+    companyId: input.companyId, agentId: input.agentId, source: "on_demand", triggerDetail: "manual",
+    reason: "issue_commented", status: "deferred_issue_execution", requestedAt: input.now,
+    requestedByActorType: "user", requestedByActorId: input.userId, idempotencyKey: `conversation-comment:${commentId}`,
+    payload: { issueId, commentId, steeredWakeReleasedFromRun: input.runId, ...input.extra, _paperclipWakeContext: {
+      issueId, taskId: issueId, taskKey: issueId, source: "issue.comment", wakeReason: "issue_commented",
+      commentId, wakeCommentId: commentId, wakeCommentIds: [commentId],
+    } },
+  }).returning({ id: agentWakeupRequests.id });
+  await notifyDeferredExecutionWork(tx, { companyId: input.companyId, requestId: wake!.id });
+  return wake!.id;
+}
+
+/** Give a steered message back to its own (ACK-cancelled) wake; null when that wake or the message is gone. */
+async function releaseSteer(tx: Tx, input: { companyId: string; runId: string; queueId: string; commentId: string; now: Date; extra?: Record<string, unknown> }) {
+  const [wake] = await tx.select({ id: agentWakeupRequests.id, status: agentWakeupRequests.status, payload: agentWakeupRequests.payload }).from(agentWakeupRequests)
+    .where(and(eq(agentWakeupRequests.id, input.queueId), eq(agentWakeupRequests.companyId, input.companyId))).for("update");
+  if (!wake || (wake.status !== "cancelled" && wake.status !== "deferred_issue_execution")) return null;
+  // The wake takes the message back, in order. A wake that still waits (a merged wake that kept an older message when this one was steered out of it) keeps its pending messages; a cancelled
+  // wake's saved ids are stale (a Discard of the last one left empties it and keeps them), so it takes only the message this release owes. Either way the ids are rebuilt from the messages
+  // that still exist: a deleted message is never put back, and the rest are in creation order.
+  const wanted = [...new Set([...(wake.status === "deferred_issue_execution" ? queuedCommentIdsFromWakePayload(wake.payload) : []), input.commentId])];
+  const live = await tx.select({ id: issueComments.id }).from(issueComments).where(and(eq(issueComments.companyId, input.companyId),
+    inArray(issueComments.id, wanted), isNull(issueComments.deletedAt))).orderBy(issueComments.createdAt, issueComments.id);
+  if (!live.some(row => row.id === input.commentId)) return null;
+  const payload = withQueuedCommentIdsInWakePayload({ ...record(wake.payload), steeredWakeReleasedFromRun: input.runId, ...input.extra }, live.map(row => row.id));
+  await tx.update(agentWakeupRequests).set({
+    status: "deferred_issue_execution", finishedAt: null, error: null, updatedAt: input.now, payload,
+  }).where(eq(agentWakeupRequests.id, wake.id));
+  await notifyDeferredExecutionWork(tx, { companyId: input.companyId, requestId: wake.id });
+  return wake.id;
+}
+
+const HOLDING_KINDS = new Set(["ask_user_questions", "request_confirmation", "request_checkbox_confirmation"]);
+const ANSWERED_STATUSES: Record<string, string[]> = { ask_user_questions: ["answered"], request_confirmation: ["accepted", "rejected"],
+  request_checkbox_confirmation: ["accepted", "rejected"] };
+
+/** Whether a card in this state can give back input a chat turn held on it: a run's own question or confirmation, closed with no answer. */
+export function cardMayReturnHeldInput(card: { kind: string; status: string; sourceRunId?: string | null; dismissedAt?: Date | string | null }) {
+  if (!HOLDING_KINDS.has(card.kind) || !card.sourceRunId || ANSWERED_STATUSES[card.kind]!.includes(card.status)) return false;
+  return card.status !== "pending" || Boolean(card.dismissedAt);
+}
+
+/**
+ * Input that a turn's own card held (`cardHolds` on the run) comes back ONCE when that card has closed unanswered:
+ * dismissed, cancelled, skipped, withdrawn or expired. Call it in the transaction that closes the card, and at every run end
+ * of the chat. An answered card covers what it held: the answer's own wake carries it. A held input is not given back in a
+ * chat that is gone or archived, in a new session (/new), or when the message was deleted. The source run's row lock makes the restore once.
+ * `mergeIntoWakeId` names a wake the same close already made for this chat: the held messages ride on it, not on a second wake.
+ * Returns the comment ids given back.
+ */
+export async function restoreHeldOnClosedCards(tx: Tx, scope: { companyId: string; issueId?: string; cardId?: string; now?: Date;
+  mergeIntoWakeId?: string | null }): Promise<string[]> {
+  if (!scope.issueId && !scope.cardId) return [];
+  const now = scope.now ?? new Date();
+  const closed = await tx.execute(sql`select card.id::text as card_id, card.source_run_id::text as run_id from issue_thread_interactions card
+    where card.company_id = ${scope.companyId}::uuid
+      and ${scope.cardId ? sql`card.id = ${scope.cardId}::uuid` : sql`card.issue_id = ${scope.issueId!}::uuid`}
+      and card.source_run_id is not null
+      and card.kind in ('ask_user_questions', 'request_confirmation', 'request_checkbox_confirmation')
+      and not ${ANSWERED_CARD} and (card.status <> 'pending' or card.dismissed_at is not null)
+      -- The closing transaction reads the hold only under the source run's lock below: the run's end may be writing it now.
+      and ${scope.cardId ? sql`true` : sql`exists (select 1 from heartbeat_runs own cross join lateral jsonb_each(case when jsonb_typeof(own.result_json->'cardHolds') = 'object'
+          then own.result_json->'cardHolds' else '{}'::jsonb end) hold
+        where own.company_id = card.company_id and own.id = card.source_run_id
+          and hold.value->>'cardId' = card.id::text and hold.value->'settled' is null)`}`) as unknown as Array<{ card_id: string; run_id: string }>;
+  const restored: string[] = [];
+  for (const runId of [...new Set(closed.map(row => row.run_id))]) {
+    const cardIds = new Set(closed.filter(row => row.run_id === runId).map(row => row.card_id));
+    const [run] = await tx.select({ id: heartbeatRuns.id, agentId: heartbeatRuns.agentId, resultJson: heartbeatRuns.resultJson,
+      contextSnapshot: heartbeatRuns.contextSnapshot })
+      .from(heartbeatRuns).where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.companyId, scope.companyId))).for("update");
+    if (!run) continue;
+    const result = record(run.resultJson);
+    const holds = { ...record(result.cardHolds) };
+    const released = { ...record(result.steeredWakeReleases) };
+    let changed = false;
+    for (const [commentId, value] of Object.entries(holds)) {
+      const hold = record(value);
+      if (hold.settled || typeof hold.cardId !== "string" || !cardIds.has(hold.cardId)) continue;
+      const settle = (settled: Record<string, unknown>) => { holds[commentId] = { ...hold, settled: { ...settled, at: now.toISOString() } }; changed = true; };
+      const issueId = typeof hold.issueId === "string" ? hold.issueId : null;
+      const [chat] = issueId ? await tx.select({ hiddenAt: issues.hiddenAt, generation: issues.conversationSessionGeneration, agentId: issues.conversationAgentId })
+        .from(issues).where(and(eq(issues.id, issueId), eq(issues.companyId, scope.companyId))) : [];
+      if (!chat || chat.agentId !== run.agentId || chat.hiddenAt) { settle({ skipped: "chat_closed" }); continue; }
+      if (hold.generation != null && String(hold.generation) !== String(chat.generation)) { settle({ skipped: "new_session" }); continue; }
+      const extra = { restoredFromCard: hold.cardId };
+      let wakeId: string | null = null;
+      if (scope.mergeIntoWakeId) {
+        const [into] = await tx.select({ id: agentWakeupRequests.id, payload: agentWakeupRequests.payload }).from(agentWakeupRequests)
+          .where(and(eq(agentWakeupRequests.id, scope.mergeIntoWakeId), eq(agentWakeupRequests.companyId, scope.companyId),
+            eq(agentWakeupRequests.status, "deferred_issue_execution"))).for("update");
+        const [message] = into ? await tx.select({ id: issueComments.id }).from(issueComments).where(and(eq(issueComments.id, commentId),
+          eq(issueComments.companyId, scope.companyId), isNull(issueComments.deletedAt))) : [];
+        if (into && message) {
+          const ids = [...new Set([...queuedCommentIdsFromWakePayload(into.payload), commentId])];
+          await tx.update(agentWakeupRequests).set({ payload: withQueuedCommentIdsInWakePayload(record(into.payload), ids), updatedAt: now })
+            .where(eq(agentWakeupRequests.id, into.id));
+          wakeId = into.id;
+        }
+      }
+      if (!wakeId && record(hold.opening).userId) {
+        const [message] = await tx.select({ id: issueComments.id }).from(issueComments).where(and(eq(issueComments.id, commentId),
+          eq(issueComments.companyId, scope.companyId), isNull(issueComments.deletedAt)));
+        if (message) wakeId = await releaseOpening(tx, { companyId: scope.companyId, agentId: run.agentId, runId: run.id, issueId: issueId!,
+          commentId, userId: String(record(hold.opening).userId), now, extra });
+      } else if (!wakeId && typeof hold.queueId === "string") {
+        wakeId = await releaseSteer(tx, { companyId: scope.companyId, runId: run.id, queueId: hold.queueId, commentId, now, extra });
+      }
+      if (!wakeId) { settle({ skipped: "input_gone" }); continue; }
+      settle({ restored: wakeId });
+      released[commentId] = { wakeId, at: now.toISOString(), card: hold.cardId };
+      restored.push(commentId);
+    }
+    if (changed) {
+      await tx.update(heartbeatRuns).set({ resultJson: { ...result, cardHolds: holds, steeredWakeReleases: released }, updatedAt: now })
+        .where(and(eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, scope.companyId)));
+    }
+  }
+  return restored;
+}
 
 /**
  * A person's message steered into a running chat turn is acknowledged by the provider, and the ACK cancels the message's own wake (queued-comment-board-postgres.ts: nothing else
@@ -16,44 +196,58 @@ const record = (value: unknown): Record<string, unknown> => (value && typeof val
  *
  * For each acknowledged message that is not covered, its cancelled wake is released ONCE: the wake goes back to `deferred_issue_execution` and the release drain that follows the run's end
  * promotes it as any deferred wake, in the kept conversation (the next run reads the session, including the cut turn's tool results). The run records the release
- * (`steeredWakeReleases`), so a second end of the same run releases nothing. Returns the comment ids released.
+ * (`steeredWakeReleases`), so a second end of the same run releases nothing.
+ *
+ * Input that the turn's own card took up is not released: an answered card covers it, and a card that still waits holds it
+ * (`cardHolds`) until it is answered or closes unanswered (restoreHeldOnClosedCards). Returns the comment ids released or restored.
  */
 export async function releaseUncoveredSteeredWakes(db: Db, input: { companyId: string; runId: string; now?: Date }): Promise<string[]> {
   const now = input.now ?? new Date();
   return db.transaction(async tx => {
-    const [run] = await tx.select({ id: heartbeatRuns.id, companyId: heartbeatRuns.companyId, agentId: heartbeatRuns.agentId, resultJson: heartbeatRuns.resultJson })
+    const [run] = await tx.select({ id: heartbeatRuns.id, companyId: heartbeatRuns.companyId, agentId: heartbeatRuns.agentId,
+      contextSnapshot: heartbeatRuns.contextSnapshot })
       .from(heartbeatRuns).where(and(eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId))).for("update");
     if (!run) return [];
-    const result = record(run.resultJson);
-    if (typeof record(result.personStop).requestedAt === "string") return [];
+    const context = record(run.contextSnapshot);
+    const chatId = typeof context.issueId === "string" ? context.issueId : null;
+    // Input an earlier turn of this chat held on its own card comes back once if that card has since closed unanswered.
+    const restored = chatId ? await restoreHeldOnClosedCards(tx, { companyId: input.companyId, issueId: chatId, now }) : [];
+    const [current] = await tx.select({ resultJson: heartbeatRuns.resultJson }).from(heartbeatRuns)
+      .where(and(eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId)));
+    const result = record(current?.resultJson);
+    if (typeof record(result.personStop).requestedAt === "string") return restored;
     const acknowledgements = Object.entries(record(result.queuedSteeringAcknowledgements))
       .flatMap(([commentId, value]) => { const ack = record(value); return ack.status === "acknowledged" ? [{ commentId, queueId: typeof ack.queueId === "string" ? ack.queueId : null,
         turnId: typeof ack.turnId === "string" && ack.turnId.length > 0 ? ack.turnId : null,
         acknowledgedAt: typeof ack.acknowledgedAt === "string" ? new Date(ack.acknowledgedAt) : null }] : []; });
-    if (acknowledgements.length === 0) return [];
+    if (acknowledgements.length === 0) return restored;
     const released = record(result.steeredWakeReleases);
+    const holds = record(result.cardHolds);
+    const generation = context.conversationSessionGeneration ?? null;
     const replyReceipts = Object.values(record(result.continuousReplies)).map(value => record(value).questionCommentIds);
     const done: string[] = [];
+    let held = false;
     // The opening wake was consumed by this run, not cancelled by the steer. Retain its history and
     // create one normal deferred request for the still-owed opening under the same run lock.
+    // While the turn's own card still waits (ownCardTakingUpSql), the opening waits on it instead: no run starts before the
+    // person answers, the answer's wake carries the turn on, and the opening comes back once if that card closes unanswered
+    // (restoreHeldOnClosedCards).
     const opening = await unansweredSteeredOpening(tx, input.companyId, run.id);
-    if (opening && !released[opening.commentId]) {
-      const { issueId, commentId, userId } = opening;
-      const [wake] = await tx.insert(agentWakeupRequests).values({
-        companyId: input.companyId, agentId: run.agentId, source: "on_demand", triggerDetail: "manual",
-        reason: "issue_commented", status: "deferred_issue_execution", requestedAt: now,
-        requestedByActorType: "user", requestedByActorId: userId, idempotencyKey: `conversation-comment:${commentId}`,
-        payload: { issueId, commentId, steeredWakeReleasedFromRun: run.id, _paperclipWakeContext: {
-          issueId, taskId: issueId, taskKey: issueId, source: "issue.comment", wakeReason: "issue_commented",
-          commentId, wakeCommentId: commentId, wakeCommentIds: [commentId],
-        } },
-      }).returning({ id: agentWakeupRequests.id });
-      released[commentId] = { wakeId: wake!.id, at: now.toISOString() };
-      done.push(commentId);
-      await notifyDeferredExecutionWork(tx, { companyId: input.companyId, requestId: wake!.id });
+    if (opening && !released[opening.commentId] && !holds[opening.commentId]) {
+      const card = await ownCardTakingUp(tx, input.companyId, run.id, opening.commentId, "pending");
+      if (card) {
+        holds[opening.commentId] = { cardId: card.id, issueId: opening.issueId, generation, at: now.toISOString(),
+          opening: { userId: opening.userId } };
+        held = true;
+      } else {
+        const wakeId = await releaseOpening(tx, { companyId: input.companyId, agentId: run.agentId, runId: run.id,
+          issueId: opening.issueId, commentId: opening.commentId, userId: opening.userId, now });
+        released[opening.commentId] = { wakeId, at: now.toISOString() };
+        done.push(opening.commentId);
+      }
     }
     for (const ack of acknowledgements) {
-      if (released[ack.commentId] || !ack.queueId || !ack.acknowledgedAt || Number.isNaN(ack.acknowledgedAt.getTime())) continue;
+      if (released[ack.commentId] || holds[ack.commentId] || !ack.queueId || !ack.acknowledgedAt || Number.isNaN(ack.acknowledgedAt.getTime())) continue;
       if (replyReceipts.some(ids => Array.isArray(ids) && ids.includes(ack.commentId))) continue;
       const [message] = await tx.select({ id: issueComments.id, issueId: issueComments.issueId }).from(issueComments)
         .innerJoin(issues, and(eq(issues.id, issueComments.issueId), eq(issues.companyId, issueComments.companyId), eq(issues.conversationAgentId, run.agentId)))
@@ -64,63 +258,27 @@ export async function releaseUncoveredSteeredWakes(db: Db, input: { companyId: s
       const covered = await tx.execute(sql`select ${steeredReplyCoversSql({ companyId: sql`${input.companyId}::uuid`, issueId: sql`${message.issueId}::uuid`, runId: sql`${run.id}::uuid`,
         agentId: sql`${run.agentId}::uuid`, commentId: sql`${ack.commentId}::text`, ackAt: sql`${ack.acknowledgedAt.toISOString()}::timestamptz` })} as covered`);
       if (covered[0]?.covered === true) continue;
-      // The run's own card was asked after the model read this message, and the person has answered it: the card took the
-      // message up, and its answer is the reply (as for a first-turn join, queued-comment-delivery.ts firstTurnJoinAnsweredSql).
-      // Sent again, it would be done twice. Only the run's own typed records count:
-      // - the model read the message before it asked: the message's entry into the turn (its userMessage item, keyed to its
-      //   acknowledgement) has a lower event seq than the tool call that made the card (named by the card's receipt);
-      // - the card is answered: an open card can still be dismissed, cancelled or expire unanswered, and nothing would then
-      //   bring the message back, so it is given back as before.
-      // A card with no recorded tool call (made before calls were recorded, or by another path) takes up nothing.
-      const cards = ack.turnId ? await tx.select({ id: issueThreadInteractions.id, idempotencyKey: issueThreadInteractions.idempotencyKey })
-        .from(issueThreadInteractions).where(and(
-          eq(issueThreadInteractions.companyId, input.companyId), eq(issueThreadInteractions.issueId, message.issueId), eq(issueThreadInteractions.sourceRunId, run.id),
-          eq(issueThreadInteractions.createdByAgentId, run.agentId), eq(issueThreadInteractions.sourceCommentId, ack.commentId),
-          isNull(issueThreadInteractions.dismissedAt),
-          sql`((${issueThreadInteractions.kind} = 'ask_user_questions' and ${issueThreadInteractions.status} = 'answered')
-            or (${issueThreadInteractions.kind} in ('request_confirmation', 'request_checkbox_confirmation')
-              and ${issueThreadInteractions.status} in ('accepted', 'rejected')))`)) : [];
-      const toolReceipts = record(result.semanticToolReceipts);
-      let takenByCard = false;
-      for (const card of cards) {
-        const receipt = record(card.idempotencyKey ? toolReceipts[card.idempotencyKey] : undefined);
-        const callId = receipt.operationId === "request_human_input" && record(record(receipt.result).interaction).id === card.id
-          && typeof receipt.callId === "string" && receipt.callId.length > 0 ? receipt.callId : null;
-        if (!callId) continue;
-        const readFirst = await tx.execute(sql`select 1 as read_first from heartbeat_run_events entered
-          join heartbeat_run_events asked on asked.company_id = entered.company_id and asked.run_id = entered.run_id
-          where entered.company_id = ${input.companyId} and entered.run_id = ${run.id} and entered.event_type = 'item.started'
-            and entered.payload#>>'{prpEvent,payload,kind}' = 'userMessage'
-            and entered.payload#>>'{prpEvent,itemId}' = ${`${ack.turnId}:input:${ack.commentId}`}
-            and asked.event_type = 'item.started' and asked.payload#>>'{prpEvent,itemId}' = ${callId}
-            and asked.payload#>>'{prpEvent,payload,kind}' = 'dynamicToolCall'
-            and entered.seq < asked.seq
-          limit 1`);
-        if (readFirst.length > 0) { takenByCard = true; break; }
+      // The run's own card was asked after the model read this message (ownCardTakingUpSql). An answered card took the
+      // message up, and its answer is the reply (as for a first-turn join, queued-comment-delivery.ts firstTurnJoinAnsweredSql):
+      // sent again, it would be done twice. A card that still waits holds the message: no run starts for it before the
+      // person answers, and it comes back once if the card closes unanswered. A card with no recorded tool call (made before
+      // calls were recorded, or by another path) takes up nothing: the message gets its wake back, as before.
+      const card = ack.turnId ? await ownCardTakingUp(tx, input.companyId, run.id, ack.commentId) : null;
+      if (card && !card.pending) continue;
+      if (card) {
+        holds[ack.commentId] = { cardId: card.id, issueId: message.issueId, generation, queueId: ack.queueId, at: now.toISOString() };
+        held = true;
+        continue;
       }
-      if (takenByCard) continue;
-      const [wake] = await tx.select({ id: agentWakeupRequests.id, status: agentWakeupRequests.status, payload: agentWakeupRequests.payload }).from(agentWakeupRequests)
-        .where(and(eq(agentWakeupRequests.id, ack.queueId), eq(agentWakeupRequests.companyId, input.companyId))).for("update");
-      if (!wake || (wake.status !== "cancelled" && wake.status !== "deferred_issue_execution")) continue;
-      // The wake takes the message back, in order. A wake that still waits (a merged wake that kept an older message when this one was steered out of it) keeps its pending messages; a cancelled
-      // wake's saved ids are stale (a Discard of the last one left empties it and keeps them), so it takes only the message this release owes. Either way the ids are rebuilt from the messages
-      // that still exist: a deleted message is never put back, and the rest are in creation order.
-      const wanted = [...new Set([...(wake.status === "deferred_issue_execution" ? queuedCommentIdsFromWakePayload(wake.payload) : []), ack.commentId])];
-      const live = await tx.select({ id: issueComments.id }).from(issueComments).where(and(eq(issueComments.companyId, input.companyId),
-        inArray(issueComments.id, wanted), isNull(issueComments.deletedAt))).orderBy(issueComments.createdAt, issueComments.id);
-      if (!live.some(row => row.id === ack.commentId)) continue;
-      const payload = withQueuedCommentIdsInWakePayload({ ...record(wake.payload), steeredWakeReleasedFromRun: run.id }, live.map(row => row.id));
-      await tx.update(agentWakeupRequests).set({
-        status: "deferred_issue_execution", finishedAt: null, error: null, updatedAt: now, payload,
-      }).where(eq(agentWakeupRequests.id, wake.id));
-      await notifyDeferredExecutionWork(tx, { companyId: input.companyId, requestId: wake.id });
-      released[ack.commentId] = { wakeId: wake.id, at: now.toISOString() };
+      const wakeId = await releaseSteer(tx, { companyId: input.companyId, runId: run.id, queueId: ack.queueId, commentId: ack.commentId, now });
+      if (!wakeId) continue;
+      released[ack.commentId] = { wakeId, at: now.toISOString() };
       done.push(ack.commentId);
     }
-    if (done.length > 0) {
-      await tx.update(heartbeatRuns).set({ resultJson: { ...result, steeredWakeReleases: released }, updatedAt: now })
+    if (done.length > 0 || held) {
+      await tx.update(heartbeatRuns).set({ resultJson: { ...result, steeredWakeReleases: released, ...(held ? { cardHolds: holds } : {}) }, updatedAt: now })
         .where(and(eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, input.companyId)));
     }
-    return done;
+    return [...restored, ...done];
   });
 }
