@@ -628,10 +628,10 @@ function buildPage(
   };
 }
 
-// Fork: lock the task before the joined run, as automatic steering and wake admission do.
+// Fork: match steering's issue-first order. Lock only the run in each join so FK checks still pass on the issue.
 async function lockWakeIssue(tx: Pick<Db, "select">, { companyId, issueId }: { companyId: string; issueId: string }) {
   await tx.select({ id: issues.id }).from(issues)
-    .where(and(eq(issues.id, issueId), eq(issues.companyId, companyId))).for("update");
+    .where(and(eq(issues.id, issueId), eq(issues.companyId, companyId))).for("no key update");
 }
 
 export async function readCurrentWakeComments(
@@ -676,7 +676,7 @@ export async function readCurrentWakeComments(
           eq(heartbeatRuns.nativeIssueId, binding.issueId),
         ),
       )
-      .for("update")
+      .for("update", { of: heartbeatRuns })
       .limit(1)
       .then((rows) => rows[0] ?? null);
     if (
@@ -809,7 +809,7 @@ export async function assertCurrentWakeCommentsRead(
           eq(heartbeatRuns.status, "running"),
         ),
       )
-      .for("update")
+      .for("update", { of: heartbeatRuns })
       .limit(1)
       .then((rows) => rows[0] ?? null);
     if (!locked) throw new CurrentWakeCommentsFenceError("run_missing_or_not_running");

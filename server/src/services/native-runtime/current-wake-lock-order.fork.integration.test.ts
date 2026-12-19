@@ -126,6 +126,27 @@ describe("current wake lock order", () => {
       .toEqual({ cycle: false, failure: null });
   });
 
+  it.each(["terminal", "page"])("the %s reader allows issue FK checks but still excludes writers", async kind => {
+    const { binding, accept } = await fixture(kind === "page");
+    if (kind === "terminal") await db.transaction(accept);
+    const issue = eq(issues.id, binding.issueId);
+    const run = eq(heartbeatRuns.id, binding.runId);
+    await db.transaction(async tx => {
+      // Keep the real reader's locks past its savepoint; NOWAIT probes use a different connection.
+      const reader = tx as unknown as Db;
+      if (kind === "page") await readCurrentWakeComments(reader, (await resolveCurrentWakeCommentsBinding(reader, binding))!, {});
+      else await assertCurrentWakeCommentsRead(reader, binding, null);
+      await expect(db.select({ id: issues.id }).from(issues).where(issue).for("key share", { noWait: true }))
+        .resolves.toEqual([{ id: binding.issueId }]);
+      await db.insert(issueComments).values({ companyId: binding.companyId, issueId: binding.issueId,
+        authorType: "user", authorUserId: "local-board", body: "Later input" });
+      await expect(db.select({ id: issues.id }).from(issues).where(issue).for("no key update", { noWait: true }))
+        .rejects.toMatchObject({ cause: { code: "55P03" } });
+      await expect(db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(run).for("key share", { noWait: true }))
+        .rejects.toMatchObject({ cause: { code: "55P03" } });
+    });
+  });
+
   it.each(["terminal", "page"])("serializes the %s reader with a wake coalescing into the active run", async kind => {
     const { scope, binding, runId, context, accept } = await fixture(kind === "page");
     const { companyId, issueId, agentId } = scope;
