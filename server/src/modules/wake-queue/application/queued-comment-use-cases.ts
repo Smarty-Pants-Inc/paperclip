@@ -4,6 +4,8 @@ import {
   decideQueuedCommentReorder,
 } from "../domain/policy.js";
 import { QUEUED_MESSAGE_DISCARD_REASON } from "../domain/values.js";
+import { hasInteractionContinuationWakeContext, isInteractionResolutionWakePayload } from "../domain/context.js";
+import { DEFERRED_WAKE_CONTEXT_KEY } from "../../../lib/queued-comment-context.js";
 import type {
   QueuedCommentActivityPublication,
   QueuedCommentActor,
@@ -13,6 +15,7 @@ import type {
   QueuedCommentQueueSnapshot,
   QueuedCommentQueueTransaction,
   QueuedCommentRunRow,
+  QueuedCommentWakeRow,
   QueuedCommentSteeringPort,
   QueuedCommentSteeringTransaction,
   SteerQueuedCommentInput,
@@ -333,6 +336,17 @@ export type DiscardQueuedCommentResult = {
   activityPublication: QueuedCommentActivityPublication | null;
 };
 
+/**
+ * A wake that carries a card's close (`mutation: "interaction"` with the card in its context, as a close's own wake is marked) besides the
+ * messages on it. Its close is not one of the queued messages: discarding them leaves it to reach the agent, on the same wake and run.
+ */
+function carriesCardClose(wake: QueuedCommentWakeRow, queueRun: QueuedCommentRunRow | null): boolean {
+  const context = wake.payload[DEFERRED_WAKE_CONTEXT_KEY];
+  return isInteractionResolutionWakePayload(wake.payload) && (
+    hasInteractionContinuationWakeContext(context && typeof context === "object" ? context as Record<string, unknown> : {}) ||
+    hasInteractionContinuationWakeContext(queueRun?.contextSnapshot ?? {}));
+}
+
 export function createDiscardQueuedComment(deps: { issueLock: QueuedCommentIssueLockWriter }) {
   return async function discardQueuedComment(input: DiscardQueuedCommentInput): Promise<DiscardQueuedCommentResult> {
     return deps.issueLock.withLockedQueue(
@@ -382,7 +396,7 @@ export function createDiscardQueuedComment(deps: { issueLock: QueuedCommentIssue
         let nextWake = locked.wake;
         let nextQueueRun = locked.queueRun;
 
-        if (queueBecomesEmpty) {
+        if (queueBecomesEmpty && !carriesCardClose(locked.wake, locked.queueRun)) {
           await tx.cancelWake({
             wakeId: locked.wake.id,
             reason: QUEUED_MESSAGE_DISCARD_REASON,
