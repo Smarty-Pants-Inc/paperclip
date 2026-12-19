@@ -1,0 +1,181 @@
+import { randomUUID } from "node:crypto";
+import { eq, sql } from "drizzle-orm";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { agents, agentWakeupRequests, authUsers, companies, companyMemberships, createDb, heartbeatRunEvents,
+  heartbeatRuns, issueRecoveryActions, issueRelations, issues, nativeRunFinalizations, type Db } from "@paperclipai/db";
+import { createIsolatedTestHome } from "../../__tests__/helpers/isolated-test-home.js";
+import { startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
+import { heartbeatService } from "../heartbeat.js";
+import { wakeWaitersOfStalledIssues } from "../recovery/blocker-stall-wakeups.js";
+import { deferNativeControllerRecovery, WARM_OWNER_HANDOVER_TIMEOUT_MS } from "./native-controller-recovery.js";
+import { claimNativeSessionResumptions } from "./native-finalization-reconciler.js";
+import { recordWarmSessionOwnerClosed } from "./native-restart-recovery.js";
+import { findNativeSessionResumeRun } from "./native-session-resume.js";
+
+describe("same-run handover for a blocked task's stall notification", () => {
+  const companyId = randomUUID(), agentId = randomUUID(), issueId = randomUUID(), blocker = randomUUID();
+  const member = randomUUID(), action = randomUUID();
+  const owner = { runId: randomUUID(), controllerBootId: randomUUID() };
+  const normalizedSessionId = randomUUID(), providerSessionId = randomUUID();
+  const checkpoint = { providerSessionId, sessionId: providerSessionId, backendKind: "runner", driverKind: "codex",
+    providerIdentity: { kind: "codex" }, activeTurnId: null, cursor: null };
+  let temporary: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
+  let home: ReturnType<typeof createIsolatedTestHome>;
+  let db: ReturnType<typeof createDb>, heartbeat: ReturnType<typeof heartbeatService>;
+  let runId: string, requestId: string, unblock!: () => void;
+
+  beforeAll(async () => {
+    home = createIsolatedTestHome();
+    vi.stubEnv("PAPERCLIP_HOME", home.home);
+    temporary = await startEmbeddedPostgresTestDatabase("native-blocker-stall-");
+    db = createDb(temporary.connectionString);
+    await db.insert(authUsers).values({ id: member, name: "Owner", email: `${member}@example.invalid`, createdAt: new Date(), updatedAt: new Date() });
+    await db.insert(companies).values({ id: companyId, name: "Waiting", issuePrefix: randomUUID().slice(0, 8), defaultResponsibleUserId: member });
+    await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: member, membershipRole: "owner", status: "active" });
+    await db.insert(agents).values({ id: agentId, companyId, name: "Waiter", status: "idle", role: "engineer", adapterType: "paperclip_runner",
+      adapterConfig: { provider: "codex", model: "test-model", cwd: home.home, lifecycleMode: "warm" } });
+    await db.insert(issues).values([issueId, blocker].map(id => ({ id, companyId, title: id, status: "blocked",
+      assigneeAgentId: id === issueId ? agentId : null, responsibleUserId: member,
+      workspaceSelection: { version: 1 as const, source: "explicit" as const, selection: { kind: "task_directory" as const } } })));
+    await db.insert(issueRelations).values({ companyId, issueId: blocker, relatedIssueId: issueId, type: "blocks" });
+    await db.insert(issueRecoveryActions).values({ id: action, companyId, sourceIssueId: blocker, kind: "run_recovery",
+      status: "resolved", outcome: "blocked", ownerType: "board", cause: "native_session_retry_exhausted",
+      fingerprint: "stall", nextAction: "Retry", resolvedAt: new Date() });
+    // Let the real sweep enqueue and claim the wake. Hold preparation before any external dispatch.
+    const gate = new Promise<void>(resolve => { unblock = resolve; });
+    heartbeat = heartbeatService(db, { beforeNativeRuntimeSelection: async id => {
+      runId = id;
+      await gate;
+      throw new Error("End of isolated admission fixture");
+    } });
+    const result = await wakeWaitersOfStalledIssues(db, (id, wake) => heartbeat.wakeup(id, wake), { companyId });
+    expect(result).toMatchObject({ woken: 1, failed: 0 });
+    await heartbeat.resumeQueuedRuns();
+    await vi.waitFor(() => expect(runId).toBeTruthy(), { timeout: 10_000 });
+    const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+    requestId = run!.wakeupRequestId!;
+    expect(run).toMatchObject({ status: "running", contextSnapshot: { wakeReason: "issue_blocker_stalled",
+      blockerStall: { stalledIssueId: blocker, recoveryAction: { id: action } }, dependencyBlockedInteraction: true } });
+    expect(await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, requestId)))
+      .toMatchObject([{ runId, status: "claimed", requestedByActorType: "system" }]);
+  }, 60_000);
+  afterAll(async () => {
+    unblock?.();
+    await heartbeat?.drainActiveRunExecutions();
+    await temporary?.cleanup();
+    home?.cleanup();
+    vi.unstubAllEnvs();
+  });
+
+  // Only the inherited selection is seeded. The real owner-wait writer and due worker
+  // run inside a rollback-only branch of the same admission, not on a second wake.
+  async function withWaiter(check: (tx: Db) => Promise<void>) {
+    const rollback = new Error("end branch");
+    try {
+      await db.transaction(async branch => {
+        const tx = branch as unknown as Db;
+        const identity = { companyId, issueId, agentId, sessionId: normalizedSessionId };
+        const nativeExecutionInput = { schema: "paperclip.native-execution-input.v1", session: { lifecyclePolicy: { mode: "warm", idleTimeoutMs: 300_000 } } };
+        const prior = new Date(Date.now() - 60_000);
+        await tx.insert(heartbeatRuns).values({ companyId, agentId, issueId, id: owner.runId, invocationSource: "assignment",
+          nativeIssueId: issueId, nativeSessionId: normalizedSessionId, runtimeMode: "native", status: "succeeded", createdAt: prior, finishedAt: prior,
+          runnerProfileJson: { nativeExecutionInput, sessionCheckpoint: { ...checkpoint, identity: { ...identity, runId: owner.runId } } } });
+        await tx.insert(nativeRunFinalizations).values({ companyId, issueId, ...owner, phase: "committed" });
+        // The budget gate can have admitted this attempt before the native handover.
+        // That is not evidence that a Runner started or that a provider accepted work.
+        await tx.update(heartbeatRuns).set({ runtimeMode: "native", nativeIssueId: issueId, nativeSessionId: normalizedSessionId,
+          usageJson: { budgetDispatch: { handedOffAt: new Date().toISOString() } },
+          runnerProfileJson: { nativeExecutionInput, sessionCheckpoint: { ...checkpoint, identity: { ...identity, runId } } } })
+          .where(eq(heartbeatRuns.id, runId));
+        await tx.insert(nativeRunFinalizations).values({ companyId, issueId, runId, phase: "observed" });
+        await deferNativeControllerRecovery(tx, { companyId, issueId, agentId, runId, retryAt: new Date(0), waitingForOwner: owner });
+        await recordWarmSessionOwnerClosed(tx, { companyId, ...owner });
+        await check(tx);
+        throw rollback;
+      });
+    } catch (error) { if (error !== rollback) throw error; }
+  }
+  const due = (tx: Db, now = new Date()) => claimNativeSessionResumptions({ db: tx, runIds: [runId],
+    runnerInstanceId: "waiter", now, deferIneligible: false, onError: error => { throw error; } });
+  const read = async (tx: Db) => ({
+    run: (await tx.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId)))[0]!,
+    issue: (await tx.select().from(issues).where(eq(issues.id, issueId)))[0]!,
+    wake: (await tx.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, requestId)))[0]!,
+    owner: (await tx.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, runId)))[0]!,
+  });
+
+  it("reclaims only the same stalled notification, not the blocked deliverable", () => withWaiter(async tx => {
+    const before = await read(tx);
+    expect(before.issue).toMatchObject({ status: "blocked", executionRunId: runId });
+    const claims = await due(tx);
+    expect(claims.map(c => c.runId)).toEqual([runId]);
+    expect(await due(tx)).toEqual([]);
+    expect(await read(tx)).toMatchObject({ issue: { status: "blocked", executionRunId: runId },
+      run: { status: "running", runnerProfileJson: { sessionCheckpoint: checkpoint }, contextSnapshot: { dependencyBlockedInteraction: true } },
+      wake: { status: "claimed", runId }, owner: { phase: "observed", leaseOwner: claims[0]!.leaseOwner, attempt: 0 } });
+  }));
+
+  it.each(["restored", "cancelled"])("returns a %s stall without replay or an endless owner wait", outcome => withWaiter(async tx => {
+    await tx.update(issueRecoveryActions).set({ outcome, status: outcome === "cancelled" ? "cancelled" : "resolved" })
+      .where(eq(issueRecoveryActions.id, action));
+    expect(await due(tx)).toEqual([]);
+    expect((await read(tx)).owner.phase).toBe("retryable_failure");
+    const later = new Date(Date.now() + WARM_OWNER_HANDOVER_TIMEOUT_MS + 1_000);
+    expect(await due(tx, later)).toEqual([]);
+    expect(await read(tx)).toMatchObject({ issue: { status: "blocked", executionRunId: null },
+      run: { status: "cancelled", errorCode: "issue_dependencies_blocked", runnerProfileJson: { sessionCheckpoint: checkpoint } },
+      wake: { status: "cancelled" }, owner: { phase: "terminal_failure", nextAttemptAt: null, leaseOwner: null } });
+    expect(await due(tx, later)).toEqual([]);
+    const events = await tx.select().from(heartbeatRunEvents).where(eq(heartbeatRunEvents.runId, runId));
+    expect(events.filter(event => event.payload?.reason === "obsolete_blocker_stall")).toHaveLength(1);
+    const source = await findNativeSessionResumeRun(tx, { companyId, agentId, issueId, normalizedSessionId, beforeCreatedAt: later });
+    expect(source?.id).toBe(owner.runId);
+  }));
+
+  it.each(["other actor", "other owner", "Stop", "provider work", "ordinary blocked task", "wrong action", "missing action",
+    "with a comment", "unrelated grant", "other wake", "turn accepted", "paused", "other checkout", "other request",
+    "foreign checkpoint", "competing run", "dropped edge"])("keeps the fence: %s", reason => withWaiter(async tx => {
+    if (reason === "other actor") await tx.update(agentWakeupRequests).set({ requestedByActorType: "agent" }).where(eq(agentWakeupRequests.id, requestId));
+    if (reason === "other owner") await tx.update(issues).set({ executionRunId: null }).where(eq(issues.id, issueId));
+    if (reason === "Stop") await tx.update(heartbeatRuns).set({ resultJson: { nativeCancellation: { scope: "run", dispatchState: "pending" } } }).where(eq(heartbeatRuns.id, runId));
+    if (reason === "provider work") await tx.insert(heartbeatRunEvents).values({ companyId, agentId, runId, seq: 999, eventType: "turn.started" });
+    if (reason === "turn accepted") await tx.insert(heartbeatRunEvents).values({ companyId, agentId, runId, seq: 999, eventType: "turn.accepted" });
+    if (reason === "paused") await tx.update(agents).set({ status: "paused" }).where(eq(agents.id, agentId));
+    if (reason === "other checkout") {
+      const [other] = await tx.insert(heartbeatRuns).values({ companyId, agentId, invocationSource: "automation", status: "succeeded" }).returning();
+      await tx.update(issues).set({ checkoutRunId: other!.id }).where(eq(issues.id, issueId));
+    }
+    if (reason === "other wake") await tx.insert(agentWakeupRequests).values({ companyId, agentId, runId, reason: "issue_commented",
+      source: "issue", status: "coalesced", payload: { issueId, commentId: randomUUID() } });
+    if (reason === "other request") await tx.update(agentWakeupRequests).set({ status: "cancelled" }).where(eq(agentWakeupRequests.id, requestId));
+    if (reason === "foreign checkpoint") await tx.update(heartbeatRuns).set({
+      runnerProfileJson: sql`jsonb_set(${heartbeatRuns.runnerProfileJson}, '{sessionCheckpoint,identity,runId}', to_jsonb(${randomUUID()}::text))`,
+    }).where(eq(heartbeatRuns.id, runId));
+    if (reason === "competing run") await tx.insert(heartbeatRuns).values({ companyId, agentId, issueId,
+      invocationSource: "automation", status: "scheduled_retry", scheduledRetryReason: "transient_failure", scheduledRetryAt: new Date() });
+    if (reason === "dropped edge") await tx.delete(issueRelations).where(eq(issueRelations.issueId, blocker));
+    if (reason === "ordinary blocked task") await tx.update(heartbeatRuns).set({ contextSnapshot: { issueId } }).where(eq(heartbeatRuns.id, runId));
+    if (reason === "missing action") await tx.update(heartbeatRuns).set({
+      contextSnapshot: sql`${heartbeatRuns.contextSnapshot} #- '{blockerStall,recoveryAction,id}'`,
+    }).where(eq(heartbeatRuns.id, runId));
+    if (reason === "wrong action") await tx.update(heartbeatRuns).set({
+      contextSnapshot: sql`jsonb_set(${heartbeatRuns.contextSnapshot}, '{blockerStall,recoveryAction,id}', to_jsonb(${randomUUID()}::text))`,
+    }).where(eq(heartbeatRuns.id, runId));
+    if (reason === "unrelated grant") await tx.update(agentWakeupRequests).set({ idempotencyKey: randomUUID() }).where(eq(agentWakeupRequests.id, requestId));
+    if (["with a comment", "other wake", "turn accepted", "other request"].includes(reason)) {
+      await tx.update(issueRecoveryActions).set({ outcome: "restored" }).where(eq(issueRecoveryActions.id, action));
+    }
+    if (reason === "with a comment") {
+      await tx.update(heartbeatRuns).set({ contextSnapshot: sql`${heartbeatRuns.contextSnapshot} || jsonb_build_object('wakeCommentId',${randomUUID()}::text)` })
+        .where(eq(heartbeatRuns.id, runId));
+    }
+    const before = await read(tx);
+    const when = reason === "dropped edge" ? new Date() : new Date(Date.now() + WARM_OWNER_HANDOVER_TIMEOUT_MS + 1_000);
+    expect(await due(tx, when)).toEqual([]);
+    const after = await read(tx);
+    expect(after.run).toEqual(before.run);
+    expect(after.issue).toEqual(before.issue);
+    expect(after.wake).toEqual(before.wake);
+    expect(after.owner).toMatchObject({ phase: "retryable_failure", leaseOwner: null });
+  }));
+});
