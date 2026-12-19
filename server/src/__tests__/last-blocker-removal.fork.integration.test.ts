@@ -101,11 +101,12 @@ describeAttentionEmbeddedPostgres("removing the last dependency of a blocked tas
       await issueService(h.db).update(blockerId, { status: "done" });
       return heartbeat.reconcileResolvedDependencyWakes({ companyId, blockerIssueId: blockerId });
     };
-    const boardApp = (db = h.db) => {
+    const boardApp = (db = h.db, agentRunId?: string) => {
       const app = express();
       app.use(express.json());
       app.use((req, _res, next) => {
-        req.actor = { type: "board", source: "session", userId, companyIds: [companyId], isInstanceAdmin: false,
+        req.actor = agentRunId ? { type: "agent", source: "agent_jwt", companyId, agentId, runId: agentRunId }
+          : { type: "board", source: "session", userId, companyIds: [companyId], isInstanceAdmin: false,
           memberships: [{ companyId, membershipRole: "owner", status: "active" }] };
         next();
       });
@@ -683,9 +684,10 @@ describeAttentionEmbeddedPostgres("removing the last dependency of a blocked tas
       Array(source === "REST" ? 1 : 2).fill(["coalesced", targetId]));
     const [retry] = await h.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, targetId));
     expect((await heartbeat.promoteDueScheduledRetries(retry!.scheduledRetryAt!)).runIds).toContain(targetId);
-    // A person records a separate wait while the retry is running, before its lease is released.
-    const unblockDescriptor = { owner: "board", action: "Wait for sign-off." };
-    const server = boardApp().listen(0, "127.0.0.1");
+    // The retry itself records a separate wait. Unlike a board status edit,
+    // this is not a request to wake the assignee on already-complete dependencies.
+    const unblockDescriptor = { owner: { agentId }, action: "Check the release after sign-off." };
+    const server = boardApp(h.db, targetId).listen(0, "127.0.0.1");
     await once(server, "listening");
     try {
       const address = server.address();
@@ -694,7 +696,7 @@ describeAttentionEmbeddedPostgres("removing the last dependency of a blocked tas
       const script = `if (process.env.PAPERCLIP_RUN_ID === '${targetId}') {
         const response = await fetch('${taskUrl}', { method: 'PATCH', headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(${JSON.stringify({ status: "blocked", unblockDescriptor })}) });
-        if (!response.ok) throw new Error(String(response.status));
+        if (!response.ok) throw new Error(String(response.status) + ': ' + (await response.json()).error);
       } console.log('dependency-ready')`;
       await h.db.update(agents).set({ adapterConfig: { command: process.execPath, args: ["--input-type=module", "-e", script], cwd: process.cwd() } })
         .where(eq(agents.id, agentId));
@@ -705,8 +707,10 @@ describeAttentionEmbeddedPostgres("removing the last dependency of a blocked tas
       await heartbeat.drainActiveRunExecutions();
     } finally { server.close(); }
     const runs = await h.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.issueId, issueId));
+    const retried = runs.find(r => r.id === targetId);
+    expect(retried, retried?.stderrExcerpt ?? undefined).toMatchObject({ status: "succeeded", stdoutExcerpt: expect.stringContaining("dependency-ready") });
     expect.soft(runs.filter(r => r.stdoutExcerpt?.includes("dependency-ready") && r.contextSnapshot?.wakeReason !== "issue_disposition_repair")
-      .map(r => r.id)).toEqual([targetId]);
+      .map(r => [r.id, r.contextSnapshot?.source])).toEqual([[targetId, retry!.contextSnapshot?.source]]);
     expect(await issueService(h.db).getById(issueId)).toMatchObject({ status: "blocked", unblockDescriptor });
   });
 
