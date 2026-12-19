@@ -1,6 +1,6 @@
 import { and, desc, eq, inArray, isNotNull, isNull, sql, type SQL, type SQLWrapper } from "drizzle-orm";
 import { activityLog, agentWakeupRequests, chatCompletionDeliveries, heartbeatRunEvents, heartbeatRuns, issueComments, issues,
-  type Db } from "@paperclipai/db";
+  issueThreadInteractions, type Db } from "@paperclipai/db";
 import { ANTIGRAVITY_SWARM_REQUESTED_ACTION } from "./antigravity-swarm-refusal.js";
 import { appendHeartbeatRunEvent } from "./heartbeat-run-events.js";
 import { agentDirectoryPreparationWaitPredicate } from "./pre-dispatch-execution-evidence.js";
@@ -436,7 +436,7 @@ export function taskHistoryHandlingGuidance(commentIds: readonly string[]) {
  * A chat's report run (chat_task_completed) can take the person's waiting
  * message into its first turn (first-turn-queued-input.ts). Unlike a task
  * run's, its turn delivers that message only while the run lives or once the
- * run's final reply was saved: the reply its completion delivery recorded
+ * run's answer was saved: a question card bound to that exact input, or the reply its completion delivery recorded
  * (chat-completion-delivery.ts acknowledgeChatCompletionReply), posted by the
  * run in the same chat and session after it took the message. That reply
  * answers the run's opening, and nothing is steered into a report run that
@@ -449,9 +449,17 @@ export function taskHistoryHandlingGuidance(commentIds: readonly string[]) {
  * the message is released once. Every other run keeps the receipt's meaning.
  */
 function firstTurnJoinAnsweredSql(run: { id: SQL; companyId: SQL; agentId: SQL; contextSnapshot: SQL; finishedAt: SQL;
-  resultJson: SQL; status: SQL; nativeIssueId: SQL }) {
+  resultJson: SQL; status: SQL; nativeIssueId: SQL }, commentId: SQL) {
   return sql`(${run.contextSnapshot}->>'wakeReason' is distinct from 'chat_task_completed'
     or ${run.finishedAt} is null
+    or (${run.status} = 'succeeded' and exists (select 1 from ${issueThreadInteractions} card
+      join ${issues} chat on chat.company_id = card.company_id and chat.id = card.issue_id
+      where card.company_id = ${run.companyId} and card.source_run_id = ${run.id}
+        and card.created_by_agent_id = ${run.agentId} and card.source_comment_id = ${commentId}
+        and card.issue_id::text = coalesce(${run.nativeIssueId}::text, ${run.contextSnapshot}->>'issueId')
+        and chat.conversation_session_generation::text = ${run.contextSnapshot}->>'conversationSessionGeneration'
+        and card.kind = 'ask_user_questions' and card.status in ('pending', 'answered')
+        and card.created_at >= (${run.contextSnapshot}->'firstTurnQueuedInput'->>'claimedAt')::timestamptz))
     or exists (select 1 from ${chatCompletionDeliveries} answered
       join ${issueComments} report_reply on report_reply.company_id = answered.company_id
         and report_reply.id = answered.response_comment_id
@@ -493,7 +501,7 @@ function firstTurnDeliveredSql(companyId: string, issueId: string, agentId: stri
         and ${firstTurnJoinAnsweredSql({ id: sql`first_turn_run.id`, companyId: sql`first_turn_run.company_id`,
           agentId: sql`first_turn_run.agent_id`, contextSnapshot: sql`first_turn_run.context_snapshot`,
           finishedAt: sql`first_turn_run.finished_at`, resultJson: sql`first_turn_run.result_json`,
-          status: sql`first_turn_run.status`, nativeIssueId: sql`first_turn_run.native_issue_id` })})`;
+          status: sql`first_turn_run.status`, nativeIssueId: sql`first_turn_run.native_issue_id` }, sql`${issueComments.id}`)})`;
 }
 
 /**
@@ -514,9 +522,6 @@ export function acceptedFirstTurnCommentIdsSql(run: { id: typeof heartbeatRuns.i
       and exists (select 1 from ${heartbeatRunEvents} accepted
         where accepted.company_id = ${run.companyId} and accepted.run_id = ${run.id}
           and accepted.event_type in ('turn.accepted', 'turn.started'))
-      and ${firstTurnJoinAnsweredSql({ id: sql`${run.id}`, companyId: sql`${run.companyId}`, agentId: sql`${run.agentId}`,
-        contextSnapshot: sql`${run.contextSnapshot}`, finishedAt: sql`${run.finishedAt}`, resultJson: sql`${run.resultJson}`,
-        status: sql`${run.status}`, nativeIssueId: sql`${run.nativeIssueId}` })}
     then (select jsonb_agg(sealed_comment.id::text order by sealed.position)
       from (select case when raw.id ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
           then raw.id::uuid end as id, raw.position
@@ -525,7 +530,10 @@ export function acceptedFirstTurnCommentIdsSql(run: { id: typeof heartbeatRuns.i
       join ${issueComments} sealed_comment on sealed_comment.id = sealed.id
         and sealed_comment.company_id = ${run.companyId}
       where (${run.contextSnapshot} #>> '{firstTurnQueuedInput,claimedAt}')::timestamptz
-        >= date_trunc('milliseconds', sealed_comment.updated_at)) end`;
+        >= date_trunc('milliseconds', sealed_comment.updated_at)
+        and ${firstTurnJoinAnsweredSql({ id: sql`${run.id}`, companyId: sql`${run.companyId}`, agentId: sql`${run.agentId}`,
+          contextSnapshot: sql`${run.contextSnapshot}`, finishedAt: sql`${run.finishedAt}`, resultJson: sql`${run.resultJson}`,
+          status: sql`${run.status}`, nativeIssueId: sql`${run.nativeIssueId}` }, sql`sealed_comment.id`)}) end`;
 }
 
 /** Ids that an accepted first provider turn already received (see `deliveredQueuedCommentIds`). */

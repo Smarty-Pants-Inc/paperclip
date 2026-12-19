@@ -5,6 +5,7 @@ import type { Db } from "@paperclipai/db";
 import { agentWakeupRequests, heartbeatRunEvents, heartbeatRuns, issueAttachments, issueComments, issues } from "@paperclipai/db";
 import type { SourceTrustMetadata } from "@paperclipai/shared";
 
+import { isConversationReset } from "../agent-conversations.js";
 import { queuedCommentIdsFromWakePayload } from "../issue-queued-comment-queue.js";
 import { deliveredQueuedCommentIds } from "../queued-comment-delivery.js";
 import { sanitizeQuarantinedCommentForHigherTrust } from "../source-trust.js";
@@ -282,6 +283,8 @@ function firstTurnEligibleComment(input: { companyId: string; issueId: string; r
     eq(issueComments.companyId, input.companyId), eq(issueComments.issueId, input.issueId),
     eq(issueComments.authorUserId, input.responsibleUserId),
     isNull(issueComments.authorAgentId), isNull(issueComments.createdByRunId), isNull(issueComments.deletedAt),
+    // Queue and Interrupt are saved on the comment before the wake has its interrupt marker.
+    isNull(issueComments.chatDeliveryIntent),
     sql`btrim(${issueComments.body}) <> '/new'`,
     sql`not exists (select 1 from ${issueAttachments} where ${issueAttachments.companyId} = ${input.companyId}
       and ${issueAttachments.issueCommentId} = ${issueComments.id})`);
@@ -289,7 +292,7 @@ function firstTurnEligibleComment(input: { companyId: string; issueId: string; r
 
 async function readQueuedMessages(
   tx: Db,
-  input: { companyId: string; issueId: string; agentId: string; responsibleUserId: string; commentIds: string[]; excludeDelivered: boolean },
+  input: { companyId: string; issueId: string; agentId: string; responsibleUserId: string; commentIds: string[]; excludeDelivered: boolean; chat: boolean },
 ): Promise<QueuedMessage[]> {
   if (input.commentIds.length === 0) return [];
   const rows = await tx.select({
@@ -303,7 +306,7 @@ async function readQueuedMessages(
   const byId = new Map(rows.map(row => [row.id, row]));
   return input.commentIds.flatMap((id) => {
     const row = byId.get(id);
-    if (!row || delivered.has(id)) return [];
+    if (!row || delivered.has(id) || (input.chat && isConversationReset(row.body))) return [];
     const safe = sanitizeQuarantinedCommentForHigherTrust({ ...row, sourceTrust: row.sourceTrust as SourceTrustMetadata | null });
     return [{ id, body: safe.body, createdAt: row.createdAt }];
   });
@@ -351,7 +354,7 @@ export async function claimFirstTurnQueuedInput(
     // A restart before the provider accepted the turn repeats the sealed input.
     if (receipt) {
       const messages = await readQueuedMessages(tx as unknown as Db, { ...binding, responsibleUserId: run.responsibleUserId,
-        commentIds: receipt.commentIds.filter(id => !opening.includes(id)), excludeDelivered: false });
+        commentIds: receipt.commentIds.filter(id => !opening.includes(id)), excludeDelivered: false, chat: Boolean(issue?.conversationAgentId) });
       return renderFirstTurnQueuedInput(await redact(messages));
     }
     // A swarm run's instruction is only its recorded request; nothing joins it (upstream).
@@ -379,7 +382,7 @@ export async function claimFirstTurnQueuedInput(
     const commentIds = [...new Set(joining.flatMap(wake => queuedCommentIdsFromWakePayload(wake.payload)))].filter(id => !ownInput.has(id));
     const pressedAt = nonEmptyString(record(record(run.resultJson).personStopHeld).pressedAt);
     const taken = (await readQueuedMessages(tx as unknown as Db, { ...binding, responsibleUserId: run.responsibleUserId,
-      commentIds, excludeDelivered: true })).filter(message => !pressedAt || message.createdAt.getTime() <= Date.parse(pressedAt));
+      commentIds, excludeDelivered: true, chat: Boolean(issue?.conversationAgentId) })).filter(message => !pressedAt || message.createdAt.getTime() <= Date.parse(pressedAt));
     // Render before sealing: once the receipt commits, nothing can fail
     // between it and the turn input that the receipt describes.
     const selected = await redact(taken);
@@ -517,10 +520,12 @@ export async function firstTurnQueuedCommentIds(
   if (!deferredWakeJoinsFirstTurn(wake, run, row) ||
       record(record(wake.payload)[DEFERRED_WAKE_CONTEXT_KEY]).forceFreshSession === true) return [];
   if (!(await runAcceptsFirstTurnQueuedInput(tx, run))) return [];
-  const eligible = await tx.select({ id: issueComments.id }).from(issueComments).where(and(
+  // Only the single chat candidate needs the same whitespace-aware reset check as the seal.
+  const eligible = await tx.select({ id: issueComments.id, ...(row.conversationAgentId ? { body: issueComments.body } : {}) })
+    .from(issueComments).where(and(
     inArray(issueComments.id, wakeIds),
     firstTurnEligibleComment({ companyId: input.companyId, issueId: input.issueId, responsibleUserId: run.responsibleUserId })));
-  const ids = new Set(eligible.map(row => row.id));
+  const ids = new Set(eligible.filter(comment => !comment.body || !isConversationReset(comment.body)).map(comment => comment.id));
   return wakeIds.filter(id => ids.has(id));
 }
 
