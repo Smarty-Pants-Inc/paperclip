@@ -20,6 +20,7 @@ struct Rig {
     config: DurableRunnerConfig,
     executor: CodexCommandExecutor,
     seq: u64,
+    catalog: Value,
 }
 
 impl Rig {
@@ -60,6 +61,7 @@ impl Rig {
             config,
             executor,
             seq: 0,
+            catalog: Value::Null,
         };
         let tools = [AuthorizedTool {
             operation_id: "get_task_context".into(),
@@ -68,11 +70,12 @@ impl Rig {
             input_schema: json!({"type":"object"}),
             response_schema: json!({"type":"object"}),
         }];
+        rig.catalog = json!({"schema":TOOL_SET_SCHEMA,"schemaVersion":1,"catalogDigest":authorized_tool_catalog_digest(&tools).unwrap(),"operations":tools});
         rig.send("run.prepare", json!({
             "provider": {"provider":"pi_rpc", "driver":"pi_rpc", "providerVersion":"pi-rpc-v1",
                 "command":env!("CARGO_BIN_EXE_fake-codex-app-server"), "cwd":rig.dir, "model":"fixture/model",
-                "args":["--state-file",rig.dir.join("thread.json"),"--call-log",rig.dir.join("calls.log"),"--tool-burst-count",count.to_string()]},
-            "authorizedTools":{"schema":TOOL_SET_SCHEMA,"schemaVersion":1,"catalogDigest":authorized_tool_catalog_digest(&tools).unwrap(),"operations":tools}
+                "args":["--state-file",rig.dir.join("thread.json"),"--call-log",rig.dir.join("calls.log"),"--durable-turn-ids","--tool-burst-count",count.to_string()]},
+            "authorizedTools":rig.catalog
         }));
         rig.send("session.open", json!({}));
         rig.send("turn.start", json!({"text":"Read the task."}));
@@ -241,6 +244,23 @@ fn lost_spool_cannot_turn_a_completed_operation_into_a_provider_reply() {
         serde_json::from_slice(&fs::read(rig.dir.join("codex-provider-state.json")).unwrap())
             .unwrap();
     assert_eq!(saved["toolBridge"]["pending"].as_object().unwrap().len(), 1);
+    assert_eq!(
+        error.classification(),
+        Some("tool_output_custody_write_failed")
+    );
+    let events = rig.executor.retained_events().unwrap();
+    let failures = events
+        .iter()
+        .filter(|event| event.event_type == "turn.failed")
+        .collect::<Vec<_>>();
+    assert_eq!(failures.len(), 1);
+    assert_eq!(
+        failures[0].payload["error"]["code"],
+        "tool_output_custody_write_failed"
+    );
+    assert!(!events
+        .iter()
+        .any(|event| event.event_type == "semantic_tool.result"));
 }
 
 #[test]
@@ -291,4 +311,101 @@ fn keeps_the_unreturnable_body_and_the_distinct_failure() {
     assert!(records
         .iter()
         .any(|r| r["kind"] == "error_result" && r["disposition"] == "delivered"));
+}
+
+#[test]
+fn transport_failure_leaves_only_the_undelivered_record() {
+    let mut rig = Rig::start();
+    let reply = rig.reply(json!({"text":"result whose rpc will disappear"}));
+    rig.executor.shutdown().unwrap();
+    rig.executor = CodexCommandExecutor::with_runner_config(&rig.dir, &rig.config);
+    let failure = rig.try_send("semantic_tool.result", reply).unwrap_err();
+    assert!(
+        failure.to_string().contains("pending JSON-RPC request"),
+        "{failure}"
+    );
+    let records = rig.records();
+    assert_eq!(
+        records.len(),
+        1,
+        "no extra temporary result marked delivered"
+    );
+    assert_eq!(records[0]["disposition"], "undelivered");
+}
+
+#[test]
+fn refused_attachment_does_not_expire_a_late_reply() {
+    let mut rig = Rig::start();
+    let reply = rig.reply(json!({"text":"late result"}));
+    rig.send("turn.stop", json!({}));
+    let mut bad = rig.catalog.clone();
+    bad["catalogDigest"] = json!(format!("sha256:{}", "0".repeat(64)));
+    let error = rig
+        .try_send("run.attach", json!({"authorizedTools":bad}))
+        .unwrap_err();
+    assert!(error.to_string().contains("catalog digest"), "{error}");
+    assert!(
+        rig.records().is_empty(),
+        "a rejected attach cannot commit an expiry"
+    );
+    assert_eq!(
+        rig.send("semantic_tool.result", reply)["status"],
+        "settled_after_turn"
+    );
+    assert_eq!(rig.records().len(), 1);
+}
+
+#[test]
+fn successful_attach_expires_only_the_old_admission() {
+    let mut rig = Rig::start();
+    let reply = rig.reply(json!({"text":"old result"}));
+    rig.send("turn.interrupt", json!({"reason":"stop"}));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let events = rig.executor.poll_events().unwrap();
+        rig.executor.acknowledge_events(events.len()).unwrap();
+        if events
+            .iter()
+            .any(|e| matches!(e.event_type.as_str(), "turn.interrupted" | "turn.cancelled"))
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline, "no interrupt terminal");
+        std::thread::yield_now();
+    }
+    rig.send("turn.stop", json!({}));
+    rig.send("run.attach", json!({"authorizedTools":rig.catalog}));
+    let old = rig.records();
+    assert_eq!(old.len(), 1);
+    assert_eq!(old[0]["disposition"], "undelivered");
+    assert_eq!(old[0]["sourceEventId"], reply["sourceEventId"]);
+    assert_eq!(old[0]["runId"], rig.config.run_id);
+    rig.config.run_id = uuid::Uuid::new_v4().to_string();
+    rig.executor.rotate_authority(&rig.config);
+    assert!(rig.records().is_empty());
+    rig.send("turn.start", json!({"text":"Read the next task."}));
+    let fresh = rig.reply(json!({"text":"fresh result"}));
+    assert_eq!(fresh["callId"], reply["callId"]);
+    assert!(rig.try_send("semantic_tool.result", reply).is_err());
+    assert!(rig.records().is_empty());
+    rig.send("semantic_tool.result", fresh);
+    assert_eq!(rig.records()[0]["runId"], rig.config.run_id);
+}
+
+#[test]
+fn refuses_the_wrong_origin_and_preserves_conflicting_bytes() {
+    let mut rig = Rig::start();
+    let mut reply = rig.reply(json!({"text":"first"}));
+    let mut forged = reply.clone();
+    forged["sourceEventId"] = json!("event_executor_wrong");
+    assert!(rig.try_send("semantic_tool.result", forged).is_err());
+    assert!(rig.records().is_empty());
+    rig.send("semantic_tool.result", reply.clone());
+    let first = rig.records().pop().unwrap();
+    reply["result"] = json!({"text":"different"});
+    assert!(rig.try_send("semantic_tool.result", reply.clone()).is_err());
+    assert!(rig.try_send("semantic_tool.result", reply).is_err());
+    let records = rig.records();
+    assert!(records.contains(&first));
+    assert_eq!(records.len(), 2, "preserve exactly one conflicting record");
 }
