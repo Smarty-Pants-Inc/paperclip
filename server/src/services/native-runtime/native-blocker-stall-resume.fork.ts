@@ -16,6 +16,7 @@ import { NATIVE_AGENT_DIRECTORY_BUSY_WAIT, NATIVE_RESUME_PREPARATION_FAILED, NAT
 import { FROM_SAME_RUN_CLAIM_KEY, sameRunClaimOwnerWait } from "./same-run-resume-disposition.js";
 import { settleNativeTerminalWake } from "./native-run-projection.js";
 import { nativeSessionProviderEvidence } from "./native-session-resume.js";
+import { savedStallNoticeDenied } from "./stall-notice-access.fork.js";
 import { nativeRunHasStopRequest } from "./native-tool-receipt-limit.js";
 
 type Run = typeof heartbeatRuns.$inferSelect;
@@ -82,7 +83,7 @@ export async function readStallWaiter(tx: Db, task: Task, run: Run, owner: typeo
       (await nativeSessionProviderEvidence(tx, [run.id])).has(run.id)) return null;
   const current = await verifyBlockerStallWake(tx, { companyId: run.companyId, issueId: task.id,
     contextSnapshot: context, requestedByActorType: wake.requestedByActorType });
-  return { current, since: Date.parse(wait.since) };
+  return { current: current && !await savedStallNoticeDenied(tx, run), since: Date.parse(wait.since) };
 }
 
 /** The deferred-receipt worker may drain behind a proven no-turn cancellation,
