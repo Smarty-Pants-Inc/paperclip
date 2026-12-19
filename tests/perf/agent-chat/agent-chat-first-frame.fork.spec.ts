@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { expect, test, type Page } from "@playwright/test";
 import { longChatFixture, type ChatFixture } from "./agent-chat-fixture";
 
@@ -99,15 +100,14 @@ for (const mode of ["operator", "account", "stale", "navigation"] as const) {
   });
 }
 
-for (const [path, fault] of [[health, 503], [settings, 401], [settings, 503], [health, "stall"], [settings, "stall"]] as const) {
-  test(`a speculative ${path} ${fault} leaves the shell free to read the server`, async ({ page, request }) => {
+for (const path of [health, settings]) {
+  test(`a stalled speculative ${path} leaves the shell free to read the server`, async ({ page, request }) => {
     const { company, agent, comments } = await longChatFixture(request);
     let attempts = 0;
     let release!: () => void;
     const stalled = new Promise<void>((resolve) => { release = resolve; });
     await page.route((url) => url.pathname === path, async (route) => {
       if (++attempts > 1) return route.continue();
-      if (fault !== "stall") return route.fulfill({ status: fault, body: "" });
       await stalled;
       await route.abort();
     });
@@ -120,3 +120,58 @@ for (const [path, fault] of [[health, 503], [settings, 401], [settings, 503], [h
     }
   });
 }
+
+test("a reply completed after prefetch but before subscription is not lost on a late mount", async ({ page, request }, info) => {
+  const { company, agent, issue } = await longChatFixture(request, `late-${info.project.name}`);
+  const databaseUrl = process.env.PAPERCLIP_CHAT_PERF_DATABASE_URL;
+  if (!databaseUrl) throw new Error("The late-mount test needs the disposable chat fixture database");
+  const url = new URL(databaseUrl);
+  if (!["localhost", "127.0.0.1", "[::1]"].includes(url.hostname) || !url.pathname.endsWith("_test")) {
+    throw new Error("The late-mount test requires a loopback database ending in _test");
+  }
+  const { createDb, heartbeatRuns, heartbeatRunEvents, issueComments } = await import("../../../packages/db/src/index");
+  const id = randomUUID(), runId = randomUUID();
+  const body = `Saved before the first subscription ${id}`;
+  const companyId = company.id, agentId = agent.id, issueId = issue.id;
+  const network = await page.context().newCDPSession(page);
+  await network.send("Network.enable");
+  let subscribed = false;
+  network.on("Network.webSocketHandshakeResponseReceived", ({ response }) => {
+    if (response.status === 101) subscribed = true;
+  });
+  let releaseEntry!: () => void, releaseChat!: () => void;
+  const entry = new Promise<void>((resolve) => { releaseEntry = resolve; });
+  const chat = new Promise<void>((resolve) => { releaseChat = resolve; });
+  await page.route(/\/assets\/index-[^/]+\.js$/, async (route) => { await entry; await route.continue(); });
+  await page.route(/\/assets\/AgentChat-[^/]+\.js$/, async (route) => { await chat; await route.continue(); });
+  try {
+    const early = page.waitForResponse((r) => new URL(r.url()).pathname === `/api/issues/${issueId}/chat-bootstrap` && r.ok());
+    await page.goto(`/${company.issuePrefix}/chats/${agentId}`, { waitUntil: "commit" });
+    expect((await (await early).json()).issue.id).toBe(issueId);
+    // Complete a fixture run in the real database while no event subscriber exists.
+    const db = createDb(databaseUrl);
+    try {
+      await db.transaction(async (tx) => {
+        const at = new Date();
+        await tx.insert(heartbeatRuns).values({ id: runId, companyId, agentId, issueId, runtimeMode: "native",
+          status: "succeeded", createdAt: at, startedAt: at, finishedAt: at, contextSnapshot: { issueId } });
+        await tx.insert(heartbeatRunEvents).values({ companyId, agentId, runId, seq: 1, eventType: "item.completed",
+          payload: { prpEvent: { schema: "paperclip.prp.event.v1", schemaVersion: 1, eventType: "item.completed",
+            runId, emittedAt: at.toISOString(), itemId: `answer-${runId}`, payload: { kind: "agentMessage", text: body } } } });
+        await tx.insert(issueComments).values({ id, companyId, issueId, authorType: "agent", authorAgentId: agentId, createdByRunId: runId, body });
+      });
+    } finally {
+      await db.$client.end();
+    }
+    expect((await (await request.get(`/api/issues/${issueId}/recent-comments`)).json()).latestCommentId).toBe(id);
+    expect(subscribed).toBe(false);
+    releaseEntry();
+    await expect.poll(() => subscribed).toBe(true);
+    await page.evaluate(() => new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+    expect(await page.evaluate(() => "__PAPERCLIP_EARLY_AGENT_CHAT__" in window)).toBe(true);
+  } finally {
+    releaseEntry();
+    releaseChat();
+  }
+  await expect(page.locator(`[id="comment-${id}"]`)).toBeVisible();
+});

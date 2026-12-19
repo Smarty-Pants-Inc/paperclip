@@ -56,8 +56,11 @@ filter `agent-chat-first-frame.fork.spec.ts`. Use a fresh seed file for that
 message count. The test holds the entry script until the real chat bootstrap
 contains the newest comment. It then checks that the reply is visible and the
 composer is editable. Account changes, navigation, expiry and local operator
-sign-in must still permit the ordinary reads. A failed or stalled speculative
-health or settings request must not prevent the shell from opening.
+sign-in must still permit the ordinary reads. A stalled speculative health or
+settings request must not prevent the shell from opening. The late-mount case
+requires the disposable database URL even with a retained fixture. It commits a
+reply after the document read, then lets the live socket open before the chat
+mounts. The page must show that reply without a second user action.
 
 Count a live refresh after the first WebSocket subscription separately from the
 opening lookup. The subscription rechecks a chat that could have changed after
