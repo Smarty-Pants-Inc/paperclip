@@ -44,7 +44,7 @@ import { hasCommittedNativePlanWait } from "../native-runtime/native-plan-wait.j
 import { ensureNativePlanReviewCard } from "../native-runtime/native-plan-review-card.js";
 import { hasCommittedNativeConversationTurnWait, hasCommittedNativeResponseWakeWait } from "../native-runtime/native-response-wake-wait.js";
 import { listExternalReviewWaits } from "../native-runtime/external-review-wait.js";
-import { isNativeWorkspaceExportRepairCause } from "@paperclipai/shared";
+import { isNativeWorkspaceExportRepairCause, isUuidLike } from "@paperclipai/shared";
 import { pendingExternalConversationSettlement, settleSlackConversation } from "../slack-conversation-lifecycle.js";
 import { externalConversationStateSql } from "../slack-conversation-state.js";
 import { isIssueReviewPathRecoveryRun } from "./review-path-recovery.js";
@@ -163,7 +163,7 @@ import { appendHeartbeatRunEvent } from "../heartbeat-run-events.js";
 import type { StagedRunEvent } from "../heartbeat/run-lifecycle.js";
 import { emitAgentTaskRun } from "../agent-task-run-telemetry.js";
 import { budgetService, budgetServiceInTransaction } from "../budgets.js";
-import { issueRunColumns, readWorkspaceWait } from "./workspace-wait.js";
+import { issueRunColumns, readWorkspaceWait, verifiedNativeReviewWait } from "./workspace-wait.js";
 import { hasPendingLinkedApproval } from "../issue-approvals.js";
 import { pendingParkedInputCondition } from "../native-runtime/native-predispatch-input.js";
 import { isBoardOwnedBudgetBlock } from "../budget-block-ownership.js";
@@ -1090,6 +1090,8 @@ const { description: _unusedIssueDescription, ...recoveryIssueFields } = getTabl
 
 export type StrandedWorkspaceRetry = {
   issueId: string;
+  reviewStageId?: string | null;
+  waiterId: string;
   stillNeeded: (tx: Db) => Promise<boolean>;
   stageRefusal?: (write: StagedRunEvent) => void;
 };
@@ -1228,6 +1230,8 @@ export function recoveryService(
         errorCode: heartbeatRuns.errorCode,
         contextSnapshot: recoveryRunContextColumn,
         rowVersion: recoveryRunVersionColumn,
+        runtimeMode: heartbeatRuns.runtimeMode,
+        scheduledRetryReason: heartbeatRuns.scheduledRetryReason,
         livenessState: heartbeatRuns.livenessState,
         resultJson: recoveryRunResultColumn,
         startedAt: heartbeatRuns.startedAt,
@@ -5000,6 +5004,8 @@ export function recoveryService(
     // still be needed when their owner holds the issue lock.
     const workspaceWait: StrandedWorkspaceRetry = {
       issueId: issue.id,
+      waiterId: run.id,
+      reviewStageId: participantId ? parseIssueExecutionState(issue.executionState)?.currentStageId : undefined,
       stillNeeded: async tx => {
         const [current] = await tx.select(recoveryIssueFields).from(issues).where(and(
           eq(issues.companyId, issue.companyId), eq(issues.id, issue.id)));
@@ -5637,20 +5643,23 @@ export function recoveryService(
       // otherwise use the same bounded scheduler and predecessor claim.
       const { holder, workspaceWait, owed } = participant ?? stranded;
       const refusals: StagedRunEvent[] = [];
-      await using skipped = holder ? new AsyncDisposableStack() : null;
+      const withheldReview = issue.status === "in_review" && executionRecoverySource?.runtimeMode === "native" &&
+        executionRecoverySource.status === "cancelled" && executionRecoverySource.errorCode === "issue_waiting_for_response" &&
+        executionRecoverySource.scheduledRetryReason === "transient_failure" && executionRecoverySource.contextSnapshot?.workspaceWaitIssueId === issue.id;
+      await using skipped = holder || withheldReview ? new AsyncDisposableStack() : null;
+      // A skipped handoff (e.g. a late Stop) still records the scheduler's verdict.
+      skipped?.defer(async () => {
+        for (const write of refusals) {
+          const publish = await write(db);
+          publish();
+        }
+      });
       if (executionRecoverySource?.agentId === agentId && holder && skipped) {
         if (await hasPersistedDurableWaitPath(issue, holder, pass, db, owed)) {
           result.skipped += 1;
           continue;
         }
         const outcome: StrandedRecoveryOutcome = {};
-        // A skipped handoff (e.g. a late Stop) still records the scheduler's verdict.
-        skipped.defer(async () => {
-          for (const write of refusals) {
-            const publish = await write(db);
-            publish();
-          }
-        });
         const retry = await deps.scheduleRecoveryRetry?.(executionRecoverySource.id, outcome, {
           ...workspaceWait, stageRefusal: write => refusals.push(write),
         });
@@ -6025,8 +6034,33 @@ export function recoveryService(
           continue;
         }
 
-        const reviewOutcome: { retryExhausted?: boolean } = {};
-        const queued = await enqueueStrandedIssueRecovery({
+        const reviewOutcome: StrandedRecoveryOutcome = {};
+        // A transient workspace retry can be withheld *after* native selection.
+        // Keep ordinary native failures out of automatic replay. Only the same
+        // pending reviewer may continue a verified, unstarted retry, under
+        // both its predecessor claim and the original workspace pair's guard.
+        let withheld: StrandedWorkspaceRetry | undefined;
+        if (withheldReview) {
+          const { id: runId, rowVersion: version, contextSnapshot } = participantLatestRun;
+          const waiterId = readNonEmptyString(contextSnapshot?.workspaceReviewWaiterId);
+          const stage = pendingExecutionState.currentStageId;
+          if (!stage || stage !== contextSnapshot?.workspaceReviewStageId || !waiterId || !isUuidLike(waiterId) || !version) {
+            result.skipped += 1;
+            continue;
+          }
+          const [waiter] = await db.select(issueRunColumns).from(heartbeatRuns).where(and(
+            eq(heartbeatRuns.companyId, issue.companyId), eq(heartbeatRuns.id, waiterId),
+            eq(heartbeatRuns.issueId, issue.id), eq(heartbeatRuns.agentId, participantAgentId),
+          ));
+          const original = await strandedWorkspaceRun(issue, waiter, participantAgentId);
+          const guard = original.workspaceWait;
+          if (!guard || original.stopped) { result.skipped += 1; continue; }
+          withheld = { ...guard, stageRefusal: write => refusals.push(write),
+            stillNeeded: async tx => await guard.stillNeeded(tx) &&
+              await verifiedNativeReviewWait(tx, { companyId: issue.companyId, issueId: issue.id, agentId: participantAgentId, runId, version }) };
+        }
+        const queued = withheld ? await deps.scheduleRecoveryRetry?.(participantLatestRun.id, reviewOutcome, withheld)
+          : await enqueueStrandedIssueRecovery({
           issueId: issue.id,
           agentId: participantAgentId,
           reason: EXECUTION_REVIEW_PARTICIPANT_RECOVERY_REASON,
@@ -6063,6 +6097,7 @@ export function recoveryService(
             latestRun: participantLatestRun,
             notice: buildExecutionReviewParticipantRecoveryNoticeSeed(),
             recoveryCause: EXECUTION_REVIEW_PARTICIPANT_RECOVERY_REASON,
+            workspaceWait: withheld, refusals,
           });
           if (updated) {
             result.escalated += 1;

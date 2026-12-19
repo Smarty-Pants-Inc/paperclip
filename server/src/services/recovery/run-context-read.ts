@@ -2,7 +2,8 @@ import { heartbeatRuns } from "@paperclipai/db";
 import { sql } from "drizzle-orm";
 
 const recoveryContextKeys = [
-  "issueId", "taskId", "retryReason", "source", "wakeReason", "workspaceWaitIssueId",
+  "issueId", "taskId", "retryReason", "source", "wakeReason",
+  "workspaceWaitIssueId", "workspaceReviewStageId", "workspaceReviewWaiterId",
   "handoffReason", "handoffRequired", "handoffAttempt", "maxHandoffAttempts",
   "sourceRunId", "resumeFromRunId", "missingDisposition",
   "providerQuotaRetryNotBefore", "transientRetryNotBefore",

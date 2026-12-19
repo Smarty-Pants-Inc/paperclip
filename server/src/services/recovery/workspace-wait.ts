@@ -1,5 +1,9 @@
 import { agentWakeupRequests, heartbeatRuns, type Db, type issues } from "@paperclipai/db";
 import { pendingParkedInputCondition } from "../native-runtime/native-predispatch-input.js";
+import { isCancelledNativeStartup } from "../cancelled-native-startup.js";
+import { nativeRunHasNoProviderWork } from "../native-runtime/native-session-resume.js";
+import { lockSourceCoordinator } from "../source-coordinator-lock.js";
+import { hasRequiredWorkspaceRecovery } from "../workspace-restore-recovery-state.js";
 import { isUuidLike } from "@paperclipai/shared";
 import { and, eq, gt, sql } from "drizzle-orm";
 import { recordedUserStop, userStopBoundaryAt } from "../run-cancellation.js";
@@ -16,6 +20,30 @@ export const issueRunColumns = {
   retryOfRunId: heartbeatRuns.retryOfRunId, scheduledRetryReason: heartbeatRuns.scheduledRetryReason,
   runnerProfileJson: heartbeatRuns.runnerProfileJson, runtimeMode: heartbeatRuns.runtimeMode, controllerBootId: heartbeatRuns.controllerBootId,
 };
+
+/** Called with the issue locked. Selection persisted native state, not a
+ * provider turn. Require both the dispatch refusal and settled preparation;
+ * the coordinator and run locks keep the negative-work proof current. */
+export async function verifiedNativeReviewWait(tx: Db, scope: {
+  companyId: string; issueId: string; agentId: string; runId: string; version: string;
+}) {
+  const { companyId, issueId, agentId, runId } = scope;
+  const { busy, coordinator } = await lockSourceCoordinator(tx, companyId, runId);
+  if (busy || !coordinator || coordinator.issueId !== issueId) return false;
+  const [run] = await tx.select().from(heartbeatRuns).where(and(
+    eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, agentId), eq(heartbeatRuns.id, runId),
+    eq(heartbeatRuns.issueId, issueId), eq(heartbeatRuns.nativeIssueId, issueId),
+    eq(heartbeatRuns.runtimeMode, "native"), eq(heartbeatRuns.status, "cancelled"),
+    eq(heartbeatRuns.errorCode, "issue_waiting_for_response"), eq(recoveryRunVersionColumn, scope.version),
+  )).for("update");
+  const result = run?.resultJson;
+  const receipt = result?.preDispatchResponseWait as { version?: unknown; providerWorkStarted?: unknown } | undefined;
+  if (!run || result?.stopReason !== run.errorCode || result?.timeoutSource !== "stale_queued_run_gate" ||
+    receipt?.version !== 1 || receipt.providerWorkStarted !== false || typeof result.startupPreparationSettledAt !== "string" ||
+    recordedUserStop(run) || personStopOutcome(result) || result.workspaceRestoreFailure || hasRequiredWorkspaceRecovery(result) ||
+    run.runnerProfileJson?.nativeWorkspaceFinalizationOwner) return false;
+  return await isCancelledNativeStartup(tx, run, coordinator) && await nativeRunHasNoProviderWork(tx, scope, runId);
+}
 
 export async function readWorkspaceWait(db: Db,
   issue: Pick<typeof issues.$inferSelect, "companyId" | "id" | "conversationAgentId" | "conversationSessionGeneration">,
