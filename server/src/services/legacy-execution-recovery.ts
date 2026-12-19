@@ -404,6 +404,9 @@ export async function terminalizeLegacyExecution(input: {
       // retained user intent remains authoritative after that successor finishes.
       const reconciled = await findRecordedLegacyDecision(tx as unknown as Db, run, task.id, updated.resultJson);
       if (reconciled) return updated;
+      // A board hold wakes the parent immediately. The Stop already fenced selection;
+      // leave acknowledgement and lease cleanup to the preparer, not the stall sweep.
+      if (await operatorStoppedBeforeSelection(tx as unknown as Db, updated)) return updated;
       await issueRecoveryActionService(tx as unknown as Db).upsertSourceScoped({
         companyId: run.companyId,
         sourceIssueId: task.id,
@@ -647,15 +650,9 @@ export async function settleCancelledLegacyPreparation(
  * before it calls the adapter. Both writes require `status = 'running'`, so a
  * cancelled run still at `preparing` with no process, session, native or
  * execution record never reached provider work (the same proof as
- * legacy-shutdown-before-dispatch.ts). The run's preparer must also be unable
- * to unwind: either this boot's executor of the claim has not started, or the
- * claim's lease has expired and its owner is `ownerBootId`, which the caller
- * found to be this boot (with nothing running it here) or proved gone with the
- * shared prover. Without `ownerBootId` the owner is not checked (the first read).
- * Conversation-adapter runs are left at `preparing`: the stop check accepts
- * that shape for them, not `settled`.
+ * legacy-shutdown-before-dispatch.ts). This does not prove cleanup finished.
  */
-function unstartedCancelledLegacyCondition(owner: { bootId: string } | "lease_expired", ownerBootId?: string) {
+function cancelledBeforeDispatchCondition() {
   return and(
     eq(heartbeatRuns.runtimeMode, "legacy"), eq(heartbeatRuns.status, "cancelled"),
     sql`${heartbeatRuns.startedAt} is not null`, eq(heartbeatRuns.executionStage, "preparing"),
@@ -674,6 +671,29 @@ function unstartedCancelledLegacyCondition(owner: { bootId: string } | "lease_ex
     sql`not exists (select 1 from ${heartbeatRunEvents}
       where ${and(eq(heartbeatRunEvents.companyId, heartbeatRuns.companyId),
         eq(heartbeatRunEvents.runId, heartbeatRuns.id), executionStartedEventPredicate())})`,
+  )!;
+}
+
+/** Called with the terminal run locked. A marker alone cannot overrule a dispatch. */
+async function operatorStoppedBeforeSelection(tx: Db, run: Run) {
+  const startup = run.resultJson?.startupCancellation as Record<string, unknown> | undefined;
+  if (startup?.beforeNativeSelection !== true || run.status !== "cancelled" || run.errorCode !== "cancelled"
+    || !run.finishedAt || run.runtimeModeResolvedAt || claimedAdapterType(run) !== "paperclip_runner"
+    || run.resultJson?.executionRecovery !== undefined || run.resultJson?.firstTurnDispatchCommitted) return false;
+  const stop = readRunCancellation(run.resultJson);
+  if (stop?.source !== "operator" || !stop.expected || stop.initiator.type !== "user") return false;
+  const [proof] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+    eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.id, run.id), cancelledBeforeDispatchCondition(),
+  ));
+  return Boolean(proof);
+}
+
+/** Settlement also needs an executor that cannot unwind: an unstarted claim
+ * on this boot or an expired lease whose owner is proved gone after the first read.
+ * Conversation adapters need `preparing`, not `settled`, for their own Stop check. */
+function unstartedCancelledLegacyCondition(owner: { bootId: string } | "lease_expired", ownerBootId?: string) {
+  return and(
+    cancelledBeforeDispatchCondition(),
     owner === "lease_expired"
       ? and(sql`${heartbeatRuns.controllerLeaseExpiresAt} <= clock_timestamp()`,
         sql`${heartbeatRuns.resultJson}->'cancellation'->'expected' = 'true'::jsonb`,
