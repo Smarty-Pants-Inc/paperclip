@@ -2,7 +2,10 @@ import { randomUUID } from "node:crypto";
 import { copyFile, mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { eq, sql } from "drizzle-orm";
-import { expect } from "vitest";
+import { expect, vi } from "vitest";
+import { agents, authUsers, companies, companyMemberships, issues } from "@paperclipai/db";
+import { getRunLogStore } from "../run-log-store.js";
+import { AGENT_DIRECTORY_BUSY_RETRY_REASON } from "../heartbeat/agent-directory-busy.js";
 import { completionContracts, environmentLeases, environments, heartbeatRunEvents, heartbeatRuns, nativeHarnessBackups, nativeRunFinalizations } from "@paperclipai/db";
 import { heartbeatService } from "../heartbeat.js";
 import { environmentRuntimeService } from "../environment-runtime.js";
@@ -20,8 +23,8 @@ import { closeIdleWarmNativeSessionsForRestart, executePaperclipNativeSession, r
 // Same real Runner, socket, Core, database and deterministic provider as the warm retirement trace fixture.
 describeEmbeddedPostgres("admission during a warm close", () => {
   const fixture = nativeRestartFixture();
-  realProcessIt.each(["already closed", "failed turn", "idle timer"])("keeps the exact owner through collection: %s", async scenario => {
-    const idle = scenario === "idle timer";
+  realProcessIt.each(["heartbeat retry", "already closed", "failed turn", "idle timer"])("keeps the exact owner through collection: %s", async scenario => {
+    const idle = scenario === "idle timer" || scenario === "heartbeat retry";
     const first = await fixture.seedRun(`CLOSE-${randomUUID().slice(0, 8)}`);
     const { db, issueId, runId, native } = first;
     const { companyId, agentId, runtimeRoot } = fixture.current;
@@ -89,6 +92,51 @@ describeEmbeddedPostgres("admission during a warm close", () => {
       const [accepted] = await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, runId));
       expect(accepted!.resultId).toBeTruthy();
       expect(accepted!.leaseOwner).toBeNull();
+      if (scenario === "heartbeat retry") {
+        const member = randomUUID();
+        await db.insert(authUsers).values({ id: member, name: "Member", email: `${member}@example.invalid`, createdAt: new Date(), updatedAt: new Date() });
+        await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: member, membershipRole: "owner", status: "active" });
+        await db.update(companies).set({ defaultResponsibleUserId: member }).where(eq(companies.id, companyId));
+        await db.update(agents).set({ status: "idle", adapterConfig: { provider: "codex", model: "test-model", cwd: root,
+          lifecycleMode: "warm", idleTimeoutMs: 120_000 } }).where(eq(agents.id, agentId));
+        await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, runId));
+        await db.update(issues).set({ status: "todo", executionRunId: null, checkoutRunId: null, responsibleUserId: member,
+          workspaceSelection: { version: 1, source: "explicit", selection: { kind: "task_directory" } } }).where(eq(issues.id, issueId));
+        // The isolated S3 rig supplies a fresh versioned bucket; the application only needs object access.
+        const endpoint = process.env.PAPERCLIP_TEST_S3_ENDPOINT;
+        const bucket = process.env.PAPERCLIP_TEST_S3_BUCKET;
+        if (endpoint && bucket) {
+          vi.stubEnv("PAPERCLIP_STORAGE_PROVIDER", "s3");
+          vi.stubEnv("PAPERCLIP_STORAGE_S3_ENDPOINT", endpoint);
+          vi.stubEnv("PAPERCLIP_STORAGE_S3_BUCKET", bucket);
+          vi.stubEnv("PAPERCLIP_STORAGE_S3_FORCE_PATH_STYLE", "true");
+        }
+        warmSessionReleaseWait.closeTimeoutMs = 250;
+        // Invoke the actual reservation while the heartbeat holds its pre-admission run and log writer.
+        const heartbeat = heartbeatService(db, { beforeNativeRuntimeSelection: async next => {
+          await reserveWarmNativeInstructionDirectory({ companyId, agentId, runId: next, previousRunId: runId,
+            canReuse: async () => { throw new Error("closing owner reused"); } });
+          throw new Error("expected preparation to wait");
+        } });
+        const wake = await heartbeat.wakeup(agentId, { source: "on_demand", triggerDetail: "manual", reason: "manual",
+          payload: { issueId }, contextSnapshot: { issueId, taskId: issueId } });
+        expect(wake).not.toBeNull();
+        await heartbeat.resumeQueuedRuns();
+        await heartbeat.drainActiveRunExecutions();
+        const [attempt] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, wake!.id));
+        expect(attempt, attempt?.error ?? "retry").toMatchObject({ status: "cancelled", errorCode: "agent_directory_busy" });
+        const retries = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, wake!.id));
+        expect(retries).toMatchObject([{ status: "scheduled_retry", scheduledRetryReason: AGENT_DIRECTORY_BUSY_RETRY_REASON }]);
+        expect(collected).toBe(false);
+        if (endpoint && bucket) {
+          expect(attempt!.logStore).toBe("s3_segments");
+          const log = { store: "s3_segments" as const, logRef: attempt!.logRef! };
+          const store = getRunLogStore();
+          const { content } = await store.read(log);
+          await expect(store.read(log, { requireSealedBytes: Buffer.byteLength(content) })).resolves.toMatchObject({ content });
+        }
+        return;
+      }
       const check = async (action: "finish" | "deadline" | "stop" | "lease_lost") => {
         const next = randomUUID(), controller = new AbortController();
         const [successor] = await db.insert(heartbeatRuns).values({ id: next, companyId, agentId, invocationSource: "assignment",
@@ -198,6 +246,7 @@ describeEmbeddedPostgres("admission during a warm close", () => {
       expect(await readFile(saved, "utf8")).toBe("instruction data");
       await retryRelease?.();
     } finally {
+      if (scenario === "heartbeat retry") vi.unstubAllEnvs();
       warmSessionReleaseWait.closeTimeoutMs = original;
       release();
       await closeIdleWarmNativeSessionsForRestart();
