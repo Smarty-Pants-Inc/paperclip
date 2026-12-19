@@ -1,0 +1,149 @@
+import { isDeepStrictEqual } from "node:util";
+import { and, desc, eq, inArray, isNull, sql } from "drizzle-orm";
+import { activityLog, agentWakeupRequests, heartbeatRuns, issueRelations, issues, statusDecisions, type Db } from "@paperclipai/db";
+import { redactNativeResultText } from "../redaction.js";
+import { hasUnstartedChildReport } from "./native-runtime/native-child-completion-delivery.js";
+import { blockedStatusDetailsSql } from "./interruption-block-release.js";
+import {
+  buildIssueBlockersResolvedWakeStateKey,
+  findExistingIssueBlockersResolvedWakeForReadyState,
+  ISSUE_BLOCKERS_RESOLVED_WAKE_REASON,
+} from "./issue-dependency-wakeups.js";
+import { NATIVE_STATUS_COMMITTER_ACTOR_ID } from "./issue-rewake-throttle.js";
+
+// Run dispatch loads this module while the restart limits are initializing.
+// Loading recovery then would capture those limits before they are defined.
+const hasPendingWakeInteraction: typeof import("./recovery/service.js").hasPendingWakeInteraction =
+  async (...args) => (await import("./recovery/service.js")).hasPendingWakeInteraction(...args);
+
+type BlockedTask = Pick<typeof issues.$inferSelect, "id" | "companyId" | "status" | "assigneeAgentId" |
+  "conversationAgentId" | "blockedTransitionAt" | "lastStatusDecisionId" | "unblockDescriptor">;
+
+async function latestBlock(tx: Db, companyId: string, issueId: string) {
+  // A bare re-block can supersede a native decision without clearing its ID.
+  // Read the latest block, not the latest block that happens to name dependencies.
+  const [block] = await tx.select({ id: activityLog.id, actorType: activityLog.actorType, actorId: activityLog.actorId,
+    details: activityLog.details, createdAt: activityLog.createdAt }).from(activityLog).where(and(
+    eq(activityLog.companyId, companyId), eq(activityLog.entityType, "issue"), eq(activityLog.entityId, issueId),
+    inArray(activityLog.action, ["issue.created", "issue.updated"]), blockedStatusDetailsSql(activityLog.details),
+  )).orderBy(desc(activityLog.createdAt), desc(activityLog.id)).limit(1);
+  return block;
+}
+
+async function dependencyBlockActivity(tx: Db, issue: BlockedTask) {
+  const [remaining] = await tx.select({ id: issueRelations.issueId }).from(issueRelations).where(and(
+    eq(issueRelations.companyId, issue.companyId), eq(issueRelations.relatedIssueId, issue.id), eq(issueRelations.type, "blocks"),
+  )).limit(1);
+  if (remaining || await hasPendingWakeInteraction(tx, issue.companyId, issue.id)) return null;
+  const block = await latestBlock(tx, issue.companyId, issue.id);
+  const decision = block?.details;
+  if (!decision) return null;
+  if (block.actorType === "system") {
+    const owner = issue.unblockDescriptor?.owner;
+    if (block.actorId !== NATIVE_STATUS_COMMITTER_ACTOR_ID || decision.source !== "native_status_decision" ||
+        decision.reasonCode !== "durable_dependency_blocker_bound" || !issue.lastStatusDecisionId ||
+        decision.decisionId !== issue.lastStatusDecisionId || !owner || owner === "board" ||
+        !("agentId" in owner) || owner.agentId !== issue.assigneeAgentId) return null;
+    // A descriptor-only edit need not change the decision ID or the owner.
+    // Compare the complete projection written by commitNativeStatusDecision.
+    const [record] = await tx.select({ json: statusDecisions.decisionJson }).from(statusDecisions).where(and(
+      eq(statusDecisions.companyId, issue.companyId), eq(statusDecisions.issueId, issue.id),
+      eq(statusDecisions.id, issue.lastStatusDecisionId), eq(statusDecisions.applicationState, "applied"),
+      eq(statusDecisions.reasonCode, decision.reasonCode), eq(statusDecisions.toStatus, "blocked"),
+    ));
+    const descriptor = record?.json.unblockDescriptor;
+    if (!descriptor || typeof descriptor !== "object" || !("action" in descriptor) || typeof descriptor.action !== "string") return null;
+    return isDeepStrictEqual(issue.unblockDescriptor, { ...descriptor, action: redactNativeResultText(descriptor.action) })
+      ? block.id : null;
+  }
+  // REST records the dependencies in the same activity as the transition.
+  // A later relation edit alone does not turn a manual block into that decision.
+  return (block.actorType === "user" || block.actorType === "agent") && decision.status === "blocked" &&
+    (!issue.blockedTransitionAt || block.createdAt >= issue.blockedTransitionAt) &&
+    !issue.unblockDescriptor && !decision.unblockDescriptor &&
+    Array.isArray(decision.blockedByIssueIds) && decision.blockedByIssueIds.length > 0 ? block.id : null;
+}
+
+/** The caller holds the dependent's row lock and has removed these edges.
+ * After commit neither completion nor recovery can discover the old graph. */
+export async function releaseAfterLastBlockerRemoval(
+  tx: Db,
+  issue: BlockedTask,
+  removedIds: string[],
+) {
+  const { companyId, id: issueId, assigneeAgentId: agentId } = issue;
+  if (!removedIds.length || issue.status !== "blocked" || !agentId || issue.conversationAgentId) return;
+  const blockActivityId = await dependencyBlockActivity(tx, issue);
+  if (!blockActivityId) return;
+
+  // Check company scope without locking the child. Native completion and the
+  // removal serialize on the deleted relation, after their respective task locks.
+  const blockers = await tx.select({ id: issues.id }).from(issues).where(and(
+    eq(issues.companyId, companyId), inArray(issues.id, removedIds),
+  ));
+  if (blockers.length !== removedIds.length) return;
+
+  // Match the key a completion of this set would have used, not a generic empty set.
+  const ready = { companyId, dependentIssueId: issueId, blockerIssueIds: removedIds, blockedTransitionAt: issue.blockedTransitionAt };
+  if (!await findExistingIssueBlockersResolvedWakeForReadyState(tx, ready)) {
+    // A real edit resets the failed-wake backoff, just like issue.blockers_updated.
+    const { enqueueWake } = await import("./native-runtime/status-decision-committer.js");
+    await enqueueWake({ tx, companyId, issueId, agentId, reason: ISSUE_BLOCKERS_RESOLVED_WAKE_REASON,
+      idempotencyKey: buildIssueBlockersResolvedWakeStateKey(ready),
+      payload: { resolvedBlockerIssueId: removedIds[0], blockerIssueIds: removedIds, mutation: "blocker_removed", blockActivityId },
+    });
+  }
+  // Release only the wait. The source run still owns checkout and execution.
+  return { status: "todo", unblockDescriptor: null, blockedTransitionAt: null, blockedOwnerNotifiedAt: null } as const;
+}
+
+type Intent = Pick<typeof agentWakeupRequests.$inferSelect, "companyId" | "agentId" | "reason" | "payload" | "idempotencyKey">;
+
+export function isLastBlockerRemoval(intent: Intent) {
+  return intent.reason === ISSUE_BLOCKERS_RESOLVED_WAKE_REASON && intent.payload?.mutation === "blocker_removed";
+}
+
+/** A wake reason alone is not provenance: completion uses the same reason.
+ * Only the exact system dispatch receipt makes this a removal run. */
+export async function removalForRun(db: Db, run: Pick<typeof heartbeatRuns.$inferSelect,
+  "id" | "companyId" | "agentId" | "wakeupRequestId" | "contextSnapshot">) {
+  const intentId = run.contextSnapshot?.nativeStatusWakeIntentId;
+  if (!run.wakeupRequestId || typeof intentId !== "string" ||
+      run.contextSnapshot?.wakeReason !== ISSUE_BLOCKERS_RESOLVED_WAKE_REASON) return null;
+  const [receipt] = await db.select().from(agentWakeupRequests).where(and(
+    eq(agentWakeupRequests.companyId, run.companyId), eq(agentWakeupRequests.agentId, run.agentId),
+    eq(agentWakeupRequests.id, run.wakeupRequestId), eq(agentWakeupRequests.runId, run.id),
+    eq(agentWakeupRequests.requestedByActorType, "system"),
+    eq(agentWakeupRequests.requestedByActorId, `native-status-wake-dispatch:${intentId}`),
+    sql`${agentWakeupRequests.payload}->>'mutation' = 'blocker_removed'`,
+  ));
+  return receipt ?? null;
+}
+
+/** The release cleared blockedTransitionAt. Its immutable activity still
+ * distinguishes two releases of the same task with the same prerequisites. */
+export async function removalStillCurrent(db: Db, intent: Intent, issueId: string) {
+  const blockActivityId = intent.payload?.blockActivityId;
+  if (typeof blockActivityId !== "string" || intent.payload?.issueId !== issueId) return false;
+  const [task] = await db.select({ id: issues.id }).from(issues).where(and(
+    eq(issues.companyId, intent.companyId), eq(issues.id, issueId), eq(issues.status, "todo"),
+    eq(issues.assigneeAgentId, intent.agentId), isNull(issues.conversationAgentId),
+  ));
+  // The scheduler dispatches one request ID at a time. Leave a pending
+  // child report its own turn with its authorized summary, not a bare wake.
+  return Boolean(task) && (await latestBlock(db, intent.companyId, issueId))?.id === blockActivityId &&
+    !await hasPendingWakeInteraction(db, intent.companyId, issueId) &&
+    !await hasUnstartedChildReport(db, { companyId: intent.companyId, issueId, agentId: intent.agentId });
+}
+
+/** A backstop can have read the ready set before removal took the task lock.
+ * Yield only when the exact ready key already belongs to a removal. */
+export async function removalOwnsDependencyWake(tx: Pick<Db, "select">, companyId: string, key: string) {
+  const [intent] = await tx.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
+    eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.idempotencyKey, key),
+    eq(agentWakeupRequests.requestedByActorId, NATIVE_STATUS_COMMITTER_ACTOR_ID),
+    sql`${agentWakeupRequests.payload}->>'mutation' = 'blocker_removed'`,
+    inArray(agentWakeupRequests.status, ["queued", "claimed", "coalesced", "completed"]),
+  )).limit(1);
+  return Boolean(intent);
+}

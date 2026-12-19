@@ -2769,7 +2769,7 @@ export async function commitNativeStatusDecision(input: {
     if (input.decision.statusAction === "done" && issue.status !== "done") {
       const issueSvc = issueService(tx as unknown as Db);
       const dependents = await issueSvc.listWakeableBlockedDependents(
-        input.issueId,
+        input.issueId, { lockEdges: true },
       );
       const completedResultSummary = await tx
         .select({ resultJson: nativeRunResults.resultJson })

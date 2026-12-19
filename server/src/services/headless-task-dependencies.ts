@@ -29,6 +29,7 @@ import {
   type HeadlessActorContext,
 } from "./headless-common.js";
 import { extractClaimToken, verifyClaimToken } from "./headless-task-queue.js";
+import { releaseAfterLastBlockerRemoval } from "./last-blocker-removal.fork.js";
 
 function activityActorFields(actor: HeadlessActorContext) {
   return {
@@ -428,11 +429,12 @@ export async function mutateTaskDependencies(
         .onConflictDoNothing();
     }
 
+    let currentIssue = issue;
     if (removeIds.length > 0) {
       if (issue.channelId) {
         await notifyDeliveryWork(tx, DELIVERY_QUEUES.managedChannelPools, issue.channelId);
       }
-      await tx
+      const removed = await tx
         .delete(issueRelations)
         .where(
           and(
@@ -441,10 +443,16 @@ export async function mutateTaskDependencies(
             eq(issueRelations.type, "blocks"),
             inArray(issueRelations.issueId, removeIds),
           ),
-        );
+        )
+        .returning({ id: issueRelations.issueId });
+      const release = await releaseAfterLastBlockerRemoval(tx as unknown as Db, issue, removed.map(row => row.id));
+      if (release) {
+        const [updated] = await tx.update(issues).set({ ...release, statusVersion: issue.statusVersion + 1, updatedAt: new Date() })
+          .where(and(eq(issues.companyId, issue.companyId), eq(issues.id, issue.id))).returning();
+        currentIssue = updated!;
+      }
     }
 
-    let currentIssue = issue;
     if (input.releaseLease && issue.claimTokenHash !== null) {
       const now = new Date();
       await notifyDeliveryWork(tx, DELIVERY_QUEUES.claimLeaseExpiry, issue.id);
