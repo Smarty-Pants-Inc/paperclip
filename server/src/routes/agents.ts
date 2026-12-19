@@ -3029,7 +3029,8 @@ function inlineAgentFileMimeType(filename: string): string | null {
       req,
       targetAgent,
       [agentProfileChangeTargetKey(targetAgent.id)],
-      "profile",
+      // Role changes can change effective permissions, even when sent with a title.
+      hasOwn(req.body as object, "role") ? undefined : "profile",
     );
   }
 
@@ -6377,7 +6378,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
     }
 
     // Check the original validated keys before any runner options are consumed or normalized.
-    const primaryPeer = await canManagePrimaryPeer(db, req.actor, existing);
+    const primaryPeer = !hasOwn(req.body as object, "role") && await canManagePrimaryPeer(db, req.actor, existing);
     if (primaryPeer && Object.keys(req.body).some(key => key !== "expectedConfigurationRevision"
         && !(key === "status" && (req.body.status === "paused" || req.body.status === "idle"))
         && !(AGENT_PROFILE_CHANGE_CONSENT_FIELDS as readonly string[]).includes(key))) {
