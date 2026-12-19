@@ -4666,7 +4666,7 @@ export function createToolGatewayService(
       })).value;
     } catch (error) {
       if (error instanceof HttpError) {
-        // The credential's config path carries the name the operator gave it; the caller gets only the ids.
+        // A config path carries the name the operator gave the credential, so it is not passed on.
         const { credential: _credential, configPath: _configPath, ...details } = asRecord(error.details) ?? {};
         throw new ToolGatewayHttpError(error.status, error.message,
           String(details.code ?? "mcp_remote_missing_secret"), details);
