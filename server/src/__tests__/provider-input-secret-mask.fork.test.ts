@@ -145,6 +145,21 @@ describeEmbeddedPostgres("a person's input sent to a live provider outside a wak
     expect(answer?.text ?? answer?.customText).toBe("the second option, please");
   }, 60_000);
 
+  it("treats metadata as a question ID, not a path to user-defined keys, and still refuses a registered ID", async () => {
+    for (const id of ["metadata", "answers", "options", "text"]) {
+      const f = await task();
+      await createRunSecretRedactionRegistry(ctx.db).register(f.companyId, f.runId, "text");
+      const q = await answeredQuestion(f, "OK", id);
+      try {
+        const outcome = await deliverNativeQuestionResponse(ctx.db, q.interaction as never).catch((error: Error) => error.message);
+        const response = q.sent[0]?.response as { answers?: Record<string, { text?: string }> } | undefined;
+        expect.soft({ outcome, count: q.sent.length, answer: response?.answers?.[id]?.text }, id).toEqual(id === "text"
+          ? { outcome: "provider_input_unmaskable", count: 0, answer: undefined }
+          : { outcome: "queued", count: 1, answer: "OK" });
+      } finally { q.unregister(); }
+    }
+  }, 60_000);
+
   it("(b) a native question's answer is not sent when the values cannot be read: its delivery fails, to be retried", async () => {
     const f = await task();
     const q = await answeredQuestion(f, `the key is ${OUTPUT_ONLY}`);
