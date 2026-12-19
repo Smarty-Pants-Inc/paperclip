@@ -32,6 +32,7 @@ fn opted_in() -> bool {
 }
 
 struct Rig {
+    cwd: PathBuf,
     dir: PathBuf,
     config: DurableRunnerConfig,
     executor: CodexCommandExecutor,
@@ -45,10 +46,16 @@ impl Rig {
     }
 
     fn with_calls(count: usize) -> Self {
-        let session = std::env::temp_dir().join(format!("output-{}", uuid::Uuid::new_v4()));
-        fs::create_dir(&session).unwrap();
-        let dir = session.join("runner");
-        fs::create_dir(&dir).unwrap();
+        let cwd = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("output-{}", uuid::Uuid::new_v4()));
+        let session_id = uuid::Uuid::new_v4().to_string();
+        let dir = cwd
+            .join(".paperclip-runtime/paperclip-runner/sessions")
+            .join(format!("{:x}", Sha256::digest(&session_id)))
+            .join("runner");
+        fs::create_dir_all(&dir).unwrap();
         let config = DurableRunnerConfig {
             connect_url: "ws://127.0.0.1:3000/runner".into(),
             ca_bundle_path: None,
@@ -56,7 +63,7 @@ impl Rig {
             runner_instance_id: "runner-1".into(),
             environment_lease_id: "lease-1".into(),
             run_id: uuid::Uuid::new_v4().to_string(),
-            normalized_session_id: uuid::Uuid::new_v4().to_string(),
+            normalized_session_id: session_id,
             turn_id: "turn-1".into(),
             item_id: "item-1".into(),
             runner_version: "test-1".into(),
@@ -75,6 +82,7 @@ impl Rig {
         };
         let executor = CodexCommandExecutor::with_runner_config(&dir, &config);
         let mut rig = Self {
+            cwd,
             dir,
             config,
             executor,
@@ -91,7 +99,7 @@ impl Rig {
         rig.catalog = json!({"schema":TOOL_SET_SCHEMA,"schemaVersion":1,"catalogDigest":authorized_tool_catalog_digest(&tools).unwrap(),"operations":tools});
         rig.send("run.prepare", json!({
             "provider": {"provider":"pi_rpc", "driver":"pi_rpc", "providerVersion":"pi-rpc-v1",
-                "command":env!("CARGO_BIN_EXE_fake-codex-app-server"), "cwd":rig.dir, "model":"fixture/model",
+                "command":env!("CARGO_BIN_EXE_fake-codex-app-server"), "cwd":rig.cwd, "model":"fixture/model",
                 "args":["--state-file",rig.dir.join("thread.json"),"--call-log",rig.dir.join("calls.log"),"--durable-turn-ids","--tool-burst-count",count.to_string()]},
             "authorizedTools":rig.catalog
         }));
@@ -155,14 +163,18 @@ impl Rig {
         panic!("the provider did not request a tool");
     }
 
-    fn records(&self) -> Vec<Value> {
-        let path = self
-            .dir
-            .parent()
-            .unwrap()
-            .join("tool-outputs-v1")
+    fn output_dir(&self) -> PathBuf {
+        self.cwd
+            .join(".paperclip-runtime/paperclip-runner/tool-outputs-v1")
+            .join(format!(
+                "{:x}",
+                Sha256::digest(&self.config.normalized_session_id)
+            ))
             .join(&self.config.run_id)
-            .join("pending");
+    }
+
+    fn records(&self) -> Vec<Value> {
+        let path = self.output_dir().join("pending");
         if !path.exists() {
             return vec![];
         }
@@ -176,7 +188,7 @@ impl Rig {
 impl Drop for Rig {
     fn drop(&mut self) {
         let _ = self.executor.shutdown();
-        fs::remove_dir_all(self.dir.parent().unwrap()).unwrap();
+        fs::remove_dir_all(&self.cwd).unwrap();
     }
 }
 
@@ -263,12 +275,7 @@ fn lost_spool_cannot_turn_a_completed_operation_into_a_provider_reply() {
     }
     let mut rig = Rig::start();
     let reply = rig.reply(json!({"ok":true,"private":"do-not-log"}));
-    let path = rig
-        .dir
-        .parent()
-        .unwrap()
-        .join("tool-outputs-v1")
-        .join(&rig.config.run_id);
+    let path = rig.output_dir();
     let mut dirs = fs::DirBuilder::new();
     #[cfg(unix)]
     {
@@ -478,6 +485,7 @@ fn ordinary_launch_stages_nothing() {
     );
     assert!(!rig.dir.join("tool-outputs-v1").exists());
     assert!(!rig.dir.parent().unwrap().join("tool-outputs-v1").exists());
+    assert!(!rig.output_dir().exists());
 }
 
 #[test]
@@ -489,5 +497,8 @@ fn pre_mask_record_is_not_in_the_runner_backup_tree() {
     let reply = rig.reply(json!({"text":"capture location canary"}));
     rig.send("semantic_tool.result", reply);
     assert!(!rig.dir.join("tool-outputs-v1").exists());
+    let old_session = rig.dir.parent().unwrap();
+    rig.executor.shutdown().unwrap();
+    fs::rename(old_session, rig.cwd.join("restarted-session")).unwrap();
     assert_eq!(rig.records().len(), 1);
 }
