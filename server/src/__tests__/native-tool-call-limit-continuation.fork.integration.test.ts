@@ -464,6 +464,62 @@ describe("the Pi driver's per-run tool-call cap continues the task on the same s
       .toMatchObject([{ id: cap.id, status: "queued", wakeupRequestId: cap.wakeupRequestId }]);
   });
 
+  it.each(["clean", "settling", "live"])("recovers a missed checkout release after a board comment: %s predecessor", async state => {
+    const { runId, issueId, retries, issue } = await capRun({ blocker: externalBlocker, refusedFinishes: "after",
+      beforeFinish: async (task, source) => {
+        await db.update(issues).set({ checkoutRunId: source }).where(eq(issues.id, task));
+      } });
+    const successor = retries[0]!;
+    expect(issue).toMatchObject({ executionRunId: runId, checkoutRunId: runId });
+    const heartbeat = heartbeatService(db);
+    const commentId = randomUUID();
+    await db.insert(issueComments).values({ id: commentId, companyId, issueId, authorType: "user", authorUserId: userId,
+      body: "Please include the release checklist." });
+    await heartbeat.wakeup(agentId, { source: "on_demand", triggerDetail: "manual", reason: "issue_commented",
+      requestedByActorType: "user", requestedByActorId: userId, manualUserWake: true,
+      payload: { issueId, commentId }, contextSnapshot: { issueId, wakeCommentId: commentId } });
+    const task = () => db.select().from(issues).where(eq(issues.id, issueId)).then(rows => rows[0]!);
+    const split = { executionRunId: successor.id, checkoutRunId: runId };
+    expect(await task()).toMatchObject(split);
+    if (state === "settling") await db.update(heartbeatRuns).set({ runnerProfileJson: { nativeWorkspaceFinalizationOwner: "executor" } })
+      .where(eq(heartbeatRuns.id, runId));
+    if (state === "live") await db.update(heartbeatRuns).set({ status: "running", finishedAt: null }).where(eq(heartbeatRuns.id, runId));
+    // The old controller never drains. Sweep the split as a new controller, then run normal promotion.
+    await heartbeat.sweepStaleIssueLocks({ companyId, issueId });
+    const adapter = createPostgresRunDispatchAdapter(db);
+    const due = { companyId, runId: successor.id, now: successor.scheduledRetryAt! };
+    const result = await adapter.promoteOrCancelDueRetry(due);
+    if (state === "clean") {
+      expect.soft(result).toMatchObject({ outcome: "promoted" });
+      expect.soft(await task()).toMatchObject({ executionRunId: successor.id, checkoutRunId: null });
+      expect(await adapter.promoteOrCancelDueRetry(due)).toMatchObject({ outcome: "not_promoted" });
+    } else {
+      expect(result).toMatchObject({ outcome: "not_promoted" });
+      expect(await task()).toMatchObject(split);
+    }
+    const followup = await db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, companyId),
+      eq(agentWakeupRequests.requestedByActorId, userId), sql`${agentWakeupRequests.payload}->>'commentId' = ${commentId}`));
+    expect(followup).toMatchObject([{ status: "deferred_issue_execution", runId: null }]);
+    expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, runId)))
+      .toMatchObject([{ id: successor.id, status: state === "clean" ? "queued" : "scheduled_retry", wakeupRequestId: successor.wakeupRequestId }]);
+    expect(await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, successor.wakeupRequestId!)))
+      .toMatchObject([{ status: "queued", runId: successor.id }]);
+    if (state !== "clean") return;
+    const [worker] = await db.select().from(agents).where(eq(agents.id, agentId));
+    await db.update(agents).set({ adapterType: "process", adapterConfig: { command: process.execPath,
+      args: ["-e", "console.log('continued')"], cwd: process.cwd() } }).where(eq(agents.id, agentId));
+    try {
+      await heartbeat.resumeQueuedRunsForAgent(companyId, agentId);
+      await heartbeat.drainActiveRunExecutions();
+      const runs = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.issueId, issueId));
+      expect(runs.filter(row => row.id === successor.id)).toMatchObject([{ status: "succeeded" }]);
+      expect(runs.filter(row => row.contextSnapshot?.wakeCommentId === commentId)).toMatchObject([
+        { status: "succeeded", stdoutExcerpt: expect.stringContaining("continued") }]);
+    } finally {
+      await db.update(agents).set({ adapterType: worker!.adapterType, adapterConfig: worker!.adapterConfig }).where(eq(agents.id, agentId));
+    }
+  });
+
   it.each(["blocked", "reassigned", "other checkout", "Stop"])("honors %s while the cap predecessor is settling", async change => {
     const { issueId, retries } = await capRun({ blocker: externalBlocker, refusedFinishes: "after" });
     const cap = retries[0]!;
