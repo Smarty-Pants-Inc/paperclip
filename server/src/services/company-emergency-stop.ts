@@ -41,6 +41,21 @@ export interface EmergencyStopDependencies {
   ) => Promise<unknown>;
 }
 
+// An agent's sandbox Test can need Stop without ever creating a run.
+export function unconfirmedCompanyLease(companyId: string) {
+  return and(
+    eq(environmentLeases.companyId, companyId),
+    or(
+      inArray(environmentLeases.status, ["active", "pending_cleanup"]),
+      and(
+        eq(environmentLeases.status, "retained"),
+        or(isNotNull(environmentLeases.providerLeaseId), sql`coalesce(${environmentLeases.cleanupStatus}, '') <> 'success'`),
+      ),
+      eq(environmentLeases.cleanupStatus, "failed"),
+    ),
+  );
+}
+
 export async function getCompanyStopStatus(db: Db, companyId: string): Promise<CompanyStopStatus> {
   const checkedAt = new Date();
   const [company] = await db
@@ -59,17 +74,7 @@ export async function getCompanyStopStatus(db: Db, companyId: string): Promise<C
     throw notFound("Company not found");
   }
 
-  const unconfirmedLeaseWhere = and(
-    eq(environmentLeases.companyId, companyId),
-    or(
-      inArray(environmentLeases.status, ["active", "pending_cleanup"]),
-      and(
-        eq(environmentLeases.status, "retained"),
-        or(isNotNull(environmentLeases.providerLeaseId), sql`coalesce(${environmentLeases.cleanupStatus}, '') <> 'success'`),
-      ),
-      eq(environmentLeases.cleanupStatus, "failed"),
-    ),
-  );
+  const unconfirmedLeaseWhere = unconfirmedCompanyLease(companyId);
 
   const [runCounts, browserSessionRow, controllerLeaseRow, leaseCounts, activeLeaseRows, receiptRow] = await Promise.all([
     db
