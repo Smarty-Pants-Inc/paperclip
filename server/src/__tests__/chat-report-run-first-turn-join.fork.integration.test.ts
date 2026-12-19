@@ -6,6 +6,10 @@ import { agentWakeupRequests, agents, authUsers, chatCompletionDeliveries, chatT
   heartbeatRunEvents, heartbeatRuns, issueComments, issues } from "@paperclipai/db";
 import { acknowledgeChatCompletionReply } from "../services/chat-completion-delivery.js";
 import { issueService } from "../services/issues.js";
+import { deliverConversationComments } from "../services/agent-conversations.js";
+import { heartbeatService } from "../services/heartbeat.js";
+import { issueThreadInteractionService } from "../services/issue-thread-interactions.js";
+import { nativeQuestionSourceCommentId } from "../services/native-runtime/native-question-source.js";
 import { appendHeartbeatRunEvent } from "../services/heartbeat-run-events.js";
 import { claimFirstTurnQueuedInput, readFirstTurnQueuedInputReceipt } from "../services/native-runtime/first-turn-queued-input.js";
 import { deliveredQueuedCommentIds, recordTaskHistoryRead } from "../services/queued-comment-delivery.js";
@@ -57,7 +61,7 @@ describe.skipIf(!support.supported)("a chat's report run and the person's messag
     await db.insert(chatTaskHandoffs).values({ taskId, companyId, conversationId: issueId, agentId, sessionGeneration: 0 });
     await db.insert(chatCompletionDeliveries).values({ id: deliveryId, companyId, taskId, statusVersion: 1, status: "queued",
       targetRunId: reportRunId });
-    return { companyId, agentId, issueId, reportRunId, deliveryId };
+    return { companyId, agentId, issueId, reportRunId, deliveryId, taskId };
   }
 
   const send = async (f: Awaited<ReturnType<typeof chatWithQueuedReport>>, body: string) => {
@@ -334,6 +338,66 @@ describe.skipIf(!support.supported)("a chat's report run and the person's messag
     expect(await runsTaking(f, first)).toHaveLength(1);
     expect((await deferredWakes(f)).some(wake => JSON.stringify(wake.payload).includes(second))).toBe(true);
   }, 120_000);
+
+  it.each(["queue", "interrupt", "reset"] as const)("keeps %s outside the report in both preview and seal", async mode => {
+    vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", "true");
+    const f = await chatWithQueuedReport();
+    let id: string;
+    if (mode === "interrupt") {
+      // Pause at the route's actual boundary: the comment and wake have committed, but planning
+      // has not marked the wake with queuedCommentInterrupt yet.
+      const saved = await issueService(db).addComment(f.issueId, "Stop and check March", { userId: OWNER }, {
+        clientRequestId: randomUUID(), authorType: "user", chatDeliveryIntent: { mode, runId: f.reportRunId,
+          revision: randomUUID(), state: "pending", submission: { status: "unresolved" } },
+      });
+      await deliverConversationComments(db, { id: f.issueId, companyId: f.companyId, conversationAgentId: f.agentId }, heartbeatService(db).wakeup);
+      id = saved.id;
+    } else {
+      const response = await request(h.app(f.companyId, OWNER)).post(`/api/issues/${f.issueId}/comments`).send({
+        body: mode === "queue" ? "After the report, check March" : "/new\n", clientRequestId: randomUUID(),
+        ...(mode === "queue" ? { chatDelivery: { mode, runId: f.reportRunId } } : {}),
+      });
+      expect(response.status).toBe(201);
+      if (mode === "queue") expect(response.body.chatDeliveryIntent).toMatchObject({ mode, state: "pending" });
+      id = response.body.id;
+    }
+    const wakes = await deferredWakes(f);
+    expect(wakes).toHaveLength(1);
+    expect(wakes[0]!.payload?.queuedCommentInterrupt).toBeUndefined();
+    const view = await request(h.app(f.companyId, OWNER)).get(`/api/issues/${f.issueId}/queued-comments`);
+    expect(view.status).toBe(200);
+    expect.soft(view.body.firstTurnCommentIds ?? []).toEqual([]);
+    expect.soft(await seal(f)).toBeNull();
+    expect.soft(await sealed(f)).toEqual([]);
+    await accept(f);
+    await reply(f);
+    await endReport(f, "succeeded");
+    await releaseReportRun(f);
+    expect(await delivered(f, [id])).toEqual([]);
+    expect(await runsTaking(f, id)).toHaveLength(1);
+  }, 60_000);
+
+  it.each([true, false])("only a question card bound to the joined input prevents re-promotion (bound=%s)", async bound => {
+    vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", "true");
+    const f = await chatWithQueuedReport();
+    const message = await send(f, "Export March, please");
+    await seal(f);
+    expect(await sealed(f)).toEqual([message]);
+    await accept(f);
+    const sourceCommentId = await nativeQuestionSourceCommentId(db, { ...f, runId: f.reportRunId },
+      { sourceEventId: randomUUID(), turnId: "turn-1" });
+    expect(sourceCommentId).toBe(message);
+    const card = await issueThreadInteractionService(db).create({ id: f.issueId, companyId: f.companyId }, {
+      kind: "ask_user_questions", sourceRunId: f.reportRunId, ...(bound ? { sourceCommentId } : {}),
+      continuationPolicy: "wake_assignee", payload: { version: 1, questions: [{ id: "format", prompt: "Which format?",
+        selectionMode: "single", options: [{ id: "csv", label: "CSV" }, { id: "pdf", label: "PDF" }] }] },
+    }, { agentId: f.agentId, runId: f.reportRunId });
+    expect(card).toMatchObject({ status: "pending", sourceCommentId: bound ? message : null });
+    await endReport(f, "succeeded");
+    await releaseReportRun(f);
+    expect(await delivered(f, [message])).toEqual(bound ? [message] : []);
+    expect(await runsTaking(f, message)).toHaveLength(bound ? 0 : 1);
+  }, 60_000);
 
   it("a second message sent while the seal runs never joins with the first", async () => {
     vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", "true");
