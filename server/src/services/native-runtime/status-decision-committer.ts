@@ -641,6 +641,11 @@ async function validateGovernanceGate(
   return approval.id;
 }
 
+/** Compare line edges only. Never rewrite the post or collapse spaces inside a line or blank lines between paragraphs. */
+function boardReplyForComparison(body: string): string {
+  return body.trim().split(/\r?\n/).map(line => line.trim()).join("\n");
+}
+
 /** The body addComment stores for an agent's comment: links on an invented host relativized and the current user's
  * name censored as configured (issues.ts addComment). */
 async function storedAgentCommentBody(db: Db, companyId: string, body: string): Promise<string> {
@@ -2640,13 +2645,15 @@ export async function commitNativeStatusDecision(input: {
       // comment is the answer (addComment reuses only an identical body, and the masked body differs). It is
       // compared as addComment stored it, after the same link and name changes.
       // Compared here, not in SQL: the answer as written is never bound into a query, whose error text keeps its values.
-      const storedAnswer = await storedAgentCommentBody(tx as unknown as Db, input.companyId, boardReply.sourceReplyText);
+      const storedAnswer = boardReplyForComparison(
+        await storedAgentCommentBody(tx as unknown as Db, input.companyId, boardReply.sourceReplyText),
+      );
       const postedAsWritten = (await tx.select({ id: issueComments.id, body: issueComments.body }).from(issueComments).where(and(
         eq(issueComments.companyId, input.companyId), eq(issueComments.issueId, input.issueId),
         eq(issueComments.createdByRunId, input.runId), eq(issueComments.authorType, "agent"),
         eq(issueComments.authorAgentId, boardReply.source.agentId),
         isNull(issueComments.deletedAt),
-      ))).find(comment => comment.body === storedAnswer);
+      ))).some(comment => boardReplyForComparison(comment.body) === storedAnswer);
       // The answer and passive-wait receipt commit together. In particular,
       // no chat presentation authorization is supplied: this is Board-only.
       if (!postedAsWritten) await issueService(tx as unknown as Db).addComment(
