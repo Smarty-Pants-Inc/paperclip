@@ -108,9 +108,12 @@ describe.skipIf(!recoveryPostgresSupport.supported)("primary agents acting for d
   });
 
   it.each(["member", "owner"] as const)("%s's primary agent can request a peer wake, subject to wake-on-demand", async role => {
-    const { call, peer } = await conversation(role, "open");
-    expect.soft(await call(`/agents/${peer}/wakeup`, { source: "on_demand", reason: "peer message" })).toBe(202);
-    expect.soft(await call(`/agents/${peer}/heartbeat/invoke`, {})).toBe(202);
+    const { responseFor, peer } = await conversation(role, "open");
+    for (const path of ["wakeup", "heartbeat/invoke"]) {
+      const response = await responseFor(`/agents/${peer}/${path}`, { source: "on_demand", reason: "peer message" });
+      expect.soft(response.status).toBe(202);
+      expect.soft(await response.json()).toEqual({ status: "skipped", reason: "heartbeat.task_required" });
+    }
   });
 
   it("a member's primary agent can message and assign work to a peer, but not pause it", async () => {
@@ -257,6 +260,12 @@ describe.skipIf(!recoveryPostgresSupport.supported)("primary agents acting for d
       runtimeConfig: { heartbeat: { enabled: false, wakeOnDemand: false, intervalSec: 600 } },
     }, "PATCH");
     expect(response.status, "self runtime settings").toBe(owns ? 200 : 403);
+    const title = `Self assignment ${randomUUID()}`;
+    const assigned = await responseFor(`/companies/${companyId}/issues`, { title, assigneeAgentId: agentId, status: "todo" });
+    expect.soft(assigned.status, "self assignment").toBe(owns ? 201 : 403);
+    const rows = await db.select({ assignee: issues.assigneeAgentId }).from(issues)
+      .where(and(eq(issues.companyId, companyId), eq(issues.title, title)));
+    expect(rows).toEqual(owns ? [{ assignee: agentId }] : []);
   });
 
   it.each(["wakeup", "heartbeat/invoke"])("returns only the receipt for an admitted peer resume via %s", async path => {
@@ -288,6 +297,23 @@ describe.skipIf(!recoveryPostgresSupport.supported)("primary agents acting for d
     const response = await responseFor(`/agents/${agentId}/wakeup`, { source: "on_demand", payload: { issueId: assigned } });
     expect(response.status).toBe(202);
     expect(await response.json()).toMatchObject({ id: expect.any(String), agentId, companyId, contextSnapshot: expect.any(Object) });
+  });
+
+  it.each(["self", "board"] as const)("keeps the full %s invoke response", async origin => {
+    const { companyId, agentId, sender, assigned, responseFor } = await conversation("owner", "open");
+    await server.db.update(agents).set({ runtimeConfig: { heartbeat: { wakeOnDemand: true } } })
+      .where(and(eq(agents.companyId, companyId), eq(agents.id, agentId)));
+    const path = `/agents/${agentId}/heartbeat/invoke`;
+    const body = { payload: { issueId: assigned } };
+    const response = origin === "self" ? await responseFor(path, body)
+      : await fetch(`${server.apiUrl}/api${path}`, { method: "POST", body: JSON.stringify(body),
+          headers: { "Content-Type": "application/json", Cookie: await server.humanSession(sender), Origin: server.apiUrl } });
+    expect(response.status).toBe(202);
+    const receipt = await response.json() as { id: string };
+    const [row] = await server.db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId),
+      eq(heartbeatRuns.agentId, agentId), eq(heartbeatRuns.id, receipt.id)));
+    const { logSpanIndex: _index, logExcerptRef: _excerpt, ...expected } = row!;
+    expect(receipt).toEqual(JSON.parse(JSON.stringify(expected)));
   });
 
   it("does not send a restricted source task's content to the peer chat", async () => {

@@ -2774,10 +2774,10 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
       }
       const primaryAgentId = primaryAgentControlTarget(input.action, input.resource);
       if (primaryAgentId) {
-        // An agent's self permission is not its responsible person's permission to edit that
-        // person's peer. Keep the board check for self changes, not for peer communication.
+        // The peer exception is for a different agent. Keep the person's original check
+        // for self-assignment and self-edits; waking oneself is still allowed.
         const actor = primaryRuleActor.type === "agent" && primaryRuleActor.agentId === primaryAgentId
-          && input.action !== "agent:wake" && input.action !== "tasks:assign" ? input.actor : primaryRuleActor;
+          && input.action !== "agent:wake" ? input.actor : primaryRuleActor;
         const denial = await decidePrimaryAgentControl({ actor, action: input.action, companyId, agentId: primaryAgentId });
         if (denial) return denial;
       }
