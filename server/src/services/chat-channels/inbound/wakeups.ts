@@ -372,10 +372,15 @@ export function createInboundWakeups(db: Db, options: WakeupOptions) {
         });
         return true;
       }
-      const context = await db.transaction(authorizeClaimedWake).catch(async error => {
+      // The work-start check takes the endpoint row with NOWAIT. A concurrent
+      // writer of that row holds it only briefly, so retry the rolled-back
+      // check the way acceptance does instead of deferring the accepted wake
+      // by a full delivery backoff.
+      const authorizeWorkStart = () => retryChatControlAdmission(() => db.transaction(authorizeClaimedWake));
+      const context = await authorizeWorkStart().catch(async error => {
         if (!(error instanceof GitHubWakeLabelRefreshRequired)) throw error;
         githubLabels = await readCurrentGitHubWakeLabels(db, fetchImpl, error.target);
-        return db.transaction(authorizeClaimedWake);
+        return authorizeWorkStart();
       });
       if (context.delivery.state !== "processed")
         throw new Error("chat_inbound_wakeup_acceptance_not_committed");

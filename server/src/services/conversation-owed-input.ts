@@ -1,6 +1,7 @@
 import { and, asc, eq, inArray, sql } from "drizzle-orm";
 import { heartbeatRuns, issueComments, issues, type Db } from "@paperclipai/db";
 import { isUuidLike } from "@paperclipai/shared";
+import { PROSE_BESIDE_CARD_REPLY_KEY_PREFIX } from "./chat-prose-beside-card.js";
 import { authoredReportReplySql } from "./queued-comment-delivery.js";
 import { steeredReplyCoversSql } from "./steered-reply-coverage.js";
 
@@ -115,6 +116,7 @@ export async function conversationOwedInputs(db: Pick<Db, "select">, companyId: 
             and reply.author_type = 'agent' and reply.deleted_at is null and btrim(reply.body) <> ''
             and reply.body <> 'Run completed. Agent did not post a summary comment this run (transcript withheld — see run log).'
             and reply.created_at > person.created_at
+            and coalesce(reply.client_request_id, '') not like ${PROSE_BESIDE_CARD_REPLY_KEY_PREFIX + '%'}
             -- A report can also post progress and prepare files. Only the comment acknowledged
             -- by its completion delivery can answer the person who joined the opening.
             and (answer_run.context_snapshot->>'wakeReason' is distinct from 'chat_task_completed' or exists (
