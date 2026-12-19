@@ -73,7 +73,7 @@ import {
   type HeadlessActorContext,
 } from "./headless-common.js";
 import { extractClaimToken, verifyClaimToken } from "./headless-task-queue.js";
-import { cardMayReturnHeldInput, restoreHeldOnClosedCards } from "./steered-wake-release.js";
+import { cardMayReturnHeldInput, cardReturnsHeldInput, restoreHeldOnClosedCards } from "./steered-wake-release.js";
 export {
   eventMatchesFiltersAndAccess,
   filterBoardEventsBatchForSubscriber,
@@ -1080,8 +1080,10 @@ async function resolveInteractionOnIssue(
     }
     // A question declined here closes unanswered: input a chat turn held on it comes back once, in this transaction. Its
     // restored wake is then the agent's one wake for this close, so the later wake below is not made beside it.
-    const heldInputRestored = cardMayReturnHeldInput(updatedInteraction)
+    // A confirmation's accept or reject gives held input back too, and keeps its own wake: the agent learns the decision from it.
+    const restoredHere = cardReturnsHeldInput(updatedInteraction)
       && (await restoreHeldOnClosedCards(tx as unknown as Db, { companyId: updatedInteraction.companyId, cardId: updatedInteraction.id })).length > 0;
+    const heldInputRestored = restoredHere && cardMayReturnHeldInput(updatedInteraction);
 
     const lastCursor = events[events.length - 1]!.cursor;
     return {

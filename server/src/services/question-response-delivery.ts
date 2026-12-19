@@ -27,7 +27,7 @@ import { logActivity, publishActivity, type ActivityPublication } from "./activi
 import type { heartbeatService } from "./heartbeat.js";
 import { nativeSha256 } from "./native-runtime/canonical.js";
 import { crossProcessWorkEnabled } from "./cross-process-work.js";
-import { ownCardTookUpSteer } from "./steered-wake-release.js";
+import { heldInputCarriedByAnswer, ownCardTookUpSteer, settleHeldOnAnswer } from "./steered-wake-release.js";
 import { DELIVERY_QUEUES } from "./delivery-work-notifications.js";
 import type { createDeliveryWorkCoordinator } from "./delivery-work-coordinator.js";
 
@@ -645,6 +645,13 @@ export function questionResponseDeliveryService(
         .returning()
         .then((rows) => rows[0] ?? null);
       if (!row) return null;
+      // What the card's own turn held on it: carried by the answer's wake, or, with no such wake, given back once.
+      if (input.interaction.sourceRunId) {
+        await settleHeldOnAnswer(tx as unknown as Db, { companyId: input.interaction.companyId, cardId: input.interaction.id,
+          runId: input.interaction.sourceRunId, now: at,
+          wakeKey: input.status !== "failed" && (input.mode === "wake_fallback" || input.mode === "coalesced")
+            ? `question-response:${input.interaction.id}` : null });
+      }
       await logActivity(tx as unknown as Db, {
         companyId: input.interaction.companyId,
         actorType: "system",
@@ -1295,6 +1302,10 @@ export function questionResponseDeliveryService(
       ? "steering_external_chat_context_incompatible" : null;
 
     const actor = actorForInteraction(interaction);
+    // Input the card's own turn held on it that the card was not bound to: the answer's run carries it (received, not presented again).
+    const carriedHeld = interaction.sourceRunId
+      ? await heldInputCarriedByAnswer(db, { companyId: interaction.companyId, cardId: interaction.id, runId: interaction.sourceRunId })
+      : [];
     // This is a new, migration-fenced namespace. The partial unique index on
     // agent_wakeup_requests makes the wake transaction itself idempotent, so a
     // reclaimed stale worker cannot create a second continuation run.
@@ -1321,6 +1332,7 @@ export function questionResponseDeliveryService(
                   sourceCommentId: continuationSourceCommentId,
                   sourceRunId: interaction.sourceRunId,
                   externalChatContinuation: externalChatBoundary,
+                  ...(carriedHeld.length ? { carriedQuestionCommentIds: carriedHeld } : {}),
                   ...(freshSourceCommentId
                     ? {
                         wakeCommentId: freshSourceCommentId,
@@ -1343,6 +1355,7 @@ export function questionResponseDeliveryService(
                   sourceCommentId: continuationSourceCommentId,
                   sourceRunId: interaction.sourceRunId,
                   externalChatContinuation: externalChatBoundary,
+                  ...(carriedHeld.length ? { carriedQuestionCommentIds: carriedHeld } : {}),
                   ...(freshSourceCommentId
                     ? {
                         wakeCommentId: freshSourceCommentId,

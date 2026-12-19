@@ -18,7 +18,7 @@ import { nativePhotonInteraction } from "./photon/interactions.js";
 import { randomBytes } from "node:crypto";
 import { and, eq, inArray, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
-import { cardMayReturnHeldInput, restoreHeldOnClosedCards } from "./steered-wake-release.js";
+import { cardReturnsHeldInput, restoreHeldOnClosedCards } from "./steered-wake-release.js";
 import {
   chatActions,
   chatConversations,
@@ -637,8 +637,9 @@ export async function enqueueTerminalIssueInteractionChatPublications(
 ) {
   if (interaction.status === "pending") return [];
   // Every writer that gives a card its final status calls this in its own transaction. A chat turn's own card can hold the
-  // person's input it took up (steered-wake-release.ts): a card closed unanswered gives that input back here, once.
-  if (cardMayReturnHeldInput(interaction)) await restoreHeldOnClosedCards(db as Db, { companyId: interaction.companyId, cardId: interaction.id });
+  // person's input it took up (steered-wake-release.ts): a question closed unanswered, or a confirmation closed any way, gives that
+  // input back here, once.
+  if (cardReturnsHeldInput(interaction)) await restoreHeldOnClosedCards(db as Db, { companyId: interaction.companyId, cardId: interaction.id });
   const originals = (
     await db
       .select()
