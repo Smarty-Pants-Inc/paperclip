@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { PACK_CHARACTER_SETS } from "./character-sets.js";
 
 export const AGENT_PALETTE_IDS = ["bubblegum-sky", "pink-lemonade", "orchid-peach", "coral-mint", "lime-lagoon", "arctic-blue", "solar-flare", "violet-ember", "deep-tide", "coral-current", "golden-hour", "tangerine-cobalt", "electric-grove", "flamingo-jade", "cherry-pop", "turquoise-cherry", "ultraviolet-tide"] as const;
 export type AgentPaletteId = typeof AGENT_PALETTE_IDS[number];
@@ -7,13 +8,15 @@ export const AGENT_AVATAR_SIZES = [16, 20, 24, 32, 40, 48, 64, 96, 128, 256, 512
 export type AgentAvatarSize = typeof AGENT_AVATAR_SIZES[number];
 export type AgentAvatarView = "front" | "portrait";
 export type AgentAvatarBackground = "transparent" | "paperclip-dark";
+export const CHARACTER_VERSIONS: readonly string[] = ["cap-v1", ...PACK_CHARACTER_SETS.versions];
 /** sRGB PNG equivalent of index.css .dark --background: oklch(0.205 0 0). */
 export const PAPERCLIP_DARK_AVATAR_BACKGROUND = "#171717";
 export const CHARACTER_STATES = ["rest", "idle", "listening", "thinking", "working", "success", "confused", "sleepy", "loading"] as const;
 export type CharacterState = typeof CHARACTER_STATES[number];
 export const agentAppearanceSchema = z.object({
   schemaVersion: z.literal(1),
-  characterVersion: z.literal("cap-v1"),
+  // A pack's default set is shown, never stored: the record keeps cap-v1, which a server without the pack reads.
+  characterVersion: z.enum(CHARACTER_VERSIONS).transform(version => version === PACK_CHARACTER_SETS.defaultVersion ? "cap-v1" : version),
   paletteId: z.enum(AGENT_PALETTE_IDS),
   /** Company-scoped normalized image, set through the avatar upload service. */
   customAvatarAssetId: z.uuid().optional(),
@@ -39,7 +42,10 @@ export function legacyAgentAppearance(id: string): AgentAppearance {
 }
 export function resolveAgentAppearance(appearance: unknown, id = "agent"): AgentAppearance {
   const parsed = agentAppearanceSchema.safeParse(appearance);
-  return parsed.success ? parsed.data : legacyAgentAppearance(id);
+  const resolved = parsed.success ? parsed.data : legacyAgentAppearance(id);
+  // A server whose pack names a default set shows it for every cap-v1 record; an uploaded picture still wins where it can be shown.
+  const fallback = PACK_CHARACTER_SETS.defaultVersion;
+  return fallback && resolved.characterVersion === "cap-v1" ? { ...resolved, characterVersion: fallback } : resolved;
 }
 export function agentAvatarUrl(appearance: AgentAppearance, size: AgentAvatarSize = 512, scale: 1 | 2 = 1, pose: CharacterState = "rest", muted = false, background: AgentAvatarBackground = "transparent", view: AgentAvatarView = "front"): string {
   if (appearance.customAvatarAssetId) return `/api/assets/${appearance.customAvatarAssetId}/content`;
