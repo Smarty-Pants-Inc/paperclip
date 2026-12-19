@@ -18,6 +18,8 @@ import { NATIVE_TERMINAL_HOLD_HANDOFF_MS } from "./native-terminal-hold.js";
 import { createSystemRecovery } from "../system-recovery-state.js";
 import { assignedWorkSweep } from "../recovery/assigned-work-sweep.js";
 import { issueService } from "../issues.js";
+import { contextCompactionService, contextCompactionSupport } from "../context-compaction.js";
+import { models } from "@paperclipai/adapter-codex-local";
 
 // Real heartbeat, runnerd, PRP, run completion and release. The Pi command at native-session-executor.ts:25436
 // and runner-provider-launch.ts:255-262 is the process boundary. Its frames follow the Pi driver's responses:
@@ -25,7 +27,7 @@ import { issueService } from "../issues.js";
 // not sessionIdBefore, proves the requested thread. The release rig separately checks the installed Pi driver.
 describeEmbeddedPostgres("Pi provider crash at run.attach", () => {
   const fixture = nativeRestartFixture();
-  async function task(firstFault: "exit" | "timeout" = "exit", duringCrash?: "workspace" | "message" | "publication") {
+  async function task(firstFault: "exit" | "timeout" = "exit", duringCrash?: "workspace" | "message" | "publication" | "compact") {
     const { companyId, runtimeRoot, temporary } = fixture.current;
     const db = createDb(temporary.connectionString);
     const agentId = randomUUID(), issueId = randomUUID(), owner = randomUUID();
@@ -83,8 +85,11 @@ child.on('exit', code => process.exit(code ?? 0));
       createdAt: new Date(), updatedAt: new Date() });
     await db.update(companies).set({ defaultResponsibleUserId: owner }).where(eq(companies.id, companyId));
     await db.insert(companyMemberships).values({ companyId, principalId: owner, principalType: "user", status: "active", membershipRole: "owner" });
+    const model = duringCrash === "compact" ? models.map(m => `openai/${m.id}`).find(model => contextCompactionSupport({
+      adapterType: "paperclip_runner", adapterConfig: { provider: "pi_rpc", model } }).supported) : "example/model";
+    if (!model) throw new Error("No catalog model supports Pi compaction");
     await db.insert(agents).values({ id: agentId, companyId, name: "Worker", role: "engineer", status: "active", adapterType: "paperclip_runner",
-      adapterConfig: { provider: "pi_rpc", model: "example/model", lifecycleMode: "per_turn" }, runtimeConfig: {}, permissions: {} });
+      adapterConfig: { provider: "pi_rpc", model, lifecycleMode: "per_turn" }, runtimeConfig: {}, permissions: {} });
     await db.insert(issues).values({ id: issueId, companyId, title: "Check March", status: "in_progress", priority: "medium",
       assigneeAgentId: agentId, responsibleUserId: owner, createdByUserId: owner });
     let earlyPass: Promise<{ pointer: string | null; owner: string }> | undefined;
@@ -99,7 +104,7 @@ child.on('exit', code => process.exit(code ?? 0));
           criteria: contract.criteria.map(c => ({ criterionId: c.id, status: "satisfied", evidenceRefs: [] })), remainingWork: [] },
         evidence: [], verification: [], artifacts: [], attentionRequests: [] }));
       return createNativeSessionBackend(execution, { runnerInstanceId: run!.runnerInstanceId!, codexTransportFactory: recovery => {
-        const bundle = createRunnerdCodexTransport({ provider: "pi_rpc", piProxyPath: proxy, piRpcModel: "example/model",
+        const bundle = createRunnerdCodexTransport({ provider: "pi_rpc", piProxyPath: proxy, piRpcModel: model,
           runnerBinary: defaultCapabilityRunnerdBinary(), codexCommand: fakeCodexAppServer, codexArgs: [], stateDirectory: join(root, execution.session.normalizedSessionId!),
           lifecyclePolicy: execution.session.lifecyclePolicy, resumeProviderSession: recovery?.persistedSession,
           providerRecoveryPolicy: recovery?.providerRecoveryPolicy,
@@ -175,7 +180,10 @@ child.on('exit', code => process.exit(code ?? 0));
     expect(first?.status, first?.error ?? "first turn").toBe("succeeded");
     await db.update(issues).set({ status: "in_progress", completedAt: null }).where(eq(issues.id, issueId));
     await writeFile(mode, firstFault);
-    const [, crashed] = await wake();
+    const compaction = duringCrash === "compact" ? await contextCompactionService(db, { wakeup: heartbeat.wakeup }).request({
+      companyId, issue: { id: issueId, assigneeAgentId: agentId, status: "in_progress" }, userId: owner }) : null;
+    const [, crashed] = compaction ? await drain() : await wake();
+    if (compaction) expect(crashed?.contextSnapshot?.contextCompactionRequestId).toBe(compaction.requestId);
     expect(crashed?.errorCode, crashed?.error ?? "resume").toBe("native_provider_process_crashed");
     expect(crashed?.nativeSessionId).toBe(first!.nativeSessionId);
     expect(crashed!.error).toContain("run.attach");
@@ -205,13 +213,18 @@ child.on('exit', code => process.exit(code ?? 0));
       } };
   }
 
-  realProcessIt.each(["system", "move_forward", "message", "/new"])("%s takes the recorded crash continuation once", async carrier => {
+  realProcessIt.each(["system", "move_forward", "run-detail Retry", "message", "/new"])("%s takes the recorded crash continuation once", async carrier => {
     const t = await task();
     expect(await t.status()).toBe("in_progress");
     expect(await t.cards()).toHaveLength(0);
     expect(await t.holds()).toMatchObject([{ cause: "native_provider_process_crashed", ownerType: "system", status: "active" }]);
     await t.settle();
-    if (carrier === "move_forward") {
+    if (carrier === "run-detail Retry") {
+      await t.heartbeat.wakeup(t.agentId, { source: "on_demand", triggerDetail: "manual", reason: "retry_failed_run",
+        failedRunId: t.crashed.id, requestedByActorType: "user", requestedByActorId: t.owner,
+        payload: { issueId: t.issueId, taskId: t.issueId }, contextSnapshot: { actorId: t.owner, responsibleUserId: t.owner,
+          triggeredBy: "board", forceFreshSession: false } });
+    } else if (carrier === "move_forward") {
       const retry = await requestTaskRetry({ db: t.db, companyId: t.companyId, issueId: t.issueId, actorId: t.owner,
         actorSource: "local_implicit", observedRunId: t.crashed.id, retryAction: "move_forward", idempotencyKey: randomUUID() });
       expect(retry.accepted).toBe(true);
@@ -244,6 +257,31 @@ child.on('exit', code => process.exit(code ?? 0));
     if (carrier === "/new") expect(next.nativeSessionId).not.toBe(t.first.nativeSessionId);
     else expect(next).toMatchObject({ nativeSessionId: t.first.nativeSessionId, runnerProfileJson: { sessionCheckpoint: {
       sessionId: t.checkpoint.sessionId, providerSessionId: t.checkpoint.providerSessionId } } });
+  }, 120_000);
+
+  realProcessIt.each(["pending", "claimed", "selected"])("Reset Sessions wins over a %s Pi recovery", async phase => {
+    const t = await task();
+    await t.settle();
+    const reset = async () => {
+      const result = await t.heartbeat.resetRuntimeSession(t.agentId, phase === "pending" ? undefined : { taskKey: t.issueId });
+      expect(result?.clearedTaskSessions).toBe(1);
+    };
+    if (phase === "pending") await reset();
+    else if (phase === "claimed") t.edits.beforeCheckout = reset;
+    else t.edits.beforeDispatch = reset;
+    const runs = await t.recover("ok");
+    expect(await t.opens()).toEqual(["thread/start:-", t.resume]);
+    expect(await t.db.select({ id: agentTaskSessions.id }).from(agentTaskSessions).where(and(eq(agentTaskSessions.companyId, t.companyId),
+      eq(agentTaskSessions.agentId, t.agentId), eq(agentTaskSessions.taskKey, t.issueId)))).toEqual([]);
+    expect((await t.holds()).filter(h => h.status === "active")).toMatchObject([{ ownerType: "board" }]);
+    expect(await t.recover("ok")).toHaveLength(runs.length);
+  }, 120_000);
+
+  realProcessIt("Compact now cannot turn into task work after a Pi crash", async () => {
+    const t = await task("exit", "compact");
+    const runs = await t.recover("ok");
+    expect({ calls: await t.opens(), runs: runs.length }).toEqual({ calls: ["thread/start:-", t.resume], runs: 2 });
+    expect(await t.holds()).toMatchObject([{ status: "active", ownerType: "board" }]);
   }, 120_000);
 
   realProcessIt.each(["exit", "timeout"] as const)("a second %s on the same thread goes to the board once, never to a replacement", async fault => {
