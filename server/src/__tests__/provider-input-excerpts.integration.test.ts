@@ -161,6 +161,37 @@ describeEmbeddedPostgres("provider input excerpts", () => {
       .toEqual({ full: true, local: true, exact: true, supplement: true });
   });
 
+  it("keeps the whole connection string masked at the end of a long board message after registering its host and port", async () => {
+    const f = await task(true);
+    const { db } = ctx;
+    const password = randomUUID();
+    const connection = `postgres://worker:${password}@db.internal`;
+    const lead = "x".repeat(boardChatLimit + 12) + " Use ";
+    await f.register(connection);
+    const [comment] = await db.insert(issueComments).values({ companyId: f.companyId, issueId: f.issueId,
+      authorUserId: f.userId, authorType: "user", body: lead + connection }).returning();
+    const context: Record<string, unknown> = { issueId: f.issueId, taskId: f.issueId, conversationMode: true,
+      wakeReason: "issue_commented", source: "issue.comment", wakeCommentId: comment!.id, wakeCommentIds: [comment!.id] };
+    const preparation = createHeartbeatRunPreparation(db);
+    const issue = await preparation.getIssueExecutionContext(f.companyId, f.issueId);
+    const { paperclipWakePayload, safeWakeComments, safeWakeCommentContext, refreshProviderExcerpts } = await prepareHeartbeatTaskContext(db, {
+      run: { id: f.runId }, agent: f.agent, task: { issueRef: issue, issueContext: issue, context, taskSession: null },
+      policy: { trustPreset: { kind: "standard" }, experimentalInstanceSettings: {}, recovering: false },
+      services: { issuesSvc: issueService(db), getPinnedSkillTestContext: preparation.getPinnedSkillTestContext },
+    });
+    const expected = lead + REDACTED_EVENT_VALUE;
+    expect((context.paperclipWakeComment as { body: string }).body === expected).toBe(true);
+    await f.register("db.internal:5432");
+    const locals = await maskProviderInputAfterEnvironment(db, f.scope, context,
+      { paperclipWakePayload, safeWakeComments, safeWakeCommentContext }, refreshProviderExcerpts);
+    const full = (context.paperclipWakeComment as { body: string }).body;
+    const preview = locals.paperclipWakePayload?.comments[0];
+    expect({ leaked: JSON.stringify([locals, context]).includes(password), full: full === expected,
+      local: locals.safeWakeCommentContext?.body === expected, clipped: preview?.bodyTruncated,
+      prefix: preview?.body === expected.slice(0, boardChatLimit) })
+      .toEqual({ leaked: false, full: true, local: true, clipped: true, prefix: true });
+  });
+
   it("masks both edges of history before inserting the omission marker", async () => {
     const f = await task();
     const value = `Z${randomUUID()}Q`;
