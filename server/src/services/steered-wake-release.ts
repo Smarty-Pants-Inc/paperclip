@@ -93,6 +93,7 @@ export async function releaseUncoveredSteeredWakes(db: Db, input: { companyId: s
             and entered.payload#>>'{prpEvent,payload,kind}' = 'userMessage'
             and entered.payload#>>'{prpEvent,itemId}' = ${`${ack.turnId}:input:${ack.commentId}`}
             and asked.event_type = 'item.started' and asked.payload#>>'{prpEvent,itemId}' = ${callId}
+            and asked.payload#>>'{prpEvent,payload,kind}' = 'dynamicToolCall'
             and entered.seq < asked.seq
           limit 1`);
         if (readFirst.length > 0) { takenByCard = true; break; }

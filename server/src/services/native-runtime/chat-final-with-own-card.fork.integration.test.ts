@@ -35,7 +35,7 @@ suite("the final text of a chat run that makes its own card or ends yielded", ()
   const COMMENTARY = "I checked both projects. Billing owns this, so I am asking you to confirm the move.";
 
   async function chatRun(input: { disposition: "done" | "yielded"; ownCard: boolean; steered?: boolean; setting?: string;
-    parked?: boolean; commentary?: string[]; replay?: boolean; ackedSteer?: "read" | "unread"; delivery?: boolean; cardAnswered?: boolean; cardAsksAbout?: "opening" | "steer"; finalThenSteer?: "before" | "after"; cardClosed?: "cancelled" | "expired" | "dismissed"; steerEnteredAfterCard?: boolean; cardLeftPending?: boolean }) {
+    parked?: boolean; commentary?: string[]; replay?: boolean; ackedSteer?: "read" | "unread"; delivery?: boolean; cardAnswered?: boolean; cardAsksAbout?: "opening" | "steer"; finalThenSteer?: "before" | "after"; cardClosed?: "cancelled" | "expired" | "dismissed"; steerEnteredAfterCard?: boolean; cardLeftPending?: boolean; cardCallUnrecorded?: boolean }) {
     const companyId = randomUUID(), agentId = randomUUID(), issueId = randomUUID(), runId = randomUUID(), turnId = randomUUID(), sessionId = randomUUID(), userId = `user-${randomUUID()}`;
     await db.insert(authUsers).values({ id: userId, name: "Person", email: `${userId}@example.test`, createdAt: new Date(), updatedAt: new Date() });
     await db.insert(companies).values({ id: companyId, name: "Chat", issuePrefix: `C${companyId.slice(0, 7)}` });
@@ -94,7 +94,7 @@ suite("the final text of a chat run that makes its own card or ends yielded", ()
           acknowledgedAt: new Date(Date.now() - 59_000).toISOString(), combinedOpeningId: openingId } },
           // The card's receipt, as request_human_input saves it: it names the model's tool call that made the card.
           ...(cardId ? { semanticToolReceipts: { "garden-color-card": { operationId: "request_human_input", input: { idempotencyKey: "garden-color-card" },
-            result: { disposition: "applied", interaction: { id: cardId } }, callId: `pi-${turnId}-card` } } } : {}) } }).where(eq(heartbeatRuns.id, runId));
+            result: { disposition: "applied", interaction: { id: cardId } }, ...(input.cardCallUnrecorded ? {} : { callId: `pi-${turnId}-card` }) } } } : {}) } }).where(eq(heartbeatRuns.id, runId));
       if (cardId) await db.update(issueThreadInteractions).set({ idempotencyKey: "garden-color-card" }).where(eq(issueThreadInteractions.id, cardId));
       const started = (seq: number, itemId: string) => db.insert(heartbeatRunEvents).values({ companyId, runId, agentId, seq, eventType: "item.started", stream: "system", level: "info",
         sourceEventId: `${runId}:${seq}`, protocolSchemaVersion: 1, payload: { prpEvent: { turnId, normalizedSessionId: sessionId, runId, itemId, payload: { kind: "userMessage" } } } });
@@ -351,6 +351,12 @@ suite("the final text of a chat run that makes its own card or ends yielded", ()
     const settled = await chatRun({ disposition: "yielded", ownCard: true, cardAnswered: true, finalThenSteer: "before", steerEnteredAfterCard: true });
     expect(settled.released).toEqual([settled.steerId]);
     expect(settled.wakeStatus).toBe("deferred_issue_execution");
+    expect(settled.deferred).toEqual([`conversation-comment:${settled.steerId}`, `question-response:${settled.cardId}`]);
+  }, 60_000);
+
+  it("a card whose receipt names no tool call (made before calls were recorded) takes up nothing: the message goes back to its wake", async () => {
+    const settled = await chatRun({ disposition: "yielded", ownCard: true, cardAnswered: true, finalThenSteer: "before", cardCallUnrecorded: true });
+    expect(settled.released).toEqual([settled.steerId]);
     expect(settled.deferred).toEqual([`conversation-comment:${settled.steerId}`, `question-response:${settled.cardId}`]);
   }, 60_000);
 
