@@ -2,11 +2,12 @@ import { randomUUID } from "node:crypto";
 import { copyFile, mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { eq, sql } from "drizzle-orm";
-import { expect, vi } from "vitest";
-import { agents, authUsers, companies, companyMemberships, issues } from "@paperclipai/db";
+import { expect, it, vi } from "vitest";
+import { agents, authUsers, companies, companyMemberships, completionContracts, environmentLeases, environments,
+  heartbeatRunEvents, heartbeatRuns, issues, nativeHarnessBackups, nativeRunFinalizations } from "@paperclipai/db";
 import { getRunLogStore } from "../run-log-store.js";
-import { AGENT_DIRECTORY_BUSY_RETRY_REASON } from "../heartbeat/agent-directory-busy.js";
-import { completionContracts, environmentLeases, environments, heartbeatRunEvents, heartbeatRuns, nativeHarnessBackups, nativeRunFinalizations } from "@paperclipai/db";
+import { createMaintenanceS3Boundary } from "../../__tests__/helpers/maintenance/s3-boundary.js";
+import { withMaintenanceProvider } from "../../__tests__/helpers/maintenance/server-harness.js";
 import { heartbeatService } from "../heartbeat.js";
 import { environmentRuntimeService } from "../environment-runtime.js";
 import { leaseReleaseStatusForRunStatus } from "../heartbeat/run-control.js";
@@ -15,15 +16,41 @@ import type { NativeExecutionInputV1 } from "@paperclipai/paperclip-runner";
 import { createNativeSessionBackend, createRunnerdCodexTransport } from "../../vendor/paperclip-runner/index.js";
 import { describeEmbeddedPostgres, fakeCodexAppServer, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { abortRunPreparation, registerPreparationAbortController } from "../adapter-execution-control.js";
-import { AgentDirectoryPreparationDeferral, deferRunForBusyAgentDirectory } from "../heartbeat/agent-directory-busy.js";
+import { AGENT_DIRECTORY_BUSY_RETRY_REASON, AgentDirectoryPreparationDeferral, deferRunForBusyAgentDirectory } from "../heartbeat/agent-directory-busy.js";
 import { legacyControllerClaim, LegacyControllerLeaseLostError, watchLegacyControllerLease } from "../legacy-controller-lease.js";
 import { closeIdleWarmNativeSessionsForRestart, executePaperclipNativeSession, readNativeSessionIdleWork,
   reserveWarmNativeInstructionDirectory, warmSessionReleaseWait } from "./native-session-executor.js";
 
+// Always exercise the object writer. CI uses the repository's loopback SDK boundary;
+// the isolated storage rig supplies a versioned bucket. Neither path uses local logs.
+async function withObjectLog(run: () => Promise<void>) {
+  const { PAPERCLIP_TEST_S3_ENDPOINT: endpoint, PAPERCLIP_TEST_S3_BUCKET: bucket } = process.env;
+  vi.stubEnv("PAPERCLIP_STORAGE_PROVIDER", "s3");
+  vi.stubEnv("PAPERCLIP_STORAGE_S3_FORCE_PATH_STYLE", "true");
+  if (endpoint || bucket) {
+    if (!endpoint || !bucket) throw new Error("Supply both the isolated S3 endpoint and bucket");
+    vi.stubEnv("PAPERCLIP_STORAGE_S3_ENDPOINT", endpoint);
+    vi.stubEnv("PAPERCLIP_STORAGE_S3_BUCKET", bucket);
+    return run();
+  }
+  const fixture = createMaintenanceS3Boundary();
+  await withMaintenanceProvider(fixture.server, async origin => {
+    vi.stubEnv("AWS_ACCESS_KEY_ID", "owned-fixture");
+    vi.stubEnv("AWS_SECRET_ACCESS_KEY", "owned-fixture");
+    vi.stubEnv("AWS_SESSION_TOKEN", undefined);
+    vi.stubEnv("PAPERCLIP_STORAGE_S3_ENDPOINT", origin);
+    vi.stubEnv("PAPERCLIP_STORAGE_S3_BUCKET", "maintenance-test");
+    await run();
+    expect(fixture.snapshot().errors).toEqual([]);
+  });
+}
+
 // Same real Runner, socket, Core, database and deterministic provider as the warm retirement trace fixture.
 describeEmbeddedPostgres("admission during a warm close", () => {
   const fixture = nativeRestartFixture();
-  realProcessIt.each(["heartbeat retry", "already closed", "failed turn", "idle timer"])("keeps the exact owner through collection: %s", async scenario => {
+  // The native CI lane promises the binaries. Missing binaries there are a failure, not a skip.
+  const runCase = process.env.PAPERCLIP_CI_NATIVE_RUNNER_LANE === "1" ? it : realProcessIt;
+  runCase.each(["heartbeat retry", "already closed", "failed turn", "idle timer"])("keeps the exact owner through collection: %s", async scenario => {
     const idle = scenario === "idle timer" || scenario === "heartbeat retry";
     const first = await fixture.seedRun(`CLOSE-${randomUUID().slice(0, 8)}`);
     const { db, issueId, runId, native } = first;
@@ -102,39 +129,30 @@ describeEmbeddedPostgres("admission during a warm close", () => {
         await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, runId));
         await db.update(issues).set({ status: "todo", executionRunId: null, checkoutRunId: null, responsibleUserId: member,
           workspaceSelection: { version: 1, source: "explicit", selection: { kind: "task_directory" } } }).where(eq(issues.id, issueId));
-        // The isolated S3 rig supplies a fresh versioned bucket; the application only needs object access.
-        const endpoint = process.env.PAPERCLIP_TEST_S3_ENDPOINT;
-        const bucket = process.env.PAPERCLIP_TEST_S3_BUCKET;
-        if (endpoint && bucket) {
-          vi.stubEnv("PAPERCLIP_STORAGE_PROVIDER", "s3");
-          vi.stubEnv("PAPERCLIP_STORAGE_S3_ENDPOINT", endpoint);
-          vi.stubEnv("PAPERCLIP_STORAGE_S3_BUCKET", bucket);
-          vi.stubEnv("PAPERCLIP_STORAGE_S3_FORCE_PATH_STYLE", "true");
-        }
         warmSessionReleaseWait.closeTimeoutMs = 250;
-        // Invoke the actual reservation while the heartbeat holds its pre-admission run and log writer.
-        const heartbeat = heartbeatService(db, { beforeNativeRuntimeSelection: async next => {
-          await reserveWarmNativeInstructionDirectory({ companyId, agentId, runId: next, previousRunId: runId,
-            canReuse: async () => { throw new Error("closing owner reused"); } });
-          throw new Error("expected preparation to wait");
-        } });
-        const wake = await heartbeat.wakeup(agentId, { source: "on_demand", triggerDetail: "manual", reason: "manual",
-          payload: { issueId }, contextSnapshot: { issueId, taskId: issueId } });
-        expect(wake).not.toBeNull();
-        await heartbeat.resumeQueuedRuns();
-        await heartbeat.drainActiveRunExecutions();
-        const [attempt] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, wake!.id));
-        expect(attempt, attempt?.error ?? "retry").toMatchObject({ status: "cancelled", errorCode: "agent_directory_busy" });
-        const retries = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, wake!.id));
-        expect(retries).toMatchObject([{ status: "scheduled_retry", scheduledRetryReason: AGENT_DIRECTORY_BUSY_RETRY_REASON }]);
-        expect(collected).toBe(false);
-        if (endpoint && bucket) {
+        await withObjectLog(async () => {
+          // Invoke the actual reservation while the heartbeat holds its pre-admission run and log writer.
+          const heartbeat = heartbeatService(db, { beforeNativeRuntimeSelection: async next => {
+            await reserveWarmNativeInstructionDirectory({ companyId, agentId, runId: next, previousRunId: runId,
+              canReuse: async () => { throw new Error("closing owner reused"); } });
+            throw new Error("expected preparation to wait");
+          } });
+          const wake = await heartbeat.wakeup(agentId, { source: "on_demand", triggerDetail: "manual", reason: "manual",
+            payload: { issueId }, contextSnapshot: { issueId, taskId: issueId } });
+          expect(wake).not.toBeNull();
+          await heartbeat.resumeQueuedRuns();
+          await heartbeat.drainActiveRunExecutions();
+          const [attempt] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, wake!.id));
+          expect(attempt, attempt?.error ?? "retry").toMatchObject({ status: "cancelled", errorCode: "agent_directory_busy" });
+          const retries = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, wake!.id));
+          expect(retries).toMatchObject([{ status: "scheduled_retry", scheduledRetryReason: AGENT_DIRECTORY_BUSY_RETRY_REASON }]);
+          expect(collected).toBe(false);
           expect(attempt!.logStore).toBe("s3_segments");
           const log = { store: "s3_segments" as const, logRef: attempt!.logRef! };
           const store = getRunLogStore();
           const { content } = await store.read(log);
           await expect(store.read(log, { requireSealedBytes: Buffer.byteLength(content) })).resolves.toMatchObject({ content });
-        }
+        });
         return;
       }
       const check = async (action: "finish" | "deadline" | "stop" | "lease_lost") => {
