@@ -10,7 +10,6 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { createInterface } from "node:readline";
-import { setTimeout as sleep } from "node:timers/promises";
 import { promisify } from "node:util";
 import { and, eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
@@ -149,7 +148,7 @@ describe("a reopened sandbox proves its Runners ended before their files are sav
   // each Runner of an ended run is stopped by its exact identity, and runnerd's own `reap-lineage` stops what its
   // journal recorded and proves it gone. Each sandbox is a real process tree under an init that adopts its
   // orphans, as a sandbox's init does; the reap runs the built runnerd, as the remote sandbox does.
-  // A reap that a machine orphan refuses waits for it and runs again (`sandboxRunner` below), so a case can take longer.
+  // A reap that a machine orphan refuses runs again (`sandboxRunner` below), so a case can take longer.
   describeWithRunnerd("without a new boot, an ended run's Runner is stopped and its recorded lineage reaped first", { timeout: 120_000 }, () => {
     let db: ReturnType<typeof createDb>;
     let database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>> | undefined;
@@ -248,8 +247,18 @@ if(mode==="tool_then_exit")process.exit(0);setInterval(()=>{},1000)`;
         JSON.stringify({ schema: `paperclip.runner.process-lineage-writer.v${JOURNAL_VERSION}`, writer }));
       const tools = box.tool ? [[box.tool.pid, box.tool.started]] : [];
       await fs.writeFile(path.join(directory, "lineage-1.json"), JSON.stringify({ schema: `paperclip.runner.process-lineage.v${JOURNAL_VERSION}`,
-        writer, root: null, members: tools, groups: tools, sessions: tools,
-        sampled_through: Math.max(box.runner.started, box.tool?.started ?? 0) }));
+        writer, root: null, members: tools, groups: tools, sessions: tools, sampled_through: await ticksNow() }));
+    }
+    /** The clock tick a process starting now gets: a live Runner's sampler reads the table up to the moment it writes. */
+    const ticksNow = async () => Number((await exec("sh", ["-c", "cut -d ' ' -f 22 /proc/self/stat"])).stdout.trim());
+    /** Moves a journal's last sample to now, as a live Runner's sampler does each time it reads the process table. */
+    async function sampleJournalAgain(directory: string) {
+      const now = await ticksNow();
+      for (const name of await fs.readdir(directory).catch(() => [] as string[])) {
+        if (!/^lineage-.*\.json$/.test(name)) continue;
+        const record = JSON.parse(await fs.readFile(path.join(directory, name), "utf8"));
+        await fs.writeFile(path.join(directory, name), JSON.stringify({ ...record, sampled_through: now }));
+      }
     }
     /** The version of runnerd's lineage journal and writer marker schemas. */
     const JOURNAL_VERSION = 1;
@@ -258,22 +267,25 @@ if(mode==="tool_then_exit")process.exit(0);setInterval(()=>{},1000)`;
     // A real sandbox's process table holds only the sandbox's processes. Here the sandbox is a directory on the
     // machine running the suites, so the reap reads that machine's whole table. An orphan that another suite leaves
     // there after this Runner's last sample cannot be told from one of the Runner's tools, and the reap refuses it
-    // (`unattributed_orphan`), as it must. In the native Runner lane, a suite that runs the real Runner launch script
-    // on the host leaves one: the launch detaches the Runner's stderr trimmer (a double fork), an orphan that loops
-    // every 15 s while its Runner lives. A refusal that names only processes outside this case's sandboxes is the
-    // machine's, not the sandbox's: the sandbox's runner waits up to 20 s for those processes to exit and runs the
-    // reap again, at most four times. Any other refusal, or one that names a process of this sandbox, is returned
-    // as it is.
+    // (`unattributed_orphan`), as it must. In the native Runner lane, suites that run the real Runner launch script
+    // on the host leave them all the time: each launch detaches the Runner's stderr trimmer (a double fork), an orphan
+    // that loops every 15 s while its Runner lives. The journal here is written by hand at the start of a case, so it
+    // stops sampling there, and every such orphan born later counts. A real Runner's sampler keeps reading the table
+    // until the Runner is stopped, which moves its last sample past the processes that are not in its lineage. So a
+    // refusal that names only processes outside this case's sandboxes is the machine's, not the sandbox's: the
+    // sandbox's runner samples the journal again, as that sampler would, and runs the reap again, at most six times.
+    // Any other refusal, or one that names a process of this sandbox, is returned as it is.
     const sandboxRunner: CommandManagedRuntimeRunner = { execute: async input => {
       for (let attempt = 1; ; attempt++) {
         const result = await runner.execute(input);
-        if (input.args?.[2] !== "paperclip-runner-lineage-reap" || attempt === 4) return result;
+        if (input.args?.[2] !== "paperclip-runner-lineage-reap" || attempt === 6) return result;
         let report: { reason?: unknown; remaining?: unknown };
         try { report = JSON.parse(result.stdout.trim().split("\n").pop() ?? ""); } catch { return result; }
         const remaining = Array.isArray(report.remaining) ? report.remaining.filter(pid => typeof pid === "number") : [];
         const own = sandboxProcesses();
         if (report.reason !== "unattributed_orphan" || !remaining.length || remaining.some(pid => own.has(pid))) return result;
-        for (const until = Date.now() + 20_000; remaining.some(alive) && Date.now() < until;) await sleep(100);
+        // The reap's journal directory: the Runner's state (a reap) or the kept copy it replays from.
+        await sampleJournalAgain(path.join(input.args[4]!, "process-lineage"));
       }
     } };
     const lineageEnded = (companyId: string) => sandboxRunnerLineageEnded({ db, companyId, runner: sandboxRunner, runtimeRoot });
