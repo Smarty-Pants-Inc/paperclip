@@ -14,6 +14,9 @@ use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
+#[cfg(test)]
+mod cold_replay;
+
 pub(super) const FAILURE: &str = "tool_output_custody_write_failed";
 pub(super) fn enabled(provider: &str) -> bool {
     provider == "pi_rpc" && std::env::var("PAPERCLIP_TOOL_OUTPUT_CUSTODY").as_deref() == Ok("1")
