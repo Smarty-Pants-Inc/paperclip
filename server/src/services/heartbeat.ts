@@ -4450,6 +4450,11 @@ export function heartbeatService(
       } catch (err) {
         if (err instanceof ConfigurationSupersededFailure) throw err;
         await persistUsageCaptureFailure?.();
+        if (err instanceof AgentDirectoryPreparationDeferral) {
+          await runOutput.closeDeferredAttempt(runLogStore).catch(() => {
+            logger.warn({ runId }, "failed to finalize run log before deferring preparation");
+          });
+        }
         let agentDirectoryDeferral: Awaited<ReturnType<typeof deferRunForBusyAgentDirectory>>;
         try {
           agentDirectoryDeferral = await deferRunForBusyAgentDirectory(db, {
