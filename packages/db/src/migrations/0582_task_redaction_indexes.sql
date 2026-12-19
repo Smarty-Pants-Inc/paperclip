@@ -1,0 +1,3 @@
+CREATE INDEX CONCURRENTLY IF NOT EXISTS "heartbeat_runs_secret_redaction_ctx_issue_idx" ON heartbeat_runs (company_id, (context_snapshot ->> 'issueId')) WHERE jsonb_typeof(context_snapshot -> 'paperclipSecretRedactions') = 'array' and context_snapshot -> 'paperclipSecretRedactions' <> '[]'::jsonb;
+--> statement-breakpoint
+CREATE INDEX CONCURRENTLY IF NOT EXISTS "heartbeat_runs_secret_redaction_paperclip_issue_idx" ON heartbeat_runs (company_id, ((context_snapshot -> 'paperclipIssue') ->> 'id')) WHERE jsonb_typeof(context_snapshot -> 'paperclipSecretRedactions') = 'array' and context_snapshot -> 'paperclipSecretRedactions' <> '[]'::jsonb;
