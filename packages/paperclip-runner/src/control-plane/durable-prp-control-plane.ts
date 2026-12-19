@@ -3900,7 +3900,7 @@ export class DurablePrpControlPlane {
     this.#store.useExternalPersistence();
     this.#persistCheckpoint = persist;
     this.#loadPersistedRecord = options?.loadRecord ?? null;
-    this.#toolOutputAdmissions = options?.toolOutputAdmissions === true;
+    this.#toolOutputAdmissions = this.#requireToolOutputAdmissions && options?.toolOutputAdmissions === true;
     this.#publishedState = this.#captureCheckpointAndPublication().published;
     const core = this;
     this.#publishedStore = { path: this.#store.path, get state() { return core.#visibleState(); } };
@@ -4003,7 +4003,7 @@ export class DurablePrpControlPlane {
           if (admissions.length) Object.assign(checkpoint, { toolOutputAdmissions: admissions });
         }
         await persist(checkpoint);
-        if (process.env.PAPERCLIP_TOOL_OUTPUT_CUSTODY === "1") {
+        if (this.#toolOutputAdmissions) {
           // Use only this committed snapshot, not the possibly newer working
           // state. Cold successors have already rotated the old authority.
           for (const [key, text] of checkpoint.changedRecords) {
@@ -6264,7 +6264,7 @@ export class DurablePrpControlPlane {
     if (turnStart) crashPoint("runner.turn_start.after_runner_accept_before_controller_checkpoint");
     command.status = status;
     command.result = structuredClone(result);
-    if (status === "failed" && command.type === "semantic_tool.result") {
+    if (this.#toolOutputAdmissions && status === "failed" && command.type === "semantic_tool.result") {
       // Failure stays pinned even if the controller cannot stage the private
       // copy. Never return a proof then, and never retry the underlying tool.
       try {

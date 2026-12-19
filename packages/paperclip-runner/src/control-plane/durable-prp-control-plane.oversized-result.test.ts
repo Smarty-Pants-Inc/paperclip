@@ -297,7 +297,7 @@ describe("semantic tool output custody", () => {
     process.env.PAPERCLIP_HOME = root;
     process.env.PAPERCLIP_TOOL_OUTPUT_CUSTODY = "1";
     const core = new DurablePrpControlPlane({ stateDirectory: resolve(root, "plane"), identity, expectedRunnerVersion, expectedRunnerDigest,
-      onSemanticToolInput: async () => ({ result: original }) });
+      requireToolOutputAdmissions:true, onSemanticToolInput: async () => ({ result: original }) });
     const writing = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
     core.setCheckpointPersistence(async checkpoint => {
       const text = checkpoint.records.get("command:1");
@@ -305,7 +305,7 @@ describe("semantic tool output custody", () => {
         writing.resolve(); await release.promise;
         writeFileSync(resolve(root, "stored.json"), text, {mode:0o600});
       }
-    });
+    }, {toolOutputAdmissions:true});
     let runner: Runner | undefined;
     try {
       await core.start();
@@ -345,8 +345,8 @@ describe("semantic tool output custody", () => {
 
       // A cold successor has its own authority and no access to A's bearer.
       const next = { ...identity, runId: "00000000-0000-4000-8000-000000000125", runnerInstanceId: "next-runner" };
-      const successor = new DurablePrpControlPlane({ stateDirectory: resolve(root, "next"), identity: next, expectedRunnerVersion, expectedRunnerDigest });
-      successor.setCheckpointPersistence(async cp => writeFileSync(resolve(root, "next-header"), cp.records.get("header")!));
+      const successor = new DurablePrpControlPlane({ stateDirectory: resolve(root, "next"), identity: next, expectedRunnerVersion, expectedRunnerDigest, requireToolOutputAdmissions:true });
+      successor.setCheckpointPersistence(async cp => writeFileSync(resolve(root, "next-header"), cp.records.get("header")!), {toolOutputAdmissions:true});
       let peer: Runner | undefined;
       try {
         await successor.start();
