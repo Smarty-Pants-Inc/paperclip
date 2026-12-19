@@ -8075,6 +8075,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
             }).then(result => result.comment ?? undefined)
           : addComment.mutateAsync({ body, reopen, attachmentIds, clientRequestId, runSettings,
               chatDelivery: issue?.conversationAgentId ? delivery : undefined });
+      pendingCommentIssueIdRef.current = issueId ?? null;
       pendingCommentSubmissionRef.current = submission;
       try {
         return await submission;
@@ -8084,7 +8085,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
         }
       }
     },
-    [addComment, addCommentAndReassign, issue?.conversationAgentId],
+    [addComment, addCommentAndReassign, issue?.conversationAgentId, issueId],
   );
   const handleCommentImageUpload = useCallback(
     async (file: File) => {
@@ -10122,7 +10123,12 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
                   restoredStoppedCommentIds={restoredStoppedCommentIds}
                   onRestoreReady={retryCancelledReturns}
                   onStopResponse={canManageTreeControl
-                    ? (runId) => stopResponse.mutateAsync(runId)
+                    ? async (runId) => {
+                        const sending = pendingCommentSubmissionRef.current;
+                        const target = pendingCommentIssueIdRef.current;
+                        if (sending && target && issueCacheRefs.includes(target)) await Promise.allSettled([sending]);
+                        await stopResponse.mutateAsync(runId);
+                      }
                     : undefined}
                   onStopStartingResponse={canManageTreeControl
                     ? stopStartingResponse
