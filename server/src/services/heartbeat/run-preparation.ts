@@ -95,6 +95,7 @@ import {
   type MissingRuntimeBinding,
 } from "../secrets.js";
 import { createToolGatewayService } from "../tool-gateway.js";
+import { withIgnoredAssignedMcpNewUnboundProfileInsert } from "../assigned-mcp-invalidation-guard.js";
 import { toolAccessService } from "../tool-access.js";
 import { isNativeRuntimeAssignmentProfile } from "../tool-access/profiles/native-assignment.js";
 import {
@@ -925,10 +926,37 @@ async function resolveRuntimeMcpAssignment(input: {
   db: Db;
   agent: RuntimeMcpAgent;
   runId: string;
+  expectedAssignmentDigest?: string | null;
   runIdentity?: RuntimeMcpRunIdentity;
 }) {
   const access = toolAccessService(input.db);
-  const [effective, runIdentity, prefetchedGithubBotConnectionIds] = await Promise.all([
+  const findProfileWithGateways = (targetProfileKey: string) =>
+    input.db
+      .select({
+        profile: toolProfiles,
+        gateway: toolMcpGateways,
+      })
+      .from(toolProfiles)
+      .leftJoin(
+        toolMcpGateways,
+        and(
+          eq(toolMcpGateways.companyId, input.agent.companyId),
+          eq(toolMcpGateways.profileId, toolProfiles.id),
+          eq(toolMcpGateways.status, "active"),
+          isNull(toolMcpGateways.archivedAt),
+        ),
+      )
+      .where(
+        and(
+          eq(toolProfiles.companyId, input.agent.companyId),
+          eq(toolProfiles.profileKey, targetProfileKey),
+        ),
+      );
+  const expectedProfileKey =
+    typeof input.expectedAssignmentDigest === "string" && input.expectedAssignmentDigest.length > 0
+      ? `native:${input.agent.id}:${input.expectedAssignmentDigest}`
+      : null;
+  const [effective, runIdentity, prefetchedGithubBotConnectionIds, prefetchedProfileGatewayRows] = await Promise.all([
     access.getEffectiveToolAssignmentsForAgent(
       input.agent.companyId,
       input.agent.id,
@@ -960,6 +988,7 @@ async function resolveRuntimeMcpAssignment(input: {
           input.runIdentity.issueId,
         )
       : Promise.resolve(null),
+    expectedProfileKey ? findProfileWithGateways(expectedProfileKey) : Promise.resolve(null),
   ]);
   const [resolvedInstalledConnections, githubBotConnectionIds, spekoConnectionIds] = await Promise.all([
     runIdentity?.activeIdentityContextId
@@ -1062,7 +1091,8 @@ async function resolveRuntimeMcpAssignment(input: {
   const assignedTools = effective.allowedTools.filter((tool) =>
     assignedConnectionIds.has(tool.connectionId),
   );
-  return { access, effective, readPermittedNotInstalledConnections, assignedConnections, assignedTools, leftOutForHealth };
+  return { access, effective, readPermittedNotInstalledConnections, assignedConnections, assignedTools, leftOutForHealth,
+    expectedProfileKey, prefetchedProfileGatewayRows, findProfileWithGateways };
 }
 
 /** Connections permitted to this run but left out of its tools for their health (the run's notice). */
@@ -1077,8 +1107,8 @@ export async function buildPaperclipRuntimeMcpServers(input: {
   expectedAssignmentDigest?: string | null;
   runIdentity?: RuntimeMcpRunIdentity;
 }): Promise<AdapterRuntimeMcpServer[]> {
-  const { access, effective, readPermittedNotInstalledConnections, assignedConnections, assignedTools, leftOutForHealth } =
-    await resolveRuntimeMcpAssignment(input);
+  const { access, effective, readPermittedNotInstalledConnections, assignedConnections, assignedTools, leftOutForHealth,
+    expectedProfileKey, prefetchedProfileGatewayRows, findProfileWithGateways } = await resolveRuntimeMcpAssignment(input);
   const service = createToolGatewayService(input.db);
   if (assignedConnections.length === 0 || leftOutForHealth.length) {
     const permittedNotInstalledConnections = assignedConnections.length === 0
@@ -1112,29 +1142,10 @@ export async function buildPaperclipRuntimeMcpServers(input: {
     return [];
   }
   const profileKey = `native:${input.agent.id}:${assignmentDigest}`;
-  const findProfileWithGateways = () =>
-    input.db
-      .select({
-        profile: toolProfiles,
-        gateway: toolMcpGateways,
-      })
-      .from(toolProfiles)
-      .leftJoin(
-        toolMcpGateways,
-        and(
-          eq(toolMcpGateways.companyId, input.agent.companyId),
-          eq(toolMcpGateways.profileId, toolProfiles.id),
-          eq(toolMcpGateways.status, "active"),
-          isNull(toolMcpGateways.archivedAt),
-        ),
-      )
-      .where(
-        and(
-          eq(toolProfiles.companyId, input.agent.companyId),
-          eq(toolProfiles.profileKey, profileKey),
-        ),
-      );
-  const profileGatewayRows = await findProfileWithGateways();
+  const profileGatewayRows =
+    prefetchedProfileGatewayRows !== null && expectedProfileKey === profileKey
+      ? prefetchedProfileGatewayRows
+      : await findProfileWithGateways(profileKey);
   let profile = profileGatewayRows[0]?.profile;
   let gateway = profileGatewayRows
     .map((row) => row.gateway)
@@ -1182,23 +1193,25 @@ export async function buildPaperclipRuntimeMcpServers(input: {
     // selector here: truncating or replacing them with connection-wide grants
     // would either lose assigned tools or authorize tools outside this snapshot.
     try {
-      profile = await access.createProfileRow(input.agent.companyId, {
-        profileKey,
-        name: `Native ${input.agent.id.slice(0, 8)} ${assignmentDigest.slice(0, 12)}`,
-        description: "Immutable Paperclip Runner MCP assignment profile.",
-        status: "active",
-        defaultAction: "deny",
-        metadata: {
-          source: "paperclip_runner",
-          agentId: input.agent.id,
-          assignmentDigest,
-        },
-        entries,
-      });
+      profile = await withIgnoredAssignedMcpNewUnboundProfileInsert(() =>
+        access.createProfileRow(input.agent.companyId, {
+          profileKey,
+          name: `Native ${input.agent.id.slice(0, 8)} ${assignmentDigest.slice(0, 12)}`,
+          description: "Immutable Paperclip Runner MCP assignment profile.",
+          status: "active",
+          defaultAction: "deny",
+          metadata: {
+            source: "paperclip_runner",
+            agentId: input.agent.id,
+            assignmentDigest,
+          },
+          entries,
+        }),
+      );
     } catch (error) {
       if (!isUniqueViolation(error, "tool_profiles_company_key_uq") &&
           !isUniqueViolation(error, "tool_profiles_company_name_uq")) throw error;
-      const retryRows = await findProfileWithGateways();
+      const retryRows = await findProfileWithGateways(profileKey);
       profile = retryRows[0]?.profile;
       gateway = retryRows
         .map((row) => row.gateway)
