@@ -2976,9 +2976,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
       resource: { type: "agent", companyId: targetAgent.companyId, agentId: targetAgent.id },
       scope: changeScope,
     });
-    if (decision.allowed) {
-      return;
-    }
+    if (decision.allowed) return decision;
 
     if (decision.reason === "deny_missing_consent" && req.actor.type === "agent" && targetKeys.length > 0) {
       try {
@@ -3001,9 +2999,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
         resource: { type: "agent", companyId: targetAgent.companyId, agentId: targetAgent.id },
         scope: { ...changeScope, consentedChange: true },
       });
-      if (consentedDecision.allowed) {
-        return;
-      }
+      if (consentedDecision.allowed) return consentedDecision;
       throw forbidden(consentedDecision.explanation, authorizationDeniedDetails(consentedDecision));
     }
 
@@ -3013,7 +3009,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
   async function assertCanManageInstructionsPath(req: Request, targetAgent: { id: string; companyId: string }) {
     // A rename removes the original file, so it needs the same authority as a deletion.
     const removesFile = req.method === "DELETE" || (req.method === "PUT" && req.body.renameTo !== undefined);
-    await assertCanApplyProtectedAgentChange(
+    return assertCanApplyProtectedAgentChange(
       req,
       targetAgent,
       [agentInstructionsChangeTargetKey(targetAgent.id)],
@@ -6031,8 +6027,11 @@ function inlineAgentFileMimeType(filename: string): string | null {
     const id = req.params.id as string;
     const existing = await getAccessibleResource(req, res, svc.getById(id), "Agent not found");
     if (!existing) return;
-    await assertCanManageInstructionsPath(req, existing);
+    const permission = await assertCanManageInstructionsPath(req, existing);
     assertExternalInstructionsAdmin(req, existing);
+    // Projection releases the agent lock before the configuration writer acquires it.
+    const peerRevision = permission.reason === "allow_primary_peer_management"
+      ? agentConfigurationRevision(existing) : undefined;
     const effectiveBundleMode = req.body.mode ?? agentInstructionsBundleMode(existing) ?? "managed";
     if (effectiveBundleMode === "external") {
       assertInstanceAdmin(req);
@@ -6049,6 +6048,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
       id,
       { adapterConfig: normalizedAdapterConfig },
       {
+        ...(peerRevision ? { expectedConfigurationRevision: peerRevision } : {}),
         recordRevision: {
           createdByAgentId: actor.agentId,
           createdByUserId: actor.actorType === "user" ? actor.actorId : null,

@@ -472,6 +472,7 @@ import {
   authorizationDeniedDetails,
   authorizationService,
   ownerPrimaryAccess,
+  issueListReadAccess,
   issueReadSqlCondition,
   readInstanceAdmin,
   projectReadSqlCondition,
@@ -3598,6 +3599,7 @@ function safeRefererPath(req: Request): string | null {
 function issueListRequestKey(input: {
   req: Request;
   companyId: string;
+  ownerGeneration: string | null;
   normalizedQuery: Record<string, unknown>;
   route?: string;
 }) {
@@ -3611,6 +3613,7 @@ function issueListRequestKey(input: {
   const key = stableJson({
     actor: actor.key,
     companyId: input.companyId,
+    ownerGeneration: input.ownerGeneration,
     query: normalizedQuery,
     route,
     // Version the cached projection as well as its query/actor scope. The body
@@ -9715,8 +9718,8 @@ export function issueRoutes(
     const readerReq: Request = viewAs ? Object.create(req, { actor: { value: viewAs.actor } }) : req;
     const userId = viewAs ? viewAs.userId : req.actor.userId;
     if (!userId) throw new HttpError(401, "A signed-in user is required");
-    const [readCondition, canReadCompanyScope] = await timing.time("access", () => Promise.all([
-      issueReadSqlCondition(db, readerReq.actor),
+    const [{ readCondition, generation }, canReadCompanyScope] = await timing.time("access", () => Promise.all([
+      issueListReadAccess(db, readerReq.actor),
       actorCanReadCompanyScope(readerReq, companyId),
     ]));
     const listFilters: IssueFilters = {
@@ -9736,7 +9739,7 @@ export function issueRoutes(
       if (prepared.kind !== "compact") throw new Error("Expected compact inbox rows");
       return prepared.body;
     };
-    const requestKey = issueListRequestKey({ req, companyId, normalizedQuery: viewAs ? { view: "mine-snapshot", viewAsUserId: userId } : { view: "mine-snapshot" }, route: viewAs ? "GET /api/agents/me/inboxes/:userId" : "GET /api/companies/:companyId/inbox/mine" });
+    const requestKey = issueListRequestKey({ req, companyId, ownerGeneration: generation, normalizedQuery: viewAs ? { view: "mine-snapshot", viewAsUserId: userId } : { view: "mine-snapshot" }, route: viewAs ? "GET /api/agents/me/inboxes/:userId" : "GET /api/companies/:companyId/inbox/mine" });
     const coordinated = await coordinateIssueListGet({
       req, companyId, requestKey, allowTtlCache: false, retireOnCompanyChange: true, diagnostics: opts.issueListDiagnostics,
       compute: async () => {
@@ -10152,8 +10155,8 @@ export function issueRoutes(
       view: viewDimension,
       hasIds: Boolean(issueIds?.length),
     });
-    const [readCondition, canReadCompanyScope] = await timing.time("access", () => Promise.all([
-      issueReadSqlCondition(db, req.actor),
+    const [{ readCondition, generation }, canReadCompanyScope] = await timing.time("access", () => Promise.all([
+      issueListReadAccess(db, req.actor),
       actorCanReadCompanyScope(req, companyId),
     ]));
 
@@ -10218,12 +10221,12 @@ export function issueRoutes(
       updatedBefore: rawUpdatedBefore,
     };
     // readCondition is a Drizzle SQL object with cyclic internal references;
-    // actor identity already scopes the coordinator key, so only serializable
-    // request filters belong in its normalized query.
+    // use its matching owner generation in the response and in-flight key instead.
     const { readCondition: _readCondition, ...requestKeyFilters } = listFilters;
     const requestKey = issueListRequestKey({
       req,
       companyId,
+      ownerGeneration: generation,
       normalizedQuery: {
         ...requestKeyFilters,
         view,
