@@ -16,6 +16,7 @@ import { HEARTBEAT_RUN_TERMINAL_STATUSES } from "../heartbeat/run-terminal-statu
 import { nativeLeaseHolder, notifyNativeTokenLeaseClaimed } from "./native-token-lease-settlement.js";
 import { captureRemoteNativeProviderArtifacts, shareNativeProviderArtifactCapture } from "./native-provider-artifact-capture.js";
 import { NativeSessionDiagnostics, nativeSessionDiagnostics, type NativeDiagnosticLease, type WarmNativeCloseOrigin } from "./native-session-diagnostics.js";
+import { TOOL_OUTPUT_CUSTODY_ACTION, TOOL_OUTPUT_CUSTODY_FAILURE } from "./tool-output-custody.fork.js";
 import { NATIVE_SANDBOX_DISK_FULL, NATIVE_SANDBOX_DISK_FULL_ACTION, NATIVE_SANDBOX_DISK_FULL_TURN_MESSAGE, nativeSandboxDiskFullSourceCode } from "./native-sandbox-disk-full.js";
 import { isNativeRunPayloadTooLarge, NATIVE_RUN_PAYLOAD_TOO_LARGE, NATIVE_RUN_PAYLOAD_TOO_LARGE_ACTION } from "./native-run-payload-too-large.js";
 import { runFailureMessage } from "@paperclipai/shared";
@@ -11603,6 +11604,7 @@ export function nativeSessionFailureDisposition(
     sourceFailureCode === "command_journal_full" ||
     sourceFailureCode === "runner_remote_provider_artifact_incompatible" ||
     sourceFailureCode === "runner_remote_provider_verification_unavailable" && !options.freshBootstrap ||
+    sourceFailureCode === TOOL_OUTPUT_CUSTODY_FAILURE ||
     sourceFailureCode === "native_provider_terminal_failed" ||
     sourceFailureCode === "native_provider_output_without_result" ||
     sourceFailureCode === NATIVE_PROVIDER_STATE_INCOMPATIBLE ||
@@ -11854,7 +11856,9 @@ async function readSavedNativeAcceptedOutcome(db: Db, binding: { runId: string; 
   return readNativeAcceptedOutcome(row?.resultJson);
 }
 
-export function nativeSessionFailureSourceCode(error: unknown, runnerSandboxDiskFull = false) {
+export function nativeSessionFailureSourceCode(error: unknown, runnerSandboxDiskFull = false, providerKind?: string) {
+  if (providerKind === "pi_rpc" && error instanceof NativeProviderTerminalFailure && error.providerCode === TOOL_OUTPUT_CUSTODY_FAILURE)
+    return TOOL_OUTPUT_CUSTODY_FAILURE;
   return nativeSandboxDiskFullSourceCode(classifyNativeSessionFailure(error), error, runnerSandboxDiskFull);
 }
 
@@ -17809,7 +17813,7 @@ async function executePaperclipNativeSessionAttempt(
       }).where(and(eq(heartbeatRuns.id, input.execution.binding.runId), eq(heartbeatRuns.companyId, input.execution.binding.companyId),
         eq(heartbeatRuns.status, "running"), sql`not (coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) ? 'sandboxDiskFull')`))
         .catch(() => undefined);
-      const startupClassifiedFailureCode = nativeSessionFailureSourceCode(error, sandboxDiskFullObserved);
+      const startupClassifiedFailureCode = nativeSessionFailureSourceCode(error, sandboxDiskFullObserved, input.execution.provider.kind);
       // A timed-out session.open may still have opened a provider session
       // before its runner stopped. The same-run retry must not reuse it.
       const classifiedFailureCode = startupClassifiedFailureCode === "provider_session_open_timeout" &&
@@ -17838,7 +17842,7 @@ async function executePaperclipNativeSessionAttempt(
         refusedInterruptedStart
           ? NATIVE_HARNESS_STATE_MISMATCH
           : classifiedFailureCode === "native_event_replay_conflict" || classifiedFailureCode === "command_journal_full"
-            || classifiedFailureCode === NATIVE_CHECKPOINT_RESUME_REFUSED
+            || classifiedFailureCode === NATIVE_CHECKPOINT_RESUME_REFUSED || classifiedFailureCode === TOOL_OUTPUT_CUSTODY_FAILURE
           ? classifiedFailureCode
           : providerUsageLimitObserved
             ? "native_provider_usage_limit"
@@ -18213,6 +18217,8 @@ async function executePaperclipNativeSessionAttempt(
                     ? NATIVE_CHECKPOINT_RESUME_REFUSED_ACTION
                   : sourceFailureCode === NATIVE_RUN_PAYLOAD_TOO_LARGE
                     ? NATIVE_RUN_PAYLOAD_TOO_LARGE_ACTION
+                  : sourceFailureCode === TOOL_OUTPUT_CUSTODY_FAILURE
+                    ? TOOL_OUTPUT_CUSTODY_ACTION
                   : sourceFailureCode === "native_provider_terminal_failed"
                     ? "The provider session is permanently unusable. Verify stopped execution, completed actions, and task context before starting a linked continuation."
                   : sourceFailureCode === "native_governed_wait_settlement_pending"
@@ -18453,6 +18459,8 @@ async function executePaperclipNativeSessionAttempt(
                 ? NATIVE_CHECKPOINT_RESUME_REFUSED_ACTION
               : sourceFailureCode === NATIVE_RUN_PAYLOAD_TOO_LARGE
                 ? NATIVE_RUN_PAYLOAD_TOO_LARGE_ACTION
+              : sourceFailureCode === TOOL_OUTPUT_CUSTODY_FAILURE
+                ? TOOL_OUTPUT_CUSTODY_ACTION
               : sourceFailureCode === "native_provider_terminal_failed"
                 ? "Verify that the failed provider stopped and reconcile its action outcomes. A linked continuation can proceed only after these checks succeed."
               : sourceFailureCode === "native_provider_model_rejected" && !recoveryEvidence.providerSessionEstablished

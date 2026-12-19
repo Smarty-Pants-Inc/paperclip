@@ -2,6 +2,7 @@ import { boundMaskedText, redactNativeReplyText } from "../../redaction.js";
 import { COMPLETION_REVIEW_STAGE_REASON, COMPLETION_REVIEW_STAGE_REJECTED_REASON, type CompletionReviewStageEntry } from "../issue-execution-policy.js";
 import type { NativeEvidenceAssessment } from "./evidence-classifier.js";
 import type { IssueUnblockDescriptor } from "@paperclipai/shared";
+import { TOOL_OUTPUT_CUSTODY_ACTION, TOOL_OUTPUT_CUSTODY_FAILURE } from "./tool-output-custody.fork.js";
 import { NATIVE_MODEL_REJECTION_MESSAGE, NATIVE_PROVIDER_CAPACITY_MAX_RETRIES, NATIVE_PROVIDER_OVERLOADED_CODE, NATIVE_PROVIDER_OVERLOADED_MESSAGE } from "./native-provider-failure.js";
 import { NATIVE_TOOL_RECEIPT_LIMIT_CODE, NATIVE_TOOL_RECEIPT_LIMIT_MAX_CONTINUATIONS } from "./native-tool-receipt-limit.js";
 import { NATIVE_ENVIRONMENT_BLOCKER_CODE, NATIVE_ENVIRONMENT_BLOCKER_EXHAUSTED_ACTION, NATIVE_ENVIRONMENT_BLOCKER_EXHAUSTED_CODE,
@@ -302,6 +303,7 @@ export function arbitrateNativeStatus(input: {
    */
   executionReviewStageStarts?: boolean;
   /** Re-derived from the committed runner terminal and pinned execution identity. */
+  toolOutputCustodyFailed?: boolean;
   providerModelRejected?: boolean;
   providerOverloaded?: boolean;
   providerFailureSuperseded?: boolean;
@@ -388,6 +390,19 @@ export function arbitrateNativeStatus(input: {
     reasonCode: NATIVE_RESPONSE_WAKE_WAITING_REASON, unblockDescriptor: null,
     effects: [{ kind: "release_checkout" }],
   };
+  if (input.toolOutputCustodyFailed && input.terminalState === "failed") {
+    const held = input.nativeReviewOutcome || input.governanceGate || input.hasActivePauseHold ||
+      input.hasUnresolvedIssueBlockers || input.priorIssueStatus === "blocked";
+    return {
+      policyVersion: NATIVE_STATUS_ARBITER_POLICY_VERSION,
+      statusAction: held ? "preserve" : "blocked", toStatus: held ? input.priorIssueStatus : "blocked",
+      reasonCode: TOOL_OUTPUT_CUSTODY_FAILURE,
+      unblockDescriptor: held ? null : { owner: "board", action: TOOL_OUTPUT_CUSTODY_ACTION },
+      effects: held ? [{ kind: "release_checkout" }] : [
+        { kind: "release_checkout" }, { kind: "bind_blocker", owner: "board", action: TOOL_OUTPUT_CUSTODY_ACTION },
+      ],
+    };
+  }
   if (input.providerModelRejected && input.terminalState === "failed" &&
       input.nativeReviewOutcome !== "stale" && input.nativeReviewOutcome !== "resolved") {
     if (input.nativeReviewOutcome === "pending") {

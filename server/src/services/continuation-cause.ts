@@ -8,6 +8,7 @@ import { RUNNER_REVISION_MISMATCH_CODE } from "./runner-revision-mismatch.js";
 import { STORAGE_UNAVAILABLE_CODE } from "../storage/storage-unavailable.js";
 import { isProviderAccessActionRequired, providerAccessFailureSql } from "./ai-auth-failure.js";
 import { NATIVE_CHECKPOINT_RESUME_REFUSED, nativeCheckpointRefusalInText } from "./native-runtime/native-checkpoint-resume-stop.js";
+import { TOOL_OUTPUT_CUSTODY_FAILURE } from "./native-runtime/tool-output-custody.fork.js";
 import { NATIVE_WARM_OWNER_HANDOVER_TIMEOUT } from "./native-runtime/native-recovery-wait-codes.js";
 import { NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE, readPredecessorRetirementFallback } from "./native-runtime/predecessor-retirement.js";
 import { NATIVE_REMOTE_RECOVERY_LEASE_MISMATCH } from "./native-runtime/remote-recovery-lease-mismatch.js";
@@ -56,6 +57,7 @@ export const PERMANENT_FAILURE_CODES = [
   "low_trust_requires_sandbox_environment", "low_trust_runtime_services_denied",
   "binding_not_allowed",
   WORKSPACE_PROVIDER_FAILED_CODE,
+  TOOL_OUTPUT_CUSTODY_FAILURE,
   // Ours (T11c): a fresh continuation would replace a Pi conversation whose checkpoint is stale or missing.
   NATIVE_CHECKPOINT_RESUME_REFUSED,
   ...TRUST_PRESET_DENY_REASONS,
