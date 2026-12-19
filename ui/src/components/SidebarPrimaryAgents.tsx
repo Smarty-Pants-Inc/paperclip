@@ -113,9 +113,8 @@ export function useOtherPrimaryAgents(companyId: string | null, userId: string |
 export const AGENT_NAME_FIXED_REASON = "This Smarty's name is fixed.";
 
 /**
- * True when the agent is someone's main agent, so its name cannot be changed here, for an instance admin too.
- * It knows the viewer's own main agent and the listed ones; the server refuses a rename of any other
- * main agent with the same reason.
+ * A signed-in viewer cannot rename a main agent, even as an instance admin. The implicit local board
+ * may rename its own. The server also checks owners not listed here.
  */
 export function useAgentNameFixed(agent: Pick<Agent, "id" | "companyId"> | null | undefined): boolean {
   const companyId = agent?.companyId ?? null;
@@ -123,8 +122,15 @@ export function useAgentNameFixed(agent: Pick<Agent, "id" | "companyId"> | null 
   const session = useQuery({ queryKey: queryKeys.auth.session, queryFn: () => authApi.getSession() });
   const userId = session.data?.user?.id ?? session.data?.session?.userId ?? null;
   const others = useOtherPrimaryAgents(companyId, userId);
+  const isOwn = !!agent && own?.primaryAgentId === agent.id;
+  const access = useQuery({
+    queryKey: queryKeys.access.currentBoardAccess,
+    queryFn: () => accessApi.getCurrentBoardAccess(),
+    enabled: isOwn,
+  });
   if (!agent) return false;
-  return own?.primaryAgentId === agent.id || (others.data ?? []).some(entry => entry.agentId === agent.id);
+  if (isOwn) return !access.isSuccess || access.data?.source !== "local_implicit";
+  return (others.data ?? []).some(entry => entry.agentId === agent.id);
 }
 
 /**
