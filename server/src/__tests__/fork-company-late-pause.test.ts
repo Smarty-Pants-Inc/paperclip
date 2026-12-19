@@ -20,16 +20,19 @@ describe.skipIf(!support.supported)("company pause during comment admission", ()
   },120_000);
   afterAll(async () => { await db?.$client.end(); await database?.cleanup(); vi.unstubAllEnvs(); },60_000);
 
-  it("keeps an accepted in_review comment when Pause wins after the active precheck", async () => {
+  it.each(["in_review", "backlog"] as const)("keeps an accepted %s comment when Pause wins after the active precheck", async status => {
     const companyId=randomUUID(), agentId=randomUUID(), issueId=randomUUID(), commentId=randomUUID(), userId=randomUUID();
     await db.insert(authUsers).values({id:userId,name:"Owner",email:`${userId}@example.test`,createdAt:new Date(),updatedAt:new Date()});
-    await db.insert(companies).values({id:companyId,name:"Paused during admission",issuePrefix:"LPA",defaultResponsibleUserId:userId});
+    await db.insert(companies).values({id:companyId,name:"Paused during admission",issuePrefix:status === "backlog" ? "LPB" : "LPA",defaultResponsibleUserId:userId});
     await db.insert(companyMemberships).values({companyId,principalId:userId,principalType:"user",membershipRole:"owner",status:"active"});
     await db.insert(agents).values({companyId,id:agentId,name:"Worker",status:"idle",adapterType:"process",
       adapterConfig:{command:process.execPath,args:["-e","process.exit(0)"]}});
-    await db.insert(issues).values({companyId,id:issueId,title:"Follow up",status:"in_review",assigneeAgentId:agentId,responsibleUserId:userId});
+    await db.insert(issues).values({companyId,id:issueId,title:"Follow up",status,assigneeAgentId:agentId,responsibleUserId:userId});
     const priorId=randomUUID();
-    await db.insert(heartbeatRuns).values({id:priorId,companyId,agentId,issueId,status:"succeeded",finishedAt:new Date(),contextSnapshot:{issueId}});
+    if (status === "in_review") {
+      await db.insert(heartbeatRuns).values({ id: priorId, companyId, agentId, issueId, status: "succeeded",
+        finishedAt: new Date(), contextSnapshot: { issueId } });
+    }
     await db.insert(issueComments).values({id:commentId,companyId,issueId,authorUserId:userId,body:"Please revise."});
     const hb = heartbeatService(db,{runtimeEnv:{}});
     const start = () => hb.wakeup(agentId, {source:"automation",triggerDetail:"system",reason:"issue_commented",
@@ -62,9 +65,10 @@ describe.skipIf(!support.supported)("company pause during comment admission", ()
         trigger:sql<string>`${agentWakeupRequests.payload}->'executionWait'->>'trigger'`})
         .from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId,companyId));
       const runs=()=>db.select({id:heartbeatRuns.id}).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId,companyId),ne(heartbeatRuns.id,priorId)));
-      const held=await receipts();
-      expect(held).toMatchObject([{status:"deferred_issue_execution",runId:null,comment:commentId,trigger:"pause_lifted"}]);
-      expect(await runs()).toHaveLength(0);
+      const held = await receipts();
+      expect({ receipts: held.map(r => r.status), runs: (await runs()).length })
+        .toEqual({ receipts: ["deferred_issue_execution"], runs: 0 });
+      expect(held).toMatchObject([{ runId: null, comment: commentId, trigger: "pause_lifted" }]);
       await companyService(db).update(companyId,{status:"active"});
       await hb.resumeDeferredExecutionReceipts({companyId});
       await hb.resumeDeferredExecutionReceipts({companyId});
