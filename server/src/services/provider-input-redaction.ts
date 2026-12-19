@@ -167,6 +167,8 @@ export function providerExcerpt(input: ProviderExcerptInput, source: string, lim
     text: providerTextPrefix(full, limit), truncated,
     bind<T extends object>(target: T, key: keyof T & string) {
       bindProviderField(input.providerExcerpts, target, key, mask => providerTextPrefix(mask(source), limit));
+      const flag = `${key}Truncated`;
+      if (Object.hasOwn(target, flag)) bindProviderField(input.providerExcerpts, target, flag, mask => mask(source).length > limit);
     },
   };
 }
@@ -261,11 +263,14 @@ export async function maskProviderContext(db: Db,
  */
 export async function maskProviderInputAfterEnvironment<Locals extends Record<string, unknown>>(db: Db,
   scope: { companyId: string; runId?: string | null; issueId?: string | null }, context: Record<string, unknown>, locals: Locals,
-  refreshProviderExcerpts: { sources: ProviderExcerpts; refreshMarkdown: (mask: ProviderMask) => void }) {
+  refreshProviderExcerpts: { sources: ProviderExcerpts; refreshMarkdown: (mask: ProviderMask) => void; refreshCompleteness: (wake: unknown) => void }) {
   const mask = await providerInputRedactor(db, { ...scope, providerExcerpts: refreshProviderExcerpts.sources });
   refreshProviderExcerpts.refreshMarkdown(mask);
   await maskProviderContext(db, scope, context, mask);
-  return mask(locals);
+  const projected = mask(locals);
+  refreshProviderExcerpts.refreshCompleteness(context.paperclipWake);
+  refreshProviderExcerpts.refreshCompleteness(projected.paperclipWakePayload);
+  return projected;
 }
 
 /** The input could not be safely masked, including an unreadable registry or an unsafe identifier. */

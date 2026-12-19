@@ -2929,6 +2929,7 @@ export async function buildPaperclipWakePayload(input: {
     };
     comment.body = excerpt(full);
     bindProviderField(providerExcerpts, comment, "body", mask => excerpt(mask(source)));
+    bindProviderField(providerExcerpts, comment, "bodyTruncated", mask => mask(source).length > limit);
     comment.bodyTruncated = full.length > limit;
     parkedRoom -= Math.min(full.length, limit);
   }

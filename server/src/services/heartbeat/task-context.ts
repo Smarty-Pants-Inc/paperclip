@@ -785,7 +785,29 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
       context[key] = updated.trimEnd() + current.slice(prefix.length);
     });
   };
-  const refreshProviderExcerpts = { sources: providerExcerpts, refreshMarkdown };
+  // A replacement can grow as well as shrink. Derive completeness from the projected fields,
+  // preserving omissions caused by row and attachment budgets rather than by text limits.
+  const refreshCompleteness = (value: unknown) => {
+    const wake = value as typeof paperclipWakePayload;
+    if (!wake) return;
+    const updateReview = (review: Pick<NonNullable<typeof wake.planReviewContext>, "totals" | "threads" | "truncated">) => {
+      review.truncated = review.totals.omittedThreadCount > 0 || review.totals.omittedCommentCount > 0 || review.threads.some(thread =>
+        thread.selectedTextTruncated || thread.prefixTextTruncated || thread.suffixTextTruncated || thread.commentsTruncated ||
+        thread.comments.some(comment => comment.bodyTruncated));
+    };
+    if (wake.planReviewContext) updateReview(wake.planReviewContext);
+    const review = wake.documentReviewContext;
+    if (review) {
+      review.documents.forEach(updateReview);
+      review.truncated = review.documents.some(document => document.truncated);
+    }
+    const window = wake.commentWindow;
+    wake.truncated = window.missingCount > 0 || window.cutCount > 0 || window.cutAttachmentCount > 0 ||
+      wake.comments.some(comment => comment.bodyTruncated === true) || wake.issue?.descriptionTruncated === true ||
+      wake.planReviewContext?.truncated === true || review?.truncated === true;
+    wake.fallbackFetchNeeded = wake.truncated;
+  };
+  const refreshProviderExcerpts = { sources: providerExcerpts, refreshMarkdown, refreshCompleteness };
   return { continuationSummary, executionContinuation, paperclipWakePayload, safeWakeComments, refreshProviderExcerpts,
     safeWakeCommentContext: parkedWithheld.includes(String(safeWakeCommentContext?.id)) ? null : safeWakeCommentContext, pinnedSkillTest };
 }
