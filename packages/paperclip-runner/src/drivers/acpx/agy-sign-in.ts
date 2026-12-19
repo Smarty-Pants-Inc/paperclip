@@ -25,7 +25,7 @@ export function agyAccountHome(osUser: string, assignedHome: string | undefined)
   return account.homedir;
 }
 
-async function settings(file: string): Promise<Record<string, unknown>> {
+export async function settings(file: string): Promise<Record<string, unknown>> {
   if (await realpath(file) !== file) throw new Error("Invalid agy settings path");
   const handle = await open(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
@@ -131,7 +131,7 @@ export async function checkAgySignIn(agy: InstalledAgy, signal?: AbortSignal, co
 }
 
 /** Never capture login output or stderr. All commands use the same descriptor check as ACP. */
-async function accountCommand(agy: InstalledAgy, command: "status" | "usage" | "version", signal?: AbortSignal): Promise<string> {
+export async function accountCommand(agy: InstalledAgy, command: "status" | "usage" | "version", signal?: AbortSignal): Promise<string> {
   const args = command === "version" ? ["--version"] : command === "status" ? ["login", "--status"] : ["usage", "--json"];
   const { home } = agy;
   const lease = await openInstalledNativeCommand(agy.path, agy.sha256, agy.size, args);

@@ -19,6 +19,7 @@ import { TailscaleConnectorCard } from "./TailscaleConnector";
 import { useTailscaleConnections } from "@/hooks/useTailscaleConnections";
 import type { TailscaleConnection } from "@/api/tailscale";
 import { ManagedAiConnectionRow } from "@/components/ai-connections/ManagedAiConnectionDetails";
+import { AgyAccountSignIn } from "@/components/AgyAccountSignIn";
 import { useAiConnectionDefaults } from "@/components/ai-connections/useAiConnectionDefaults";
 import { AiDefaultCrown, AiDefaultError, AiDefaultMenuItem } from "@/components/ai-connections/AiConnectionDefault";
 import { AI_PROVIDERS } from "@/components/ai-connections/model";
@@ -545,7 +546,7 @@ export function Browse({ renderAccountDetails = (connection) => connection.conne
   const { selectedCompanyId } = useCompany();
   const assistantConnections = useAssistantConnections();
   const tailscaleConnections = useTailscaleConnections(selectedCompanyId);
-  const { userId: viewingUserId, settled: identitySettled } = useAccountIdentity();
+  const { userId: viewingUserId, settled: identitySettled, current: identityCurrent } = useAccountIdentity();
   const { enabled: chatConnectorsEnabled } = useChatConnectorsEnabled();
   const { enabled: memoryConnectorsEnabled } = useMemoryConnectorsEnabled();
   const connectorAvailability = useConnectorAvailability();
@@ -1304,6 +1305,9 @@ export function Browse({ renderAccountDetails = (connection) => connection.conne
                 connect={connectActionFor(openRow)}
               />
             </div>
+            {openRow.slug === "antigravity" && identityCurrent && viewingUserId && (
+              <AgyAccountSignIn key={`${selectedCompanyId}:${viewingUserId}`} companyId={selectedCompanyId} userId={viewingUserId} />
+            )}
             {openRow.networkConnections ? (
               <div role="list" aria-label="Connector list"><TailscaleConnectorCard onNavigate={navigate} /></div>
             ) : isInstalled(openRow) ? (

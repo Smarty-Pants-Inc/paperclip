@@ -11,17 +11,22 @@ const assignments = z.array(z.object({
   agyHome: z.string().max(4096).regex(/^\/[^\x00\r\n]+$/).refine(home => posix.resolve(home) === home),
   agyEnvironmentId: z.string().uuid().nullable(),
   agyPath: z.string().optional(),
+  signInCommand: z.string().max(4096).regex(/^[\x20-\x7e]+$/).refine(line => line.trim().length > 0).optional(),
 }).strict());
 
-export type AgySignIn = Omit<z.infer<typeof assignments>[number], "companyId" | "agentId">;
+export type AgySignIn = Omit<z.infer<typeof assignments>[number], "companyId" | "agentId" | "signInCommand">;
+
+export function agyAssignments(): z.infer<typeof assignments> {
+  const configured = process.env.PAPERCLIP_AGY_SIGN_INS;
+  if (!configured) return [];
+  try { return assignments.parse(JSON.parse(configured)); }
+  catch { throw unprocessable("Invalid PAPERCLIP_AGY_SIGN_INS configuration."); }
+}
 
 /** Neither a second SSH environment nor a different executable makes a new account. */
 export function requireAgySignIn(companyId: string, agentId: string, selection: Omit<AgySignIn, "agyHome">): AgySignIn {
-  const configured = process.env.PAPERCLIP_AGY_SIGN_INS;
-  if (configured) {
-    let seats: z.infer<typeof assignments>;
-    try { seats = assignments.parse(JSON.parse(configured)); }
-    catch { throw unprocessable("Invalid PAPERCLIP_AGY_SIGN_INS configuration."); }
+  const seats = agyAssignments();
+  if (seats.length) {
     const seat = seats.find(s => s.companyId === companyId && s.agentId === agentId
       && s.agyOsUser === selection.agyOsUser && s.agyEnvironmentId === selection.agyEnvironmentId
       && s.agyPath === selection.agyPath);

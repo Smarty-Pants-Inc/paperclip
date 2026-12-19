@@ -45,7 +45,8 @@ import {
 } from "@paperclipai/shared";
 import { conflict, forbidden, notFound, unprocessable } from "../errors.js";
 import { aiConnectionConfigurationFailure, aiConnectionCredentialNotSharedFailure } from "./ai-connection-configuration-failure.js";
-import { requireAgySignIn, resolveAgySignIn } from "./agy-sign-in.js";
+import { requireAgySignIn, resolveAgySignIn, type AgySignIn } from "./agy-sign-in.js";
+import { agyGrantLookup } from "./agy-login-accounts.js";
 import { assertCompanyAiBillingPolicyAllowsConnection, getCompanyAiBillingPolicy } from "./ai-billing-policy.js";
 import { quotaCredentialRecovery, quotaCredentialHash } from "./quota-credential-recovery.js";
 import { prepareAntigravityCredentialRecovery } from "./native-runtime/antigravity-runner-credentials.js";
@@ -700,11 +701,15 @@ export function aiConnectionService(db: Db) {
     const isGoogleSubscription =
       input.provider === "google" && input.method === "subscription" && !routing;
     const agy = "agyOsUser" in input && input.agyOsUser ? input : undefined;
+    let assignment: (AgySignIn & { agentId: string }) | undefined;
     if (agy) {
       if (!isGoogleSubscription || agy.ownership !== "shared" || !agy.agyAccountEmail || agy.agyEnvironmentId === undefined
         || verifiedCredential || loginSession || input.connectionId) throw unprocessable("Invalid agy sign-in connection.");
       if (agy.allAgents || agy.agentIds.length !== 1) throw unprocessable("Assign this agy sign-in to exactly one existing agent.");
-      requireAgySignIn(companyId, agy.agentIds[0]!, { agyOsUser: agy.agyOsUser!, agyEnvironmentId: agy.agyEnvironmentId, agyPath: agy.agyPath });
+      const agentId = agy.agentIds[0]!;
+      assignment = { agentId, ...requireAgySignIn(companyId, agentId, {
+        agyOsUser: agy.agyOsUser!, agyEnvironmentId: agy.agyEnvironmentId, agyPath: agy.agyPath,
+      }) };
     }
     if (reconnect && (reconnect.connection.config.ai as AiConnectionMetadata).agyOsUser) {
       throw unprocessable("Renew this sign-in directly with agy on its execution host.");
@@ -876,7 +881,7 @@ export function aiConnectionService(db: Db) {
           )
         ).id;
       if (input.agentIds.length) {
-        const targets = await tx
+        const targetQuery = tx
           .select({ id: agents.id })
           .from(agents)
           .where(
@@ -885,8 +890,17 @@ export function aiConnectionService(db: Db) {
               inArray(agents.id, input.agentIds),
             ),
           );
+        // The assigned agent exists even before the first grant. Lock it before
+        // looking up a replay so two creators cannot both observe an empty slot.
+        const targets = await (assignment ? targetQuery.for("update") : targetQuery);
         if (targets.length !== new Set(input.agentIds).size)
           throw forbidden("Agent does not belong to this company");
+        if (assignment) {
+          const lookup = await agyGrantLookup(tx, companyId, userId, assignment.agyOsUser);
+          const existing = lookup(assignment);
+          if (!existing) throw forbidden("This Gemini account is already assigned and cannot be added again.");
+          if (existing.kind === "owned") return { connectionId: existing.connection.id, grantId: existing.grant.id };
+        }
       }
       const source = aiConnectionCatalogSlug(input.provider, routing);
       let pluginProviderName: string | undefined;
