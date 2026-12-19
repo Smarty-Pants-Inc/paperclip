@@ -1197,6 +1197,7 @@ export async function createSchedule(
     let targetChannelId: string | null = null;
     let targetIssueId: string | null = null;
     let peerRunId: string | null = null;
+    let reminderForUserId: string | null = null;
     let normalizedTarget: string;
 
     if (isIssueReferenceTarget(input.target)) {
@@ -1212,18 +1213,24 @@ export async function createSchedule(
       await opts.assertMayPostToIssue?.(issue.id);
       if (actor.agentId && issue.conversationAgentId && actor.agentId !== issue.conversationAgentId) {
         const owners = await primaryAgentOwners(tx, companyId, issue.conversationAgentId);
-        // A worker acting for the target's person may already schedule a reminder.
-        // Keep that decision, but never give such a schedule proof of peer contact.
-        if (owners.length && await agentPeerAccess(tx, effectiveAuthActor, companyId, "contact")) {
+        if (owners.length) {
           if (!owners.some(owner => owner.userId === issue.conversationUserId)
               || effectiveAuthActor.agentId !== actor.agentId || !effectiveAuthActor.runId) {
-            throw forbidden("A scheduled peer message requires a primary agent's current run");
+            throw forbidden("A scheduled message to another primary agent requires the author's current run");
           }
           const [run] = await tx.select({ status: heartbeatRuns.status, resultJson: heartbeatRuns.resultJson,
-            nativeIssueId: heartbeatRuns.nativeIssueId, issueId: heartbeatRuns.issueId, context: heartbeatRuns.contextSnapshot })
+            responsibleUserId: heartbeatRuns.responsibleUserId, nativeIssueId: heartbeatRuns.nativeIssueId,
+            issueId: heartbeatRuns.issueId, context: heartbeatRuns.contextSnapshot })
             .from(heartbeatRuns).where(and(eq(heartbeatRuns.id, effectiveAuthActor.runId),
               eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, actor.agentId))).for("share");
           if (run?.status !== "running" || agentRunWritesRevoked(run)) throw forbidden("The author run is no longer active");
+          // Match a direct comment: only the authenticated run can establish whose reminder this is.
+          if (run.responsibleUserId && run.responsibleUserId === issue.conversationUserId
+              && (effectiveAuthActor.onBehalfOfUserId === undefined || effectiveAuthActor.onBehalfOfUserId === run.responsibleUserId)) {
+            reminderForUserId = run.responsibleUserId;
+          } else if (!await agentPeerAccess(tx, effectiveAuthActor, companyId, "contact")) {
+            throw forbidden("This run cannot schedule a message in another person's primary chat");
+          }
           await assertPublicPeerCommentSource(tx, companyId, run.nativeIssueId ?? run.issueId ?? run.context?.issueId ?? run.context?.taskId);
           peerRunId = effectiveAuthActor.runId;
         }
@@ -1276,7 +1283,7 @@ export async function createSchedule(
           ? actor.agentId ?? "unknown-agent"
           : actor.userId ?? "board",
       agentId: actor.agentId ?? null,
-      responsibleUserId: actor.responsibleUserId ?? null,
+      responsibleUserId: reminderForUserId ?? actor.responsibleUserId ?? null,
       action: "schedule.created",
       runId: peerRunId,
       entityType: "scheduled_board_post",
@@ -1285,6 +1292,7 @@ export async function createSchedule(
         target: normalizedTarget,
         nextRunAt: nextRunAt.toISOString(),
         intervalMs,
+        ...(reminderForUserId ? { forChatOwner: true } : {}),
         // The local board the deployment mode grants (never a stored id): its delivery-time access is that grant too.
         ...(actor.principalType === "local_trusted" ? { localTrusted: true } : {}),
       },
@@ -1559,8 +1567,8 @@ export interface ScheduledPostWakeup {
 
 /**
  * The denial, if any, for delivering one occurrence of a scheduled post into a person's chat with their primary agent,
- * decided as the post's author. Never infer a person for an agent. Peer reminders need both the original
- * checked run and current contact authority. The run that authored the schedule may since have finished.
+ * decided as the post's author. A worker must have scheduled for this chat's person; peer contact
+ * requires a current binding. The checked run that created the reminder may since have finished.
  */
 async function scheduledPostConversationRefusal(
   tx: DbOrTx,
@@ -1575,21 +1583,27 @@ async function scheduledPostConversationRefusal(
       ?? await authorization.decidePrimaryAgentControl({ actor, action: "issue:comment",
         companyId: issue.companyId, agentId: issue.conversationAgentId });
   }
-  const owners = await primaryAgentOwners(tx as unknown as Db, issue.companyId, issue.conversationAgentId);
-  if (owners.length === 0) return null;
-  // A self reminder is allowed only in the primary owner's own chat with the agent
-  // (a reminder the person asked for, arriving in their chat). The read-only rule keeps others out, not the agent itself,
-  // and not in anyone else's chat with it. Its access is still checked on every delivery (scheduledPostAuthorAccessRefusal).
-  const ownersOwnChat = owners.some((owner) => owner.userId === issue.conversationUserId);
-  if (row.authorAgentId === issue.conversationAgentId && ownersOwnChat) return null;
-  if (ownersOwnChat && row.authorAgentId && row.authorAgentId !== issue.conversationAgentId
-      && await agentPeerAccess(tx, { type: "agent", companyId: row.companyId, agentId: row.authorAgentId }, issue.companyId, "contact")) {
-    // Count all creation records before checking the author. An ambiguous record or
-    // an older schedule without a checked source run cannot authorize a peer post.
-    const created = await tx.select({ actorType: activityLog.actorType, actorId: activityLog.actorId, runId: activityLog.runId })
+  const owners = await primaryAgentOwners(tx, issue.companyId, issue.conversationAgentId);
+  // A checked reminder must not become an ordinary post when the recipient changes
+  // primary agents. Include all creation records so a duplicate cannot grant delivery.
+  const created = row.authorAgentId && row.authorAgentId !== issue.conversationAgentId
+    ? await tx.select({ actorType: activityLog.actorType, actorId: activityLog.actorId, runId: activityLog.runId,
+        responsibleUserId: activityLog.responsibleUserId, details: activityLog.details })
       .from(activityLog).where(and(eq(activityLog.companyId, row.companyId), eq(activityLog.entityType, "scheduled_board_post"),
-        eq(activityLog.entityId, row.id), eq(activityLog.action, "schedule.created"))).limit(2);
-    if (created.length === 1 && created[0]!.actorType === "agent" && created[0]!.actorId === row.authorAgentId && created[0]!.runId) return null;
+        eq(activityLog.entityId, row.id), eq(activityLog.action, "schedule.created"))).limit(2)
+    : [];
+  if (owners.length === 0 && created.length < 2 && !created[0]?.runId) return null;
+  const ownersOwnChat = owners.some(owner => owner.userId === issue.conversationUserId);
+  if (row.authorAgentId === issue.conversationAgentId && ownersOwnChat) return null;
+  if (ownersOwnChat && row.authorAgentId && row.authorAgentId !== issue.conversationAgentId) {
+    const proof = created.length === 1 ? created[0] : null;
+    if (proof?.actorType === "agent" && proof.actorId === row.authorAgentId && proof.runId) {
+      if (proof.details?.forChatOwner === true) {
+        if (proof.responsibleUserId && proof.responsibleUserId === issue.conversationUserId) return null;
+      } else if (await agentPeerAccess(tx, { type: "agent", companyId: row.companyId, agentId: row.authorAgentId }, issue.companyId, "contact")) {
+        return null;
+      }
+    }
   }
   return { allowed: false, action: "issue:comment", reason: "deny_primary_agent_owner",
     explanation: "This post's author may not write in a person's chat with their primary agent, so it is not delivered." };
