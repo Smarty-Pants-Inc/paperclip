@@ -5942,7 +5942,6 @@ export function issueRoutes(
     res: Response,
     issue: { companyId: string; responsibleUserId: string | null; createdByUserId: string | null; assigneeUserId: string | null },
   ) {
-    if (await ownerPrimaryAccess(db, req.actor, issue.companyId)) return true;
     if (req.actor.type !== "board" || !req.actor.userId) {
       res.status(403).json({ error: "Only a responsible user, issue owner, or administrator can manage issue privacy" });
     return false;
@@ -5988,10 +5987,11 @@ export function issueRoutes(
       responsibleUserId: string | null;
       createdByUserId: string | null;
     },
-    privacyActor = req.actor,
   ) {
     if (!(await assertIssueReadAllowed(req, res, issue))) return null;
-    if (!(await assertCanManageIssuePrivacy({ actor: privacyActor }, res, issue))) return null;
+    // Owner primaries may manage explicit grants, not change the task's visibility.
+    if (!await ownerPrimaryAccess(db, req.actor, issue.companyId)
+      && !await assertCanManageIssuePrivacy(req, res, issue)) return null;
     // Management is scoped to this exact task; an ancestor privacy root is
     // inheritance provenance, never authority to mutate its grants.
     return issue;
@@ -16401,7 +16401,7 @@ export function issueRoutes(
       const privacyActor = req.body.visibility === "private"
         ? await privateRequestActor(db, req.actor, existing.companyId, "task") : req.actor;
       if (req.body.visibility !== undefined
-        && !(await resolveManagedIssueForPrivacy(req, res, existing, privacyActor))) return;
+        && !(await assertCanManageIssuePrivacy({ actor: privacyActor }, res, existing))) return;
       assertActorMayWriteIssueScope(req, req.body.scope, existing.scope);
       // MCP task changes cannot stop a run or implicitly decide a pending review.
       const mcpParticipationChange = req.actor.source === "mcp_oauth" &&
