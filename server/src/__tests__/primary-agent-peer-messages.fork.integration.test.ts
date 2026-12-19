@@ -80,7 +80,7 @@ describe.skipIf(!recoveryPostgresSupport.supported)("primary agents acting for d
     }
     expect(await call(`/issues/${f.issueId}`), "the sender can read its own task").toBe(200);
     return { companyId, foreignCompanyId, sender, agentId, runId, person, peer, chat, call, responseFor,
-      authority: f.authority, sourceId: f.issueId };
+      authority: f.authority, sourceId: f.issueId, assigned: f.blockerId };
   }
 
   it("comment_on_task from one owner's working chat posts as that agent in the other owner's chat", async () => {
@@ -257,6 +257,37 @@ describe.skipIf(!recoveryPostgresSupport.supported)("primary agents acting for d
       runtimeConfig: { heartbeat: { enabled: false, wakeOnDemand: false, intervalSec: 600 } },
     }, "PATCH");
     expect(response.status, "self runtime settings").toBe(owns ? 200 : 403);
+  });
+
+  it.each(["wakeup", "heartbeat/invoke"])("returns only the receipt for an admitted peer resume via %s", async path => {
+    const { companyId, peer, chat, responseFor } = await conversation("member", "open");
+    const saved = randomUUID(), prior = randomUUID();
+    const scope = { companyId, agentId: peer };
+    await server.db.update(agents).set({ runtimeConfig: { heartbeat: { wakeOnDemand: true } } })
+      .where(and(eq(agents.companyId, companyId), eq(agents.id, peer)));
+    await server.db.insert(heartbeatRuns).values({ ...scope, id: prior, status: "succeeded", issueId: chat,
+      invocationSource: "on_demand", sessionIdAfter: saved, finishedAt: new Date(), contextSnapshot: { issueId: chat } });
+    await server.db.insert(agentTaskSessions).values({ ...scope, adapterType: "paperclip_runner", taskKey: chat,
+      lastRunId: prior, sessionDisplayId: saved, sessionParamsJson: { sessionId: saved } });
+    const response = await responseFor(`/agents/${peer}/${path}`, { source: "on_demand", payload: { resumeFromRunId: prior } });
+    expect(response.status).toBe(202);
+    const receipt = await response.json() as { id: string; status: string };
+    const [run] = await server.db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId),
+      eq(heartbeatRuns.agentId, peer), eq(heartbeatRuns.id, receipt.id)));
+    expect(run?.contextSnapshot?.resumeSessionParams).toMatchObject({ sessionId: saved });
+    expect(receipt.status).toBe("queued");
+    expect(Object.keys(receipt).sort()).toEqual(["id", "status"]);
+  });
+
+  it("keeps the original self wake response", async () => {
+    const { companyId, agentId, responseFor, assigned } = await conversation("member", "open");
+    await server.db.update(agents).set({ runtimeConfig: { heartbeat: { wakeOnDemand: true } } })
+      .where(and(eq(agents.companyId, companyId), eq(agents.id, agentId)));
+    const skipped = await responseFor(`/agents/${agentId}/wakeup`, { source: "on_demand" });
+    expect(await skipped.json()).toMatchObject({ status: "skipped", reason: "task_required", message: expect.any(String) });
+    const response = await responseFor(`/agents/${agentId}/wakeup`, { source: "on_demand", payload: { issueId: assigned } });
+    expect(response.status).toBe(202);
+    expect(await response.json()).toMatchObject({ id: expect.any(String), agentId, companyId, contextSnapshot: expect.any(Object) });
   });
 
   it("does not send a restricted source task's content to the peer chat", async () => {
