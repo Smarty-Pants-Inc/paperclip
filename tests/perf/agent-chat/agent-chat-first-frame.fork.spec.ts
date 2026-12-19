@@ -10,14 +10,21 @@ async function openChat(page: Page, fixture: ChatFixture, mode: "cold" | "operat
   const { company, agent, issue, comments } = fixture;
   const latest = comments.at(-1)!;
   const reads: string[] = [];
-  const beforeSubscribe: string[] = [];
+  const lookupTimes: number[] = [];
+  const recentTimes: number[] = [];
   // LiveUpdatesProvider revalidates individual chats across the read-to-subscribe
   // gap. That read is deliberate and must not be folded into the hard load.
   const network = await page.context().newCDPSession(page);
   await network.send("Network.enable");
-  let subscribed = false;
-  network.on("Network.webSocketHandshakeResponseReceived", ({ response }) => {
-    if (response.status === 101) subscribed = true;
+  let subscribedAt = Infinity;
+  network.on("Network.webSocketHandshakeResponseReceived", ({ response, timestamp }) => {
+    if (response.status === 101) subscribedAt = Math.min(subscribedAt, timestamp);
+  });
+  network.on("Network.requestWillBeSent", ({ request: req, timestamp }) => {
+    const { pathname } = new URL(req.url);
+    if (req.method !== "GET") return;
+    if (pathname === `/api/companies/${company.id}/chats/${agent.id}`) lookupTimes.push(timestamp);
+    if (pathname === `/api/issues/${issue.id}/recent-comments`) recentTimes.push(timestamp);
   });
   let markedRead = false;
   page.on("request", (req) => {
@@ -26,7 +33,6 @@ async function openChat(page: Page, fixture: ChatFixture, mode: "cold" | "operat
     if (req.method() === "POST" && url.pathname === `/api/issues/${issue.id}/read`) markedRead = true;
     if (!markedRead && req.method() === "GET" && url.pathname.startsWith("/api/")) {
       reads.push(url.pathname);
-      if (!subscribed) beforeSubscribe.push(url.pathname);
     }
   });
   let release!: () => void;
@@ -85,8 +91,8 @@ async function openChat(page: Page, fixture: ChatFixture, mode: "cold" | "operat
   expect(reads.filter((path) => path === settings)).toHaveLength(fallback ? 2 : 1);
   if (!fallback) expect(reads.filter((path) => path === "/api/companies").length).toBeLessThanOrEqual(1);
   if (mode === "cold") {
-    expect(beforeSubscribe.filter((path) => path.includes("/chats/"))).toHaveLength(1);
-    expect(beforeSubscribe.filter((path) => path.endsWith("/recent-comments"))).toHaveLength(0);
+    expect(lookupTimes.filter((time) => time < subscribedAt)).toHaveLength(1);
+    expect(recentTimes.filter((time) => time < subscribedAt)).toHaveLength(0);
   }
 }
 
