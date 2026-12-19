@@ -149,10 +149,10 @@ export function redactionForms(values: readonly string[]) {
 /** A string cut out of a longer text (a run-log byte range, a streamed delta) can begin or end inside a value, or lie
  * inside one: mask an edge, or the whole string, that is 8+ characters of a form (the floor for a registered value).
  * Edges are found on the text as read, before whole forms are replaced. */
-function redactText(input: string, values: readonly string[]) {
-  const forms = redactionForms(values);
-  if (!input || forms.length === 0) return input; // Nothing to mask: an empty or unregistered string stays as it is.
-  if (input.length >= 8 && forms.some(form => form.length > input.length && form.includes(input))) return REDACTED_EVENT_VALUE;
+export function registeredSecretEdges(input: string, forms: readonly string[]) {
+  if (input.length >= 8 && forms.some(form => form.length > input.length && form.includes(input))) {
+    return { head: input.length, tail: 0 };
+  }
   let head = 0, tail = input.length;
   for (const form of forms) {
     if (form.length <= 8) continue;
@@ -163,6 +163,13 @@ function redactText(input: string, values: readonly string[]) {
     for (let at = start.lastIndexOf(last); at >= 0; at = at > 0 ? start.lastIndexOf(last, at - 1) : -1)
       if (form.endsWith(start.slice(0, at + 8))) { head = Math.max(head, at + 8); break; }
   }
+  return { head, tail };
+}
+
+function redactText(input: string, values: readonly string[]) {
+  const forms = redactionForms(values);
+  if (!input || forms.length === 0) return input;
+  const { head, tail } = registeredSecretEdges(input, forms);
   if (head >= tail) return REDACTED_EVENT_VALUE;
   const middle = forms.reduce((result, value) => value.length > 0 ? result.split(value).join(REDACTED_EVENT_VALUE) : result,
     input.slice(head, tail));
