@@ -2,8 +2,8 @@
 import { randomUUID } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { agents, agentWakeupRequests, authUsers, companies, completionContracts, createDb, heartbeatRuns,
-  issueComments, issues, issueThreadInteractions, statusDecisions } from "@paperclipai/db";
+import { agents, agentWakeupRequests, approvals, authUsers, companies, completionContracts, createDb, heartbeatRuns,
+  issueApprovals, issueComments, issues, issueThreadInteractions, nativeRunFinalizations, statusDecisions } from "@paperclipai/db";
 import { startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
 import type { PrpEvent, PrpStructuredRunResult } from "../../vendor/paperclip-runner/index.js";
 import { CONTROL_PLANE_CONFORMANCE_RESULT, CONTROL_PLANE_CONFORMANCE_TERMINAL } from "../../vendor/paperclip-runner/testing.js";
@@ -44,8 +44,11 @@ describe("Board answer after interrupted preparation", () => {
     const agentWake = scenario === "agent";
     await db.insert(issueComments).values({ id: commentId, companyId, issueId, body: "Is the report ready?",
       authorType: agentWake ? "agent" : "user", authorAgentId: agentWake ? agentId : null, authorUserId: agentWake ? null : userId,
+      ...(scenario === "external" ? { metadata: { version: 1 as const, sourceChannel: "slack" as const, sections: [] } } : {}),
+      ...(scenario === "derived" ? { derivedAuthorAgentId: agentId } : {}),
       createdAt: asked, updatedAt: scenario === "edited" ? new Date() : asked, deletedAt: scenario === "deleted" ? new Date() : null });
-    const hops = scenario === "direct" ? 0 : ["two retries", "mixed lane", "gap"].includes(scenario) ? 2 : 1;
+    const hops = scenario === "direct" ? 0 : scenario === "over cap" ? 13
+      : ["two retries", "mixed lane", "gap"].includes(scenario) ? 2 : 1;
     const otherIssue = scenario === "wrong task" ? (await db.insert(issues).values({ companyId, title: "Other" }).returning())[0] : null;
     let parent: string | null = null;
     for (let index = 0; index <= hops; index++) {
@@ -79,6 +82,10 @@ describe("Board answer after interrupted preparation", () => {
     const runId = parent!;
     if (scenario === "new input") await db.insert(issueComments).values({ companyId, issueId,
       authorType: "user", authorUserId: userId, body: "Use the updated numbers instead." });
+    if (scenario === "approval") {
+      const [approval] = await db.insert(approvals).values({ companyId, type: "hire_agent", status: "pending", payload: {} }).returning();
+      await db.insert(issueApprovals).values({ companyId, issueId, approvalId: approval.id });
+    }
     if (scenario === "card") await db.insert(issueThreadInteractions).values({ companyId, issueId,
       kind: "ask_user_questions", status: "pending", sourceRunId: runId, createdByAgentId: agentId,
       payload: { version: 1, questions: [{ id: "format", prompt: "Which format?", selectionMode: "single", required: true,
@@ -99,12 +106,27 @@ describe("Board answer after interrupted preparation", () => {
       text: scenario === "structured only" ? JSON.stringify(result) : answer }),
       ...(scenario === "wrong turn" ? { turnId: "other-turn" } : {}) });
     await port.completeRun({ turnId: "turn-1", result, terminal: { ...CONTROL_PLANE_CONFORMANCE_TERMINAL, reportedWorkDisposition: "yielded" }, callerResultId: `${runId}:result` });
+    if (scenario === "changed contract") await db.update(completionContracts).set({ canonicalSha256: "changed" })
+      .where(eq(completionContracts.id, contractId));
     return { runId, issueId, commentId };
   }
+
+  it("rolls a reply back with the status transaction, then publishes once", async () => {
+    const { runId } = await attempt("retry");
+    const finalize = { db, runId, workspaceFinalizeStatus: "succeeded" as const, projectRunStatus: true };
+    const failed = await finalizeNativeRun({ ...finalize, failpoint: "status_projection" });
+    expect(failed.phase).toBe("retryable_failure");
+    const replies = () => db.select({ body: issueComments.body }).from(issueComments).where(eq(issueComments.createdByRunId, runId));
+    expect(await replies()).toEqual([]);
+    await db.update(nativeRunFinalizations).set({ nextAttemptAt: new Date(0) }).where(eq(nativeRunFinalizations.runId, runId));
+    await finalizeNativeRun(finalize);
+    expect(await replies()).toEqual([{ body: answer }]);
+  });
 
   it.each(["direct", "retry", "two retries", "agent", "no parent", "wrong actor", "no comment binding", "other lane",
     "provider started", "edited", "deleted", "new input", "Stop", "revoked", "card", "no final", "structured only",
     "wrong turn", "mixed lane", "gap", "wrong link", "wrong reason", "wrong attempt", "wrong task", "system with user",
+    "over cap", "derived", "external", "approval", "changed contract",
   ])("publishes only an authorized answer: %s", async scenario => {
     const { runId, issueId, commentId } = await attempt(scenario);
     const publish = ["direct", "retry", "two retries"].includes(scenario);
@@ -118,7 +140,7 @@ describe("Board answer after interrupted preparation", () => {
       expect(replies, `${scenario}: ${decision.reasonCode}`).toEqual(publish ? [{ body: answer }] : []);
       if (scenario === "direct") expect(decision).toMatchObject({ reasonCode: "board_response_waiting", decisionJson: {
         boardResponseWait: { runId, sourceCommentId: commentId, sourceUserId: userId } } });
-      else if (scenario !== "card") expect(decision.reasonCode).toBe("response_wake_waiting_for_input");
+      else if (scenario !== "card" && scenario !== "approval") expect(decision.reasonCode).toBe("response_wake_waiting_for_input");
     }
     expect(await db.execute(sql`select id from heartbeat_runs where issue_id = ${issueId} and status in ('running', 'queued')`)).toHaveLength(0);
   });
