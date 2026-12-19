@@ -248,15 +248,20 @@ describe("semantic tool output custody", () => {
       expect(core.semanticToolResultsHeld?.(identity.runId) ?? false).toBe(false);
       release.resolve(); await core.flushCheckpoint();
       const pinned = JSON.parse(readFileSync(resolve(root, "stored.json"), "utf8"));
+      const event = semanticInputEvent().payload as {payload: {semantic_tool: unknown}};
+      const inputEventSha256 = createHash("sha256").update(durableRecoveryInternals.canonicalJson(event.payload.semantic_tool)).digest("hex");
       expect(pinned.status).toBe("failed");
       expect(pinned.payload.result).toEqual(original);
       expect(pinned.toolOutputHold).toMatchObject({ failure: "local_writer", runId: identity.runId, commandId: command.commandId,
-        representation: "js_json_stringify_v1", runnerDigest, bodyBytes: originalBytes.length,
+        inputEventSha256, representation: "js_json_stringify_v1", runnerDigest, bodyBytes: originalBytes.length,
         bodySha256: createHash("sha256").update(originalBytes).digest("hex") });
       const dir = resolve(root, "trace-custody/tool-outputs-v1", createHash("sha256").update(identity.normalizedSessionId).digest("hex"), identity.runId);
       const record = JSON.parse(readFileSync(resolve(dir,pinned.toolOutputHold.pendingPath),"utf8"));
       expect(Buffer.from(record.body,"base64").equals(originalBytes)).toBe(true);
+      expect(record.inputEventSha256).toBe(inputEventSha256);
       const manifest = readFileSync(resolve(dir,"manifest-controller.jsonl"),"utf8").trim().split("\n").map(line => JSON.parse(line));
+      expect(manifest[0].inputEventSha256).toBe(inputEventSha256);
+      expect(manifest[0].identity).not.toHaveProperty("inputEventSha256");
       expect(manifest.map(line=>line.state)).toEqual(["staging","staged"]);
       expect(manifest.every(line=>line.intentId===pinned.toolOutputHold.intentId)).toBe(true);
       expect(core.semanticToolResultsHeld(identity.runId)).toBe(true);
