@@ -3,6 +3,15 @@ import { preservedAccountRuntimeState } from "../agent-provider-rate-limits.js";
 import { runModelColumn, runReasoningEffortColumn } from "./run-model.js";
 import { readRuntimeAccountingTotals } from "../runtime-accounting-totals.js";
 import { conversationEventCondition, conversationEventColumns, reasoningEventView } from "./conversation-events.js";
+import {
+  buildContextSnapshotLateral,
+  buildResultJsonLateral,
+  lateralContextColumns,
+  lateralCostUsdColumn,
+  lateralListResultColumns,
+  lateralRedactionColumn,
+  lateralSummaryResultColumns,
+} from "./run-list-lateral.js";
 import { deriveTaskKey } from "./run-preparation.js";
 import { sqlPositiveIntLiteral } from "../../database-id-filter.js";
 import { retryIdempotentDatabaseOperation } from "../../database-retry.js";
@@ -22,6 +31,7 @@ import {
   notInArray,
   or,
   sql,
+  type SQL,
 } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
@@ -71,26 +81,21 @@ import {
   createRunSecretRedactionRegistry,
   type PreloadedRunRedactionRow,
 } from "../run-secret-redaction.js";
+import { buildHeartbeatRunBoardReadSql } from "../heartbeat-run-privacy.js";
+import {
+  readPreloadedHeartbeatRunReadDecisions,
+  readPreloadedHeartbeatRunRedactions,
+  setPreloadedHeartbeatRunReadDecision,
+  setPreloadedHeartbeatRunRedaction,
+  type ProjectedListExtras,
+} from "./run-list-preloaded.js";
 
-const preloadedRunRedactionsByRow = new WeakMap<object, PreloadedRunRedactionRow>();
+export { readPreloadedHeartbeatRunReadDecisions, readPreloadedHeartbeatRunRedactions };
 
 function supportsMaterializedDerivedPaging(db: Db): boolean {
   // Lightweight unit-test select stubs omit `$with`/`with` and assert direct
   // `.from(heartbeatRuns).limit(...)` chaining; full Drizzle databases expose both.
   return typeof db.$with === "function" && typeof db.with === "function";
-}
-
-export function readPreloadedHeartbeatRunRedactions(
-  runs: ReadonlyArray<{ id: string }>,
-): ReadonlyMap<string, PreloadedRunRedactionRow> | undefined {
-  if (runs.length === 0) return undefined;
-  const entries = new Map<string, PreloadedRunRedactionRow>();
-  for (const run of runs) {
-    const preloaded = preloadedRunRedactionsByRow.get(run);
-    if (!preloaded) return undefined;
-    entries.set(run.id, preloaded);
-  }
-  return entries;
 }
 
 export const EXECUTION_REVIEW_PARTICIPANT_RECOVERY_WAKE_REASON =
@@ -582,6 +587,7 @@ const heartbeatRunReadAccessColumns = {
   companyId: heartbeatRuns.companyId,
   scopeKind: heartbeatRuns.scopeKind,
   issueId: heartbeatRuns.issueId,
+  status: heartbeatRuns.status,
 } as const;
 
 const heartbeatRunLogAccessColumns = {
@@ -589,7 +595,6 @@ const heartbeatRunLogAccessColumns = {
   logStore: heartbeatRuns.logStore,
   logRef: heartbeatRuns.logRef,
   runtimeMode: heartbeatRuns.runtimeMode,
-  status: heartbeatRuns.status,
   logBytes: heartbeatRuns.logBytes,
 } as const;
 
@@ -1524,6 +1529,21 @@ export function createHeartbeatRunState(db: Db) {
       .then((rows) => rows[0] ?? null);
   }
 
+  async function readLatestTaskSession(companyId: string, agentId: string) {
+    return db
+      .select()
+      .from(agentTaskSessions)
+      .where(
+        and(
+          eq(agentTaskSessions.companyId, companyId),
+          eq(agentTaskSessions.agentId, agentId),
+        ),
+      )
+      .orderBy(desc(agentTaskSessions.updatedAt))
+      .limit(1)
+      .then((rows) => rows[0] ?? null);
+  }
+
   async function getLatestAgentConfigRevision(
     companyId: string,
     agentId: string,
@@ -2051,7 +2071,9 @@ export function createHeartbeatRunState(db: Db) {
     });
   }
 
-  async function ensureRuntimeState(agent: typeof agents.$inferSelect) {
+  async function ensureRuntimeState(
+    agent: Pick<typeof agents.$inferSelect, "id" | "companyId" | "adapterType">,
+  ) {
     const existing = await getRuntimeState(agent.id);
     if (existing) return existing;
 
@@ -2102,11 +2124,14 @@ export function createHeartbeatRunState(db: Db) {
       companyId: string,
       agentId?: string,
       limit?: number,
-      options: { summary?: boolean; offset?: number; latestFailuresOnly?: boolean } = {},
+      options: { summary?: boolean; offset?: number; latestFailuresOnly?: boolean; boardReadCondition?: SQL<boolean> } = {},
     ) => {
       const safeForLegacyEncoding = await hasUnsafeTextProjectionDatabase();
       const summary = options.summary === true;
       const latestFailuresOnly = options.latestFailuresOnly === true;
+      const boardReadSql = options.boardReadCondition
+        ? buildHeartbeatRunBoardReadSql(options.boardReadCondition)
+        : null;
       const offset =
         typeof options.offset === "number" &&
         Number.isFinite(options.offset) &&
@@ -2122,7 +2147,7 @@ export function createHeartbeatRunState(db: Db) {
             eq(heartbeatRuns.agentId, agentId),
           )
         : eq(heartbeatRuns.companyId, companyId);
-      const selectColumns = summary
+      const baseSelectColumns = summary
         ? {
             ...heartbeatRunSummaryListColumns,
             ...heartbeatRunListContextColumns,
@@ -2141,6 +2166,36 @@ export function createHeartbeatRunState(db: Db) {
               ...heartbeatRunListResultColumns,
               ...heartbeatRunListRedactionColumn,
             };
+      const baseLateralSelectColumns = summary
+        ? {
+            ...heartbeatRunSummaryListColumns,
+            costUsd: lateralCostUsdColumn,
+            ...lateralContextColumns,
+            ...(safeForLegacyEncoding ? {} : lateralSummaryResultColumns),
+            ...(safeForLegacyEncoding ? {} : lateralRedactionColumn),
+          }
+        : safeForLegacyEncoding
+          ? {
+              ...heartbeatRunListColumns,
+              costUsd: lateralCostUsdColumn,
+              error: sql<string | null>`NULL`.as("error"),
+              ...lateralContextColumns,
+            }
+          : {
+              ...heartbeatRunListColumns,
+              costUsd: lateralCostUsdColumn,
+              ...lateralContextColumns,
+              ...lateralListResultColumns,
+              ...lateralRedactionColumn,
+            };
+      const selectColumns = boardReadSql
+        ? { ...baseSelectColumns, _canRead: boardReadSql }
+        : baseSelectColumns;
+      const lateralSelectColumns = boardReadSql
+        ? { ...baseLateralSelectColumns, _canRead: boardReadSql }
+        : baseLateralSelectColumns;
+      const contextLateral = buildContextSnapshotLateral(safeForLegacyEncoding);
+      const resultLateral = buildResultJsonLateral(summary, safeForLegacyEncoding);
       const limitLiteral = sqlPositiveIntLiteral(boundedLimit);
       const offsetClause = offset > 0 ? sql` offset ${sqlPositiveIntLiteral(offset)}` : sql``;
       const rows = await retryIdempotentDatabaseOperation(async () => {
@@ -2148,7 +2203,7 @@ export function createHeartbeatRunState(db: Db) {
           // Window the latest `boundedLimit` runs using a deterministic total order
           // (`created_at DESC, id DESC`) over narrow scalar columns in a materialized
           // CTE with an inline literal LIMIT so TOASTed JSONB blobs are detoasted
-          // only for the winning failed/timed-out runs.
+          // once per winning failed/timed-out run via lateral projection.
           const latestFailuresSubquery = sql`(
             with "bounded_runs" as materialized (
               select
@@ -2173,7 +2228,7 @@ export function createHeartbeatRunState(db: Db) {
             where "agent_rank" = 1 and "status" in ('failed', 'timed_out')
           ) as "latest_failures"`;
           return await db
-            .select(selectColumns)
+            .select(lateralSelectColumns)
             .from(heartbeatRuns)
             .innerJoin(
               latestFailuresSubquery,
@@ -2182,6 +2237,8 @@ export function createHeartbeatRunState(db: Db) {
                 sql`${heartbeatRuns.id} = "latest_failures"."id"`,
               ),
             )
+            .leftJoin(contextLateral, sql`true`)
+            .leftJoin(resultLateral, sql`true`)
             .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id));
         }
 
@@ -2199,7 +2256,7 @@ export function createHeartbeatRunState(db: Db) {
             select "id", "created_at" from "paged_runs_cte"
           ) as "paged_runs"`;
           return await db
-            .select(selectColumns)
+            .select(lateralSelectColumns)
             .from(heartbeatRuns)
             .innerJoin(
               materializedPagedRuns,
@@ -2208,6 +2265,8 @@ export function createHeartbeatRunState(db: Db) {
                 sql`${heartbeatRuns.id} = "paged_runs"."id"`,
               ),
             )
+            .leftJoin(contextLateral, sql`true`)
+            .leftJoin(resultLateral, sql`true`)
             .orderBy(sql`"paged_runs"."created_at" desc`, sql`"paged_runs"."id" desc`);
         }
 
@@ -2219,26 +2278,6 @@ export function createHeartbeatRunState(db: Db) {
         const limited = query.limit(boundedLimit);
         return offset ? await limited.offset(offset) : await limited;
       });
-      type ProjectedListExtras = {
-        contextSecretRedactions?: unknown;
-        resultSummary?: string | null;
-        resultResult?: string | null;
-        resultMessage?: string | null;
-        resultError?: string | null;
-        resultTotalCostUsd?: string | null;
-        resultCostUsd?: string | null;
-        resultCostUsdCamel?: string | null;
-        summaryResultSummary?: string | null;
-        summaryResultText?: string | null;
-        summaryResultBillingType?: string | null;
-        summaryResultCacheAdjustedCostUsd?: string | null;
-        summaryResultCostUsdExact?: string | null;
-        summaryResultCostUsd?: string | null;
-        summaryResultCostUsdSnake?: string | null;
-        summaryResultTotalCostUsd?: string | null;
-        summaryProviderAccountingUnavailable?: boolean | null;
-        summarySourceResolvedWatchdogFold?: Record<string, unknown> | null;
-      };
       const projectedRows = rows as Array<(typeof rows)[number] & ProjectedListExtras>;
 
       // Redact summary excerpts before truncating to the 120-char excerpt cap
@@ -2283,7 +2322,9 @@ export function createHeartbeatRunState(db: Db) {
 
       return projectedRows.map((row) => {
         const hasContextSecretRedactions = "contextSecretRedactions" in row;
+        const hasPreloadedCanRead = "_canRead" in row && typeof row._canRead === "boolean";
         const {
+          _canRead,
           contextIssueId,
           contextTaskId,
           contextTaskKey,
@@ -2355,35 +2396,60 @@ export function createHeartbeatRunState(db: Db) {
                 }),
         };
         if (hasContextSecretRedactions) {
-          preloadedRunRedactionsByRow.set(mapped, {
+          setPreloadedHeartbeatRunRedaction(mapped, {
             contextSnapshot: { paperclipSecretRedactions: contextSecretRedactions ?? null },
             credentialConnectionName: null,
           });
+        }
+        if (hasPreloadedCanRead) {
+          setPreloadedHeartbeatRunReadDecision(mapped, Boolean(_canRead));
         }
         return mapped;
       });
     },
 
-    getRuntimeStateWithSessions: async (agentId: string) => {
-      const state = await getRuntimeState(agentId);
-      const agent = await getAgent(agentId);
-      if (!agent) return null;
-      const ensured = state ?? (await ensureRuntimeState(agent));
-      const latestTaskSession = await db
-        .select()
-        .from(agentTaskSessions)
-        .where(
-          and(
-            eq(agentTaskSessions.companyId, agent.companyId),
-            eq(agentTaskSessions.agentId, agent.id),
-          ),
-        )
-        .orderBy(desc(agentTaskSessions.updatedAt))
-        .limit(1)
-        .then((rows) => rows[0] ?? null);
+    getRuntimeStateWithSessions: async (
+      agentId: string,
+      opts?: {
+        preloadedAgent?: Pick<
+          typeof agents.$inferSelect,
+          "id" | "companyId" | "adapterType"
+        > | null;
+      },
+    ) => {
+      const preloadedAgent =
+        opts?.preloadedAgent && opts.preloadedAgent.id === agentId
+          ? opts.preloadedAgent
+          : null;
+      let ensured: typeof agentRuntimeState.$inferSelect;
+      let latestTaskSession: typeof agentTaskSessions.$inferSelect | null;
+      let accountingTotals: Awaited<ReturnType<typeof readRuntimeAccountingTotals>>;
+
+      if (preloadedAgent) {
+        const [state, session, totals] = await Promise.all([
+          getRuntimeState(agentId),
+          readLatestTaskSession(preloadedAgent.companyId, preloadedAgent.id),
+          readRuntimeAccountingTotals(db, preloadedAgent.companyId, agentId),
+        ]);
+        ensured = state ?? (await ensureRuntimeState(preloadedAgent));
+        latestTaskSession = session;
+        accountingTotals = totals;
+      } else {
+        const [state, agent] = await Promise.all([
+          getRuntimeState(agentId),
+          getAgent(agentId),
+        ]);
+        if (!agent) return null;
+        [ensured, latestTaskSession, accountingTotals] = await Promise.all([
+          state ? Promise.resolve(state) : ensureRuntimeState(agent),
+          readLatestTaskSession(agent.companyId, agent.id),
+          readRuntimeAccountingTotals(db, agent.companyId, agentId),
+        ]);
+      }
+
       return {
         ...ensured,
-        ...await readRuntimeAccountingTotals(db, agent.companyId, agentId),
+        ...accountingTotals,
         sessionDisplayId:
           latestTaskSession?.sessionDisplayId ?? ensured.sessionId,
         sessionParamsJson: latestTaskSession?.sessionParamsJson ?? null,

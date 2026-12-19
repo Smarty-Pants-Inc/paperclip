@@ -7,7 +7,7 @@ import { matchesRemoteWarmExecution } from "./native-session-executor.js";
 import { nativeRuntimeContextFixture } from "./runtime-context.test-fixture.js";
 
 // Fork-only (pi_rpc): a kept Pi conversation across a release that changes only the runtime-context prompt (its template revision).
-// The checkpoint's acceptance compares the runtime context part by part: the prompt alone may differ; every other part still refuses.
+// Every other difference still needs its own replay authority.
 
 const companyId = "10000000-0000-4000-8000-000000000001";
 const issueId = "20000000-0000-4000-8000-000000000002";
@@ -108,8 +108,7 @@ describe("a kept Pi session across a runtime-context prompt change", () => {
     expect(select(execution(previousRunId, priorBoth), execution(currentRunId, next)).checkpoint).toBeNull();
   });
 
-  // The other rules each accept one change under their own authority; the prompt exception never composes with them: a prompt change
-  // together with any of those changes still refuses (each rule's own change alone is still accepted, as before).
+  // A release prompt can arrive with other changes that the new launch independently replays.
   const skill = (versionId: string, digest: string) => [{ key: "fixture/skill", runtimeName: "skill", versionId,
     bundle: { ...currentParts.instructions.bundle, digest: digest.repeat(64) } }];
   const composed: Array<[string, Authority, (parts: Omit<Context, "aggregateDigest">) => Omit<Context, "aggregateDigest">,
@@ -120,13 +119,49 @@ describe("a kept Pi session across a runtime-context prompt change", () => {
     ["the instructions bundle, with the instructions authority", { allowPiInstructionChange: true },
       parts => ({ ...parts, instructions: { ...parts.instructions, bundle: { ...parts.instructions.bundle, digest: "e".repeat(64) } } })],
   ];
-  it.each(composed)("refuses a prompt change together with a change of %s", (_label, authority, change, base = parts => parts) => {
+  it.each(composed)("keeps a prompt change only with separate authority for %s", (_label, authority, change, base = parts => parts) => {
     const saved = base(currentParts);
     // That rule's own change alone: accepted, as before.
     expect(select(execution(previousRunId, sealed(saved)), execution(currentRunId, sealed(change(saved))), authority).checkpoint?.sessionId).toBe(thread);
-    // Together with the prompt change: refused.
-    const selected = select(execution(previousRunId, sealed({ ...saved, prompt: previousReleasePrompt(current.prompt) })), execution(currentRunId, sealed(change(saved))), authority);
-    expect(selected.checkpoint).toBeNull();
+    const prior = execution(previousRunId, sealed({ ...saved, prompt: previousReleasePrompt(current.prompt) }));
+    const next = execution(currentRunId, sealed(change(saved)));
+    expect(select(prior, next).checkpoint).toBeNull();
+    expect(select(prior, next, authority).checkpoint?.sessionId).toBe(thread);
+  });
+
+  it("replays the release, instructions, version and tools together only on their exact session", () => {
+    const prior = execution(previousRunId, sealed({ ...currentParts, prompt: previousReleasePrompt(current.prompt), skills: skill("version-1", "b") }));
+    const parts = { ...currentParts, skills: skill("version-2", "c"), mcp: { ...current.mcp, digest: "d".repeat(64) },
+      instructions: { ...current.instructions, bundle: { ...current.instructions.bundle, digest: "e".repeat(64) } } };
+    const next = execution(currentRunId, sealed(parts));
+    const allow = { allowPiSkillVersionChange: true, allowPiInstructionChange: true, toolRefreshOnResume: true };
+    for (const key of Object.keys(allow)) expect(select(prior, next, { ...allow, [key]: false }).checkpoint).toBeNull();
+    const warm = { ...allow, codeModeEnabled: false };
+    expect(matchesRemoteWarmExecution(prior, next, { ...warm, allowPiInstructionChange: false })).toBe(false);
+    expect(matchesRemoteWarmExecution(prior, next, { ...warm, allowPiSkillVersionChange: false })).toBe(false);
+    expect(matchesRemoteWarmExecution(prior, next, { ...warm, toolRefreshOnResume: false })).toBe(false);
+    for (const changed of [
+      { ...parts, skills: skill("version-1", "c") },
+      { ...parts, skills: [] },
+      { ...parts, skills: [{ ...parts.skills[0]!, runtimeName: "different" }] },
+      { ...parts, connectionInstructions: connection("Different standing instructions") },
+    ]) {
+      const refused = execution(currentRunId, sealed(changed));
+      expect(select(prior, refused, allow).checkpoint).toBeNull();
+      expect(matchesRemoteWarmExecution(prior, refused, warm)).toBe(false);
+    }
+    const other = execution(currentRunId, sealed(parts));
+    other.provider = { kind: "pi_rpc", model: "fixture/other-model" };
+    expect(select(prior, other, allow).checkpoint).toBeNull();
+    expect(matchesRemoteWarmExecution(prior, other, warm)).toBe(false);
+    const sameRun = execution(previousRunId, sealed(parts));
+    expect(select(prior, sameRun, allow).checkpoint).toBeNull();
+    expect(matchesRemoteWarmExecution(prior, sameRun, warm)).toBe(false);
+    const selected = select(prior, next, allow);
+    expect(selected.checkpoint?.sessionId).toBe(thread);
+    expect(selected.normalizedSessionId).toBe(normalizedSessionId);
+    expect(selected.execution).toMatchObject({ runtimeContext: sealed(parts) });
+    expect(matchesRemoteWarmExecution(prior, next, warm)).toBe(true);
   });
 
   it("refuses a prompt change together with a Pi model change (each alone is accepted)", () => {
@@ -180,10 +215,11 @@ describe("the warm recovery's predecessor match across a runtime-context prompt 
     expect(matchesRemoteWarmExecution(warm(execution(previousRunId, current)), warm(execution(currentRunId, before)))).toBe(true);
   });
 
-  it("still refuses a prompt change together with a tool change (tool refresh on resume), and a non-Pi owner", () => {
+  it("requires tool refresh on resume for prompt plus tools, and refuses a non-Pi owner", () => {
     const tools = sealed({ ...currentParts, mcp: { ...currentParts.mcp, digest: "d".repeat(64) } });
     expect(matchesRemoteWarmExecution(warm(execution(previousRunId, current)), warm(execution(currentRunId, tools)), true)).toBe(true);
-    expect(matchesRemoteWarmExecution(warm(execution(previousRunId, before)), warm(execution(currentRunId, tools)), true)).toBe(false);
+    expect(matchesRemoteWarmExecution(warm(execution(previousRunId, before)), warm(execution(currentRunId, tools)), false)).toBe(false);
+    expect(matchesRemoteWarmExecution(warm(execution(previousRunId, before)), warm(execution(currentRunId, tools)), true)).toBe(true);
     expect(matchesRemoteWarmExecution(warm(execution(previousRunId, before, "codex")), warm(execution(currentRunId, current, "codex")))).toBe(false);
   });
 });

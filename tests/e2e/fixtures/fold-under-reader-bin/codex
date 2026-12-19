@@ -1,0 +1,2 @@
+#!/bin/sh
+exec node "$(dirname "$0")/../fold-under-reader-codex.mjs" "$@"

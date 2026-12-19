@@ -1,4 +1,5 @@
 import { safeErrorCauseCode } from "./safe-error-cause.js";
+import { isNativeRunnerCheckpointOwnershipLossCode, nativeRunnerCheckpointError } from "./checkpoint-errors.js";
 import { AGENT_OBSERVABILITY_ENV_KEYS } from "../drivers/agent-observability.js";
 import { CERTIFICATE_ENVIRONMENT_KEYS, configuredEnvironment } from "../configured-environment.js";
 import { spawn } from "node:child_process";
@@ -84,6 +85,8 @@ const retirementCommandTypes = new Set([
 ]);
 const terminalToolResultOperations = new Set(["paperclip_finish", "paperclip_block"]);
 const terminalToolResultReserve = 16;
+/** A tool answer smaller than this is left as it is when the runner acknowledges it: compacting it would save nothing. */
+const COMPACT_TOOL_RESULT_MIN_BYTES = 1_024;
 const retirementCommandReserve = 64;
 const maxJournalCommands = maxCommands + retirementCommandReserve;
 const maxCommandsAtAttach = 32;
@@ -442,8 +445,9 @@ type CheckpointHeader = {
   schema: "paperclip.runner.controller-checkpoint.v2";
   runnerVersion: string;
   runnerDigest: string;
-  state: Omit<StoredCoreState, "commands" | "committedEvents" | "ackedSourceSeq" | "replayDeliveries" | "stagedRunAttachment">
-    & { stagedRunAttachment?: Omit<StagedRunAttachment, "runAttachTemplate"> };
+  hasRunAttachTemplatePart?: true;
+  state: Omit<StoredCoreState, "commands" | "committedEvents" | "ackedSourceSeq" | "replayDeliveries" | "stagedRunAttachment" | "runAttachTemplate">
+    & { runAttachTemplate?: null; stagedRunAttachment?: Omit<StagedRunAttachment, "runAttachTemplate"> };
 };
 
 function checkpointRunId(state: StoredCoreState): string {
@@ -479,10 +483,31 @@ function isStreamingEvent(event: Pick<DurableRecoveryCommittedEvent, "eventType"
   return event.priority !== 0 && (event.eventType === "item.delta" || event.eventType === "usage.reported");
 }
 
-function evictionCandidate(state: StoredCoreState): number {
+/** Work the event window costs per inbound event, counted so a test can hold it flat as the window grows. */
+export const durablePrpWorkCounters = { eventIndexBuilds: 0, evictionScanSteps: 0 };
+
+/** The latest event of each anchor type in the window: those are never evicted. */
+function latestAnchorEvents(events: readonly DurableRecoveryCommittedEvent[]): Map<string, DurableRecoveryCommittedEvent> {
   const latest = new Map<string, DurableRecoveryCommittedEvent>();
-  for (const event of state.committedEvents) if (evictionAnchorEventTypes.has(event.eventType)) latest.set(event.eventType, event);
-  return state.committedEvents.findIndex(event => latest.get(event.eventType) !== event && !unsettledSemanticInput(event, state));
+  durablePrpWorkCounters.evictionScanSteps += events.length;
+  for (const event of events) if (evictionAnchorEventTypes.has(event.eventType)) latest.set(event.eventType, event);
+  return latest;
+}
+
+/** The oldest event that is neither the latest of its anchor type nor an unsettled semantic input, or -1. */
+function firstEvictableEvent(state: Pick<StoredCoreState, "committedEvents" | "commands" | "identity">, latest: ReadonlyMap<string, DurableRecoveryCommittedEvent>): number {
+  const events = state.committedEvents;
+  for (let index = 0; index < events.length; index += 1) {
+    durablePrpWorkCounters.evictionScanSteps += 1;
+    const event = events[index]!;
+    if (latest.get(event.eventType) !== event && !unsettledSemanticInput(event, state)) return index;
+  }
+  return -1;
+}
+
+// Exported as upstream has it (upstream tests read it), over only the state it needs.
+export function evictionCandidate(state: Pick<StoredCoreState, "committedEvents" | "commands" | "identity">): number {
+  return firstEvictableEvent(state, latestAnchorEvents(state.committedEvents));
 }
 
 function checkpointChanges(records: ReadonlyMap<string, string>, runId: string, previous?: DurablePrpCheckpoint) {
@@ -585,8 +610,8 @@ class VersionedRecordMap {
           if (previous.get(key) !== undefined) removed.push(key);
           continue;
         }
-        if (entry.json !== undefined) written.push(entry);
-        if (!sameRecordText(previous.get(key), entry)) changed.set(key, recordText(entry));
+        if (holdsText(entry)) written.push(entry);
+        if (!sameRecordText(previous.get(key), entry)) changed.set(key, persistedText(entry));
       }
       return true;
     }
@@ -603,6 +628,8 @@ interface IncrementalCheckpointSnapshot {
   readonly runnerDigest: string;
   readonly runId: string;
   readonly stagedTemplateJson: string | undefined;
+  readonly runAttachTemplateRef: StoredCoreState["runAttachTemplate"];
+  readonly runAttachTemplateJson: string | undefined;
   readonly commands: VersionedRecordMap;
   readonly commandEntries: readonly CheckpointRecord[];
   readonly events: VersionedRecordMap;
@@ -623,13 +650,16 @@ function materializeSnapshotRecords(snapshot: IncrementalCheckpointSnapshot, wri
   if (snapshot.stagedTemplateJson !== undefined) {
     records.set("staged-attachment-template", snapshot.stagedTemplateJson);
   }
+  if (snapshot.runAttachTemplateJson !== undefined) {
+    records.set("run-attach-template", snapshot.runAttachTemplateJson);
+  }
   for (const [key, entry] of snapshot.commands.materialize()) {
-    records.set(key, recordText(entry));
-    if (written !== undefined && entry.json !== undefined) written.push(entry);
+    records.set(key, persistedText(entry));
+    if (written !== undefined && holdsText(entry)) written.push(entry);
   }
   for (const [key, entry] of snapshot.events.materialize()) {
-    records.set(key, recordText(entry));
-    if (written !== undefined && entry.json !== undefined) written.push(entry);
+    records.set(key, persistedText(entry));
+    if (written !== undefined && holdsText(entry)) written.push(entry);
   }
   records.set("header", snapshot.headerJson);
   records.set("cursor", snapshot.cursorJson);
@@ -641,8 +671,8 @@ function diffSectionMaps(previous: ReadonlyMap<string, CheckpointRecord>, curren
   for (const [key, entry] of current) {
     const prior = previous.get(key);
     if (prior === entry) continue;
-    if (entry.json !== undefined) written.push(entry);
-    if (!sameRecordText(prior, entry)) changed.set(key, recordText(entry));
+    if (holdsText(entry)) written.push(entry);
+    if (!sameRecordText(prior, entry)) changed.set(key, persistedText(entry));
   }
   for (const key of previous.keys()) {
     if (!current.has(key)) removed.push(key);
@@ -667,6 +697,10 @@ function computeSnapshotDelta(current: IncrementalCheckpointSnapshot, previous?:
   if (current.stagedTemplateJson !== previous.stagedTemplateJson) {
     if (current.stagedTemplateJson !== undefined) changedRecords.set("staged-attachment-template", current.stagedTemplateJson);
     else removedRecords.push("staged-attachment-template");
+  }
+  if (current.runAttachTemplateJson !== previous.runAttachTemplateJson) {
+    if (current.runAttachTemplateJson !== undefined) changedRecords.set("run-attach-template", current.runAttachTemplateJson);
+    else removedRecords.push("run-attach-template");
   }
   if (!current.commands.diffFrom(previous.commands, changedRecords, removedRecords, written)) {
     diffSectionMaps(previous.commands.materialize(), current.commands.materialize(), changedRecords, removedRecords, written);
@@ -774,20 +808,46 @@ function detectEventArrayDelta(
   return null;
 }
 
-function serializeCheckpointHeader(state: StoredCoreState, runnerVersion: string, runnerDigest: string): {
+function serializeCheckpointHeader(
+  state: StoredCoreState,
+  runnerVersion: string,
+  runnerDigest: string,
+  cachedAttachTemplate?: { ref: StoredCoreState["runAttachTemplate"]; json: string | undefined },
+): {
   headerJson: string;
   stagedTemplateJson: string | undefined;
+  runAttachTemplateJson: string | undefined;
 } {
-  const { commands: _commands, committedEvents: _events, ackedSourceSeq: _cursor, replayDeliveries: _replays, stagedRunAttachment, ...metadata } = state;
+  const {
+    commands: _commands,
+    committedEvents: _events,
+    ackedSourceSeq: _cursor,
+    replayDeliveries: _replays,
+    stagedRunAttachment,
+    runAttachTemplate,
+    ...metadata
+  } = state;
   const stagedDescriptor = stagedRunAttachment ? (({ runAttachTemplate: _template, ...descriptor }) => descriptor)(stagedRunAttachment) : undefined;
   const stagedTemplateJson = stagedRunAttachment?.commandId === null ? JSON.stringify(stagedRunAttachment.runAttachTemplate) : undefined;
+  const hasRunAttachTemplatePart = isRecord(runAttachTemplate);
+  const runAttachTemplateJson = hasRunAttachTemplatePart
+    ? (cachedAttachTemplate && cachedAttachTemplate.ref === runAttachTemplate && cachedAttachTemplate.json !== undefined
+        ? cachedAttachTemplate.json
+        : JSON.stringify(runAttachTemplate))
+    : undefined;
   const header: CheckpointHeader = {
     schema: "paperclip.runner.controller-checkpoint.v2",
     runnerVersion,
     runnerDigest,
-    state: { ...metadata, ...(stagedDescriptor ? { stagedRunAttachment: stagedDescriptor } : {}), checkpointEventPolicy: "control-v1" },
+    ...(hasRunAttachTemplatePart ? { hasRunAttachTemplatePart: true } : {}),
+    state: {
+      ...metadata,
+      ...(runAttachTemplate === null ? { runAttachTemplate: null } : {}),
+      ...(stagedDescriptor ? { stagedRunAttachment: stagedDescriptor } : {}),
+      checkpointEventPolicy: "control-v1",
+    },
   };
-  return { headerJson: JSON.stringify(header), stagedTemplateJson };
+  return { headerJson: JSON.stringify(header), stagedTemplateJson, runAttachTemplateJson };
 }
 
 class CheckpointRecordCache {
@@ -802,6 +862,31 @@ class CheckpointRecordCache {
     this.#entries.set(value, created);
     return created;
   }
+
+  /**
+   * Records a command whose fields are a smaller view of the record `whole` that is to be persisted. The version of the record it
+   * replaces (the command as it was queued, holding the whole answer) is never written again and is not kept alive by the
+   * checkpoint's version patches: it is given the view too.
+   */
+  seedWhole(prefix: "command:" | "event:", sequence: number, value: object, whole: string): void {
+    const fields: unknown[] = [];
+    for (const key in value) fields.push(key, (value as Record<string, unknown>)[key]);
+    const superseded = this.#entries.get(value);
+    if (superseded !== undefined) {
+      superseded.json = undefined;
+      for (let index = 0; index < superseded.fields.length; index += 2) {
+        if (superseded.fields[index] === "payload") (superseded.fields as unknown[])[index + 1] = (value as Record<string, unknown>).payload;
+      }
+    }
+    this.#entries.set(value, { key: `${prefix}${sequence}`, json: undefined, fields, whole });
+  }
+
+  /** Records `value`'s text when the caller has already serialized it (and only then), so it is not serialized a second time. */
+  seed(prefix: "command:" | "event:", sequence: number, value: object, json: string): void {
+    const fields: unknown[] = [];
+    for (const key in value) fields.push(key, (value as Record<string, unknown>)[key]);
+    this.#entries.set(value, { key: `${prefix}${sequence}`, json, fields });
+  }
 }
 
 /**
@@ -809,7 +894,36 @@ class CheckpointRecordCache {
  * `json` is dropped once a persisted checkpoint holds it; `fields` keeps the
  * top-level values it was built from, so `recordText` can rebuild it.
  */
-type CheckpointRecord = { readonly key: string; json: string | undefined; readonly fields: readonly unknown[] };
+type CheckpointRecord = {
+  readonly key: string; json: string | undefined; readonly fields: readonly unknown[];
+  /** The whole record to persist while `fields` hold its smaller in-memory view (an acknowledged tool answer kept as its digest). */
+  whole?: string;
+};
+
+/** The text a checkpoint writes for this record: the whole record when memory holds only a view of it. */
+function persistedText(entry: CheckpointRecord): string {
+  if (entry.whole !== undefined) return entry.whole;
+  // A view is never a record: its whole text was dropped once persisted, and is read back before any full rewrite.
+  if (holdsCompactedAnswer(entry)) throw new Error("native_runner_checkpoint_record_not_whole");
+  return recordText(entry);
+}
+/** Whether the entry holds record text that a persisted checkpoint lets go of. */
+function holdsText(entry: CheckpointRecord): boolean {
+  return entry.json !== undefined || entry.whole !== undefined;
+}
+function dropText(entry: CheckpointRecord): void {
+  entry.json = undefined;
+  entry.whole = undefined;
+}
+/** A command whose answer is held as a marker: its record must be written from the whole text, never from the view. */
+function holdsCompactedAnswer(entry: CheckpointRecord): boolean {
+  for (let index = 0; index < entry.fields.length; index += 2) {
+    if (entry.fields[index] !== "payload") continue;
+    const payload = entry.fields[index + 1] as { result?: { compacted?: unknown }; payloadDigest?: unknown } | null;
+    return payload?.result?.compacted === true && typeof payload.payloadDigest === "string";
+  }
+  return false;
+}
 
 function recordText(entry: CheckpointRecord): string {
   if (entry.json !== undefined) return entry.json;
@@ -866,6 +980,33 @@ function sameJsonData(previous: unknown, current: unknown, depth: number): boole
   return true;
 }
 
+/**
+ * When the runner acknowledges a semantic_tool.result, its answer body (up to ~510 KB) has done its work: nothing reads it again except the
+ * retained-session check of a finished run's terminal paperclip_finish / paperclip_block result. Every other answer is replaced by a marker
+ * with its digest and size, and the command keeps the digest of its whole payload so that a replay of the same call is still answered by
+ * the existing command and a different one still conflicts. Done at completion, so the journal, its checkpoint records and every file
+ * derived from them carry the same bytes.
+ */
+/** A digest of the JSON a value is sent as, with object keys in order: it takes whatever JSON.stringify takes (a Date, a Map, NaN, an undefined member, any size). */
+function wireDigest(value: unknown): string {
+  const text = JSON.stringify(value, (_key, member: unknown) => {
+    if (member === null || typeof member !== "object" || Array.isArray(member)) return member;
+    // No prototype: a key named __proto__ is then an own property of the copy, as it is of the value, and reaches the digest.
+    const sorted: Record<string, unknown> = Object.create(null);
+    for (const key of Object.keys(member).sort()) sorted[key] = (member as Record<string, unknown>)[key];
+    return sorted;
+  });
+  return createHash("sha256").update(text ?? "null").digest("hex");
+}
+
+/** Whether a command queued again carries the payload an existing command was queued with, compacted or not. */
+function sameQueuedPayload(existing: Record<string, unknown>, next: Record<string, unknown>): boolean {
+  if (typeof existing.payloadDigest === "string" && (existing.result as { compacted?: unknown } | undefined)?.compacted === true) {
+    try { return wireDigest(next) === existing.payloadDigest; } catch { return false; }
+  }
+  return controllerJson(existing) === controllerJson(next);
+}
+
 function sameRecordFields(value: object, fields: readonly unknown[]): boolean {
   let index = 0;
   for (const key in value) {
@@ -889,8 +1030,9 @@ function captureCheckpoint(state: StoredCoreState, runnerVersion: string, runner
   const runId = checkpointRunId(state);
   const records = new Map<string, string>();
   const { commands, committedEvents } = state;
-  const { headerJson, stagedTemplateJson } = serializeCheckpointHeader(state, runnerVersion, runnerDigest);
+  const { headerJson, stagedTemplateJson, runAttachTemplateJson } = serializeCheckpointHeader(state, runnerVersion, runnerDigest);
   if (stagedTemplateJson !== undefined) records.set("staged-attachment-template", stagedTemplateJson);
+  if (runAttachTemplateJson !== undefined) records.set("run-attach-template", runAttachTemplateJson);
   let latestUsage: DurableRecoveryCommittedEvent | undefined;
   for (let i = committedEvents.length - 1; i >= 0; i -= 1) {
     const candidate = committedEvents[i]!;
@@ -950,7 +1092,7 @@ export function captureLegacyDurablePrpCheckpoint(contents: string, expected: {
     || value.identity.normalizedSessionId !== expected.normalizedSessionId
     || checkpointRunId(value) !== expected.runId || value.warmTransition
     || value.stagedRunAttachment && !stagedTargetActivated(value)) {
-    throw new Error("native_runner_checkpoint_binding_mismatch");
+    throw nativeRunnerCheckpointError("native_runner_checkpoint_binding_mismatch");
   }
   const artifacts: Array<{ runnerVersion: string; runnerDigest: string }> = value.completedWarmTransition
     ? [value.completedWarmTransition.receipt]
@@ -1052,11 +1194,24 @@ function checkpointState(records: ReadonlyMap<string, string>) {
     || new Set(commandKeys).size !== commandKeys.length || new Set(eventKeys).size !== eventKeys.length) {
     throw new Error("native_runner_checkpoint_invalid");
   }
+  if (header.hasRunAttachTemplatePart !== undefined && header.hasRunAttachTemplatePart !== true) {
+    throw new Error("native_runner_checkpoint_invalid");
+  }
+  const hasAttachTemplatePart = header.hasRunAttachTemplatePart === true;
+  if (hasAttachTemplatePart && (!v2 || header.state.runAttachTemplate !== undefined)) {
+    throw new Error("native_runner_checkpoint_invalid");
+  }
+  const hasStagedTemplatePart = isRecord(header.state.stagedRunAttachment) && header.state.stagedRunAttachment.commandId === null;
   const cursor = v2 ? read("cursor") : header.state;
   if (!isRecord(cursor) || (v2 && (cursor.commandCount !== commandKeys.length || cursor.eventCount !== eventKeys.length
-    || records.size !== commandKeys.length + eventKeys.length + 2 + (isRecord(header.state.stagedRunAttachment) && header.state.stagedRunAttachment.commandId === null ? 1 : 0)))) throw new Error("native_runner_checkpoint_incomplete");
+    || records.size !== commandKeys.length + eventKeys.length + 2 + (hasStagedTemplatePart ? 1 : 0) + (hasAttachTemplatePart ? 1 : 0)))) throw new Error("native_runner_checkpoint_incomplete");
   const state = { ...header.state, ackedSourceSeq: cursor.ackedSourceSeq, replayDeliveries: cursor.replayDeliveries,
     commands: commandKeys.map(read), committedEvents: eventKeys.map(read) } as unknown as StoredCoreState;
+  if (hasAttachTemplatePart) {
+    const template = read("run-attach-template");
+    if (!isRecord(template)) throw new Error("native_runner_checkpoint_invalid");
+    state.runAttachTemplate = template;
+  }
   if (state.stagedRunAttachment?.commandId === null) {
     const template = read("staged-attachment-template");
     if (!isRecord(template)) throw new Error("native_runner_checkpoint_invalid");
@@ -1104,11 +1259,13 @@ export function inspectUnclaimedBootstrapCheckpoint(
   records: ReadonlyMap<string, string>, expected: DurableRecoveryIdentity,
 ): { fingerprint: string; runnerVersion: string; runnerDigest: string } | null {
   try {
-    if (records.size !== 4 || [...records.values()].reduce((bytes, value) => bytes + Buffer.byteLength(value), 0) > 8 * 1024 * 1024) return null;
+    const expectedSize = 4 + (records.has("run-attach-template") ? 1 : 0);
+    if (records.size !== expectedSize || [...records.values()].reduce((bytes, value) => bytes + Buffer.byteLength(value), 0) > 8 * 1024 * 1024) return null;
     const { state, runnerVersion, runnerDigest } = checkpointState(records);
     if (!isUnclaimedBootstrapState(state, expected)) return null;
+    const canonicalRecords = captureCheckpoint(state, runnerVersion, runnerDigest).records;
     return { runnerVersion, runnerDigest, fingerprint: `sha256:${createHash("sha256")
-      .update(canonicalJson([...records].sort(([left], [right]) => left.localeCompare(right)))).digest("hex")}` };
+      .update(canonicalJson([...canonicalRecords].sort(([left], [right]) => left.localeCompare(right)))).digest("hex")}` };
   } catch { return null; }
 }
 
@@ -1305,10 +1462,49 @@ function canonicalJson(
 export const durableRecoveryInternals = Object.freeze({
   canonicalJson,
   controllerJson: (value: unknown) => controllerJson(value),
+  canonicalJsonEqual,
   captureCheckpoint: (state: DurablePrpControlPlaneStore["state"], runnerVersion: string, runnerDigest: string,
     cache?: CheckpointRecordCache) => captureCheckpoint(state, runnerVersion, runnerDigest, cache),
   createCheckpointRecordCache: () => new CheckpointRecordCache(),
 });
+
+/**
+ * `canonicalJson(left) === canonicalJson(right)` without building either string: the same key-order-insensitive deep
+ * comparison, for the checks that run on every frame. Anything canonicalJson would refuse (undefined, a class instance, a hole in
+ * an array, a cycle) goes through canonicalJson itself, so it refuses it the same way; so does a value deeper than its limit or
+ * larger than its node limit. (A pair of values that differ early and are also over the node limit answers false here where
+ * canonicalJson would throw: the values compared are leases and identities, a few dozen nodes.)
+ */
+function canonicalJsonEqual(left: unknown, right: unknown, state = { nodes: 0 }, depth = 0): boolean {
+  state.nodes += 1;
+  if (depth > MAX_CANONICAL_JSON_DEPTH) throw new Error("durable_prp_canonical_json_too_large");
+  if (state.nodes > MAX_RUNNER_INPUT_JSON_NODES) return canonicalJson(left) === canonicalJson(right);
+  if (typeof left === "string" || typeof left === "boolean" || left === null) return left === right;
+  if (typeof left === "number" && Number.isFinite(left)) {
+    return typeof right === "number" && !Number.isFinite(right) ? canonicalJson(left) === canonicalJson(right) : left === right;
+  }
+  if (typeof left === "object" && typeof right === "object" && right !== null) {
+    const plain = (value: object) => { const prototype = Object.getPrototypeOf(value); return prototype === Object.prototype || prototype === null; };
+    if (Array.isArray(left) && Array.isArray(right)) {
+      if (left.length !== right.length) return canonicalJson(left) === canonicalJson(right);
+      for (let index = 0; index < left.length; index += 1) {
+        if (!Object.hasOwn(left, index) || !Object.hasOwn(right, index)) return canonicalJson(left) === canonicalJson(right);
+        if (!canonicalJsonEqual(left[index], right[index], state, depth + 1)) return false;
+      }
+      return true;
+    }
+    if (!Array.isArray(left) && !Array.isArray(right) && plain(left) && plain(right)) {
+      const leftKeys = Object.keys(left), rightKeys = Object.keys(right);
+      if (leftKeys.length !== rightKeys.length) return canonicalJson(left) === canonicalJson(right);
+      for (const key of leftKeys) {
+        if (!Object.hasOwn(right, key)) return canonicalJson(left) === canonicalJson(right);
+        if (!canonicalJsonEqual((left as Record<string, unknown>)[key], (right as Record<string, unknown>)[key], state, depth + 1)) return false;
+      }
+      return true;
+    }
+  }
+  return canonicalJson(left) === canonicalJson(right);
+}
 
 function canonicalDigest(value: unknown): string {
   return createHash("sha256").update(canonicalJson(value)).digest("hex");
@@ -1578,7 +1774,10 @@ function commandEvictionPlan(
       continue;
     }
     if (command.type === "semantic_tool.result") {
-      if (command.status !== "completed" || command.payload.operationId === "paperclip_finish") continue;
+      // A terminal answer (paperclip_finish or paperclip_block) and its input stay: a restart that remaps a settled terminal
+      // call needs both, and the retained-session check reads its body.
+      if (command.status !== "completed" || (typeof command.payload.operationId === "string"
+        && terminalToolResultOperations.has(command.payload.operationId))) continue;
       const pairedEvents = getPairedInputIndices(command.commandId);
       if (
         pairedEvents.some((eventIndex) =>
@@ -2361,10 +2560,11 @@ function secureAad(
   );
 }
 
-function encryptSecureJson(
-  channel: SecureChannel,
-  value: unknown,
-): Record<string, unknown> {
+/**
+ * The secure frame as the text `JSON.stringify` writes for `{ schema, counter, ciphertext }`, without building the frame object
+ * and stringifying it: the hex ciphertext needs no escaping, so it is placed in the text directly.
+ */
+function encryptSecureText(channel: SecureChannel, value: unknown): string {
   const counter = channel.sendCounter;
   const cipher = createCipheriv(
     "aes-256-gcm",
@@ -2378,11 +2578,7 @@ function encryptSecureJson(
     cipher.getAuthTag(),
   ]);
   channel.sendCounter += 1n;
-  return {
-    schema: secureFrameSchema,
-    counter: Number(counter),
-    ciphertext: ciphertext.toString("hex"),
-  };
+  return `{"schema":${JSON.stringify(secureFrameSchema)},"counter":${Number(counter)},"ciphertext":"${ciphertext.toString("hex")}"}`;
 }
 
 function decryptSecureJson(
@@ -2558,6 +2754,9 @@ class DurableCoreStore {
   #eventDeltas: StoreEventDelta[] = [];
   #committedEventsById: Map<string, DurableRecoveryCommittedEvent> | null = null;
   #committedEventsIndexedRef: readonly DurableRecoveryCommittedEvent[] | null = null;
+  #latestAnchors: Map<string, DurableRecoveryCommittedEvent> | null = null;
+  #latestAnchorsRef: readonly DurableRecoveryCommittedEvent[] | null = null;
+  #latestAnchorsCount = 0;
   revision = 0;
   onChange: (() => void) | null = null;
   #pendingEvent: {
@@ -2606,6 +2805,40 @@ class DurableCoreStore {
   #invalidateCommittedEventIndex(): void {
     this.#committedEventsById = null;
     this.#committedEventsIndexedRef = null;
+    this.#latestAnchors = null;
+    this.#latestAnchorsRef = null;
+  }
+
+  /** Which event the full window would give up next: the same answer as evictionCandidate(this.state), without a pass over the window per event. */
+  evictionCandidate(): number {
+    const events = this.#state.committedEvents;
+    if (this.#latestAnchors === null || this.#latestAnchorsRef !== events) {
+      this.#latestAnchors = latestAnchorEvents(events);
+      this.#latestAnchorsRef = events;
+      this.#latestAnchorsCount = events.length;
+    }
+    return firstEvictableEvent(this.#state, this.#latestAnchors);
+  }
+
+  /** Carry the anchor index across one committed event, like the id index. The evicted event is never a latest anchor. */
+  #syncLatestAnchors(events: readonly DurableRecoveryCommittedEvent[], delta: StoreEventDelta): void {
+    const latest = this.#latestAnchors;
+    if (latest === null) return;
+    // A window that is not exactly one delta past the indexed one was changed some other way: index it again on demand.
+    const expectedCount = this.#latestAnchorsCount + (delta.kind === "append" && delta.evicted === undefined ? 1 : 0);
+    if (events.length !== expectedCount || (delta.kind === "append" && events[events.length - 1] !== delta.added)) {
+      this.#latestAnchors = null;
+      this.#latestAnchorsRef = null;
+      return;
+    }
+    if (delta.kind === "append") {
+      if (delta.evicted !== undefined && latest.get(delta.evicted.eventType) === delta.evicted) latest.delete(delta.evicted.eventType);
+      if (evictionAnchorEventTypes.has(delta.added.eventType)) latest.set(delta.added.eventType, delta.added);
+    } else if (latest.get(delta.previous.eventType) === delta.previous) {
+      latest.set(delta.updated.eventType, delta.updated);
+    }
+    this.#latestAnchorsRef = events;
+    this.#latestAnchorsCount = events.length;
   }
 
   #syncCommittedEventIndex(events: readonly DurableRecoveryCommittedEvent[], delta?: StoreEventDelta): void {
@@ -2616,11 +2849,13 @@ class DurableCoreStore {
         }
         this.#committedEventsById.set(delta.added.sourceEventId, delta.added);
         this.#committedEventsIndexedRef = events;
+        this.#syncLatestAnchors(events, delta);
         return;
       }
       if (delta.kind === "replay") {
         this.#committedEventsById.set(delta.updated.sourceEventId, delta.updated);
         this.#committedEventsIndexedRef = events;
+        this.#syncLatestAnchors(events, delta);
         return;
       }
     }
@@ -2631,6 +2866,7 @@ class DurableCoreStore {
     const events = this.#state.committedEvents;
     if (this.#committedEventsById === null || this.#committedEventsIndexedRef !== events) {
       const map = new Map<string, DurableRecoveryCommittedEvent>();
+      durablePrpWorkCounters.eventIndexBuilds += 1;
       for (let i = 0; i < events.length; i += 1) {
         const entry = events[i]!;
         map.set(entry.sourceEventId, entry);
@@ -2846,6 +3082,8 @@ export interface TransportCloseReason {
 /** A transport-neutral JSON peer used by hosted PRP integrations. */
 export interface PrpWireConnection {
   sendJson(value: unknown): void;
+  /** Sends text that is already the JSON of the value; a wire without it is sent the parsed value. */
+  sendText?(text: string): void;
   close(code?: number): void;
   onJson(listener: (value: unknown) => void): void;
   onClose(listener: (reason: TransportCloseReason) => void): void;
@@ -2923,20 +3161,24 @@ class RawWebSocketWireConnection implements PrpWireConnection {
     if (this.#closed) {
       return;
     }
-    const payload = Buffer.from(text);
+    const length = Buffer.byteLength(text);
     const header: number[] = [0x81];
-    if (payload.length <= 125) {
-      header.push(payload.length);
-    } else if (payload.length <= 0xffff) {
-      header.push(126, (payload.length >>> 8) & 0xff, payload.length & 0xff);
+    if (length <= 125) {
+      header.push(length);
+    } else if (length <= 0xffff) {
+      header.push(126, (length >>> 8) & 0xff, length & 0xff);
     } else {
-      const length = BigInt(payload.length);
+      const wide = BigInt(length);
       header.push(127);
       for (let shift = 56n; shift >= 0n; shift -= 8n) {
-        header.push(Number((length >> shift) & 0xffn));
+        header.push(Number((wide >> shift) & 0xffn));
       }
     }
-    this.socket.write(Buffer.concat([Buffer.from(header), payload]));
+    // One buffer: the header, then the text written into place (not copied to a payload buffer and again beside the header).
+    const frame = Buffer.allocUnsafe(header.length + length);
+    for (let index = 0; index < header.length; index += 1) frame[index] = header[index]!;
+    frame.write(text, header.length);
+    this.socket.write(frame);
   }
 
   close(_code?: number): void {
@@ -3060,11 +3302,10 @@ class AuthorityConnection {
 
   sendJson(value: unknown): void {
     if (this.#closed) return;
-    this.wire.sendJson(
-      this.secureChannel === null
-        ? value
-        : encryptSecureJson(this.secureChannel, value),
-    );
+    if (this.secureChannel === null) { this.wire.sendJson(value); return; }
+    const text = encryptSecureText(this.secureChannel, value);
+    if (this.wire.sendText !== undefined) this.wire.sendText(text);
+    else this.wire.sendJson(JSON.parse(text));
   }
 
   close(code?: number): void {
@@ -3134,9 +3375,11 @@ export class DurablePrpControlPlane {
   #lastCheckpointSnapshot?: IncrementalCheckpointSnapshot;
   #incrementalCheckpoint: IncrementalCheckpointSnapshot | null = null;
   readonly #checkpointRecords = new CheckpointRecordCache();
+  #loadPersistedRecord: ((runId: string, part: string) => Promise<string | null>) | null = null;
   #publishedState?: StoredCoreState;
   #publishedStore?: DurablePrpControlPlaneStore;
   #publicationHeader?: { record: string; state: CheckpointHeader["state"] };
+  #publicationAttachTemplate?: { record: string; template: Record<string, unknown> };
   #publicationCommands = new Map<string, { entry: CheckpointRecord; command: DurableRecoveryCoreCommand }>();
   #publicationCommandVersion?: VersionedRecordMap;
   #publicationCommandList: DurableRecoveryCoreCommand[] = [];
@@ -3343,7 +3586,7 @@ export class DurablePrpControlPlane {
 
     if (prev === null) {
       const runId = checkpointRunId(state);
-      const { headerJson, stagedTemplateJson } = serializeCheckpointHeader(state, runnerVersion, runnerDigest);
+      const { headerJson, stagedTemplateJson, runAttachTemplateJson } = serializeCheckpointHeader(state, runnerVersion, runnerDigest);
       const cmdSection = this.#buildCommandSection(state.commands);
       const evtSection = this.#buildEventSection(state.committedEvents);
       const cursorJson = JSON.stringify({
@@ -3357,6 +3600,8 @@ export class DurablePrpControlPlane {
         runnerDigest,
         runId,
         stagedTemplateJson,
+        runAttachTemplateRef: state.runAttachTemplate,
+        runAttachTemplateJson,
         commands: cmdSection.commands,
         commandEntries: cmdSection.commandEntries,
         events: evtSection.events,
@@ -3383,11 +3628,17 @@ export class DurablePrpControlPlane {
     const headerDirty = dirty.header || prev.runnerVersion !== runnerVersion || prev.runnerDigest !== runnerDigest;
     let headerJson = prev.headerJson;
     let stagedTemplateJson = prev.stagedTemplateJson;
+    let runAttachTemplateJson = prev.runAttachTemplateJson;
     if (headerDirty) {
-      const serialized = serializeCheckpointHeader(state, runnerVersion, runnerDigest);
+      const serialized = serializeCheckpointHeader(state, runnerVersion, runnerDigest, {
+        ref: prev.runAttachTemplateRef,
+        json: prev.runAttachTemplateJson,
+      });
       headerJson = serialized.headerJson === prev.headerJson ? prev.headerJson : serialized.headerJson;
       stagedTemplateJson = serialized.stagedTemplateJson === prev.stagedTemplateJson
         ? prev.stagedTemplateJson : serialized.stagedTemplateJson;
+      runAttachTemplateJson = serialized.runAttachTemplateJson === prev.runAttachTemplateJson
+        ? prev.runAttachTemplateJson : serialized.runAttachTemplateJson;
     }
 
     let commands = prev.commands;
@@ -3500,6 +3751,8 @@ export class DurablePrpControlPlane {
       runnerDigest,
       runId,
       stagedTemplateJson,
+      runAttachTemplateRef: state.runAttachTemplate,
+      runAttachTemplateJson,
       commands,
       commandEntries,
       events,
@@ -3554,8 +3807,19 @@ export class DurablePrpControlPlane {
     const staged = descriptor?.commandId === null ? { ...descriptor,
       runAttachTemplate: workingStage?.templateDigest === descriptor.templateDigest && workingStage.runAttachTemplate
         ? workingStage.runAttachTemplate : JSON.parse(snapshot.stagedTemplateJson!) as Record<string, unknown> } : descriptor;
+    let runAttachTemplate: StoredCoreState["runAttachTemplate"] = headerState.runAttachTemplate;
+    if (snapshot.runAttachTemplateJson !== undefined) {
+      if (this.#publicationAttachTemplate?.record === snapshot.runAttachTemplateJson) {
+        runAttachTemplate = this.#publicationAttachTemplate.template;
+      } else {
+        const parsed = JSON.parse(snapshot.runAttachTemplateJson) as Record<string, unknown>;
+        this.#publicationAttachTemplate = { record: snapshot.runAttachTemplateJson, template: parsed };
+        runAttachTemplate = parsed;
+      }
+    }
     return {
       ...headerState,
+      ...(runAttachTemplate !== undefined ? { runAttachTemplate } : {}),
       ...(staged ? { stagedRunAttachment: staged } : {}),
       ackedSourceSeq: snapshot.ackedSourceSeq,
       replayDeliveries: snapshot.replayDeliveries,
@@ -3592,7 +3856,7 @@ export class DurablePrpControlPlane {
     if (cached?.working === working && cached.published === published && cached.revision === this.#store.revision) {
       return cached.state;
     }
-    if (canonicalJson(working.identity) !== canonicalJson(published.identity)) return published;
+    if (!canonicalJsonEqual(working.identity, published.identity)) return published;
     const barrier = this.#persistedRevision === this.#store.revision ? -1
       : working.committedEvents.findIndex(event => event.sourceSeq > published.ackedSourceSeq && !isStreamingEvent(event));
     const commands = barrier < 0 && this.#persistedRevision !== this.#store.revision && working.warmTransition === undefined
@@ -3611,15 +3875,48 @@ export class DurablePrpControlPlane {
     return this.#recoveredCursor?.runId === this.#identity.runId ? this.#recoveredCursor.sourceSeq : 0;
   }
 
-  setCheckpointPersistence(persist: (checkpoint: DurablePrpCheckpoint) => Promise<void>): void {
+  setCheckpointPersistence(persist: (checkpoint: DurablePrpCheckpoint) => Promise<void>,
+    options?: { loadRecord?: (runId: string, part: string) => Promise<string | null> }): void {
     if (this.#connections.size > 0 || this.#persistCheckpoint !== null) {
       throw new Error("runner_controller_persistence_already_active");
     }
     this.#store.useExternalPersistence();
     this.#persistCheckpoint = persist;
+    this.#loadPersistedRecord = options?.loadRecord ?? null;
     this.#publishedState = this.#captureCheckpointAndPublication().published;
     const core = this;
     this.#publishedStore = { path: this.#store.path, get state() { return core.#visibleState(); } };
+  }
+
+  /**
+   * When the runner acknowledges a semantic_tool.result, its answer body (up to ~510 KB) has done its work in memory: nothing reads it again
+   * except the retained-session check of a finished run's terminal paperclip_finish / paperclip_block result. Every other answer is held as
+   * a marker with its digest and size. The checkpoint record that is persisted stays WHOLE: its text is made before the answer is
+   * replaced and written as the command's record; a later full rewrite of the checkpoint reads it back through the persistence's
+   * `loadRecord`. Without a persistence that can read records back nothing is compacted. A replay of the same call is still answered by
+   * the existing command (compared by the digest of its whole payload) and a different one still conflicts. Done at completion, so
+   * every comparison of the journal sees the same bytes. Compaction only saves memory: whatever it cannot digest is kept whole, and the
+   * acknowledgement is never refused because of it.
+   */
+  #compactAcknowledgedToolResult(command: DurableRecoveryCoreCommand): void {
+    if (this.#persistCheckpoint === null || this.#loadPersistedRecord === null) return;
+    if (command.type !== "semantic_tool.result" || command.status !== "completed") return;
+    const payload = command.payload;
+    if (typeof payload.operationId !== "string" || terminalToolResultOperations.has(payload.operationId)) return;
+    if (payload.payloadDigest !== undefined || !("result" in payload)) return;
+    try {
+      // One serialization of the whole command gives its size and the whole record; one of the payload (keys in order) gives the digest
+      // that marks the answer and that a replay of the same call is compared by.
+      const whole = JSON.stringify(command);
+      const bytes = Buffer.byteLength(whole);
+      if (bytes < COMPACT_TOOL_RESULT_MIN_BYTES) return;
+      const digest = wireDigest(payload);
+      const view = { ...payload, result: { compacted: true, digest, bytes }, payloadDigest: digest };
+      command.payload = view;
+      this.#checkpointRecords.seedWhole("command:", command.controllerSeq, command, whole);
+    } catch {
+      // kept whole
+    }
   }
 
   /** Diagnostic timestamps for one command's round trip. They never change delivery. */
@@ -3651,8 +3948,35 @@ export class DurablePrpControlPlane {
     const pending = this.#persistenceTail.catch(() => undefined).then(async () => {
       if (this.#waitingCheckpoint === job) this.#waitingCheckpoint = null;
       const { snapshot, published, revision } = job;
-      const { checkpoint, written } = buildCheckpointWithDelta(snapshot,
-        this.#checkpointPersistenceFailed ? undefined : this.#lastCheckpointSnapshot);
+      const base = this.#checkpointPersistenceFailed ? undefined : this.#lastCheckpointSnapshot;
+      let built: ReturnType<typeof buildCheckpointWithDelta>;
+      try {
+        // A full rewrite (the first write, a retry after a failed one, another run) writes every record. A command held as a view
+        // is written from its whole record, read back from where it was persisted.
+        if (this.#loadPersistedRecord !== null && (base === undefined || base.runId !== snapshot.runId)) {
+          const originRunId = this.#lastCheckpointSnapshot?.runId ?? snapshot.runId;
+          for (const entry of snapshot.commandEntries) {
+            if (entry.whole !== undefined || !holdsCompactedAnswer(entry)) continue;
+            const text = await this.#loadPersistedRecord(originRunId, entry.key);
+            if (text === null) throw new Error("native_runner_checkpoint_record_unavailable");
+            entry.whole = text;
+          }
+        }
+        built = buildCheckpointWithDelta(snapshot, base);
+        // Never write a view where the whole record belongs.
+        for (const [key, text] of built.checkpoint.changedRecords) {
+          if (key.startsWith("command:") && text.includes('"compacted":true')) {
+            const payload = (JSON.parse(text) as { payload?: { result?: { compacted?: unknown }; payloadDigest?: unknown } }).payload;
+            if (payload?.result?.compacted === true && typeof payload.payloadDigest === "string") {
+              throw new Error("native_runner_checkpoint_record_not_whole");
+            }
+          }
+        }
+      } catch (error) {
+        this.#checkpointPersistenceFailed = true;
+        throw error;
+      }
+      const { checkpoint, written } = built;
       try {
         const timing = this.#commandTiming, startedAt = Date.now();
         const timed = timing !== null && timing.resultAt === undefined && timing.flushes.length < 16;
@@ -3663,7 +3987,7 @@ export class DurablePrpControlPlane {
         this.#persistedRevision = revision;
         // Persisted: drop the record text it wrote. Never earlier, and never for
         // a failed write, whose next (reset) checkpoint still needs it.
-        for (const entry of written) entry.json = undefined;
+        for (const entry of written) dropText(entry);
         this.#checkpointPersistenceFailed = false;
         this.#readableStateChanged();
       } catch (error) {
@@ -3681,21 +4005,23 @@ export class DurablePrpControlPlane {
     return pending;
   }
 
-  #sendJson(connection: AuthorityConnection, value: unknown): void {
+  /** `owned`: the caller built `value` for this send and shares nothing the plane changes later (the journal's command payload is
+   * immutable once queued), so it is not cloned before the checkpoint wait. */
+  #sendJson(connection: AuthorityConnection, value: unknown, owned = false): void {
     if (!this.#persistCheckpoint) {
       connection.sendJson(value);
       this.#noteCommandSent(value);
       return;
     }
     const checkpoint = this.flushCheckpoint();
-    const frame = structuredClone(value);
+    const frame = owned ? value : structuredClone(value);
     let checkpointFailure: unknown = null;
     const sending = (this.#sendQueues.get(connection) ?? Promise.resolve())
       .then(() => checkpoint.catch(error => { checkpointFailure = error ?? new Error("checkpoint_failed"); throw error; }))
       .then(() => { connection.sendJson(frame); this.#noteCommandSent(frame); })
       .catch(() => {
         if (checkpointFailure !== null && this.#protocolIntegrityError === null) {
-          this.#eventCommitFailed(connection, `checkpoint_flush_failed:${safeErrorCauseCode(checkpointFailure)}`);
+          this.#checkpointFlushFailed(connection, checkpointFailure);
         } else connection.close();
       });
     this.#sendQueues.set(connection, sending);
@@ -4377,7 +4703,7 @@ export class DurablePrpControlPlane {
       && !(type === "run.attach" && isRecord(payload.paperclipNextAuthority)
         && isRecord(payload.paperclipNextAuthority.identity)
         && payload.paperclipNextAuthority.identity.runId === authorityRunId)
-      && !(prior && prior.status !== "pending" && prior.type === type && controllerJson(prior.payload) === controllerJson(payload))) {
+      && !(prior && prior.status !== "pending" && prior.type === type && sameQueuedPayload(prior.payload, payload))) {
       throw new Error("native_runner_source_attachment_pending");
     }
     const staged = this.#store.state.stagedRunAttachment;
@@ -4435,7 +4761,7 @@ export class DurablePrpControlPlane {
       if (existing !== undefined) {
         if (
           existing.type !== type ||
-          controllerJson(existing.payload) !== controllerJson(payload)
+          !sameQueuedPayload(existing.payload, payload)
         ) {
           throw new Error(
             "Durable PRP command replay conflicts with persisted state.",
@@ -4476,8 +4802,13 @@ export class DurablePrpControlPlane {
       status: "pending",
       result: null,
     };
-    if (Buffer.byteLength(JSON.stringify(command)) > maxCommandBytes)
+    const commandJson = JSON.stringify(command);
+    if (Buffer.byteLength(commandJson) > maxCommandBytes)
       throw new CommandJournalLimitError("command_payload_too_large");
+    // The checkpoint record of a command is its JSON: the text just built is that record while its fields stay as they are. Only a plane
+    // that persists checkpoints keeps it: it is dropped when a persisted checkpoint holds it, and a plane with none (a local runner target,
+    // whose journal is its state file) would hold it for as long as the command.
+    if (this.#persistCheckpoint !== null) this.#checkpointRecords.seed("command:", controllerSeq, command, commandJson);
     const journalLength = this.#store.state.commands.length;
     const isTerminalToolResult =
       type === "semantic_tool.result"
@@ -4812,8 +5143,7 @@ export class DurablePrpControlPlane {
     if (
       connection.secureChannel === null ||
       connection.lease === null ||
-      canonicalJson(this.#store.state.leases[connection.lease.credentialId]) !==
-        canonicalJson(connection.lease) ||
+      !canonicalJsonEqual(this.#store.state.leases[connection.lease.credentialId], connection.lease) ||
       connection.lease.revokedAt !== null ||
       connection.lease.expiresAtUnixMs <= Date.now()
     ) {
@@ -5690,6 +6020,7 @@ export class DurablePrpControlPlane {
         "command",
         this.#wireCommand(command),
       ),
+      true,
     );
     return true;
   }
@@ -5827,6 +6158,7 @@ export class DurablePrpControlPlane {
     if (turnStart) crashPoint("runner.turn_start.after_runner_accept_before_controller_checkpoint");
     command.status = status;
     command.result = structuredClone(result);
+    this.#compactAcknowledgedToolResult(command);
     this.#store.save({ eventsUnchanged: true, headerUnchanged: true });
     if (turnStart) crashPoint("runner.turn_start.after_controller_journal_before_db_checkpoint");
     if (this.#isTerminalLifecycleCommand(command) && status === "completed") {
@@ -5933,13 +6265,26 @@ export class DurablePrpControlPlane {
       await this.flushCheckpoint();
     } catch (error) {
       if (this.#eventOwner === connection && this.#identity === identity) {
-        this.#eventCommitFailed(connection, `checkpoint_flush_failed:${safeErrorCauseCode(error)}`);
+        this.#checkpointFlushFailed(connection, error);
       }
       return;
     }
     if (this.#eventOwner !== connection || this.#identity !== identity || this.#protocolIntegrityError !== null || connection.replayOnly) return;
     this.#sendJson(connection, this.#controlEnvelope(connection, `ack_${this.#store.state.ackedSourceSeq}`, "ack",
-      { ackedSourceSeq: this.#store.state.ackedSourceSeq }));
+      { ackedSourceSeq: this.#store.state.ackedSourceSeq }), true);
+  }
+
+  #checkpointFlushFailed(connection: AuthorityConnection, error: unknown, sourceSeq?: number): void {
+    const cause = safeErrorCauseCode(error);
+    if (isNativeRunnerCheckpointOwnershipLossCode(cause)) {
+      // Losing checkpoint ownership or hitting a retired checkpoint is a
+      // controller fence change, not a runner event replay conflict. Close
+      // the connection without tripping terminal protocol integrity so
+      // recovery or fresh attachment can proceed.
+      connection.close();
+      return;
+    }
+    this.#eventCommitFailed(connection, `checkpoint_flush_failed:${cause}`, sourceSeq);
   }
 
   #eventCommitFailed(connection: AuthorityConnection, cause: string, sourceSeq?: number, now = Date.now()): void {
@@ -6096,7 +6441,7 @@ export class DurablePrpControlPlane {
     const eventToEvict =
       existing === undefined &&
       this.#store.state.committedEvents.length >= maxCommittedEventWindow
-        ? evictionCandidate(this.#store.state)
+        ? this.#store.evictionCandidate()
         : null;
     if (eventToEvict === -1) {
       connection.close();
@@ -6151,13 +6496,15 @@ export class DurablePrpControlPlane {
       const committedEvents = [...state.committedEvents];
       let evicted: DurableRecoveryCommittedEvent | undefined;
       if (committedEvents.length >= maxCommittedEventWindow) {
-        const currentEviction = evictionCandidate(state);
+        const currentEviction = state === this.#store.state ? this.#store.evictionCandidate() : evictionCandidate(state);
         if (currentEviction < 0) return null;
         evicted = committedEvents.splice(currentEviction, 1)[0];
       }
       const added: DurableRecoveryCommittedEvent = {
         sourceSeq, sourceEventId, eventType, priority,
-        envelope: structuredClone(envelope),
+        // The journal keeps the decrypted frame as it arrived: it is this connection's own parse, nothing else writes to it, and
+        // the consumers of the event only read it (the checkpoint reuses committed events by reference in the same way).
+        envelope,
         deliveryCount: 1, logicalEffectCount: 1,
       };
       committedEvents.push(added);
@@ -6211,13 +6558,16 @@ export class DurablePrpControlPlane {
     }
     connection.unacknowledgedEvents = 0;
 
+    // The journal keeps this event's input, so the handler gets a copy (as a recovered call does) and the result is bound to the digest
+    // of the journal's input, taken before the handler runs: an edit by the handler reaches neither.
     const liveCall = !this.#retainsSourceInputs() && isSemanticInput && this.#onSemanticToolInput && semantic !== undefined
       && typeof semantic.callId === "string" && typeof semantic.operationId === "string"
-      ? { callId: semantic.callId, operationId: semantic.operationId, input: semantic.input,
+      ? { callId: semantic.callId, operationId: semantic.operationId, input: structuredClone(semantic.input),
           sourceEventId, sourceEventType: eventType,
           correlation: { runId: identity.runId, normalizedSessionId: identity.normalizedSessionId,
             turnId: identity.turnId, itemId: typeof event.itemId === "string" ? event.itemId : identity.itemId } }
       : null;
+    const liveInputDigest = liveCall ? canonicalDigest(semantic!.input) : null;
     const liveCommandId = liveCall ? semanticToolCommandId(identity.runId, liveCall.callId) : null;
     const ownsLiveDispatch = existing === undefined && liveCommandId !== null
       && !this.#getCommand(liveCommandId) && !this.#pendingSemanticCalls.has(liveCommandId);
@@ -6233,7 +6583,7 @@ export class DurablePrpControlPlane {
         await this.flushCheckpoint();
       } catch (error) {
         if (this.#eventOwner === connection && this.#identity === identity) {
-          this.#eventCommitFailed(connection, `checkpoint_flush_failed:${safeErrorCauseCode(error)}`, sourceSeq);
+          this.#checkpointFlushFailed(connection, error, sourceSeq);
         }
         return;
       }
@@ -6264,8 +6614,8 @@ export class DurablePrpControlPlane {
             // Retain the full input once in its canonical event. Copying a
             // large write into its result command can exceed the wire bound
             // after the write has already committed. Bind it by exact digest.
-            const { input, ...metadata } = call;
-            this.#queueSemanticToolResult({ ...metadata, inputDigest: canonicalDigest(input) }, result, isError, commandId);
+            const { input: _input, ...metadata } = call;
+            this.#queueSemanticToolResult({ ...metadata, inputDigest: liveInputDigest! }, result, isError, commandId);
             // Its journaled result settles it; recovery never asks again.
             this.#liveDispatchedSemanticCalls.delete(commandId);
           } catch (error) {
@@ -6307,6 +6657,7 @@ export class DurablePrpControlPlane {
             ackedSourceSeq: this.#store.state.ackedSourceSeq,
           },
         ),
+        true,
       );
     } finally {
       if (ownsLiveDispatch && !dispatched) this.#pendingSemanticCalls.delete(liveCommandId!);
@@ -6352,8 +6703,7 @@ const runnerExplicitProviderEnvironmentKeys = [
   "PAPERCLIP_ACPX_CODEX_AUTH_JSON_SECRET",
   "PAPERCLIP_ACPX_GROK_AUTH_JSON_SECRET",
   "PAPERCLIP_ACPX_AUTH_JSON_FILE",
-  "PAPERCLIP_ACPX_ANTIGRAVITY_AUTH_JSON_SECRET",
-  "GEMINI_API_KEY",
+  ...ACPX_CREDENTIAL_NAMES.antigravity,
   "GOOGLE_GENERATIVE_AI_API_KEY",
   "GROQ_API_KEY",
   "OPENCODE_API_KEY",

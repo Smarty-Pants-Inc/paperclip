@@ -318,6 +318,7 @@ export function createHeartbeatRunOutput(db: Db, input: HeartbeatRunOutputInput)
           assertWriterAuthority: input.assertWriterAuthority,
           previousStore,
           signal: input.signal,
+          publishAdmittedBytesPastAbort: true,
           ...(spanOptIn ? { onSpanBatchesPublished } : {}),
         }), input.signal));
         // Record handle immediately so failRun() can finalize/close the writer even if
@@ -645,6 +646,19 @@ export function createHeartbeatRunOutput(db: Db, input: HeartbeatRunOutputInput)
     outputProgressState,
     flushOutputProgress,
     settleDeferredLogRecovery: async () => { await deferredLogRecovery; },
+    // A preparation retry opens a new writer, even on the same run. Drain this attempt before
+    // releasing its authority. A refused hand-back can still enter failRun; don't close twice.
+    async closeDeferredAttempt(store: Pick<RunLogStore, "finalize">) {
+      const writer = handle;
+      if (!writer) return;
+      try {
+        await deferredLogRecovery;
+      } finally {
+        handle = null;
+        await store.finalize(writer, { computeDigest: false });
+      }
+      await flushOutputProgress({ force: true });
+    },
     // Finalization awaits I/O and can receive more output before persisting excerpts.
     // Redact again on read: a secret registered after a chunk was appended
     // (a tool's result) is hidden before the excerpt is persisted.

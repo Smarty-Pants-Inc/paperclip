@@ -487,6 +487,7 @@ describePostgres("heartbeat recovery module ownership", () => {
         await db.delete(environmentLeases).where(eq(environmentLeases.heartbeatRunId, run.id));
         await db.delete(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, run.id));
         await db.delete(heartbeatRunEvents).where(eq(heartbeatRunEvents.runId, run.id));
+        await db.delete(activityLog).where(eq(activityLog.runId, run.id));
         await db.delete(heartbeatRuns).where(eq(heartbeatRuns.id, run.id));
       },
     };
@@ -660,7 +661,12 @@ describePostgres("heartbeat recovery module ownership", () => {
       await createHeartbeatRecovery(db, f.deps).resumeRetryableNativeProcessSessions({ runId: f.run.id });
       await Promise.all([...f.deps.activeRunExecutionPromises]);
       expect(native.claims.mock.calls.some(([input]) => input?.runIds?.includes(f.run.id))).toBe(false);
-      expect(f.deps.executeRun).toHaveBeenCalledExactlyOnceWith(f.run.id, { nativeLeaseOwner: expect.any(String) });
+      const leaseOwner = vi.mocked(f.deps.executeRun).mock.calls[0]?.[1]?.nativeLeaseOwner;
+      expect(leaseOwner).toEqual(expect.any(String));
+      const [coordinator] = await db.select({ attempt: nativeRunFinalizations.attempt }).from(nativeRunFinalizations)
+        .where(eq(nativeRunFinalizations.runId, f.run.id));
+      expect(f.deps.executeRun).toHaveBeenCalledExactlyOnceWith(f.run.id, { nativeLeaseOwner: leaseOwner,
+        nativeResumeClaim: { leaseOwner, attempt: coordinator!.attempt } });
       const current = await f.current();
       expect(current).toMatchObject({ processPid: null, processGroupId: null, processStartedAt: null });
       expect(current.runnerProfileJson?.nativeInheritedRunnerRetirement).toEqual({

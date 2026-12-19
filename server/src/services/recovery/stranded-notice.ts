@@ -1,9 +1,11 @@
 import { NATIVE_TURN_PROMPT_EXCEEDS_COMMAND_BOUND, nativePromptRefusalCause, nativePromptRefusalDetail, nativePromptRefusalTitle, type NativePromptRefusalCause } from "../native-runtime/native-turn-budget.js";
+import { isAssignmentRefusal } from "../project-access-denial.js";
 import { ENV_VAR_NAME_RE, type IssueCommentMetadata, type IssueCommentPresentation, type TaskInterruptionPresentation } from "@paperclipai/shared";
 import type { PluginWorkspaceOperationFailureReason } from "@paperclipai/plugin-sdk";
 import { ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE } from "../environment-provider-unavailable-error.js";
 import { PROJECT_STORAGE_ENVIRONMENT_INCOMPATIBLE } from "../project-storage-environment-reason.js";
 import { REMOTE_WORKSPACE_ENVIRONMENT_INCOMPATIBLE } from "../remote-workspace-environment-reason.js";
+import { SSH_WORKSPACE_PATH_NEXT_ACTION, SSH_WORKSPACE_PATH_UNAVAILABLE } from "../ssh-workspace-path-reason.js";
 import {
   workspaceProviderFailureMessage,
   type WorkspaceProviderFailureSummary,
@@ -108,11 +110,15 @@ const AUTOMATIC_RETRY_SENTENCE = "Paperclip tries again automatically.";
 const MANUAL_RETRY_SENTENCE = "Press Retry to start it again.";
 
 const TEMPORARY_SETUP_CODES = new Set(["remote_workspace_prepare_timeout", "reusable_sandbox_resume_failed",
-  "managed_project_auth_check_unavailable"]);
+  "managed_project_auth_check_unavailable", "workspace_repository_busy", "workspace_repository_not_writable"]);
 
 const WORKSPACE_SCAN_NOTICES: Record<string, { title: string; nextAction: string }> = {
   workspace_git_scan_timeout: { title: "Workspace scan timed out", nextAction: "Reading the task's files took too long, so no agent work started. Press Retry to start it again." },
   remote_workspace_prepare_timeout: { title: "Workspace setup timed out", nextAction: TEMPORARY_SETUP_NEXT_ACTION },
+  workspace_repository_busy: { title: "Task files were in use", nextAction: "Paperclip could not use the task's Git repository in time, so no agent work started. "
+    + "Paperclip tries again automatically." },
+  workspace_repository_not_writable: { title: "Task files could not be prepared", nextAction: "The server could not write the task's Git repository, so no agent work started. "
+    + "Paperclip tries again automatically." },
   managed_project_auth_check_unavailable: { title: "Environment check did not finish", nextAction: "Paperclip could not reach the environment "
     + "to check its project authentication settings, so no agent work started. Paperclip tries again automatically." },
   remote_workspace_restore_failed: { title: "Saved workspace could not be restored", nextAction: REMOTE_WORKSPACE_RESTORE_NEXT_ACTION },
@@ -439,6 +445,14 @@ export function buildConfigurationIncompleteRecoveryNoticeSeed(
       tone: "danger",
     };
   }
+  if (readNonEmptyStringField(configurationIncomplete, "reason") === SSH_WORKSPACE_PATH_UNAVAILABLE) {
+    return {
+      title: "SSH workspace folder unavailable",
+      body: "The agent did not start because the SSH user cannot create or open the remote workspace path set for this agent's SSH environment.",
+      nextAction: SSH_WORKSPACE_PATH_NEXT_ACTION,
+      tone: "danger",
+    };
+  }
   if (readNonEmptyStringField(configurationIncomplete, "reason") === "dot_subscription_expired") {
     return {
       title: "Dot event subscription expired",
@@ -637,7 +651,8 @@ export function buildStrandedRecoveryEscalationNotice(input: {
     presentation: systemNoticePresentation({ tone: seed?.tone ?? "danger", title }),
     metadata: {
       version: 1,
-      recoveryResponsibility: input.recoveryCause === "configuration_incomplete" ||
+      recoveryResponsibility: (isAssignmentRefusal(input.recoveryCause) && !input.recoveryOwner) ||
+        input.recoveryCause === "configuration_incomplete" ||
         ["provider_quota", "claude_auth_required", "acpx_auth_required", "binding_not_allowed"].includes(input.sourceRun?.errorCode ?? "")
         ? "user" : "system",
       sourceRunId: input.sourceRun?.id ?? null,

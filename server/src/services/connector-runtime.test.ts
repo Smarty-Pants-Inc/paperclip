@@ -52,6 +52,32 @@ describe("connector assignment preparation", () => {
     slack.resolve([]);
     await result;
   });
+
+  it("coalesces concurrent calls for the same (db, companyId, agentId, issueId, runId) and cleans up after settle", async () => {
+    const sharedDb = {} as Db;
+    const pending = Array.from({ length: 4 }, () => deferred<Array<{ id: string; label: string; connectionId: string; address: string }>>());
+    Object.values(resolvers).forEach((resolver, i) => resolver.mockReturnValueOnce(pending[i].promise));
+
+    const first = resolveConnectorAssignments(sharedDb, { companyId: "company-1", agentId: "agent-1" });
+    const second = resolveConnectorAssignments(sharedDb, { companyId: "company-1", agentId: "agent-1" });
+
+    await vi.waitFor(() => Object.values(resolvers).forEach((resolver) => expect(resolver).toHaveBeenCalledTimes(1)));
+    pending.forEach((gate, i) =>
+      gate.resolve(i === 2 ? [{ id: "slack-1", connectionId: "conn-1", label: "#eng", address: "" }] : []),
+    );
+
+    const [a, b] = await Promise.all([first, second]);
+    expect(a.map((item) => item.key)).toEqual(["slack"]);
+    expect(b).toEqual(a);
+
+    // Separate issueId must not share the unscoped in-flight key, and settled calls run fresh
+    Object.values(resolvers).forEach((resolver) => resolver.mockResolvedValue([]));
+    await Promise.all([
+      resolveConnectorAssignments(sharedDb, { companyId: "company-1", agentId: "agent-1" }),
+      resolveConnectorAssignments(sharedDb, { companyId: "company-1", agentId: "agent-1", issueId: "issue-1" }),
+    ]);
+    expect(resolvers.slack).toHaveBeenCalledTimes(3);
+  });
 });
 
 describe("applyConnectorSkills read-only mode", () => {
@@ -124,7 +150,7 @@ describe("applyConnectorSkills read-only mode", () => {
     mockMaterializeAsset.mockResolvedValueOnce({ rootPath: "/tmp/materialized-slack" });
     const runtime = await applyConnectorSkills({}, [], [slackAssignment]);
     expect(mockMaterializeAsset).toHaveBeenCalledOnce();
-    expect(runtime.paperclipRuntimeSkills).toEqual([
+    expect(JSON.parse(JSON.stringify(runtime.paperclipRuntimeSkills))).toEqual([
       {
         key: "paperclipai/paperclip/slack",
         runtimeName: "slack",

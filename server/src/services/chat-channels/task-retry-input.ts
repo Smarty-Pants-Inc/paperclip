@@ -1,7 +1,8 @@
 import { notifyDeferredExecutionWork } from "../deferred-execution-notifications.js";
 import { z } from "zod";
-import { and, asc, eq, gt, inArray, isNull, or, sql } from "drizzle-orm";
-import { agentWakeupRequests, chatActions, chatConversations, chatEndpoints, heartbeatRuns, issues, type Db } from "@paperclipai/db";
+import { and, asc, eq, gt, inArray, isNull, ne, or, sql } from "drizzle-orm";
+import { agentWakeupRequests, chatActions, chatConversations, chatDeliveries, chatEndpoints, heartbeatRuns, issues, type Db } from "@paperclipai/db";
+import { lifecycleRuntimeFence } from "./inbound/delivery-ledger.js";
 import type { DbOrTransaction } from "./runtime-types.js";
 import { notifyChatInboundWakeNotices } from "../chat-inbound-wake-notice-notifications.js";
 
@@ -18,6 +19,26 @@ export const taskRetryInputSchema = z.object({
   value.skippedActionIds.every(id => value.sourceActionIds.includes(id))
 ));
 export type TaskRetryInput = z.infer<typeof taskRetryInputSchema>;
+
+/** A provider edit, deletion or restoration invalidates the original request
+ * for both exact replay and saved-work continuation, within its runtime only. */
+export async function invalidatedRetryDeliveryIds(tx: DbOrTransaction, input: {
+  companyId: string; endpointId: string; conversationId: string; deliveries: (typeof chatDeliveries.$inferSelect)[];
+}) {
+  const target = sql<string>`${chatDeliveries.normalizedEvent}->'message'->>'targetProviderEventId'`;
+  const rows = await tx.select({ target,
+    context: sql<Record<string, unknown>>`${chatDeliveries.normalizedEvent}->'runtimeContext'`,
+  }).from(chatDeliveries).where(and(eq(chatDeliveries.companyId, input.companyId),
+    eq(chatDeliveries.endpointId, input.endpointId),
+    or(isNull(chatDeliveries.conversationId), eq(chatDeliveries.conversationId, input.conversationId)),
+    ne(chatDeliveries.state, "filtered"), inArray(chatDeliveries.eventKind, ["message_updated", "message_deleted", "message_restored"]),
+    inArray(target, input.deliveries.map(delivery => delivery.providerEventId))));
+  const key = (id: string, context: Record<string, unknown> | null) =>
+    JSON.stringify([id, Object.entries(context ?? {}).sort(([left], [right]) => left.localeCompare(right))]);
+  const invalidated = new Set(rows.map(row => key(row.target, row.context)));
+  return new Set(input.deliveries.filter(delivery => invalidated.has(key(delivery.providerEventId, lifecycleRuntimeFence(delivery))))
+    .map(delivery => delivery.id));
+}
 
 export async function selectTaskRetryInput(tx: DbOrTransaction, input: {
   companyId: string; issueId: string; agentId: string; failedRunId: string;

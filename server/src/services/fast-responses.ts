@@ -102,6 +102,7 @@ import {
   type FastResponseOutcome,
   type FastResponsePromptInput,
 } from "./fast-response-provider.js";
+import { PROSE_BESIDE_CARD_REPLY_KEY_PREFIX } from "./chat-prose-beside-card.js";
 
 type Request = typeof fastResponseRequests.$inferSelect;
 export type FastResponseSource = Pick<
@@ -123,6 +124,15 @@ export type FastResponseExternalAuthorization = (
   tx: Db,
   request: Request,
 ) => Promise<FastResponsePromptInput>;
+
+const isOpenAiDotAgent = sql<boolean>`coalesce(
+  ${agents.adapterType} = 'paperclip_runner' and ${agents.adapterConfig}->>'provider' = 'openai_dot',
+  false
+)`;
+
+function isPersonalAgentChat(source: Pick<FastResponseSource, "endpointId" | "sessionGeneration">) {
+  return source.endpointId == null && source.sessionGeneration != null;
+}
 
 function runClaimsComment(
   run: {
@@ -353,6 +363,13 @@ export async function enqueueFastResponse(
         return;
       if (await isQueuedBehindActiveIssueRun(dbTx, source))
         return;
+      if (source.agentId && isPersonalAgentChat(source)) {
+        const [agent] = await dbTx.select({ dot: isOpenAiDotAgent }).from(agents).where(and(
+          eq(agents.id, source.agentId),
+          eq(agents.companyId, source.companyId),
+        ));
+        if (agent?.dot) return;
+      }
       await notifyDeliveryWork(dbTx, DELIVERY_QUEUES.fastResponse);
       if (source.endpointId && source.deliveryId) {
         await notifyChatResponseAvailability(dbTx, {
@@ -420,7 +437,7 @@ export async function fastResponseSourceCurrent(
     .where(eq(companies.id, request.companyId));
   const [agent] = request.agentId
     ? await tx
-        .select({ status: agents.status })
+        .select({ status: agents.status, dot: isOpenAiDotAgent })
         .from(agents)
         .where(
           and(
@@ -432,7 +449,8 @@ export async function fastResponseSourceCurrent(
   if (
     company?.status !== "active" ||
     (request.agentId &&
-      (!agent || ["paused", "terminated"].includes(agent.status)))
+      (!agent || ["paused", "terminated"].includes(agent.status))) ||
+    (agent?.dot && isPersonalAgentChat(request))
   )
     return false;
   const [issue] = await tx
@@ -491,6 +509,7 @@ export async function fastResponseSourceCurrent(
         eq(issueComments.origin, "comment"),
         isNull(issueComments.deletedAt),
         gt(issueComments.createdAt, source?.createdAt ?? request.acceptedAt),
+        sql`coalesce(${issueComments.clientRequestId}, '') not like ${PROSE_BESIDE_CARD_REPLY_KEY_PREFIX + '%'}`,
         request.agentId
           ? eq(issueComments.authorAgentId, request.agentId)
           : eq(issueComments.authorUserId, "board-concierge"),
@@ -619,7 +638,7 @@ export function fastResponseService(
   }
   async function choices(companyId: string, userId: string) {
     return (await aiConnectionService(db).list(companyId, userId)).filter(
-      (c) => c.ownership === "shared" && c.method === "api_key",
+      (c) => c.ownership === "shared" && c.method === "api_key" && c.routing?.kind !== "plugin",
     );
   }
   async function configure(

@@ -1,0 +1,245 @@
+import { spawn, spawnSync, type ChildProcess } from "node:child_process";
+import { createHash, randomUUID } from "node:crypto";
+import { chmod, cp, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import { and, eq, sql } from "drizzle-orm";
+import { completionContracts, environmentLeases, environments, heartbeatRuns, issues } from "@paperclipai/db";
+import type { AdapterSandboxExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
+import { afterAll, expect, vi } from "vitest";
+import { canonicalNativeRuntimeContextDigest, createNativeSessionBackend, createRunnerdCodexTransport, DurablePrpControlPlane }
+  from "../../vendor/paperclip-runner/index.js";
+import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt, waitForCondition } from "../../__tests__/helpers/native-restart.js";
+import { buildNativeExecutionInput } from "./native-execution-input.js";
+import { buildNativeCompletionContract } from "./completion-contracts.js";
+import {
+  closeIdleWarmNativeSessionsForRestart, closeWarmNativeSessionsForEnvironment, executePaperclipNativeSession,
+  idleWarmNativeSessionOwners, scopedRunnerdStateRoot,
+  WARM_IDLE_CLOSE_MAX_RETRIES, warmIdleCloseRetryTiming, warmNativeSessionHeldOnSandbox,
+} from "./native-session-executor.js";
+import { materializeAsset } from "./runtime-context.js";
+import { nativeRuntimeContextFixture } from "./runtime-context.test-fixture.js";
+import { readStoredTaskRecords, warmCloseFailureEvents, withoutWarmCloseFailureRecords } from "./native-warm-stored-records.fork.test-support.js";
+
+describeEmbeddedPostgres("a warm owner whose idle close failed", () => {
+  const environment = nativeRestartFixture();
+  const timing = { ...warmIdleCloseRetryTiming };
+  afterAll(async () => {
+    Object.assign(warmIdleCloseRetryTiming, timing);
+    await closeIdleWarmNativeSessionsForRestart();
+    vi.unstubAllEnvs();
+    vi.restoreAllMocks();
+  });
+
+  realProcessIt.each(["first write commits", "first write refused", "late refusal", "late commit", "retained runner", "expiry then idle"])(
+    "one warning per close reason and a restorable journal after failed idle close: %s", async scenario => {
+    // Keep the real schedule's shape, only shorter: fast retries, then a backoff.
+    Object.assign(warmIdleCloseRetryTiming, { retryMs: 200, backoffStartMs: 500, backoffMaxMs: 2_000 });
+    const { companyId, agentId, runtimeRoot } = environment.current;
+    vi.stubEnv("PAPERCLIP_RUNNER_STATE_DIR", join(runtimeRoot, "idle-close-state"));
+    const fixture = await environment.seedRun(`IDLE-CLOSE-${randomUUID().slice(0, 6)}`);
+    const { db, issueId } = fixture;
+    const [issue] = await db.select().from(issues).where(and(eq(issues.companyId, companyId), eq(issues.id, issueId)));
+    const [contract] = await db.select().from(completionContracts).where(and(
+      eq(completionContracts.companyId, companyId), eq(completionContracts.issueId, issueId)));
+    const workspace = join(runtimeRoot, `idle-close-workspace-${fixture.runId}`);
+    const codexHome = join(runtimeRoot, `idle-close-codex-home-${fixture.runId}`);
+    await mkdir(workspace, { recursive: true });
+    await mkdir(codexHome, { recursive: true });
+    const runtimeContext = nativeRuntimeContextFixture();
+    runtimeContext.instructions.bundle = await materializeAsset([{ path: "AGENTS.md", mode: 0o444,
+      content: Buffer.from("Complete only the controlled fixture task.\n") }]);
+    runtimeContext.aggregateDigest = canonicalNativeRuntimeContextDigest(runtimeContext);
+    const lifecyclePolicy = { mode: "warm" as const, idleTimeoutMs: 2_000 };
+    const execution = buildNativeExecutionInput({
+      companyId, agentId, runId: fixture.runId, provider: "codex",
+      issue: { id: issueId, identifier: issue!.identifier!, title: issue!.title, description: issue!.description, workMode: "standard" },
+      taskPrompt: "Read your task and finish.",
+      workspace: { id: fixture.runId, cwd: workspace, repoUrl: null, repoRef: null, branchName: null },
+      normalizedSessionId: fixture.native.normalizedSessionId, runtimeContext, lifecyclePolicy,
+      completionContract: { id: contract!.id, sha256: contract!.canonicalSha256, schemaVersion: "paperclip.completion-contract.v1",
+        contract: buildNativeCompletionContract(issue!, { revision: contract!.revision }) },
+    });
+    const resultFile = join(workspace, "result.json");
+    await writeFile(resultFile, JSON.stringify({ schema: "paperclip.run_result.v1", reportedWorkDisposition: "done",
+      summary: "Idle close fixture completed.", completionClaim: {
+        contractRevision: execution.completionContract.contract.revision, objectiveSatisfied: true,
+        criteria: execution.completionContract.contract.criteria.map(criterion => ({
+          criterionId: criterion.id, status: "satisfied", evidenceRefs: [] })), remainingWork: [] },
+      evidence: [], verification: [], artifacts: [], attentionRequests: [] }));
+    await db.update(heartbeatRuns).set({ runnerProfileJson: { ...fixture.preparedProfile, nativeExecutionInput: execution } })
+      .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, fixture.runId)));
+    const root = scopedRunnerdStateRoot(execution);
+    const journalDirectory = join(root, "control-plane");
+    const retained = scenario === "retained runner";
+    const expiry = scenario === "expiry then idle";
+    const sandbox = retained || expiry;
+    const stateDirectory = join(workspace, ".paperclip-runtime", "paperclip-runner", "sessions",
+      createHash("sha256").update(fixture.native.normalizedSessionId).digest("hex"), "runner");
+    const children: ChildProcess[] = [];
+    let unresponsive = false, inventories = 0;
+    const signals: string[] = [];
+    const environmentId = randomUUID(), leaseId = randomUUID(), providerLeaseId = randomUUID();
+    const target: AdapterSandboxExecutionTarget = { kind: "remote", transport: "sandbox", providerKey: "fixture",
+      environmentId, leaseId, remoteCwd: workspace, sandboxLeaseAcquisition: { outcome: "created", providerLeaseId },
+      effectiveCapabilities: { runnerWebSocketIngress: true, reusableLeases: true, nativeSyncIn: false, nativeSyncOut: false,
+        persistentProcessSessions: false, independentControlCommands: true, incrementalSessionOutput: false,
+        concurrentSyncOperations: false, duplexCommandStream: false },
+      runner: { async execute({ command, args = [], timeoutMs }) {
+        const label = args[2];
+        if (unresponsive && label === "paperclip-runner-port-holders" && ++inventories <= 2) throw new Error("inventory unavailable");
+        const signal = label === "paperclip-runner-port-holder-check" && args[8];
+        if (signal && (Number(args[6]) !== children[0]?.pid || !args[3]?.startsWith(`${stateDirectory}/`))) throw new Error("not our Runner");
+        const startedAt = new Date().toISOString();
+        const result = spawnSync(command, args, { cwd: workspace, timeout: timeoutMs, encoding: "utf8" });
+        if (result.error) throw result.error;
+        if (signal && result.status === 0) {
+          signals.push(signal);
+          children[0]!.kill("SIGCONT");
+        }
+        return { pid: result.pid, startedAt, exitCode: result.status, signal: result.signal, timedOut: false,
+          stdout: result.stdout, stderr: result.stderr };
+      } } };
+    if (sandbox) {
+      await db.insert(environments).values({ id: environmentId, name: `Box ${fixture.runId}`, driver: "sandbox" });
+      await db.insert(environmentLeases).values({ id: leaseId, companyId, environmentId, heartbeatRunId: fixture.runId,
+        issueId, provider: "fixture", providerLeaseId, leasePolicy: "reuse_by_environment" });
+    }
+    const backend = createNativeSessionBackend(execution, { runnerInstanceId: fixture.native.runnerInstanceId,
+      environment: { CODEX_HOME: codexHome, PATH: process.env.PATH },
+      codexTransportFactory: () => createRunnerdCodexTransport({ ...environment.transportOptions(fixture, root),
+        codexArgs: ["--state-file", join(workspace, "provider.json"), "--terminal-result-file", resultFile,
+          "--call-log", join(workspace, "calls.log"), "--durable-turn-ids"],
+        runtimeContext, runnerRuntimeContext: runtimeContext, sourceCodexHome: codexHome,
+        environment: { CODEX_HOME: codexHome, PATH: process.env.PATH }, closeGraceMs: 1_000, lifecyclePolicy,
+        ...(retained ? { runnerStateDirectory: stateDirectory, runnerReconnectGraceMs: 60_000,
+          runnerProcessLauncher: (spec: import("../../vendor/paperclip-runner/index.js").RunnerProcessLaunchSpec) => {
+            const child = spawn(spec.command, spec.args, { cwd: spec.cwd, env: spec.environment, stdio: "ignore" });
+            children.push(child);
+            return { child, isExitConfirmed: () => child.exitCode !== null || child.signalCode !== null,
+              completion: new Promise<{ code: number | null; signal: NodeJS.Signals | null; stdout: string; stderr: string }>((resolve, reject) => {
+                child.once("error", reject);
+                child.once("exit", (code, signal) => resolve({ code, signal, stdout: "", stderr: "" }));
+              }) };
+          } } : {}),
+        prpIdentity: identity }).transport });
+    const identity = { runnerInstanceId: fixture.native.runnerInstanceId, environmentLeaseId: fixture.native.environmentLeaseId,
+      runId: fixture.runId, normalizedSessionId: fixture.native.normalizedSessionId,
+      turnId: `turn-${fixture.runId}`, itemId: `item-${fixture.runId}` };
+    const failureEvents = async () => warmCloseFailureEvents(await readStoredTaskRecords(db, { companyId, issueId }), fixture.runId);
+    const restartRoot = await mkdtemp(join(runtimeRoot, "idle-close-restart-"));
+
+    const delayed = scenario.startsWith("late");
+    const refuse = scenario === "late refusal" || scenario === "first write refused";
+    const intercept = delayed || refuse;
+    const lock = Math.floor(Math.random() * 2_000_000_000);
+    let attempts = 0;
+    try {
+      if (intercept) await db.execute(sql.raw(`
+        create sequence warm_close_event_attempts;
+        create function intercept_warm_close_event() returns trigger language plpgsql as $$
+        begin
+          if new.event_type = 'native.warm_session_close_failed' and new.company_id = '${companyId}' and new.run_id = '${fixture.runId}'
+              and nextval('warm_close_event_attempts') = 1 then
+            perform pg_advisory_xact_lock(${lock});
+            ${refuse ? "raise exception 'warm close event refused once';" : ""}
+          end if;
+          return new;
+        end $$;
+        create trigger intercept_warm_close_event before insert on heartbeat_run_events
+          for each row execute function intercept_warm_close_event();`));
+      const running = executePaperclipNativeSession({ db, execution, backend, useRunnerd: true,
+        runnerExecutionTarget: sandbox ? target : undefined, runnerIngressAuthorized: sandbox,
+        instructionWorkingCopy: { hasChanges: async () => false, collectStopped: async () => {}, retirementFailed: async () => { attempts++; } },
+        runnerInstanceId: fixture.native.runnerInstanceId, turnTimeoutMs: 30_000 });
+      await expect(running).resolves.toMatchObject({ exitCode: 0, timedOut: false });
+      if (retained) {
+        // An unreachable live Runner cannot complete suspension. Its real sandbox retirement scripts must
+        // check the exact process identity again when the inventory becomes available.
+        const child = children[0]!;
+        const boot = (await readFile("/proc/sys/kernel/random/boot_id", "utf8")).trim();
+        const start = (await readFile(`/proc/${child.pid}/stat`, "utf8")).split(" ")[21];
+        await writeFile(join(stateDirectory, "runner-process.identity"),
+          [randomUUID(), child.pid, new Date().toISOString(), identity.runnerInstanceId, `linux:${boot}:${start}`, ""].join("\n"));
+        await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() })
+          .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, fixture.runId)));
+        expect(child.kill("SIGSTOP")).toBe(true);
+        unresponsive = true;
+      } else {
+        // The run is parked, warm. Its owner's idle close cannot write the control-plane journal.
+        await chmod(journalDirectory, 0o500);
+      }
+      expect(idleWarmNativeSessionOwners().map(owner => owner.runId)).toContain(fixture.runId);
+      // What a restart reads back for this run: its row, finalization, accepted result and events. (A local run
+      // saves no controller checkpoint.)
+      const stored = await readStoredTaskRecords(db, { companyId, issueId });
+      expect(stored.results).toMatchObject([{ runId: fixture.runId, schemaStatus: "accepted" }]);
+      if (scenario === "first write commits") {
+        const unrelated = await readStoredTaskRecords(db, { companyId: randomUUID(), issueId });
+        for (const [table, rows] of Object.entries(unrelated)) expect(rows, table).toHaveLength(0);
+      }
+
+      const owned = () => idleWarmNativeSessionOwners().some(owner => owner.runId === fixture.runId);
+      const exhausted = () => waitForCondition("all three fast checks completed", () => attempts === WARM_IDLE_CLOSE_MAX_RETRIES + 1 && owned(), 20_000);
+      if (expiry) {
+        // The expiry sweep and the timer it arms are distinct causes, even on the same owner.
+        const sweep = await closeWarmNativeSessionsForEnvironment({ db, environmentId, providerLeaseId,
+          ownerRunId: fixture.runId, reason: "warm window ended", forceStopUnsettled: false, retryIdleCloseOnFailure: true });
+        expect(sweep).toMatchObject({ closed: 0, busy: 0, failed: 1 });
+        await exhausted();
+      } else if (delayed) {
+        // Block only this insert, not the other pool connections. The trigger has taken the sequence value,
+        // but the first transaction is still open when the last bounded retirement check ends.
+        await db.transaction(async tx => {
+          await tx.execute(sql`select pg_advisory_xact_lock(${lock})`);
+          await exhausted();
+          const [first] = await tx.execute(sql`select is_called, last_value from warm_close_event_attempts`);
+          expect(first?.is_called).toBe(true);
+          expect(Number(first?.last_value)).toBe(1);
+          expect(await failureEvents()).toEqual([]);
+        });
+      } else if (retained) {
+        await waitForCondition("exact retained Runner retired", () => !warmNativeSessionHeldOnSandbox({ environmentId, providerLeaseId,
+          ownerRunId: fixture.runId }) && (children[0]!.exitCode !== null || children[0]!.signalCode !== null), 20_000);
+        expect(signals).toEqual(["TERM"]);
+        expect(attempts).toBe(3);
+        expect(inventories).toBeGreaterThanOrEqual(3);
+      } else await exhausted();
+      await vi.waitFor(async () => {
+        const events = await failureEvents();
+        if (expiry) {
+          expect(events.map(row => row.payload?.reason).sort()).toEqual(["warm native session idle timeout", "warm window ended"]);
+        } else expect(events).toHaveLength(1);
+      }, { timeout: 5_000, interval: 100 });
+      if (intercept) {
+        const [writes] = await db.execute(sql`select last_value from warm_close_event_attempts`);
+        expect(Number(writes?.last_value)).toBe(refuse ? 2 : 1);
+      }
+      expect(owned()).toBe(!retained);
+      // No failed close deletes or rewrites a stored record of the run; it only records its failure.
+      const afterRetries = await readStoredTaskRecords(db, { companyId, issueId });
+      expect(withoutWarmCloseFailureRecords(afterRetries, fixture.runId)).toEqual(withoutWarmCloseFailureRecords(stored, fixture.runId));
+
+      // The fault is fixed. A restart reads the journal as it was last saved: the run is there, settled.
+      await chmod(journalDirectory, 0o700);
+      await cp(journalDirectory, join(restartRoot, "control-plane"), { recursive: true });
+      const plane = new DurablePrpControlPlane({ identity, stateDirectory: join(restartRoot, "control-plane"),
+        expectedRunnerVersion: "fixture", expectedRunnerDigest: `sha256:${"a".repeat(64)}` });
+      try {
+        await plane.start();
+        expect(plane.semanticToolResultsSettled()).toBe(true);
+        expect(plane.store.state.commands.some(command => command.type === "turn.start" && command.status === "completed")).toBe(true);
+        expect(plane.store.state.committedEvents.some(event => event.eventType === "run.terminal")).toBe(true);
+      } finally {
+        await plane.stop();
+      }
+    } finally {
+      for (const child of children) if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+      if (intercept) await db.execute(sql.raw(`drop trigger if exists intercept_warm_close_event on heartbeat_run_events;
+        drop function if exists intercept_warm_close_event(); drop sequence if exists warm_close_event_attempts;`));
+      await chmod(journalDirectory, 0o700).catch(() => undefined);
+      await rm(workspace, { recursive: true, force: true });
+      await rm(codexHome, { recursive: true, force: true });
+      await rm(restartRoot, { recursive: true, force: true });
+    }
+  }, 150_000);
+});

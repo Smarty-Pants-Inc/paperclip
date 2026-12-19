@@ -1,4 +1,6 @@
+import { createHash } from "node:crypto";
 import { adapterStartsNoHostProcess } from "../../adapters/registry.js";
+import { PROMPT_SECTIONS_BEYOND_TASK_KEY } from "../managed-ai-session-personal-use.js";
 import { managedSandboxRequired } from "../managed-sandbox-host-floor.js";
 import { assertProviderApiPlacementPolicy, resolveProviderApiPlacement } from "../native-runtime/provider-api-placement.js";
 import { heartbeatExternalProvider, nativeExecutionUsesTaskWorkspace } from "./external-provider.js";
@@ -152,6 +154,12 @@ export function applyConcurrentWorkspaceNoteToContext(
   concurrentWorkspaceNote: string | null | undefined,
 ): void {
   if (!concurrentWorkspaceNote) return;
+  // Ours (a shared AI connection): the note names another task's run and identifier, a section beyond this run's own task. It is named on
+  // the same list task-context.ts fills, where it is appended (after task preparation), so runtime selection marks the run with it
+  // (recordRunPromptSources).
+  context[PROMPT_SECTIONS_BEYOND_TASK_KEY] = [...new Set([...(Array.isArray(context[PROMPT_SECTIONS_BEYOND_TASK_KEY])
+    ? (context[PROMPT_SECTIONS_BEYOND_TASK_KEY] as unknown[]).filter((name): name is string => typeof name === "string") : []),
+    "sharedWorkspaceHolder"])];
   const appendConcurrentWorkspaceNote = (value: unknown) => {
     const existing = typeof value === "string" ? value.trimEnd() : "";
     return existing
@@ -164,6 +172,10 @@ export function applyConcurrentWorkspaceNoteToContext(
   context.paperclipTaskMarkdownAssignment = appendConcurrentWorkspaceNote(
     context.paperclipTaskMarkdownAssignment,
   );
+  // The note is part of the brief a kept session receives (task-context.ts records the brief's digest).
+  if (typeof context.paperclipTaskBriefSha256 === "string") {
+    context.paperclipTaskBriefSha256 = createHash("sha256").update(`${context.paperclipTaskBriefSha256}\n${concurrentWorkspaceNote}`).digest("hex");
+  }
   if (typeof context.paperclipTaskMarkdownCompact === "string") {
     context.paperclipTaskMarkdownCompact = appendConcurrentWorkspaceNote(
       context.paperclipTaskMarkdownCompact,
@@ -522,7 +534,7 @@ export async function selectHeartbeatEnvironment(db: Db, input: HeartbeatEnviron
       authorizationActor: { type: "agent", agentId: agent.id, companyId: agent.companyId, source: "agent_jwt", runId: run.id,
         onBehalfOfUserId: responsibleUserId === "local-board" ? null : responsibleUserId },
     });
-    if (!reopened.ok) throw new Error(reopened.message);
+    if (!reopened.ok) throw new Error(reopened.message, { cause: reopened.cause });
     if (reopened.reopened) {
       await executionWorkspacesSvc.clearReopenPendingConsumptionForUnconsumedReopen({
         workspaceId: existingExecutionWorkspace.id, issue: boundIssue, actor, expectedGeneration: reopened.generation,

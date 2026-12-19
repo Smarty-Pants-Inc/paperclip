@@ -121,10 +121,21 @@ change count too. Attaching an asset converts its reservation to actual stored
 bytes; deleting the asset frees that capacity. Small binary snapshots also need
 storage admission. Ordinary inline text/JSON and existing-asset pages do not.
 
+Saved responses to non-GET requests and saved app tool results go under
+`runner-api/keep/`. They still count toward the company quota, but Paperclip
+never evicts them to make room. If evicting eligible GET snapshots cannot free
+enough space, a new capture returns `api_response_company_storage_limit`.
+
 Operators can set `PAPERCLIP_RUNNER_API_COMPANY_CAPTURE_MAX_BYTES` to a positive
 safe integer of at least 1 GiB. Invalid values fall back to 20 GiB. No zero or
 unlimited setting is accepted. This quota covers API snapshots, not all company
 attachments. Storage capacity and backend limits still apply.
+
+By default, Paperclip can evict older eligible snapshots to make room. Set
+`PAPERCLIP_RUNNER_API_CAPTURE_EVICTION=off` to refuse new captures with
+`api_response_company_storage_limit` instead if the reservation would exceed
+that quota. Deletions already marked for cleanup still run. Unset the variable
+or use any value other than `off` to keep the default behavior.
 
 Handled pre-storage failures release the company reservation after temporary
 file cleanup, but retain the run's charge against retry loops. After a metadata

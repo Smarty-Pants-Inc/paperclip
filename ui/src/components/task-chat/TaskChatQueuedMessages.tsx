@@ -27,6 +27,7 @@ import {
 import type {
   IssueQueuedCommentEntry,
   IssueQueuedCommentQueue,
+  IssueAttachment,
 } from "@paperclipai/shared";
 import { cn } from "@/lib/utils";
 import { ApiError } from "@/api/client";
@@ -42,6 +43,7 @@ import {
 } from "@/components/CommentStructuredMeta";
 import { deriveInitials } from "@/components/Identity";
 import { MarkdownBody } from "@/components/MarkdownBody";
+import { withArtifactThumbnailSize } from "@/components/artifacts/thumbnail-url";
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 import {
   Tooltip,
@@ -50,6 +52,9 @@ import {
 } from "@/components/ui/tooltip";
 import { extractImageRefs } from "./task-chat-attachments";
 import { TaskChatComposerBar } from "./TaskChatComposerBar";
+import { TaskChatBubble } from "./TaskChatBubble";
+import { commentsToTaskChatItems } from "./task-chat-adapter";
+import type { TaskChatMessageItem } from "./task-chat-model";
 import {
   queuedMessageAutoSteerDeadline,
   queuedMessageAutoSteerEligible,
@@ -200,6 +205,24 @@ export function resolveQueuedMessageSender(params: {
   };
 }
 
+/**
+ * A plain Send the server steers into the live reply: the queue targets the running native reply with no countdown
+ * (joinsLiveReply), steering is not unsupported, nothing holds the queue or this message, and the message asks for no
+ * other delivery. The tray, the message's own footer and the status line say "Sending into this reply" for it.
+ */
+export function queuedMessageSteersIntoLiveReply({ queue, entry, joinsLiveReply }: {
+  queue: Pick<IssueQueuedCommentQueue, "protocol" | "steeringDisposition" | "executionWait">;
+  entry: Pick<IssueQueuedCommentEntry, "automaticHold" | "steeringPending"> & {
+    comment: { chatDeliveryIntent?: { mode?: string | null } | null; chatDeliveryPreview?: string };
+  };
+  joinsLiveReply?: boolean;
+}): boolean {
+  // The saved intent, or for a send still in flight the delivery it asked for.
+  const mode = entry.comment.chatDeliveryIntent?.mode ?? entry.comment.chatDeliveryPreview;
+  return Boolean(joinsLiveReply) && queue.protocol === "paperclip_runner_v1" && queue.steeringDisposition !== "unsupported" &&
+    !queue.executionWait && !entry.automaticHold && !entry.steeringPending && (!mode || mode === "steer");
+}
+
 export interface TaskChatQueuedMessagesProps {
   agentStarting?: boolean; stopPending?: boolean;
   /** The queue targets the live running reply and the server steers plain sends into it (no countdown). */
@@ -229,6 +252,8 @@ export interface TaskChatQueuedMessagesProps {
   cancelledAutoSteerIds?: Set<string>;
   /** The thread's browser-local send receipts; never restricts manual controls. */
   autoSteerCommentIds?: ReadonlySet<string>;
+  presentation?: "composer" | "conversation";
+  attachments?: IssueAttachment[];
 }
 
 function SortableQueuedMessage({
@@ -242,6 +267,8 @@ function SortableQueuedMessage({
   hasReorderPeer,
   action,
   autoSteerSecondsLeft,
+  messageItem,
+  attachments,
   onEdit,
   onSteer,
   onInterrupt,
@@ -259,6 +286,8 @@ function SortableQueuedMessage({
   action: QueueAction;
   /** Seconds until this message is steered automatically, or null when it waits in the queue. */
   autoSteerSecondsLeft: number | null;
+  messageItem?: TaskChatMessageItem;
+  attachments?: IssueAttachment[];
   onEdit: () => void;
   onSteer: () => void;
   onInterrupt?: () => void;
@@ -340,12 +369,23 @@ function SortableQueuedMessage({
       ref={sortable.setNodeRef}
       style={style}
       className={cn(
-        "group flex min-h-11 min-w-0 flex-wrap items-center gap-1 border-b border-border/55 bg-card/95 px-2.5 py-1 text-sm last:border-b-0",
+        messageItem
+          ? "group flex min-w-0 flex-col gap-1"
+          : "group flex min-h-11 min-w-0 flex-wrap items-center gap-1 border-b border-border/55 bg-card/95 px-2.5 py-1 text-sm last:border-b-0",
         sortable.isDragging &&
           "relative z-20 rounded-lg border border-border shadow-lg",
       )}
       data-testid={`task-chat-queued-message-${entry.comment.id}`}
     >
+      {messageItem ? (
+        <TaskChatBubble
+          item={messageItem}
+          attachments={attachments}
+          animateEntry={false}
+          queuedLabel={entry.comment.id.startsWith("optimistic-") ? "Sending…" : "Waiting for agent…"}
+        />
+      ) : null}
+      <div className={messageItem ? cn("flex flex-wrap items-center gap-1", messageItem.isCurrentUser && "justify-end") : "contents"}>
       <button
         type="button"
         ref={sortable.setActivatorNodeRef}
@@ -358,7 +398,7 @@ function SortableQueuedMessage({
         <GripVertical className="h-3.5 w-3.5" aria-hidden />
       </button>
 
-      <CornerDownRight
+      {!messageItem ? <><CornerDownRight
         className="h-3.5 w-3.5 shrink-0 text-muted-foreground"
         aria-hidden
       />
@@ -372,12 +412,16 @@ function SortableQueuedMessage({
         >{label}</MarkdownBody> : null}
         {images.length ? <div className="flex min-w-0 max-w-full flex-wrap items-center gap-1" role="group" aria-label="Queued images">
           {images.slice(0, 3).map(image => <img
-            key={image.url} src={image.url} alt={image.name} loading="lazy"
+            key={image.url}
+            src={withArtifactThumbnailSize(image.url, 64) ?? image.url}
+            alt={image.name}
+            loading="lazy"
+            decoding="async"
             className="size-8 shrink-0 rounded-md border border-border object-cover"
           />)}
           {images.length > 3 ? <span className="text-xs text-muted-foreground">+{images.length - 3}</span> : null}
         </div> : null}
-      </div>
+      </div></> : null}
 
       {sender ? (
         <Tooltip>
@@ -413,6 +457,12 @@ function SortableQueuedMessage({
         <span className="flex shrink-0 items-center gap-1" data-testid={`task-chat-queued-held-${entry.comment.id}`}>
           <span className="px-1 text-xs text-muted-foreground">Queued for next run</span>
           {entry.automaticHold === "next_run" ? deliveryAction : null}
+        </span>
+      ) : conversationMode && !agentStarting && queuedMessageSteersIntoLiveReply({ queue, entry, joinsLiveReply }) ? (
+        // The server steers a plain Send into the live native reply; the agent reads it at its next step.
+        <span className="flex shrink-0 items-center gap-1" data-testid={`task-chat-queued-steers-${entry.comment.id}`}>
+          <span className="px-1 text-xs text-muted-foreground">Sending into this reply</span>
+          {queue.steeringDisposition === "available" ? deliveryAction : null}
         </span>
       ) : conversationMode && queue.steeringDisposition === "temporarily_unavailable" ? (
         <span className="px-1 text-xs text-muted-foreground">{agentStarting ? "Joins this turn when the agent starts"
@@ -479,6 +529,7 @@ function SortableQueuedMessage({
           </DropdownMenuItem>
         </DropdownMenuContent>
       </DropdownMenu> : null}
+      </div>
     </div>
   );
 }
@@ -518,6 +569,8 @@ function TaskChatQueuedMessageQueue({
   attemptedAutoSteerKeys,
   cancelledAutoSteerIds,
   autoSteerCommentIds,
+  presentation = "composer",
+  attachments,
 }: TaskChatQueuedMessagesProps) {
   const { text, reportHeld } = useTaskChatStatus();
   const holdOwner = useId();
@@ -525,6 +578,13 @@ function TaskChatQueuedMessageQueue({
   // Keep the server wait for admission/actions; only its presentation changes.
   const waitingForRun = queue.executionWait?.reason === "first_turn_pending" ||
     (queue.state === "deferred" && queue.executionWait?.reason === "execution_recovery" && !executionRecoveryPending);
+  const conversationMessages = useMemo(() => {
+    if (presentation !== "conversation") return new Map<string, TaskChatMessageItem>();
+    const items = commentsToTaskChatItems(entries.filter(entry => !entry.source).map(entry => ({
+      ...entry.comment, queueState: "queued" as const,
+    })), { currentUserId, agentMap, userLabelMap, userProfileMap });
+    return new Map(items.flatMap(item => item.kind === "message" ? [[item.id, item] as const] : []));
+  }, [entries, presentation, currentUserId, agentMap, userLabelMap, userProfileMap]);
   // Automatic steering: Cancel keeps a message queued for this view; each
   // message revision gets at most one automatic attempt, so a failure falls
   // back to the ordinary queue instead of retrying in a loop.
@@ -823,10 +883,12 @@ function TaskChatQueuedMessageQueue({
 
   if (entries.length === 0 && failedEntries.length === 0 && !visibleError && !statusMessage) return null;
 
+  const Container = presentation === "conversation" ? "div" : TaskChatComposerBar;
   return (
-    <TaskChatComposerBar
+    <Container
       data-testid="task-chat-queued-messages"
       aria-label={entries.length ? "Queued messages" : "Delivery problems"}
+      className={presentation === "conversation" ? "flex flex-col gap-4" : undefined}
     >
       <DndContext
         sensors={sensors}
@@ -836,7 +898,7 @@ function TaskChatQueuedMessageQueue({
         <SortableContext items={ids} strategy={verticalListSortingStrategy}>
           {/* Bounded so a long queue scrolls here instead of covering the conversation. */}
           <div
-            className="max-h-(--tc-queued-list-max-h) overflow-y-auto overscroll-contain"
+            className={presentation === "conversation" ? "flex flex-col gap-6" : "max-h-(--tc-queued-list-max-h) overflow-y-auto overscroll-contain"}
             data-testid="task-chat-queued-messages-list"
           >
           {entries.map((entry) => {
@@ -865,6 +927,8 @@ function TaskChatQueuedMessageQueue({
                 queueMutationDisabled={queueMutationDisabled}
                 hasReorderPeer={ids.length > 1}
                 action={action}
+                messageItem={conversationMessages.get(entry.comment.id)}
+                attachments={attachments}
                 autoSteerSecondsLeft={(() => {
                   const deadline = autoSteerDeadlines.get(entry.comment.id);
                   return deadline === undefined ? null : Math.max(0, Math.ceil((deadline - now) / 1000));
@@ -924,6 +988,6 @@ function TaskChatQueuedMessageQueue({
       <div className="sr-only" aria-live="polite" aria-atomic="true">
         {announcement}
       </div>
-    </TaskChatComposerBar>
+    </Container>
   );
 }
