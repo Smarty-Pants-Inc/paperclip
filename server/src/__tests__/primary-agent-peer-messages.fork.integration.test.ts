@@ -565,6 +565,23 @@ describe.skipIf(!recoveryPostgresSupport.supported)("primary agents acting for d
     expect.soft((await responseFor(path, { adapterConfig: { model: "gpt-5.4" } }, "PATCH")).status).toBe(allowed ? 200 : 403);
   });
 
+  it("keeps role and hiring permissions separate from a peer's title edits", async () => {
+    const { companyId, peer, responseFor } = await conversation("owner", "open");
+    const { db } = server;
+    const target = and(eq(agents.companyId, companyId), eq(agents.id, peer));
+    await db.update(agents).set({ role: "engineer", permissions: { canCreateAgents: false } }).where(target);
+    const patch = async (body: object) => {
+      const response = await responseFor(`/agents/${peer}`, body, "PATCH");
+      await response.body?.cancel();
+      return response.status;
+    };
+    expect(await patch({ title: "Engineering" })).toBe(200);
+    expect.soft(await patch({ role: "ceo" })).toBe(403);
+    expect.soft(await patch({ role: "pm", title: "Management" })).toBe(403);
+    const [saved] = await db.select().from(agents).where(target);
+    expect(saved).toMatchObject({ role: "engineer", title: "Engineering", permissions: { canCreateAgents: false } });
+  });
+
   it.each([false, true])("protects a peer's model, runner and adapter (configure grant=%s)", async granted => {
     const { companyId, peer, chat, responseFor, sender, agentId } = await conversation("owner", "open");
     const { db } = server;
