@@ -5,6 +5,7 @@ import type { AdapterExecutionTarget } from "@paperclipai/adapter-utils/executio
 import { captureLegacyDurablePrpCheckpoint, parseNativeExecutionInput, type DurablePrpCheckpoint, type PersistedNativeSession } from "../../vendor/paperclip-runner/index.js";
 import { notifyNativeFinalizationWork } from "../native-finalization-notifications.js";
 import { readRunCancellation } from "../run-cancellation.js";
+import { hasPendingNativeRunStop } from "./native-cancellation-request.js";
 import { crossProcessWorkEnabled } from "../cross-process-work.js";
 import { currentSameRunResumeClaim, dueWithinOwnerWaitBound, FROM_SAME_RUN_CLAIM_KEY, sameRunClaimOwnerWait } from "./same-run-resume-disposition.js";
 import { OWN_PROCESS_START_EVENT_TYPES } from "../native-process-start-events.js";
@@ -224,6 +225,11 @@ export async function deferNativeControllerRecovery(db: Db, input: {
 }
 
 
+/** Result keys of a recorded Stop or cancellation, pending or settled (the same keys a retired Runner's attach launch
+ * reads before it goes on). */
+const RECORDED_STOP_RESULT_KEYS = ["personStop", "personStopHeld", "cancellation", "startupCancellation",
+  "nativeCancellation", "executionCancellation", "stoppedWhileWaitingForOwner"] as const;
+
 /**
  * A run that waits on a named warm owner, past the hand-over bound, whose task refuses its resume claim (the task is
  * not open, or held by another run). Only a claimed run reaches the bound in the executor, so a refused waiter ended
@@ -240,6 +246,10 @@ export async function endRefusedOwnerWaitAtBound(tx: Parameters<Parameters<Db["t
   if (run.status !== "running" || coordinator.phase !== "retryable_failure" || coordinator.resultId
     || coordinator.failureCode !== NATIVE_RETAINED_OWNER_WAIT || typeof wait.runId !== "string"
     || typeof wait.controllerBootId !== "string" || !Number.isFinite(since)) return null;
+  // A Stop or cancellation recorded on the locked run, pending or settled, is left to settle its own way: run control
+  // commits a person's Stop fence before it dispatches the cancellation, and an end here in that gap would take the
+  // run from the Stop and release the task's saved wakes.
+  if (hasPendingNativeRunStop(run) || RECORDED_STOP_RESULT_KEYS.some(key => record(run.resultJson)[key] != null)) return null;
   const waitedMs = now.getTime() - since;
   if (waitedMs < WARM_OWNER_HANDOVER_TIMEOUT_MS) return null;
   // Only a waiter that holds no session of its own ends here: no provider work and no checkpoint authority of its own.
