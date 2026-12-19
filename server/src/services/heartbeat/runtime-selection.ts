@@ -1344,7 +1344,13 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
       const keptSessionBlockerContinuation = context.forceFreshSession !== true
         && (context.livenessContinuationReason === "native_environment_blocker"
           || context.livenessContinuationReason === "native_agent_blocker_continuation");
+      // A legacy retry can still name the prior session after preparation reset
+      // its credentials. That id cannot authorize a new combined prompt refresh.
+      const freshness = parseObject(input.session.configFreshness?.session);
+      const vetoPiPromptComposition = freshness.reset === true && Array.isArray(freshness.changedCategories)
+        && freshness.changedCategories.some(category => category === "secrets" || category === "envBindings");
       const nativeExecutionWithCheckpoint = buildNativeExecutionWithCheckpoint({
+        vetoPiPromptComposition,
         allowPiSkillVersionChange,
         allowPiInstructionChange,
         allowPiConnectionNotice,
@@ -1376,6 +1382,7 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
         // Select again with the notice in the wake: the same checkpoint and input
         // format (a retained older format included), now carrying the notice.
         selectedNativeExecution = buildNativeExecutionWithCheckpoint({
+          vetoPiPromptComposition,
           allowPiSkillVersionChange,
           allowPiInstructionChange,
           allowPiConnectionNotice,
