@@ -128,9 +128,7 @@ export async function fetchRecentIssueRunWindow(
   )) {
     // After a reconnect, several turns may have completed beyond the small
     // window. Reconcile watched runs once against authoritative summaries.
-    recent = options.conversationMode
-      ? await activityApi.runsByIdsForIssue(issueRef, [...new Set([...previous.map(run => run.runId), ...recent.map(run => run.runId)])])
-      : await activityApi.runsForIssue(issueRef);
+    recent = await activityApi.runsByIdsForIssue(issueRef, [...new Set([...previous.map(run => run.runId), ...recent.map(run => run.runId)])]);
     reconciledFullHistory = true;
     const existingRunIds = new Set(recent.map((run) => run.runId));
     previous = previous.filter((run) => existingRunIds.has(run.runId));

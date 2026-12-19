@@ -117,7 +117,12 @@ export const activityApi = {
     // A Stop can replace an in-flight read of these runs. The new read must see the committed receipt.
     return Promise.all(Array.from({ length: Math.ceil(ids.length / 100) }, (_, index) =>
       api.get<RunForIssue[]>(`/issues/${issueId}/runs?runIds=${ids.slice(index * 100, (index + 1) * 100).join(",")}`, { fresh: true }),
-    )).then(pages => pages.flat());
+    )).then(pages => {
+      // A reconnect uses the first row as the newest run, even when it was in a later batch.
+      const runs = pages.flat();
+      return pages.length < 2 ? runs : runs.sort((a, b) =>
+        Date.parse(b.createdAt) - Date.parse(a.createdAt) || b.runId.localeCompare(a.runId));
+    });
   },
   /** The task's runs that these comments started. */
   runsByRequestCommentsForIssue: (issueId: string, commentIds: string[]) => {
