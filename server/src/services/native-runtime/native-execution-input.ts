@@ -39,7 +39,6 @@ import {
   boundInteractionResponsesForRunnerTurn,
   continuationMessageRevisions,
   runnerCommandBytes,
-  parseObject,
   isPaperclipExternalChatContractTurn,
   isPaperclipExternalChatQuestionResponseTurn,
   selectPaperclipPromptSections,
@@ -263,9 +262,7 @@ export function buildNativeExecutionInput(input: BuildNativeExecutionInput): Nat
     boundContinuationForRunnerTurn: {
       maxBytes: Math.max(RUNNER_TURN_HISTORY_MIN_BYTES,
         RUNNER_TURN_PROMPT_MAX_BYTES - Buffer.byteLength(assignmentPrompt, "utf8") - RUNNER_TURN_WAKE_RESERVE_BYTES
-          - runnerCommandBytes(interactionResponses)
-          // A GitHub review's first reads (bounded at run preparation) take their own share, not the history's reserve.
-          - runnerCommandBytes(parseObject(bootstrapWakePayload).githubReviewOpening ?? "")),
+          - runnerCommandBytes(interactionResponses)),
       onBound: (continuation) => { renderedContinuation = continuation; },
     },
   });
