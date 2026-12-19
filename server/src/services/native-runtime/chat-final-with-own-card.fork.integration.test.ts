@@ -491,6 +491,19 @@ suite("the final text of a chat run that makes its own card or ends yielded", ()
     expect(await wakesFor(settled.agentId, settled.steerId!)).toBe(0);
   }, 60_000);
 
+  it("a held message that a later reply has answered is not given back when its card closes", async () => {
+    const settled = await chatRun({ disposition: "yielded", ownCard: true, finalThenSteer: "before", cardLeftPending: true, drain: true });
+    // A later run of the chat that received the message replied to it.
+    const [later] = await db.insert(heartbeatRuns).values({ companyId: settled.companyId, agentId: settled.agentId, nativeIssueId: settled.issueId, runtimeMode: "native",
+      status: "succeeded", responsibleUserId: settled.userId, contextSnapshot: { issueId: settled.issueId, conversationSessionGeneration: 1, wakeCommentId: settled.steerId } }).returning();
+    await db.insert(issueComments).values({ companyId: settled.companyId, issueId: settled.issueId, authorAgentId: settled.agentId, authorType: "agent",
+      createdByRunId: later!.id, body: "Blue it is: I noted the color." });
+    await closeUnanswered(settled, "dismiss");
+    expect(await wakesFor(settled.agentId, settled.steerId!)).toBe(0);
+    const [run] = await db.select({ resultJson: heartbeatRuns.resultJson }).from(heartbeatRuns).where(eq(heartbeatRuns.id, settled.runId));
+    expect((run!.resultJson as Record<string, Record<string, { settled?: { skipped?: string } }>>).cardHolds![settled.steerId!]!.settled?.skipped).toBe("not_owed");
+  }, 60_000);
+
   it("control: a message that entered the turn only after the waiting card's tool call is not held: it goes back to its wake and the drain starts its run", async () => {
     const settled = await chatRun({ disposition: "yielded", ownCard: true, finalThenSteer: "before", cardLeftPending: true, steerEnteredAfterCard: true, drain: true });
     expect(settled.released).toEqual([settled.steerId]);

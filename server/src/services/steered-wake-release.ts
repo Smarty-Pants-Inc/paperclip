@@ -1,7 +1,7 @@
 import { and, eq, inArray, isNull, sql, type SQL } from "drizzle-orm";
 import { queuedCommentIdsFromWakePayload, withQueuedCommentIdsInWakePayload } from "../lib/queued-comment-context.js";
 import { agentWakeupRequests, heartbeatRuns, issueComments, issues, type Db } from "@paperclipai/db";
-import { unansweredSteeredOpening } from "./conversation-owed-input.js";
+import { unansweredHandedInputs, unansweredSteeredOpening } from "./conversation-owed-input.js";
 import { notifyDeferredExecutionWork } from "./deferred-execution-notifications.js";
 import { steeredReplyCoversSql } from "./steered-reply-coverage.js";
 
@@ -112,7 +112,8 @@ export function cardMayReturnHeldInput(card: { kind: string; status: string; sou
  * Input that a turn's own card held (`cardHolds` on the run) comes back ONCE when that card has closed unanswered:
  * dismissed, cancelled, skipped, withdrawn or expired. Call it in the transaction that closes the card, and at every run end
  * of the chat. An answered card covers what it held: the answer's own wake carries it. A held input is not given back in a
- * chat that is gone or archived, in a new session (/new), or when the message was deleted. The source run's row lock makes the restore once.
+ * chat that is gone or archived, in a new session (/new), or when the message is no longer owed (deleted, answered by a later
+ * reply, or returned by a person's Stop). The source run's row lock makes the restore once.
  * `mergeIntoWakeId` names a wake the same close already made for this chat: the held messages ride on it, not on a second wake.
  * Returns the comment ids given back.
  */
@@ -151,6 +152,8 @@ export async function restoreHeldOnClosedCards(tx: Tx, scope: { companyId: strin
         .from(issues).where(and(eq(issues.id, issueId), eq(issues.companyId, scope.companyId))) : [];
       if (!chat || chat.agentId !== run.agentId || chat.hiddenAt) { settle({ skipped: "chat_closed" }); continue; }
       if (hold.generation != null && String(hold.generation) !== String(chat.generation)) { settle({ skipped: "new_session" }); continue; }
+      // A reply since then answered it, a person's Stop returned it, or it was deleted: it is not sent again.
+      if ((await unansweredHandedInputs(tx, scope.companyId, issueId!, [commentId])).length === 0) { settle({ skipped: "not_owed" }); continue; }
       const extra = { restoredFromCard: hold.cardId };
       let wakeId: string | null = null;
       if (scope.mergeIntoWakeId) {
