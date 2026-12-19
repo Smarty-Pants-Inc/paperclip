@@ -32,13 +32,17 @@ export const NATIVE_TERMINAL_HOLD_HANDOFF_MS = HELD_RECOVERY_BOUND_MS;
  */
 export function systemHeldNativeTerminalHoldCondition() {
   return and(
-    eq(issueRecoveryActions.status, "active"),
     eq(issueRecoveryActions.ownerType, "system"),
     eq(issueRecoveryActions.kind, "active_run_watchdog"),
-    or(inArray(issueRecoveryActions.cause, NATIVE_HANDOFF_CAUSES), and(
-      eq(issueRecoveryActions.cause, INTERRUPTION),
-      sql`${issueRecoveryActions.evidence}->>'recoveryMode' = ${AMBIGUOUS}`,
-    )),
+    or(
+      and(eq(issueRecoveryActions.status, "active"), inArray(issueRecoveryActions.cause, NATIVE_HANDOFF_CAUSES)),
+      // A third attempt can escalate the same interruption after two retryable bootstrap failures.
+      and(
+        inArray(issueRecoveryActions.status, ["active", "escalated"]),
+        eq(issueRecoveryActions.cause, INTERRUPTION),
+        sql`${issueRecoveryActions.evidence}->>'recoveryMode' = ${AMBIGUOUS}`,
+      ),
+    ),
     sql`not (${issueRecoveryActions.evidence} ? 'systemRecovery')`,
   )!;
 }
