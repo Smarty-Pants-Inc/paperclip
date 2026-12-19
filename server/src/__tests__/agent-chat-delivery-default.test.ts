@@ -45,9 +45,10 @@ describeEmbeddedPostgres("an agent's default chat delivery", () => {
     expect(sent.intent).toMatchObject({ mode: "queue", runId: f.runId, state: "pending" });
   }, 60_000);
 
-  it("saves an interrupt of the running reply when the agent's default is interrupt", async () => {
+  it("saves an interrupt of the running reply for a person's explicit Interrupt, whatever the agent's default", async () => {
+    // A saved default of interrupt is read as steer until an Interrupt keeps the chat's session (agent-chat-delivery-interrupt-default-steers.test.ts).
     const f = await seed({ heartbeat: { chatDelivery: "interrupt" } });
-    const sent = await send(f);
+    const sent = await send(f, { chatDelivery: { mode: "interrupt", runId: f.runId } });
     expect(sent.saved).not.toBeNull();
     expect(sent.intent).toMatchObject({ mode: "interrupt", runId: f.runId, state: "pending" });
     // The saved intent is what the existing Interrupt flow reads (planQueuedCommentInterrupt, dispatchQueuedCommentInterrupt:
@@ -90,6 +91,9 @@ describeEmbeddedPostgres("an agent's default chat delivery", () => {
     expect(chatDeliveryForSend({ agentDefault: "queue", liveRunId: "run" })).toEqual({ mode: "queue", runId: "run" });
     expect(chatDeliveryForSend({ agentDefault: "queue", liveRunId: null })).toBeUndefined();
     expect(chatDeliveryForSend({ agentDefault: "steer", liveRunId: "run" })).toBeUndefined();
+    // Until an Interrupt keeps the chat's session: a saved default of interrupt is steer for a plain Send; an explicit Interrupt still interrupts.
+    expect(chatDeliveryForSend({ agentDefault: "interrupt", liveRunId: "run" })).toBeUndefined();
+    expect(chatDeliveryForSend({ agentDefault: "interrupt", liveRunId: "run", requested: { mode: "interrupt", runId: "run" } })).toEqual({ mode: "interrupt", runId: "run" });
     expect(chatDeliveryForSend({ agentDefault: "interrupt", liveRunId: "run", requested: { mode: "steer", runId: "run" } })).toBeUndefined();
   });
 });
