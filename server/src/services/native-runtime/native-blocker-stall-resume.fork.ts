@@ -1,9 +1,10 @@
-import { and, eq, inArray, ne } from "drizzle-orm";
+import { and, eq, inArray, isNull, ne } from "drizzle-orm";
 import { agentWakeupRequests, heartbeatRunEvents, heartbeatRuns, issues, nativeRunFinalizations, nativeRunnerCheckpoints, nativeRunResults, type Db } from "@paperclipai/db";
 import { ISSUE_BLOCKER_STALLED_WAKE_REASON } from "@paperclipai/shared";
 import { parseObject } from "../../adapters/utils.js";
 import { queuedCommentIdsFromWakePayload } from "../../lib/queued-comment-context.js";
 import { deriveCommentId } from "../../modules/run-dispatch/index.js";
+import { notifyDeferredWakesForIssue } from "../deferred-execution-notifications.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../delivery-work-notifications.js";
 import { notifyExecutionRunWork } from "../execution-control-notifications.js";
 import { appendHeartbeatRunEvent } from "../heartbeat-run-events.js";
@@ -11,12 +12,25 @@ import { notifyNativeFinalizationWork } from "../native-finalization-notificatio
 import { issueBlockerStalledWakeKey, verifyBlockerStallWake } from "../recovery/blocker-stall-wakeups.js";
 import { requestedRunCancellation } from "../run-cancellation.js";
 import { hasNativeExecutionStartEvidence } from "./native-execution-start-evidence.js";
-import { NATIVE_RETAINED_OWNER_WAIT } from "./native-recovery-wait-codes.js";
+import { NATIVE_AGENT_DIRECTORY_BUSY_WAIT, NATIVE_RESUME_PREPARATION_FAILED, NATIVE_RETAINED_OWNER_WAIT } from "./native-recovery-wait-codes.js";
+import { FROM_SAME_RUN_CLAIM_KEY, sameRunClaimOwnerWait } from "./same-run-resume-disposition.js";
 import { settleNativeTerminalWake } from "./native-run-projection.js";
 import { nativeSessionProviderEvidence } from "./native-session-resume.js";
 
 type Run = typeof heartbeatRuns.$inferSelect;
 type Task = Pick<typeof issues.$inferSelect, "id" | "companyId" | "executionRunId" | "checkoutRunId" | "assigneeAgentId" | "status">;
+
+/** Only a hand-back of the claim that consumed this exact named wait may
+ * re-enter the stall check under a different failure code. */
+export function carriedStallWait(run: Run, owner: typeof nativeRunFinalizations.$inferSelect) {
+  if (run.contextSnapshot?.wakeReason !== ISSUE_BLOCKER_STALLED_WAKE_REASON || owner.attempt !== 0 ||
+      !(owner.failureCode === NATIVE_RESUME_PREPARATION_FAILED ||
+        (owner.failureCode === NATIVE_AGENT_DIRECTORY_BUSY_WAIT && owner.failureDetail?.[FROM_SAME_RUN_CLAIM_KEY] === true))) return false;
+  const prior = sameRunClaimOwnerWait(owner).waitingForOwner;
+  const wait = parseObject(owner.failureDetail?.waitingForOwner);
+  return !!prior && typeof wait.runId === "string" && typeof wait.controllerBootId === "string" &&
+    wait.runId === prior.runId && wait.controllerBootId === prior.controllerBootId && wait.since === prior.since;
+}
 
 /** Under the claim's task, coordinator and run locks. Only the original system
  * notification, never an ordinary blocked task, a retry or a person's input. */
@@ -35,7 +49,7 @@ export async function readStallWaiter(tx: Db, task: Task, run: Run, owner: typeo
       identity.companyId !== run.companyId || identity.agentId !== run.agentId || identity.issueId !== task.id ||
       typeof checkpoint.providerSessionId !== "string" || !checkpoint.providerSessionId || checkpoint.activeTurnId != null ||
       run.resultJson?.cancellation || run.resultJson?.nativeCancellation || owner.leaseOwner || owner.attempt !== 0 ||
-      owner.failureCode !== NATIVE_RETAINED_OWNER_WAIT || owner.recoveryState !== "resuming_session" ||
+      (owner.failureCode !== NATIVE_RETAINED_OWNER_WAIT && !carriedStallWait(run, owner)) || owner.recoveryState !== "resuming_session" ||
       detail?.recoveryMode !== "same_session_resume" || detail.restartOnlyRouting || detail.providerEventsExist !== false ||
       detail.providerSessionEstablished !== false || typeof wait.since !== "string" || !Number.isFinite(Date.parse(wait.since))) return null;
   const stall = parseObject(context.blockerStall);
@@ -70,6 +84,21 @@ export async function readStallWaiter(tx: Db, task: Task, run: Run, owner: typeo
   return { current, since: Date.parse(wait.since) };
 }
 
+/** The deferred-receipt worker may drain behind a proven no-turn cancellation,
+ * not behind a generic failed finalization or a different run's receipt. */
+export async function hasObsoleteStallReceipt(tx: Db, run: Pick<Run,
+  "companyId" | "id" | "nativeIssueId" | "wakeupRequestId" | "errorCode" | "status" | "runtimeMode">, issueId: string | null) {
+  if (run.runtimeMode !== "native" || run.status !== "cancelled" || run.errorCode !== "issue_dependencies_blocked" ||
+      !run.wakeupRequestId || !issueId || run.nativeIssueId !== issueId) return false;
+  const [receipt] = await tx.select({ detail: nativeRunFinalizations.failureDetail }).from(nativeRunFinalizations).where(and(
+    eq(nativeRunFinalizations.companyId, run.companyId), eq(nativeRunFinalizations.issueId, issueId),
+    eq(nativeRunFinalizations.runId, run.id), eq(nativeRunFinalizations.phase, "terminal_failure"),
+    eq(nativeRunFinalizations.failureCode, run.errorCode), isNull(nativeRunFinalizations.resultId), isNull(nativeRunFinalizations.leaseOwner),
+  ));
+  return receipt?.detail?.obsoleteStallWakeId === run.wakeupRequestId && receipt.detail.providerEventsExist === false &&
+    receipt.detail.providerSessionEstablished === false;
+}
+
 /** An obsolete notification has no provider turn to cancel. Settle only its
  * claimed wake and its own execution lock. Keep the block and saved session. */
 export async function settleObsoleteStallWaiter(tx: Db, run: Run, issueId: string, now: Date) {
@@ -80,7 +109,8 @@ export async function settleObsoleteStallWaiter(tx: Db, run: Run, issueId: strin
   await notifyExecutionRunWork(tx, scope);
   await notifyDeliveryWork(tx, DELIVERY_QUEUES.accounting, run.companyId);
   await tx.update(nativeRunFinalizations).set({ phase: "terminal_failure", nextAttemptAt: null, recoveryState: null,
-    failureCode: code, failureDetail: { message: reason, providerEventsExist: false, providerSessionEstablished: false },
+    failureCode: code, failureDetail: { message: reason, providerEventsExist: false, providerSessionEstablished: false,
+      obsoleteStallWakeId: run.wakeupRequestId },
     leaseExpiresAt: null, controlDeadlineAt: null, updatedAt: now }).where(eq(nativeRunFinalizations.runId, run.id));
   const [ended] = await tx.update(heartbeatRuns).set({ status: "cancelled", finishedAt: now, updatedAt: now,
     nativePhase: "terminal_failure", nativePhaseUpdatedAt: now, error: reason, errorCode: code,
@@ -89,6 +119,7 @@ export async function settleObsoleteStallWaiter(tx: Db, run: Run, issueId: strin
   await settleNativeTerminalWake(tx, ended!);
   await tx.update(issues).set({ executionRunId: null, executionAgentNameKey: null, executionLockedAt: null, updatedAt: now })
     .where(and(eq(issues.companyId, run.companyId), eq(issues.id, issueId), eq(issues.executionRunId, run.id)));
+  await notifyDeferredWakesForIssue(tx, scope);
   await appendHeartbeatRunEvent(tx, { ...scope, eventType: "lifecycle", level: "info", stream: "system", message: reason,
     payload: { code, reason: "obsolete_blocker_stall", wakeupRequestId: run.wakeupRequestId } });
 }

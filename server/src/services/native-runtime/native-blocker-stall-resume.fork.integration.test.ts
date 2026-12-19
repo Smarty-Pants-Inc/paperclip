@@ -139,7 +139,7 @@ describe("same-run handover for a blocked task's stall notification", () => {
     expect((await read(tx)).issue).toMatchObject({ status: "blocked", checkoutRunId: null, executionRunId: runId });
   }));
 
-  it.each(["obsolete", "committed", "unrelated failure"])("drains a separate reply only after guarded release: %s", kind => withWaiter(async tx => {
+  it.each(["obsolete", "committed", "unrelated failure", "wrong receipt", "Stop", "later owner"])("drains a separate reply only after guarded release: %s", kind => withWaiter(async tx => {
     const commentId = randomUUID();
     await tx.insert(issueComments).values({ id: commentId, companyId, issueId, authorType: "user", authorUserId: member, body: "Please review." });
     // Saved behind this execution, not coalesced into its system wake.
@@ -157,9 +157,15 @@ describe("same-run handover for a blocked task's stall notification", () => {
       await tx.update(issueRecoveryActions).set({ status: "cancelled", outcome: "cancelled" }).where(eq(issueRecoveryActions.id, action));
       await due(tx, new Date(Date.now() + WARM_OWNER_HANDOVER_TIMEOUT_MS + 1_000));
       expect(await read(tx)).toMatchObject({ issue: { executionRunId: null }, owner: { phase: "terminal_failure" } });
-      if (kind !== "obsolete") await tx.update(nativeRunFinalizations).set({
+      if (kind === "committed" || kind === "unrelated failure") await tx.update(nativeRunFinalizations).set({
         phase: kind === "committed" ? "committed" : "terminal_failure", failureDetail: null,
       }).where(eq(nativeRunFinalizations.runId, runId));
+      if (kind === "wrong receipt") await tx.update(nativeRunFinalizations).set({
+        failureDetail: sql`jsonb_set(${nativeRunFinalizations.failureDetail}, '{obsoleteStallWakeId}', to_jsonb(${randomUUID()}::text))`,
+      }).where(eq(nativeRunFinalizations.runId, runId));
+      if (kind === "Stop") await tx.update(heartbeatRuns).set({ resultJson: { executionCancellation: { state: "acknowledged" } } })
+        .where(eq(heartbeatRuns.id, runId));
+      if (kind === "later owner") await tx.update(issues).set({ executionRunId: owner.runId }).where(eq(issues.id, issueId));
       expect(await hasPendingRunCleanup(tx, companyId, runId)).toBe(true);
       await drain();
       expect(await saved()).toMatchObject({ status: "deferred_issue_execution", runId: null });
@@ -169,7 +175,7 @@ describe("same-run handover for a blocked task's stall notification", () => {
       await drain();
       await drain();
       const next = await saved();
-      if (kind === "unrelated failure") {
+      if (kind !== "committed" && kind !== "obsolete") {
         expect(next).toMatchObject({ status: "deferred_issue_execution", runId: null });
         return;
       }
@@ -220,7 +226,7 @@ describe("same-run handover for a blocked task's stall notification", () => {
 
   it.each(["other actor", "other owner", "Stop", "provider work", "ordinary blocked task", "wrong action", "missing action",
     "with a comment", "unrelated grant", "other wake", "turn accepted", "paused", "other checkout", "other request",
-    "foreign checkpoint", "competing run", "dropped edge"])("keeps the fence: %s", reason => withWaiter(async tx => {
+    "foreign checkpoint", "competing run", "unproven hand-back", "dropped edge"])("keeps the fence: %s", reason => withWaiter(async tx => {
     if (reason === "other actor") await tx.update(agentWakeupRequests).set({ requestedByActorType: "agent" }).where(eq(agentWakeupRequests.id, requestId));
     if (reason === "other owner") await tx.update(issues).set({ executionRunId: null }).where(eq(issues.id, issueId));
     if (reason === "Stop") await tx.update(heartbeatRuns).set({ resultJson: { nativeCancellation: { scope: "run", dispatchState: "pending" } } }).where(eq(heartbeatRuns.id, runId));
@@ -239,6 +245,8 @@ describe("same-run handover for a blocked task's stall notification", () => {
     }).where(eq(heartbeatRuns.id, runId));
     if (reason === "competing run") await tx.insert(heartbeatRuns).values({ companyId, agentId, issueId,
       invocationSource: "automation", status: "scheduled_retry", scheduledRetryReason: "transient_failure", scheduledRetryAt: new Date() });
+    if (reason === "unproven hand-back") await tx.update(nativeRunFinalizations).set({ failureCode: "resume_preparation_failed" })
+      .where(eq(nativeRunFinalizations.runId, runId));
     if (reason === "dropped edge") await tx.delete(issueRelations).where(eq(issueRelations.issueId, blocker));
     if (reason === "ordinary blocked task") await tx.update(heartbeatRuns).set({ contextSnapshot: { issueId } }).where(eq(heartbeatRuns.id, runId));
     if (reason === "missing action") await tx.update(heartbeatRuns).set({
