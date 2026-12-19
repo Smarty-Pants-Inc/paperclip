@@ -1031,6 +1031,34 @@ suite("fresh-continuation fallback", () => {
       .toEqual([["system", "queued", true], ["user", "coalesced", true]]);
   }, 60_000);
 
+  // The continuation is recorded, and before it is delivered another run of
+  // the task is created and stood down before any work: a workspace wait, or
+  // the execution gate. That run never continued the task, so delivery must
+  // still start the recorded continuation, not mark it delivered by that run.
+  it.each(["workspace_wait", "execution_gate"] as const)("delivers a recorded continuation past a later run cancelled before it started (%s)", async shape => {
+    const f = await strandedBehindWorkspaceWait({ hold: "active", busy: "none" });
+    expect(await ensureFreshContinuation(db, { companyId, runId: f.runId, trigger: "held_recovery" }))
+      .toMatchObject({ kind: "continued", delivery: "recorded" });
+    const stoodDownAt = new Date();
+    const [stoodDown] = await db.insert(heartbeatRuns).values({ companyId, agentId, invocationSource: "automation", issueId: f.issueId,
+      runtimeMode: "legacy", status: "cancelled", responsibleUserId: userId, finishedAt: stoodDownAt,
+      ...(shape === "workspace_wait"
+        ? { errorCode: "workspace_busy", error: "Waiting for the shared workspace", startedAt: stoodDownAt,
+          resultJson: { executionRecovery: { kind: "workspace_wait", providerWorkStarted: false },
+            cancellation: { source: "control_plane", expected: true, initiator: { type: "system" } } } }
+        : { errorCode: "execution_reconciliation_required", error: "The run stopped before it finished.",
+          resultJson: { stopReason: "execution_reconciliation_required", timeoutSource: "stale_queued_run_gate" } }),
+      contextSnapshot: { issueId: f.issueId, wakeReason: "issue_commented" } }).returning();
+    await occupySlot();
+    await deliver();
+    const record = await pendingRecord(f.issueId);
+    expect(record!.evidence.continuationRunId).not.toBe(stoodDown!.id);
+    const delivered = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.issueId, f.issueId),
+      inArray(heartbeatRuns.status, ["queued", "running"])));
+    expect(delivered).toHaveLength(1);
+    expect(record!.evidence).toMatchObject({ continuationDelivery: "delivered", continuationRunId: delivered[0]!.id });
+  }, 60_000);
+
   it("still waits on a recorded successor that can run", async () => {
     const f = await unfinishedRun({ runtime: "native", errorCode: "native_provider_state_incompatible", hold: "settled_blocked" });
     const [queued] = await db.insert(heartbeatRuns).values({ companyId, agentId, invocationSource: "automation", issueId: f.issueId,
