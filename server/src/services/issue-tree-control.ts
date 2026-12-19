@@ -87,7 +87,7 @@ const TERMINAL_ISSUE_STATUSES = new Set<IssueStatus>(["done", "cancelled"]);
 
 // Only the canonical receipt saved by the board-pause admission, never a
 // coalesced click, unrelated deferred work or an already-dispatched run.
-const parkedPauseRetry = and(
+export const parkedPauseRetry = and(
   eq(agentWakeupRequests.status, "deferred_issue_execution"), isNull(agentWakeupRequests.runId),
   eq(agentWakeupRequests.reason, "task_retry"), eq(agentWakeupRequests.requestedByActorType, "user"),
   sql`${agentWakeupRequests.payload}#>>'{taskRetry,generationId}' = ${agentWakeupRequests.id}::text`,
