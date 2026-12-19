@@ -1,5 +1,5 @@
 import { uiStyle } from "@/lib/ui-refresh";
-import { ProjectGitAuthorizationRequestCard } from "@/components/ProjectGitAuthorizationRequestCard";
+import { ConnectionIntentInteractionBody, ProjectGitAuthorizationRequestCard } from "@/components/DeferredConnectionCards";
 import { itemVerdictHref } from "@/lib/item-verdict-links";
 import { Link } from "@/lib/router";
 import {
@@ -36,7 +36,6 @@ import { InteractionPreparationNotice } from "@/components/InteractionPreparatio
 import { IssueThreadInteractionCard } from "@/components/IssueThreadInteractionCard";
 import { DecisionViewCard } from "@/components/decision-view/DecisionViewCard";
 import { ToolActionAuditHashCopy } from "@/components/ToolActionAuditHashCopy";
-import { ConnectionIntentInteractionBody } from "@/features/connections/ConnectionIntentInteractionBody";
 import { RoutineSuggestionCard } from "@/components/RoutineSuggestionCard";
 import { BarProposalCard } from "@/components/responsibilities/BarProposalCard";
 import { AutomationProposalCard } from "@/components/responsibilities/AutomationProposalCard";

@@ -369,7 +369,7 @@ describe("IssueThreadInteractionCard", () => {
       currentUserId: issueThreadInteractionFixtureMeta.currentUserId,
     });
 
-    expect(host.querySelector('[data-testid="connection-intent-actions"]')).toBeTruthy();
+    await vi.waitFor(() => expect(host.querySelector('[data-testid="connection-intent-actions"]')).toBeTruthy());
     expect(host.textContent).toContain("Connect");
     expect(host.textContent).toContain("Not now");
     const labels = Array.from(host.querySelectorAll("button")).map((button) => button.textContent?.trim());
