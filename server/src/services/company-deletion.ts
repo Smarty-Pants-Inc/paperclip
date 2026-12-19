@@ -26,6 +26,7 @@ import { and, eq, inArray, isNotNull, or, sql } from "drizzle-orm";
 import { createAgentLifecycle, processAgentLifecycle } from "./agent-lifecycle.js";
 import { requestRestorePointDeletion } from "./git-restore-point-ledger.js";
 import { requestCompanyStoredObjectDeletion } from "./tool-access/connections/stored-object-deletion.js";
+import { reserveCompanyDeletionKeptStorage } from "./tool-access/connections/kept-storage.js";
 import { queueCompanyGoogleRevocations } from "./tool-access/connections/google-pending-revocation.js";
 import { agentLifecycleCompanyDeletion } from "../modules/agent-lifecycle/company-deletion.js";
 import { executionAdmissionCompanyDeletion } from "../modules/execution-admission/company-deletion.js";
@@ -196,6 +197,10 @@ export async function claimCompaniesForDeletion(db: Pick<Db, "transaction">, ids
       .where(inArray(companies.id, ids)).orderBy(companies.id).for("update");
     if (!rows.length) return false;
     for (const row of rows) await refuseWhileRetained(tx, row.id);
+    // While connection content deletion is off their saved responses stay stored: refuse past the kept-storage limit
+    // for the whole batch, or reserve their bytes until the teardown queues them, here and only here. Teardown does not
+    // check again: by then the company is archived and its agents are being terminated, which a refusal could not undo.
+    await reserveCompanyDeletionKeptStorage(tx, rows.map((row) => row.id));
     const { archiveCompanyInTransaction } = await import("./companies.js");
     for (const row of rows) {
       if (row.status !== "archived") await archiveCompanyInTransaction(tx, row.id);

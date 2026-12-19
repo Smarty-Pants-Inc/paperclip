@@ -1,6 +1,6 @@
 import type { AgentIdentityPolicy, AiBillingPolicy, InteractionResolverGovernance } from "@paperclipai/shared";
 import { sql } from "drizzle-orm";
-import { check, numeric, pgTable, uuid, text, integer, timestamp, boolean, jsonb, uniqueIndex } from "drizzle-orm/pg-core";
+import { bigint, check, numeric, pgTable, uuid, text, integer, timestamp, boolean, jsonb, uniqueIndex } from "drizzle-orm/pg-core";
 
 export const companies = pgTable(
   "companies",
@@ -9,6 +9,10 @@ export const companies = pgTable(
     name: text("name").notNull(),
     description: text("description"),
     status: text("status").notNull().default("active"),
+    // Set when a company deletion is claimed while connection content deletion is off: the bytes of saved responses its
+    // teardown will queue and keep. Counted against the kept-storage limit while the company stays archived, until the
+    // teardown deletes the company row in the transaction that queues them (kept-storage.ts).
+    deletionKeptBytes: bigint("deletion_kept_bytes", { mode: "number" }),
     pauseReason: text("pause_reason"),
     pausedAt: timestamp("paused_at", { withTimezone: true }),
     lastResumedAt: timestamp("last_resumed_at", { withTimezone: true }),

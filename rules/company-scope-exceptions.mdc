@@ -37,6 +37,14 @@ company scope here.
   set, and it returns numbers and a build revision only: no SQL, names, IDs or
   hostnames. It persists nothing and changes nothing.
 
+- **The kept-storage count** (`GET /api/instance/kept-storage`) counts the
+  rows of the stored-object deletion queue that stay stored while connection
+  content deletion is off, by kind, with their recorded bytes, and the
+  instance's limit on them. Company scope does not fit, because the limit is one
+  instance's storage budget and most kept rows belong to companies already
+  deleted. Only an instance admin can read it; it returns kinds, counts, bytes
+  and timestamps only: no object keys, names or IDs. It changes nothing.
+
 ## Requirements
 
 - Do not add another instance-wide entity unless you add it to this list in the

@@ -4019,6 +4019,13 @@
       "when": 1797682239417,
       "tag": "0582_task_redaction_indexes",
       "breakpoints": true
+    },
+    {
+      "idx": 583,
+      "version": "7",
+      "when": 1797712553060,
+      "tag": "0583_kept_object_sizes",
+      "breakpoints": true
     }
   ]
 }

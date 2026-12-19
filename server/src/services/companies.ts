@@ -387,6 +387,8 @@ export function companyService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
             ...companyPatch,
             ...(renamedPrefix ? { issuePrefix: renamedPrefix.toPrefix } : {}),
             ...(willReactivate ? { lastResumedAt: sql`clock_timestamp()` } : {}),
+            // A company that leaves the archive is no longer being deleted: it holds no kept-storage reservation.
+            ...(companyPatch.status !== undefined && companyPatch.status !== "archived" ? { deletionKeptBytes: null } : {}),
             updatedAt: new Date(),
           })
           .where(eq(companies.id, id))
