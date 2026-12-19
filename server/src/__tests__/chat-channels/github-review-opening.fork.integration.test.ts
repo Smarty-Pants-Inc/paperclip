@@ -2,7 +2,7 @@
 import { randomUUID } from "node:crypto";
 import { and, eq } from "drizzle-orm";
 import { beforeAll, describe, expect, it, onTestFinished, vi } from "vitest";
-import { agents, issues, chatDeliveries, chatGitHubConfigurations, heartbeatRuns, toolActionRequests, toolInvocations, toolPolicies } from "@paperclipai/db";
+import { agents, issues, chatDeliveries, chatGitHubConfigurations, heartbeatRuns, toolActionRequests, toolInvocations, toolPolicies, toolRateLimitCounters } from "@paperclipai/db";
 import { renderPaperclipWakePrompt } from "@paperclipai/adapter-utils/server-utils";
 import { githubAutomaticReviewEvent } from "../../services/chat-github-events.js";
 import { githubChatReviewService } from "../../services/chat-github-reviews.js";
@@ -14,6 +14,7 @@ import { appendHeartbeatRunEvent } from "../../services/heartbeat-run-events.js"
 import { buildNativeContinuationPrompt } from "../../services/native-runtime/native-continuation.js";
 import { createRunOutputSecretStore } from "../../services/run-secret-redaction.js";
 import { initializeRunIdentity } from "../../services/run-identity.js";
+import { agentIdentityService } from "../../services/agent-identity.js";
 import { secretService } from "../../services/secrets.js";
 import { companySkillService } from "../../services/company-skills.js";
 import { environmentService } from "../../services/environments.js";
@@ -338,6 +339,47 @@ describeEmbeddedPostgres("chat channels: a GitHub review's first prompt carries 
       expect(JSON.stringify(wake)).not.toContain(value);
       expect(await storedForRun(f.session.runId)).not.toContain(value);
       expect((await readCalls(f.session.runId)).filter((call) => call.status === "succeeded")).toHaveLength(3);
+    });
+
+    it("never spends the reviewer's rate-limited read allowance: a rate rule on the read tool leaves the opening out", async () => {
+      const f = await reviewRun();
+      const tool = await readTool(f);
+      const [rule] = await db.insert(toolPolicies).values({ companyId: f.session.companyId, name: "Three reads an hour", policyType: "rate_limit",
+        priority: 0, selectors: { catalogEntryId: tool.catalogEntryId! }, config: { limit: 3, windowSeconds: 3_600, keyBy: ["agent", "tool"] } }).returning();
+      const { opening, prompt } = await prepareRun(f);
+      expect(opening).toBeNull();
+      expect(prompt).not.toContain(SECTION);
+      // Nothing read, nothing counted: the reviewer keeps all three reads.
+      expect(await readCalls(f.session.runId)).toEqual([]);
+      expect(await db.select().from(toolRateLimitCounters).where(eq(toolRateLimitCounters.policyId, rule!.id))).toEqual([]);
+      expect(f.requests).toEqual([]);
+    });
+
+    it("masks the run's managed identity in GitHub text before the gateway stores anything", async () => {
+      const comments = [commentJson(1)];
+      const f = await reviewRun({ comments });
+      // The agent's existing identity, quoted in a comment GitHub returns.
+      const identity = await agentIdentityService(db).ensureAgentIdentity(f.session.companyId, f.session.agentId);
+      const keyLine = identity.privateKeyPem.split(/\r?\n/).find((line) => line && !line.startsWith("-----"))!;
+      expect(keyLine.length).toBeGreaterThan(20);
+      comments[0] = commentJson(1, `Someone pasted ${keyLine} here.`);
+      const { opening, wake } = await prepareRun(f);
+      expect(opening).toContain("Someone pasted");
+      expect(JSON.stringify(wake)).not.toContain(keyLine);
+      expect(await storedForRun(f.session.runId)).not.toContain(keyLine);
+    });
+
+    it("decides the comment pages it needs before reading files or comments, so a rule for one page stops the rest", async () => {
+      const f = await reviewRun({ pull: { comments: 105 }, comments: Array.from({ length: 105 }, (_, index) => commentJson(index + 1)) });
+      const tool = await readTool(f);
+      await db.insert(toolPolicies).values({ companyId: f.session.companyId, name: "Ask before page two", policyType: "require_approval",
+        priority: 0, selectors: { catalogEntryId: tool.catalogEntryId! }, conditions: { arguments: { fieldEquals: { section: "comments", page: 2 } } } });
+      const { opening } = await prepareRun(f);
+      expect(opening).toBeNull();
+      expect(await approvalRequests(f)).toEqual([]);
+      // Only the metadata read ran (it names the pages); no files read and no comments page.
+      expect(await readCalls(f.session.runId)).toEqual([{ upstream: "read_pull_request", status: "succeeded" }]);
+      expect(f.requests.some((request) => request.path.includes("/files") || request.path.includes("/comments"))).toBe(false);
     });
 
     it("reads nothing, and records no call, on an issue's conversation", async () => {

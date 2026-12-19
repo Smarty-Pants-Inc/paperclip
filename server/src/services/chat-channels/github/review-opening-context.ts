@@ -9,7 +9,8 @@ import { chatRunSourceMessageId } from "../run-origin.js";
  * the run's own `read_pull_request` calls through the tool gateway when the run starts: the same tool lookup, policy
  * decision, audit and result validation (sensitive-text redaction, content screening) as the reviewer's own call.
  * It reads only on a pull request's conversation (never an issue's), and each call only when the policy allows that
- * call, with its exact arguments, outright: it never asks anyone for approval. Every registered value and the run's
+ * call, with its exact arguments, outright and without a rate limit: it never asks anyone for approval and never
+ * spends the reviewer's rate-limited allowance. Every registered value and the run's
  * resolved secrets are masked in GitHub's answer before the gateway validates or stores it, and the durable-safe
  * result (no live transfer grants) is what the prompt gets. It changes nothing in what a review reads, checks or scores: the
  * review tools still answer every read.
@@ -233,12 +234,17 @@ export async function readGitHubReviewOpening(
     if (!Object.keys(pull).length) return null;
     const commentCount = Number.isInteger(pull.comments) ? Number(pull.comments) : 0;
     const lastPage = Math.max(1, Math.ceil(commentCount / COMMENTS_PAGE));
+    // The newest ten can start on the page before the last one.
+    const pages = lastPage > 1 && commentCount % COMMENTS_PAGE > 0 && commentCount % COMMENTS_PAGE < NEWEST_COMMENTS
+      ? [lastPage - 1, lastPage] : [lastPage];
+    // Every read still to make is decided, with its exact arguments, before any of them is made.
+    if (!(await Promise.all([{ section: "files", page: 1 }, ...pages.map((page) => ({ section: "comments", page }))].map(allowed))).every(Boolean)) return null;
     const commentPage = async (page: number) => {
       const items = (await call({ section: "comments", page })).items;
       return Array.isArray(items) ? items.map(asRecord) : [];
     };
-    const [files, last] = await Promise.all([call({ section: "files", page: 1 }), commentPage(lastPage)]);
-    const comments = last.length < NEWEST_COMMENTS && lastPage > 1 ? [...await commentPage(lastPage - 1), ...last] : last;
+    const [files, ...commentPages] = await Promise.all([call({ section: "files", page: 1 }), ...pages.map(commentPage)]);
+    const comments = commentPages.flat();
     return {
       pull,
       files: Array.isArray(files.items) ? files.items.map(asRecord) : [],

@@ -481,6 +481,23 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
   // beside the other preparation as the run's own read_pull_request calls through the tool gateway (policy with each
   // call's arguments, audit, result validation). It never fails or holds up the run.
   const githubReviewOpeningScope = { companyId: agent.companyId, agentId: agent.id, issueId: context.issueId as string, runId: run.id };
+  // The run's managed identity, loaded once: by the opening before its first read (so an identity value quoted in
+  // GitHub text is masked before the gateway stores anything), or else where the configuration needs it below.
+  let agentIdentityPreparation: Promise<Awaited<ReturnType<ReturnType<typeof agentIdentityService>["ensureAgentIdentity"]>> | undefined> | undefined;
+  const prepareAgentIdentity = () => {
+    if (!agentIdentityPreparation) {
+      agentIdentityPreparation = (supportsManagedAgentIdentity(agent.adapterType, agent.adapterConfig, run.runtimeMode === "native" ? run.driverKind : undefined)
+        ? time("configuration_agent_identity", () => agentIdentityService(db).ensureAgentIdentity(agent.companyId, agent.id))
+        : Promise.resolve(undefined)).then((identity) => {
+          identityRedactor.values.push(...createAgentIdentityRedactor(identity?.privateKeyPem).values);
+          identityRedactor.values.sort((a, b) => b.length - a.length);
+          return identity;
+        });
+      // Awaited where it is used; a failure the run never reaches is not left unhandled.
+      agentIdentityPreparation.catch(() => undefined);
+    }
+    return agentIdentityPreparation;
+  };
   // Every value registered for the issue's runs (both registries) and this run's resolved secrets and identity.
   const githubReviewOpeningMasks = async (): Promise<Array<<T>(value: T) => T>> => [
     await providerInputRedactor(db, { companyId: agent.companyId, runId: run.id, issueId: githubReviewOpeningScope.issueId }),
@@ -493,6 +510,7 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
         // configuration), so the gateway's stored summary of each call masks them as well.
         await createRunOutputSecretStore(db).registerAll(agent.companyId, run.id,
           identityRedactor.secretSources.filter((value) => secretOutputForms([value]).length > 0));
+        await prepareAgentIdentity();
         const masks = await githubReviewOpeningMasks();
         // Masked in GitHub's answer before the gateway validates or stores it, so whole values are masked before
         // redaction or any cut can change them.
@@ -568,10 +586,7 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
     leftOutForHealth: preparedInstructions.value.leftOutForHealth,
     context, config: connectorDelivery.config, native: agent.adapterType === "paperclip_runner",
   });
-  const agentIdentity = supportsManagedAgentIdentity(agent.adapterType, agent.adapterConfig, run.runtimeMode === "native" ? run.driverKind : undefined)
-    ? await time("configuration_agent_identity", () => agentIdentityService(db).ensureAgentIdentity(agent.companyId, agent.id))
-    : undefined;
-  identityRedactor.values.push(...createAgentIdentityRedactor(agentIdentity?.privateKeyPem).values);
+  const agentIdentity = await prepareAgentIdentity();
   const harness = agentHarnessType(agent.adapterType, runtimeConfig);
   const observability = unsupportedObservability !== "unsupported_home_mode" && observabilityKind(harness)
     ? agentObservabilityLaunch(observabilitySnapshot, { kind: observabilityKind(harness)!, companyId: agent.companyId, agentId: agent.id }) : undefined;

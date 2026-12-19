@@ -637,7 +637,8 @@ interface ExecuteGatewayToolInput {
   callerHeaders?: Record<string, string | string[] | undefined>;
   /**
    * Set only by server code reading on a run's behalf (a GitHub review's opening reads), never from a request. A call
-   * that is not allowed outright is refused and recorded as refused, so it never opens an approval request. `mask`
+   * that is not allowed outright, or that a rate-limit rule covers, is refused and recorded as refused: it never opens
+   * an approval request and never spends the run's rate-limited allowance. `mask`
    * masks the provider's result before validation, so whole registered values are masked before redaction can change
    * them, and the stored summary and audit carry the mask. The durable-safe result (no live transfer grants) is returned.
    */
@@ -12624,8 +12625,9 @@ export function createToolGatewayService(
     },
 
     /**
-     * Whether this session may call one tool with these arguments now, as its call would be decided: the same lookup
-     * and the same policy decision, with no invocation recorded, no rate limit used and no approval requested. A caller
+     * Whether this session may make one server read of a tool with these arguments now, as the read's admission would
+     * decide it: the same lookup and the same policy decision (a rate-limited tool is refused), with no invocation
+     * recorded, no rate limit used and no approval requested. A caller
      * that reads on the run's behalf (a GitHub review's opening) calls the tool only when it is allowed outright, so it
      * never opens an approval card; the call itself then runs the full path (policy again, audit, result validation).
      */
@@ -12633,7 +12635,8 @@ export function createToolGatewayService(
       const session = await getActiveSession(sessionToken);
       const tool = await findToolForSession(session, toolName);
       // The exact arguments the call will carry, so an argument-specific rule decides here as it will at admission.
-      const decision = await policyService.decide(policyInputForTool({ session, tool, parameters, consumeRateLimit: false }));
+      // Decided as a server read: a matching rate-limit rule refuses it, so it never spends the reviewer's allowance.
+      const decision = await policyService.decide(policyInputForTool({ session, tool, parameters, consumeRateLimit: false }), { serverRead: true });
       return { tool: tool.name, allowed: decision.allowed === true, decision: decision.decision, reasonCode: decision.reasonCode };
     },
 
@@ -14450,7 +14453,7 @@ export function createToolGatewayService(
           idempotencyKey: input.idempotencyKey,
           consumeRateLimit: true,
         });
-        let accessDecision = await policyService.decide(decisionInput);
+        let accessDecision = await policyService.decide(decisionInput, input.serverRead ? { serverRead: true } : undefined);
         if (session.createdByUserId) {
           accessDecision = { ...accessDecision, policyExplanation: { ...accessDecision.policyExplanation, sessionOpenedByUserId: session.createdByUserId } };
         }
