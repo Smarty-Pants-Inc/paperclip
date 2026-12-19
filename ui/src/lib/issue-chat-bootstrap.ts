@@ -9,6 +9,8 @@ import {
 } from "@/lib/issue-alias-cache";
 import { EARLY_CHAT_BOOTSTRAP_GLOBAL, earlyAgentChatFor } from "@/lib/issue-detail-preload-events";
 import { isRestoredSavedRead } from "@/lib/persisted-query-cache";
+import { chatHistoryReadKeys, issueCommentInputFactsQueryKey } from "@/lib/issue-chat-history-queries";
+import { invalidateAfterInFlightRead } from "@/lib/reread-after-joined-invalidation";
 import { queryKeys } from "@/lib/queryKeys";
 import { whenPageSettles } from "@/lib/when-page-settles";
 import {
@@ -524,14 +526,24 @@ function adoptEarlyChatBootstrap(queryClient: QueryClient, companyId: string | n
     // The answer belongs to the account that loaded the page.
     if (!item?.issue || !ownerMatches(owner, sessionAccount(queryClient))) return undefined;
     if (load && (item.issue.id !== ref || earlyAgentChatFor(queryClient, item.issue.companyId, load.agentRef) !== load)) return undefined;
-    // The socket reconciles only active queries. A pre-subscription snapshot
-    // adopted after that pass missed its freshness check. Let the page's
-    // ordinary reads get current data instead of seeding it with that snapshot.
-    if (load?.socketOpenedAt !== undefined && load.socketOpenedAt >= (early.startedAt ?? startedAt)) return undefined;
     // The route's task is the one the page opens; a known company must match it.
     const ownerCompanyId = companyId ?? item.issue.companyId;
     if (!seedIssueChatBootstrap(queryClient, item, { companyId: ownerCompanyId, requestedAt: startedAt })) return undefined;
-    rememberBackgroundPreload(queryClient, [ref, item.issue.id, item.issue.identifier].filter((r): r is string => !!r), Date.now());
+    const refs = [ref, item.issue.id, item.issue.identifier].filter((r): r is string => !!r);
+    if (load?.socketOpenedAt !== undefined && load.socketOpenedAt >= (early.startedAt ?? startedAt)) {
+      // The socket only reconciled active queries. Mark these late seeds stale
+      // too, including any first read currently waiting on this very promise.
+      for (const alias of new Set(refs)) {
+        for (const key of [
+          [...queryKeys.issues.detail(alias), "core"],
+          [...queryKeys.issues.comments(alias), "recent"],
+          ...chatHistoryReadKeys(alias),
+          queryKeys.issues.activeRun(alias),
+          issueCommentInputFactsQueryKey(alias),
+        ]) void invalidateAfterInFlightRead(queryClient, key);
+      }
+    }
+    rememberBackgroundPreload(queryClient, refs, Date.now());
     return item;
   }, () => undefined));
   return true;
