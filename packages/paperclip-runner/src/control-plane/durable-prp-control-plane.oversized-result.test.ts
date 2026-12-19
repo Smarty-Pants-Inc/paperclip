@@ -337,10 +337,12 @@ describe("semantic tool output custody", () => {
         inputEventSha256, representation: "js_json_stringify_v1", runnerDigest, bodyBytes: originalBytes.length,
         bodySha256: createHash("sha256").update(originalBytes).digest("hex") });
       expect(statSync(resolve(root,"trace-custody")).mode & 0o7777).toBe(0o700);
+      // A setgid directory with the wrong group is not a custody-reader grant.
+      const shared = group && statSync(outputs).gid === 2701;
       for (const path of [dir, resolve(dir,"pending"), resolve(dir,"manifest-controller.jsonl"),resolve(dir,pinned.toolOutputHold.pendingPath)]) {
         const st = statSync(path);
-        expect(st.mode & 0o7777).toBe(st.isDirectory() ? (group ? 0o2750 : 0o700) : (group ? 0o640 : 0o600));
-        expect(st.gid).toBe(statSync(outputs).gid);
+        expect(st.mode & 0o7777).toBe(st.isDirectory() ? (shared ? 0o2750 : 0o700) : (shared ? 0o640 : 0o600));
+        if (shared) expect(st.gid).toBe(2701);
       }
       const record = JSON.parse(readFileSync(resolve(dir,pinned.toolOutputHold.pendingPath),"utf8"));
       expect(Buffer.from(record.body,"base64").equals(originalBytes)).toBe(true);
