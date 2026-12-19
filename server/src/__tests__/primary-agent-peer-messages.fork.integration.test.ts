@@ -137,8 +137,8 @@ describe.skipIf(!recoveryPostgresSupport.supported)("primary agents acting for d
       authorUserId: null, createdByRunId: runId, onBehalfOfUserId: sender });
   });
 
-  it("distinguishes contact from management when a conversation agent now belongs to another person", async () => {
-    const { companyId, agentId, runId, sender, chat } = await conversation("member", "open");
+  it.each(["member", "owner", "instance_admin"] as const)("keeps a %s's peer contact separate from conversation edits after a primary changes", async role => {
+    const { companyId, agentId, runId, sender, chat } = await conversation(role, "open");
     // The chat predates the agent's current primary binding. Its original person still owns the chat.
     await server.db.update(issues).set({ conversationUserId: sender, responsibleUserId: sender })
       .where(and(eq(issues.companyId, companyId), eq(issues.id, chat)));
