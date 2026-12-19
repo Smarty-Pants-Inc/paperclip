@@ -43,11 +43,12 @@ export async function githubReviewCheckState(db: Db, action: typeof chatActions.
   ) {
     return { disposition: "connection_changed" as const };
   }
-  const [review] = await db
+  const [latestReview] = await db
     .select()
     .from(chatGitHubReviews)
     .where(
       and(
+        eq(chatGitHubReviews.companyId, action.companyId),
         eq(chatGitHubReviews.endpointId, action.endpointId),
         eq(chatGitHubReviews.repositoryId, event.repositoryId),
         eq(chatGitHubReviews.pullNumber, event.pullNumber),
@@ -56,6 +57,12 @@ export async function githubReviewCheckState(db: Db, action: typeof chatActions.
     )
     .orderBy(desc(chatGitHubReviews.createdAt))
     .limit(1);
+  const review = latestReview?.event.deliveryId === event.deliveryId ? latestReview : undefined;
+  // A new admitted delivery can queue before its review row exists. An older
+  // delivery (or a denied automatic trigger) must not take over the latest review.
+  if (latestReview && !review && (!action.payload.admitted || action.createdAt <= latestReview.createdAt)) {
+    return { disposition: "superseded_attempt" as const };
+  }
   if (review?.assessment) return { disposition: "assessment_owns_check" as const, reviewId: review.id };
   let run = review?.runId
     ? (
@@ -65,7 +72,9 @@ export async function githubReviewCheckState(db: Db, action: typeof chatActions.
           .where(eq(heartbeatRuns.id, review.runId))
       )[0]
     : undefined;
-  if (review && !run) {
+  // As before, look for a wake run once the head has a review row. A delivery queued
+  // before its own row finds only the run woken by its own comments, never another's run.
+  if (latestReview && !run) {
     // Read the delivery's few comments first. A join lets the planner walk
     // the agent's whole run history by creation time; a known comment list
     // uses the wake-comment index, and no comment means no run to find.

@@ -2,6 +2,7 @@ import { notifyGitHubReviewProjection, repairSupersededGitHubReviews } from "./c
 import type { createDeliveryWorkCoordinator } from "./delivery-work-coordinator.js";
 import { notifyGitHubReviewChecks, registerGitHubReviewCheckWork } from "./chat-channels/github/review-check-work.js";
 import { githubReviewCheckState } from "./chat-channels/github/review-check-state.js";
+import { githubPublicationRetry } from "./chat-channels/github/retry.js";
 import {
   GitHubPublicationLeaseLost,
   withGitHubPublicationLease,
@@ -22,8 +23,10 @@ import {
 } from "./chat-github-client.js";
 import {
   githubReviewAllowsBoardMetadata,
+  githubReviewCheckCandidates,
   githubReviewCheckTarget,
-  type GitHubReviewCheckRun,
+  githubReviewCheckReceiptMissing,
+  githubReviewLegacyCheckResult,
   type GitHubReviewPullHead,
 } from "./chat-github-review-check-target.js";
 
@@ -112,13 +115,38 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
           .where(eq(chatActions.id, id));
         if (!fresh || ["processed", "cancelled"].includes(fresh.status)) return;
         let attempts = Number(fresh.result?.attempts ?? 0);
+        let checkReceipt = typeof fresh.result?.checkReceipt === "string" ? fresh.result.checkReceipt : null;
+        // A check write by the pre-change code lets this attempt adopt its head-only check.
+        // Keep that evidence until the attempt has a receipt, whatever this pass writes.
+        const legacyCheck = githubReviewLegacyCheckResult(fresh.result);
+        const receiptResult = () => ({ checkReceipt, ...(legacyCheck && checkReceipt === null ? { legacyCheck: true } : {}) });
         try {
           const currentState = await githubReviewCheckState(db, fresh);
           if (currentState.disposition !== "publish") {
+            if (currentState.disposition === "superseded_attempt" && checkReceipt !== null) {
+              // A newer same-head attempt owns the review. Retire only this attempt's own
+              // confirmed check, so no check of a settled attempt stays open.
+              const github = await githubBotRepositoryClient(db, action.companyId, action.endpointId,
+                event.repositoryId, lease.fetch);
+              const prefix = `/repos/${event.repository.split("/").map(encodeURIComponent).join("/")}`;
+              const request = <T>(path: string, options?: Parameters<typeof githubBotRequest>[3]) =>
+                github<T>(`${prefix}${path}`, options);
+              const [own] = await githubReviewCheckCandidates(request, event.headSha, checkReceipt).catch(error => {
+                if (githubReviewCheckReceiptMissing(error)) return [];
+                throw error;
+              });
+              if (own && own.status !== "completed") await request(`/check-runs/${own.id}`, {
+                method: "PATCH",
+                body: { status: "completed", conclusion: "cancelled", output: {
+                  title: "Superseded by a newer review request",
+                  summary: `A newer review request for this commit replaced this one.\n\nCommit: ${event.headSha}`,
+                } },
+              });
+            }
             await lease.commit(async tx => {
               await tx.update(chatActions).set({
                 status: currentState.disposition === "connection_changed" ? "cancelled" : "processed",
-                result: { code: currentState.disposition,
+                result: { code: currentState.disposition, ...receiptResult(),
                   ...(currentState.disposition === "assessment_owns_check" ? { reviewId: currentState.reviewId } : {}) },
                 updatedAt: new Date(),
               }).where(eq(chatActions.id, id));
@@ -178,25 +206,25 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
                 .update(chatActions)
                 .set({
                   status: "cancelled",
-                  result: { code: "stale_head" },
+                  result: { code: "stale_head", ...receiptResult() },
                   updatedAt: new Date(),
                 })
                 .where(eq(chatActions.id, id));
             });
             return;
           }
+          let posted: { id: number; html_url: string } | undefined;
           if (fresh.result?.state !== state) {
-            const checks = await request<{ check_runs: GitHubReviewCheckRun[] }>(
-              `/commits/${event.headSha}/check-runs?check_name=Paperclip%20Review&per_page=100`,
-            );
+            const attempt = { repositoryId: event.repositoryId, endpointId: action.endpointId,
+              number: event.pullNumber, headSha: event.headSha, deliveryId: event.deliveryId,
+              runtimeGeneration: Number(fresh.payload.runtimeGeneration) };
+            checkReceipt ??= review?.checkId ?? null;
+            const candidates = await githubReviewCheckCandidates(request, attempt.headSha, checkReceipt);
+            const legacyOwner = checkReceipt === null && legacyCheck;
             const allowBoardMetadata = githubReviewAllowsBoardMetadata(current, event.repositoryId);
             const { check, externalId, nonPrivateDetailsUrl } = githubReviewCheckTarget({
-              repositoryId: event.repositoryId,
-              endpointId: action.endpointId,
-              number: event.pullNumber,
-              headSha: event.headSha,
-              appId: source.endpoint.botExternalId,
-            }, allowBoardMetadata, checks.check_runs);
+              ...attempt, appId: source.endpoint.botExternalId,
+            }, candidates, checkReceipt, legacyOwner);
             let detailsUrl: string | null = nonPrivateDetailsUrl;
             if (allowBoardMetadata) {
               const origin = runtimePublicOrigin();
@@ -207,13 +235,10 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
                 ? `${origin}/${encodeURIComponent(source.companyPrefix)}/${detailsPath}`
                 : null;
             }
-            // GitHub retains a completed check's conclusion when PATCHed back to
-            // queued/in_progress. A fresh attempt needs a new check run with the
-            // same stable name; otherwise a prior success still looks passing.
-            const updateCheck =
-              check &&
-              !(check.status === "completed" && status !== "completed");
-            const posted = await request<{ id: number; html_url: string }>(
+            // Do not reopen a completed run for the same attempt. A new attempt
+            // has a different marker and creates a new run with the stable name.
+            const updateCheck = check && !(check.status === "completed" && status !== "completed");
+            if (updateCheck || !check) posted = await request<{ id: number; html_url: string }>(
               updateCheck ? `/check-runs/${check.id}` : "/check-runs",
               {
                 method: updateCheck ? "PATCH" : "POST",
@@ -233,40 +258,27 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
                 },
               },
             );
-            if (review)
-              await lease.commit(async (tx) => {
-                await notifyGitHubReviewProjection(tx, { companyId: action.companyId, endpointId: action.endpointId });
-                await tx
-                  .update(chatGitHubReviews)
-                  .set({
-                    state,
-                    runId: run?.id ?? review.runId,
-                    checkId: String(posted.id),
-                    checkUrl: posted.html_url,
-                    ...(terminal
-                      ? { conclusion }
-                      : {}),
-                    updatedAt: new Date(),
-                  })
-                  .where(
-                    and(
-                      eq(chatGitHubReviews.id, review.id),
-                      isNull(chatGitHubReviews.assessment),
-                    ),
-                  );
-              });
+            if (posted) checkReceipt = String(posted.id);
           }
           const savedPolls = Number(fresh.result?.unchangedPolls);
           const unchangedPolls = fresh.status === "received" && fresh.result?.state === state
             ? Math.min(UNCHANGED_HEAD_POLL_LIMIT, (Number.isSafeInteger(savedPolls) && savedPolls > 0 ? savedPolls : 0) + 1)
             : 0;
           await lease.commit(async (tx) => {
+            if (review && posted) {
+              await notifyGitHubReviewProjection(tx, { companyId: action.companyId, endpointId: action.endpointId });
+              await tx.update(chatGitHubReviews).set({
+                state, runId: run?.id ?? review.runId, checkId: checkReceipt, checkUrl: posted.html_url,
+                ...(terminal ? { conclusion } : {}), updatedAt: new Date(),
+              }).where(and(eq(chatGitHubReviews.id, review.id), isNull(chatGitHubReviews.assessment)));
+            }
             await tx
               .update(chatActions)
               .set({
                 status: status === "completed" ? "processed" : "received",
                 result: {
                   state,
+                  ...receiptResult(),
                   attempts: 0,
                   retryable: true,
                   unchangedPolls,
@@ -279,6 +291,7 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
         } catch (error) {
           if (error instanceof GitHubPublicationLeaseLost || !canContinue()) return;
           attempts++;
+          const { providerStatus } = githubPublicationRetry(error, attempts);
           await lease.commit(async (tx) => {
             await tx
               .update(chatActions)
@@ -286,7 +299,10 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
                 status: "failed",
                 result: {
                   attempts,
-                  retryable: attempts < 8,
+                  ...receiptResult(),
+                  ...(providerStatus ? { providerStatus } : {}),
+                  // Only a missing confirmed check is final; any other 404 is retried, as before.
+                  retryable: attempts < 8 && !githubReviewCheckReceiptMissing(error),
                   retryAt: new Date(
                     Date.now() + Math.min(300000, 1000 * 2 ** attempts),
                   ).toISOString(),
