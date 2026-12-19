@@ -111,6 +111,11 @@ describe("a board Stop of a run another person's message woke", () => {
       expect((stopped!.resultJson as Record<string, any>)?.personStop?.returned ?? []).toEqual([]);
       expect(await boardQueue(), "the message is still shown as waiting after the Stop").toContain(message.id);
       expect((await savedFor(message.id)).length, "a saved receipt still carries the message").toBeGreaterThan(0);
+      // A run a person's Stop ended before its first turn did not take the message: any path that re-reads which saved
+      // messages are still unread finds it.
+      const { undeliveredPersonCommentIds } = await import("../services/queued-comment-delivery.js");
+      expect(await undeliveredPersonCommentIds(db, s.companyId, s.issueId, s.agentId, [message.id]), "the message is still unread")
+        .toEqual([message.id]);
 
       // The agent's slot frees and the author writes again: the agent's next turn takes both messages.
       runningProcesses.delete(s.busyRunId);
