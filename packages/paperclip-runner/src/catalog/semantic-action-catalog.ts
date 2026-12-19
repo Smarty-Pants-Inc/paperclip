@@ -36,6 +36,7 @@ import { finishTaskAction } from "../protocol-actions/finish-task.js";
 import { getTaskContextAction } from "../protocol-actions/get-task-context.js";
 import { projectIconSchema, projectRepositoryUrlSchema } from "../protocol-actions/create-project.js";
 import {
+  humanInputAddresseeSchema,
   REQUEST_HUMAN_INPUT_PROMPT_MAX_LENGTH,
   REQUEST_HUMAN_INPUT_TITLE_MAX_LENGTH,
 } from "../protocol-actions/request-human-input.js";
@@ -299,6 +300,7 @@ const descriptors: readonly PaperclipSemanticActionDescriptor[] = [
             "item_verdicts",
           ],
         },
+        addresseeUserId: humanInputAddresseeSchema,
         title: text("Interaction card title.", REQUEST_HUMAN_INPUT_TITLE_MAX_LENGTH),
         prompt: text(
           "Question or decision prompt (supports Markdown links, issue refs, and inline image previews).",

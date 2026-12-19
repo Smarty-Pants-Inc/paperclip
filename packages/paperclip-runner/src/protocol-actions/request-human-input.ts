@@ -3,6 +3,12 @@ import { questionPayloadSchema } from "./question-payload-schema.js";
 export const REQUEST_HUMAN_INPUT_TITLE_MAX_LENGTH = 240;
 export const REQUEST_HUMAN_INPUT_PROMPT_MAX_LENGTH = 1000;
 
+export const humanInputAddresseeSchema = {
+  type: "string",
+  minLength: 1,
+  description: "To ask a specific person to answer, use their exact user ID including any prefix. They must be an active company member with access to the task. In Agent Chat only the chat owner can answer. Omit for default routing.",
+} as const;
+
 export const requestHumanInputExamples = {
   questions: {
     idempotencyKey: "preference-v1",
@@ -149,6 +155,7 @@ export const requestHumanInputAction = {
             "maxLength": REQUEST_HUMAN_INPUT_PROMPT_MAX_LENGTH
           },
           "payload": questionPayloadSchema,
+          "addresseeUserId": humanInputAddresseeSchema,
           "resolverPolicy": {
             "const": "human_only",
             "description": "Optionally require an authenticated human response for confirmations, checkboxes, or item_verdicts. Disallowed for interactionKind \"questions\" (omit resolverPolicy for questions). Required output-quality bindings also enforce this server-side."

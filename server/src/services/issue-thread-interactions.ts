@@ -249,6 +249,8 @@ async function assertInteractionRunWriteAllowed(tx: Db, issue: { id: string; com
 }
 
 type CreateInteractionOptions = {
+  /** The caller verified existing task access. Do not make that access permanent by routing a card. */
+  skipAddresseeAccessGrant?: boolean;
   /** Keep independently owned pending cards actionable. Internal runtime bridges use this. */
   supersedePendingSiblingInteractions?: boolean;
   /** Supersede only the pending sibling cards with these idempotency keys: the card replaces exactly those, and the agent's other cards stay actionable. */
@@ -5951,7 +5953,7 @@ export function issueThreadInteractionService(
             .returning();
 
           await options.afterInsertInTransaction?.(tx as unknown as Db, row);
-          if (row.addresseeAgentId || row.addresseeUserId) {
+          if (!options.skipAddresseeAccessGrant && (row.addresseeAgentId || row.addresseeUserId)) {
             const [privacyIssue] = await tx.select().from(issues).where(and(eq(issues.id, issue.id), eq(issues.companyId, issue.companyId)));
             await ensureAssignmentIssueAccessGrant(tx, { ...privacyIssue!,
               assigneeAgentId: row.addresseeAgentId, assigneeUserId: row.addresseeUserId,
