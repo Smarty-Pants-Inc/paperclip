@@ -356,7 +356,7 @@ import {
 import {
   NATIVE_PROVIDER_PROCESS_CRASHED, NATIVE_PROVIDER_SIDE_EFFECT_PENDING, NATIVE_PROVIDER_STATE_INCOMPATIBLE,
   matchesNativeSessionProviderLevelVariant, nativeRuntimeContextsMatch, nativeRuntimeContractForProvider, piSkillVersionsOnlyChanged, piConnectionNoticeMoved,
-  nativeSessionProvidersMatchAcrossPiSelections, nativeToolContractFingerprintForTarget,
+  nativeSessionProvidersMatchAcrossPiSelections, nativeToolContractFingerprintForTarget, piRuntimePromptRefreshMatches, type PiPromptReplay,
 } from "./native-session-resume.js";
 import type { ConnectionInstructionOmission } from "../connection-instructions.js";
 import { deterministicRunAttachFailure, runAttachRefusedSavedSession } from "./native-run-attach-failure.js";
@@ -8835,10 +8835,15 @@ function matchesNativeSessionContinuation(
   toolRefreshOnResume?: boolean,
   /** The checkpoint selection's own authorization (runtime-selection allowPiConnectionNotice): this run's verified omissions. */
   allowPiConnectionNotice?: ReadonlyArray<ConnectionInstructionOmission>,
+  piPromptReplay?: PiPromptReplay,
 ): boolean {
   if (nativeSessionScopeKey(previous) !== nativeSessionScopeKey(current)) return false;
   const currentDigest = nativeSessionConfigDigest(current, targetKind);
   if (nativeSessionConfigDigest(previous, targetKind) === currentDigest) return true;
+  // Only match the predecessor here. Live process reuse still compares the original digests.
+  if (piPromptReplay && "runtimeContext" in current &&
+    piRuntimePromptRefreshMatches(previous, current, piPromptReplay, toolRefreshOnResume) &&
+    nativeSessionConfigDigest({ ...previous, runtimeContext: current.runtimeContext } as NativeExecutionInput, targetKind) === currentDigest) return true;
   // The matcher proves both providers are Pi, so the substitution preserves the admitted schema.
   const saved = previous.binding.runId !== current.binding.runId &&
     previous.binding.issueId === current.binding.issueId &&
@@ -8874,8 +8879,9 @@ export function matchesRemoteWarmExecution(
   current: NativeExecutionInput,
   toolRefreshOnResume?: boolean,
   allowPiConnectionNotice?: ReadonlyArray<ConnectionInstructionOmission>,
+  piPromptReplay?: PiPromptReplay,
 ): boolean {
-  if (matchesNativeSessionContinuation(previous, current, "remote", toolRefreshOnResume, allowPiConnectionNotice)) return true;
+  if (matchesNativeSessionContinuation(previous, current, "remote", toolRefreshOnResume, allowPiConnectionNotice, piPromptReplay)) return true;
   // A Pi session whose environment only changed its Runner lifecycle (warm or per turn,
   // idle window) keeps its session: recover it from the settled warm Runner, then
   // retire that Runner. canReuseProcess still compares the exact digest, so the
@@ -8883,7 +8889,7 @@ export function matchesRemoteWarmExecution(
   return previous.provider.kind === "pi_rpc" && current.provider.kind === "pi_rpc" &&
     canonicalJson(previous.session.lifecyclePolicy) !== canonicalJson(current.session.lifecyclePolicy) &&
     matchesNativeSessionContinuation({ ...previous, session: { ...previous.session, lifecyclePolicy: current.session.lifecyclePolicy } } as NativeExecutionInput,
-      current, "remote", toolRefreshOnResume, allowPiConnectionNotice);
+      current, "remote", toolRefreshOnResume, allowPiConnectionNotice, piPromptReplay);
 }
 
 /** The retained pack's hash must name a real selection of this exact predecessor.
@@ -12507,6 +12513,7 @@ export async function executePaperclipNativeSession({ clippedChatWakeComment, ..
   toolRefreshOnResume?: boolean;
   /** The checkpoint selection's authorization for a session saved with this run's availability notice (verified omissions). */
   allowPiConnectionNotice?: ReadonlyArray<ConnectionInstructionOmission>;
+  piPromptReplay?: PiPromptReplay;
   db: Db;
   execution: NativeExecutionInput;
   /** Private server preparation proof; never persisted or accepted from a tool. */
@@ -13499,7 +13506,7 @@ async function executePaperclipNativeSessionAttempt(
         readControlState: () => record(JSON.parse(readBoundedNativeFile(
           resolve(root, "control-plane", "control-plane-state.json"), NATIVE_CONTROL_PLANE_STATE_MAX_BYTES,
           "runner_durable_identity_too_large").toString("utf8"))),
-        matchesExecution: previous => matchesRemoteWarmExecution(previous, input.execution, input.toolRefreshOnResume, input.allowPiConnectionNotice),
+        matchesExecution: previous => matchesRemoteWarmExecution(previous, input.execution, input.toolRefreshOnResume, input.allowPiConnectionNotice, input.piPromptReplay),
         loadCheckpoint: previous => loadWarmNativeCheckpoint(previous, nativeSessionConfigDigest(previous, "remote"), "remote"),
         canReuseProcess: previous => !portableSource && !needsCoreGitHubAccess(input) &&
           nativeSessionConfigDigest(previous, "remote") === nativeSessionConfigDigest(input.execution, "remote") && canReuseNativeProcess(input,
@@ -19690,6 +19697,7 @@ export async function createRunnerdBackend(input: {
   toolRefreshOnResume?: boolean;
   /** The checkpoint selection's authorization for a session saved with this run's availability notice (verified omissions). */
   allowPiConnectionNotice?: ReadonlyArray<ConnectionInstructionOmission>;
+  piPromptReplay?: PiPromptReplay;
   db: Db;
   providerPackAdmissionSource?: NativeProviderPackAdmissionSource;
   controllerPersistence?: { bootId: string; runnerArtifact?: { version: string; digest: string };
@@ -20188,8 +20196,8 @@ async function createRunnerdBackendWithinSessionClaim(
     ? createNativeRecoveryUsageDelivery({
         db: input.db, execution: input.execution, sourceIdentity: { ...recoveryUsageIdentity },
         matchesExecution: previous => input.remoteWarmRecovery
-          ? matchesRemoteWarmExecution(previous, input.execution, input.toolRefreshOnResume, input.allowPiConnectionNotice)
-          : matchesNativeSessionContinuation(previous, input.execution, target.kind, undefined, input.allowPiConnectionNotice),
+          ? matchesRemoteWarmExecution(previous, input.execution, input.toolRefreshOnResume, input.allowPiConnectionNotice, input.piPromptReplay)
+          : matchesNativeSessionContinuation(previous, input.execution, target.kind, undefined, input.allowPiConnectionNotice, input.piPromptReplay),
       })
     : undefined;
   const accountingTransportOptions = {

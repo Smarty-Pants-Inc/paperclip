@@ -64,6 +64,8 @@ import {
   nativeCompletionSource,
   nativeImmediateObjectiveSource,
   nativeToolContractFingerprintForTarget,
+  piRuntimePromptRefreshMatches,
+  type PiPromptReplay,
   prepareNativeSessionBootstrapPersistence,
   prepareNativeWorkspaceSync,
   type NativeRestartRecoveryClaim,
@@ -226,6 +228,7 @@ export interface HeartbeatRuntimeSelectionInput {
     persistedNativeExecutionInput: NativeExecutionInput | null;
     persistedRunnerProfile: Record<string, unknown>;
     taskResumeSessionId: string | null;
+    taskSessionLastRunId?: string | null;
     configFreshness?: Record<string, unknown>;
     /** Skill versions whose replay kept the saved session at the fingerprint (tracker #25608). */
     skillVersionsReplayed?: ReadonlyArray<{ key: string; from: string; to: string }>;
@@ -280,6 +283,7 @@ export type HeartbeatRuntimeSelectionResult = { selected: false } | {
   nativeRunnerInstanceId: string | null;
   pluginTaskDescription?: PluginTaskDescription;
   toolRefreshOnResume?: boolean;
+  piPromptReplay?: PiPromptReplay;
   /** The checkpoint selection's authorization for a session saved with this run's availability notice (verified omissions). */
   allowPiConnectionNotice?: ReadonlyArray<{ id: string; name: string; reason: string }>;
   getNativeFreshSessionHandoff: (() => Promise<string | null>) | undefined;
@@ -512,6 +516,7 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
   const deliveredAssignmentDigestByPrompt = new Map<string, string | null>();
   const openingResponsesByPrompt = new Map<string, Record<"bootstrap" | "resume", Record<string, string>>>();
   let toolRefreshOnResume: boolean | undefined;
+  let piPromptReplay: PiPromptReplay | undefined;
   let allowPiConnectionNotice: ReadonlyArray<{ id: string; name: string; reason: string }> | undefined;
   let getNativeFreshSessionHandoff: (() => Promise<string | null>) | undefined;
   let nativeRunnerInstanceId: string | null = null;
@@ -1157,7 +1162,19 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
       const keptSessionBlockerContinuation = context.forceFreshSession !== true
         && (context.livenessContinuationReason === "native_environment_blocker"
           || context.livenessContinuationReason === "native_agent_blocker_continuation");
+      // A retry's legacy id is not permission to revive a conversation that preparation
+      // reset. Only the exact task session may take a new release's prompt. Its skill
+      // and instruction proofs name the task row's last run, not an older checkpoint.
+      const freshness = parseObject(input.session.configFreshness?.session);
+      const exactSource = previousNativeRun?.id === input.session.taskSessionLastRunId;
+      const promptReplay = previousNativeRun && taskResumeSessionId !== null && requestedNativeSessionId === taskResumeSessionId &&
+        freshness.reset !== true && !freshness.credentialIdentityResetRunId ? {
+          sourceRunId: previousNativeRun.id,
+          instructions: exactSource && allowPiInstructionChange,
+          skills: exactSource && allowPiSkillVersionChange ? replayed : [],
+        } : undefined;
       const nativeExecutionWithCheckpoint = buildNativeExecutionWithCheckpoint({
+        piPromptReplay: promptReplay,
         allowPiSkillVersionChange,
         allowPiInstructionChange,
         allowPiConnectionNotice,
@@ -1187,6 +1204,7 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
         // Select again with the notice in the wake: the same checkpoint and input
         // format (a retained older format included), now carrying the notice.
         selectedNativeExecution = buildNativeExecutionWithCheckpoint({
+          piPromptReplay: promptReplay,
           allowPiSkillVersionChange,
           allowPiInstructionChange,
           allowPiConnectionNotice,
@@ -1201,6 +1219,16 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
         });
         nativeExecution = selectedNativeExecution.execution;
         nativeResumeCheckpoint = selectedNativeExecution.checkpoint;
+      }
+      if (nativeResumeCheckpoint && promptReplay && previousNativeRun && nativeExecution.provider.kind === "pi_rpc" && "runtimeContext" in nativeExecution) {
+        const prior = parseNativeExecutionInput(parseObject(previousNativeRun.runnerProfileJson).nativeExecutionInput);
+        if ("runtimeContext" in prior && piRuntimePromptRefreshMatches(prior, nativeExecution, promptReplay, toolRefreshOnResume)) {
+          piPromptReplay = promptReplay;
+          await onAdapterEvent({ eventType: "native.runtime_context_refreshed", stream: "system", level: "info",
+            message: "The kept session takes this release's runtime prompt.",
+            payload: { priorRunId: prior.binding.runId, normalizedSessionId: selectedNativeExecution.normalizedSessionId, parts: ["prompt"],
+              fromPromptRevision: prior.runtimeContext.prompt.revision, toPromptRevision: nativeExecution.runtimeContext.prompt.revision } });
+        }
       }
       if (
         nativeSessionId !==
@@ -1523,7 +1551,7 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
       })
       .where(eq(heartbeatRuns.id, run.id)));
   }
-  return { selected: true, nativeExecution, nativeRunnerInstanceId, pluginTaskDescription, toolRefreshOnResume, allowPiConnectionNotice,
+  return { selected: true, nativeExecution, nativeRunnerInstanceId, pluginTaskDescription, toolRefreshOnResume, piPromptReplay, allowPiConnectionNotice,
     getNativeFreshSessionHandoff, nativeWorkspaceSync };
 }
 
