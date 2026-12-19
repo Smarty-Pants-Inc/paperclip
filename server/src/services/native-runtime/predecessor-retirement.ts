@@ -36,6 +36,14 @@ export class NativePredecessorRetirementDirectoryBusyError extends Error {
   }
 }
 
+/** A sandbox Runner port holder whose run failed and left it alive, not yet proven settled. */
+export const PORT_HOLDER_RECOVERY_BLOCKED_REASON = "failed_owner_unsettled";
+
+/** The refusal names a failed run's live holder: its turn may still end, so the next attempt rechecks it later. */
+export function isPortHolderRecoveryBlocked(error: NativePredecessorRetirementUnprovenError): boolean {
+  return error.cause instanceof Error && error.cause.message === `runner_port_holder_${PORT_HOLDER_RECOVERY_BLOCKED_REASON}`;
+}
+
 /** The typed error itself or one of its first causes (AggregateError members included). */
 export function findNativePredecessorRetirementUnproven(error: unknown): NativePredecessorRetirementUnprovenError | null {
   const pending: unknown[] = [error];
@@ -56,6 +64,8 @@ export type PredecessorRetirementFallback = {
   providerWorkStarted: false;
   /** Only written from the typed retirement error; older receipts have no renewal authority. */
   cause?: typeof NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE;
+  /** The holder is a failed run's live Runner: the continuation waits for it, never at once. */
+  recheckHolder?: true;
   predecessorRunId: string | null;
   replacedProviderLeaseIds: string[];
   /** Dispatch compatibility hint, not evidence of when the issue entered blocked. */
