@@ -92,6 +92,7 @@ import {
 } from "../lib/optimistic-issue-runs";
 import { useConnectivityStore } from "../lib/connectivity";
 import { queryKeys } from "../lib/queryKeys";
+import { earlyAgentChat } from "../lib/issue-detail-preload-events";
 import { isReplayWorkContentSourceChange, replayWorkContentQueryKeys } from "../lib/analytics/replay-work-content";
 import { hasLocalCommentSend } from "../lib/local-comment-send";
 import { extractCompanyPrefixFromPath, toCompanyRelativePath } from "../lib/company-routes";
@@ -3606,6 +3607,8 @@ export function LiveUpdatesProvider({ children }: { children: ReactNode }) {
         // so the reconcile's own reads are not followed up again.
         refreshPendingTaskBrowserReads(queryClient);
         const openAt = Date.now();
+        const openingChat = earlyAgentChat();
+        if (openingChat && openingChat.companyId === liveCompanyId) openingChat.socketOpenedAt = openAt;
         if (initialHealthyOpen) {
           invalidationBatcher.markBaseline(openAt);
         }

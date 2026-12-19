@@ -78,10 +78,11 @@ function startAgentChat(global: typeof EARLY_AGENT_CHAT_GLOBAL, operatorKey: str
     if (issue === null) return null;
     if (issue?.companyId === companyId && issue.conversationUserId === userId && issue.conversationAgentId && issue.id) return issue;
   }).catch(() => undefined);
-  load.bootstrap = {
+  const bootstrap = {
     startedAt: Date.now(),
     promise: load.chat.then(async (issue) => {
       if (!issue) return;
+      bootstrap.startedAt = Date.now();
       const item = await read<IssueChatBootstrapEntry>(
         `/api/issues/${encodeURIComponent(issue.id)}/chat-bootstrap`,
       );
@@ -90,6 +91,7 @@ function startAgentChat(global: typeof EARLY_AGENT_CHAT_GLOBAL, operatorKey: str
         && item.issue.conversationAgentId === issue.conversationAgentId) return item;
     }).catch(() => undefined),
   };
+  load.bootstrap = bootstrap;
 }
 
 export function preloadIssueDetail(): Plugin {

@@ -25,6 +25,7 @@ export interface EarlyAgentChat {
   experimental?: Promise<InstanceExperimentalSettingsWithManaged | undefined>;
   companies?: Promise<Company[] | undefined>;
   companyId?: string;
+  socketOpenedAt?: number;
   chat?: Promise<Issue | null | undefined>;
   bootstrap?: { startedAt: number; promise: Promise<IssueChatBootstrapEntry | undefined> };
 }
