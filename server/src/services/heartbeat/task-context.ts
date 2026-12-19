@@ -774,6 +774,10 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
       documentReviewContext, agentMessage };
     Object.assign(parseObject(context.paperclipWake), refreshed);
     Object.assign(parseObject(currentWake), refreshed);
+    // The full chat supplement must start with the refreshed preview. Mask the same trust-filtered
+    // source again: a marker from an earlier pass can hide part of a longer, newly registered value.
+    const full = parseObject(context.paperclipWakeComment);
+    if (safeWakeCommentContext && full.id === safeWakeCommentContext.id) full.body = mask(safeWakeCommentContext.body);
     safeWakeComments.splice(0, safeWakeComments.length, ...readWakeComments());
     taskMarkdownInput.addressedInteraction = addressedInteraction;
     rendered.forEach(({ key, before, options }) => {
