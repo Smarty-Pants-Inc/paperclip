@@ -5,7 +5,7 @@ import * as schema from "@paperclipai/db/schema/index";
 import express from "express";
 import request from "supertest";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
-import { agents, agentWakeupRequests, approvals, companies, companyMemberships, completionContracts, createDb, heartbeatRunEvents, heartbeatRuns,
+import { agents, agentWakeupRequests, approvals, companies, companyMemberships, completionContracts, createDb, environmentLeases, heartbeatRunEvents, heartbeatRuns,
   issueApprovals, issueComments, issueRecoveryActions, issues,
   nativeRunFinalizations, nativeRunResults, statusDecisions, workAssessments } from "@paperclipai/db";
 import { hasCommittedNativeResponseWakeWait } from "../services/native-runtime/native-response-wake-wait.js";
@@ -22,6 +22,12 @@ import { BOUNDED_TRANSIENT_HEARTBEAT_RETRY_MAX_ATTEMPTS } from "../services/hear
 import { recoveryService } from "../services/recovery/service.js";
 import { automaticFollowUpPacing } from "../services/recovery/automatic-follow-up-pacing.js";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
+import { createIsolatedTestHome } from "./helpers/isolated-test-home.js";
+import { toEnvironmentLease } from "../services/environments.js";
+import { selectHeartbeatRuntime } from "../services/heartbeat/runtime-selection.js";
+import { resolveHeartbeatNativeRuntimeMode } from "../services/native-runtime/runtime-mode.js";
+import { issueService } from "../services/issues.js";
+import { requestedRunCancellation } from "../services/run-cancellation.js";
 
 describe("a stranded task waiting for a shared workspace", () => {
   let temporary: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
@@ -358,6 +364,83 @@ describe("a stranded task waiting for a shared workspace", () => {
     }
   });
 
+  async function withheldNativeReviewer() {
+    const { f, executionState } = await reviewFixture();
+    const [agent] = await db.update(agents).set({ status: "running", adapterConfig: { provider: "codex" } }).where(eq(agents.id, f.agentId)).returning();
+    const sweep = () => heartbeatService(db).reconcileStrandedAssignedIssues({ ...f, skipRelatedRecovery: true });
+    await sweep();
+    const [retry] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, f.retryId));
+    const gate = createRunDispatch(db);
+    const input = { runId: retry.id, companyId: f.companyId, now: retry.scheduledRetryAt! };
+    expect(await gate.promoteScheduledRetry(input)).toMatchObject({ outcome: "promoted" });
+    expect(await gate.cancelStaleQueuedRun({ ...input, expectedStatus: "queued" })).toMatchObject({ outcome: "not_stale" });
+    const [run] = await db.update(heartbeatRuns).set({ status: "running", startedAt: new Date() }).where(eq(heartbeatRuns.id, retry.id)).returning();
+    const [issue] = await db.select().from(issues).where(eq(issues.id, f.issueId));
+    const [lease] = await db.insert(environmentLeases).values({ companyId: f.companyId, issueId: f.issueId, heartbeatRunId: run.id, provider: "local" }).returning();
+    const home = createIsolatedTestHome(), previous = process.env.PAPERCLIP_HOME;
+    process.env.PAPERCLIP_HOME = home.home;
+    try {
+      const selected = await selectHeartbeatRuntime(db, {
+        run, agent, nativeRuntimeResolution: resolveHeartbeatNativeRuntimeMode({ persisted: run, enabled: true,
+          runtimeConfig: {}, adapterConfig: agent.adapterConfig, agent, issue, target: null, workspaceId: null }),
+        task: { issueRef: issue, issueContext: null, context: { ...run.contextSnapshot, paperclipTaskMarkdown: issue.title },
+          executionContinuation: null, safeWakeComments: [], safeWakeCommentContext: null, paperclipWakePayload: null, acceptedPlanContinuationWake: false },
+        session: { persistedNativeExecutionInput: null, persistedRunnerProfile: {}, taskResumeSessionId: null,
+          isFailedChatRunRetry: false, getFreshSessionHandoff: undefined },
+        workspace: { persistedExecutionWorkspace: null, executionWorkspace: { cwd: home.home, repoUrl: null, repoRef: null, branchName: null },
+          executionTarget: null, isDotRun: false, projectRepositoryPaths: [], activeEnvironmentLease: { lease: toEnvironmentLease(lease) } },
+        config: { runtimeConfig: {}, runtimeSkillEntries: [], runScopedMentionedSkillKeys: [], instructionCopy: null, agentIdentity: undefined,
+          issueAssigneeOverrides: null, resolvedConfig: {}, managedAiRuntime: undefined },
+        recovery: {}, trace: { providerTraceRequested: false, providerTraceCapture: null }, issuesSvc: issueService(db), runtimeEnv: {},
+        onAdapterEvent: async () => {}, onNativeLifecycleSelected() {}, onProviderResourceDisposition() {}, onNativeOwnershipHeld() {}, stopControllerLease() {},
+      });
+      expect(selected.selected).toBe(true);
+    } finally {
+      if (previous === undefined) delete process.env.PAPERCLIP_HOME;
+      else process.env.PAPERCLIP_HOME = previous;
+      home.cleanup();
+    }
+    const [coordinator] = await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, run.id));
+    expect(coordinator).toMatchObject({ phase: "observed", attempt: 0, issueId: f.issueId });
+    const budget = await reserveRunBudget(db, f.companyId, run.id, null);
+    await linkAfterScheduling(f, "pending");
+    let calls = 0;
+    expect(await gate.dispatchResolvedInteractionIfCurrent({ ...input, expectedStatus: "running", enforceContinuationOwnership: false,
+      reservationId: budget.id, dispatch: async () => { calls++; } })).toMatchObject({ dispatched: false,
+      cancellation: { outcome: "cancelled", errorCode: "issue_waiting_for_response" } });
+    expect(calls).toBe(0);
+    const [cancelled] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, run.id));
+    expect(cancelled).toMatchObject({ runtimeMode: "native", nativeIssueId: f.issueId, status: "cancelled",
+      resultJson: { preDispatchResponseWait: { version: 1, providerWorkStarted: false } } });
+    await occupyAgent(f);
+    const work = () => db.select({ agentId: heartbeatRuns.agentId, status: heartbeatRuns.status, parent: heartbeatRuns.retryOfRunId }).from(heartbeatRuns)
+      .where(and(eq(heartbeatRuns.companyId, f.companyId), eq(heartbeatRuns.issueId, f.issueId), inArray(heartbeatRuns.status, ["scheduled_retry", "queued", "running"])));
+    return { f, run, lease, executionState, work, sweep };
+  }
+
+  it.each(["resume", "stage changed", "turn started", "Stop"])("recovers a selected native workspace reviewer after approval and cleanup: %s", async scenario => {
+    const { f, run, lease, executionState, work, sweep } = await withheldNativeReviewer();
+    await sweep();
+    expect(await work()).toEqual([]);
+    await db.update(approvals).set({ status: "approved" }).where(eq(approvals.companyId, f.companyId));
+    await sweep();
+    expect(await work()).toEqual([]);
+    await db.update(heartbeatRuns).set({ resultJson: sql`${heartbeatRuns.resultJson} || jsonb_build_object('startupPreparationSettledAt', now())` })
+      .where(eq(heartbeatRuns.id, run.id));
+    await sweep();
+    expect(await work()).toEqual([]);
+    await db.update(environmentLeases).set({ status: "released", cleanupStatus: "success", releasedAt: new Date() }).where(eq(environmentLeases.id, lease.id));
+    if (scenario === "stage changed") await db.update(issues).set({ executionState: { ...executionState, currentStageId: randomUUID() } }).where(eq(issues.id, f.issueId));
+    if (scenario === "turn started") await db.insert(heartbeatRunEvents).values({ companyId: f.companyId, agentId: f.agentId, runId: run.id, eventType: "turn.started", seq: 100 });
+    if (scenario === "Stop") await db.update(heartbeatRuns).set({ resultJson: sql`${heartbeatRuns.resultJson} || ${JSON.stringify({
+      cancellation: requestedRunCancellation({ cancelledByActorType: "user" }, "Stop"),
+    })}::jsonb` }).where(eq(heartbeatRuns.id, run.id));
+    await sweep();
+    await sweep();
+    expect(await work()).toEqual(scenario === "resume" ? [{ agentId: f.agentId, status: "scheduled_retry", parent: run.id }] : []);
+    expect(await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, f.issueId))).toHaveLength(0);
+  }, 30_000);
+
   it.each(["valid", "provider started", "untagged", "different task", "wrong version", "process", "turn"])("requires trusted pre-dispatch evidence to release a workspace review wait: %s", async scenario => {
     const { f } = await reviewFixture();
     const [run] = await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, issueId: f.issueId, scopeKind: "issue",
@@ -506,6 +589,33 @@ describe("a stranded task waiting for a shared workspace", () => {
     const successors = await db.select({ agentId: heartbeatRuns.agentId }).from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, f.holderId));
     expect(successors).toEqual(change === "unchanged" ? [{ agentId: f.agentId }] : []);
   }, 15_000);
+
+  it.each(["holder", "waiter", "control plane", "new wake"])("honors a recorded operator Stop even after failure: %s", async target => {
+    const f = await seed("retry");
+    await occupyAgent(f);
+    const cancellation = requestedRunCancellation({ cancelledByActorType: target === "control plane" ? "system" : "user" }, "Stop");
+    cancellation.recordedAt = "2026-12-17T06:55:20Z";
+    await db.update(heartbeatRuns).set({ status: "failed", ...(target === "waiter" ? {} : { errorCode: "native_provider_terminal_failed" }),
+      resultJson: sql`${heartbeatRuns.resultJson} || ${JSON.stringify({ cancellation })}::jsonb` }).where(eq(heartbeatRuns.id, target === "waiter" ? f.retryId : f.holderId));
+    const heartbeat = heartbeatService(db);
+    if (target === "new wake") {
+      const [message] = await db.insert(issueComments).values({ companyId: f.companyId, issueId: f.issueId, authorType: "user", authorUserId: "board",
+        body: "Continue now", createdAt: new Date("2026-12-17T06:55:25Z") }).returning();
+      await heartbeat.wakeup(f.agentId, { source: "on_demand", triggerDetail: "manual", requestedByActorType: "user", requestedByActorId: "board",
+        reason: "issue_commented", payload: { issueId: f.issueId, commentId: message.id }, contextSnapshot: { issueId: f.issueId, wakeCommentId: message.id } });
+    }
+    if (target === "holder" || target === "waiter") {
+      const facts = await recoveryService(db, { enqueueWakeup: heartbeat.wakeup }).assignedWork.loadFacts(f.companyId,
+        await db.select().from(issues).where(eq(issues.id, f.issueId)));
+      expect.soft(facts.get(f.issueId)?.latestRun?.operatorStopped).toBe(true);
+    }
+    await heartbeat.reconcileStrandedAssignedIssues({ ...f, skipRelatedRecovery: true });
+    await heartbeat.checkAssignedWorkInvariant(f);
+    const work = await db.select({ status: heartbeatRuns.status }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, f.companyId),
+      sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${f.issueId}`, inArray(heartbeatRuns.status, ["queued", "running", "scheduled_retry"])));
+    expect(work).toEqual(target === "new wake" ? [{ status: "queued" }] : target === "control plane" ? [{ status: "scheduled_retry" }] : []);
+    expect(await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, f.issueId))).toHaveLength(0);
+  });
 
   it("preserves the failed waiter's Stop when the productive holder finishes last", async () => {
     const f = await seed("stopped");
