@@ -14,6 +14,7 @@ import { requeueNativePreDispatchInput, takeParkedInputIntoOpening } from "../se
 import { errorHandler } from "../middleware/index.js";
 import { issueRoutes } from "../routes/issues.js";
 import { heartbeatService } from "../services/heartbeat.js";
+import { createDeliveryWorkCoordinator } from "../services/delivery-work-coordinator.js";
 import { createRunDispatch } from "../modules/run-dispatch/index.js";
 import { reserveRunBudget } from "../services/budget-reservations.js";
 import { issueApprovalService } from "../services/issue-approvals.js";
@@ -93,6 +94,58 @@ describe("a stranded task waiting for a shared workspace", () => {
     const [issue] = await db.select().from(issues).where(eq(issues.id, issueId));
     const actions = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, issueId));
     return { issue, actions, selected, holderId, retryId, checkAt };
+  }
+
+  it.each(["scheduled", "Check now", "claimed", "turn started", "cleanup pending"] as const)(
+    "delivers a saved check after native workspace selection: %s", async scenario => {
+      const { f, run, lease, work, sweep } = await withheldNativeWorkspace(false, undefined, "assignee", true);
+      if (scenario === "claimed") await db.update(nativeRunFinalizations).set({ attempt: 1 }).where(eq(nativeRunFinalizations.runId, run.id));
+      if (scenario === "turn started") await db.insert(heartbeatRunEvents).values({ companyId: f.companyId,
+        runId: run.id, agentId: f.agentId, eventType: "turn.started", seq: 9999 });
+      await finishPreparation(run.id, scenario === "cleanup pending" ? null : lease.id);
+      await sweep();
+      expect(await work()).toEqual([]);
+      const heartbeat = heartbeatService(db);
+      const [task] = await db.select().from(issues).where(eq(issues.id, f.issueId));
+      expect(task.monitorNextCheckAt).toBeTruthy();
+      if (scenario === "Check now") {
+        expect(await heartbeat.triggerIssueMonitor(f.issueId, { actorType: "user", actorId: "board" })).toMatchObject({ outcome: "triggered" });
+      } else {
+        const due = task.monitorNextCheckAt!;
+        const result = await heartbeat.tickIssueMonitors(due);
+        if (scenario !== "scheduled") {
+          expect(result.triggered).toBe(0);
+          await expect(heartbeat.triggerIssueMonitor(f.issueId, { actorType: "user", actorId: "board" })).rejects.toThrow(/previous run/);
+          return;
+        }
+        expect(result.triggered).toBe(1);
+        expect((await heartbeat.tickIssueMonitors(due)).triggered).toBe(0);
+      }
+      expect(await work()).toMatchObject([{ agentId: f.agentId, status: "queued" }]);
+    });
+
+  it("keeps a fresh native workspace reviewer waiting without blaming the reviewer", async () => {
+    const { f, run, lease, sweep, work } = await withheldNativeWorkspace(false, undefined, "fresh reviewer", true);
+    await finishPreparation(run.id, lease.id);
+    await sweep();
+    await sweep();
+    expect(await work()).toEqual([]);
+    const [task] = await db.select().from(issues).where(eq(issues.id, f.issueId));
+    expect.soft(task).toMatchObject({ status: "in_review", monitorScheduledBy: "board" });
+    expect(await db.select({ cause: issueRecoveryActions.cause }).from(issueRecoveryActions)
+      .where(eq(issueRecoveryActions.sourceIssueId, f.issueId))).toEqual([]);
+  });
+
+  async function finishPreparation(runId: string, leaseId: string | null) {
+    if (leaseId) await db.update(environmentLeases).set({ status: "released", cleanupStatus: "success", releasedAt: new Date() })
+      .where(eq(environmentLeases.id, leaseId));
+    await db.update(heartbeatRuns).set({ resultJson: sql`${heartbeatRuns.resultJson} || jsonb_build_object('startupPreparationSettledAt', now())` })
+      .where(eq(heartbeatRuns.id, runId));
+    const errors: unknown[] = [];
+    const coordinator = createDeliveryWorkCoordinator({ owner: db, canRun: () => true, onError: err => errors.push(err) });
+    try { await heartbeatService(db).registerNativeEnvironmentSettlementWork(coordinator, () => true).ready; }
+    finally { await coordinator.stop(); }
+    expect(errors).toEqual([]);
   }
 
   it.each(["live", "no retry", "earlier row"] as const)("keeps the last finisher's monitor: %s", async scenario => {
@@ -466,8 +519,18 @@ describe("a stranded task waiting for a shared workspace", () => {
     }
   });
 
-  async function withheldNativeWorkspace(spent = false, prior?: Awaited<ReturnType<typeof reviewFixture>>, role: "reviewer" | "assignee" = "reviewer") {
+  async function withheldNativeWorkspace(spent = false, prior?: Awaited<ReturnType<typeof reviewFixture>>,
+    role: "reviewer" | "assignee" | "fresh reviewer" = "reviewer", monitor = false) {
     const { f, executionState, ownerId } = prior ?? await reviewFixture();
+    const fresh = role === "fresh reviewer";
+    const slot = fresh ? await occupyAgent(f) : null;
+    const stages = fresh ? [{ id: executionState.currentStageId, type: "review", approvalsNeeded: 1,
+      participants: [{ id: randomUUID(), ...executionState.currentParticipant }] }] : [];
+    if (fresh) {
+      await db.update(heartbeatRuns).set({ finishedAt: new Date() }).where(eq(heartbeatRuns.id, f.holderId));
+      await db.update(issues).set({ assigneeAgentId: f.agentId, executionPolicy: { mode: "normal", commentRequired: true, stages } })
+        .where(eq(issues.id, f.issueId));
+    }
     if (role === "assignee") await db.update(issues).set({ status: "in_progress", assigneeAgentId: f.agentId, executionState: null })
       .where(eq(issues.id, f.issueId));
     if (spent) await db.update(heartbeatRuns).set({ contextSnapshot: sql`${heartbeatRuns.contextSnapshot} || ${JSON.stringify({
@@ -477,10 +540,12 @@ describe("a stranded task waiting for a shared workspace", () => {
     const sweep = () => heartbeatService(db).reconcileStrandedAssignedIssues({ ...f, skipRelatedRecovery: true });
     await sweep();
     const [retry] = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, f.companyId),
-      eq(heartbeatRuns.issueId, f.issueId), eq(heartbeatRuns.status, "scheduled_retry")));
+      eq(heartbeatRuns.issueId, f.issueId), eq(heartbeatRuns.status, fresh ? "queued" : "scheduled_retry")));
     const gate = createRunDispatch(db);
-    const input = { runId: retry.id, companyId: f.companyId, now: retry.scheduledRetryAt! };
-    expect(await gate.promoteScheduledRetry(input)).toMatchObject({ outcome: "promoted" });
+    const input = { runId: retry.id, companyId: f.companyId, now: retry.scheduledRetryAt ?? new Date() };
+    if (fresh) expect(retry).toMatchObject({ retryOfRunId: f.holderId, scheduledRetryReason: null, contextSnapshot: {
+      retryReason: "execution_review_participant_recovery", workspaceWaiterId: f.retryId, workspaceReviewStageId: executionState.currentStageId } });
+    else expect(await gate.promoteScheduledRetry(input)).toMatchObject({ outcome: "promoted" });
     expect(await gate.cancelStaleQueuedRun({ ...input, expectedStatus: "queued" })).toMatchObject({ outcome: "not_stale" });
     const [run] = await db.update(heartbeatRuns).set({ status: "running", startedAt: new Date() }).where(eq(heartbeatRuns.id, retry.id)).returning();
     const [issue] = await db.select().from(issues).where(eq(issues.id, f.issueId));
@@ -511,7 +576,8 @@ describe("a stranded task waiting for a shared workspace", () => {
     const [coordinator] = await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, run.id));
     expect(coordinator).toMatchObject({ phase: "observed", attempt: 0, issueId: f.issueId });
     const budget = await reserveRunBudget(db, f.companyId, run.id, null);
-    const approvalId = await linkAfterScheduling(f, "pending");
+    if (monitor) await saveBoardCheck(f, stages);
+    const approvalId = monitor ? "" : await linkAfterScheduling(f, "pending");
     let calls = 0;
     expect(await gate.dispatchResolvedInteractionIfCurrent({ ...input, expectedStatus: "running", enforceContinuationOwnership: false,
       reservationId: budget.id, dispatch: async () => { calls++; } })).toMatchObject({ dispatched: false,
@@ -520,16 +586,16 @@ describe("a stranded task waiting for a shared workspace", () => {
     const [cancelled] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, run.id));
     expect(cancelled).toMatchObject({ runtimeMode: "native", nativeIssueId: f.issueId, status: "cancelled",
       resultJson: { preDispatchResponseWait: { version: 1, providerWorkStarted: false } } });
-    const capacity = await occupyAgent(f);
+    const capacity = slot ?? await occupyAgent(f);
     const work = () => db.select({ agentId: heartbeatRuns.agentId, status: heartbeatRuns.status, parent: heartbeatRuns.retryOfRunId }).from(heartbeatRuns)
       .where(and(eq(heartbeatRuns.companyId, f.companyId), eq(heartbeatRuns.issueId, f.issueId), inArray(heartbeatRuns.status, ["scheduled_retry", "queued", "running"])));
     return { f, run, lease, executionState, ownerId, work, sweep, approvalId, capacity };
   }
 
-  async function saveBoardCheck(f: Awaited<ReturnType<typeof seed>>) {
+  async function saveBoardCheck(f: Awaited<ReturnType<typeof seed>>, stages: unknown[] = []) {
     const check = new Date(Date.now() + 86_400_000);
     await request(app).patch(`/api/issues/${f.issueId}`).send({ executionPolicy: {
-      mode: "normal", commentRequired: true, stages: [], monitor: { nextCheckAt: check.toISOString(), notes: "Check tomorrow." },
+      mode: "normal", commentRequired: true, stages, monitor: { nextCheckAt: check.toISOString(), notes: "Check tomorrow." },
     } }).expect(200);
     const [current] = await db.select().from(issues).where(eq(issues.id, f.issueId));
     expect(current).toMatchObject({ monitorNextCheckAt: check, monitorScheduledBy: "board" });
