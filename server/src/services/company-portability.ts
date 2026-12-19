@@ -66,11 +66,13 @@ import {
   ROUTINE_TRIGGER_KINDS,
   ROUTINE_TRIGGER_SIGNING_MODES,
   deriveProjectUrlKey,
+  effectiveLabelCatalogKey,
   envConfigSchema,
   issueCommentAuthorTypeSchema,
   issueCommentMetadataSchema,
   issueCommentPresentationSchema,
   normalizeAgentUrlKey,
+  normalizeLabelNameToKvKey,
   PERMISSION_KEYS,
 } from "@paperclipai/shared";
 import { sha256HexOfBytes } from "@paperclipai/shared/portability-hash";
@@ -81,7 +83,7 @@ import {
 import { requireOpenCodeModelId } from "@paperclipai/adapter-opencode-local/server";
 import { findServerAdapter } from "../adapters/index.js";
 import { formatAttachmentSize, MAX_ATTACHMENT_BYTES } from "../attachment-types.js";
-import { forbidden, notFound, unprocessable } from "../errors.js";
+import { forbidden, HttpError, notFound, unprocessable } from "../errors.js";
 import { ghFetch, gitHubApiBase, resolveRawGitHubUrl } from "./github-fetch.js";
 import type { StorageService } from "../storage/types.js";
 import { accessService } from "./access.js";
@@ -6172,23 +6174,37 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
         if (referencedLabelNames.size > 0 || hasLegacyLabelIds) {
           const targetLabels = await issues.listLabels(targetCompany.id);
           const targetLabelByName = new Map(targetLabels.map((label) => [label.name, label]));
+          // A name that differs only in form ("Needs Review", "needs-review") is the same tag.
+          const targetTagByKey = new Map(targetLabels.filter((label) => !label.labelValue).map((label) => [effectiveLabelCatalogKey(label), label]));
           for (const label of targetLabels) existingTargetLabelIds.add(label.id);
           const keptColorNames: string[] = [];
           for (const name of Array.from(referencedLabelNames).sort((left, right) => left.localeCompare(right))) {
-            const existing = targetLabelByName.get(name);
-            if (existing) {
-              labelIdByName.set(name, existing.id);
-              const exportedColor = labelColorByName.get(name);
-              if (exportedColor && exportedColor.toLowerCase() !== existing.color.toLowerCase()) {
-                keptColorNames.push(name);
+            let existing = targetLabelByName.get(name) ?? targetTagByKey.get(normalizeLabelNameToKvKey(name));
+            if (!existing) {
+              try {
+                const created = await issues.createLabel(targetCompany.id, {
+                  name,
+                  color: labelColorByName.get(name) ?? DEFAULT_IMPORTED_LABEL_COLOR,
+                });
+                labelIdByName.set(name, created.id);
+                // A later bundle name in another form of the same tag reuses this label.
+                if (!created.labelValue) targetTagByKey.set(effectiveLabelCatalogKey(created), created);
+                continue;
+              } catch (error) {
+                // Another request created this tag after the list above: reuse it as it is.
+                if (!(error instanceof HttpError) || error.status !== 409) throw error;
+                const current = await issues.listLabels(targetCompany.id);
+                existing = current.find((label) => label.name === name)
+                  ?? current.find((label) => !label.labelValue && effectiveLabelCatalogKey(label) === normalizeLabelNameToKvKey(name));
+                if (!existing) throw error;
+                if (!existing.labelValue) targetTagByKey.set(effectiveLabelCatalogKey(existing), existing);
               }
-              continue;
             }
-            const created = await issues.createLabel(targetCompany.id, {
-              name,
-              color: labelColorByName.get(name) ?? DEFAULT_IMPORTED_LABEL_COLOR,
-            });
-            labelIdByName.set(name, created.id);
+            labelIdByName.set(name, existing.id);
+            const exportedColor = labelColorByName.get(name);
+            if (exportedColor && exportedColor.toLowerCase() !== existing.color.toLowerCase()) {
+              keptColorNames.push(name);
+            }
           }
           if (keptColorNames.length > 0) {
             warnings.push(`Existing label color${keptColorNames.length === 1 ? " was" : "s were"} kept for ${keptColorNames.join(", ")}; the imported bundle used different colors.`);
