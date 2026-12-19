@@ -248,8 +248,7 @@ describe("same-run handover for a blocked task's stall notification", () => {
     expect(decision).toMatchObject({ toStatus: "blocked", reasonCode: approval ? "governed_response_waiting" : "response_wake_waiting_for_input" });
   }));
 
-  it.each(["current", "obsolete"])("a board Stop wins before the second cancellation fence: %s", kind => withWaiter(async tx => {
-    if (kind === "obsolete") await tx.update(issueRecoveryActions).set({ outcome: "restored" }).where(eq(issueRecoveryActions.id, action));
+  async function stopAtFirstFence(tx: Db) {
     const stop = { pressedAt: new Date().toISOString(), userId: member };
     expect(await settleStartupStop(tx, (await read(tx)).run, stop, undefined, true)).toBeNull();
     // Exercise the two writes made by the request-id-free board route. Abort only
@@ -270,6 +269,39 @@ describe("same-run handover for a blocked task's stall notification", () => {
     const before = await read(tx);
     expect(before.run.resultJson).toMatchObject({ executionCancellation: { state: "requested" }, cancelledByUserId: member });
     expect(before.run.resultJson?.startupCancellation).toBeUndefined();
+    return before;
+  }
+
+  it.each(["before accounting", "before handoff", "before replacement"])("a board Stop after claim wins %s", phase => withWaiter(async tx => {
+    const [claim] = await due(tx);
+    const reservation = await reserveRunBudget(tx, companyId, runId, null, {}, claim!.leaseOwner, agentId);
+    const adapter = createPostgresRunDispatchAdapter(tx);
+    const binding = { companyId, runId, recoveryLeaseOwner: claim!.leaseOwner, expectedStatus: "running" as const, enforceContinuationOwnership: false };
+    if (phase === "before accounting") await stopAtFirstFence(tx);
+    let sent = false;
+    const result = await adapter.dispatchResolvedInteractionIfCurrent({ ...binding, reservationId: reservation.id, now: new Date(),
+      configurationFence: async (locked, _id, lockIssue) => {
+        if (phase === "before handoff") {
+          // Accounting has replaced the previous budget stamp. Deliver the first
+          // revocation before the final ownership read, not the startup receipt.
+          await (locked as Db).update(heartbeatRuns).set({ resultJson: { cancelledByActorType: "user", cancelledByUserId: member,
+            executionCancellation: { state: "requested", requestedAt: new Date().toISOString() } } }).where(eq(heartbeatRuns.id, runId));
+        }
+        await lockIssue();
+      },
+      dispatch: async () => { sent = true; },
+    });
+    expect(sent).toBe(phase === "before replacement");
+    expect(result.dispatched).toBe(sent);
+    if (!sent) return;
+    await stopAtFirstFence(tx);
+    const launch = await adapter.admitReplacementRunnerLaunch!({ ...binding, configurationFence: async (_tx, _id, lockIssue) => lockIssue() });
+    expect(launch.admitted).toBe(false);
+  }));
+
+  it.each(["current", "obsolete"])("a board Stop wins before the second cancellation fence: %s", kind => withWaiter(async tx => {
+    if (kind === "obsolete") await tx.update(issueRecoveryActions).set({ outcome: "restored" }).where(eq(issueRecoveryActions.id, action));
+    const before = await stopAtFirstFence(tx);
     expect(await due(tx, new Date(Date.now() + WARM_OWNER_HANDOVER_TIMEOUT_MS + 1))).toEqual([]);
     const after = await read(tx);
     expect(after.run).toEqual(before.run);
