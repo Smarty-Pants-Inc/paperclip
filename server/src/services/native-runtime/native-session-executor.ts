@@ -16918,6 +16918,15 @@ async function executePaperclipNativeSessionAttempt(
               if (existingWarmSession) runnerdBackend?.bindDiagnosticSession?.(existingWarmSession);
               // A new Runner receives the consumed environment now, not at the gate: re-admit it first.
               else await input.admitFreshRunnerLaunch?.();
+              // Backend setup can outlast a Reset Sessions. Recheck the live writer
+              // at Runner admission, without holding a database lock over provider I/O.
+              if (keptCrash) {
+                const current = await readKeptPiCrash(input.db, input.execution.binding);
+                if (!current || current.sourceRunId !== keptCrash.sourceRunId || current.nativeSessionId !== keptCrash.nativeSessionId
+                  || current.sessionId !== keptCrash.sessionId || current.providerSessionId !== keptCrash.providerSessionId) {
+                  throw new NativeCheckpointResumeRefusedError("pi_crash_resume_refused", "The saved Pi conversation changed before Runner launch.");
+                }
+              }
               // Invalidate prior stop evidence before a backend can spawn.
               await appendHeartbeatRunEvent(input.db, {
                 companyId: input.execution.binding.companyId,

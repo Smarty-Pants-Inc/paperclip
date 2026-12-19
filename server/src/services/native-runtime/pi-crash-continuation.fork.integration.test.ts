@@ -293,6 +293,14 @@ child.on('exit', code => process.exit(code ?? 0));
     expect(after.contextSnapshot).toEqual(queued.contextSnapshot);
   }, 120_000);
 
+  realProcessIt("Agent Chat with unchanged ownership still resumes the task conversation", async () => {
+    const t = await task("exit", "chat");
+    const runs = await t.recover("ok");
+    expect(runs[2]).toMatchObject({ status: "succeeded", nativeSessionId: t.first.nativeSessionId,
+      contextSnapshot: { conversationMode: true, requireSameSession: true } });
+    expect(await t.opens()).toEqual(["thread/start:-", t.resume, t.resume]);
+  }, 120_000);
+
   realProcessIt("Agent Chat keeps a board block committed after automatic claim", async () => {
     const t = await task("exit", "chat");
     await t.settle();
@@ -318,7 +326,8 @@ child.on('exit', code => process.exit(code ?? 0));
     expect(await receipt()).toEqual({ status: "deferred_issue_execution", runId: null });
     const compact = await contextCompactionService(t.db, { wakeup: t.heartbeat.wakeup }).request({ companyId: t.companyId,
       issue: { id: t.issueId, assigneeAgentId: t.agentId, status: "in_progress" }, userId: t.owner }).catch(error => error.code);
-    await t.drain();
+    // Inspect the committed admission before resumeQueuedRuns can independently
+    // promote the person's Retry. Only the task wake may absorb that receipt.
     expect({ compact, receipt: await receipt(), delivery: (await t.holds())[0]!.evidence.continuationDelivery })
       .toEqual({ compact: "agent_busy", receipt: { status: "deferred_issue_execution", runId: null }, delivery: "pending" });
     const runs = await t.recover("ok");
@@ -328,7 +337,7 @@ child.on('exit', code => process.exit(code ?? 0));
     expect(await t.opens()).toEqual(["thread/start:-", t.resume, t.resume]);
   }, 120_000);
 
-  realProcessIt("Retry of a different failed run keeps its own source and implicit reset", async () => {
+  realProcessIt.each(["pending", "queued"])("Retry of a different failed run does not change the %s keep", async timing => {
     const t = await task();
     const earlier = randomUUID();
     await t.db.insert(heartbeatRuns).values({ companyId: t.companyId, agentId: t.agentId, id: earlier,
@@ -336,9 +345,24 @@ child.on('exit', code => process.exit(code ?? 0));
       errorCode: "adapter_failed", contextSnapshot: { issueId: t.issueId },
       resultJson: { executionRecovery: { kind: "bootstrap", providerWorkStarted: false } } });
     await t.settle();
+    if (timing === "queued") {
+      t.edits.holdClaim = true;
+      await deliverReconciledExecutions(t.db, t.heartbeat.wakeup);
+    }
+    const queued = (await t.runs()).find(run => run.status === "queued");
     const retry = await t.heartbeat.wakeup(t.agentId, { source: "on_demand", triggerDetail: "manual", reason: "retry_failed_run",
       failedRunId: earlier, requestedByActorType: "user", requestedByActorId: t.owner, payload: { issueId: t.issueId },
       contextSnapshot: { triggeredBy: "board", actorId: t.owner, responsibleUserId: t.owner, forceFreshSession: false } });
+    if (timing === "queued") {
+      expect(queued?.retryOfRunId).toBe(t.crashed.id);
+      expect(retry?.id).not.toBe(queued!.id);
+      expect((await t.runs()).find(run => run.id === queued!.id)?.contextSnapshot).toEqual(queued!.contextSnapshot);
+      t.edits.holdClaim = false;
+      const runs = await t.recover("ok");
+      expect(runs.find(run => run.id === queued!.id)).toMatchObject({ status: "succeeded", nativeSessionId: t.first.nativeSessionId });
+      expect(await t.opens()).toEqual(["thread/start:-", t.resume, t.resume]);
+      return;
+    }
     const runs = await t.recover("ok");
     expect(runs.find(run => run.id === retry?.id)).toMatchObject({ retryOfRunId: earlier, status: "succeeded",
       contextSnapshot: { forceFreshSession: true } });

@@ -20,6 +20,7 @@ import {
 } from "./run-admission.js";
 import { continueFreshInTransaction, freshContinuationKeepsSession, recoveryOwnsAutomaticWake, isFreshIsolatedContinuationWake, requiresCrashResume, nativeSessionUntouchedBySourceRun, settleCoalescedFreshContinuationHolds } from "../fresh-continuation-fallback.js";
 import { crashDecisionCurrent, crashSourceStillSaved } from "../native-runtime/native-terminal-hold.js";
+import { submitsNoTaskOpening } from "../execution-continuation.js";
 import { blockForProviderCrash } from "../native-interruption-continuation.js";
 import { continueBackedOffTaskForPersonInput, savedInputContinuationSource } from "../fresh-continuation-fallback.js";
 import { deliverContinuationAsRun, foldWaitingRetriesIntoContinuation, foldWaitingRetriesIntoRecordedContinuation, undeliveredContinuation,
@@ -5133,9 +5134,13 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           const systemWake = opts.requestedByActorType !== "user" && !taskRetryActorId && !wakeCommentId
             && !durableRequest && !opts.queuedCommentInterruptId && !opts.queuedCommentRequestId && !opts.failedRunId
             && !executionReconciliationWake;
-          // No ordinary system wake may bypass a provider crash watchdog, even before
-          // disposition or after handoff. A person's own comment or Retry still goes through admission.
-          if (systemWake && await recoveryOwnsAutomaticWake(tx as unknown as Db, issue.companyId, issue.id, agentId, !executionBlocker)) {
+          // A maintenance run cannot deliver task work. Even starting it separately
+          // would make the delivery worker see an intervening run and drop the keep.
+          const maintenance = submitsNoTaskOpening(enrichedContextSnapshot);
+          if ((systemWake || maintenance) && await recoveryOwnsAutomaticWake(tx as unknown as Db,
+              issue.companyId, issue.id, agentId, maintenance || !executionBlocker)) {
+            if (isManualContextCompactionWake()) throw new ContextCompactionError("agent_busy",
+              "Available when the agent finishes recovering this task.");
             await tx.insert(agentWakeupRequests).values({
               ...durableReceiptFields, companyId: agent.companyId, agentId, source, triggerDetail,
               reason: "issue_continuation_pending", payload, status: "skipped",
@@ -5935,6 +5940,15 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             // its fresh-session contract into unrelated work or create a second
             // deferred wake that could later replay the same reconciliation.
             if (reconciledSourceRunId) return { kind: "deferred" as const };
+            // Retry may arrive after the worker delivered the keep but before claim.
+            // Return that very successor without merging the click's implicit reset.
+            const exactResume = activeExecutionRun.contextSnapshot?.requireSameSession === true;
+            if (exactResume && opts.failedRunId && activeExecutionRun.retryOfRunId === opts.failedRunId
+                && ["queued", "running"].includes(activeExecutionRun.status) && issue.assigneeAgentId === agentId
+                && activeExecutionRun.agentId === agentId && activeExecutionRun.contextSnapshot?.issueId === issue.id
+                && opts.contextSnapshot?.forceFreshSession !== true) {
+              return { kind: "replayed" as const, run: activeExecutionRun };
+            }
             // An already-deferred interrupt, saved-comment, or task-retry receipt
             // is its own durable outbox. Never fold it into an active run or insert
             // a second deferred wake that loses its exact receipt-binding authority.
@@ -6040,7 +6054,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                 wakeupRequestId: activeExecutionRun.wakeupRequestId,
               },
               // The waiting run takes no new input: the wake is saved, never merged into it.
-              allowRunCoalescing: isConversation(issue) || pendingResumeHold || holder.otherQuotaAuthor ? false : opts.allowRunCoalescing,
+              allowRunCoalescing: isConversation(issue) || pendingResumeHold || holder.otherQuotaAuthor ||
+                (exactResume && (maintenance || enrichedContextSnapshot.forceFreshSession === true)) ? false : opts.allowRunCoalescing,
               durableReceipt: receiptRequest
                 ? {
                     id: receiptRequest.id,
