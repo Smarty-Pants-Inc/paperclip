@@ -397,9 +397,11 @@ export async function recoverRetainedWorkspace(input: Source & { db: Db; environ
           // new boot since they started, or, for Runners of ended runs, each one stopped and the lineage its
           // journal recorded reaped. Otherwise the hold stays, the sandbox is stopped again below, and the
           // save is tried again later.
-          if (reopened.run.resultJson?.failureCause === NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE
-            && !await sandboxRunnerLineageEnded({ db, companyId: input.companyId, runner: target.runner,
-              runtimeRoot: posix.join(remoteCwd, ".paperclip-runtime", "paperclip-runner") }))
+          const sandboxRunner = target.runner;
+          const lineageProof = reopened.run.resultJson?.failureCause === NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE
+            ? () => sandboxRunnerLineageEnded({ db, companyId: input.companyId, runner: sandboxRunner,
+              runtimeRoot: posix.join(remoteCwd, ".paperclip-runtime", "paperclip-runner") }) : null;
+          if (lineageProof && !await lineageProof())
             throw new SystemRecoveryFailure("agent_stop_unconfirmed", "recheck_evidence");
           await progress({ phase: "preserve_files" });
           let operationId: string;
@@ -484,6 +486,10 @@ export async function recoverRetainedWorkspace(input: Source & { db: Db; environ
           await progress({ preservationOperationIds: [...new Set([...current!.preservationOperationIds, operationId])] });
           clearInterval(keepalive); await renewal;
           await ownership.assertHeld();
+          // The proof again before the stop: a Runner launched on this sandbox since the first proof (by a
+          // connection that outlived its run) is stopped and its lineage reaped now, or the stop is not released.
+          if (lineageProof && !await lineageProof())
+            throw new SystemRecoveryFailure("agent_stop_unconfirmed", "recheck_evidence");
           const receipt = await input.environmentRuntime.retryPendingSandboxTeardown({ environment: environment as unknown as Environment,
             lease: cleanupLease as EnvironmentLease });
           const settled = await settleStopOnlyCleanup(db, cleanupLease, { attemptId: ownership.token, receipt });
