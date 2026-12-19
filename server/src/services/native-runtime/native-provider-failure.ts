@@ -1,3 +1,4 @@
+import { TOOL_OUTPUT_CUSTODY_ACTION, TOOL_OUTPUT_CUSTODY_FAILURE } from "./tool-output-custody.fork.js";
 import type { PrpEvent, PrpTerminalState } from "../../vendor/paperclip-runner/index.js";
 import { antigravityModelRefusalMessage, readProviderFailure, type AntigravityAuthRoute, type ProviderFailure } from "@paperclipai/shared";
 
@@ -364,6 +365,7 @@ export function createNativeProviderFailureObservation(
   /** A Codex API-key turn whose configured model the Responses API does not serve (404). */
   let missingModelTurnId: string | null = null;
   let overloadedTurnId: string | null = null;
+  let custodyFailureTurnId: string | null = null;
   const failedTurns = new Map<string, NativeTurnFailureDiagnostic>();
   const providerFailures = new Map<string, ProviderFailure>();
   /** The first typed usage limit a failed turn reported in this attempt. */
@@ -377,7 +379,9 @@ export function createNativeProviderFailureObservation(
     observe(event: PrpEvent) {
       if (event.sourceKind === "runner" && event.eventType === "turn.failed" && event.turnId
         && event.payload.status === "failed") {
-        const failure = readProviderFailure(record(event.payload.error).providerFailure);
+        const error = record(event.payload.error);
+        if (provider.kind === "pi_rpc" && error.code === TOOL_OUTPUT_CUSTODY_FAILURE) custodyFailureTurnId = event.turnId;
+        const failure = readProviderFailure(error.providerFailure);
         if (failure && !providerFailures.has(event.turnId)) providerFailures.set(event.turnId, failure);
         if (failure && !usageLimitFailure && (failure.category === "quota_exhausted" || failure.category === "rate_limit")) {
           usageLimitFailure = failure;
@@ -441,6 +445,10 @@ export function createNativeProviderFailureObservation(
     },
     forTerminal(turnId: string | null | undefined, terminal: PrpTerminalState) {
       if (!turnId || terminal.turnTerminalState !== "failed" || terminal.runTerminalState !== "failed") return null;
+      if (turnId === custodyFailureTurnId) return {
+        errorCode: TOOL_OUTPUT_CUSTODY_FAILURE, errorMessage: TOOL_OUTPUT_CUSTODY_ACTION,
+        diagnostic: { provider: "pi_rpc", category: TOOL_OUTPUT_CUSTODY_FAILURE },
+      };
       if (turnId === overloadedTurnId) return {
         errorCode: NATIVE_PROVIDER_OVERLOADED_CODE,
         errorMessage: NATIVE_PROVIDER_OVERLOADED_MESSAGE,

@@ -63,11 +63,12 @@ child.on("exit", value => { process.exitCode = value ?? 1; });
         contract: { ...contract!.contractJson, revision: String(contract!.revision) } } as NativeExecutionInputV1["completionContract"],
       interactionResponses: [], credentialBindings: [],
     });
+    const successorId = randomUUID();
     const reuse: unknown[] = [];
-    const execute = async (execution: NativeExecutionInputV1, ids: typeof native,
+    const execute = async (execution: ReturnType<typeof buildNativeExecutionWithCheckpoint>["execution"], ids: typeof native,
       sessionCheckpoint: ReturnType<typeof buildNativeExecutionWithCheckpoint>["checkpoint"] = null) => {
       const id = execution.binding.runId;
-      const options = fixture.transportOptions({ ...first, runId: id, native: ids }, join(root, "session"));
+      const options = fixture.transportOptions({ ...first, runId: id === runId ? runId : successorId, native: ids }, join(root, "session"));
       const runner = createRunnerdCodexTransport({ ...options, provider: "pi_rpc", piProxyPath: proxy, piRpcModel: model,
         lifecyclePolicy: execution.session.lifecyclePolicy });
       const backend = createNativeSessionBackend(execution, { runnerInstanceId: ids.runnerInstanceId, codexTransportFactory: () => runner.transport });
@@ -107,7 +108,6 @@ child.on("exit", value => { process.exitCode = value ?? 1; });
     expect.soft(successors).toHaveLength(0);
     const [task] = await db.select().from(issues).where(eq(issues.id, issueId));
     expect.soft(task).toMatchObject({ status: "blocked", unblockDescriptor: { owner: "board" } });
-    const successorId = randomUUID();
     const [newRun] = await db.insert(heartbeatRuns).values({ id: successorId, companyId, agentId, status: "running", runtimeMode: "native",
       nativeIssueId: issueId, nativeSessionId: native.normalizedSessionId, runnerInstanceId: native.runnerInstanceId,
       completionContractId: contract!.id, invocationSource: "on_demand", contextSnapshot: { issueId } }).returning();
