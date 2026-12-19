@@ -1,4 +1,4 @@
-import { and, eq, exists, ne, notExists, sql } from "drizzle-orm";
+import { and, eq, exists, inArray, ne, notExists, sql } from "drizzle-orm";
 import { issueRecoveryActions, nativeRunFinalizations, nativeRunResults, statusDecisions, type Db } from "@paperclipai/db";
 import { nativeCancelledTerminalCondition } from "./native-accepted-outcome.js";
 import { HELD_RECOVERY_BOUND_MS } from "../held-recovery-stop-at.js";
@@ -10,6 +10,8 @@ import { HELD_RECOVERY_BOUND_MS } from "../held-recovery-stop-at.js";
  * NATIVE_TERMINAL_HOLD_HANDOFF_MS.
  */
 export const NATIVE_TERMINAL_HOLD_CAUSE = "native_continuation_requires_reconciliation";
+export const UNVERIFIED_PROVIDER_FAILURE = "provider_failure_meaning_unverified";
+export const NATIVE_HANDOFF_CAUSES = [NATIVE_TERMINAL_HOLD_CAUSE, UNVERIFIED_PROVIDER_FAILURE];
 
 /**
  * The fallback's own longest wait: saved-work recovery that is still advancing keeps this window before the fresh
@@ -26,7 +28,7 @@ export function systemHeldNativeTerminalHoldCondition() {
     eq(issueRecoveryActions.status, "active"),
     eq(issueRecoveryActions.ownerType, "system"),
     eq(issueRecoveryActions.kind, "active_run_watchdog"),
-    eq(issueRecoveryActions.cause, NATIVE_TERMINAL_HOLD_CAUSE),
+    inArray(issueRecoveryActions.cause, NATIVE_HANDOFF_CAUSES),
     sql`not (${issueRecoveryActions.evidence} ? 'systemRecovery')`,
   )!;
 }
