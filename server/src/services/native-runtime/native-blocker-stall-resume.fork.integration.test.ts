@@ -12,6 +12,7 @@ import { PaperclipControlPlanePort } from "./paperclip-control-plane-port.js";
 import { finalizeNativeRun } from "./native-run-finalizer.js";
 import { createIsolatedTestHome } from "../../__tests__/helpers/isolated-test-home.js";
 import { startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
+import { renderPaperclipWakePrompt } from "@paperclipai/adapter-utils/server-utils";
 import { authorizationService } from "../authorization.js";
 import { preparedRunInteractionDeliveryDenied } from "../agent-interaction-delivery.js";
 import { reserveRunBudget } from "../budget-reservations.js";
@@ -31,7 +32,8 @@ import { findNativeSessionResumeRun } from "./native-session-resume.js";
 
 describe("same-run handover for a blocked task's stall notification", () => {
   const companyId = randomUUID(), agentId = randomUUID(), issueId = randomUUID(), blocker = randomUUID();
-  const member = randomUUID(), action = randomUUID();
+  const member = randomUUID(), action = randomUUID(), coBlocker = randomUUID();
+  let savedPrompt: string;
   const owner = { runId: randomUUID(), controllerBootId: randomUUID() };
   const normalizedSessionId = randomUUID(), providerSessionId = randomUUID();
   const checkpoint = { providerSessionId, sessionId: providerSessionId, backendKind: "runner", driverKind: "codex",
@@ -56,7 +58,10 @@ describe("same-run handover for a blocked task's stall notification", () => {
       workspaceSelection: { version: 1 as const, source: "explicit" as const, selection: { kind: "task_directory" as const } } })));
     await db.update(issues).set({ visibility: "private" }).where(eq(issues.id, blocker));
     await db.insert(issueAccessGrants).values({ issueId: blocker, subjectType: "agent", subjectId: agentId, source: "explicit" });
-    await db.insert(issueRelations).values({ companyId, issueId: blocker, relatedIssueId: issueId, type: "blocks" });
+    await db.insert(issues).values({ id: coBlocker, companyId, title: "Private second dependency", status: "todo",
+      visibility: "private", responsibleUserId: member });
+    await db.insert(issueAccessGrants).values({ issueId: coBlocker, subjectType: "agent", subjectId: agentId, source: "explicit" });
+    await db.insert(issueRelations).values([blocker, coBlocker].map(id => ({ companyId, issueId: id, relatedIssueId: issueId, type: "blocks" })));
     await db.insert(issueRecoveryActions).values({ id: action, companyId, sourceIssueId: blocker, kind: "run_recovery",
       status: "resolved", outcome: "blocked", ownerType: "board", cause: "native_session_retry_exhausted",
       fingerprint: "stall", nextAction: "Retry", resolvedAt: new Date() });
@@ -73,6 +78,11 @@ describe("same-run handover for a blocked task's stall notification", () => {
     await vi.waitFor(() => expect(runId).toBeTruthy(), { timeout: 10_000 });
     const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
     requestId = run!.wakeupRequestId!;
+    savedPrompt = renderPaperclipWakePrompt({ ...run!.contextSnapshot, reason: run!.contextSnapshot?.wakeReason });
+    expect(savedPrompt).toContain("Private second dependency");
+    expect(savedPrompt).toContain(blocker);
+    // The saved prompt outlives the edge. Looking up today's relations would miss this title.
+    await db.delete(issueRelations).where(eq(issueRelations.issueId, coBlocker));
     expect(run).toMatchObject({ status: "running", contextSnapshot: { wakeReason: "issue_blocker_stalled",
       blockerStall: { stalledIssueId: blocker, stalledIssueTitle: blocker, recoveryAction: { id: action } }, dependencyBlockedInteraction: true } });
     expect(await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, requestId)))
@@ -94,7 +104,7 @@ describe("same-run handover for a blocked task's stall notification", () => {
       await db.transaction(async branch => {
         const tx = branch as unknown as Db;
         const identity = { companyId, issueId, agentId, sessionId: normalizedSessionId };
-        const nativeExecutionInput = { schema: "paperclip.native-execution-input.v1", task: { prompt: `Dependency: ${blocker}` }, session: { lifecyclePolicy: { mode: "warm", idleTimeoutMs: 300_000 } } };
+        const nativeExecutionInput = { schema: "paperclip.native-execution-input.v1", task: { prompt: savedPrompt }, session: { lifecyclePolicy: { mode: "warm", idleTimeoutMs: 300_000 } } };
         const prior = new Date(Date.now() - 60_000);
         await tx.insert(heartbeatRuns).values({ companyId, agentId, issueId, id: owner.runId, invocationSource: "assignment",
           nativeIssueId: issueId, nativeSessionId: normalizedSessionId, runtimeMode: "native", status: "succeeded", createdAt: prior, finishedAt: prior,
@@ -132,7 +142,7 @@ describe("same-run handover for a blocked task's stall notification", () => {
     if (role === "agent") await tx.update(issueAccessGrants).set({ revokedAt: new Date() }).where(eq(issueAccessGrants.issueId, blocker));
     else await tx.update(issues).set({ responsibleUserId: null }).where(eq(issues.id, blocker));
     expect(await readable()).toBe(false);
-    expect((await read(tx)).run.runnerProfileJson?.nativeExecutionInput).toMatchObject({ task: { prompt: `Dependency: ${blocker}` } });
+    expect((await read(tx)).run.runnerProfileJson?.nativeExecutionInput).toMatchObject({ task: { prompt: savedPrompt } });
     expect(await due(tx)).toEqual([]);
     expect(await due(tx, new Date(Date.now() + WARM_OWNER_HANDOVER_TIMEOUT_MS + 1_000))).toEqual([]);
     expect(await read(tx)).toMatchObject({ issue: { status: "blocked", executionRunId: null }, run: { status: "cancelled" } });
@@ -148,12 +158,19 @@ describe("same-run handover for a blocked task's stall notification", () => {
     expect((await read(tx)).run.runnerProfileJson).toEqual(run.runnerProfileJson);
   }));
 
-  it.each([true, false])("rechecks access at the final dispatch handoff, revoked = %s", revoked => withWaiter(async tx => {
+  it("withholds the saved co-blocker summary at claim even after its edge is gone", () => withWaiter(async tx => {
+    await tx.update(issueAccessGrants).set({ revokedAt: new Date() }).where(eq(issueAccessGrants.issueId, coBlocker));
+    expect((await due(tx)).length).toBe(0);
+  }));
+
+  it.each(["trigger", "co-blocker", "neither"])("rechecks access at handoff, revoked = %s", which => withWaiter(async tx => {
+    const revoked = which !== "neither";
     const [claim] = await due(tx);
     const { run } = await read(tx);
     expect(await preparedRunInteractionDeliveryDenied(tx, run)).toBe(false);
     const reservation = await reserveRunBudget(tx, companyId, runId, null, {}, claim!.leaseOwner, agentId);
-    if (revoked) await tx.update(issueAccessGrants).set({ revokedAt: new Date() }).where(eq(issueAccessGrants.issueId, blocker));
+    if (revoked) await tx.update(issueAccessGrants).set({ revokedAt: new Date() })
+      .where(eq(issueAccessGrants.issueId, which === "trigger" ? blocker : coBlocker));
     let sent = false;
     const result = await createPostgresRunDispatchAdapter(tx).dispatchResolvedInteractionIfCurrent({
       companyId, runId, recoveryLeaseOwner: claim!.leaseOwner, reservationId: reservation.id,
@@ -163,7 +180,7 @@ describe("same-run handover for a blocked task's stall notification", () => {
     expect(sent).toBe(!revoked);
     expect(result.dispatched).toBe(!revoked);
     if (!revoked) {
-      await tx.update(issueAccessGrants).set({ revokedAt: new Date() }).where(eq(issueAccessGrants.issueId, blocker));
+      await tx.update(issueAccessGrants).set({ revokedAt: new Date() }).where(eq(issueAccessGrants.issueId, coBlocker));
       const launch = await createPostgresRunDispatchAdapter(tx).admitReplacementRunnerLaunch!({
         companyId, runId, recoveryLeaseOwner: claim!.leaseOwner, expectedStatus: "running", enforceContinuationOwnership: false,
         configurationFence: async (_tx, _id, lockIssue) => lockIssue(),
