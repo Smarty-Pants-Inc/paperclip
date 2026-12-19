@@ -256,10 +256,15 @@ async function earlierCompletionReply(tx: Connection, row: NonNullable<Awaited<R
   // version, so any done read at or after this version belongs to this completion,
   // including after an owner change that advanced the version while still done.
   const readThisCompletion = sql`exists (select 1 from ${heartbeatRunEvents} handoff_read
+    join ${heartbeatRuns} answer_run on answer_run.company_id = handoff_read.company_id and answer_run.id = handoff_read.run_id
     where handoff_read.company_id = ${handoff.companyId} and handoff_read.run_id = ${issueComments.createdByRunId}
       and handoff_read.event_type = ${COMPLETED_HANDOFF_READ_EVENT} and handoff_read.payload->>'taskId' = ${task.id}
       and (handoff_read.payload->>'statusVersion')::bigint >= ${delivery.statusVersion}
-      and handoff_read.created_at <= ${issueComments.createdAt})`;
+      and handoff_read.created_at <= ${issueComments.createdAt}
+      -- A progress link is not a report. A later reply from the same run can still report the task.
+      and not exists (select 1 from jsonb_each(case when jsonb_typeof(answer_run.result_json->'semanticToolReceipts') = 'object'
+        then answer_run.result_json->'semanticToolReceipts' else '{}'::jsonb end) progress
+        where progress.value->>'operationId' = 'report_progress' and progress.value#>>'{result,commentId}' = ${issueComments.id}::text))`;
   const replies = await tx.select({ id: issueComments.id, body: issueComments.body }).from(issueComments).where(and(
     eq(issueComments.companyId, handoff.companyId), eq(issueComments.issueId, handoff.conversationId),
     eq(issueComments.authorAgentId, handoff.agentId), isNull(issueComments.deletedAt),
