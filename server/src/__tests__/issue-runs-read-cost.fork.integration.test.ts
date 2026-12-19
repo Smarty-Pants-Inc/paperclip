@@ -7,6 +7,7 @@ import { expect, it } from "vitest";
 import { activityLog, agents, companies, createDb, heartbeatRuns, issueComments, issues,
   EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, startEmbeddedPostgresTestDatabase } from "@paperclipai/db";
 import { activityRoutes } from "../routes/activity.js";
+import { activityService } from "../services/activity.js";
 
 type Plan = { "Relation Name"?: string; Alias?: string; "Actual Rows": number; "Actual Loops": number; Plans?: Plan[] };
 function previewRows(plan: Plan): number {
@@ -81,6 +82,75 @@ it("keeps the whole chat run list but only reads work for the recent window or e
       { requestCommentIds: older.map(run => run.contextSnapshot.wakeCommentId).join(",") }]) {
       expect((await request(app).get(url).query(query).expect(200)).body)
         .toEqual(rows.slice(-3).map((row: object) => ({ ...row, workPreview: preview })));
+    }
+  } finally {
+    await db.$client.end();
+    await postgres.cleanup();
+  }
+}, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
+
+it("checks chat ownership on the distinct activity candidates, not every agent's run history", async () => {
+  const postgres = await startEmbeddedPostgresTestDatabase("issue-candidates-");
+  const db = createDb(postgres.connectionString, { maxConnections: 1 });
+  try {
+    const companyId = randomUUID(), outside = randomUUID(), issueId = randomUUID(), other = randomUUID();
+    const writers = Array.from({ length: 55 }, (_, i) => ({ companyId, id: randomUUID(), name: `Writer ${i}` }));
+    const agentId = writers[0]!.id;
+    await db.insert(companies).values([{ id: companyId, name: "Busy", issuePrefix: "BUSY" },
+      { id: outside, name: "Other", issuePrefix: "OUT" }]);
+    await db.insert(agents).values(writers);
+    await db.insert(issues).values([{ id: issueId, companyId, title: "Chat", conversationAgentId: agentId,
+      conversationUserId: "local-board", assigneeAgentId: agentId, conversationState: "waiting" },
+      { id: other, companyId, title: "Other task" }]);
+    // A few busy agents among many quiet ones make a company/agent lookup look cheap to the planner.
+    await db.execute(sql`insert into agents (company_id, name) select ${outside}, 'Peer ' || n from generate_series(1, 6400) n`);
+    await db.execute(sql`insert into heartbeat_runs (company_id, agent_id, status)
+      select company_id, id, 'succeeded' from agents where company_id = ${outside}`);
+    await db.execute(sql`insert into heartbeat_runs (company_id, agent_id, issue_id, status)
+      select ${companyId}, (${sql.param(writers.map(w => w.id))}::uuid[])[1 + n % 55], ${other}, 'succeeded'
+      from generate_series(1, 46526) n`);
+    const commentId = randomUUID();
+    const ids = Array.from({ length: 172 }, () => randomUUID()).sort().reverse();
+    await db.insert(heartbeatRuns).values(ids.map((id, i) => ({ id, companyId, agentId, issueId, status: "succeeded",
+      contextSnapshot: { issueId, wakeCommentIds: i === 1 ? [commentId] : [] },
+      createdAt: new Date(Date.UTC(2026, 0, 1, 0, 0, 172 - Math.max(i, 1))) })));
+    // Recreate legacy activity-only rows after the scope trigger fills issue_id. Tie the newest one with a direct run.
+    await db.execute(sql`update heartbeat_runs set issue_id = null where id = any(${sql.param(ids.filter((_, i) => i % 2 === 1))}::uuid[])`);
+    const conflicting = randomUUID(), unbound = randomUUID();
+    await db.insert(heartbeatRuns).values([{ id: conflicting, companyId, agentId, issueId: other, contextSnapshot: { issueId } },
+      { id: unbound, companyId, agentId }]);
+    await db.execute(sql`insert into activity_log (company_id, actor_type, actor_id, action, entity_type, entity_id, run_id)
+      select ${companyId}, 'agent', ${agentId}, 'issue.updated', 'issue', ${issueId},
+        (${sql.param([...ids, conflicting, unbound])}::uuid[])[1 + n % 174] from generate_series(1, 3000) n`);
+    // Without other tasks' activity, the planner knows the table has only 174 distinct run IDs.
+    await db.execute(sql`insert into activity_log (company_id, actor_type, actor_id, action, entity_type, entity_id, run_id)
+      select company_id, 'agent', agent_id::text, 'issue.updated', 'issue', issue_id::text, id
+      from heartbeat_runs where company_id = ${companyId} and issue_id = ${other} limit 6000`);
+    await db.execute(sql`analyze heartbeat_runs`);
+    await db.execute(sql`analyze agents`);
+    await db.execute(sql`analyze activity_log`);
+    const queries: { query: string; parameters: unknown[] }[] = [];
+    db.$client.options.debug = (_, query, parameters) => {
+      if (query.startsWith("select ") && query.includes("from heartbeat_run_events e")) {
+        queries.push({ query, parameters: [...parameters] });
+      }
+    };
+    const recent = await activityService(db).runsForIssue(companyId, issueId, null, 2, undefined, { skipLivenessBackfill: true });
+    expect(recent.map(run => run.runId)).toEqual(ids.slice(0, 2));
+    const requested = await activityService(db).runsForIssue(companyId, issueId, null, undefined, undefined,
+      { skipLivenessBackfill: true, requestCommentIds: [commentId] });
+    expect(requested).toEqual([recent[1]]);
+    expect(queries).toHaveLength(2);
+    function runRows(node: Plan & { "Rows Removed by Filter"?: number }): number {
+      const rows = node["Relation Name"] === "heartbeat_runs"
+        ? node["Actual Loops"] * (node["Actual Rows"] + (node["Rows Removed by Filter"] ?? 0)) : 0;
+      return rows + (node.Plans ?? []).reduce((sum, child) => sum + runRows(child), 0);
+    }
+    // Room for both arms and the final projection, not a scan of the company or one lookup per activity.
+    for (const [index, statement] of queries.entries()) {
+      const [explain] = await db.$client.unsafe(`EXPLAIN (ANALYZE, FORMAT JSON) ${statement.query}`, statement.parameters as never[]);
+      const examined = runRows((explain!["QUERY PLAN"] as { Plan: Plan }[])[0]!.Plan);
+      expect.soft(examined, index === 0 ? "latest runs" : "request comments").toBeLessThan(1000);
     }
   } finally {
     await db.$client.end();
