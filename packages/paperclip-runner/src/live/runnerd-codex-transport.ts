@@ -7453,6 +7453,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     this.#captureRetainedSourceIdentity();
     const core = new DurablePrpControlPlane({
       stateDirectory: resolve(this.#root, "control-plane"),
+      ...this.#toolOutputAdmissionOptions(),
       onCommandJournalFull: (error) => this.#failTransport(error),
       identity,
       expectedRunnerVersion: runnerArtifact.version,
@@ -8025,6 +8026,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     this.#captureRetainedSourceIdentity();
     const core = new DurablePrpControlPlane({
       stateDirectory: controlPlaneDirectory,
+      ...this.#toolOutputAdmissionOptions(),
       onCommandJournalFull: (error) => this.#failTransport(error),
       identity,
       expectedRunnerVersion: runnerArtifact.version,
@@ -8697,6 +8699,11 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     this.#recoverPendingSemanticInputsWhenReady();
 
     }
+
+  #toolOutputAdmissionOptions() {
+    return this.options.provider === "pi_rpc" && process.env.PAPERCLIP_TOOL_OUTPUT_CUSTODY === "1"
+      ? { requireToolOutputAdmissions: true as const } : {};
+  }
 
   async #recoverSemanticToolInput(call: Parameters<NonNullable<DurablePrpControlPlaneOptions["recoverSemanticToolInput"]>>[0]) {
     if (this.#retainsSourceInputs() || (this.#authorityRunId() !== undefined && call.correlation.runId !== this.#authorityRunId())) return null;
