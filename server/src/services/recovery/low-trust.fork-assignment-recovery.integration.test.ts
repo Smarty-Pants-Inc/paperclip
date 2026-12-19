@@ -1,12 +1,16 @@
 import { randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
+import express from "express";
+import request from "supertest";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { renderPaperclipWakePrompt } from "@paperclipai/adapter-utils/server-utils";
 import {
   activityLog, agents, agentWakeupRequests, authUsers, companies, companyMemberships, createDb,
-  heartbeatRuns, issueComments, issueRecoveryActions, issueRelations, issues, projects, projectWorkspaces,
+  heartbeatRuns, issueAccessGrants, issueComments, issueRecoveryActions, issueRelations, issues, projects, projectWorkspaces,
 } from "@paperclipai/db";
 import { startRecoveryPostgres } from "../../__tests__/helpers/recovery-postgres.js";
+import { agentRoutes } from "../../routes/agents.js";
+import { authorizationService } from "../authorization.js";
 import { addAgentProjectAccess } from "../agent-project-access.js";
 import { attentionService } from "../attention.js";
 import { assignTask, handoffTask } from "../headless-task-workflows.js";
@@ -18,6 +22,8 @@ import { PaperclipRunnerToolAuthority } from "../native-runtime/paperclip-runner
 import { ProjectAccessDeniedError } from "../project-access-denial.js";
 import { assertTaskWorkspaceSourceProjectAccess } from "../task-workspace-access.js";
 import { taskInterruptionPresentation } from "../task-interruption-presentation.js";
+import { resolveAndRetainRunTrustPreset } from "../run-trust-preset.js";
+import { preparedContextSnapshot } from "../withheld-answers.js";
 import { resolveCoreTrustPreset } from "../trust-preset-resolver.js";
 import { verifyBlockerStallWake } from "./blocker-stall-wakeups.js";
 
@@ -41,7 +47,7 @@ describe("assignment refused at the low-trust boundary", () => {
   });
 
   async function recover(maker: Maker, errorCode: string, blockedOrigin = false, oldRun = false, privateBoundary = false,
-    change?: "assign" | "handoff" | "repaired" | "no access" | "retained source") {
+    change?: "assign" | "handoff" | "repaired" | "no access" | "retained source" | "private task") {
     const companyId = randomUUID(), creator = randomUUID(), reviewer = randomUUID(), userId = randomUUID();
     const makerId = maker === "assigner" ? randomUUID() : creator;
     let issueId: string = randomUUID();
@@ -96,6 +102,10 @@ describe("assignment refused at the low-trust boundary", () => {
         identifier: `T${companyId.slice(0, 7)}-2`, issueNumber: 2, assigneeAgentId: reviewer, responsibleUserId: userId,
         createdByAgentId: maker === "none" ? null : creator, parentId,
         originRunId: maker === "none" || maker === "assigner" ? null : originRunId, createdAt: earlier, updatedAt: earlier });
+    }
+    if (change === "private task") {
+      await db.update(issues).set({ visibility: "private", privacyRootIssueId: issueId }).where(eq(issues.id, issueId));
+      await db.insert(issueAccessGrants).values({ issueId, subjectType: "agent", subjectId: makerId, source: "explicit", grantedByUserId: userId });
     }
     const [task] = await db.select().from(issues).where(eq(issues.id, issueId));
     if (blockedOrigin) await db.insert(issueRelations).values({ companyId, issueId, relatedIssueId: originId, type: "blocks" });
@@ -190,6 +200,69 @@ describe("assignment refused at the low-trust boundary", () => {
     const f = await recover("creator", mismatch, false, false, true);
     expect(f.action.ownerAgentId).toBe(f.makerId);
     expect(JSON.stringify([f.action.nextAction, f.comments, f.wakes])).not.toContain("Allowed");
+  });
+
+  it("keeps a private refusal out of the origin reader's run while delivering it to the authorized maker", async () => {
+    const f = await recover("creator", mismatch, false, false, false, "private task");
+    const run = await f.queued();
+    const userId = randomUUID(), now = new Date();
+    await db.insert(authUsers).values({ id: userId, name: "Reader", email: `${userId}@example.test`, createdAt: now, updatedAt: now });
+    await db.insert(companyMemberships).values({ companyId: f.companyId, principalType: "user", principalId: userId, membershipRole: "operator", status: "active" });
+    const actor = { type: "board" as const, source: "session" as const, userId, companyIds: [f.companyId], isInstanceAdmin: false };
+    const access = authorizationService(db);
+    const read = (issueId: string) => access.decide({ actor, action: "issue:read", resource: { type: "issue", companyId: f.companyId, issueId } });
+    expect(await read(f.originId)).toMatchObject({ allowed: true });
+    expect(await read(f.issueId)).toMatchObject({ allowed: false, reason: "deny_issue_private" });
+    const app = express();
+    app.use((req, _res, next) => { req.actor = actor; next(); });
+    app.use("/api", agentRoutes(db));
+    const response = await request(app).get(`/api/heartbeat-runs/${run.id}`).expect(200);
+    expect(response.body.issueId).toBe(f.originId);
+    const identifier = `T${f.companyId.slice(0, 7)}-2`;
+    const activity = await db.select().from(activityLog).where(eq(activityLog.entityId, f.originId));
+    for (const stored of [response.body, run.contextSnapshot, f.wakes[0]!.payload, activity]) {
+      expect.soft(JSON.stringify(stored)).not.toContain("Outside review");
+      expect.soft(JSON.stringify(stored)).not.toContain(identifier);
+      expect.soft(JSON.stringify(stored)).not.toContain(f.action.nextAction);
+    }
+    expect.soft(run.contextSnapshot?.blockerStall).toEqual({ stalledIssueId: f.issueId, recoveryAction: { id: f.action.id } });
+    const scope = { companyId: f.companyId, agentId: f.makerId, issueId: f.originId, runId: run.id };
+    const paperclipWake = await buildPaperclipWakePayload({ db, ...scope, contextSnapshot: run.contextSnapshot! });
+    const prompt = renderPaperclipWakePrompt(paperclipWake);
+    expect.soft(prompt).toContain(f.issueId);
+    expect(prompt).toMatch(/refused again.*reassign.*cancel/is);
+    const contextSnapshot = await preparedContextSnapshot(db, { ...run.contextSnapshot, paperclipWake }, scope);
+    await db.update(heartbeatRuns).set({ contextSnapshot }).where(eq(heartbeatRuns.id, run.id));
+    const prepared = await request(app).get(`/api/heartbeat-runs/${run.id}`).expect(200);
+    expect.soft(prepared.text).not.toContain("Outside review");
+    expect.soft(prepared.text).not.toContain(identifier);
+  });
+
+  it("hands the refusal to the board when the receiving run can read only its own task", async () => {
+    const f = await recover("creator", mismatch);
+    const run = await f.queued();
+    const executionPolicy = { authorizationPolicy: {
+      trustPreset: "low_trust_review", trustBoundary: { mode: "low_trust_review", companyId: f.companyId, issueIds: [f.originId] },
+    } };
+    await db.update(issues).set({ executionPolicy }).where(eq(issues.id, f.originId));
+    await db.update(heartbeatRuns).set({ status: "running" }).where(eq(heartbeatRuns.id, run.id));
+    await resolveAndRetainRunTrustPreset(db, { companyId: f.companyId, runId: run.id, agentId: f.makerId,
+      issue: { companyId: f.companyId, executionPolicy } });
+    // A later policy change cannot broaden the actual run's retained authorization.
+    await db.update(issues).set({ executionPolicy: null }).where(eq(issues.id, f.originId));
+    const contextSnapshot = (await f.queued()).contextSnapshot!;
+    const actor = { type: "agent" as const, agentId: f.makerId, companyId: f.companyId, runId: run.id, onBehalfOfUserId: run.responsibleUserId };
+    const access = authorizationService(db);
+    const read = (issueId: string) => access.decide({ actor, action: "issue:read", resource: { type: "issue", companyId: f.companyId, issueId } });
+    expect(await read(f.originId)).toMatchObject({ allowed: true });
+    expect(await read(f.issueId)).toMatchObject({ allowed: false, reason: "deny_low_trust_boundary" });
+    const payload = await buildPaperclipWakePayload({ db, companyId: f.companyId, agentId: f.makerId, runId: run.id, contextSnapshot });
+    expect.soft(payload?.blockerStall).toBeNull();
+    expect.soft(renderPaperclipWakePrompt(payload)).not.toContain("refused again");
+    await f.sweep();
+    const [action] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, f.action.id));
+    expect.soft(action).toMatchObject({ status: "active", ownerType: "board", ownerAgentId: null });
+    expect((await f.aboutTask("company")).map(item => item.sourceKind)).toEqual(["recovery_action"]);
   });
 
   it("settles the refusal when another agent takes the task", async () => {
