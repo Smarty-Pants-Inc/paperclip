@@ -1,13 +1,25 @@
-import { spawn } from "node:child_process";
+import { isIP } from "node:net";
 import { posix } from "node:path";
 import { and, eq, inArray, ne, sql } from "drizzle-orm";
 import { z } from "zod";
-import { buildSshSpawnTarget } from "@paperclipai/adapter-utils/ssh";
+import { shellQuote } from "@paperclipai/adapter-utils/ssh";
 import { agents, connectionGrants, toolConnectionInstalls, toolConnections, type Db } from "@paperclipai/db";
 import { aiConnectionMetadataSchema } from "@paperclipai/shared";
 import { forbidden, unprocessable } from "../errors.js";
 import { agyAssignments, resolveAgySignIn, type AgySignIn } from "./agy-sign-in.js";
 import { agySshEnvironment, prepareAgySsh } from "./agy-usage.js";
+
+/** Text for the operator's terminal, never input to the command runner. Only
+ * use the saved SSH address, not the host's login credentials or agent config. */
+function directSignInCommand(config: Record<string, unknown>, seat: AgySignIn) {
+  const host = typeof config.host === "string" ? config.host : "";
+  const port = Number(config.port ?? 22);
+  if (!Number.isInteger(port) || port <= 0 || port > 65535 || host.length > 253 ||
+      !(/^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/.test(host) || (isIP(host) === 6 && /^[a-fA-F0-9:.]+$/.test(host)))) return null;
+  const binary = !seat.agyPath ? '"$HOME/.local/bin/agy"'
+    : /^\/[a-zA-Z0-9_./-]+$/.test(seat.agyPath) ? seat.agyPath : shellQuote(seat.agyPath);
+  return `ssh -t ${port === 22 ? "" : `-p ${port} `}${seat.agyOsUser}@${host} ${shellQuote(`${binary} login --no-browser`)}`;
+}
 
 /** List the operator's SSH seats, not arbitrary host users. A seat with an
  * inaccessible grant is NOT a fresh seat another manager can claim. */
@@ -47,7 +59,11 @@ async function accountsForManager(db: Db, companyId: string, userId: string, con
     if (!metadata || metadata.agyAgentId !== seat.agentId || metadata.agyEnvironmentId !== seat.agyEnvironmentId || metadata.agyPath !== seat.agyPath) continue;
     const targets = installs.filter(target => target.connectionId === connection.id);
     if (targets.length !== 1 || targets[0]!.type !== "agent" || targets[0]!.id !== seat.agentId) continue;
-    accounts.push({ seat, metadata, summary: { ...info, connectionId: connection.id, account: grant.providerTenant?.name ?? connection.name } });
+    accounts.push({ seat, metadata, summary: {
+      ...info, connectionId: connection.id, account: grant.providerTenant?.name ?? connection.name,
+      terminalCommand: seat.signInCommand ?? directSignInCommand(environment.config, seat),
+      needsDirectAccess: !seat.signInCommand,
+    } });
   }
   return accounts;
 }
@@ -59,38 +75,28 @@ export async function listAgyAccounts(db: Db, companyId: string, userId: string)
 export async function assignedAgyAccount(db: Db, companyId: string, userId: string, connectionId: string) {
   const [account] = await accountsForManager(db, companyId, userId, connectionId);
   if (!account?.metadata || account.summary.connectionId !== connectionId) throw forbidden("Choose an assigned Gemini account that you manage.");
-  resolveAgySignIn(companyId, account.metadata, account.seat.agentId);
-  return account.seat;
+  return resolveAgySignIn(companyId, account.metadata, account.seat.agentId);
 }
 
 type Action = "status" | "credits-off";
 export async function agyCommandTarget(db: Db, companyId: string, seat: AgySignIn, action: Action) {
-  const { spec, root, command } = await prepareAgySsh(db, companyId, seat);
-  return buildSshSpawnTarget({ spec, command, env: {}, args: [posix.join(root, "dist/cli/agy-login.js"),
+  const { runner, root, command } = await prepareAgySsh(db, companyId, seat);
+  const result = await runner.execute({ command, args: [posix.join(root, "dist/cli/agy-login.js"),
     action, seat.agyOsUser, seat.agyHome, ...(seat.agyPath ? [seat.agyPath] : [])] });
+  if (result.exitCode !== 0 || result.timedOut) throw new Error("Remote agy account check failed");
+  return result.stdout;
 }
 
-const status = z.object({ signedIn: z.boolean(), creditsOff: z.boolean() }).strict();
+const status = z.object({ signedIn: z.boolean().nullable(), creditsOff: z.boolean() }).strict();
 
 /** The only reply is a bounded status record. Never include SSH or CLI output in an error. */
 export async function agyAccountStatus(db: Db, companyId: string, seat: AgySignIn, action: Action, target = agyCommandTarget) {
-  const unavailable = () => unprocessable("Could not check this Gemini account. Check the assigned server and its provider pack.");
-  const launch = await target(db, companyId, seat, action).catch(() => { throw unavailable(); });
   try {
-    const child = spawn(launch.command, launch.args, { stdio: ["pipe", "pipe", "ignore"], timeout: 30_000 });
-    const closed = new Promise<boolean>(resolve => {
-      child.once("error", () => resolve(false));
-      child.once("close", code => resolve(code === 0));
-    });
-    child.stdin.on("error", () => child.kill());
-    child.stdin.end(launch.stdinPrefix);
-    let output = "";
-    child.stdout.setEncoding("utf8").on("data", chunk => {
-      if (output.length < 1024) output += chunk;
-      if (output.length >= 1024) child.kill();
-    });
-    if (!await closed || output.length >= 1024) throw unavailable();
+    const output = await target(db, companyId, seat, action);
     return status.parse(JSON.parse(output));
-  } catch { throw unavailable(); }
-  finally { await launch.cleanup(); }
+  } catch {
+    throw unprocessable(action === "credits-off"
+      ? "Could not confirm both credit settings. Check the account’s settings files and try again."
+      : "Could not check this Gemini account. Check the assigned server and its provider pack.");
+  }
 }

@@ -427,9 +427,12 @@ export function aiConnectionRoutes(db: Db, options: Parameters<typeof supportsLo
       );
       if (input.agyOsUser) {
         // The board selects an assignment; it need not know the host's executable path.
-        const seat = agyAssignments().find(row => row.companyId === companyId && row.agentId === input.agentIds[0]
-          && row.agyEnvironmentId === input.agyEnvironmentId && row.agyOsUser === input.agyOsUser);
-        const result = await service.save(companyId, userId, { ...input, agyPath: input.agyPath ?? seat?.agyPath }, "", undefined, new Date(), connectionRequestContext(req));
+        if (req.actor.type === "board" && input.agyEnvironmentId && input.agyPath === undefined) {
+          const seat = agyAssignments().find(row => row.companyId === companyId && row.agentId === input.agentIds[0]
+            && row.agyEnvironmentId === input.agyEnvironmentId && row.agyOsUser === input.agyOsUser);
+          if (seat?.agyPath) input.agyPath = seat.agyPath;
+        }
+        const result = await service.save(companyId, userId, createAiConnectionSchema.parse(input), "", undefined, new Date(), connectionRequestContext(req));
         res.status(201).json(result);
         return;
       }

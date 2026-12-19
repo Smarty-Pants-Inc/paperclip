@@ -43,15 +43,30 @@ async function turnCreditsOff(home: string) {
   await shared.save();
 }
 
-export async function runAgyLogin(agy: InstalledAgy, action: string) {
+/** agy can select a different session store in the presence of a user bus.
+ * Do not contact, change or try to work around the bus. Report unknown. */
+async function sessionBusPresent(path: string | undefined) {
+  if (!path) return false;
+  try { return (await lstat(path)).isSocket(); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    return false;
+  }
+}
+
+export async function runAgyLogin(agy: InstalledAgy, action: string, busPath?: string) {
   await agyVersion(agy);
   if (action === "credits-off") await turnCreditsOff(agy.home);
   else if (action !== "status") throw new Error("Invalid account action");
-  let signedIn = true;
-  try { await accountCommand(agy, "status"); }
-  catch (error) {
-    if ((error as { code?: string }).code !== "AGY_SIGN_IN_REQUIRED") throw error;
-    signedIn = false;
+  let signedIn: boolean | null = null;
+  if (!await sessionBusPresent(busPath)) {
+    try {
+      await accountCommand(agy, "status");
+      signedIn = true;
+    } catch (error) {
+      if ((error as { code?: string }).code !== "AGY_SIGN_IN_REQUIRED") throw error;
+      signedIn = false;
+    }
   }
   const creditsOff = await assertAgyCreditsOff(agy.home).then(() => true, () => false);
   process.stdout.write(JSON.stringify({ signedIn, creditsOff }) + "\n");
@@ -61,7 +76,8 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
   const [action, osUser, home, agyPath] = process.argv.slice(2);
   try {
     if (!action || !osUser || !home) throw new Error("Missing agy account");
-    await runAgyLogin(await installedAgy(osUser, home, agyPath), action);
+    const busPath = process.platform === "linux" ? `/run/user/${process.getuid!()}/bus` : undefined;
+    await runAgyLogin(await installedAgy(osUser, home, agyPath), action, busPath);
   } catch {
     // Never forward provider output, settings, or account paths to the board.
     process.exitCode = 1;

@@ -20,8 +20,15 @@ for the required operator assignment and verified SSH provider pack.
   and an `agyAccountEmail` label. The server resolves the approved executable.
   An existing seat includes `account` (the label, not a verified Google identity)
   and is available only to its creator while installed on its assigned agent.
+  `terminalCommand` is the optional single-line `signInCommand` from the operator
+  assignment, or a direct SSH command for the assigned user when
+  `needsDirectAccess` is true. A malformed fallback address gives `null`.
+  The line is display-only. Do not put secrets in it. The creation POST does
+  not accept this field. The board does not accept Google codes for these accounts.
 - `GET /api/companies/{companyId}/ai-connections/{connectionId}/agy/status`
-  returns `{ signedIn, creditsOff }`. No CLI output or credentials are returned.
+  returns `{ signedIn, creditsOff }`. `signedIn` is true for exit zero and
+  false for a failed CLI check. It is `null` if the Linux user bus is present
+  and status cannot be checked reliably. No CLI output or credentials are returned.
 - `POST /api/companies/{companyId}/ai-connections/{connectionId}/agy/credits-off`
   takes `{}` and returns the same status after changing and checking both preferences.
   Only `creditsOff: true` confirms both settings. An unavailable host or a failed
