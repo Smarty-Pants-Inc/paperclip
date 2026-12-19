@@ -3,11 +3,12 @@ import { randomUUID } from "node:crypto";
 import { eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
-  agents, authUsers, chatEndpoints, companies, companySecrets, createDb, heartbeatRunEvents, heartbeatRuns, toolApplications, toolConnections, type Db,
+  agents, agentWakeupRequests, authUsers, chatEndpoints, companies, companySecrets, createDb, heartbeatRunEvents, heartbeatRuns, issues, toolApplications, toolConnections, type Db,
 } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { claimCompanyForDeletion, deleteCompany } from "../services/company-deletion.js";
 import { heartbeatService } from "../services/heartbeat.js";
+import { createPostgresIssueWakeAdmission } from "../modules/wake-queue/adapters/postgres.js";
 import { configureAgentLifecycle, createAgentLifecycle } from "../services/agent-lifecycle.js";
 import { companyService } from "../services/companies.js";
 import { secretService } from "../services/secrets.js";
@@ -144,6 +145,37 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(outcome).toBeNull();
     expect(await runCount(f.companyId)).toBe(0);
     expect(await statusOf(f.companyId)).toBe("archived");
+  });
+
+  // The archive cancels an existing deferred receipt. A fresh issue wake
+  // must not lock that receipt and then wait for the archive's company row.
+  it("serializes a promoted deferred wake behind the company claim without deadlocking", async () => {
+    const { companyId, agentId } = await photonCompany();
+    const issueId = randomUUID(), wakeId = randomUUID();
+    await db.insert(issues).values({ id: issueId, companyId, title: "Deferred work", assigneeAgentId: agentId });
+    await db.insert(agentWakeupRequests).values({ id:wakeId, companyId, agentId, source:"automation", status:"deferred_issue_execution", payload:{issueId} });
+    const promote = () => createPostgresIssueWakeAdmission(db)({ companyId, issueId }, async (_, { fresh }) => {
+      const wake = await fresh.saveReceipt({ kind:"promote", wakeId, agentId, payload:{issueId} });
+      if (!wake) return { kind:"skipped" };
+      const run = await fresh.insertQueuedRun({ agentId, scopeKind:"issue", issueId, invocationSource:"automation",
+        triggerDetail:null, responsibleUserId:"fence-owner", wakeupRequestId:wake.id, retryOfRunId:null,
+        contextSnapshot:{issueId}, sessionIdBefore:null, continuationAttempt:0 });
+      return { kind:"queued",run };
+    });
+    let wake!: ReturnType<typeof promote>;
+    const claim = db.transaction(async tx => {
+      await tx.select({id:companies.id}).from(companies).where(eq(companies.id,companyId)).for("update");
+      wake = promote();
+      void wake.catch(() => undefined); // joined below, including the deadlock victim
+      await waitForLockWaiter();
+      return claimCompanyForDeletion(tx,companyId);
+    });
+    try { expect(await claim).toBe(true); }
+    finally { if (wake) await wake; }
+    expect(await wake).toMatchObject({kind:"skipped"});
+    expect(await runCount(companyId)).toBe(0);
+    const [saved] = await db.select({status:agentWakeupRequests.status}).from(agentWakeupRequests).where(eq(agentWakeupRequests.id,wakeId));
+    expect(saved?.status).toBe("cancelled");
   });
 
   // A credential lease that does not free: the first endpoint answers 409 before anything was retired. The company is archived,
