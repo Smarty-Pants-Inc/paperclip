@@ -15,6 +15,22 @@ use std::{
     time::{Duration, Instant},
 };
 
+// Exercise both launch modes without mutating the environment of parallel tests.
+fn opted_in() -> bool {
+    const FLAG: &str = "PAPERCLIP_TOOL_OUTPUT_CUSTODY";
+    if std::env::var(FLAG).as_deref() == Ok("1") {
+        return true;
+    }
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .arg("--exact")
+        .arg(std::thread::current().name().unwrap())
+        .env(FLAG, "1")
+        .status()
+        .unwrap();
+    assert!(status.success());
+    false
+}
+
 struct Rig {
     dir: PathBuf,
     config: DurableRunnerConfig,
@@ -29,7 +45,9 @@ impl Rig {
     }
 
     fn with_calls(count: usize) -> Self {
-        let dir = std::env::temp_dir().join(format!("output-{}", uuid::Uuid::new_v4()));
+        let session = std::env::temp_dir().join(format!("output-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&session).unwrap();
+        let dir = session.join("runner");
         fs::create_dir(&dir).unwrap();
         let config = DurableRunnerConfig {
             connect_url: "ws://127.0.0.1:3000/runner".into(),
@@ -140,6 +158,8 @@ impl Rig {
     fn records(&self) -> Vec<Value> {
         let path = self
             .dir
+            .parent()
+            .unwrap()
             .join("tool-outputs-v1")
             .join(&self.config.run_id)
             .join("pending");
@@ -156,12 +176,15 @@ impl Rig {
 impl Drop for Rig {
     fn drop(&mut self) {
         let _ = self.executor.shutdown();
-        fs::remove_dir_all(&self.dir).unwrap();
+        fs::remove_dir_all(self.dir.parent().unwrap()).unwrap();
     }
 }
 
 #[test]
 fn preserves_a_late_large_result_once_across_restart_and_lost_ack() {
+    if !opted_in() {
+        return;
+    }
     let mut rig = Rig::start();
     let reply = rig.reply(json!({"ok":true,"text":"λ".repeat(12_000)}));
     let bytes = serde_json::to_vec(&reply["result"]).unwrap();
@@ -197,6 +220,9 @@ fn preserves_a_late_large_result_once_across_restart_and_lost_ack() {
 
 #[test]
 fn distinct_admissions_keep_identical_bytes_and_inline_results() {
+    if !opted_in() {
+        return;
+    }
     let mut rig = Rig::with_calls(4);
     let mut replies = rig.replies(json!({"ok":true,"data":"z".repeat(24_000)}), 4);
     replies[2]["result"] = json!({"x":"x".repeat(1015)});
@@ -232,10 +258,24 @@ fn distinct_admissions_keep_identical_bytes_and_inline_results() {
 
 #[test]
 fn lost_spool_cannot_turn_a_completed_operation_into_a_provider_reply() {
+    if !opted_in() {
+        return;
+    }
     let mut rig = Rig::start();
     let reply = rig.reply(json!({"ok":true,"private":"do-not-log"}));
-    let path = rig.dir.join("tool-outputs-v1").join(&rig.config.run_id);
-    fs::create_dir_all(&path).unwrap();
+    let path = rig
+        .dir
+        .parent()
+        .unwrap()
+        .join("tool-outputs-v1")
+        .join(&rig.config.run_id);
+    let mut dirs = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        dirs.mode(0o700);
+    }
+    dirs.recursive(true).create(&path).unwrap();
     fs::write(path.join("pending"), b"not a directory").unwrap();
     let error = rig.try_send("semantic_tool.result", reply).unwrap_err();
     assert!(error.to_string().contains("tool_output_custody"));
@@ -265,6 +305,9 @@ fn lost_spool_cannot_turn_a_completed_operation_into_a_provider_reply() {
 
 #[test]
 fn bounded_controller_error_carries_only_the_originals_fingerprint() {
+    if !opted_in() {
+        return;
+    }
     let mut rig = Rig::start();
     let mut reply=rig.reply(json!({"error":{"code":"semantic_tool_result_too_large","retryable":false,"message":"Too large"}}));
     reply["isError"] = json!(true);
@@ -292,6 +335,9 @@ fn bounded_controller_error_carries_only_the_originals_fingerprint() {
 
 #[test]
 fn keeps_the_unreturnable_body_and_the_distinct_failure() {
+    if !opted_in() {
+        return;
+    }
     let mut rig = Rig::start();
     let reply = rig.reply(json!("wrong shape for an object result"));
     assert_eq!(
@@ -315,6 +361,9 @@ fn keeps_the_unreturnable_body_and_the_distinct_failure() {
 
 #[test]
 fn transport_failure_leaves_only_the_undelivered_record() {
+    if !opted_in() {
+        return;
+    }
     let mut rig = Rig::start();
     let reply = rig.reply(json!({"text":"result whose rpc will disappear"}));
     rig.executor.shutdown().unwrap();
@@ -335,6 +384,9 @@ fn transport_failure_leaves_only_the_undelivered_record() {
 
 #[test]
 fn refused_attachment_does_not_expire_a_late_reply() {
+    if !opted_in() {
+        return;
+    }
     let mut rig = Rig::start();
     let reply = rig.reply(json!({"text":"late result"}));
     rig.send("turn.stop", json!({}));
@@ -357,6 +409,9 @@ fn refused_attachment_does_not_expire_a_late_reply() {
 
 #[test]
 fn successful_attach_expires_only_the_old_admission() {
+    if !opted_in() {
+        return;
+    }
     let mut rig = Rig::start();
     let reply = rig.reply(json!({"text":"old result"}));
     rig.send("turn.interrupt", json!({"reason":"stop"}));
@@ -394,6 +449,9 @@ fn successful_attach_expires_only_the_old_admission() {
 
 #[test]
 fn refuses_the_wrong_origin_and_preserves_conflicting_bytes() {
+    if !opted_in() {
+        return;
+    }
     let mut rig = Rig::start();
     let mut reply = rig.reply(json!({"text":"first"}));
     let mut forged = reply.clone();
@@ -408,4 +466,28 @@ fn refuses_the_wrong_origin_and_preserves_conflicting_bytes() {
     let records = rig.records();
     assert!(records.contains(&first));
     assert_eq!(records.len(), 2, "preserve exactly one conflicting record");
+}
+
+#[test]
+fn ordinary_launch_stages_nothing() {
+    let mut rig = Rig::start();
+    let reply = rig.reply(json!({"text":"default-off canary"}));
+    assert_eq!(
+        rig.send("semantic_tool.result", reply)["status"],
+        "delivered"
+    );
+    assert!(!rig.dir.join("tool-outputs-v1").exists());
+    assert!(!rig.dir.parent().unwrap().join("tool-outputs-v1").exists());
+}
+
+#[test]
+fn pre_mask_record_is_not_in_the_runner_backup_tree() {
+    if !opted_in() {
+        return;
+    }
+    let mut rig = Rig::start();
+    let reply = rig.reply(json!({"text":"capture location canary"}));
+    rig.send("semantic_tool.result", reply);
+    assert!(!rig.dir.join("tool-outputs-v1").exists());
+    assert_eq!(rig.records().len(), 1);
 }
