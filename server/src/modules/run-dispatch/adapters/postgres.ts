@@ -15,6 +15,7 @@ import { notifyInstructionCollection } from "../../../services/instruction-colle
 import { notifyScheduledRetryCancellation } from "../../../services/scheduled-retry-cancellation-notifications.js";
 import { savedStallNoticeDenied } from "../../../services/native-runtime/stall-notice-access.fork.js";
 import { readClaimedNativeStopRecovery } from "../../../services/native-runtime/native-cancellation-request.js";
+import { NATIVE_TOOL_CALL_LIMIT_CODE, NATIVE_TOOL_CALL_LIMIT_CONTINUATION_DELAY_MS } from "../../../services/native-runtime/native-tool-call-limit.js";
 import { automaticCrashResume, crashDecisionCurrent, crashTurnStillOwned, crashTurnTaskFields } from "../../../services/native-runtime/native-terminal-hold.js";
 import { hasConversationContinuationPolicy } from "../../../services/conversation-continuation.js";
 import { recordedUserStop, requestedRunCancellation, userStopBoundaryAt } from "../../../services/run-cancellation.js";
@@ -203,7 +204,7 @@ async function continuesNoWorkRunOnBlockedTask(dbOrTx: Db,
 function classifyRetryReasonKind(retryReason: string | null, contextSnapshot?: Record<string, unknown>): RetryReasonKind {
   // Fork: a tool-call-cap continuation stays one through a resource wait (workspace_busy keeps the wake's context):
   // a person's block after scheduling still stops it.
-  if (contextSnapshot?.livenessContinuationReason === "pi_tool_call_limit_reached") return "native_safe_replacement";
+  if (contextSnapshot?.livenessContinuationReason === NATIVE_TOOL_CALL_LIMIT_CODE) return "native_safe_replacement";
   if (retryReason === MAX_TURN_CONTINUATION_RETRY_REASON) return "max_turn_continuation";
   if (retryReason === ISSUE_DISPOSITION_REPAIR_RETRY_REASON) return "disposition_repair";
   if ((retryReason === "ai_connection_busy" || retryReason === "ai_connection_pool_wait" || retryReason === "provider_limit_wait")) return "ai_connection_wait";
@@ -211,7 +212,7 @@ function classifyRetryReasonKind(retryReason: string | null, contextSnapshot?: R
     "native_resume_refused_continuation", "interrupted_preparation",
     // Fork: the Pi driver's tool-call cap continuation is owned like the other native continuations: a person's
     // later block or another run's lock stops it before dispatch.
-    "pi_tool_call_limit_reached"].includes(retryReason ?? "")) return "native_safe_replacement";
+    NATIVE_TOOL_CALL_LIMIT_CODE].includes(retryReason ?? "")) return "native_safe_replacement";
   return "other";
 }
 
@@ -1086,6 +1087,17 @@ export function createPostgresRunDispatchAdapter(
         factsResult.facts.retryReasonKind !== "native_safe_replacement";
 
       if (!gate.allowed && !isLegacyMissingIssueException) {
+        // Finalization schedules the cap successor before heartbeat releases the
+        // predecessor. Keep this attempt only if that source is the sole obstacle;
+        // a different checkout or execution owner still cancels it.
+        const { issueExecutionRunId, issueCheckoutRunId, issueStatus } = factsResult.facts;
+        const source = run.retryOfRunId;
+        if (gate.errorCode === "issue_execution_lock_changed" && gate.issueId && source &&
+            run.scheduledRetryReason === NATIVE_TOOL_CALL_LIMIT_CODE && run.contextSnapshot?.livenessContinuationSourceRunId === source &&
+            issueStatus === "in_progress" && [issueExecutionRunId, issueCheckoutRunId].every(id => !id || id === source || id === run.id)) {
+          await deferForExecutionOwnerInTx(tx, run, gate.issueId, source, now, NATIVE_TOOL_CALL_LIMIT_CONTINUATION_DELAY_MS);
+          return { outcome: { outcome: "not_promoted" as const }, telemetryRun: null };
+        }
         // A pending response can close the gate before dependency evaluation.
         const removalWait = gate.issueId && (gate.errorCode === "issue_dependencies_blocked" || gate.errorCode === "issue_waiting_for_response")
           ? await settleRefusedRemoval(tx, run, gate.issueId, "pending") : undefined;
@@ -1494,9 +1506,13 @@ export function createPostgresRunDispatchAdapter(
       : observedBlocker;
     if (blocker?.cause !== "execution_owner_active") return null;
 
+    return deferForExecutionOwnerInTx(tx, run, issueId, blocker.runId, now, 30_000);
+  }
+
+  async function deferForExecutionOwnerInTx(tx: Db, run: HeartbeatRun, issueId: string, ownerRunId: string | null, now: Date, delayMs: number) {
     const previousWait = parseObject(run.resultJson?.executionWait);
-    const scheduledRetryAt = new Date(now.getTime() + 30_000);
-    const executionWait = { issueId, runId: blocker.runId, cause: blocker.cause };
+    const scheduledRetryAt = new Date(now.getTime() + delayMs);
+    const executionWait = { issueId, runId: ownerRunId, cause: "execution_owner_active" };
     await notifyScheduledRetryCancellation(tx, { companyId: run.companyId, runId: run.id });
     if (run.status === "queued") await notifyUnsafeWorkspaceExportRecovery(tx, { companyId: run.companyId, issueId });
     const [waiting] = await tx.update(heartbeatRuns)
@@ -1515,7 +1531,7 @@ export function createPostgresRunDispatchAdapter(
       .returning();
     if (!waiting) return null;
     // Repeated sweeps retain one wait diagnostic, not a new attempt or event.
-    if (previousWait.cause !== blocker.cause || previousWait.runId !== blocker.runId) {
+    if (previousWait.cause !== executionWait.cause || previousWait.runId !== ownerRunId) {
       await appendHeartbeatRunEvent(tx, {
         companyId: run.companyId,
         runId: run.id,
