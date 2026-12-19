@@ -175,13 +175,15 @@ describePostgres("a saved Pi task session, a skill version bump and an instructi
     ["agent", true, true, true], ["agent", false, true, true], ["agent", true, false, true],
     ["environment", true, true, false], ["agent", true, true, false],
     ["environment", "envBindings", true, true], ["environment", "envBindings", false, true],
+    ["environment", "agentRuntimeConfig", true, true], ["agent", "agentRuntimeConfig", true, true],
+    ["environment", "agentRuntimeConfig", false, true], ["agent", "agentRuntimeConfig", true, false],
   ] as const)("Pi %s blocker retry: rotation %s, prompt %s, tools %s", async (lane, rotate, release, tools) => {
     const f = await seed();
     const { companyId, agentId, issueId, sessionId } = f;
     const [original] = await db.select().from(agents).where(eq(agents.id, agentId));
     const secrets = secretService(db);
     const secret = await secrets.create(companyId, { name: "SERVICE_TOKEN", provider: "local_encrypted", value: randomUUID() });
-    const [agent] = await db.update(agents).set({ status: "running", adapterConfig: { ...original!.adapterConfig,
+    let [agent] = await db.update(agents).set({ status: "running", adapterConfig: { ...original!.adapterConfig,
       env: { SERVICE_TOKEN: { type: "secret_ref", secretId: secret.id } } } }).where(eq(agents.id, agentId)).returning();
     await db.insert(companySecretBindings).values({ companyId, secretId: secret.id, targetType: "agent", targetId: agentId, configPath: "env.SERVICE_TOKEN" });
     const [issue] = await db.select().from(issues).where(eq(issues.id, issueId));
@@ -228,6 +230,10 @@ describePostgres("a saved Pi task session, a skill version bump and an instructi
         sessionId: "retained-thread", providerSessionId: "retained-thread", identity: { ...saved.binding, sessionId } },
     } }).where(eq(heartbeatRuns.id, runId));
     if (rotate === true) await secrets.rotate(secret.id, { value: randomUUID(), preserveAiSessionEpoch: true });
+    if (rotate === "agentRuntimeConfig") {
+      [agent] = await db.update(agents).set({ runtimeConfig: { ...agent!.runtimeConfig, cloudTrialInference: false } })
+        .where(eq(agents.id, agentId)).returning();
+    }
     const materialize = lane === "agent" ? materializeNativeAgentBlockerContinuation : materializeNativeEnvironmentBlockerRetry;
     const retryId = await db.transaction(tx => materialize({ tx: tx as unknown as Db, companyId, agentId, issueId, runId }));
     const retry = await prepareRun(f, { retryId, envChanged: rotate === "envBindings" });
@@ -243,7 +249,8 @@ describePostgres("a saved Pi task session, a skill version bump and an instructi
         runtimeWorkspaceWarnings: [] } as unknown as HeartbeatAdapterSessionInput["workspace"],
       evaluateSessionCompaction: createHeartbeatRunState(db).evaluateSessionCompaction,
     });
-    if (rotate) expect(configFreshnessResultMetadata.session.changedCategories).toContain(rotate === true ? "secrets" : "envBindings");
+    if (rotate) expect(configFreshnessResultMetadata.session.changedCategories).toContain(rotate === true ? "secrets" : rotate);
+    if (rotate === "agentRuntimeConfig") expect(configFreshnessResultMetadata.session.changedCategories).toEqual([rotate]);
     const next = await select(retry.run, retry, configFreshnessResultMetadata);
     if (!next.selected || !next.nativeExecution || !("runtimeContext" in next.nativeExecution)) throw new Error("No retry execution");
     expect(next.nativeExecution.runtimeContext.mcp.digest !== saved.runtimeContext.mcp.digest).toBe(tools);
