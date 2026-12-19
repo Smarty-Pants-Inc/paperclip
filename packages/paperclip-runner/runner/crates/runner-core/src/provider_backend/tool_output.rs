@@ -184,6 +184,16 @@ impl Admission {
             .map_err(|_| failure().with_tool_output(kind, disposition))
     }
 
+    // Both provider call IDs and executor sequences can recur after a cold
+    // attachment. Use the original run, not the current transport's identity.
+    pub(crate) fn replay_scope(&self) -> String {
+        let mut digest = Sha256::new();
+        digest.update(self.identity.run_id.as_bytes());
+        digest.update(b"\0");
+        digest.update(self.source_event_id.as_bytes());
+        format!("sha256:{:x}", digest.finalize())
+    }
+
     pub(super) fn held_expiry(&self, call_id: &str) -> Option<Value> {
         let command_id = self.failed_command.as_deref()?;
         Some(

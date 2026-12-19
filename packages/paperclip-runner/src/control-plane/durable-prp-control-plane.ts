@@ -6656,6 +6656,7 @@ export class DurablePrpControlPlane {
     const isCurrentOwner = () => this.#eventOwner === connection &&
       this.#identity === identity && this.#protocolIntegrityError === null;
     const critical = priority === 0 || isSemanticInput || eventType.startsWith("turn.") || eventType.startsWith("run.");
+    let reportScopeConflict = false;
     if (critical) {
       const built = buildCandidate(this.#store.state);
       if (built === null) {
@@ -6664,6 +6665,9 @@ export class DurablePrpControlPlane {
       }
       try {
         this.#store.commit(built.state, !isStreamingEvent(event), built.delta);
+        reportScopeConflict = this.#toolOutputAdmissions && built.delta.kind === "append"
+          && eventType === "harness.diagnostic" && isRecord(event.payload)
+          && event.payload.code === "stored_result_scope_conflict";
       } catch (error) {
         this.#failEventCommit(connection, `journal_write_failed:${safeErrorCauseCode(error)}`, sourceSeq);
         return;
@@ -6692,7 +6696,7 @@ export class DurablePrpControlPlane {
       !critical ||
       attachBurstCoalescibleEventTypes.has(eventType) ||
       (!isSemanticInput && this.#store.state.commands.some(entry => entry.status === "pending" && entry.type === "run.attach"));
-    if (canDeferAck && connection.queuedInboundFrames > 1 && connection.unacknowledgedEvents + 1 < maxEventsPerAck) {
+    if (!reportScopeConflict && canDeferAck && connection.queuedInboundFrames > 1 && connection.unacknowledgedEvents + 1 < maxEventsPerAck) {
       connection.unacknowledgedEvents += 1;
       return;
     }
@@ -6727,6 +6731,9 @@ export class DurablePrpControlPlane {
         }
         return;
       }
+      // Late tool results may arrive after the run's public event stream has
+      // closed. Count the first committed warning, never the replay or body.
+      if (reportScopeConflict) console.warn(JSON.stringify({ code: "stored_result_scope_conflict", runId: identity.runId }));
       if (this.#eventOwner !== connection || this.#identity !== identity) return;
       if (!this.#retainsSourceInputs() && ownsLiveDispatch && liveCall && liveCommandId && this.#onSemanticToolInput && !this.#getCommand(liveCommandId)) {
         const call = liveCall;

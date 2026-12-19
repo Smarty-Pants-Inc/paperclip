@@ -5679,7 +5679,11 @@ impl CodexCommandExecutor {
                 .marker(&self.state_dir, &result, payload)
                 .map_err(|e| e.with_tool_output("error_result", "undelivered"))?;
         }
-        let result = match next_state.tool_bridge.apply_result(result.clone()) {
+        let mut cache_warning = None;
+        let result = match next_state
+            .tool_bridge
+            .apply_result_with_diagnostic(result.clone(), |code| cache_warning = Some(code))
+        {
             Ok(_) => result,
             Err(error) => {
                 let rejected = DurableRunnerError::invalid(format!(
@@ -5773,6 +5777,13 @@ impl CodexCommandExecutor {
             admit_terminal_tool_authority(&mut next_state, &operation_id, &input, result.is_error)?;
         }
         next_state.push_event(semantic_result_event(&identity, &result))?;
+        if let Some(code) = cache_warning {
+            next_state.push_event(NormalizedProviderEvent {
+                event_type: "harness.diagnostic".to_owned(),
+                priority: EventPriority::P0,
+                payload: json!({"code":code,"severity":"warning"}),
+            })?;
+        }
         // The receipt digest always describes the original controller command,
         // even if the bridge returned a synthesized error to the provider.
         let replaced = undeliverable.is_some();
