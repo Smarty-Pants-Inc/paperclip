@@ -1037,11 +1037,24 @@ function checkpointState(records: ReadonlyMap<string, string>) {
     || new Set(commandKeys).size !== commandKeys.length || new Set(eventKeys).size !== eventKeys.length) {
     throw new Error("native_runner_checkpoint_invalid");
   }
+  if (header.hasRunAttachTemplatePart !== undefined && header.hasRunAttachTemplatePart !== true) {
+    throw new Error("native_runner_checkpoint_invalid");
+  }
+  const hasAttachTemplatePart = header.hasRunAttachTemplatePart === true;
+  if (hasAttachTemplatePart && (!v2 || header.state.runAttachTemplate !== undefined)) {
+    throw new Error("native_runner_checkpoint_invalid");
+  }
+  const hasStagedTemplatePart = isRecord(header.state.stagedRunAttachment) && header.state.stagedRunAttachment.commandId === null;
   const cursor = v2 ? read("cursor") : header.state;
   if (!isRecord(cursor) || (v2 && (cursor.commandCount !== commandKeys.length || cursor.eventCount !== eventKeys.length
-    || records.size !== commandKeys.length + eventKeys.length + 2 + (isRecord(header.state.stagedRunAttachment) && header.state.stagedRunAttachment.commandId === null ? 1 : 0)))) throw new Error("native_runner_checkpoint_incomplete");
+    || records.size !== commandKeys.length + eventKeys.length + 2 + (hasStagedTemplatePart ? 1 : 0) + (hasAttachTemplatePart ? 1 : 0)))) throw new Error("native_runner_checkpoint_incomplete");
   const state = { ...header.state, ackedSourceSeq: cursor.ackedSourceSeq, replayDeliveries: cursor.replayDeliveries,
     commands: commandKeys.map(read), committedEvents: eventKeys.map(read) } as unknown as StoredCoreState;
+  if (hasAttachTemplatePart) {
+    const template = read("run-attach-template");
+    if (!isRecord(template)) throw new Error("native_runner_checkpoint_invalid");
+    state.runAttachTemplate = template;
+  }
   if (state.stagedRunAttachment?.commandId === null) {
     const template = read("staged-attachment-template");
     if (!isRecord(template)) throw new Error("native_runner_checkpoint_invalid");
@@ -1089,11 +1102,13 @@ export function inspectUnclaimedBootstrapCheckpoint(
   records: ReadonlyMap<string, string>, expected: DurableRecoveryIdentity,
 ): { fingerprint: string; runnerVersion: string; runnerDigest: string } | null {
   try {
-    if (records.size !== 4 || [...records.values()].reduce((bytes, value) => bytes + Buffer.byteLength(value), 0) > 8 * 1024 * 1024) return null;
+    const expectedSize = 4 + (records.has("run-attach-template") ? 1 : 0);
+    if (records.size !== expectedSize || [...records.values()].reduce((bytes, value) => bytes + Buffer.byteLength(value), 0) > 8 * 1024 * 1024) return null;
     const { state, runnerVersion, runnerDigest } = checkpointState(records);
     if (!isUnclaimedBootstrapState(state, expected)) return null;
+    const canonicalRecords = captureCheckpoint(state, runnerVersion, runnerDigest).records;
     return { runnerVersion, runnerDigest, fingerprint: `sha256:${createHash("sha256")
-      .update(canonicalJson([...records].sort(([left], [right]) => left.localeCompare(right)))).digest("hex")}` };
+      .update(canonicalJson([...canonicalRecords].sort(([left], [right]) => left.localeCompare(right)))).digest("hex")}` };
   } catch { return null; }
 }
 
