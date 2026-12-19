@@ -1,8 +1,9 @@
 import { randomUUID } from "node:crypto";
-import { agentWakeupRequests, heartbeatRuns, issues } from "@paperclipai/db";
+import { agentTaskSessions, agentWakeupRequests, heartbeatRuns, issues } from "@paperclipai/db";
 import { eq } from "drizzle-orm";
 import { describe, expect, it } from "vitest";
 import { issueTreeControlService } from "../services/issue-tree-control.js";
+import { taskInterruptionPresentation } from "../services/task-interruption-presentation.js";
 import { requestTaskRetry } from "../services/task-retry.js";
 import { setupDeferredReceiptSuite, waitForReal } from "./helpers/deferred-execution-receipt-harness.js";
 
@@ -19,7 +20,7 @@ describe("Retry under a board pause", () => {
     const [parent] = await db.insert(issues).values({ companyId, title: "Parent", status: "todo" }).returning();
     await db.update(issues).set({ parentId: parent.id }).where(eq(issues.id, issue.id));
     const pause = await tree.createHold(companyId, issue.id, {
-      actor, mode: "pause", releasePolicy: { strategy: "manual", note: "leaf_pause" },
+      actor, mode: "pause", reason: "Custody hold for the review", releasePolicy: { strategy: "manual", note: "leaf_pause" },
     });
     const input = { db, companyId, issueId: issue.id, actorId, observedRunId: source.id, idempotencyKey: randomUUID() };
     return { companyId, issue, source, parent, actor, tree, pause, retry: () => requestTaskRetry(input) };
@@ -53,18 +54,25 @@ describe("Retry under a board pause", () => {
     expect(await runs()).toHaveLength(2);
   }, 90_000);
 
-  it.each(["unknown parent policy", "workspace recovery", "native session"])("keeps %s closed without a receipt", async kind => {
+  it.each(["unknown parent policy", "workspace recovery", "native session", "prior provider work", "retained session"])(
+    "keeps %s closed without a receipt", async kind => {
     const { db } = ctx;
-    const { companyId, source, parent, actor, tree, retry } = await pauseChild();
+    const { companyId, issue, source, parent, actor, tree, retry } = await pauseChild();
     if (kind === "unknown parent policy") {
       await tree.createHold(companyId, parent.id, { mode: "pause", actor,
         releasePolicy: { strategy: "manual", note: "unrecognized" } });
+    } else if (kind === "prior provider work") {
+      await db.insert(heartbeatRuns).values({ companyId, issueId: issue.id, agentId: source.agentId,
+        createdAt: new Date(source.createdAt.getTime() - 1_000), status: "succeeded", finishedAt: source.createdAt });
+    } else if (kind === "retained session") {
+      await db.insert(agentTaskSessions).values({ companyId, agentId: source.agentId, taskKey: issue.id, adapterType: "process" });
     } else {
       await db.update(heartbeatRuns).set(kind === "native session"
         ? { runtimeMode: "native", nativeSessionId: randomUUID() }
-        : { resultJson: { ...source.resultJson, workspaceRestoreRecovery: { schema: "paperclip.workspace-restore-recovery.v1" } } })
+        : { resultJson: { ...source.resultJson, workspaceRestoreFailure: "restore_failed", workspaceRestoreRecovery: { schema: "paperclip.workspace-restore-recovery.v1" } } })
         .where(eq(heartbeatRuns.id, source.id));
     }
+    expect((await taskInterruptionPresentation(db, issue))?.retryRefusal?.code).toBe("task_retry_held");
     await expect(retry()).rejects.toMatchObject({ status: 409, details: { code: "task_retry_held" } });
     expect(await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, companyId))).toHaveLength(0);
   });
