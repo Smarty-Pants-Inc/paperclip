@@ -624,6 +624,16 @@ const nativeCommand = {
   args: ["test:run:general", "--", "--group", "general-server-native-runner"],
   cwd: repoRoot,
 };
+// Only the --native-server lane prebuilds the release units its beforeAll hooks build.
+const nativeReleaseCommands = [
+  ["--bin", "paperclip-runnerd", "--bin", "fake-codex-app-server"],
+  ["--example", "recovery-fixture"],
+].map(targets => ({
+  command: "cargo",
+  args: ["build", "--release", "--locked", "--manifest-path", "runner/Cargo.toml", "-p", "paperclip-runner-core", ...targets],
+  cwd: runnerRoot,
+}));
+const nativePrepCommands = [...prepCommands, ...nativeReleaseCommands];
 
 // Master's trusted workflow keeps sending the --shard commands until the
 // package-lane matrix merges, so their exact plans must not move.
@@ -641,21 +651,21 @@ test("the master-pinned --shard lane commands plan exactly what they did before 
 test("--native-server runs only the native group under any workflow and supports K/N sharding", () => {
   for (const envOverrides of [{ GITHUB_WORKFLOW: "PR" }, {}]) {
     const plan = wrapperPlan(["--native-server"], envOverrides);
-    assert.deepEqual(plan.plannedCommands, [...prepCommands, nativeCommand]);
+    assert.deepEqual(plan.plannedCommands, [...nativePrepCommands, nativeCommand]);
     assert.equal(plan.runPackageTests, false);
     assert.equal(plan.runNativeRunnerGroup, true);
   }
   const single = wrapperPlan(["--native-server=1/1"], { GITHUB_WORKFLOW: "PR" });
-  assert.deepEqual(single.plannedCommands, [...prepCommands, nativeCommand]);
+  assert.deepEqual(single.plannedCommands, [...nativePrepCommands, nativeCommand]);
   assert.deepEqual(single.nativeServerLane, { index: 1, count: 1 });
   const first = wrapperPlan(["--native-server=1/2"], { GITHUB_WORKFLOW: "PR" });
   assert.deepEqual(first.plannedCommands, [
-    ...prepCommands,
+    ...nativePrepCommands,
     { command: "pnpm", args: ["test:run:general", "--", "--group", "general-server-native-runner", "--shard-index", "0", "--shard-count", "2"], cwd: repoRoot },
   ]);
   const second = wrapperPlan(["--native-server=2/2"], { GITHUB_WORKFLOW: "PR" });
   assert.deepEqual(second.plannedCommands, [
-    ...prepCommands,
+    ...nativePrepCommands,
     { command: "pnpm", args: ["test:run:general", "--", "--group", "general-server-native-runner", "--shard-index", "1", "--shard-count", "2"], cwd: repoRoot },
   ]);
 });
