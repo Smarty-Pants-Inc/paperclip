@@ -16,10 +16,18 @@
  * journal unchanged. The controls pin the boundary; the refusal cases show that each
  * missing condition keeps today's refusal. The comparison cases also run host preparation's
  * directory check on two local trees. They do not launch a remote Runner.
+ *
+ * The replacement case lets one run continue past migration into the real backend, on a
+ * stand-in box whose shell commands run on this host. Its resume fails before any Runner
+ * starts. With B's resume checkpoint allowing replacement after a failed resume (an
+ * ordinary follow-up's policy), the run must still fail with the session kept: nothing
+ * archived or moved, B's one pending attachment intact.
  */
 import { randomUUID as uuid, createHash, randomBytes } from "node:crypto";
+import { spawnSync } from "node:child_process";
+import { createServer, type Server } from "node:http";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
-import { cp, mkdir, mkdtemp, writeFile } from "node:fs/promises";
+import { copyFile, cp, mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { runChildProcess } from "../../adapters/utils.js";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
@@ -33,15 +41,20 @@ import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } fro
 import * as ex from "./native-session-executor.js";
 import { prepareNativeHeartbeatRun } from "./prepare-native-run.js";
 import { claimNativeRestartRecoveries, currentNativeControllerIdentity } from "./native-restart-recovery.js";
-import { insertMigratedNativeRunnerCheckpoint, nativeRunnerNeverAuthenticated, registerNativeRunnerCheckpoint, restoreNativeRunnerCheckpoint } from "./native-runner-checkpoint.js";
+import { insertMigratedNativeRunnerCheckpoint, loadNativeRunnerCheckpoint, nativeRunnerNeverAuthenticated, registerNativeRunnerCheckpoint, restoreNativeRunnerCheckpoint } from "./native-runner-checkpoint.js";
 import { NATIVE_RUNNER_RETIREMENT_SCHEMA } from "./native-runner-retirement.js";
 import { currentControllerProcess } from "../controller-process-identity.js";
+import { registerLocalRuntimeApiServer } from "../../runtime-api.js";
 import { createReusableLeaseHandoff, lockLeaseAllocation } from "../environment-lease-handoff.js";
 import { environmentService } from "../environments.js";
 import { appendHeartbeatRunEvent } from "../heartbeat-run-events.js";
 import { PROCESS_IDENTITY_RECORDED, PROCESS_START_REQUESTED } from "../native-process-start-events.js";
 import { nativeHarnessBackupManifestSha256, NATIVE_PROVIDER_DURABLE_EVENT_TYPES } from "./native-retired-backup-source.js";
-import { DurablePrpControlPlane, parseNativeExecutionInput } from "../../vendor/paperclip-runner/index.js";
+import {
+  defaultCapabilityRunnerdBinary, DurablePrpControlPlane, parseNativeExecutionInput, PROVIDER_PACK_COMPATIBILITY, readRunnerdArtifactBinding,
+} from "../../vendor/paperclip-runner/index.js";
+import { nativeSha256 } from "./canonical.js";
+import { canonicalProviderPackJson } from "./remote-provider-pack-verification.js";
 
 process.env.PAPERCLIP_SECRETS_MASTER_KEY ??= randomBytes(32).toString("hex");
 process.env.PAPERCLIP_CROSS_PROCESS_WORK ??= "true";
@@ -63,6 +76,11 @@ type Case = {
   personStop: boolean;
   /** B's launch never reached the box, so the retirement remembers no incarnation; the exit names the box's marker. */
   noIncarnation?: boolean;
+  /**
+   * Instead of the executor, open the run's backend under the receipt migration grants and ask it to replace the
+   * session, as the runtime does when a resume fails: the kept session must not be replaced.
+   */
+  replace?: boolean;
   /** One condition of the proof made false after the claim, before the executor runs. */
   breaks?: "stopMark" | "providerWork" | "newerRun" | "staleCurrentBackup" | "sandboxRestartEvidence" | "replacedBox" | "noPiHistory" | "markerConflict";
 };
@@ -83,6 +101,10 @@ type Observation = {
    * and on the live state with a connection.
    */
   dispatch: { live: boolean; localFile: boolean; connected: boolean; unusedTickets: number } | null;
+  /** The replacement asked for under the receipt: its error, and what it moved on the box and in the controller root. */
+  replacement?: { error: string | null; boxSessionKept: boolean; boxArchives: string[]; localArchives: string[];
+    canonicalJournal: { owner: string; connections: unknown; committed: unknown; commands: string[] } | null; journalUnchanged: boolean;
+    backupKept: boolean };
   passedMigration: boolean;
   error: string | null;
   errorName: string | null;
@@ -100,13 +122,21 @@ describe.skipIf(!support.supported)("reattach of a proven-exited retired Runner 
   let database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>> | undefined;
   let db: Db;
   let scratch: string;
+  // The run's tool authority needs this process's runtime API listener; the replacement case builds the backend.
+  let runtimeApi: Server | undefined;
   beforeAll(async () => {
+    runtimeApi = createServer((_request, response) => { response.statusCode = 503; response.end(); });
+    await new Promise<void>(resolve => runtimeApi!.listen(0, "127.0.0.1", resolve));
+    registerLocalRuntimeApiServer(runtimeApi);
     scratch = await mkdtemp(join(tmpdir(), "retired-attach-"));
     process.env.PAPERCLIP_RUNNER_STATE_DIR ??= join(scratch, "controller");
     database = await startEmbeddedPostgresTestDatabase("retired-attach-");
     db = createDb(database.connectionString);
   }, 60_000);
-  afterAll(async () => { await db?.$client.end(); await database?.cleanup(); });
+  afterAll(async () => {
+    await db?.$client.end(); await database?.cleanup();
+    await new Promise<void>(resolve => runtimeApi ? runtimeApi.close(() => resolve()) : resolve());
+  });
 
   async function runCase(name: string, c: Case): Promise<Observation> {
     const provider = "pi_rpc", driverKind = "pi_rpc", model = "example/test";
@@ -145,10 +175,12 @@ describe.skipIf(!support.supported)("reattach of a proven-exited retired Runner 
     expect(root).toBe(ex.scopedRunnerdStateRoot(previous));
 
     // Run rows as the recorded field failure left them before the claim: A committed, B failed retryable on its own box.
-    // The provider checkpoint, as admission rebinds it to each run of the session.
+    // The provider checkpoint, as admission rebinds it to each run of the session. B's is the resume checkpoint its
+    // admission selected from A's, with an ordinary follow-up's recovery policy.
     const checkpoint = (runId: string) => ({ schema: "paperclip.native-session-checkpoint.v1", backendKind: "runner", driverKind,
       sessionId: providerSessionId, providerSessionId, workingDirectory: remoteCwd, activeTurnId: null, pendingRuntimeRequests: [],
-      identity: { companyId, issueId, agentId, runId, sessionId: normalizedSessionId } });
+      identity: { companyId, issueId, agentId, runId, sessionId: normalizedSessionId },
+      ...(runId === b ? { providerRecoveryPolicy: "allow_replacement_after_resume_failure" } : {}) });
     const location = { schema: "paperclip.remote-workspace-run.v1", workspaceId: uuid(), epoch: 3, leaseId: leaseB, providerLeaseId: boxB,
       remoteCwd, state: "saved", snapshotId: uuid() };
     const profile = (prev: boolean) => ({ provider, nativePreparationFencingVersion: 1, nativeExecutionInput: prev ? previous : execution,
@@ -342,6 +374,63 @@ describe.skipIf(!support.supported)("reattach of a proven-exited retired Runner 
         manifestSha256: `sha256:${"0".repeat(64)}`, status: "current", reference: {} });
     }
 
+    // For the replacement case: B's box as its first attempt left it, the session root holding A's suspended state in
+    // a rotation archive. Its key is not the one A's control identity gives, so host preparation cannot prove the source
+    // and the resume fails before any Runner starts; the run must then fail with the kept session, never replace it.
+    const sessionRoot = join(remoteCwd, ".paperclip-runtime", "paperclip-runner", "sessions",
+      createHash("sha256").update(normalizedSessionId).digest("hex"));
+    // B's canonical journal, as the checkpoint rows hold it.
+    const canonicalJournal = async () => {
+      const saved = await loadNativeRunnerCheckpoint(db, { companyId, issueId, runId: b });
+      if (!saved) return null;
+      const dir = await mkdtemp(join(scratch, "canonical-"));
+      saved.restoreSessionDirectory(dir);
+      const state = JSON.parse(readFileSync(join(dir, "control-plane", "control-plane-state.json"), "utf8")) as Record<string, any>;
+      return { owner: state.identity?.runId === b ? "B" : "other", connections: state.connectionCount ?? null,
+        committed: Array.isArray(state.committedEvents) ? state.committedEvents.length : null,
+        commands: (state.commands ?? []).map((cmd: Record<string, unknown>) => `${String(cmd.type)}:${String(cmd.status)}`) };
+    };
+    let journalBefore: Awaited<ReturnType<typeof canonicalJournal>> = null;
+    const boxCommands: string[] = [];
+    const box = c.replace ? { runner: { execute: async ({ command, args = [], timeoutMs }: { command: string; args?: string[]; timeoutMs?: number }) => {
+      // A stand-in for the box's command channel: shell commands run on this host, in the box directory.
+      const startedAt = new Date().toISOString();
+      boxCommands.push(`${command} ${args.find(arg => arg.startsWith("paperclip-")) ?? args[0] ?? ""}`.trim());
+      if (command !== "sh" && !command.startsWith(`${remoteCwd}/`)) {
+        return { pid: 0, startedAt, exitCode: 127, signal: null, timedOut: false, stdout: "", stderr: "not in box" };
+      }
+      const result = spawnSync(command, args, { cwd: remoteCwd, timeout: timeoutMs, encoding: "utf8" });
+      return { pid: result.pid, startedAt, exitCode: result.status, signal: result.signal, timedOut: false,
+        stdout: result.stdout ?? "", stderr: result.stderr ?? "" };
+    } }, effectiveCapabilities: { runnerWebSocketIngress: true } } : {};
+    let artifacts = {};
+    if (c.replace) {
+      // The box keeps its Runner and a provider pack bound to this session, so preparation stages nothing new.
+      const runtime = join(remoteCwd, ".paperclip-runtime", "paperclip-runner"), pack = join(runtime, "provider-pack");
+      const binary = defaultCapabilityRunnerdBinary(), artifact = readRunnerdArtifactBinding(binary);
+      const digest = (value: string | Buffer) => createHash("sha256").update(value).digest("hex");
+      await mkdir(join(pack, "dist"), { recursive: true });
+      await mkdir(join(runtime, "bin"), { recursive: true });
+      await copyFile(binary, join(runtime, "bin", "paperclip-runnerd"));
+      await copyFile(process.execPath, join(pack, "node"));
+      await writeFile(join(pack, "production-lock"), "test\n");
+      const payload = { target: { platform: process.platform, architecture: process.arch }, pins: { nodeMinimum: "20.0.0" },
+        compatibility: { pi_rpc: PROVIDER_PACK_COMPATIBILITY.pi_rpc }, pi_rpc: { resources: { path: "dist" } },
+        distDigest: `sha256:${digest("")}`, artifacts: { nodeCommand: { path: "node", sha256: `sha256:${digest(await readFile(process.execPath))}` },
+          productionLock: { path: "production-lock", sha256: `sha256:${digest("test\n")}` } } };
+      const packManifest = { schema: "paperclip-runner/remote-provider-pack/v1", payload, digest: `sha256:${digest(canonicalProviderPackJson(payload))}` };
+      await writeFile(join(pack, "provider-pack.json"), JSON.stringify(packManifest));
+      await writeFile(join(root, "provider-pack-authority.json"), JSON.stringify({ schema: "paperclip.remote-provider-pack-authority.v1",
+        manifest: packManifest, runnerArtifact: artifact, binding: { companyId, agentId, workspaceId: b, sessionId: normalizedSessionId,
+          runnerInstanceId, environmentLeaseId: b, remoteCwd, providerDigest: nativeSha256(execution.provider) } }), { mode: 0o600 });
+      artifacts = { runnerRemoteBinaryPath: binary, runnerRemoteProviderPackPath: pack, runnerIngressAuthorized: true };
+      await mkdir(join(sessionRoot, "runner"), { recursive: true, mode: 0o700 });
+      await mkdir(join(sessionRoot, "authority-epochs", "epoch-0123456789abcdef01234567"), { recursive: true, mode: 0o700 });
+      await writeFile(join(sessionRoot, "authority-epochs", "epoch-0123456789abcdef01234567", "runner-state.json"),
+        JSON.stringify(runnerState), { mode: 0o600 });
+      journalBefore = await canonicalJournal();
+    }
+
     const logs: string[] = [];
     let passedMigration = false, error: string | null = null, errorName: string | null = null, witness: string[] = [];
     let proof: Parameters<typeof ex.withRetiredAttachLaunch>[0]["receipt"] | undefined;
@@ -360,11 +449,11 @@ describe.skipIf(!support.supported)("reattach of a proven-exited retired Runner 
     } else if (claim?.kind === "reattach_remote_runner") {
       try {
         await ex.executePaperclipNativeSession({ db, execution, runnerInstanceId, useRunnerd: true, leaseOwner: claim.leaseOwner,
-          restartRecovery: claim as never,
+          restartRecovery: claim as never, ...artifacts,
           runnerExecutionTarget: { kind: "remote", transport: "sandbox", environmentId, leaseId: leaseB, remoteCwd, providerKey: "boat",
-            sandboxLeaseAcquisition: { outcome: c.breaks === "replacedBox" ? "replacement" : "resumed", providerLeaseId: boxB } } as never,
+            sandboxLeaseAcquisition: { outcome: c.breaks === "replacedBox" ? "replacement" : "resumed", providerLeaseId: boxB }, ...box } as never,
           onLog: async (_stream, chunk) => { if (chunk.includes("[paperclip-runner]")) logs.push(chunk.trim()); },
-          onExecutionLeaseAcquired: async () => { passedMigration = true; throw new Error(PROBE); } });
+          onExecutionLeaseAcquired: async () => { passedMigration = true; if (!c.replace) throw new Error(PROBE); } });
       } catch (err) {
         const e = err as Error;
         error = String(e.message).split("\n")[0]!.slice(0, 160);
@@ -387,7 +476,7 @@ describe.skipIf(!support.supported)("reattach of a proven-exited retired Runner 
     } : null;
     let dispatch: Observation["dispatch"] = null;
     const holds = (ex as { unsentAttachLiveJournalHolds?: typeof ex.unsentAttachLiveJournalHolds }).unsentAttachLiveJournalHolds;
-    if (passedMigration && holds && journalState) {
+    if (passedMigration && holds && journalState && !c.replace) {
       const attach = ex.soleUnsentRunAttachOf(journalState);
       const live = new DurablePrpControlPlane({ stateDirectory: join(root, "control-plane"), expectedRunnerVersion: "0.3.0",
         expectedRunnerDigest: `sha256:${createHash("sha256").update("probe").digest("hex")}`, identity });
@@ -506,6 +595,12 @@ describe.skipIf(!support.supported)("reattach of a proven-exited retired Runner 
           unusedTickets: tickets.filter(ticket => ticket.usedAt == null).length } : null;
       } finally { await live.stop(); }
     }
+    const journalAfter = c.replace ? await canonicalJournal() : null;
+    const replacement: Observation["replacement"] = c.replace ? { error, boxSessionKept: existsSync(join(sessionRoot, "authority-epochs")),
+      boxArchives: existsSync(dirname(sessionRoot)) ? readdirSync(dirname(sessionRoot)).filter(entry => entry.includes(".continuity-break-")) : [],
+      localArchives: existsSync(join(root, "continuity-breaks")) ? readdirSync(join(root, "continuity-breaks")) : [],
+      canonicalJournal: journalAfter, journalUnchanged: JSON.stringify(journalAfter) === JSON.stringify(journalBefore), backupKept: existsSync(join(backupRoot, "manifest.json")) } : undefined;
+    if (c.replace) out(`${name}.box`, boxCommands);
     const [runAfter] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, b));
     const [coordAfter] = await db.select().from(nativeRunFinalizations).where(and(eq(nativeRunFinalizations.runId, b),
       eq(nativeRunFinalizations.companyId, companyId)));
@@ -522,7 +617,7 @@ describe.skipIf(!support.supported)("reattach of a proven-exited retired Runner 
       historyCommandMatches: history?.retiredRunnerCommandId === commandId,
       ownCheckpointParts: Number(parts[0]?.n ?? 0), productProvesNeverAuthenticated: neverAuthenticated, journal,
       passedMigration, error, errorName, witness, quarantined, logs,
-      dispatch,
+      dispatch, ...(replacement ? { replacement } : {}),
       after: { runStatus: runAfter!.status, runErrorCode: runAfter!.errorCode ?? null, phase: coordAfter?.phase ?? null,
         failureCode: coordAfter?.failureCode ?? null },
     };
@@ -678,6 +773,19 @@ describe.skipIf(!support.supported)("reattach of a proven-exited retired Runner 
     expect(o.errorName).toBe("NativeCancellationPendingRecoveryError");
     expect(o.passedMigration).toBe(false);
     expect(o.quarantined).toBe(false);
+  }, 120_000);
+
+  it("RED: a resume that fails before the unsent attach is sent never replaces the kept session", async () => {
+    const o = await runCase("noreplace", { backupOwner: "A", stopProven: true, personStop: false, replace: true });
+    expect(o.claimKind).toBe("reattach_remote_runner");
+    expect(o.retiredCommandMatches).toBe(true);
+    expect({ quarantined: o.quarantined, passedMigration: o.passedMigration }).toEqual({ quarantined: false, passedMigration: true });
+    // The resume fails before any Runner starts on the box. The run fails retryable with the session kept: no new
+    // conversation, nothing archived or moved on the box or in the controller root, B's one pending attachment intact.
+    expect(o.error).toMatch(/^native_session_recovery_failed: /);
+    expect(o.replacement).toMatchObject({ boxSessionKept: true, boxArchives: [], localArchives: [], journalUnchanged: true,
+      canonicalJournal: { owner: "B", connections: 0, committed: 0, commands: ["run.attach:pending"] }, backupKept: true });
+    expect(o.after).toMatchObject({ runStatus: "failed", phase: "retryable_failure" });
   }, 120_000);
 
   // Case names give each company a distinct issue prefix.
