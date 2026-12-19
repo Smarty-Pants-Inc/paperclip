@@ -58,7 +58,9 @@ export function agentActionAuditService(db: Db) {
       const effectiveResponsibleUserId = sql<string | null>`coalesce(${activityLog.responsibleUserId}, ${heartbeatRuns.responsibleUserId})`;
       const conditions = [eq(activityLog.companyId, filters.companyId),
         dashboardActivityCondition(filters.dashboardUserId), dashboardAuditConversationCondition(filters.dashboardUserId),
-        sql<boolean>`${activityLog.entityType} <> 'case'`];
+        // Connection content deletion case rows (content-deletion-case.ts) carry a connection's full id and its case
+        // task; like case rows, they are not company activity.
+        sql<boolean>`${activityLog.entityType} not in ('case', 'connection_content_deletion_case')`];
       // Preserve the historical agent-audit query unless the caller opts into
       // the unified all-actors feed explicitly.
       if (filters.actorScope !== "all") conditions.push(isNotNull(activityLog.agentId));

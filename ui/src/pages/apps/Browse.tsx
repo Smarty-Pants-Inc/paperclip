@@ -737,7 +737,7 @@ export function Browse({ renderAccountDetails = (connection) => connection.conne
             : `${target.providerName} is no longer available to agents through this connection. Its saved credentials were deleted.`;
       pushToast(connectionRemovalToast({
         title: (deleteStoredContent || target.googleWorkspace) && !target.pool && target.kind !== "chat"
-          ? removed?.contentDeletionDisabled ? "Connection removed. Saved data is waiting for deletion." : "Connection removed. Deleting its saved data."
+          ? removed?.contentDeletionDisabled ? "Connection removed. Its saved data is kept." : "Connection removed. Deleting its saved data."
           : "Connection removed",
         body,
         providerAccess: removed?.removal?.providerAccess,
