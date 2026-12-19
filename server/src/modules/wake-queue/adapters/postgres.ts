@@ -2080,6 +2080,7 @@ export function createFreshIssueRunStore(
         ? await tx.select({
             id: agentWakeupRequests.id,
             reason: agentWakeupRequests.reason,
+            requestedByActorType: agentWakeupRequests.requestedByActorType,
             idempotencyKey: agentWakeupRequests.idempotencyKey,
             payload: agentWakeupRequests.payload,
           }).from(agentWakeupRequests).where(and(

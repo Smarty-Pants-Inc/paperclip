@@ -34,6 +34,7 @@ type SaveWakeReceipt =
 type DeferredCommentCandidate = {
   id: string;
   reason: string | null;
+  requestedByActorType: string | null;
   idempotencyKey: string | null;
   payload: unknown;
 };
@@ -92,6 +93,9 @@ type FreshIssueRunInput = {
 };
 
 function isOrdinaryBoardComment(wake: DeferredCommentCandidate): boolean {
+  // A handed-back peer message must keep its own delivery. A board Retry
+  // would claim the receipt but filter out its non-user comment id.
+  if (wake.reason === "issue_execution_same_name" && wake.requestedByActorType !== "user") return false;
   const payload = parseObject(wake.payload);
   const context = parseObject(payload[DEFERRED_WAKE_CONTEXT_KEY]);
   // Durable chat and interaction wakes carry their own actor, source, and session.
