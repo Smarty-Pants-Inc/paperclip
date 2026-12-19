@@ -2,7 +2,7 @@ import type { Request, Response } from "express";
 import type { SecretBindingTargetType } from "@paperclipai/shared";
 import { forbidden, HttpError, unauthorized } from "../errors.js";
 import { logger } from "../middleware/logger.js";
-import { responsibleUserAuthzShadowMode } from "../services/authorization.js";
+import { ownerPrimaryAccess, responsibleUserAuthzShadowMode } from "../services/authorization.js";
 import { dashboardConversationReadable, type DashboardConversationFields } from "../services/responsibility-privacy.js";
 import { getHiddenSettings } from "../services/settings-visibility.js";
 
@@ -343,7 +343,8 @@ export async function getAccessibleResource<T extends { companyId: string } & Da
   notFoundBody: Record<string, unknown> = { error: notFoundMessage },
 ): Promise<T | null> {
   const resolved = await resource;
-  if (!resolved || !hasCompanyAccess(req, resolved.companyId) || !dashboardConversationReadable(req.actor, resolved)) {
+  if (!resolved || !hasCompanyAccess(req, resolved.companyId) || (!dashboardConversationReadable(req.actor, resolved)
+      && !(req.app?.locals.paperclipDb && await ownerPrimaryAccess(req.app.locals.paperclipDb, req.actor, resolved.companyId)))) {
     res.status(404).json(notFoundBody);
     return null;
   }

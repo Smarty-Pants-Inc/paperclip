@@ -7,7 +7,10 @@ import {
   issueComments, issues, principalPermissionGrants, projects, userCompanyPreferences,
 } from "@paperclipai/db";
 import { createLocalAgentJwt } from "../agent-auth-jwt.js";
-import { authorizationService } from "../services/authorization.js";
+import {
+  authorizationService, canActorReadIssuePrivacy, canActorReadProjectPrivacy, issueReadSqlCondition, projectReadSqlCondition,
+} from "../services/authorization.js";
+import { getRunLogStore } from "../services/run-log-store.js";
 import { buildPaperclipWakePayload } from "../services/heartbeat/run-preparation.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
 import { recoveryPostgresSupport } from "./helpers/recovery-postgres.js";
@@ -297,27 +300,100 @@ describe.skipIf(!recoveryPostgresSupport.supported)("primary agents acting for d
     expect(await call(`/issues/${chat}/comments`, { body: "Restricted source" })).toBe(403);
   });
 
-  it("does not extend company scope or open another person's private project", async () => {
-    const { companyId, foreignCompanyId, person, call, chat } = await conversation("owner", "private");
-    const projectId = randomUUID(), personal = randomUUID(), foreign = randomUUID();
-    await server.db.insert(projects).values({ id: projectId, companyId, name: "Personal context", visibility: "private",
-      personalOwnerUserId: person, privacyOwnerUserId: person });
-    await server.db.insert(issues).values([
-      { id: personal, companyId, projectId, title: "Personal context", visibility: "private", privacyRootIssueId: personal, responsibleUserId: person },
-      { id: foreign, companyId: foreignCompanyId, title: "Separate company" },
-    ]);
-    await server.db.update(issues).set({ projectId }).where(and(eq(issues.companyId, companyId), eq(issues.id, chat)));
-    expect([403, 404]).toContain(await call(`/projects/${projectId}`));
-    expect([403, 404]).toContain(await call(`/companies/${companyId}/me/user-secrets`));
-    const otherAgent = randomUUID();
+  it("does not extend company scope or open user secrets", async () => {
+    const { companyId, foreignCompanyId, call } = await conversation("owner", "private");
+    const otherAgent = randomUUID(), foreign = randomUUID();
     await server.db.insert(agents).values({ companyId: foreignCompanyId, id: otherAgent, name: "Other company", status: "idle" });
+    await server.db.insert(issues).values({ id: foreign, companyId: foreignCompanyId, title: "Separate company" });
+    expect([403, 404]).toContain(await call(`/companies/${companyId}/me/user-secrets`));
     for (const read of ["task-sessions", "runtime-state"]) {
       expect([403, 404]).toContain(await call(`/agents/${otherAgent}/${read}`));
     }
     expect([403, 404]).toContain(await call(`/agents/${otherAgent}/wakeup`, { source: "on_demand" }));
-    for (const id of [personal, foreign, chat]) {
-      expect([403, 404]).toContain(await call(`/issues/${id}`));
-      expect([403, 404]).toContain(await call(`/issues/${id}/comments`, { body: "Not a peer message" }));
+    expect([403, 404]).toContain(await call(`/agents/${otherAgent}/pause`, {}));
+    expect([403, 404]).toContain(await call(`/issues/${foreign}`));
+    expect([403, 404]).toContain(await call(`/issues/${foreign}/comments`, { body: "Not a peer message" }));
+    expect([403, 404]).toContain(await call(`/issues/${foreign}/access-grants`));
+  });
+
+  const authorityCases = [
+    ["owner", true, true], ["instance_admin", true, true], ["member", true, false], ["owner", false, false],
+  ] as const;
+  it.each(authorityCases)("%s, primary=%s: private work, dashboard, run contents and access management", async (role, primary, allowed) => {
+    const { companyId, person, peer, chat, responseFor, agentId, runId: actorRunId, sender } = await conversation(role, "dashboard", primary);
+    const { db } = server;
+    const projectId = randomUUID(), personal = randomUUID(), task = randomUUID(), runId = randomUUID();
+    const marker = randomUUID(), secret = randomUUID();
+    await db.insert(projects).values({ id: projectId, companyId, name: "Personal context", visibility: "private",
+      personalOwnerUserId: person, privacyOwnerUserId: person });
+    await db.insert(issues).values([
+      { id: personal, companyId, projectId, title: "Personal context", visibility: "private", privacyRootIssueId: personal, responsibleUserId: person },
+      { id: task, companyId, title: "Private task", visibility: "private", privacyRootIssueId: task, responsibleUserId: person },
+    ]);
+    // A list, a single-row decision and a batched authorization must see the same audience.
+    const actor = { type: "agent" as const, source: "agent_jwt" as const, agentId, companyId, runId: actorRunId, onBehalfOfUserId: sender };
+    const [row] = await db.select().from(issues).where(and(eq(issues.companyId, companyId), eq(issues.id, task)));
+    expect.soft(await canActorReadIssuePrivacy(db, actor, row!), "single task").toBe(allowed);
+    expect.soft(await canActorReadProjectPrivacy(db, actor, { id: projectId, companyId, visibility: "private" }), "single project").toBe(allowed);
+    const visibleTasks = await db.select({ id: issues.id }).from(issues).where(and(eq(issues.companyId, companyId),
+      await issueReadSqlCondition(db, actor)));
+    for (const id of [personal, task, chat]) expect.soft(visibleTasks.some(r => r.id === id), "task list").toBe(allowed);
+    const visibleProjects = await db.select({ id: projects.id }).from(projects).where(and(eq(projects.companyId, companyId),
+      eq(projects.id, projectId), await projectReadSqlCondition(db, actor)));
+    expect.soft(visibleProjects.length, "project list").toBe(allowed ? 1 : 0);
+    const batch = await authorizationService(db).decideReads(actor, [
+      { type: "issue", companyId, issueId: task }, { type: "issue", companyId, issueId: chat }, { type: "project", companyId, projectId },
+    ]);
+    expect.soft(batch.map(r => r.allowed), "batch").toEqual([allowed, allowed, allowed]);
+    const log = getRunLogStore();
+    const handle = await log.begin({ companyId, agentId: peer, runId, newRun: true });
+    await log.append(handle, { stream: "stdout", chunk: marker, ts: new Date().toISOString() });
+    await log.finalize(handle);
+    await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId: peer, issueId: task, nativeIssueId: task,
+      status: "succeeded", runtimeMode: "native", invocationSource: "on_demand", contextSnapshot: { issueId: task },
+      logStore: handle.store, logRef: handle.logRef });
+    await db.insert(heartbeatRunEvents).values({ runId, companyId, agentId: peer, eventType: "turn.started", seq: 1,
+      payload: { marker, apiKey: secret } });
+    for (const path of [`/issues/${task}`, `/issues/${chat}`, `/projects/${projectId}`, `/issues/${personal}`,
+      `/issues/${task}/documents`, `/issues/${task}/access-grants`, `/heartbeat-runs/${runId}/events`, `/heartbeat-runs/${runId}/log`]) {
+      const res = await responseFor(path);
+      expect.soft(allowed ? [200] : [403, 404], path).toContain(res.status);
+      const text = await res.text();
+      if (path.startsWith("/heartbeat-runs/")) expect.soft(text.includes(marker), path).toBe(allowed);
+      expect.soft(text.includes(secret), "protected values stay masked").toBe(false);
     }
+    const comment = await responseFor(`/issues/${personal}/comments`, { body: "A project note" });
+    expect.soft(allowed ? [201] : [403, 404], "personal project comment").toContain(comment.status);
+    const grant = await responseFor(`/issues/${task}/access-grants`, { subjectType: "agent", subjectId: peer });
+    expect.soft(allowed ? [201] : [403, 404], "access grant").toContain(grant.status);
+    if (grant.status === 201) {
+      const saved = await grant.json() as { id: string; grantedByAgentId: string };
+      expect(saved.grantedByAgentId).toBe(agentId);
+      expect((await responseFor(`/issues/${task}/access-grants/${saved.id}/revoke`, {})).status).toBe(200);
+    }
+    if (allowed) {
+      // Losing the primary selection revokes the new reach on the very next request, even in this same run.
+      await db.update(userCompanyPreferences).set({ primaryAgentId: null }).where(and(
+        eq(userCompanyPreferences.companyId, companyId), eq(userCompanyPreferences.userId, sender)));
+      for (const path of [`/issues/${task}`, `/issues/${chat}`, `/heartbeat-runs/${runId}/events`, `/projects/${projectId}`]) {
+        expect([403, 404], path).toContain((await responseFor(path)).status);
+      }
+    }
+  });
+
+  it.each(authorityCases)("%s, primary=%s: manage a peer without becoming the board", async (role, primary, allowed) => {
+    const { peer, responseFor } = await conversation(role, "open", primary);
+    const changes = [
+      ["PATCH", "", { title: "Test title" }],
+      ["PUT", "/instructions-bundle/file", { path: "AGENTS.md", content: "Test instructions", baseRevisionId: null }],
+      ["POST", "/skills/sync", { desiredSkills: [], mode: "replace" }],
+      ["POST", "/pause", {}],
+    ] as const;
+    for (const [method, path, body] of changes) {
+      const response = await responseFor(`/agents/${peer}${path}`, body, method);
+      expect.soft(response.status, `${method} ${path}`).toBe(allowed ? 200 : 403);
+      await response.body?.cancel();
+    }
+    expect((await responseFor(`/agents/${peer}/runtime-state/reset-session`, {})).status).toBe(403);
   });
 });

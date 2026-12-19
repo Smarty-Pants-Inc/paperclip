@@ -667,8 +667,9 @@ function projectPrivacyCondition(actor: AuthorizationActor): SQL<boolean> {
       and m.principal_type = 'user' and m.principal_id = ${userId} and m.status = 'active'))`, own);
 }
 export async function canActorReadProjectPrivacy(db: Db | DbTransaction, actor: AuthorizationActor, project: ProjectPrivacyRow) {
+  const owner = await ownerPrimaryAccess(db, actor, project.companyId);
   return db.select({ id: projects.id }).from(projects)
-    .where(and(eq(projects.id, project.id), eq(projects.companyId, project.companyId), projectPrivacyCondition(actor)))
+    .where(and(eq(projects.id, project.id), eq(projects.companyId, project.companyId), owner ? undefined : projectPrivacyCondition(actor)))
     .limit(1).then(rows => rows.length > 0);
 }
 
@@ -795,8 +796,9 @@ function issuePrivacyCondition(actor: AuthorizationActor): SQL<boolean> {
       and m.principal_type = 'user' and m.principal_id = ${userId} and m.status = 'active'))`, own);
 }
 export async function canActorReadIssuePrivacy(db: Db | DbTransaction, actor: AuthorizationActor, issue: IssuePrivacyRow) {
+  const owner = await ownerPrimaryAccess(db, actor, issue.companyId);
   return db.select({ id: issues.id }).from(issues)
-    .where(and(eq(issues.id, issue.id), eq(issues.companyId, issue.companyId), issuePrivacyCondition(actor)))
+    .where(and(eq(issues.id, issue.id), eq(issues.companyId, issue.companyId), owner ? undefined : issuePrivacyCondition(actor)))
     .limit(1).then(rows => rows.length > 0);
 }
 
@@ -831,6 +833,20 @@ export async function agentPeerAccess(db: Db | DbTransaction, actor: Authorizati
   return (await primaryAgentOwners(db, companyId, actor.agentId, operation !== "contact")).length > 0;
 }
 
+/** Company-scoped authority of an owner's actual primary agent. Never infer it from a run's
+ * responsible person, and never extend it to a narrower tool scope or external authorizer. */
+export async function ownerPrimaryAccess(db: Db | DbTransaction, actor: AuthorizationActor, companyId: string) {
+  if (actor.type !== "agent" || !actor.agentId || actor.companyId !== companyId || actor.authorizingUserId
+    || (actor.keyScope && actor.keyScope.kind !== "standard")) return false;
+  return readOncePerRequest(`owner-primary:${companyId}:${actor.agentId}`, () => agentPeerAccess(db, actor, companyId, "manage"));
+}
+
+export async function canManagePrimaryPeer(db: Db | DbTransaction, actor: AuthorizationActor,
+  target: { id: string; companyId: string }) {
+  if (actor.agentId === target.id || !await ownerPrimaryAccess(db, actor, target.companyId)) return false;
+  return (await primaryAgentOwners(db, target.companyId, target.id)).length > 0;
+}
+
 /** Only actors known to pass without a lookup. Agent access depends on a primary binding. */
 export function primaryAgentRuleAlwaysAllows(actor: AuthorizationActor): boolean {
   if (actor.type === "none") return true;
@@ -858,6 +874,9 @@ function primaryAgentControlTarget(action: AuthorizationAction, resource: Author
 }
 
 export async function issueReadSqlCondition(db: Db | DbTransaction, actor: AuthorizationActor): Promise<SQL<boolean>> {
+  if (actor.companyId && await ownerPrimaryAccess(db, actor, actor.companyId)) {
+    return sql<boolean>`${issues.companyId} = ${actor.companyId}`;
+  }
   const personal = dashboardConversationCondition(actor);
   if (actor.authorizingUserId) return sql<boolean>`(${personal} and ${issuePrivacyCondition(actor)})`;
   if (issuePrivacyMode() !== "enforce") return personal;
@@ -869,6 +888,9 @@ export async function issueReadSqlCondition(db: Db | DbTransaction, actor: Autho
 
 /** SQL equivalent used for project list/search pushdown. */
 export async function projectReadSqlCondition(db: Db | DbTransaction, actor: AuthorizationActor): Promise<SQL<boolean>> {
+  if (actor.companyId && await ownerPrimaryAccess(db, actor, actor.companyId)) {
+    return sql<boolean>`${projects.companyId} = ${actor.companyId}`;
+  }
   if (actor.authorizingUserId) return projectPrivacyCondition(actor);
   if (issuePrivacyMode() !== "enforce") return sql<boolean>`true`;
   if (actor.source === "local_implicit" || actor.isInstanceAdmin) return sql<boolean>`true`;
@@ -3003,6 +3025,15 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
       }
       if (visibleIssueWriteDecision) return visibleIssueWriteDecision;
     }
+    // Only peer management, after the agent, scope and trust checks. This is not an
+    // instance-admin identity and grants no access to secrets or company settings.
+    if (input.resource.type === "agent" && input.resource.agentId && isSimpleAssignableAgentStatus(actorAgent.status)
+        && (input.action === "agent_config:read" || input.action === "agent_config:update"
+          || input.action === "agent_instructions:update" || input.action === "skill_config:update")
+        && await canManagePrimaryPeer(db, input.actor, { companyId, id: input.resource.agentId })) {
+      return allow({ action: input.action, reason: "allow_role_default", explanation: "An owner's primary agent may manage a peer primary agent." });
+    }
+
     if (
       input.action === "agent_config:update" &&
       input.resource.type === "agent" &&
@@ -3140,6 +3171,13 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
       snapshot.userExists && snapshot.activeMembership
         ? "RESPONSIBLE_USER_UNAUTHORIZED"
         : "RESPONSIBLE_USER_UNAVAILABLE";
+
+    if (agentDecision.reason === "allow_role_default" && input.resource.type === "agent"
+        && (input.action === "agent_config:read" || input.action === "agent_config:update"
+          || input.action === "agent_instructions:update" || input.action === "skill_config:update")
+        && snapshot.userExists && snapshot.activeMembership && snapshot.activeMembership.membershipRole !== "viewer") {
+      return agentDecision;
+    }
 
     if (
       activeResponsibleUserCanAuthorizeAgentGrantedSkillChange(
@@ -3283,6 +3321,11 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
           explanation: `Agent interaction is disabled by ${denial.permission}. A human permission manager can change this setting.` };
       }
     }
+    // The privacy layer is last: keep all earlier authorization and interaction decisions.
+    if (intersectedDecision.allowed && input.actor.type === "agent" && input.actor.agentId
+        && (input.action === "issue:read" || input.action === "project:read")
+        && await batchRead(`owner-primary:${input.resource.companyId}:${input.actor.agentId}:${input.actor.keyScope?.kind}:${Boolean(input.actor.authorizingUserId)}`,
+          () => ownerPrimaryAccess(db, input.actor, input.resource.companyId))) return intersectedDecision;
     if (
       input.action === "project:read"
       && input.resource.type === "project"
