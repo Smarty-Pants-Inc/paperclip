@@ -1058,15 +1058,18 @@ export function createPostgresRunDispatchAdapter(
         factsResult.facts.retryReasonKind !== "native_safe_replacement";
 
       if (!gate.allowed && !isLegacyMissingIssueException) {
-        const removalWait = gate.issueId && gate.errorCode === "issue_dependencies_blocked"
+        // A pending response can close the gate before dependency evaluation.
+        const removalWait = gate.issueId && (gate.errorCode === "issue_dependencies_blocked" || gate.errorCode === "issue_waiting_for_response")
           ? await settleRefusedRemoval(tx, run, gate.issueId, "pending") : undefined;
+        const errorCode = removalWait ? "issue_dependencies_blocked" : gate.errorCode;
+        const reason = removalWait ? `Waiting for ${removalWait.waitFor} before starting work` : gate.reason;
         const cancelled = await cancelSuppressedRetryInTx(tx as unknown as Db, {
           removalWait,
           runId: input.runId,
           companyId: input.companyId,
           now,
-          reason: gate.reason,
-          errorCode: gate.errorCode,
+          reason,
+          errorCode,
           issueId: gate.issueId,
           details: gate.details,
         });
@@ -1074,8 +1077,8 @@ export function createPostgresRunDispatchAdapter(
           ? {
               outcome: {
                 outcome: "gate_suppressed" as const,
-                reason: gate.reason,
-                errorCode: gate.errorCode,
+                reason,
+                errorCode,
               },
               telemetryRun: cancelled.run,
             }
