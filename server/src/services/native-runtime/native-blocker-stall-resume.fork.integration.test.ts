@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { appendFile, readFile } from "node:fs/promises";
 import { eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import { agents, agentWakeupRequests, authUsers, companies, companyMemberships, completionContracts, createDb, environmentLeases, heartbeatRunEvents,
+import { agents, agentWakeupRequests, approvals, authUsers, companies, companyMemberships, completionContracts, createDb, environmentLeases, issueApprovals, heartbeatRunEvents,
   heartbeatRuns, issueAccessGrants, issueComments, issueRecoveryActions, issueRelations, issues, nativeRunFinalizations, statusDecisions, type Db } from "@paperclipai/db";
 import { CONTROL_PLANE_CONFORMANCE_OPEN, CONTROL_PLANE_CONFORMANCE_RESULT, CONTROL_PLANE_CONFORMANCE_TERMINAL } from "../../vendor/paperclip-runner/testing.js";
 import { providerTraceStore } from "../provider-trace-store.js";
@@ -13,6 +13,7 @@ import { finalizeNativeRun } from "./native-run-finalizer.js";
 import { createIsolatedTestHome } from "../../__tests__/helpers/isolated-test-home.js";
 import { startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
 import { authorizationService } from "../authorization.js";
+import { preparedRunInteractionDeliveryDenied } from "../agent-interaction-delivery.js";
 import { heartbeatService, shouldAutoCheckoutIssueForWake } from "../heartbeat.js";
 import { hasPendingRunCleanup } from "../execution-blocker.js";
 import { issueService } from "../issues.js";
@@ -135,6 +136,16 @@ describe("same-run handover for a blocked task's stall notification", () => {
     expect(await read(tx)).toMatchObject({ issue: { status: "blocked", executionRunId: null }, run: { status: "cancelled" } });
   }));
 
+  it("checks the saved notification again when access changes after claim but before dispatch", () => withWaiter(async tx => {
+    const [claim] = await due(tx);
+    expect(claim?.runId).toBe(runId);
+    const { run } = await read(tx);
+    expect(await preparedRunInteractionDeliveryDenied(tx, run)).toBe(false);
+    await tx.update(issueAccessGrants).set({ revokedAt: new Date() }).where(eq(issueAccessGrants.issueId, blocker));
+    expect(await preparedRunInteractionDeliveryDenied(tx, run)).toBe(true);
+    expect((await read(tx)).run.runnerProfileJson).toEqual(run.runnerProfileJson);
+  }));
+
   it("reclaims only the same stalled notification, not the blocked deliverable", () => withWaiter(async tx => {
     const before = await read(tx);
     expect(before.issue).toMatchObject({ status: "blocked", executionRunId: runId });
@@ -146,7 +157,7 @@ describe("same-run handover for a blocked task's stall notification", () => {
       wake: { status: "claimed", runId }, owner: { phase: "observed", leaseOwner: claims[0]!.leaseOwner, attempt: 0 } });
   }));
 
-  it("does not check out a blocked parent when its stalled child remains but its last explicit blocker is gone", () => withWaiter(async tx => {
+  it.each([false, true])("keeps a blocked parent through a stalled child notice, pending approval = %s", approval => withWaiter(async tx => {
     await tx.update(issues).set({ parentId: issueId }).where(eq(issues.id, blocker));
     await tx.delete(issueRelations).where(eq(issueRelations.issueId, blocker));
     const block = { unblockDescriptor: { owner: "board" as const, action: "Resolve the child escalation" },
@@ -182,12 +193,16 @@ describe("same-run handover for a blocked task's stall notification", () => {
       continuation: { kind: "response_wake", summary: "Wait for input", idempotencyKey: `response:${runId}` } },
       terminal: { ...CONTROL_PLANE_CONFORMANCE_TERMINAL, reportedWorkDisposition: "yielded", turnTerminalState: "completed", runTerminalState: "succeeded" } });
     await tx.update(nativeRunFinalizations).set({ leaseOwner: null, leaseExpiresAt: null }).where(eq(nativeRunFinalizations.runId, runId));
+    if (approval) {
+      const [gate] = await tx.insert(approvals).values({ companyId, type: "hire_agent", status: "pending", payload: {} }).returning();
+      await tx.insert(issueApprovals).values({ companyId, issueId, approvalId: gate!.id });
+    }
     await finalizeNativeRun({ db: tx, runId, workspaceFinalizeStatus: "succeeded", projectRunStatus: true });
     const after = await read(tx);
     expect(after.owner.phase).toBe("committed");
     expect(after.issue).toMatchObject({ status: "blocked", ...block });
     const [decision] = await tx.select().from(statusDecisions).where(eq(statusDecisions.id, after.owner.decisionId!));
-    expect(decision).toMatchObject({ toStatus: "blocked", reasonCode: "response_wake_waiting_for_input" });
+    expect(decision).toMatchObject({ toStatus: "blocked", reasonCode: approval ? "governed_response_waiting" : "response_wake_waiting_for_input" });
   }));
 
   it.each(["current", "obsolete"])("a board Stop wins before the second cancellation fence: %s", kind => withWaiter(async tx => {
