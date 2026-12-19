@@ -634,6 +634,82 @@ describeAttentionEmbeddedPostgres("removing the last dependency of a blocked tas
       .toEqual([["issue_commented", comment!.id, undefined]]);
   });
 
+  it.each(["confirmation", "approval"])("restores the %s arriving before preparation retry promotion", async kind => {
+    const { companyId, issueId, agentId, heartbeat, targetId, busy, boardApp } = await queuedRemoval("after checkout", "edge");
+    let path: string;
+    if (kind === "confirmation") {
+      const card = await issueThreadInteractionService(h.db).create({ id: issueId, companyId }, {
+        kind: "request_confirmation", continuationPolicy: "wake_assignee_on_accept", payload: { version: 1, prompt: "Release?" },
+      }, { agentId });
+      path = `/api/issues/${issueId}/interactions/${card.id}/accept`;
+    } else {
+      const [approval] = await h.db.insert(approvals).values({ companyId, type: "request_board_approval", status: "pending",
+        requestedByAgentId: agentId, payload: { title: "Release?" } }).returning();
+      await issueApprovalService(h.db).link(issueId, approval!.id, { userId });
+      path = `/api/approvals/${approval!.id}/approve`;
+    }
+    const retry = () => h.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, targetId));
+    const [scheduled] = await retry();
+    expect((await heartbeat.promoteDueScheduledRetries(scheduled!.scheduledRetryAt!)).runIds).not.toContain(targetId);
+    expect.soft(await retry()).toMatchObject([{ status: "cancelled", error: null, errorCode: "issue_dependencies_blocked",
+      resultJson: { cancellation: { expected: true, initiator: { type: "system" } } } }]);
+    const [task] = await h.db.select().from(issues).where(eq(issues.id, issueId));
+    expect.soft(task).toMatchObject({ status: "blocked", executionRunId: null, checkoutRunId: null });
+    expect.soft((await taskInterruptionPresentation(h.db, task!))?.canRetry).not.toBe(true);
+    expect.soft((await heartbeat.reconcileStrandedAssignedIssues({ companyId, issueId })).escalated).toBe(0);
+    await h.db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, busy!.id));
+    await request(boardApp()).post(path).send({}).expect(200);
+    await heartbeat.drainActiveRunExecutions();
+    const runs = await h.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.issueId, issueId));
+    expect(runs.filter(r => r.stdoutExcerpt?.includes("dependency-ready") && r.contextSnapshot?.wakeReason !== "issue_disposition_repair")
+      .map(r => r.contextSnapshot?.wakeReason)).toEqual([kind === "approval" ? "approval_approved" : "issue_commented"]);
+  });
+
+  it.each(["REST", "native"])("does not replay a %s completion over a scheduled removal retry's independent block", async source => {
+    const { companyId, issueId, agentId, reviewerId, patch, heartbeat, targetId, busy, boardApp } = await queuedRemoval(
+      source === "REST" ? "after checkout" : "workspace busy", "edge");
+    const next = await h.insertIssue({ companyId, identifier: "DEP-3", title: "New prerequisite", status: "in_progress", assigneeAgentId: reviewerId });
+    await patch({ blockedByIssueIds: [next] });
+    if (source === "REST") await request(boardApp()).patch(`/api/issues/${next}`).send({ status: "done" }).expect(200);
+    else {
+      await commitNativeStatusDecision(await nativeDecision(companyId, next, reviewerId, "done"));
+      await heartbeat.dispatchPendingNativeStatusWakeups({ companyId });
+    }
+    const receipts = () => h.db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, companyId),
+      eq(agentWakeupRequests.agentId, agentId), sql`${agentWakeupRequests.payload}->>'resolvedBlockerIssueId' = ${next}`));
+    // The REST route publishes after responding. Observe its receipt, never repeat the edit.
+    await expect.poll(async () => (await receipts()).length).toBeGreaterThan(0);
+    expect.soft((await receipts()).map(row => [row.status, row.runId])).toEqual(
+      Array(source === "REST" ? 1 : 2).fill(["coalesced", targetId]));
+    const [retry] = await h.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, targetId));
+    expect((await heartbeat.promoteDueScheduledRetries(retry!.scheduledRetryAt!)).runIds).toContain(targetId);
+    // A person records a separate wait while the retry is running, before its lease is released.
+    const unblockDescriptor = { owner: "board", action: "Wait for sign-off." };
+    const server = boardApp().listen(0, "127.0.0.1");
+    await once(server, "listening");
+    try {
+      const address = server.address();
+      if (!address || typeof address === "string") throw new Error("No test listener");
+      const taskUrl = `http://127.0.0.1:${address.port}/api/issues/${issueId}`;
+      const script = `if (process.env.PAPERCLIP_RUN_ID === '${targetId}') {
+        const response = await fetch('${taskUrl}', { method: 'PATCH', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(${JSON.stringify({ status: "blocked", unblockDescriptor })}) });
+        if (!response.ok) throw new Error(String(response.status));
+      } console.log('dependency-ready')`;
+      await h.db.update(agents).set({ adapterConfig: { command: process.execPath, args: ["--input-type=module", "-e", script], cwd: process.cwd() } })
+        .where(eq(agents.id, agentId));
+      await h.db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, busy!.id));
+      await heartbeat.resumeQueuedRunsForAgent(companyId, agentId);
+      await heartbeat.drainActiveRunExecutions();
+      await heartbeat.resumeDeferredExecutionReceipts({ companyId });
+      await heartbeat.drainActiveRunExecutions();
+    } finally { server.close(); }
+    const runs = await h.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.issueId, issueId));
+    expect.soft(runs.filter(r => r.stdoutExcerpt?.includes("dependency-ready") && r.contextSnapshot?.wakeReason !== "issue_disposition_repair")
+      .map(r => r.id)).toEqual([targetId]);
+    expect(await issueService(h.db).getById(issueId)).toMatchObject({ status: "blocked", unblockDescriptor });
+  });
+
   it.each(["checkout", "retry checkout", "workspace promotion", "preparation promotion", "admission"])(
     "settles a prerequisite introduced before removal %s", async phase => {
     const promotion = phase.endsWith("promotion");
