@@ -1,0 +1,113 @@
+// test-budget:allow-standalone-db: Exercise the native status transaction on the same database as its system retry chain.
+import { randomUUID } from "node:crypto";
+import { and, eq, sql } from "drizzle-orm";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { agents, agentWakeupRequests, authUsers, companies, completionContracts, createDb, heartbeatRuns,
+  issueComments, issues, issueThreadInteractions, statusDecisions } from "@paperclipai/db";
+import { startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
+import type { PrpEvent, PrpStructuredRunResult } from "../../vendor/paperclip-runner/index.js";
+import { CONTROL_PLANE_CONFORMANCE_RESULT, CONTROL_PLANE_CONFORMANCE_TERMINAL } from "../../vendor/paperclip-runner/testing.js";
+import { NATIVE_COMPLETION_CONTRACT_SCHEMA } from "./completion-contracts.js";
+import { finalizeNativeRun, recoverCommittedNativeChatResponse } from "./native-run-finalizer.js";
+import { PaperclipControlPlanePort } from "./paperclip-control-plane-port.js";
+
+// The system retries preparation, not the person's identity. The copied wake
+// context is identical even in cases that must not publish an answer.
+describe("Board answer after interrupted preparation", () => {
+  let temporary: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
+  let db: ReturnType<typeof createDb>;
+  const companyId = randomUUID(), agentId = randomUUID(), userId = "board-user";
+  const answer = "The report is ready.";
+
+  beforeAll(async () => {
+    temporary = await startEmbeddedPostgresTestDatabase("board-retry-");
+    db = createDb(temporary.connectionString);
+    await db.insert(authUsers).values({ id: userId, name: "Reporter", email: "report@example.test", createdAt: new Date(), updatedAt: new Date() });
+    await db.insert(companies).values({ id: companyId, name: "Board replies", issuePrefix: "BRP" });
+    await db.insert(agents).values({ id: agentId, companyId, name: "Reporter", adapterType: "paperclip_runner", status: "running" });
+  }, 60_000);
+  afterAll(async () => {
+    await db?.$client.end({ timeout: 1 });
+    await temporary?.cleanup();
+  });
+
+  async function attempt(scenario: string) {
+    const issueId = randomUUID(), contractId = randomUUID(), sessionId = randomUUID(), runnerId = randomUUID();
+    const commentId = randomUUID();
+    await db.insert(issues).values({ id: issueId, companyId, title: "Report", status: "in_progress", assigneeAgentId: agentId });
+    await db.insert(completionContracts).values({ id: contractId, companyId, issueId, revision: 1,
+      schemaVersion: NATIVE_COMPLETION_CONTRACT_SCHEMA, policyVersion: "standalone-v1", risk: "low",
+      completionAuthority: "agent_claim_policy", incompleteCriteriaPolicy: "preserve_non_terminal",
+      contractJson: { revision: "standalone-v1", objective: "Report", criteria: [{ id: "objective", requirement: "Report" }] },
+      canonicalSha256: "board-contract", createdByActorType: "system", createdByActorId: "test" });
+    const asked = new Date(Date.now() - 60_000);
+    const agentWake = scenario === "agent";
+    await db.insert(issueComments).values({ id: commentId, companyId, issueId, body: "Is the report ready?",
+      authorType: agentWake ? "agent" : "user", authorAgentId: agentWake ? agentId : null, authorUserId: agentWake ? null : userId,
+      createdAt: asked, updatedAt: scenario === "edited" ? new Date() : asked, deletedAt: scenario === "deleted" ? new Date() : null });
+    const hops = scenario === "direct" ? 0 : scenario === "two retries" ? 2 : 1;
+    let parent: string | null = null;
+    for (let index = 0; index <= hops; index++) {
+      const id = randomUUID(), wakeId = randomUUID(), last = index === hops;
+      const reason = scenario === "other lane" ? "provider_overloaded" : "interrupted_preparation";
+      await db.insert(heartbeatRuns).values({ id, companyId, agentId, issueId, runtimeMode: "native", nativeIssueId: issueId,
+        nativeSessionId: sessionId, responsibleUserId: userId, runnerInstanceId: last ? runnerId : randomUUID(),
+        completionContractId: contractId, completionContractSha256: "board-contract", status: last ? "succeeded" : "failed",
+        startedAt: new Date(Date.now() - 30_000 + index * 1000), finishedAt: new Date(Date.now() - 29_500 + index * 1000),
+        retryOfRunId: scenario === "no parent" ? null : parent, scheduledRetryReason: parent ? reason : null,
+        scheduledRetryAttempt: index, errorCode: last ? null : "adapter_failed",
+        resultJson: last ? null : { executionRecovery: { kind: "bootstrap", providerWorkStarted: scenario === "provider started" },
+          ...(scenario === "Stop" ? { personStop: { requestedAt: asked.toISOString() } } : {}) },
+        contextSnapshot: { issueId, source: "issue.comment.reopen", commentId, wakeCommentId: commentId, wakeCommentIds: [commentId] } });
+      await db.insert(agentWakeupRequests).values({ id: wakeId, companyId, agentId, runId: id, source: "automation",
+        reason: "issue_reopened_via_comment", triggerDetail: "system", status: last ? "claimed" : "failed",
+        requestedByActorType: parent ? "system" : agentWake ? "agent" : "user",
+        requestedByActorId: parent ? null : agentWake ? agentId : scenario === "wrong actor" ? "someone-else" : userId,
+        payload: parent ? { issueId, retryOfRunId: parent, retryReason: reason }
+          : scenario === "no comment binding" ? { issueId } : { issueId, commentId } });
+      await db.update(heartbeatRuns).set({ wakeupRequestId: wakeId }).where(eq(heartbeatRuns.id, id));
+      parent = id;
+    }
+    const runId = parent!;
+    if (scenario === "new input") await db.insert(issueComments).values({ companyId, issueId,
+      authorType: "user", authorUserId: userId, body: "Use the updated numbers instead." });
+    if (scenario === "card") await db.insert(issueThreadInteractions).values({ companyId, issueId,
+      kind: "ask_user_questions", status: "pending", sourceRunId: runId, createdByAgentId: agentId,
+      payload: { version: 1, questions: [{ id: "format", prompt: "Which format?", selectionMode: "single", required: true,
+        options: [{ id: "pdf", label: "PDF" }] }] } });
+    const port = new PaperclipControlPlanePort(db, { companyId, issueId, runId, agentId, sessionId,
+      completionContractId: contractId, completionContractSha256: "board-contract", sourceInstanceId: runnerId,
+      controlPlaneSourceInstanceId: "board-control" });
+    await port.openRun({ identity: { companyId, issueId, runId, agentId, sessionId }, backendKind: "mock", sourceInstanceId: runnerId });
+    const result: PrpStructuredRunResult = { ...CONTROL_PLANE_CONFORMANCE_RESULT, reportedWorkDisposition: "yielded",
+      summary: answer, evidence: [], verification: [], attentionRequests: [],
+      continuation: { kind: "response_wake", summary: "Await a reply", idempotencyKey: `wait-${runId}` } };
+    const event = (seq: number, eventType: PrpEvent["eventType"], payload: Record<string, unknown>): PrpEvent => ({
+      schema: "paperclip.prp.event.v1", schemaVersion: 1, sourceKind: "runner", sourceInstanceId: runnerId,
+      sourceSeq: seq, sourceEventId: `${runId}:${seq}`, runId, normalizedSessionId: sessionId, turnId: "turn-1",
+      priority: 0, emittedAt: new Date().toISOString(), eventType, payload });
+    await port.appendEvent(event(1, "run.result.proposed", { ...result }));
+    if (scenario !== "no final") await port.appendEvent(event(2, "item.completed", { kind: "agentMessage", channel: "final", text: answer }));
+    await port.completeRun({ result, terminal: { ...CONTROL_PLANE_CONFORMANCE_TERMINAL, reportedWorkDisposition: "yielded" }, callerResultId: `${runId}:result` });
+    return { runId, issueId, commentId };
+  }
+
+  it.each(["direct", "retry", "two retries", "agent", "no parent", "wrong actor", "no comment binding", "other lane",
+    "provider started", "edited", "deleted", "new input", "Stop", "card", "no final"])("publishes only an authorized answer: %s", async scenario => {
+    const { runId, issueId, commentId } = await attempt(scenario);
+    const publish = ["direct", "retry", "two retries"].includes(scenario);
+    for (let pass = 0; pass < 2; pass++) {
+      await finalizeNativeRun({ db, runId, workspaceFinalizeStatus: "succeeded", projectRunStatus: true });
+      await recoverCommittedNativeChatResponse(db, { companyId, issueId, runId });
+      const [decision] = await db.select().from(statusDecisions).where(eq(statusDecisions.runId, runId));
+      expect(decision).toBeTruthy();
+      const replies = await db.select({ body: issueComments.body }).from(issueComments).where(and(
+        eq(issueComments.issueId, issueId), eq(issueComments.createdByRunId, runId), eq(issueComments.authorAgentId, agentId)));
+      expect(replies, `${scenario}: ${decision.reasonCode}`).toEqual(publish ? [{ body: answer }] : []);
+      if (publish) expect(decision).toMatchObject({ reasonCode: "board_response_waiting", decisionJson: {
+        boardResponseWait: { runId, sourceCommentId: commentId, sourceUserId: userId } } });
+      else if (scenario !== "card") expect(decision.reasonCode).toBe("response_wake_waiting_for_input");
+    }
+    expect(await db.execute(sql`select id from heartbeat_runs where issue_id = ${issueId} and status in ('running', 'queued')`)).toHaveLength(0);
+  });
+});
