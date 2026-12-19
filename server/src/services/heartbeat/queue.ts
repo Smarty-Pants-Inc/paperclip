@@ -6109,7 +6109,17 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             const holder = activeExecutionRun;
             // A cap successor can be cancelled before its first turn. Keep each
             // arrival off both that run and unrelated deferred receipts.
-            const capContinuation = holder.contextSnapshot?.livenessContinuationReason === NATIVE_TOOL_CALL_LIMIT_CODE;
+            let capRunId = holder.contextSnapshot?.livenessContinuationReason === NATIVE_TOOL_CALL_LIMIT_CODE ? holder.id : null;
+            // Finalization can commit the successor before the source projects
+            // its terminal status. Running still wins the holder lookup then.
+            if (!capRunId && holder.status === "running" && holder.runtimeMode === "native" && holder.driverKind === "pi_rpc") {
+              const [cap] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+                eq(heartbeatRuns.companyId, issue.companyId), eq(heartbeatRuns.retryOfRunId, holder.id),
+                inArray(heartbeatRuns.status, ["scheduled_retry", "queued"]), eq(heartbeatRuns.agentId, holder.agentId),
+                eq(heartbeatRuns.issueId, issue.id), eq(heartbeatRuns.scheduledRetryReason, NATIVE_TOOL_CALL_LIMIT_CODE),
+              )).limit(1);
+              capRunId = cap?.id ?? null;
+            }
             const recheckDeferredQuota = async () => {
               if (holder.status !== "scheduled_retry" || holder.scheduledRetryReason !== PROVIDER_LIMIT_WAIT_RETRY_REASON ||
                   holder.resultJson?.quotaInputHeld !== true || holder.agentId !== agentId || issue.assigneeAgentId !== agentId ||
@@ -6146,7 +6156,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                 wakeupRequestId: activeExecutionRun.wakeupRequestId,
               },
               // The waiting run takes no new input: the wake is saved, never merged into it.
-              allowRunCoalescing: capContinuation || isConversation(issue) || pendingResumeHold || holder.otherQuotaAuthor ||
+              allowRunCoalescing: capRunId || isConversation(issue) || pendingResumeHold || holder.otherQuotaAuthor ||
                 (exactResume && (opts.failedRunId || maintenance || enrichedContextSnapshot.forceFreshSession === true)) ? false : opts.allowRunCoalescing,
               durableReceipt: receiptRequest
                 ? {
@@ -6163,7 +6173,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               contextSnapshot: enrichedContextSnapshot,
               source,
               triggerDetail,
-              payload: capContinuation ? { ...payload, deferredBehindCapRunId: holder.id } : payload,
+              payload: capRunId || payload?.deferredBehindCapRunId ? { ...payload, deferredBehindCapRunId: capRunId } : payload,
               requestedByActorType: opts.requestedByActorType ?? null,
               requestedByActorId: opts.requestedByActorId ?? null,
               idempotencyKey: opts.idempotencyKey ?? null,
@@ -6704,7 +6714,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     // A reviewed chat run attests one conversation, so never fold another
     // conversation's reply into it; that reply queues its own run instead.
     const coalescedTargetRun = rawCoalescedTarget &&
-      (hasRetainedExternalChatRetry(rawCoalescedTarget.contextSnapshot) ||
+      (rawCoalescedTarget.contextSnapshot?.livenessContinuationReason === NATIVE_TOOL_CALL_LIMIT_CODE ||
+        hasRetainedExternalChatRetry(rawCoalescedTarget.contextSnapshot) ||
         wakeChatConversationsConflict(rawCoalescedTarget.contextSnapshot, enrichedContextSnapshot))
       ? null
       : filterZombieCoalesceTarget(rawCoalescedTarget, liveRunExecutions);

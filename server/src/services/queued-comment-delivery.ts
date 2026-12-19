@@ -1,6 +1,8 @@
 import { and, desc, eq, inArray, isNotNull, isNull, sql, type SQL, type SQLWrapper } from "drizzle-orm";
 import { activityLog, agentWakeupRequests, chatCompletionDeliveries, heartbeatRunEvents, heartbeatRuns, issueComments, issues,
   issueThreadInteractions, type Db } from "@paperclipai/db";
+import { isUuidLike } from "@paperclipai/shared";
+import { NATIVE_TOOL_CALL_LIMIT_CODE } from "./native-runtime/native-tool-call-limit.js";
 import { ANTIGRAVITY_SWARM_REQUESTED_ACTION } from "./antigravity-swarm-refusal.js";
 import { appendHeartbeatRunEvent } from "./heartbeat-run-events.js";
 import { PROSE_BESIDE_CARD_REPLY_KEY_PREFIX } from "./chat-prose-beside-card.js";
@@ -10,6 +12,35 @@ import { agentDirectoryPreparationWaitPredicate } from "./pre-dispatch-execution
 export const EXTERNAL_CHAT_MESSAGE_WAKE_REASON = "External chat message received";
 /** The mutation an inbound chat message wake records. */
 export const EXTERNAL_CHAT_MESSAGE_WAKE_MUTATION = "chat_message_received";
+
+/** A cap can delay an independently admitted message until after Done. Verify
+ * its original receipt at release, then the exact promoted binding at dispatch.
+ * This permits reading the message, not reopening the task. */
+export async function isCapDeferredMessage(db: Db, input: {
+  companyId: string; issueId: string; agentId: string; commentId: string;
+} & ({ wakeId: string } | { runId: string })): Promise<boolean> {
+  const { companyId, issueId, agentId, commentId } = input;
+  if (!isUuidLike(commentId)) return false;
+  const w = agentWakeupRequests;
+  const [receipt] = await db.select({ capId: sql<string>`${w.payload}->>'deferredBehindCapRunId'` })
+    .from(w).innerJoin(issueComments, and(eq(issueComments.companyId, companyId), eq(issueComments.issueId, issueId),
+      eq(issueComments.id, commentId), isNull(issueComments.deletedAt)))
+    .where(and(eq(w.companyId, companyId), eq(w.agentId, agentId),
+      eq(w.reason, "wakeId" in input ? "issue_execution_deferred" : "issue_execution_promoted"),
+      sql`${w.payload}->>'issueId' = ${issueId} and ${w.payload}->>'commentId' = ${commentId}`,
+      "wakeId" in input ? and(eq(w.id, input.wakeId), eq(w.status, "deferred_issue_execution"), isNull(w.runId))
+        : and(eq(w.runId, input.runId), sql`${w.id} = (select wakeup_request_id from heartbeat_runs
+            where id = ${input.runId} and company_id = ${companyId} and agent_id = ${agentId} and issue_id = ${issueId})`),
+      sql`((${w.requestedByActorType} = 'agent' and ${w.requestedByActorId} = ${issueComments.authorAgentId}::text
+          and ${issueComments.authorAgentId} <> ${agentId} and ${w.payload}#>>'{_paperclipWakeContext,wakeReason}' = 'issue_commented')
+        or (${w.requestedByActorType} = 'system' and ${w.requestedByActorId} = 'agentmail' and ${issueComments.authorType} = 'system'
+          and ${w.payload}#>>'{_paperclipWakeContext,wakeReason}' = 'email_received'))`));
+  if (!receipt?.capId || !isUuidLike(receipt.capId)) return false;
+  const [cap] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+    eq(heartbeatRuns.id, receipt.capId), eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.issueId, issueId),
+    eq(heartbeatRuns.agentId, agentId), eq(heartbeatRuns.scheduledRetryReason, NATIVE_TOOL_CALL_LIMIT_CODE)));
+  return Boolean(cap);
+}
 
 /** Validate the whole saved queue, preserving order and original authors.
  * Call again under the task lock before adopting IDs into a new run.

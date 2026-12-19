@@ -188,7 +188,8 @@ export interface WakeQueueTransaction {
     issueId: string;
     finishingRunId: string;
     commentIds: string[];
-  }): Promise<{ allSelfAuthored: boolean; includesPersonComment: boolean }>;
+    capWakeId?: string;
+  }): Promise<{ allSelfAuthored: boolean; includesPersonComment: boolean; waitedForCap?: boolean }>;
   /** Proves all candidate comments only report completed child work in the finishing parent's own run. */
   isCompletedDelegationMention(input: {
     companyId: string;

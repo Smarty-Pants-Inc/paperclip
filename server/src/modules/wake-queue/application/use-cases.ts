@@ -427,6 +427,7 @@ async function promoteDeferredWake(
 ): Promise<ReleaseTransactionResult | null> {
   let currentIssue = issue;
   let shouldReopen = false;
+  let deliverWithoutReopening = false;
   const freshDeferredCommentIds = workingCandidate.deferredCommentIds.filter(id => !bindingOnlyCommentIds.has(id));
   const freshQueuedCommentIds = workingCandidate.queuedCommentIds.filter(id => !bindingOnlyCommentIds.has(id));
   if (
@@ -434,12 +435,18 @@ async function promoteDeferredWake(
     freshDeferredCommentIds.length > 0 &&
     currentIssue.status === "done"
   ) {
+    const capRunId = readNonEmptyString(workingCandidate.payload.deferredBehindCapRunId);
     const selfAuthorship = await ports.transaction.getCommentSelfAuthorship({
       companyId: run.companyId,
       issueId: currentIssue.id,
       finishingRunId: run.id,
       commentIds: freshDeferredCommentIds,
+      ...(capRunId ? { capWakeId: workingCandidate.id } : {}),
     });
+    // This live input would have started its own turn had the cap not put
+    // another run first. Deliver it as originally admitted, not a reopen.
+    deliverWithoutReopening = selfAuthorship.waitedForCap === true && !selfAuthorship.allSelfAuthored &&
+      freshQueuedCommentIds.length === 1 && workingCandidate.agentId === run.agentId && run.agentId === currentIssue.assigneeAgentId;
     const agentFeedbackAfterCompletion =
       currentIssue.status === "done" &&
       workingCandidate.agentId === currentIssue.assigneeAgentId &&
@@ -500,6 +507,7 @@ async function promoteDeferredWake(
       contextSnapshot: workingCandidate.deferredContextSeed });
   if (
     !shouldReopen &&
+    !deliverWithoutReopening &&
     !onboardingResultReport &&
     (currentIssue.status === "done" || currentIssue.status === "cancelled") &&
     workingCandidate.agentId === currentIssue.assigneeAgentId

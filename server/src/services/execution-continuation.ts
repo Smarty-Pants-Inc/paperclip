@@ -21,7 +21,7 @@ import { isCompletedOnboardingHandoffWake } from "./chat-completion-delivery.js"
 import { githubRecoveryReceipts } from "./chat-channels/github/recovery-receipts.js";
 import { readTaskRetryIntent } from "./task-retry.js";
 import { isContextCompactionRun } from "./context-compaction.js";
-import { readByEarlierTurnCommentIds } from "./queued-comment-delivery.js";
+import { isCapDeferredMessage, readByEarlierTurnCommentIds } from "./queued-comment-delivery.js";
 import { FIRST_TURN_QUEUED_INPUT_KEY, readFirstTurnQueuedInputReceipt } from "./native-runtime/first-turn-queued-input.js";
 import type { NativeContinuationReadState } from "./native-runtime/native-turn-budget.js";
 import { continuationResultIdentityKeys } from "./execution-continuation-identity.js";
@@ -351,7 +351,9 @@ export async function buildExecutionContinuation(input: {
     (issue.status === "done" && input.prospectiveTaskStatus !== "todo" && !await isCompletedOnboardingHandoffWake(db, {
       companyId, issueId, agentId: input.agentId,
       reason: string(input.context.wakeReason), contextSnapshot: input.context,
-    }))
+    }) && !(input.runId && issue.executionRunId === input.runId && typeof input.context.wakeCommentId === "string" &&
+      await isCapDeferredMessage(db, { companyId, issueId, agentId: input.agentId, runId: input.runId,
+        commentId: input.context.wakeCommentId })))
   )
     throw new StaleExecutionContinuationError("continuation_task_ownership_changed");
   const rows = await db
