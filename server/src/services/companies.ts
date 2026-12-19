@@ -57,40 +57,65 @@ const SYSTEM_COMPANY_ACTOR: CompanyActivityActor = {
   runId: null,
 };
 
+type CompanyTx = Parameters<Parameters<Db["transaction"]>[0]>[0];
+
+async function applyArchiveCascadeInTx(tx: CompanyTx, id: string) {
+  const [agentCount] = await tx.select({ value: count() }).from(agents).where(and(
+    eq(agents.companyId, id),
+    notInArray(agents.status, ["paused", "terminated", "pending_approval"]),
+  ));
+
+  const [runCount] = await tx
+    .select({ value: count() })
+    .from(heartbeatRuns)
+    .where(and(
+      eq(heartbeatRuns.companyId, id),
+      inArray(heartbeatRuns.status, ["queued", "running", "scheduled_retry"]),
+    ));
+
+  await notifyChatInboundWakeNotices(tx, { companyId: id });
+  await tx
+    .update(agentWakeupRequests)
+    .set({
+      status: "cancelled",
+      error: "Cancelled because the company was archived",
+      finishedAt: new Date(),
+      updatedAt: new Date(),
+    })
+    .where(and(
+      eq(agentWakeupRequests.companyId, id),
+      inArray(agentWakeupRequests.status, ["queued", "deferred_issue_execution", "claimed"]),
+      isNull(agentWakeupRequests.runId),
+    ));
+
+  return { agentsPauseRequested: agentCount.value, runsCancellationRequested: runCount.value };
+}
+
+/** The caller holds the company row. Ordinary archive also fences active
+ * runs; deletion refuses any run before calling this function. */
+export async function archiveCompanyInTransaction(tx: CompanyTx, id: string) {
+  await notifyRunDispatch(tx, { companyId: id });
+  await notifyGitHubCompanyChange(tx, id);
+  await notifyDeferredExecutionEligibility(tx, { companyId: id });
+  await notifyDeliveryWork(tx, DELIVERY_QUEUES.agentTimers);
+  await notifyDeliveryWork(tx, DELIVERY_QUEUES.skillSourceSync);
+  await notifyExternalObjectRefresh(tx, id);
+  await notifyDeliveryWork(tx, DELIVERY_QUEUES.routineSchedules);
+  await notifyDeliveryWork(tx, DELIVERY_QUEUES.issueMonitors);
+  await notifyStatusCardIssueChange(tx, id);
+  await notifyCompanyRetentionWork(tx, id);
+  await notifyChatInboundWakeNotices(tx, { companyId: id });
+  await notifyDeliveryWork(tx, DELIVERY_QUEUES.agentLifecycle, id);
+  await tx
+    .update(companies)
+    .set({ status: "archived", updatedAt: new Date() })
+    .where(eq(companies.id, id));
+  return applyArchiveCascadeInTx(tx, id);
+}
+
 export function companyService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
   const environmentsSvc = environmentService(db);
   const builtInAgents = builtInAgentService(db);
-
-  type CompanyTx = Parameters<Parameters<typeof db.transaction>[0]>[0];
-
-  async function applyArchiveCascadeInTx(tx: CompanyTx, id: string) {
-    const [agentCount] = await tx.select({ value: count() }).from(agents).where(and(eq(agents.companyId, id), notInArray(agents.status, ["paused", "terminated", "pending_approval"])));
-
-    const [runCount] = await tx
-      .select({ value: count() })
-      .from(heartbeatRuns)
-      .where(and(
-        eq(heartbeatRuns.companyId, id),
-        inArray(heartbeatRuns.status, ["queued", "running", "scheduled_retry"]),
-      ));
-
-    await notifyChatInboundWakeNotices(tx, { companyId: id });
-    await tx
-      .update(agentWakeupRequests)
-      .set({
-        status: "cancelled",
-        error: "Cancelled because the company was archived",
-        finishedAt: new Date(),
-        updatedAt: new Date(),
-      })
-      .where(and(
-        eq(agentWakeupRequests.companyId, id),
-        inArray(agentWakeupRequests.status, ["queued", "deferred_issue_execution", "claimed"]),
-        isNull(agentWakeupRequests.runId),
-      ));
-
-    return { agentsPauseRequested: agentCount.value, runsCancellationRequested: runCount.value };
-  }
 
   async function finalizeArchive(
     id: string,
@@ -499,27 +524,7 @@ export function companyService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
         if (!existing) return null;
 
         const wasAlreadyArchived = existing.status === "archived";
-
-        if (!wasAlreadyArchived) {
-          await notifyRunDispatch(tx, { companyId: id });
-          await notifyGitHubCompanyChange(tx, id);
-          await notifyDeferredExecutionEligibility(tx, { companyId: id });
-          await notifyDeliveryWork(tx, DELIVERY_QUEUES.agentTimers);
-          await notifyDeliveryWork(tx, DELIVERY_QUEUES.skillSourceSync);
-          await notifyExternalObjectRefresh(tx, id);
-          await notifyDeliveryWork(tx, DELIVERY_QUEUES.routineSchedules);
-          await notifyDeliveryWork(tx, DELIVERY_QUEUES.issueMonitors);
-          await notifyStatusCardIssueChange(tx, id);
-          await notifyCompanyRetentionWork(tx, id);
-          await notifyChatInboundWakeNotices(tx, { companyId: id });
-          await notifyDeliveryWork(tx, DELIVERY_QUEUES.agentLifecycle, id);
-          await tx
-            .update(companies)
-            .set({ status: "archived", updatedAt: new Date() })
-            .where(eq(companies.id, id));
-        }
-
-        const cascade = wasAlreadyArchived ? null : await applyArchiveCascadeInTx(tx, id);
+        const cascade = wasAlreadyArchived ? null : await archiveCompanyInTransaction(tx, id);
         if (!wasAlreadyArchived) await fenceActiveCompanyAgentStopsInTransaction(tx as unknown as Db, id, "archived");
 
         const row = await getCompanyQuery(tx)

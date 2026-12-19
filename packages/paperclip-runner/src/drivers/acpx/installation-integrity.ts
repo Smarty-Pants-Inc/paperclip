@@ -535,8 +535,10 @@ export async function openInstalledNativeCommand(
   path: string, sha256: string, size: number, fixedArguments: readonly string[],
 ): Promise<VerifiedAcpxCommandLease> {
   const executable = basename(path);
-  return nativeCommandLease(await createNativeLaunch({ executable, fixedArguments },
+  const args = Object.freeze([...fixedArguments]);
+  const command = nativeCommandLease(await createNativeLaunch({ executable, fixedArguments: args },
     [{ path: executable, sha256, size, executable: true }], dirname(path)));
+  return Object.freeze({ ...command, fixedArguments: args });
 }
 
 function nativeCommandLease(native: NativeAcpxDistributionSnapshot): VerifiedAcpxCommandLease {
@@ -558,6 +560,8 @@ function nativeCommandLease(native: NativeAcpxDistributionSnapshot): VerifiedAcp
 }
 
 export interface VerifiedAcpxCommandLease {
+  /** Exact arguments sealed into an installed native command, if available. */
+  readonly fixedArguments?: readonly string[];
   /**
    * Launch with a Linux descriptor-backed entry identity. Callers must not
    * admit a provider that requires its mutable installation pathname; that

@@ -1,4 +1,5 @@
 import { conversationOwedInputs } from "../conversation-owed-input.js";
+import { companyAdmitsRuns } from "../company-deletion-fence.js";
 import { stampReadTrackedRun } from "../managed-ai-session-personal-use.js";
 import { runOwingWarmClose } from "../warm-close-owed.js";
 import { recoverCommittedNativeChatResponse } from "../native-runtime/native-run-finalizer.js";
@@ -4107,13 +4108,11 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     // temporary hold is saved as a deferred intent that names the refusal and
     // the hold-release event that promotes it, never written as a terminal
     // skip. Promotion runs normal admission again, once.
-    // The release drain promotes a saved message behind the task's latest run,
-    // once that run is terminal; a run still stopping after a pause commits is
-    // that run. A task that never ran has none: its message stays in the task,
-    // and stranded-work recovery starts the task once the hold lifts.
+    const isNewUserMessage = () => !executionWaitRequestId && !durableRequest && !!issueId && isUuidLike(issueId) &&
+      opts.requestedByActorType === "user" && !!wakeCommentId;
+    // The early holds use the release drain behind the task's latest run.
     const canSaveDeferredMessage = async () => {
-      if (executionWaitRequestId || durableRequest || !issueId || !isUuidLike(issueId) ||
-          opts.requestedByActorType !== "user" || !wakeCommentId) return false;
+      if (!isNewUserMessage()) return false;
       const [latest] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns)
         .where(and(eq(heartbeatRuns.companyId, agent.companyId), sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issueId}`))
         .limit(1);
@@ -4122,22 +4121,27 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     const publishQueuedCommentsUpdated = (issueId: string) => {
       publishLiveEvent({ companyId: agent.companyId, type: "issue.queued_comments.updated", payload: { issueId } });
     };
+    const insertDeferredMessage = async (
+      tx: Pick<Db, "insert" | "execute">, savedIssueId: string, refusal: string, message: string, details: Record<string, unknown>,
+    ) => {
+      const condition = deferredWorkIntentWait(refusal, `${message} Your message is saved.`, details);
+      await notifyDeferredExecutionWork(tx, { companyId: agent.companyId });
+      await tx.insert(agentWakeupRequests).values({
+        companyId: agent.companyId, agentId, source, triggerDetail, reason,
+        payload: withQueuedCommentIdsInWakePayload({
+          ...payload, issueId: savedIssueId, [DEFERRED_WAKE_CONTEXT_KEY]: enrichedContextSnapshot, executionWait: condition,
+        }, [...new Set([...queuedCommentIdsFromRunContext(enrichedContextSnapshot), wakeCommentId!])]),
+        status: "deferred_issue_execution",
+        requestedByActorType: opts.requestedByActorType ?? null,
+        requestedByActorId: opts.requestedByActorId ?? null,
+        idempotencyKey: opts.idempotencyKey ?? null,
+      });
+    };
     const saveDeferredMessage = async (refusal: string, message: string, details: Record<string, unknown> = {}) => {
       const savedIssueId = issueId!;
-      const condition = deferredWorkIntentWait(refusal, `${message} Your message is saved.`, details);
       await db.transaction(async tx => {
         await tx.execute(sql`select id from issues where id = ${savedIssueId} and company_id = ${agent.companyId} for update`);
-        await notifyDeferredExecutionWork(tx, { companyId: agent.companyId });
-        await tx.insert(agentWakeupRequests).values({
-          companyId: agent.companyId, agentId, source, triggerDetail, reason,
-          payload: withQueuedCommentIdsInWakePayload({
-            ...payload, issueId: savedIssueId, [DEFERRED_WAKE_CONTEXT_KEY]: enrichedContextSnapshot, executionWait: condition,
-          }, [...new Set([...queuedCommentIdsFromRunContext(enrichedContextSnapshot), wakeCommentId!])]),
-          status: "deferred_issue_execution",
-          requestedByActorType: opts.requestedByActorType ?? null,
-          requestedByActorId: opts.requestedByActorId ?? null,
-          idempotencyKey: opts.idempotencyKey ?? null,
-        });
+        await insertDeferredMessage(tx, savedIssueId, refusal, message, details);
       });
       publishQueuedCommentsUpdated(savedIssueId);
       return new PersistedExecutionWaitRefusal(message, details);
@@ -4528,7 +4532,16 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       const onReceiptSaved = reportDeferred ? () => afterTransactionCommit(reportDeferred) : undefined;
 
       return recheckUsageWaitOnReply(await wakeQueue.admitIssueWake(
-        { companyId: agent.companyId, issueId, durableChatRequest: durableRequest },
+        {
+          companyId: agent.companyId, issueId, durableChatRequest: durableRequest,
+          async deferWhilePaused(tx, issue) {
+            // This wake already passed preflight. Even the first message needs
+            // a receipt: stranded-work recovery skips backlog and review tasks.
+            if (receiptRequest || issue.assigneeAgentId !== agentId || !isNewUserMessage()) return false;
+            await insertDeferredMessage(tx, issue.id, "company.inactive", "Company is not active", { status: "paused" });
+            return true;
+          },
+        },
         async (tx, { lockedIssue, lockIssue, prepareRecovery }) => {
           let modelCorrection: PiChatModelRetrySelection | undefined;
           let restartCommentIds: string[] = [];
@@ -6738,6 +6751,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       await tx.execute(
         sql`select id from agents where id = ${agentId} and company_id = ${agent.companyId} for update`,
       );
+      // A company that is not active admits no run, and a deletion archives its company first (see deleteCompany). The unlocked
+      // status read above is only the cheap path.
+      if (!(await companyAdmitsRuns(tx, agent.companyId))) return { kind: "skipped" as const };
 
       const dailyCapBlock = await getHeartbeatDailyCapBlock(
         agent,
