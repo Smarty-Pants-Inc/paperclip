@@ -104,27 +104,9 @@ const nativeServerShardArgs = nativeLaneCount !== null && nativeLaneCount > 1
   ? ["--shard-index", String(nativeLaneIndex - 1), "--shard-count", String(nativeLaneCount)]
   : [];
 
-// The native group's beforeAll hooks build release units: paperclip-runnerd
-// (dot-runner.test.ts, 300 s budget), paperclip-runnerd + fake-codex-app-server
-// (plugin-runner-probe, native-codex-runner) and, under CI, the
-// recovery-fixture example (native-usage-delivery). Running in parallel, they
-// queue on cargo's build-directory lock, so on a cold release cache one hook's
-// budget pays for every compile. Build them once before Vitest, with the same
-// arguments as the hooks, so each hook finds them fresh.
-const nativeReleaseUnits = [
-  ["--bin", "paperclip-runnerd", "--bin", "fake-codex-app-server"],
-  ["--example", "recovery-fixture"],
-].map((targets) => ({
-  command: "cargo",
-  args: ["build", "--release", "--locked", "--manifest-path", "runner/Cargo.toml", "-p", "paperclip-runner-core", ...targets],
-  cwd: packageRoot,
-}));
-
 const plannedCommands = [
   { command: "pnpm", args: ["run", "ensure:eval-build-deps"], cwd: packageRoot },
   { command: "pnpm", args: ["run", "build:rust"], cwd: packageRoot },
-  // Only the --native-server lane: the master-pinned --shard plans stay as they were.
-  ...(nativeServerOnly ? nativeReleaseUnits : []),
   ...(runPackageTests
     ? [{ command: "pnpm", args: ["exec", "vitest", "run", ...packageArgs], cwd: packageRoot }]
     : []),
