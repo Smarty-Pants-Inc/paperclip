@@ -93,10 +93,10 @@ type FreshIssueRunInput = {
 };
 
 function isOrdinaryBoardComment(wake: DeferredCommentCandidate): boolean {
-  // A handed-back peer message must keep its own delivery. A board Retry
-  // would claim the receipt but filter out its non-user comment id.
-  if (wake.reason === "issue_execution_same_name" && wake.requestedByActorType !== "user") return false;
   const payload = parseObject(wake.payload);
+  // Keep a peer's separate receipt behind a cap continuation on its own
+  // delivery path. Retry would adopt it but filter out its non-user id.
+  if (payload.deferredBehindCapRunId && wake.requestedByActorType !== "user") return false;
   const context = parseObject(payload[DEFERRED_WAKE_CONTEXT_KEY]);
   // Durable chat and interaction wakes carry their own actor, source, and session.
   return !wake.idempotencyKey?.startsWith("chat-inbound:") &&
