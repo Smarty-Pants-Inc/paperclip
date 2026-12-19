@@ -950,9 +950,11 @@ export function activityService(db: Db) {
           })
           .from(heartbeatRuns)
           .innerJoin(agents, and(eq(agents.id, heartbeatRuns.agentId), eq(agents.companyId, heartbeatRuns.companyId)))
-          .innerJoin(matchedRunsSubquery, sql`${heartbeatRuns.id} = matched_runs.run_id`)
           .where(and(
             eq(heartbeatRuns.companyId, companyId),
+            // Match the single task's distinct IDs once. A reorderable join can apply
+            // the comment filter to every agent's history even after the activity lookup is bounded.
+            sql`${heartbeatRuns.id} = any(array(select matched_runs.run_id from ${matchedRunsSubquery}))`,
             // With no inner limit the own-run rule filters here; with one it is read per row below.
             ...(limitPerIssue === undefined ? [ownRun] : []),
             ...(requestIds ? [sql`(${heartbeatRuns.contextSnapshot} ->> 'wakeCommentId' = any(${requestIds})
