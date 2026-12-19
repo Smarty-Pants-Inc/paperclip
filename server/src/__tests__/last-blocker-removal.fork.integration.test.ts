@@ -503,6 +503,29 @@ describeAttentionEmbeddedPostgres("removing the last dependency of a blocked tas
     expect((await starts()).map(r => r.contextSnapshot?.wakeReason)).toEqual(["approval_approved"]);
   });
 
+  it.each([true, false])("rechecks an assignment selected from a stale todo before the wait was restored: %s", async restore => {
+    const { companyId, issueId, agentId, patch, heartbeat } = await fixture("manual");
+    await patch({ blockedByIssueIds: [] });
+    let reached = false;
+    const recovery = recoveryService(h.db, { enqueueWakeup: async (agent, options) => {
+      expect(options.reason).toBe("issue_assigned");
+      reached = true;
+      if (restore) {
+        const [approval] = await h.db.insert(approvals).values({ companyId, type: "request_board_approval", status: "pending",
+          requestedByAgentId: agentId, payload: { title: "Proceed?" } }).returning();
+        await issueApprovalService(h.db).link(issueId, approval!.id, { userId });
+        await patch({ status: "blocked" });
+      }
+      return heartbeat.wakeup(agent, options);
+    } });
+    const sweep = await recovery.reconcileStrandedAssignedIssues({ companyId, issueId, skipRelatedRecovery: true });
+    await heartbeat.drainActiveRunExecutions();
+    expect(reached).toBe(true);
+    expect.soft(sweep.assignmentDispatched).toBe(restore ? 0 : 1);
+    const runs = await h.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.issueId, issueId));
+    expect(runs.filter(r => r.contextSnapshot?.wakeReason === "issue_assigned")).toHaveLength(restore ? 0 : 1);
+  });
+
   it.each(["accounting", "handoff"])("restores a prerequisite on an interrupted_preparation retry at %s", async gate => {
     const { companyId, issueId, agentId, blockerId, patch, targetId, busy } = await queuedRemoval("after checkout");
     const worker = heartbeatService(h.db, { beforeChatControlRecoveryCheck: async ({ runId, stage }) => {
@@ -559,6 +582,8 @@ describeAttentionEmbeddedPostgres("removing the last dependency of a blocked tas
     await heartbeat.resumeDeferredExecutionReceipts({ companyId });
     await heartbeat.drainActiveRunExecutions();
     const runs = await h.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.issueId, issueId));
+    const [saved] = await h.db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, receipts[0]!.id));
+    expect.soft(saved?.status).toBe("completed");
     expect.soft(runs.find(r => r.id === targetId)?.stdoutExcerpt ?? "").not.toContain("dependency-ready");
     const delivered = runs.filter(r => r.stdoutExcerpt?.includes("dependency-ready") && r.contextSnapshot?.wakeReason !== "issue_disposition_repair");
     expect(delivered.map(r => [r.contextSnapshot?.wakeReason, r.contextSnapshot?.wakeCommentId, r.contextSnapshot?.nativeStatusWakeIntentId]))
