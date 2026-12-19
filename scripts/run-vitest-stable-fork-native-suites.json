@@ -1,6 +1,7 @@
 [
   "server/src/services/native-runtime/github-review-superseded-native-stop.integration.test.ts",
   "server/src/services/native-runtime/github-review-superseded-pending-request.integration.test.ts",
+  "server/src/services/native-runtime/pi-tool-output-failure.fork.integration.test.ts",
   "server/src/services/native-runtime/native-retirement-failure-writer.fork.integration.test.ts",
   "server/src/services/native-runtime/native-warm-owner-handover.fork.integration.test.ts",
   "server/src/services/native-runtime/native-warm-handover-capture.fork.integration.test.ts",
