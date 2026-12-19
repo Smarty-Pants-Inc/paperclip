@@ -1,8 +1,13 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
+import { appendFile, readFile } from "node:fs/promises";
 import { eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import { agents, agentWakeupRequests, authUsers, companies, companyMemberships, createDb, environmentLeases, heartbeatRunEvents,
-  heartbeatRuns, issueComments, issueRecoveryActions, issueRelations, issues, nativeRunFinalizations, type Db } from "@paperclipai/db";
+import { agents, agentWakeupRequests, authUsers, companies, companyMemberships, completionContracts, createDb, environmentLeases, heartbeatRunEvents,
+  heartbeatRuns, issueComments, issueRecoveryActions, issueRelations, issues, nativeRunFinalizations, statusDecisions, type Db } from "@paperclipai/db";
+import { CONTROL_PLANE_CONFORMANCE_OPEN, CONTROL_PLANE_CONFORMANCE_RESULT, CONTROL_PLANE_CONFORMANCE_TERMINAL } from "../../vendor/paperclip-runner/testing.js";
+import { providerTraceStore } from "../provider-trace-store.js";
+import { PaperclipControlPlanePort } from "./paperclip-control-plane-port.js";
+import { finalizeNativeRun } from "./native-run-finalizer.js";
 import { createIsolatedTestHome } from "../../__tests__/helpers/isolated-test-home.js";
 import { startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
 import { heartbeatService, shouldAutoCheckoutIssueForWake } from "../heartbeat.js";
@@ -124,6 +129,9 @@ describe("same-run handover for a blocked task's stall notification", () => {
   it("does not check out a blocked parent when its stalled child remains but its last explicit blocker is gone", () => withWaiter(async tx => {
     await tx.update(issues).set({ parentId: issueId }).where(eq(issues.id, blocker));
     await tx.delete(issueRelations).where(eq(issueRelations.issueId, blocker));
+    const block = { unblockDescriptor: { owner: "board" as const, action: "Resolve the child escalation" },
+      blockedTransitionAt: new Date(Date.now() - 20_000), blockedOwnerNotifiedAt: new Date(Date.now() - 10_000) };
+    await tx.update(issues).set(block).where(eq(issues.id, issueId));
     const [claim] = await due(tx);
     expect(claim?.runId).toBe(runId);
     const { issue, run } = await read(tx);
@@ -137,7 +145,42 @@ describe("same-run handover for a blocked task's stall notification", () => {
     if (shouldAutoCheckoutIssueForWake({ ...facts, contextSnapshot: run.contextSnapshot })) {
       await service.checkout(issueId, agentId, ["todo", "backlog", "blocked"], run.id, { companyId });
     }
-    expect((await read(tx)).issue).toMatchObject({ status: "blocked", checkoutRunId: null, executionRunId: runId });
+    expect((await read(tx)).issue).toMatchObject({ status: "blocked", checkoutRunId: null, executionRunId: runId, ...block });
+    const contractId = randomUUID();
+    await tx.insert(completionContracts).values({ id: contractId, companyId, issueId, revision: 2,
+      schemaVersion: "paperclip.completion-contract.v1", policyVersion: "phase6-v1", risk: "standard",
+      completionAuthority: "server_arbiter", incompleteCriteriaPolicy: "preserve_non_terminal",
+      contractJson: { revision: "phase6-v1", objective: "Respond", criteria: [{ id: "objective", requirement: "Respond" }] },
+      canonicalSha256: contractId, createdByActorType: "system", createdByActorId: "test" });
+    await tx.update(heartbeatRuns).set({ runnerInstanceId: contractId, completionContractId: contractId, completionContractSha256: contractId })
+      .where(eq(heartbeatRuns.id, runId));
+    const identity = { companyId, issueId, agentId, runId, sessionId: normalizedSessionId };
+    const port = new PaperclipControlPlanePort(tx, { ...identity, completionContractId: contractId, completionContractSha256: contractId,
+      sourceInstanceId: contractId, controlPlaneSourceInstanceId: randomUUID() });
+    await port.openRun({ ...CONTROL_PLANE_CONFORMANCE_OPEN, identity, sourceInstanceId: contractId });
+    await port.completeRun({ callerResultId: randomUUID(), result: { ...CONTROL_PLANE_CONFORMANCE_RESULT, reportedWorkDisposition: "yielded",
+      continuation: { kind: "response_wake", summary: "Wait for input", idempotencyKey: `response:${runId}` } },
+      terminal: { ...CONTROL_PLANE_CONFORMANCE_TERMINAL, reportedWorkDisposition: "yielded", turnTerminalState: "completed", runTerminalState: "succeeded" } });
+    await tx.update(nativeRunFinalizations).set({ leaseOwner: null, leaseExpiresAt: null }).where(eq(nativeRunFinalizations.runId, runId));
+    await finalizeNativeRun({ db: tx, runId, workspaceFinalizeStatus: "succeeded", projectRunStatus: true });
+    const after = await read(tx);
+    expect(after.owner.phase).toBe("committed");
+    expect(after.issue).toMatchObject({ status: "blocked", ...block });
+    const [decision] = await tx.select().from(statusDecisions).where(eq(statusDecisions.id, after.owner.decisionId!));
+    expect(decision).toMatchObject({ toStatus: "blocked", reasonCode: "response_wake_waiting_for_input" });
+  }));
+
+  it("finalizes only the obsolete waiter's open capture without changing the raw bytes", () => withWaiter(async tx => {
+    const traces = providerTraceStore(tx);
+    const capture = await traces.prepare({ companyId, runId, provider: "codex", requestedBy: member });
+    const bytes = Buffer.from('{"kind":"metadata","phase":"preparation"}\n');
+    await appendFile(capture.path, bytes);
+    await tx.update(issueRecoveryActions).set({ status: "cancelled", outcome: "cancelled" }).where(eq(issueRecoveryActions.id, action));
+    await due(tx, new Date(Date.now() + WARM_OWNER_HANDOVER_TIMEOUT_MS + 1_000));
+    expect((await read(tx)).run.status).toBe("cancelled");
+    expect(await traces.getByRun(runId, companyId)).toMatchObject({ status: "incomplete",
+      digest: `sha256:${createHash("sha256").update(bytes).digest("hex")}` });
+    expect(await readFile(capture.path)).toEqual(bytes);
   }));
 
   it.each(["current", "obsolete"])("a board Stop wins before the second cancellation fence: %s", kind => withWaiter(async tx => {
