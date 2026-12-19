@@ -763,7 +763,7 @@ export function createPostgresRunDispatchAdapter(
             .then((rows) => Boolean(rows[0]))
         : false;
 
-    const retryReasonKind = classifyRetryReasonKind(retryReason);
+    const retryReasonKind = classifyRetryReasonKind(retryReason, context);
     // A card wake for an agent that is not the assignee: name the card when it
     // is still pending and addressed to this agent, so the gate can say why.
     // Read in the caller's transaction, under the issue lock when it holds one.

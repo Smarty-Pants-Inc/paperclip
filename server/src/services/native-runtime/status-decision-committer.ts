@@ -45,6 +45,7 @@ import { activeIssueInteractionCondition } from "../issue-question-context.js";
 import { questionsAwaitedByAgentBlock } from "../blocked-question-answer.js";
 import { isConversation } from "../agent-conversations.js";
 import { hasPendingNativeChildCompletion, type NativeChildCompletionRecipient } from "./native-child-completion-delivery.js";
+import { hasQueuedChatRequest } from "./first-turn-queued-input.js";
 import { and, asc, desc, eq, inArray, isNull, notInArray, or, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { wakeWorkspaceWaitersAfterRunEnded } from "../workspace-busy-wake-after-run-end.js";
@@ -2289,6 +2290,10 @@ export async function commitNativeStatusDecision(input: {
     )) throw new NativeStatusRaceError();
     if (input.requireModelRejectionOwner || input.requireProviderFailureOwner) {
       const owner = (input.requireProviderFailureOwner ?? input.requireModelRejectionOwner)!;
+      if ((reasonCode === NATIVE_TOOL_CALL_LIMIT_CODE || reasonCode === NATIVE_TOOL_CALL_LIMIT_EXHAUSTED_CODE) &&
+          await hasQueuedChatRequest(tx, { companyId: input.companyId, issueId: issue.id, agentId: owner.agentId })) {
+        throw new NativeStatusRaceError();
+      }
       // A successor can claim execution without changing statusVersion. Keep
       // this new blocking authority behind the same locked issue snapshot.
       if (issue.executionRunId && issue.executionRunId !== input.runId) throw new NativeStatusRaceError();

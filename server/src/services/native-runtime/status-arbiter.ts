@@ -490,13 +490,13 @@ export function arbitrateNativeStatus(input: {
     && !input.nativeReviewOutcome && !input.governanceGate &&
       !input.hasUnresolvedIssueBlockers && !input.hasActivePauseHold && !input.isConversation &&
       input.priorIssueStatus !== "blocked") {
-    if (input.hasQueuedChatRequest) {
-      // A newer chat request runs next on the same session, with the task's history.
+    if (input.hasQueuedChatRequest || input.hasPendingChildCompletion) {
+      // The incoming request or child report owns its own delivery. Do not put a retry ahead of it.
       return {
         policyVersion: NATIVE_STATUS_ARBITER_POLICY_VERSION,
         statusAction: "preserve", toStatus: input.priorIssueStatus,
-        reasonCode: NATIVE_BLOCKER_SUPERSEDED_BY_QUEUED_REQUEST_CODE, unblockDescriptor: null,
-        effects: [{ kind: "release_checkout" }],
+        reasonCode: input.hasQueuedChatRequest ? NATIVE_BLOCKER_SUPERSEDED_BY_QUEUED_REQUEST_CODE : "native_child_completion_pending",
+        unblockDescriptor: null, effects: [{ kind: "release_checkout" }],
       };
     }
     if ((input.toolCallLimitContinuationCount ?? 0) < NATIVE_TOOL_CALL_LIMIT_MAX_CONTINUATIONS) {

@@ -2224,7 +2224,11 @@ export async function finalizeNativeRun(input: {
         && isNativeEnvironmentBlocker(result),
       agentBlockerRecoverable: terminalState === "succeeded" && ownsProviderFailureDecision && !reviewContext && !stopRequested
         && result.reportedWorkDisposition === "blocked",
-      hasQueuedChatRequest: queuedChatRequest,
+      // The earlier lookup covers successful blocked reports. A cap can also
+      // end in a plain reply, yield or failure with older chat context.
+      hasQueuedChatRequest: queuedChatRequest || (capSequence !== null &&
+        !(terminalState === "succeeded" && result.reportedWorkDisposition === "blocked") &&
+        await hasQueuedChatRequest(input.db, childCompletionRecipient)),
       failureRetryCount: executionFailureRetryCount(run),
       failedTurnContinuationUsed,
       toolCallLoopContinuation: assessment.reportedDisposition === "yielded"
@@ -2276,8 +2280,11 @@ export async function finalizeNativeRun(input: {
       proposedDecision = supersedeStaleOwnerCompletion(proposedDecision, authoritativeIssue, run.agentId, run.id);
       if (!reviewContext) proposedDecision = supersedeHandedOffDecision(proposedDecision, authoritativeIssue);
     }
-    if (proposedDecision.statusAction === "done" && !isConversation(authoritativeIssue) &&
-        reportsOnlyProviderMessage(result) && await pendingOwnQuestionId(input.db, {
+    // A capped plain reply is not Done, but it still owes the same question
+    // wait. Dismissal releases that decision, not an automatic retry.
+    const capDecision = (reason: string | null) => reason === NATIVE_TOOL_CALL_LIMIT_CODE || reason === NATIVE_TOOL_CALL_LIMIT_EXHAUSTED_CODE;
+    if ((proposedDecision.statusAction === "done" || (result.reportedWorkDisposition === "done" && capDecision(proposedDecision.reasonCode))) &&
+        !isConversation(authoritativeIssue) && reportsOnlyProviderMessage(result) && await pendingOwnQuestionId(input.db, {
           companyId: run.companyId, issueId: authoritativeIssue.id, agentId: run.agentId,
         })) {
       proposedDecision = { ...proposedDecision, statusAction: "in_review", toStatus: "in_review",
@@ -2440,7 +2447,7 @@ export async function finalizeNativeRun(input: {
         requirePlanWaitSource:
           decision.reasonCode === "native_plan_accepted_waiting_for_continuation"
             ? planWait?.source : undefined,
-        requireNoPendingChildCompletion: decision.statusAction === "done" && !reviewContext
+        requireNoPendingChildCompletion: (decision.statusAction === "done" || capDecision(decision.reasonCode)) && !reviewContext
           ? childCompletionRecipient : undefined,
         requireModelRejectionOwner: decision.reasonCode === "native_provider_model_rejected"
           ? { agentId: run.agentId, reviewContext }
@@ -2448,8 +2455,7 @@ export async function finalizeNativeRun(input: {
         requireProviderFailureOwner: decision.reasonCode?.startsWith("native_provider_overloaded")
           || decision.reasonCode === "native_run_failed_continuation_exhausted"
           || decision.reasonCode === NATIVE_TOOL_RECEIPT_LIMIT_CODE
-          || decision.reasonCode === NATIVE_TOOL_CALL_LIMIT_CODE
-          || decision.reasonCode === NATIVE_TOOL_CALL_LIMIT_EXHAUSTED_CODE
+          || capDecision(decision.reasonCode)
           || decision.reasonCode === NATIVE_ENVIRONMENT_BLOCKER_CODE
           || decision.reasonCode === NATIVE_ENVIRONMENT_BLOCKER_EXHAUSTED_CODE
           || decision.reasonCode === NATIVE_AGENT_BLOCKER_CONTINUATION_CODE
