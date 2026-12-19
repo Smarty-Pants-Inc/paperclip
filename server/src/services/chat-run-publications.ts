@@ -24,16 +24,11 @@ import { safeChatTaskUrl } from "./chat-task-url.js";
 import { hasChatRunOwnedProviderInteraction } from "./chat-interaction-arbitration.js";
 import { CHAT_RUN_PRESENTATION_AUTHORIZATION_REASON } from "./heartbeat-run-summary.js";
 import { resolveChatOriginPublicationBindings } from "./issues.js";
-import { CHAT_MILESTONE_RUN_STATUSES, chatMilestoneRunColumns, chatRunMilestoneSweepSource } from "./chat-run-milestone-candidates.js";
+import { CHAT_MILESTONE_RUN_STATUSES, OWNERSHIP_ATTENTION_CODES, chatMilestoneRunColumns, chatRunMilestoneKey, chatRunMilestoneSweepSource } from "./chat-run-milestone-candidates.js";
 import { authorizeNativeChatReviewPresentation } from "./native-runtime/native-chat-review-presentation.js";
 
 type SafeRunMilestone =
   "queued" | "working" | "waiting_for_input" | "completed" | "failed";
-
-const OWNERSHIP_ATTENTION_CODES = [
-  "native_execution_ownership_unverified",
-  "native_adopted_runner_authentication_timeout",
-] as const;
 
 export { CHAT_RUN_PRESENTATION_AUTHORIZATION_REASON };
 
@@ -344,15 +339,6 @@ const explicitlyAuthoredCommentReason = sql<boolean>`(
 function lifecycleMilestonePages(db: Db, since: Date, scope?: ChatRunMilestoneScope) {
   const run = chatMilestoneRunColumns;
   const issueIdFromContext = run.boundIssueId;
-  const milestoneFromStatus = sql<string>`case
-    when ${heartbeatRuns.status} = 'queued' then 'queued'
-    when ${heartbeatRuns.status} = 'running'
-      and ${inArray(heartbeatRuns.errorCode, [...OWNERSHIP_ATTENTION_CODES])}
-      then 'waiting_for_input'
-    when ${heartbeatRuns.status} = 'running' then 'working'
-    when ${heartbeatRuns.status} = 'succeeded' then 'completed'
-    else 'failed'
-  end`;
   const hasQuestionContinuationTarget = sql<boolean>`exists (
     select 1
     from issue_question_response_deliveries question_delivery
@@ -495,7 +481,7 @@ function lifecycleMilestonePages(db: Db, since: Date, scope?: ChatRunMilestoneSc
         and(
           eq(chatPublications.companyId, heartbeatRuns.companyId),
           eq(chatPublications.endpointId, chatConversations.endpointId),
-          sql`${chatPublications.idempotencyKey} = 'run:' || ${heartbeatRuns.id}::text || ':' || ${milestoneFromStatus} || ':' || ${chatConversations.endpointId}::text`,
+          eq(chatPublications.idempotencyKey, chatRunMilestoneKey(chatConversations.endpointId)),
         ),
       )
       .where(

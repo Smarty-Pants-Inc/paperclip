@@ -1158,6 +1158,7 @@ const authorizationDecideSingleAgentIssuesStatement = preparedStatements(
         actorAgentStatus: agents.status,
         actorAgentReportsTo: agents.reportsTo,
         actorAgentPermissions: agents.permissions,
+        actorOwnerPrimary: ownerPrimary,
         actorRunId: heartbeatRuns.id,
         actorRunCompanyId: heartbeatRuns.companyId,
         actorRunAgentId: heartbeatRuns.agentId,
@@ -1230,6 +1231,8 @@ export async function agentPeerAccess(db: Db | DbTransaction, actor: Authorizati
     .where(and(eq(agents.companyId, companyId), eq(agents.id, actor.agentId)));
   return row?.ownerPrimary === true;
 }
+
+const readActorKey = (agentId: string) => `read-actor:${agentId}`;
 
 function ownerPrimaryCandidate(actor: AuthorizationActor, companyId: string) {
   return actor.type === "agent" && actor.agentId && actor.companyId === companyId && !actor.authorizingUserId
@@ -1682,6 +1685,12 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
                       }
                     : null,
                 );
+                // Only the joined agent carries a current primary-owner check. Never
+                // seed this decision from caller-supplied retained rows.
+                const joinedActor = agentRows.get(actorAgentId);
+                if (joinedActor && ownerPrimaryCandidate(privacyActors[0]!, joinedActor.companyId) === joinedActor.id) {
+                  memo.set(readActorKey(actorAgentId), Promise.resolve({ ...joinedActor, ownerPrimary: first.actorOwnerPrimary }));
+                }
                 if (actorRunId) {
                   runs.set(
                     actorRunId,
@@ -4118,7 +4127,7 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
     const readActorId = input.action === "issue:read" || input.action === "project:read"
       ? ownerPrimaryCandidate(input.actor, input.resource.companyId) : null;
     const { agentDecision, readActor } = await measureWorkspaceAuthorization("authorization.base", async () => {
-      const readActor = readActorId ? await batchRead(`read-actor:${readActorId}`, async () => {
+      const readActor = readActorId ? await batchRead(readActorKey(readActorId), async () => {
         const rows = supportsPreparedStatements(db)
           ? await authorizationLoadReadActorStatement(db).execute({ agentId: readActorId })
           : await db.select({ ...agentFields, ownerPrimary }).from(agents).where(eq(agents.id, readActorId));
