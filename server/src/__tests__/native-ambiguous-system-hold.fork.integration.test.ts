@@ -14,6 +14,7 @@ import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../s
 import { expediteFreshContinuationChecks } from "../services/fresh-continuation-fallback.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import { buildNativeCompletionContract } from "../services/native-runtime/completion-contracts.js";
+import { claimNativeSessionResumptions } from "../services/native-runtime/native-finalization-reconciler.js";
 import { executePaperclipNativeSession } from "../services/native-runtime/native-session-executor.js";
 import { NATIVE_TERMINAL_HOLD_HANDOFF_MS } from "../services/native-runtime/native-terminal-hold.js";
 import { prepareNativeHeartbeatRun } from "../services/native-runtime/prepare-native-run.js";
@@ -26,7 +27,7 @@ import { createAttentionServiceHarness, describeAttentionEmbeddedPostgres } from
 describeAttentionEmbeddedPostgres("interrupted native sessions with ambiguous state", () => {
   const h = createAttentionServiceHarness();
 
-  async function fail(mode: "workspace" | "interrupted" | "crashed") {
+  async function fail(mode: "workspace" | "interrupted" | "crashed", priorBootstraps = 0) {
     const db = h.db;
     const companyId = randomUUID(), agentId = randomUUID(), userId = randomUUID(), runId = randomUUID();
     await db.insert(authUsers).values({ id: userId, name: "Owner", email: `${userId}@example.invalid`, createdAt: new Date(), updatedAt: new Date() });
@@ -66,25 +67,43 @@ describeAttentionEmbeddedPostgres("interrupted native sessions with ambiguous st
         baselineSha256: "b".repeat(64), finalHostSha256: null, workspaceId: runId, leaseId, providerLeaseId,
         remoteCwd: "/work", resourceDisposition: "destroy" },
     } : {}) } }).where(eq(heartbeatRuns.id, runId));
-    // Inject only the provider boundary error. The executor classifies it and writes both holds itself.
-    const failure = mode === "crashed" ? new NativeProviderProcessCrashedError("provider was killed by SIGKILL", null)
-      : new Error("runner_remote_process_identity_unavailable");
-    const abort = async () => { throw failure; };
-    await expect(executePaperclipNativeSession({ db, execution, runnerInstanceId: native.runnerInstanceId,
-      backend: { descriptor: abort, openSession: abort } })).rejects.toThrow(failure.message);
     const cause = mode === "crashed" ? "native_provider_process_crashed" : "native_session_interrupted";
-    const [final] = await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, runId));
-    expect(final).toMatchObject({ phase: "terminal_failure", nextAttemptAt: null, failureCode: cause,
-      failureDetail: { recoveryMode: "ambiguous_state" } });
     const holds = () => db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, issueId));
     const hold = async () => (await holds()).find(row => row.cause === cause)!;
+    const coordinator = () => db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, runId));
+    // Inject only the provider boundary error. The executor classifies it and writes both holds itself.
+    async function attempt(failure: Error, leaseOwner?: string) {
+      const abort = async () => { throw failure; };
+      await expect(executePaperclipNativeSession({ db, execution, runnerInstanceId: native.runnerInstanceId, leaseOwner,
+        backend: { descriptor: abort, openSession: abort } })).rejects.toThrow(failure.message);
+    }
+    let leaseOwner: string | undefined, firstHoldId: string | undefined;
+    for (let n = 1; n <= priorBootstraps; n++) {
+      await attempt(new Error("provider_initialize_timeout"), leaseOwner);
+      const [retry] = await coordinator();
+      expect(retry).toMatchObject({ phase: "retryable_failure", attempt: n, failureCode: cause,
+        failureDetail: { recoveryMode: "bootstrap_retry" } });
+      const pending = await hold();
+      firstHoldId ??= pending.id;
+      expect(pending).toMatchObject({ id: firstHoldId, status: "active", ownerType: "agent", attemptCount: n });
+      const claims = await claimNativeSessionResumptions({ db, runIds: [runId], runnerInstanceId: native.runnerInstanceId,
+        now: retry!.nextAttemptAt!, onError: error => { throw error; } });
+      expect(claims).toMatchObject([{ runId, attempt: n }]);
+      leaseOwner = claims[0]!.leaseOwner;
+    }
+    await attempt(mode === "crashed" ? new NativeProviderProcessCrashedError("provider was killed by SIGKILL", null)
+      : new Error("runner_remote_process_identity_unavailable"), leaseOwner);
+    const [final] = await coordinator();
+    expect(final).toMatchObject({ phase: "terminal_failure", attempt: priorBootstraps + 1, nextAttemptAt: null, failureCode: cause,
+      failureDetail: { recoveryMode: "ambiguous_state" } });
     const cards = async () => (await attentionService(db).list(companyId, { userId, view: "company" })).items
       .filter(item => item.sourceKind === "recovery_action" && item.relatedIssue?.id === issueId);
     const transfers = () => db.select().from(activityLog).where(and(eq(activityLog.entityId, issueId),
       eq(activityLog.action, "issue.execution_recovery_handed_off")));
     const owner = mode === "crashed" ? "board" : "system";
     expect.soft(final!.failureDetail?.recoveryOwner).toEqual({ kind: owner });
-    expect.soft(await hold()).toMatchObject({ status: "active", ownerType: owner, returnOwnerAgentId: agentId,
+    expect.soft(await hold()).toMatchObject({ ...(firstHoldId ? { id: firstHoldId, status: "escalated", attemptCount: 3 } : { status: "active" }),
+      ownerType: owner, returnOwnerAgentId: agentId,
       evidence: { runId, recoveryMode: "ambiguous_state" } });
     const blocked = await db.select({ details: activityLog.details }).from(activityLog).where(and(eq(activityLog.entityId, issueId),
       eq(activityLog.action, "issue.updated")));
@@ -132,19 +151,20 @@ describeAttentionEmbeddedPostgres("interrupted native sessions with ambiguous st
     expect(await f.transfers()).toHaveLength(0);
   }, 60_000);
 
-  it("hands a refused interruption to the board once", async () => {
-    const f = await fail("interrupted");
+  it.each([0, 2])("hands a refused interruption to the board once after %i bootstrap failures", async prior => {
+    const f = await fail("interrupted", prior);
     const [approval] = await h.db.insert(approvals).values({ companyId: f.companyId, type: "request_board_approval", status: "pending", payload: {} }).returning();
     await h.db.insert(issueApprovals).values({ companyId: f.companyId, issueId: f.issueId, approvalId: approval!.id });
     await settleUnrecoverableExecutions(h.db);
     await settleUnrecoverableExecutions(h.db);
-    expect(await f.hold()).toMatchObject({ ownerType: "board", evidence: { freshContinuationCheck: { kind: "person_owned" } } });
-    expect(await f.transfers()).toHaveLength(1);
-    expect(await f.cards()).toHaveLength(1);
+    const held = await f.hold();
+    expect.soft(held).toMatchObject({ ownerType: "board", evidence: { freshContinuationCheck: { kind: "person_owned" } } });
+    expect.soft(await f.transfers()).toMatchObject([{ details: { recoveryActionId: held.id, reason: "recovery_refused" } }]);
+    expect((await f.cards()).map(card => card.subject.id)).toEqual([held.id]);
   });
 
-  it("hands off an unsettled interruption exactly once when its deadline arrives", async () => {
-    const f = await fail("interrupted");
+  it.each([0, 2])("hands off an unsettled interruption exactly once at the deadline after %i bootstrap failures", async prior => {
+    const f = await fail("interrupted", prior);
     await h.db.insert(activityLog).values(Array.from({ length: 6 }, () => ({ companyId: f.companyId, actorType: "system",
       actorId: "execution-recovery", action: ASSIGNED_WORK_CONTINUED_ACTION, entityType: "issue", entityId: f.issueId,
       details: { outcome: "queued" }, createdAt: new Date(Date.now() - 5 * 60_000) })));
@@ -157,9 +177,9 @@ describeAttentionEmbeddedPostgres("interrupted native sessions with ambiguous st
     expect.soft(await f.cards()).toHaveLength(0);
     await settleUnrecoverableExecutions(h.db, new Date(due));
     await settleUnrecoverableExecutions(h.db, new Date(due + 1));
-    expect(await f.hold()).toMatchObject({ ownerType: "board", updatedAt: new Date(due) });
-    expect(await f.cards()).toHaveLength(1);
-    expect(await f.transfers()).toHaveLength(1);
+    expect.soft(await f.hold()).toMatchObject({ id: pending.id, ownerType: "board", updatedAt: new Date(due) });
+    expect.soft(await f.transfers()).toMatchObject([{ details: { recoveryActionId: pending.id, reason: "recovery_time_bound" } }]);
+    expect((await f.cards()).map(card => card.subject.id)).toEqual([pending.id]);
   });
 
   it("keeps an ambiguous provider crash with the board", async () => {
