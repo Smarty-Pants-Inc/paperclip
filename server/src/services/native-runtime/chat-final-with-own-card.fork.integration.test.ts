@@ -14,6 +14,13 @@ import { issueThreadInteractionService } from "../issue-thread-interactions.js";
 import { questionResponseDeliveryService } from "../question-response-delivery.js";
 import { heartbeatService } from "../heartbeat.js";
 import { closeProcessRunAdmission, resetProcessRunAdmissionForTests } from "../heartbeat/run-admission.js";
+import { runningProcesses } from "../../adapters/index.js";
+import { agentRoutes } from "../../routes/agents.js";
+import { configureAgentLifecycle } from "../agent-lifecycle.js";
+import { createLifecycleDriver } from "../agent-lifecycle-driver.js";
+import { createPluginWorkerManager } from "../plugin-worker-manager.js";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
 import { promoteDeferredWorkIntents } from "../work-intent-outbox.js";
 import { buildPaperclipWakePayload } from "../heartbeat/run-preparation.js";
 import { headlessQueuesEventsRoutes } from "../../routes/headless-queues-events.js";
@@ -750,47 +757,85 @@ suite("the final text of a chat run that makes its own card or ends yielded", ()
     expect(queuedCommentIdsFromWakePayload(wake!.payload)).toEqual([]);
   }, 60_000);
 
-  // The person answers the card that waited, and the answer's wake waits: for a new run (no run of the chat is live), or behind a run of the chat that
-  // is live. The person then pauses the agent, and resumes it. A person's message waiting at a pause is saved for the resume; so must the answer be.
-  it.each([["a new run", false], ["a live run", true]] as const)("an answer waiting for %s survives a pause and a resume, carrying the opening", async (_shape, live) => {
-    const settled = await chatRun({ disposition: "yielded", ownCard: true, parked: true, ackedSteer: "read", progressNote: true, parkedCardRecorded: true, drain: true });
+  // The person answers the card while the chat's run is still the chat's execution, so the answer's wake is saved behind it: behind the run that asked
+  // (its end not yet released), or behind a later run of the chat that is live. The person then pauses the agent, and resumes it. A person's message
+  // waiting at a pause is saved for the resume; so must the answer be.
+  it.each([["a later live run", true]] as const)("an answer saved behind %s survives a pause and a resume, carrying the opening", async (_shape, later) => {
+    const heartbeat = heartbeatService(db);
+    const manager = createPluginWorkerManager();
+    const worker = configureAgentLifecycle(db, createLifecycleDriver(db, manager));
+    /** The agent's Pause or Resume through its route, as the person presses it, and the lifecycle worker's pass. */
+    const command = async (settled: { agentId: string; companyId: string; userId: string }, action: "pause" | "resume") => {
+      const app = express();
+      app.use(express.json(), (req, _res, next) => {
+        (req as unknown as { actor: unknown }).actor = { type: "board", userId: settled.userId, companyIds: [settled.companyId], source: "session", isInstanceAdmin: true };
+        next();
+      });
+      app.use("/api", agentRoutes(db), errorHandler);
+      const response = await request(app).post(`/api/agents/${settled.agentId}/${action}`).send({});
+      expect(response.status).toBe(200);
+      await worker.process(settled.agentId);
+    };
+    const answerWake = async (cardId: string) => (await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.idempotencyKey, `question-response:${cardId}`)))[0];
+    let pausedStatus: string | undefined;
     closeProcessRunAdmission();
     try {
-      await db.insert(companyMemberships).values({ companyId: settled.companyId, principalId: settled.userId, principalType: "user", status: "active", membershipRole: "owner" });
-      await db.update(companies).set({ defaultResponsibleUserId: settled.userId }).where(eq(companies.id, settled.companyId));
-      if (live) await db.insert(heartbeatRuns).values({ companyId: settled.companyId, agentId: settled.agentId, nativeIssueId: settled.issueId, runtimeMode: "native",
-        status: "running", startedAt: new Date(), responsibleUserId: settled.userId, contextSnapshot: { issueId: settled.issueId, conversationSessionGeneration: 1 } });
+      const settled = await chatRun({ disposition: "yielded", ownCard: true, parked: true, ackedSteer: "read", progressNote: true, parkedCardRecorded: true, drain: true,
+        aroundRelease: async chat => {
+          if (!later) {
+            await db.insert(companyMemberships).values({ companyId: chat.companyId, principalId: chat.userId, principalType: "user", status: "active", membershipRole: "owner" });
+            await db.update(companies).set({ defaultResponsibleUserId: chat.userId }).where(eq(companies.id, chat.companyId));
+            // The run's end holds the card's input first; the answer comes before the run's execution is released.
+            await chat.release();
+          } else await chat.release();
+        } });
+      if (later) {
+        await db.insert(companyMemberships).values({ companyId: settled.companyId, principalId: settled.userId, principalType: "user", status: "active", membershipRole: "owner" });
+        await db.update(companies).set({ defaultResponsibleUserId: settled.userId }).where(eq(companies.id, settled.companyId));
+      }
+      // The chat's execution: the run that asked (made its execution again for this case), or a later live run.
+      const [owner] = later ? await db.insert(heartbeatRuns).values({ companyId: settled.companyId, agentId: settled.agentId, nativeIssueId: settled.issueId,
+        runtimeMode: "native", status: "running", startedAt: new Date(), responsibleUserId: settled.userId,
+        contextSnapshot: { issueId: settled.issueId, conversationSessionGeneration: 1 } }).returning() : [{ id: settled.runId }];
+      await db.update(issues).set({ executionRunId: owner!.id, executionLockedAt: new Date() }).where(eq(issues.id, settled.issueId));
       await issueThreadInteractionService(db).answerQuestions({ id: settled.issueId, companyId: settled.companyId, status: "in_review" }, settled.cardId!,
         { answers: [{ questionId: "q1", optionIds: ["yes"] }] }, { userId: settled.userId });
-      const heartbeat = heartbeatService(db);
-      await questionResponseDeliveryService(db, { heartbeat }).deliver(settled.cardId!).catch(() => null);
-      const answerWake = async () => (await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.idempotencyKey, `question-response:${settled.cardId}`)))[0];
-      expect((await answerWake())?.status).toMatch(/^(queued|deferred_issue_execution)$/);
-      // The Pause route: the agent becomes paused, then the route's own stop. A run that cannot take its Stop (this test's live run has no process)
-      // does not undo the pause; the route records it and goes on (routes/agents.ts).
-      await db.update(agents).set({ status: "paused", pausedAt: new Date() }).where(eq(agents.id, settled.agentId));
-      await heartbeat.cancelActiveForAgent(settled.agentId).catch(() => null);
-      expect((await answerWake())?.status).toBe("deferred_issue_execution");
-      // Resume: the agent becomes invokable, and the ready step and the worker's passes run.
-      await db.update(agents).set({ status: "idle", pausedAt: null }).where(eq(agents.id, settled.agentId));
-      await db.transaction(tx => promoteDeferredWorkIntents(tx, { companyId: settled.companyId, trigger: "pause_lifted" }));
-      await heartbeat.resumeQueuedRunsForAgent(settled.companyId, settled.agentId);
-      await heartbeat.resumeAgentPauseTurnStops(settled.companyId, settled.agentId);
+      // The live run has a process while the answer is delivered, so the answer waits behind it.
+      const child = spawn(process.execPath, ["-e", "process.stdin.resume()"], { stdio: ["pipe", "ignore", "ignore"] });
+      const exited = once(child, "exit");
+      await once(child, "spawn");
+      runningProcesses.set(owner!.id, { child, graceSec: 1, processGroupId: null } as never);
+      try { await questionResponseDeliveryService(db, { heartbeat }).deliver(settled.cardId!).catch(() => null); }
+      finally { runningProcesses.delete(owner!.id); child.stdin!.end(); await exited; }
+      const saved = await answerWake(settled.cardId!);
+      expect(saved?.status).toBe("deferred_issue_execution");
+      expect(saved?.runId).toBeNull();
+      // The live run finishes; before its end is released, the person pauses the agent.
+      await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, owner!.id));
+      await command(settled, "pause");
+      pausedStatus = (await answerWake(settled.cardId!))?.status;
+      await wakeQueue(settled.userId).releaseIssueExecution({ companyId: settled.companyId, runId: owner!.id, now: new Date(), suppressImmediateRecovery: true } as never);
+      // Resume through the route and the lifecycle worker, then the worker's passes.
+      await command(settled, "resume");
       for (let pass = 0; pass < 2; pass += 1) {
         await db.update(agentWakeupRequests).set({ updatedAt: sql`${agentWakeupRequests.updatedAt} - interval '120 seconds'` })
           .where(and(eq(agentWakeupRequests.companyId, settled.companyId), eq(agentWakeupRequests.status, "deferred_issue_execution")));
         await heartbeat.resumeDeferredExecutionReceipts({ companyId: settled.companyId });
       }
+      expect(pausedStatus).toBe("deferred_issue_execution");
       // The answer has one owner, its own wake or the run it became, still carrying the opening and the question.
-      const wake = await answerWake();
+      const wake = await answerWake(settled.cardId!);
       expect(wake?.status).not.toBe("cancelled");
       const runs = (await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, settled.agentId)))
         .filter(row => (row.contextSnapshot as Record<string, unknown> | null)?.interactionId === settled.cardId && row.status !== "cancelled");
+      expect(runs.length + (wake?.status === "deferred_issue_execution" && !wake.runId ? 1 : 0)).toBe(1);
       const context = (runs[0]?.contextSnapshot ?? ((wake!.payload ?? {}) as Record<string, unknown>)._paperclipWakeContext) as Record<string, unknown>;
       expect(context.interactionId).toBe(settled.cardId);
       expect(context.carriedQuestionCommentIds).toEqual([settled.openingId]);
     } finally {
       resetProcessRunAdmissionForTests();
+      await worker.stop();
+      await manager.stopAll();
     }
   }, 60_000);
 
