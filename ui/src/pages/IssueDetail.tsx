@@ -99,7 +99,7 @@ import { api, ApiError } from "../api/client";
 import { pluginsApi } from "../api/plugins";
 import { issuesApi, type QueuedInterruptWitness } from "../api/issues";
 import { classifySendFailure } from "../lib/pending-send";
-import { useUpdateIssueMutation } from "../hooks/useUpdateIssueMutation";
+import { pendingIssueUpdateCount, useUpdateIssueMutation } from "../hooks/useUpdateIssueMutation";
 import { SubtaskCancellationError, TaskCancellationDismissedError, useTaskCancellation } from "../hooks/useTaskCancellation";
 import { describeInteractionResolutionFailure, interactionResolutionErrorMessage } from "../lib/interaction-resolution-error";
 import { approvalsApi } from "../api/approvals";
@@ -5298,7 +5298,8 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
       }
       const issueRefs = new Set<string>([issueId!, nextIssue.id]);
       if (nextIssue.identifier) issueRefs.add(nextIssue.identifier);
-      mergeIssueResponseIntoCaches(issueRefs, nextIssue);
+      // A later update to this issue is still pending: this older reply would undo it on screen.
+      if (pendingIssueUpdateCount(queryClient, issueRefs) <= 1) mergeIssueResponseIntoCaches(issueRefs, nextIssue);
       if (data.expectedExecutionStageId !== undefined && data.status === "done" && nextIssue.status === "done") {
         // The case may be offscreen. Read its saved state instead of inferring it from the task.
         void queryClient.invalidateQueries({

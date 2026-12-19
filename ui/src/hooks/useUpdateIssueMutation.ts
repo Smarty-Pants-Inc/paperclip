@@ -137,6 +137,21 @@ export function rollbackOptimisticIssueUpdate(queryClient: QueryClient, refs: Re
   }
 }
 
+const ISSUE_UPDATE_MUTATION_KEY = ["issues", "update"] as const;
+
+/** Updates to this issue still pending, counting the one that asks. Matches any of its refs (id or identifier). */
+export function pendingIssueUpdateCount(queryClient: QueryClient, refs: ReadonlySet<string>): number {
+  if (typeof queryClient.isMutating !== "function") return 0;
+  return queryClient.isMutating({
+    mutationKey: ISSUE_UPDATE_MUTATION_KEY,
+    predicate: (mutation) => {
+      const own = (mutation.state.context as UpdateIssueContext | undefined)?.refs;
+      const id = (mutation.state.variables as { input?: UpdateIssueVariables } | undefined)?.input?.id ?? "";
+      return refs.has(id) || (!!own && [...own].some((ref) => refs.has(ref)));
+    },
+  });
+}
+
 interface IssueWriteTurn {
   /** Settles once the previous update to the same issue has settled. */
   ready: Promise<void>;
@@ -201,6 +216,7 @@ export function useUpdateIssueMutation(options: UseUpdateIssueMutationOptions): 
   const { companyId, invalidateKeys, onSuccess, onSettled, action = "update the task" } = options;
 
   const mutationOptions = {
+    mutationKey: ISSUE_UPDATE_MUTATION_KEY,
     waitForTurn: (variables: UpdateIssueVariables) => issueWriteTurns.get(variables)?.ready,
     mutationFn: async ({ id, data, expectedDescription }: UpdateIssueVariables, { assertCurrentAccount }: { assertCurrentAccount: () => void }) => {
       if (expectedDescription !== undefined) {
@@ -250,8 +266,22 @@ export function useUpdateIssueMutation(options: UseUpdateIssueMutationOptions): 
       pushToast({ title, body, tone: "error" });
     },
     onFinished: (variables: UpdateIssueVariables) => { issueWriteTurns.get(variables)?.release(); },
-    onSettled: (_result: unknown, _error: unknown, variables: UpdateIssueVariables) => {
-      void queryClient.invalidateQueries({ queryKey: queryKeys.issues.detail(variables.id) });
+    onSettled: (result: IssueUpdateResponse | undefined, _error: unknown, variables: UpdateIssueVariables, context: UpdateIssueContext | undefined) => {
+      const refs = new Set([variables.id, ...(context?.refs ?? []), result?.id, result?.identifier].filter((ref): ref is string => !!ref));
+      // Only the last pending update to this issue reads it again (TanStack's
+      // concurrent optimistic updates), so an earlier read cannot undo a later
+      // one. It reads every cached alias (id and identifier): live refreshes of
+      // the issue wait for it while an update is pending.
+      if (pendingIssueUpdateCount(queryClient, refs) <= 1) {
+        void queryClient.invalidateQueries({
+          queryKey: ["issues", "detail"],
+          predicate: (query) => {
+            const cached = query.state.data;
+            return refs.has(String(query.queryKey[2])) || (isIssueLike(cached) && matchesIssueRef(cached, refs));
+          },
+        });
+      }
+      // This caller's own lists refresh either way; a later update from another surface would not refresh them.
       for (const queryKey of invalidateKeys ?? (companyId ? [queryKeys.issues.list(companyId)] : [])) {
         void queryClient.invalidateQueries({ queryKey });
       }
