@@ -6,6 +6,7 @@ import { captureLegacyDurablePrpCheckpoint, parseNativeExecutionInput, type Dura
 import { notifyNativeFinalizationWork } from "../native-finalization-notifications.js";
 import { readRunCancellation } from "../run-cancellation.js";
 import { hasPendingNativeRunStop } from "./native-cancellation-request.js";
+import { settleNativeTerminalWake } from "./native-run-projection.js";
 import { crossProcessWorkEnabled } from "../cross-process-work.js";
 import { currentSameRunResumeClaim, dueWithinOwnerWaitBound, FROM_SAME_RUN_CLAIM_KEY, sameRunClaimOwnerWait } from "./same-run-resume-disposition.js";
 import { OWN_PROCESS_START_EVENT_TYPES } from "../native-process-start-events.js";
@@ -270,6 +271,8 @@ export async function endRefusedOwnerWaitAtBound(tx: Parameters<Parameters<Db["t
     .where(and(eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.status, "running")))
     .returning();
   if (!ended) throw new Error("native_refused_owner_wait_run_changed");
+  // Its own claimed wake ends with it, as a run's end settles it.
+  await settleNativeTerminalWake(tx as unknown as Db, ended);
   await tx.update(issues).set({ executionRunId: null, executionAgentNameKey: null, executionLockedAt: null, updatedAt: now })
     .where(and(eq(issues.id, coordinator.issueId), eq(issues.companyId, run.companyId), eq(issues.executionRunId, run.id)));
   await tx.update(issues).set({ checkoutRunId: null, updatedAt: now })
