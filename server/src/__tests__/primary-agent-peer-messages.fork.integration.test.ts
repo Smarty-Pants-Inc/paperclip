@@ -458,6 +458,32 @@ describe.skipIf(!recoveryPostgresSupport.supported)("primary agents acting for d
   const authorityCases = [
     ["owner", true, true], ["instance_admin", true, true], ["member", true, false], ["owner", false, false],
   ] as const;
+  it("partitions compact issue reads by current primary binding and its generation", async () => {
+    const { companyId, agentId, sender, person, responseFor } = await conversation("owner", "open");
+    const { db } = server;
+    const task = randomUUID(), title = randomUUID(), description = randomUUID();
+    await db.insert(issues).values({ companyId, id: task, title, description, visibility: "private",
+      privacyRootIssueId: task, responsibleUserId: person, status: "todo" });
+    const list = async (visible: boolean) => {
+      const response = await responseFor(`/companies/${companyId}/issues?view=compact&limit=20`);
+      expect(response.status).toBe(200);
+      const text = await response.text();
+      expect.soft(text.includes(task)).toBe(visible);
+      expect.soft(text.includes(title)).toBe(visible);
+      if (!visible) expect.soft(text).not.toContain(description);
+      return response.headers.get("x-paperclip-request-cache");
+    };
+    const bind = (primaryAgentId: string | null) => db.update(userCompanyPreferences).set({ primaryAgentId, updatedAt: new Date() })
+      .where(and(eq(userCompanyPreferences.companyId, companyId), eq(userCompanyPreferences.userId, sender)));
+    expect(await list(true)).toBe("miss");
+    expect(await list(true)).toBe("hit");
+    await bind(null);
+    expect.soft(await list(false)).toBe("miss");
+    await bind(agentId);
+    expect.soft(await list(true)).toBe("miss");
+    expect(await list(true)).toBe("hit");
+  });
+
   it.each(authorityCases)("%s, primary=%s: private work, dashboard, run contents and access management", async (role, primary, allowed) => {
     const { companyId, person, peer, chat, responseFor, agentId, runId: actorRunId, sender } = await conversation(role, "dashboard", primary);
     const { db } = server;
