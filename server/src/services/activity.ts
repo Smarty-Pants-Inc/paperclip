@@ -653,21 +653,42 @@ export function activityService(db: Db) {
       // One array bind, whatever the number of comments (as inUuidArray does for run ids).
       const requestIds = requestCommentIds ? sql`${sql.param(requestCommentIds)}::text[]` : null;
       if (!options.skipLivenessBackfill) scheduleRunLivenessBackfill(companyId, issueId);
-      // Start at this task's distinct candidate ids. Keep each unique lookup lateral so
-      // ownership and comment predicates cannot be evaluated on every agent's history.
-      const candidates = sql`(
-        select hr.id as run_id from ${heartbeatRuns} hr
-        where hr.company_id = ${companyId} and hr.issue_id = ${issueId}
-        union
-        select al.run_id from ${activityLog} al
-        where al.company_id = ${companyId}
-          and al.entity_type = 'issue'
-          and al.entity_id = ${issueId}
-          and al.run_id is not null
-      ) matched_runs`;
-      const candidateRun = db.select().from(heartbeatRuns)
-        .where(and(eq(heartbeatRuns.companyId, companyId), sql`${heartbeatRuns.id} = matched_runs.run_id`))
-        .limit(1).as("heartbeat_runs");
+      const agentMatch = and(eq(agents.id, heartbeatRuns.agentId), eq(agents.companyId, heartbeatRuns.companyId));
+      const order = [desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)];
+      const matches = and(
+        eq(heartbeatRuns.companyId, companyId),
+        // Activity from a different task does not confer ownership. Legacy unbound
+        // runs may belong to ordinary tasks via activity, but never to chats.
+        sql`(coalesce(${heartbeatRuns.nativeIssueId}::text, ${heartbeatRuns.issueId}::text,
+            ${heartbeatRuns.contextSnapshot} ->> 'issueId', ${heartbeatRuns.contextSnapshot} ->> 'taskId') = ${issueId}
+          or (coalesce(${heartbeatRuns.nativeIssueId}::text, ${heartbeatRuns.issueId}::text,
+            ${heartbeatRuns.contextSnapshot} ->> 'issueId', ${heartbeatRuns.contextSnapshot} ->> 'taskId') is null
+            and not exists (select 1 from ${issues} where ${issues.id} = ${issueId}
+              and ${issues.companyId} = ${companyId} and ${issues.conversationAgentId} is not null)))`,
+        ...(selectedRunIds ? [inUuidArray(heartbeatRuns.id, selectedRunIds)] : []),
+        ...(requestIds ? [sql`(${heartbeatRuns.contextSnapshot} ->> 'wakeCommentId' = any(${requestIds})
+          or ${heartbeatRuns.contextSnapshot} ->> 'commentId' = any(${requestIds})
+          or jsonb_exists_any(case when jsonb_typeof(${heartbeatRuns.contextSnapshot} -> 'wakeCommentIds') = 'array'
+            then ${heartbeatRuns.contextSnapshot} -> 'wakeCommentIds' else '[]'::jsonb end, ${requestIds}))`] : []),
+        // Collect candidate IDs once instead of checking every agent's history.
+        sql`${heartbeatRuns.id} = any(array(
+          select hr.id from ${heartbeatRuns} hr
+          where hr.company_id = ${companyId} and hr.issue_id = ${issueId}
+          union
+          select al.run_id from ${activityLog} al
+          where al.company_id = ${companyId}
+            and al.entity_type = 'issue'
+            and al.entity_id = ${issueId}
+            and al.run_id is not null
+        ))`,
+      );
+      // A LIMIT above the projection can still unpack every matching run's context
+      // before the sort. Choose the authorized IDs first, in the same statement.
+      const window = limit === undefined ? matches : and(
+        eq(heartbeatRuns.companyId, companyId),
+        inArray(heartbeatRuns.id, db.select({ id: heartbeatRuns.id }).from(heartbeatRuns)
+          .innerJoin(agents, agentMatch).where(matches).orderBy(...order).limit(limit)),
+      );
       const runsQuery = db
         .select({
           runId: heartbeatRuns.id,
@@ -718,37 +739,13 @@ export function activityService(db: Db) {
           // A person's Task Retry links its saved request here instead of retryOfRunId.
           taskRetryRequestId: sql<string | null>`${heartbeatRuns.contextSnapshot} ->> 'taskRetryRequestId'`,
         })
-        .from(candidates)
-        .innerJoinLateral(candidateRun, sql`true`)
-        .innerJoin(
-          agents,
-          and(
-            eq(agents.id, heartbeatRuns.agentId),
-            eq(agents.companyId, heartbeatRuns.companyId),
-          ),
-        )
-        .where(
-          and(
-            // A run whose own task is another task is not one of this task's runs, even when it wrote this
-            // task's activity (a parent's run that created this child). An older task run with no own task
-            // is still found through the task's activity; a chat's runs must always be its own.
-            sql`(coalesce(${heartbeatRuns.nativeIssueId}::text, ${heartbeatRuns.issueId}::text,
-                ${heartbeatRuns.contextSnapshot} ->> 'issueId', ${heartbeatRuns.contextSnapshot} ->> 'taskId') = ${issueId}
-              or (coalesce(${heartbeatRuns.nativeIssueId}::text, ${heartbeatRuns.issueId}::text,
-                ${heartbeatRuns.contextSnapshot} ->> 'issueId', ${heartbeatRuns.contextSnapshot} ->> 'taskId') is null
-                and not exists (select 1 from ${issues} where ${issues.id} = ${issueId}
-                  and ${issues.companyId} = ${companyId} and ${issues.conversationAgentId} is not null)))`,
-            ...(selectedRunIds ? [inUuidArray(sql`matched_runs.run_id`, selectedRunIds)] : []),
-            ...(requestIds ? [sql`(${heartbeatRuns.contextSnapshot} ->> 'wakeCommentId' = any(${requestIds})
-              or ${heartbeatRuns.contextSnapshot} ->> 'commentId' = any(${requestIds})
-              or jsonb_exists_any(case when jsonb_typeof(${heartbeatRuns.contextSnapshot} -> 'wakeCommentIds') = 'array'
-                then ${heartbeatRuns.contextSnapshot} -> 'wakeCommentIds' else '[]'::jsonb end, ${requestIds}))`] : []),
-          ),
-        )
-        .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id));
+        .from(heartbeatRuns)
+        .innerJoin(agents, agentMatch)
+        .where(window)
+        .orderBy(...order);
       // A read-only SELECT on the pooled Db, outside any transaction. Each await
       // of the built query sends it again, so a dropped connection is replayed.
-      const runs = await retryIdempotentDatabaseOperation(() => limit === undefined ? runsQuery : runsQuery.limit(limit));
+      const runs = await retryIdempotentDatabaseOperation(() => runsQuery);
 
       if (runs.length === 0) return [];
       const runIds = runs.map((run) => run.runId);
