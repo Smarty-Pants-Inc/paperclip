@@ -5,6 +5,32 @@ export const EXCLUDED_DEPENDENCY_MARKERS = {
   pythonVenvChildMarker: "pyvenv.cfg",
 } as const;
 
+/** Shared by the sandbox's size estimate and read-only inventory. */
+function workspaceGitReader(signal?: AbortSignal, maxBuffer = 64 * 1024 * 1024, timeout = 10_000) {
+  const storageGuard = Object.fromEntries(["PAPERCLIP_GIT_MIN_FREE_BYTES", "PAPERCLIP_GIT_MIN_FREE_INODES", "PAPERCLIP_GIT_MAX_GROWTH_BYTES"]
+    .flatMap(name => typeof process.env[name] === "string" ? [[name, process.env[name]]] : []));
+  return async (cwd: string, args: string[]) => {
+    signal?.throwIfAborted();
+    const { execFile } = await import("node:child_process");
+    return new Promise<string>((resolve, reject) => execFile("git", ["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-C", cwd, ...args], {
+      signal, timeout, maxBuffer,
+      env: { PATH: process.env.PATH, ...storageGuard, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_COUNT: "0",
+        GIT_OPTIONAL_LOCKS: "0", GIT_NO_LAZY_FETCH: "1" },
+    }, (error, result, stderr) => {
+      if (!error) return resolve(result);
+      const guard = /^paperclip_git_storage_limit:(.*)$/mu.exec(String(stderr ?? ""))?.[1];
+      reject(new Error(guard === undefined ? "remote_workspace_readonly_capture_unsafe"
+        : /too little free disk space|too few free inodes|stopped at its storage budget/u.test(guard)
+          ? "remote_workspace_readonly_capture_git_storage_limit" : "remote_workspace_readonly_capture_git_storage_guard_unavailable"));
+    }));
+  };
+}
+
+export function readonlyWorkspaceGitScript() {
+  const source = workspaceGitReader.toString().replaceAll("__vite_ssr_dynamic_import__", "import");
+  return `const __name=value=>value;const workspaceGitReader=${source};`;
+}
+
 /** Runs unchanged in the sandbox and on its transferred, private controller copy. */
 export async function readWorkspaceInventory(root: string, controllerCopy = false, signal?: AbortSignal) {
   const fs = await import("node:fs/promises"), path = await import("node:path"), crypto = await import("node:crypto");
@@ -16,23 +42,7 @@ export async function readWorkspaceInventory(root: string, controllerCopy = fals
   const digest = crypto.createHash("sha256"), exclude = [".paperclip-runtime"];
   const repositories: string[] = [], configs: string[] = [];
   let entries = 0, scannedEntries = 0, byteSize = 0, configBytes = 0;
-  const storageGuard = Object.fromEntries(["PAPERCLIP_GIT_MIN_FREE_BYTES", "PAPERCLIP_GIT_MIN_FREE_INODES", "PAPERCLIP_GIT_MAX_GROWTH_BYTES"]
-    .flatMap(name => typeof process.env[name] === "string" ? [[name, process.env[name]]] : []));
-  const gitRead = async (cwd: string, args: string[]) => {
-    check();
-    const { execFile } = await import("node:child_process");
-    return new Promise<string>((resolve, reject) => execFile("git", ["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-C", cwd, ...args], {
-      signal, timeout: 10_000, maxBuffer: 64 * 1024 * 1024,
-      env: { PATH: process.env.PATH, ...storageGuard, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_COUNT: "0",
-        GIT_OPTIONAL_LOCKS: "0", GIT_NO_LAZY_FETCH: "1" },
-    }, (error, result, stderr) => {
-      if (!error) return resolve(result);
-      const guard = /^paperclip_git_storage_limit:(.*)$/mu.exec(String(stderr ?? ""))?.[1];
-      reject(new Error(guard === undefined ? "remote_workspace_readonly_capture_unsafe"
-        : /too little free disk space|too few free inodes|stopped at its storage budget/u.test(guard)
-          ? "remote_workspace_readonly_capture_git_storage_limit" : "remote_workspace_readonly_capture_git_storage_guard_unavailable"));
-    }));
-  };
+  const gitRead = workspaceGitReader(signal);
   const visit = async (relative: string, parentRepository: string | null = null) => {
     check();
     const directory = path.join(root, relative), before = await fs.lstat(directory);
@@ -149,5 +159,5 @@ export async function readWorkspaceInventory(root: string, controllerCopy = fals
 export function readonlyWorkspaceInventoryScript() {
   const source = readWorkspaceInventory.toString().replaceAll("__vite_ssr_dynamic_import__", "import");
   // A refusal names only its fixed token or an errno-style code; never error text or paths.
-  return `const __name=value=>value;const EXCLUDED_DEPENDENCY_MARKERS=${JSON.stringify(EXCLUDED_DEPENDENCY_MARKERS)};const inspect=${source};inspect(process.argv[1]).then(value=>process.stdout.write(JSON.stringify(value))).catch(error=>{const code=typeof error?.code==='string'&&/^E[A-Z0-9]{2,15}$/.test(error.code)?error.code.toLowerCase():null;process.stderr.write(/^remote_workspace_readonly_capture_(?:budget|git_storage_limit|git_storage_guard_unavailable)$/.test(error?.message)?error.message:code?'remote_workspace_readonly_capture_fs_'+code:'remote_workspace_readonly_capture_unsafe');process.exitCode=1});`;
+  return `${readonlyWorkspaceGitScript()}const EXCLUDED_DEPENDENCY_MARKERS=${JSON.stringify(EXCLUDED_DEPENDENCY_MARKERS)};const inspect=${source};inspect(process.argv[1]).then(value=>process.stdout.write(JSON.stringify(value))).catch(error=>{const code=typeof error?.code==='string'&&/^E[A-Z0-9]{2,15}$/.test(error.code)?error.code.toLowerCase():null;process.stderr.write(/^remote_workspace_readonly_capture_(?:budget|git_storage_limit|git_storage_guard_unavailable)$/.test(error?.message)?error.message:code?'remote_workspace_readonly_capture_fs_'+code:'remote_workspace_readonly_capture_unsafe');process.exitCode=1});`;
 }

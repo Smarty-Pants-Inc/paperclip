@@ -22,19 +22,25 @@ function workingDirectoryIsInsideGitCheckout(): boolean {
   }
 }
 
+// The server's own checkout, never a task repository. The UI can be served
+// from a different directory than the one the server process started in.
+function readServerHead(args: string[], cwd?: URL, timeout = 1500) {
+  return execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout });
+}
+
+export function readCheckoutCommit(): string | null {
+  try {
+    return parseBuildCommit(readServerHead(["rev-parse", "HEAD"], new URL("../..", import.meta.url), 1000));
+  } catch {
+    return null;
+  }
+}
+
 function defaultGitCommand() {
   if (!workingDirectoryIsInsideGitCheckout()) {
     throw new Error("The working directory is not inside a Git checkout");
   }
-  return execFileSync(
-    "git",
-    ["show", "-s", "--format=%H%n%h%n%s%n%cI", "HEAD"],
-    {
-      encoding: "utf8",
-      stdio: ["ignore", "pipe", "ignore"],
-      timeout: 1500,
-    },
-  );
+  return readServerHead(["show", "-s", "--format=%H%n%h%n%s%n%cI", "HEAD"]);
 }
 
 function defaultGitStatusCommand() {
