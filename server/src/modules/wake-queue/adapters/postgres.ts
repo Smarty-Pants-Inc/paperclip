@@ -21,6 +21,7 @@ import { notifyChatRunMilestones } from "../../../services/chat-run-milestone-no
 import { isAcknowledgedNativeReassignmentStop, isAcknowledgedNativeStop } from "../../../services/acknowledged-native-stop.js";
 import { readRunCancellation } from "../../../services/run-cancellation.js";
 import { nativeRunHasStopRequest } from "../../../services/native-runtime/native-tool-receipt-limit.js";
+import { NATIVE_TOOL_CALL_LIMIT_CODE } from "../../../services/native-runtime/native-tool-call-limit.js";
 import { withRunRedactionHistory } from "../../../services/run-secret-redaction.js";
 import { CHAT_COMPLETION_WAKE_REASON, isCompletedOnboardingHandoffWake, settleReportedChatCompletions } from "../../../services/chat-completion-delivery.js";
 import { earlierDeclinedOutcomeReply } from "../../../services/chat-interaction-outcome-report.js";
@@ -1423,6 +1424,11 @@ export function createWakeAdmissionWriter(rawTx: IssueAdmissionDbTransaction, ad
       // Keep incoming work on its own deliverable receipt instead.
       if ((current.status === "scheduled_retry" || current.status === "queued") &&
           primary?.requestedByActorType === "system" && primary.payload?.mutation === "blocker_removed") return null;
+      // A cap successor can time out before it starts. Retry or a later
+      // comment can adopt a deferred receipt, not one tied to a cancelled run.
+      if ((current.status === "scheduled_retry" || current.status === "queued") &&
+          current.scheduledRetryReason === NATIVE_TOOL_CALL_LIMIT_CODE && input.requestedByActorType === "user" &&
+          (readNonEmptyString(input.payload?.commentId) || queuedCommentIdsFromWakePayload(input.payload).length)) return null;
       const commentIds = queuedCommentIdsFromRunContext(input.mergedContextSnapshot);
       // A reviewed chat run attests one conversation. Never fold a message
       // into a run that already holds another conversation's messages; the
