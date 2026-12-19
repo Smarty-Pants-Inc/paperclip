@@ -10,7 +10,7 @@ import { eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
   agents, agentApiKeys, authUsers, boardApiKeys, companies, companyMemberships, createDb, heartbeatRunEvents, heartbeatRuns,
-  approvalComments, approvals, environmentLeases, executionWorkspaces, inboxDismissals, issues, projects, projectWorkspaces, workspaceRuntimeServices, type Db,
+  approvalComments, approvals, environmentLeases, executionWorkspaces, inboxDismissals, issues, projects, projectWorkspaces, secretAccessEvents, workspaceRuntimeServices, type Db,
 } from "@paperclipai/db";
 import { actorMiddleware } from "../middleware/auth.js";
 import { claimCompanyForDeletion } from "../services/company-deletion.js";
@@ -110,6 +110,18 @@ const support = await getEmbeddedPostgresTestSupport();
     const res = await remove();
     expect.soft(await snapshot(companyId)).toEqual(before);
     expect([res.status,res.body.code]).toEqual([409,"company_records_retained"]);
+    expect(res.body.error).toContain(dismissed ? "inbox dismissals" : "user-authored issue comments");
+  });
+
+  it("retains and identifies the credential access audit on a never-run company", async () => {
+    const { companyId, remove } = await fixture();
+    await db.insert(secretAccessEvents).values({ companyId, provider: "local_encrypted", actorType: "system",
+      consumerType: "tool_connection", consumerId: randomUUID(), outcome: "success" });
+    const before = await snapshot(companyId);
+    const response = await remove();
+    expect([response.status,response.body.code]).toEqual([409,"company_records_retained"]);
+    expect(response.body.error).toContain("credential access audit records");
+    expect(await snapshot(companyId)).toEqual(before);
   });
 
   it("keeps a person's approval comment on a company that never ran", async () => {
@@ -123,6 +135,7 @@ const support = await getEmbeddedPostgresTestSupport();
     const response = await remove();
     expect.soft(await snapshot(companyId)).toEqual(before);
     expect([response.status,response.body.code]).toEqual([409,"company_records_retained"]);
+    expect(response.body.error).toContain("user-authored approval comments");
   });
 
   it("still removes a never-run company with an uncommented approval", async () => {
@@ -183,6 +196,7 @@ const support = await getEmbeddedPostgresTestSupport();
         .where(eq(workspaceRuntimeServices.companyId,companyId))).toHaveLength(1);
       expect.soft(await snapshot(companyId)).toEqual(before);
       expect([res.status,res.body.code]).toEqual([409,"company_records_retained"]);
+      expect(res.body.error).toContain("workspace service records");
     } finally {
       await stopRuntimeServicesForExecutionWorkspace({executionWorkspaceId,workspaceCwd:home});
     }
