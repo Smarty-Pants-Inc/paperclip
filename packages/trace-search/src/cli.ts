@@ -3,7 +3,9 @@
  * paperclip-trace-search: provision | ingest | search | measure.
  *
  *   provision --company <uuid>... [--create-bucket] [--execute]   (dry run unless --execute)
- *   ingest [--execute] [--threads N] [--batch-bytes N] < passages.ndjson
+ *   ingest [--execute] [--threads N] [--batch-bytes N] [--company <uuid> --registered-forms FILE --registered-key-pipe FIFO] < passages.ndjson
+ *     --execute needs the company's verified export of registered secret values (server/scripts/trace-search-registered-export.ts)
+ *     and its one-time key on a named pipe (exit 6 without them);
  *     exit 3: disk guard (nothing read or written); exit 4: a passage was refused (over 512 tokens);
  *     exit 5: a passage had a credential pattern in a stored field, a stored field outside its shape,
  *     a line was not a valid passage, or two different passages claimed one key (invalid:key_conflict); nothing of
@@ -28,7 +30,7 @@
  * the instance role). Nothing secret is printed. Reports go to stdout as JSON.
  */
 import { createHash } from "node:crypto";
-import { createReadStream, createWriteStream } from "node:fs";
+import { closeSync, createReadStream, createWriteStream, fstatSync, openSync, readFileSync } from "node:fs";
 import { mkdtemp, rm, statfs } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -41,6 +43,7 @@ import { ingestPassagesAllOrNothing, type IngestReport } from "./ingest.js";
 import { isPassageKey, isUuid, metadataLogicalBytes, parsePassageLine, passageKey, storedRecord } from "./passage.js";
 import { loadProductSecretToolCatalog } from "./secret-tools.js";
 import { provisionTraceSearch } from "./provision.js";
+import { parseRegisteredExport, type RegisteredExport } from "./registered-values.js";
 import { credentialMatches } from "./credential-check.js";
 import { queryHash, searchTracesCounted, type SearchMode } from "./search.js";
 import { EMBEDDING_DIMENSION, EMBEDDING_MAX_TOKENS, NON_FILTERABLE_KEYS, TEXT_FIELD, TRACE_SEARCH_REGION, traceSearchBucket } from "./spec.js";
@@ -118,6 +121,44 @@ async function main() {
       }
     }
     const execute = f.has("execute");
+    // The company's registered secret values (registered-values.ts): an --execute needs the exporter's verified export
+    // (--registered-forms FILE, mode 0600) for the expected --company, and the one-time key on a named pipe
+    // (--registered-key-pipe FIFO; the opened handle must be a pipe), never on disk or argv. Without them nothing is
+    // read or written (exit 6). Errors are fixed codes only, never content. A dry run may check with them too.
+    let registered: RegisteredExport | undefined;
+    const formsFile = f.one("registered-forms");
+    const keyPipe = f.one("registered-key-pipe");
+    const company = f.one("company");
+    const refuse = (code: string) => { process.stderr.write(`${code}\n`); process.exitCode = 6; };
+    if (execute && (!formsFile || !keyPipe || !company)) return refuse("trace_search_registered_forms_required");
+    if (formsFile || keyPipe || company) {
+      if (!formsFile || !keyPipe || !company || !isUuid(company)) return refuse("trace_search_registered_forms_invalid");
+      let keyHex = "";
+      try {
+        const fd = openSync(keyPipe, "r");
+        try {
+          if (!fstatSync(fd).isFIFO()) return refuse("trace_search_registered_key_not_a_pipe");
+          keyHex = readFileSync(fd, "utf8").split("\n")[0] ?? "";
+        } finally { closeSync(fd); }
+      } catch { return refuse("trace_search_registered_key_unreadable"); }
+      let text = "";
+      try {
+        const fd = openSync(formsFile, "r");
+        try {
+          const st = fstatSync(fd);
+          if (!st.isFile() || (st.mode & 0o077) !== 0 || (typeof process.getuid === "function" && st.uid !== process.getuid())) {
+            return refuse("trace_search_registered_forms_permissions");
+          }
+          text = readFileSync(fd, "utf8");
+        } finally { closeSync(fd); }
+      } catch { return refuse("trace_search_registered_forms_unreadable"); }
+      try {
+        registered = parseRegisteredExport(text, keyHex, { companyId: company });
+      } catch (error) {
+        const code = error instanceof Error ? error.message : "";
+        return refuse(/^trace_search_registered_[a-z_]+$/.test(code) ? code : "trace_search_registered_forms_invalid");
+      } finally { keyHex = ""; text = ""; }
+    }
     // All or nothing: stdin is copied to a private file, every line is checked first, and only an input with no
     // refused line is embedded and written. A refusal therefore stops the whole input before any PutVectors.
     const spoolDir = await mkdtemp(join(spoolRoot, "trace-search-ingest-"));
@@ -128,7 +169,7 @@ async function main() {
       inputSha256 = await spoolStdin(spool);
       const open = () => createInterface({ input: createReadStream(spool), crlfDelay: Infinity });
       report = await ingestPassagesAllOrNothing(open, {
-      embedder: createLocalEmbedder({ threads, cacheDir }), bucket: bucket(), dryRun: !execute,
+      embedder: createLocalEmbedder({ threads, cacheDir }), bucket: bucket(), dryRun: !execute, registered,
       batchBytes: f.one("batch-bytes") ? Number(f.one("batch-bytes")) : undefined,
       client: execute ? new S3VectorsClient({ region: region() }) : undefined,
       onPut: put => process.stderr.write(`put ${put.indexName} vectors=${put.vectors.length} bytes=${put.logicalBytes} sent=${put.sent} putMs=${put.putMs}\n`),
@@ -144,7 +185,7 @@ async function main() {
     // Loud: a passage that does not fit is an error for the job runner, never a silent truncation.
     if (report.overTokenLimit > 0) process.exitCode = 4;
     // A passage with a credential in, or a malformed, stored field is never written, and fails the batch.
-    if (report.refusedSecret > 0 || report.refusedMetadata > 0 || report.refusedInvalid > 0) process.exitCode = 5;
+    if (report.refusedSecret > 0 || report.refusedMetadata > 0 || report.refusedInvalid > 0 || report.refusedRegistered > 0) process.exitCode = 5;
     return;
   }
   if (command === "search") {
