@@ -460,13 +460,7 @@ fn refused_attachment_does_not_expire_a_late_reply() {
     assert_eq!(rig.records().len(), 1);
 }
 
-#[test]
-fn successful_attach_expires_only_the_old_admission() {
-    if !opted_in() {
-        return;
-    }
-    let mut rig = Rig::start();
-    let reply = rig.reply(json!({"text":"old result"}));
+fn interrupt_and_stop(rig: &mut Rig) {
     rig.send("turn.interrupt", json!({"reason":"stop"}));
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
@@ -482,6 +476,73 @@ fn successful_attach_expires_only_the_old_admission() {
         std::thread::yield_now();
     }
     rig.send("turn.stop", json!({}));
+}
+
+#[test]
+fn next_attach_does_not_write_a_synthetic_body_into_the_failed_run() {
+    if !opted_in() {
+        return;
+    }
+    for fail_next in [false, true] {
+        let mut rig = Rig::start();
+        let reply = rig.reply(json!({"text":"known old outcome"}));
+        interrupt_and_stop(&mut rig);
+        let old = rig.output_dir();
+        let mut dirs = fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            dirs.mode(0o700);
+        }
+        dirs.create(&old).unwrap();
+        fs::write(old.join("pending"), b"old failure").unwrap();
+        let failed = rig.try_send("semantic_tool.result", reply).unwrap_err();
+        assert_eq!(
+            failed.classification(),
+            Some("tool_output_custody_write_failed")
+        );
+        let prior = rig.manifest();
+        rig.config.run_id = uuid::Uuid::new_v4().to_string();
+        rig.executor = CodexCommandExecutor::with_runner_config(&rig.dir, &rig.config);
+        rig.send("run.attach", json!({"authorizedTools":rig.catalog}));
+        assert_eq!(fs::read(old.join("pending")).unwrap(), b"old failure");
+        assert_eq!(
+            fs::read_to_string(old.join("manifest-runner.jsonl"))
+                .unwrap()
+                .lines()
+                .count(),
+            prior.len()
+        );
+        assert!(rig.records().is_empty());
+        rig.send("turn.start", json!({"text":"Use the same thread."}));
+        let next = rig.reply(json!({"text":"new outcome"}));
+        if fail_next {
+            dirs.create(rig.output_dir()).unwrap();
+            fs::write(rig.output_dir().join("pending"), b"new failure").unwrap();
+            assert_eq!(
+                rig.try_send("semantic_tool.result", next)
+                    .unwrap_err()
+                    .classification(),
+                Some("tool_output_custody_write_failed")
+            );
+        } else {
+            assert_eq!(
+                rig.send("semantic_tool.result", next)["status"],
+                "delivered"
+            );
+            assert_eq!(rig.records()[0]["runId"], rig.config.run_id);
+        }
+    }
+}
+
+#[test]
+fn successful_attach_expires_only_the_old_admission() {
+    if !opted_in() {
+        return;
+    }
+    let mut rig = Rig::start();
+    let reply = rig.reply(json!({"text":"old result"}));
+    interrupt_and_stop(&mut rig);
     rig.send("run.attach", json!({"authorizedTools":rig.catalog}));
     let old = rig.records();
     assert_eq!(old.len(), 1);
