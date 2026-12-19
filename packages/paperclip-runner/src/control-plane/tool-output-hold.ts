@@ -31,14 +31,19 @@ function evidence(origin: DurableRecoveryIdentity, command: DurableRecoveryCoreC
   if (payload.correlation.runId !== runId || payload.correlation.normalizedSessionId !== normalizedSessionId
     || payload.correlation.turnId !== turnId || payload.correlation.itemId !== itemId) return;
   const { serdeBytes, serdeSha256 } = failure.runnerDigest;
-  const kind = payload.isError ? "error_result" : Number(serdeBytes) < 1024 ? "inline_result" : "bridge_result";
+  // Byte length cannot reveal whether the replay store accepted the result.
+  // Delivery is about the provider send, not the later archival receipt.
+  const { custodyKind: kind, disposition } = failure;
+  if ((kind !== "error_result" && kind !== "inline_result" && kind !== "bridge_result")
+    || (disposition !== "undelivered" && disposition !== "delivered" && disposition !== "orphan"
+      && disposition !== "settled_after_turn" && disposition !== "replaced")) return;
   const identity = { callEpoch: payload.sourceEventId, callId: payload.callId, inputDigest: payload.inputDigest,
     itemId, kind, normalizedSessionId, operationId: payload.operationId, runId, runnerInstanceId,
     sourceEventId: payload.sourceEventId, sourceEventType: payload.sourceEventType, turnId };
   const admissionKeySha256 = sha(JSON.stringify(identity, Object.keys(identity).sort()));
   const bytes = Buffer.from(JSON.stringify(payload.result));
   const fileName = `${admissionKeySha256}.${kind}.json`;
-  return { bytes, fileName, facts: { admissionKeySha256, identity, inputEventSha256, commandId: command.commandId, kind,
+  return { bytes, fileName, facts: { admissionKeySha256, identity, inputEventSha256, commandId: command.commandId, kind, disposition,
     runId, normalizedSessionId, operationId: payload.operationId, inputDigest: payload.inputDigest,
     representation: "js_json_stringify_v1", runnerDigest: { serdeBytes, serdeSha256 },
     bodyBytes: bytes.length, bodySha256: sha(bytes), pendingPath: `pending/${fileName}`, manifest, failure: "local_writer" } };
@@ -123,7 +128,7 @@ export function persistToolOutputHold(origin: DurableRecoveryIdentity, command: 
   append(dir, { intentId, fileName, identity: facts.identity, inputEventSha256, state: "staging", bodyBytes: facts.bodyBytes,
     bodySha256: facts.bodySha256, commandId: command.commandId, runnerDigest: facts.runnerDigest });
   const pending = privateChild(dir, "pending"), temporary = join(pending, `.${intentId}.tmp`);
-  const encoded = Buffer.from(JSON.stringify({ schema: "trace.tool-output.v1", ...facts.identity, inputEventSha256, disposition: "undelivered",
+  const encoded = Buffer.from(JSON.stringify({ schema: "trace.tool-output.v1", ...facts.identity, inputEventSha256, disposition: facts.disposition,
     commandId: command.commandId, representation: facts.representation, bytes: facts.bodyBytes, sha256: facts.bodySha256,
     isError: command.payload.isError, recordedAt: command.issuedAt, body: bytes.toString("base64"), runnerDigest: facts.runnerDigest }));
   const fd = openSync(temporary, "wx", 0o600);
@@ -196,17 +201,29 @@ export function recordHeldExpiries(origin: DurableRecoveryIdentity, command: Dur
       if (!record(expiry) || expiry.disposition !== "expired_after_hold" || typeof expiry.runId !== "string" || expiry.runId === origin.runId) throw new Error(code);
       const dir = spool(origin.normalizedSessionId, expiry.runId);
       const rows = journal(dir);
-      const start = rows.find(row => row.state === "staging" && row.commandId === expiry.commandId && record(row.identity)
+      // A crash before checkpoint commit leaves staging + staged, but no
+      // pin. The replay may have committed a different intent for this call.
+      const chains = new Map<string, Row[]>();
+      for (const row of rows) {
+        if (typeof row.intentId !== "string") throw new Error(code);
+        const chain = chains.get(row.intentId) ?? [];
+        chain.push(row);
+        chains.set(row.intentId, chain);
+      }
+      const committed = [...chains.values()].filter(([row, staged, pin]) => row?.state === "staging"
+        && row.commandId === expiry.commandId && record(row.identity)
         && row.identity.normalizedSessionId === origin.normalizedSessionId && row.identity.runId === expiry.runId
-        && row.identity.sourceEventId === expiry.sourceEventId && row.identity.callId === expiry.callId && row.identity.operationId === expiry.operationId);
+        && row.identity.sourceEventId === expiry.sourceEventId && row.identity.callId === expiry.callId && row.identity.operationId === expiry.operationId
+        && staged?.state === "staged" && pin?.state === "pinned" && pin.commandId === expiry.commandId
+        && pin.admissionKeySha256 === keyFor(row));
+      if (committed.length !== 1 || committed[0]!.length > 4) throw new Error(code);
+      const [start, , , prior] = committed[0]!;
       if (!start) throw new Error(code);
-      const [intent, staged, pin, prior] = rows.filter(row => row.intentId === start.intentId);
       const admissionKeySha256 = keyFor(start);
-      if (intent !== start || staged?.state !== "staged" || pin?.state !== "pinned" || pin.commandId !== expiry.commandId
-        || pin.admissionKeySha256 !== admissionKeySha256) throw new Error(code);
       if (!prior) append(dir, { state: "disposition", intentId: start.intentId, commandId: expiry.commandId, runId: expiry.runId,
         disposition: "expired_after_hold", admissionKeySha256, at: new Date().toISOString() });
-      else if (prior.state !== "disposition" || prior.disposition !== "expired_after_hold" || prior.admissionKeySha256 !== admissionKeySha256) throw new Error(code);
+      else if (prior.state !== "disposition" || prior.disposition !== "expired_after_hold" || prior.admissionKeySha256 !== admissionKeySha256
+        || prior.runId !== expiry.runId || prior.commandId !== expiry.commandId) throw new Error(code);
     } catch {
       // Never mutate A's debt or invalidate B's successful attachment on an unmatched claim.
       process.emitWarning("tool_output_custody_disposition_unmatched");

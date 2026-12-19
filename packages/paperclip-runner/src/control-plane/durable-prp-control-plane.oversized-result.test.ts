@@ -324,7 +324,7 @@ describe("semantic tool output custody", () => {
       runner.send({ protocol: "paperclip.runner", version: 1, kind: "command_result", payload: {
         commandId: command.commandId, commandType: command.type, controllerSeq: command.controllerSeq,
         status: "failed", result: { code: "command_execution_failed", classification: "tool_output_custody_write_failed",
-          message: "tool_output_custody_write_failed", runnerDigest },
+          message: "tool_output_custody_write_failed", runnerDigest, custodyKind: "inline_result", disposition: "delivered" },
       } });
       await writing;
       expect(core.semanticToolResultsHeld?.(identity.runId) ?? false).toBe(false);
@@ -351,6 +351,7 @@ describe("semantic tool output custody", () => {
       const record = JSON.parse(readFileSync(resolve(dir,pinned.toolOutputHold.pendingPath),"utf8"));
       expect(Buffer.from(record.body,"base64").equals(originalBytes)).toBe(true);
       expect(record.inputEventSha256).toBe(inputEventSha256);
+      expect(record).toMatchObject({ kind: "inline_result", disposition: "delivered" });
       const manifest = ledger();
       expect(manifest[0].inputEventSha256).toBe(inputEventSha256);
       expect(manifest[0].identity).not.toHaveProperty("inputEventSha256");

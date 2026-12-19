@@ -2581,6 +2581,10 @@ fn process_command<E: CommandExecutor>(
                     && command.command_type == "semantic_tool.result"
                 {
                     use sha2::{Digest, Sha256};
+                    if let Some((kind, disposition)) = error.tool_output() {
+                        failure["custodyKind"] = json!(kind);
+                        failure["disposition"] = json!(disposition);
+                    }
                     if let Some(body) = command.payload.get("result") {
                         let bytes = serde_json::to_vec(body).map_err(|_| {
                             DurableRunnerError::invalid("tool_output_custody_digest_failed")

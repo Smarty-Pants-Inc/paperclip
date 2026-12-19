@@ -299,63 +299,148 @@ fn an_interrupted_publication_must_be_repaired_before_duplicate_success() {
     if !opted_in() {
         return;
     }
+    for detached in [true, false] {
+        let mut rig = Rig::start();
+        let reply = rig.reply(json!({"text":"kept".repeat(1024)}));
+        if detached {
+            rig.send("turn.interrupt", json!({"reason":"stop"}));
+        }
+        // Occupy only this fixture's 32 publication slots. This leaves a real
+        // persisted completion and its staging intent but no final JSON file.
+        let pending = rig.output_dir().join("pending");
+        let mut dirs = fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            dirs.mode(0o700);
+        }
+        dirs.recursive(true).create(&pending).unwrap();
+        let slot = |i| pending.join(format!(".runner-state.json.{}.{i}.tmp", std::process::id()));
+        for i in 0..32 {
+            fs::write(slot(i), b"occupied").unwrap();
+        }
+        let failure = rig
+            .try_send("semantic_tool.result", reply.clone())
+            .unwrap_err();
+        assert_eq!(
+            failure.classification(),
+            Some("tool_output_custody_write_failed")
+        );
+        // The live process knows which side of the transport write it reached.
+        assert_eq!(
+            failure.tool_output(),
+            Some((
+                "bridge_result",
+                if detached {
+                    "settled_after_turn"
+                } else {
+                    "delivered"
+                }
+            ))
+        );
+        let original = rig.manifest();
+        assert_eq!(original.len(), 1);
+        assert_eq!(original[0]["state"], "staging");
+        let path = pending.join(original[0]["fileName"].as_str().unwrap());
+        assert!(!path.exists());
+        for i in 0..32 {
+            fs::remove_file(slot(i)).unwrap();
+        }
+        let before = fs::read_to_string(rig.dir.join("calls.log")).unwrap();
+        rig.executor = CodexCommandExecutor::with_runner_config(&rig.dir, &rig.config);
+        for _ in 0..2 {
+            assert_eq!(
+                rig.send("semantic_tool.result", reply.clone())["status"],
+                "duplicate"
+            );
+            let ledger = rig.manifest();
+            assert_eq!(ledger.len(), 2, "duplicate success bypassed publication");
+            assert_eq!(ledger[1]["intentId"], original[0]["intentId"]);
+            assert_eq!(ledger[1]["state"], "staged");
+            let bytes = fs::read(&path).unwrap();
+            assert_eq!(
+                ledger[1]["archivedJsonSha256"],
+                format!("{:x}", Sha256::digest(&bytes))
+            );
+            let record: Value = serde_json::from_slice(&bytes).unwrap();
+            // After process loss, the durable cut proves detachment, not a send.
+            assert_eq!(
+                record["disposition"],
+                if detached {
+                    "settled_after_turn"
+                } else {
+                    "orphan"
+                }
+            );
+            assert_eq!(
+                record["body"],
+                STANDARD.encode(serde_json::to_vec(&reply["result"]).unwrap())
+            );
+        }
+        let calls = fs::read_to_string(rig.dir.join("calls.log")).unwrap();
+        assert_eq!(calls.lines().filter(|s| *s == "turn/start").count(), 1);
+        let deliveries = |s: &str| {
+            s.lines()
+                .filter(|l| l.contains("tool-burst-") && l.contains("success=true"))
+                .count()
+        };
+        assert_eq!(deliveries(&before), usize::from(!detached));
+        assert_eq!(deliveries(&calls), deliveries(&before));
+    }
+}
+
+#[test]
+fn link_without_staged_is_completed_with_the_same_bytes_and_no_new_delivery() {
+    if !opted_in() {
+        return;
+    }
     let mut rig = Rig::start();
-    let reply = rig.reply(json!({"text":"kept".repeat(1024)}));
-    rig.send("turn.interrupt", json!({"reason":"stop"}));
-    // Occupy only this fixture's 32 publication slots. This leaves a real
-    // persisted completion and its staging intent but no final JSON file.
-    let pending = rig.output_dir().join("pending");
-    let mut dirs = fs::DirBuilder::new();
+    let reply = rig.reply(json!({"ok":true}));
+    assert_eq!(
+        rig.send("semantic_tool.result", reply.clone())["status"],
+        "delivered"
+    );
+    let before = rig.manifest();
+    let file = rig
+        .output_dir()
+        .join("pending")
+        .join(before[0]["fileName"].as_str().unwrap());
+    let bytes = fs::read(&file).unwrap();
+    // Restore the exact post-link/pre-append cut in this private fixture.
+    let log = rig.output_dir().join("manifest-runner.jsonl");
+    fs::rename(&log, rig.cwd.join("complete-manifest")).unwrap();
+    let mut options = fs::OpenOptions::new();
     #[cfg(unix)]
     {
-        use std::os::unix::fs::DirBuilderExt;
-        dirs.mode(0o700);
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
     }
-    dirs.recursive(true).create(&pending).unwrap();
-    let slot = |i| pending.join(format!(".runner-state.json.{}.{i}.tmp", std::process::id()));
-    for i in 0..32 {
-        fs::write(slot(i), b"occupied").unwrap();
-    }
-    let failure = rig
-        .try_send("semantic_tool.result", reply.clone())
-        .unwrap_err();
-    assert_eq!(
-        failure.classification(),
-        Some("tool_output_custody_write_failed")
-    );
-    let original = rig.manifest();
-    assert_eq!(original.len(), 1);
-    assert_eq!(original[0]["state"], "staging");
-    let path = pending.join(original[0]["fileName"].as_str().unwrap());
-    assert!(!path.exists());
-    for i in 0..32 {
-        fs::remove_file(slot(i)).unwrap();
-    }
+    use std::io::Write;
+    writeln!(
+        options.write(true).create_new(true).open(&log).unwrap(),
+        "{}",
+        before[0]
+    )
+    .unwrap();
     rig.executor = CodexCommandExecutor::with_runner_config(&rig.dir, &rig.config);
-    for _ in 0..2 {
-        assert_eq!(
-            rig.send("semantic_tool.result", reply.clone())["status"],
-            "duplicate"
-        );
-        let ledger = rig.manifest();
-        assert_eq!(ledger.len(), 2, "duplicate success bypassed publication");
-        assert_eq!(ledger[1]["intentId"], original[0]["intentId"]);
-        assert_eq!(ledger[1]["state"], "staged");
-        let bytes = fs::read(&path).unwrap();
-        assert_eq!(
-            ledger[1]["archivedJsonSha256"],
-            format!("{:x}", Sha256::digest(&bytes))
-        );
-        let record: Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(record["disposition"], "settled_after_turn");
-        assert_eq!(
-            record["body"],
-            STANDARD.encode(serde_json::to_vec(&reply["result"]).unwrap())
-        );
-    }
+    assert_eq!(
+        rig.send("semantic_tool.result", reply.clone())["status"],
+        "duplicate"
+    );
+    assert_eq!(rig.manifest(), before);
+    assert_eq!(fs::read(file).unwrap(), bytes);
+    // A restored checkpoint with the whole spool absent is not publication proof.
+    fs::rename(rig.output_dir(), rig.cwd.join("prior-spool")).unwrap();
+    let err = rig.try_send("semantic_tool.result", reply).unwrap_err();
+    assert_eq!(err.tool_output(), Some(("inline_result", "orphan")));
     let calls = fs::read_to_string(rig.dir.join("calls.log")).unwrap();
-    assert_eq!(calls.lines().filter(|s| *s == "turn/start").count(), 1);
-    assert!(!calls.contains("tool-burst-"));
+    assert_eq!(
+        calls
+            .lines()
+            .filter(|l| l.contains("tool-burst-") && l.contains("success=true"))
+            .count(),
+        1
+    );
 }
 
 #[test]
