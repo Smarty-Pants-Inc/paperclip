@@ -80,7 +80,7 @@ type Case = {
    * Instead of the executor, open the run's backend under the receipt migration grants and ask it to replace the
    * session, as the runtime does when a resume fails: the kept session must not be replaced.
    */
-  replace?: boolean;
+  replace?: boolean | "launchedThenExited";
   /** One condition of the proof made false after the claim, before the executor runs. */
   breaks?: "stopMark" | "providerWork" | "newerRun" | "staleCurrentBackup" | "sandboxRestartEvidence" | "replacedBox" | "noPiHistory" | "markerConflict";
 };
@@ -102,7 +102,7 @@ type Observation = {
    */
   dispatch: { live: boolean; localFile: boolean; connected: boolean; unusedTickets: number } | null;
   /** The replacement asked for under the receipt: its error, and what it moved on the box and in the controller root. */
-  replacement?: { error: string | null; boxSessionKept: boolean; boxArchives: string[]; localArchives: string[];
+  replacement?: { error: string | null; launches: number; boxSessionKept: boolean; boxArchives: string[]; localArchives: string[];
     canonicalJournal: { owner: string; connections: unknown; committed: unknown; commands: string[] } | null; journalUnchanged: boolean;
     backupKept: boolean };
   passedMigration: boolean;
@@ -392,6 +392,21 @@ describe.skipIf(!support.supported)("reattach of a proven-exited retired Runner 
     };
     let journalBefore: Awaited<ReturnType<typeof canonicalJournal>> = null;
     const boxCommands: string[] = [];
+    // For the launched case: the Runner the launch starts is a stand-in that exits before it authenticates.
+    const stoppedRunner = join(remoteCwd, ".paperclip-runtime", "runner-exits-before-authenticating");
+    let launches = 0;
+    // The box's file transfers, as plain copies between the box directory and the controller.
+    const copyFiles = async (operations: Array<{ operationId: string; files: Array<{ sourcePath: string; targetPath: string }> }>) => ({
+      operations: await Promise.all(operations.map(async operation => {
+        let bytesTransferred = 0;
+        for (const file of operation.files) {
+          await mkdir(dirname(file.targetPath), { recursive: true });
+          await copyFile(file.sourcePath, file.targetPath);
+          bytesTransferred += readFileSync(file.targetPath).length;
+        }
+        return { operationId: operation.operationId, filesTransferred: operation.files.length, bytesTransferred };
+      })),
+    });
     const box = c.replace ? { runner: { execute: async ({ command, args = [], timeoutMs }: { command: string; args?: string[]; timeoutMs?: number }) => {
       // A stand-in for the box's command channel: shell commands run on this host, in the box directory.
       const startedAt = new Date().toISOString();
@@ -399,10 +414,20 @@ describe.skipIf(!support.supported)("reattach of a proven-exited retired Runner 
       if (command !== "sh" && !command.startsWith(`${remoteCwd}/`)) {
         return { pid: 0, startedAt, exitCode: 127, signal: null, timedOut: false, stdout: "", stderr: "not in box" };
       }
-      const result = spawnSync(command, args, { cwd: remoteCwd, timeout: timeoutMs, encoding: "utf8" });
+      // The real launch script and child fence run unchanged; only the Runner binary it finally execs is swapped.
+      const launch = args[2] === "paperclip-runner-launch";
+      if (launch) launches++;
+      const argv = launch && c.replace === "launchedThenExited" ? args.map((arg, index) => index === 8 ? stoppedRunner : arg) : args;
+      const result = spawnSync(command, argv, { cwd: remoteCwd, timeout: timeoutMs, encoding: "utf8" });
       return { pid: result.pid, startedAt, exitCode: result.status, signal: result.signal, timedOut: false,
         stdout: result.stdout ?? "", stderr: result.stderr ?? "" };
-    } }, effectiveCapabilities: { runnerWebSocketIngress: true } } : {};
+    }, ...(c.replace === "launchedThenExited" ? { syncIn: copyFiles, syncOut: copyFiles } : {}) },
+    effectiveCapabilities: { runnerWebSocketIngress: true,
+      ...(c.replace === "launchedThenExited" ? { nativeSyncIn: true, nativeSyncOut: true } : {}) },
+    ...(c.replace === "launchedThenExited" ? { async getRunnerIngressEndpoint({ path }: { path: string }) {
+      return { kind: "authenticated_websocket", websocketUrl: `wss://example.invalid${path}`, generation: uuid(),
+        secretHeaders: [], refresh: async () => { throw new Error("unexpected connection"); }, close: async () => {} };
+    } } : {}) } : {};
     let artifacts = {};
     if (c.replace) {
       // The box keeps its Runner and a provider pack bound to this session, so preparation stages nothing new.
@@ -424,10 +449,35 @@ describe.skipIf(!support.supported)("reattach of a proven-exited retired Runner 
         manifest: packManifest, runnerArtifact: artifact, binding: { companyId, agentId, workspaceId: b, sessionId: normalizedSessionId,
           runnerInstanceId, environmentLeaseId: b, remoteCwd, providerDigest: nativeSha256(execution.provider) } }), { mode: 0o600 });
       artifacts = { runnerRemoteBinaryPath: binary, runnerRemoteProviderPackPath: pack, runnerIngressAuthorized: true };
-      await mkdir(join(sessionRoot, "runner"), { recursive: true, mode: 0o700 });
-      await mkdir(join(sessionRoot, "authority-epochs", "epoch-0123456789abcdef01234567"), { recursive: true, mode: 0o700 });
-      await writeFile(join(sessionRoot, "authority-epochs", "epoch-0123456789abcdef01234567", "runner-state.json"),
-        JSON.stringify(runnerState), { mode: 0o600 });
+      if (c.replace === "launchedThenExited") {
+        // Host preparation proves this box: the saved files as the backup holds them, and A's suspended state in the one
+        // rotation archive under the key A's control identity gives. The launch then runs. A's controller checkpoint is
+        // as A's completed run left it (same Runner, session and lease); host preparation reads its identity for the key.
+        const predecessorCore = new DurablePrpControlPlane({ stateDirectory: await mkdtemp(join(scratch, "predecessor-core-")),
+          expectedRunnerVersion: "0.3.0", expectedRunnerDigest: `sha256:${createHash("sha256").update("probe").digest("hex")}`,
+          identity: { ...identity, runId: a, turnId: `turn-${a}`, itemId: `item-${a}` } });
+        let predecessorSaved: unknown;
+        try {
+          predecessorCore.setCheckpointPersistence(async value => { predecessorSaved = value; });
+          await predecessorCore.flushCheckpoint();
+        } finally { await predecessorCore.stop(); }
+        await db.transaction(tx => insertMigratedNativeRunnerCheckpoint(tx, { companyId, issueId, runId: a }, predecessorSaved as never));
+        const saved = await loadNativeRunnerCheckpoint(db, { companyId, issueId, runId: a });
+        const restored = await mkdtemp(join(scratch, "predecessor-"));
+        saved!.restoreSessionDirectory(restored);
+        const control = JSON.parse(readFileSync(join(restored, "control-plane", "control-plane-state.json"), "utf8")) as Record<string, unknown>;
+        const key = createHash("sha256").update(JSON.stringify(control.identity)).digest("hex").slice(0, 24);
+        await cp(join(backupRoot, "runner"), join(sessionRoot, "runner"), { recursive: true,
+          filter: path => path !== join(backupRoot, "runner", "runner-state.json") });
+        await mkdir(join(sessionRoot, "authority-epochs", `epoch-${key}`), { recursive: true, mode: 0o700 });
+        await copyFile(join(backupRoot, "runner", "runner-state.json"), join(sessionRoot, "authority-epochs", `epoch-${key}`, "runner-state.json"));
+        await writeFile(stoppedRunner, "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+      } else {
+        await mkdir(join(sessionRoot, "runner"), { recursive: true, mode: 0o700 });
+        await mkdir(join(sessionRoot, "authority-epochs", "epoch-0123456789abcdef01234567"), { recursive: true, mode: 0o700 });
+        await writeFile(join(sessionRoot, "authority-epochs", "epoch-0123456789abcdef01234567", "runner-state.json"),
+          JSON.stringify(runnerState), { mode: 0o600 });
+      }
       journalBefore = await canonicalJournal();
     }
 
@@ -596,7 +646,7 @@ describe.skipIf(!support.supported)("reattach of a proven-exited retired Runner 
       } finally { await live.stop(); }
     }
     const journalAfter = c.replace ? await canonicalJournal() : null;
-    const replacement: Observation["replacement"] = c.replace ? { error, boxSessionKept: existsSync(join(sessionRoot, "authority-epochs")),
+    const replacement: Observation["replacement"] = c.replace ? { error, launches, boxSessionKept: existsSync(join(sessionRoot, "authority-epochs")),
       boxArchives: existsSync(dirname(sessionRoot)) ? readdirSync(dirname(sessionRoot)).filter(entry => entry.includes(".continuity-break-")) : [],
       localArchives: existsSync(join(root, "continuity-breaks")) ? readdirSync(join(root, "continuity-breaks")) : [],
       canonicalJournal: journalAfter, journalUnchanged: JSON.stringify(journalAfter) === JSON.stringify(journalBefore), backupKept: existsSync(join(backupRoot, "manifest.json")) } : undefined;
@@ -787,6 +837,18 @@ describe.skipIf(!support.supported)("reattach of a proven-exited retired Runner 
       canonicalJournal: { owner: "B", connections: 0, committed: 0, commands: ["run.attach:pending"] }, backupKept: true });
     expect(o.after).toMatchObject({ runStatus: "failed", phase: "retryable_failure" });
   }, 120_000);
+
+  it("RED: a launch whose Runner exits before it authenticates never replaces the kept session", async () => {
+    const o = await runCase("launchexit", { backupOwner: "A", stopProven: true, personStop: false, replace: "launchedThenExited" });
+    expect(o.claimKind).toBe("reattach_remote_runner");
+    expect({ quarantined: o.quarantined, passedMigration: o.passedMigration }).toEqual({ quarantined: false, passedMigration: true });
+    // Host preparation proved the box and the receipt's launch ran: the identity marker was written. The Runner then
+    // exited before it authenticated, so the attachment was never sent. The run fails retryable with the session kept.
+    expect(o.replacement).toMatchObject({ launches: 1, boxSessionKept: true, boxArchives: [], localArchives: [],
+      canonicalJournal: { owner: "B", connections: 0, committed: 0, commands: ["run.attach:pending"] }, backupKept: true });
+    expect(o.error).toMatch(/^native_session_recovery_failed: /);
+    expect(o.after).toMatchObject({ runStatus: "failed", phase: "retryable_failure" });
+  }, 240_000);
 
   // Case names give each company a distinct issue prefix.
   const refusals = { stopMark: "personmark", providerWork: "providerwork", newerRun: "newerrun", staleCurrentBackup: "currentbackup",
