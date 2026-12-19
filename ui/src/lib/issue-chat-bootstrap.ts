@@ -7,7 +7,7 @@ import {
   refKey,
   resolveCanonicalIssueId,
 } from "@/lib/issue-alias-cache";
-import { EARLY_CHAT_BOOTSTRAP_GLOBAL } from "@/lib/issue-detail-preload-events";
+import { EARLY_CHAT_BOOTSTRAP_GLOBAL, earlyAgentChatFor } from "@/lib/issue-detail-preload-events";
 import { isRestoredSavedRead } from "@/lib/persisted-query-cache";
 import { queryKeys } from "@/lib/queryKeys";
 import { whenPageSettles } from "@/lib/when-page-settles";
@@ -504,12 +504,17 @@ type EarlyChatBootstrap = { ref: string; startedAt?: number; promise: Promise<Ch
  * Adopt the fetch the page's inline script started on a hard load of this task
  * (see `vite-issue-detail-preload`), so the first answer needs no new request.
  */
-function adoptEarlyChatBootstrap(queryClient: QueryClient, companyId: string | null | undefined, ref: string) {
+function adoptEarlyChatBootstrap(queryClient: QueryClient, companyId: string | null | undefined, ref: string, agentRef?: string) {
   if (typeof window === "undefined") return false;
   const holder = window as unknown as Record<string, EarlyChatBootstrap | undefined>;
-  const early = holder[EARLY_CHAT_BOOTSTRAP_GLOBAL];
-  if (!early || refKey(early.ref) !== refKey(ref)) return false;
-  delete holder[EARLY_CHAT_BOOTSTRAP_GLOBAL];
+  const load = companyId && agentRef ? earlyAgentChatFor(queryClient, companyId, agentRef) : undefined;
+  const early = load ? load.bootstrap : holder[EARLY_CHAT_BOOTSTRAP_GLOBAL];
+  if (!early) return false;
+  if (load) delete load.bootstrap;
+  else {
+    if (!("ref" in early) || refKey(early.ref) !== refKey(ref)) return false;
+    delete holder[EARLY_CHAT_BOOTSTRAP_GLOBAL];
+  }
   // Staleness counts from when the server could last have read the task.
   const startedAt = typeof early.startedAt === "number" ? early.startedAt : Date.now();
   // A page that took this long to start reads the task itself.
@@ -518,6 +523,7 @@ function adoptEarlyChatBootstrap(queryClient: QueryClient, companyId: string | n
   track(queryClient, [ref], owner, startedAt, early.promise.then((item) => {
     // The answer belongs to the account that loaded the page.
     if (!item?.issue || !ownerMatches(owner, sessionAccount(queryClient))) return undefined;
+    if (load && (item.issue.id !== ref || earlyAgentChatFor(queryClient, item.issue.companyId, load.agentRef) !== load)) return undefined;
     // The route's task is the one the page opens; a known company must match it.
     const ownerCompanyId = companyId ?? item.issue.companyId;
     if (!seedIssueChatBootstrap(queryClient, item, { companyId: ownerCompanyId, requestedAt: startedAt })) return undefined;
@@ -578,6 +584,7 @@ export function startIssueChatBootstrap(
   companyId: string | null | undefined,
   ref: string | null | undefined,
   aliases: readonly (string | null | undefined)[] = [],
+  agentRef?: string,
 ): Promise<unknown> {
   if (!ref) return Promise.resolve();
   const knownRefs = collectKnownBootstrapAliases(queryClient, ref, aliases);
@@ -602,7 +609,7 @@ export function startIssueChatBootstrap(
     return settled();
   }
   if (existing) return settled();
-  if (adoptEarlyChatBootstrap(queryClient, companyId, ref)) return settled();
+  if (adoptEarlyChatBootstrap(queryClient, companyId, ref, agentRef)) return settled();
   if (companyId) {
     if (!hasFreshIssueChatFirstFrame(queryClient, knownRefs)) {
       void startChunk(queryClient, companyId, [{ ref, refs: knownRefs }]);

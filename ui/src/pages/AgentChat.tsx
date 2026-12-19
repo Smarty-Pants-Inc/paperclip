@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { agentChatsApi } from "@/api/agentChats";
 import { agentsApi } from "@/api/agents";
 import { authApi } from "@/api/auth";
@@ -9,6 +9,7 @@ import { useDialogActions } from "@/context/DialogContext";
 import { useAgentChatEnabled } from "@/hooks/useAgentChatEnabled";
 import { recordAgentChatVisit } from "@/lib/recent-agent-chats";
 import { startIssueChatBootstrap } from "@/lib/issue-chat-bootstrap";
+import { earlyAgentChatFor } from "@/lib/issue-detail-preload-events";
 import { isColdIssueChat } from "@/lib/issueDetailCache";
 import { queryKeys } from "@/lib/queryKeys";
 import { Link, useLocation, useParams } from "@/lib/router";
@@ -21,6 +22,19 @@ import { Button } from "@/components/ui/button";
 
 const AGENT_CHAT_STALE_TIME_MS = 30_000;
 const AGENT_CHAT_BY_REF_GC_TIME_MS = 60_000;
+
+async function readAgentChat(client: QueryClient, companyId: string, agentRef: string, agentId?: string) {
+  const load = earlyAgentChatFor(client, companyId, agentRef);
+  if (load?.chat) {
+    const pending = load.chat;
+    delete load.chat;
+    const issue = await pending;
+    if (earlyAgentChatFor(client, companyId, agentRef) === load && issue !== undefined
+      && (!issue || !agentId || issue.conversationAgentId === agentId)) return issue;
+    load.discard();
+  }
+  return agentChatsApi.get(companyId, agentId ?? agentRef);
+}
 
 export function AgentChat() {
   const { agentRef = "" } = useParams<{ agentRef: string }>();
@@ -70,7 +84,7 @@ export function AgentChat() {
     const byRefKey = queryKeys.agentChats.byRef(selectedCompanyId, agentRef);
     const promise = client.fetchQuery({
       queryKey: byRefKey,
-      queryFn: () => agentChatsApi.get(selectedCompanyId, agentRef),
+      queryFn: () => readAgentChat(client, selectedCompanyId, agentRef),
       staleTime: AGENT_CHAT_STALE_TIME_MS,
       gcTime: AGENT_CHAT_BY_REF_GC_TIME_MS,
     });
@@ -83,7 +97,7 @@ export function AgentChat() {
           startIssueChatBootstrap(client, selectedCompanyId, prefetched.id, [
             prefetched.id,
             prefetched.identifier,
-          ]);
+          ], agentRef);
         }
         if (prefetched.conversationAgentId) {
           const detailKey = queryKeys.agentChats.detail(
@@ -177,6 +191,7 @@ export function AgentChat() {
           }
         }
       }
+      if (canReuseSpeculativeByRef) return readAgentChat(client, selectedCompanyId!, agentRef, agent!.id);
       return agentChatsApi.get(selectedCompanyId!, agent!.id);
     },
     initialData: () => {
@@ -212,7 +227,7 @@ export function AgentChat() {
       startIssueChatBootstrap(client, selectedCompanyId, chat.data.id, [
         chat.data.id,
         chat.data.identifier,
-      ]);
+      ], agentRef);
     }
   }
   const sessionView = useQueryView(session);
