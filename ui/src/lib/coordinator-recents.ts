@@ -37,6 +37,7 @@ export function buildCoordinatorRecents({
   projectVisits,
   scope,
   pinnedKeys,
+  excludeAgentIds,
 }: {
   agents: readonly Agent[];
   chats: readonly Pick<Issue, "id" | "conversationAgentId" | "updatedAt">[];
@@ -45,6 +46,8 @@ export function buildCoordinatorRecents({
   projectVisits: CoordinatorProjectVisits;
   scope: string;
   pinnedKeys?: ReadonlySet<string>;
+  /** Primary agents already shown in the sidebar. */
+  excludeAgentIds?: ReadonlySet<string>;
 }): CoordinatorRecentItem[] {
   const roster = new Map(agents.map(agent => [agent.id, agent]));
   const taskRows: CoordinatorRecentItem[] = [];
@@ -60,7 +63,7 @@ export function buildCoordinatorRecents({
   const chatRows: CoordinatorRecentItem[] = [];
   for (const chat of chats) {
     const agent = chat.conversationAgentId ? roster.get(chat.conversationAgentId) : null;
-    if (!agent) continue;
+    if (!agent || excludeAgentIds?.has(agent.id)) continue;
     if (pinnedKeys?.has(agentChatPinKey(agent.companyId, agent.id))) continue;
     chatRows.push({
       kind: "chat",

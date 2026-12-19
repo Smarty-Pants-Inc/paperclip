@@ -4,6 +4,7 @@ import { chatActions, chatDeliveries, chatEndpoints, chatEndpointResources,
   chatGitHubConfigurations, chatGitHubReviews, chatMessageLinks, companies,
   heartbeatRuns, type Db } from "@paperclipai/db";
 import type { GitHubReviewEventContext } from "@paperclipai/shared";
+import { closedBeforeRun } from "./response-run-state.js";
 
 export function githubPublicationActionKey(issueId: string, operation: string, key: string) {
   const digest = createHash("sha256").update(JSON.stringify(key)).digest("hex");
@@ -120,7 +121,7 @@ export async function githubReviewCheckState(db: Db, action: typeof chatActions.
     return { disposition: "connection_changed" as const };
   }
   const [delivery] = await db
-    .select({ state: chatDeliveries.state })
+    .select({ id: chatDeliveries.id, state: chatDeliveries.state })
     .from(chatDeliveries)
     .where(
       and(
@@ -220,7 +221,14 @@ export async function githubReviewCheckState(db: Db, action: typeof chatActions.
         .limit(1);
     }
   }
-  const terminal =
+  // The newest review owns the head's single check. An older delivery whose
+  // wake was skipped finishes its own action without publishing over that
+  // check, even when the newest review already has a run.
+  const skipped = head && delivery && (!run || !review) && source.endpoint.assignedAgentId
+    && await closedBeforeRun(db, { companyId: action.companyId, endpointId: action.endpointId,
+      issueId: head.latest.issueId, deliveryId: delivery.id, agentId: source.endpoint.assignedAgentId });
+  if (skipped && !review) return { disposition: "superseded" as const };
+  const terminal = Boolean(skipped) ||
     !!run &&
     [
       "succeeded",
@@ -233,7 +241,7 @@ export async function githubReviewCheckState(db: Db, action: typeof chatActions.
     (!action.payload.admitted && !review) || admissionEnded
       ? "manual_required"
       : terminal
-        ? run!.status === "succeeded"
+        ? run?.status === "succeeded"
           ? "incomplete"
           : "error"
         : run?.status === "running"

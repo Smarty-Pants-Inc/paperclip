@@ -2,8 +2,8 @@ import { createHash, randomUUID } from "node:crypto";
 import { and, asc, eq } from "drizzle-orm";
 import { expect, it } from "vitest";
 import {
-  chatActions, chatEndpointLeases, chatEndpointResources, chatEndpoints, chatGitHubReleaseEdges, chatGitHubReleases,
-  chatGitHubReviews, chatMessageLinks, heartbeatRuns,
+  agentWakeupRequests, chatActions, chatEndpointLeases, chatEndpointResources, chatEndpoints, chatGitHubReleaseEdges,
+  chatGitHubReleases, chatGitHubReviews, chatMessageLinks, heartbeatRuns,
 } from "@paperclipai/db";
 import { githubReviewCheckService } from "../../services/chat-github-checks.js";
 import { githubChatReviewService } from "../../services/chat-github-reviews.js";
@@ -395,6 +395,28 @@ describeEmbeddedPostgres("GitHub review checks on an unchanged pull request head
     });
   });
 
+  it("gives a reopen whose saved wake was settled as closed its own completed check run", async () => {
+    const f = await fixture();
+    await f.endAutomatic(false);
+    const delivery = randomUUID();
+    expect((await f.webhook("reopened", delivery)).status).toBe(202);
+    const row = await f.admitted(delivery);
+    await f.schedule(delivery, false);
+    // The reopen's wake was saved behind a hold, and the recovery sweep settled
+    // it without a run once the task was cancelled. Seed that settled receipt.
+    const [wake] = await h.db.select().from(chatActions).where(and(
+      eq(chatActions.deliveryId, row.deliveryId), eq(chatActions.kind, "inbound_wakeup")));
+    const settled = await h.db.update(agentWakeupRequests).set({ status: "skipped", error: "task_closed", finishedAt: new Date() })
+      .where(eq(agentWakeupRequests.id, wake.id)).returning();
+    expect(settled).toHaveLength(1);
+    await f.pass(delivery);
+    expect({ writes: f.writes, first: (await f.review(f.first)).checkId, review: await f.review(delivery),
+      action: await f.action(delivery) }).toMatchObject({
+      writes: ["POST 2 completed Review execution did not complete"], first: "1",
+      review: { state: "error", checkId: "2" }, action: { status: "processed", result: { state: "error" } },
+    });
+  });
+
   it.each(["before dispatch", "after a 503", "lost POST reply", "lost PATCH reply"])(
     "publishes a scored reopen on its own check: %s", async scenario => {
       const f = await fixture();
@@ -464,7 +486,7 @@ describeEmbeddedPostgres("GitHub review checks on an unchanged pull request head
       pending ? "PATCH 1 in_progress Agent is reviewing this commit" : "POST 2 in_progress Agent is reviewing this commit",
       `PATCH ${pending ? 1 : 2} completed Review execution did not complete`,
     ]);
-    if (pending) expect(await f.action(f.first)).toMatchObject({ status: "cancelled", result: { code: "superseded" } });
+    if (pending) expect(await f.action(f.first)).toMatchObject({ status: "processed", result: { code: "superseded" } });
   });
 
   it("retires a retry without provider access when new work arrives after manual completion", async () => {
@@ -481,7 +503,7 @@ describeEmbeddedPostgres("GitHub review checks on an unchanged pull request head
     const calls = f.calls.length;
     await f.pass(f.first);
     expect(f.calls).toHaveLength(calls);
-    expect(await f.action(f.first)).toMatchObject({ status: "cancelled", result: { code: "superseded" } });
+    expect(await f.action(f.first)).toMatchObject({ status: "processed", result: { code: "superseded" } });
     await f.pass(next);
     expect(f.writes.at(-1)).toBe("POST 2 in_progress Queued for agent");
   });

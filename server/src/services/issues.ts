@@ -1,4 +1,3 @@
-import { recordMcpAttachmentCleanup, type McpAttachmentCleanup } from "./public-mcp/upload-cleanup.js";
 import { assertAgentInteraction } from "./agent-interaction-policy.js";
 import { instancePublicOrigin, mayContainInventedHostLink, relativizeInventedHostLinks } from "./agent-invented-host-links.js";
 import { currentPluginInteractionOrigin } from "./plugin-interaction-context.js";
@@ -36,6 +35,7 @@ import { retryDeadlockVictim, retryTransientLockContention } from "./transient-l
 import { measureRunTransaction } from "./execution-transaction-timing.js";
 import { readNativeMonitorSource } from "./native-runtime/native-monitor-delivery.js";
 import { readNativeContinuationSource } from "./native-runtime/native-continuation-delivery.js";
+import { providerHoldRuns } from "./attention-provider-limits.js";
 import { measureRunPhase } from "./execution-preparation-timing.js";
 import { automaticReadRecoveryCleanupCondition, directHumanCommentCondition, humanCreatedIssueCondition, pendingUserRequestCondition, pendingUserRequestRowCondition, touchedByUserCondition, userParticipationActivityCondition } from "./issue-participation.js";
 import { ISSUE_LOCAL_INBOX_ACTIVITY_ACTIONS, inboxArchiveReactivatedCondition } from "./issue-participation-candidates.js";
@@ -82,6 +82,11 @@ import { hasUnfinishedBlockers } from "./issue-dependency-wakeups.js";
 import {
   activeBlockerRunStatusCondition,
   blockerAttentionActiveWakeStatusCondition,
+  blockerHoldCoverage,
+  blockerHoldFields,
+  type BlockerHoldRuns,
+  liveBlockerWake,
+  liveBlockerWakeCondition,
   explicitBlockerCandidateCondition,
   openChildBlockerCondition,
   probeBlockedRootsFastPath,
@@ -148,6 +153,7 @@ import {
   authUsers,
   approvals,
   assets,
+  storedObjectDeletions,
   channels,
   companies,
   companyMemberships,
@@ -1971,6 +1977,7 @@ type IssueScheduledRetryRow = {
   scheduledRetryAt: Date | null;
   scheduledRetryAttempt: number;
   scheduledRetryReason: string | null;
+  quotaInputHeld?: boolean;
   retryExhaustedReason?: string | null;
   error?: string | null;
   errorCode?: string | null;
@@ -4183,7 +4190,7 @@ type IssueBlockerAttentionInputNode = Pick<
   | "status"
   | "assigneeAgentId"
   | "assigneeUserId"
-> & { executionRunId?: string | null };
+> & { executionRunId?: string | null; hasOpenRecovery?: boolean };
 
 const blockerAttentionRootSelect = {
   id: issues.id,
@@ -4261,7 +4268,10 @@ export type PreloadedBlockerAttentionFacts = {
     ownerType: string;
     ownerAgentId: string | null;
     ownerUserId: string | null;
+    systemHeld: boolean;
+    providerRunId: string | null;
   }[];
+  holdRuns?: BlockerHoldRuns;
   agents?: readonly IssueBlockerAttentionAgentRow[];
 };
 
@@ -4791,12 +4801,15 @@ async function readIssueBlockerAttentionBatch(
   for (const root of admittedRoots) nodesById.set(root.id, { ...root });
 
   let graphRoots = admittedRoots;
+  const bareHeldRoots = new Set<string>();
   if (!options?.preloaded && admittedRoots.length > 0) {
     const probeById = await probeBlockedRootsFastPath(dbOrTx, companyId, admittedRoots);
     const remainingGraphRoots: IssueBlockerAttentionInputNode[] = [];
     for (const root of admittedRoots) {
       const probe = probeById.get(root.id);
-      if (probe && !probe.has_blocker_edge) {
+      if (probe && !probe.has_blocker_edge && !probe.has_active_work && probe.has_open_recovery) {
+        bareHeldRoots.add(root.id);
+      } else if (probe && !probe.has_blocker_edge) {
         attentionMap.set(
           root.id,
           probe.has_active_work
@@ -4819,7 +4832,7 @@ async function readIssueBlockerAttentionBatch(
 
   type Traversal = { rootId: string; nodes: Set<string>; expanded: Set<string>; frontier: string[]; truncated: boolean };
   const traversals = new Map<string, Traversal>(graphRoots.map(root => [root.id, {
-    rootId: root.id, nodes: new Set([root.id]), expanded: new Set<string>(), frontier: [root.id], truncated: false,
+    rootId: root.id, nodes: new Set([root.id]), expanded: new Set<string>(), frontier: bareHeldRoots.has(root.id) ? [] : [root.id], truncated: false,
   }]));
   const expanded = new Set<string>();
   const queried = new Set<string>();
@@ -5056,12 +5069,13 @@ async function readIssueBlockerAttentionBatch(
   }
 
   // `classifyPath` and `pathHasLiveWork` only inspect downstream blocker/child
-  // nodes (`observedNodes`). When `edgeCount === 0` (`observedNodes.size === 0`),
-  // roots only check `activeIssueIds`, so all wait/recovery/agent queries skip.
+  // nodes (`observedNodes`). Bare roots also need their own recovery fact,
+  // but still skip the downstream interaction, approval and agent queries.
   const explicitWaitCandidateIds = [...observedNodes.values()]
     .filter((node) => node.status !== "done")
     .map((node) => node.id);
   const explicitWaitingIssueIds = new Set<string>();
+  const coveredByHoldIssueIds = new Set<string>();
 
   const preloaded = options?.preloaded;
   const nodeIdSet = new Set(nodeIds);
@@ -5119,8 +5133,7 @@ async function readIssueBlockerAttentionBatch(
       ? Promise.resolve(
           preloaded.activeWakes.flatMap((row) => {
             if (row.companyId !== companyId) return [];
-            if (row.status !== "queued" && row.status !== "deferred_issue_execution") return [];
-            if (row.runId !== null && !preloadedLiveRunIdSet.has(row.runId)) return [];
+            if (!liveBlockerWake(row, preloadedLiveRunIdSet)) return [];
             const payloadIssueId = row.payloadIssueId ?? null;
             if (!payloadIssueId || !nodeIdSet.has(payloadIssueId)) return [];
             return [{ issueId: payloadIssueId }];
@@ -5147,11 +5160,7 @@ async function readIssueBlockerAttentionBatch(
                 .where(
                   and(
                     eq(agentWakeupRequests.companyId, companyId),
-                    blockerAttentionActiveWakeStatusCondition(),
-                    or(
-                      sql`${agentWakeupRequests.runId} is null`,
-                      activeBlockerRunStatusCondition(),
-                    ),
+                    liveBlockerWakeCondition(),
                     inArray(
                       sql<string>`${agentWakeupRequests.payload} ->> 'issueId'`,
                       chunk,
@@ -5271,7 +5280,7 @@ async function readIssueBlockerAttentionBatch(
             (row) =>
               row.companyId === companyId &&
               (row.status === "active" || row.status === "escalated") &&
-              explicitWaitCandidateIdSet.has(row.sourceIssueId),
+              nodeIdSet.has(row.sourceIssueId),
           ),
         )
       : (async () => {
@@ -5282,9 +5291,11 @@ async function readIssueBlockerAttentionBatch(
             ownerType: string;
             ownerAgentId: string | null;
             ownerUserId: string | null;
+            systemHeld: boolean;
+            providerRunId: string | null;
           }> = [];
           for (const chunk of chunkList(
-            explicitWaitCandidateIds,
+            nodeIds,
             ISSUE_LIST_RELATED_QUERY_CHUNK_SIZE,
           )) {
             out.push(
@@ -5296,6 +5307,7 @@ async function readIssueBlockerAttentionBatch(
                   ownerType: issueRecoveryActions.ownerType,
                   ownerAgentId: issueRecoveryActions.ownerAgentId,
                   ownerUserId: issueRecoveryActions.ownerUserId,
+                  ...blockerHoldFields(),
                 })
                 .from(issueRecoveryActions)
                 .where(
@@ -5436,12 +5448,16 @@ async function readIssueBlockerAttentionBatch(
         }
       }
     }
+    const holdRuns = preloaded?.holdRuns ?? await providerHoldRuns(dbOrTx, companyId, recoveryActionRows.flatMap(row =>
+      row.providerRunId && CANONICAL_UUID_PATTERN.test(row.providerRunId) ? [row.providerRunId] : [],
+    ));
     for (const row of recoveryActionRows) {
-      const healthy =
-        (row.status === "escalated" && row.ownerType === "board") ||
-        Boolean(row.ownerUserId) ||
-        (Boolean(row.ownerAgentId) && liveRecoveryActionIds.has(row.id));
-      if (healthy) explicitWaitingIssueIds.add(row.sourceIssueId);
+      const coverage = blockerHoldCoverage(row, holdRuns);
+      if (coverage === "resumed") continue;
+      if (coverage === "covered") coveredByHoldIssueIds.add(row.sourceIssueId);
+      if (coverage === "covered" || row.ownerUserId || (row.ownerAgentId && liveRecoveryActionIds.has(row.id))) {
+        explicitWaitingIssueIds.add(row.sourceIssueId);
+      }
     }
   }
 
@@ -5675,8 +5691,9 @@ async function readIssueBlockerAttentionBatch(
         pendingFinalizeBlockerIssueIds.has(edge.blockerIssueId)
       );
     });
+    const rootCovered = activeIssueIds.has(root.id) || coveredByHoldIssueIds.has(root.id);
     if (topLevelEdges.length === 0) {
-      if (activeIssueIds.has(root.id)) {
+      if (rootCovered) {
         attentionMap.set(
           root.id,
           createIssueBlockerAttention({ state: "covered", blockingTreeLive: true }),
@@ -5742,7 +5759,11 @@ async function readIssueBlockerAttentionBatch(
 
     let state: IssueBlockerAttention["state"];
     let reason: IssueBlockerAttention["reason"];
-    if (attentionBlockerCount > 0) {
+    // Preserve counts and samples, and keep the graph's reason if all its paths are covered.
+    if (rootCovered && coveredBlockerCount < topLevelEdges.length) {
+      state = "covered";
+      reason = null;
+    } else if (attentionBlockerCount > 0) {
       state = "needs_attention";
       reason = "attention_required";
     } else if (stalledBlockerCount > 0) {
@@ -5778,7 +5799,7 @@ async function readIssueBlockerAttentionBatch(
           stalledEntry?.result.sampleStalledBlockerIdentifier ??
           sampleStalledFromChain ??
           null,
-        blockingTreeLive: observedChildHasLiveWork(root.id) || topLevelEdges.some((edge) =>
+        blockingTreeLive: rootCovered || observedChildHasLiveWork(root.id) || topLevelEdges.some((edge) =>
           pathHasLiveWork(edge.blockerIssueId, new Set([root.id]), traversal),
         ),
         directBlockerIssueId: sampleEntry?.edge.blockerIssueId ?? null,
@@ -7891,24 +7912,30 @@ export function issueService(db: Db) {
     return enriched;
   }
 
+  const issueReadAccessContextColumns = {
+    id: issues.id,
+    companyId: issues.companyId,
+    identifier: issues.identifier,
+    projectId: issues.projectId,
+    parentId: issues.parentId,
+    assigneeAgentId: issues.assigneeAgentId,
+    assigneeUserId: issues.assigneeUserId,
+    status: issues.status,
+    updatedAt: issues.updatedAt,
+    lastStatusDecisionId: issues.lastStatusDecisionId,
+    statusVersion: issues.statusVersion,
+    originKind: issues.originKind,
+    originId: issues.originId,
+    responsibleUserId: issues.responsibleUserId,
+    executionPolicy: issues.executionPolicy,
+    executionWorkspaceId: issues.executionWorkspaceId,
+    conversationAgentId: issues.conversationAgentId,
+    conversationUserId: issues.conversationUserId,
+  };
+
   async function getIssueReadAccessContextByUuid(id: string) {
     return retryIdempotentDatabaseOperation(() => db
-      .select({
-        id: issues.id,
-        companyId: issues.companyId,
-        identifier: issues.identifier,
-        projectId: issues.projectId,
-        parentId: issues.parentId,
-        assigneeAgentId: issues.assigneeAgentId,
-        assigneeUserId: issues.assigneeUserId,
-        status: issues.status,
-        originKind: issues.originKind,
-        originId: issues.originId,
-        responsibleUserId: issues.responsibleUserId,
-        executionWorkspaceId: issues.executionWorkspaceId,
-        conversationAgentId: issues.conversationAgentId,
-        conversationUserId: issues.conversationUserId,
-      })
+      .select(issueReadAccessContextColumns)
       .from(issues)
       .where(eq(issues.id, id))
       .then((rows) => rows[0] ?? null));
@@ -7916,22 +7943,7 @@ export function issueService(db: Db) {
 
   async function getIssueReadAccessContextByIdentifier(identifier: string) {
     return retryIdempotentDatabaseOperation(() => db
-      .select({
-        id: issues.id,
-        companyId: issues.companyId,
-        identifier: issues.identifier,
-        projectId: issues.projectId,
-        parentId: issues.parentId,
-        assigneeAgentId: issues.assigneeAgentId,
-        assigneeUserId: issues.assigneeUserId,
-        status: issues.status,
-        originKind: issues.originKind,
-        originId: issues.originId,
-        responsibleUserId: issues.responsibleUserId,
-        executionWorkspaceId: issues.executionWorkspaceId,
-        conversationAgentId: issues.conversationAgentId,
-        conversationUserId: issues.conversationUserId,
-      })
+      .select(issueReadAccessContextColumns)
       .from(issues)
       .where(eq(issues.identifier, identifier.toUpperCase()))
       .then((rows) => rows[0] ?? null));
@@ -8063,6 +8075,7 @@ export function issueService(db: Db) {
         scheduledRetryAt: heartbeatRuns.scheduledRetryAt,
         scheduledRetryAttempt: heartbeatRuns.scheduledRetryAttempt,
         scheduledRetryReason: heartbeatRuns.scheduledRetryReason,
+        quotaInputHeld: sql<boolean>`${heartbeatRuns.resultJson}->'quotaInputHeld' = 'true'::jsonb`,
         wakeReason: sql<string | null>`${heartbeatRuns.contextSnapshot} ->> 'wakeReason'`,
         error: heartbeatRuns.error,
         errorCode: heartbeatRuns.errorCode,
@@ -8102,13 +8115,13 @@ export function issueService(db: Db) {
         status !== "running"
       )
         continue;
-      const { wakeReason, ...rest } = row;
+      const { wakeReason, quotaInputHeld, ...rest } = row;
       const scheduledRetryReason =
         row.scheduledRetryReason === "ai_connection_pool_wait" &&
         wakeReason === "provider_limit_retry"
           ? "provider_limit_wait"
           : row.scheduledRetryReason;
-      currentByIssueId.set(row.issueId, { ...rest, scheduledRetryReason, status });
+      currentByIssueId.set(row.issueId, { ...rest, scheduledRetryReason, status, ...(quotaInputHeld ? { quotaInputHeld } : {}) });
     }
     return currentByIssueId;
   }
@@ -16447,7 +16460,7 @@ export function issueService(db: Db) {
         .where(eq(issueAttachments.id, id))
         .then((rows) => rows[0] ?? null),
 
-    removeAttachment: async (id: string, options?: { mcpCleanup?: McpAttachmentCleanup | null; actorAgentId?: string | null }) =>
+    removeAttachment: async (id: string, options?: { actorAgentId?: string | null }) =>
       db.transaction(async (tx) => {
         const existing = await tx
           .select({
@@ -16477,14 +16490,16 @@ export function issueService(db: Db) {
         await assertAgentInteraction(tx, { companyId: existing.companyId, actorAgentId: options?.actorAgentId,
           operation: "edit", issueId: existing.issueId, lock: true });
         await notifyIssueGraphRecovery(tx, { companyId: existing.companyId, issueId: existing.issueId });
-        await tx.delete(issueAttachments).where(eq(issueAttachments.id, id));
-        await tx.delete(assets).where(eq(assets.id, existing.assetId));
-        if (options?.mcpCleanup?.id === existing.id && options.mcpCleanup.companyId === existing.companyId
-          && options.mcpCleanup.issueId === existing.issueId && options.mcpCleanup.provider === existing.provider
-          && options.mcpCleanup.objectKey === existing.objectKey) {
-          await recordMcpAttachmentCleanup(tx, options.mcpCleanup);
-        }
-        return existing;
+        const [removed] = await tx.delete(issueAttachments).where(and(eq(issueAttachments.companyId, existing.companyId),
+          eq(issueAttachments.id, id), eq(issueAttachments.assetId, existing.assetId))).returning({ id: issueAttachments.id });
+        if (!removed) return null;
+        await tx.delete(assets).where(and(eq(assets.companyId, existing.companyId), eq(assets.id, existing.assetId)));
+        // Never delete bytes before the metadata transaction commits. A cut request leaves the existing
+        // storage worker a durable cleanup record, or rolls back both the removal and that record.
+        await notifyDeliveryWork(tx, DELIVERY_QUEUES.toolConnectionContentDeletion);
+        const [cleanup] = await tx.insert(storedObjectDeletions).values({ companyId: existing.companyId,
+          kind: "asset", objectKey: existing.objectKey }).returning({ id: storedObjectDeletions.id });
+        return { ...existing, cleanupId: cleanup!.id };
       }),
 
     findMentionedAgents: async (companyId: string, body: string) => {

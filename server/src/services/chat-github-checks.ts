@@ -145,7 +145,7 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
           if (currentState.disposition !== "publish") {
             await lease.commit(async tx => {
               await tx.update(chatActions).set({
-                status: currentState.disposition === "assessment_owns_check" ? "processed" : "cancelled",
+                status: currentState.disposition === "connection_changed" ? "cancelled" : "processed",
                 result: { code: currentState.disposition,
                   ...(currentState.disposition === "assessment_owns_check" ? { reviewId: currentState.reviewId } : {}) },
                 updatedAt: new Date(),

@@ -7,6 +7,7 @@ import {
   agents,
   agentSessionGoalActions,
   agentTaskSessions,
+  heartbeatRunEvents,
   heartbeatRuns,
   issues,
 } from "@paperclipai/db";
@@ -801,23 +802,38 @@ export async function applyRunnerGoalPrpEvent(
   ].includes(event.eventType)) return null;
   const payload = asRecord(event.payload) ?? {};
   const changed = await db.transaction(async (tx) => {
-    const [issue] = await tx.select().from(issues).where(and(eq(issues.id, binding.issueId), eq(issues.companyId, binding.companyId))).for("update");
+    // Only what this projection reads of the task and the chat run: every turn event of every run comes here.
+    const [issue] = await tx.select({
+      conversationAgentId: issues.conversationAgentId,
+      conversationSessionGeneration: issues.conversationSessionGeneration,
+      executionRunId: issues.executionRunId,
+      assigneeAgentId: issues.assigneeAgentId,
+      status: issues.status,
+    }).from(issues).where(and(eq(issues.id, binding.issueId), eq(issues.companyId, binding.companyId))).for("update");
     if (issue?.conversationAgentId) {
-      const [run] = event.sourceRunId ? await tx.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, event.sourceRunId)) : [];
-      if (run?.status === "cancelled" || run?.contextSnapshot?.conversationSessionGeneration !== issue.conversationSessionGeneration) return null;
+      const [run] = event.sourceRunId ? await tx.select({
+        status: heartbeatRuns.status,
+        conversationSessionGeneration: sql<unknown>`${heartbeatRuns.contextSnapshot}->'conversationSessionGeneration'`,
+      }).from(heartbeatRuns).where(eq(heartbeatRuns.id, event.sourceRunId)) : [];
+      if (run?.status === "cancelled" || run?.conversationSessionGeneration !== issue.conversationSessionGeneration) return null;
     }
-    await tx.insert(agentTaskSessions).values({
-      companyId: binding.companyId,
-      agentId: binding.agentId,
-      adapterType: binding.adapterType,
-      taskKey: binding.issueId,
-    }).onConflictDoNothing();
-    const [session] = await tx.select().from(agentTaskSessions).where(and(
+    const sessionScope = and(
       eq(agentTaskSessions.companyId, binding.companyId),
       eq(agentTaskSessions.agentId, binding.agentId),
       eq(agentTaskSessions.adapterType, binding.adapterType),
       eq(agentTaskSessions.taskKey, binding.issueId),
-    )).limit(1).for("update");
+    );
+    // A task has its session from its first turn on: lock it, and create it only when it is missing.
+    let [session] = await tx.select().from(agentTaskSessions).where(sessionScope).limit(1).for("update");
+    if (!session) {
+      await tx.insert(agentTaskSessions).values({
+        companyId: binding.companyId,
+        agentId: binding.agentId,
+        adapterType: binding.adapterType,
+        taskKey: binding.issueId,
+      }).onConflictDoNothing();
+      [session] = await tx.select().from(agentTaskSessions).where(sessionScope).limit(1).for("update");
+    }
     // runnerInstanceId is deliberately stable while a durable provider
     // session is resumed, but each PRP run owns a fresh source sequence. Use
     // the run as the sequence epoch so seq=1 in a successor heartbeat is not
@@ -849,9 +865,13 @@ export async function applyRunnerGoalPrpEvent(
       const prior = owners.find((run) => run.id === priorRunId);
       const next = owners.find((run) => run.id === nextRunId);
       const priorGoal = storedGoal(session);
-      // A follow-up on a task in review runs under the same execution lock and assignee (tracker #24976).
+      // Fork: a blocked or pending task can finish a comment turn without checkout. Advance only the empty session stub.
+      const goalLessCompletion = event.eventType === "turn.completed" && session.goalJson === null &&
+        payload.awaitingProviderTurn !== true && !asRecord(payload.sessionGoals) &&
+        (issue?.status === "blocked" || issue?.status === "todo");
       const currentFreshSession = issue?.executionRunId === nextRunId &&
-        issue.assigneeAgentId === binding.agentId && ["in_progress", "in_review"].includes(issue.status) &&
+        issue.assigneeAgentId === binding.agentId &&
+        (["in_progress", "in_review"].includes(issue.status) || goalLessCompletion) &&
         next?.runtimeMode === "native" && prior?.runtimeMode === "native" &&
         !!prior.nativeSessionId && (session.goalJson === null || priorGoal?.status === "complete");
       if (
@@ -860,6 +880,15 @@ export async function applyRunnerGoalPrpEvent(
         !next.nativeSessionId || (next.nativeSessionId !== prior.nativeSessionId && !currentFreshSession) ||
         (prior.id !== next.id && !["succeeded", "failed", "cancelled", "timed_out"].includes(prior.status))
       ) return false;
+      if (goalLessCompletion && next.nativeSessionId !== prior.nativeSessionId) {
+        // A refused provider goal is not in the stub. Advancing now would admit its next snapshot as the same source.
+        const [providerGoal] = await tx.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(
+          eq(heartbeatRunEvents.runId, nextRunId),
+          inArray(heartbeatRunEvents.eventType, ["session.goal.updated", "session.goal.snapshot"]),
+          sql`${heartbeatRunEvents.payload} #>> '{prpEvent,payload,goal}' is not null`,
+        )).limit(1);
+        if (providerGoal) return false;
+      }
     }
     if (
       !session ||

@@ -47,6 +47,8 @@ export interface ExecutionContinuationEnvelope {
     status: string;
     result: unknown;
   }>;
+  /** Ours: answers left out because one of their ids holds a registered value (withheld-answers.ts). No id, no value. */
+  withheldAnswers?: { count: number; note: string };
   /** Only valid when resuming the provider session associated with this run. */
   resumeDelta?: {
     baseRunId: string;

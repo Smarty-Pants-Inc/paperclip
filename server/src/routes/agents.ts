@@ -173,6 +173,7 @@ import { NATIVE_WORKSPACE_OWNER_UNVERIFIED } from "../services/native-runtime/na
 import { ONBOARDING_FIRST_TASK_SKILL_KEY, PAPERCLIP_CORE_SKILL_KEYS } from "../services/company-skills.js";
 import { readArchivedRunLogExcerpts } from "../services/run-log-excerpts.js";
 import { createRunSecretRedactionRegistry } from "../services/run-secret-redaction.js";
+import { withStoredContinuationProjection } from "../services/withheld-answers.js";
 import { runContentDeleted } from "../services/tool-access/connections/run-session-reset.js";
 import { agentBudgetPage, assertAuthenticated, assertBoard, assertCompanyAccess, COMPANY_BUDGETS_PAGE, assertInstanceAdmin, buildActorSecretContext, getAccessibleResource, getActorInfo, hasCompanyAccess } from "./authz.js";
 import { runAdapterLoginStartSpine } from "./adapter-login-route-spine.js";
@@ -197,10 +198,11 @@ import type { AdapterAuthSignal, AdapterAuthSignalResponse, CodexAccountBindingC
 import { adapterSettingsService } from "../services/adapter-settings.js";
 import { skillVersionSelectionMap } from "../services/runtime-skill-selections.js";
 import { isFixedClaudeOAuthBinding, secretService } from "../services/secrets.js";
-import { authorizationDeniedDetails, issueReadSqlCondition } from "../services/authorization.js";
+import { authorizationDeniedDetails, authorizationService, issueReadSqlCondition } from "../services/authorization.js";
 import { skillAccessService } from "../services/skill-access.js";
 import { agentActivitySummaryQuerySchema, countAgentActivitySince } from "../services/agent-activity-summary.js";
 import { buildAgentSkillSnapshotPayload } from "./agent-skills-runtime-helpers.js";
+import { authorizeAgentInboxRead, isAgentsResponsibleUser, recordAgentInboxRead } from "./agent-inbox-read.fork.js";
 import { providerTraceStore } from "../services/provider-trace-store.js";
 import { AGENT_TERMINATED_STOP_REASON } from "../services/governance-pause-stop.js";
 import {
@@ -1987,6 +1989,17 @@ function inlineAgentFileMimeType(filename: string): string | null {
       ? ` The current hiring manager can also terminate this agent. ${NOT_CURRENT_HIRING_MANAGER}`
       : "";
     throw forbidden(`User access required: only a user can terminate an agent.${managerNote} Ask a person with user access to open ${profile} and choose Terminate from its actions menu.`);
+  }
+
+  /**
+   * Another person's primary agent: only its owner and instance admins may pause, resume, end, delete or
+   * otherwise control it. For the routes whose own check does not go through access.decide's agent actions.
+   */
+  async function assertMayControlPrimaryAgent(req: Request, targetAgent: { id: string; companyId: string }) {
+    const denial = await authorizationService(db).decidePrimaryAgentControl({
+      actor: req.actor, action: "agent_config:update", companyId: targetAgent.companyId, agentId: targetAgent.id,
+    });
+    if (denial) throw forbidden(denial.explanation, authorizationDeniedDetails(denial));
   }
 
   async function assertCanUpdateAgent(req: Request, targetAgent: { id: string; companyId: string }) {
@@ -4824,6 +4837,10 @@ function inlineAgentFileMimeType(filename: string): string | null {
     }
 
     const query = agentMineInboxQuerySchema.parse(req.query);
+    // Fork: another person's inbox view needs the same inbox:read grant as GET /agents/me/inboxes/:userId, and is logged the same
+    // way. The agent's responsible user (the person its run acts for) keeps reading their own view with no grant and no row.
+    const grantRead = !isAgentsResponsibleUser(req, query.userId);
+    if (grantRead) await authorizeAgentInboxRead(db, access, req, req.actor.companyId, query.userId);
     const issuesSvc = issueService(db);
     const rows = await issuesSvc.list(req.actor.companyId, {
       readCondition: await issueReadSqlCondition(db, req.actor),
@@ -4844,7 +4861,9 @@ function inlineAgentFileMimeType(filename: string): string | null {
     })));
 
     const visibleRows = rows.filter((_, index) => decisions[index]?.allowed);
-    res.json(await issueAttentionVisibilityService(db).redactRows(req.actor, req.actor.companyId, visibleRows));
+    const body = await issueAttentionVisibilityService(db).redactRows(req.actor, req.actor.companyId, visibleRows);
+    if (grantRead) await recordAgentInboxRead(db, req, req.actor.companyId, query.userId, body.length);
+    res.json(body);
   });
 
   router.get("/agents/:id/identity", async (req, res) => {
@@ -5098,6 +5117,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
     const agent = await getAccessibleResource(req, res, svc.getById(id), "Agent not found");
     if (!agent) return;
     await assertBoardCanManageAgentsForCompany(req, agent.companyId);
+    await assertMayControlPrimaryAgent(req, agent);
 
     const taskKey: string | null = req.body.taskKey ?? null;
     const state = await heartbeat.resetRuntimeSession(id, { taskKey });
@@ -5781,6 +5801,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
     const id = req.params.id as string;
     const existing = await getAccessibleResource(req, res, svc.getById(id), "Agent not found");
     if (!existing) return;
+    await assertMayControlPrimaryAgent(req, existing);
 
     if (req.actor.type === "agent") {
       const actorAgent = req.actor.agentId ? await svc.getById(req.actor.agentId) : null;
@@ -6731,6 +6752,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
     if (!existing) {
       return;
     }
+    await assertMayControlPrimaryAgent(req, existing);
     // Besides the Board, the agent that hired a direct report may pause it. As
     // for terminate, commit only if the stored row decided on is unchanged.
     const [stored] = req.actor.type === "agent" ? await db.select().from(agentsTable).where(eq(agentsTable.id, id)) : [];
@@ -6787,6 +6809,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
     if (!existing) {
       return;
     }
+    await assertMayControlPrimaryAgent(req, existing);
     await assertCanResumeAgent(req, existing);
     if (existing.orgChainHealth?.status === "invalid_org_chain") {
       res.status(409).json({
@@ -6823,6 +6846,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
     if (!existing) {
       return;
     }
+    await assertMayControlPrimaryAgent(req, existing);
     if (existing.orgChainHealth?.status === "invalid_org_chain") {
       res.status(409).json({
         error: existing.orgChainHealth?.repairGuidance ?? "Repair this agent's reporting chain before clearing its error",
@@ -6890,6 +6914,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
     if (!existing) {
       return;
     }
+    await assertMayControlPrimaryAgent(req, existing);
     // The agent that hired a direct report may retire it. A pending hire stays
     // a Board decision. Decide on one stored row and commit only if its
     // configuration (reportsTo included) is unchanged under the row lock.
@@ -7006,9 +7031,11 @@ function inlineAgentFileMimeType(filename: string): string | null {
   router.delete("/agents/:id", async (req, res) => {
     assertBoard(req);
     const id = req.params.id as string;
-    if (!(await getAccessibleAgent(req, res, id))) {
+    const accessible = await getAccessibleAgent(req, res, id);
+    if (!accessible) {
       return;
     }
+    await assertMayControlPrimaryAgent(req, accessible);
     const agent = await svc.remove(id);
     if (!agent) {
       res.status(404).json({ error: "Agent not found" });
@@ -7056,6 +7083,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
     if (!agent) {
       return;
     }
+    await assertMayControlPrimaryAgent(req, agent);
     const key = await svc.createApiKey(id, req.body.name, req.body.scope, {
       responsibleUserId: req.actor.userId ?? null,
     });
@@ -7093,6 +7121,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
       res.status(404).json({ error: "Key not found" });
       return;
     }
+    await assertMayControlPrimaryAgent(req, agent);
 
     const revoked = await svc.revokeKey(agent.id, keyId);
     if (!revoked) {
@@ -7532,6 +7561,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
     const agent = await getAccessibleResource(req, res, svc.getById(id), "Agent not found");
     if (!agent) return;
     await assertBoardCanManageAgentsForCompany(req, agent.companyId);
+    await assertMayControlPrimaryAgent(req, agent);
     if (agent.adapterType !== "claude_local") {
       res.status(400).json({ error: "Login is only supported for claude_local agents" });
       return;
@@ -8196,7 +8226,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
       runId,
       run,
       // The response shows the archived log excerpts, and leaves out the log bookkeeping.
-      responseRun: withoutRunLogBookkeeping({ ...responseRun, ...excerpts }),
+      responseRun: await withStoredContinuationProjection(db, withoutRunLogBookkeeping({ ...responseRun, ...excerpts })),
       viewerUserId: req.actor.type === "board" ? getActorInfo(req).actorId : null,
     }));
   });
@@ -8207,7 +8237,9 @@ function inlineAgentFileMimeType(filename: string): string | null {
     const existing = await getAccessibleResource(req, res, heartbeat.getRun(runId), "Heartbeat run not found");
     if (!existing) return;
     if (!(await assertRunReadAllowed(req, res, existing))) return;
-    if (personStopHolds.has(runId)) { res.status(202).json(await runRedactions.redactForRun(existing.companyId, runId, withoutRunLogBookkeeping(existing), getActorInfo(req).actorId)); return; }
+    // Stopping another person's primary agent is theirs (and instance admins') to do.
+    await assertMayControlPrimaryAgent(req, { id: existing.agentId, companyId: existing.companyId });
+    if (personStopHolds.has(runId)) { res.status(202).json(await runRedactions.redactForRun(existing.companyId, runId, await withStoredContinuationProjection(db, withoutRunLogBookkeeping(existing)), getActorInfo(req).actorId)); return; }
     const requestId = cancellationRequestId(req.body?.cancellationRequestId);
     const PERSON_STOP_TURN_WAIT_MS = 60_000, stopDeadline = Date.now() + PERSON_STOP_TURN_WAIT_MS, pressedAt = new Date().toISOString();
     // A person's Stop on a live Pi turn ends that turn only (seam 0233). The run then
@@ -8226,7 +8258,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
       if (settled) {
         // The same accepted Stop of an already-failed run that the ordinary door below records in Activity.
         if (existing.status === "failed" && settled.status === "failed") await logStopActivity(settled);
-        res.json(await runRedactions.redactForRun(settled.companyId, runId, withoutRunLogBookkeeping(settled), getActorInfo(req).actorId)); return;
+        res.json(await runRedactions.redactForRun(settled.companyId, runId, await withStoredContinuationProjection(db, withoutRunLogBookkeeping(settled)), getActorInfo(req).actorId)); return;
       }
     }
     if ((existing.status === "running" && existing.runtimeMode === "native" && provider?.kind === "pi_rpc") || (preparing && agent?.adapterType === "paperclip_runner" && agent.adapterConfig?.provider === "pi_rpc")) {
@@ -8274,7 +8306,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
         const answer = admitted.kind === "turn" ? await answerPersonStop(db, existing.companyId, runId, admitted) : admitted.kind === "hold" ? "pending" : null;
         const current = (await heartbeat.getRun(runId)) ?? existing;
         if (admitted.kind === "finalization") await rejectStopOnHeldSave(current);
-        res.status(answer === "pending" ? 202 : 200).json(await runRedactions.redactForRun(current.companyId, runId, withoutRunLogBookkeeping(current), getActorInfo(req).actorId));
+        res.status(answer === "pending" ? 202 : 200).json(await runRedactions.redactForRun(current.companyId, runId, await withStoredContinuationProjection(db, withoutRunLogBookkeeping(current)), getActorInfo(req).actorId));
         return;
       }
       await claim(); try { // To this block's end; then the finally releases the claim if still pending, whatever the client's connection did.
@@ -8294,7 +8326,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
           else {
             const settled = (await heartbeat.getRun(runId)) ?? stoppedBeforeTurn;
             if (recordedRetirementRetryStop(settled)) await logStopActivity(settled);
-            res.json(await runRedactions.redactForRun(settled.companyId, runId, withoutRunLogBookkeeping(settled), getActorInfo(req).actorId));
+            res.json(await runRedactions.redactForRun(settled.companyId, runId, await withStoredContinuationProjection(db, withoutRunLogBookkeeping(settled)), getActorInfo(req).actorId));
           }
           return;
         }
@@ -8304,9 +8336,9 @@ function inlineAgentFileMimeType(filename: string): string | null {
         // admitted Stop on the failed Retry can veto retirement renewal here.
         if (!held) { await settle("missed"); const ended = (await heartbeat.getRun(runId)) ?? existing;
           if (recordedRetirementRetryStop(ended)) await logStopActivity(ended);
-          res.json(await runRedactions.redactForRun(ended.companyId, runId, withoutRunLogBookkeeping(ended), getActorInfo(req).actorId)); return; }
+          res.json(await runRedactions.redactForRun(ended.companyId, runId, await withStoredContinuationProjection(db, withoutRunLogBookkeeping(ended)), getActorInfo(req).actorId)); return; }
         await settle("confirmed");
-        res.status(202).json(await runRedactions.redactForRun(existing.companyId, runId, withoutRunLogBookkeeping(existing), getActorInfo(req).actorId));
+        res.status(202).json(await runRedactions.redactForRun(existing.companyId, runId, await withStoredContinuationProjection(db, withoutRunLogBookkeeping(existing)), getActorInfo(req).actorId));
         if (personStopHolds.has(runId)) return; personStopHolds.add(runId); let why: "turn" | "terminal" | "non_pi" = "turn";
         void (async () => { for (;;) {
             const current = await heartbeat.getRun(runId);
@@ -8325,7 +8357,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
         if (!landed) await settle(finishing?.resultId ? "accepted_result" : "missed", !finishing?.resultId);
         const stopped = (await heartbeat.getRun(runId)) ?? existing;
         if (!landed && finishing?.resultId) await rejectStopOnHeldSave(stopped);
-        res.json(await runRedactions.redactForRun(stopped.companyId, stopped.id, withoutRunLogBookkeeping(stopped), getActorInfo(req).actorId));
+        res.json(await runRedactions.redactForRun(stopped.companyId, stopped.id, await withStoredContinuationProjection(db, withoutRunLogBookkeeping(stopped)), getActorInfo(req).actorId));
         return;
       }
       await cancelStoppedRun(); return; // An unconfirmed send: the real cancellation, while this press's claim still holds the transfer.
@@ -8407,7 +8439,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
       }
     }
 
-    if (!res.headersSent) res.json(run ? await runRedactions.redactForRun(run.companyId, run.id, withoutRunLogBookkeeping(run),
+    if (!res.headersSent) res.json(run ? await runRedactions.redactForRun(run.companyId, run.id, await withStoredContinuationProjection(db, withoutRunLogBookkeeping(run)),
       getActorInfo(req).actorId) : null);
     }
   });
@@ -8464,6 +8496,8 @@ function inlineAgentFileMimeType(filename: string): string | null {
         }
         throw error;
       }
+      // Answering or approving what another person's primary agent asks directs it: theirs to do.
+      await assertMayControlPrimaryAgent(req, { id: existing.agentId, companyId: existing.companyId });
       // Kind and turn are read only from the server-persisted PRP event. Body
       // values are deliberately ignored so a caller cannot downgrade an
       // approval into a human-only question or move a response across turns.
@@ -8645,6 +8679,8 @@ function inlineAgentFileMimeType(filename: string): string | null {
       res.status(400).json({ error: "snoozedUntil must be a future ISO datetime" });
       return;
     }
+    // Keeping another person's primary agent's stalled run going, or snoozing its watchdog, is theirs to decide.
+    await assertMayControlPrimaryAgent(req, { id: existing.agentId, companyId: existing.companyId });
 
     const row = await recovery.recordWatchdogDecision({
       runId: existing.id,
