@@ -5169,7 +5169,7 @@ export function createToolGatewayService(
           422,
           "A configured credential secret could not be resolved.",
           "mcp_remote_missing_secret",
-          { connectionId: connection.id, credential: ref.name },
+          { connectionId: connection.id },
         );
       }
       try {
