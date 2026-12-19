@@ -43,7 +43,8 @@ import { RESTART_CLASS_FAILURE_CODES, continuationCauseIsSystemOwned, failedOnly
   from "./continuation-cause.js";
 import { sharedContinuationAttempts } from "./recovery/continuation-ledger.js";
 import { isPersonOwnWakeSql } from "./person-own-wake.js";
-import { BACKLOG_CONTINUATION_MAX_AGE_MS, failureOwnsBlock, heldExecutionWhere, heldRunIdSql, interruptionEligibility,
+import { isPreDispatchResourceWait } from "./pre-dispatch-execution-evidence.js";
+import { BACKLOG_CONTINUATION_MAX_AGE_MS, endedBeforeStartingWorkSql, failureOwnsBlock, heldExecutionWhere, heldRunIdSql, interruptionEligibility,
   liveDispositionHoldSql, recentInterruptionSourceSql, sourceRunKey } from "./fresh-continuation-eligibility.js";
 
 export { BACKLOG_CONTINUATION_MAX_AGE_MS, BACKLOG_CONTINUATION_SOURCE_CODES, heldExecutionWhere, recentInterruptionSourceSql,
@@ -498,6 +499,27 @@ export async function freshContinuationIsolatesRun(db: Db, input: { companyId: s
   return { continuationPending: record.isolation === "fresh_isolated_workspace" && record.delivery === "pending" };
 }
 
+/**
+ * Returns the person-owned or stop reason when an unfinished source run must
+ * not be automatically continued, or `null` when automatic continuation is permitted.
+ */
+export function sourceRunPersonOwnedReason(run: Pick<typeof heartbeatRuns.$inferSelect,
+  "id" | "companyId" | "nativeIssueId" | "status" | "errorCode" | "error" | "runnerProfileJson" | "resultJson">,
+  options: { skipFailureCode?: boolean } = {}): string | null {
+  if (!options.skipFailureCode && (isPersonOwnedFailureCode(run.errorCode) || (run.errorCode && !continuationCauseIsSystemOwned(run))))
+    return run.errorCode!;
+  // A Stop a person (or an agent acting on the task) asked for is never undone.
+  const cancellation = readRunCancellation(run.resultJson);
+  if ((cancellation && ["user", "agent"].includes(cancellation.initiator.type))
+    || object(run.resultJson).operatorInterrupted === true
+    || (run.status === "cancelled" && (isAcknowledgedNativeStop(run) || isAcknowledgedNativeReassignmentStop(run)
+    // A cancellation that recorded neither its cause nor a system initiator may
+    // be a person's Stop saved by an older release; it is never undone.
+    || (!cancellation && !run.errorCode))))
+    return "stopped_on_request";
+  return null;
+}
+
 export async function ensureFreshContinuation(db: Db, input: Input): Promise<FreshContinuationResult> {
   return db.transaction(tx => continueFreshInTransaction(tx as unknown as Db, input));
 }
@@ -638,8 +660,7 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
     eq(heartbeatRuns.companyId, companyId), sql`${heartbeatRuns.id} <> ${run.id}`,
     or(eq(heartbeatRuns.nativeIssueId, issue.id), eq(heartbeatRuns.issueId, issue.id),
       sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issue.id}`),
-    sql`not coalesce(${heartbeatRuns.status} = 'cancelled' and ${heartbeatRuns.startedAt} is null
-      and ${heartbeatRuns.errorCode} = 'execution_reconciliation_required', false)`,
+    sql`not ${endedBeforeStartingWorkSql("heartbeat_runs")}`,
     or(inArray(heartbeatRuns.status, LIVE_RUN_STATUSES),
       sql`(${heartbeatRuns.createdAt}, ${heartbeatRuns.id}) > (${run.createdAt.toISOString()}::timestamptz, ${run.id}::uuid)`))).limit(1);
   // A successor the run recorded (e.g. a refused resume's fresh session) only
@@ -647,12 +668,18 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
   // cancelled before it started never continued the task.
   const recordedSuccessorId = object(coordinator?.failureDetail).successorRunId;
   const [recordedSuccessor] = typeof recordedSuccessorId === "string" && isUuidLike(recordedSuccessorId)
-    ? await tx.select({ status: heartbeatRuns.status, startedAt: heartbeatRuns.startedAt, errorCode: heartbeatRuns.errorCode })
-      .from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, recordedSuccessorId))).limit(1)
+    ? await tx.select({
+      status: heartbeatRuns.status,
+      startedAt: heartbeatRuns.startedAt,
+      errorCode: heartbeatRuns.errorCode,
+      runtimeMode: heartbeatRuns.runtimeMode,
+      resultJson: heartbeatRuns.resultJson,
+    }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, recordedSuccessorId))).limit(1)
     : [];
   const recordedSuccessorFollows = typeof recordedSuccessorId === "string" && !(recordedSuccessor
-    && recordedSuccessor.status === "cancelled" && !recordedSuccessor.startedAt
-    && recordedSuccessor.errorCode === "execution_reconciliation_required");
+    && ((recordedSuccessor.status === "cancelled" && !recordedSuccessor.startedAt
+      && recordedSuccessor.errorCode === "execution_reconciliation_required")
+      || isPreDispatchResourceWait(recordedSuccessor)));
   if (newer || recordedSuccessorFollows
     || holds.some(hold => hold.evidence.executionReconciliation && ["pending", "delivered", "delegated"]
       .includes(String(hold.evidence.continuationDelivery)))) return { kind: "successor_exists" };
@@ -708,17 +735,9 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
     return { kind: "person_owned", reason: await personOwnedTaskWait(tx, { companyId, issue, run }) ?? "execution_reconciliation_required" };
 
   // (b) Causes that are the person's.
-  if (!preservedAfterCompanyPause && (isPersonOwnedFailureCode(run.errorCode) || (run.errorCode && !continuationCauseIsSystemOwned(run))))
-    return { kind: "person_owned", reason: run.errorCode! };
-  // A Stop a person (or an agent acting on the task) asked for is never undone.
-  const cancellation = readRunCancellation(run.resultJson);
-  if ((cancellation && ["user", "agent"].includes(cancellation.initiator.type))
-    || object(run.resultJson).operatorInterrupted === true
-    || (run.status === "cancelled" && (isAcknowledgedNativeStop(run) || isAcknowledgedNativeReassignmentStop(run)
-    // A cancellation that recorded neither its cause nor a system initiator may
-    // be a person's Stop saved by an older release; it is never undone.
-    || (!cancellation && !run.errorCode))))
-    return { kind: "person_owned", reason: "stopped_on_request" };
+  // A company pause whose saved work is preserved continues despite its stop code; a person's Stop never does.
+  const personOwnedReason = sourceRunPersonOwnedReason(run, { skipFailureCode: preservedAfterCompanyPause });
+  if (personOwnedReason) return { kind: "person_owned", reason: personOwnedReason };
   // A task in review waits for its reviewer.
   if (issue.status === "in_review") return { kind: "person_owned", reason: "in_review" };
   // A recorded operator reconciliation that already delivered a continuation
