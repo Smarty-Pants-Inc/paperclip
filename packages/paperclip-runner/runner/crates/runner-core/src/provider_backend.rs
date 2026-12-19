@@ -36,6 +36,8 @@ use crate::provider_events::{
 };
 use crate::stable_identity::{is_stable_id, DURABLE_STABLE_ID_CHARS, SHORT_STABLE_ID_CHARS};
 
+pub(crate) mod tool_output;
+
 const PROVIDER_STATE_SCHEMA: &str = "paperclip.runner.codex-provider-state.v1";
 pub const CODEX_PROVIDER_STATE_FILE: &str = "codex-provider-state.json";
 const MAX_PROVIDER_STATE_BYTES: u64 = 16 * 1024 * 1024;
@@ -3523,7 +3525,9 @@ impl CodexCommandExecutor {
         }
         state.validate()?;
         self.write_state_bytes(&bytes)?;
-        state.tool_bridge.prune_result_store();
+        if state.config.provider != "pi_rpc" {
+            state.tool_bridge.prune_result_store();
+        }
         self.unsaved_frame_state.set(false);
         self.unsaved_acknowledgement.set(false);
         Ok(())
@@ -3582,9 +3586,11 @@ impl CodexCommandExecutor {
         state.validate()?;
         let bytes = serialize_provider_state(state)?;
         self.write_state_bytes(&bytes)?;
-        // The saved state is now the only authority for which result bodies
-        // are still needed; files it does not reference are released.
-        state.tool_bridge.prune_result_store();
+        // For Pi, losing replay reachability is not a custody receipt. The
+        // runner never accepts a same-user local acknowledgement as one.
+        if state.config.provider != "pi_rpc" {
+            state.tool_bridge.prune_result_store();
+        }
         // Every saved state is the current one or its successor, so it
         // carries any queue an acknowledgement trimmed.
         self.unsaved_acknowledgement.set(false);
@@ -4103,6 +4109,17 @@ impl CodexCommandExecutor {
         };
         let completion_contract = completion_contract(payload)?;
         let tool_set = authorized_tool_set(payload)?;
+        for expired in &expired_tool_calls {
+            if let Some(origin) = next_state
+                .tool_bridge
+                .output_admissions
+                .get(&expired.call_id)
+            {
+                origin
+                    .stage(&self.state_dir, expired, "error_result", "undelivered")?
+                    .publish()?;
+            }
+        }
         next_state
             .tool_bridge
             .attach_run(tool_set)
@@ -5545,10 +5562,18 @@ impl CodexCommandExecutor {
                 }
             }
             Ok(ToolCallAdmission::Pending(call)) => {
-                self.state
+                let state = self
+                    .state
                     .as_mut()
-                    .expect("Codex state remains available while accepting a tool call")
-                    .push_event(semantic_input_event(&identity, &call)?)?;
+                    .expect("Codex state remains available while accepting a tool call");
+                let sequence = state.next_provider_event_seq;
+                state.push_event(semantic_input_event(&identity, &call)?)?;
+                if state.config.provider == "pi_rpc" {
+                    state.tool_bridge.output_admissions.insert(
+                        call.call_id.clone(),
+                        tool_output::Admission::new(&identity, sequence, &call),
+                    );
+                }
                 self.save_state()?;
             }
         }
@@ -5582,6 +5607,21 @@ impl CodexCommandExecutor {
         &mut self,
         payload: &Value,
     ) -> Result<CommandExecution, DurableRunnerError> {
+        // The provider-facing ToolResult omits the controller's admission
+        // metadata. Bind the original input before narrowing the command.
+        let origin = self
+            .state
+            .as_ref()
+            .filter(|s| s.config.provider == "pi_rpc")
+            .and_then(|s| {
+                s.tool_bridge
+                    .output_admissions
+                    .get(payload["callId"].as_str()?)
+            })
+            .cloned();
+        if let Some(admission) = &origin {
+            admission.check(payload)?;
+        }
         let result: ToolResult = serde_json::from_value(payload.clone()).map_err(|error| {
             DurableRunnerError::invalid(format!("semantic tool result is invalid: {error}"))
         })?;
@@ -5604,6 +5644,9 @@ impl CodexCommandExecutor {
         // pending call. Otherwise the provider waits until its own client
         // times out, and the call blocks every later turn and run.
         let mut undeliverable = None;
+        if let Some(admission) = &origin {
+            admission.marker(&self.state_dir, &result, payload)?;
+        }
         let result = match next_state.tool_bridge.apply_result(result.clone()) {
             Ok(_) => result,
             Err(error) => {
@@ -5633,6 +5676,11 @@ impl CodexCommandExecutor {
                         });
                     }
                     return Err(rejected);
+                }
+                if let Some(admission) = &origin {
+                    admission
+                        .stage(&self.state_dir, &result, "bridge_result", "replaced")?
+                        .publish()?;
                 }
                 match next_state.tool_bridge.settle_undeliverable_result(&result) {
                     Ok(Some(settlement)) => {
@@ -5676,6 +5724,23 @@ impl CodexCommandExecutor {
             admit_terminal_tool_authority(&mut next_state, &operation_id, &input, result.is_error)?;
         }
         next_state.push_event(semantic_result_event(&identity, &result))?;
+        let staged = if let Some(admission) = &origin {
+            let kind = if result.is_error {
+                "error_result"
+            } else if next_state.tool_bridge.stored_body(&result.call_id) {
+                "bridge_result"
+            } else {
+                "inline_result"
+            };
+            let disposition = if delivery_detached {
+                "settled_after_turn"
+            } else {
+                "delivered"
+            };
+            Some(admission.stage(&self.state_dir, &result, kind, disposition)?)
+        } else {
+            None
+        };
         self.persist_state(&next_state)?;
         self.state = Some(next_state);
         let diagnostics = undeliverable
@@ -5689,6 +5754,9 @@ impl CodexCommandExecutor {
             .into_iter()
             .collect::<Vec<_>>();
         if delivery_detached {
+            if let Some(staged) = staged {
+                staged.publish()?;
+            }
             return Ok(CommandExecution {
                 result: json!({
                     "status": "settled_after_turn",
@@ -5697,21 +5765,30 @@ impl CodexCommandExecutor {
                 events: diagnostics,
             });
         }
-        let provider = self.ensure_provider()?;
-        if terminal_tool_authoritative {
-            provider
-                .mark_active_turn_result_authoritative()
-                .map_err(|error| {
-                    DurableRunnerError::invalid(format!(
-                        "failed to bind semantic result to the active Codex turn: {error}"
-                    ))
-                })?;
+        let delivery = self.ensure_provider().and_then(|provider| {
+            if terminal_tool_authoritative {
+                provider
+                    .mark_active_turn_result_authoritative()
+                    .map_err(|error| {
+                        DurableRunnerError::invalid(format!(
+                            "failed to bind semantic result to the active Codex turn: {error}"
+                        ))
+                    })?;
+            }
+            provider.deliver_tool_result(&result).map_err(|error| {
+                DurableRunnerError::invalid(format!(
+                    "failed to return semantic tool result to Codex: {error}"
+                ))
+            })
+        });
+        if let Some(staged) = staged {
+            if delivery.is_ok() {
+                staged.publish()?;
+            } else {
+                staged.undelivered()?;
+            }
         }
-        provider.deliver_tool_result(&result).map_err(|error| {
-            DurableRunnerError::invalid(format!(
-                "failed to return semantic tool result to Codex: {error}"
-            ))
-        })?;
+        delivery?;
         Ok(CommandExecution {
             result: json!({
                 "status": "delivered",
