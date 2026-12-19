@@ -73,9 +73,10 @@ env:
 jobs:
   identity:
     name: Resolve the Runner image identity
-    # A fork's own pushes do not run this workflow. Pull requests and manual
-    # runs are not affected.
-    if: (github.event_name != 'push' && github.event_name != 'schedule') || (github.repository == 'paperclipai/paperclip' && github.repository_id == '1170821064')
+    # A fork's own pushes do not run this workflow. A draft pull request runs
+    # nothing here either (as pr.yml); the ci-base/ and ci-tip/ baseline drafts
+    # keep CI. The condition stays on one line: a test reads it that way.
+    if: ((github.event_name != 'push' && github.event_name != 'schedule') || (github.repository == 'paperclipai/paperclip' && github.repository_id == '1170821064')) && (github.event_name != 'pull_request' || !github.event.pull_request.draft || startsWith(github.event.pull_request.head.ref, 'ci-base/') || startsWith(github.event.pull_request.head.ref, 'ci-tip/'))
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
