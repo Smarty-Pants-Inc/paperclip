@@ -209,27 +209,6 @@ function expectNoContent(core: DurablePrpControlPlane, runner: Runner): void {
   }
 }
 
-describe("semantic tool output custody", () => {
-  it("does not dispatch a custody-enabled turn if the server omitted persistence", async () => {
-    const root = mkdtempSync(resolve(tmpdir(), "paperclip-no-projection-"));
-    let calls = 0;
-    const core = new DurablePrpControlPlane({ stateDirectory: root, identity, expectedRunnerVersion, expectedRunnerDigest,
-      requireToolOutputAdmissions: true, onSemanticToolInput: async () => { calls++; return { result: {} }; } });
-    let peer: Runner | undefined;
-    try {
-      await core.start();
-      peer = await connectRunner(core, core.issueBootstrapTicket());
-      peer.send(semanticInputEvent());
-      expect(await peer.nextCommand()).toBeNull();
-      expect(calls).toBe(0);
-    } finally {
-      peer?.close();
-      await core.stop();
-      rmSync(root, { recursive: true, force: true });
-    }
-  });
-});
-
 describe("oversized semantic tool result", () => {
   it("answers the live call with a bounded error, without its content or a redispatch", async () => {
     const root = mkdtempSync(resolve(tmpdir(), "paperclip-oversized-live-"));

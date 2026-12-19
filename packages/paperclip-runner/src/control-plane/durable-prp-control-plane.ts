@@ -3951,6 +3951,9 @@ export class DurablePrpControlPlane {
   }
 
   flushCheckpoint(): Promise<void> {
+    if (this.#protocolIntegrityError?.reason === "tool_output_custody_disposition_unmatched") {
+      return Promise.reject(this.#protocolIntegrityError);
+    }
     if (!this.#persistCheckpoint || this.#persistedRevision === this.#store.revision
       || this.#queuedRevision === this.#store.revision) {
       return this.#persistenceTail;
@@ -4017,8 +4020,17 @@ export class DurablePrpControlPlane {
             if (command.toolOutputHold) mirrorCommittedHold(published.identity, command);
             if (command.type === "run.attach") {
               for (const refusal of recordHeldExpiries(published.identity, command, this.#controllerSourceEnabled)) {
-                if (!this.#onToolOutputRefusal) throw new Error(refusal.code);
-                await this.#onToolOutputRefusal(refusal);
+                try {
+                  if (!this.#onToolOutputRefusal) throw new Error(refusal.code);
+                  await this.#onToolOutputRefusal(refusal);
+                } catch {
+                  // A disconnect alone would leave the caller waiting for an
+                  // attachment whose checkpoint is already committed. Signal
+                  // the permanent stop before any acknowledgement or work.
+                  const error = new NativeSessionProtocolIntegrityError(refusal.code);
+                  this.#failProtocolIntegrity(this.#eventOwner, error);
+                  throw error;
+                }
               }
             }
           }
@@ -6434,7 +6446,7 @@ export class DurablePrpControlPlane {
   }
 
   #failProtocolIntegrity(
-    connection: AuthorityConnection,
+    connection: AuthorityConnection | null,
     error: NativeSessionProtocolIntegrityError,
   ): void {
     try {
@@ -6443,7 +6455,7 @@ export class DurablePrpControlPlane {
         this.#onProtocolIntegrityError?.(error);
       }
     } finally {
-      connection.close();
+      connection?.close();
     }
   }
 

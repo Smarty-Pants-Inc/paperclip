@@ -1,7 +1,7 @@
 // A failed box write leaves the controller holding the original command. Keep
 // its private copy independent of the ordinary session backup and display log.
 import { createHash, randomUUID } from "node:crypto";
-import { closeSync, constants, fchmodSync, fstatSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, realpathSync,
+import { closeSync, constants, fstatSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, realpathSync,
   unlinkSync, writeFileSync, writeSync } from "node:fs";
 import { isAbsolute, join, resolve } from "node:path";
 import type { DurableRecoveryCoreCommand, DurableRecoveryIdentity } from "./prp-transport-types.js";
@@ -11,9 +11,6 @@ const record = (v: unknown): v is Record<string, unknown> => v !== null && typeo
 const hex = (v: unknown): v is string => typeof v === "string" && /^[0-9a-f]{64}$/.test(v);
 const code = "tool_output_custody_write_failed";
 const manifest = "manifest-controller.jsonl";
-// Only this pre-provisioned reader group may receive a copy, never the
-// controller process's default group or the group of an arbitrary mount.
-const readerGid = 2701;
 
 function evidence(origin: DurableRecoveryIdentity, command: DurableRecoveryCoreCommand, inputEventSha256: string | undefined) {
   if (!hex(inputEventSha256)) return;
@@ -54,42 +51,23 @@ function syncDirectory(path: string) {
   try { fsyncSync(fd); } finally { closeSync(fd); }
 }
 
-// A pre-provisioned setgid subtree grants the dedicated catch-up group
-// read-only access. Never widen trace-custody itself or an existing file.
+// A mounted directory or an inherited group is not a reader grant.
 function privateChild(parent: string, name: string, create = true) {
   const path = join(parent, name);
-  const owner = lstatSync(parent);
-  const inherited = name !== "trace-custody" && (owner.mode & 0o7777) === 0o2750;
-  const shared = inherited && owner.gid === readerGid;
   if (create) {
     try {
       mkdirSync(path, { mode: 0o700 });
-      if (inherited) {
-        const fd = openSync(path, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
-        try {
-          if (fstatSync(fd).gid !== owner.gid) throw new Error(code);
-          fchmodSync(fd, shared ? 0o2750 : 0o700); fsyncSync(fd);
-        } finally { closeSync(fd); }
-      }
       syncDirectory(parent);
     } catch (error) { if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error; }
   }
-  const st = lstatSync(path), mode = st.mode & 0o7777;
-  if (!st.isDirectory() || st.uid !== process.geteuid?.()) throw new Error(code);
-  if (name === "tool-outputs-v1" && mode === 0o2750) {
-    if (st.gid !== readerGid && create) process.emitWarning("tool_output_custody_reader_group_mismatch");
-    return path;
-  }
-  if (shared ? (mode !== 0o2750 || st.gid !== owner.gid) : mode !== 0o700) throw new Error(code);
+  const st = lstatSync(path);
+  if (!st.isDirectory() || st.uid !== process.geteuid?.() || (st.mode & 0o7777) !== 0o700) throw new Error(code);
   return path;
 }
 
-function fileMode(dir: string, fd: number, created = false) {
-  const parent = lstatSync(dir), st = fstatSync(fd);
-  const shared = (parent.mode & 0o7777) === 0o2750 && parent.gid === readerGid;
-  if (!st.isFile() || st.nlink !== 1 || st.uid !== process.geteuid?.() || (shared && st.gid !== parent.gid)) throw new Error(code);
-  if (created && shared) fchmodSync(fd, 0o640);
-  if ((fstatSync(fd).mode & 0o7777) !== (shared ? 0o640 : 0o600)) throw new Error(code);
+function fileMode(fd: number) {
+  const st = fstatSync(fd);
+  if (!st.isFile() || st.nlink !== 1 || st.uid !== process.geteuid?.() || (st.mode & 0o7777) !== 0o600) throw new Error(code);
 }
 
 function spool(session: string, runId: string, create = false) {
@@ -100,14 +78,9 @@ function spool(session: string, runId: string, create = false) {
 
 function append(dir: string, line: unknown) {
   const path = join(dir, manifest), flags = constants.O_WRONLY | constants.O_APPEND | constants.O_NOFOLLOW | constants.O_NONBLOCK;
-  let fd: number, created = false;
-  try { fd = openSync(path, flags | constants.O_CREAT | constants.O_EXCL, 0o600); created = true; }
-  catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-    fd = openSync(path, flags);
-  }
+  const fd = openSync(path, flags | constants.O_CREAT, 0o600);
   try {
-    fileMode(dir, fd, created);
+    fileMode(fd);
     const bytes = Buffer.from(`${JSON.stringify(line)}\n`);
     if (writeSync(fd, bytes) !== bytes.length) throw new Error(code);
     fsyncSync(fd);
@@ -132,14 +105,14 @@ export function persistToolOutputHold(origin: DurableRecoveryIdentity, command: 
     commandId: command.commandId, representation: facts.representation, bytes: facts.bodyBytes, sha256: facts.bodySha256,
     isError: command.payload.isError, recordedAt: command.issuedAt, body: bytes.toString("base64"), runnerDigest: facts.runnerDigest }));
   const fd = openSync(temporary, "wx", 0o600);
-  try { fileMode(pending, fd, true); writeFileSync(fd, encoded); fsyncSync(fd); } finally { closeSync(fd); }
+  try { fileMode(fd); writeFileSync(fd, encoded); fsyncSync(fd); } finally { closeSync(fd); }
   try { linkSync(temporary, join(pending, fileName)); }
   catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
     const existing = openSync(join(pending, fileName), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
     try {
       const st = fstatSync(existing), previous = Buffer.alloc(encoded.length);
-      fileMode(pending, existing);
+      fileMode(existing);
       if (st.size !== encoded.length || readSync(existing, previous) !== encoded.length || !previous.equals(encoded)) throw new Error(code);
     } finally { closeSync(existing); }
   }
@@ -159,7 +132,7 @@ function journal(dir: string): Row[] {
   const fd = openSync(join(dir, manifest), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
     const st = fstatSync(fd);
-    fileMode(dir,fd);
+    fileMode(fd);
     if (st.size > 16 * 1024 * 1024) throw new Error(code);
     const text = readFileSync(fd, "utf8");
     if (!text.endsWith("\n")) throw new Error(code);
@@ -216,7 +189,7 @@ export function recordHeldExpiries(origin: DurableRecoveryIdentity, command: Dur
   if (command.type !== "run.attach" || command.status !== "completed" || command.result?.status !== "completed"
     || command.result.commandId !== command.commandId || command.result.commandType !== command.type
     || command.result.controllerSeq !== command.controllerSeq || !record(result) || !Array.isArray(result.expiredAfterHold)) return [];
-  const unsaved = new Map<string, ToolOutputRefusal>();
+  const refusals = new Map<string, ToolOutputRefusal>();
   for (const expiry of result.expiredAfterHold) {
     try {
       if (!record(expiry) || expiry.disposition !== "expired_after_hold" || typeof expiry.runId !== "string" || expiry.runId === origin.runId) throw new Error(code);
@@ -251,16 +224,15 @@ export function recordHeldExpiries(origin: DurableRecoveryIdentity, command: Dur
       const ref = sha(JSON.stringify(record(expiry)
         ? [expiry.runId,expiry.commandId,expiry.sourceEventId,expiry.callId,expiry.operationId]
         : [origin.runId,command.commandId,"malformed"]));
-      try {
-        // Only the server knows if this installation scans controller files.
-        if (!controllerSourceEnabled) throw new Error(code);
-        markUnmatched(origin, ref);
-      } catch {
-        unsaved.set(ref,{runId:origin.runId,code:"tool_output_custody_disposition_unmatched",ref});
+      // Keep the marker when configured, but a private 0600 file cannot
+      // reach the separate reader. The database refusal is required either way.
+      if (controllerSourceEnabled) {
+        try { markUnmatched(origin, ref); } catch { /* reported independently below */ }
       }
+      refusals.set(ref, { runId: origin.runId, code: "tool_output_custody_disposition_unmatched", ref });
     }
   }
-  return [...unsaved.values()];
+  return [...refusals.values()];
 }
 
 export function hasBoundToolOutputHold(origin: DurableRecoveryIdentity, command: DurableRecoveryCoreCommand, inputEventSha256: string | undefined) {
