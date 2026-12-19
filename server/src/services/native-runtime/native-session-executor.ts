@@ -22144,6 +22144,10 @@ export function createRemoteRunnerProcessLauncher(input: {
       if (relaunch && input.relaunchFence) {
         relaunchRefused ??= await input.relaunchFence();
         if (relaunchRefused) {
+          // The connection's run has usually ended, so its log may no longer take a line: the server log keeps it too.
+          logger.warn({ runnerInstanceId: input.runnerInstanceId, environmentId: input.target.environmentId ?? null,
+            providerLeaseId: input.target.transport === "sandbox" ? input.target.sandboxLeaseAcquisition?.providerLeaseId ?? null : null,
+            reason: relaunchRefused }, "Runner relaunch refused: its sandbox is held for cleanup");
           await input.onLog?.("stderr", `[paperclip-runner] The Runner was not relaunched: ${relaunchRefused}\n`).catch(() => undefined);
           throw new Error(`runner_relaunch_refused: ${relaunchRefused}`);
         }
