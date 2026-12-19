@@ -32,6 +32,13 @@ import { createAttentionServiceHarness, describeAttentionEmbeddedPostgres } from
 
 describeAttentionEmbeddedPostgres("removing the last dependency of a blocked task", () => {
   const h = createAttentionServiceHarness();
+
+  it("initializes the continuation limits when the removal handlers load", async () => {
+    // Observe the values after the normal imports above; do not preload recovery.
+    const limits = await import("../services/recovery/assigned-work-invariant.js");
+    expect(limits.CONTINUATION_CAP).toBeGreaterThan(0);
+    expect(limits.CONTINUATION_CAP_WINDOW_MS).toBeGreaterThan(0);
+  });
   const userId = "decision-owner";
   const reason = ISSUE_BLOCKERS_RESOLVED_WAKE_REASON;
 

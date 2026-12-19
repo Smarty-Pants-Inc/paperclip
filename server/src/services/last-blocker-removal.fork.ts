@@ -2,7 +2,6 @@ import { isDeepStrictEqual } from "node:util";
 import { and, desc, eq, inArray, isNull, sql } from "drizzle-orm";
 import { activityLog, agentWakeupRequests, heartbeatRuns, issueRelations, issues, statusDecisions, type Db } from "@paperclipai/db";
 import { redactNativeResultText } from "../redaction.js";
-import { hasPendingWakeInteraction } from "./recovery/service.js";
 import { hasUnstartedChildReport } from "./native-runtime/native-child-completion-delivery.js";
 import { blockedStatusDetailsSql } from "./interruption-block-release.js";
 import {
@@ -11,6 +10,11 @@ import {
   ISSUE_BLOCKERS_RESOLVED_WAKE_REASON,
 } from "./issue-dependency-wakeups.js";
 import { NATIVE_STATUS_COMMITTER_ACTOR_ID } from "./issue-rewake-throttle.js";
+
+// Run dispatch loads this module while the restart limits are initializing.
+// Loading recovery then would capture those limits before they are defined.
+const hasPendingWakeInteraction: typeof import("./recovery/service.js").hasPendingWakeInteraction =
+  async (...args) => (await import("./recovery/service.js")).hasPendingWakeInteraction(...args);
 
 type BlockedTask = Pick<typeof issues.$inferSelect, "id" | "companyId" | "status" | "assigneeAgentId" |
   "conversationAgentId" | "blockedTransitionAt" | "lastStatusDecisionId" | "unblockDescriptor">;
