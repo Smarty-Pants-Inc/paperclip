@@ -103,8 +103,8 @@ export type ScheduledRetryFacts = {
 
   /** Present only when retryReasonKind is "disposition_repair". */
   dispositionRepair: DispositionRepairFacts | null;
-  /** A conversation retry must wait for unresolved questions and approvals. */
-  pendingResponse?: "interaction" | "approval" | null;
+  /** Workspace successors also wait for the task's next scheduled check. */
+  pendingResponse?: "interaction" | "approval" | "monitor" | null;
   continuesNoWorkRunOnBlockedTask?: boolean;
 };
 
@@ -135,7 +135,7 @@ export type StalenessDecision =
 export type QueuedRunFacts = {
   /** A running removal may proceed only through its own todo checkout. */
   requiresRemovalCheckout?: boolean;
-  pendingResponse?: "interaction" | "approval" | null;
+  pendingResponse?: ScheduledRetryFacts["pendingResponse"];
   continuationDecisionChanged?: boolean;
   continuesNoWorkRunOnBlockedTask?: boolean;
   /** Rechecked for automatic native replacements immediately before dispatch. */
@@ -499,7 +499,8 @@ export function decideScheduledRetryGate(
   if (facts.pendingResponse) {
     return {
       allowed: false,
-      reason: "Conversation retry is waiting for a response to a pending question or approval",
+      reason: facts.pendingResponse === "monitor" ? "The task is waiting for its scheduled check"
+        : "Conversation retry is waiting for a response to a pending question or approval",
       errorCode: "issue_waiting_for_response",
       issueId: facts.issueId,
       details: { waitingFor: facts.pendingResponse },
@@ -578,7 +579,8 @@ export function decideQueuedRunStaleness(
 
   if (facts.pendingResponse) {
     return { stale: true, errorCode: "issue_waiting_for_response",
-      reason: "Cancelled because the continuation is still waiting for an authorized response",
+      reason: facts.pendingResponse === "monitor" ? "The task is waiting for its scheduled check"
+        : "Cancelled because the continuation is still waiting for an authorized response",
       details: { issueId: facts.issueId, pendingResponse: facts.pendingResponse } };
   }
 

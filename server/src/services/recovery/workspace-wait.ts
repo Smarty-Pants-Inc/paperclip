@@ -1,4 +1,5 @@
-import { agentWakeupRequests, heartbeatRuns, type Db, type issues } from "@paperclipai/db";
+import { agentWakeupRequests, heartbeatRuns, issues, type Db } from "@paperclipai/db";
+import { hasPendingLinkedApproval } from "../issue-approvals.js";
 import { pendingParkedInputCondition } from "../native-runtime/native-predispatch-input.js";
 import { isCancelledNativeStartup } from "../cancelled-native-startup.js";
 import { isPreDispatchReviewWaitVerified } from "../pre-dispatch-review-wait.js";
@@ -38,6 +39,23 @@ export async function originalWorkspaceWaiter(db: Db, companyId: string, issueId
   return waiter ?? null;
 }
 
+// The scheduler's admission can predate a new board check. Reuse the same
+// input receipts at promotion, queue claim and handoff, under the task lock.
+export async function workspaceDispatchWait(db: Db, companyId: string, issueId: string, agentId: string,
+  context: Record<string, unknown>, now: Date): Promise<"approval" | "monitor" | null> {
+  if (context.workspaceWaitIssueId !== issueId) return null;
+  if (await hasPendingLinkedApproval(db, companyId, issueId)) return "approval";
+  const [issue] = await db.select({ id: issues.id, companyId: issues.companyId, conversationAgentId: issues.conversationAgentId,
+    conversationSessionGeneration: issues.conversationSessionGeneration }).from(issues).where(and(
+    eq(issues.companyId, companyId), eq(issues.id, issueId), gt(issues.monitorNextCheckAt, now),
+  ));
+  if (!issue) return null;
+  const waiter = await originalWorkspaceWaiter(db, companyId, issueId, agentId, context.workspaceWaiterId);
+  const holderId = staleWorkspaceHolderId(waiter?.resultJson?.configurationIncomplete);
+  const wait = waiter && holderId ? await readWorkspaceWait(db, issue, waiter, holderId) : null;
+  return wait?.owed ? null : "monitor";
+}
+
 // A scheduled row is legacy until runtime selection. Recheck the cancellation
 // and retained execution evidence while admission owns the task and run.
 export async function verifiedLegacyWorkspaceWait(tx: Db, scope: {
@@ -54,7 +72,7 @@ export async function verifiedLegacyWorkspaceWait(tx: Db, scope: {
 /** Called with the issue locked. Selection persisted native state, not a
  * provider turn. Require both the dispatch refusal and settled preparation;
  * the coordinator and run locks keep the negative-work proof current. */
-export async function verifiedNativeReviewWait(tx: Db, scope: {
+export async function verifiedNativeWorkspaceWait(tx: Db, scope: {
   companyId: string; issueId: string; agentId: string; runId: string; version: string;
 }) {
   const { companyId, issueId, agentId, runId } = scope;

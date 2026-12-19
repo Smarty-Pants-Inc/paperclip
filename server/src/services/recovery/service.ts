@@ -166,7 +166,7 @@ import type { StagedRunEvent } from "../heartbeat/run-lifecycle.js";
 import { emitAgentTaskRun } from "../agent-task-run-telemetry.js";
 import { budgetService, budgetServiceInTransaction } from "../budgets.js";
 import { issueRunColumns, originalWorkspaceWaiter, readWorkspaceWait, staleWorkspaceHolderId,
-  verifiedLegacyWorkspaceWait, verifiedNativeReviewWait } from "./workspace-wait.js";
+  verifiedLegacyWorkspaceWait, verifiedNativeWorkspaceWait } from "./workspace-wait.js";
 import { hasPendingLinkedApproval } from "../issue-approvals.js";
 import { pendingParkedInputCondition } from "../native-runtime/native-predispatch-input.js";
 import { isBoardOwnedBudgetBlock } from "../budget-block-ownership.js";
@@ -2902,6 +2902,7 @@ export function recoveryService(
 
   async function ensureSourceScopedStrandedRecoveryAction(input: {
     issue: RecoveryIssue;
+    notice?: StrandedRecoveryNoticeSeed | null;
     latestRun: LatestIssueRun;
     previousStatus: StrandedPreviousStatus;
     recoveryCause?: StrandedRecoveryCause;
@@ -2985,7 +2986,7 @@ export function recoveryService(
                         readConfigurationIncompletePayload(input.latestRun),
                       ).nextAction
                     : recoveryCause === "execution_review_participant_recovery"
-                      ? "The reviewer did not finish the review. Choose a reviewer, or press Retry to ask the same reviewer again."
+                      ? input.notice?.nextAction ?? "The reviewer did not finish the review. Choose a reviewer, or press Retry to ask the same reviewer again."
                       : RETRY_FROM_SAVED_WORK_NEXT_ACTION,
       wakePolicy: refusal
         ? { type: refusal.maker ? "bounded_recovery_owner" : "board_escalation", reason: recoveryCause, preservesSourceAssignee: true }
@@ -4512,6 +4513,7 @@ export function recoveryService(
     );
     const recoveryAction = await ensureSourceScopedStrandedRecoveryAction({
       issue: input.issue,
+      notice: input.notice,
       previousStatus: input.previousStatus,
       latestRun: input.latestRun,
       recoveryCause,
@@ -5076,7 +5078,7 @@ export function recoveryService(
   async function workspaceRecoverySource(issue: RecoveryIssue, run: LatestIssueRun, participantId?: string) {
     if (run?.status !== "cancelled" || run.errorCode !== "issue_waiting_for_response" ||
       run.contextSnapshot?.workspaceWaitIssueId !== issue.id || (issue.status === "in_review" && !participantId) ||
-      (run.runtimeMode === "native" && (!participantId || run.scheduledRetryReason !== "transient_failure"))) {
+      (run.runtimeMode === "native" && participantId && run.scheduledRetryReason !== "transient_failure")) {
       return strandedWorkspaceRun(issue, run, participantId);
     }
     const { id: runId, rowVersion: version, agentId, contextSnapshot } = run;
@@ -5088,7 +5090,7 @@ export function recoveryService(
     const original = await strandedWorkspaceRun(issue, waiter, participantId);
     const guard = original.workspaceWait;
     if (!guard || original.stopped) return skip;
-    const verify = run.runtimeMode === "native" ? verifiedNativeReviewWait : verifiedLegacyWorkspaceWait;
+    const verify = run.runtimeMode === "native" ? verifiedNativeWorkspaceWait : verifiedLegacyWorkspaceWait;
     const workspaceWait: StrandedWorkspaceRetry = { ...guard, stillNeeded: async tx =>
       await guard.stillNeeded(tx) && await verify(tx, { companyId: issue.companyId, issueId: issue.id, agentId, runId, version }) };
     return { latest: run, holder: null, workspaceWait, stopped: false, owed: original.owed };
@@ -6127,7 +6129,7 @@ export function recoveryService(
             issue,
             previousStatus: "in_review",
             latestRun: participantLatestRun,
-            notice: buildExecutionReviewParticipantRecoveryNoticeSeed(),
+            notice: buildExecutionReviewParticipantRecoveryNoticeSeed(Boolean(withheld)),
             recoveryCause: EXECUTION_REVIEW_PARTICIPANT_RECOVERY_REASON,
             workspaceWait: withheld, refusals,
           });
