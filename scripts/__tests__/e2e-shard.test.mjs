@@ -35,17 +35,6 @@ const routingWorkflow = path.join(repoRoot, ".github", "workflows", "ci-routing.
 const ciTaskMatrixPath = path.join(repoRoot, ".github", "ci-task-matrix.json");
 const SHARD_COUNT = JSON.parse(readFileSync(ciTaskMatrixPath, "utf8")).e2e_shards.length;
 const TARGET_AWS_SHARD_COUNT = 16;
-const FORK_CARRIED_E2E_SPECS = new Set([
-  "tests/e2e/agent-chat-reporting-chain-repair.spec.ts",
-  "tests/e2e/agent-chat-runner-reply-permalink.spec.ts",
-  "tests/e2e/definite-failure-settles-with-retry.spec.ts",
-  "tests/e2e/hourly-backoff-person-input.spec.ts",
-  "tests/e2e/phone-chat-input.spec.ts",
-  "tests/e2e/phone-tab-bar.spec.ts",
-  "tests/e2e/smoke-lab-p1-p4.spec.ts",
-  "tests/e2e/smoke-lab-p5-p7.spec.ts",
-  "tests/e2e/subtask-card-live-status.spec.ts",
-]);
 const TARGET_HOSTED_SHARD_COUNT = 4;
 
 function runShard(args, ciPlan = "") {
@@ -353,22 +342,9 @@ test("16-shard AWS partitioning stays complete, segregated, and balanced under 8
     heaviest <= bound,
     `heaviest 16-shard bucket ${Math.round(heaviest)}ms exceeds the balance bound (${Math.round(bound)}ms)`,
   );
-  // The fork runs e2e on 4 hosted shards; the 85 s ceiling is upstream's budget for 16 AWS shards, which the fork does
-  // not run, so the fork's own specs are not counted against it. Fork specs end in .fork.spec.ts; FORK_CARRIED_E2E_SPECS
-  // names the ones that predate that suffix and the upstream specs upstream has since retired.
-  const upstreamSpecs = specs.filter((file) => !/\.fork\.spec\.ts$/.test(file) && !FORK_CARRIED_E2E_SPECS.has(file));
-  const upstreamShards = partitionE2eShards(upstreamSpecs, TARGET_AWS_SHARD_COUNT, durations, {
-    parallelWorkers: EFFECTIVE_PARALLEL_SPEEDUP_4W,
-  });
-  const heaviestUpstream = Math.max(
-    ...upstreamShards.map((shard) => {
-      const sum = shard.files.reduce((total, file) => total + (durations[file] ?? fallbackWeight), 0);
-      return shard.mode === "parallel" ? sum / EFFECTIVE_PARALLEL_SPEEDUP_4W : sum;
-    }),
-  );
   assert.ok(
-    heaviestUpstream <= 85_000,
-    `heaviest 16-shard bucket ${Math.round(heaviestUpstream)}ms exceeds 85s Phase 5 ceiling`,
+    heaviest <= 85_000,
+    `heaviest 16-shard bucket ${Math.round(heaviest)}ms exceeds 85s Phase 5 ceiling`,
   );
 });
 
