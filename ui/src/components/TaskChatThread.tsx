@@ -179,6 +179,7 @@ import { QUEUED_MESSAGE_AUTO_STEER_DELAY_MS } from "@/components/task-chat/queue
 import { useSidebar } from "@/context/SidebarContext";
 import { useStreamlinedUiEnabled } from "@/hooks/useStreamlinedUiEnabled";
 import { useDismissedTaskQuestions } from "@/hooks/useDismissedTaskQuestions";
+import { uiRefresh } from "@/lib/ui-refresh";
 import { cn } from "@/lib/utils";
 import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
 import { Button } from "@/components/ui/button";
@@ -5891,7 +5892,6 @@ export function TaskChatThread(props: TaskChatThreadProps) {
           openRequests,
           anchoredInteractionId: mobileComposerInteractionId ?? undefined,
           label: selectedPendingInput.label,
-          isQuestion,
           hideLabel:
             selectedPendingInput.kind === "durable" &&
             selectedPendingInput.interaction.kind === "request_confirmation" &&
@@ -6204,6 +6204,19 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     ) : undefined}
   />;
 
+  const noticeInDock = uiRefresh && showComposer && !composerPause && !!composerTakeover;
+  const assigneeNotice = assignedAgentForNotice?.status === "paused" && !isTerminalIssueStatus(issueStatus) ? (
+    <div className={cn("mx-auto w-full max-w-(--tc-shell-max-w) px-4 pt-2",
+      !noticeInDock && "md:mb-[calc(var(--task-composer-dock-height)+var(--task-chat-status-space))]", ANALYTICS_MASK_CLASS)}>
+      <IssueAssigneePausedNotice
+        agent={assignedAgentForNotice}
+        issueStatus={issueStatus}
+        onResume={onResumeAssignee}
+        resuming={resumeAssigneePending}
+      />
+    </div>
+  ) : null;
+
   const thread = (
     <TaskChatAnswerPlacementProvider answers={savedAnswerPlacements} boundaries={heardPoints} itemRuns={placementItemRuns} runIdentities={placementRunIdentities}>
     <TaskChatStatusContext.Provider value={statusLineRun?.id ?? null}>
@@ -6475,16 +6488,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                 </TaskChatAnswerNoticeContext.Provider></TaskChatSessionLogContext.Provider>
               </div>
             </div>
-            {assignedAgentForNotice?.status === "paused" && !isTerminalIssueStatus(issueStatus) ? (
-          <div className={cn("mx-auto w-full max-w-(--tc-shell-max-w) px-4 pt-2 md:mb-[calc(var(--task-composer-dock-height)+var(--task-chat-status-space))]", ANALYTICS_MASK_CLASS)}>
-                <IssueAssigneePausedNotice
-                  agent={assignedAgentForNotice}
-                  issueStatus={issueStatus}
-                  onResume={onResumeAssignee}
-                  resuming={resumeAssigneePending}
-                />
-              </div>
-            ) : null}
+            {!noticeInDock && assigneeNotice}
             {!showComposer ? <div className="mx-auto w-full max-w-(--tc-shell-max-w) px-4">{statusLine}{composerDisabledReason ? <p role="status" className="py-3 text-sm text-muted-foreground">{composerDisabledReason}</p> : null}</div> : null}
             {showComposer ? (
               <TaskChatComposerDock mobile={isMobile} streamlined={streamlinedUiEnabled} concealed={!historyRevealed} inactive={props.composerInactive}>
@@ -6505,6 +6509,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                       className="relative isolate flex flex-col"
                       data-testid="task-chat-composer-stack"
                     >
+                      {noticeInDock && assigneeNotice}
                       {!composerPause ? (
                         <TaskChatQueuedMessages
                           agentStarting={tailBeforeTurn && queuedMessageQueue?.targetRunId === tailRunId}

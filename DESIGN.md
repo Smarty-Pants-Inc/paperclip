@@ -32,9 +32,9 @@ components:
 
 **v0.4 · Paperclip blue**
 
-Enable **Settings → Experimental → UI Refresh** to review this system. The switch is off by default and saves a browser preference independent of theme and workspace layout. Changing it reloads the page so startup colors, component variants and overlays use the same setting. Reload other open tabs to apply the change there.
+UI Refresh is the default, regardless of the previous experiment setting. Turn on **Settings → Experimental → Legacy UI** to use the previous appearance in this browser. The switch leaves your theme and workspace layout unchanged. Changing it reloads the page so startup colors, component variants and overlays use the same setting. Reload other open tabs to apply the change there.
 
-Keep shared visual overrides under `[data-ui-refresh]` in the token sheet. When the class list itself must change, use `uiStyle(production, refresh)`. Check the original appearance with the switch off. Keep data, actions and permissions independent of the preference.
+Keep shared visual overrides under `[data-ui-refresh]` in the token sheet. When the class list itself must change, use `uiStyle(production, refresh)`. Check the original appearance with Legacy UI on. Keep data, actions and permissions independent of the preference.
 
 Warm neutral rails frame a compact work area. Gray highlights show where the operator is working. Blue helps them follow live work and recognize their own messages. Primary actions use the strongest neutral contrast in either theme.
 
@@ -95,13 +95,13 @@ Use 36px controls for a fine pointer and 44px controls on small or touch screens
 
 Only one tooltip should be visible. Opening a task status hint dismisses the previous hint without moving keyboard focus. Preserve the link through pointer down and click. Touch taps go straight to the task.
 
+With UI Refresh enabled, keep pending questions and confirmations anchored above the composer while the conversation scrolls independently. After 78px of upward scrolling, wait 60ms (`--motion-question-fold-delay`) before folding. On the way down, start opening as soon as the last row appears above the folded card and any controls stacked above it. Queued chat messages scroll with the conversation. The task queue and file summary move with the card. Keep the dock transparent between the rounded surfaces so the conversation shows through the gaps. Both transitions finish in 400ms with `--motion-question-fold` and `--motion-ease-question-fold`, even if scrolling stops. Keep the manual controls available and switch instantly with reduced motion.
+
 ## Elevation & Depth
 
 Let rows share hairlines. Reserve `--shadow-segment` for the active segment, `--shadow-task-composer` for the composer and `--shadow-menu` for floating menus. Dialogs sit on a `--scrim` with `--shadow-dialog`.
 
 Give each inbox decision one raised surface. Apply `--shadow-decision` to the outer card only. In dark mode, `--decision-surface` is a step lighter than the page and a fine edge replaces the shadow. Use `--decision-inset` for supporting questions and documents. Selected answers use `--selected` and a filled marker.
-
-With UI Refresh enabled, keep pending questions anchored above the composer while the conversation scrolls independently. Only the collapse and expand controls should toggle the card between its full form and compact header.
 
 Task and chat composers keep the production 16px corner, padding and light shadow. The dark composer uses a borderless `--composer-surface` one step above decisions. Keep the send action neutral.
 
