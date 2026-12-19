@@ -97,7 +97,7 @@ import {
 import { findNativeFailedBeforeProviderTurn, NATIVE_FAILED_BEFORE_PROVIDER_TURN_CODE, NativeFailedBeforeProviderTurnError } from "./failed-before-provider-turn.js";
 import { materializeNativeResumeRefusedContinuation } from "./native-provider-capacity-retry.js";
 import { nativeResumeRefusedMessage } from "./native-resume-refused-continuation.js";
-import { firstPiCrashSession, readKeptPiCrash, type KeptPiCrash } from "./native-terminal-hold.js";
+import { crashTurnStillOwned, crashTurnTaskFields, firstPiCrashSession, readKeptPiCrash, type KeptPiCrash } from "./native-terminal-hold.js";
 import { findNativeCheckpointResumeRefusal, NATIVE_CHECKPOINT_RESUME_REFUSED, NATIVE_CHECKPOINT_RESUME_REFUSED_ACTION,
   nativeCheckpointRefusalInRecovery, NativeCheckpointResumeRefusedError } from "./native-checkpoint-resume-stop.js";
 import { findNativePredecessorRetirementUnproven, NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE, NativePredecessorRetirementDirectoryBusyError, NativePredecessorRetirementUnprovenError } from "./predecessor-retirement.js";
@@ -16875,7 +16875,7 @@ async function executePaperclipNativeSessionAttempt(
               // Commit settlement before throwing so returned input survives.
               const admitted = await input.db.transaction(async tx => {
                 const binding = input.execution.binding;
-                await tx.select({ id: issues.id }).from(issues).where(and(
+                const [task] = await tx.select(crashTurnTaskFields).from(issues).where(and(
                   eq(issues.id, binding.issueId), eq(issues.companyId, binding.companyId))).for("update");
                 const [run] = await tx.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.id, binding.runId),
                   eq(heartbeatRuns.companyId, binding.companyId), eq(heartbeatRuns.agentId, binding.agentId))).for("update");
@@ -16886,6 +16886,9 @@ async function executePaperclipNativeSessionAttempt(
                     userId: typeof person.userId === "string" ? person.userId : typeof held.userId === "string" ? held.userId : null,
                   });
                   return null;
+                }
+                if (run && !crashTurnStillOwned(task, run)) {
+                  throw new NativeCheckpointResumeRefusedError("pi_crash_resume_refused", "The task changed before the resumed turn could start.");
                 }
                 const [reserved] = await tx.update(heartbeatRuns).set({
                   resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || '{"firstTurnDispatchCommitted":true}'::jsonb`,
@@ -18347,6 +18350,7 @@ async function executePaperclipNativeSessionAttempt(
           terminalRunToReport = updatedRun;
         }
         const stillOwnsTask =
+          (updatedRun.resultJson?.firstTurnDispatchCommitted === true || crashTurnStillOwned(failureTask, updatedRun)) &&
           failureTask?.assigneeAgentId === input.execution.binding.agentId &&
           ["in_progress", "in_review"].includes(failureTask.status) &&
           (!failureTask.executionRunId ||

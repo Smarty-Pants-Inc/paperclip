@@ -3662,6 +3662,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       delete payload.queuedCommentInterrupt;
       delete payload.manualUserWake;
       delete payload.taskRetry;
+      delete payload.runDetailRetryOfRunId;
       delete payload[WAKE_DISPATCH_SLOT];
     }
     if (opts.manualUserWake) {
@@ -4906,10 +4907,20 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           if (opts.failedRunId) {
             // The issue lock makes double-clicks and network retries adopt the
             // same successor, including after it has already finished.
+            // An adopted automatic run keeps its system wake reason. Its separate user
+            // receipt identifies it even after release. A waiting click is already saved.
+            const [receipt] = await tx.select({ runId: agentWakeupRequests.runId, status: agentWakeupRequests.status })
+              .from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, issue.companyId),
+                eq(agentWakeupRequests.agentId, agentId), eq(agentWakeupRequests.requestedByActorType, "user"),
+                inArray(agentWakeupRequests.status, ["deferred_issue_execution", "coalesced"]),
+                sql`${agentWakeupRequests.payload}->>'issueId' = ${issue.id}`,
+                sql`${agentWakeupRequests.payload}->>'runDetailRetryOfRunId' = ${opts.failedRunId}`)).limit(1);
+            if (receipt?.status === "deferred_issue_execution") return { kind: "deferred" as const, admitted: true };
             const [previousRetry] = await tx.select().from(heartbeatRuns).where(and(
               eq(heartbeatRuns.companyId, issue.companyId), eq(heartbeatRuns.agentId, agentId),
               eq(heartbeatRuns.retryOfRunId, opts.failedRunId),
-              sql`${heartbeatRuns.contextSnapshot}->>'wakeReason' = 'retry_failed_run'`,
+              or(sql`${heartbeatRuns.contextSnapshot}->>'wakeReason' = 'retry_failed_run'`,
+                receipt?.runId ? eq(heartbeatRuns.id, receipt.runId) : undefined),
             )).orderBy(desc(heartbeatRuns.createdAt)).limit(1);
             if (previousRetry) return { kind: "replayed" as const, run: previousRetry };
           }
@@ -5947,8 +5958,15 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                 && ["queued", "running"].includes(activeExecutionRun.status) && issue.assigneeAgentId === agentId
                 && activeExecutionRun.agentId === agentId && activeExecutionRun.contextSnapshot?.issueId === issue.id
                 && opts.contextSnapshot?.forceFreshSession !== true) {
+              await tx.insert(agentWakeupRequests).values({ companyId: issue.companyId, agentId, source, triggerDetail, reason,
+                requestedByActorType: "user", requestedByActorId: opts.requestedByActorId, status: "coalesced", coalescedCount: 1,
+                payload: { issueId: issue.id, runDetailRetryOfRunId: opts.failedRunId }, runId: activeExecutionRun.id,
+                requestedAt: wakeRequestedAt, finishedAt: new Date() });
               return { kind: "replayed" as const, run: activeExecutionRun };
             }
+            // Only failedRunId validated against the stored run above can name a
+            // deferred source. Never infer it from a caller's previousRunId.
+            if (exactResume && opts.failedRunId) payload = { ...payload, runDetailRetryOfRunId: opts.failedRunId };
             // An already-deferred interrupt, saved-comment, or task-retry receipt
             // is its own durable outbox. Never fold it into an active run or insert
             // a second deferred wake that loses its exact receipt-binding authority.
@@ -6055,7 +6073,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               },
               // The waiting run takes no new input: the wake is saved, never merged into it.
               allowRunCoalescing: isConversation(issue) || pendingResumeHold || holder.otherQuotaAuthor ||
-                (exactResume && (maintenance || enrichedContextSnapshot.forceFreshSession === true)) ? false : opts.allowRunCoalescing,
+                (exactResume && (opts.failedRunId || maintenance || enrichedContextSnapshot.forceFreshSession === true)) ? false : opts.allowRunCoalescing,
               durableReceipt: receiptRequest
                 ? {
                     id: receiptRequest.id,

@@ -13,7 +13,7 @@ import { notifyCancelledWorkspacePreservation } from "../../../services/cancelle
 import { notifyInstructionCollection } from "../../../services/instruction-collection-notifications.js";
 import { notifyScheduledRetryCancellation } from "../../../services/scheduled-retry-cancellation-notifications.js";
 import { readClaimedNativeStopRecovery } from "../../../services/native-runtime/native-cancellation-request.js";
-import { automaticCrashResume, crashDecisionCurrent } from "../../../services/native-runtime/native-terminal-hold.js";
+import { automaticCrashResume, crashDecisionCurrent, crashTurnStillOwned, crashTurnTaskFields } from "../../../services/native-runtime/native-terminal-hold.js";
 import { hasConversationContinuationPolicy } from "../../../services/conversation-continuation.js";
 import { recordedUserStop, userStopBoundaryAt } from "../../../services/run-cancellation.js";
 import { getExecutionBlocker } from "../../../services/execution-blocker.js";
@@ -1708,6 +1708,11 @@ export function createPostgresRunDispatchAdapter(
         if (run.status !== input.expectedStatus || run.costAccountedAt || !claim.handedOffAt
           || (claim.recoveryLeaseOwner ?? null) !== (input.recoveryLeaseOwner ?? null))
           return { admitted: false as const, reason: "Provider dispatch no longer owns this run" };
+        if (input.enforceContinuationOwnership && automaticCrashResume(run.contextSnapshot ?? {})) {
+          const [task] = await tx.select(crashTurnTaskFields).from(issues).where(and(
+            eq(issues.companyId, run.companyId), eq(issues.id, String(run.contextSnapshot?.issueId))));
+          if (!crashTurnStillOwned(task, run)) return { admitted: false as const, reason: "The task changed before Runner launch." };
+        }
         if (input.recoveryLeaseOwner) {
           const [owner] = run.runtimeMode === "native" ? await tx.select({ id: nativeRunFinalizations.runId }).from(nativeRunFinalizations).where(and(
             eq(nativeRunFinalizations.companyId, run.companyId), eq(nativeRunFinalizations.runId, run.id),

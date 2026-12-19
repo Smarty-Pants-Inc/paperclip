@@ -1,5 +1,5 @@
 import { and, desc, eq, exists, inArray, ne, notExists, sql } from "drizzle-orm";
-import { agentTaskSessions, heartbeatRuns, issueRecoveryActions, nativeRunFinalizations, nativeRunResults, statusDecisions, type Db } from "@paperclipai/db";
+import { agentTaskSessions, heartbeatRuns, issueRecoveryActions, issues, nativeRunFinalizations, nativeRunResults, statusDecisions, type Db } from "@paperclipai/db";
 import { nativeCancelledTerminalCondition } from "./native-accepted-outcome.js";
 import { HELD_RECOVERY_BOUND_MS } from "../held-recovery-stop-at.js";
 
@@ -29,6 +29,19 @@ export function crashDecisionCurrent(task: { status: string; statusVersion: numb
   receipt: Record<string, unknown>) {
   return task.status === "in_progress" && task.statusVersion === receipt.crashStatusVersion
     && task.lastStatusDecisionId === receipt.crashStatusDecisionId;
+}
+
+/** Launch and first-turn reservation each hold the task lock. The automatic
+ * run may only start work while it still owns the checkout it acquired. */
+export const crashTurnTaskFields = {
+  id: issues.id, status: issues.status, statusVersion: issues.statusVersion, lastStatusDecisionId: issues.lastStatusDecisionId,
+  assigneeAgentId: issues.assigneeAgentId, executionRunId: issues.executionRunId, checkoutRunId: issues.checkoutRunId,
+};
+export function crashTurnStillOwned(task: Pick<typeof issues.$inferSelect, keyof typeof crashTurnTaskFields> | undefined,
+  run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "agentId" | "contextSnapshot">) {
+  const context = run.contextSnapshot ?? {};
+  return !automaticCrashResume(context) || Boolean(task && task.id === context.issueId && task.assigneeAgentId === run.agentId
+    && task.executionRunId === run.id && task.checkoutRunId === run.id && crashDecisionCurrent(task, context));
 }
 
 type RunBinding = { companyId: string; issueId: string; agentId: string; runId: string };
