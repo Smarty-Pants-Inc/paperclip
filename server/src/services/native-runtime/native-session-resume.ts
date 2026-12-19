@@ -498,6 +498,7 @@ async function isUntouchedControllerLeaseFailure(db: Db, input: NativeSessionRes
   if (run.runtimeMode !== "native" || run.status !== "failed" || run.errorCode === NATIVE_PROVIDER_TERMINAL_FAILED) return false;
   const [evidence] = await db.select({
     errorCode: heartbeatRuns.errorCode, error: heartbeatRuns.error, contextSnapshot: heartbeatRuns.contextSnapshot,
+    resultJson: heartbeatRuns.resultJson,
     sessionIdAfter: heartbeatRuns.sessionIdAfter, processPid: heartbeatRuns.processPid, processGroupId: heartbeatRuns.processGroupId,
     processStartedAt: heartbeatRuns.processStartedAt, profile: heartbeatRuns.runnerProfileJson,
     providerWorkStarted: sql<unknown>`${heartbeatRuns.resultJson}#>'{executionRecovery,providerWorkStarted}'`,

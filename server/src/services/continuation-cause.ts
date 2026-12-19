@@ -1,5 +1,6 @@
 import { sql, type SQL } from "drizzle-orm";
 import type { heartbeatRuns } from "@paperclipai/db";
+import { readRunFailureCause } from "@paperclipai/shared";
 import { CLAUDE_CODE_VERSION_FAILURE } from "./claude-code-version-failure.js";
 import { TRUST_PRESET_DENY_REASONS } from "./trust-preset-resolver.js";
 import { WORKSPACE_PROVIDER_FAILED_CODE, WORKSPACE_RUNTIME_UPDATING_CODE } from "./workspace-provider-failure.js";
@@ -8,6 +9,7 @@ import { STORAGE_UNAVAILABLE_CODE } from "../storage/storage-unavailable.js";
 import { isProviderAccessActionRequired, providerAccessFailureSql } from "./ai-auth-failure.js";
 import { NATIVE_CHECKPOINT_RESUME_REFUSED, nativeCheckpointRefusalInText } from "./native-runtime/native-checkpoint-resume-stop.js";
 import { NATIVE_WARM_OWNER_HANDOVER_TIMEOUT } from "./native-runtime/native-recovery-wait-codes.js";
+import { NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE, readPredecessorRetirementFallback } from "./native-runtime/predecessor-retirement.js";
 import { NATIVE_REMOTE_RECOVERY_LEASE_MISMATCH } from "./native-runtime/remote-recovery-lease-mismatch.js";
 
 /**
@@ -195,12 +197,22 @@ export const RESUME_PREPARATION_EXHAUSTED_KEY = "resumePreparationExhausted" as 
 
 /**
  * A run that failed only because a controller's lease or hand-over did not complete: a hand-over that never came,
- * a lost controller lease, a re-attachment that found another run's Runner or lease, or a same-run retry whose
+ * a previous Runner whose retirement stayed unproven, a lost controller lease, a re-attachment that found another run's Runner or lease, or a same-run retry whose
  * preparations all failed before dispatch. None of these is about the task's session, so resuming it is not the
  * resubmission of a session that cannot resume (those fail inside the Runner and keep their fresh-session escape).
  */
 export function failedOnlyOnControllerLease(run: { errorCode: string | null; error?: string | null;
-  contextSnapshot?: Record<string, unknown> | null }): boolean {
+  contextSnapshot?: Record<string, unknown> | null; resultJson?: unknown }): boolean {
+  // The executor rethrows an unproven retirement before native classification. The heartbeat writer then
+  // records the typed cause under adapter_failed, before any optional sandbox replacement receipt. Both
+  // callers also require provider_not_started across the entire run, including earlier attempts.
+  if (run.errorCode === NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE ||
+      (run.errorCode === "adapter_failed" && readRunFailureCause(run.resultJson) === NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE)) {
+    const result = object(run.resultJson);
+    const started = object(result.executionRecovery).providerWorkStarted;
+    return (started === undefined || started === false) && result.retirementRetryStop == null
+      && (result.predecessorRetirementFallback === undefined || readPredecessorRetirementFallback(result) !== null);
+  }
   // Whatever code the last preparation failure took (a setup or adapter failure), no try reached the session.
   if (object(run.contextSnapshot)[RESUME_PREPARATION_EXHAUSTED_KEY] === true) return true;
   if (!isRestartClassFailureCode(run.errorCode)) return false;

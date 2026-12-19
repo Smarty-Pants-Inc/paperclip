@@ -184,7 +184,7 @@ export function requiresCrashResume(evidence: Record<string, unknown>): boolean 
  * before any provider turn: no turn of the task's session ran in it, so nothing in that session can be replayed.
  */
 export async function nativeSessionUntouchedByRun(tx: Pick<Db, "select">,
-  run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "runtimeMode" | "errorCode" | "error" | "contextSnapshot">): Promise<boolean> {
+  run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "runtimeMode" | "errorCode" | "error" | "contextSnapshot" | "resultJson">): Promise<boolean> {
   if (run.runtimeMode !== "native" || !failedOnlyOnControllerLease(run)) return false;
   return await readProviderAttemptOutcome(tx, { runId: run.id, sinceSeq: 0 }) === "provider_not_started";
 }
@@ -192,7 +192,8 @@ export async function nativeSessionUntouchedByRun(tx: Pick<Db, "select">,
 /** `nativeSessionUntouchedByRun` for a run named by id: its automatic continuation resumes the task's session. */
 export async function nativeSessionUntouchedBySourceRun(db: Pick<Db, "select">, input: { companyId: string; runId: string }) {
   const [run] = await db.select({ id: heartbeatRuns.id, runtimeMode: heartbeatRuns.runtimeMode, errorCode: heartbeatRuns.errorCode,
-    error: heartbeatRuns.error, contextSnapshot: heartbeatRuns.contextSnapshot, status: heartbeatRuns.status }).from(heartbeatRuns)
+    error: heartbeatRuns.error, contextSnapshot: heartbeatRuns.contextSnapshot, resultJson: heartbeatRuns.resultJson,
+    status: heartbeatRuns.status }).from(heartbeatRuns)
     .where(and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.id, input.runId))).limit(1);
   return Boolean(run && UNFINISHED_STATUSES.includes(run.status) && await nativeSessionUntouchedByRun(db, run));
 }

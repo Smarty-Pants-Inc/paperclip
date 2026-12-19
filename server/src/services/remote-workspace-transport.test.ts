@@ -790,9 +790,20 @@ require('node:module').syncBuiltinESMExports();`);
       const used = async () => {
         let total = 0;
         const walk = async (directory: string): Promise<void> => {
-          for (const entry of await fs.readdir(directory, { withFileTypes: true })) {
+          const entries = await fs.readdir(directory, { withFileTypes: true });
+          for (const entry of entries) {
             if (entry.isDirectory()) await walk(path.join(directory, entry.name));
-            else if (entry.isFile()) total += (await fs.lstat(path.join(directory, entry.name))).size;
+            else if (entry.isFile()) {
+              // The helper install runs beside the upload. If it renamed its temporary file
+              // after readdir, count the published helper once instead of losing its bytes.
+              const file = await fs.lstat(path.join(directory, entry.name)).catch((error: NodeJS.ErrnoException) => {
+                if (error.code !== "ENOENT" || path.dirname(directory) !== path.join(disk, ".paperclip-runtime", "workspace-snapshots")
+                  || !/^archive\.cjs\.[a-f0-9-]{36}\.tmp$/.test(entry.name)) throw error;
+                if (entries.some(item => item.isFile() && item.name === "archive.cjs")) return null;
+                return fs.lstat(path.join(directory, "archive.cjs"));
+              });
+              total += file?.size ?? 0;
+            }
           }
         };
         await walk(disk);

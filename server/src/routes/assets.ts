@@ -33,6 +33,7 @@ import {
   MAX_ATTACHMENT_BYTES,
 } from "../attachment-types.js";
 import { assertCompanyAccess, getAccessibleResource, getActorInfo } from "./authz.js";
+import { streamStoredContent } from "./stream-stored-content.js";
 const SVG_CONTENT_TYPE = "image/svg+xml";
 const ALLOWED_COMPANY_LOGO_CONTENT_TYPES = new Set([
   "image/png",
@@ -427,6 +428,7 @@ export function assetRoutes(db: Db, storage: StorageService) {
       res.status(404).json({ error: "Asset not found" }); return;
     }
 
+    if (res.destroyed || res.writableEnded) return;
     const parsedSize = parseThumbnailSizeQuery(req.query.size);
     if (!parsedSize.ok) {
       res.status(400).json({ error: "Invalid size query parameter" });
@@ -643,23 +645,15 @@ export function assetRoutes(db: Db, storage: StorageService) {
       }
     }
 
-    try {
-      const object = await storage.getObject(asset.companyId, asset.objectKey, range ? { range } : undefined);
-      const responseContentType = asset.contentType || object.contentType || "application/octet-stream";
-      applyAssetContentHeaders(res, asset, {
-        responseContentType,
+    await streamStoredContent(res,
+      signal => storage.getObject(asset.companyId, asset.objectKey, { range, signal }),
+      object => applyAssetContentHeaders(res, asset, {
+        responseContentType: asset.contentType || object.contentType || "application/octet-stream",
         contentLength: range ? range.end - range.start + 1 : asset.byteSize || object.contentLength || 0,
         range,
         allowPrivateRevalidation: !range && cacheableBrandingOrAvatarAsset,
-      });
-      object.stream.on("error", (err) => {
-        next(err);
-      });
-      res.on("close", () => object.stream.destroy());
-      object.stream.pipe(res);
-    } catch (err) {
-      next(err);
-    }
+      }),
+    );
   });
 
   return router;

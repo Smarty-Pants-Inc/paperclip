@@ -59,8 +59,10 @@ import { parseObject } from "../adapters/utils.js";
 import { queuedCommentIdsFromRunContext, withQueuedCommentIdsInRunContext, withQueuedCommentIdsInWakePayload } from "../lib/queued-comment-context.js";
 import { readFirstTurnQueuedInputReceipt } from "./native-runtime/first-turn-queued-input.js";
 import { notifyIssueGraphRecovery } from "./issue-recovery-notifications.js";
-import { NATIVE_PROVIDER_CRASH_HOLD_CAUSE, NATIVE_TERMINAL_HOLD_CAUSE, NATIVE_TERMINAL_HOLD_CAUSES, NATIVE_TERMINAL_HOLD_HANDOFF_MS, runOnlyCancellationCondition, systemHeldNativeTerminalHoldCondition }
-  from "./native-runtime/native-terminal-hold.js";
+import {
+  NATIVE_HANDOFF_CAUSES, NATIVE_PROVIDER_CRASH_HOLD_CAUSE, NATIVE_TERMINAL_HOLD_CAUSE, NATIVE_TERMINAL_HOLD_HANDOFF_MS,
+  runOnlyCancellationCondition, systemHeldNativeTerminalHoldCondition,
+} from "./native-runtime/native-terminal-hold.js";
 import { holdOwnsBlockedStatus } from "./recovery-hold-blocked-status.js";
 
 export { RECOVERY_CONTINUATIONS_PER_COMPANY_PER_PASS, RECOVERY_CONTINUATION_DELIVERY_BOUND_MS,
@@ -1154,7 +1156,7 @@ export async function settleUnrecoverableExecutions(
           }
         }
         // The system gave up on its own native terminal hold: the stopped task is the board's now.
-        const handOff = action.ownerType === "system" && (NATIVE_TERMINAL_HOLD_CAUSES as readonly string[]).includes(action.cause);
+        const handOff = action.ownerType === "system" && NATIVE_HANDOFF_CAUSES.includes(action.cause);
         await tx
           .update(issueRecoveryActions)
           .set({

@@ -10,6 +10,7 @@ import { HELD_RECOVERY_BOUND_MS } from "../held-recovery-stop-at.js";
  * NATIVE_TERMINAL_HOLD_HANDOFF_MS.
  */
 export const NATIVE_TERMINAL_HOLD_CAUSE = "native_continuation_requires_reconciliation";
+export const UNVERIFIED_PROVIDER_FAILURE = "provider_failure_meaning_unverified";
 
 /**
  * A provider process crash at start ends its run but leaves the saved session alone, and the next run on it resumes
@@ -17,6 +18,7 @@ export const NATIVE_TERMINAL_HOLD_CAUSE = "native_continuation_requires_reconcil
  * any other driver's crash is the board's (native-session-executor.ts).
  */
 export const NATIVE_PROVIDER_CRASH_HOLD_CAUSE = "native_provider_process_crashed";
+export const NATIVE_HANDOFF_CAUSES = [NATIVE_TERMINAL_HOLD_CAUSE, UNVERIFIED_PROVIDER_FAILURE, NATIVE_PROVIDER_CRASH_HOLD_CAUSE];
 
 /** Only the system wake needs the old task decision. A person's own message or Retry
  * may carry the same session requirement, but has its own admission authority. */
@@ -113,9 +115,6 @@ export async function readKeptPiCrash(db: Db, binding: RunBinding): Promise<Kept
     sessionId: saved.sessionId, providerSessionId: saved.providerSessionId };
 }
 
-/** Every cause the system holds in this way. */
-export const NATIVE_TERMINAL_HOLD_CAUSES = [NATIVE_TERMINAL_HOLD_CAUSE, NATIVE_PROVIDER_CRASH_HOLD_CAUSE] as const;
-
 /**
  * A crash hold the system's pass continues, as it does an interruption: only while the system owns it. A crash the
  * board holds (another driver's, or one handed off) is never continued by the system; the crash cause is therefore
@@ -147,7 +146,7 @@ export function systemHeldNativeTerminalHoldCondition() {
     eq(issueRecoveryActions.status, "active"),
     eq(issueRecoveryActions.ownerType, "system"),
     eq(issueRecoveryActions.kind, "active_run_watchdog"),
-    inArray(issueRecoveryActions.cause, [...NATIVE_TERMINAL_HOLD_CAUSES]),
+    inArray(issueRecoveryActions.cause, NATIVE_HANDOFF_CAUSES),
     sql`not (${issueRecoveryActions.evidence} ? 'systemRecovery')`,
   )!;
 }
