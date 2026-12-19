@@ -1,6 +1,6 @@
 {
   "id": "5ad5e476-30f9-4c63-9444-7322e7ce63be",
-  "prevId": "d94cf490-d852-455b-989c-f6741b72c894",
+  "prevId": "9ed7a8f5-02b1-46d2-b437-ce967ab58f19",
   "version": "7",
   "dialect": "postgresql",
   "tables": {
@@ -42723,6 +42723,50 @@
           ],
           "isUnique": false,
           "where": "\"heartbeat_runs\".\"status\" in ('failed', 'timed_out') or \"heartbeat_runs\".\"error_code\" = 'provider_limit_wait'",
+          "concurrently": true,
+          "method": "btree",
+          "with": {}
+        },
+        "heartbeat_runs_secret_redaction_ctx_issue_idx": {
+          "name": "heartbeat_runs_secret_redaction_ctx_issue_idx",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "(\"context_snapshot\" ->> 'issueId')",
+              "asc": true,
+              "isExpression": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "jsonb_typeof(\"heartbeat_runs\".\"context_snapshot\" -> 'paperclipSecretRedactions') = 'array' and \"heartbeat_runs\".\"context_snapshot\" -> 'paperclipSecretRedactions' <> '[]'::jsonb",
+          "concurrently": true,
+          "method": "btree",
+          "with": {}
+        },
+        "heartbeat_runs_secret_redaction_paperclip_issue_idx": {
+          "name": "heartbeat_runs_secret_redaction_paperclip_issue_idx",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "((\"context_snapshot\" -> 'paperclipIssue') ->> 'id')",
+              "asc": true,
+              "isExpression": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "jsonb_typeof(\"heartbeat_runs\".\"context_snapshot\" -> 'paperclipSecretRedactions') = 'array' and \"heartbeat_runs\".\"context_snapshot\" -> 'paperclipSecretRedactions' <> '[]'::jsonb",
           "concurrently": true,
           "method": "btree",
           "with": {}
