@@ -50,6 +50,7 @@ import { isReattachPhaseActive, reattachPhaseRecheckAt } from "../heartbeat/run-
 import { wakeBecameFreshContinuation } from "./wake-became-fresh-continuation.js";
 import { continueSweepTaskFromSavedWork } from "./sweep-saved-work-continuation.js";
 import { personStopOutcome } from "../person-stop-result.js";
+import { runStopPresentationJson } from "../run-cancellation.js";
 import { readWorkspaceWait } from "./workspace-wait.js";
 import type { WakeupOptions } from "../heartbeat/run-preparation.js";
 import { isSetupFailureBeforeProviderWork, setupFailureBeforeProviderWorkSql } from "../continuation-cause.js";
@@ -291,7 +292,8 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
               and r.result_json#>'{configurationIncomplete,holderStale}' = 'true'::jsonb
               then r.result_json#>>'{configurationIncomplete,holderRunId}' end as "workspaceHolderId",
             jsonb_build_object('cancelledByActorType', r.result_json->'cancelledByActorType', 'personStop', r.result_json->'personStop',
-              'executionRecovery', r.result_json->'executionRecovery') as "resultJson"
+              'executionRecovery', r.result_json->'executionRecovery') || case when r.result_json ? 'cancellation'
+                then ${runStopPresentationJson(sql`r.result_json`)} else '{}'::jsonb end as "resultJson"
           from heartbeat_runs r
           where r.company_id = ${companyId} and (r.context_snapshot->>'issueId') = requested.id
           order by r.created_at desc limit 1
