@@ -540,6 +540,63 @@ fn lost_spool_cannot_turn_a_completed_operation_into_a_provider_reply() {
 }
 
 #[test]
+fn replay_after_link_of_the_original_marker_completes_its_specific_intent() {
+    if !opted_in() {
+        return;
+    }
+    let mut rig = Rig::start();
+    let mut reply =
+        rig.reply(json!({"error":{"code":"semantic_tool_result_too_large","retryable":false}}));
+    reply["isError"] = json!(true);
+    reply["originalNotReturned"] = json!({"bytes":700000,"sha256":"a".repeat(64)});
+    rig.send("turn.interrupt", json!({"reason":"stop"}));
+    let state = rig.dir.join("codex-provider-state.json");
+    fs::copy(&state, rig.cwd.join("pre-result")).unwrap();
+    assert_eq!(
+        rig.send("semantic_tool.result", reply.clone())["status"],
+        "settled_after_turn"
+    );
+    let rows = rig.manifest();
+    assert_eq!(rows[0]["identity"]["kind"], "original_not_returned");
+    let pending = rig.output_dir().join("pending");
+    // Snapshot just the first link, before staged and before the provider checkpoint.
+    fs::rename(&state, rig.cwd.join("post-result")).unwrap();
+    fs::copy(rig.cwd.join("pre-result"), &state).unwrap();
+    fs::rename(
+        pending.join(rows[2]["fileName"].as_str().unwrap()),
+        rig.cwd.join("post-marker"),
+    )
+    .unwrap();
+    let log = rig.output_dir().join("manifest-runner.jsonl");
+    fs::rename(&log, rig.cwd.join("complete-manifest")).unwrap();
+    let mut options = fs::OpenOptions::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    use std::io::Write;
+    writeln!(
+        options.write(true).create_new(true).open(&log).unwrap(),
+        "{}",
+        rows[0]
+    )
+    .unwrap();
+    rig.executor = CodexCommandExecutor::with_runner_config(&rig.dir, &rig.config);
+    assert_eq!(
+        rig.send("semantic_tool.result", reply.clone())["status"],
+        "settled_after_turn"
+    );
+    assert_eq!(
+        rig.send("semantic_tool.result", reply)["status"],
+        "duplicate"
+    );
+    let repaired = rig.manifest();
+    assert_eq!(repaired.len(), 4);
+    assert_eq!(&repaired[..2], &rows[..2]);
+}
+
+#[test]
 fn bounded_controller_error_carries_only_the_originals_fingerprint() {
     if !opted_in() {
         return;
