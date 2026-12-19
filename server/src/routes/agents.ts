@@ -2027,7 +2027,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
       resource: { type: "agent", companyId: targetAgent.companyId, agentId: targetAgent.id },
       ...(primaryPeerOperation ? { scope: { primaryPeerOperation } } : {}),
     });
-    if (decision.allowed) return;
+    if (decision.allowed) return decision;
     throw forbidden(decision.explanation, authorizationDeniedDetails(decision));
   }
 
@@ -4434,7 +4434,11 @@ function inlineAgentFileMimeType(filename: string): string | null {
       const id = req.params.id as string;
       const agent = await getAccessibleResource(req, res, svc.getById(id), "Agent not found");
       if (!agent) return;
-      await assertCanUpdateAgent(req, agent, "skills");
+      const permission = await assertCanUpdateAgent(req, agent, "skills");
+      // Sync builds a whole adapter configuration. The lifecycle writer checks this
+      // revision under the row lock before applying it, including the model and provider.
+      const peerRevision = permission.reason === "allow_primary_peer_management"
+        ? agentConfigurationRevision(agent) : undefined;
 
       const previousDesiredSkills = new Set(
         readPaperclipSkillSyncPreference(agent.adapterConfig as Record<string, unknown>).desiredSkills,
@@ -4541,6 +4545,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
       const updated = await svc.update(agent.id, {
         adapterConfig: nextAdapterConfig,
       }, {
+        ...(peerRevision ? { expectedConfigurationRevision: peerRevision } : {}),
         recordRevision: {
           createdByAgentId: actor.agentId,
           createdByUserId: actor.actorType === "user" ? actor.actorId : null,
