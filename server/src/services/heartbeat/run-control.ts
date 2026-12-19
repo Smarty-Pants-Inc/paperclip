@@ -10,6 +10,7 @@ import { notifyScheduledRetryCancellation } from "../scheduled-retry-cancellatio
 import { notifyChatInboundWakeNotices } from "../chat-inbound-wake-notice-notifications.js";
 import { resumeDeferredChatWake } from "../durable-chat-wakeup.js";
 import { notifyEnvironmentCleanup } from "../environment-cleanup-notifications.js";
+import { holdPiCustody } from "../pi-custody-debts.js";
 import { readNativeStopExecutionEvidence } from "./native-stop-evidence-read.js";
 import { LEASE_RELEASE_DEFERRAL_KEY, nativeRunNeverLaunchedRunner, readLeaseReleaseDeferral,
   settleUnchangedNativeWorkspace, wakeStoppingAgentLifecycle, nextLeaseReleaseTriggers, nextLeaseReleaseBootIds, nextLeaseReleaseRetryAt,
@@ -1469,7 +1470,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
             eq(environmentLeases.providerLeaseId, lease.providerLeaseId),
             or(isNull(environmentLeases.releasedAt), inArray(environmentLeases.status, ["active", "retained", "pending_cleanup"])),
           )).limit(1);
-          if (otherOwner) continue;
+          if (otherOwner || await holdPiCustody(tx as unknown as Db, lease)) continue;
           await notifyEnvironmentCleanup(tx, { companyId: lease.companyId, runId: lease.heartbeatRunId ?? undefined });
           await tx.update(environmentLeases).set({ status: "pending_cleanup", updatedAt: new Date() })
             .where(eq(environmentLeases.id, lease.id));

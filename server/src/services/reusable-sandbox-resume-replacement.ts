@@ -5,6 +5,7 @@ import { environmentLeases, executionWorkspaces, executionWorkspaceSnapshots, he
 import { readRemoteWorkspaceAuthority } from "@paperclipai/shared";
 import type { EnvironmentLease } from "@paperclipai/shared";
 import { writeEnvironmentCleanup } from "./environment-cleanup-notifications.js";
+import { checkPiCustody, piCustodyHeldSql } from "./pi-custody-debts.js";
 import { verifyRecoverableNativeHarnessBackup } from "./native-runtime/native-harness-backup-storage.js";
 import { findPluginWorkerUnavailableError } from "./plugin-worker-unavailable-error.js";
 import { abandonedWorkspaceFilesHeldOnLeaseRowSql, ABANDONED_WORKSPACE_FILES_PARKED_KEY, ABANDONED_WORKSPACE_FILES_PARKED_REASON } from "./remote-workspace-abandoned-files-hold.js";
@@ -233,7 +234,7 @@ export async function retireReplacedReusableSandboxLease(input: {
   heartbeatRunId: string;
 }): Promise<boolean> {
   const { db, lease } = input;
-  if (!lease.providerLeaseId) return false;
+  if (!lease.providerLeaseId || await checkPiCustody(db, lease)) return false;
   const now = new Date();
   const held = abandonedWorkspaceFilesHeldOnLeaseRowSql();
   const [claimed] = await writeEnvironmentCleanup(db, tx => tx.update(environmentLeases).set({
@@ -247,6 +248,7 @@ export async function retireReplacedReusableSandboxLease(input: {
       || ${JSON.stringify({ [ABANDONED_WORKSPACE_FILES_PARKED_KEY]: { parkedAt: now.toISOString() } })}::jsonb
       else ${environmentLeases.metadata} end`,
   }).where(and(
+    sql`not ${piCustodyHeldSql()}`,
     eq(environmentLeases.id, lease.id),
     eq(environmentLeases.companyId, input.companyId),
     eq(environmentLeases.providerLeaseId, lease.providerLeaseId!),

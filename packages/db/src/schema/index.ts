@@ -46,6 +46,7 @@ export { executionWorkspaceRuntimeLeases } from "./execution_workspace_runtime_l
 export { environments } from "./environments.js";
 export { sandboxCreationOperations } from "./sandbox_creation_operations.js";
 export { environmentLeases } from "./environment_leases.js";
+export { piCustodyDebts } from "./pi_custody_debts.js";
 export { environmentCustomImageTemplates } from "./environment_custom_image_templates.js";
 export { environmentCustomImageSetupSessions } from "./environment_custom_image_setup_sessions.js";
 export { adapterAuthSessions, ADAPTER_AUTH_SESSION_ACTIVE_STATES } from "./adapter_auth_sessions.js";

@@ -40,6 +40,7 @@ import { assignmentWakePayloadSql, isAssignmentWakePayload, nativeReviewRepairIn
   notifyDeferredExecutionWork, notifyNativeStatusWakeWork } from "../deferred-execution-notifications.js";
 import type { DeferredReceiptRecoveryOptions } from "../deferred-execution-notifications.js";
 import { notifyQueuedRunDispatch, notifyRunDispatch } from "../run-dispatch-notifications.js";
+import { PI_CUSTODY_PENDING, piWaitStillOpen } from "../pi-custody-debts.js";
 import { notifyStatusCardIssueChange } from "../status-card-notifications.js";
 import { notifyRoutineExecutionStatus } from "../routine-execution-status-notifications.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../delivery-work-notifications.js";
@@ -1211,6 +1212,21 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
   ) {
     if (run.status !== "queued") return run;
     if (pluginWorkerWaits?.has(run.id)) return null;
+    if (run.errorCode === PI_CUSTODY_PENDING) {
+      if (await piWaitStillOpen(db, run.companyId, run.resultJson?.piCustodyWait)) return null;
+      const ready = await db.transaction(async tx => {
+        const [cleared] = await tx.update(heartbeatRuns).set({ errorCode: null, error: null,
+          resultJson: sql`${heartbeatRuns.resultJson} - 'piCustodyWait'` }).where(and(eq(heartbeatRuns.id, run.id),
+          eq(heartbeatRuns.status, "queued"), eq(heartbeatRuns.errorCode, PI_CUSTODY_PENDING),
+          sql`${heartbeatRuns.resultJson}->>'piCustodyWait' = ${run.resultJson?.piCustodyWait}`)).returning();
+        if (cleared?.wakeupRequestId) await tx.update(agentWakeupRequests).set({ error: null, updatedAt: new Date() }).where(and(
+          eq(agentWakeupRequests.id, cleared.wakeupRequestId), eq(agentWakeupRequests.runId, cleared.id),
+          eq(agentWakeupRequests.status, "queued"), eq(agentWakeupRequests.error, PI_CUSTODY_PENDING)));
+        return cleared;
+      });
+      if (!ready) return null;
+      run = ready;
+    }
     const claimStartMs = Date.now();
     const runCreatedAtMs = new Date(run.createdAt).getTime();
     const runnableSinceMs = run.scheduledRetryAt
@@ -2339,9 +2355,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
   // activeRunExecutionPromises while the wakeup stayed "claimed" or the
   // issue stayed locked to a queued run — task-drain status would then read
   // quiescent while the database still held part of the old claim.
-  async function releaseRunClaimedJustBeforeSuppression(runId: string, owned?: HeartbeatRun, ownerBootId?: string) {
+  async function releaseRunClaimedJustBeforeSuppression(runId: string, owned?: HeartbeatRun, ownerBootId?: string, custodyEpoch?: string) {
     const now = new Date();
-    return db.transaction(async (tx) => {
+    const parked = await db.transaction(async (tx) => {
       // With no claim to name, the run must still belong to this boot: its legacy controller, or a native run's
       // coordinator. The coordinator is locked first (coordinator, then run) and both are named in the release.
       if (ownerBootId) await tx.select({ runId: nativeRunFinalizations.runId }).from(nativeRunFinalizations).where(and(
@@ -2369,6 +2385,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           status: "queued",
           startedAt: null,
           responsibleUserId: null,
+          ...(custodyEpoch ? { errorCode: PI_CUSTODY_PENDING, error: "Waiting for Pi history on the stopped sandbox.",
+            resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || ${JSON.stringify({ piCustodyWait: custodyEpoch })}::jsonb` } : {}),
           ...(owned ? { controllerBootId: null, controllerProcess: null, controllerLeaseExpiresAt: null, executionStage: null } : {}),
           updatedAt: now,
         })
@@ -2382,7 +2400,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       if (released.wakeupRequestId) {
         await tx
           .update(agentWakeupRequests)
-          .set({ status: "queued", claimedAt: null, updatedAt: now })
+          .set({ status: "queued", claimedAt: null, updatedAt: now, ...(custodyEpoch ? { error: PI_CUSTODY_PENDING } : {}) })
           .where(and(eq(agentWakeupRequests.id, released.wakeupRequestId), ne(agentWakeupRequests.status, "cancelled")));
       }
 
@@ -2407,6 +2425,11 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       }
       return released;
     });
+    if (parked && custodyEpoch) publishLiveEvent({ companyId: parked.companyId, type: "heartbeat.run.status", payload: {
+      runId: parked.id, agentId: parked.agentId, status: parked.status, error: parked.error, errorCode: parked.errorCode,
+      invocationSource: parked.invocationSource, triggerDetail: parked.triggerDetail, startedAt: null, finishedAt: null,
+    } });
+    return parked;
   }
 
   async function cancelQueuedRunForBlockedDependencies(

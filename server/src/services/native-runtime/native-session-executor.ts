@@ -208,6 +208,8 @@ import { hasRemoteTerminationReceipt, remoteLeaseCleanupScope, resolveRemoteTerm
 import { connectorToolDefinitionsForSkills } from "../connector-runtime.js";
 import { NATIVE_PREPARATION_FENCING_VERSION, bindNativeExecutionLease, markNativeExecutionLeaseReleased, setNativeExecutionActive } from "./native-active-runs.js";
 import { preserveNativeFailedWorkspace } from "./native-failed-workspace-recovery.js";
+import { containUnsupervisedPi } from "../pi-custody-containment.js";
+import { retainedRunnerReadArgs, type RunnerReadOwner } from "./retained-runner-read.js";
 import {
   boundedExecutionCleanup,
   EXECUTION_CONTROL_DEADLINE_MS,
@@ -15320,6 +15322,9 @@ async function executePaperclipNativeSessionAttempt(
       );
   };
   let nativeSessionExecuteStartedAtMs = Date.now();
+  // The Runner closes its own transport and attempts its bounded drain before returning a failed turn. A
+  // protocol failure already cleared the active turn; a second cancel would only interrupt a terminal session.
+  let runnerCloseSettled = false;
   let sessionStartedAtMs: number | null = null;
   let sessionStartupMode: "bootstrap" | "resume" | null = null;
   let turnSubmittedAtMs: number | null = null;
@@ -17061,8 +17066,10 @@ async function executePaperclipNativeSessionAttempt(
             resumeSessionGoalHeartbeat: input.resumeSessionGoalHeartbeat,
             sessionCompaction: input.sessionCompaction,
             requireSessionCloseBeforeReturn: runnerdBackend !== null || input.instructionWorkingCopy !== undefined,
-            onSessionClosed: input.instructionWorkingCopy
-              ? collectStoppedWhileOwner(input.instructionWorkingCopy.collectStopped) : undefined,
+            onSessionClosed: async () => {
+              runnerCloseSettled = true;
+              if (input.instructionWorkingCopy) await collectStoppedWhileOwner(input.instructionWorkingCopy.collectStopped)();
+            },
             onCheckpoint: async (snapshot) => {
               // The runtime invokes this only after its existing database
               // snapshot transaction commits. Retirement coalesces into the
@@ -18316,6 +18323,16 @@ async function executePaperclipNativeSessionAttempt(
         }
         if (exhausted && !ownershipUnverified && !updated.resultId) {
           updatedRun = await preserveNativeFailedWorkspace(tx as unknown as Db, updatedRun) ?? updatedRun;
+          const target = input.runnerExecutionTarget, providerLeaseId = sandboxProviderLeaseId(target);
+          // The retained Runner's authority can still name the workspace, not the successor's database lease.
+          if (phase === "terminal_failure" && input.execution.provider.kind === "pi_rpc" && target?.kind === "remote" &&
+            target.transport === "sandbox" && target.leaseId && providerLeaseId && error instanceof NativeProviderTerminalFailure &&
+            error.providerCode === "notification_transport_failed" &&
+            /^Notification transport failed closed: runner_process_termination_unconfirmed:/.test(error.message)) {
+            // Even a settled transport close is not physical exit or seal evidence. Admit the stop immediately.
+            await containUnsupervisedPi(tx as unknown as Db, { companyId, runId, leaseId: target.leaseId, providerLeaseId },
+              "cleanupError" in error ? "failed" : runnerCloseSettled ? "settled" : "unconfirmed");
+          }
         }
         if (
           updatedRun &&
@@ -20414,6 +20431,7 @@ export async function syncRemoteRunnerDirectoryOut(input: {
 export async function readRemoteRunnerState(input: {
   runner: CommandManagedRuntimeRunner;
   stateDirectory: string;
+  retainedOwner?: RunnerReadOwner;
   recoveryDeadline?: number;
   stall?: RemoteRunnerPluginStall;
 }): Promise<Record<string, unknown>> {
@@ -20421,7 +20439,7 @@ export async function readRemoteRunnerState(input: {
   const escapedPath = statePath.replaceAll("'", "'\\''");
   const request = {
     command: "sh",
-    args: ["-c", `test -f '${escapedPath}' && base64 < '${escapedPath}'`],
+    args: retainedRunnerReadArgs(["-c", `test -f '${escapedPath}' && base64 < '${escapedPath}'`], input.retainedOwner),
     bypassSession: true,
     timeoutMs: 10_000,
   };
@@ -21675,7 +21693,7 @@ export function createRemoteRunnerProcessLauncher(input: {
             readOnly: true,
             request: {
               command: "sh",
-              args: [
+              args: retainedRunnerReadArgs([
                 "-c",
                 REMOTE_RECOVERY_PROCESS_CHECK_SCRIPT,
                 "paperclip-runner-monitor",
@@ -21684,7 +21702,8 @@ export function createRemoteRunnerProcessLauncher(input: {
                 input.runnerInstanceId,
                 String(identity.pid),
                 ...(identity.processStartFingerprint ? [identity.processStartFingerprint] : []),
-              ],
+              ], input.target.transport === "sandbox" && input.target.leaseId
+                ? { leaseId: input.target.leaseId, runnerInstanceId: input.runnerInstanceId } : undefined),
               bypassSession: true,
             },
           });
@@ -25616,6 +25635,9 @@ async function createRunnerdBackendWithinSessionClaim(
                     readRemoteRunnerState({
                       runner: remoteCommandRunner,
                       stateDirectory: remoteStateDirectory,
+                      retainedOwner: remoteTarget?.transport === "sandbox" && remoteTarget.leaseId
+                        ? { leaseId: remoteTarget.leaseId, runnerInstanceId: stagedRecovery?.targetIdentity.runnerInstanceId ?? effectiveRunnerInstanceId }
+                        : undefined,
                     })
                 : undefined,
             prepareExternalRunnerState,

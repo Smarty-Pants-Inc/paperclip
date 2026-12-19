@@ -1,3 +1,5 @@
+import { checkPiCustody, piCustodyBlocksCleanupSql, recordFailedPiStop } from "../pi-custody-debts.js";
+import { sweepPiCustody } from "../pi-custody-worker.js";
 import { settleOwnableKind } from "../recovery/ownership-invariant-report.js";
 import { HEARTBEAT_RUN_TERMINAL_STATUSES } from "./terminal-status.js";
 import { isRunHandedOffForShutdown, admittedRunCallsSettled, markRunHandedOffForShutdown } from "./shutdown-handoff.js";
@@ -1682,6 +1684,7 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
         and(
           eq(environmentLeases.id, leaseId),
           eq(environmentLeases.status, "pending_cleanup"),
+          sql`not ${piCustodyBlocksCleanupSql()}`,
           sql`${pendingCleanupAttemptsSql()} = ${expectedAttempts}`,
           manualAttempt ? sql`coalesce(${environmentLeases.metadata}->'pendingCleanupManualAttemptId', 'null'::jsonb) is not distinct from ${JSON.stringify(manualAttempt.previousId ?? null)}::jsonb` : undefined,
           pendingCleanupRetryDueSql(Boolean(manualAttempt)),
@@ -1935,6 +1938,10 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
           continue;
         }
       }
+      if (await checkPiCustody(db, lease)) {
+        if (!opts.leaseId) await deferOrphanedActiveLease(lease.id);
+        continue;
+      }
       // Keep the row's existing updatedAt value, so the pending_cleanup sweep
       // can accept the same row in this same tick.
       const flipped = await writeEnvironmentCleanup(db, tx => tx
@@ -2006,6 +2013,15 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
       logger.warn({ errorKind: "teardown_claim_settle_failed" }, "teardown claim settle failed; a later sweep retries");
     });
 
+    if (!manualRetry) await sweepPiCustody(db, async debt => {
+      const lease = await environmentsSvc.getLeaseById(debt.leaseId);
+      if (!lease?.environmentId || lease.companyId !== debt.companyId || lease.provider !== debt.provider ||
+          lease.providerLeaseId !== debt.providerLeaseId) return undefined;
+      const environment = await environmentsSvc.getById(lease.environmentId);
+      return environment ? await environmentRuntime.inspectRunLeaseAllocation({ lease, environment }) : undefined;
+    }).catch(() => {
+      logger.warn({ errorKind: "pi_custody_pending" }, "Pi custody verification remains pending");
+    });
     if (!manualRetry) await expireAbandonedWorkspaceFileHoldsWhenDue(db).catch(() => {
       logger.warn({ errorKind: "abandoned_workspace_files_expiry_failed" }, "abandoned workspace file expiry failed; a later sweep retries");
     });
@@ -2021,6 +2037,7 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
       .where(
         and(
           sql`${environmentLeases.status} = 'pending_cleanup'`,
+          sql`not ${piCustodyBlocksCleanupSql()}`,
           opts?.explicitRetry ? eq(environmentLeases.companyId, opts.explicitRetry.companyId) : undefined,
           opts?.explicitRetry ? eq(environmentLeases.heartbeatRunId, opts.explicitRetry.runId) : undefined,
           opts?.environmentRetry ? eq(environmentLeases.environmentId, opts.environmentRetry.environmentId) : undefined,
@@ -2037,6 +2054,9 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
     let claimedAny = false;
     const sweepRow = async (row: Awaited<ReturnType<typeof selectPage>>[number]) => {
       if (pendingCleanupAttemptsInFlight.has(row.id)) return;
+      // An inherited stop can predate the custody table. Establish its fence before dispatch as well as
+      // at first acquisition, but never prevent the stop-only call that preserves the disk.
+      if (await checkPiCustody(db, row) && !hasStopOnlyCleanup(row)) return;
       if (!hasStopOnlyCleanup(row) && await parkAbandonedWorkspaceFilesLease(db, row, ["pending_cleanup"])) return;
       if (!hasStopOnlyCleanup(row) && await nativeWorkspaceExportPendingForLease(db, row)) {
         await deferPendingCleanupLease(row.id);
@@ -2178,6 +2198,7 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
         }
       } catch (error) {
         providerStopFailure = readEnvironmentStopFailure(error);
+        if (hasStopOnlyCleanup(lease)) await recordFailedPiStop(db, row, claimed);
         // The recorded-data teardown throws on failure, so revert the lease to
         // pending_cleanup for a later sweep. The claimed attempt still counts
         // for backoff, so requests stay bounded. The `destroyRunLease`

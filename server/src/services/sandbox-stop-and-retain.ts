@@ -1,5 +1,6 @@
 import { notifyRetainedNativeSessionCleanup } from "./retained-native-session-cleanup-notifications.js";
 import { writeEnvironmentCleanup } from "./environment-cleanup-notifications.js";
+import { holdPiCustody } from "./pi-custody-debts.js";
 import { notifyInstructionCopyStopEvidence } from "./instruction-collection-notifications.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { randomUUID } from "node:crypto";
@@ -204,7 +205,7 @@ async function prepareStopAndRetain(db: Db, lease: Lease, fromStatus: string, re
     provider: lease.provider, providerLeaseId: lease.providerLeaseId,
     ...(lease.provider && isBuiltinSandboxProvider(lease.provider) && !lease.metadata?.sandboxProviderPlugin && lease.metadata?.pluginId == null
       ? { builtinProvider: lease.provider } : { pluginId: lease.metadata?.pluginId }), ...recovery };
-  const [updated] = await writeEnvironmentCleanup(db, tx => tx.update(environmentLeases).set({
+  const prepare = (tx: Db) => tx.update(environmentLeases).set({
     status: "pending_cleanup", cleanupStatus: "failed", failureReason: "sandbox_stop_pending", releasedAt: now, updatedAt: now,
     ...(retention ? { leasePolicy: retention.leasePolicy } : {}),
     // A destroy claim turned into this stop drops its recorded destroy method.
@@ -223,8 +224,14 @@ async function prepareStopAndRetain(db: Db, lease: Lease, fromStatus: string, re
     sql`${environmentLeases.providerLeaseId} is not distinct from ${lease.providerLeaseId}`,
     sql`${environmentLeases.metadata} is not distinct from ${lease.metadata === null ? null : JSON.stringify(lease.metadata)}::jsonb`,
     condition,
-  )).returning(), { companyId: lease.companyId, runId: lease.heartbeatRunId ?? undefined });
-  return updated ?? null;
+  )).returning();
+  return writeEnvironmentCleanup(db, async tx => {
+    const [updated] = await prepare(tx);
+    // The pending lease leaves the candidate list immediately. Publish the physical fence in the same
+    // transaction, before any stop RPC, so a rejection cannot look like permission to allocate a new box.
+    if (updated) await holdPiCustody(tx, updated, { stopIntent: true });
+    return updated ?? null;
+  }, { companyId: lease.companyId, runId: lease.heartbeatRunId ?? undefined });
 }
 
 /** A destroy refused because a warm session on the sandbox has no newer backup:
@@ -288,6 +295,8 @@ export async function settleStopOnlyCleanup(db: Db, lease: Lease, options: { att
         pendingCleanupInFlight: false, pendingCleanupLeaseExpiresAtMs: 0,
       })}::jsonb`,
     }).where(stopOnlyAttempt(lease, options.attemptId)).returning();
+    // Only the winning stop attempt can attach the provider operation to this physical generation.
+    if (updated[0] && (stopped || gone)) await holdPiCustody(tx, updated[0], { receipt: options.receipt });
     const creationOperationId = updated[0]?.metadata?.creationOperationId;
     if ((stopped || gone) && typeof creationOperationId === "string") await tx.update(sandboxCreationOperations)
       .set({ state: "resolved", updatedAt: now }).where(and(eq(sandboxCreationOperations.id, creationOperationId),

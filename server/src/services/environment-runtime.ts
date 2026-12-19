@@ -45,6 +45,9 @@ import { executeEnvironmentTask, pluginEnvironmentSupportsTasks, settleDispatche
 import { withoutPortableTaskHandoff } from "./plugin-task-ownership.js";
 import { allowLegacyShutdownWorkspaceCleanup, legacyShutdownWorkspaceResourceProtected } from "./legacy-shutdown-workspace-settlement.js";
 import { nativeWorkspaceExportPendingForLease, nativeWorkspaceExportPendingForResource } from "./native-runtime/native-workspace-finalization-state.js";
+import { assertPiCommandOwner, checkPiCustody, consumeLifecyclePin, fencePiCandidate, piCustodyBlocksCleanupSql, piCustodyHeldSql, piCustodyPending, PiHandoffChanged, refusePiResume, reservePiResume, settlePiResumeFailure, waitForPiCustody } from "./pi-custody-debts.js";
+import { pluginIdleManifestGeneration } from "./plugin-idle-catalog.js";
+import { currentRunnerReadLease } from "./native-runtime/retained-runner-read.js";
 import { abandonedWorkspaceFilesHeldOnLease, abandonedWorkspaceFilesParked, parkAbandonedWorkspaceFilesLease } from "./remote-workspace-abandoned-files-hold.js";
 import { beginIdleTrackedWork } from "./task-admission.js";
 import { historicalProviderCredentials } from "./historical-provider-credentials.js";
@@ -1757,6 +1760,14 @@ function createSandboxEnvironmentDriver(
     return runParent !== undefined ? runWithRuntimeParent(runParent, call) : call();
   }
 
+  // No await between this check and manager.call: both look up the same handle. Never infer support from
+  // environment config, lease metadata or a newer declaration installed while an old worker is still running.
+  function liveResumeSupported(pluginId: string, manifest: Parameters<typeof pluginIdleManifestGeneration>[0], driverKey: string) {
+    const installed = manifest.environmentDrivers?.find(d => d.driverKey === driverKey && d.kind === "sandbox_provider");
+    return installed?.configSchema?.["x-paperclip-require-live"] === true &&
+      pluginWorkerManager?.loadedManifestGeneration?.(pluginId) === pluginIdleManifestGeneration(manifest);
+  }
+
   async function resolveSandboxProviderPlugin(input: { provider: string; pluginId?: string }) {
     if (input.pluginId) {
       const pinned = await resolvePluginSandboxProviderDriverById({ db, pluginId: input.pluginId, driverKey: input.provider });
@@ -1891,6 +1902,7 @@ function createSandboxEnvironmentDriver(
         environment: input.environment,
         lease,
         failureReason: "lease_fingerprint_mismatch",
+        beforeAllocation: true,
       });
     }
   }
@@ -2294,7 +2306,11 @@ function createSandboxEnvironmentDriver(
         // We also filter out leases whose policy is not reuse_by_environment
         // and whose status is not reusable so non-reusable, cleanup-pending,
         // or terminal rows cannot be matched.
-        const { leaseFingerprint, reusableCandidateLeases } = canReuseSandboxLease
+        const custody = canReuseSandboxLease && parsed.config.provider === "boat" ? await fencePiCandidate(db, {
+          companyId: input.companyId, environmentId: input.environment.id, executionWorkspaceId: input.executionWorkspaceId,
+          issueId: input.issueId, agentId: input.agentId, heartbeatRunId: input.heartbeatRunId,
+        }) : null;
+        const { leaseFingerprint, reusableCandidateLeases: scopedCandidates } = canReuseSandboxLease
           ? await measureRunPhase("environment.acquire.config", () =>
               resolveReusableCandidatesAndFingerprint({
                 provider: parsed.config.provider,
@@ -2308,6 +2324,7 @@ function createSandboxEnvironmentDriver(
               }),
             )
           : { leaseFingerprint: null, reusableCandidateLeases: [] as EnvironmentLease[] };
+        const reusableCandidateLeases = custody ? scopedCandidates.filter(lease => lease.id === custody.successorId) : scopedCandidates;
         const reusableExistingLeases = reusableCandidateLeases.filter((lease) =>
           reusableSandboxLeaseScopeMatches({
             lease,
@@ -2326,6 +2343,7 @@ function createSandboxEnvironmentDriver(
               lease.heartbeatRunId === input.heartbeatRunId,
           }),
         );
+        if (custody && !reusableExistingLeases.length) throw piCustodyPending(custody.epoch);
         if (reusableCandidateLeases.length > reusableExistingLeases.length) {
           await cleanupObsoleteReusableSandboxLeases({
             environment: input.environment,
@@ -2346,6 +2364,7 @@ function createSandboxEnvironmentDriver(
           : null;
 
         let providerLease: PluginEnvironmentLease | null = null;
+        let piResumeReservation: Awaited<ReturnType<typeof reservePiResume>>;
         let replacingUnretiredOwner = false;
         let replacementPlan: ReusableSandboxReplacementPlan | null = null;
         let replacementReason:
@@ -2384,6 +2403,10 @@ function createSandboxEnvironmentDriver(
             unretiredOwnerRunId: unretiredOwner.predecessorRunId,
           }) : null;
           replacingUnretiredOwner = unretiredOwnerPlan !== null;
+          // Outside the resume catch: a custody refusal never requests a replacement.
+          if (replacingUnretiredOwner) {
+            if (await checkPiCustody(db, reusableLease)) return waitForPiCustody(db, reusableLease);
+          } else piResumeReservation = await reservePiResume(db, reusableLease);
           let idleStartWaitSpent = false;
           if (replacingUnretiredOwner) {
             replacementReason = "resume_failed";
@@ -2411,10 +2434,16 @@ function createSandboxEnvironmentDriver(
             resumed = await measureRunPhase("environment.acquire.resume_rpc", async () => {
               while (true) {
                 try {
+                  const plugin = pluginProvider.resolved.plugin;
+                  if (piResumeReservation?.requireLive && (plugin.id !== reusableLease.metadata?.pluginId ||
+                      !liveResumeSupported(plugin.id, plugin.manifestJson, parsed.config.provider))) {
+                    throw piCustodyPending(piResumeReservation.epoch);
+                  }
                   return await pluginWorkerManager.call(
-                    pluginProvider.resolved.plugin.id,
+                    plugin.id,
                     "environmentResumeLease",
                     {
+                      ...(piResumeReservation?.requireLive ? { requireLive: true } : {}),
                       driverKey: parsed.config.provider,
                       companyId: input.companyId,
                       environmentId: input.environment.id,
@@ -2440,7 +2469,8 @@ function createSandboxEnvironmentDriver(
                     throw new EnvironmentProviderUnavailableError({ environmentId: input.environment.id,
                       environmentName: input.environment.name, driver: input.environment.driver, evidence: unavailable, cause: error });
                   }
-                  if (!transientSandboxResumeFailure(error)) throw error;
+                  // A later embargo cannot disprove an earlier start whose reply was lost.
+                  if (piResumeReservation || !transientSandboxResumeFailure(error)) throw error;
                   if (!resumeFailureTimedOut(error)) everyResumeTimedOut = false;
                   const retryAt = Date.now() + retryDelayMs * 1.25;
                   if (retryAt >= resumeDeadline) {
@@ -2476,9 +2506,17 @@ function createSandboxEnvironmentDriver(
                   : "expired";
             }
           } catch (error) {
-            // The provider starts no sandbox before a named time: a new one
-            // would be refused too. Keep the lease untouched for the wait.
-            if (error instanceof EnvironmentProviderUnavailableError) throw error;
+            // A named start embargo proves the provider never sent the start. Preserve the original pin.
+            if (error instanceof EnvironmentProviderUnavailableError) {
+              if (piResumeReservation) await settlePiResumeFailure(db, reusableLease.id, piResumeReservation, true);
+              throw error;
+            }
+            if (piResumeReservation?.requireLive) return refusePiResume(db, piResumeReservation);
+            if (piResumeReservation) {
+              const epoch = await settlePiResumeFailure(db, reusableLease.id, piResumeReservation, false);
+              if (epoch) throw piCustodyPending(epoch);
+              return waitForPiCustody(db, reusableLease);
+            }
             // A refusal is not proof the sandbox is lost. Replace it only when
             // nothing lives solely on it; otherwise preserve it for the retry.
             replacementPlan = await reusableSandboxReplacementPlan({
@@ -2494,6 +2532,11 @@ function createSandboxEnvironmentDriver(
               });
             }
             replacementReason = "resume_failed";
+          }
+          if (!providerLease && piResumeReservation?.requireLive) return refusePiResume(db, piResumeReservation);
+          if (!providerLease && piResumeReservation) {
+            await settlePiResumeFailure(db, reusableLease.id, piResumeReservation, false);
+            return waitForPiCustody(db, reusableLease);
           }
           if (!providerLease && replacementReason !== "resume_failed") {
             if (
@@ -2519,9 +2562,11 @@ function createSandboxEnvironmentDriver(
               environment: input.environment,
               lease: reusableLease,
               failureReason: replacementReason ?? "resume_failed",
+              beforeAllocation: true,
             });
           }
         }
+        if (custody && !providerLease) throw piCustodyPending(custody.epoch);
         const acquiredLease = providerLease ?? await createOwnedSandbox(db, {
           companyId: input.companyId, environmentId: input.environment.id,
           heartbeatRunId: input.heartbeatRunId, issueId: input.issueId, executionWorkspaceId: input.executionWorkspaceId,
@@ -2658,6 +2703,7 @@ function createSandboxEnvironmentDriver(
             acquiredLease.expiresAt ? new Date(acquiredLease.expiresAt) : undefined,
           ),
           metadata: pluginLeaseMetadata,
+          piResumeReservation: piResumeReservation?.token,
           reusesReusableLeaseId:
             providerLease &&
             reusableLease?.heartbeatRunId === input.heartbeatRunId
@@ -2964,6 +3010,7 @@ function createSandboxEnvironmentDriver(
 
     async retryPendingSandboxTeardown(input) {
       const exportResume = hasStopOnlyCleanup(input.lease);
+      if (!exportResume && await checkPiCustody(db, input.lease)) return waitForPiCustody(db, input.lease);
       if (!exportResume && await nativeWorkspaceExportPendingForLease(db, input.lease)) {
         throw new Error("Native workspace export is pending; destructive cleanup is forbidden.");
       }
@@ -3295,14 +3342,35 @@ function createSandboxEnvironmentDriver(
         ...(input.warmRunnerIdleTimeoutMs !== undefined ? { warmRunnerIdleTimeoutMs: input.warmRunnerIdleTimeoutMs } : {}),
         ...(input.runnerReconnectGraceMs !== undefined ? { runnerReconnectGraceMs: input.runnerReconnectGraceMs } : {}),
       };
+      const lastRun = await resumeLeaseLastRun(db, input.lease);
+      const reservation = await reservePiResume(db, input.lease);
+      const pinned = reservation?.requireLive ? await resolveSandboxProviderPlugin({ provider: providerKey, pluginId }) : undefined;
+      if (reservation?.requireLive && (pinned?.state !== "running" ||
+          !liveResumeSupported(pluginId, pinned.resolved.plugin.manifestJson, providerKey))) return refusePiResume(db, reservation);
       const resumed = await pluginWorkerManager.call(pluginId, "environmentResumeLease", {
+        ...(reservation?.requireLive ? { requireLive: true } : {}),
         driverKey: providerKey, companyId: input.lease.companyId, environmentId: input.environment.id,
         issueId: input.lease.issueId, config, providerLeaseId: input.lease.providerLeaseId,
         leaseMetadata: input.lease.metadata ?? undefined,
-        leaseStatus: input.lease.status,
-        lastRun: await resumeLeaseLastRun(db, input.lease),
+        leaseStatus: input.lease.status, lastRun,
         ...(input.requestedCwd !== undefined ? { requestedCwd: input.requestedCwd } : {}),
-      }, Math.min(resolvePluginSandboxRpcTimeoutMs(config) ?? 60_000, input.timeoutMs ?? Number.POSITIVE_INFINITY));
+      }, Math.min(resolvePluginSandboxRpcTimeoutMs(config) ?? 60_000, input.timeoutMs ?? Number.POSITIVE_INFINITY))
+        .catch(async error => {
+          if (!reservation) throw error;
+          if (readProviderUnavailableWindow(error)) {
+            await settlePiResumeFailure(db, input.lease.id, reservation, true);
+            throw error;
+          }
+          if (reservation.requireLive) return refusePiResume(db, reservation);
+          await settlePiResumeFailure(db, input.lease.id, reservation, false);
+          return waitForPiCustody(db, input.lease);
+        });
+      if (reservation && resumed?.providerLeaseId !== input.lease.providerLeaseId) {
+        if (reservation.requireLive) return refusePiResume(db, reservation);
+        await settlePiResumeFailure(db, input.lease.id, reservation, false);
+        return waitForPiCustody(db, input.lease);
+      }
+      if (resumed?.providerLeaseId === input.lease.providerLeaseId) await consumeLifecyclePin(db, input.lease, reservation?.token);
       if (resumed?.providerLeaseId !== input.lease.providerLeaseId) {
         if (resumeReplyConfirmsAbsence(resumed)) throw new RetainedSandboxAbsentError();
         throw new Error("The provider did not confirm the exact retained sandbox. No replacement was acquired.");
@@ -3313,6 +3381,14 @@ function createSandboxEnvironmentDriver(
     async execute(input) {
       // Plugin-backed sandbox providers: delegate command execution.
       if (input.lease.metadata?.sandboxProviderPlugin && pluginWorkerManager) {
+        // A retained Runner keeps its original callbacks across handoffs. Resolve only its two trusted reads
+        // before choosing the plugin/config; the current owner and all custody fences are still checked below.
+        const current = await currentRunnerReadLease(db, input.lease, input);
+        if (current) {
+          // Boat's runLeaseRenewal permits a command to wake an archived machine. These callbacks only read.
+          const { runLeaseRenewal: _notGranted, ...metadata } = current.metadata ?? {};
+          input = { ...input, lease: { ...toEnvironmentLeaseSnapshot(current), metadata } };
+        }
         // Read the active run-parent context once. The host mints the plugin
         // RPC `traceparent` from this same context, so a provider `session.setup`
         // span parents to the run trace only when this context is present.
@@ -3355,6 +3431,7 @@ function createSandboxEnvironmentDriver(
             provider: providerKey,
           });
           const sanitizedConfig = stripSandboxProviderEnvelope(config as SandboxEnvironmentConfig);
+          await assertPiCommandOwner(db, input.lease);
           return await pluginWorkerManager.call(pluginId, "environmentExecute", {
             driverKey: providerKey,
             companyId: input.lease.companyId,
@@ -3702,6 +3779,7 @@ function createSandboxEnvironmentDriver(
     if (input.resourceDisposition === "stop_and_retain") {
       throw new Error("Stop-only sandbox cleanup requires a durable stop intent.");
     }
+    if (await checkPiCustody(db, input.lease)) return null;
     const metadata = input.lease.metadata ?? {};
     const pluginId = readString(metadata.pluginId);
     const providerKey = readString(metadata.provider);
@@ -3774,8 +3852,13 @@ function createSandboxEnvironmentDriver(
     environment: Environment;
     lease: EnvironmentLease;
     failureReason: string;
+    beforeAllocation?: boolean;
   }): Promise<EnvironmentLease | null> {
     if (reusableSandboxKeptAfterReplacement(input.lease)) return null;
+    if (await checkPiCustody(db, input.lease)) {
+      if (input.beforeAllocation) return waitForPiCustody(db, input.lease);
+      return null;
+    }
     if (await legacyShutdownWorkspaceResourceProtected(db, input.lease)) return null;
     if (await abandonedWorkspaceFilesHeldOnLease(db, input.lease)) {
       await parkAbandonedWorkspaceFilesLease(db, input.lease, ["released", "retained", "failed", "pending_cleanup"]);
@@ -4642,6 +4725,7 @@ export function environmentRuntimeService(
     }).where(and(eq(environmentLeases.id, leaseRow.id), eq(environmentLeases.heartbeatRunId, heartbeatRunId),
       inArray(environmentLeases.status, ["active", "pending_cleanup"]),
       sql`coalesce(${environmentLeases.metadata}->>'pendingCleanupInFlight', 'false') = 'false'`, due,
+      sql`not ${piCustodyBlocksCleanupSql()}`,
       sql`${environmentLeases.metadata}->${intentKey} = ${JSON.stringify(leaseSnapshot.metadata?.[intentKey])}::jsonb`,
     )).returning(), { companyId: leaseRow.companyId, runId: leaseRow.heartbeatRunId ?? undefined });
     return claimed ? { snapshot: toEnvironmentLeaseSnapshot(claimed), attemptId } : null;
@@ -4678,8 +4762,10 @@ export function environmentRuntimeService(
     releasesKeptSandbox?: boolean;
     /** An operator consented to discard this sandbox (environment delete): the unsaved-session guard does not apply. */
     operatorDiscard?: boolean;
+    terminalIssueId?: string | null;
   }): Promise<EnvironmentLease | null> {
     if (await nativeWorkspaceExportPendingForLease(db, input.leaseRow)) return null;
+    if (await checkPiCustody(db, input.leaseRow, { terminalIssueId: input.terminalIssueId })) return null;
     if (!input.operatorDiscard
       && await keepSandboxForUnsavedWarmSession(db, input.leaseRow, input.failureReason, { condition: input.scopeCondition })) return null;
     if (!(await allowLegacyShutdownWorkspaceCleanup(db, input.leaseRow))) return null;
@@ -4716,6 +4802,7 @@ export function environmentRuntimeService(
       input.runId ? eq(environmentLeases.heartbeatRunId, input.runId)
         : input.anyLeasePolicy ? undefined : eq(environmentLeases.leasePolicy, "reuse_by_environment"),
       eq(environmentLeases.status, input.leaseRow.status),
+      sql`not ${piCustodyHeldSql()}`,
       input.scopeCondition,
       input.releasesKeptSandbox ? undefined : reusableSandboxNotKeptAfterReplacementSql(),
       sql`coalesce(${environmentLeases.metadata}->>'pendingCleanupInFlight', 'false') != 'true'`,
@@ -4879,6 +4966,7 @@ export function environmentRuntimeService(
         ...(input.warmRunnerIdleTimeoutMs !== undefined ? { warmRunnerIdleTimeoutMs: input.warmRunnerIdleTimeoutMs } : {}),
         ...(input.runnerReconnectGraceMs !== undefined ? { runnerReconnectGraceMs: input.runnerReconnectGraceMs } : {}),
       }).catch(async error => {
+        if (error instanceof PiHandoffChanged) return waitForPiCustody(db, error.box);
         if (input.heartbeatRunId) {
           // A late on-demand create may have a provider handle but no attached
           // lease: materialize its existing cleanup custody, then use stop-only.
@@ -4981,7 +5069,9 @@ export function environmentRuntimeService(
             !hasStopOnlyCleanup(leaseRow) && isRecord(leaseRow.metadata?.sandboxLeaseAcquisition) &&
             leaseRow.metadata.sandboxLeaseAcquisition.outcome === "resumed" &&
             await isBorrowedReusableSandboxLease(db, leaseRow);
-          const providerResourceDisposition = borrowed || failedPreparationBorrow
+          const retiringPi = requestedDisposition !== "keep_running" && requestedDisposition !== "stop_and_retain" &&
+            !hasStopOnlyCleanup(leaseRow) && await checkPiCustody(db, leaseRow);
+          const providerResourceDisposition = borrowed || failedPreparationBorrow || retiringPi
             ? "stop_and_retain" : requestedDisposition;
           if (providerResourceDisposition !== "stop_and_retain" && providerResourceDisposition !== "keep_running"
             && !hasStopOnlyCleanup(leaseRow) && await nativeWorkspaceExportPendingForLease(db, leaseRow)) continue;
@@ -5247,6 +5337,7 @@ export function environmentRuntimeService(
       if (!(await allowLegacyShutdownWorkspaceCleanup(db, input.lease))) {
         throw new Error("Shutdown workspace settlement is still pending.");
       }
+      if (!hasStopOnlyCleanup(input.lease) && await checkPiCustody(db, input.lease)) return waitForPiCustody(db, input.lease);
       if (!hasStopOnlyCleanup(input.lease) && await abandonedWorkspaceFilesHeldOnLease(db, input.lease)) {
         throw new Error("Unsaved files from an abandoned workspace are held on this sandbox; destructive cleanup is forbidden.");
       }
@@ -5533,6 +5624,7 @@ export function environmentRuntimeService(
           environment,
           leaseRow,
           scopeCondition: and(...scopeConditions, stillTerminal),
+          terminalIssueId: input.issueId,
           failureReason: input.failureReason ?? "reusable_lease_destroyed",
         });
         if (!lease) continue;
@@ -5676,6 +5768,7 @@ export function environmentRuntimeService(
     },
 
     async destroyRunLease(input: EnvironmentDriverLeaseInput): Promise<EnvironmentLease | null> {
+      if (await checkPiCustody(db, input.lease)) return null;
       if (await nativeWorkspaceExportPendingForLease(db, input.lease)) return null;
       // A pending-cleanup retry names the destroy claim it holds; it is checked against the current row.
       if (!input.operatorDiscard && await keepSandboxForUnsavedWarmSession(db, input.lease, input.failureReason ?? "destroy_run_lease",

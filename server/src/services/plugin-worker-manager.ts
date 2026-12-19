@@ -872,6 +872,8 @@ export interface PluginWorkerManager {
    * Get the worker handle for a plugin.
    */
   getWorker(pluginId: string): PluginWorkerHandle | undefined;
+  /** Generation passed to this exact running handle, not a later installed manifest. */
+  loadedManifestGeneration?(pluginId: string): string | undefined;
 
   /**
    * Check if a worker is registered and running for a plugin.
@@ -4239,6 +4241,10 @@ export function createPluginWorkerManager(
       if (workers.get(pluginId) === handle) workers.delete(pluginId);
     },
 
+    loadedManifestGeneration(pluginId) {
+      const handle = workers.get(pluginId);
+      return handle?.status === "running" ? idleWorkerManifests.get(handle) : undefined;
+    },
     getWorker(pluginId: string): PluginWorkerHandle | undefined {
       return workers.get(pluginId);
     },

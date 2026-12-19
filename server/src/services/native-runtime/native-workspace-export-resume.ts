@@ -1,5 +1,6 @@
 import { notifyRetainedNativeSessionCleanup } from "../retained-native-session-cleanup-notifications.js";
 import { writeEnvironmentCleanup } from "../environment-cleanup-notifications.js";
+import { holdPiCustody } from "../pi-custody-debts.js";
 import { randomUUID } from "node:crypto";
 import { and, eq, inArray, ne, sql } from "drizzle-orm";
 import { environmentLeases, heartbeatRuns, nativeRunFinalizations, nativeRunResults, type Db } from "@paperclipai/db";
@@ -110,7 +111,7 @@ export async function settleNativeWorkspaceExportResume(db: Db, lease: Lease, op
   const now = new Date();
   const [row] = await writeEnvironmentCleanup(db, async tx => {
     if (stopped) await notifyRetainedNativeSessionCleanup(tx, { companyId: lease.companyId, runId: lease.heartbeatRunId! });
-    return tx.update(environmentLeases).set({
+    const changed = await tx.update(environmentLeases).set({
       status: stopped ? options.status ?? "released" : "pending_cleanup", cleanupStatus: stopped ? "success" : "failed",
       releasedAt: now, lastUsedAt: now, updatedAt: now,
       metadata: sql`(${environmentLeases.metadata} - 'remoteExecutionTermination'
@@ -125,6 +126,8 @@ export async function settleNativeWorkspaceExportResume(db: Db, lease: Lease, op
       sql`${environmentLeases.metadata}->'nativeWorkspaceExportResume'->>'requestId' = ${marker.requestId}`,
       sql`${environmentLeases.metadata}->>'pluginId' = ${marker.pluginId}`,
     )).returning();
+    if (stopped && changed[0]) await holdPiCustody(tx, changed[0], { receipt: options.receipt });
+    return changed;
   }, { companyId: lease.companyId, runId: lease.heartbeatRunId ?? undefined });
   return row ?? null;
 }
