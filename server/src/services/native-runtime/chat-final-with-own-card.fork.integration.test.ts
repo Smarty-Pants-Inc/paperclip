@@ -34,6 +34,7 @@ import request from "supertest";
 import { conversationOwedInputs } from "../conversation-owed-input.js";
 import { personRetryOwedQuestionIds } from "../fresh-continuation-retry-fold.js";
 import { materializeNativeInteractionResponses } from "./native-interaction-bridge.js";
+import { currentControllerBootId } from "../controller-process-identity.js";
 import { buildNativeExecutionInput } from "./native-execution-input.js";
 import { nativeRuntimeContextFixture } from "./runtime-context.test-fixture.js";
 import { buildNativeCompletionContract, NATIVE_COMPLETION_CONTRACT_SCHEMA } from "./completion-contracts.js";
@@ -1276,6 +1277,68 @@ suite("the final text of a chat run that makes its own card or ends yielded", ()
     const named = (value: unknown) => ((value ?? {}) as Record<string, unknown>).interactionId === settled.cardId;
     expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, settled.agentId))).filter(row => named(row.contextSnapshot)).map(row => row.id))
       .toEqual([runs[0]!.id]);
+  }, 60_000);
+
+  // The person cancels or withdraws the card while a later run of the chat is live, so the held messages wait behind it on one wake that carries
+  // the card's close; then the person sends them now ("Send now, stop this reply"). The live run is stopped and the wake's messages go to a new
+  // run, which must carry the close too: on the serving release the close had its own wake, which the Send now could not touch.
+  it.each(["cancel", "withdraw", "skip"] as const)("the person sends the returned messages now after a %s: the run that takes them carries a close once, and nothing else changes",
+    async how => {
+    const settled = await chatRun({ disposition: "yielded", ownCard: true, parked: true, ackedSteer: "read", progressNote: true, parkedCardRecorded: true, drain: true });
+    await db.update(issueThreadInteractions).set({ continuationPolicy: "wake_assignee" }).where(eq(issueThreadInteractions.id, settled.cardId!));
+    await db.insert(companyMemberships).values({ companyId: settled.companyId, principalId: settled.userId, principalType: "user", status: "active", membershipRole: "owner" });
+    await db.update(companies).set({ defaultResponsibleUserId: settled.userId }).where(eq(companies.id, settled.companyId));
+    await db.update(agents).set({ runtimeConfig: { heartbeat: { maxConcurrentRuns: 1 } } }).where(eq(agents.id, settled.agentId));
+    // The later run is live in this process (its finalization is executing), so the Send now stops it. Its process has already exited, so the
+    // stop is verified when the messages are sent.
+    const exited = spawn(process.execPath, ["-e", ""], { stdio: "ignore" });
+    await once(exited, "exit");
+    const [live] = await db.insert(heartbeatRuns).values({ companyId: settled.companyId, agentId: settled.agentId, nativeIssueId: settled.issueId,
+      runtimeMode: "native", status: "running", startedAt: new Date(), responsibleUserId: settled.userId, processPid: exited.pid!,
+      contextSnapshot: { issueId: settled.issueId, conversationSessionGeneration: 1 } }).returning();
+    await db.insert(nativeRunFinalizations).values({ companyId: settled.companyId, runId: live!.id, issueId: settled.issueId, phase: "executing",
+      controllerBootId: currentControllerBootId(), controllerGeneration: 0, leaseExpiresAt: new Date(Date.now() + 600_000) });
+    await db.update(issues).set({ executionRunId: live!.id, executionLockedAt: new Date() }).where(eq(issues.id, settled.issueId));
+    const app = express();
+    app.use(express.json(), (req, _res, next) => {
+      (req as unknown as { actor: unknown }).actor = { type: "board", userId: settled.userId, companyIds: [settled.companyId], source: "session", isInstanceAdmin: true };
+      next();
+    });
+    let failure = "";
+    app.use("/api", issueRoutes(db, createStorageService(createLocalDiskStorageProvider(`${tmpdir()}/${settled.companyId}`))),
+      (err: unknown, req: express.Request, res: express.Response, next: express.NextFunction) => {
+        failure = err instanceof Error ? `${err.message} ${err.stack?.split("\n").slice(1, 6).join(" | ")}` : String(err);
+        errorHandler(err as never, req, res, next);
+      });
+    await request(app).post(`/api/issues/${settled.issueId}/interactions/${settled.cardId}/${how}`).send({}).expect(200);
+    const [restored] = (await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.agentId, settled.agentId)))
+      .filter(wake => queuedCommentIdsFromWakePayload(wake.payload).includes(settled.openingId!));
+    expect(restored?.status).toBe("deferred_issue_execution");
+    const queue = (await request(app).get(`/api/issues/${settled.issueId}/queued-comments`).expect(200)).body as { queueId: string; revision: string };
+    expect(queue.queueId).toBe(restored!.id);
+    const sent = await request(app).post(`/api/issues/${settled.issueId}/queued-comments/interrupt`)
+      .send({ queueId: queue.queueId, revision: queue.revision, targetRunId: live!.id });
+    expect(sent.status, failure).toBe(200);
+    expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, live!.id)))[0]?.status).toBe("cancelled");
+    // The run the Send now made takes both messages; with a close, it carries the card, cancelled, once.
+    const made = (await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, settled.agentId)))
+      .filter(row => row.id !== live!.id && queuedCommentIdsFromRunContext(row.contextSnapshot).includes(settled.openingId!) && row.status !== "cancelled");
+    expect(made.length).toBe(1);
+    const ran = (made[0]!.contextSnapshot ?? {}) as Record<string, unknown>;
+    expect(queuedCommentIdsFromRunContext(ran)).toEqual([settled.openingId, settled.steerId]);
+    const { companyId, issueId, agentId } = settled;
+    const wakePayload = await buildPaperclipWakePayload({ db, companyId, agentId, runId: made[0]!.id, contextSnapshot: { ...ran, conversationMode: true } });
+    const interactionResponses = await materializeNativeInteractionResponses({ db, companyId, issueId, agentId, runId: made[0]!.id,
+      interactionIds: typeof ran.interactionId === "string" ? [ran.interactionId] : [] });
+    const [issue] = await db.select().from(issues).where(eq(issues.id, issueId));
+    const native = buildNativeExecutionInput({ companyId, agentId, runId: made[0]!.id, issue: issue!, taskPrompt: "", wakePayload, interactionResponses,
+      conversationMode: true, resumedSession: true, provider: "pi_rpc", normalizedSessionId: randomUUID(), runtimeContext: nativeRuntimeContextFixture(),
+      workspace: { id: made[0]!.id, cwd: "/workspace", repoUrl: null, repoRef: null, branchName: null },
+      completionContract: { id: randomUUID(), sha256: `sha256:${"a".repeat(64)}`, schemaVersion: NATIVE_COMPLETION_CONTRACT_SCHEMA,
+        contract: buildNativeCompletionContract(issue!, { revision: 1 }) } });
+    expect(native.interactionResponses.map(item => [item.interactionId, item.response.status]))
+      .toEqual(how === "skip" ? [] : [[settled.cardId, "cancelled"]]);
+    for (const text of ["Should this move to billing?", "And also check billing."]) expect(native.task.prompt.split(text)).toHaveLength(2);
   }, 60_000);
 
   it("control: a message that entered the turn only after the waiting card's tool call is not held: it goes back to its wake and the drain starts its run", async () => {
