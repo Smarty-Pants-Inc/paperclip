@@ -529,6 +529,12 @@ export function getCreateProviderBlockReason(
   if (isLinkOnlyProvider(provider) && providerConfig?.provider !== provider.id) {
     return `A ${provider.label} link names one of its vaults, and this company has none that is ready. Add one under Vaults.`;
   }
+  // And that vault is a link target only while its status is `ready`, the one status the server accepts for a link, a
+  // binding or a read. An allow-list: a vault in `warning`, or in any status but `ready`, is no link target.
+  if (isLinkOnlyProvider(provider) && providerConfig && providerConfig.status !== "ready") {
+    return getProviderConfigBlockReason(providerConfig) ??
+      `This ${provider.label} vault's status is ${providerConfig.status.replace("_", " ")}, and a ${provider.label} link needs one that is ready.`;
+  }
   const selectedProviderConfigBlockReason = providerConfig?.provider === provider.id
     ? getProviderConfigBlockReason(providerConfig)
     : null;

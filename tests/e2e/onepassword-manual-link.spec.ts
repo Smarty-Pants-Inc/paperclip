@@ -10,7 +10,8 @@ import {
  * which has a 1Password vault. 1Password links fields that already exist and never stores a value, so choosing its
  * vault, or the link offered beside the value field, opens the link form instead of falling back to the default store.
  *
- * A link always names one of the company's 1Password vaults, so with none that is ready nothing offers one. A linked
+ * A link always names one of the company's 1Password vaults, so with none that is ready nothing offers one; a vault is
+ * a link target only while its status is `ready`, the one status the server's guard accepts for a link. A linked
  * pointer has nothing to re-point or replace, so neither its row menu nor its details offer it. A link's name and key
  * are built by the server from the field's ids, so the form asks for neither, offers no folder, and sends no key.
  *
@@ -65,6 +66,15 @@ async function linkedPointer(company: { id: string; vaultId: string }) {
     });
     return { id: secret!.id, name: reference, folder: `op:/${"v".repeat(26)}/${itemId}` };
   });
+}
+
+/** Sets a provider vault's status through the vault API, as a board member does, and reads it back from the server. */
+async function setVaultStatus(page: Page, vaultId: string, status: "ready" | "warning" | "disabled") {
+  const patched = await page.request.fetch(`/api/secret-provider-configs/${vaultId}`, { method: "PATCH", data: { status } });
+  expect(patched.ok(), `vault update failed ${patched.status()}: ${await patched.text()}`).toBe(true);
+  const read = await page.request.get(`/api/secret-provider-configs/${vaultId}`);
+  expect(read.ok(), `vault read failed ${read.status()}: ${await read.text()}`).toBe(true);
+  expect(await read.json()).toMatchObject({ id: vaultId, provider: "onepassword", status });
 }
 
 async function openNewSecret(page: Page, prefix: string) {
@@ -124,6 +134,36 @@ test("with no 1Password vault, nothing offers a 1Password link, which could only
   await expect(dialog.getByLabel("Value", { exact: true })).toBeVisible();
   // 1Password is set up on the server, but a link names one of the company's vaults and this company has none.
   await expect(dialog.getByRole("button", { name: /^Link a field that already exists in .* instead$/ })).toHaveCount(0);
+  await expect(dialog.locator('option[value^="onepassword:"]')).toHaveCount(0);
+});
+
+test("a 1Password vault is a link target only while it is ready: not in warning, and not disabled", async ({ page }) => {
+  const company = await companyWithOnePasswordVault(page, "1Password vault status");
+  const anyLinkShortcut = (dialog: Locator) =>
+    dialog.getByRole("button", { name: /^Link a field that already exists in .* instead$/ });
+
+  // Ready: the value form offers the link, so the checks below look for something that is there when it is offered.
+  await setVaultStatus(page, company.vaultId, "ready");
+  let dialog = await openNewSecret(page, company.prefix);
+  await expect(dialog.getByRole("button", { name: `Link a field that already exists in ${VAULT_OPTION} instead` })).toBeVisible();
+
+  // Warning: the server refuses a link to this vault before any call, so nothing offers one; chosen from the vault
+  // list, which marks it unavailable, the form says why.
+  await setVaultStatus(page, company.vaultId, "warning");
+  dialog = await openNewSecret(page, company.prefix);
+  await expect(dialog.getByLabel("Value", { exact: true })).toBeVisible();
+  await expect(anyLinkShortcut(dialog)).toHaveCount(0);
+  const storedIn = dialog.getByLabel("Stored in", { exact: true });
+  await expect(storedIn.locator(`option[value="onepassword:${company.vaultId}"]`)).toHaveText(`${VAULT_OPTION} — unavailable`);
+  await storedIn.selectOption(`onepassword:${company.vaultId}`);
+  await expect(dialog.getByRole("alert").filter({ hasText: "status is warning, and a 1Password link needs one that is ready" }))
+    .toBeVisible();
+
+  // Disabled: the vault is not offered at all.
+  await setVaultStatus(page, company.vaultId, "disabled");
+  dialog = await openNewSecret(page, company.prefix);
+  await expect(dialog.getByLabel("Value", { exact: true })).toBeVisible();
+  await expect(anyLinkShortcut(dialog)).toHaveCount(0);
   await expect(dialog.locator('option[value^="onepassword:"]')).toHaveCount(0);
 });
 
