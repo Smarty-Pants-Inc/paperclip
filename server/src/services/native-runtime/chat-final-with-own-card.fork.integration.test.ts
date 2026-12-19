@@ -1190,10 +1190,11 @@ suite("the final text of a chat run that makes its own card or ends yielded", ()
   // messages from the queue, while that wake waits behind a later live run of the chat, or after it has become its own queued run. On the serving
   // release the close had its own wake, which a discard of messages could not touch. The close still reaches the agent once, on a run with no
   // messages; a wake with no close (a skip) is still cancelled with its last message.
-  it.each([["cancel", "waiting behind a later live run"], ["withdraw", "waiting behind a later live run"], ["cancel", "its own queued run"],
-    ["withdraw", "its own queued run"], ["skip", "waiting behind a later live run"], ["skip", "its own queued run"]] as const)(
-    "the person discards both returned messages after a %s, the wake %s: a close still reaches the agent once, and a wake with no close is cancelled",
-    async (how, shape) => {
+  it.each([["cancel", "waiting behind a later live run", "queue"], ["withdraw", "waiting behind a later live run", "queue"],
+    ["cancel", "its own queued run", "queue"], ["withdraw", "its own queued run", "queue"], ["skip", "waiting behind a later live run", "queue"],
+    ["skip", "its own queued run", "queue"], ["withdraw", "waiting behind a later live run", "comment"], ["skip", "its own queued run", "comment"]] as const)(
+    "the person discards both returned messages after a %s, the wake %s, through the %s route: a close still reaches the agent once, and a wake with no close is cancelled",
+    async (how, shape, route) => {
     const settled = await chatRun({ disposition: "yielded", ownCard: true, parked: true, ackedSteer: "read", progressNote: true, parkedCardRecorded: true, drain: true });
     await db.update(issueThreadInteractions).set({ continuationPolicy: "wake_assignee" }).where(eq(issueThreadInteractions.id, settled.cardId!));
     await db.insert(companyMemberships).values({ companyId: settled.companyId, principalId: settled.userId, principalType: "user", status: "active", membershipRole: "owner" });
@@ -1227,7 +1228,9 @@ suite("the final text of a chat run that makes its own card or ends yielded", ()
         entries: Array<{ comment: { id: string } }> };
       expect(queue.queueId).toBe(restored!.id);
       expect(queue.entries.map(entry => entry.comment.id)).toContain(commentId);
-      await request(app).delete(`/api/issues/${settled.issueId}/queued-comments/${commentId}`).send({ queueId: queue.queueId, revision: queue.revision }).expect(200);
+      if (route === "queue") {
+        await request(app).delete(`/api/issues/${settled.issueId}/queued-comments/${commentId}`).send({ queueId: queue.queueId, revision: queue.revision }).expect(200);
+      } else await request(app).delete(`/api/issues/${settled.issueId}/comments/${commentId}?mode=cancel`).send({}).expect(200);
     }
     if (shape === "waiting behind a later live run") await release();
     const [wake] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, restored!.id));
