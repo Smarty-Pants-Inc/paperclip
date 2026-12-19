@@ -88,6 +88,8 @@ pub(crate) struct Admission {
     source_event_id: String,
     input_digest: String,
     operation_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) failed_command: Option<String>,
 }
 
 impl Admission {
@@ -101,7 +103,16 @@ impl Admission {
             source_event_id: identity.source_event_id(&provider_event_id(sequence)),
             input_digest: semantic_value_digest(&call.input)["sha256:".len()..].to_owned(),
             operation_id: call.operation_id.clone(),
+            failed_command: None,
         }
+    }
+
+    pub(super) fn held_expiry(&self, call_id: &str) -> Option<Value> {
+        let command_id = self.failed_command.as_deref()?;
+        Some(
+            json!({"disposition":"expired_after_hold","runId":self.identity.run_id,
+            "commandId":command_id,"sourceEventId":self.source_event_id,"callId":call_id,"operationId":self.operation_id}),
+        )
     }
 
     pub(super) fn check(&self, payload: &Value) -> Result<(), DurableRunnerError> {

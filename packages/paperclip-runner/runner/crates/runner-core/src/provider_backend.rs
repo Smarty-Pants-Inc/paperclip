@@ -4232,7 +4232,15 @@ impl CodexCommandExecutor {
                 .tool_bridge;
             for expired in &expired_tool_calls {
                 if let Some(origin) = old.output_admissions.get(&expired.call_id) {
-                    staged_expiry.push(origin.stage(&self.state_dir, expired, "error_result")?);
+                    // A local failure already left the real command with the
+                    // controller. Its synthetic expiry has no new tool bytes.
+                    if origin.failed_command.is_none() {
+                        staged_expiry.push(origin.stage(
+                            &self.state_dir,
+                            expired,
+                            "error_result",
+                        )?);
+                    }
                 }
             }
         }
@@ -5810,15 +5818,23 @@ impl CodexCommandExecutor {
         })
     }
 
-    fn custody_failure(&mut self) -> Result<(), DurableRunnerError> {
-        let Some(state) = self.state.as_ref() else {
+    fn custody_failure(&mut self, command: &Command) -> Result<(), DurableRunnerError> {
+        let Some(state) = self.state.as_mut() else {
             return Ok(());
         };
+        if let Some(origin) = command.payload["callId"]
+            .as_str()
+            .and_then(|id| state.tool_bridge.output_admissions.get_mut(id))
+        {
+            // Keep the call pending. Only the controller's flushed pin can
+            // authorize cold continuation; this mark grants no such authority.
+            origin.failed_command = Some(command.command_id.clone());
+        }
         if state.tool_bridge.turn_closed() || state.active_provider_result_fingerprint.is_some() {
-            return Ok(());
+            return self.save_state();
         }
         let Some(turn_id) = state.active_provider_turn_id.clone() else {
-            return Ok(());
+            return self.save_state();
         };
         // No second turn or invented reply: fence the exact owned process,
         // retain its thread and hand the typed failure to the durable FIFO.
@@ -6766,6 +6782,21 @@ impl CommandExecutor for CodexCommandExecutor {
             match command.command_type.as_str() {
                 "run.prepare" => self.prepare(&command.payload),
                 "run.attach" => {
+                    let held = self
+                        .state
+                        .as_ref()
+                        .map(|state| {
+                            state
+                                .tool_bridge
+                                .pending_calls()
+                                .filter_map(|call| {
+                                    let origin =
+                                        state.tool_bridge.output_admissions.get(&call.call_id)?;
+                                    origin.held_expiry(&call.call_id)
+                                })
+                                .collect::<Vec<_>>()
+                        })
+                        .unwrap_or_default();
                     let expired =
                         if self.state.is_none() && command.payload.get("provider").is_some() {
                             self.prepare(&command.payload)?;
@@ -6774,6 +6805,9 @@ impl CommandExecutor for CodexCommandExecutor {
                             self.attach_run_with_persistence(&command.payload, false)?
                         };
                     let mut execution = self.open_session()?;
+                    if !held.is_empty() {
+                        execution.result["expiredAfterHold"] = Value::Array(held);
+                    }
                     if !expired.is_empty() {
                         execution.events.push((
                             "harness.diagnostic".to_owned(),
@@ -6819,7 +6853,7 @@ impl CommandExecutor for CodexCommandExecutor {
                         .as_ref()
                         .is_err_and(|e| e.classification() == Some(tool_output::FAILURE))
                     {
-                        self.custody_failure()?;
+                        self.custody_failure(command)?;
                     }
                     result
                 }

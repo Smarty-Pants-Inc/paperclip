@@ -504,7 +504,16 @@ fn next_attach_does_not_write_a_synthetic_body_into_the_failed_run() {
         let prior = rig.manifest();
         rig.config.run_id = uuid::Uuid::new_v4().to_string();
         rig.executor = CodexCommandExecutor::with_runner_config(&rig.dir, &rig.config);
-        rig.send("run.attach", json!({"authorizedTools":rig.catalog}));
+        let attached = rig.send("run.attach", json!({"authorizedTools":rig.catalog}));
+        assert_eq!(
+            attached["expiredAfterHold"][0]["disposition"],
+            "expired_after_hold"
+        );
+        assert_eq!(
+            attached["expiredAfterHold"][0]["runId"],
+            prior[0]["identity"]["runId"]
+        );
+        assert!(attached["expiredAfterHold"][0].get("body").is_none());
         assert_eq!(fs::read(old.join("pending")).unwrap(), b"old failure");
         assert_eq!(
             fs::read_to_string(old.join("manifest-runner.jsonl"))
