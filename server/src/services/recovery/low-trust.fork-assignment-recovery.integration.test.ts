@@ -4,7 +4,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { renderPaperclipWakePrompt } from "@paperclipai/adapter-utils/server-utils";
 import {
   activityLog, agents, agentWakeupRequests, authUsers, companies, companyMemberships, createDb,
-  heartbeatRuns, issueComments, issueRecoveryActions, issueRelations, issues, projects,
+  heartbeatRuns, issueComments, issueRecoveryActions, issueRelations, issues, projects, projectWorkspaces,
 } from "@paperclipai/db";
 import { startRecoveryPostgres } from "../../__tests__/helpers/recovery-postgres.js";
 import { addAgentProjectAccess } from "../agent-project-access.js";
@@ -41,7 +41,7 @@ describe("assignment refused at the low-trust boundary", () => {
   });
 
   async function recover(maker: Maker, errorCode: string, blockedOrigin = false, oldRun = false, privateBoundary = false,
-    change?: "assign" | "handoff" | "repaired" | "no access") {
+    change?: "assign" | "handoff" | "repaired" | "no access" | "retained source") {
     const companyId = randomUUID(), creator = randomUUID(), reviewer = randomUUID(), userId = randomUUID();
     const makerId = maker === "assigner" ? randomUUID() : creator;
     let issueId: string = randomUUID();
@@ -120,6 +120,13 @@ describe("assignment refused at the low-trust boundary", () => {
     const revoke = () => db.update(agents).set({ permissions: { trustPreset: "low_trust_review", authorizationPolicy: {
       trustBoundary: { mode: "low_trust_review", companyId, issueIds: [originId] },
     } } }).where(eq(agents.id, makerId));
+    if (change === "retained source") {
+      const [source] = await db.insert(projectWorkspaces).values({ companyId, projectId: outside,
+        name: "Retained source", cwd: "/workspace/review" }).returning();
+      await db.update(issues).set({ projectId: inside, projectWorkspaceId: source!.id, updatedAt: earlier,
+        workspaceSelection: { version: 1, source: "explicit", selection: { kind: "configured_source",
+          projectWorkspaceId: source!.id, mode: "managed_isolated" } } }).where(eq(issues.id, issueId));
+    }
     if (change === "repaired") await restore();
     if (change === "no access") await revoke();
     const sweep = () => heartbeat.reconcileStrandedAssignedIssues({ companyId, issueId });
@@ -224,8 +231,10 @@ describe("assignment refused at the low-trust boundary", () => {
     if (change === "origin closed") await db.update(issues).set({ status: "done" }).where(eq(issues.id, f.originId));
     if (change === "no access") await f.revoke();
     if (change === "repaired") await f.restore();
-    for (const contextSnapshot of [run.contextSnapshot!, { ...run.contextSnapshot, retryOfRunId: run.id }]) {
+    for (const snapshot of [run.contextSnapshot!, { ...run.contextSnapshot, retryOfRunId: run.id }]) {
+      const contextSnapshot = { ...snapshot, paperclipAgentMessage: { text: "Keep the separate request" } };
       const payload = await buildPaperclipWakePayload({ db, companyId: f.companyId, agentId: f.makerId, runId: run.id, contextSnapshot });
+      expect(renderPaperclipWakePrompt(payload)).toContain("Keep the separate request");
       expect.soft(payload?.blockerStall).toBeNull();
       expect.soft(renderPaperclipWakePrompt(payload)).not.toContain("refused again");
       expect.soft(await verifyBlockerStallWake(db, { companyId: f.companyId, issueId: f.originId, requestedByActorType: "system", contextSnapshot })).toBe(false);
@@ -234,6 +243,19 @@ describe("assignment refused at the low-trust boundary", () => {
     const [action] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, f.action.id));
     if (change === "reassigned" || change === "repaired") expect(action?.status).toBe("resolved");
     else expect(action?.ownerType).toBe("board");
+  });
+
+  it("keeps the refusal until the selected workspace project also becomes readable", async () => {
+    const f = await recover("creator", denied, false, false, false, "retained source");
+    const run = await f.queued();
+    const payload = () => buildPaperclipWakePayload({ db, companyId: f.companyId, agentId: f.makerId,
+      runId: run.id, contextSnapshot: run.contextSnapshot! });
+    expect(renderPaperclipWakePrompt(await payload())).toContain("refused again");
+    await f.restore();
+    expect((await payload())?.blockerStall).toBeNull();
+    await f.sweep();
+    const [resolved] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, f.action.id));
+    expect(resolved?.status).toBe("resolved");
   });
 
   it("hands a failed maker delivery to the board after three failed runs, not before", async () => {
