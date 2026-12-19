@@ -481,7 +481,8 @@ describe("the Pi driver's per-run tool-call cap continues the task on the same s
       .toMatchObject([{ id: cap.id, status: "queued", wakeupRequestId: cap.wakeupRequestId }]);
   });
 
-  it.each(["clean", "settling", "live", "orphaned", "orphaned then comment", "non-cap"])("board comment during cap recovery: %s predecessor", async state => {
+  it.each(["clean", "settling", "live", "orphaned", "orphaned then comment", "orphaned sweep first", "non-cap"])(
+    "board comment during cap recovery: %s predecessor", async state => {
     const agentId = randomUUID();
     await db.insert(agents).values({ id: agentId, companyId, name: `Release worker ${state}`, status: "active",
       adapterType: "paperclip_runner", adapterConfig: { provider: "pi_rpc", model: "test-model" } });
@@ -521,9 +522,14 @@ describe("the Pi driver's per-run tool-call cap continues the task on the same s
     }
     const successor = retries[0]!;
     expect(issue).toMatchObject({ executionRunId: runId, checkoutRunId: runId });
-    const commentId = await send("Please include the release checklist.");
     const task = () => db.select().from(issues).where(eq(issues.id, issueId)).then(rows => rows[0]!);
-    const split = { executionRunId: successor.id, checkoutRunId: runId };
+    const sweptFirst = state === "orphaned sweep first";
+    if (sweptFirst) {
+      await heartbeat.sweepStaleIssueLocks({ companyId, issueId });
+      expect(await task()).toMatchObject({ executionRunId: null, checkoutRunId: null });
+    }
+    const commentId = await send("Please include the release checklist.");
+    const split = { executionRunId: successor.id, checkoutRunId: sweptFirst ? null : runId };
     expect(await task()).toMatchObject(split);
     if (state === "live") await db.update(heartbeatRuns).set({ status: "running", finishedAt: null }).where(eq(heartbeatRuns.id, runId));
     // The old controller never drains. Sweep the split as a new controller, then run normal promotion.
@@ -595,7 +601,12 @@ describe("the Pi driver's per-run tool-call cap continues the task on the same s
       await expectDelivery(requested, requestId);
       return;
     }
-    if (state !== "clean") return;
+    if (state === "settling") {
+      // Ownership retired normally before this next check. Cleanup wins even at the deadline.
+      expect(await later(HELD_RECOVERY_BOUND_MS)).toMatchObject({ outcome: "promoted" });
+      expect(await task()).toMatchObject({ status: "in_progress", executionRunId: successor.id, checkoutRunId: null });
+      return;
+    }
     const [worker] = await db.select().from(agents).where(eq(agents.id, agentId));
     await db.update(agents).set({ adapterType: "process", adapterConfig: { command: process.execPath,
       args: ["-e", "console.log('continued')"], cwd: process.cwd() } }).where(eq(agents.id, agentId));

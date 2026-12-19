@@ -10,6 +10,7 @@ export const NATIVE_TOOL_CALL_LIMIT_CODE = "pi_tool_call_limit_reached";
 export const NATIVE_TOOL_CALL_LIMIT_NOTICE = {
   eventType: "provider.notice.recorded", field: "category", value: NATIVE_TOOL_CALL_LIMIT_CODE,
 } as const;
+export const NATIVE_TOOL_CALL_LIMIT_CLEANUP_TIMEOUT = "pi_tool_call_limit_cleanup_timeout";
 export const NATIVE_TOOL_CALL_LIMIT_EXHAUSTED_CODE = "pi_tool_call_limit_continuation_exhausted";
 export const NATIVE_TOOL_CALL_LIMIT_MAX_CONTINUATIONS = 3;
 export const NATIVE_TOOL_CALL_LIMIT_CONTINUATION_DELAY_MS = 5_000;

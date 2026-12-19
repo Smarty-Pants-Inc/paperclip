@@ -15,7 +15,9 @@ import { notifyInstructionCollection } from "../../../services/instruction-colle
 import { notifyScheduledRetryCancellation } from "../../../services/scheduled-retry-cancellation-notifications.js";
 import { savedStallNoticeDenied } from "../../../services/native-runtime/stall-notice-access.fork.js";
 import { readClaimedNativeStopRecovery } from "../../../services/native-runtime/native-cancellation-request.js";
-import { NATIVE_TOOL_CALL_LIMIT_CODE, NATIVE_TOOL_CALL_LIMIT_CONTINUATION_DELAY_MS } from "../../../services/native-runtime/native-tool-call-limit.js";
+import { NATIVE_TOOL_CALL_LIMIT_CODE, NATIVE_TOOL_CALL_LIMIT_CLEANUP_TIMEOUT, NATIVE_TOOL_CALL_LIMIT_CONTINUATION_DELAY_MS } from "../../../services/native-runtime/native-tool-call-limit.js";
+import { HELD_RECOVERY_BOUND_MS } from "../../../services/held-recovery-stop-at.js";
+import { redactNativeResultText } from "../../../redaction.js";
 import { automaticCrashResume, crashDecisionCurrent, crashTurnStillOwned, crashTurnTaskFields } from "../../../services/native-runtime/native-terminal-hold.js";
 import { hasConversationContinuationPolicy } from "../../../services/conversation-continuation.js";
 import { recordedUserStop, requestedRunCancellation, userStopBoundaryAt } from "../../../services/run-cancellation.js";
@@ -39,6 +41,8 @@ import {
   issues,
   nativeRunFinalizations,
   projects,
+  statusDecisions,
+  workAssessments,
 } from "@paperclipai/db";
 import { pendingCardAddressedTo } from "../../../services/addressed-interaction-card.js";
 import { ISSUE_DISPOSITION_REPAIR_RETRY_REASON, isUuidLike } from "@paperclipai/shared";
@@ -81,6 +85,7 @@ import {
 import { parseIssueExecutionState } from "../../../services/issue-execution-policy.js";
 import { decideQueuedRunStaleness, decideScheduledRetryGate } from "../domain/policy.js";
 import type {
+  GateDecision,
   QueuedRunFacts,
   ReviewParticipantFacts,
   RetryReasonKind,
@@ -1041,6 +1046,56 @@ export function createPostgresRunDispatchAdapter(
     await issueService(tx).clearCheckoutRunIfTerminal(issueId, run.companyId, run.id);
   }
 
+  // The stale-lock sweep may get there before the comment and clear BOTH
+  // locks. A persisted workspace owner still prevents the queued claim, so
+  // keep the same attempt scheduled until cleanup or the handoff deadline.
+  async function capPromotionGate(tx: Db, run: HeartbeatRun, facts: ScheduledRetryFacts, gate: GateDecision,
+    now: Date, publications: ActivityPublication[]): Promise<GateDecision | null> {
+    const { issueId, issueExecutionRunId, issueCheckoutRunId } = facts;
+    const source = run.retryOfRunId;
+    if ((!gate.allowed && gate.errorCode !== "issue_execution_lock_changed") || !issueId || !source ||
+        run.scheduledRetryReason !== NATIVE_TOOL_CALL_LIMIT_CODE || run.contextSnapshot?.livenessContinuationSourceRunId !== source ||
+        facts.issueStatus !== "in_progress" || facts.issueAssigneeAgentId !== run.agentId ||
+        [issueExecutionRunId, issueCheckoutRunId].some(id => id && id !== source && id !== run.id)) return gate;
+
+    // A preserve decision leaves the prior task version and decision id in place.
+    // An old retry must not turn a newer decision into a board handoff.
+    const [prior] = await tx.select({ status: heartbeatRuns.status,
+      hasOwner: sql<boolean>`${heartbeatRuns.runnerProfileJson}->>'nativeWorkspaceFinalizationOwner' is not null`,
+      blocker: sql<unknown>`${workAssessments.assessmentJson}->'blocker'` })
+      .from(heartbeatRuns).innerJoin(nativeRunFinalizations, eq(nativeRunFinalizations.runId, heartbeatRuns.id))
+      .innerJoin(statusDecisions, eq(statusDecisions.id, nativeRunFinalizations.decisionId))
+      .innerJoin(workAssessments, eq(workAssessments.id, nativeRunFinalizations.assessmentId))
+      .innerJoin(issues, eq(issues.id, nativeRunFinalizations.issueId)).where(and(
+        eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.id, source), eq(heartbeatRuns.agentId, run.agentId),
+        eq(heartbeatRuns.nativeIssueId, issueId), eq(heartbeatRuns.runtimeMode, "native"),
+        eq(nativeRunFinalizations.companyId, run.companyId), eq(nativeRunFinalizations.issueId, issueId),
+        eq(nativeRunFinalizations.phase, "committed"), eq(statusDecisions.applicationState, "applied"),
+        eq(statusDecisions.reasonCode, NATIVE_TOOL_CALL_LIMIT_CODE), eq(workAssessments.priorStatusVersion, issues.statusVersion),
+        sql`${workAssessments.priorDecisionId} is not distinct from ${issues.lastStatusDecisionId}`));
+    if (!prior || (gate.allowed && !prior.hasOwner)) return gate;
+
+    const wait = parseObject(run.resultJson?.executionWait);
+    const terminal = TERMINAL_HEARTBEAT_RUN_STATUSES.has(prior.status);
+    const firstPendingAt = wait.runId === source && typeof wait.firstPendingAt === "number"
+      ? wait.firstPendingAt : terminal ? now.getTime() : undefined;
+    if (!terminal || firstPendingAt === undefined || now.getTime() - firstPendingAt < HELD_RECOVERY_BOUND_MS) {
+      await deferForExecutionOwnerInTx(tx, run, issueId, source, now, NATIVE_TOOL_CALL_LIMIT_CONTINUATION_DELAY_MS, firstPendingAt);
+      return null;
+    }
+
+    // Elapsed time authorizes a handoff, never retirement of a workspace owner.
+    const blocker = parseObject(prior.blocker);
+    const action = blocker.ownerKind === "external" && typeof blocker.unblockAction === "string" && blocker.unblockAction.trim()
+      ? redactNativeResultText(blocker.unblockAction)
+      : "Check that the previous run finished workspace cleanup before retrying this task.";
+    await issueService(tx).update(issueId, { companyGuard: run.companyId, status: "blocked",
+      expectedExecutionLock: { executionRunId: issueExecutionRunId, checkoutRunId: issueCheckoutRunId ?? null },
+      unblockDescriptor: { owner: "board", action } }, tx, publications);
+    return { allowed: false, issueId, errorCode: NATIVE_TOOL_CALL_LIMIT_CLEANUP_TIMEOUT, details: { sourceRunId: source },
+      reason: "The previous run has not finished workspace cleanup. The task is waiting for a person." };
+  }
+
   async function promoteOrCancelDueRetry(
     input: PromoteOrCancelDueRetryInput,
   ): Promise<PromoteScheduledRetryOutcome> {
@@ -1097,7 +1152,8 @@ export function createPostgresRunDispatchAdapter(
           : { outcome: { outcome: "not_promoted" as const }, telemetryRun: null };
       }
 
-      const gate = decideScheduledRetryGate(factsResult.facts, now);
+      const gate = await capPromotionGate(tx, run, factsResult.facts, decideScheduledRetryGate(factsResult.facts, now), now, publications);
+      if (!gate) return { outcome: { outcome: "not_promoted" as const }, telemetryRun: null };
 
       // Preserve legacy transient retry behavior for runs that only carry a
       // loose task context rather than a persisted issue row: a missing
@@ -1111,17 +1167,6 @@ export function createPostgresRunDispatchAdapter(
         factsResult.facts.retryReasonKind !== "native_safe_replacement";
 
       if (!gate.allowed && !isLegacyMissingIssueException) {
-        // Finalization schedules the cap successor before heartbeat releases the
-        // predecessor. Keep this attempt only if that source is the sole obstacle;
-        // a different checkout or execution owner still cancels it.
-        const { issueExecutionRunId, issueCheckoutRunId, issueStatus } = factsResult.facts;
-        const source = run.retryOfRunId;
-        if (gate.errorCode === "issue_execution_lock_changed" && gate.issueId && source &&
-            run.scheduledRetryReason === NATIVE_TOOL_CALL_LIMIT_CODE && run.contextSnapshot?.livenessContinuationSourceRunId === source &&
-            issueStatus === "in_progress" && [issueExecutionRunId, issueCheckoutRunId].every(id => !id || id === source || id === run.id)) {
-          await deferForExecutionOwnerInTx(tx, run, gate.issueId, source, now, NATIVE_TOOL_CALL_LIMIT_CONTINUATION_DELAY_MS);
-          return { outcome: { outcome: "not_promoted" as const }, telemetryRun: null };
-        }
         // A pending response can close the gate before dependency evaluation.
         const removalWait = gate.issueId && (gate.errorCode === "issue_dependencies_blocked" || gate.errorCode === "issue_waiting_for_response")
           ? await settleRefusedRemoval(tx, run, gate.issueId, "pending") : undefined;
@@ -1533,10 +1578,11 @@ export function createPostgresRunDispatchAdapter(
     return deferForExecutionOwnerInTx(tx, run, issueId, blocker.runId, now, 30_000);
   }
 
-  async function deferForExecutionOwnerInTx(tx: Db, run: HeartbeatRun, issueId: string, ownerRunId: string | null, now: Date, delayMs: number) {
+  async function deferForExecutionOwnerInTx(tx: Db, run: HeartbeatRun, issueId: string, ownerRunId: string | null, now: Date, delayMs: number,
+    firstPendingAt?: number) {
     const previousWait = parseObject(run.resultJson?.executionWait);
     const scheduledRetryAt = new Date(now.getTime() + delayMs);
-    const executionWait = { issueId, runId: ownerRunId, cause: "execution_owner_active" };
+    const executionWait = { issueId, runId: ownerRunId, cause: "execution_owner_active", firstPendingAt };
     await notifyScheduledRetryCancellation(tx, { companyId: run.companyId, runId: run.id });
     if (run.status === "queued") await notifyUnsafeWorkspaceExportRecovery(tx, { companyId: run.companyId, issueId });
     const [waiting] = await tx.update(heartbeatRuns)

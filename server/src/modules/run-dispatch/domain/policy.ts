@@ -63,6 +63,7 @@ export type ScheduledRetryGateErrorCode =
   | "issue_paused"
   | "issue_dependencies_blocked"
   | "issue_disposition_repair_superseded"
+  | "pi_tool_call_limit_cleanup_timeout"
   | "issue_waiting_for_response";
 
 export type GateDecision =
