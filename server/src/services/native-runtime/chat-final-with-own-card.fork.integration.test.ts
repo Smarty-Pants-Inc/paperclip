@@ -632,6 +632,32 @@ suite("the final text of a chat run that makes its own card or ends yielded", ()
     expect(await wakesFor(settled.agentId, settled.steerId!)).toBe(0);
   }, 60_000);
 
+  // The person answers the card while the turn still works; the run's end finds it answered, so the message is the answer's to carry. The agent is then
+  // paused before the answer is delivered: a person's message to a paused agent is saved for when it resumes, and so must the answer be.
+  it("an answer given during the turn to a card that took the message up survives a paused agent: its wake is saved, bound to the message", async () => {
+    const settled = await chatRun({ disposition: "yielded", ownCard: true, finalThenSteer: "before", cardLeftPending: true, drain: true,
+      aroundRelease: async chat => {
+        await db.insert(companyMemberships).values({ companyId: chat.companyId, principalId: chat.userId, principalType: "user", status: "active", membershipRole: "owner" });
+        await db.update(companies).set({ defaultResponsibleUserId: chat.userId }).where(eq(companies.id, chat.companyId));
+        await issueThreadInteractionService(db).answerQuestions({ id: chat.issueId, companyId: chat.companyId, status: "in_review" }, chat.cardId,
+          { answers: [{ questionId: "q1", optionIds: ["yes"] }] }, { userId: chat.userId });
+        await chat.release();
+      } });
+    // The run's end gave nothing back: the answered card took the message up.
+    expect(settled.released).toEqual([]);
+    await db.update(agents).set({ status: "paused" }).where(eq(agents.id, settled.agentId));
+    const delivery = questionResponseDeliveryService(db, { heartbeat: heartbeatService(db) });
+    await delivery.deliver(settled.cardId!).catch(() => null);
+    await delivery.deliver(settled.cardId!).catch(() => null);
+    const [wake] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.idempotencyKey, `question-response:${settled.cardId}`));
+    expect(wake?.status).toBe("deferred_issue_execution");
+    const context = ((wake!.payload ?? {}) as Record<string, unknown>)._paperclipWakeContext as Record<string, unknown>;
+    expect(context.interactionId).toBe(settled.cardId);
+    expect(context.sourceCommentId).toBe(settled.steerId);
+    // Bound to the message, not presenting it again.
+    expect(queuedCommentIdsFromWakePayload(wake!.payload)).toEqual([]);
+  }, 60_000);
+
   it("control: the answer to a card that did not take the message up (it entered after the card's tool call) still presents the message", async () => {
     const settled = await chatRun({ disposition: "yielded", ownCard: true, finalThenSteer: "before", cardLeftPending: true, steerEnteredAfterCard: true });
     expect(settled.released).toEqual([settled.steerId]);
