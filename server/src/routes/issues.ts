@@ -60,7 +60,7 @@ import { listIssueStatusBlockerAttention } from "../services/issue-status-presen
 import { assertHandedOffRunTaskOwnership } from "../run-task-ownership.js";
 import { recordNativeHumanSelfHandoff } from "../services/native-runtime/native-human-self-handoff.js";
 import { recordChildTaskRead, recordChildTaskReads } from "../services/native-runtime/native-child-completion-delivery.js";
-import { recordCompletedHandoffRead, recordCompletedHandoffReads } from "../services/chat-completion-delivery.js";
+import { recordCompletedHandoffRead, recordCompletedHandoffReads, recordHandoffCommentRead } from "../services/chat-completion-delivery.js";
 import { recordDeclinedInteractionRead } from "../services/chat-interaction-outcome-report.js";
 import { recordInteractionResponseRead } from "../services/queued-interaction-response.js";
 import { runRetainsIssueIdentity } from "../services/task-repository-acquisition.js";
@@ -19737,10 +19737,18 @@ export function issueRoutes(
     return redactForIssue(issue.id, payload);
   }
 
+  async function recordCommentRead(req: Request, task: Pick<IssueRouteSnapshot, "companyId" | "id" | "status" | "statusVersion">) {
+    if (req.actor.type !== "agent" || !req.actor.agentId || !req.actor.runId || !isUuidLike(req.actor.runId)) return;
+    await recordHandoffCommentRead(db, { companyId: task.companyId, agentId: req.actor.agentId, runId: req.actor.runId, task })
+      .catch(error => logger.warn({ err: error, runId: req.actor.runId }, "could not record the completed handoff a run read through comments"));
+  }
+
   router.get("/issues/:id/recent-comments", async (req, res) => {
     const issue = await getAccessibleResource(req, res, getIssueById(req, req.params.id as string), "Issue not found");
     if (!issue || !(await assertIssueReadAllowed(req, res, issue))) return;
-    res.json(await readRecentComments(issue));
+    const recent = await readRecentComments(issue);
+    if (recent.comments.length) await recordCommentRead(req, issue);
+    res.json(recent);
   });
 
   router.get("/issues/:id/comments", async (req, res) => {
@@ -19782,13 +19790,13 @@ export function issueRoutes(
       }),
       loadAntigravitySwarmCommentMarkers(db, issue.companyId, issue.id),
     ]);
-    res.json(
-      await runRedactions.redactForIssue(
-        issue.companyId,
-        issue.id,
-        applyAntigravitySwarmMarkers(comments, swarmMarkers),
-      ),
+    const result = await runRedactions.redactForIssue(
+      issue.companyId,
+      issue.id,
+      applyAntigravitySwarmMarkers(comments, swarmMarkers),
     );
+    if (result.length) await recordCommentRead(req, issue);
+    res.json(result);
   });
 
   /** Maps a wake-queue queued-comment mutation error onto the same HTTP error the route threw before this mutation moved into the module. */
@@ -21824,7 +21832,9 @@ export function issueRoutes(
       return;
     }
     const [marked] = await withAntigravitySwarmMarkers(db, issue.companyId, issue.id, [comment]);
-    res.json(await runRedactions.redactForIssue(issue.companyId, issue.id, marked));
+    const result = await runRedactions.redactForIssue(issue.companyId, issue.id, marked);
+    await recordCommentRead(req, issue);
+    res.json(result);
   });
 
   router.delete("/issues/:id/comments/:commentId", async (req, res) => {

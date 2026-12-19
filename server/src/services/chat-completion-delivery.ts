@@ -6,6 +6,7 @@ import { agents, agentWakeupRequests, chatCompletionDeliveries as deliveries, ch
   heartbeatRunEvents, heartbeatRuns, issueComments, issueDocuments, issueThreadInteractions, issues, type Db } from "@paperclipai/db";
 import { extractIssueReferenceMatches } from "@paperclipai/shared";
 import { appendHeartbeatRunEventBatch } from "./heartbeat-run-events.js";
+import { boundRunIssueIdSql } from "./run-task-binding.js";
 import { conflict, forbidden, notFound } from "../errors.js";
 import { parseNativeExecutionInput } from "../vendor/paperclip-runner/index.js";
 import type { NativeRestartRecoveryClaim } from "./native-runtime/native-restart-recovery.js";
@@ -204,26 +205,42 @@ export async function isCompletedOnboardingHandoffWake(db: Connection, input: {
     children.every(child => ["done", "cancelled"].includes(child.status));
 }
 
+type HandoffReader = { companyId: string; agentId: string; runId: string };
+type HandoffTask = { id: string; status: string; statusVersion?: number | null };
+
+/** A comment read counts only in the originating chat turn while this completion is still owed. */
+export async function recordHandoffCommentRead(db: Db, input: HandoffReader & { task: HandoffTask }) {
+  const { task } = input;
+  if (task.status !== "done" || typeof task.statusVersion !== "number") return;
+  const [owed] = await db.select({ taskId: handoffs.taskId }).from(handoffs)
+    .innerJoin(deliveries, and(eq(deliveries.companyId, handoffs.companyId), eq(deliveries.taskId, handoffs.taskId)))
+    .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.companyId, handoffs.companyId), eq(heartbeatRuns.agentId, handoffs.agentId),
+      eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.status, "running"),
+      sql`${boundRunIssueIdSql()} = ${handoffs.conversationId}::text`,
+      sql`${heartbeatRuns.contextSnapshot}->'conversationSessionGeneration' = to_jsonb(${handoffs.sessionGeneration})`))
+    .where(and(eq(handoffs.taskId, task.id), eq(handoffs.companyId, input.companyId), eq(handoffs.agentId, input.agentId),
+      inArray(deliveries.status, [...pending]), lte(deliveries.statusVersion, task.statusVersion))).limit(1);
+  if (owed) await appendCompletedHandoffReads(db, input, [task]);
+}
+
 /** Records that the conversation agent read a handed-off task in its done state. The
  * completion turn uses this to recognize a completion that an earlier reply reported. */
-export async function recordCompletedHandoffRead(db: Db, input: {
-  companyId: string; agentId: string; runId: string;
-  task: { id: string; status: string; statusVersion?: number | null };
-}) {
+export async function recordCompletedHandoffRead(db: Db, input: HandoffReader & { task: HandoffTask }) {
   await recordCompletedHandoffReads(db, { ...input, tasks: [input.task] });
 }
 
 /** One lookup and one event append statement for a batch; payloads stay compatible with single reads. */
-export async function recordCompletedHandoffReads(db: Db, input: {
-  companyId: string; agentId: string; runId: string;
-  tasks: ReadonlyArray<{ id: string; status: string; statusVersion?: number | null }>;
-}) {
+export async function recordCompletedHandoffReads(db: Db, input: HandoffReader & { tasks: readonly HandoffTask[] }) {
   const completed = input.tasks.filter(task => task.status === "done" && typeof task.statusVersion === "number");
   if (!completed.length) return;
   const rows = await db.select({ taskId: handoffs.taskId }).from(handoffs)
     .where(and(inArray(handoffs.taskId, completed.map(task => task.id)), eq(handoffs.companyId, input.companyId), eq(handoffs.agentId, input.agentId)));
   const matching = new Set(rows.map(row => row.taskId));
-  await appendHeartbeatRunEventBatch(db, completed.filter(task => matching.has(task.id)).map(task => ({
+  await appendCompletedHandoffReads(db, input, completed.filter(task => matching.has(task.id)));
+}
+
+async function appendCompletedHandoffReads(db: Db, input: HandoffReader, tasks: readonly HandoffTask[]) {
+  await appendHeartbeatRunEventBatch(db, tasks.map(task => ({
     companyId: input.companyId, runId: input.runId, agentId: input.agentId,
     eventType: COMPLETED_HANDOFF_READ_EVENT, stream: "system", level: "info",
     payload: { taskId: task.id, statusVersion: task.statusVersion },
