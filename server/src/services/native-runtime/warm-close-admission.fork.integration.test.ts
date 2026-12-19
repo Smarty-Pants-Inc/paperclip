@@ -12,6 +12,7 @@ import { createMaintenanceS3Boundary } from "../../__tests__/helpers/maintenance
 import { heartbeatService } from "../heartbeat.js";
 import { createLifecycleDriver } from "../agent-lifecycle-driver.js";
 import { issueTreeControlService } from "../issue-tree-control.js";
+import { closeProcessRunAdmission, resetProcessRunAdmissionForTests } from "../heartbeat/run-admission.js";
 import { deliverPendingPauseResumes, pauseResumeWakeKey, resumePauseInterruptedWork } from "../issue-tree-resume.js";
 import { environmentRuntimeService } from "../environment-runtime.js";
 import { leaseReleaseStatusForRunStatus } from "../heartbeat/run-control.js";
@@ -320,12 +321,21 @@ describeEmbeddedPostgres("admission during a warm close", () => {
             else expect((await task()).status).not.toBe("blocked");
             expect(notices).toEqual([{ companyId, requestId: savedWake!.id, immediate: true }]);
             if (pause) {
-              // The normal continuation worker must find this restart without a second board action.
+              // A second pause after the receipt must still veto delivery. Only the
+              // worker dispatches: stop the local process from executing that new run.
+              expect((await stopped()).resultJson?.treeHoldResume).toMatchObject({ state: "pending", holdId: pause.hold.id });
+              const second = await tree.createHold(companyId, issueId, { mode: "pause", actor });
               await deliverPendingPauseResumes(db, heartbeat.wakeup);
-              await deliverPendingPauseResumes(db, heartbeat.wakeup);
-              expect(await restart()).toMatchObject([{ reason: "issue_tree_resumed", agentId,
-                payload: { holdId: pause.hold.id, issueId, interruptedRunId: waiter } }]);
-              expect((await stopped()).resultJson?.treeHoldResume).toMatchObject({ state: "delivered", holdId: pause.hold.id });
+              expect(await restart()).toEqual([]);
+              await tree.releaseHold(companyId, issueId, second.hold.id, { actor });
+              closeProcessRunAdmission();
+              try {
+                await deliverPendingPauseResumes(db, heartbeat.wakeup);
+                await deliverPendingPauseResumes(db, heartbeat.wakeup);
+                expect(await restart()).toMatchObject([{ reason: "issue_tree_resumed", agentId,
+                  payload: { holdId: pause.hold.id, issueId, interruptedRunId: waiter } }]);
+                expect((await stopped()).resultJson?.treeHoldResume).toMatchObject({ state: "delivered", holdId: pause.hold.id });
+              } finally { resetProcessRunAdmissionForTests(); }
             } else expect(await restart()).toEqual([]);
           } finally { unsubscribe(); }
         }

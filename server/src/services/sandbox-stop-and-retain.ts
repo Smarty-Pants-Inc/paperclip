@@ -274,7 +274,7 @@ export async function settleStopOnlyCleanup(db: Db, lease: Lease, options: { att
       // Settlement has its own savepoint. Surface a failed correction only after
       // committing the provider receipt: it must never cause another stop RPC.
       try {
-        await settleCancelledLegacyPreparation(connection, { run, providerDispatchStarted: false });
+        await settleCancelledLegacyPreparation(connection, { run, providerDispatchStarted: false, queuePauseResume: true });
       } catch (error) { settlementFailure = { error }; }
     }
     return released;

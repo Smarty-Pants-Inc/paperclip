@@ -218,10 +218,21 @@ export async function resumeIfPauseAlreadyReleased(db: Db, input: {
   });
 }
 
+/** A delayed release can clear the false execution hold after the board's Resume
+ * already checked it. Arm the existing delivery worker in the receipt transaction.
+ * There is no dispatcher to wait out: the first pass can claim it immediately. */
+export async function queueSettledPauseResume(db: Db, companyId: string, issueId: string, runId: string) {
+  const target = await issueTreeControlService(db).findOwedPauseResume(companyId, issueId);
+  if (target?.interruptedRunId !== runId || target.unfinished) return;
+  await setResumeState(db, { companyId, runId,
+    next: { holdId: target.holdId, state: "pending", claimedAt: new Date().toISOString(), awaitingDispatch: true } });
+}
+
 function pendingResumePredicate(staleBefore: Date) {
   return and(resumableRunStatus(),
     sql`${heartbeatRuns.resultJson}->'treeHoldResume'->>'state' = 'pending'`,
-    sql`(${heartbeatRuns.resultJson}->'treeHoldResume'->>'claimedAt')::timestamptz <= ${staleBefore.toISOString()}::timestamptz`);
+    or(sql`${heartbeatRuns.resultJson}->'treeHoldResume'->'awaitingDispatch' = 'true'::jsonb`,
+      sql`(${heartbeatRuns.resultJson}->'treeHoldResume'->>'claimedAt')::timestamptz <= ${staleBefore.toISOString()}::timestamptz`));
 }
 
 /** True while a claimed resume has no durable receipt yet. */

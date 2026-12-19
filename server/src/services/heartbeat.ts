@@ -6,6 +6,7 @@ import { ConfigurationSupersededFailure } from "./heartbeat/execution-configurat
 import { CONFIGURATION_SUPERSEDED_EVENT, parkConfigurationSupersession, requeueConfigurationSupersession, recoverConfigurationSupersessions } from "./heartbeat/configuration-supersession.js";
 import { settlePreDispatchStopRecovery } from "./heartbeat/pre-dispatch-stop-settlement.js";
 import { readRunCancellation } from "./run-cancellation.js";
+import { isGovernancePauseStop } from "./governance-pause-stop.js";
 import { registerCompletedTurnCleanupResumer } from "./native-runtime/completed-turn-cleanup-hold-settlement.js";
 import { endStorageOutageWaitOn, reportStorageOutageWaitsTo, runInOwnStorageScope } from "../storage/storage-unavailable.js";
 import { createStorageWaitNotice } from "./heartbeat/storage-wait-notice.js";
@@ -4996,7 +4997,8 @@ export function heartbeatService(
             (latestRun.resultJson?.cancelledByActorType === "user" ||
               parseObject(parseObject(latestRun.resultJson?.cancellation).initiator).type === "user");
           const interruptedPreparation = latestRun?.runtimeMode === "legacy" &&
-            (latestRun.errorCode === "agent_paused" || latestRun.errorCode === "operator_interrupted") &&
+            (latestRun.errorCode === "agent_paused" || latestRun.errorCode === "operator_interrupted" ||
+              (latestRun.errorCode === "cancelled" && isGovernancePauseStop(latestRun))) &&
             readRunCancellation(latestRun.resultJson)?.expected === true;
           if (latestRun?.status === "cancelled" && (userStop || interruptedPreparation) &&
               !legacyAdapterEntered && !nativeDispatchStarted && !nativeOwnershipHeld) {

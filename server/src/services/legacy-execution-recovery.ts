@@ -535,7 +535,7 @@ export async function recordInterruptedPreparationContinuation(db: Db, run: Pick
  * retained execution reference must agree; otherwise the hold stays in force.
  */
 export async function settleCancelledLegacyPreparation(
-  db: Db, input: { run: Run; providerDispatchStarted: boolean },
+  db: Db, input: { run: Run; providerDispatchStarted: boolean; queuePauseResume?: boolean },
 ): Promise<Run | null> {
   if (input.providerDispatchStarted || input.run.runtimeMode !== "legacy" || input.run.status !== "cancelled") return null;
   const issueId = input.run.issueId ?? input.run.contextSnapshot?.issueId;
@@ -628,6 +628,10 @@ export async function settleCancelledLegacyPreparation(
         action: "issue.recovery_action_resolved", entityType: "issue", entityId: task.id, agentId: run.agentId, runId: run.id,
         details: { reason: "legacy_cancelled_before_adapter", recoveryActionIds: resolved.map(r => r.id) },
       });
+    }
+    if (input.queuePauseResume && operatorStop) {
+      const { queueSettledPauseResume } = await import("./issue-tree-resume.js");
+      await queueSettledPauseResume(tx as unknown as Db, run.companyId, task.id, run.id);
     }
     return settled;
   });
