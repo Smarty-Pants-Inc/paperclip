@@ -7055,8 +7055,10 @@ export function agentRoutes(
       },
     });
 
+    const peerWake = req.actor.type === "agent" && req.actor.agentId !== agent.id;
     if (!run) {
-      res.status(202).json(await opts.skippedResponse(agent, wakePayload, wakeSkipReason));
+      res.status(202).json(peerWake ? { status: "skipped", reason: wakeSkipReason }
+        : await opts.skippedResponse(agent, wakePayload, wakeSkipReason));
       return;
     }
 
@@ -7090,7 +7092,8 @@ export function agentRoutes(
       });
     }
 
-    res.status(202).json(withoutRunLogBookkeeping(run));
+    // Permission to wake a peer is not permission to read its saved session or dispatch context.
+    res.status(202).json(peerWake ? { id: run.id, status: run.status } : withoutRunLogBookkeeping(run));
   };
 
   router.post("/agents/:id/wakeup", validate(wakeAgentSchema), async (req, res) => {
@@ -7152,7 +7155,10 @@ export function agentRoutes(
         contextSnapshot.resumeIntent = true;
       }
     }
+    const peerWake = req.actor.type === "agent" && req.actor.agentId !== agent.id;
+    let skipReason: string | null = null;
     const wakeOpts: Parameters<typeof heartbeat.wakeup>[1] = {
+      ...(peerWake ? { onSkip: (reason: string) => { skipReason = reason; } } : {}),
       ...(req.actor.type === "board" ? { manualUserWake: true } : {}),
       source: "on_demand",
       triggerDetail: typeof body.triggerDetail === "string" ? body.triggerDetail as "manual" | "system" | "ping" | "callback" : "manual",
@@ -7174,7 +7180,7 @@ export function agentRoutes(
     const run = await heartbeat.wakeup(id, wakeOpts);
 
     if (!run) {
-      res.status(202).json({ status: "skipped" });
+      res.status(202).json(peerWake ? { status: "skipped", reason: skipReason } : { status: "skipped" });
       return;
     }
 
@@ -7208,7 +7214,7 @@ export function agentRoutes(
       });
     }
 
-    res.status(202).json(withoutRunLogBookkeeping(run));
+    res.status(202).json(peerWake ? { id: run.id, status: run.status } : withoutRunLogBookkeeping(run));
   });
 
   router.post("/agents/:id/claude-login", async (req, res) => {
