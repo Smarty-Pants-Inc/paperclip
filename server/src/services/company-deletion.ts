@@ -121,8 +121,8 @@ function runHistoryRetained() {
   });
 }
 
-function recordsRetained() {
-  return conflict("This company has saved messages or dependent records. Leave or pause the company instead of deleting it.", {
+function recordsRetained(reason: string) {
+  return conflict(`This company has ${reason}. Leave or pause the company instead of deleting it.`, {
     code: "company_records_retained",
   });
 }
@@ -149,11 +149,20 @@ async function refuseWhileRetained(tx: DeletionTx, companyId: string) {
 
   // Preserve the records that blocked deletion in the catalog exercise.
   // Removing a service's row, for example, does not stop its process.
-  const dependencies = [workspaceRuntimeServices, inboxDismissals, completionContracts, decisionArchiveNotificationOutbox,
-    secretAccessEvents, grokBotDispatches, grokBotRoutines, managedAgentProfiles];
-  const checks = dependencies.map(table => sql`exists (select 1 from ${table} where ${table.companyId} = ${companyId})`);
-  const [blocked] = await tx.execute(sql`select 1 where ${sql.join(checks, sql` or `)}`);
-  if (blocked) throw recordsRetained();
+  const dependencies = [
+    [workspaceRuntimeServices, "workspace service records"],
+    [inboxDismissals, "inbox dismissals"],
+    [completionContracts, "task completion contracts"],
+    [decisionArchiveNotificationOutbox, "decision archive notifications"],
+    [secretAccessEvents, "credential access audit records"],
+    [grokBotDispatches, "bot dispatch records"],
+    [grokBotRoutines, "bot routines"],
+    [managedAgentProfiles, "managed agent profiles"],
+  ] as const;
+  const checks = dependencies.map(([table, reason]) =>
+    sql`when exists (select 1 from ${table} where ${table.companyId} = ${companyId}) then ${reason}::text`);
+  const [blocked] = await tx.execute<{ reason: string | null }>(sql`select case ${sql.join(checks, sql` `)} end as reason`);
+  if (blocked?.reason) throw recordsRetained(blocked.reason);
   await refuseWhileBoardNotesRetained(tx, companyId);
 }
 
@@ -161,11 +170,11 @@ async function refuseWhileBoardNotesRetained(tx: DeletionTx, companyId: string) 
   const [note] = await tx.select({ id: issueComments.id }).from(issueComments).where(and(
     eq(issueComments.companyId, companyId), or(isNotNull(issueComments.authorUserId), isNotNull(issueComments.onBehalfOfUserId)),
   )).limit(1);
-  if (note) throw recordsRetained();
+  if (note) throw recordsRetained("user-authored issue comments");
   const [approvalNote] = await tx.select({ id: approvalComments.id }).from(approvalComments).where(and(
     eq(approvalComments.companyId, companyId), isNotNull(approvalComments.authorUserId),
   )).limit(1);
-  if (approvalNote) throw recordsRetained();
+  if (approvalNote) throw recordsRetained("user-authored approval comments");
 }
 
 /**
