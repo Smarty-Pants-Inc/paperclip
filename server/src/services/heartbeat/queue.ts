@@ -6443,6 +6443,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         },
         {
           saved: () => admission?.saved?.(),
+          onDeferredIssueWake: opts.onDeferredIssueWake,
           publishIssueActivity() {
             for (const publication of issueActivityPublications) publishActivity(publication);
           },
