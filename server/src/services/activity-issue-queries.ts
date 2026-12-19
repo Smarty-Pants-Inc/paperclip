@@ -222,8 +222,14 @@ function buildMatchedRunsUnionSql(input: {
         (
           select hr2.id as run_id, hr2.created_at
           from activity_candidate_runs al_runs
-          inner join ${heartbeatRuns} hr2
-            on hr2.id = al_runs.run_id and hr2.company_id = ${companyId}::uuid
+          -- Keep the unique lookup lateral: otherwise a custom plan can test ownership
+          -- on every run of every agent before joining the distinct activity ids.
+          cross join lateral (
+            select r.id, r.created_at, r.company_id, r.agent_id, r.native_issue_id, r.issue_id, r.context_snapshot
+            from ${heartbeatRuns} r
+            where r.id = al_runs.run_id and r.company_id = ${companyId}::uuid
+            limit 1
+          ) hr2
           inner join ${agents} ag2
             on ag2.id = hr2.agent_id and ag2.company_id = hr2.company_id
           where hr2.issue_id is distinct from ${issueIdUuidExpr}
