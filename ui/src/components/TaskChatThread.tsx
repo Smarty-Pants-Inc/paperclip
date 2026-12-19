@@ -3447,14 +3447,22 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       }
       // Keep the same segment owner while activeRun disappears ahead of the
       // terminal summary; otherwise a second settling tail bypasses dedupe.
+      // That holds when the next run (a reviewer, say) is already live: its
+      // start can reach the page before this run's end does. Only the live
+      // run's own earlier attempts belong to its tail.
       const openSegments = isNativePaperclipRunnerRun(source) && (source.status === "queued" || source.id === liveRun?.id ||
-        (!liveRun && (source.id === settlingRun?.id || liveSeenRef.current.has(source.id)) && !isTerminalRunStatus(source.status)));
+        ((source.id === settlingRun?.id || liveSeenRef.current.has(source.id)) && !isTerminalRunStatus(source.status) &&
+          !runChainIdsById.get(liveRun?.id ?? "")?.includes(source.id)));
       if (!isTerminalRunStatus(source.status) && !openSegments) continue;
       if (liveRun && runChainIdsById.get(liveRun.id)?.includes(source.id) && !openSegments && !isNativePaperclipRunnerRun(source)) continue;
       const entries = transcriptByRun.get(source.id) ?? [];
+      // Before history has this run, read it from its own live record, never another run's:
+      // the reviewer that is live must not become the author of the worker's words.
+      const ownLiveRecord = [liveRun, settlingRun, activeRun, ...(liveRuns ?? [])].find(run => run?.id === source.id);
       const meta: NonNullable<TaskChatThreadProps["linkedRuns"]>[number] | undefined = linkedRunMetaById.get(source.id) ??
-        (openSegments && liveRun ? { ...liveRun, runId: source.id } :
-          settlingRun?.id === source.id ? { ...settlingRun, runId: source.id } : undefined);
+        (ownLiveRecord ? { ...ownLiveRecord, runId: source.id } : undefined);
+      // A run kept open only because this page saw it live waits for its own record.
+      if (!meta && openSegments && source.status !== "queued" && source.id !== liveRun?.id) continue;
       if (missingOutputRunIds.has(source.id)) {
         const item: TaskChatMarkerItem = {
           id: `${source.id}:history-missing`, kind: "marker", variant: "interrupted",
@@ -4683,6 +4691,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     requestCommentByRun,
     liveRun,
     settlingRun,
+    activeRun,
+    liveRuns,
     transcriptByRun,
     cutLogRunIds,
     missingOutputRunIds,
