@@ -1,4 +1,5 @@
 import { safeErrorCauseCode } from "./safe-error-cause.js";
+import { hasBoundToolOutputHold, mirrorCommittedHold, persistToolOutputHold, recordHeldExpiries, type ToolOutputRefusal } from "./tool-output-hold.js";
 import { isNativeRunnerCheckpointOwnershipLossCode, nativeRunnerCheckpointError } from "./checkpoint-errors.js";
 import { AGENT_OBSERVABILITY_ENV_KEYS } from "../drivers/agent-observability.js";
 import { CERTIFICATE_ENVIRONMENT_KEYS, configuredEnvironment } from "../configured-environment.js";
@@ -92,7 +93,10 @@ const maxJournalCommands = maxCommands + retirementCommandReserve;
 const maxCommandsAtAttach = 32;
 const maxEventsPerAck = 64;
 class CommandJournalLimitError extends Error {
-  constructor(readonly code: "command_payload_too_large" | "command_journal_full") {
+  constructor(
+    readonly code: "command_payload_too_large" | "command_journal_full",
+    readonly originalNotReturned?: { bytes: number; sha256: string },
+  ) {
     super(`Durable PRP command journal bound exceeded: ${code}.`);
   }
 }
@@ -372,6 +376,8 @@ export interface DurablePrpControlPlaneOptions {
     readonly warmTransitionId: string | null;
   }) => Promise<void>;
   semanticInputMode?: "dispatch" | "retain_only";
+  /** The enabled Pi transport may not dispatch without a server checkpoint writer. */
+  requireToolOutputAdmissions?: boolean;
   onSemanticToolInput?: (input: {
     readonly callId: string;
     readonly operationId: string;
@@ -420,6 +426,13 @@ export interface DurablePrpControlPlaneOptions {
 export type SemanticInputAdmission = "this_controller" | "earlier_controller";
 
 export interface DurablePrpCheckpoint {
+  /** Persist in the same transaction as the changed input records. The
+   * controller supplies the original identity, not a public event mapping. */
+  readonly toolOutputAdmissions?: readonly Readonly<{
+    runId: string; normalizedSessionId: string; runnerInstanceId: string;
+    sourceEventId: string; callId: string; operationId: string; turnId: string; itemId: string;
+    inputDigest: string; inputEventSha256: string;
+  }>[];
   /** Read-only protocol evidence. Does not grant attachment or execution authority. */
   readonly recoveryEvidence: {
     readonly runnerInstanceId: string;
@@ -1805,6 +1818,7 @@ function commandEvictionPlan(
 function unsettledSemanticInput(
   event: DurableRecoveryCommittedEvent,
   state: Pick<StoredCoreState, "identity" | "commands">,
+  expected: "completed" | "failed" = "completed",
 ): boolean {
   if (
     event.eventType !== "semantic_tool.input" &&
@@ -1838,9 +1852,9 @@ function unsettledSemanticInput(
     if (
       !command ||
       command.type !== "semantic_tool.result" ||
-      command.status !== "completed" ||
+      command.status !== expected ||
       !isRecord(command.result) ||
-      command.result.status !== "completed" ||
+      command.result.status !== expected ||
       command.result.commandId !== commandId ||
       command.result.controllerSeq !== command.controllerSeq ||
       command.result.commandType !== command.type
@@ -3357,6 +3371,10 @@ export class DurablePrpControlPlane {
   #semanticInputMode: "dispatch" | "retain_only";
   #semanticInputSourceRunId: string | null;
   readonly #authorityRunId: () => string | undefined;
+  readonly #requireToolOutputAdmissions: boolean;
+  #toolOutputAdmissions = false;
+  #controllerSourceEnabled = false;
+  #onToolOutputRefusal?: (refusal: ToolOutputRefusal) => Promise<void>;
   #onSemanticToolInput?: DurablePrpControlPlaneOptions["onSemanticToolInput"];
   #onCommittedEvent?: DurablePrpControlPlaneOptions["onCommittedEvent"];
   #recoverSemanticToolInput?: DurablePrpControlPlaneOptions["recoverSemanticToolInput"];
@@ -3430,6 +3448,7 @@ export class DurablePrpControlPlane {
     this.#semanticInputMode = options.authorityRunId !== undefined && options.authorityRunId !== options.identity.runId
       ? "retain_only" : options.semanticInputMode ?? "dispatch";
     this.#semanticInputSourceRunId = this.#semanticInputMode === "retain_only" ? options.identity.runId : null;
+    this.#requireToolOutputAdmissions = options.requireToolOutputAdmissions === true;
     this.#onSemanticToolInput = options.onSemanticToolInput;
     this.#onCommittedEvent = options.onCommittedEvent;
     this.#recoverSemanticToolInput = options.recoverSemanticToolInput;
@@ -3876,13 +3895,17 @@ export class DurablePrpControlPlane {
   }
 
   setCheckpointPersistence(persist: (checkpoint: DurablePrpCheckpoint) => Promise<void>,
-    options?: { loadRecord?: (runId: string, part: string) => Promise<string | null> }): void {
+    options?: { loadRecord?: (runId: string, part: string) => Promise<string | null>; toolOutputAdmissions?: boolean;
+      controllerSourceEnabled?: boolean; onToolOutputRefusal?: (refusal: ToolOutputRefusal) => Promise<void> }): void {
     if (this.#connections.size > 0 || this.#persistCheckpoint !== null) {
       throw new Error("runner_controller_persistence_already_active");
     }
     this.#store.useExternalPersistence();
     this.#persistCheckpoint = persist;
     this.#loadPersistedRecord = options?.loadRecord ?? null;
+    this.#toolOutputAdmissions = this.#requireToolOutputAdmissions && options?.toolOutputAdmissions === true;
+    this.#controllerSourceEnabled = options?.controllerSourceEnabled === true;
+    this.#onToolOutputRefusal = options?.onToolOutputRefusal;
     this.#publishedState = this.#captureCheckpointAndPublication().published;
     const core = this;
     this.#publishedStore = { path: this.#store.path, get state() { return core.#visibleState(); } };
@@ -3928,6 +3951,9 @@ export class DurablePrpControlPlane {
   }
 
   flushCheckpoint(): Promise<void> {
+    if (this.#protocolIntegrityError?.reason === "tool_output_custody_disposition_unmatched") {
+      return Promise.reject(this.#protocolIntegrityError);
+    }
     if (!this.#persistCheckpoint || this.#persistedRevision === this.#store.revision
       || this.#queuedRevision === this.#store.revision) {
       return this.#persistenceTail;
@@ -3980,7 +4006,35 @@ export class DurablePrpControlPlane {
       try {
         const timing = this.#commandTiming, startedAt = Date.now();
         const timed = timing !== null && timing.resultAt === undefined && timing.flushes.length < 16;
+        if (this.#toolOutputAdmissions && !this.#retainsSourceInputs() && checkpoint.runId === published.identity.runId) {
+          const admissions = this.#checkpointAdmissions(published.identity, checkpoint, base?.ackedSourceSeq ?? 0);
+          if (admissions.length) Object.assign(checkpoint, { toolOutputAdmissions: admissions });
+        }
         await persist(checkpoint);
+        if (this.#toolOutputAdmissions) {
+          // Use only this committed snapshot, not the possibly newer working
+          // state. Cold successors have already rotated the old authority.
+          for (const [key, text] of checkpoint.changedRecords) {
+            if (!key.startsWith("command:") || (!text.includes('"toolOutputHold"') && !text.includes('"expiredAfterHold"'))) continue;
+            const command = JSON.parse(text) as DurableRecoveryCoreCommand;
+            if (command.toolOutputHold) mirrorCommittedHold(published.identity, command);
+            if (command.type === "run.attach") {
+              for (const refusal of recordHeldExpiries(published.identity, command, this.#controllerSourceEnabled)) {
+                try {
+                  if (!this.#onToolOutputRefusal) throw new Error(refusal.code);
+                  await this.#onToolOutputRefusal(refusal);
+                } catch {
+                  // A disconnect alone would leave the caller waiting for an
+                  // attachment whose checkpoint is already committed. Signal
+                  // the permanent stop before any acknowledgement or work.
+                  const error = new NativeSessionProtocolIntegrityError(refusal.code);
+                  this.#failProtocolIntegrity(this.#eventOwner, error);
+                  throw error;
+                }
+              }
+            }
+          }
+        }
         if (timed) timing.flushes.push({ startedAt, endedAt: Date.now() });
         this.#lastCheckpointSnapshot = snapshot;
         this.#publishedState = published;
@@ -4084,6 +4138,31 @@ export class DurablePrpControlPlane {
     return pass;
   }
 
+  #checkpointAdmissions(origin: DurableRecoveryIdentity, checkpoint: DurablePrpCheckpoint, through: number) {
+    const admissions = [];
+    const {runId, normalizedSessionId, runnerInstanceId, turnId, itemId} = origin;
+    for (const [key, text] of checkpoint.changedRecords) {
+      if (!key.startsWith("event:") || !text.includes('"semantic_tool.input"')) continue;
+      const saved = JSON.parse(text) as DurableRecoveryCommittedEvent;
+      if (saved.eventType !== "semantic_tool.input" || (!checkpoint.reset && saved.sourceSeq <= through)) continue;
+      const event = saved.envelope.payload as PrpEvent;
+      // A retained source input is evidence for its prior owner, not a new
+      // dispatch by the target. Never derive the owner from the current box.
+      if (event.runId !== runId) continue;
+      const semantic = (event.payload as Record<string, unknown>).semantic_tool;
+      if (!isRecord(semantic) || typeof semantic.callId !== "string" || typeof semantic.operationId !== "string"
+        || event.normalizedSessionId !== normalizedSessionId || event.sourceInstanceId !== runnerInstanceId
+        || event.turnId !== turnId || event.itemId !== itemId || saved.sourceEventId !== event.sourceEventId
+        || !isRecord(semantic.content) || !matchesSemanticInputDigest(semantic.input, semantic.content.digest)) {
+        throw new Error("tool_output_admission_mismatch");
+      }
+      admissions.push({ runId, normalizedSessionId, runnerInstanceId, turnId, itemId,
+        sourceEventId: event.sourceEventId, callId: semantic.callId, operationId: semantic.operationId,
+        inputDigest: canonicalDigest(semantic.input), inputEventSha256: canonicalDigest(semantic) });
+    }
+    return admissions;
+  }
+
   async #recoverPendingSemanticInputsOnce(): Promise<void> {
     if (this.#retainsSourceInputs() || !this.#recoverSemanticToolInput) return;
     const identity = this.#identity;
@@ -4109,6 +4188,11 @@ export class DurablePrpControlPlane {
             turnId: identity.turnId, itemId: event.itemId ?? identity.itemId } };
         const admission: SemanticInputAdmission = this.#liveDispatchedSemanticCalls.has(commandId)
           ? "this_controller" : "earlier_controller";
+        if (this.#requireToolOutputAdmissions && !this.#toolOutputAdmissions) throw new Error("tool_output_admission_writer_missing");
+        if (this.#toolOutputAdmissions) {
+          await this.flushCheckpoint();
+          if (this.#identity !== identity || this.#semanticCallbacksRetired || this.#retainsSourceInputs() || this.#getCommand(commandId)) return;
+        }
         const outcome = await this.#recoverSemanticToolInput({ ...call, admission });
         if (this.#identity !== identity || this.#semanticCallbacksRetired || this.#retainsSourceInputs()) return;
         if (!outcome || this.#getCommand(commandId)) continue;
@@ -4130,7 +4214,8 @@ export class DurablePrpControlPlane {
       this.queueCommand("semantic_tool.result", { ...metadata, result, isError }, commandId, true);
     } catch (error) {
       if (!(error instanceof CommandJournalLimitError) || error.code !== "command_payload_too_large") throw error;
-      this.queueCommand("semantic_tool.result", { ...metadata, isError: true, result: { error: {
+      const marker = error.originalNotReturned ? { originalNotReturned: error.originalNotReturned } : {};
+      this.queueCommand("semantic_tool.result", { ...metadata, ...marker, isError: true, result: { error: {
         code: "semantic_tool_result_too_large",
         retryable: false,
         message: `${String(metadata.operationId)} completed, but its result is larger than one tool result can carry `
@@ -4237,6 +4322,44 @@ export class DurablePrpControlPlane {
   runnerDisconnectedForMs(now = Date.now()): number | null {
     if (this.#runnerDisconnectedAt === null || this.activeRunnerConnectionCount() > 0) return null;
     return Math.max(0, now - this.#runnerDisconnectedAt);
+  }
+
+  // Bind the private receipt to the exact semantic object that went to the
+  // event sink. API redaction drops the input and retains only this digest.
+  #toolInputProof(command: DurableRecoveryCoreCommand): string | undefined {
+    const source = command.payload.sourceEventId;
+    if (typeof source !== "string") return;
+    const event = this.#store.findCommittedEvent(source);
+    if (!event || event.eventType !== "semantic_tool.input" || unsettledSemanticInput(event, this.#store.state, "failed")) return;
+    const body = event.envelope.payload;
+    if (isRecord(body) && isRecord(body.payload) && isRecord(body.payload.semantic_tool)) {
+      return canonicalDigest(body.payload.semantic_tool);
+    }
+  }
+
+  /** Evidence for a cold handoff only. A held failure is never a successful
+   * delivery. The caller must flush the controller checkpoint before reading. */
+  semanticToolResultsHeld(runId: string): boolean {
+    const state = this.#store.state;
+    if (this.#semanticResultPersistenceFailed || this.#checkpointPersistenceFailed || this.#pendingSemanticCalls.size
+      || !this.#persistCheckpoint || this.#persistedRevision !== this.#store.revision
+      || state.identity.runId !== runId || this.#identity.runId !== runId || state.warmTransition) return false;
+    try {
+      this.#store.assertWritable();
+      const held = new Set<string>();
+      for (const command of state.commands) {
+        if (command.status === "completed") continue;
+        if (!hasBoundToolOutputHold(state.identity, command, this.#toolInputProof(command))) return false;
+        held.add(command.commandId);
+      }
+      if (!held.size) return false;
+      for (const event of state.committedEvents) {
+        if (!unsettledSemanticInput(event, state)) continue;
+        const id = semanticInputCommandId(event, runId);
+        if (!id || !held.delete(id) || unsettledSemanticInput(event, state, "failed")) return false;
+      }
+      return held.size === 0;
+    } catch { return false; }
   }
 
   /** A reusable close requires every admitted callback's exact durable result. */
@@ -4803,8 +4926,14 @@ export class DurablePrpControlPlane {
       result: null,
     };
     const commandJson = JSON.stringify(command);
-    if (Buffer.byteLength(commandJson) > maxCommandBytes)
-      throw new CommandJournalLimitError("command_payload_too_large");
+    if (Buffer.byteLength(commandJson) > maxCommandBytes) {
+      // Fingerprint the journal's own copy, in its original JS key order, not the command envelope.
+      // Only the bounded reply goes to the provider; this evidence cannot restore the original.
+      const original = this.#toolOutputAdmissions && type === "semantic_tool.result" ? JSON.stringify(command.payload.result) : undefined;
+      throw new CommandJournalLimitError("command_payload_too_large", original === undefined ? undefined : {
+        bytes: Buffer.byteLength(original), sha256: createHash("sha256").update(original).digest("hex"),
+      });
+    }
     // The checkpoint record of a command is its JSON: the text just built is that record while its fields stay as they are. Only a plane
     // that persists checkpoints keeps it: it is dropped when a persisted checkpoint holds it, and a plane with none (a local runner target,
     // whose journal is its state file) would hold it for as long as the command.
@@ -5938,7 +6067,7 @@ export class DurablePrpControlPlane {
   #wireCommand(
     command: DurableRecoveryCoreCommand,
   ): Omit<DurableRecoveryCoreCommand, "status" | "result"> {
-    const { status: _status, result: _result, ...wire } = command;
+    const { status: _status, result: _result, toolOutputHold: _hold, ...wire } = command;
     return wire;
   }
 
@@ -6158,6 +6287,14 @@ export class DurablePrpControlPlane {
     if (turnStart) crashPoint("runner.turn_start.after_runner_accept_before_controller_checkpoint");
     command.status = status;
     command.result = structuredClone(result);
+    if (this.#toolOutputAdmissions && status === "failed" && command.type === "semantic_tool.result") {
+      // Failure stays pinned even if the controller cannot stage the private
+      // copy. Never return a proof then, and never retry the underlying tool.
+      try {
+        const hold = persistToolOutputHold(this.#store.state.identity, command, this.#toolInputProof(command));
+        if (hold) command.toolOutputHold = hold;
+      } catch { process.emitWarning("tool_output_custody_controller_write_failed"); }
+    }
     this.#compactAcknowledgedToolResult(command);
     this.#store.save({ eventsUnchanged: true, headerUnchanged: true });
     if (turnStart) crashPoint("runner.turn_start.after_controller_journal_before_db_checkpoint");
@@ -6309,7 +6446,7 @@ export class DurablePrpControlPlane {
   }
 
   #failProtocolIntegrity(
-    connection: AuthorityConnection,
+    connection: AuthorityConnection | null,
     error: NativeSessionProtocolIntegrityError,
   ): void {
     try {
@@ -6318,7 +6455,7 @@ export class DurablePrpControlPlane {
         this.#onProtocolIntegrityError?.(error);
       }
     } finally {
-      connection.close();
+      connection?.close();
     }
   }
 
@@ -6453,6 +6590,9 @@ export class DurablePrpControlPlane {
     // then do we advance the cumulative cursor. Reversing this order can make
     // an uncommitted event disappear from the runner outbox permanently.
     try {
+      if (isSemanticInput && this.#requireToolOutputAdmissions && !this.#toolOutputAdmissions && !this.#retainsSourceInputs()) {
+        throw new Error("tool_output_admission_writer_missing");
+      }
       await this.#onCommittedEvent?.(event);
     } catch (error) {
       if (this.#eventOwner !== connection || this.#identity !== identity) return;
@@ -6516,6 +6656,7 @@ export class DurablePrpControlPlane {
     const isCurrentOwner = () => this.#eventOwner === connection &&
       this.#identity === identity && this.#protocolIntegrityError === null;
     const critical = priority === 0 || isSemanticInput || eventType.startsWith("turn.") || eventType.startsWith("run.");
+    let reportScopeConflict = false;
     if (critical) {
       const built = buildCandidate(this.#store.state);
       if (built === null) {
@@ -6524,6 +6665,9 @@ export class DurablePrpControlPlane {
       }
       try {
         this.#store.commit(built.state, !isStreamingEvent(event), built.delta);
+        reportScopeConflict = this.#toolOutputAdmissions && built.delta.kind === "append"
+          && eventType === "harness.diagnostic" && isRecord(event.payload)
+          && event.payload.code === "stored_result_scope_conflict";
       } catch (error) {
         this.#failEventCommit(connection, `journal_write_failed:${safeErrorCauseCode(error)}`, sourceSeq);
         return;
@@ -6552,7 +6696,7 @@ export class DurablePrpControlPlane {
       !critical ||
       attachBurstCoalescibleEventTypes.has(eventType) ||
       (!isSemanticInput && this.#store.state.commands.some(entry => entry.status === "pending" && entry.type === "run.attach"));
-    if (canDeferAck && connection.queuedInboundFrames > 1 && connection.unacknowledgedEvents + 1 < maxEventsPerAck) {
+    if (!reportScopeConflict && canDeferAck && connection.queuedInboundFrames > 1 && connection.unacknowledgedEvents + 1 < maxEventsPerAck) {
       connection.unacknowledgedEvents += 1;
       return;
     }
@@ -6587,6 +6731,9 @@ export class DurablePrpControlPlane {
         }
         return;
       }
+      // Late tool results may arrive after the run's public event stream has
+      // closed. Count the first committed warning, never the replay or body.
+      if (reportScopeConflict) console.warn(JSON.stringify({ code: "stored_result_scope_conflict", runId: identity.runId }));
       if (this.#eventOwner !== connection || this.#identity !== identity) return;
       if (!this.#retainsSourceInputs() && ownsLiveDispatch && liveCall && liveCommandId && this.#onSemanticToolInput && !this.#getCommand(liveCommandId)) {
         const call = liveCall;
@@ -6786,6 +6933,11 @@ function runnerEnvironment(
       for (const key of ["AWS_BEARER_TOKEN_BEDROCK"] as const) {
         if (explicitSource[key] !== undefined) environment[key] = explicitSource[key];
       }
+    }
+    // Only a trusted controller launch opts Pi in; never honor a task's
+    // configured environment or a stale provider-side marker as approval.
+    if (explicitSource.PAPERCLIP_PI_RUNTIME_DIR && process.env.PAPERCLIP_TOOL_OUTPUT_CUSTODY === "1") {
+      environment.PAPERCLIP_TOOL_OUTPUT_CUSTODY = "1";
     }
     // Pi custom-provider references and direct cloud credentials cross only
     // under the controller's exact run/session credential binding.

@@ -28,8 +28,8 @@ const MAX_RETAINED_TOOL_VALUE_BYTES: usize = 8 * 1024 * 1024;
 // envelope overhead.
 const MAX_SETTLED_RESULT_BYTES: usize = 8 * 1024 * 1024;
 // With a result store attached, the exact body of a finished call moves to
-// one durable file per call ID and the in-memory receipt keeps only its size
-// and digest. The encoded and raw budgets above then count the receipt index
+// a durable file and the in-memory receipt keeps its size, digest and any
+// collision scope. The encoded and raw budgets above then count the receipt index
 // and every pending result reserve, not bodies the store already holds. A
 // body below the minimum stays inline: a file and two syncs buy nothing for a
 // tiny result, and 4,096 such bodies total under 4.2 MiB.
@@ -153,6 +153,19 @@ impl CheckedCatalog {
 struct StoredResultBody {
     sha256: String,
     bytes: usize,
+    // Absent on legacy receipts and on the first use of a call ID. Never
+    // accept a path from a checkpoint: derive it from the ID and digest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    replay_scope: Option<String>,
+}
+
+impl StoredResultBody {
+    fn file_name(&self, call_id: &str) -> String {
+        match &self.replay_scope {
+            Some(scope) => stored_result_file_name(&format!("{call_id}\0{scope}")),
+            None => stored_result_file_name(call_id),
+        }
+    }
 }
 
 /// Where this bridge keeps result bodies. It is runtime wiring, not durable
@@ -272,6 +285,9 @@ pub struct ProviderToolBridge {
     catalog_operations: Vec<AuthorizedTool>,
     catalog_digest: Option<String>,
     pending: BTreeMap<String, PendingToolCall>,
+    // New Pi admissions only. A recovered legacy call has no provable input event id.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) output_admissions: BTreeMap<String, crate::provider_backend::tool_output::Admission>,
     // A provider stopping is not evidence that a dispatched server operation
     // failed. Keep its input and identity pending until the authority replies.
     #[serde(default)]
@@ -440,6 +456,7 @@ impl ProviderToolBridge {
         self.turn_closed = false;
         self.completed.clear();
         self.settled_results.clear();
+        self.output_admissions.clear();
         self.retained_result_bytes = 0;
         self.settled_call_ids.clear();
         self.settled_call_filter = DurableReplayFilter::default();
@@ -721,6 +738,7 @@ impl ProviderToolBridge {
         // recovered legacy filter until the owning provider process is reaped.
         self.turn_closed = false;
         self.settled_results.clear();
+        self.output_admissions.clear();
         self.retained_result_bytes = 0;
         self.durable_run_receipt_limit_reached = self.replay_history_blocks_admission();
         Ok(())
@@ -766,9 +784,8 @@ impl ProviderToolBridge {
         Ok(None)
     }
 
-    /// Keep finished result bodies in `directory`, one durable file per call
-    /// ID. The owner of the bridge's durable state calls this before using a
-    /// new or recovered bridge, and `prune_result_store` after each save.
+    /// Attach before using a new or recovered bridge. A cold attachment may
+    /// reuse this directory, even when it reuses provider call IDs.
     pub fn attach_result_store(&mut self, directory: impl Into<PathBuf>) {
         self.result_store = ResultStore(Some(directory.into()));
     }
@@ -787,8 +804,7 @@ impl ProviderToolBridge {
             .completed
             .values()
             .chain(self.settled_results.values())
-            .filter(|entry| entry.stored_result.is_some())
-            .map(|entry| stored_result_file_name(&entry.call.call_id))
+            .filter_map(|entry| Some(entry.stored_result.as_ref()?.file_name(&entry.call.call_id)))
             .collect::<BTreeSet<_>>();
         for entry in entries.flatten() {
             let name = entry.file_name();
@@ -857,7 +873,11 @@ impl ProviderToolBridge {
     /// Write this result body to the store and return its reference, or None
     /// when the body stays inline (no store, a small body, a full store, a
     /// value that does not read back exactly, or a failed write).
-    fn store_result_body(&self, result: &ToolResult) -> Option<StoredResultBody> {
+    fn store_result_body(
+        &self,
+        result: &ToolResult,
+        diagnostic: impl FnOnce(&'static str),
+    ) -> Option<StoredResultBody> {
         let directory = self.result_store.0.as_deref()?;
         let bytes = serde_json::to_vec(&result.result).ok()?;
         if bytes.len() < MIN_STORED_RESULT_BYTES
@@ -869,16 +889,32 @@ impl ProviderToolBridge {
         {
             return None;
         }
-        if let Err(error) = write_stored_result(directory, &result.call_id, &bytes) {
-            eprintln!(
-                "paperclip-runnerd: tool result body kept in memory, store write failed: {error}"
-            );
-            return None;
+        let admission = self.output_admissions.get(&result.call_id);
+        match write_stored_result(directory, &result.call_id, &bytes, admission) {
+            Ok(Some(stored)) => Some(stored),
+            Ok(None) => {
+                diagnostic("stored_result_scope_conflict");
+                None
+            }
+            Err(error) => {
+                eprintln!("paperclip-runnerd: tool result body kept in memory, store write failed: {error}");
+                None
+            }
         }
-        Some(StoredResultBody {
-            sha256: sha256_digest(&bytes),
-            bytes: bytes.len(),
-        })
+    }
+
+    pub(crate) fn custody_kind(&self, result: &ToolResult) -> &'static str {
+        let entry = self
+            .completed
+            .get(&result.call_id)
+            .or_else(|| self.settled_results.get(&result.call_id));
+        if entry.map_or(result.is_error, |e| e.result.is_error) {
+            "error_result"
+        } else if entry.is_some_and(|e| e.stored_result.is_some()) {
+            "bridge_result"
+        } else {
+            "inline_result"
+        }
     }
 
     pub fn has_completed_call(&self, call_id: &str) -> bool {
@@ -1030,6 +1066,14 @@ impl ProviderToolBridge {
     }
 
     pub fn apply_result(&mut self, result: ToolResult) -> Result<Value, ProviderBridgeError> {
+        self.apply_result_with_diagnostic(result, |code| eprintln!("paperclip-runnerd: {code}"))
+    }
+
+    pub(crate) fn apply_result_with_diagnostic(
+        &mut self,
+        result: ToolResult,
+        diagnostic: impl FnOnce(&'static str),
+    ) -> Result<Value, ProviderBridgeError> {
         validate_stable_id(&result.call_id, "tool result call id")?;
         validate_operation_id(&result.operation_id)?;
         bounded_json(&result.result, MAX_TOOL_VALUE_BYTES, "provider tool result")?;
@@ -1108,7 +1152,7 @@ impl ProviderToolBridge {
         // valid outcome. Move it to the store when one can take it: the file
         // and its directory are synced before the receipt below exists, and
         // the receipt then counts only its reference.
-        if let Some(stored) = self.store_result_body(&result) {
+        if let Some(stored) = self.store_result_body(&result, diagnostic) {
             completed.result.result = Value::Null;
             completed.stored_result = Some(stored);
             next_retained_bytes = self
@@ -1354,6 +1398,10 @@ fn validate_retained_result(entry: &CompletedToolCall) -> Result<(), ProviderBri
     if let Some(stored) = &entry.stored_result {
         if !entry.result.result.is_null()
             || !is_sha256_digest(&stored.sha256)
+            || stored
+                .replay_scope
+                .as_deref()
+                .is_some_and(|scope| !is_sha256_digest(scope))
             || stored.bytes < MIN_STORED_RESULT_BYTES
             || stored.bytes > MAX_TOOL_VALUE_BYTES
         {
@@ -1379,7 +1427,13 @@ fn stored_result_file_name(call_id: &str) -> String {
     format!("{:x}.json", Sha256::digest(call_id.as_bytes()))
 }
 
-fn write_stored_result(directory: &Path, call_id: &str, bytes: &[u8]) -> io::Result<()> {
+// None means the scoped slot is occupied but could not be proved identical.
+fn write_stored_result(
+    directory: &Path,
+    call_id: &str,
+    bytes: &[u8],
+    admission: Option<&crate::provider_backend::tool_output::Admission>,
+) -> io::Result<Option<StoredResultBody>> {
     let invalid = |error: crate::durable::DurableRunnerError| io::Error::other(error.to_string());
     if !directory.is_dir() {
         fs::create_dir_all(directory)?;
@@ -1393,29 +1447,65 @@ fn write_stored_result(directory: &Path, call_id: &str, bytes: &[u8]) -> io::Res
         }
     }
     crate::durable::verify_private_directory(directory).map_err(invalid)?;
-    let path = directory.join(stored_result_file_name(call_id));
+    let mut stored = StoredResultBody {
+        sha256: sha256_digest(bytes),
+        bytes: bytes.len(),
+        replay_scope: None,
+    };
+    let path = directory.join(stored.file_name(call_id));
     let (temporary, mut file) =
         crate::durable::create_private_temporary_file(&path).map_err(invalid)?;
-    let result = (|| -> io::Result<()> {
+    let result = (|| -> io::Result<bool> {
         file.write_all(bytes)?;
         file.sync_all()?;
         drop(file);
-        crate::atomic_replace::rename_replace_retrying_exdev(&temporary, &path)?;
-        #[cfg(unix)]
-        fs::File::open(directory)?.sync_all()?;
-        Ok(())
+        let Some(admission) = admission else {
+            crate::atomic_replace::rename_replace_retrying_exdev(&temporary, &path)?;
+            return Ok(true);
+        };
+        // Both slots are create-only. A competing writer can claim the first
+        // slot between opening the temporary file and publishing it.
+        match fs::hard_link(&temporary, &path) {
+            Ok(()) => return Ok(true),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
+        }
+        stored.replay_scope = Some(admission.replay_scope());
+        let scoped = directory.join(stored.file_name(call_id));
+        match fs::hard_link(&temporary, &scoped) {
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                // Recovery after link but before checkpoint. Never point a
+                // receipt at the incumbent unless its exact bytes match.
+                Ok(same_stored_bytes(&scoped, bytes).unwrap_or(false))
+            }
+            result => result.map(|()| true),
+        }
     })();
-    if result.is_err() {
-        let _ = fs::remove_file(&temporary);
+    if admission.is_some() || result.is_err() {
+        fs::remove_file(&temporary)?;
     }
-    result
+    let matches = result?;
+    #[cfg(unix)]
+    fs::File::open(directory)?.sync_all()?;
+    Ok(matches.then_some(stored))
+}
+
+fn same_stored_bytes(path: &Path, bytes: &[u8]) -> io::Result<bool> {
+    if !fs::symlink_metadata(path)?.is_file() {
+        return Ok(false);
+    }
+    let existing = crate::durable::open_private_regular_file(path)?;
+    let mut prior = Vec::new();
+    existing
+        .take(bytes.len() as u64 + 1)
+        .read_to_end(&mut prior)?;
+    Ok(prior == bytes)
 }
 
 fn read_stored_result(directory: &Path, call_id: &str, stored: &StoredResultBody) -> Option<Value> {
-    let file = crate::durable::open_private_regular_file(
-        &directory.join(stored_result_file_name(call_id)),
-    )
-    .ok()?;
+    let file =
+        crate::durable::open_private_regular_file(&directory.join(stored.file_name(call_id)))
+            .ok()?;
     let mut bytes = Vec::with_capacity(stored.bytes.min(MAX_TOOL_VALUE_BYTES));
     file.take(MAX_TOOL_VALUE_BYTES as u64 + 1)
         .read_to_end(&mut bytes)
@@ -3142,6 +3232,7 @@ mod tests {
             Some(StoredResultBody {
                 sha256: sha256_digest(&stored),
                 bytes: stored.len(),
+                replay_scope: None,
             })
         );
         // A small result stays inline and is not written.
