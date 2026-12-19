@@ -1,14 +1,21 @@
+import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { once } from "node:events";
 import { and, eq } from "drizzle-orm";
 import express from "express";
 import request from "supertest";
 import { expect, it, vi } from "vitest";
-import { agents, agentWakeupRequests, authUsers, companies, companyMemberships, heartbeatRuns, issueRecoveryActions, issues } from "@paperclipai/db";
+import { activityLog, agents, agentWakeupRequests, authUsers, companies, companyMemberships, heartbeatRuns, issueRecoveryActions, issues } from "@paperclipai/db";
 import { runningProcesses } from "../adapters/index.js";
 import { errorHandler } from "../middleware/index.js";
 import { agentRoutes } from "../routes/agents.js";
+import { currentProcessSpaceHash } from "../services/controller-process-identity.js";
+import { settleUnrecoverableExecutions } from "../services/execution-recovery-resolution.js";
 import { heartbeatService } from "../services/heartbeat.js";
-import { LEGACY_RECOVERY_CAUSE } from "../services/legacy-execution-recovery.js";
+import { legacyControllerClaim, provenGoneLegacyControllerBootId } from "../services/legacy-controller-lease.js";
+import { issueService } from "../services/issues.js";
+import { requestTaskRetry } from "../services/task-retry.js";
+import { LEGACY_RECOVERY_CAUSE, terminalizeLegacyExecution } from "../services/legacy-execution-recovery.js";
 import { type BlockerStallWakeup, wakeWaitersOfStalledIssues } from "../services/recovery/blocker-stall-wakeups.js";
 import { createAttentionServiceHarness, describeAttentionEmbeddedPostgres } from "./helpers/attention-service-harness.js";
 
@@ -45,8 +52,116 @@ describeAttentionEmbeddedPostgres("a board Stop while a parent waits for its chi
       eq(issueRecoveryActions.companyId, companyId), eq(issueRecoveryActions.sourceIssueId, issueId)));
     const wakes = () => db.select({ agent: agentWakeupRequests.agentId, reason: agentWakeupRequests.reason }).from(agentWakeupRequests)
       .where(and(eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.reason, "issue_blocker_stalled")));
-    return { companyId, workerId, reviewerId, issueId, holds, wakes, app };
+    return { companyId, workerId, reviewerId, issueId, userId, holds, wakes, app };
   }
+
+  it.each(["Retry", "message"] as const)("saves a %s while Stop unwinds and starts it once after cleanup", async input => {
+    const { companyId, workerId, issueId, userId, holds, wakes, app } = await child(false);
+    const ready = Promise.withResolvers<string>();
+    const release = Promise.withResolvers<void>();
+    const starts: string[] = [];
+    const stop = (id: string) => request(app).post(`/api/heartbeat-runs/${id}/cancel`).send({}).expect(200);
+    const heartbeat = heartbeatService(h.db, { beforeNativeRuntimeSelection: async id => {
+      starts.push(id);
+      if (starts.length === 1) {
+        ready.resolve(id);
+        await release.promise;
+      } else {
+        // The successor reached execution. Stop it here too, before any provider call.
+        await stop(id);
+      }
+    } });
+    const runs = () => h.db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId),
+      eq(heartbeatRuns.agentId, workerId))).orderBy(heartbeatRuns.createdAt);
+    const reason = input === "Retry" ? "task_retry" : "issue_commented";
+    let receiptId: string | undefined;
+    const receipt = () => h.db.select({ id: agentWakeupRequests.id, status: agentWakeupRequests.status,
+      runId: agentWakeupRequests.runId, payload: agentWakeupRequests.payload }).from(agentWakeupRequests).where(and(
+      eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.agentId, workerId), eq(agentWakeupRequests.reason, reason),
+      receiptId ? eq(agentWakeupRequests.id, receiptId) : undefined)).then(rows => rows[0]!);
+    const source = await heartbeat.wakeup(workerId, { source: "on_demand", triggerDetail: "manual", reason: "manual",
+      payload: { issueId }, contextSnapshot: { issueId, taskId: issueId } });
+    let commentId: string | undefined;
+    try {
+      expect(await Promise.race([ready.promise, heartbeat.drainActiveRunExecutions()])).toBe(source!.id);
+      await stop(source!.id);
+      if (input === "Retry") {
+        const retry = await requestTaskRetry({ db: h.db, companyId, issueId, actorId: userId, actorSource: "session",
+          observedRunId: source!.id, idempotencyKey: randomUUID() });
+        expect(retry.accepted).toBe(true);
+        receiptId = retry.requestId!;
+        await heartbeat.resumeTaskRetry(companyId, receiptId);
+      } else {
+        commentId = (await issueService(h.db).addComment(issueId, "Please check the figures.", { userId })).id;
+        await heartbeat.wakeup(workerId, { source: "automation", triggerDetail: "system", reason,
+          requestedByActorType: "user", requestedByActorId: userId, payload: { issueId, commentId, mutation: "comment" },
+          contextSnapshot: { issueId, taskId: issueId, commentId, wakeCommentId: commentId, source: "issue.comment", wakeReason: reason } });
+        receiptId = (await receipt()).id;
+      }
+      await heartbeat.resumeDeferredExecutionReceipts({ companyId });
+      await wakeWaitersOfStalledIssues(h.db, heartbeat.wakeup as unknown as BlockerStallWakeup, { companyId });
+      expect.soft((await runs()).map(r => r.status)).toEqual(["cancelled"]);
+      expect.soft(await receipt()).toMatchObject({ status: "deferred_issue_execution", runId: null,
+        payload: { executionWait: { reason: "execution_settling" } } });
+      expect.soft(await holds()).toEqual([{ cause: LEGACY_RECOVERY_CAUSE, status: "active", owner: "system", outcome: null }]);
+      expect.soft(await wakes()).toEqual([]);
+    } finally {
+      release.resolve();
+      await heartbeat.drainActiveRunExecutions();
+    }
+    await heartbeat.resumeDeferredExecutionReceipts({ companyId });
+    await heartbeat.drainActiveRunExecutions();
+    const [stopped, next, ...extra] = await runs();
+    expect(stopped!.resultJson?.executionCancellation).toMatchObject({ state: "acknowledged", proof: "preparation_settled" });
+    expect(extra).toHaveLength(0);
+    expect(next?.contextSnapshot).toMatchObject(input === "Retry" ? { previousRunId: source!.id } : { wakeCommentId: commentId });
+    expect(starts).toEqual([source!.id, next!.id]);
+    expect((await receipt()).runId).toBe(next!.id);
+    expect(await wakes()).toEqual([]);
+  }, 60_000);
+
+  it.each(["process exit", "lease expiry"] as const)("hands an abandoned Stop to the board once on %s", async boundary => {
+    const { companyId, workerId, reviewerId, issueId, holds, wakes, app } = await child(false);
+    const heartbeat = heartbeatService(h.db);
+    const bootId = randomUUID();
+    // The other boot owns the claim. Its process can exit without running the
+    // preparer's finally block; an older claim has only its lease, not a PID.
+    const owner = boundary === "process exit" ? spawn(process.execPath, ["-e", "process.stdin.resume()"]) : null;
+    const exited = owner && once(owner, "exit");
+    try {
+      const [run] = await h.db.insert(heartbeatRuns).values({ companyId, agentId: workerId, issueId,
+        status: "running", startedAt: new Date(), runtimeMode: "legacy", ...legacyControllerClaim("legacy"),
+        controllerBootId: bootId, controllerProcess: owner && { bootId, pid: owner.pid, hostHash: currentProcessSpaceHash(), processStartedAt: null },
+        contextSnapshot: { issueId, taskId: issueId }, runnerProfileJson: { adapterDispatch: { adapterType: "paperclip_runner" } } }).returning();
+      await h.db.update(issues).set({ executionRunId: run!.id, executionLockedAt: new Date() }).where(eq(issues.id, issueId));
+      await request(app).post(`/api/heartbeat-runs/${run!.id}/cancel`).send({}).expect(200);
+      const sweep = () => wakeWaitersOfStalledIssues(h.db, heartbeat.wakeup as unknown as BlockerStallWakeup, { companyId });
+      const due = run!.controllerLeaseExpiresAt!;
+      await settleUnrecoverableExecutions(h.db, new Date(due.getTime() - 1));
+      expect(await holds()).toEqual([{ cause: LEGACY_RECOVERY_CAUSE, status: "active", owner: "system", outcome: null }]);
+      expect((await sweep()).woken).toBe(0);
+      if (owner) {
+        owner.stdin.end();
+        await exited;
+        expect(await provenGoneLegacyControllerBootId(h.db, companyId, run!.id)).toBe(bootId);
+      }
+      const now = owner ? new Date() : due;
+      await settleUnrecoverableExecutions(h.db, now);
+      expect.soft(await holds()).toEqual([{ cause: LEGACY_RECOVERY_CAUSE, status: "resolved", owner: "board", outcome: "blocked" }]);
+      expect.soft((await sweep()).woken).toBe(1);
+      await settleUnrecoverableExecutions(h.db, now);
+      expect((await sweep()).woken).toBe(0);
+      expect.soft(await wakes()).toEqual([{ agent: reviewerId, reason: "issue_blocker_stalled" }]);
+      const [source] = await h.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, run!.id));
+      expect(source?.resultJson?.executionCancellation).not.toMatchObject({ state: "acknowledged" });
+      expect(await h.db.select({ id: activityLog.id }).from(activityLog).where(and(eq(activityLog.companyId, companyId),
+        eq(activityLog.entityId, issueId), eq(activityLog.action, "issue.execution_recovery_handed_off")))).toHaveLength(1);
+    } finally {
+      if (owner && !owner.stdin.writableEnded) owner.stdin.end();
+      await exited;
+      await heartbeat.drainActiveRunExecutions();
+    }
+  }, 60_000);
 
   it.each([false, true])("asks the parent to intervene only after dispatch (dispatched: %s)", async dispatched => {
     const { companyId, workerId, reviewerId, issueId, holds, wakes, app } = await child(dispatched);
@@ -77,10 +192,20 @@ describeAttentionEmbeddedPostgres("a board Stop while a parent waits for its chi
         expect(stopped.resultJson?.executionRecovery).toBeUndefined();
         expect(stopped.resultJson?.executionCancellation).toMatchObject({ state: "requested" });
         expect(stopped.usageJson?.budgetDispatch ?? {}).not.toHaveProperty("handedOffAt");
+        // Revisiting this terminal run is not another failed attempt. An escalated
+        // action wakes the parent even if it still belongs to the system.
+        const attempts = () => h.db.select({ id: issueRecoveryActions.id, count: issueRecoveryActions.attemptCount,
+          last: issueRecoveryActions.lastAttemptAt }).from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, issueId));
+        const first = await attempts();
+        expect.soft(first).toMatchObject([{ count: 1 }]);
+        for (let pass = 0; pass < 2; pass++) {
+          await terminalizeLegacyExecution({ db: h.db, run: stopped, status: stopped.status, reconcileIfNeeded: true });
+        }
+        expect.soft(await attempts()).toEqual(first);
       }
       // The recovery worker can see the commit before the preparer has unwound.
       const sweep = await wakeWaitersOfStalledIssues(h.db, heartbeat.wakeup as unknown as BlockerStallWakeup, { companyId });
-      expect.soft(await holds()).toEqual(dispatched ? [{ cause: LEGACY_RECOVERY_CAUSE, status: "active", owner: "board", outcome: null }] : []);
+      expect.soft(await holds()).toEqual([{ cause: LEGACY_RECOVERY_CAUSE, status: "active", owner: dispatched ? "board" : "system", outcome: null }]);
       expect.soft(sweep).toMatchObject({ woken: Number(dispatched), failed: 0, deferred: 0 });
       expect.soft(await wakes()).toEqual(dispatched ? [{ agent: reviewerId, reason: "issue_blocker_stalled" }] : []);
     } finally {
@@ -95,7 +220,7 @@ describeAttentionEmbeddedPostgres("a board Stop while a parent waits for its chi
       expect((await read()).resultJson).toMatchObject({ startupPreparationSettledAt: expect.any(String),
         executionRecovery: { kind: "bootstrap", providerWorkStarted: false },
         executionCancellation: { state: "acknowledged", proof: "preparation_settled" } });
-      expect(await holds()).toEqual([]);
+      expect(await holds()).toEqual([{ cause: LEGACY_RECOVERY_CAUSE, status: "resolved", owner: "system", outcome: "false_positive" }]);
     }
   }, 60_000);
 });
