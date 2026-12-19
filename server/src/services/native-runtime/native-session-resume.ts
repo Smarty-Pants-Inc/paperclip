@@ -805,6 +805,7 @@ function sameWorkspaceScope(input: {
 
 /** A resume delta is valid only if the provider checkpoint really can be used. */
 export function buildNativeExecutionWithCheckpoint(input: {
+  piPromptReplay?: PiPromptReplay;
   previousRun:
     Parameters<typeof rebindNativeSessionCheckpoint>[0]["previousRun"] | null;
   normalizedSessionId: string;
@@ -846,6 +847,7 @@ export function buildNativeExecutionWithCheckpoint(input: {
       const retainedCheckpoint = rebindNativeSessionCheckpoint({
         previousRun: input.previousRun,
         currentExecution: retainedFormat,
+        piPromptReplay: input.piPromptReplay,
         executionTargetKind: input.executionTargetKind,
         assignedRemoteRoot: input.assignedRemoteRoot,
         toolRefreshOnResume: input.toolRefreshOnResume,
@@ -862,6 +864,7 @@ export function buildNativeExecutionWithCheckpoint(input: {
     ? rebindNativeSessionCheckpoint({
         previousRun: input.previousRun,
         currentExecution: execution,
+        piPromptReplay: input.piPromptReplay,
         executionTargetKind: input.executionTargetKind,
         assignedRemoteRoot: input.assignedRemoteRoot,
         toolRefreshOnResume: input.toolRefreshOnResume,
@@ -917,6 +920,7 @@ export function piSkillVersionsOnlyChanged(
   previous: NativeRuntimeContextSnapshot,
   current: NativeRuntimeContextSnapshot,
   toolRefreshOnResume?: boolean,
+  authorizedVersions?: PiPromptReplay["skills"],
 ): boolean {
   if (previous.skills.length !== current.skills.length) return false;
   const currentByKey = new Map(current.skills.map(skill => [skill.key, skill]));
@@ -932,6 +936,8 @@ export function piSkillVersionsOnlyChanged(
       skills.push(skill);
       continue;
     }
+    if (authorizedVersions && !authorizedVersions.some(change => change.key === skill.key &&
+      change.from === skill.versionId && change.to === next.versionId)) return false;
     changed = true;
     skills.push(next);
   }
@@ -981,9 +987,40 @@ export function piConnectionNoticeMoved(
   return { ...moved, aggregateDigest: canonicalNativeRuntimeContextDigest(moved) } as NativeRuntimeContextSnapshot;
 }
 
+/** Selection evidence for this predecessor only. Never persisted or supplied by a caller's wake. */
+export interface PiPromptReplay {
+  sourceRunId: string;
+  instructions: boolean;
+  skills: ReadonlyArray<{ key: string; from: string; to: string }>;
+}
+
+/** A cold Pi launch reads the receiving release's prompt. Compare the original provider
+ * and context, never a model substitution or a rewritten connection notice. */
+export function piRuntimePromptRefreshMatches(previous: NativeExecutionInput, current: NativeExecutionInput,
+  replay: PiPromptReplay, toolRefreshOnResume?: boolean): boolean {
+  if (!("runtimeContext" in previous && "runtimeContext" in current) ||
+    previous.provider.kind !== "pi_rpc" || current.provider.kind !== "pi_rpc" ||
+    JSON.stringify(previous.provider) !== JSON.stringify(current.provider) ||
+    previous.binding.runId !== replay.sourceRunId || previous.binding.runId === current.binding.runId ||
+    previous.binding.companyId !== current.binding.companyId || previous.binding.agentId !== current.binding.agentId ||
+    previous.binding.issueId !== current.binding.issueId || previous.session.normalizedSessionId !== current.session.normalizedSessionId) return false;
+  const saved = previous.runtimeContext, next = current.runtimeContext;
+  if (isDeepStrictEqual(saved.prompt, next.prompt) || !isDeepStrictEqual(saved.connectionInstructions, next.connectionInstructions)) return false;
+  const refreshed = { ...saved, prompt: next.prompt };
+  refreshed.aggregateDigest = canonicalNativeRuntimeContextDigest(refreshed);
+  if (refreshed.aggregateDigest === next.aggregateDigest) return true;
+  if (saved.prompt.revision === next.prompt.revision) return false;
+  if (replay.instructions) {
+    refreshed.instructions = next.instructions;
+    refreshed.aggregateDigest = canonicalNativeRuntimeContextDigest(refreshed);
+  }
+  return nativeRuntimeContextsMatch(refreshed, next, toolRefreshOnResume) ||
+    (replay.skills.length > 0 && piSkillVersionsOnlyChanged(refreshed, next, toolRefreshOnResume, replay.skills));
+}
+
 function rebindRuntimeContextsMatch(previous: NativeExecutionInput, current: NativeExecutionInput, toolRefreshOnResume?: boolean,
   allowPiSkillVersionChange?: boolean, allowPiInstructionChange?: boolean,
-  allowPiConnectionNotice?: ReadonlyArray<ConnectionInstructionOmission>): boolean {
+  allowPiConnectionNotice?: ReadonlyArray<ConnectionInstructionOmission>, piPromptReplay?: PiPromptReplay): boolean {
   if (!("runtimeContext" in previous && "runtimeContext" in current)) return true;
   const pi = previous.provider.kind === "pi_rpc" && current.provider.kind === "pi_rpc";
   const matches = (saved: NativeExecutionInput & { runtimeContext: NativeRuntimeContextSnapshot }) =>
@@ -993,6 +1030,7 @@ function rebindRuntimeContextsMatch(previous: NativeExecutionInput, current: Nat
     (allowPiInstructionChange === true && pi &&
       piInstructionsOnlyChanged(saved.runtimeContext, current.runtimeContext, toolRefreshOnResume));
   if (matches(previous)) return true;
+  if (piPromptReplay && piRuntimePromptRefreshMatches(previous, current, piPromptReplay, toolRefreshOnResume)) return true;
   // The previous composition of this run's connection instructions, then every other rule on the rest as before.
   const moved = pi && allowPiConnectionNotice?.length
     ? piConnectionNoticeMoved(previous.runtimeContext, current.runtimeContext, allowPiConnectionNotice) : null;
@@ -1005,6 +1043,7 @@ function rebindRuntimeContextsMatch(previous: NativeExecutionInput, current: Nat
  * per-event field is reset so the new run starts one clean turn via resume.
  */
 export function rebindNativeSessionCheckpoint(input: {
+  piPromptReplay?: PiPromptReplay;
   previousRun: {
     id: string;
     companyId: string;
@@ -1142,7 +1181,7 @@ export function rebindNativeSessionCheckpoint(input: {
     previousExecution.schema !== current.schema ||
     ("homeMode" in previousExecution ? previousExecution.homeMode : "isolated") !== ("homeMode" in current ? current.homeMode : "isolated") ||
     !rebindRuntimeContextsMatch(previousExecution, current, input.toolRefreshOnResume, input.allowPiSkillVersionChange,
-      input.allowPiInstructionChange, input.allowPiConnectionNotice)
+      input.allowPiInstructionChange, input.allowPiConnectionNotice, input.piPromptReplay)
   ) {
     // TEST build only (smarty-dev#4605): original predicate order and null return stay intact.
     try {
@@ -1166,7 +1205,7 @@ export function rebindNativeSessionCheckpoint(input: {
       }
       else if ("runtimeContext" in previousExecution && "runtimeContext" in current &&
           !rebindRuntimeContextsMatch(previousExecution, current, input.toolRefreshOnResume, input.allowPiSkillVersionChange,
-      input.allowPiInstructionChange, input.allowPiConnectionNotice)) {
+            input.allowPiInstructionChange, input.allowPiConnectionNotice, input.piPromptReplay)) {
         warnRefusal("runtime_context_digest", current.runtimeContext.aggregateDigest, previousExecution.runtimeContext.aggregateDigest);
       }
     } catch { /* measuring only */ }
