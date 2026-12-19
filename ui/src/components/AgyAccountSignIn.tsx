@@ -57,8 +57,8 @@ export function AgyAccountSignIn({ companyId, userId }: { companyId: string; use
         ))}
       </ul>
       <div className="grid gap-1 px-4 text-xs text-muted-foreground">
-        <p>Google’s CLI leaves paid credits off by default and can omit that setting when it starts. Paperclip requires credits off for every agent session.</p>
-        <p>Agent runs start with telemetry off. Check the account setting in <code className="font-mono">/config</code> in agy.</p>
+        <p>Google’s CLI leaves paid credits off by default and may omit that setting at startup. This build requests credits off with a launch flag for operator-managed agy ACP sessions.</p>
+        <p>The board can’t verify Google’s effective setting. Check credits and account telemetry in agy’s <code className="font-mono">/config</code>.</p>
       </div>
     </section>
   );
