@@ -183,7 +183,7 @@ export async function restoreHeldOnClosedCards(tx: Tx, scope: { companyId: strin
     const cardIds = new Set(closed.filter(row => row.run_id === runId).map(row => row.card_id));
     const [run] = await tx.select({ id: heartbeatRuns.id, agentId: heartbeatRuns.agentId, resultJson: heartbeatRuns.resultJson,
       contextSnapshot: heartbeatRuns.contextSnapshot })
-      .from(heartbeatRuns).where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.companyId, scope.companyId))).for("update");
+      .from(heartbeatRuns).where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.companyId, scope.companyId))).for("no key update");
     if (!run) continue;
     const result = record(run.resultJson);
     const holds = record(result.cardHolds);
@@ -279,7 +279,7 @@ export async function settleHeldOnAnswer(tx: Tx, input: { companyId: string; car
   const named = record(wake?.payload).carriedQuestionCommentIds;
   const carried = Array.isArray(named) ? named.filter((id): id is string => typeof id === "string") : [];
   const [run] = await tx.select({ resultJson: heartbeatRuns.resultJson }).from(heartbeatRuns)
-    .where(and(eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId))).for("update");
+    .where(and(eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId))).for("no key update");
   const result = record(run?.resultJson);
   const settlements = { ...record(result.cardHoldSettlements) };
   let changed = false;
@@ -316,7 +316,9 @@ export async function releaseUncoveredSteeredWakes(db: Db, input: { companyId: s
   return db.transaction(async tx => {
     const [run] = await tx.select({ id: heartbeatRuns.id, companyId: heartbeatRuns.companyId, agentId: heartbeatRuns.agentId,
       contextSnapshot: heartbeatRuns.contextSnapshot })
-      .from(heartbeatRuns).where(and(eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId))).for("update");
+      // NO KEY UPDATE, the lock an update of this row takes: it orders this run's ends and closes, and lets a card's answer, which holds the card,
+      // still insert rows that point at this run (their key check takes KEY SHARE). FOR UPDATE would wait on that answer while it waits on us.
+      .from(heartbeatRuns).where(and(eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId))).for("no key update");
     if (!run) return [];
     const context = record(run.contextSnapshot);
     const chatId = typeof context.issueId === "string" ? context.issueId : null;
