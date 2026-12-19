@@ -26,6 +26,7 @@ describe("a chat turn reports a delegated task from its comments before the comp
     ["documents", true],
     ["reassigned while done", true],
     ["empty page", false],
+    ["deleted only", false],
     ["missing comment", false],
     ["before done", false],
     ["no task link", false],
@@ -43,7 +44,8 @@ describe("a chat turn reports a delegated task from its comments before the comp
       conversationState: "active" }).returning())[0].id : issueId;
     await db.insert(chatTaskHandoffs).values({ companyId, taskId, agentId, conversationId,
       sessionGeneration: read === "another generation" ? 1 : 0 });
-    const [note] = await db.insert(issueComments).values({ companyId, issueId: taskId, body: "Draft ready." }).returning();
+    const [note] = await db.insert(issueComments).values({ companyId, issueId: taskId, body: "Draft ready.",
+      deletedAt: read === "deleted only" ? new Date() : null }).returning();
     const deliveryId = randomUUID();
     async function finish() {
       await db.update(issues).set({ status: "done", completedAt: new Date(), statusVersion: 2 }).where(eq(issues.id, taskId));
@@ -62,6 +64,7 @@ describe("a chat turn reports a delegated task from its comments before the comp
     expect(response.status).toBe(read === "missing comment" ? 404 : 200);
     const result = await response.json();
     if (read === "empty page") expect(result).toEqual([]);
+    else if (read === "deleted only") expect(result).toMatchObject([{ id: note.id, body: "" }]);
     else if (read !== "missing comment" && read !== "documents") expect(JSON.stringify(result)).toContain(note.body);
     if (read === "before done") await finish();
 
