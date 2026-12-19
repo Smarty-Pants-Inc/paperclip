@@ -4,6 +4,7 @@ import { nativeRunHandedOffTask } from "./native-human-self-handoff.js";
 import { CONTROLLER_LEASE_RENEW_MS } from "../controller-instance-lease.js";
 import { currentControllerProcessStamp, UNKNOWN_PROCESS_SPACE } from "../controller-process-identity.js";
 import { readNativeSessionResumptionAgent, restoreNativeSessionExecution } from "./native-session-resumption-admission.js";
+import { joinParkedRetriesToResumedRun } from "./native-resume-retry-join.js";
 import { getNativeReviewAssignment } from "./native-review-participant.js";
 import { notifyLiveRunRecovery } from "../live-run-recovery-notifications.js";
 import { NATIVE_AGENT_DIRECTORY_BUSY_WAIT, NATIVE_RETAINED_OWNER_WAIT } from "./native-controller-recovery.js";
@@ -2499,6 +2500,11 @@ export async function claimNativeRestartRecoveries(input: {
 
       if (releasedRemoteRetry && resumptionAgent) {
         await restoreNativeSessionExecution(tx as unknown as Db, { issue, run: row.run, agentName: resumptionAgent.name, now });
+      }
+      // The failed run's own same-run resume is claimed: a person's Retry parked behind it is that resume's input.
+      if (row.coordinator.phase === "retryable_failure" && row.run.status === "failed") {
+        await joinParkedRetriesToResumedRun(tx as unknown as Db, { companyId: row.run.companyId, issueId: row.coordinator.issueId,
+          runId: row.run.id, now });
       }
 
       claimScope = { companyId: row.run.companyId, issueId: row.coordinator.issueId, controller, remote: Boolean(durableAuthority || portablePreparation) };

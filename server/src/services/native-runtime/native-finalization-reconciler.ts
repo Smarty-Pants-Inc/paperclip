@@ -1,4 +1,5 @@
 import { sameRunResumeClaimEntry } from "./scheduled-resume-continuation.js";
+import { joinParkedRetriesToResumedRun } from "./native-resume-retry-join.js";
 import { liveNativeFinalizationReserved } from "./live-native-finalization.js";
 import {
   appendBoundedRecoveryHistory,
@@ -413,6 +414,7 @@ export async function claimNativeSessionResumptions(input: {
         updatedAt: now,
       }).where(eq(heartbeatRuns.id, row.run.id));
       await restoreNativeSessionExecution(tx as unknown as Db, { issue, run, agentName: agent.name, now });
+      await joinParkedRetriesToResumedRun(tx as unknown as Db, { companyId: run.companyId, issueId: issue.id, runId: run.id, now });
       return true;
     }).catch((error: unknown) => {
       claimFailed = true;
