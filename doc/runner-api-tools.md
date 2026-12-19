@@ -39,9 +39,11 @@ All company, run, work-mode, credential, and route authorization checks below st
 Search is deterministic lexical ranking over OpenAPI paths, summaries and the
 old skill reference. It supports task/issue and other terminology, exact
 `METHOD /api/path/{parameter}` lookup, and opaque query/catalog-bound pagination.
-Results include resolved request schemas, response descriptions, authorization
-metadata, work modes, examples where available, and relevant dedicated tools
-with their supported parameters. `limit` defaults to five and is capped at ten.
+Plain searches return short hits with authorization, work modes, field names
+and relevant dedicated tools. Page guidance states the default runner restrictions
+once. Other restrictions stay on their hit. Search an exact `operationId` for
+the full operation, including schemas and examples where available.
+`limit` defaults to five and is capped at ten.
 
 ```json
 {"operationId":"PATCH /api/projects/{id}","pathParams":{"id":"PROJECT_UUID"},"body":{"description":"Updated project description"}}
