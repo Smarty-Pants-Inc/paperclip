@@ -852,6 +852,22 @@ describe("the Pi driver's per-run tool-call cap continues the task on the same s
     await release(runId);
   }
 
+  it.each(["peer", "email"])("ordinary Done still retires unrequested %s follow-ups outside the cap", async kind => {
+    const worker = randomUUID();
+    await db.insert(agents).values({ id: worker, companyId, name: `Ordinary ${kind}`, status: "active",
+      adapterType: "paperclip_runner", adapterConfig: { provider: "pi_rpc", model: "test-model" } });
+    const routes = capWakeRoutes(db, companyId, worker, userId);
+    const { runId, issueId, issue } = await capRun({ notice: "none", claimPolicy: true, beforeFinish: async task => {
+      if (kind === "peer") await routes.agentComment(task, true);
+      else await routes.channel(task, true);
+    } }, worker);
+    expect(issue.status).toBe("done");
+    await release(runId);
+    expect(await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.agentId, worker)))
+      .toMatchObject([{ status: "cancelled", runId: null, error: "Deferred execution wake no longer applies to a terminal task" }]);
+    expect(await db.select().from(issues).where(eq(issues.id, issueId))).toMatchObject([{ status: "done" }]);
+  });
+
   it.each(["peer", "email"])("delivers fresh %s input arriving after the cap turn opened, even after Done", async kind => {
     const { worker, issueId, runId, cap, routes, runs, due, processWorker } = await pendingCap(`live ${kind}`);
     await release(runId);
@@ -902,6 +918,35 @@ describe("the Pi driver's per-run tool-call cap continues the task on the same s
     expect((await wakes()).filter(w => w.reason === "request_followup")).toMatchObject([{ runId: next, requestedByActorType: "agent" }]);
     expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, next))).toMatchObject([{ agentId: worker,
       status: "succeeded", contextSnapshot: { taskKey: issueId, wakeReason: "request_followup" } }]);
+  });
+
+  it.each(["peer", "email", "chat"])("keeps a later relay separate from %s input during the running Retry", async kind => {
+    const { worker, issueId, cap, routes, due, wakes, runs, processWorker } = await pendingCap(`during Retry ${kind}`, true);
+    const channel = kind === "peer" ? null : await routes.channel(issueId, kind === "email");
+    await routes.close();
+    const first = channel?.commentId ?? await routes.agentComment(issueId, true);
+    const saved = channel?.receipt ?? (await wakes()).find(row => row.payload?.commentId === first)!;
+    await due();
+    expect(await due(HELD_RECOVERY_BOUND_MS)).toMatchObject({ outcome: "gate_suppressed" });
+    const [slot] = await db.insert(heartbeatRuns).values({ companyId, agentId: worker, status: "running",
+      startedAt: new Date(), contextSnapshot: {} }).returning();
+    const retry = await requestTaskRetry({ db, companyId, issueId, actorId: userId, actorSource: "session",
+      idempotencyKey: randomUUID(), observedRunId: cap.id });
+    await routes.heartbeat.resumeTaskRetry(companyId, retry.requestId!);
+    const next = (await runs()).find(row => row.status === "queued")!;
+    let second: string;
+    await finishAdmitted(issueId, worker, next.id, async () => {
+      second = await routes.relay(issueId, "Continue with the next request.");
+      expect.soft((await wakes()).find(row => row.id === saved.id)?.payload).toEqual(saved.payload);
+    });
+    await processWorker();
+    await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, slot!.id));
+    await routes.heartbeat.resumeQueuedRunsForAgent(companyId, worker);
+    await routes.heartbeat.drainActiveRunExecutions();
+    const delivered = (await runs()).filter(r => r.status === "succeeded").flatMap(r => r.contextSnapshot?.wakeCommentIds ?? []);
+    expect.soft(delivered.sort()).toEqual([first, second!].sort());
+    expect(await deliveredQueuedCommentIds(db, { companyId, issueId, agentId: worker, commentIds: [first, second!] }))
+      .toEqual(new Set([first, second!]));
   });
 
   describe.each(["chat", "email"])("mixed native Done: %s", kind => {
