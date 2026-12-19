@@ -110,6 +110,9 @@ jobs:
       # cache, the build reads ECR once and writes the GitHub cache (seed). If
       # privacy cannot be shown, the build keeps the ECR cache as before.
       - name: Log in to the GitHub container registry
+        id: ghcr-login
+        # Optional: if it fails, the next step keeps the ECR cache.
+        continue-on-error: true
         uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4
         with:
           registry: ghcr.io
@@ -122,32 +125,54 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           ECR_CACHE: ${{ vars.FIX_LINE_ECR_REGISTRY }}/paperclip-v2
           PACKAGE: paperclip-fix-line-buildcache
+          LOGIN: ${{ steps.ghcr-login.outcome }}
         run: |
-          set -euo pipefail
+          # This step never stops the image build: every path ends in a cache
+          # choice, and any GitHub registry problem keeps the ECR cache.
+          set -uo pipefail
           ghcr="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/$PACKAGE"
-          visibility() { gh api "orgs/$GITHUB_REPOSITORY_OWNER/packages/container/$PACKAGE" --jq .visibility 2>/dev/null || true; }
-          seen="$(visibility)"
-          if [[ -z "$seen" ]]; then
-            # First use: create the package with a one-file image, so its
-            # visibility reads back before any cache layer is written to it.
-            probe="$(mktemp -d)"
-            echo 'visibility probe' > "$probe/probe"
-            printf 'FROM scratch\nCOPY probe /probe\nLABEL org.opencontainers.image.source=%s/%s\n' "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" > "$probe/Dockerfile"
-            docker build -q -t "$ghcr:visibility-probe" "$probe" >/dev/null
-            docker push -q "$ghcr:visibility-probe" >/dev/null || true
-            seen="$(visibility)"
-          fi
-          if [[ "$seen" != private ]]; then
-            echo "::warning::Build cache package $PACKAGE reads '${seen:-unknown}', not private; keeping the ECR cache."
-            from="$ECR_CACHE"; to="$ECR_CACHE"
-          elif docker buildx imagetools inspect "$ghcr:buildcache" >/dev/null 2>&1; then
-            from="$ghcr"; to="$ghcr"
+          from="$ECR_CACHE"; to="$ECR_CACHE"; seen=unchecked
+          # Prints private, public or internal (HTTP 200), absent (HTTP 404) or
+          # unreadable-<status>. An error body is never taken for a visibility.
+          package_visibility() {
+            local response status
+            response="$(gh api --include "orgs/$GITHUB_REPOSITORY_OWNER/packages/container/$PACKAGE" 2>/dev/null)"
+            status="$(printf '%s\n' "$response" | head -n 1 | awk '{print $2}')"
+            case "$status" in
+              200) printf '%s\n' "$response" | awk 'body { print } /^\r?$/ { body = 1 }' | jq -r '.visibility // "unreadable-200"' 2>/dev/null || echo unreadable-200 ;;
+              404) echo absent ;;
+              *) echo "unreadable-${status:-none}" ;;
+            esac
+          }
+          if [[ "$LOGIN" != success ]]; then
+            seen=login-failed
           else
-            echo "::notice::Seeding the private GitHub build cache from ECR once."
-            from="$ECR_CACHE"; to="$ghcr"
+            seen="$(package_visibility)"
+            if [[ "$seen" == absent ]]; then
+              # First use: create the package with a one-file image, so its
+              # visibility reads back before any cache layer is written to it.
+              probe="$(mktemp -d)"
+              echo 'visibility probe' > "$probe/probe"
+              printf 'FROM scratch\nCOPY probe /probe\nLABEL org.opencontainers.image.source=%s/%s\n' "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" > "$probe/Dockerfile"
+              if docker build -q -t "$ghcr:visibility-probe" "$probe" >/dev/null && docker push -q "$ghcr:visibility-probe" >/dev/null; then
+                seen="$(package_visibility)"
+              else
+                seen=probe-failed
+              fi
+            fi
+          fi
+          if [[ "$seen" == private ]]; then
+            if docker buildx imagetools inspect "$ghcr:buildcache" >/dev/null 2>&1; then
+              from="$ghcr"; to="$ghcr"
+            else
+              echo "::notice::Seeding the private GitHub build cache from ECR once."
+              to="$ghcr"
+            fi
+          else
+            echo "::warning::Build cache package $PACKAGE reads '$seen', not private; keeping the ECR cache."
           fi
           printf 'from=%s\nto=%s\n' "$from" "$to" >> "$GITHUB_OUTPUT"
-          printf 'Build cache: read %s, write %s (package %s)\n' "$from" "$to" "${seen:-unknown}"
+          printf 'Build cache: read %s, write %s (package %s)\n' "$from" "$to" "$seen"
 
       - name: Set up Docker Buildx
         id: builder
