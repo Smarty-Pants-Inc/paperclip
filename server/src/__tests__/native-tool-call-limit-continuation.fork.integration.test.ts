@@ -25,6 +25,7 @@ import { requestTaskRetry } from "../services/task-retry.js";
 import { attentionService } from "../services/attention.js";
 import { nativeCompletionFeedback } from "../services/native-runtime/native-completion-feedback.js";
 import { harnessCheckoutStatuses } from "../services/native-runtime/native-tool-call-limit.js";
+import { capWakeRoutes } from "./helpers/cap-wake-routes.fork.js";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { PRP_RESPONSE_WAKE_WITHOUT_WAIT_REFUSAL, type PrpEvent, type PrpStructuredRunResult, type PrpTerminalState } from "../vendor/paperclip-runner/index.js";
 import { CONTROL_PLANE_CONFORMANCE_RESULT, CONTROL_PLANE_CONFORMANCE_TERMINAL } from "../vendor/paperclip-runner/testing.js";
@@ -75,6 +76,7 @@ describe("the Pi driver's per-run tool-call cap continues the task on the same s
   async function capRun(options: { blocker?: Blocker; notice?: "bound" | "other_turn" | "none"; priorContinuations?: number;
     refusedFinishes?: "after" | "before" | "other_turn";
     disconnectAfterCommit?: boolean;
+    aroundFinalize?: (issueId: string, commit: () => Promise<void>) => Promise<void>;
     beforeFinish?: (issueId: string, runId: string) => Promise<void>;
     beforeFinalize?: (issueId: string, runId: string) => Promise<void>;
     /** The Runner's synthesized result for a turn that ended with a plain reply (provider_backend.rs terminal_events). */
@@ -167,16 +169,22 @@ describe("the Pi driver's per-run tool-call cap continues the task on the same s
     await port.completeRun({ result, terminal, turnId, callerResultId: `${runId}:result` });
     await db.update(heartbeatRuns).set({ status: options.failed ? "failed" : "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, runId));
     await options.beforeFinalize?.(issueId, runId);
-    const finalize = (connection: typeof db) => finalizeNativeRun({ db: connection, runId, workspaceFinalizeStatus: "succeeded", projectRunStatus: true });
+    const finalize = (connection: typeof db) => {
+      const commit = async () => { await finalizeNativeRun({ db: connection, runId, workspaceFinalizeStatus: "succeeded", projectRunStatus: true }); };
+      return options.aroundFinalize ? options.aroundFinalize(issueId, commit) : commit();
+    };
     if (options.disconnectAfterCommit) {
       // Drop the controller's pool after committing the decision, before its
       // workspace-owner finally can retire the receipt. No release drain runs.
       const controller = createDb(temporary.connectionString, { maxConnections: 6 });
+      let committed = false;
       try {
         await expect(withNativeWorkspaceFinalizationOwnership({ db: controller, companyId, runId }, async () => {
           await finalize(controller);
+          committed = true;
           await controller.$client.end({ timeout: 1 });
         })).rejects.toThrow();
+        expect(committed).toBe(true);
       } finally {
         await controller.$client.end({ timeout: 1 });
       }
@@ -649,6 +657,84 @@ describe("the Pi driver's per-run tool-call cap continues the task on the same s
     } finally {
       await db.update(agents).set({ adapterType: worker!.adapterType, adapterConfig: worker!.adapterConfig }).where(eq(agents.id, agentId));
     }
+  });
+
+  describe.each(["board", "plugin-user", "plugin-peer", "chat", "email", "agent"])("cap input %s", route => {
+    it.each(["retry", "later", "normal", "release"])("delivery: %s", async order => {
+      const agentId = randomUUID();
+      await db.insert(agents).values({ id: agentId, companyId, name: `Worker ${route} ${order}`, status: "active",
+        adapterType: "paperclip_runner", adapterConfig: { provider: "pi_rpc", model: "test-model" } });
+      const routes = capWakeRoutes(db, companyId, agentId, userId);
+      const { heartbeat } = routes;
+      const timeout = order === "retry" || order === "later";
+      let first: string | undefined;
+      try {
+        const { issueId, runId, retries } = await capRun({ blocker: externalBlocker, refusedFinishes: "after", disconnectAfterCommit: timeout,
+          beforeFinish: async (task, source) => { await db.update(issues).set({ checkoutRunId: source }).where(eq(issues.id, task)); },
+          aroundFinalize: route === "board" ? async (task, commit) => { first = await routes.boardRace(task, commit); } : undefined }, agentId);
+        const successor = retries[0]!;
+        const inbound = route === "chat" || route === "email" ? await routes.channel(issueId, route === "email") : null;
+        const peer = route === "plugin-peer" || route === "agent";
+        if (route === "board") expect(first).toBeDefined();
+        const id = first ?? (peer ? await routes.agentComment(issueId, route === "plugin-peer")
+          : await routes.relay(issueId, "Please include the checklist."));
+        const wanted = inbound ? [inbound.commentId, id] : [id];
+        const receiptFor = () => db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, companyId),
+          eq(agentWakeupRequests.agentId, agentId), sql`${agentWakeupRequests.payload}->>'commentId' = ${id}`));
+        await expect.poll(async () => (await receiptFor()).length).toBeGreaterThan(0);
+        const [comment] = await db.select().from(issueComments).where(eq(issueComments.id, id));
+        const [receipt] = (await receiptFor()).filter(row => row.requestedByActorId === (peer ? comment!.authorAgentId : userId));
+        expect(receipt).toBeDefined();
+        const readWake = (key: string) => db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, key)).then(rows => rows[0]);
+        const checkChannel = async () => {
+          if (inbound) expect.soft(await readWake(inbound.receipt.id)).toMatchObject({ status: "deferred_issue_execution", runId: null,
+            requestedByActorId: inbound.receipt.requestedByActorId, idempotencyKey: inbound.receipt.idempotencyKey,
+            payload: { _paperclipWakeContext: { wakeCommentIds: [inbound.commentId] } } });
+        };
+        await checkChannel();
+        const adapter = createPostgresRunDispatchAdapter(db);
+        const due = (ms: number) => adapter.promoteOrCancelDueRetry({ companyId, runId: successor.id,
+          now: new Date(successor.scheduledRetryAt!.getTime() + ms) });
+        await db.update(agents).set({ adapterType: "process", adapterConfig: { command: process.execPath,
+          args: ["-e", "console.log('received')"], cwd: process.cwd() } }).where(eq(agents.id, agentId));
+        if (timeout) {
+          expect(await due(0)).toMatchObject({ outcome: "not_promoted" });
+          expect(await due(HELD_RECOVERY_BOUND_MS)).toMatchObject({ outcome: "gate_suppressed" });
+          expect.soft(await readWake(receipt!.id)).toMatchObject({ status: "deferred_issue_execution", runId: null,
+            requestedByActorType: peer ? "agent" : "user", requestedByActorId: peer ? comment!.authorAgentId : userId,
+            payload: { _paperclipWakeContext: { wakeCommentIds: [id] } } });
+          await checkChannel();
+          if (order === "retry") {
+            const retry = await requestTaskRetry({ db, companyId, issueId, actorId: userId, actorSource: "session",
+              idempotencyKey: randomUUID(), observedRunId: successor.id });
+            expect(retry.accepted).toBe(true);
+            await heartbeat.resumeTaskRetry(companyId, retry.requestId!);
+          } else wanted.push(await routes.relay(issueId, "Please continue now."));
+        } else {
+          if (order === "release") {
+            expect(await withNativeWorkspaceFinalizationOwnership({ db, companyId, runId }, () => due(0)))
+              .toMatchObject({ acquired: true, value: { outcome: "not_promoted" } });
+          } else await release(runId);
+          expect(await due(5000)).toMatchObject({ outcome: "promoted" });
+          await heartbeat.resumeQueuedRunsForAgent(companyId, agentId);
+        }
+        await heartbeat.drainActiveRunExecutions();
+        if (inbound) {
+          await heartbeat.resumeDeferredExecutionReceipts({ companyId, requestId: inbound.receipt.id });
+          await heartbeat.drainActiveRunExecutions();
+        }
+        const runs = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.issueId, issueId));
+        const consumers = runs.filter(row => row.status === "succeeded").flatMap(row => {
+          const ids = row.contextSnapshot?.wakeCommentIds;
+          const history = (row.contextSnapshot?.executionContinuation as { messages?: { id: string }[] })?.messages ?? [];
+          return [...new Set([...(Array.isArray(ids) ? ids : []), ...(row.retryOfRunId ? history.map(m => m.id) : [])])];
+        });
+        expect.soft(consumers.sort()).toEqual([...wanted].sort());
+        expect(await deliveredQueuedCommentIds(db, { companyId, issueId, agentId, commentIds: wanted })).toEqual(new Set(wanted));
+      } finally {
+        await routes.close();
+      }
+    }, 60_000);
   });
 
   it("bounds the cap wait if the lock sweep beats any board follow-up", async () => {
