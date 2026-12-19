@@ -36,14 +36,15 @@ import { hasClearedNativeMonitorWait, readNativeMonitorDelivery, readNativePrese
 import { isNativePlanWaitResult, readNativePlanWait } from "./native-plan-wait.js";
 import { hasPendingNativeChildCompletion } from "./native-child-completion-delivery.js";
 import { settleExternalConversation } from "../slack-conversation-lifecycle.js";
-import { executionFailureRetryCount } from "../execution-recovery-attempt.js";
+import { executionFailureRetryCount, executionRetryAttemptCount } from "../execution-recovery-attempt.js";
 import { isFailedTurnContinuationRun } from "./native-failed-turn-continuation.js";
 import { readPersistedNativeFailureEvidence } from "./native-provider-failure-evidence.js";
 import { applyNativeAcceptedOutcome, nativeEffectiveTerminal, readNativeAcceptedOutcome } from "./native-accepted-outcome.js";
-import { NATIVE_TOOL_RECEIPT_LIMIT_CODE, cancelStoppedRunContinuation, nativeRunHasStopRequest, readPersistedNativeToolReceiptLimitStop } from "./native-tool-receipt-limit.js";
+import { NATIVE_TOOL_RECEIPT_LIMIT_CODE, cancelStoppedRunContinuation, nativeRunHasStopRequest, readPersistedNativeToolReceiptLimitStop, verifiedTurnSignalSequence } from "./native-tool-receipt-limit.js";
 import { NATIVE_ENVIRONMENT_BLOCKER_CODE, NATIVE_ENVIRONMENT_BLOCKER_EXHAUSTED_CODE, isNativeEnvironmentBlocker } from "./native-environment-blocker.js";
 import { hasQueuedChatRequest } from "./first-turn-queued-input.js";
 import { NATIVE_AGENT_BLOCKER_CONTINUATION_CODE, NATIVE_AGENT_BLOCKER_HANDOFF_CODE } from "./native-agent-blocker.js";
+import { NATIVE_TOOL_CALL_LIMIT_CODE, NATIVE_TOOL_CALL_LIMIT_EXHAUSTED_CODE, NATIVE_TOOL_CALL_LIMIT_NOTICE } from "./native-tool-call-limit.js";
 import { explainFailedRun, explainNativeTurnFailure, NATIVE_RUN_FAILED_UNEXPLAINED } from "./native-run-failure-explanation.js";
 import { NATIVE_SANDBOX_DISK_FULL_TURN_MESSAGE } from "./native-sandbox-disk-full.js";
 import { dismissAutomaticCompletionReviews } from "./automatic-completion-reviews.js";
@@ -2186,6 +2187,11 @@ export async function finalizeNativeRun(input: {
     const clearedMonitorWaitCandidate = clearedMonitorWaitBeforeGovernance && !governanceGate;
     unwrapSettled(cancelContinuationSettled);
     const toolReceiptLimitStopped = unwrapSettled(toolReceiptLimitStoppedSettled);
+    const capSequence = ownsProviderFailureDecision && !reviewContext && !stopRequested
+      ? await verifiedTurnSignalSequence(input.db, run, resultRow.turnId, NATIVE_TOOL_CALL_LIMIT_NOTICE) : null;
+    const externalWaitRefusedAfterCap = capSequence !== null && assessment.blocker?.ownerKind === "external" &&
+      await verifiedTurnSignalSequence(input.db, run, resultRow.turnId,
+        { eventType: "harness.diagnostic", field: "code", value: "completion_wait_refused" }, capSequence) !== null;
     const failedTurnContinuationUsed = unwrapSettled(failedTurnContinuationUsedSettled);
     const publishedExternalReview = unwrapSettled(publishedExternalReviewSettled);
     const statusInput: Parameters<typeof resolveNativeFinalizerStatus>[0] = {
@@ -2206,6 +2212,14 @@ export async function finalizeNativeRun(input: {
       providerOverloaded: providerFailure?.errorCode === "native_provider_overloaded" && ownsProviderFailureDecision,
       providerFailureSuperseded: providerFailure?.errorCode === "native_provider_overloaded" && !ownsProviderFailureDecision,
       toolReceiptLimitStopped,
+      toolCallLimitStopped: capSequence !== null,
+      externalWaitRefusedAfterCap,
+      toolCallLimitContinuationCount: executionRetryAttemptCount(run, NATIVE_TOOL_CALL_LIMIT_CODE),
+      // A reason only a person can resolve (credential, permission, policy, budget) is never continued: the same
+      // rule as the environment-blocker lane, read from the Runner's own list.
+      toolCallLimitBlockerNeedsPerson: typeof (result.blocker as { reasonCode?: unknown } | null | undefined)?.reasonCode === "string"
+        && !isNativeEnvironmentBlocker({ reportedWorkDisposition: "blocked",
+          blocker: { owner: { kind: "system" }, reasonCode: (result.blocker as { reasonCode: string }).reasonCode } }),
       environmentBlocker: terminalState === "succeeded" && ownsProviderFailureDecision && !reviewContext && !stopRequested
         && isNativeEnvironmentBlocker(result),
       agentBlockerRecoverable: terminalState === "succeeded" && ownsProviderFailureDecision && !reviewContext && !stopRequested
@@ -2425,6 +2439,8 @@ export async function finalizeNativeRun(input: {
         requireProviderFailureOwner: decision.reasonCode?.startsWith("native_provider_overloaded")
           || decision.reasonCode === "native_run_failed_continuation_exhausted"
           || decision.reasonCode === NATIVE_TOOL_RECEIPT_LIMIT_CODE
+          || decision.reasonCode === NATIVE_TOOL_CALL_LIMIT_CODE
+          || decision.reasonCode === NATIVE_TOOL_CALL_LIMIT_EXHAUSTED_CODE
           || decision.reasonCode === NATIVE_ENVIRONMENT_BLOCKER_CODE
           || decision.reasonCode === NATIVE_ENVIRONMENT_BLOCKER_EXHAUSTED_CODE
           || decision.reasonCode === NATIVE_AGENT_BLOCKER_CONTINUATION_CODE

@@ -191,12 +191,18 @@ async function continuesNoWorkRunOnBlockedTask(dbOrTx: Db,
   return fallback?.issueStatusAtFailure === "blocked";
 }
 
-function classifyRetryReasonKind(retryReason: string | null): RetryReasonKind {
+function classifyRetryReasonKind(retryReason: string | null, contextSnapshot?: Record<string, unknown>): RetryReasonKind {
+  // Fork: a tool-call-cap continuation stays one through a resource wait (workspace_busy keeps the wake's context):
+  // a person's block after scheduling still stops it.
+  if (contextSnapshot?.livenessContinuationReason === "pi_tool_call_limit_reached") return "native_safe_replacement";
   if (retryReason === MAX_TURN_CONTINUATION_RETRY_REASON) return "max_turn_continuation";
   if (retryReason === ISSUE_DISPOSITION_REPAIR_RETRY_REASON) return "disposition_repair";
   if ((retryReason === "ai_connection_busy" || retryReason === "ai_connection_pool_wait" || retryReason === "provider_limit_wait")) return "ai_connection_wait";
   if (["native_safe_replacement", "native_provider_overloaded", "native_environment_blocker", "native_agent_blocker_continuation",
-    "native_resume_refused_continuation", "interrupted_preparation"].includes(retryReason ?? "")) return "native_safe_replacement";
+    "native_resume_refused_continuation", "interrupted_preparation",
+    // Fork: the Pi driver's tool-call cap continuation is owned like the other native continuations: a person's
+    // later block or another run's lock stops it before dispatch.
+    "pi_tool_call_limit_reached"].includes(retryReason ?? "")) return "native_safe_replacement";
   return "other";
 }
 
@@ -389,7 +395,7 @@ export function createPostgresRunDispatchAdapter(
       input.scheduledRetryReason ??
       null;
     const issueId = readNonEmptyString(input.contextSnapshot.issueId);
-    const retryReasonKind = classifyRetryReasonKind(retryReason);
+    const retryReasonKind = classifyRetryReasonKind(retryReason, input.contextSnapshot);
 
     // Facts fill in through the same rule order `decideScheduledRetryGate`
     // evaluates. A field still awaiting its own read keeps a value that

@@ -2047,6 +2047,18 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     "method": "turn/started",
                     "params": {"turn": {"id": provider_turn_id}}
                 }))?;
+                // Fork: the Pi driver's proxy reports its per-run tool-call cap on the active turn as a warning with a
+                // code (the proxy's own frame).
+                if args
+                    .iter()
+                    .any(|value| value == "--pi-tool-call-limit-warning")
+                {
+                    send(json!({"method": "warning", "params": {
+                        "threadId": state.thread_id, "turnId": provider_turn_id, "runId": "run-1",
+                        "code": "pi_tool_call_limit_reached", "limit": 450, "calls": 451,
+                        "message": "Paperclip tool-call limit for one run reached (450)."
+                    }}))?;
+                }
                 if consume_steer {
                     // Real Codex records the turn's own input as its first userMessage item.
                     for method in ["item/started", "item/completed"] {
