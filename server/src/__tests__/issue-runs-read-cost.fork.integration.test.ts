@@ -1,5 +1,5 @@
 // test-budget:allow-standalone-db: measure the real issue history plan with isolated event statistics.
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import express from "express";
 import request from "supertest";
 import { sql } from "drizzle-orm";
@@ -83,6 +83,50 @@ it("keeps the whole chat run list but only reads work for the recent window or e
       expect((await request(app).get(url).query(query).expect(200)).body)
         .toEqual(rows.slice(-3).map((row: object) => ({ ...row, workPreview: preview })));
     }
+  } finally {
+    await db.$client.end();
+    await postgres.cleanup();
+  }
+}, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
+
+it("chooses the latest two owned runs before unpacking wide history rows", async () => {
+  const postgres = await startEmbeddedPostgresTestDatabase("issue-winners-");
+  const db = createDb(postgres.connectionString);
+  try {
+    const companyId = randomUUID(), agentId = randomUUID(), issueId = randomUUID(), other = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "History", issuePrefix: "WIDE" });
+    await db.insert(agents).values({ id: agentId, companyId, name: "Writer" });
+    await db.insert(issues).values([{ id: issueId, companyId, title: "Long task" }, { id: other, companyId, title: "Parent" }]);
+    // Incompressible context forces out-of-line storage. None of these older contexts should be projected.
+    const pad = randomBytes(49152).toString("base64");
+    await db.execute(sql`insert into heartbeat_runs (company_id, agent_id, issue_id, status, created_at, context_snapshot)
+      select ${companyId}, ${agentId}, ${issueId}, 'succeeded', '2026-01-01'::timestamptz + n * interval '1 second',
+        jsonb_build_object('detail', ${pad}::text) from generate_series(1, 458) n`);
+    const direct = randomUUID(), legacy = randomUUID(), parent = randomUUID(), commentId = randomUUID();
+    const tied = new Date("2026-01-02T00:00:00Z");
+    await db.insert(heartbeatRuns).values([
+      { id: direct, companyId, agentId, issueId, createdAt: tied, contextSnapshot: { wakeCommentId: commentId } },
+      { id: legacy, companyId, agentId, createdAt: tied },
+      { id: parent, companyId, agentId, issueId: other, createdAt: new Date("2026-01-03T00:00:00Z") },
+    ]);
+    await db.insert(activityLog).values([parent, legacy, direct, legacy].map(runId => ({ companyId, actorType: "agent",
+      actorId: agentId, action: "issue.updated", entityType: "issue", entityId: issueId, runId })));
+    await db.execute(sql`analyze heartbeat_runs`);
+    const queries: { query: string; parameters: unknown[] }[] = [];
+    db.$client.options.debug = (_, query, parameters) => {
+      if (query.startsWith("select ") && query.includes("from heartbeat_run_events e")) {
+        queries.push({ query, parameters: [...parameters] });
+      }
+    };
+    const recent = await activityService(db).runsForIssue(companyId, issueId, null, 2, undefined, { skipLivenessBackfill: true });
+    expect(recent.map(run => run.runId)).toEqual([direct, legacy].sort().reverse());
+    expect(recent.find(run => run.runId === direct)?.wakeCommentId).toBe(commentId);
+    expect(queries).toHaveLength(1);
+    const statement = queries[0]!;
+    const [explain] = await db.$client.unsafe(`EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ${statement.query}`, statement.parameters as never[]);
+    const [{ Plan: plan }] = explain!["QUERY PLAN"] as [{ Plan: { "Shared Hit Blocks": number; "Shared Read Blocks": number } }];
+    // Count hits as well as disk reads: a warm cache must not hide repeated JSON expansion.
+    expect(plan["Shared Hit Blocks"] + plan["Shared Read Blocks"]).toBeLessThan(20_000);
   } finally {
     await db.$client.end();
     await postgres.cleanup();
