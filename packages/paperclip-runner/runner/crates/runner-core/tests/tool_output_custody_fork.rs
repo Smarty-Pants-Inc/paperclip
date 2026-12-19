@@ -38,6 +38,7 @@ struct Rig {
     executor: CodexCommandExecutor,
     seq: u64,
     catalog: Value,
+    inputs: Vec<Value>,
 }
 
 impl Rig {
@@ -89,6 +90,7 @@ impl Rig {
             executor,
             seq: 0,
             catalog: Value::Null,
+            inputs: vec![],
         };
         let tools = [AuthorizedTool {
             operation_id: "get_task_context".into(),
@@ -148,6 +150,7 @@ impl Rig {
                 .filter(|e| e.event_type == "semantic_tool.input")
             {
                 let semantic = &input.payload["semantic_tool"];
+                self.inputs.push(semantic.clone());
                 let source = format!(
                     "paperclip.executor-event.v1\0{}\0{}",
                     self.config.runner_instance_id, input.executor_event_id
@@ -198,6 +201,18 @@ impl Drop for Rig {
     fn drop(&mut self) {
         let _ = self.executor.shutdown();
         fs::remove_dir_all(&self.cwd).unwrap();
+    }
+}
+
+#[test]
+fn matches_the_api_redactors_semantic_input_fingerprints() {
+    let vectors: Vec<Value> =
+        serde_json::from_str(include_str!("tool_output_redaction_vectors.json")).unwrap();
+    for vector in vectors {
+        assert_eq!(
+            paperclip_runner_core::provider_bridge::semantic_value_digest(&vector["semantic_tool"]),
+            format!("sha256:{}", vector["inputEventSha256"].as_str().unwrap())
+        );
     }
 }
 
@@ -262,6 +277,12 @@ fn preserves_a_late_large_result_once_across_restart_and_lost_ack() {
         .contains("\"body\":"));
     assert_eq!(record["schema"], "trace.tool-output.v1");
     assert_eq!(record["sourceEventId"], reply["sourceEventId"]);
+    let digest = paperclip_runner_core::provider_bridge::semantic_value_digest(&rig.inputs[0]);
+    assert_eq!(
+        record["inputEventSha256"],
+        digest.strip_prefix("sha256:").unwrap()
+    );
+    assert_eq!(ledger[0]["inputEventSha256"], record["inputEventSha256"]);
     assert_eq!(record["runId"], rig.config.run_id);
     assert_eq!(record["disposition"], "settled_after_turn");
     assert_eq!(record["kind"], "bridge_result");
@@ -354,6 +375,19 @@ fn lost_spool_cannot_turn_a_completed_operation_into_a_provider_reply() {
     assert!(!events
         .iter()
         .any(|event| event.event_type == "semantic_tool.result"));
+    // This process peer still has an active turn on disk. Removing the stale
+    // expiry write must never turn that into proof the provider is idle.
+    rig.config.run_id = uuid::Uuid::new_v4().to_string();
+    rig.executor = CodexCommandExecutor::with_runner_config(&rig.dir, &rig.config);
+    let error = rig
+        .try_send("run.attach", json!({"authorizedTools":rig.catalog}))
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("prepared provider checkpoint resumed unexpected active work"),
+        "{error}"
+    );
 }
 
 #[test]
@@ -505,6 +539,9 @@ fn next_attach_does_not_write_a_synthetic_body_into_the_failed_run() {
         rig.config.run_id = uuid::Uuid::new_v4().to_string();
         rig.executor = CodexCommandExecutor::with_runner_config(&rig.dir, &rig.config);
         let attached = rig.send("run.attach", json!({"authorizedTools":rig.catalog}));
+        let calls = fs::read_to_string(rig.dir.join("calls.log")).unwrap();
+        assert_eq!(calls.lines().filter(|m| *m == "thread/start").count(), 1);
+        assert_eq!(calls.lines().filter(|m| *m == "thread/resume").count(), 1);
         assert_eq!(
             attached["expiredAfterHold"][0]["disposition"],
             "expired_after_hold"
