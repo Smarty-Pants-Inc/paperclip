@@ -73,7 +73,7 @@ import { reportRunFailure } from "../run-failure-report.js";
 import { accountRunCost } from "../run-cost-accounting.js";
 import { forgetSessionsOfDeletedRun, RUN_CONTENT_DELETED_MARKER } from "../tool-access/connections/run-session-reset.js";
 import { forgetHandoffAfterDeletedRuns } from "../tool-access/connections/run-copies.js";
-import { chatProseBesideCardEnabled } from "../chat-prose-beside-card.js";
+import { chatProseBesideCardEnabled, COMMENTARY_BEFORE_OWN_CARD, displayOnlyDecision, findCommentaryBeforeOwnCard } from "../chat-prose-beside-card.js";
 import { isConversation, settleConversationTurn } from "../agent-conversations.js";
 import { legacyExecutionNeedsReconciliationWithEvidence } from "../legacy-execution-recovery.js";
 import { findTemporaryRepositoryError } from "../repository-busy-error.js";
@@ -1077,20 +1077,11 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       let resolvedPresentationDecision: RunPresentationDecision | null =
         null;
       try {
-        const finalAgentMessage =
+        let finalAgentMessage =
           await measureRunPhase("response.resolve", () => findLatestCompletedFinalAgentMessage(
             livenessRun.id,
             livenessRun.companyId,
           ));
-        const existingRunComment = issueId
-          ? await measureRunPhase("response.resolve", () => findRunIssueComment(
-              livenessRun.id,
-              livenessRun.companyId,
-              issueId,
-              persistedResultJson,
-              finalAgentMessage?.replyKey,
-            ))
-          : null;
         const externalChatPresentationCandidate = isChatOriginPublicationCandidate(livenessRun.contextSnapshot);
         const externalChatPresentationAuthorization =
           issueId && externalChatPresentationCandidate
@@ -1107,6 +1098,21 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
         const responseResultJson = livenessRun.runtimeMode === "native"
           ? await measureRunPhase("response.resolve", () => withAcceptedNativeResult(db, livenessRun, persistedResultJson))
           : persistedResultJson;
+        // A parked turn has no final. Use the same display text and request key as recovery.
+        const sessionId = livenessRun.nativeSessionId;
+        if (!finalAgentMessage && issueId && sessionId && !skipRunIssueComment && !externalChatPresentationContext &&
+            livenessRun.runtimeMode === "native" && livenessRun.status === "succeeded" && isConversation(issueContext) &&
+            chatProseBesideCardEnabled() && parseObject(responseResultJson?.nativeResult).reportedWorkDisposition === "yielded" &&
+            await hasChatRunOwnedProviderInteraction(db, { companyId: livenessRun.companyId, issueId, runId: livenessRun.id })) {
+          finalAgentMessage = await measureRunPhase("response.resolve", () => findCommentaryBeforeOwnCard(db, {
+            companyId: livenessRun.companyId, runId: livenessRun.id, agentId: livenessRun.agentId, sessionId, resultJson: livenessRun.resultJson,
+          }));
+        }
+        const existingRunComment = issueId
+          ? await measureRunPhase("response.resolve", () => findRunIssueComment(
+              livenessRun.id, livenessRun.companyId, issueId, persistedResultJson, finalAgentMessage?.replyKey,
+            ))
+          : null;
         const resolved = resolveHeartbeatRunResponse({
           resultJson: responseResultJson,
           interactionOwnsResponse: Boolean(issueId && readAcceptedTaskContinuationSummary(persistedResultJson) &&
@@ -1149,6 +1155,8 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
               CHAT_RUN_PRESENTATION_AUTHORIZATION_REASON,
         });
         let presentationDecision = resolved.decision;
+        // Prose written before the card is shown beside it and is no reply: no completion report, no decision comment.
+        const displayOnly = finalAgentMessage?.reasonCode === COMMENTARY_BEFORE_OWN_CARD;
         const candidate = finalAgentMessage?.stopMarker;
         const stopMarker = candidate && presentationDecision.chosenSource === "final_agent_message" &&
           presentationDecision.sourceEventId === candidate.sourceEventId &&
@@ -1182,6 +1190,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
           : null;
         if (sameRunAnswer) presentationDecision = { ...presentationDecision, commentAction: "reuse", commentId: sameRunAnswer.id,
           reasonCodes: [...presentationDecision.reasonCodes, "same_run_comment_is_final_answer"] };
+        if (displayOnly && presentationDecision.commentAction === "reuse") presentationDecision = displayOnlyDecision(presentationDecision);
         if (stopMarker && presentationDecision.commentAction === "reuse") {
           const prior = runPresentationDecisionSchema.safeParse(livenessRun.resultJson?.presentationDecision);
           if (prior.success && prior.data.commentAction === "create" && prior.data.chosenSource === "final_agent_message" &&
@@ -1231,11 +1240,13 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
             }));
           const scope = { companyId: livenessRun.companyId, runId: livenessRun.id, issueId };
           const actor = { agentId: agent.id, runId: livenessRun.id };
-          const options = { authorizationReason: presentationAuthorizationReason, completionReply: true };
+          // Display text must not acknowledge a queued completion report.
+          const options = displayOnly && finalAgentMessage?.replyKey
+            ? { authorizationReason: presentationAuthorizationReason, clientRequestId: finalAgentMessage.replyKey }
+            : { authorizationReason: presentationAuthorizationReason, completionReply: true };
           const body = resolved.text;
           const materialized = (commentId: string): RunPresentationDecision => ({
-            ...presentationDecision,
-            commentId,
+            ...(displayOnly ? displayOnlyDecision(presentationDecision) : { ...presentationDecision, commentId }),
             reasonCodes: [...presentationDecision.reasonCodes, "resolved_response_materialized"],
           });
           const comment = await measureRunPhase("response.add_comment", async () => {
@@ -1287,7 +1298,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
               logger.warn({ err, runId: livenessRun.id }, "run presentation decision not saved before the reply was announced");
             }
           }
-          if (presentationDecision.commentAction === "create") await measureRunPhase("response.activity", () => logActivity(db, {
+          if (presentationDecision.commentAction === "create" || displayOnly) await measureRunPhase("response.activity", () => logActivity(db, {
             companyId: livenessRun.companyId,
             actorType: "agent",
             actorId: agent.id,

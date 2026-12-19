@@ -53,7 +53,7 @@ import {
   evaluateAssigneeProjectStorageCompatibility,
   resolveEffectiveStorageProjectId,
 } from "./task-assignee-storage-compatibility.js";
-import { type AuthorizationActor, canActorReadIssuePrivacy, executionWorkspaceReadSqlCondition, projectReadSqlCondition } from "./authorization.js";
+import { type AuthorizationActor, agentPeerAccess, canActorReadIssuePrivacy, executionWorkspaceReadSqlCondition, projectReadSqlCondition } from "./authorization.js";
 import { assertExecutionWorkspaceRecordAccess, assertTaskWorkspaceSourceProjectAccess } from "./task-workspace-access.js";
 import { type TaskWorkspaceSelection, type TaskWorkspaceIntent } from "@paperclipai/shared";
 import {
@@ -4269,6 +4269,7 @@ export type PreloadedBlockerAttentionFacts = {
     ownerAgentId: string | null;
     ownerUserId: string | null;
     systemHeld: boolean;
+    makerHeld: boolean;
     providerRunId: string | null;
   }[];
   holdRuns?: BlockerHoldRuns;
@@ -5292,6 +5293,7 @@ async function readIssueBlockerAttentionBatch(
             ownerAgentId: string | null;
             ownerUserId: string | null;
             systemHeld: boolean;
+            makerHeld: boolean;
             providerRunId: string | null;
           }> = [];
           for (const chunk of chunkList(
@@ -15291,6 +15293,8 @@ export function issueService(db: Db) {
         createdAt?: Date | string | null;
         clientRequestId?: string;
         proactiveChatMessage?: { sourceTaskId: string; userId: string };
+        /** The headless route owns the locked cursor and request-key check, not run/body deduplication. */
+        headlessPeerComment?: { id: string; actorProfile: string | null; noSync: boolean };
         /** Server-only: authenticated Paperclip messages also belong in the Slack thread. */
         mirrorToSlack?: boolean;
       },
@@ -15397,6 +15401,7 @@ export function issueService(db: Db) {
         throw forbidden("Chat message provenance is server-owned");
       }
       const peerChatMessage = Boolean(issue.conversationAgentId && actor.agentId && issue.conversationAgentId !== actor.agentId);
+      if (options?.headlessPeerComment && !peerChatMessage) throw conflict("The conversation target changed");
       // Plugin tool calls carrying a run remain run-authored output and must
       // pass cancellation/session fences. Only run-less ingress is input.
       const conversationAgentInput = options?.allowConversationAgentInput === true
@@ -15418,8 +15423,9 @@ export function issueService(db: Db) {
           if (run?.status !== "running" || run.agentId !== actor.agentId || run.companyId !== issue.companyId) {
             throw forbidden("An agent can post in another agent's chat only from its own running run");
           }
-          if (!run.responsibleUserId || run.responsibleUserId !== current.conversationUserId
-            || (actor.onBehalfOfUserId !== undefined && actor.onBehalfOfUserId !== current.conversationUserId)) {
+          const samePerson = run.responsibleUserId && run.responsibleUserId === current.conversationUserId
+            && (actor.onBehalfOfUserId === undefined || actor.onBehalfOfUserId === current.conversationUserId);
+          if (!samePerson && !await agentPeerAccess(dbOrTx, { type: "agent", companyId: run.companyId, agentId: run.agentId }, issue.companyId, "contact")) {
             throw forbidden("An agent can post in another agent's chat only while it acts for the person who owns that chat");
           }
           await dbOrTx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`issue-privacy-tree:${issue.companyId}`}, 0))`);
@@ -15575,7 +15581,7 @@ export function issueService(db: Db) {
             : (options?.metadata ?? null),
         );
       let comment: typeof issueComments.$inferSelect | null = null;
-      if (createdByRunId && !options?.proactiveChatMessage && !(actor.userId && options?.clientRequestId)) {
+      if (createdByRunId && !options?.proactiveChatMessage && !options?.headlessPeerComment && !(actor.userId && options?.clientRequestId)) {
         const existing = await dbOrTx
           .select()
           .from(issueComments)
@@ -15691,6 +15697,11 @@ export function issueService(db: Db) {
           authorType,
           createdByRunId,
           body: redactedBody,
+          ...(options?.headlessPeerComment ? {
+            id: options.headlessPeerComment.id,
+            actorProfile: options.headlessPeerComment.actorProfile,
+            noSync: options.headlessPeerComment.noSync,
+          } : {}),
           clientRequestId: options?.clientRequestId ?? null,
           presentation,
           metadata,

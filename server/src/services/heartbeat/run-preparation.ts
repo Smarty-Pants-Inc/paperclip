@@ -2,6 +2,7 @@ import { ConfigurationIncompleteFailure } from "../configuration-incomplete.js";
 import { isUniqueViolation } from "../../db-errors.js";
 import { skillPackageStore, skillVersionMetadataColumns } from "../skill-package-store.js";
 import { skillAccessService } from "../skill-access.js";
+import { currentBlockerStall } from "../recovery/blocker-stall-wakeups.js";
 import { buildReviewPathRecoveryDisposition } from "../recovery/review-path-recovery.js";
 import { readByEarlierTurnCommentIds } from "../queued-comment-delivery.js";
 import type { AuthorizationActor } from "../authorization.js";
@@ -797,6 +798,8 @@ export interface WakeupOptions {
   manualUserWake?: boolean;
   /** Optional observer called with the exact skip reason when this wake is skipped. */
   onSkip?: (reason: string) => void;
+  /** The issue queue committed this wake without assigning a run yet. */
+  onDeferredIssueWake?: () => void;
   /** Internal resume of a queue with persisted board interruption intent. */
   queuedCommentInterruptId?: string;
   /** Internal delivery of an existing undelivered user comment. */
@@ -3119,7 +3122,7 @@ export async function buildPaperclipWakePayload(input: {
       : [],
     childIssueSummaryTruncated:
       input.contextSnapshot.childIssueSummaryTruncated === true,
-    blockerStall: input.contextSnapshot.blockerStall ?? null,
+    blockerStall: await currentBlockerStall(input.db, input.companyId, issueId, input.agentId, input.contextSnapshot.blockerStall, input.runId),
     dispositionRepair:
       buildReviewPathRecoveryDisposition(input.contextSnapshot) ??
       (input.contextSnapshot.legacyDispositionEpisode ? {

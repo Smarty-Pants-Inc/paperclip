@@ -58,7 +58,7 @@ import { remoteAgentProfileService } from "../remote-agent-profiles.js";
 import {
   buildNativeExecutionInput,
   buildNativeExecutionWithCheckpoint,
-  piRuntimePromptOnlyChanged,
+  piRuntimePromptRefreshMatches,
   buildNativeRuntimeContext,
   ensureNativeCompletionContract,
   findNativeSessionResumeRun,
@@ -298,6 +298,7 @@ export type HeartbeatRuntimeSelectionResult = { selected: false } | {
   allowPiConnectionNotice?: ReadonlyArray<{ id: string; name: string; reason: string }>;
   /** The checkpoint selection's authorization for an edited instructions entry (the update notice was built for this turn). */
   allowPiInstructionChange?: boolean;
+  allowPiSkillVersionChange?: boolean;
   getNativeFreshSessionHandoff: (() => Promise<string | null>) | undefined;
   nativeWorkspaceSync: Awaited<ReturnType<typeof prepareNativeWorkspaceSync>>;
 };
@@ -570,6 +571,7 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
   let toolRefreshOnResume: boolean | undefined;
   let allowPiConnectionNotice: ReadonlyArray<{ id: string; name: string; reason: string }> | undefined;
   let allowPiInstructionRecovery: boolean | undefined;
+  let allowPiSkillRecovery: boolean | undefined;
   let getNativeFreshSessionHandoff: (() => Promise<string | null>) | undefined;
   let nativeRunnerInstanceId: string | null = null;
   let pluginTaskDescription = activeEnvironmentLease?.pluginTaskDescription;
@@ -1349,7 +1351,11 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
       const keptSessionBlockerContinuation = context.forceFreshSession !== true
         && (context.livenessContinuationReason === "native_environment_blocker"
           || context.livenessContinuationReason === "native_agent_blocker_continuation");
+      // A legacy retry can still name the prior session after preparation reset it.
+      // That id cannot authorize a combined prompt refresh, whatever caused the reset.
+      const vetoPiPromptComposition = parseObject(input.session.configFreshness?.session).reset === true;
       const nativeExecutionWithCheckpoint = buildNativeExecutionWithCheckpoint({
+        vetoPiPromptComposition,
         allowPiSkillVersionChange,
         allowPiInstructionChange,
         allowPiConnectionNotice,
@@ -1370,6 +1376,7 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
       // records it once the run really ended on this provider session.
       if (allowPiSkillVersionChange && nativeResumeCheckpoint
         && nativeExecutionWithCheckpoint.normalizedSessionId === taskResumeSessionId) {
+        allowPiSkillRecovery = true;
         nominateKeptSkillVersions(input.session.configFreshness, replayed, nativeResumeCheckpoint.providerSessionId);
       }
       // Deliver the changed instructions once, in this turn: the session's saved
@@ -1380,6 +1387,7 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
         // Select again with the notice in the wake: the same checkpoint and input
         // format (a retained older format included), now carrying the notice.
         selectedNativeExecution = buildNativeExecutionWithCheckpoint({
+          vetoPiPromptComposition,
           allowPiSkillVersionChange,
           allowPiInstructionChange,
           allowPiConnectionNotice,
@@ -1399,7 +1407,7 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
       // checkpoint was selected: the run it came from and the two prompt revisions, never the text.
       const savedExecution = parseObject(parseObject(previousNativeRun?.runnerProfileJson).nativeExecutionInput) as unknown as NativeExecutionInput;
       if (nativeResumeCheckpoint && previousNativeRun && "runtimeContext" in savedExecution && "runtimeContext" in nativeExecution
-        && piRuntimePromptOnlyChanged(savedExecution, nativeExecution)) {
+        && piRuntimePromptRefreshMatches(savedExecution, nativeExecution, { toolRefreshOnResume, allowPiSkillVersionChange, allowPiInstructionChange })) {
         await onAdapterEvent({ eventType: "native.runtime_context_refreshed", stream: "system", level: "info",
           message: "The kept session takes this release's runtime prompt.",
           payload: { priorRunId: previousNativeRun.id, normalizedSessionId: selectedNativeExecution.normalizedSessionId, parts: ["prompt"],
@@ -1748,7 +1756,7 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
       .where(eq(heartbeatRuns.id, run.id)));
   }
   return { selected: true, nativeExecution, nativeRunnerInstanceId, pluginTaskDescription, toolRefreshOnResume, allowPiConnectionNotice,
-    allowPiInstructionChange: allowPiInstructionRecovery, getNativeFreshSessionHandoff, nativeWorkspaceSync };
+    allowPiInstructionChange: allowPiInstructionRecovery, allowPiSkillVersionChange: allowPiSkillRecovery, getNativeFreshSessionHandoff, nativeWorkspaceSync };
 }
 
 /**
@@ -1758,10 +1766,12 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
 export function resumeAuthorizationsFor(selection: {
   allowPiConnectionNotice?: ReadonlyArray<{ id: string; name: string; reason: string }>;
   allowPiInstructionChange?: boolean;
+  allowPiSkillVersionChange?: boolean;
 }) {
   return {
     allowPiConnectionNotice: selection.allowPiConnectionNotice,
     allowPiInstructionChange: selection.allowPiInstructionChange,
+    allowPiSkillVersionChange: selection.allowPiSkillVersionChange,
   };
 }
 

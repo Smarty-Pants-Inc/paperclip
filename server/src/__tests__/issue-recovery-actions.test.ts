@@ -780,8 +780,8 @@ describeEmbeddedPostgres("issue recovery actions", () => {
     expect(await db.select().from(issueComments)
       .where(eq(issueComments.issueId, observed.id))).toHaveLength(1);
     expect(await db.select().from(activityLog)
-      .where(eq(activityLog.entityId, observed.id)))
-      .toMatchObject([{ details: expect.objectContaining({ status: "blocked" }) }]);
+      .where(eq(activityLog.entityId, observed.id)).orderBy(activityLog.action))
+      .toMatchObject([{ action: "issue.recovery_action_created" }, { details: expect.objectContaining({ status: "blocked" }) }]);
     expect(await db.select().from(agentWakeupRequests)
       .where(eq(agentWakeupRequests.companyId, companyId))).toEqual([]);
     expect(enqueueWakeup).not.toHaveBeenCalled();
@@ -807,7 +807,7 @@ describeEmbeddedPostgres("issue recovery actions", () => {
       ]);
       expect(result).toMatchObject({ id: observed!.id, status: "blocked" });
       expect(await db.select().from(issueComments).where(eq(issueComments.issueId, observed!.id))).toHaveLength(1);
-      expect(await db.select().from(activityLog).where(eq(activityLog.entityId, observed!.id))).toHaveLength(1);
+      expect(await db.select().from(activityLog).where(eq(activityLog.entityId, observed!.id))).toHaveLength(legacyRecoveryIssue ? 1 : 2);
     } finally {
       clearTimeout(timer);
       await singleConnectionDb.$client.end({ timeout: 0 });
@@ -3082,7 +3082,7 @@ describeEmbeddedPostgres("issue recovery actions", () => {
     expect(await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.id, interaction!.id))).toEqual([
       expect.objectContaining({ status: "pending" }),
     ]);
-    expect(await db.select().from(activityLog).where(eq(activityLog.entityId, sourceIssueId))).toHaveLength(0);
+    expect(await db.select().from(activityLog).where(eq(activityLog.entityId, sourceIssueId))).toHaveLength(1);
     // A settled interaction must not leave a permanent retry veto.
     await db.update(issueThreadInteractions).set({ status: "resolved", resolvedAt: new Date() }).where(eq(issueThreadInteractions.id, interaction!.id));
     await request(app).post(`/api/issues/${sourceIssueId}/recovery-actions/resolve`).send(body).expect(200);
@@ -3390,14 +3390,14 @@ describeEmbeddedPostgres("issue recovery actions", () => {
     }
     expect(copyback).not.toHaveBeenCalled();
     expect(await issueService(db).list(companyId, { touchedByUserId: userId })).toEqual([]);
-    expect(await db.select().from(activityLog).where(eq(activityLog.entityId, sourceIssueId))).toHaveLength(0);
+    expect(await db.select().from(activityLog).where(eq(activityLog.entityId, sourceIssueId))).toHaveLength(1);
 
     // Only clearing the exact physical owner receipt makes this hold stale.
     await db.update(heartbeatRuns).set({ runnerProfileJson: {} }).where(eq(heartbeatRuns.id, runId));
     const cleared = await request(app).get(`/api/issues/${sourceIssueId}`).expect(200);
     expect(cleared.body.activeRecoveryAction).toBeNull();
-    const rows = await db.select().from(activityLog).where(eq(activityLog.entityId, sourceIssueId));
-    expect(rows).toEqual([expect.objectContaining({ actorType: "system", actorId: "recovery", action: "issue.recovery_action_resolved" })]);
+    const rows = await db.select().from(activityLog).where(eq(activityLog.entityId, sourceIssueId)).orderBy(activityLog.action);
+    expect(rows).toEqual([expect.objectContaining({ action: "issue.recovery_action_created" }), expect.objectContaining({ actorType: "system", actorId: "recovery", action: "issue.recovery_action_resolved" })]);
     expect(await issueService(db).list(companyId, { touchedByUserId: userId })).toEqual([]);
   });
 

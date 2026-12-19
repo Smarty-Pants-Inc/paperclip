@@ -1,10 +1,11 @@
 import { and, eq, inArray, isNull, not, or, sql } from "drizzle-orm";
-import { afterTransactionCommit, heartbeatRuns, issueRecoveryActions, issues, nativeRunFinalizations, type Db } from "@paperclipai/db";
+import { heartbeatRuns, issueRecoveryActions, issues, nativeRunFinalizations, type Db } from "@paperclipai/db";
 import { LEGACY_LAUNCH_UNPREPARED_FAILURE, RESTART_CLASS_FAILURE_CODES, isLegacyLaunchUnpreparedFailure,
   isRestartClassFailureCode } from "./continuation-cause.js";
 import { canonicalExecutionUuid } from "./execution-identity.js";
 import { continueFreshInTransaction, PROVIDER_CRASH_BOARD_REASONS, recordFreshContinuationCheck } from "./fresh-continuation-fallback.js";
-import { persistActivity, publishActivity } from "./activity-log.js";
+import { logActivityAfterCommit } from "./activity-log.js";
+import { logRecoveryAssignment } from "./issue-recovery-actions.js";
 import { issueService } from "./issues.js";
 import { hasNewerIssueRun } from "./native-runtime/native-run-ownership.js";
 import { notifyIssueGraphRecovery } from "./issue-recovery-notifications.js";
@@ -85,14 +86,11 @@ export async function blockForProviderCrash(tx: Db, task: Pick<typeof issues.$in
     evidence: { ...action.evidence, nativeFailureBlock: { runId, statusVersion: blocked.statusVersion },
       ...(reason === "session_changed" ? { continuationDelivery: "invalidated", continuationInvalidatedReason: reason } : {}) },
   }).where(eq(issueRecoveryActions.id, action.id));
-  const { publication } = await persistActivity(tx, { companyId, actorType: "system", actorId: "execution-recovery",
+  await logActivityAfterCommit(tx, { companyId, actorType: "system", actorId: "execution-recovery",
     action: "issue.updated", entityType: "issue", entityId: issueId, runId,
     details: { status: "blocked", previousStatus: task.status, reason: action.cause, unblockOwner: "board" } });
-  afterTransactionCommit(() => publishActivity(publication));
   await notifyIssueGraphRecovery(tx, { companyId, issueId });
-  await persistActivity(tx, { companyId, actorType: "system", actorId: "execution-recovery",
-    action: "issue.execution_recovery_handed_off", entityType: "issue", entityId: issueId,
-    details: { recoveryActionId: action.id, ownerType: "board", reason } });
+  await logRecoveryAssignment(tx, { ...action, ownerType: "board" }, action, reason);
 }
 
 export async function continueNativeInterruption(tx: Db, input: {

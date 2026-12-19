@@ -12,7 +12,7 @@ import type { Db } from "@paperclipai/db";
 
 /** Activity persistence needs query/transaction capability, not a pool client. */
 type ActivityDb = Pick<Db, "select" | "insert" | "update" | "transaction">;
-import { activityLog, agentApiKeys, companies, heartbeatRuns, issues } from "@paperclipai/db";
+import { activityLog, afterTransactionCommit, agentApiKeys, companies, heartbeatRuns, issues } from "@paperclipai/db";
 import { isUuidLike, PLUGIN_EVENT_TYPES, type PluginEventType } from "@paperclipai/shared";
 import type { PluginEvent } from "@paperclipai/plugin-sdk";
 import { publishLiveEvent } from "./live-events.js";
@@ -37,6 +37,8 @@ const ACTIVITY_ACTION_TO_PLUGIN_EVENT: Readonly<Record<string, PluginEventType>>
   issue_document_updated: "issue.document.updated",
   issue_document_deleted: "issue.document.deleted",
   issue_blockers_updated: "issue.relations.updated",
+  issue_recovery_action_created: "issue.recovery.assigned",
+  issue_execution_recovery_handed_off: "issue.recovery.assigned",
   approval_approved: "approval.decided",
   approval_rejected: "approval.decided",
   approval_revision_requested: "approval.decided",
@@ -355,6 +357,12 @@ export async function logActivity(
     publishActivity(publication);
   }
   return activity;
+}
+
+/** Save in the caller's transaction, but tell viewers and plugins only after its outermost commit. */
+export async function logActivityAfterCommit(tx: ActivityDb, input: LogActivityInput) {
+  const { publication } = await persistActivity(tx, input);
+  afterTransactionCommit(() => publishActivity(publication));
 }
 
 export async function logActivitiesBatch(
