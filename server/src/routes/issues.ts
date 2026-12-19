@@ -416,6 +416,7 @@ import {
   SVG_CONTENT_TYPE,
 } from "../attachment-types.js";
 import { sanitizeSvgBuffer } from "./assets.js";
+import { streamStoredContent } from "./stream-stored-content.js";
 import { retainBacklogHumanAssignment } from "../services/human-directed-work.js";
 import { queueIssueAssignmentWakeup } from "../services/issue-assignment-wakeup.js";
 import { resolveResponsibleUserIdForAssignmentUpdate } from "../services/issue-responsible-user.js";
@@ -23862,6 +23863,7 @@ export function issueRoutes(
     }
     if (!(await assertIssueReadAllowed(req, res, issue))) return;
 
+    if (res.destroyed || res.writableEnded) return;
     const parsedThumbnailSize = parseAttachmentThumbnailSizeQuery(req.query.size);
     if (!parsedThumbnailSize.ok) {
       res.status(400).json({ error: "Invalid size query parameter" });
@@ -23898,64 +23900,42 @@ export function issueRoutes(
       return;
     }
 
-    const object = await storage.getObject(
-      attachment.companyId,
-      attachment.objectKey,
-      range.kind === "range"
-        ? { range: { start: range.start, end: range.end } }
-        : undefined,
-    );
-    const responseContentType = resolveAttachmentResponseContentType({
-      storedContentType: attachment.contentType,
-      objectContentType: object.contentType,
-      originalFilename: attachment.originalFilename,
-    });
-    // Markdown bodies are stored as UTF-8; declare the charset so inline
-    // (raw) views do not mojibake. SVG/inline checks below stay on the bare type.
-    const isMarkdownResponse = isMarkdownAttachmentContent({
-      contentType: responseContentType,
-      originalFilename: attachment.originalFilename,
-    });
-    // Express formats filenames with an encoded Unicode parameter when needed.
-    res.attachment(attachment.originalFilename ?? "attachment");
-    res.setHeader(
-      "Content-Type",
-      isMarkdownResponse
-        ? `${responseContentType}; charset=utf-8`
-        : responseContentType,
-    );
-    res.setHeader("Cache-Control", "private, max-age=60");
-    res.setHeader("X-Content-Type-Options", "nosniff");
-    const inlineSafe = isInlineAttachmentContentType(responseContentType);
-    if (!inlineSafe) {
-      res.setHeader("Content-Security-Policy", "sandbox; default-src 'none'");
-    }
-    const disposition = forceDownload || !inlineSafe ? "attachment" : "inline";
-    res.setHeader(
-      "Content-Disposition",
-      String(res.getHeader("Content-Disposition")).replace(/^attachment;/, `${disposition};`),
-    );
-
-    object.stream.on("error", (err) => {
-      next(err);
-    });
-    if (range.kind === "range") {
-      const rangeLength = range.end - range.start + 1;
-      res.status(206);
-      res.setHeader("Content-Length", String(rangeLength));
+    await streamStoredContent(res, signal => storage.getObject(attachment.companyId, attachment.objectKey, {
+      signal,
+      range: range.kind === "range" ? { start: range.start, end: range.end } : undefined,
+    }), object => {
+      const responseContentType = resolveAttachmentResponseContentType({
+        storedContentType: attachment.contentType,
+        objectContentType: object.contentType,
+        originalFilename: attachment.originalFilename,
+      });
+      // Declare UTF-8 for Markdown; keep the bare type for inline checks.
+      const isMarkdownResponse = isMarkdownAttachmentContent({
+        contentType: responseContentType,
+        originalFilename: attachment.originalFilename,
+      });
+      // Express formats filenames with an encoded Unicode parameter when needed.
+      res.attachment(attachment.originalFilename ?? "attachment");
+      res.setHeader("Content-Type", isMarkdownResponse ? `${responseContentType}; charset=utf-8` : responseContentType);
+      res.setHeader("Cache-Control", "private, max-age=60");
+      res.setHeader("X-Content-Type-Options", "nosniff");
+      const inlineSafe = isInlineAttachmentContentType(responseContentType);
+      if (!inlineSafe) {
+        res.setHeader("Content-Security-Policy", "sandbox; default-src 'none'");
+      }
+      const disposition = forceDownload || !inlineSafe ? "attachment" : "inline";
       res.setHeader(
-        "Content-Range",
-        `bytes ${range.start}-${range.end}/${contentLength}`,
+        "Content-Disposition",
+        String(res.getHeader("Content-Disposition")).replace(/^attachment;/, `${disposition};`),
       );
-      object.stream.pipe(res);
-      return;
-    }
-
-    res.setHeader(
-      "Content-Length",
-      String(contentLength || object.contentLength || 0),
-    );
-    object.stream.pipe(res);
+      if (range.kind === "range") {
+        res.status(206);
+        res.setHeader("Content-Length", String(range.end - range.start + 1));
+        res.setHeader("Content-Range", `bytes ${range.start}-${range.end}/${contentLength}`);
+      } else {
+        res.setHeader("Content-Length", String(contentLength || object.contentLength || 0));
+      }
+    });
   });
 
   router.delete("/attachments/:attachmentId", async (req, res) => {
