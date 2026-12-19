@@ -25,6 +25,7 @@ import {
 import {
   createToolGatewayService,
   invalidateToolDiscoveryScope,
+  shortStableId,
   withToolDiscoveryScope,
 } from "../services/tool-gateway.js";
 import { createAssignedMcpTools, registerAssignedMcpGateway } from "../services/native-runtime/assigned-mcp-tools.js";
@@ -38,6 +39,9 @@ import {
   syncSpekoVoiceTools,
 } from "../services/voice/speko-agent-tools.js";
 import { slackToolsForSession } from "../services/connectors/slack-catalog.js";
+import * as policyModule from "../services/tool-access-policy.js";
+import { createToolDiscoveryScheduler, toolDiscoveryScheduler } from "../services/tool-discovery-scheduler.js";
+import { captureClientQueries, captureTransactionQueries } from "./helpers/query-plan.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 
 const support = await getEmbeddedPostgresTestSupport();
@@ -382,28 +386,56 @@ async function createMcpConnectionWithTools(
     const binding = { companyId: f.company.id, agentId: f.agent.id, runId: f.run.id };
     const session = await gateway.createSession(binding);
 
+    // Only overlapping work may share reads. Align the two full listings and
+    // all three policy holders, not the arrival times of unrelated SQL calls.
+    function rendezvous(participants: number) {
+      const ready = Promise.withResolvers<void>();
+      return () => {
+        if (--participants === 0) ready.resolve();
+        return ready.promise;
+      };
+    }
+    const guidancePrefix = shortStableId(connections[0]!.connection.id);
     const measureThreePhases = async (scoped: boolean) => {
+      const listings = rendezvous(2);
+      const policies = rendezvous(3);
+      const scheduler = createToolDiscoveryScheduler(2);
+      const admission = vi.spyOn(toolDiscoveryScheduler, "run").mockImplementation(async (work, ...args) => {
+        await listings();
+        return scheduler.run(work, ...args);
+      });
+      const createPolicy = policyModule.toolAccessPolicyService;
+      const policy = vi.spyOn(policyModule, "toolAccessPolicyService").mockImplementation((...args) => {
+        const service = createPolicy(...args);
+        return { ...service, async prefetchForListing(input, cache) {
+          await policies();
+          return service.prefetchForListing(input, cache);
+        } };
+      });
       const selectSpy = vi.spyOn(db, "select");
       const executeSpy = vi.spyOn(db, "execute");
       const txSpy = vi.spyOn(db, "transaction");
-      const runPhases = async () => {
-        // Concurrent startup phases within the same run scope coalesce onto
-        // single-flight DB reads and policy decisions, then evict on settle.
-        const [tools1, instructions, tools2] = await Promise.all([
-          gateway.listToolsForSession(session.token),
-          gateway.resolveConnectionInstructionsForRun(binding),
-          gateway.listToolsForSession(session.token),
-        ]);
-        return { tools1, instructions, tools2 };
-      };
       const started = performance.now();
       try {
-        const result = scoped
-          ? await withToolDiscoveryScope(db, binding, runPhases)
-          : await runPhases();
+        const catalog = await captureTransactionQueries(db, measuredDb => captureClientQueries(measuredDb, () => {
+          const reader = createToolGatewayService(measuredDb);
+          const runPhases = async () => {
+            const [tools1, instructions, tools2] = await Promise.all([
+              reader.listToolsForSession(session.token),
+              reader.resolveConnectionInstructionsForRun(binding),
+              reader.listToolsForSession(session.token),
+            ]);
+            return { tools1, instructions, tools2 };
+          };
+          return scoped ? withToolDiscoveryScope(measuredDb, binding, runPhases) : runPhases();
+        }));
         const elapsedMs = performance.now() - started;
         return {
-          result,
+          result: catalog.result.result,
+          catalogKeys: catalog.queries.filter(q => q.query.includes('from "tool_catalog_entries"'))
+            .map(q => q.params.find(Array.isArray) ?? "*").sort(),
+          policyKeys: catalog.result.queries.filter(q => q.query.includes('from "tool_policies"'))
+            .map(q => q.params[0]),
           elapsedMs,
           selectCalls: selectSpy.mock.calls.length,
           executeCalls: executeSpy.mock.calls.length,
@@ -414,6 +446,8 @@ async function createMcpConnectionWithTools(
         selectSpy.mockRestore();
         executeSpy.mockRestore();
         txSpy.mockRestore();
+        policy.mockRestore();
+        admission.mockRestore();
       }
     };
 
@@ -426,6 +460,12 @@ async function createMcpConnectionWithTools(
     expect(scoped.result.tools2.map((t) => t.name)).toEqual(baseline.result.tools2.map((t) => t.name));
     expect(scoped.result.instructions).toEqual(baseline.result.instructions);
     expect(scoped.result.instructions?.text).toContain(standingInstructionText);
+
+    // Instructions include unhealthy candidates and must use their own catalog key.
+    expect(baseline.catalogKeys).toEqual(["*", "*", [guidancePrefix]]);
+    expect(scoped.catalogKeys).toEqual(["*", [guidancePrefix]]);
+    expect(baseline.policyKeys).toEqual([binding.companyId, binding.companyId, binding.companyId]);
+    expect(scoped.policyKeys).toEqual([binding.companyId]);
 
     // Substantial DB query and transaction reduction via single-flight coalescing.
     expect(baseline.txCalls).toBeGreaterThanOrEqual(3);

@@ -1,3 +1,4 @@
+import { uiRefresh, uiStyle } from "@/lib/ui-refresh";
 import { QueryErrorState } from "./QueryView";
 import { ISSUE_SORT_FIELDS, sortIssues, type IssueSort, type IssueSortField } from "../lib/issue-sort";
 import { restoreTaskCollectionViewState, saveTaskCollectionPreferences } from "../lib/task-collection-preferences";
@@ -54,6 +55,7 @@ import {
   type IssueUpdatedFilter,
 } from "../lib/issue-filters";
 import {
+  collectReferencedExecutionWorkspaceIds,
   DEFAULT_INBOX_ISSUE_COLUMNS,
   getAvailableInboxIssueColumns,
   normalizeInboxIssueColumns,
@@ -97,7 +99,7 @@ import { buildIssueTree, countDescendants } from "../lib/issue-tree";
 import { getInboxKeyboardSelectionIndex } from "../lib/inbox";
 import { hasBlockingShortcutDialog, isKeyboardShortcutTextInputTarget } from "../lib/keyboardShortcuts";
 import { buildSubIssueDefaultsForViewer } from "../lib/subIssueDefaults";
-import { statusBadge } from "../lib/status-colors";
+import { progressSegmentClasses, statusBadge } from "../lib/status-colors";
 import { isSuccessfulRunHandoffRequired } from "../lib/successful-run-handoff";
 import { deriveOriginatingActor, ISSUE_STATUSES, type Issue, type IssueDisplayStatus, type IssueStatus, type Project } from "@paperclipai/shared";
 import { taskProgressSegmentClasses } from "../lib/status-colors";
@@ -109,6 +111,32 @@ const ISSUE_BOARD_COLUMN_RESULT_LIMIT = 200;
 type IssuesListNavEntry =
   | { type: "group"; key: string; collapsed: boolean }
   | { type: "issue"; issue: Issue; hasChildren: boolean; expanded: boolean; budgetOrdinal: number };
+
+type ExecutionWorkspaceRow = {
+  name: string;
+  mode: "shared_workspace" | "isolated_workspace" | "operator_branch" | "adapter_managed" | "cloud_sandbox";
+  projectWorkspaceId: string | null;
+  projectId: string | null;
+};
+
+function addExecutionWorkspaceRows(
+  map: Map<string, ExecutionWorkspaceRow>,
+  workspaces: ReadonlyArray<import("@paperclipai/shared").ExecutionWorkspaceSummary>,
+  projectWorkspaceById: ReadonlyMap<string, { projectId: string }>,
+) {
+  for (const workspace of workspaces) {
+    const projectWorkspace = workspace.projectWorkspaceId
+      ? projectWorkspaceById.get(workspace.projectWorkspaceId) ?? null
+      : null;
+    map.set(workspace.id, {
+      name: workspace.name,
+      mode: workspace.mode,
+      projectWorkspaceId: workspace.projectWorkspaceId ?? null,
+      projectId: projectWorkspace?.projectId ?? null,
+    });
+  }
+  return map;
+}
 
 function issuesListNavEntryKey(entry: IssuesListNavEntry): string {
   return entry.type === "group" ? `group:${entry.key}` : `issue:${entry.issue.id}`;
@@ -895,12 +923,20 @@ export function IssuesList({
       placeholderData: (previousData: Issue[] | undefined) => previousData,
     })),
   });
+  // Port of upstream 40b56fab3c (IssuesList): read only the workspaces the loaded tasks reference.
+  const referencedExecutionWorkspaceIds = collectReferencedExecutionWorkspaceIds(
+    issues, searchedIssues, ...boardIssueQueries.map((query) => query.data ?? []));
+  const referencedExecutionWorkspaceIdsKey = referencedExecutionWorkspaceIds.join(",");
+  const workspaceLookupEnabled =
+    !!selectedCompanyId && isolatedWorkspacesEnabled && referencedExecutionWorkspaceIds.length > 0;
   const { data: executionWorkspaces = [] } = useQuery({
-    queryKey: selectedCompanyId
-      ? queryKeys.executionWorkspaces.summaryList(selectedCompanyId)
-      : ["execution-workspaces", "__disabled__"],
-    queryFn: () => executionWorkspacesApi.listSummaries(selectedCompanyId!),
-    enabled: !!selectedCompanyId && isolatedWorkspacesEnabled,
+    queryKey: queryKeys.executionWorkspaces.summaryList(selectedCompanyId ?? "__disabled__", {
+      ids: referencedExecutionWorkspaceIdsKey,
+    }),
+    queryFn: () => executionWorkspacesApi.listSummariesByIds(selectedCompanyId!, referencedExecutionWorkspaceIds),
+    enabled: workspaceLookupEnabled,
+    placeholderData: (previous, previousQuery) =>
+      workspaceLookupEnabled && previousQuery?.queryKey[1] === selectedCompanyId ? previous : undefined,
   });
 
   const agentName = useCallback((id: string | null) => {
@@ -939,8 +975,7 @@ export function IssuesList({
     const map = new Map<string, string>();
     for (const project of projects ?? []) {
       const defaultWorkspaceId =
-        project.executionWorkspacePolicy?.defaultProjectWorkspaceId
-        ?? project.primaryWorkspace?.id
+        project.primaryWorkspace?.id
         ?? null;
       if (defaultWorkspaceId) map.set(project.id, defaultWorkspaceId);
     }
@@ -951,26 +986,10 @@ export function IssuesList({
     [defaultProjectWorkspaceIdByProjectId],
   );
 
-  const executionWorkspaceById = useMemo(() => {
-    const map = new Map<string, {
-      name: string;
-      mode: "shared_workspace" | "isolated_workspace" | "operator_branch" | "adapter_managed" | "cloud_sandbox";
-      projectWorkspaceId: string | null;
-      projectId: string | null;
-    }>();
-    for (const workspace of executionWorkspaces) {
-      const projectWorkspace = workspace.projectWorkspaceId
-        ? projectWorkspaceById.get(workspace.projectWorkspaceId) ?? null
-        : null;
-      map.set(workspace.id, {
-        name: workspace.name,
-        mode: workspace.mode,
-        projectWorkspaceId: workspace.projectWorkspaceId ?? null,
-        projectId: projectWorkspace?.projectId ?? null,
-      });
-    }
-    return map;
-  }, [executionWorkspaces, projectWorkspaceById]);
+  const executionWorkspaceById = useMemo(
+    () => addExecutionWorkspaceRows(new Map(), executionWorkspaces, projectWorkspaceById),
+    [executionWorkspaces, projectWorkspaceById],
+  );
   const issueFilterWorkspaceContext = useMemo(() => ({
     executionWorkspaceById,
     defaultProjectWorkspaceIdByProjectId,
@@ -1257,6 +1276,36 @@ export function IssuesList({
     hierarchyEnabled,
     hierarchyRowBudget,
   );
+  // Rows the hierarchy adds (a matched task's parents and children) can reference workspaces no page row does.
+  // Read just those, so such a row shows its workspace name and filter button.
+  let hierarchyOnlyWorkspaceIds: string[] = [];
+  if (hierarchyEnabled && isolatedWorkspacesEnabled && hierarchy.issues.length > 0) {
+    const pageWorkspaceIds = new Set(referencedExecutionWorkspaceIds);
+    hierarchyOnlyWorkspaceIds = collectReferencedExecutionWorkspaceIds(hierarchy.issues)
+      .filter((id) => !pageWorkspaceIds.has(id));
+  }
+  const hierarchyOnlyWorkspaceIdsKey = hierarchyOnlyWorkspaceIds.join(",");
+  const hierarchyWorkspaceLookupEnabled =
+    !!selectedCompanyId && isolatedWorkspacesEnabled && hierarchyOnlyWorkspaceIds.length > 0;
+  const { data: hierarchyExecutionWorkspaces } = useQuery({
+    queryKey: queryKeys.executionWorkspaces.summaryList(selectedCompanyId ?? "__disabled__", {
+      ids: hierarchyOnlyWorkspaceIdsKey,
+    }),
+    queryFn: () => executionWorkspacesApi.listSummariesByIds(selectedCompanyId!, hierarchyOnlyWorkspaceIds),
+    enabled: hierarchyWorkspaceLookupEnabled,
+    placeholderData: (previous, previousQuery) =>
+      hierarchyWorkspaceLookupEnabled && previousQuery?.queryKey[1] === selectedCompanyId ? previous : undefined,
+  });
+  const rowExecutionWorkspaceById = useMemo(
+    () => hierarchyWorkspaceLookupEnabled && hierarchyExecutionWorkspaces?.length
+      ? addExecutionWorkspaceRows(new Map(executionWorkspaceById), hierarchyExecutionWorkspaces, projectWorkspaceById)
+      : executionWorkspaceById,
+    [executionWorkspaceById, hierarchyExecutionWorkspaces, hierarchyWorkspaceLookupEnabled, projectWorkspaceById],
+  );
+  const rowWorkspaceContext = useMemo(() => ({
+    executionWorkspaceById: rowExecutionWorkspaceById,
+    defaultProjectWorkspaceIdByProjectId,
+  }), [defaultProjectWorkspaceIdByProjectId, rowExecutionWorkspaceById]);
   useWarmTaskDetailCode(!isLoading && !error && (!hierarchyEnabled || !hierarchy.isLoading) && filtered.length > 0);
   const baseGroupedContent = useMemo(() => {
     if (viewState.groupBy === "none") {
@@ -2159,7 +2208,7 @@ export function IssuesList({
                         target.scrollIntoView({ behavior: "smooth", block: "nearest" });
                         target.focus?.();
                       }}
-                      className="inline-flex items-center rounded-full border border-amber-400/45 bg-amber-50/60 px-1.5 py-0.5 text-(length:--text-nano) font-medium text-amber-700 hover:bg-amber-100/80 dark:border-amber-300/35 dark:bg-amber-400/10 dark:text-amber-300"
+                      className={`inline-flex items-center rounded-full border ${uiStyle("border-amber-400/45 bg-amber-50/60 px-1.5 py-0.5 text-(length:--text-nano) font-medium text-amber-700 hover:bg-amber-100/80 dark:border-amber-300/35 dark:bg-amber-400/10 dark:text-amber-300", "border-warning/30 bg-warning-surface px-1.5 py-0.5 text-(length:--text-nano) font-medium text-warning hover:bg-warning/15")}`}
                       title={firstVisibleBlockerTitle}
                       aria-label={firstVisibleBlockerTitle}
                     >
@@ -2213,14 +2262,14 @@ export function IssuesList({
                                   Paused
                                 </Badge>
                               ) : (
-                                <Badge variant="outline" className="ml-1.5 border-amber-500/40 bg-amber-500/10 px-1.5 text-(length:--text-nano) text-amber-700 dark:text-amber-300">
+                                <Badge variant="outline" className={uiStyle("ml-1.5 border-amber-500/40 bg-amber-500/10 px-1.5 text-(length:--text-nano) text-amber-700 dark:text-amber-300", "ml-1.5 border-warning/30 bg-warning-surface px-1.5 text-(length:--text-nano) text-warning")}>
                                   {issueBadge}
                                 </Badge>
                               )
                             ) : null}
                             {isSuccessfulRunHandoffRequired(issue) ? (
                               <Badge variant="outline"
-                                className="ml-1.5 border-amber-400/45 bg-amber-50/60 px-1.5 text-(length:--text-nano) text-amber-700 dark:border-amber-300/35 dark:bg-amber-400/10 dark:text-amber-300"
+                                className={uiStyle("ml-1.5 border-amber-400/45 bg-amber-50/60 px-1.5 text-(length:--text-nano) text-amber-700 dark:border-amber-300/35 dark:bg-amber-400/10 dark:text-amber-300", "ml-1.5 border-warning/30 bg-warning-surface px-1.5 text-(length:--text-nano) text-warning")}
                                 aria-label="Needs next step"
                                 title="This task needs a next step"
                               >
@@ -2248,6 +2297,8 @@ export function IssuesList({
                               <button
                                 type="button"
                                 data-slot="icon-button"
+                                aria-label={uiRefresh ? (`${isExpanded ? "Collapse" : "Expand"} ${issue.title}`) : undefined}
+                                aria-expanded={uiRefresh ? isExpanded : undefined}
                                 className="relative z-10 hidden w-4 shrink-0 items-center justify-center sm:inline-flex"
                                 onClick={toggleCollapse}
                               >
@@ -2280,9 +2331,9 @@ export function IssuesList({
                               columns={visibleTrailingIssueColumns}
                               projectName={issueProject?.name ?? null}
                               projectColor={issueProject?.color ?? null}
-                              workspaceId={resolveIssueFilterWorkspaceId(issue, issueFilterWorkspaceContext)}
+                              workspaceId={resolveIssueFilterWorkspaceId(issue, rowWorkspaceContext)}
                               workspaceName={resolveIssueWorkspaceName(issue, {
-                                executionWorkspaceById,
+                                executionWorkspaceById: rowExecutionWorkspaceById,
                                 projectWorkspaceById,
                                 defaultProjectWorkspaceIdByProjectId,
                               })}

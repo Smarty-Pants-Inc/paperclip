@@ -36,6 +36,7 @@ import { TOOL_CALL_LOOP_REFUSAL_LIMIT, ToolCallLoopError, toolCallLoopContinuati
 import { enableReattachPhase, isReattachPhaseActive, joinReattachPhase, onReattachPhaseEnd, resetReattachPhaseForTests, type ReattachPhaseSummary } from "../heartbeat/run-admission.js";
 import { createSystemRecovery, failSystemRecovery, reserveSystemRecoveryAttempt, SystemRecoveryFailure } from "../system-recovery-state.js";
 import { registerRunStartHandover } from "../run-start-handover.js";
+import { ConfigurationSupersededFailure } from "../heartbeat/execution-configuration-fence.js";
 import { closeSync, mkdirSync, openSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { once } from "node:events";
 import { PgDialect } from "drizzle-orm/pg-core";
@@ -399,6 +400,7 @@ vi.mock("@paperclipai/adapter-codex-local/server", async (importOriginal) => ({
 }));
 
 vi.mock("./paperclip-runner-tool-authority.js", () => ({
+  nativeToolTelemetryOperation: () => "other",
   PaperclipRunnerToolAuthority: class {
     close() {}
     readonly binding: Record<string, unknown>;
@@ -3111,6 +3113,108 @@ describe("runnerd provider runtime wiring", () => {
       process.env.PAPERCLIP_RUNNER_STATE_DIR = previousStateDirectory;
     }
     await rm(isolatedStateDirectory, { recursive: true, force: true });
+  });
+
+  // A released warm Runner is relaunched for the next turn: that run claims the cached owner and retires its
+  // controller. If the relaunch is then refused just before the new Runner spawns (a configuration change since
+  // the gate), the refused run must relinquish that exact owner, keeping its settled checkpoint: the next message
+  // is answered, exactly once, instead of meeting the stranded owner busy.
+  it("a relaunch refused before its Runner spawns relinquishes the cached owner, and the next message is answered once", async () => {
+    await closeIdleWarmNativeSessionsForRestart();
+    const previousHome = process.env.PAPERCLIP_HOME;
+    process.env.PAPERCLIP_HOME = isolatedStateDirectory;
+    const current = scopedNativeExecution("refused-relaunch");
+    current.session.lifecyclePolicy = { mode: "warm", idleTimeoutMs: 60_000 };
+    const source = { runnerInstanceId: "released-runner", environmentLeaseId: "released-lease", runId: current.binding.runId,
+      normalizedSessionId: current.session.normalizedSessionId!, turnId: "settled-turn", itemId: "settled-item" };
+    const root = await initializeScopedRunnerRoot(current, source.runnerInstanceId);
+    await writeRunnerAuthority(root, source, "ready");
+    const home = join(isolatedStateDirectory, "selected-account");
+    await mkdir(home, { recursive: true });
+    await writeFile(join(home, "auth.json"), JSON.stringify({ OPENAI_API_KEY: "synthetic-fixture" }), { mode: 0o600 });
+    const runner = { version: "fixture", digest: `sha256:${"a".repeat(64)}` };
+    const task = vi.fn(async (_operation: unknown) => ({ kind: "description", taskId: "retained-task",
+      launchPreparationVersion: 1, projectAuthCheckVersion: 1, warmTaskVersion: 1, releaseResumeVersion: 1, resumeIdentityVersion: 1, runner }));
+    const target = { kind: "remote" as const, transport: "sandbox" as const, remoteCwd: ".", environmentId: "retained-environment",
+      leaseId: source.environmentLeaseId, runnerTask: task, sandboxLeaseAcquisition: { outcome: "resumed" as const, providerLeaseId: "retained-task" } };
+    const release = vi.fn(async () => structuredClone(source));
+    const retireReleasedController = vi.fn(async () => ({ source: structuredClone(source), runner }));
+    const session = { release, close: vi.fn(async () => {}), detachControllerForRestart: vi.fn(async () => {}), retireReleasedController };
+    const validated = validatePrpStructuredRunResult({ schema: "paperclip.run_result.v1", reportedWorkDisposition: "done",
+      summary: "Completed", completionClaim: { contractRevision: current.completionContract.contract.revision,
+        objectiveSatisfied: true, criteria: [], remainingWork: [] }, evidence: [], verification: [], artifacts: [], attentionRequests: [] });
+    if (!validated.ok) throw new Error("Invalid completion fixture");
+    const answered = (turnId: string) => ({ result: validated.result, terminal: { runTerminalState: "succeeded" }, turnId,
+      normalizedSessionId: source.normalizedSessionId, providerSessionId: "provider-session", driverKind: "test", driverVersion: "1",
+      nativeEventCount: 1, highestContiguousSourceSeq: 1, usage: null });
+    const deliveries: string[] = [];
+    // The fixture never runs the Launcher, so the retained task owner is rebound without its launch receipt.
+    const createOwner = pluginTaskRuntime.createPluginRunnerTaskOwner;
+    const owners = vi.spyOn(pluginTaskRuntime, "createPluginRunnerTaskOwner")
+      .mockImplementation(ownerInput => Object.assign(createOwner(ownerInput), { rebind: () => undefined }));
+    // The settled turn's heartbeat is terminal, as it is once its run finished.
+    const settledPriorDb = (bound: NativeExecutionInput) => {
+      const db = leaseDb(bound);
+      const select = db.select.bind(db);
+      db.select = ((fields?: Record<string, unknown>) => {
+        if (fields?.status === heartbeatRuns.status && fields?.runnerProfileJson === heartbeatRuns.runnerProfileJson) {
+          return { from: () => ({ where: () => ({ limit: async () => [{ status: "succeeded", runnerProfileJson: { nativeExecutionInput: current } }] }) }) };
+        }
+        return select(fields as never);
+      }) as Db["select"];
+      return db;
+    };
+    const common = { runnerInstanceId: source.runnerInstanceId, useRunnerd: true, runnerIngressAuthorized: true,
+      managedAiCredentialHome: home, managedAiCredentialIdentity: "selected-revision", managedAiAccountIdentity: "selected-account",
+      runnerEnvironment: {} };
+    try {
+      // The settled turn: its warm owner is released and cached for the next turn.
+      state.execute.mockReset().mockImplementationOnce(async options => {
+        await options.onCheckpoint?.({ backendKind: "runner", driverKind: current.session.driverKind, sessionId: "driver-session",
+          identity: { ...current.binding, sessionId: source.normalizedSessionId }, providerSessionId: "provider-session",
+          activeTurnId: null, pendingRuntimeRequests: [] });
+        await options.onSession?.(session);
+        return answered(source.turnId);
+      });
+      await executePaperclipNativeSession({ db: leaseDb(current), execution: current, runnerExecutionTarget: target, ...common });
+      await vi.waitFor(() => expect(release).toHaveBeenCalledOnce());
+
+      // The next turn relaunches the released Runner; its launch is refused before the new Runner spawns.
+      const refused = { ...current, binding: { ...current.binding, runId: `${current.binding.runId}-refused` } };
+      state.execute.mockImplementationOnce(async options => {
+        await options.onSessionAdmission?.();
+        deliveries.push(refused.binding.runId);
+        return answered("refused-turn");
+      });
+      const admitFreshRunnerLaunch = vi.fn(async () => { throw new ConfigurationSupersededFailure({ beforeRunnerLaunch: true }); });
+      const refusal = await executePaperclipNativeSession({ db: settledPriorDb(refused), execution: refused, runnerExecutionTarget: target,
+        admitFreshRunnerLaunch, ...common }).then(() => null, (error: unknown) => error);
+      expect(retireReleasedController, String(refusal instanceof Error ? refusal.stack : refusal)).toHaveBeenCalledOnce();
+      expect(admitFreshRunnerLaunch, String(refusal instanceof Error ? refusal.stack : refusal)).toHaveBeenCalledOnce();
+      expect(refusal).toBeInstanceOf(ConfigurationSupersededFailure);
+      expect(deliveries).toEqual([]);
+
+      // The person's next message on the same task is answered, once. The relaunch never attached: the Runner
+      // stays stopped and saved under the settled turn's identity.
+      await writeRunnerAuthority(root, source, "suspended");
+      const next = { ...current, binding: { ...current.binding, runId: `${current.binding.runId}-next` } };
+      state.execute.mockImplementationOnce(async options => {
+        await options.onSessionAdmission?.();
+        await options.onSession?.(session);
+        deliveries.push(next.binding.runId);
+        return answered("next-turn");
+      });
+      const outcome = await executePaperclipNativeSession({ db: settledPriorDb(next), execution: next, runnerExecutionTarget: target, ...common })
+        .then(result => ({ ok: true as const, result }), (error: unknown) => ({ ok: false as const, error: error instanceof Error ? error.message : String(error) }));
+      expect(outcome, JSON.stringify(outcome)).toMatchObject({ ok: true });
+      expect(deliveries).toEqual([next.binding.runId]);
+    } finally {
+      owners.mockRestore();
+      state.execute.mockReset();
+      await closeIdleWarmNativeSessionsForRestart();
+      if (previousHome === undefined) delete process.env.PAPERCLIP_HOME;
+      else process.env.PAPERCLIP_HOME = previousHome;
+    }
   });
 
   function cursorCloudExecution(suffix: string): NativeExecutionInput {

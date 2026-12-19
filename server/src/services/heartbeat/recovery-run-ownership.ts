@@ -68,13 +68,17 @@ export function nativeRunHeldByLivePeerUntil() {
 export function activeRunHeldByLivePeerUntil() {
   const preparingOwner = sql`${heartbeatRuns.controllerProcess}->>'bootId'`;
   const claimBy = sql`coalesce(${heartbeatRuns.nativePhaseUpdatedAt}, ${heartbeatRuns.updatedAt}) + (${LEGACY_LIVE_OWNER_SETTLE_GRACE_MS} * interval '1 millisecond')`;
-  return sql`case when ${heartbeatRuns.runtimeMode} = 'native' then coalesce(${nativeRunHeldByLivePeerUntil()}, (
-      select least(${controllerInstances.leaseExpiresAt}, ${claimBy}) from ${controllerInstances}
-      where ${and(eq(nativeRunFinalizations.phase, "observed"), isNull(nativeRunFinalizations.controllerBootId),
-        isNull(nativeRunFinalizations.leaseOwner), sql`${controllerInstances.bootId} = ${preparingOwner}`,
-        sql`${controllerInstances.bootId} <> ${currentControllerBootId()}`,
-        isNull(controllerInstances.stoppedAt), isNull(controllerInstances.fencedAt),
-        sql`${controllerInstances.leaseExpiresAt} > now()`, sql`${claimBy} > now()`)}))
+  // The run's native finalization row is read here, correlated to the run: the active lane selects heartbeat_runs only.
+  return sql`case when ${heartbeatRuns.runtimeMode} = 'native' then (
+      select coalesce(${nativeRunHeldByLivePeerUntil()}, (
+        select least(${controllerInstances.leaseExpiresAt}, ${claimBy}) from ${controllerInstances}
+        where ${and(eq(nativeRunFinalizations.phase, "observed"), isNull(nativeRunFinalizations.controllerBootId),
+          isNull(nativeRunFinalizations.leaseOwner), sql`${controllerInstances.bootId} = ${preparingOwner}`,
+          sql`${controllerInstances.bootId} <> ${currentControllerBootId()}`,
+          isNull(controllerInstances.stoppedAt), isNull(controllerInstances.fencedAt),
+          sql`${controllerInstances.leaseExpiresAt} > now()`, sql`${claimBy} > now()`)}))
+      from ${nativeRunFinalizations}
+      where ${nativeRunFinalizations.runId} = ${heartbeatRuns.id} and ${nativeRunFinalizations.companyId} = ${heartbeatRuns.companyId})
     when ${heartbeatRuns.controllerBootId} <> ${currentControllerBootId()}
       and ${heartbeatRuns.controllerLeaseExpiresAt} > now() then ${heartbeatRuns.controllerLeaseExpiresAt} end`.mapWith(heartbeatRuns.createdAt);
 }

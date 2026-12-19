@@ -102,6 +102,35 @@ export function githubReviewLineIsInPatch(
   return false;
 }
 
+type GitHubReviewFinding = GitHubReviewAssessment["findings"][number];
+
+const findingSeverity = { info: 0, warning: 1, error: 2 };
+
+export function githubReviewFindingIsEnabled(
+  finding: GitHubReviewFinding,
+  policy: GitHubReviewPolicy,
+): boolean {
+  return policy.publishInline &&
+    findingSeverity[finding.severity] >= findingSeverity[policy.minimumCommentSeverity];
+}
+
+export function githubReviewSummaryWithFindings(
+  summary: string,
+  findings: GitHubReviewFinding[],
+): string {
+  if (!findings.length) return summary;
+  const notes = findings.map(finding =>
+    `**${finding.severity} · ${finding.category} · ${finding.path}**\n\n${finding.body}`,
+  );
+  const combined = `${summary}\n\n### Findings without an inline location\n\n${notes.join("\n\n")}`;
+  if (combined.length > 24000)
+    throw conflict(
+      "The review summary with findings outside the diff exceeds 24,000 characters. Shorten the submitted summary, the bodies of findings outside the diff, or both.",
+      { reasonCode: "github_review_summary_too_long" },
+    );
+  return combined;
+}
+
 export function githubReviewSchedulingDecision(input: {
   configuration: GitHubChatConfiguration;
   context: GitHubAutomaticPolicyContext;
@@ -332,6 +361,7 @@ const GITHUB_TASK_COMPLETION_GUIDANCE = [
   "Paperclip task status is separate from the GitHub check conclusion and human attention. Follow the configured completion rules, including CI or merge when explicitly required by this assignment.",
   "For a requested review, when the configured rules allow completion at 5/5, report reportedWorkDisposition=done after a complete assessment of the current PR head is rated 5/5 and its publication is confirmed. Include the publication link, reviewed commit, score, coverage limits, and available check evidence. Do not add a CI, merge, or human approval requirement to those rules. If CI evidence is unavailable, say so; do not claim it passed. An incomplete assessment, queued or uncertain publication, or a changed head does not satisfy this completion rule. Reuse a confirmed assessment of the same head when permitted; do not republish solely to change task status.",
   "After a finite GitHub discussion reply has confirmed publication and no remaining assigned work, report done under the normal completion contract; do not start an assessment or change the rating solely to finish the reply task.",
+  "When using paperclip_finish, always include completionClaim.remainingWork. Use an empty array when no work remains. If Paperclip rejects your finish report after confirmed GitHub publication, correct and retry only paperclip_finish using the same publication receipt.",
   "Use yielded with continuation.kind=response_wake and no attentionRequests only when the assignment still requires an authorized reply or later review, such as configured below-5 tracking; not solely because GitHub is the source, the PR remains open, or a saved continuation is available. For a timed check, use monitor only after set_task_monitor confirms a persisted schedule. Do not claim a monitor exists otherwise.",
   "A low rating, pending or failed CI, and an open or unmerged PR do not require a Paperclip completion approval. Do not ask a person to approve your review, fix its findings, verify CI, or decide to merge just to keep this task in review. Reserve human attentionRequests for a concrete dependency that prevents the assigned review itself, such as missing repository access or required information.",
 ].join("\n\n");

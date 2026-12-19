@@ -37,6 +37,8 @@ import { activeIssueInteractionCondition } from "../issue-question-context.js";
 import { CHAT_CONTROL_RECOVERY_STOP_CODE, CHAT_CONTROL_RECOVERY_UNRESOLVED_CODE } from "../chat-control-recovery-stop.js";
 import { awaitingFirstUserInputSql } from "./onboarding-first-task-wait.js";
 import { workspaceRecoverySourceEligible } from "../workspace-recovery-source.js";
+import { AUTOMATIC_FOLLOW_UPS_PER_MINUTE, createAutomaticFollowUpPacing, type AutomaticFollowUpPacing } from "./automatic-follow-up-pacing.js";
+import { personInputAwaitsContinuation } from "./person-input-awaiting-continuation.js";
 import { PENDING_CONTINUATION_BOUND_MS } from "../recovery-continuation-pacing.js";
 import { HELD_RECOVERY_WAKE_KEYS, queuedRecoveryRunsOf } from "../recovery-queue-admission.js";
 import { listPersonOriginSourceRunIds } from "../heartbeat/queued-run-line.js";
@@ -87,7 +89,7 @@ export const ASSIGNED_WORK_CONTINUATION_SOURCE = "issue.assigned_work_invariant"
 export const STRANDED_TRANSIENT_CONTINUED_OUTCOME = "stranded_transient_continued";
 /** Repairs per process per minute, so a deploy with many violations does not
  * start hundreds of runs at once. The rest are deferred, newest first. */
-export const ASSIGNED_WORK_REPAIRS_PER_MINUTE = 10;
+export const ASSIGNED_WORK_REPAIRS_PER_MINUTE = AUTOMATIC_FOLLOW_UPS_PER_MINUTE;
 /** Upper bound on tasks one report reads. */
 export const ASSIGNED_WORK_REPORT_LIMIT = 2_000;
 export const UNCHANGED_REFUSAL_MAX_WAIT_MS = 6 * 60 * 60_000;
@@ -116,6 +118,7 @@ type RunRow = Pick<typeof heartbeatRuns.$inferSelect, "id" | "status" | "agentId
   | "scheduledRetryAt" | "controllerBootId" | "controllerLeaseExpiresAt" | "controllerProcess" | "resultJson"> & { issueId: string };
 
 export type AssignedWorkDeps = {
+  pacing?: AutomaticFollowUpPacing;
   enqueueWakeup: (agentId: string, opts: {
     source: "automation" | "assignment"; triggerDetail: "system"; reason: string;
     payload: Record<string, unknown>; requestedByActorType: "system"; requestedByActorId: null;
@@ -216,11 +219,11 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
   const now = () => deps.now?.() ?? new Date();
   const proveOwner = deps.proveOwner ?? ((stamp: LocalOwnerStamp) => proveOwnerGone(stamp, { ...currentProcessProbe(), readOnly: true }));
   const passLog = createPassLog();
-  const repairTimes: number[] = [];
+  const pacing = deps.pacing ?? createAutomaticFollowUpPacing();
   const reportedStalledRuns = new Set<string>();
   const sweepTreeControl = issueTreeControlService(db);
 
-  async function runOwner(run: RunRow, at: Date, proveOwners = true): Promise<RunOwnerVerdict> {
+  async function runOwner(run: RunRow, at: Date, proveOwners = true, goneOwners?: Map<string, string>): Promise<RunOwnerVerdict> {
     if (run.status !== "running") return "alive";
     if (deps.liveRunExecutions?.has(run.id)) return "alive";
     // Native runs are owned through the native coordinator's fenced claims,
@@ -229,8 +232,12 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
     // A held lease is a live owner, including another server during a deploy overlap.
     if (run.controllerLeaseExpiresAt && run.controllerLeaseExpiresAt.getTime() > at.getTime()) return "alive";
     const stamp = legacyControllerOwnerStamp(run);
-    if (!stamp || !proveOwners) return "unprovable";
+    if (!stamp) return "unprovable";
+    // Reuse a proof of exit only for the same run and exact controller identity in this check.
+    // A new owner or renewed lease must keep the lock, even if the prior owner was gone.
+    if (!proveOwners) return goneOwners?.get(run.id) === JSON.stringify(stamp) ? "gone" : "unprovable";
     const proof = await proveOwner(stamp);
+    if (proof.verdict === "gone") goneOwners?.set(run.id, JSON.stringify(stamp));
     return proof.verdict;
   }
 
@@ -238,9 +245,9 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
    * transaction, so the re-check holds no second pool connection while the
    * task row is locked and sees exactly what the lock protects. Owner proofs
    * that reach other connections are skipped there (`proveOwners: false`):
-   * a lapsed-lease run is then treated as live, which only stops the repair. */
+   * a lapsed lease still counts as live unless this check already proved its owner gone. */
   async function loadFacts(companyId: string, issueRows: IssueRow[],
-    options: { database?: Db; proveOwners?: boolean } = {}): Promise<Map<string, AssignedWorkFacts>> {
+    options: { database?: Db; proveOwners?: boolean; goneOwners?: Map<string, string> } = {}): Promise<Map<string, AssignedWorkFacts>> {
     const database = options.database ?? db;
     const proveOwners = options.proveOwners ?? true;
     const treeControl = database === db ? sweepTreeControl : issueTreeControlService(database);
@@ -496,7 +503,7 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
       const ownedRuns: AssignedWorkFacts["activeRuns"] = [];
       for (const run of activeRuns.filter(row => row.issueId === issue.id)) {
         ownedRuns.push({ id: run.id, status: run.status, scheduledRetryAt: run.scheduledRetryAt,
-          owner: stalledRunIds.has(run.id) && run.status === "running" ? "stalled" : await runOwner(run as RunRow, at, proveOwners),
+          owner: stalledRunIds.has(run.id) && run.status === "running" ? "stalled" : await runOwner(run as RunRow, at, proveOwners, options.goneOwners),
           queuedStall: run.stalledQueued ? { personWork: personQueuedIds.has(run.id) || Boolean(run.explicitUserContinuation),
             replacement: Boolean(run.replacesStalledRunId), queuedSince: new Date(run.createdAt) } : null });
       }
@@ -716,10 +723,11 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
     onDeferredDeadline?: (at: number, detail?: { unchanged: boolean }) => void }): Promise<AssignedWorkCheck | null> {
     const [issue] = await loadIssues(scope.companyId, scope.issueId, 1);
     if (!issue) return null;
-    const facts = (await loadFacts(scope.companyId, [issue])).get(issue.id)!;
+    const goneOwners = new Map<string, string>();
+    const facts = (await loadFacts(scope.companyId, [issue], { goneOwners })).get(issue.id)!;
     const at = now();
     const verdict = evaluateAssignedWork(facts, at);
-    const check = await act(issue, facts, verdict, at);
+    const check = await act(issue, facts, verdict, at, goneOwners);
     if (check.retryAt) scope.onDeferredDeadline?.(check.retryAt.getTime(), {
       unchanged: check.outcome === "waiting_unchanged" || check.outcome === "enqueue_refused",
     });
@@ -727,7 +735,11 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
     return check;
   }
 
-  async function act(issue: IssueRow, facts: AssignedWorkFacts, verdict: AssignedWorkVerdict, at: Date): Promise<AssignedWorkCheck> {
+  const personInputWaits = async (issue: IssueRow) => Boolean(issue.assigneeAgentId)
+    && personInputAwaitsContinuation(db, { companyId: issue.companyId, issueId: issue.id, agentId: issue.assigneeAgentId! });
+
+  async function act(issue: IssueRow, facts: AssignedWorkFacts, verdict: AssignedWorkVerdict, at: Date,
+    goneOwners: Map<string, string>): Promise<AssignedWorkCheck> {
     // A queued saved-work recovery is pending only for its bound: look again
     // when the bound ends, so an overdue recovery is started even if nothing
     // else wakes this task.
@@ -739,17 +751,21 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
     if (verdict.reason === "saved_work_recovery_overdue") return startSavedWorkRecovery(issue, facts, verdict, at);
     if (isReattachPhaseActive()) return { verdict, outcome: "deferred_reattach_phase", retryAt: reattachPhaseRecheckAt(at.getTime()) };
     if (verdict.reason === "blocked_with_live_run") {
-      return { verdict, outcome: await liftBlockBehindLiveRun(issue, at) ? "repaired" : "changed", retryAt: null };
+      return { verdict, outcome: await liftBlockBehindLiveRun(issue, at, goneOwners) ? "repaired" : "changed", retryAt: null };
     }
     // A task blocked under an active recovery hold is re-continued by the
     // hold's owner (the fresh-continuation fallback, same per-task cap). The
     // sweep reports it and repairs only blocks that have no hold at all, so
     if (issue.status === "blocked" && facts.activeRecoveryAction && !facts.activeRecoveryAction.continuedBySweep) {
       const behindRefusedRun = facts.latestRun?.status === "cancelled" && facts.latestRun.errorCode === "execution_reconciliation_required";
-      const deferred = behindRefusedRun ? repairBudgetDeferral(at) : null;
-      if (deferred) return { verdict, outcome: "deferred_rate_limit", retryAt: deferred };
-      const refused = behindRefusedRun ? await continueFromSavedWork(issue, facts, at) : null;
-      if (refused?.kind === "continued") repairTimes.push(at.getTime());
+      const pace = behindRefusedRun && !await personInputWaits(issue) ? pacing.reserve(at) : null;
+      if (pace?.heldUntil) return { verdict, outcome: "deferred_rate_limit", retryAt: pace.heldUntil };
+      let refused: Awaited<ReturnType<typeof continueFromSavedWork>> = null;
+      try {
+        if (behindRefusedRun) refused = await continueFromSavedWork(issue, facts, at);
+      } finally {
+        if (refused?.kind !== "continued") pace?.release();
+      }
       if (refused?.kind === "continued" || refused?.kind === "already_continued") return { verdict, outcome: "repaired", retryAt: null };
       if (refused?.kind === "backoff" || refused?.kind === "exact_recovery_pending")
         return { verdict, outcome: refused.kind === "backoff" ? "deferred_cap" : "waiting_on_recovery", retryAt: refused.retryAt };
@@ -790,15 +806,19 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
       ...(refusals.count ? { message: CONTINUATION_REFUSED_AGAIN_MESSAGE } : {}) };
     // A small process-wide budget keeps a post-deploy backlog from starting
     // hundreds of runs at once. Deferred tasks come back on their deadline.
-    const budgetDeferral = repairBudgetDeferral(at);
-    if (budgetDeferral) return { verdict, outcome: "deferred_rate_limit", retryAt: budgetDeferral };
-    const heldUntil = facts.latestRun
-      ? await automaticRunCreationHeldUntil(db, issue.companyId, { issueId: issue.id, sourceRunId: facts.latestRun.id }) : null;
-    if (heldUntil) return { verdict, outcome: "deferred_rate_limit", retryAt: heldUntil };
-    const claimed = await claimContinuation(issue, at);
+    const pace = await personInputWaits(issue) ? null : pacing.reserve(at);
+    if (pace?.heldUntil) return { verdict, outcome: "deferred_rate_limit", retryAt: pace.heldUntil };
+    let claimed: Awaited<ReturnType<typeof claimContinuation>> | null = null;
+    try {
+      const heldUntil = facts.latestRun
+        ? await automaticRunCreationHeldUntil(db, issue.companyId, { issueId: issue.id, sourceRunId: facts.latestRun.id }) : null;
+      if (heldUntil) return { verdict, outcome: "deferred_rate_limit", retryAt: heldUntil };
+      claimed = await claimContinuation(issue, at);
+    } finally {
+      if (claimed?.kind !== "claimed") pace?.release();
+    }
     if (claimed.kind !== "claimed") return { verdict, outcome: claimed.kind === "capped" ? "deferred_cap" : claimed.kind === "changed" ? "changed" : "deferred_rate_limit",
       retryAt: claimed.kind === "changed" ? null : claimed.retryAt };
-    repairTimes.push(at.getTime());
     if (claimed.reason === "queued_run_stalled") return replaceStalledRun(issue, claimed, claimed.verdict.runId!, refusal, refusals.count, at);
     // A block that interrupted a review goes back to review; the review's own
     // recovery wakes its participant. No agent work starts from here.
@@ -877,13 +897,6 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
       if (lastAt === null && Number.isFinite(refusedAt)) lastAt = refusedAt;
     }
     return { count, lastAt };
-  }
-
-  function repairBudgetDeferral(at: Date): Date | null {
-    const minuteAgo = at.getTime() - 60_000;
-    while (repairTimes.length && repairTimes[0] <= minuteAgo) repairTimes.shift();
-    return repairTimes.length >= ASSIGNED_WORK_REPAIRS_PER_MINUTE
-      ? new Date(repairTimes[0] + 60_000 + Math.floor(Math.random() * 5_000)) : null;
   }
 
   function reportStalledRun(issue: IssueRow, runId: string, stall: NonNullable<AssignedWorkFacts["activeRuns"][number]["queuedStall"]> | null, at: Date) {
@@ -1057,16 +1070,17 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
     });
   }
 
-  async function liftBlockBehindLiveRun(issue: IssueRow, at: Date): Promise<boolean> {
+  async function liftBlockBehindLiveRun(issue: IssueRow, at: Date, goneOwners: Map<string, string>): Promise<boolean> {
     const publications: ActivityPublication[] = [];
     const lifted = await db.transaction(async tx => {
       const [current] = await tx.select(issueColumns).from(issues)
         .where(and(eq(issues.companyId, issue.companyId), eq(issues.id, issue.id))).for("update");
       if (!current || current.status !== "blocked" || current.statusVersion !== issue.statusVersion) return false;
-      const fresh = (await loadFacts(issue.companyId, [current], { database: tx as unknown as Db, proveOwners: false })).get(current.id)!;
+      const fresh = (await loadFacts(issue.companyId, [current], { database: tx as unknown as Db, proveOwners: false, goneOwners })).get(current.id)!;
       const verdict = evaluateAssignedWork(fresh, at);
       if (verdict.kind !== "violation" || verdict.reason !== "blocked_with_live_run") return false;
-      const running = fresh.activeRuns.some(run => run.id === verdict.runId && run.status === "running");
+      // The first live row may be queued. A todo write would clear the running owner's execution lock.
+      const running = fresh.activeRuns.some(run => run.status === "running" && run.owner !== "gone" && run.owner !== "stalled");
       const status = running ? "in_progress" : "todo";
       await issueService(tx as unknown as Db).update(issue.id, { status }, tx);
       await logActivity(tx as unknown as Db, {

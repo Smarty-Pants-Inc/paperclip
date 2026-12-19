@@ -1,5 +1,6 @@
 import { markServerEnvironment, setRemoteCommandEnvironmentReporter } from "@paperclipai/adapter-utils/remote-command-environment";
 import { installManagedSandboxFloor } from "./services/managed-sandbox-host-floor.js";
+import { finishServerReplacements } from "@paperclipai/adapter-utils/server-git-replace";
 import { tailscaleNetworks } from "./services/connectors/tailscale/network.js";
 import { agentSetupProgressService } from "./services/agent-setup-progress.js";
 import type { IdleDeadlineOwners } from "./services/idle-deadline-types.js";
@@ -132,6 +133,9 @@ import { connectionIntentDeliveryService } from "./services/connection-intent-de
 import { existsSync, readFileSync, rmSync } from "node:fs";
 import type { Server, RequestListener } from "node:http";
 import { createPaperclipHttpServer } from "./http/server.js";
+import { setLiveRunDurableOwnership } from "./http/live-run-call-admission.js";
+import { nativeExecutionLeaseHeldByThisController } from "./services/native-runtime/native-execution-lease.js";
+import { legacyControllerLeaseHeldByThisController } from "./services/legacy-controller-lease.js";
 import { resolve } from "node:path";
 import { createInterface } from "node:readline/promises";
 import { stdin, stdout } from "node:process";
@@ -244,6 +248,7 @@ import { printStartupBanner } from "./startup-banner.js";
 import { getBoardClaimWarningUrl, initializeBoardClaimChallenge } from "./board-claim.js";
 import { maybePersistWorktreeRuntimePorts } from "./worktree-config.js";
 import { shutdownSkillPackageCacheTrims } from "./services/skill-package-store.js";
+import { shutdownGitHubCatalogRevalidations } from "./services/tool-access.js";
 import { initTelemetry, getTelemetryClient, shutdownTelemetry } from "./telemetry.js";
 import { conflict } from "./errors.js";
 import { ensureDecisionSigningSecret } from "./services/decision-signing.js";
@@ -596,7 +601,7 @@ async function startServerWithDatabaseTeardown(
     const migrationUrl = startupConfig.databaseMigrationUrl ?? startupConfig.databaseUrl;
     migrationSummary = await ensureMigrations(migrationUrl, "PostgreSQL");
 
-    db = createDb(startupConfig.databaseUrl, serverDatabaseClientOptions());
+    db = createDb(startupConfig.databaseUrl, { ...serverDatabaseClientOptions(), requestPool: !mayOwnRuns });
     pluginMigrationDb = startupConfig.databaseMigrationUrl ? createDb(startupConfig.databaseMigrationUrl) : db;
     shareCrossProcessWorkSignals(pluginMigrationDb, db);
     logger.info("Using external PostgreSQL via DATABASE_URL/config");
@@ -804,7 +809,7 @@ async function startServerWithDatabaseTeardown(
       autoApply: shouldAutoApplyFirstRunMigrations,
     });
   
-    db = createDb(embeddedConnectionString, serverDatabaseClientOptions());
+    db = createDb(embeddedConnectionString, { ...serverDatabaseClientOptions(), requestPool: !mayOwnRuns });
     pluginMigrationDb = db;
     logger.info("Embedded PostgreSQL ready");
     activeDatabaseConnectionString = embeddedConnectionString;
@@ -1074,6 +1079,7 @@ async function startServerWithDatabaseTeardown(
   // provider-limit Retry workers read it.
   const budgetResumeDelivery: BudgetResumeDelivery = {};
   await installManagedSandboxFloor(db as any);
+  await finishServerReplacements().catch((err) => { logger.warn({ err }, "could not complete the replacement of a Git repository"); });
   const app = await createApp(db as any, {
     idleDeadlineOwners,
     budgetResumeDelivery,
@@ -1140,6 +1146,10 @@ async function startServerWithDatabaseTeardown(
     apiUrl: configuredApiUrl,
     httpOptions: cloudWarmStandbyServerOptions(() => isWarmStandby() || isIdleTaskDrainActive()),
   });
+  // During a shutdown drain a live run's calls are admitted only while this controller still holds its lease.
+  setLiveRunDurableOwnership((run, lease) => lease
+    ? nativeExecutionLeaseHeldByThisController(db as any, lease)
+    : legacyControllerLeaseHeldByThisController(db as any, run));
   // Outlive reverse-proxy idle timeouts to avoid intermittent resets.
   server.keepAliveTimeout = 185000;
   server.headersTimeout = 186000;
@@ -1598,8 +1608,10 @@ async function startServerWithDatabaseTeardown(
   server.on("close", providerTraceRetentionWork.stop);
   const toolConnectionContentDeletionWork = registerToolConnectionContentDeletionWork(db, deliveryWork,
     () => !heartbeatSchedulerStopped && !isWarmStandby());
-  trackHeartbeatSchedulerWork(toolConnectionContentDeletionWork.ready);
-  server.on("close", toolConnectionContentDeletionWork.stop);
+  if (toolConnectionContentDeletionWork) {
+    trackHeartbeatSchedulerWork(toolConnectionContentDeletionWork.ready);
+    server.on("close", toolConnectionContentDeletionWork.stop);
+  }
   const googlePendingRevocationWork = registerGooglePendingRevocationWork(db, deliveryWork,
     () => !heartbeatSchedulerStopped && !isWarmStandby());
   trackHeartbeatSchedulerWork(googlePendingRevocationWork.ready);
@@ -2189,8 +2201,14 @@ async function startServerWithDatabaseTeardown(
         work().catch((err: unknown) => {
           logger.error({ err, startupStep: name }, "startup housekeeping step failed");
         });
-      await step("plugin_availability_notifications", async () => registerCloudPluginNotifications(db, deliveryWork,
-        () => !isIdleTaskDrainActive() && !heartbeatSchedulerStopped && !isWarmStandby())?.ready);
+      await step("plugin_availability_notifications", async () => registerCloudPluginNotifications(
+        db,
+        deliveryWork,
+        () => !isIdleTaskDrainActive() && !heartbeatSchedulerStopped && !isWarmStandby(),
+        process.env,
+        fetch,
+        { pluginWorkerManager },
+      )?.ready);
       await step("secret_proposal_expiry", () => registerSecretProposalExpiryWork(deliveryWork, secretProposals,
         () => !isIdleTaskDrainActive() && !heartbeatSchedulerStopped && !isWarmStandby()).ready);
       await step("custom_image_setup_cleanup", () => registerCustomImageCleanupWork(deliveryWork, environmentCustomImages,
@@ -2474,10 +2492,14 @@ async function startServerWithDatabaseTeardown(
     // An older server still serving (rollback, failed deploy) starts runs again at once:
     // the release starts when run admission closes, and shutdown waits for it below.
     let runStartRelease: Promise<void> | undefined;
+    // The runs this server still owns keep calling it through this listener (the local runtime API, and their
+    // Runners' tunnels) until the run drain below ends: it stays open for their calls only, and closes in the
+    // final teardown. Every other request is refused at the signal as new work.
     await closeHttpListenerForShutdown({ server, signal, timeoutMs: 30_000, log: logger, closeRunAdmission: () => {
       closeProcessRunAdmission();
       runStartRelease = runStartHandover?.release();
     },
+      servesLiveRunsUntilRunDrain: true,
       drainRequests: abort => drainHttpRequestWork(app, abort) });
     const preDrain = createPreDrainShutdownBudget({ signal, log: logger });
     // Every step before the session close shares only preDrain.stops; the rest
@@ -2513,7 +2535,9 @@ async function startServerWithDatabaseTeardown(
       await runEvidenceMigrationWork?.stop();
     });
     await preDrain.stops.run("provider_trace_retention_stop", () => providerTraceRetentionWork.stop());
-    await preDrain.stops.run("tool_connection_content_deletion_stop", () => toolConnectionContentDeletionWork.stop());
+    if (toolConnectionContentDeletionWork) {
+      await preDrain.stops.run("tool_connection_content_deletion_stop", toolConnectionContentDeletionWork.stop);
+    }
     await preDrain.stops.run("google_pending_revocation_stop", () => googlePendingRevocationWork.stop());
     await preDrain.stops.run("google_technical_information_stop", () => googleTechnicalInformationWork.stop());
     await preDrain.stops.run("skill_version_retention_dispose", async () => {
@@ -2652,6 +2676,7 @@ async function startServerWithDatabaseTeardown(
       shutdownAppServices: async () => {
         try { await appShutdown?.(); } finally {
           await shutdownSkillPackageCacheTrims(db).catch(() => {});
+          await shutdownGitHubCatalogRevalidations(db).catch(() => {});
           await runStartHandover?.stop().catch(() => {});
           registerRunStartHandover(null);
           try { await tailscaleNetworks.close(); } finally { await stopControllerInstanceLease(); }

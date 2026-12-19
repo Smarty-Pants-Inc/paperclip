@@ -38,7 +38,7 @@ import {
   type CompanyImportTransferStatus,
 } from "@paperclipai/shared/company-import-transfer";
 import { badRequest, conflict, forbidden, HttpError, notFound, unprocessable } from "../errors.js";
-import { authorizationDeniedDetails, issueReadSqlCondition } from "../services/authorization.js";
+import { authorizationDeniedDetails, issuePrivacyMode, issueReadSqlCondition } from "../services/authorization.js";
 import { PORTABLE_ZIP_UPLOAD_LIMIT_BYTES } from "../http/body-limits.js";
 import { logger } from "../middleware/logger.js";
 import { validate } from "../middleware/validate.js";
@@ -79,6 +79,7 @@ import { isCloudManagedInstance } from "../services/cloud-instance.js";
 import { getHiddenSettings } from "../services/settings-visibility.js";
 import type { StorageService } from "../storage/types.js";
 import { assertBoard, assertCompanyAccess, assertInstanceAdmin, getActorInfo, hasCompanyAccess } from "./authz.js";
+import { assertMayControlPrimaryAgent, primaryAgentRuleAlwaysAllows } from "./primary-agent-gates.js";
 import { COMPANY_IMPORT_ROUTE_PATH } from "./company-import-paths.js";
 
 // A company import can arrive one of two ways on the import + preview routes:
@@ -470,6 +471,51 @@ export function companyRoutes(db: Db, storage?: StorageService, options?: Compan
 
     const query = timelineQuerySchema.parse(req.query);
     const timeline = workTimelineService(db);
+    // Standard board actors are fully authorized by company_scope:read + issueReadSqlCondition
+    // (privacy + personal conversation filters). Keep the per-issue access.decide check for
+    // agent callers (per-issue/project trust policies like low_trust_review) and for board
+    // shapes where access.decide diverges from SQL pushdown (mcp_oauth, ignoreInstanceAdmin,
+    // authorizingUserId, or shadow-mode logging), matching routes/recent-tasks.ts.
+    const needsPerIssueAccessCheck =
+      req.actor.type === "agent"
+      || req.actor.source === "mcp_oauth"
+      || Boolean(req.actor.ignoreInstanceAdmin)
+      || Boolean(req.actor.authorizingUserId)
+      || issuePrivacyMode() === "shadow";
+    const canReadIssue = needsPerIssueAccessCheck
+      ? async (issue: {
+          id: string;
+          companyId: string;
+          projectId: string | null;
+          parentId: string | null;
+          assigneeAgentId: string | null;
+          assigneeUserId: string | null;
+          status: string;
+        }) => {
+          const decision = await access.decide({
+            actor: req.actor,
+            action: "issue:read",
+            resource: {
+              type: "issue",
+              companyId: issue.companyId,
+              issueId: issue.id,
+              projectId: issue.projectId,
+              parentIssueId: issue.parentId,
+              assigneeAgentId: issue.assigneeAgentId,
+              assigneeUserId: issue.assigneeUserId,
+              status: issue.status,
+            },
+            scope: {
+              issueId: issue.id,
+              projectId: issue.projectId,
+              parentIssueId: issue.parentId,
+              assigneeAgentId: issue.assigneeAgentId,
+              assigneeUserId: issue.assigneeUserId,
+            },
+          });
+          return decision.allowed;
+        }
+      : undefined;
     const result = await timeline.getTimeline({
       companyId,
       from: parseDateQuery(query.from, "from"),
@@ -480,30 +526,8 @@ export function companyRoutes(db: Db, storage?: StorageService, options?: Compan
       issueId: query.issueId,
       limit: parseIntegerQuery(query.limit, "limit"),
       offset: parseIntegerQuery(query.offset, "offset"),
-      canReadIssue: async (issue) => {
-        const decision = await access.decide({
-          actor: req.actor,
-          action: "issue:read",
-          resource: {
-            type: "issue",
-            companyId: issue.companyId,
-            issueId: issue.id,
-            projectId: issue.projectId,
-            parentIssueId: issue.parentId,
-            assigneeAgentId: issue.assigneeAgentId,
-            assigneeUserId: issue.assigneeUserId,
-            status: issue.status,
-          },
-          scope: {
-            issueId: issue.id,
-            projectId: issue.projectId,
-            parentIssueId: issue.parentId,
-            assigneeAgentId: issue.assigneeAgentId,
-            assigneeUserId: issue.assigneeUserId,
-          },
-        });
-        return decision.allowed;
-      },
+      readCondition: await issueReadSqlCondition(db, req.actor),
+      canReadIssue,
     });
     res.json(result);
   });
@@ -655,6 +679,13 @@ export function companyRoutes(db: Db, storage?: StorageService, options?: Compan
         const activity = importedCompanyActivityContext(actor, importBody.include ?? null);
         const result = await portability.importBundle(importBody, boardUserId, {
           pauseAutomations: importBody.pauseAutomations === true,
+          // Only a replace overwrites existing agents: not another person's primary agent. (Asked only when the
+          // rule could refuse this actor; the rule always lets the others through.)
+          ...(importBody.collisionStrategy === "replace" && !primaryAgentRuleAlwaysAllows(req.actor) ? {
+            assertMayReplaceAgents: async (companyId: string, agentIds: string[]) => {
+              for (const agentId of agentIds) await assertMayControlPrimaryAgent(db, req, { companyId, agentId });
+            },
+          } : {}),
         });
         // The import is committed. Settlement (hooks) runs before the
         // best-effort audit entry so a logging failure cannot make a

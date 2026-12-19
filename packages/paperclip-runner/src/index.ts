@@ -91,6 +91,7 @@ export * from "./drivers/acpx/qualified-profiles.js";
 export { isAntigravityNativeTarget, parseAcpxCandidateAdmission, type AcpxCandidateAdmission } from "./drivers/acpx/candidate-admission.js";
 export { startAntigravityBrowserLogin, verifyAntigravityCredential, sanitizeAntigravityCredential, type AntigravityBrowserLoginFailureReason, type AntigravityBrowserLoginState } from "./drivers/acpx/antigravity-auth.js";
 export { AntigravityRuntimeUnavailableError } from "./drivers/acpx/antigravity-runtime-unavailable.js";
+export { runAgyAccountCommand } from "./drivers/acpx/agy-sign-in.js";
 export {
   GENERATED_ANTIGRAVITY_SWARM_CHANNELS, GENERATED_ANTIGRAVITY_SWARM_CREDENTIAL_FACTS_FIELD, GENERATED_ANTIGRAVITY_SWARM_DEFAULT_CHANNEL,
   readGeneratedAntigravitySwarmCredentialFacts, type GeneratedAntigravitySwarmChannel, type GeneratedAntigravitySwarmCredentialFacts,
@@ -112,6 +113,7 @@ export {
   revertUnattachedRelaunchRotation,
   probeNativeRunnerEnvironment,
   NativeEnvironmentProbeCleanupError,
+  NativeEnvironmentProbeInterruptedError,
   runnerCodexDynamicToolsFit,
   defaultCapabilityRunnerdBinary,
   defaultCapabilityRunnerdBinaryAsync,
@@ -167,4 +169,9 @@ export { archiveCursorCloudSessionCheckpoint } from "./drivers/cursor-cloud/chec
 export { readProviderFailure, type ProviderFailure } from "./contracts/provider-failure.generated.js";
 export { providerFailureFromError, providerStartupFailedStage, type ProviderStartupFailedStage } from "./drivers/provider-failure.js";
 export { SAFE_ERROR_CAUSE_PATTERN, safeErrorCauseCode } from "./control-plane/safe-error-cause.js";
+export {
+  isNativeRunnerCheckpointOwnershipLossCode,
+  nativeRunnerCheckpointError,
+  type NativeRunnerCheckpointErrorCode,
+} from "./control-plane/checkpoint-errors.js";
 export { materializeNativeRuntimeSkills } from "./drivers/runtime-context-materializer.js";

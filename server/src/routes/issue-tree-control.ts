@@ -25,6 +25,7 @@ import {
   logActivity,
 } from "../services/index.js";
 import { assertBoard, getAccessibleResource, getActorInfo } from "./authz.js";
+import { assertMayWriteConversation } from "./primary-agent-gates.js";
 
 import type { PluginWorkerManager } from "../services/plugin-worker-manager.js";
 
@@ -86,6 +87,13 @@ export function issueTreeControlRoutes(
     if (decision.allowed) return true;
     res.status(404).json({ error: "Root issue not found" });
     return false;
+  }
+
+  async function loadIssueReadAccess(issueId: string) {
+    if (typeof issuesSvc.getReadAccessContextById === "function") {
+      return issuesSvc.getReadAccessContextById(issueId);
+    }
+    return issuesSvc.getById(issueId);
   }
 
   async function resolveRootIssue(req: Request) {
@@ -155,6 +163,8 @@ export function issueTreeControlRoutes(
     const root = await getAccessibleResource(req, res, resolveRootIssue(req), "Root issue not found");
     if (!root) return;
     if (!(await assertIssueReadAllowed(req, res, root))) return;
+    // A hold on a person's chat with their primary agent stops that agent there: theirs to place.
+    await assertMayWriteConversation(db, req, root);
 
     const actor = getActorInfo(req);
     const actorInput = {
@@ -407,7 +417,7 @@ export function issueTreeControlRoutes(
   router.get("/issues/:id/tree-control/state", async (req, res) => {
     assertBoard(req);
     const issueId = req.params.id as string;
-    const issue = await getAccessibleResource(req, res, issuesSvc.getById(issueId), "Issue not found");
+    const issue = await getAccessibleResource(req, res, loadIssueReadAccess(issueId), "Issue not found");
     if (!issue) return;
     if (!(await assertIssueReadAllowed(req, res, issue))) return;
     const activePauseHold = await treeControlSvc.getActivePauseHoldGate(issue.companyId, issue.id);
@@ -466,6 +476,7 @@ export function issueTreeControlRoutes(
       );
       if (!root) return;
       if (!(await assertIssueReadAllowed(req, res, root))) return;
+      await assertMayWriteConversation(db, req, root);
 
       const holdId = req.params.holdId as string;
       if (!isUuidLike(holdId)) {

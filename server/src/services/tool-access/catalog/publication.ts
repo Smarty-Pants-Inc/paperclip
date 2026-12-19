@@ -42,6 +42,7 @@ import { isAgentMailConnection, type ToolCatalogDiscovery } from "./discovery.js
 import { classifyRisk, shouldQuarantineNewEntries, isGoogleWorkspaceToolAllowed, type McpToolDescriptor } from "./descriptors.js";
 import { toConnection } from "../connections/projection.js";
 import { toCatalogEntry } from "./projection.js";
+import { NEW_WRITE_TOOL_REASON } from "./new-write-tool.fork.js";
 import { healthFailureHttpStatus, isCallerAuthorizationFailure, sanitizeHttpFailure, unreachableServerRemediation } from "./failures.js";
 function asRecord(value: unknown): Record<string, unknown> {
   if (value && typeof value === "object" && !Array.isArray(value))
@@ -227,6 +228,7 @@ export function createToolCatalogPublication(db: Db, { now, audit, getConnection
         sourceTemplateKey === "posthog" ||
         refreshOptions.quarantineManagedOAuthDraft === true);
     const safeDefault = asRecord(connection.config).safeDefault === true;
+    const ordinaryHoldNames = new Set<string>();
     for (const descriptor of descriptors) {
       // A plugin-served connection's tools carry the risk its plugin declared
       // (statically, or per connection from its worker). Other transports keep
@@ -257,13 +259,20 @@ export function createToolCatalogPublication(db: Db, { now, audit, getConnection
       if (paperclipDefined && existing?.status === "quarantined") releasedNames.add(descriptor.name);
       const leavingPaperclipDefinition = Boolean(!paperclipDefined && existing?.schemaHash
         && shippedPaperclipSchemaHashes(connection, descriptor.name).includes(existing.schemaHash));
-      const shouldQuarantine =
+      // Fork: a NEW write or destructive tool published into a catalog that already exists is never admitted active by itself, whatever
+      // the template's quarantineNewEntries says: its risk is known at discovery, and a connection approved for reading must not gain a
+      // write tool without a person's review. Reads, existing entries (changed or not) and a connection's first discovery keep their rule.
+      const newRiskyTool = !existing && existingRows.length > 0 && (riskLevel === "write" || riskLevel === "destructive")
+        && !paperclipDefined && !leavingPaperclipDefinition;
+      const ordinaryQuarantine = Boolean(
         quarantineOnRefresh &&
         !paperclipDefined &&
         !leavingPaperclipDefinition &&
         (!existing || changed) &&
         existing?.status !== "disabled" &&
-        (!safeDefault || riskLevel !== "read" || nativeProvider);
+        (!safeDefault || riskLevel !== "read" || nativeProvider));
+      const shouldQuarantine = newRiskyTool || ordinaryQuarantine;
+      if (ordinaryQuarantine) ordinaryHoldNames.add(descriptor.name);
       const providerPermanentlyBlocked = Boolean(
         googleProfile &&
         !isGoogleWorkspaceToolAllowed(googleProfile, descriptor),
@@ -276,7 +285,11 @@ export function createToolCatalogPublication(db: Db, { now, audit, getConnection
             ? "disabled"
             : quarantineOnRefresh && existing?.status === "quarantined" && !paperclipDefined
               ? "quarantined"
-              : "active";
+              // Fork: a new write or destructive tool awaiting review stays quarantined at the next refresh, whatever the template's
+              // quarantineNewEntries says: a refresh or a reconnect never admits it, only a person's review does.
+              : existing?.status === "quarantined" && existing.quarantineReason === NEW_WRITE_TOOL_REASON && !paperclipDefined
+                ? "quarantined"
+                : "active";
       if (shouldQuarantine && !providerPermanentlyBlocked) quarantinedCount += 1;
 
       catalogValues.push({
@@ -290,8 +303,10 @@ export function createToolCatalogPublication(db: Db, { now, audit, getConnection
           ? status === "quarantined" ? shouldQuarantine ? refreshedAt : existing.quarantinedAt : null
           : shouldQuarantine ? refreshedAt : null,
         quarantineReason: existing
-          ? status === "quarantined" ? shouldQuarantine ? "pending_review" : existing.quarantineReason : null
-          : shouldQuarantine ? "pending_review" : null,
+          // Fork: a new write tool keeps its reason when an ordinary rule holds it too (a managed reconnect's draft quarantine, or changed metadata at
+          // a later refresh): the bulk activation of a setup hold must never reach it.
+          ? status === "quarantined" ? shouldQuarantine ? (existing.quarantineReason === NEW_WRITE_TOOL_REASON && !paperclipDefined ? NEW_WRITE_TOOL_REASON : "pending_review") : existing.quarantineReason : null
+          : shouldQuarantine ? (newRiskyTool ? NEW_WRITE_TOOL_REASON : "pending_review") : null,
         updatedAt: existing ? refreshedAt : new Date(),
       });
     }
@@ -303,6 +318,16 @@ export function createToolCatalogPublication(db: Db, { now, audit, getConnection
         const current = await tx.select({ name: toolCatalogEntries.name, status: toolCatalogEntries.status })
           .from(toolCatalogEntries).where(and(eq(toolCatalogEntries.connectionId, connection.id), inArray(toolCatalogEntries.name, chunk.map(entry => entry.name))));
         const existingNonQuarantinedNames = new Set(current.filter(entry => entry.status !== "quarantined").map(entry => entry.name));
+        // Fork: the values above were computed from rows read before this lock. A new write tool that was held then and has been reviewed since
+        // (the finish step commits in between) must not be written back as the old hold: reconcile it as the base does for a released entry
+        // (active, unless the ordinary rule holds a changed entry).
+        const releasedSinceRead = new Set(current.filter(entry => entry.status !== "quarantined"
+          && existingByName.get(entry.name)?.status === "quarantined" && existingByName.get(entry.name)?.quarantineReason === NEW_WRITE_TOOL_REASON).map(entry => entry.name));
+        for (const value of chunk) {
+          if (!releasedSinceRead.has(value.name) || value.status !== "quarantined") continue;
+          if (ordinaryHoldNames.has(value.name)) { value.quarantineReason = "pending_review"; continue; }
+          value.status = "active"; value.quarantinedAt = null; value.quarantineReason = null;
+        }
         const rows = await tx.insert(toolCatalogEntries).values(chunk)
           .onConflictDoUpdate({ target: [toolCatalogEntries.connectionId, toolCatalogEntries.name], set: {
             title: sql`excluded.title`, description: sql`excluded.description`, inputSchema: sql`excluded.input_schema`,

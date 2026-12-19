@@ -1,3 +1,4 @@
+import { uiStyle } from "@/lib/ui-refresh";
 import { Link } from "@/lib/router";
 import { Menu, PanelRightClose, PanelRightOpen } from "lucide-react";
 import { useBreadcrumbs } from "../context/BreadcrumbContext";
@@ -16,8 +17,10 @@ import {
 import { Fragment, useMemo, type ReactNode } from "react";
 import { PluginSlotOutlet, usePluginSlots } from "@/plugins/slots";
 import { PluginLauncherOutlet, usePluginLaunchers } from "@/plugins/launchers";
+import { ANALYTICS_WORK_CONTENT_CLASS, breadcrumbWorkContentClass } from "@/lib/analytics/privacy";
 import { cn } from "../lib/utils";
 import { useCoordinatorPresentation } from "./coordinator/CoordinatorPresentation";
+import { CoordinatorOpenSidebarButton } from "./coordinator/OpenSidebarButton";
 
 type GlobalToolbarContext = { companyId: string | null; companyPrefix: string | null };
 
@@ -107,23 +110,8 @@ export function BreadcrumbBar({ taskDetailLayout = false, showPropertiesToggle =
     />
   );
 
-  if (isMobile && mobileToolbar) {
-    return (
-      <div className="h-(--sz-60px) shrink-0 flex items-center border-b border-border px-2">
-        {mobileToolbar}
-      </div>
-    );
-  }
-
-  if (breadcrumbs.length === 0) {
-    return (
-      <div className="h-(--sz-60px) shrink-0 flex items-center justify-end border-b border-border px-4 md:px-6">
-        {globalToolbarSlots}
-      </div>
-    );
-  }
-
-  const menuButton = isMobile && (
+  // The one place the phone's sidebar button is built: every header below shows it exactly once.
+  const menuButton = isMobile && (coordinatorEnabled ? <CoordinatorOpenSidebarButton companyId={selectedCompanyId ?? null} onClick={toggleSidebar} /> : (
     <Button
       variant="ghost"
       size="icon-sm"
@@ -133,7 +121,25 @@ export function BreadcrumbBar({ taskDetailLayout = false, showPropertiesToggle =
     >
       <Menu className="h-5 w-5" />
     </Button>
-  );
+  ));
+
+  if (isMobile && mobileToolbar) {
+    return (
+      <div className="h-(--sz-60px) shrink-0 flex items-center border-b border-border px-2">
+        {coordinatorEnabled ? menuButton : null}
+        {mobileToolbar}
+      </div>
+    );
+  }
+
+  if (breadcrumbs.length === 0) {
+    return (
+      <div className={cn("h-(--sz-60px) shrink-0 flex items-center border-b border-border px-4 md:px-6", coordinatorEnabled && isMobile ? "justify-between" : "justify-end")}>
+        {coordinatorEnabled ? menuButton : null}
+        {globalToolbarSlots}
+      </div>
+    );
+  }
 
   const currentCrumb = breadcrumbs[breadcrumbs.length - 1];
   const isTaskTrail = Boolean(currentCrumb.identifier);
@@ -149,7 +155,7 @@ export function BreadcrumbBar({ taskDetailLayout = false, showPropertiesToggle =
           {currentCrumb.leading ? (
             <span className="flex shrink-0 items-center self-center">{currentCrumb.leading}</span>
           ) : null}
-          <span className="min-w-0 flex-1 truncate" title={currentCrumb.label} aria-label={currentCrumb.label}>{taskTitleLabel(currentCrumb.label)}</span>
+          <span className={cn("min-w-0 flex-1 truncate", ANALYTICS_WORK_CONTENT_CLASS)} title={currentCrumb.label} aria-label={currentCrumb.label}>{taskTitleLabel(currentCrumb.label)}</span>
           <CrumbIdentifier identifier={currentCrumb.identifier} />
         </h1>
         {globalToolbarSlots}
@@ -165,6 +171,7 @@ export function BreadcrumbBar({ taskDetailLayout = false, showPropertiesToggle =
           {visibleBreadcrumbs.map((crumb, i) => {
             const isLast = i === visibleBreadcrumbs.length - 1;
             const isTask = isTaskTrail && (isMobile || i > 0 || visibleBreadcrumbs.length === 1);
+            const workClass = breadcrumbWorkContentClass(breadcrumbs, crumb, { isTask });
             const pinnedIdentifier = (taskDetailLayout || isMobile) && isLast && Boolean(crumb.identifier);
             const label = isTask ? taskTitleLabel(crumb.label) : crumb.label;
             const accessibleLabel = [crumb.label, crumb.identifier].filter(Boolean).join(" ");
@@ -186,11 +193,11 @@ export function BreadcrumbBar({ taskDetailLayout = false, showPropertiesToggle =
                           <span className="flex shrink-0 items-center self-center">{crumb.leading}</span>
                         )}
                         {!taskDetailLayout && !isMobile ? <CrumbIdentifier identifier={crumb.identifier} /> : null}
-                        <span title={crumb.label} className={cn("min-w-0 truncate", pinnedIdentifier && "flex-1")}>{label}</span>
+                        <span title={crumb.label} className={cn("min-w-0 truncate", pinnedIdentifier && "flex-1", workClass)}>{label}</span>
                         {(taskDetailLayout || isMobile) && isLast ? <CrumbIdentifier identifier={crumb.identifier} /> : null}
                       </BreadcrumbPage>
                     ) : (
-                      <BreadcrumbPage aria-current={isLast ? "page" : undefined} aria-label={accessibleLabel} title={crumb.label} className="truncate">{label}</BreadcrumbPage>
+                      <BreadcrumbPage aria-current={isLast ? "page" : undefined} aria-label={accessibleLabel} title={crumb.label} className={cn("truncate", workClass)}>{label}</BreadcrumbPage>
                     )
                   ) : (
                     <BreadcrumbLink asChild>
@@ -201,14 +208,14 @@ export function BreadcrumbBar({ taskDetailLayout = false, showPropertiesToggle =
                           className={cn(
                             "flex min-w-0 items-baseline gap-1.5",
                             isTask && "flex-1",
-                            i === 0 && !isTask && "font-semibold uppercase tracking-wider text-muted-foreground hover:text-foreground",
+                            i === 0 && !isTask && `${uiStyle("font-semibold uppercase tracking-wider", "font-medium")} text-muted-foreground hover:text-foreground`,
                           )}
                         >
                           {crumb.leading && (
                             <span className="flex shrink-0 items-center self-center">{crumb.leading}</span>
                           )}
                           {!isMobile ? <CrumbIdentifier identifier={crumb.identifier} /> : null}
-                          <span className="min-w-0 truncate">{label}</span>
+                          <span className={cn("min-w-0 truncate", workClass)}>{label}</span>
                         </Link>
                       ) : (
                         <Link
@@ -216,7 +223,8 @@ export function BreadcrumbBar({ taskDetailLayout = false, showPropertiesToggle =
                           title={crumb.label} aria-label={accessibleLabel}
                           className={cn(
                             "min-w-0 truncate",
-                            i === 0 && !isTask && "font-semibold uppercase tracking-wider text-muted-foreground hover:text-foreground",
+                            i === 0 && !isTask && `${uiStyle("font-semibold uppercase tracking-wider", "font-medium")} text-muted-foreground hover:text-foreground`,
+                            workClass,
                           )}
                         >
                           {label}
@@ -242,17 +250,17 @@ export function BreadcrumbBar({ taskDetailLayout = false, showPropertiesToggle =
         {menuButton}
         <div className="min-w-0 overflow-hidden flex-1">
           {breadcrumbs[0].control ? (
-            <h1 className="min-w-0 text-sm font-semibold uppercase tracking-wider">{breadcrumbs[0].control}</h1>
+            <h1 className={uiStyle("min-w-0 text-sm font-semibold uppercase tracking-wider", "min-w-0 text-section font-semibold tracking-title")}>{breadcrumbs[0].control}</h1>
           ) : breadcrumbs[0].leading || breadcrumbs[0].identifier ? (
-            <h1 className="flex items-baseline gap-1.5 text-sm font-semibold uppercase tracking-wider">
+            <h1 className={`flex items-baseline gap-1.5 ${uiStyle("text-sm font-semibold uppercase tracking-wider", "text-section font-semibold tracking-title")}`}>
               {breadcrumbs[0].leading && (
                 <span className="flex shrink-0 items-center self-center">{breadcrumbs[0].leading}</span>
               )}
               <CrumbIdentifier identifier={breadcrumbs[0].identifier} />
-              <span className="truncate" title={breadcrumbs[0].label}>{isTaskTrail ? taskTitleLabel(breadcrumbs[0].label) : breadcrumbs[0].label}</span>
+              <span className={cn("truncate", breadcrumbWorkContentClass(breadcrumbs, breadcrumbs[0], { isTask: isTaskTrail }))} title={breadcrumbs[0].label}>{isTaskTrail ? taskTitleLabel(breadcrumbs[0].label) : breadcrumbs[0].label}</span>
             </h1>
           ) : (
-            <h1 className="text-sm font-semibold uppercase tracking-wider truncate">
+            <h1 className={uiStyle("text-sm font-semibold uppercase tracking-wider truncate", "text-section font-semibold tracking-title truncate")}>
               {breadcrumbs[0].label}
             </h1>
           )}

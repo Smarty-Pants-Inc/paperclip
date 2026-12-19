@@ -1,3 +1,4 @@
+import { uiRefresh, uiStyle } from "@/lib/ui-refresh";
 import { useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
   Check,
@@ -49,7 +50,7 @@ export interface QuestionFormProps {
   footerSlot?: ReactNode;
   id: string;
   presentation?: "default" | "decision";
-  /** A decision card's ask already is this (single) question's prompt. */
+  /** The decision heading already renders this single prompt and owns its label id. */
   promptStated?: boolean;
   questionSet: PaperclipQuestionSet;
   initialResponse?: PaperclipQuestionResponse | null;
@@ -168,10 +169,10 @@ function SelectOption({
       className={cn(
         "tc-question-option flex w-full cursor-pointer items-start gap-2 rounded-md px-2.5 py-2 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring aria-disabled:cursor-not-allowed aria-disabled:opacity-60",
         selected
-          ? "bg-foreground/5"
+          ? uiStyle("bg-foreground/5", "bg-selected")
           : recommended
             ? "bg-muted/50"
-            : "hover:bg-muted/40",
+            : uiStyle("hover:bg-muted/40", "hover:bg-muted-highlight"),
       )}
       data-selected={selected ? "true" : "false"}
       data-recommended={recommended ? "true" : "false"}
@@ -194,8 +195,8 @@ function SelectOption({
           "mt-0.5 flex h-4 w-4 shrink-0 items-center justify-center border",
           multiple ? "rounded-sm" : "rounded-full",
           selected
-            ? "border-primary bg-primary text-primary-foreground"
-            : "border-muted-foreground/50",
+            ? uiStyle("border-primary bg-primary text-primary-foreground", "border-interactive bg-interactive text-background")
+            : uiStyle("border-muted-foreground/50", "border-input"),
         )}
       >
         {selected ? (
@@ -599,19 +600,23 @@ function QuestionFormForRequest({
             {question.header}
           </p>
         ) : null}
-        <div ref={promptRef} tabIndex={-1} className={cn("leading-5", decision ? "text-(length:--text-compact)" : "text-sm", decision && promptStated && "sr-only")}>
-          <div id={`${id}-${question.id}-prompt`} className="flex items-start gap-1 font-medium text-foreground">
-            {decision && questionSet.questions.length > 1 ? <span>{page + 1}.</span> : null}
-            <MarkdownBody
-              mediaMode="render"
-              linkIssueReferences={true}
-              onImageClick={handleImageClick}
-              className={cn("tc-question-markdown min-w-0", decision && "text-(length:--text-compact)")}
-            >
-              {question.prompt}
-            </MarkdownBody>
-          </div>
-          {decision ? <span aria-hidden className="text-muted-foreground"> · {question.required ? "Required" : "Optional"}</span> : null}
+        <div ref={promptRef} tabIndex={-1} className={cn("leading-5", decision ? "text-(length:--text-compact)" : "text-sm", uiRefresh && decision && !promptStated && "flex flex-wrap items-baseline justify-between gap-x-2")}>
+          {decision && promptStated ? null : (
+            <div id={`${id}-${question.id}-prompt`} className="flex items-start gap-1 font-medium text-foreground">
+              {decision && questionSet.questions.length > 1 ? <span>{page + 1}.</span> : null}
+              <MarkdownBody
+                mediaMode="render"
+                linkIssueReferences={true}
+                onImageClick={handleImageClick}
+                className={cn("tc-question-markdown min-w-0", decision && "text-(length:--text-compact)")}
+              >
+                {question.prompt}
+              </MarkdownBody>
+            </div>
+          )}
+          {decision ? <span aria-hidden className={cn("text-muted-foreground", uiRefresh && "text-xs")}>
+            {uiRefresh || promptStated ? null : " · "}{question.required ? "Required" : "Optional"}
+          </span> : null}
         </div>
         {question.helpText ? (
           <div className="mt-1 text-xs leading-4 text-muted-foreground">

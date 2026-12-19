@@ -1,3 +1,4 @@
+import { RepositoryUnreadableError, ifGitFails, throwIfRepositoryUnavailable } from "@paperclipai/adapter-utils/server-git";
 import { hostCommandsRestricted, permittedHostFolder, repositorySourceAllowed } from "../managed-sandbox-host-floor.js";
 import { retainCurrentWorkspaceSource } from "../workspace-source-lock.js";
 import type { UnusedSavedFolder } from "./unused-saved-settings.js";
@@ -18,6 +19,7 @@ import { sql } from "drizzle-orm";
 import { materializeIsolatedTaskDirectory } from "../isolated-task-directory.js";
 import { readConnectionFailure, type GitConnectionFailure } from "@paperclipai/adapter-utils/connection-failure";
 import { managedAiSessionFingerprintConfig } from "../ai-connection-runtime.js";
+import { SHARED_AUDIENCE_KEY, type SharedAudienceCarry, type SharedAudienceRecord } from "../managed-ai-session-personal-use.js";
 import { paperclipRunnerSessionAdapterConfig, previousPiSessionInputs, sessionAgentRuntimeConfig, sessionEnvironment, sessionPiTurnSettings } from "./session-fingerprint-inputs.js";
 import {
   PROJECT_REPOSITORIES_DIR,
@@ -26,8 +28,8 @@ import {
 import fs from "node:fs/promises";
 import path from "node:path";
 import { localRepositoryPath } from "../local-repository-path.js";
-import { execFile as execFileCallback } from "node:child_process";
-import { promisify } from "node:util";
+import { serverGit } from "../server-git.js";
+import { prepareTaskRepository } from "../task-repository-preparation.js";
 import {
   createHash,
   randomUUID,
@@ -101,7 +103,6 @@ import {
   type EffectiveRunConfigSecretManifestEntry,
 } from "../effective-run-config-fingerprints.js";
 
-const execFile = promisify(execFileCallback);
 
 const REPO_ONLY_CWD_SENTINEL = "/__paperclip_repo_only__";
 
@@ -465,11 +466,18 @@ export async function ensureManagedProjectWorkspace(input: {
     repoName: deriveRepoNameFromRepoUrl(input.repoUrl),
   });
   let cwd = defaultCwd;
-  if (input.repoUrl && await fs.stat(path.join(cwd, ".git")).catch(() => null)) {
-    const origin = await execFile("git", ["-C", cwd, "remote", "get-url", "origin"], { timeout: 10_000 })
-      .then((result) => result.stdout.trim()).catch(() => null);
+  const folderForAddress = () => `${defaultCwd}-${createHash("sha256").update(input.repoUrl!).digest("hex").slice(0, 12)}`;
+  await prepareTaskRepository({ ...input, cwd }).catch(async (error: unknown) => {
+    if (!(error instanceof RepositoryUnreadableError) || !error.isOtherRepository) throw error;
+    cwd = folderForAddress();
+    await prepareTaskRepository({ ...input, cwd });
+  });
+  if (input.repoUrl && cwd === defaultCwd && await fs.stat(path.join(cwd, ".git")).catch(() => null)) {
+    const origin = await serverGit(["-C", cwd, "remote", "get-url", "origin"], { timeout: 10_000 })
+      .then((result) => result.stdout.trim()).catch(ifGitFails(() => null));
     if (origin && origin !== input.repoUrl) {
-      cwd = `${cwd}-${createHash("sha256").update(input.repoUrl).digest("hex").slice(0, 12)}`;
+      cwd = folderForAddress();
+      await prepareTaskRepository({ ...input, cwd });
     }
   }
   const inFlight = managedCheckoutMaterializations.get(cwd);
@@ -494,8 +502,8 @@ export async function ensureManagedProjectWorkspace(input: {
   if (input.repoUrl) {
     // A different server process can publish a same-name checkout between the
     // initial origin check and the atomic rename. Never adopt its other repo.
-    const origin = await execFile("git", ["-C", cwd, "remote", "get-url", "origin"], { timeout: 10_000 })
-      .then((value) => value.stdout.trim()).catch(() => null);
+    const origin = await serverGit(["-C", cwd, "remote", "get-url", "origin"], { timeout: 10_000 })
+      .then((value) => value.stdout.trim()).catch(ifGitFails(() => null));
     if (origin && origin !== input.repoUrl) {
       if (cwd !== defaultCwd) throw new Error("Managed checkout origin does not match the requested repository");
       return ensureManagedProjectWorkspace(input);
@@ -542,10 +550,11 @@ export async function prepareProjectRepositoryWorkspaces(input: {
       if (existing) results.push({ workspaceId: workspace.id, cwd, repoUrl, repoRef: workspace.repoRef });
       continue;
     }
+    if (existing && input.sharedBase) await prepareTaskRepository({ companyId: input.sharedBase.companyId, cwd, repoUrl, resolveGitAuth: input.resolveGitAuth });
     const baseCandidates = input.sharedBase ? nestedRepositoryBaseCandidates({ ...input.sharedBase, repoUrl }) : null;
-    const linked = existing ? await readLinkedNestedCheckout(cwd, baseCandidates ?? []).catch(() => {
+    const linked = existing ? await readLinkedNestedCheckout(cwd, baseCandidates ?? []).catch(ifGitFails(() => {
       throw new Error("Invalid project repository checkout path");
-    }) : null;
+    })) : null;
     if (linked && !await isVerifiedNestedRepositoryBase(linked.base, baseCandidates!, repoUrl)) throw new Error("Invalid project repository checkout path");
     const configuredLocalSource = workspace.cwd && workspace.cwd !== REPO_ONLY_CWD_SENTINEL
       && !await hostCommandsRestricted() ? workspace.cwd : null;
@@ -579,7 +588,7 @@ export async function prepareProjectRepositoryWorkspaces(input: {
   for (const entry of await fs.readdir(root)) {
     if (active.has(entry) || entry.startsWith("task-repo-") || entry.includes(".clone-")) continue;
     const retained = path.join(input.cwd, ".paperclip-runtime", "detached-repositories", randomUUID());
-    const linked = await readLinkedNestedCheckout(path.join(root, entry)).catch(() => null);
+    const linked = await readLinkedNestedCheckout(path.join(root, entry)).catch(ifGitFails(() => null));
     await fs.mkdir(path.dirname(retained), { recursive: true });
     await fs.rename(path.join(root, entry), retained);
     if (linked) await repairMovedNestedRepositoryWorktree(linked.base, retained);
@@ -606,6 +615,7 @@ async function resolveConfiguredOrManagedProjectCwd(input: {
   const configuredCwd = await permittedHostFolder(savedCwd, { companyId: input.companyId });
   if (configuredCwd) {
     await retainCurrentWorkspaceSource(configuredCwd);
+    await prepareTaskRepository({ ...input, cwd: configuredCwd, repoUrl });
     return { cwd: configuredCwd, warning: null };
   }
   if (repoUrl && !await repositorySourceAllowed(repoUrl)) {
@@ -849,27 +859,28 @@ export function fingerprintFinalizeWorkspaceBranchValidation(input: {
 async function hasGitMetadata(cwd: string | null | undefined) {
   const normalized = readNonEmptyString(cwd);
   if (!normalized) return false;
-  return execFile("git", ["-C", path.resolve(normalized), "rev-parse", "--is-inside-work-tree"])
+  return serverGit(["-C", path.resolve(normalized), "rev-parse", "--is-inside-work-tree"])
     .then((result) => result.stdout.trim() === "true")
-    .catch(() => false);
+    .catch(ifGitFails(() => false));
 }
 
 async function isGitCheckout(cwd: string | null | undefined) {
   const normalized = readNonEmptyString(cwd);
   if (!normalized) return false;
-  return execFile("git", ["rev-parse", "--show-toplevel"], { cwd: normalized })
+  return serverGit(["rev-parse", "--show-toplevel"], { cwd: normalized })
     .then((result) => Boolean(readNonEmptyString(result.stdout)))
-    .catch(() => false);
+    .catch(ifGitFails(() => false));
 }
 
 async function probeGitWorktreeBase(cwd: string) {
   try {
-    const result = await execFile("git", ["rev-parse", "--show-toplevel"], {
+    const result = await serverGit(["rev-parse", "--show-toplevel"], {
       cwd,
       env: { ...process.env, LC_ALL: "C" },
     });
     return { isCheckout: Boolean(readNonEmptyString(result.stdout)), notRepository: false };
   } catch (error) {
+    throwIfRepositoryUnavailable(error);
     const failure = error as { code?: unknown; signal?: unknown; stderr?: unknown };
     // Git's absence result is only a candidate: damaged metadata can produce
     // the same message. Verify its absence too. Missing Git, permission errors,
@@ -922,23 +933,22 @@ function sameResolvedPath(
 async function hasGitPushRemote(cwd: string | null | undefined) {
   const normalized = readNonEmptyString(cwd);
   if (!normalized) return false;
-  const remoteNames = await execFile("git", ["remote"], { cwd: normalized })
+  const remoteNames = await serverGit(["remote"], { cwd: normalized })
     .then((result) =>
       result.stdout
         .split(/\r?\n/)
         .map((value) => value.trim())
         .filter((value) => value.length > 0),
     )
-    .catch(() => []);
+    .catch(ifGitFails(() => []));
 
   for (const remoteName of remoteNames) {
-    const pushUrl = await execFile(
-      "git",
+    const pushUrl = await serverGit(
       ["remote", "get-url", "--push", remoteName],
       { cwd: normalized },
     )
       .then((result) => readNonEmptyString(result.stdout))
-      .catch(() => null);
+      .catch(ifGitFails(() => null));
     if (pushUrl) return true;
   }
   return false;
@@ -2138,13 +2148,18 @@ const SESSION_CONFIG_CATEGORIES_KEY = "__paperclipConfigCategories";
 const SESSION_CONFIG_CATEGORY_FINGERPRINTS_KEY =
   "__paperclipConfigCategoryFingerprints";
 
+/** Carried categories a Compact now run could not tell the conversation about (it sends no text): owed to the next task turn. */
+const SESSION_NOTICE_OWED_KEY = "__paperclipNoticeOwed";
+
 const PAPERCLIP_SESSION_METADATA_KEYS = new Set([
+  SESSION_NOTICE_OWED_KEY,
   SESSION_AI_CREDENTIAL_IDENTITY_KEY,
   SESSION_CONFIGURED_MODEL_KEY,
   SESSION_CONFIG_FINGERPRINT_KEY,
   SESSION_CONFIG_FINGERPRINT_VERSION_KEY,
   SESSION_CONFIG_CATEGORIES_KEY,
   SESSION_CONFIG_CATEGORY_FINGERPRINTS_KEY,
+  SHARED_AUDIENCE_KEY,
 ]);
 
 export const WORKSPACE_CONFIG_FINGERPRINT_METADATA_KEY = "configFingerprint";
@@ -2181,12 +2196,25 @@ type EffectiveRunWorkspaceConfigCategory =
 
 export type EffectiveRunSessionConfigMetadata = {
   aiCredentialIdentity?: string;
+  /** For an organization AI grant: the audience record of the conversation this run continued (run completion saves the next). */
+  sharedAudience?: SharedAudienceCarry;
   version: typeof EFFECTIVE_RUN_CONFIG_FINGERPRINT_VERSION;
   fingerprint: string;
   categories: EffectiveRunSessionConfigCategory[];
   categoryFingerprints: Record<EffectiveRunSessionConfigCategory, string>;
   fingerprints: EffectiveRunConfigFingerprints;
+  /**
+   * Fork (pi_rpc): the carried categories a Compact now run kept but could not deliver. Never part of any fingerprint; saved with the row,
+   * and read back by the next run, which then tells the conversation (see attachPaperclipSessionMetadataToSessionParams).
+   */
+  noticeOwed?: ReadonlyArray<SessionNoticeOwedCategory>;
+  /**
+   * The carried categories this run's turn is to tell the conversation about (a kept instructions edit, owed ones included). Never saved
+   * by a run that delivers them; a Compact now run saves them as owed, and so does a run that fails (see sessionConfigMetadataOwingNotice).
+   */
+  noticeCarried?: ReadonlyArray<SessionNoticeOwedCategory>;
 };
+export type SessionNoticeOwedCategory = "instructions" | "connectionInstructions";
 
 type TaskSessionConfigFreshnessDecision = {
   reset: boolean;
@@ -2194,6 +2222,11 @@ type TaskSessionConfigFreshnessDecision = {
   changedCategories: EffectiveRunSessionConfigCategory[];
   /** Changed categories the caller allowed the saved session to carry forward. */
   keptChangedCategories: EffectiveRunSessionConfigCategory[];
+  /**
+   * When the session was kept only by comparing it with a compatibility candidate (see `candidateConfigMetadata`), the
+   * index of that candidate; otherwise absent.
+   */
+  keptCandidateIndex?: number;
   storedFingerprint: string | null;
   nextFingerprint: string | null;
 };
@@ -2510,6 +2543,23 @@ export function readConfigFingerprintFromSessionParams(
       sessionParams[SESSION_CONFIG_CATEGORY_FINGERPRINTS_KEY],
     ),
   };
+}
+
+/**
+ * Fork (pi_rpc): the carried categories an earlier Compact now run owed to this conversation. Its maintenance turn sends no text, so it
+ * could not tell the conversation what changed, yet it saved the row (and its native checkpoint) under the current configuration. The row
+ * therefore says so explicitly, and the next task turn tells the conversation, whichever way the configuration has moved since.
+ */
+export function sessionConfigMetadataOwingNotice(metadata: EffectiveRunSessionConfigMetadata): EffectiveRunSessionConfigMetadata {
+  return { ...metadata, noticeOwed: metadata.noticeCarried };
+}
+
+export function readSessionNoticeOwed(
+  sessionParams: Record<string, unknown> | null | undefined,
+): SessionNoticeOwedCategory[] {
+  const raw = sessionParams?.[SESSION_NOTICE_OWED_KEY];
+  if (!Array.isArray(raw)) return [];
+  return raw.filter((value): value is SessionNoticeOwedCategory => value === "instructions" || value === "connectionInstructions");
 }
 
 function describeEffectiveRunConfigCategories(
@@ -3250,9 +3300,14 @@ export function attachPaperclipSessionMetadataToSessionParams(
   sessionParams: Record<string, unknown> | null | undefined,
   configuredModel: string | null,
   configMetadata?: EffectiveRunSessionConfigMetadata | null,
+  /** Computed by this save only (sharedAudienceForSave); a record carried in from earlier params is never kept. */
+  sharedAudience?: SharedAudienceRecord | null,
 ) {
-  if (!configuredModel && !configMetadata) return sessionParams ?? null;
+  const staleAudience = sessionParams != null && SHARED_AUDIENCE_KEY in sessionParams;
+  if (!configuredModel && !configMetadata && !sharedAudience && !staleAudience) return sessionParams ?? null;
   const next = { ...(sessionParams ?? {}) };
+  delete next[SHARED_AUDIENCE_KEY];
+  if (sharedAudience) next[SHARED_AUDIENCE_KEY] = sharedAudience;
   if (configuredModel) next[SESSION_CONFIGURED_MODEL_KEY] = configuredModel;
   if (configMetadata) {
     if (configMetadata.aiCredentialIdentity) next[SESSION_AI_CREDENTIAL_IDENTITY_KEY] = configMetadata.aiCredentialIdentity;
@@ -3261,6 +3316,9 @@ export function attachPaperclipSessionMetadataToSessionParams(
     next[SESSION_CONFIG_CATEGORIES_KEY] = configMetadata.categories;
     next[SESSION_CONFIG_CATEGORY_FINGERPRINTS_KEY] =
       configMetadata.categoryFingerprints;
+    // Every save states what is owed: a run that is not a compaction clears it, whatever the earlier params held.
+    delete next[SESSION_NOTICE_OWED_KEY];
+    if (configMetadata.noticeOwed?.length) next[SESSION_NOTICE_OWED_KEY] = [...configMetadata.noticeOwed];
   }
   return next;
 }
@@ -3315,6 +3373,14 @@ export function resolveTaskSessionConfigFreshness(input: {
    * recorded a fingerprint for every category, so the change is known exactly.
    */
   compatibleChangedCategories?: readonly EffectiveRunSessionConfigCategory[];
+  /**
+   * Every compatibility candidate (the current inputs with an equivalence put back: the saved run's skill versions, an
+   * earlier hashing, a retained managed bundle path, in any combination). Used only with `compatibleChangedCategories`:
+   * when the current inputs differ from the saved session in more than the allowed categories, the session is still
+   * kept if some candidate differs from it in the allowed categories alone. A candidate that differs from the saved
+   * session in any other category never keeps it.
+   */
+  candidateConfigMetadata?: readonly EffectiveRunSessionConfigMetadata[];
 }): TaskSessionConfigFreshnessDecision {
   if (!input.hasTaskSession) {
     return {
@@ -3346,6 +3412,7 @@ export function resolveTaskSessionConfigFreshness(input: {
 
   let changedCategories: EffectiveRunSessionConfigCategory[] = [];
   let keptChangedCategories: EffectiveRunSessionConfigCategory[] = [];
+  let keptCandidateIndex: number | undefined;
   if (input.configMetadata) {
     if (!storedConfig && !input.preserveLegacySessionWithoutConfigMetadata) {
       changedCategories = [...input.configMetadata.categories];
@@ -3382,9 +3449,29 @@ export function resolveTaskSessionConfigFreshness(input: {
       ) {
         keptChangedCategories = changedCategories;
       } else {
-        reasons.push(
-          `effective run configuration changed: ${describeEffectiveRunConfigCategories(changedCategories)}`,
-        );
+        // Fork: a compatibility candidate together with an allowed change (an instructions edit), for instance a skill
+        // version bump: the candidate already carries the saved equivalence, so against it only the allowed category differs.
+        const replayed = allowed.length > 0 && storedEveryCategory
+          ? (input.candidateConfigMetadata ?? []).map((candidate, index) => ({
+              index,
+              categories: candidate.version === storedConfig.version
+                ? changedEffectiveRunSessionConfigCategories({
+                    previous: storedConfig.categoryFingerprints,
+                    next: candidate.categoryFingerprints,
+                  })
+                : [],
+            })).find(({ categories }) => categories.length > 0
+              && categories.length < EFFECTIVE_RUN_SESSION_CONFIG_CATEGORIES.length
+              && categories.every((category) => allowed.includes(category)))
+          : undefined;
+        if (replayed) {
+          keptChangedCategories = replayed.categories;
+          keptCandidateIndex = replayed.index;
+        } else {
+          reasons.push(
+            `effective run configuration changed: ${describeEffectiveRunConfigCategories(changedCategories)}`,
+          );
+        }
       }
     }
   }
@@ -3396,6 +3483,7 @@ export function resolveTaskSessionConfigFreshness(input: {
     reasons,
     changedCategories,
     keptChangedCategories,
+    ...(keptCandidateIndex !== undefined ? { keptCandidateIndex } : {}),
     storedFingerprint: storedConfig?.fingerprint ?? null,
     nextFingerprint: input.configMetadata?.fingerprint ?? null,
   };
@@ -3613,18 +3701,26 @@ export function createHeartbeatWorkspaceResolver(db: Db) {
     const useProjectWorkspace = opts?.useProjectWorkspace !== false;
     const workspaceProjectId = useProjectWorkspace && !forceTaskDirectory ? resolvedProjectId : null;
 
-    const unorderedProjectWorkspaceRows = workspaceProjectId
-      ? await db
-          .select()
-          .from(projectWorkspaces)
-          .where(
-            and(
-              eq(projectWorkspaces.companyId, agent.companyId),
-              eq(projectWorkspaces.projectId, workspaceProjectId),
-            ),
-          )
-          .orderBy(asc(projectWorkspaces.createdAt), asc(projectWorkspaces.id))
-      : [];
+    const isPluginRunner = opts?.executionEnvironmentDriver === "plugin" && agent.adapterType === "paperclip_runner";
+    const [unorderedProjectWorkspaceRows, pluginProjectRow] = workspaceProjectId
+      ? await Promise.all([
+          db
+            .select()
+            .from(projectWorkspaces)
+            .where(
+              and(
+                eq(projectWorkspaces.companyId, agent.companyId),
+                eq(projectWorkspaces.projectId, workspaceProjectId),
+              ),
+            )
+            .orderBy(asc(projectWorkspaces.createdAt), asc(projectWorkspaces.id)),
+          isPluginRunner
+            ? db.select({ id: projects.id }).from(projects).where(and(
+                eq(projects.companyId, agent.companyId), eq(projects.id, workspaceProjectId),
+              )).then(rows => rows[0] ?? null)
+            : Promise.resolve(null),
+        ])
+      : [[], null];
     const prioritizedWorkspaceRows = prioritizeProjectWorkspaceCandidatesForRun(
       unorderedProjectWorkspaceRows,
       preferredProjectWorkspaceId,
@@ -3640,12 +3736,9 @@ export function createHeartbeatWorkspaceResolver(db: Db) {
       repoRef: readNonEmptyString(workspace.repoRef),
     }));
 
-    if (opts?.executionEnvironmentDriver === "plugin" && agent.adapterType === "paperclip_runner") {
-      if (workspaceProjectId) {
-        const project = await db.select({ id: projects.id }).from(projects).where(and(
-          eq(projects.companyId, agent.companyId), eq(projects.id, workspaceProjectId),
-        )).then(rows => rows[0] ?? null);
-        if (!project) throw new WorkspaceValidationFailure("The selected plugin project is unavailable.", { reason: "plugin_project_unavailable" });
+    if (isPluginRunner) {
+      if (workspaceProjectId && !pluginProjectRow) {
+        throw new WorkspaceValidationFailure("The selected plugin project is unavailable.", { reason: "plugin_project_unavailable" });
       }
       if (configuredSourceId && projectWorkspaceRows.length === 0) {
         throw new WorkspaceValidationFailure("The selected project workspace is unavailable.", { reason: "configured_workspace_unavailable" });
@@ -3701,6 +3794,7 @@ export function createHeartbeatWorkspaceResolver(db: Db) {
           managedWorkspaceWarning = resolvedCwd.warning;
           unusedFolder = resolvedCwd.unusedFolder;
         } catch (error) {
+          throwIfRepositoryUnavailable(error);
           const scrubbedError = scrubGitCredentialText(
             error instanceof Error ? error.message : String(error),
           );

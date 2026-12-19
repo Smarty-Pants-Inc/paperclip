@@ -4,7 +4,7 @@ import type { createDeliveryWorkCoordinator } from "../delivery-work-coordinator
 import { registerScopedDeadlineWork } from "../scoped-deadline-work.js";
 import { notifyExecutionRunWork } from "../execution-control-notifications.js";
 import { and, asc, eq, gt, inArray, isNull, or, sql } from "drizzle-orm";
-import { environmentLeases, executionWorkspaces, heartbeatRuns, workspaceRestoreFailureCodesSql, issues, nativeRunFinalizations, nativeRunResults, type Db } from "@paperclipai/db";
+import { environmentLeases, executionWorkspaces, heartbeatRuns, workspaceRestoreFailureCodesSql, issues, nativeRunFinalizations, nativeRunResults, workspaceOperations, type Db } from "@paperclipai/db";
 import { recordRequiredWorkspaceRestoreFailure } from "../legacy-execution-recovery.js";
 import { hasRequiredWorkspaceRecovery, nativeRunHasNoWorkspaceAccess } from "../workspace-restore-recovery-state.js";
 import { logActivity } from "../activity-log.js";
@@ -81,9 +81,28 @@ function stoppedAcceptedCopyback(coordinator: Pick<typeof nativeRunFinalizations
   return coordinator.phase === "terminal_failure" && coordinator.failureCode === "native_retry_cancelled";
 }
 
+/** A copy-back that really failed before the Stop: an accepted result, a failed finalize operation of this run
+ * (whatever shape the inline save or a retry left it in: the inline save writes no typed sync code on every
+ * failure path), and the failure the finalizer kept on the coordinator. The cancellation alone proves none of it. */
+async function provedFailedCopyBack(tx: Db, run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId" | "completionContractId">,
+  coordinator: Pick<typeof nativeRunFinalizations.$inferSelect, "resultId" | "failureDetail">) {
+  const original = (coordinator.failureDetail as Record<string, unknown> | null)?.originalFailureCode;
+  if (!coordinator.resultId || !run.completionContractId
+    || (original !== "native_workspace_sync_out_failed" && original !== "native_workspace_sync_out_unrecoverable")) return false;
+  const [accepted] = await tx.select({ id: nativeRunResults.id }).from(nativeRunResults).where(and(
+    eq(nativeRunResults.companyId, run.companyId), eq(nativeRunResults.runId, run.id), eq(nativeRunResults.id, coordinator.resultId),
+    eq(nativeRunResults.completionContractId, run.completionContractId), eq(nativeRunResults.schemaStatus, "accepted"))).limit(1);
+  if (!accepted) return false;
+  const [failed] = await tx.select({ id: workspaceOperations.id }).from(workspaceOperations).where(and(
+    eq(workspaceOperations.companyId, run.companyId), eq(workspaceOperations.heartbeatRunId, run.id),
+    eq(workspaceOperations.phase, "workspace_finalize"), eq(workspaceOperations.status, "failed"))).limit(1);
+  return Boolean(failed);
+}
+
 export async function preserveNativeFailedWorkspace(db: Db, selected: Pick<typeof heartbeatRuns.$inferSelect,
   "id" | "companyId" | "nativeIssueId" | "issueId" | "contextSnapshot" | "runnerProfileJson">,
-  options: { allowPreterminal?: boolean; requireCancelledStop?: boolean; restartRecovery?: NativeRestartRecoveryClaim } = {}) {
+  options: { allowPreterminal?: boolean; requireCancelledStop?: boolean; restartRecovery?: NativeRestartRecoveryClaim;
+    resumeClaim?: { leaseOwner: string; attempt: number } } = {}) {
   if (workspaceRecoveryReference(selected.runnerProfileJson)?.state !== "prepared") return;
   const issueId = selected.nativeIssueId ?? selected.issueId ?? selected.contextSnapshot?.issueId;
   if (typeof issueId !== "string") return;
@@ -106,7 +125,12 @@ export async function preserveNativeFailedWorkspace(db: Db, selected: Pick<typeo
       && coordinator.leaseExpiresAt && coordinator.leaseExpiresAt.getTime() > Date.now()
       && (claim.kind !== "reattach_remote_runner" || (claim.remote.kind !== "plugin_task" && claim.remote.providerLeaseId === reference.providerLeaseId
         && claim.remote.remoteCwd === reference.remoteCwd)));
-    if ((coordinator?.leaseOwner || (claim && coordinator?.phase === "observed")) && !ownsClaim) throw new NativeWorkspaceFinalizationBusyError();
+    const resume = options.resumeClaim;
+    const ownsUnstartedResume = Boolean(options.allowPreterminal && !claim && resume
+      && coordinator?.phase === "observed" && !coordinator.resultId
+      && coordinator.leaseOwner === resume.leaseOwner && coordinator.attempt === resume.attempt
+      && coordinator.leaseExpiresAt && coordinator.leaseExpiresAt.getTime() > Date.now());
+    if ((coordinator?.leaseOwner || (claim && coordinator?.phase === "observed")) && !ownsClaim && !ownsUnstartedResume) throw new NativeWorkspaceFinalizationBusyError();
     // A result retired as superseded after its workspace export failed owes
     // the same files as an exhausted copy-back: nothing else exports them, and
     // its writer keeps the workspace until they are saved or set aside.
@@ -177,10 +201,17 @@ export async function preserveNativeFailedWorkspace(db: Db, selected: Pick<typeo
       || !await preparedRemoteWorkspaceSource(tx as unknown as Db, source))) return;
     // Ownership settlement still applies to workspace-less external sessions.
     // Their Runner descriptor is not evidence that user files need exporting.
+    // A Stop ends a copy-back's retries, but it does not make that copy-back succeed: a proved failure stays one.
+    const stoppedCopyBackProved = Boolean(options.requireCancelledStop && stoppedAcceptedCopyback(coordinator)
+      && await provedFailedCopyBack(tx as unknown as Db, run, coordinator));
     const retainFiles = !nativeRunHasNoWorkspaceAccess(run);
     const alreadyRetained = hasRequiredWorkspaceRecovery(run.resultJson);
     if (retainFiles && !alreadyRetained) await notifyDeliveryWork(tx, DELIVERY_QUEUES.workspaceRecovery);
-    let retained = !retainFiles || alreadyRetained ? run : await recordRequiredWorkspaceRestoreFailure(tx as unknown as Db, run, { workspaceRestoreFailure: "restore_failed" }, source);
+    let retained = !retainFiles || alreadyRetained ? run : await recordRequiredWorkspaceRestoreFailure(tx as unknown as Db, run, { workspaceRestoreFailure: "restore_failed" }, source,
+      // An exhausted copy-back really did not put the files back. Any other stopped run only has them retained.
+      // A failed run's files are saved by the system, so its hold is the system's from the start. A Stop's hold
+      // stays the board's: the board's repair proof (native-reconstruction-intervening-executions.ts) needs it.
+      { filesNotPutBack: exhaustedAcceptedCopyback || stoppedCopyBackProved, ownedBySystem: !exhaustedAcceptedCopyback && run.status === "failed" });
     if (!retained || retainFiles && !hasRequiredWorkspaceRecovery(retained.resultJson)) return;
     if (options.allowPreterminal && coordinator.phase === "observed") {
       await notifyExecutionRunWork(tx, { companyId: run.companyId, runId: run.id });
@@ -191,7 +222,10 @@ export async function preserveNativeFailedWorkspace(db: Db, selected: Pick<typeo
         eq(nativeRunFinalizations.issueId, issueId), eq(nativeRunFinalizations.phase, "observed"), isNull(nativeRunFinalizations.resultId),
         ownsClaim && claim ? and(eq(nativeRunFinalizations.leaseOwner, claim.leaseOwner),
           eq(nativeRunFinalizations.controllerGeneration, claim.controllerGeneration), eq(nativeRunFinalizations.attempt, claim.providerAttempt),
-          gt(nativeRunFinalizations.leaseExpiresAt, sql`now()`)) : isNull(nativeRunFinalizations.leaseOwner),
+          gt(nativeRunFinalizations.leaseExpiresAt, sql`now()`))
+          : ownsUnstartedResume && resume ? and(eq(nativeRunFinalizations.leaseOwner, resume.leaseOwner),
+            eq(nativeRunFinalizations.attempt, resume.attempt), gt(nativeRunFinalizations.leaseExpiresAt, sql`now()`))
+            : isNull(nativeRunFinalizations.leaseOwner),
       )).returning({ id: nativeRunFinalizations.runId });
       if (!settled) throw new NativeWorkspaceFinalizationBusyError();
       [retained] = await tx.update(heartbeatRuns).set({ nativePhase: "terminal_failure", nativePhaseUpdatedAt: new Date() })
