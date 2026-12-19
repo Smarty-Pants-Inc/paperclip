@@ -134,6 +134,7 @@ vi.mock("@/components/MarkdownEditor", () => ({
 let container: HTMLDivElement;
 let root: Root | null = null;
 let queryClient: QueryClient;
+let settling: Promise<void> | null = null;
 
 beforeEach(() => {
   localStorage.clear();
@@ -162,7 +163,11 @@ beforeEach(() => {
   });
 });
 
-afterEach(() => {
+afterEach(async () => {
+  // A test cut off by its time limit keeps running. Let a settleThreadLayout()
+  // it is still inside finish, so no act() is open when the next test begins.
+  await settling?.catch(() => {});
+  settling = null;
   flushSync(() => root?.unmount());
   queryClient.clear();
   root = null;
@@ -187,11 +192,20 @@ function expandWorkedRow(scope: ParentNode = container) {
   act(() => button!.click());
 }
 
-async function settleThreadLayout() {
-  await vi.waitFor(async () => {
-    await act(async () => { await new Promise(resolve => requestAnimationFrame(resolve)); });
-    expect(container.querySelector('[data-testid="task-chat-thread"] > [aria-busy="false"]')).not.toBeNull();
-  });
+// Advances one animation frame at a time and lets each act() finish before
+// checking. vi.waitFor rejects at its deadline while its callback may still be
+// running; an act() left open that way overlaps the next one, and React then
+// stops flushing every later act() in this file. jsdom draws 60 frames a
+// second, so this is the same one-second wait, counted in frames.
+function settleThreadLayout() {
+  const settled = () => container.querySelector('[data-testid="task-chat-thread"] > [aria-busy="false"]');
+  return settling = (async () => {
+    for (let frame = 0; frame < 60; frame++) {
+      await act(async () => { await new Promise(resolve => requestAnimationFrame(resolve)); });
+      if (settled()) return;
+    }
+    expect(settled()).not.toBeNull();
+  })();
 }
 
 it("opens the agent's chat from a task and settings from the direct chat", () => {
