@@ -7,6 +7,7 @@ import { agents, agentWakeupRequests, approvals, authUsers, companies, completio
 import { startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
 import type { PrpEvent, PrpStructuredRunResult } from "../../vendor/paperclip-runner/index.js";
 import { CONTROL_PLANE_CONFORMANCE_RESULT, CONTROL_PLANE_CONFORMANCE_TERMINAL } from "../../vendor/paperclip-runner/testing.js";
+import { issueService } from "../issues.js";
 import { NATIVE_COMPLETION_CONTRACT_SCHEMA } from "./completion-contracts.js";
 import { finalizeNativeRun, recoverCommittedNativeChatResponse } from "./native-run-finalizer.js";
 import { PaperclipControlPlanePort } from "./paperclip-control-plane-port.js";
@@ -31,7 +32,7 @@ describe("Board answer after interrupted preparation", () => {
     await temporary?.cleanup();
   });
 
-  async function attempt(scenario: string) {
+  async function attempt(scenario: string, final = answer) {
     const issueId = randomUUID(), contractId = randomUUID(), sessionId = randomUUID(), runnerId = randomUUID();
     const commentId = randomUUID();
     await db.insert(issues).values({ id: issueId, companyId, title: "Report", status: "in_progress", assigneeAgentId: agentId });
@@ -95,7 +96,7 @@ describe("Board answer after interrupted preparation", () => {
       controlPlaneSourceInstanceId: "board-control" });
     await port.openRun({ identity: { companyId, issueId, runId, agentId, sessionId }, backendKind: "mock", sourceInstanceId: runnerId });
     const result: PrpStructuredRunResult = { ...CONTROL_PLANE_CONFORMANCE_RESULT, reportedWorkDisposition: "yielded",
-      summary: hops ? "Wait for a response." : answer, evidence: [], verification: [], attentionRequests: [],
+      summary: hops ? "Wait for a response." : final, evidence: [], verification: [], attentionRequests: [],
       continuation: { kind: "response_wake", summary: "Await a reply", idempotencyKey: `wait-${runId}` } };
     const event = (seq: number, eventType: PrpEvent["eventType"], payload: Record<string, unknown>): PrpEvent => ({
       schema: "paperclip.prp.event.v1", schemaVersion: 1, sourceKind: "runner", sourceInstanceId: runnerId,
@@ -103,13 +104,33 @@ describe("Board answer after interrupted preparation", () => {
       priority: 0, emittedAt: new Date().toISOString(), eventType, payload });
     await port.appendEvent(event(1, "run.result.proposed", { ...result }));
     if (scenario !== "no final") await port.appendEvent({ ...event(2, "item.completed", { kind: "agentMessage", channel: "final",
-      text: scenario === "structured only" ? JSON.stringify(result) : answer }),
+      text: scenario === "structured only" ? JSON.stringify(result) : final }),
       ...(scenario === "wrong turn" ? { turnId: "other-turn" } : {}) });
     await port.completeRun({ turnId: "turn-1", result, terminal: { ...CONTROL_PLANE_CONFORMANCE_TERMINAL, reportedWorkDisposition: "yielded" }, callerResultId: `${runId}:result` });
     if (scenario === "changed contract") await db.update(completionContracts).set({ canonicalSha256: "changed" })
       .where(eq(completionContracts.id, contractId));
     return { runId, issueId, commentId };
   }
+
+  it.each([
+    ["retry", "Ready.\n", "Ready.", true],
+    ["direct", "Ready.\n", "Ready.", true],
+    ["retry", "\r\n  Report:  \r\n\tReady. \r\n", "Report:\nReady.", true],
+    ["retry", "Ready.", "Ready.", true],
+    ["retry", "Not ready.", "Ready.", false],
+    ["retry", "A  B", "A B", false],
+    ["direct", "One\n\nTwo", "One\nTwo", false],
+  ] as const)("keeps the agent's own post byte-for-byte: %s %j then %j", async (lane, posted, final, same) => {
+    const { runId, issueId } = await attempt(lane, final);
+    const original = await issueService(db).addComment(issueId, posted, { agentId, runId });
+    expect(original.body).toBe(posted);
+    for (let pass = 0; pass < 2; pass++) {
+      await finalizeNativeRun({ db, runId, workspaceFinalizeStatus: "succeeded", projectRunStatus: true });
+      const replies = await db.select().from(issueComments).where(eq(issueComments.createdByRunId, runId));
+      expect(replies.find(row => row.id === original.id)?.body).toBe(posted);
+      expect(replies.map(row => row.body).sort()).toEqual(same ? [posted] : [posted, final].sort());
+    }
+  });
 
   it("rolls a reply back with the status transaction, then publishes once", async () => {
     const { runId } = await attempt("retry");
