@@ -1644,7 +1644,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           await isVerifiedDependencyInteractionResponse(db, { companyId: run.companyId,
             issueId, agentId: run.agentId, context }),
           monitorWakeVerified,
-        )
+        ) &&
+        // A removal has to restore the new wait, not just drop the run.
+        // Its locked claim below rechecks the entire dependency graph.
+        !await removalForRun(db, run)
       ) {
         await cancelQueuedRunForBlockedDependencies(
           run,
