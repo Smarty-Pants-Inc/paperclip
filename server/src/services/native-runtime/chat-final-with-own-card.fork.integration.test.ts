@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { asc, eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-import { agents, agentWakeupRequests, agentTaskSessions, authUsers, chatCompletionDeliveries, chatTaskHandoffs, companies, completionContracts, createDb, heartbeatRunEvents, heartbeatRuns, issueComments, issueThreadInteractions, issues,
+import { agents, agentWakeupRequests, agentTaskSessions, authUsers, companyMemberships, chatCompletionDeliveries, chatTaskHandoffs, companies, completionContracts, createDb, heartbeatRunEvents, heartbeatRuns, issueComments, issueThreadInteractions, issues,
   nativeRunFinalizations, nativeRunResults } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
 import { finalizeNativeRun, recoverCommittedNativeChatResponse } from "./native-run-finalizer.js";
@@ -11,10 +11,17 @@ import { createWakeQueue } from "../../modules/wake-queue/index.js";
 import { mergeCoalescedContextSnapshot } from "../heartbeat/run-preparation.js";
 import { shouldDeferFollowupWakeForSameIssue, shouldQueueFollowupForRunningIssueWake } from "../heartbeat/queue.js";
 import { issueThreadInteractionService } from "../issue-thread-interactions.js";
+import { questionResponseDeliveryService } from "../question-response-delivery.js";
+import { heartbeatService } from "../heartbeat.js";
+import { buildPaperclipWakePayload } from "../heartbeat/run-preparation.js";
+import { headlessQueuesEventsRoutes } from "../../routes/headless-queues-events.js";
+import { errorHandler } from "../../middleware/index.js";
+import express from "express";
+import request from "supertest";
 import { conversationOwedInputs } from "../conversation-owed-input.js";
 import { settleReportedChatCompletions } from "../chat-completion-delivery.js";
 import { readBoardQueuedComments } from "../../modules/wake-queue/index.js";
-import { queuedCommentIdsFromWakePayload } from "../../lib/queued-comment-context.js";
+import { queuedCommentIdsFromRunContext, queuedCommentIdsFromWakePayload } from "../../lib/queued-comment-context.js";
 
 const support = await getEmbeddedPostgresTestSupport();
 const suite = support.supported ? describe : describe.skip;
@@ -573,6 +580,74 @@ suite("the final text of a chat run that makes its own card or ends yielded", ()
     expect(settled.released).toEqual([settled.steerId]);
     expect(settled.holds).toEqual({});
     expect(settled.otherRuns).toBe(1);
+  }, 60_000);
+
+  /** The person answers the card through the real service, and the real delivery makes the answer's wake (twice: a retried delivery). */
+  async function answerAndDeliver(settled: Awaited<ReturnType<typeof chatRun>>) {
+    // The person is the company's member the agent acts for.
+    await db.insert(companyMemberships).values({ companyId: settled.companyId, principalId: settled.userId, principalType: "user", status: "active", membershipRole: "owner" });
+    await db.update(companies).set({ defaultResponsibleUserId: settled.userId }).where(eq(companies.id, settled.companyId));
+    // The agent's one run slot is taken, so the answer's run is queued here and not started on a Runner.
+    await db.update(agents).set({ runtimeConfig: { heartbeat: { maxConcurrentRuns: 1 } } }).where(eq(agents.id, settled.agentId));
+    await db.insert(heartbeatRuns).values({ companyId: settled.companyId, agentId: settled.agentId, status: "running", invocationSource: "on_demand", startedAt: new Date() });
+    await issueThreadInteractionService(db).answerQuestions({ id: settled.issueId, companyId: settled.companyId, status: "in_review" }, settled.cardId!,
+      { answers: [{ questionId: "q1", optionIds: ["yes"] }] }, { userId: settled.userId });
+    const delivery = questionResponseDeliveryService(db, { heartbeat: heartbeatService(db) });
+    await delivery.deliver(settled.cardId!);
+    await delivery.deliver(settled.cardId!);
+    const [wake] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.idempotencyKey, `question-response:${settled.cardId}`));
+    const runs = (await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, settled.agentId)))
+      .filter(row => row.id !== settled.runId && (row.contextSnapshot as Record<string, unknown> | null)?.issueId === settled.issueId);
+    const context = (runs[0]?.contextSnapshot ?? (wake?.payload as Record<string, unknown> | undefined)?._paperclipWakeContext ?? {}) as Record<string, unknown>;
+    // The answer run's prepared wake input: the person messages it presents as new.
+    const prepared = await buildPaperclipWakePayload({ db, companyId: settled.companyId, agentId: settled.agentId, runId: runs[0]?.id ?? null, contextSnapshot: context });
+    return { wake, runs, context, freshIds: (prepared?.commentIds ?? []) as string[], bodies: ((prepared?.comments ?? []) as Array<{ body?: string }>).map(row => row.body) };
+  }
+
+  it("the answer to a waiting card that took the message up is bound to the message but does not present it again as new input", async () => {
+    const settled = await chatRun({ disposition: "yielded", ownCard: true, finalThenSteer: "before", cardLeftPending: true, drain: true });
+    const answered = await answerAndDeliver(settled);
+    expect(answered.wake).toBeDefined();
+    expect(answered.runs.length + (answered.wake!.status === "deferred_issue_execution" ? 1 : 0)).toBe(1);
+    expect(answered.context.sourceCommentId).toBe(settled.steerId);
+    expect(answered.context.interactionId).toBe(settled.cardId);
+    expect(answered.freshIds).not.toContain(settled.steerId);
+    expect(answered.bodies).not.toContain("Now ask me one question card about the color.");
+    expect(answered.freshIds).not.toContain(settled.openingId);
+    expect(await wakesFor(settled.agentId, settled.steerId!)).toBe(0);
+  }, 60_000);
+
+  it("control: the answer to a card that did not take the message up (it entered after the card's tool call) still presents the message", async () => {
+    const settled = await chatRun({ disposition: "yielded", ownCard: true, finalThenSteer: "before", cardLeftPending: true, steerEnteredAfterCard: true });
+    expect(settled.released).toEqual([settled.steerId]);
+    const answered = await answerAndDeliver(settled);
+    // The message is still new input: on its own wake, or on a run that took it.
+    const presented = await wakesFor(settled.agentId, settled.steerId!) === 1
+      || answered.runs.some(row => queuedCommentIdsFromRunContext(row.contextSnapshot).includes(settled.steerId!))
+      || queuedCommentIdsFromWakePayload(answered.wake?.payload).includes(settled.steerId!);
+    expect(presented).toBe(true);
+  }, 60_000);
+
+  it("a question declined through the headless API wakes the agent once: that wake covers the held message, which does not come back beside it", async () => {
+    const settled = await chatRun({ disposition: "yielded", ownCard: true, finalThenSteer: "before", cardLeftPending: true, drain: true });
+    await db.update(issueThreadInteractions).set({ continuationPolicy: "wake_assignee" }).where(eq(issueThreadInteractions.id, settled.cardId!));
+    await db.insert(companyMemberships).values({ companyId: settled.companyId, principalId: settled.userId, principalType: "user", status: "active", membershipRole: "owner" });
+    const app = express();
+    app.use(express.json(), (req, _res, next) => {
+      (req as unknown as { actor: unknown }).actor = { type: "board", userId: settled.userId, companyIds: [settled.companyId], source: "session", isInstanceAdmin: true };
+      next();
+    });
+    app.use("/api", headlessQueuesEventsRoutes(db, { deploymentMode: "authenticated" } as never), errorHandler);
+    const response = await request(app).post(`/api/issues/${settled.issueId}/reject`).send({ interactionId: settled.cardId });
+    expect(response.status).toBe(200);
+    const all = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.agentId, settled.agentId));
+    const runs = (await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, settled.agentId))).filter(row => row.id !== settled.runId);
+    const waiting = all.filter(wake => ["deferred_issue_execution", "queued"].includes(wake.status) && !wake.runId && !wake.idempotencyKey?.startsWith("native-status:"));
+    // One owner: the decline's own wake (a run, or a wake waiting for one); the message's own wake stays closed.
+    expect(runs.length + waiting.length).toBe(1);
+    expect(await wakesFor(settled.agentId, settled.steerId!)).toBe(0);
+    const [run] = await db.select({ resultJson: heartbeatRuns.resultJson }).from(heartbeatRuns).where(eq(heartbeatRuns.id, settled.runId));
+    expect((run!.resultJson as Record<string, Record<string, { settled?: { covered?: string } }>>).cardHolds![settled.steerId!]!.settled?.covered).toBe("card_wake");
   }, 60_000);
 
   it("control: a message that entered the turn only after the waiting card's tool call is not held: it goes back to its wake and the drain starts its run", async () => {
