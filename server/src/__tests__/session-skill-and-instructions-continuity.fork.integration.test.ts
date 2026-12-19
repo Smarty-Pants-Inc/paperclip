@@ -16,6 +16,7 @@ import { rebindNativeSessionCheckpoint, nativeToolContractFingerprintForTarget }
 import { matchesRemoteWarmExecution, piPackPredecessorMatches } from "../services/native-runtime/native-session-executor.js";
 import { readAgentInstructionsUpdateNotice, selectHeartbeatRuntime } from "../services/heartbeat/runtime-selection.js";
 import { resolveHeartbeatNativeRuntimeMode } from "../services/native-runtime/runtime-mode.js";
+import { runPaperclipScriptEnabled, RUN_PAPERCLIP_SCRIPT_SWITCH } from "../services/native-runtime/run-paperclip-script-switch.js";
 import { issueService } from "../services/issues.js";
 import { materializeNativeAgentBlockerContinuation, materializeNativeEnvironmentBlockerRetry } from "../services/native-runtime/native-provider-capacity-retry.js";
 import { buildNativeExecutionInput } from "../services/native-runtime/native-execution-input.js";
@@ -290,6 +291,70 @@ describePostgres("a saved Pi task session, a skill version bump and an instructi
     if (fresh) expect(persisted.runnerProfileJson?.sessionCheckpoint == null).toBe(true);
     else expect(persisted.runnerProfileJson?.sessionCheckpoint).toMatchObject({ providerSessionId: "retained-thread" });
   });
+
+  it.each([[true, true], [true, false], [false, true], [false, false]] as const)(
+    "keeps the Pi checkpoint when delivering an instructions edit (script %s, Code Mode %s)", async (script, enableCodeMode) => {
+      const settings = instanceSettingsService(db);
+      const previous = (await settings.get()).experimental.enableCodeMode;
+      vi.stubEnv(RUN_PAPERCLIP_SCRIPT_SWITCH, String(script));
+      try {
+        await settings.updateExperimental({ enableCodeMode });
+        const f = await seed();
+        const { companyId, agentId, issueId } = f;
+        await db.update(agents).set({ status: "running" }).where(eq(agents.id, agentId));
+        const [issue] = await db.select().from(issues).where(eq(issues.id, issueId));
+        const selectTurn = async () => {
+          const [row] = await db.insert(heartbeatRuns).values({ companyId, agentId, issueId, scopeKind: "issue", status: "running",
+            contextSnapshot: { issueId, taskKey: issueId } }).returning();
+          const { run, configured, session } = await prepareRun(f, { retryId: row!.id });
+          const [agent] = await db.select().from(agents).where(eq(agents.id, agentId));
+          const codeModeEnabled = runPaperclipScriptEnabled() && (await settings.get()).experimental.enableCodeMode === true;
+          expect(codeModeEnabled).toBe(script && enableCodeMode);
+          const now = new Date();
+          const selection = await selectHeartbeatRuntime(db, {
+            run, agent: agent!, nativeRuntimeResolution: resolveHeartbeatNativeRuntimeMode({ persisted: run, enabled: true,
+              runtimeConfig: {}, adapterConfig: agent!.adapterConfig, agent: agent!, issue: issue!, target: null, workspaceId: null }),
+            task: { issueRef: issue!, issueContext: null, context: { ...run.contextSnapshot, paperclipTaskMarkdown: "Continue" },
+              executionContinuation: null, safeWakeComments: [], safeWakeCommentContext: null, paperclipWakePayload: null, acceptedPlanContinuationWake: false },
+            session: { persistedNativeExecutionInput: null, persistedRunnerProfile: {}, taskResumeSessionId: session.taskResumeSessionId,
+              instructionsReplayed: session.instructionsReplayed, isFailedChatRunRetry: false, getFreshSessionHandoff: session.getFreshSessionHandoff },
+            workspace: { persistedExecutionWorkspace: null, executionWorkspace: { cwd: home, repoUrl: null, repoRef: null, branchName: null },
+              executionTarget: null, isDotRun: false, projectRepositoryPaths: [], activeEnvironmentLease: { lease: { id: randomUUID(), companyId,
+                environmentId: null, executionWorkspaceId: null, issueId, heartbeatRunId: run.id, status: "active", leasePolicy: "ephemeral", provider: null,
+                providerLeaseId: null, acquiredAt: now, lastUsedAt: now, expiresAt: null, releasedAt: null, failureReason: null, cleanupStatus: null,
+                metadata: null, createdAt: now, updatedAt: now } } },
+            config: { codeModeEnabled, runtimeConfig: configured.runtimeConfig, runtimeSkillEntries: configured.runtimeSkillEntries, runScopedMentionedSkillKeys: [],
+              instructionCopy: null, agentIdentity: undefined, issueAssigneeOverrides: null, resolvedConfig: {}, managedAiRuntime: undefined },
+            recovery: {}, trace: { providerTraceRequested: false, providerTraceCapture: null }, issuesSvc: issueService(db), runtimeEnv: {},
+            onAdapterEvent: async () => {}, onNativeLifecycleSelected() {}, onProviderResourceDisposition() {}, onNativeOwnershipHeld() {}, stopControllerLease() {},
+          });
+          if (!selection.selected || !selection.nativeExecution) throw new Error("No native selection");
+          const [saved] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, run.id));
+          expect(saved!.runnerProfileJson?.nativeToolContractFingerprint).toBe(nativeToolContractFingerprintForTarget("local", "pi_rpc", { codeModeEnabled }));
+          return { run: saved!, session, execution: selection.nativeExecution };
+        };
+        const first = await selectTurn();
+        const sessionId = first.execution.session.normalizedSessionId;
+        expect(first.run.nativeSessionId).toBe(sessionId);
+        await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date(), runnerProfileJson: { ...first.run.runnerProfileJson,
+          sessionCheckpoint: { backendKind: "runner", driverKind: "pi_rpc", sessionId: "prior-thread", providerSessionId: "prior-thread",
+            identity: { ...first.execution.binding, sessionId } } } }).where(eq(heartbeatRuns.id, first.run.id));
+        await createHeartbeatRunState(db).upsertTaskSession({ companyId, agentId, adapterType: "paperclip_runner", taskKey: issueId,
+          sessionParamsJson: attachPaperclipSessionMetadataToSessionParams({ sessionId }, first.session.configuredModel, first.session.sessionConfigMetadata),
+          sessionDisplayId: sessionId, lastRunId: first.run.id, lastError: null });
+        await editInstructions(f);
+        const next = await selectTurn();
+        expect(next.session.instructionsReplayed).toBe(true);
+        expect(next.session.taskResumeSessionId).toBe(sessionId);
+        expect.soft(next.execution.session.normalizedSessionId).toBe(sessionId);
+        expect.soft(next.run.nativeSessionId).toBe(sessionId);
+        expect.soft(next.run.runnerProfileJson?.sessionCheckpoint).toMatchObject({ providerSessionId: "prior-thread" });
+        expect(next.execution.task.prompt).toContain(f.lastInstructions().trim());
+      } finally {
+        vi.unstubAllEnvs();
+        await settings.updateExperimental({ enableCodeMode: previous });
+      }
+    }, 60_000);
 
   const bumpSkill = (f: Fixture) => f.skills.updateFile(f.companyId, f.skill.id, "SKILL.md", `# Hiring models\nVersion ${randomUUID()}.\n`);
 
