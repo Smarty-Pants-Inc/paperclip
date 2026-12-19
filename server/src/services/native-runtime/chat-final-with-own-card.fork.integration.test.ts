@@ -569,6 +569,96 @@ suite("the final text of a chat run that makes its own card or ends yielded", ()
     expect(await wakesFor(settled.agentId, settled.steerId!)).toBe(0);
   }, 60_000);
 
+  /**
+   * The person answers the turn's own card (the card bound to the second message, the opening still owed) while the run's end decides, on two real
+   * connections. `first` holds its locks and is paused by a test-only barrier: "answer" at its first write after the card (the respond route's delivery
+   * row, the headless answer's activity row), "release" at its write of the hold (it has the run and the card). The other side then starts and waits;
+   * the barrier lifts. Returns how each side ended and what the chat then has.
+   */
+  async function crossTheRunEnd(how: "respond" | "approve", first: "answer" | "release") {
+    const tag = randomUUID().replace(/-/g, "").slice(0, 12);
+    const key = Number.parseInt(tag.slice(0, 7), 16);
+    let outcome: { answer: PromiseSettledResult<unknown>; release: PromiseSettledResult<unknown> } | null = null;
+    const blocked = async (advisory: boolean) => {
+      for (;;) {
+        const [row] = await db.execute(sql`select count(*)::int as n from pg_locks where not granted and (locktype = 'advisory') = ${advisory}`) as unknown as Array<{ n: number }>;
+        if (row!.n > 0) return;
+        await new Promise(done => setImmediate(done));
+      }
+    };
+    const settled = await chatRun({ disposition: "yielded", ownCard: true, parked: true, ackedSteer: "read", progressNote: true, parkedCardRecorded: true, drain: true,
+      aroundRelease: async chat => {
+        await db.insert(companyMemberships).values({ companyId: chat.companyId, principalId: chat.userId, principalType: "user", status: "active", membershipRole: "owner" });
+        await db.update(companies).set({ defaultResponsibleUserId: chat.userId }).where(eq(companies.id, chat.companyId));
+        const table = first === "release" ? "heartbeat_runs" : how === "respond" ? "issue_question_response_deliveries" : "activity_log";
+        const when = first === "release"
+          ? `new.company_id = '${chat.companyId}' and new.result_json ? 'cardHolds' and not coalesce(old.result_json ? 'cardHolds', false)`
+          : `new.company_id = '${chat.companyId}'`;
+        const holder = await db.$client.reserve();
+        await holder`select pg_advisory_lock(${key})`;
+        await db.execute(sql.raw(`create function hold_${tag}() returns trigger language plpgsql as $$ begin perform pg_advisory_lock(${key}); perform pg_advisory_unlock(${key}); return new; end $$;
+          create trigger hold_${tag} before ${first === "release" ? "update" : "insert"} on ${table} for each row when (${when}) execute function hold_${tag}()`));
+        const app = express();
+        app.use(express.json(), (req, _res, next) => {
+          (req as unknown as { actor: unknown }).actor = { type: "board", userId: chat.userId, companyIds: [chat.companyId], source: "session", isInstanceAdmin: true };
+          next();
+        });
+        app.use("/api", headlessQueuesEventsRoutes(db, { deploymentMode: "authenticated" } as never), errorHandler);
+        const answer = () => how === "respond"
+          ? issueThreadInteractionService(db).answerQuestions({ id: chat.issueId, companyId: chat.companyId, status: "in_review" }, chat.cardId,
+            { answers: [{ questionId: "q1", optionIds: ["yes"] }] }, { userId: chat.userId })
+          : request(app).post(`/api/issues/${chat.issueId}/approve`).send({ interactionId: chat.cardId, answer: "Yes, move it." })
+            .then(response => { if (response.status !== 200) throw new Error(`HTTP ${response.status}: ${JSON.stringify(response.body)}`); return response.body; });
+        try {
+          let answered: Promise<unknown>, ended: Promise<unknown>;
+          if (first === "answer") {
+            answered = answer();
+            await blocked(true);
+            ended = chat.release();
+            await blocked(false);
+          } else {
+            ended = chat.release();
+            await blocked(true);
+            answered = answer();
+            await blocked(false);
+          }
+          await holder`select pg_advisory_unlock(${key})`;
+          const [a, r] = await Promise.allSettled([answered, ended]);
+          outcome = { answer: a, release: r };
+        } finally {
+          holder.release();
+          await db.execute(sql.raw(`drop trigger hold_${tag} on ${table}; drop function hold_${tag}()`));
+        }
+      } });
+    const delivery = questionResponseDeliveryService(db, { heartbeat: heartbeatService(db) });
+    // The delivery worker's turn: the respond route always queues the answer's delivery; the headless answer does when the card holds input.
+    await delivery.deliver(settled.cardId!).catch(() => null);
+    const errors = [outcome!.answer, outcome!.release].flatMap(result => result.status === "rejected" ? [String((result.reason as Error)?.message ?? result.reason)] : []);
+    return { settled, errors, successors: await successorsOf(settled) };
+  }
+
+  it.each([["respond", "answer"], ["respond", "release"], ["approve", "answer"], ["approve", "release"]] as const)(
+    "the person answers (%s) while the run's end decides, %s first: both commit, and each message keeps one owner", async (how, first) => {
+    const { settled, errors, successors } = await crossTheRunEnd(how, first);
+    expect(errors).toEqual([]);
+    // The opening, which the card was not bound to, has exactly one owner: its own wake or run, or the answer's that carries it.
+    const all = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.agentId, settled.agentId));
+    const runs = (await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, settled.agentId)))
+      .filter(row => row.id !== settled.runId && (row.contextSnapshot as Record<string, unknown> | null)?.issueId === settled.issueId);
+    const names = (ids: unknown, carried: unknown) => queuedCommentIdsFromRunContext({ wakeCommentIds: ids }).includes(settled.openingId!)
+      || (Array.isArray(carried) && carried.includes(settled.openingId!));
+    const owning = [
+      ...all.filter(wake => ["deferred_issue_execution", "queued"].includes(wake.status) && !wake.runId)
+        .filter(wake => { const payload = (wake.payload ?? {}) as Record<string, unknown>; const context = (payload._paperclipWakeContext ?? {}) as Record<string, unknown>;
+          return names(context.wakeCommentIds, payload.carriedQuestionCommentIds ?? context.carriedQuestionCommentIds); }),
+      ...runs.filter(row => { const context = (row.contextSnapshot ?? {}) as Record<string, unknown>;
+        return names(context.wakeCommentIds ?? (context.wakeCommentId ? [context.wakeCommentId] : []), context.carriedQuestionCommentIds); }),
+    ];
+    expect(owning.length).toBe(1);
+    // The second message is the answer's: never presented again.
+    expect(successors.steer).toBe(0);
+  }, 60_000);
+
   // The rig's sequence: the opening's turn takes the second message in, writes a progress note, makes the card the message asks for, and ends with
   // the card waiting. Serving runs nothing until the answer, then one run.
   it("the rig's turn: opening, second message read, a progress note, the card left waiting: no run until the answer, then only the answer's run", async () => {
