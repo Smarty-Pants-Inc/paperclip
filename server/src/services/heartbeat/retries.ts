@@ -1,4 +1,5 @@
 import { hasPendingRunCleanup } from "../execution-blocker.js";
+import { removalRetryPayload } from "../last-blocker-removal.fork.js";
 import { failedRunWorkspaceHoldRefusesStart, REMOTE_WORKSPACE_WRITER_PENDING_CODE, REMOTE_WORKSPACE_WRITER_PENDING_MESSAGE,
   runOwnerFenceHeldSql } from "../remote-workspace-writer-hold.js";
 import { AGENT_DIRECTORY_BUSY_ERROR_CODE, AGENT_DIRECTORY_BUSY_MAX_DEFERRALS, AGENT_DIRECTORY_BUSY_RETRY_REASON, AGENT_DIRECTORY_BUSY_RETRY_WAKE_REASON, agentDirectoryBusyRetryDelayMs, type AgentDirectoryPreparationDeferral } from "./agent-directory-busy.js";
@@ -74,6 +75,8 @@ import { logger } from "../../middleware/logger.js";
 import { parseObject } from "../../adapters/utils.js";
 import { logActivity } from "../activity-log.js";
 import { readContinuationAttempt } from "../recovery/index.js";
+import type { StrandedWorkspaceRetry } from "../recovery/service.js";
+import { workspaceWaitContext } from "../recovery/run-context-read.js";
 import { transientRetryWithinTaskCap } from "../recovery/task-automatic-attempts.js";
 import { withRecoveryContext } from "../recovery/status-only-context.js";
 import {
@@ -135,7 +138,7 @@ export interface HeartbeatRetryDependencies {
     message?: string;
     payload?: Record<string, unknown>;
     retryExhaustion?: AppendHeartbeatRunEventInput["retryExhaustion"];
-  }) => Promise<unknown>;
+  }, stage?: StrandedWorkspaceRetry["stageRefusal"]) => Promise<unknown>;
   escalatePlanApprovalResumeFailureNeedsAttention: (input: PlanApprovalResumeFailure) => Promise<string | null>;
   recordPlanApprovalResumeFailureRetry: (input: PlanApprovalResumeFailure & { retryRunId: string | null }) => Promise<string | null>;
   setRunStatusIfRunning: (runId: string, status: string, patch?: Partial<typeof heartbeatRuns.$inferInsert>) => Promise<{
@@ -541,6 +544,7 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
       delayMs?: number;
       preserveWakeContext?: boolean;
       forceFreshSession?: boolean;
+      workspaceWait?: StrandedWorkspaceRetry;
     },
   ) {
     if (isProviderQuotaActionRequired(run, opts?.now)) return { outcome: "not_scheduled" as const,
@@ -638,7 +642,13 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
     );
     const consumedAttempts = serverRestartLane
       ? serverRestartAttemptCount(run, now) : executionRetryAttemptCount(run, retryReason);
-    const nextAttempt = consumedAttempts + 1;
+    // An exhausted undated quota wait still owns its task and exact input.
+    // Keep the native retry receipt but give it no dispatch deadline: only
+    // Retry Now, an account change or a person's reply can make it due.
+    const quotaWait = retryReason === PROVIDER_LIMIT_WAIT_RETRY_REASON && run.errorCode === "provider_limit_wait"
+      ? parseObject(run.resultJson?.providerLimitWait) : null;
+    const parkQuota = quotaWait?.parked === true;
+    const nextAttempt = quotaWait?.episodeRunId ? 1 : consumedAttempts + 1;
     // An interrupted preparation never spends failures, but it never revives
     // a chain whose real failures already spent the failure budget either.
     const failureBudgetSpent = interruptedPreparationLane && opts?.maxAttempts == null
@@ -693,13 +703,15 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
     // issue binding: that could either violate the FK or misclassify history.
     const issueId = run.scopeKind === "issue" ? run.issueId : null;
 
+    const recordRefusal = (event: Parameters<typeof appendRunEvent>[1]) =>
+      opts?.workspaceWait?.stageRefusal ? appendRunEvent(run, event, opts.workspaceWait.stageRefusal) : appendRunEvent(run, event);
     const reportRetryExhausted = async () => {
       const exhaustion = {
         retryReason,
         scheduledRetryAttempt: consumedAttempts,
         maxAttempts,
       };
-      await appendRunEvent(run, {
+      await recordRefusal({
         eventType: "lifecycle",
         stream: "system",
         level: "warn",
@@ -746,7 +758,7 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
     if (retryReason !== MAX_TURN_CONTINUATION_RETRY_REASON) {
       const invokability = await getAgentInvokability(agent);
       if (!invokability.invokable) {
-        await appendRunEvent(run, {
+        await recordRefusal({
           eventType: "lifecycle",
           stream: "system",
           level: "warn",
@@ -800,7 +812,7 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
         now,
       });
       if (!gate.allowed) {
-        await appendRunEvent(run, {
+        await recordRefusal({
           eventType: "lifecycle",
           stream: "system",
           level: "warn",
@@ -850,9 +862,12 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
       Object.keys(workspaceValidationRetryPayload).length > 0;
     const retryContextSnapshot: Record<string, unknown> = withRecoveryContext(
       {
+        ...(parkQuota ? parseObject(quotaWait.recoveredInput) : {}),
         ...contextSnapshot,
         executionRetryAccounting: accountingForScheduledRetry(run, retryReason, schedule.attempt, now),
         retryOfRunId: run.id,
+        // The normal transient backoff must not outlive a newly linked approval.
+        ...(opts?.workspaceWait ? workspaceWaitContext(opts.workspaceWait) : {}),
         ...(opts?.preserveWakeContext
           ? { preparationWait: { kind: retryReason, attempt: schedule.attempt, nextAttemptAt: schedule.dueAt.toISOString() } }
           : { wakeReason, retryReason }),
@@ -891,7 +906,7 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
           ? { errorFamily: transientRecovery.errorFamily }
           : {}),
         scheduledRetryAttempt: schedule.attempt,
-        scheduledRetryAt: schedule.dueAt.toISOString(),
+        scheduledRetryAt: parkQuota ? null : schedule.dueAt.toISOString(),
         ...(transientRetryNotBefore
           ? { transientRetryNotBefore: transientRetryNotBefore.toISOString() }
           : {}),
@@ -942,6 +957,7 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
             | "continuation_user_authorization_missing"
             | "workspace_verification_cleanup_pending"
             | "issue_execution_lock_changed"
+            | "workspace_wait_changed"
             | "person_stopped";
           issueId: string | null;
           details: Record<string, unknown>;
@@ -964,9 +980,10 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
           retryReason !== MAX_TURN_CONTINUATION_RETRY_REASON &&
           retryReason !== INTERACTION_CONTINUATION_INFRA_RETRY_REASON
         ) {
-          if (issueId)
+          const lockIssueId = issueId ?? opts?.workspaceWait?.issueId;
+          if (lockIssueId)
             await tx.execute(
-              sql`select id from issues where company_id = ${run.companyId} and id = ${issueId} for update`,
+              sql`select id from issues where company_id = ${run.companyId} and id = ${lockIssueId} for update`,
             );
           await tx.execute(
             sql`select id from heartbeat_runs where company_id = ${run.companyId} and id = ${run.id} for update`,
@@ -990,8 +1007,12 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
               run: existing,
               reusedExisting: true,
             };
+          if (opts?.workspaceWait && (opts.workspaceWait.issueId !== lockIssueId || !await opts.workspaceWait.stillNeeded(tx as unknown as Db))) {
+            return { outcome: "not_scheduled", errorCode: "workspace_wait_changed", issueId, details: {},
+              reason: "The task or its shared workspace wait changed before the retry was scheduled." };
+          }
           if (transientIssueId !== null) {
-            if (transientIssueId !== issueId)
+            if (transientIssueId !== lockIssueId)
               await tx.execute(
                 sql`select id from issues where company_id = ${run.companyId} and id = ${transientIssueId} for update`,
               );
@@ -1289,13 +1310,14 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
               {
                 ...(issueId ? { issueId } : {}),
                 retryOfRunId: run.id,
+                ...(issueId ? await removalRetryPayload(tx as unknown as Db, run, issueId) : undefined),
                 ...interactionContinuationPayload,
                 retryReason,
                 ...(transientRecovery
                   ? { errorFamily: transientRecovery.errorFamily }
                   : {}),
                 scheduledRetryAttempt: schedule.attempt,
-                scheduledRetryAt: schedule.dueAt.toISOString(),
+                scheduledRetryAt: parkQuota ? null : schedule.dueAt.toISOString(),
                 ...(transientRetryNotBefore
                   ? {
                       transientRetryNotBefore:
@@ -1337,12 +1359,16 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
             status: "scheduled_retry",
             wakeupRequestId: wakeupRequest.id,
             contextSnapshot: retryContextSnapshot,
-            ...(hasConversationContinuationPolicy(run.resultJson)
-              ? { resultJson: { conversationContinuation: CONVERSATION_CONTINUATION_POLICY } } : {}),
+            // Keep the receipt through a reply, even after a first reply has
+            // made it due. Incoming wake context cannot mint this marker.
+            ...(quotaWait?.episodeRunId
+              ? { resultJson: { quotaInputHeld: true } }
+              : hasConversationContinuationPolicy(run.resultJson)
+                ? { resultJson: { conversationContinuation: CONVERSATION_CONTINUATION_POLICY } } : {}),
             responsibleUserId,
             sessionIdBefore: sessionBefore,
             retryOfRunId: run.id,
-            scheduledRetryAt: schedule.dueAt,
+            scheduledRetryAt: parkQuota ? null : schedule.dueAt,
             scheduledRetryAttempt: schedule.attempt,
             scheduledRetryReason: retryReason,
             continuationAttempt: readContinuationAttempt(
@@ -1493,7 +1519,7 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
 
     if (scheduleResult.outcome === "task_cap_spent") return reportRetryExhausted();
     if (scheduleResult.outcome === "not_scheduled") {
-      await appendRunEvent(run, {
+      await recordRefusal({
         eventType: "lifecycle",
         stream: "system",
         level: "warn",
@@ -1514,6 +1540,9 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
     }
 
     const retryRun = scheduleResult.run;
+    if (parkQuota && retryRun.status === "scheduled_retry" && !retryRun.scheduledRetryAt) {
+      return { outcome: "parked" as const, run: retryRun };
+    }
     const dueAt = retryRun.scheduledRetryAt
       ? new Date(retryRun.scheduledRetryAt)
       : schedule.dueAt;

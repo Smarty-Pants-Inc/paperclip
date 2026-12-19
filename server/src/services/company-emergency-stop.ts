@@ -41,9 +41,9 @@ export interface EmergencyStopDependencies {
   ) => Promise<unknown>;
 }
 
-export async function getCompanyStopStatus(db: Db, companyId: string): Promise<CompanyStopStatus> {
-  const checkedAt = new Date();
-  const unconfirmedLeaseWhere = and(
+// An agent's sandbox Test can need Stop without ever creating a run.
+export function unconfirmedCompanyLease(companyId: string) {
+  return and(
     eq(environmentLeases.companyId, companyId),
     or(
       inArray(environmentLeases.status, ["active", "pending_cleanup"]),
@@ -54,6 +54,11 @@ export async function getCompanyStopStatus(db: Db, companyId: string): Promise<C
       eq(environmentLeases.cleanupStatus, "failed"),
     ),
   );
+}
+
+export async function getCompanyStopStatus(db: Db, companyId: string): Promise<CompanyStopStatus> {
+  const checkedAt = new Date();
+  const unconfirmedLeaseWhere = unconfirmedCompanyLease(companyId);
 
   const [company, runCounts, browserSessionRow, controllerLeaseRow, activeLeaseRows, receiptRow] = await Promise.all([
     db

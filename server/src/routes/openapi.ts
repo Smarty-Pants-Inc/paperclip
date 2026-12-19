@@ -23,6 +23,7 @@ import { MUSE_ASSET_VERSION, museStopBoundarySchema, museDetectorCleanupAttestat
 import { slackTestMessageSchema, slackTestMessageResultSchema, slackManagerAuthorizationSchema, slackSetupOptionsSchema, slackManagedProvisionSchema, slackManagedResultSchema, slackRegistrationSchema, slackSetupActionSchema, slackInstallAuthorizationSchema, slackRegistrationStateSchema, slackAppConfigurationSchema, slackAvatarStateSchema, slackAccountStateSchema } from "@paperclipai/shared";
 import { experimentalApiMetadata } from "./experimental-api-metadata.js";
 import { pullRequestWorkProductsQuerySchema } from "./pull-request-work-product-query.js";
+import { chatPinnedMessageBeaconSchema } from "./chat-pinned-message-beacon-schema.js";
 import { LINK_PREVIEW_BATCH_LIMIT, ATTENTION_SOURCE_KINDS } from "@paperclipai/shared";
 import {
   experimentalApiDocs,
@@ -1511,6 +1512,21 @@ const mcpSkillsBoardOperations = [
   ["post", "/api/companies/{companyId}/mcp-skills/{skillId}/decline", "Decline or turn off a connected app skill", undefined],
 ] as const;
 
+// These operations require a board connection manager, not delegated agent access.
+const agyAccountStatus = z.object({ signedIn: z.boolean().nullable(), creditsOff: z.boolean() }).strict();
+const agyBoardOperations = [
+  ["get", "/api/companies/{companyId}/ai-connections/agy", "List available Gemini assignments and accounts you manage",
+    z.array(z.object({
+      agentId: z.string().uuid(), agentName: z.string(), osUser: z.string(), environmentName: z.string(),
+      connectionId: z.string().uuid().nullable(), environmentId: z.string().uuid().optional(),
+      account: z.string().optional(), terminalCommand: z.string().nullable().optional(), needsDirectAccess: z.boolean().optional(),
+    }))],
+  ["get", "/api/companies/{companyId}/ai-connections/{connectionId}/agy/status",
+    "Check your assigned Gemini account's sign-in and saved credit preferences", agyAccountStatus],
+  ["post", "/api/companies/{companyId}/ai-connections/{connectionId}/agy/credits-off",
+    "Turn off both credit preferences for your assigned Gemini account and check status", agyAccountStatus],
+] as const;
+
 const BOARD_ONLY_OPERATIONS = new Set([
   // Workload identity status and key rotation are board-only (assertBoard in routes/workload-identity.ts).
   "GET /api/companies/{companyId}/workload-identity",
@@ -1573,6 +1589,7 @@ const BOARD_ONLY_OPERATIONS = new Set([
   ...browserUseOperations.map(([method, path]) => `${method.toUpperCase()} ${path}`),
   ...mcpAppsOperations.map(([method, path]) => `${method.toUpperCase()} ${path}`),
   ...mcpSkillsBoardOperations.map(([method, path]) => `${method.toUpperCase()} ${path}`),
+  ...agyBoardOperations.map(([method, path]) => operationKey(method, path)),
   "POST /api/companies/{companyId}/ai-connections/local/attempts/{sessionId}/code",
 
   "GET /api/companies/{companyId}/project-repositories",
@@ -1613,6 +1630,7 @@ const BOARD_ONLY_OPERATIONS = new Set([
   "GET /api/workspace-preferences/me",
   "PUT /api/companies/{companyId}/workspace-preferences/me",
   "GET /api/companies/{companyId}/primary-agent/me",
+  "GET /api/companies/{companyId}/primary-agents",
   "PUT /api/companies/{companyId}/primary-agent/me",
   "PUT /api/companies/{companyId}/resource-memberships/me/agents/{agentId}",
   "PUT /api/companies/{companyId}/resource-memberships/me/documents/{documentId}",
@@ -1713,6 +1731,7 @@ const INSTANCE_ADMIN_OPERATIONS = new Set([
   "POST /api/admin/users/{userId}/promote-instance-admin",
   "POST /api/admin/users/{userId}/demote-instance-admin",
   "PUT /api/admin/users/{userId}/company-access",
+  "PUT /api/companies/{companyId}/primary-agents/{userId}",
 ]);
 
 const CREATED_OPERATIONS = new Set([
@@ -4927,6 +4946,19 @@ registry.registerPath({
 });
 
 registry.registerPath({
+  method: "post",
+  path: "/api/companies/{companyId}/issues/{issueId}/pinned-message-beacon",
+  tags: ["issues"],
+  summary: "Record a content-free diagnostic for a chat message that stays pinned",
+  description: "Board only, with access to companyId. Ids and flags only; the server writes one log line and stores nothing. At most 20 per person per minute.",
+  request: {
+    params: z.object({ companyId: z.string().uuid(), issueId: z.string().uuid() }),
+    body: jsonBody(chatPinnedMessageBeaconSchema),
+  },
+  responses: { 204: { description: "Recorded" }, 400: r.badRequest, 403: r.forbidden, 404: r.notFound, 429: r.tooManyRequests },
+});
+
+registry.registerPath({
   method: "get",
   path: "/api/issues/{id}",
   tags: ["issues"],
@@ -7835,6 +7867,46 @@ for (const method of ["get", "put"] as const) {
     },
   });
 }
+
+registry.registerPath({
+  method: "get",
+  path: "/api/companies/{companyId}/primary-agents",
+  tags: ["agents"],
+  summary: "List other people's primary agents",
+  description: "For the sidebar's read-only list. Lists the primary agent of each other ACTIVE member of the company who has a user record, except the caller's own agent, terminated agents and agents the caller cannot read. The name is the owner's display name, or null when the stored name is empty, an email address or address-like. conversationIssueId is the owner's one conversation with that agent when the caller may read it (read only for anyone but its owner), else null. Same audience as the company user directory: a signed-in company member; a scoped or restricted key and agent credentials are refused.",
+  request: { params: z.object({ companyId: z.string().uuid() }) },
+  responses: {
+    200: r.ok(z.array(z.object({
+      userId: z.string(),
+      userName: z.string().nullable(),
+      agentId: z.string().uuid(),
+      conversationIssueId: z.string().uuid().nullable(),
+    }))),
+    401: r.unauthorized,
+    403: r.forbidden,
+  },
+});
+
+registry.registerPath({
+  method: "put",
+  path: "/api/companies/{companyId}/primary-agents/{userId}",
+  tags: ["agents"],
+  summary: "Set another person's primary agent",
+  description: "Instance admins (and the local board) only, and only for a company they have access to. Sets the primary agent of the named person, who must be an active member of the company. The agent must be an approved, non-terminated agent of the company that is not held in setup, and not another active member's primary agent (one agent belongs to one person). The write is refused with 409 when the person's primary agent changed since it was read. The person follows the agent, and the activity names the admin and the person, not the agent. A person's own choice (PUT /api/companies/{companyId}/primary-agent/me) is limited to an agent they created, and only while they have none.",
+  request: {
+    params: z.object({ companyId: z.string().uuid(), userId: z.string() }),
+    body: jsonBody(updatePrimaryAgentSchema),
+  },
+  responses: {
+    200: r.ok(primaryAgentPreferenceResponse),
+    400: r.badRequest,
+    401: r.unauthorized,
+    403: r.forbidden,
+    404: r.notFound,
+    409: r.conflict,
+    422: r.unprocessable,
+  },
+});
 
 // ─── Announcements ───────────────────────────────────────────────────────────
 
@@ -12737,6 +12809,14 @@ registerCurrentRoute({
   summary: "Inspect authorized pool members and fresh cached usage without probing",
   responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
 });
+
+for (const [method, path, summary, response] of agyBoardOperations) {
+  registerCurrentRoute({
+    method, path, summary, tags: ["ai-connections"],
+    body: method === "post" ? z.object({}).strict() : undefined,
+    responses: { 200: r.ok(response), 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 422: r.unprocessable },
+  });
+}
 
 registerCurrentRoute({
   "x-paperclip-transport": "rest",

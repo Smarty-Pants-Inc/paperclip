@@ -23,6 +23,7 @@ import {
   logActivity,
 } from "../services/index.js";
 import { assertBoard, assertCompanyAccess, getAccessibleResource, getActorInfo, hasCompanyAccess } from "./authz.js";
+import { assertMayResolveApproval, assertMayWriteConversation, gatedIssueByReference, primaryAgentRuleAlwaysAllows } from "./primary-agent-gates.js";
 import { redactEventPayload } from "../redaction.js";
 import type { PluginWorkerManager } from "../services/plugin-worker-manager.js";
 import { issueService } from "../services/issues.js";
@@ -405,6 +406,10 @@ export function approvalRoutes(
       : [];
     const uniqueIssueIds = Array.from(new Set(issueIds));
     const { issueIds: _issueIds, ...approvalInput } = req.body;
+    // Linking an approval into a person's chat with their primary agent writes to it, as /issues/:id/approvals does.
+    if (!primaryAgentRuleAlwaysAllows(req.actor)) {
+      for (const issueId of uniqueIssueIds) await assertMayWriteConversation(db, req, await gatedIssueByReference(db, issueId));
+    }
 
     const actor = getActorInfo(req);
     const approval = await svc.create(companyId, {
@@ -452,10 +457,12 @@ export function approvalRoutes(
   router.post("/approvals/:id/approve", validate(resolveApprovalSchema), async (req, res) => {
     assertBoard(req);
     const id = req.params.id as string;
-    if (!(await requireApprovalAccess(req, id))) {
+    const found = await requireApprovalAccess(req, id);
+    if (!found) {
       res.status(404).json({ error: "Approval not found" });
       return;
     }
+    await assertMayResolveApproval(db, req, found);
     const decidedByUserId = req.actor.userId ?? "board";
     // Who the card was for, read before the decision (PAP-749 plan §6).
     const handledFor = await approvalHandledFor(id, req.actor.userId);
@@ -572,10 +579,12 @@ export function approvalRoutes(
   router.post("/approvals/:id/reject", validate(resolveApprovalSchema), async (req, res) => {
     assertBoard(req);
     const id = req.params.id as string;
-    if (!(await requireApprovalAccess(req, id))) {
+    const found = await requireApprovalAccess(req, id);
+    if (!found) {
       res.status(404).json({ error: "Approval not found" });
       return;
     }
+    await assertMayResolveApproval(db, req, found);
     const decidedByUserId = req.actor.userId ?? "board";
     const handledFor = await approvalHandledFor(id, req.actor.userId);
     const { approval, applied } = await svc.reject(id, decidedByUserId, req.body.decisionNote);
@@ -611,10 +620,12 @@ export function approvalRoutes(
     async (req, res) => {
       assertBoard(req);
       const id = req.params.id as string;
-      if (!(await requireApprovalAccess(req, id))) {
+      const found = await requireApprovalAccess(req, id);
+      if (!found) {
         res.status(404).json({ error: "Approval not found" });
         return;
       }
+      await assertMayResolveApproval(db, req, found);
       const decidedByUserId = req.actor.userId ?? "board";
       const handledFor = await approvalHandledFor(id, req.actor.userId);
       const approval = await svc.requestRevision(id, decidedByUserId, req.body.decisionNote);
@@ -641,10 +652,12 @@ export function approvalRoutes(
   router.post("/approvals/:id/cancel", validate(cancelApprovalSchema), async (req, res) => {
     assertBoard(req);
     const id = req.params.id as string;
-    if (!(await requireApprovalAccess(req, id))) {
+    const found = await requireApprovalAccess(req, id);
+    if (!found) {
       res.status(404).json({ error: "Approval not found" });
       return;
     }
+    await assertMayResolveApproval(db, req, found);
     if (!req.actor.userId) {
       res.status(403).json({ error: "User context required" });
       return;

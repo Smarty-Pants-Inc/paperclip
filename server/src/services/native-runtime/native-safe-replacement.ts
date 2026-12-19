@@ -23,6 +23,7 @@ import {
 import { readRemoteWorkspaceAuthority, remoteWorkspaceRunReferenceSchema } from "@paperclipai/shared";
 import { decideNativeReplacement, type NativeReplacementDecision } from "./native-replacement-evidence.js";
 import { freshSessionRetryContext } from "./fresh-session-retry-context.js";
+import { UNVERIFIED_PROVIDER_FAILURE } from "./native-terminal-hold.js";
 import { issueService } from "../issues.js";
 import { issueRecoveryActionService } from "../issue-recovery-actions.js";
 import { buildExecutionContinuation } from "../execution-continuation.js";
@@ -604,7 +605,7 @@ export async function reconcileSafeNativeReplacements(
       const decision: NativeReplacementDecision = stopProofUnavailable ? unprovenAction ? { allowed: false,
         cause: "uncertain_external_action",
         nextAction: `Reconcile ${unprovenAction} and preserve its result before continuing. Do not repeat it automatically.` }
-        : { allowed: false, cause: "provider_failure_meaning_unverified",
+        : { allowed: false, cause: UNVERIFIED_PROVIDER_FAILURE,
           nextAction: "The previous session could not be confirmed stopped and recorded no unconfirmed action, so the task continues in a fresh run from its saved work." }
         : decideNativeReplacement({
         failedSession: true,
@@ -704,7 +705,8 @@ export async function reconcileSafeNativeReplacements(
             companyId: run.companyId,
             sourceIssueId: coordinator.issueId,
             kind: "active_run_watchdog",
-            ownerType: "board",
+            // Fresh continuation still owns an unclassified failure until it refuses or reaches its bound.
+            ownerType: decision.cause === UNVERIFIED_PROVIDER_FAILURE ? "system" : "board",
             ownerAgentId: null,
             returnOwnerAgentId: run.agentId,
             cause: decision.cause,

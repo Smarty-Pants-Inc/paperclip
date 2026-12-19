@@ -172,6 +172,9 @@ export interface HeartbeatRuntimeExecutionInput {
   runtime: Pick<Selected, "nativeExecution" | "nativeRunnerInstanceId" | "pluginTaskDescription" | "toolRefreshOnResume" | "getNativeFreshSessionHandoff"> & {
     /** The checkpoint selection's authorization for a session saved with this run's availability notice (warm recovery reuses it). */
     allowPiConnectionNotice?: ReadonlyArray<{ id: string; name: string; reason: string }>;
+    /** The checkpoint selection's authorization for an edited instructions entry (warm recovery reuses it). Handed over whole by resumeAuthorizationsFor. */
+    allowPiInstructionChange?: boolean;
+    allowPiSkillVersionChange?: boolean;
     nativeRuntimeResolution: Selection["nativeRuntimeResolution"];
     adapter: ServerAdapterModule;
     runtimeForAdapter: AdapterExecutionContext["runtime"];
@@ -338,6 +341,26 @@ export async function dispatchWithAdmissionTiming<T>(
   return measureRunPhase("execution.dispatch_admission", () => admit(providerDispatch));
 }
 
+export function createReassignmentStop(
+  db: Db, { getRun, cancelRunInternal }: Pick<HeartbeatRuntimeExecutionInput["services"], "getRun" | "cancelRunInternal">,
+): NonNullable<NativeSessionInput["stopTaskForReassignment"]> {
+  return async target => {
+    await settleLiveRunnerGoalBeforeInterrupt(db, target);
+    if (!target.runId) return;
+    const prior = await getRun(target.runId);
+    if (!prior || prior.companyId !== target.companyId || prior.agentId !== target.agentId) {
+      throw conflict("Reassignment run binding changed");
+    }
+    const stopped = await cancelRunInternal(target.runId, "Cancelled for task reassignment", {
+      errorCode: "issue_reassigned", suppressImmediateRecovery: true,
+      resultJson: { reassignmentStopConfirmed: true },
+    });
+    if (stopped && ["running", "queued", "scheduled_retry"].includes(stopped.status)) {
+      throw conflict("The previous run did not stop; reassignment was not applied");
+    }
+  };
+}
+
 export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExecutionInput): Promise<HeartbeatRuntimeExecutionResult> {
   const { run, agent, options } = input;
   const { issueRef, issueContext, context, issueId, taskKey, executionContinuation } = input.task;
@@ -359,7 +382,7 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
     return dispatchWithAdmissionTiming(run.id, dispatchResolvedInteractionContinuationWithAtomicGate, dispatch);
   };
   const { identityRedactor, appendIdentityRedactedLog, onLog, onAdapterEvent, onAdapterEventBatch, onAdapterMeta } = input.output;
-  const { executionWorkspacesSvc, instanceSettings, envOrchestrator, upsertTaskSession, getRun, cancelRunInternal, enqueueWakeup, persistRunProcessMetadata, recordCurrentHeartbeatRunRuntimeProgress, dispatchPendingNativeStatusWakeups } = input.services;
+  const { executionWorkspacesSvc, instanceSettings, envOrchestrator, upsertTaskSession, getRun, enqueueWakeup, persistRunProcessMetadata, recordCurrentHeartbeatRunRuntimeProgress, dispatchPendingNativeStatusWakeups } = input.services;
   const localAgentJwtScope =
     issueRef?.workMode === "skill_test"
       ? { kind: "skill_test" as const, issueId: issueRef.id }
@@ -825,6 +848,7 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
             nativeRunnerPreparationSpans.push(...drainRunPreparationPhases(run.id).map(phase => ({
               name: phase.name, startedAtMs: phase.startedAtMs, endedAtMs: phase.endedAtMs,
               ...(phase.outcome === "failed" ? { outcome: "failed" as const } : {}),
+              ...(phase.attributes ? { attributes: phase.attributes } : {}),
             })));
             nativeRunnerPreparationSpans.push(
               ...buildNativeHeartbeatPreparationSpans({
@@ -848,6 +872,8 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
               refreshTools: context.refreshTools === true,
               toolRefreshOnResume: input.runtime.toolRefreshOnResume,
               allowPiConnectionNotice: input.runtime.allowPiConnectionNotice,
+              allowPiInstructionChange: input.runtime.allowPiInstructionChange,
+              allowPiSkillVersionChange: input.runtime.allowPiSkillVersionChange,
               conversationMode: isConversation(issueContext),
               turnTimeoutMs: Math.max(0, asNumber(runtimeConfig.timeoutSec, 0)) * 1_000,
               runnerInstanceId: nativeRunnerInstanceId,
@@ -914,12 +940,14 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
               // workspace boundary authoritative.
               managedGitHub: !useHostGitHub && githubSelection.configured,
               billingIdentity: managedAiRuntime ? { provider: managedAiRuntime.attribution.provider, biller: managedAiRuntime.attribution.provider === "openai" ? resolveManagedOpenAiBilling(managedAiRuntime.config.managedAiRouting)?.biller ?? managedAiRuntime.attribution.provider : managedAiRuntime.attribution.provider, billingType: managedAiRuntime.attribution.method === "subscription" ? "subscription_included" : "metered_api" } : undefined,
+              ...(agent.runtimeConfig?.quotaFallbackAgentId != null ? { quotaFallbackEnabled: true } : {}),
               managedAiCredentialIdentity: managedAiRuntime?.identity,
               managedAiAccountIdentity: managedAiRuntime?.sessionIdentity,
               ...(managedAiRuntime && "accountEmail" in managedAiRuntime && typeof managedAiRuntime.accountEmail === "string"
                 ? { managedAiAccountEmail: managedAiRuntime.accountEmail } : {}),
               managedAiCredentialWriteback: managedAiRuntime?.credentialWriteback,
-              managedAiCredentialHome,
+              agySignIn: managedAiRuntime?.agySignIn,
+              managedAiCredentialHome: managedAiRuntime?.agySignIn ? undefined : managedAiCredentialHome,
               outputSecrets: [...identityRedactor.secretSources, ...observabilitySecretValues(observability)],
               dotWorkspaceRoot: nativeExecution.provider.kind === "openai_dot" && resolvedConfig.dotWorkspaceAccess === true
                 && !readNativeWorkspaceSyncReference(run.runnerProfileJson?.nativeWorkspaceSync)?.controllerOnly
@@ -971,21 +999,7 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
                 null,
               runnerRemoteProviderPackPath:
                 providerPackPathForEnvironment(executionTarget?.environmentId, runtimeEnv) ?? null,
-              stopTaskForReassignment: async (target) => {
-                await settleLiveRunnerGoalBeforeInterrupt(db, target);
-                if (!target.runId) return;
-                const prior = await getRun(target.runId);
-                if (!prior || prior.companyId !== target.companyId || prior.agentId !== target.agentId) {
-                  throw conflict("Reassignment run binding changed");
-                }
-                const stopped = await cancelRunInternal(target.runId, "Cancelled for task reassignment", {
-                  errorCode: "issue_reassigned", suppressImmediateRecovery: true,
-                  resultJson: { reassignmentStopConfirmed: true },
-                });
-                if (stopped && ["running", "queued", "scheduled_retry"].includes(stopped.status)) {
-                  throw conflict("The previous run did not stop; reassignment was not applied");
-                }
-              },
+              stopTaskForReassignment: createReassignmentStop(db, input.services),
               enqueueWakeup,
               syncIssueExternalObjects: externalObjectService(db, {
                 pluginWorkerManager: options.pluginWorkerManager,

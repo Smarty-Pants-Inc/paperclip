@@ -278,11 +278,10 @@ export async function fetchRecentIssueRunWindow(
     (run.status === "running" || run.status === "queued") && !recent.some((next) => next.runId === run.runId),
   )) {
     const reconciledIds = [...new Set([...previousKnown.map(run => run.runId), ...recent.map(run => run.runId)])];
-    recent = options.conversationMode
-      ? await (requestOptions
-          ? activityApi.runsByIdsForIssue(issueRef, reconciledIds, requestOptions)
-          : activityApi.runsByIdsForIssue(issueRef, reconciledIds))
-      : await (requestOptions ? activityApi.runsForIssue(issueRef, requestOptions) : activityApi.runsForIssue(issueRef));
+    // An unfiltered list omits older work previews. Refresh the watched runs by ID in task chats too.
+    recent = await (requestOptions
+      ? activityApi.runsByIdsForIssue(issueRef, reconciledIds, requestOptions)
+      : activityApi.runsByIdsForIssue(issueRef, reconciledIds));
     reconciledFullHistory = true;
     if (!isQueryOwnerCurrent(queryClient, owner)) throw createAbortError();
     const existingRunIds = new Set(recent.map((run) => run.runId));

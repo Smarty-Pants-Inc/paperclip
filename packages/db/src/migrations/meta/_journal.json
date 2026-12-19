@@ -4061,6 +4061,13 @@
       "when": 1797682356873,
       "tag": "0582_task_content_withdrawals",
       "breakpoints": true
+    },
+    {
+      "idx": 589,
+      "version": "7",
+      "when": 1797682357873,
+      "tag": "0589_task_redaction_indexes",
+      "breakpoints": true
     }
   ]
 }

@@ -6,6 +6,7 @@ import { ArrowDown } from "lucide-react";
 import { parseCssTimeMs } from "./motion-tokens";
 import { taskChatHashAnchor, useTaskChatScrollNavigation } from "./scroll-navigation";
 import { useTranscriptEntryFocus } from "./TranscriptEntryFocus";
+import { TaskChatReaderAwayProvider } from "./reader-position";
 
 const PIN_THRESHOLD_PX = 48;
 const SCROLL_KEYS = new Set(["ArrowUp", "ArrowDown", "PageUp", "PageDown", "Home", "End"]);
@@ -77,6 +78,12 @@ export function TaskMessageScroller({ children, contentKey, followKey, className
   const ref = useRef<HTMLDivElement>(null);
   const anchorRef = useRef<ThreadScrollAnchor | null>(null);
   const pinnedRef = useRef(true);
+  // The same fact for the rows below: a reader who is not following keeps the work they are reading drawn.
+  const [readerAway, setReaderAway] = useState(false);
+  const setPinned = useCallback((value: boolean) => {
+    pinnedRef.current = value;
+    setReaderAway(!value);
+  }, []);
   const followedKey = useRef(followKey);
   const readerBottom = useRef(0);
   const easingRef = useRef(false);
@@ -128,7 +135,7 @@ export function TaskMessageScroller({ children, contentKey, followKey, className
     const el = ref.current;
     if (el?.clientHeight) {
       const rect = el.getBoundingClientRect();
-      pinnedRef.current = false;
+      setPinned(false);
       anchorRef.current = readThreadScrollAnchor(el, rect.top, rect.bottom);
       navigation.remember(el.scrollTop, anchorRef.current, false);
     }
@@ -236,7 +243,7 @@ export function TaskMessageScroller({ children, contentKey, followKey, className
     // the old reading anchor and cancelling the browser's smooth scroll.
     if (easingRef.current) {
       easingRef.current = false;
-      pinnedRef.current = true;
+      setPinned(true);
       hidePill();
     }
     if (pinnedRef.current) scrollToBottom();
@@ -295,13 +302,13 @@ export function TaskMessageScroller({ children, contentKey, followKey, className
       // unpin/re-show the pill. Only act once we arrive within the threshold.
       if (pinned) {
         easingRef.current = false;
-        pinnedRef.current = true;
+        setPinned(true);
         hidePill();
       }
       rememberAnchor(moved);
       return;
     }
-    pinnedRef.current = pinned;
+    setPinned(pinned);
     if (pinned) upwardIntent.current = false;
     if (pinned && moved && !scrollingUp && readerGesture.current === null) endReaderInput();
     rememberAnchor(moved);
@@ -328,7 +335,7 @@ export function TaskMessageScroller({ children, contentKey, followKey, className
     if (!el) return;
     if (isPinned(0)) {
       // Already at the bottom: no glide needed.
-      pinnedRef.current = true;
+      setPinned(true);
       hidePill();
       return;
     }
@@ -339,7 +346,7 @@ export function TaskMessageScroller({ children, contentKey, followKey, className
       // Environments without scrollTo (older jsdom): fall back to instant.
       el.scrollTop = el.scrollHeight;
       easingRef.current = false;
-      pinnedRef.current = true;
+      setPinned(true);
       hidePill();
     }
   }, [isPinned, hidePill, endReaderInput]);
@@ -352,7 +359,7 @@ export function TaskMessageScroller({ children, contentKey, followKey, className
     const cancelEasing = () => {
       if (!easingRef.current) return;
       easingRef.current = false;
-      pinnedRef.current = false;
+      setPinned(false);
       showPill();
     };
     el.addEventListener("wheel", cancelEasing, { passive: true });
@@ -421,7 +428,7 @@ export function TaskMessageScroller({ children, contentKey, followKey, className
       const top = navigation.initialPosition(el, el.getBoundingClientRect().top, el.scrollTop, { restore: !initialPositionApplied.current });
       if (top !== null) {
         el.scrollTop = top;
-        pinnedRef.current = isPinned();
+        setPinned(isPinned());
         rememberAnchor();
         pendingHashTarget.current = null;
       }
@@ -430,7 +437,7 @@ export function TaskMessageScroller({ children, contentKey, followKey, className
     if (followKey && followedKey.current !== followKey) {
       followedKey.current = followKey;
       // Near latest (measured before it was added), the reader's own send is still followed.
-      if (previousScrollHeight.current - readerBottom.current <= PIN_THRESHOLD_PX) pinnedRef.current = true;
+      if (previousScrollHeight.current - readerBottom.current <= PIN_THRESHOLD_PX) setPinned(true);
     }
     reconcileContent();
   }, [contentKey, followKey, scrollingHistory?.hasMore, scrollingHistory?.loading, scrollingHistory?.error,
@@ -444,6 +451,7 @@ export function TaskMessageScroller({ children, contentKey, followKey, className
   }, [contentKey, detailEntry, entryFocusBlocked, navigation.pathname, navigation.ready, keyboardTranscript]);
 
   return (
+    <TaskChatReaderAwayProvider value={readerAway}>
     <div className="relative min-h-0 flex-1">
       <div
         ref={ref}
@@ -602,5 +610,6 @@ export function TaskMessageScroller({ children, contentKey, followKey, className
         </button>
       ) : null}
     </div>
+    </TaskChatReaderAwayProvider>
   );
 }

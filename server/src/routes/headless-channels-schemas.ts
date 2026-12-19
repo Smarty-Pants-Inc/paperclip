@@ -15,6 +15,7 @@ import {
 } from "drizzle-orm";
 import { Router, type Request, type Response, type NextFunction } from "express";
 import type { Db } from "@paperclipai/db";
+import { assertMayControlPrimaryAgent, primaryAgentRuleAlwaysAllows } from "./primary-agent-gates.js";
 import {
   boardEvents,
   channels,
@@ -64,7 +65,7 @@ import {
 } from "../services/activity-log.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../services/delivery-work-notifications.js";
 import { issueTreeControlService } from "../services/issue-tree-control.js";
-import { listIssueDependencyReadinessMap } from "../services/issues.js";
+import { issueService, listIssueDependencyReadinessMap } from "../services/issues.js";
 import { extractClaimToken, verifyClaimToken } from "../services/headless-task-queue.js";
 import {
   buildChannelViews,
@@ -390,7 +391,11 @@ export function headlessChannelsSchemasRoutes(
         requiredAction,
       });
 
-      const result = await createChannelPost(db, companyId, actor, body);
+      const result = await createChannelPost(db, companyId, actor, body,
+        // Work for another person's primary agent is theirs to assign (the rule lets some actors through outright).
+        primaryAgentRuleAlwaysAllows(req.actor) ? {} : {
+          assertMayAssignAgent: (agentId: string) => assertMayControlPrimaryAgent(db, req, { companyId, agentId }, "tasks:assign"),
+        });
       if (
         result.created &&
         result.issue.status === "todo" &&
@@ -524,6 +529,10 @@ export function headlessChannelsSchemasRoutes(
         companyId,
         actor,
         req.body ?? {},
+        // Work for another person's primary agent is theirs to assign (the rule lets some actors through outright).
+        primaryAgentRuleAlwaysAllows(req.actor) ? {} : {
+          assertMayAssignAgent: (agentId: string) => assertMayControlPrimaryAgent(db, req, { companyId, agentId }, "tasks:assign"),
+        },
       );
       if (!result.idempotentReplay) {
         const channelIds = Array.from(
@@ -693,10 +702,13 @@ export function headlessChannelsSchemasRoutes(
       const authorUserId = actor.agentId ? null : (actor.userId ?? "local-board");
       const identifier = targetIssue.identifier ?? targetIssue.id;
 
-      const needsSerializedThreadCheck =
-        Boolean(clientRequestId) || afterCursor !== undefined;
+      // A peer message is run-authored even when sent through the headless API.
+      // Keep it on the ordinary comment service's transaction and privacy fences.
+      const peerAgentId = targetIssue.conversationAgentId && actor.agentId !== targetIssue.conversationAgentId
+        ? actor.agentId : null;
+      if (peerAgentId && b.onBehalfOfUserId != null) throw forbidden("Comment attribution is server-owned");
 
-      if (!needsSerializedThreadCheck) {
+      if (!peerAgentId && !clientRequestId && afterCursor === undefined) {
         const coalesced = await executeCoalescedHeadlessComment(
           db,
           targetIssue.companyId,
@@ -720,13 +732,15 @@ export function headlessChannelsSchemasRoutes(
       let committedEvent: BoardEventView | null = null;
 
       const txResult = await db.transaction(async (tx) => {
-        if (needsSerializedThreadCheck) {
-          await tx
-            .select({ id: issues.id })
-            .from(issues)
-            .where(eq(issues.id, targetIssue.id))
-            .for("update");
+        if (peerAgentId) {
+          // Match addComment's lock order, including when a cursor or request key needs the issue row first.
+          await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`issue-privacy-tree:${targetIssue.companyId}`}, 0))`);
         }
+        await tx
+          .select({ id: issues.id })
+          .from(issues)
+          .where(and(eq(issues.id, targetIssue.id), eq(issues.companyId, targetIssue.companyId)))
+          .for("update");
 
         if (clientRequestId) {
           const [existing] = await tx
@@ -784,7 +798,16 @@ export function headlessChannelsSchemasRoutes(
         }
 
         const now = new Date();
-        const [inserted] = await tx
+        const inserted = peerAgentId ? {
+          ...await issueService(db).addComment(targetIssue.id, bodyText, {
+            agentId: peerAgentId, runId: req.actor.runId, onBehalfOfUserId: req.actor.onBehalfOfUserId ?? null,
+          }, {
+            headlessPeerComment: { id: mintTimeOrderedUuid(now.getTime()), actorProfile: actor.actorProfile, noSync: Boolean(b.internal) },
+            clientRequestId: clientRequestId ?? undefined, kvLabels: mergedKvLabels, schemaBlocks: validatedBlocks,
+            createdAt: now,
+          }, tx),
+          noSync: Boolean(b.internal),
+        } : await tx
           .insert(issueComments)
           .values({
             id: mintTimeOrderedUuid(now.getTime()),
@@ -815,16 +838,13 @@ export function headlessChannelsSchemasRoutes(
             noSync: issueComments.noSync,
             createdAt: issueComments.createdAt,
             xid: sql<string>`pg_current_xact_id()::text`,
-          });
+          }).then(([row]) => row);
 
-        if (inserted?.xid) {
+        if (inserted && "xid" in inserted) {
           primeDatabaseWorkTransactionId(tx, inserted.xid);
+          // addComment already touches the issue for peer messages.
+          await tx.update(issues).set({ updatedAt: now }).where(eq(issues.id, targetIssue.id));
         }
-
-        await tx
-          .update(issues)
-          .set({ updatedAt: now })
-          .where(eq(issues.id, targetIssue.id));
 
         if (inserted && !actor.agentId) {
           await emitChatStartedIfFirstOwnerTurn(tx as unknown as Db, {
@@ -847,6 +867,7 @@ export function headlessChannelsSchemasRoutes(
                 : (actor.userId ?? "local-board"),
             agentId: actor.agentId,
             issueId: targetIssue.id,
+            runId: peerAgentId ? req.actor.runId : null,
             responsibleUserIdOverride: actor.responsibleUserId,
             action: "issue.comment_added",
             entityType: "issue",
@@ -873,7 +894,7 @@ export function headlessChannelsSchemasRoutes(
           actor,
           payload: {
             commentId: inserted!.id,
-            body: bodyText.slice(0, 4000),
+            body: inserted!.body.slice(0, 4000),
             blocks: validatedBlocks,
             labels: mergedKvLabels,
             internal: Boolean(b.internal),
@@ -1057,6 +1078,10 @@ export function headlessChannelsSchemasRoutes(
                 : undefined,
           for: typeof b.for === "string" ? b.for : undefined,
         });
+        // Work for another person's primary agent is theirs to assign, as on the ordinary issue update.
+        if (nextAssigneeAgentId && nextAssigneeAgentId !== targetIssue.assigneeAgentId && !primaryAgentRuleAlwaysAllows(req.actor)) {
+          await assertMayControlPrimaryAgent(db, req, { companyId: targetIssue.companyId, agentId: nextAssigneeAgentId }, "tasks:assign");
+        }
       }
 
       const publications: ActivityPublication[] = [];

@@ -6,7 +6,8 @@ import path from "node:path";
 import { and, desc, eq, inArray, sql } from "drizzle-orm";
 import { activityLog, agentFileRoots, agentInstructionHeads, agentInstructionRevisions, agents, fileStorageDb, type Db, type DurableAgentFileEntry } from "@paperclipai/db";
 import { instructionPath, assertInstructionPathSafe, instructionBytes, isBinaryInstructionBuffer, MAX_INSTRUCTION_BYTES, readInstructionBytes } from "./agent-instruction-files.js";
-import { notFound, unprocessable } from "../errors.js";
+import { conflict, notFound, unprocessable } from "../errors.js";
+import { agentConfigurationRevision } from "../lib/agent-configuration-revision.js";
 import { expandHomePrefix, resolveHomeAwarePath, resolvePaperclipInstanceRoot } from "../home-paths.js";
 import { canonicalRelativeWithin, hostCommandsRestricted } from "./managed-sandbox-host-floor.js";
 import { adapterInstructionsPathKey } from "../adapters/registry.js";
@@ -1129,11 +1130,17 @@ export function agentInstructionsService(db?: Db) {
     managedDestination = false,
     durableRead?: (current: AgentLike, connection: Pick<Db, "select">, head: DurableAgentFileHead) => Promise<(() => Promise<T>) | null>,
     prefetchHeadForWarmRead = false,
+    expectedRevision?: string,
   ) {
     if (!db) return operation(agent);
     const runExclusive = () => withAgentFilesRestoredBeforeLock(() => db.transaction(async tx => {
       const [current] = await tx.select().from(agents).where(and(eq(agents.id, agent.id), eq(agents.companyId, agent.companyId))).for("update");
       if (!current) throw notFound("Agent not found");
+      // Check the snapshot that will produce the patch, not just the final save:
+      // a rollback between the two locks can restore the initial revision.
+      if (expectedRevision && agentConfigurationRevision(current) !== expectedRevision) {
+        throw conflict("Agent configuration changed before projection. Reload and apply your changes again.");
+      }
       const managed = agentInstructionsBundleMode(current) !== "external";
       const root = managed ? await adoptAgentFiles(tx, current) : managedDestination ? resolveManagedInstructionsRoot(current) : null;
       if (!managed && root) await restoreDurableAgentFiles(tx, current, root);
@@ -1228,8 +1235,9 @@ export function agentInstructionsService(db?: Db) {
       false,
       (current, connection, head) => readDurableFile(current, relativePath, connection, head),
     ),
-    updateBundle: async (agent: AgentLike, input: Parameters<typeof updateBundle>[1]) => {
-      const result = await withProjection(agent, true, current => updateBundle(current, input), input.mode === "managed");
+    updateBundle: async (agent: AgentLike, input: Parameters<typeof updateBundle>[1], expectedRevision?: string) => {
+      const result = await withProjection(agent, true, current => updateBundle(current, input), input.mode === "managed",
+        undefined, false, expectedRevision);
       if (fileDatesCache) fileDatesCache.invalidateAgent(agent.companyId, agent.id);
       return result;
     },

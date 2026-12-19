@@ -10,6 +10,15 @@ interface LinkActor {
   userId?: string | null;
 }
 
+export async function hasPendingLinkedApproval(db: Db, companyId: string, issueId: string) {
+  const [approval] = await db.select({ id: approvals.id }).from(issueApprovals)
+    .innerJoin(approvals, eq(approvals.id, issueApprovals.approvalId))
+    .where(and(eq(issueApprovals.companyId, companyId), eq(issueApprovals.issueId, issueId),
+      eq(approvals.companyId, companyId), inArray(approvals.status, ["pending", "revision_requested"])))
+    .limit(1);
+  return Boolean(approval);
+}
+
 export function issueApprovalService(db: Db) {
   async function getIssueScope(issueId: string) {
     return db

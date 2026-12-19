@@ -51,6 +51,7 @@ import { canonicalizeStoredResolverPolicy } from "./issue-thread-interaction-res
 import { addresseeRefusedCardIds } from "./addressed-interaction-card.js";
 import { listActiveChatEndpoints, listExternalReviewWaits, type ExternalWaitActiveEndpointRow } from "./native-runtime/external-review-wait.js";
 import { BLOCKER_ATTENTION_MAX_NODES, issueService, type PreloadedBlockerAttentionFacts } from "./issues.js";
+import { blockerHoldFields } from "./issue-blocker-attention-probe.js";
 
 const EXCLUDED_FEED_INTERACTION_KINDS: ReadonlySet<string> = new Set([
   "suggest_routine",
@@ -260,6 +261,9 @@ type RecoveryLaneRow = {
 type ActiveRecoveryActionFact = {
   id: string; companyId: string; issueId: string; sourceIssueId: string; status: string;
   ownerType: string; ownerAgentId: string | null; ownerUserId: string | null; createdAt: Date;
+  systemHeld: boolean;
+  makerHeld: boolean;
+  providerRunId: string | null;
 };
 
 async function loadRecoveryLane(options: AttentionSourceLaneOptions) {
@@ -287,6 +291,7 @@ async function loadRecoveryLane(options: AttentionSourceLaneOptions) {
       ownerType: issueRecoveryActions.ownerType,
       ownerAgentId: issueRecoveryActions.ownerAgentId,
       ownerUserId: issueRecoveryActions.ownerUserId,
+      ...blockerHoldFields(),
       cause: issueRecoveryActions.cause,
       fingerprint: issueRecoveryActions.fingerprint,
       evidence: summaryOnly
@@ -316,6 +321,7 @@ async function loadRecoveryLane(options: AttentionSourceLaneOptions) {
     activeRecoveryActionFacts.push({
       id: row.id, companyId, issueId: row.sourceIssueId, sourceIssueId: row.sourceIssueId, status: row.status,
       ownerType: row.ownerType, ownerAgentId: row.ownerAgentId, ownerUserId: row.ownerUserId, createdAt: row.createdAt,
+      systemHeld: row.systemHeld, makerHeld: row.makerHeld, providerRunId: row.providerRunId,
     });
     if (HUMAN_RECOVERY_OWNER_SET.has(row.ownerType)) recoveryRows.push(row);
   }
@@ -654,11 +660,17 @@ async function loadReviewAndInteractionPreLane(
     const ids = feedInteractionRows.filter((row) => row.kind === "request_confirmation").map((row) => row.issueId);
     return ids.length > 0 ? loadNewestSettledConfirmationAt(readDb, companyId, ids) : new Map<string, Date>();
   });
-  const holdRunsPromise = recoveryPromise.then(({ recoveryRows }) => {
-    const ids = extractProviderHoldRunIds(recoveryRows);
-    return ids.length > 0
-      ? providerHoldRuns(readDb, companyId, ids)
-      : new Map<string, Awaited<ReturnType<typeof providerHoldRuns>> extends Map<string, infer V> ? V : never>();
+  const holdRunsPromise = recoveryPromise.then(async ({ activeRecoveryActionFacts }) => {
+    // The blocker graph sees all owners. Only human recovery cards replace a failed-run card.
+    const humanIds = new Set<string>();
+    const ids = activeRecoveryActionFacts.flatMap(row => {
+      if (!row.providerRunId || !UUID_RE.test(row.providerRunId)) return [];
+      if (HUMAN_RECOVERY_OWNER_SET.has(row.ownerType)) humanIds.add(row.providerRunId);
+      return [row.providerRunId];
+    });
+    const blockerHoldRuns = await providerHoldRuns(readDb, companyId, ids);
+    const holdRuns = new Map([...blockerHoldRuns].filter(([id]) => humanIds.has(id)));
+    return { holdRuns, blockerHoldRuns };
   });
   void newestSettledConfirmationAtPromise.catch(() => undefined);
   void holdRunsPromise.catch(() => undefined);
@@ -678,7 +690,7 @@ async function loadReviewAndInteractionPreLane(
       return participant?.type === "agent" && typeof participant.agentId === "string" && participant.agentId.length > 0;
     });
     const needsCompanyAgents = hasReviewsOrBlockedRoots || interactionNeedsAgents(interactionRows) || hasAgentParticipantReview;
-    const [companyAgentRows, newestSettledConfirmationAt, companyPendingOrRevisionApprovals, holdRuns] = await Promise.all([
+    const [companyAgentRows, newestSettledConfirmationAt, companyPendingOrRevisionApprovals, { holdRuns, blockerHoldRuns }] = await Promise.all([
       needsCompanyAgents ? ensureCompanyAgents() : Promise.resolve([]),
       newestSettledConfirmationAtPromise,
       companyPendingOrRevisionApprovalsPromise,
@@ -751,6 +763,7 @@ async function loadReviewAndInteractionPreLane(
         createdAt: row.createdAt,
       })),
       holdRuns,
+      blockerHoldRuns,
       suspectReviewRows,
     };
   });
@@ -817,6 +830,7 @@ export async function loadAttentionSourceLanes(options: AttentionSourceLaneOptio
         activeRuns: shared?.activeRuns ?? [], activeWakes: shared?.activeWakes ?? [],
         pendingInteractions: pre.pendingInteractionFacts, pendingOrRevisionApprovals: pre.pendingOrRevisionApprovalFacts,
         livenessEscalationIssues: shared?.livenessEscalationIssues ?? [], activeRecoveryActions: pre.activeRecoveryActionFacts,
+        holdRuns: pre.blockerHoldRuns,
         agents: pre.preloadedAgents ?? [],
       });
     });

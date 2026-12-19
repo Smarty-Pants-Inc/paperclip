@@ -285,6 +285,16 @@ export const heartbeatRuns = pgTable(
       .on(table.companyId, table.createdAt.desc(), table.id.desc())
       .where(sql`${table.status} in ('failed', 'timed_out') or ${table.errorCode} = 'provider_limit_wait'`)
       .concurrently(),
+    // Match registeredIssueRun in run-secret-redaction.ts. Both issue bindings
+    // can contribute values, but most runs have no registry to read.
+    secretRedactionCtxIssueIdx: index("heartbeat_runs_secret_redaction_ctx_issue_idx")
+      .on(table.companyId, sql`(${table.contextSnapshot} ->> 'issueId')`)
+      .where(sql`jsonb_typeof(${table.contextSnapshot} -> 'paperclipSecretRedactions') = 'array' and ${table.contextSnapshot} -> 'paperclipSecretRedactions' <> '[]'::jsonb`)
+      .concurrently(),
+    secretRedactionPaperclipIssueIdx: index("heartbeat_runs_secret_redaction_paperclip_issue_idx")
+      .on(table.companyId, sql`((${table.contextSnapshot} -> 'paperclipIssue') ->> 'id')`)
+      .where(sql`jsonb_typeof(${table.contextSnapshot} -> 'paperclipSecretRedactions') = 'array' and ${table.contextSnapshot} -> 'paperclipSecretRedactions' <> '[]'::jsonb`)
+      .concurrently(),
     companyCtxIssueCreatedIdx: index("heartbeat_runs_company_ctx_issue_created_idx").on(
       table.companyId,
       sql`(${table.contextSnapshot} ->> 'issueId')`,

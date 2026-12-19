@@ -234,6 +234,24 @@ export function resolveQueuedMessageSender(params: {
   };
 }
 
+/**
+ * A plain Send the server steers into the live reply: the queue targets the running native reply with no countdown
+ * (joinsLiveReply), steering is not unsupported, nothing holds the queue or this message, and the message asks for no
+ * other delivery. The tray, the message's own footer and the status line say "Sending into this reply" for it.
+ */
+export function queuedMessageSteersIntoLiveReply({ queue, entry, joinsLiveReply }: {
+  queue: Pick<IssueQueuedCommentQueue, "protocol" | "steeringDisposition" | "executionWait">;
+  entry: Pick<IssueQueuedCommentEntry, "automaticHold" | "steeringPending"> & {
+    comment: { chatDeliveryIntent?: { mode?: string | null } | null; chatDeliveryPreview?: string };
+  };
+  joinsLiveReply?: boolean;
+}): boolean {
+  // The saved intent, or for a send still in flight the delivery it asked for.
+  const mode = entry.comment.chatDeliveryIntent?.mode ?? entry.comment.chatDeliveryPreview;
+  return Boolean(joinsLiveReply) && queue.protocol === "paperclip_runner_v1" && queue.steeringDisposition !== "unsupported" &&
+    !queue.executionWait && !entry.automaticHold && !entry.steeringPending && (!mode || mode === "steer");
+}
+
 export interface TaskChatQueuedMessagesProps {
   agentStarting?: boolean; stopPending?: boolean;
   /** The queue targets the live running reply and the server steers plain sends into it (no countdown). */
@@ -306,6 +324,7 @@ function SortableQueuedMessage({
   onCancelAutoSteer: () => void;
 }) {
   const immutableResponse = entry.source?.kind === "interaction";
+  const questionAnswer = immutableResponse && entry.source?.interactionKind === "ask_user_questions";
   const showDeliveryAction = queue.targetRunId || queue.state === "deferred";
   const showHandoff = !queue.targetRunId || queue.protocol === "legacy" || entry.source?.requiresFreshSession ||
     (queue.steeringDisposition !== "available" && onInterrupt);
@@ -409,14 +428,16 @@ function SortableQueuedMessage({
         <GripVertical className="h-3.5 w-3.5" aria-hidden />
       </button>
 
-      {!messageItem ? <><CornerDownRight
+      {!messageItem ? <>
+      {/* A saved answer to a question card is not a sent message: no message arrow, and a small muted label. */}
+      {questionAnswer ? null : <CornerDownRight
         className="h-3.5 w-3.5 shrink-0 text-muted-foreground"
         aria-hidden
-      />
+      />}
       <div className="flex min-w-24 max-w-full flex-1 flex-col items-start gap-1 overflow-hidden px-1 sm:flex-row sm:items-center sm:gap-2" title={label || undefined}>
         {label ? <MarkdownBody
           replayContent="work"
-          className="w-full min-w-0 line-clamp-2 sm:w-auto sm:flex-1 sm:line-clamp-1 [&_p]:m-0!"
+          className={cn("w-full min-w-0 line-clamp-2 sm:w-auto sm:flex-1 sm:line-clamp-1 [&_p]:m-0!", questionAnswer && "text-xs! text-muted-foreground! [&_p]:text-xs! [&_p]:text-muted-foreground!")}
           linkIssueReferences={false}
           invisibleConstructs={false}
           mediaMode="omit"
@@ -468,6 +489,12 @@ function SortableQueuedMessage({
         <span className="flex shrink-0 items-center gap-1" data-testid={`task-chat-queued-held-${entry.comment.id}`}>
           <span className="px-1 text-xs text-muted-foreground">Queued for next run</span>
           {entry.automaticHold === "next_run" ? deliveryAction : null}
+        </span>
+      ) : conversationMode && !agentStarting && queuedMessageSteersIntoLiveReply({ queue, entry, joinsLiveReply }) ? (
+        // The server steers a plain Send into the live native reply; the agent reads it at its next step.
+        <span className="flex shrink-0 items-center gap-1" data-testid={`task-chat-queued-steers-${entry.comment.id}`}>
+          <span className="px-1 text-xs text-muted-foreground">Sending into this reply</span>
+          {queue.steeringDisposition === "available" ? deliveryAction : null}
         </span>
       ) : conversationMode && queue.steeringDisposition === "temporarily_unavailable" ? (
         <span className="px-1 text-xs text-muted-foreground">{agentStarting ? "Joins this turn when the agent starts"

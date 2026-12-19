@@ -124,6 +124,8 @@ export function normalizeIssueQueuedCommentQueue(
               kind: "interaction" as const, interactionId: response.interactionId,
               interactionKind: response.interactionKind,
               requiresFreshSession: response.requiresFreshSession === true,
+              // The server's one readable line for the receipt ("Answered: <card title>").
+              ...(typeof response.summary === "string" && response.summary.trim() ? { summary: response.summary } : {}),
             } } : {}),
           canEdit: entry?.canEdit === true,
           canDiscard: entry?.canDiscard === true,
