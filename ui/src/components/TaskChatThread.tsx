@@ -2487,8 +2487,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       const readMs = deliveryPointsByRun.get(run.id)?.opening?.atMs;
       // The first input is the stable opening position. A run can be admitted
       // before a later comment joins its starting input; admission is too early.
-      // Older packs retain their original placement, never an ACK boundary.
-      const atMs = readMs && Number.isFinite(readMs) ? readMs : toMs(meta?.createdAt ?? run.createdAt);
+      // With no read point, a run opens at its start, as Paperclip places a turn (never an ACK boundary).
+      const atMs = readMs && Number.isFinite(readMs) ? readMs : toMs(meta?.startedAt ?? meta?.createdAt ?? run.createdAt);
       inputs.set(run.id, {
         atMs,
         placementMs: atMs,
