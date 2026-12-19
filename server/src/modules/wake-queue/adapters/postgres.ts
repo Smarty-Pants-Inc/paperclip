@@ -1334,6 +1334,8 @@ export function createWakeAdmissionReader(rawTx: IssueAdmissionDbTransaction, ad
             sql`${agentWakeupRequests.payload} ->> 'issueId' = ${issueId}`,
             // A run-detail Retry cannot absorb other requests or change sources.
             sql`${agentWakeupRequests.payload}->>'runDetailRetryOfRunId' is null`,
+            // Preserve the original input even if a later Retry now holds the task.
+            sql`${agentWakeupRequests.payload}->>'deferredBehindCapRunId' is null`,
             // A passive handback cannot absorb a newly authorized request:
             // it joins that request's first turn instead of inheriting its start.
             sql`coalesce(${agentWakeupRequests.payload}->'preDispatchInputOnly', 'false'::jsonb) <> 'true'::jsonb`,
