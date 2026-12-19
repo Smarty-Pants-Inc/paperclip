@@ -590,7 +590,7 @@ describe("a stranded task waiting for a shared workspace", () => {
     expect(successors).toEqual(change === "unchanged" ? [{ agentId: f.agentId }] : []);
   }, 15_000);
 
-  it.each(["holder", "waiter", "control plane", "new wake"])("honors a recorded operator Stop even after failure: %s", async target => {
+  it.each(["holder", "waiter", "control plane", "new wake", "earlier request", "later request"])("honors a recorded operator Stop even after failure: %s", async target => {
     const f = await seed("retry");
     await occupyAgent(f);
     const cancellation = requestedRunCancellation({ cancelledByActorType: target === "control plane" ? "system" : "user" }, "Stop");
@@ -598,6 +598,14 @@ describe("a stranded task waiting for a shared workspace", () => {
     await db.update(heartbeatRuns).set({ status: "failed", ...(target === "waiter" ? {} : { errorCode: "native_provider_terminal_failed" }),
       resultJson: sql`${heartbeatRuns.resultJson} || ${JSON.stringify({ cancellation })}::jsonb` }).where(eq(heartbeatRuns.id, target === "waiter" ? f.retryId : f.holderId));
     const heartbeat = heartbeatService(db);
+    if (target === "earlier request" || target === "later request") {
+      // A new human wake can itself meet the old holder while Stop settles.
+      const requestedAt = new Date(target === "later request" ? "2026-12-17T06:55:25Z" : "2026-12-17T06:55:15Z");
+      const [wake] = await db.insert(agentWakeupRequests).values({ companyId: f.companyId, agentId: f.agentId, runId: f.retryId,
+        source: "on_demand", reason: "issue_commented", status: "failed", requestedByActorType: "user", requestedByActorId: "board",
+        requestedAt, payload: { issueId: f.issueId } }).returning();
+      await db.update(heartbeatRuns).set({ wakeupRequestId: wake.id, createdAt: requestedAt, startedAt: requestedAt }).where(eq(heartbeatRuns.id, f.retryId));
+    }
     if (target === "new wake") {
       const [message] = await db.insert(issueComments).values({ companyId: f.companyId, issueId: f.issueId, authorType: "user", authorUserId: "board",
         body: "Continue now", createdAt: new Date("2026-12-17T06:55:25Z") }).returning();
@@ -613,7 +621,8 @@ describe("a stranded task waiting for a shared workspace", () => {
     await heartbeat.checkAssignedWorkInvariant(f);
     const work = await db.select({ status: heartbeatRuns.status }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, f.companyId),
       sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${f.issueId}`, inArray(heartbeatRuns.status, ["queued", "running", "scheduled_retry"])));
-    expect(work).toEqual(target === "new wake" ? [{ status: "queued" }] : target === "control plane" ? [{ status: "scheduled_retry" }] : []);
+    expect(work).toEqual(target === "new wake" ? [{ status: "queued" }]
+      : target === "control plane" || target === "later request" ? [{ status: "scheduled_retry" }] : []);
     expect(await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, f.issueId))).toHaveLength(0);
   });
 
