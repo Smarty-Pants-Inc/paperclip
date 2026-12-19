@@ -173,6 +173,14 @@ impl Rig {
             .join(&self.config.run_id)
     }
 
+    fn manifest(&self) -> Vec<Value> {
+        fs::read_to_string(self.output_dir().join("manifest.jsonl"))
+            .unwrap_or_default()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    }
+
     fn records(&self) -> Vec<Value> {
         let path = self.output_dir().join("pending");
         if !path.exists() {
@@ -217,6 +225,35 @@ fn preserves_a_late_large_result_once_across_restart_and_lost_ack() {
         "late reply needs an immutable record outside the replay cache"
     );
     let record = &records[0];
+    let ledger = rig.manifest();
+    assert_eq!(
+        ledger.len(),
+        2,
+        "one intent and one completion even after replay"
+    );
+    assert_eq!(ledger[0]["state"], "staging");
+    assert_eq!(ledger[1]["state"], "staged");
+    assert_eq!(ledger[0]["seq"], ledger[1]["seq"]);
+    assert_eq!(ledger[0]["bodySha256"], record["sha256"]);
+    assert_eq!(ledger[0]["bodyBytes"], record["bytes"]);
+    assert_eq!(
+        ledger[0]["identity"]["sourceEventId"],
+        reply["sourceEventId"]
+    );
+    let staged = fs::read(
+        rig.output_dir()
+            .join("pending")
+            .join(ledger[0]["fileName"].as_str().unwrap()),
+    )
+    .unwrap();
+    assert_eq!(
+        ledger[1]["archivedJsonSha256"],
+        format!("{:x}", Sha256::digest(&staged))
+    );
+    assert_eq!(ledger[1]["archivedJsonBytes"], staged.len());
+    assert!(!serde_json::to_string(&ledger)
+        .unwrap()
+        .contains("\"body\":"));
     assert_eq!(record["schema"], "trace.tool-output.v1");
     assert_eq!(record["sourceEventId"], reply["sourceEventId"]);
     assert_eq!(record["runId"], rig.config.run_id);
@@ -285,6 +322,9 @@ fn lost_spool_cannot_turn_a_completed_operation_into_a_provider_reply() {
     dirs.recursive(true).create(&path).unwrap();
     fs::write(path.join("pending"), b"not a directory").unwrap();
     let error = rig.try_send("semantic_tool.result", reply).unwrap_err();
+    let ledger = rig.manifest();
+    assert_eq!(ledger.len(), 1, "failed stage leaves a discoverable intent");
+    assert_eq!(ledger[0]["state"], "staging");
     assert!(error.to_string().contains("tool_output_custody"));
     assert!(!error.to_string().contains("do-not-log"));
     let saved: Value =
@@ -473,6 +513,11 @@ fn refuses_the_wrong_origin_and_preserves_conflicting_bytes() {
     let records = rig.records();
     assert!(records.contains(&first));
     assert_eq!(records.len(), 2, "preserve exactly one conflicting record");
+    assert_eq!(
+        rig.manifest().len(),
+        4,
+        "a second delivery of the same conflict adds no new intent"
+    );
 }
 
 #[test]
