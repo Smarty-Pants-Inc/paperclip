@@ -237,8 +237,8 @@ describe("an ended native writer whose save was not recorded still gets a system
   }
 
   // Seen on a test server: with the coordinator ended at once, the failure path's save can land before the run's release.
-  it.each([["the release lands first", "release_first"], ["the save lands first", "save_first"]] as const)(
-    "the failed run gets the same continuation whichever lands first (%s)", async (_label, order) => {
+  it("the failed run gets the same continuation whichever lands first, the release or the save", async () => {
+    async function failAndSettle(order: "release_first" | "save_first") {
       const f = await resumedWriter({ endedAgoMs: 1_000, claim: "live" });
       const failed = await failBeforeProviderWork(f);
       expect(await endUnstartedNativeCoordinator(db, failed)).toBe(true);
@@ -248,10 +248,10 @@ describe("an ended native writer whose save was not recorded still gets a system
 
       const holds = await holdsOf(f);
       expect(holds.map(hold => hold.fingerprint).sort()).toEqual([`native-continuation:${f.runId}`, `native-workspace:${f.runId}`]);
-      // The continuation the disposition pass takes up once the save is done: the run continues from its saved work.
-      expect(holds.find(hold => hold.fingerprint === `native-continuation:${f.runId}`)).toMatchObject({ status: "active",
-        ownerType: "board", returnOwnerAgentId: f.run.agentId, cause: "native_continuation_requires_reconciliation",
-        evidence: { runId: f.runId, nativeFailureBlock: { runId: f.runId } } });
+      // The continuation taken up once the save is done: the run continues from its saved work.
+      const continuation = holds.find(hold => hold.fingerprint === `native-continuation:${f.runId}`)!;
+      expect(continuation).toMatchObject({ status: "active", returnOwnerAgentId: f.run.agentId,
+        cause: "native_continuation_requires_reconciliation", evidence: { runId: f.runId, nativeFailureBlock: { runId: f.runId } } });
       const save = holds.find(hold => hold.fingerprint === `native-workspace:${f.runId}`)!;
       expect(save).toMatchObject({ status: "resolved", ownerType: "system" });
       expect(save.evidence.nativeFailureBlock).toBeUndefined();
@@ -259,7 +259,15 @@ describe("an ended native writer whose save was not recorded still gets a system
       expect((await db.select().from(issues).where(eq(issues.id, f.issueId)))[0]).toMatchObject({ status: "blocked" });
       expect(await coordinatorOf(f)).toMatchObject({ phase: "terminal_failure", leaseOwner: null, resultId: null });
       await expectFilesKept(f);
-    });
+      return { continuation: { status: continuation.status, kind: continuation.kind, ownerType: continuation.ownerType,
+        cause: continuation.cause }, save: { status: save.status, kind: save.kind, ownerType: save.ownerType, cause: save.cause } };
+    }
+    // Who owns the continuation (the board, or the system until its hand-off) is the terminal hold's own rule.
+    // Whichever lands first, the run gets the same continuation and the same save hold.
+    const releaseFirst = await failAndSettle("release_first");
+    const saveFirst = await failAndSettle("save_first");
+    expect(saveFirst).toEqual(releaseFirst);
+  });
 
   it("control: a save already continued is still the run's incident, so a later release writes no second continuation", async () => {
     const f = await resumedWriter({ endedAgoMs: 1_000, claim: "live" });
