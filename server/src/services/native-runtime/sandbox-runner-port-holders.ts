@@ -3,6 +3,7 @@ import { posix } from "node:path";
 import { and, eq, inArray, sql } from "drizzle-orm";
 import { activityLog, heartbeatRuns, type Db } from "@paperclipai/db";
 import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/command-managed-runtime";
+import { logger } from "../../middleware/logger.js";
 import { persistActivity } from "../activity-log.js";
 import { NativePredecessorRetirementUnprovenError } from "./predecessor-retirement.js";
 import { REMOTE_RECOVERY_PROCESS_CHECK_SCRIPT } from "./remote-runner-recovery-diagnostics.js";
@@ -228,17 +229,18 @@ const LINEAGE_REPLAY_SCRIPT = [
   'exec "$binary" reap-lineage --state-dir "$kept.replay" --runner-pid "$pid" --grace-ms 1000 --deadline-ms 5000',
 ].join("\n");
 
-type LineageReap = { verified: boolean; reason: unknown; journals: unknown; signalled: unknown };
+type LineageReap = { verified: boolean; reason: unknown; journals: unknown; signalled: unknown; remaining: unknown };
 
 async function reapLineage(runner: CommandManagedRuntimeRunner, script: string, args: string[]): Promise<LineageReap | null> {
   const reaped = await runner.execute({ command: "sh", args: ["-c", script, "paperclip-runner-lineage-reap", ...args],
     bypassSession: true, timeoutMs: 15_000 }).catch(() => null);
   if (!reaped || reaped.timedOut) return null;
   // A refusal exits non-zero but still prints its report.
-  let report: { verified?: unknown; reason?: unknown; journals?: unknown; signalled?: unknown } | null = null;
+  let report: { verified?: unknown; reason?: unknown; journals?: unknown; signalled?: unknown; remaining?: unknown } | null = null;
   try { report = JSON.parse(reaped.stdout.trim().split("\n").pop() ?? ""); } catch { return null; }
   return report && typeof report === "object" ? { verified: reaped.exitCode === 0 && report.verified === true, reason: report.reason,
-    journals: report.journals, signalled: report.signalled } : null;
+    journals: report.journals, signalled: report.signalled,
+    remaining: Array.isArray(report.remaining) ? report.remaining.slice(0, 32) : undefined } : null;
 }
 
 /**
@@ -254,17 +256,29 @@ async function reapLineage(runner: CommandManagedRuntimeRunner, script: string, 
  */
 export async function sandboxRunnerLineageEnded(input: { db: Db; companyId: string; runner: CommandManagedRuntimeRunner;
   runtimeRoot: string }): Promise<boolean> {
+  const refusal = await sandboxRunnerLineageRefusal(input);
+  // The files stay held and the save is tried again later. The log names the step that refused and, for a
+  // reap, runnerd's own reason and the processes it still saw, so a refusal that repeats can be read.
+  if (refusal) logger.warn({ companyId: input.companyId, ...refusal }, "Sandbox Runner lineage not proven ended; files stay held");
+  return refusal === null;
+}
+
+/** Why the lineage proof refused: the step, the Runner and run it was on, and a reap's own report. */
+type LineageRefusal = { step: string; runnerPid?: number; runId?: string | null; reason?: unknown; remaining?: unknown };
+
+async function sandboxRunnerLineageRefusal(input: { db: Db; companyId: string; runner: CommandManagedRuntimeRunner;
+  runtimeRoot: string }): Promise<LineageRefusal | null> {
   const read = await readRunnerStarts(input.runner, input.runtimeRoot);
-  if (!read) return false;
+  if (!read) return { step: "runner_record_unreadable" };
   const live = read.starts.filter(start => start.boot === read.current).map(start => start.holder);
-  if (!live.length) return true;
+  if (!live.length) return null;
   const ticksOf = new Map(read.starts.map(start => [start.holder, start.ticks]));
   // Never stop the Runner of a run that has not ended.
   const runIds = [...new Set(live.map(holder => holder.runId))];
-  if (runIds.some(runId => !runId || !RUN_ID_PATTERN.test(runId))) return false;
+  if (runIds.some(runId => !runId || !RUN_ID_PATTERN.test(runId))) return { step: "runner_run_unknown" };
   const ended = await input.db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, input.companyId),
     inArray(heartbeatRuns.id, runIds as string[]), inArray(heartbeatRuns.status, ENDED_RUN_STATUSES)));
-  if (ended.length !== runIds.length) return false;
+  if (ended.length !== runIds.length) return { step: "runner_run_not_ended" };
   const binary = posix.join(input.runtimeRoot, "bin", "paperclip-runnerd");
   for (const holder of live) {
     let probe = await probeHolder(input.runner, holder, "TERM");
@@ -273,7 +287,8 @@ export async function sandboxRunnerLineageEnded(input: { db: Db; companyId: stri
       probe = await probeHolder(input.runner, holder, "KILL");
       if (probe === "alive") probe = await waitUntilGone(input.runner, holder, 10_000, 500);
     }
-    if (probe !== "gone") return false;
+    const at = { runnerPid: holder.pid, runId: holder.runId };
+    if (probe !== "gone") return { step: "runner_not_stopped", ...at, reason: probe };
     const state = posix.dirname(holder.identityPath);
     const receipt = { runnerPid: String(holder.pid), runnerInstanceId: holder.runnerInstanceId,
       runnerStartFingerprint: holder.processStartFingerprint };
@@ -286,13 +301,14 @@ export async function sandboxRunnerLineageEnded(input: { db: Db; companyId: stri
       entityId: holder.runId!, runId: holder.runId!,
       details: { ...receipt, journals: reap.journals, signalled: reap.signalled, ...(replayed ? { replayed: true } : {}) } });
     const reaped = await reapLineage(input.runner, LINEAGE_REAP_SCRIPT, [binary, state, String(holder.pid), kept]);
-    if (!reaped) return false;
+    if (!reaped) return { step: "reap_unanswered", ...at };
     if (reaped.verified) {
       await recordReceipt(reaped, false);
       continue;
     }
     // The same Runner, gone on the same boot, whose lineage an earlier reap already proved gone.
-    if (reaped.reason !== "journal_unavailable") return false;
+    if (reaped.reason !== "journal_unavailable")
+      return { step: "reap_refused", ...at, reason: reaped.reason, remaining: reaped.remaining };
     const [earlier] = await input.db.select({ id: activityLog.id }).from(activityLog).where(and(
       eq(activityLog.companyId, input.companyId), eq(activityLog.action, LINEAGE_REAPED_ACTION),
       eq(activityLog.entityType, "heartbeat_run"), eq(activityLog.entityId, holder.runId!),
@@ -302,10 +318,11 @@ export async function sandboxRunnerLineageEnded(input: { db: Db; companyId: stri
     if (earlier) continue;
     // No receipt: that reap's reply may have been lost after it removed the journal. Show the proof again on its copy.
     const replayed = await reapLineage(input.runner, LINEAGE_REPLAY_SCRIPT, [binary, kept, String(holder.pid)]);
-    if (!replayed?.verified) return false;
+    if (!replayed?.verified)
+      return { step: "replay_refused", ...at, reason: replayed?.reason ?? null, remaining: replayed?.remaining };
     await recordReceipt(replayed, true);
   }
-  return true;
+  return null;
 }
 
 function holderSessionDirectory(holder: SandboxRunnerHolder): string {

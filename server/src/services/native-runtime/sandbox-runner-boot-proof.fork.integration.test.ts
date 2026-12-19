@@ -10,6 +10,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { createInterface } from "node:readline";
+import { setTimeout as sleep } from "node:timers/promises";
 import { promisify } from "node:util";
 import { and, eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
@@ -147,7 +148,8 @@ describe("a reopened sandbox proves its Runners ended before their files are sav
   // each Runner of an ended run is stopped by its exact identity, and runnerd's own `reap-lineage` stops what its
   // journal recorded and proves it gone. Each sandbox is a real process tree under an init that adopts its
   // orphans, as a sandbox's init does; the reap runs the built runnerd, as the remote sandbox does.
-  describeWithRunnerd("without a new boot, an ended run's Runner is stopped and its recorded lineage reaped first", () => {
+  // A reap that a machine orphan refuses waits for it and runs again (`sandboxRunner` below), so a case can take longer.
+  describeWithRunnerd("without a new boot, an ended run's Runner is stopped and its recorded lineage reaped first", { timeout: 120_000 }, () => {
     let db: ReturnType<typeof createDb>;
     let database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>> | undefined;
     const inits: number[] = [];
@@ -250,7 +252,30 @@ if(mode==="tool_then_exit")process.exit(0);setInterval(()=>{},1000)`;
     }
     /** The version of runnerd's lineage journal and writer marker schemas. */
     const JOURNAL_VERSION = 1;
-    const lineageEnded = (companyId: string) => sandboxRunnerLineageEnded({ db, companyId, runner, runtimeRoot });
+    /** Every process of this case's sandboxes: each init and every process under it. */
+    const sandboxProcesses = () => new Set(inits.flatMap(init => [init, ...tree(init)]));
+    // A real sandbox's process table holds only the sandbox's processes. Here the sandbox is a directory on the
+    // machine running the suites, so the reap reads that machine's whole table. An orphan that another suite leaves
+    // there after this Runner's last sample cannot be told from one of the Runner's tools, and the reap refuses it
+    // (`unattributed_orphan`), as it must. In the native Runner lane, a suite that runs the real Runner launch script
+    // on the host leaves one: the launch detaches the Runner's stderr trimmer (a double fork), an orphan that loops
+    // every 15 s while its Runner lives. A refusal that names only processes outside this case's sandboxes is the
+    // machine's, not the sandbox's: the sandbox's runner waits up to 20 s for those processes to exit and runs the
+    // reap again, at most four times. Any other refusal, or one that names a process of this sandbox, is returned
+    // as it is.
+    const sandboxRunner: CommandManagedRuntimeRunner = { execute: async input => {
+      for (let attempt = 1; ; attempt++) {
+        const result = await runner.execute(input);
+        if (input.args?.[2] !== "paperclip-runner-lineage-reap" || attempt === 4) return result;
+        let report: { reason?: unknown; remaining?: unknown };
+        try { report = JSON.parse(result.stdout.trim().split("\n").pop() ?? ""); } catch { return result; }
+        const remaining = Array.isArray(report.remaining) ? report.remaining.filter(pid => typeof pid === "number") : [];
+        const own = sandboxProcesses();
+        if (report.reason !== "unattributed_orphan" || !remaining.length || remaining.some(pid => own.has(pid))) return result;
+        for (const until = Date.now() + 20_000; remaining.some(alive) && Date.now() < until;) await sleep(100);
+      }
+    } };
+    const lineageEnded = (companyId: string) => sandboxRunnerLineageEnded({ db, companyId, runner: sandboxRunner, runtimeRoot });
 
     it("stops an ended run's idle Runner that the resume brought back, and nothing it did not record", async () => {
       const box = await sandbox("idle");
@@ -301,7 +326,7 @@ if(mode==="tool_then_exit")process.exit(0);setInterval(()=>{},1000)`;
       // The reap runs to its end in the sandbox, but its reply never comes back.
       let lost = 0;
       const lossy: CommandManagedRuntimeRunner = { execute: async input => {
-        const result = await runner.execute(input);
+        const result = await sandboxRunner.execute(input);
         if (input.args?.[2] === "paperclip-runner-lineage-reap" && lost++ === 0) throw new Error("transport closed");
         return result;
       } };
