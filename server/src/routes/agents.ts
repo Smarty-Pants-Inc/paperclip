@@ -3011,12 +3011,13 @@ function inlineAgentFileMimeType(filename: string): string | null {
   }
 
   async function assertCanManageInstructionsPath(req: Request, targetAgent: { id: string; companyId: string }) {
+    // A rename removes the original file, so it needs the same authority as a deletion.
+    const removesFile = req.method === "DELETE" || (req.method === "PUT" && req.body.renameTo !== undefined);
     await assertCanApplyProtectedAgentChange(
       req,
       targetAgent,
       [agentInstructionsChangeTargetKey(targetAgent.id)],
-      // Peer editing does not authorize deletion. Keep the ordinary grants and consent checks.
-      req.method === "DELETE" ? undefined : "instructions",
+      removesFile ? undefined : "instructions",
     );
   }
 
