@@ -7,6 +7,26 @@ Company-scoped AI connection endpoints manage saved AI provider accounts, router
 pools, and ready AI provider plugins (`ai.providers.provide`) available to board
 users and agents in a company.
 
+## Operator-managed Gemini accounts
+
+For an active board member who manages connections. The agent API cannot call
+these operations. All results are `no-store`. See [Antigravity](../adapters/antigravity.md#operator-managed-host-let-agy-own-google-sign-in)
+for the required operator assignment and verified SSH provider pack.
+
+- `GET /api/companies/{companyId}/ai-connections/agy` lists eligible SSH
+  assignments: `osUser`, `agentId`, `agentName`, `environmentName` and
+  `connectionId`. A new seat has `connectionId: null` and `environmentId`;
+  use the ordinary connection creation POST with that target, its one agent
+  and an `agyAccountEmail` label. The server resolves the approved executable.
+  An existing seat includes `account` (the label, not a verified Google identity)
+  and is available only to its creator while installed on its assigned agent.
+- `GET /api/companies/{companyId}/ai-connections/{connectionId}/agy/status`
+  returns `{ signedIn, creditsOff }`. No CLI output or credentials are returned.
+- `POST /api/companies/{companyId}/ai-connections/{connectionId}/agy/credits-off`
+  takes `{}` and returns the same status after changing and checking both preferences.
+  Only `creditsOff: true` confirms both settings. An unavailable host or a failed
+  settings edit returns `422`; an inaccessible assignment returns `403`.
+
 ## List AI Connections
 
 ```

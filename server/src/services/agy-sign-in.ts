@@ -15,13 +15,17 @@ const assignments = z.array(z.object({
 
 export type AgySignIn = Omit<z.infer<typeof assignments>[number], "companyId" | "agentId">;
 
+export function agyAssignments(): z.infer<typeof assignments> {
+  const configured = process.env.PAPERCLIP_AGY_SIGN_INS;
+  if (!configured) return [];
+  try { return assignments.parse(JSON.parse(configured)); }
+  catch { throw unprocessable("Invalid PAPERCLIP_AGY_SIGN_INS configuration."); }
+}
+
 /** Neither a second SSH environment nor a different executable makes a new account. */
 export function requireAgySignIn(companyId: string, agentId: string, selection: Omit<AgySignIn, "agyHome">): AgySignIn {
-  const configured = process.env.PAPERCLIP_AGY_SIGN_INS;
-  if (configured) {
-    let seats: z.infer<typeof assignments>;
-    try { seats = assignments.parse(JSON.parse(configured)); }
-    catch { throw unprocessable("Invalid PAPERCLIP_AGY_SIGN_INS configuration."); }
+  const seats = agyAssignments();
+  if (seats.length) {
     const seat = seats.find(s => s.companyId === companyId && s.agentId === agentId
       && s.agyOsUser === selection.agyOsUser && s.agyEnvironmentId === selection.agyEnvironmentId
       && s.agyPath === selection.agyPath);
