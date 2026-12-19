@@ -77,7 +77,7 @@ describeEmbeddedPostgres("admission during a warm close", () => {
   // The native CI lane promises the binaries. Missing binaries there are a failure, not a skip.
   const runCase = process.env.PAPERCLIP_CI_NATIVE_RUNNER_LANE === "1" ? it : realProcessIt;
   const stopCases = ["heartbeat retry", "agent pause", "interrupting comment", "reopened dependency", "company pause", "released subtree pause", "concurrent subtree resume",
-    "explicit resume worker first", "explicit resume route first"];
+    "explicit resume worker first", "explicit resume route first", "explicit resume second pause worker first"];
   runCase.each([...stopCases, "already closed", "failed turn", "idle timer"])("keeps the exact owner through collection: %s", async scenario => {
     const stopCase = stopCases.includes(scenario);
     const idle = scenario === "idle timer" || stopCase;
@@ -421,18 +421,25 @@ describeEmbeddedPostgres("admission during a warm close", () => {
               const { issueTreeControlRoutes } = await import("../../routes/issue-tree-control.js");
               const app = routeApp(db, { type: "board", source: "session", userId: member, companyIds: [companyId],
                 memberships: [{ companyId, membershipRole: "owner", status: "active" }], isInstanceAdmin: true }, issueTreeControlRoutes);
-              const resume = () => request(app).post(`/api/issues/${issueId}/tree-holds/${pause.hold.id}/release`)
+              let releasedHoldId = pause.hold.id;
+              if (scenario.includes("second pause")) {
+                await tree.releaseHold(companyId, issueId, pause.hold.id, { actor });
+                const second = await tree.createHold(companyId, issueId, { mode: "pause", actor });
+                expect(second.preview.activeRuns).toEqual([]);
+                releasedHoldId = second.hold.id;
+              }
+              const resume = () => request(app).post(`/api/issues/${issueId}/tree-holds/${releasedHoldId}/release`)
                 .send({ metadata: { wakeAgents: true } }).then(response => response);
               let finishRestart!: () => void;
               holdRestart = new Promise<void>(resolve => { finishRestart = resolve; });
               closeProcessRunAdmission();
               try {
                 let response: ReturnType<typeof resume> | undefined;
-                if (scenario === "explicit resume worker first") {
+                if (scenario.endsWith("worker first")) {
                   // Pause the HTTP route after the hold's release commits, before its own wake pass.
-                  await db.execute(sql.raw(`create function hold_release_activity() returns trigger language plpgsql as $$
+                  await db.execute(sql.raw(`create or replace function hold_release_activity() returns trigger language plpgsql as $$
                     begin perform pg_advisory_xact_lock(hashtext(new.entity_id)); return new; end $$;
-                    create trigger hold_release_activity before insert on activity_log for each row
+                    create or replace trigger hold_release_activity before insert on activity_log for each row
                     when (new.action = 'issue.tree_hold_released' and new.entity_id = '${issueId}') execute function hold_release_activity()`));
                   await db.transaction(async tx => {
                     const [lock] = await tx.execute(sql`select pg_backend_pid() as pid, pg_advisory_xact_lock(hashtext(${issueId}))`);
