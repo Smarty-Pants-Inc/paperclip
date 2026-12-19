@@ -181,7 +181,7 @@ const support = await getEmbeddedPostgresTestSupport();
     await f.end();
     const queued = () => db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.status, "queued")));
     const presented: string[] = [];
-    const openingBodies: string[] = [];
+    const openingBodies: unknown[] = [];
     if (reply === "edit before start") await reviseOpening(f);
     for (let turn = 0; turn < 3; turn++) {
       const next = await queued();
