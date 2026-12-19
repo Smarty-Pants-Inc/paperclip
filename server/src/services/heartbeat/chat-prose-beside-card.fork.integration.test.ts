@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { and, eq } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
-  agents, agentWakeupRequests, authUsers, companies, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS,
+  agents, agentWakeupRequests, authUsers, chatCompletionDeliveries, chatTaskHandoffs, companies, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS,
   heartbeatRunEvents, heartbeatRuns, issueComments, issues, issueThreadInteractions, type Db,
 } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
@@ -59,7 +59,7 @@ describe.skipIf(!support.supported)("live completion of a chat with its own card
     });
   }
 
-  async function liveRun(setting: string | undefined, withProse = true) {
+  async function liveRun(setting: string | undefined, prose: "final" | "commentary" | "none" = "final", report = false) {
     vi.stubEnv("PAPERCLIP_CHAT_PROSE_BESIDE_CARD", setting);
     const [company] = await db.insert(companies).values({ name: "Completion", issuePrefix: `CPB${randomUUID().slice(0, 6)}` }).returning();
     const companyId = company.id;
@@ -68,23 +68,34 @@ describe.skipIf(!support.supported)("live completion of a chat with its own card
     const [wake] = await db.insert(agentWakeupRequests).values({ companyId, agentId, source: "on_demand", status: "claimed" }).returning();
     const [issue] = await db.insert(issues).values({ companyId, title: "Chat", status: "in_progress", assigneeAgentId: agentId,
       responsibleUserId: "local-board", conversationAgentId: agentId, conversationUserId: "local-board", conversationState: "active" }).returning();
-    const sessionId = randomUUID();
+    const sessionId = randomUUID(), turnId = randomUUID();
+    const deliveryId = report ? randomUUID() : null;
+    const items = [
+      { id: `${turnId}:input:opening`, kind: "userMessage", text: "Which model?" },
+      ...(prose === "none" ? [] : [{ id: `${turnId}:m1:b1`, kind: "agentMessage", text: answer,
+        channel: prose === "final" ? "final" : "progress", providerPhase: prose === "final" ? "final_answer" : "commentary" }]),
+      { id: `${turnId}:tool:card`, kind: "dynamicToolCall" },
+      { id: `${turnId}:interrupt:1`, kind: "interrupt_acknowledgement" },
+    ];
     const [run] = await db.insert(heartbeatRuns).values({ companyId, agentId, wakeupRequestId: wake.id, status: "running", runtimeMode: "native",
       nativeIssueId: issue.id, nativeSessionId: sessionId, responsibleUserId: "local-board",
-      nextEventSeq: withProse ? 2 : 1, // The completed provider item below occupies sequence 1.
-      contextSnapshot: { issueId: issue.id, conversationSessionGeneration: 0 } }).returning();
+      nextEventSeq: items.length + 1, contextSnapshot: { issueId: issue.id, conversationSessionGeneration: 0,
+        ...(deliveryId ? { chatCompletionDeliveryIds: [deliveryId] } : {}) } }).returning();
     await issueThreadInteractionService(db).create(issue, { kind: "ask_user_questions", sourceRunId: run.id, continuationPolicy: "wake_assignee",
       payload: { version: 1, questions: [{ id: "model", prompt: "Which model?", selectionMode: "single", required: true,
         options: [{ id: "flash", label: "Flash" }] }] } }, { agentId, runId: run.id });
-    if (withProse) {
-      const sourceEventId = `${run.id}:1`;
-      const itemId = randomUUID();
-      await db.insert(heartbeatRunEvents).values({ companyId, runId: run.id, agentId, seq: 1, eventType: "item.completed",
+    for (const [index, { id: itemId, ...payload }] of items.entries()) {
+      const seq = index + 1, sourceEventId = `${run.id}:${seq}`;
+      await db.insert(heartbeatRunEvents).values({ companyId, runId: run.id, agentId, seq, eventType: "item.completed",
         stream: "system", level: "info", sourceEventId, protocolSchemaVersion: 1,
         payload: { prpEvent: { schema: "paperclip.prp.event.v1", schemaVersion: 1, eventType: "item.completed", sourceKind: "runner",
-          sourceEventId, runId: run.id, normalizedSessionId: sessionId, turnId: randomUUID(), itemId,
-          payload: { kind: "agentMessage", channel: "final", text: answer,
-            item: { id: itemId, type: "agentMessage", status: "completed", channel: "final" } } } } });
+          sourceEventId, runId: run.id, normalizedSessionId: sessionId, turnId, itemId,
+          payload: { ...payload, item: { id: itemId, type: payload.kind, status: "completed" } } } } });
+    }
+    if (deliveryId) {
+      const [task] = await db.insert(issues).values({ companyId, title: "Task", status: "done", completedAt: new Date() }).returning();
+      await db.insert(chatTaskHandoffs).values({ companyId, taskId: task.id, conversationId: issue.id, agentId, sessionGeneration: 0 });
+      await db.insert(chatCompletionDeliveries).values({ id: deliveryId, companyId, taskId: task.id, statusVersion: 1, status: "queued", targetRunId: run.id });
     }
     const input = {
       run, agent, issueId: issue.id, issueRef: issue, signal: new AbortController().signal,
@@ -113,7 +124,10 @@ describe.skipIf(!support.supported)("live completion of a chat with its own card
     const cards = await db.select({ status: issueThreadInteractions.status }).from(issueThreadInteractions).where(eq(issueThreadInteractions.issueId, issue.id));
     expect(cards).toEqual([{ status: "pending" }]);
     expect(after.conversationState).toBe("waiting");
-    return { posted: posted.map(comment => comment.body), decision: saved.resultJson?.presentationDecision };
+    const notices = await db.select().from(issueComments).where(and(eq(issueComments.issueId, issue.id), eq(issueComments.authorType, "system")));
+    const [delivery] = deliveryId ? await db.select().from(chatCompletionDeliveries).where(eq(chatCompletionDeliveries.id, deliveryId)) : [];
+    return { posted: posted.map(comment => comment.body), decision: saved.resultJson?.presentationDecision,
+      notices: notices.map(comment => comment.body), deliveryStatus: delivery?.status };
   }
 
   it("posts the final message once and leaves the card pending", async () => {
@@ -122,8 +136,23 @@ describe.skipIf(!support.supported)("live completion of a chat with its own card
     expect(settled.decision).toMatchObject({ chosenSource: "final_agent_message", commentAction: "create" });
   }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
 
-  it("posts no message for a card alone", async () => {
-    expect((await liveRun("1", false)).posted).toEqual([]);
+  it("shows the parked turn's commentary once without claiming a reply or a queued completion report", async () => {
+    const settled = await liveRun("1", "commentary", true);
+    expect(settled.posted).toEqual([answer]);
+    expect(settled.decision).toMatchObject({ commentId: null, commentAction: "none" });
+    expect(settled.deliveryStatus).toBe("queued");
+    expect(settled.notices).toEqual([]);
+  }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
+
+  it("leaves commentary in the run log by default", async () => {
+    expect((await liveRun(undefined, "commentary")).posted).toEqual([]);
+  }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
+
+  it("posts only the fixed notice for a card alone", async () => {
+    const settled = await liveRun("1", "none");
+    expect(settled.posted).toEqual([]);
+    expect(settled.notices).toHaveLength(1);
+    expect(settled.notices[0]).toContain("Waiting for you:");
   }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
 
   it("leaves the response with the card by default", async () => {
