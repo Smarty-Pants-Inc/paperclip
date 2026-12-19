@@ -236,6 +236,23 @@ function pendingResumePredicate(staleBefore: Date) {
       sql`(${heartbeatRuns.resultJson}->'treeHoldResume'->>'claimedAt')::timestamptz <= ${staleBefore.toISOString()}::timestamptz`));
 }
 
+/** A delayed Stop receipt can leave the interrupted run already claimed when
+ * the board releases its pause. Join that claim even if the delivery worker
+ * has started a newer run since release. Never send a second plain wake. */
+export async function resumeClaimedPauseMember(db: Db, input: {
+  companyId: string; issueId: string; agentId: string; interruptedRunId: string; wakeup: Wakeup;
+}) {
+  const [run] = await db.select({ id: heartbeatRuns.id, companyId: heartbeatRuns.companyId, agentId: heartbeatRuns.agentId,
+    status: heartbeatRuns.status, createdAt: heartbeatRuns.createdAt, resultJson: heartbeatRuns.resultJson,
+    issueId: sql<string>`coalesce(${heartbeatRuns.issueId}::text, ${heartbeatRuns.contextSnapshot}->>'issueId')`,
+  }).from(heartbeatRuns).where(and(eq(heartbeatRuns.id, input.interruptedRunId), eq(heartbeatRuns.companyId, input.companyId),
+    eq(heartbeatRuns.agentId, input.agentId), eq(heartbeatRuns.status, "cancelled")));
+  if (!run || run.issueId !== input.issueId) return false;
+  const claim = run.resultJson?.treeHoldResume as { state?: string; awaitingDispatch?: boolean } | undefined;
+  if (claim?.state === "pending" && claim.awaitingDispatch) await deliverPendingPage(db, input.wakeup, new Date(), [run]);
+  return claim?.state === "pending" || claim?.state === "delivered";
+}
+
 /** True while a claimed resume has no durable receipt yet. */
 export async function hasPendingPauseResume(db: Db) {
   const [row] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns)

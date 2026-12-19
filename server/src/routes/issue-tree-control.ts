@@ -1,13 +1,14 @@
 import { Router } from "express";
 import type { Request, Response } from "express";
 import {
+  heartbeatRuns,
   issues as issueRows,
   type Db,
 } from "@paperclipai/db";
-import { and, eq, inArray, isNotNull } from "drizzle-orm";
+import { and, eq, inArray, isNotNull, sql } from "drizzle-orm";
 import { getExecutionBlocker } from "../services/execution-blocker.js";
 import { stopTaskPauseTurn } from "../services/pause-turn-before-cancel.js";
-import { resumePauseInterruptedWork as resumeInterruptedWork } from "../services/issue-tree-resume.js";
+import { resumeClaimedPauseMember, resumePauseInterruptedWork as resumeInterruptedWork } from "../services/issue-tree-resume.js";
 import { ISSUE_TREE_RESUME_EXECUTABLE_STATUSES } from "../services/issue-tree-control.js";
 import { conflict } from "../errors.js";
 import {
@@ -486,6 +487,7 @@ export function issueTreeControlRoutes(
 
       // Releasing a pause does not authorize replay of uncertain provider actions.
       // Check before release so a rejected wake leaves the subtree paused.
+      const pendingAtRelease = new Map<string, string>();
       if (req.body.metadata?.wakeAgents === true) {
         const activeHold = await treeControlSvc.getHold(root.companyId, holdId);
         const issueIds =
@@ -493,12 +495,20 @@ export function issueTreeControlRoutes(
             ? (activeHold.members ?? []).map((member) => member.issueId)
             : [];
         if (issueIds.length > 0) {
-          const candidates = await db.select({ id: issueRows.id, identifier: issueRows.identifier })
+          // A second pause can cover a restart with no active snapshot run.
+          // Once released, its worker can make a newer run the latest one.
+          const candidates = await db.select({ id: issueRows.id, identifier: issueRows.identifier,
+            pendingRun: sql<string | null>`(select case when r.status = 'cancelled'
+              and r.result_json #>> '{treeHoldResume,state}' = 'pending' then r.id end
+              from ${heartbeatRuns} r where r.company_id = ${root.companyId}
+                and (r.issue_id = ${issueRows}.id or (r.issue_id is null and r.context_snapshot->>'issueId' = ${issueRows}.id::text))
+              order by r.created_at desc limit 1)` })
             .from(issueRows).where(and(
               eq(issueRows.companyId, root.companyId), inArray(issueRows.id, issueIds),
               inArray(issueRows.status, ISSUE_TREE_RESUME_EXECUTABLE_STATUSES), isNotNull(issueRows.assigneeAgentId),
             ));
           for (const task of candidates) {
+            if (task.pendingRun) pendingAtRelease.set(task.id, task.pendingRun);
             const blocked = await getExecutionBlocker(db, root.companyId, task.id);
             if (blocked) throw conflict(`Cannot wake ${task.identifier ?? "this task"}: ${blocked.nextAction}`);
           }
@@ -539,9 +549,9 @@ export function issueTreeControlRoutes(
       });
 
       const wakeFailures: Array<{ issueId: string; message: string }> = [];
-      // A task whose live turn this pause stopped is restarted by the resume pass below, once, with the
-      // messages its turn stop held; a plain wake here would start it without them.
-      const turnStopMembers: string[] = [];
+      // Restart interrupted work through its existing claim, once, carrying any
+      // messages the turn stop held. Use a plain wake only for other members.
+      const interruptedMembers: string[] = [];
       if (hold.mode === "pause" && req.body.metadata?.wakeAgents === true) {
         for (const member of hold.members ?? []) {
           try {
@@ -556,10 +566,16 @@ export function issueTreeControlRoutes(
             // The snapshot may predate reopening a task or releasing another
             // pause. Current task state and remaining holds govern execution.
             if (await treeControlSvc.getActivePauseHoldGate(root.companyId, issue.id)) continue;
-            if ((await treeControlSvc.findOwedPauseResume(root.companyId, issue.id))?.turnStopped) {
-              turnStopMembers.push(issue.id);
+            const interruptedRunId = pendingAtRelease.get(issue.id) ?? member.activeRunId;
+            const owed = await treeControlSvc.findOwedPauseResume(root.companyId, issue.id);
+            if (owed?.turnStopped || (owed && owed.interruptedRunId === interruptedRunId)) {
+              interruptedMembers.push(issue.id);
               continue;
             }
+            if (interruptedRunId && await resumeClaimedPauseMember(db, {
+              companyId: root.companyId, issueId: issue.id, agentId: issue.assigneeAgentId,
+              interruptedRunId, wakeup: heartbeat.wakeup,
+            })) continue;
             await heartbeat.wakeup(issue.assigneeAgentId, {
               source: "assignment",
               triggerDetail: "system",
@@ -609,7 +625,7 @@ export function issueTreeControlRoutes(
       // tasks outside the snapshot whose work a gate refused for this hold.
       if (hold.mode === "pause") {
         wakeFailures.push(...await resumePauseInterruptedWork(root, hold.id, actor,
-          { skipMembers: req.body.metadata?.wakeAgents === true, owedMembers: turnStopMembers }));
+          { skipMembers: req.body.metadata?.wakeAgents === true, owedMembers: interruptedMembers }));
       }
 
       res.json({ ...hold, ...(wakeFailures.length ? { wakeFailures } : {}) });
