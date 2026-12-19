@@ -264,15 +264,13 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
             if (landed) await releaseEdges.readBack(lease.commit, landed.attempt, landed.conclusion);
             let posted = receipt;
             if (!posted) {
-              if (review && status === "completed") {
-                // Keep the attempt binding, and its ledger attempt, even if the reply never arrives.
-                const recorded = { ...write, attempt: releaseAttempt };
-                await lease.commit(async (tx) => {
-                  await tx.update(chatActions).set({ result: { ...fresh.result, unconfirmedWrite: recorded } })
-                    .where(actionScope);
-                });
-                unconfirmed = recorded;
-              }
+              // Keep every write's binding, and its ledger attempt, even if the reply never arrives.
+              const recorded = { ...write, attempt: releaseAttempt };
+              await lease.commit(async (tx) => {
+                await tx.update(chatActions).set({ result: { ...fresh.result, unconfirmedWrite: recorded } })
+                  .where(actionScope);
+              });
+              unconfirmed = recorded;
               await releaseEdges.intent(lease.commit);
               posted = await request<{ id: number; html_url: string }>(
                 check ? `/check-runs/${check.id}` : "/check-runs",

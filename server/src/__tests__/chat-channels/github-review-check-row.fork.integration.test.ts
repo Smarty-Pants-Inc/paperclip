@@ -667,6 +667,25 @@ describeEmbeddedPostgres("GitHub review checks on an unchanged pull request head
     expect(await f.action(f.first)).toMatchObject({ status: "processed", result: { state: "error" } });
   });
 
+  it.each(["refusal's completed", "review's in-progress"])(
+    "settles the release ledger once a %s write is read back after a lost reply", async kind => {
+      const f = await releaseFixture();
+      if (kind === "refusal's completed") {
+        await h.db.update(chatIdentityLinks).set({ status: "revoked", revokedAt: new Date() })
+          .where(and(eq(chatIdentityLinks.companyId, f.companyId), eq(chatIdentityLinks.endpointId, f.endpointId)));
+        f.pull.draft = false;
+        expect((await f.reopen(randomUUID())).status).toBe(200);
+      } else await f.begin();
+      f.failNext("POST", "lost");
+      await f.dispatchChecks();
+      await f.dispatchChecks();
+      expect({ writes: f.writes, edges: await f.edges() }).toEqual({
+        writes: [kind === "refusal's completed" ? "POST 5001 completed" : "POST 5001 in_progress"],
+        edges: ["pcr_intent intent", "pcr_unknown outcome", "pcr_non_pass resolved"],
+      });
+      expect((await f.resolveUnknown()).resolved).toBeNull();
+    });
+
   it("adopts its unfinished run when the repository turns private mid-review", async () => {
     const f = await fixture();
     Object.assign(f.pull.base, { repo: { id: 97531, private: true, visibility: "private" } });

@@ -58,7 +58,7 @@ export function githubReviewCheckTarget(
   return { check, externalId, nonPrivateDetailsUrl: GITHUB_REVIEW_SETUP_GUIDE_URL };
 }
 
-// A terminal check write this action sent without seeing the reply: the run it
+// A check write this action sent without seeing the reply: the run it
 // PATCHed, or the newest listed run (null for none) when it POSTed a new one.
 // It also keeps a digest of what it sent and, once recorded, the release
 // ledger attempt that bracketed the send.
