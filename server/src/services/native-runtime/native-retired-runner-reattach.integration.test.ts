@@ -36,7 +36,7 @@ import { claimNativeRestartRecoveries, currentNativeControllerIdentity } from ".
 import { insertMigratedNativeRunnerCheckpoint, nativeRunnerNeverAuthenticated, registerNativeRunnerCheckpoint, restoreNativeRunnerCheckpoint } from "./native-runner-checkpoint.js";
 import { NATIVE_RUNNER_RETIREMENT_SCHEMA } from "./native-runner-retirement.js";
 import { currentControllerProcess } from "../controller-process-identity.js";
-import { createReusableLeaseHandoff } from "../environment-lease-handoff.js";
+import { createReusableLeaseHandoff, lockLeaseAllocation } from "../environment-lease-handoff.js";
 import { environmentService } from "../environments.js";
 import { appendHeartbeatRunEvent } from "../heartbeat-run-events.js";
 import { PROCESS_IDENTITY_RECORDED, PROCESS_START_REQUESTED } from "../native-process-start-events.js";
@@ -55,6 +55,7 @@ type Case = {
   publisher?: "A" | "B" | "third";
   race?: "cleanup" | "active" | "bound";
   stopRace?: "cleanup" | "cancel" | "rollback";
+  ticketRace?: "allocation" | "recheck" | "missing";
   publicationConflict?: "digest" | "processIdentity" | "handoff" | "turn" | "exit" | "sourceBox" | "task" | "workReceipt";
   /** The retired Runner's exit was recorded by a successor (process_exit). */
   stopProven: boolean;
@@ -344,7 +345,7 @@ describe.skipIf(!support.supported)("reattach of a proven-exited retired Runner 
     const logs: string[] = [];
     let passedMigration = false, error: string | null = null, errorName: string | null = null, witness: string[] = [];
     let proof: Parameters<typeof ex.withRetiredAttachLaunch>[0]["receipt"] | undefined;
-    if (c.race || c.stopRace) {
+    if (c.race || c.stopRace || c.ticketRace) {
       expect(claim?.kind).toBe("reattach_remote_runner");
       // The same conversion as leaveRetiredRunner, after the recorded exit. Use
       // migration's actual receipt at the launch fence, with a registered core.
@@ -392,19 +393,50 @@ describe.skipIf(!support.supported)("reattach of a proven-exited retired Runner 
         expectedRunnerDigest: `sha256:${createHash("sha256").update("probe").digest("hex")}`, identity });
       try {
         await registerNativeRunnerCheckpoint({ db, binding, bootId: controller.bootId, authority: live });
-        live.issueBootstrapTicket();
+        live.issueBootstrapTicket(c.ticketRace ? 1_000 : 60_000);
         // Under external persistence the state read is the published snapshot: publish the refresh first, as launch does.
         await live.flushCheckpoint();
         const state = live.store.state as unknown as Record<string, unknown>;
-        const tickets = Object.values((state.tickets ?? {}) as Record<string, { usedAt?: unknown }>);
+        const tickets = Object.values((state.tickets ?? {}) as Record<string, { usedAt?: unknown; expiresAtUnixMs: number }>);
+        const ticketExpiresAt = tickets[0]!.expiresAtUnixMs;
+        const ticketDeadline = ticketExpiresAt - (c.ticketRace ? 250 : 20_000);
         const localFile = JSON.parse(readFileSync(join(root, "control-plane", "control-plane-state.json"), "utf8"));
         if (attach && c.publisher === "B" && c.backupOwner === "A") {
           expect(holds({ ...state, ackedSourceSeq: 1 }, identity, attach)).toBe(false);
           expect(holds({ ...state, tickets: { used: { usedAt: at(0).toISOString() } } }, identity, attach)).toBe(false);
           expect(holds({ ...state, commands: [] }, identity, attach)).toBe(false);
         }
+        if (c.ticketRace === "missing" && proof) {
+          const fence = { db, execution, root, receipt: proof, ticketDeadline: null, currentJournal: () => live.store.state as unknown as Record<string, unknown> };
+          let starts = 0;
+          await expect(ex.withRetiredAttachLaunch(fence, async () => { starts++; })).rejects.toThrow("retired_attachment_ticket_missing");
+          expect(starts).toBe(0);
+        } else if (c.ticketRace && proof) {
+          // The transport captured the first ticket. A later unused one must not extend that dispatch.
+          live.issueBootstrapTicket(60_000);
+          await live.flushCheckpoint();
+          const fence = { db, execution, root, receipt: proof, ticketDeadline, currentJournal: () => live.store.state as unknown as Record<string, unknown> };
+          let starts = 0;
+          const rollback = new Error("fixture writer rolls back");
+          let outcome: Promise<unknown> | undefined;
+          await db.transaction(async writer => {
+            if (c.ticketRace === "allocation") await lockLeaseAllocation(writer, { companyId, provider: "boat", providerLeaseId: boxB });
+            else await writer.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(eq(heartbeatRuns.id, b)).for("update");
+            const pid = (await writer.execute<{ pid: number }>(sql`select pg_backend_pid() as pid`))[0]!.pid;
+            let refused = false;
+            outcome = ex.withRetiredAttachLaunch(fence, async () => { starts++; }).catch((error: unknown) => { refused = true; return error; });
+            await expect.poll(async () => (await db.execute(sql`select pid from pg_stat_activity where datname = current_database()
+              and ${pid} = any(pg_blocking_pids(pid))`)).length).toBe(1);
+            await expect.poll(() => refused || Date.now() >= ticketExpiresAt, { timeout: 5_000 }).toBe(true);
+            throw rollback;
+          }).catch(error => { if (error !== rollback) throw error; });
+          const refusal = await outcome;
+          expect(starts).toBe(0);
+          expect(refusal).toMatchObject({ message: expect.stringContaining(c.ticketRace === "allocation"
+            ? "retired_attachment_allocation_timeout" : "retired_attachment_ticket_expired") });
+        }
         if (c.stopRace && proof) {
-          const fence = { db, execution, root, receipt: proof, currentJournal: () => live.store.state as unknown as Record<string, unknown> };
+          const fence = { db, execution, root, receipt: proof, ticketDeadline, currentJournal: () => live.store.state as unknown as Record<string, unknown> };
           const rollback = new Error("fixture writer rolls back");
           const blocked = (pid: number) => db.execute<{ pid: number }>(sql`select pid from pg_stat_activity
             where datname = current_database() and ${pid} = any(pg_blocking_pids(pid))`);
@@ -436,7 +468,7 @@ describe.skipIf(!support.supported)("reattach of a proven-exited retired Runner 
           expect(starts).toBe(c.stopRace === "rollback" ? 1 : 0);
         }
         if (c.race && proof) {
-          const fence = { db, execution, root, receipt: proof, currentJournal: () => live.store.state as unknown as Record<string, unknown> };
+          const fence = { db, execution, root, receipt: proof, ticketDeadline, currentJournal: () => live.store.state as unknown as Record<string, unknown> };
           const allocation = { companyId, environmentId, provider: "boat", providerLeaseId: boxB };
           let inserting: Promise<void> | undefined;
           let committed = false;
@@ -555,10 +587,17 @@ describe.skipIf(!support.supported)("reattach of a proven-exited retired Runner 
     expect(o.error).toBe("runner_state_identity_mismatch: authority_indeterminate");
   }, 120_000);
 
+  it.each(["allocation", "recheck", "missing"] as const)("refuses a stale or missing launch ticket (%s)", async ticketRace => {
+    const o = await runCase(`t${ticketRace}`, { backupOwner: "A", stopProven: true, personStop: false, reusable: "handoff",
+      noIncarnation: true, publisher: "B", ticketRace });
+    expect(o.passedMigration).toBe(true);
+  }, 60_000);
+
   it.each(["cleanup", "cancel", "rollback"] as const)("launch and same-task cleanup cannot deadlock Stop (%s)", async stopRace => {
     const o = await runCase(`c${stopRace}`, { backupOwner: "A", stopProven: true, personStop: false, reusable: "handoff",
       noIncarnation: true, publisher: "B", stopRace });
     expect(o.dispatch?.live).toBe(true);
+    if (stopRace === "cancel") expect(o.after.runStatus).toBe("cancelled");
   }, 60_000);
 
   it.each(["cleanup", "active", "bound"] as const)("holds the allocation through launch against a concurrent %s insert", async race => {
