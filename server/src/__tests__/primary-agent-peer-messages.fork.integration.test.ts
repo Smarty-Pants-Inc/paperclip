@@ -1,17 +1,21 @@
 // test-budget:allow-standalone-db: exercise the authenticated agent routes and the company and private project boundaries together.
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
-  agentConfigRevisions, agents, agentTaskSessions, agentWakeupRequests, authUsers, companyMemberships,
+  activityLog, agentConfigRevisions, agents, agentTaskSessions, agentWakeupRequests, authUsers, companyMemberships,
   heartbeatRunEvents, heartbeatRuns, instanceUserRoles, issueRecoveryActions,
   issueComments, issues, principalPermissionGrants, projects, userCompanyPreferences,
 } from "@paperclipai/db";
 import type { Request } from "express";
 import { createLocalAgentJwt } from "../agent-auth-jwt.js";
 import { assertMayWriteConversation, gatedIssueById } from "../routes/primary-agent-gates.js";
+import { agentFileStore } from "../services/agent-file-store.js";
+import {
+  authorizationService, canActorReadIssuePrivacy, canActorReadProjectPrivacy, issueReadSqlCondition, projectReadSqlCondition,
+} from "../services/authorization.js";
+import { getRunLogStore } from "../services/run-log-store.js";
 import { shouldResetTaskSessionForWake } from "../services/heartbeat/run-state.js";
-import { authorizationService } from "../services/authorization.js";
 import { buildPaperclipWakePayload } from "../services/heartbeat/run-preparation.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
 import { recoveryPostgresSupport } from "./helpers/recovery-postgres.js";
@@ -408,6 +412,191 @@ describe.skipIf(!recoveryPostgresSupport.supported)("primary agents acting for d
     expect(await call(`/issues/${chat}/comments`, { body: "Restricted source" })).toBe(403);
   });
 
+  it("does not extend company scope or open user secrets", async () => {
+    const { companyId, foreignCompanyId, call } = await conversation("owner", "private");
+    const otherAgent = randomUUID(), foreign = randomUUID();
+    await server.db.insert(agents).values({ companyId: foreignCompanyId, id: otherAgent, name: "Other company", status: "idle" });
+    await server.db.insert(issues).values({ id: foreign, companyId: foreignCompanyId, title: "Separate company" });
+    expect([403, 404]).toContain(await call(`/companies/${companyId}/me/user-secrets`));
+    for (const read of ["task-sessions", "runtime-state"]) {
+      expect([403, 404]).toContain(await call(`/agents/${otherAgent}/${read}`));
+    }
+    expect([403, 404]).toContain(await call(`/agents/${otherAgent}/wakeup`, { source: "on_demand" }));
+    expect([403, 404]).toContain(await call(`/agents/${otherAgent}/pause`, {}));
+    expect([403, 404]).toContain(await call(`/issues/${foreign}`));
+    expect([403, 404]).toContain(await call(`/issues/${foreign}/comments`, { body: "Not a peer message" }));
+    expect([403, 404]).toContain(await call(`/issues/${foreign}/access-grants`));
+  });
+
+  it("does not use owner-primary visibility to delete another person's private task or project", async () => {
+    const { companyId, person, responseFor } = await conversation("owner", "open");
+    const { db } = server;
+    const project = randomUUID(), task = randomUUID();
+    await db.insert(projects).values({ id: project, companyId, name: "Private project", visibility: "private", privacyOwnerUserId: person });
+    await db.insert(issues).values({ id: task, companyId, title: "Private task", visibility: "private",
+      privacyRootIssueId: task, responsibleUserId: person });
+    // Roll back even on a regression: reaching either foreign key is not an authorization refusal.
+    await db.execute(sql`create table test_keep_private_rows (
+      task uuid references issues(id) on delete restrict, project uuid references projects(id) on delete restrict)`);
+    await db.execute(sql`insert into test_keep_private_rows values (${task}, ${project})`);
+    for (const path of [`/issues/${task}`, `/projects/${project}`]) {
+      expect((await responseFor(path)).status, `read ${path}`).toBe(200);
+      expect.soft((await responseFor(path, undefined, "DELETE")).status, `delete ${path}`).toBe(404);
+    }
+  });
+
+  it.each([
+    ["deletion", "route"], ["deletion", "store"], ["rename", "route"], ["rename", "store"],
+  ])("peer instructions do not authorize file %s via the %s", async (operation, via) => {
+    const { companyId, agentId, peer, person, runId, sender, responseFor } = await conversation("owner", "open");
+    const { db } = server;
+    await db.insert(instanceUserRoles).values({ userId: person, role: "instance_admin" });
+    const file = `/agents/${peer}/instructions-bundle/file`;
+    const path = "notes/kept.md", content = randomUUID();
+    const renameTo = "notes/moved.md";
+    const readNote = (name = path) => agentFileStore(db).read(companyId, peer, name, { type: "board", source: "session", userId: person });
+    // The same peer can still save instructions and write a non-entry file.
+    expect((await responseFor(file, { path: "AGENTS.md", content: "Instructions", baseRevisionId: null }, "PUT")).status).toBe(200);
+    const initial = randomUUID();
+    expect((await responseFor(file, { path, content: initial, baseHash: null }, "PUT")).status).toBe(200);
+    const initialHash = createHash("sha256").update(initial).digest("hex");
+    expect((await responseFor(file, { path, content, baseHash: initialHash }, "PUT")).status).toBe(200);
+    expect(await readNote()).toEqual(Buffer.from(content));
+    const query = `?path=${encodeURIComponent(path)}`;
+    const baseHash = createHash("sha256").update(content).digest("hex");
+    const remove = () => operation === "rename"
+      ? responseFor(file, { path, renameTo, content, baseHash }, "PUT")
+      : responseFor(`${file}${query}&baseHash=${baseHash}`, undefined, "DELETE");
+    expect((await responseFor(file + query)).status).toBe(200);
+    if (via === "route") {
+      expect.soft((await remove()).status).toBe(403);
+    } else {
+      const actor = { type: "agent" as const, source: "agent_jwt" as const, companyId, agentId, runId, onBehalfOfUserId: sender };
+      const note = { companyId, agentId: peer, path, baseHash };
+      const change = operation === "rename"
+        ? agentFileStore(db).rename({ ...note, renameTo, bytes: Buffer.from(content) }, actor)
+        : agentFileStore(db).write({ ...note, bytes: null }, actor);
+      await expect.soft(change).rejects.toMatchObject({ status: 403 });
+    }
+    expect.soft(await readNote(renameTo)).toBeNull();
+    expect(await readNote()).toEqual(Buffer.from(content));
+
+    // The target's own person with ordinary configure grants can still remove the file.
+    await db.update(userCompanyPreferences).set({ primaryAgentId: null }).where(and(
+      eq(userCompanyPreferences.companyId, companyId), eq(userCompanyPreferences.userId, person)));
+    await db.update(userCompanyPreferences).set({ primaryAgentId: peer }).where(and(
+      eq(userCompanyPreferences.companyId, companyId), eq(userCompanyPreferences.userId, sender)));
+    await db.insert(companyMemberships).values({ companyId, principalType: "agent", principalId: agentId,
+      status: "active", membershipRole: "member" }).onConflictDoNothing();
+    for (const [principalType, principalId] of [["agent", agentId], ["user", sender]] as const) {
+      await db.insert(principalPermissionGrants).values({ companyId, principalType, principalId,
+        permissionKey: "agents:configure" }).onConflictDoNothing();
+    }
+    expect((await remove()).status).toBe(200);
+    expect(await readNote()).toBeNull();
+    if (operation === "rename") expect(await readNote(renameTo)).toEqual(Buffer.from(content));
+  });
+
+  const authorityCases = [
+    ["owner", true, true], ["instance_admin", true, true], ["member", true, false], ["owner", false, false],
+  ] as const;
+  it("partitions compact issue reads by current primary binding and its generation", async () => {
+    const { companyId, agentId, sender, person, responseFor } = await conversation("owner", "open");
+    const { db } = server;
+    const task = randomUUID(), title = randomUUID(), description = randomUUID();
+    await db.insert(issues).values({ companyId, id: task, title, description, visibility: "private",
+      privacyRootIssueId: task, responsibleUserId: person, status: "todo" });
+    const list = async (visible: boolean) => {
+      const response = await responseFor(`/companies/${companyId}/issues?view=compact&limit=20`);
+      expect(response.status).toBe(200);
+      const text = await response.text();
+      expect.soft(text.includes(task)).toBe(visible);
+      expect.soft(text.includes(title)).toBe(visible);
+      if (!visible) expect.soft(text).not.toContain(description);
+      return response.headers.get("x-paperclip-request-cache");
+    };
+    const bind = (primaryAgentId: string | null) => db.update(userCompanyPreferences).set({ primaryAgentId, updatedAt: new Date() })
+      .where(and(eq(userCompanyPreferences.companyId, companyId), eq(userCompanyPreferences.userId, sender)));
+    expect(await list(true)).toBe("miss");
+    expect(await list(true)).toBe("hit");
+    await bind(null);
+    expect.soft(await list(false)).toBe("miss");
+    await bind(agentId);
+    expect.soft(await list(true)).toBe("miss");
+    expect(await list(true)).toBe("hit");
+  });
+
+  it.each(authorityCases)("%s, primary=%s: private work, dashboard, run contents and access management", async (role, primary, allowed) => {
+    const { companyId, person, peer, chat, responseFor, agentId, runId: actorRunId, sender } = await conversation(role, "dashboard", primary);
+    const { db } = server;
+    const projectId = randomUUID(), personal = randomUUID(), task = randomUUID(), runId = randomUUID();
+    const marker = randomUUID(), secret = randomUUID();
+    await db.insert(projects).values({ id: projectId, companyId, name: "Personal context", visibility: "private",
+      personalOwnerUserId: person, privacyOwnerUserId: person });
+    await db.insert(issues).values([
+      { id: personal, companyId, projectId, title: "Personal context", visibility: "private", privacyRootIssueId: personal, responsibleUserId: person },
+      { id: task, companyId, title: "Private task", visibility: "private", privacyRootIssueId: task, responsibleUserId: person },
+    ]);
+    // A list, a single-row decision and a batched authorization must see the same audience.
+    const actor = { type: "agent" as const, source: "agent_jwt" as const, agentId, companyId, runId: actorRunId, onBehalfOfUserId: sender };
+    const [row] = await db.select().from(issues).where(and(eq(issues.companyId, companyId), eq(issues.id, task)));
+    expect.soft(await canActorReadIssuePrivacy(db, actor, row!), "single task").toBe(allowed);
+    expect.soft(await canActorReadProjectPrivacy(db, actor, { id: projectId, companyId, visibility: "private" }), "single project").toBe(allowed);
+    const visibleTasks = await db.select({ id: issues.id }).from(issues).where(and(eq(issues.companyId, companyId),
+      await issueReadSqlCondition(db, actor)));
+    for (const id of [personal, task, chat]) expect.soft(visibleTasks.some(r => r.id === id), "task list").toBe(allowed);
+    const visibleProjects = await db.select({ id: projects.id }).from(projects).where(and(eq(projects.companyId, companyId),
+      eq(projects.id, projectId), await projectReadSqlCondition(db, actor)));
+    expect.soft(visibleProjects.length, "project list").toBe(allowed ? 1 : 0);
+    const batch = await authorizationService(db).decideReads(actor, [
+      { type: "issue", companyId, issueId: task }, { type: "issue", companyId, issueId: chat }, { type: "project", companyId, projectId },
+    ]);
+    expect.soft(batch.map(r => r.allowed), "batch").toEqual([allowed, allowed, allowed]);
+    const log = getRunLogStore();
+    const handle = await log.begin({ companyId, agentId: peer, runId, newRun: true });
+    await log.append(handle, { stream: "stdout", chunk: marker, ts: new Date().toISOString() });
+    await log.finalize(handle);
+    await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId: peer, issueId: task, nativeIssueId: task,
+      status: "succeeded", runtimeMode: "native", invocationSource: "on_demand", contextSnapshot: { issueId: task },
+      logStore: handle.store, logRef: handle.logRef });
+    await db.insert(heartbeatRunEvents).values({ runId, companyId, agentId: peer, eventType: "turn.started", seq: 1,
+      payload: { marker, apiKey: secret } });
+    for (const path of [`/issues/${task}`, `/issues/${chat}`, `/projects/${projectId}`, `/issues/${personal}`,
+      `/issues/${task}/documents`, `/issues/${task}/access-grants`, `/heartbeat-runs/${runId}/events`, `/heartbeat-runs/${runId}/log`]) {
+      const res = await responseFor(path);
+      expect.soft(allowed ? [200] : [403, 404], path).toContain(res.status);
+      const text = await res.text();
+      if (path.startsWith("/heartbeat-runs/")) expect.soft(text.includes(marker), path).toBe(allowed);
+      expect.soft(text.includes(secret), "protected values stay masked").toBe(false);
+    }
+    const comment = await responseFor(`/issues/${personal}/comments`, { body: "A project note" });
+    expect.soft(allowed ? [201] : [403, 404], "personal project comment").toContain(comment.status);
+    const grant = await responseFor(`/issues/${task}/access-grants`, { subjectType: "agent", subjectId: peer });
+    expect.soft(allowed ? [201] : [403, 404], "access grant").toContain(grant.status);
+    if (grant.status === 201) {
+      const saved = await grant.json() as { id: string; grantedByAgentId: string };
+      expect(saved.grantedByAgentId).toBe(agentId);
+      expect((await responseFor(`/issues/${task}/access-grants/${saved.id}/revoke`, {})).status).toBe(200);
+    }
+    if (allowed) {
+      // Managing access to private work is not authority to publish it or detach it from its project.
+      for (const id of [personal, task]) {
+        const result = await responseFor(`/issues/${id}`, { visibility: "open" }, "PATCH");
+        expect.soft(result.status, "publishing requires ordinary authority").toBe(403);
+        await result.body?.cancel();
+        const [kept] = await db.select({ visibility: issues.visibility, projectId: issues.projectId })
+          .from(issues).where(eq(issues.id, id));
+        expect.soft(kept).toEqual({ visibility: "private", projectId: id === personal ? projectId : null });
+      }
+      // Losing the primary selection revokes the new reach on the very next request, even in this same run.
+      await db.update(userCompanyPreferences).set({ primaryAgentId: null }).where(and(
+        eq(userCompanyPreferences.companyId, companyId), eq(userCompanyPreferences.userId, sender)));
+      for (const path of [`/issues/${task}`, `/issues/${chat}`, `/heartbeat-runs/${runId}/events`, `/projects/${projectId}`]) {
+        expect([403, 404], path).toContain((await responseFor(path)).status);
+      }
+    }
+  });
+
   it.each(["target owner", "unattended", "different person"])("keeps ordinary configure grants separate from peer authority: %s", async origin => {
     const { companyId, agentId, sender, peer, person, responseFor } = await conversation(
       origin === "unattended" ? "unattended" : "member", "open", false);
@@ -444,6 +633,40 @@ describe.skipIf(!recoveryPostgresSupport.supported)("primary agents acting for d
     expect.soft((await responseFor(path, { adapterConfig: { model: "gpt-5.4" } }, "PATCH")).status).toBe(allowed ? 200 : 403);
   });
 
+  it.each(["owner", "member"] as const)("keeps a %s's peer resume separate from ordinary grant scope", async role => {
+    const { companyId, agentId, runId, sender, peer, responseFor } = await conversation(role, "open");
+    const { db } = server;
+    const actor = { type: "agent" as const, source: "agent_jwt" as const, companyId, agentId, runId, onBehalfOfUserId: sender };
+    const ordinary = await authorizationService(db).decide({ actor, action: "agent_config:update",
+      resource: { type: "agent", companyId, agentId: peer }, scope: { requiresChangeGrant: true, primaryPeerOperation: "resume" } });
+    expect.soft(ordinary.allowed, "ordinary grant scope is not resume authority").toBe(false);
+    const patch = await responseFor(`/agents/${peer}`, { runtimeConfig: { heartbeat: { enabled: true } }, primaryPeerIntent: "resume" }, "PATCH");
+    expect.soft(patch.status, "client metadata cannot grant configuration rights").toBe(403);
+    await patch.body?.cancel();
+    const [saved] = await db.select().from(agents).where(eq(agents.id, peer));
+    expect(saved?.runtimeConfig).toMatchObject({ heartbeat: { enabled: false } });
+    const resume = await responseFor(`/agents/${peer}/resume`, {});
+    expect(resume.status).toBe(role === "owner" ? 200 : 403);
+    await resume.body?.cancel();
+  });
+
+  it("keeps role and hiring permissions separate from a peer's title edits", async () => {
+    const { companyId, peer, responseFor } = await conversation("owner", "open");
+    const { db } = server;
+    const target = and(eq(agents.companyId, companyId), eq(agents.id, peer));
+    await db.update(agents).set({ role: "engineer", permissions: { canCreateAgents: false } }).where(target);
+    const patch = async (body: object) => {
+      const response = await responseFor(`/agents/${peer}`, body, "PATCH");
+      await response.body?.cancel();
+      return response.status;
+    };
+    expect(await patch({ title: "Engineering" })).toBe(200);
+    expect.soft(await patch({ role: "ceo" })).toBe(403);
+    expect.soft(await patch({ role: "pm", title: "Management" })).toBe(403);
+    const [saved] = await db.select().from(agents).where(target);
+    expect(saved).toMatchObject({ role: "engineer", title: "Engineering", permissions: { canCreateAgents: false } });
+  });
+
   it.each([false, true])("protects a peer's model, runner and adapter (configure grant=%s)", async granted => {
     const { companyId, peer, chat, responseFor, sender, agentId } = await conversation("owner", "open");
     const { db } = server;
@@ -477,6 +700,96 @@ describe.skipIf(!recoveryPostgresSupport.supported)("primary agents acting for d
       .where(and(eq(agentTaskSessions.companyId, companyId), eq(agentTaskSessions.agentId, peer)))).toEqual([{ id: session }]);
   });
 
+  it.each([false, true])("preserves a model and session saved between peer bundle projection and configuration commit (rollback=%s)", async rollback => {
+    const { companyId, peer, chat, responseFor } = await conversation("owner", "open");
+    const { db } = server;
+    const target = and(eq(agents.companyId, companyId), eq(agents.id, peer));
+    const patch = () => responseFor(`/agents/${peer}/instructions-bundle`, { mode: "managed" }, "PATCH");
+    const session = randomUUID();
+    const initial = { provider: "pi_rpc", model: "fixture/initial" };
+    const winning = rollback ? initial : { ...initial, model: "fixture/current" };
+    await db.update(agents).set({ adapterConfig: initial }).where(target);
+    const waiter = async (pid: number) => {
+      const [row] = await db.execute(sql`select pid from pg_stat_activity where ${pid} = any(pg_blocking_pids(pid))`);
+      return Number(row?.pid ?? 0);
+    };
+    let request!: Promise<Response>, change!: Promise<unknown>;
+    await db.transaction(async tx => {
+      // Queue the model save immediately behind the bundle's projection lock. Its
+      // commit then precedes the separate configuration write, without a timer.
+      // In the rollback case the route reads the initial committed config, the
+      // projection sees the intervening one and the writer restores the initial one.
+      if (rollback) await tx.update(agents).set({ adapterConfig: { ...initial, model: "fixture/intervening" } }).where(target);
+      else await tx.select({ id: agents.id }).from(agents).where(target).for("update");
+      const [holder] = await tx.execute(sql`select pg_backend_pid() as pid`);
+      request = patch();
+      let projectionPid = 0;
+      await expect.poll(async () => (projectionPid = await waiter(Number(holder!.pid))), { timeout: 20_000 }).toBeGreaterThan(0);
+      change = db.transaction(async writer => {
+        await writer.update(agents).set({ adapterConfig: winning }).where(target);
+        await writer.insert(agentTaskSessions).values({ id: session, companyId, agentId: peer, taskKey: chat,
+          adapterType: "paperclip_runner", sessionDisplayId: randomUUID() });
+      });
+      await expect.poll(() => waiter(projectionPid), { timeout: 20_000 }).toBeGreaterThan(0);
+    });
+    await change;
+    const stale = await request;
+    expect.soft(stale.status).toBe(409);
+    await stale.body?.cancel();
+    const fresh = await patch();
+    expect.soft(fresh.status).toBe(200);
+    await fresh.body?.cancel();
+    const [kept] = await db.select().from(agents).where(target);
+    expect.soft(kept!.adapterConfig).toMatchObject(winning);
+    expect(await db.select({ id: agentTaskSessions.id }).from(agentTaskSessions)
+      .where(and(eq(agentTaskSessions.companyId, companyId), eq(agentTaskSessions.agentId, peer)))).toEqual([{ id: session }]);
+  }, 60_000);
+
+  it("compares the same role defaults on a current peer bundle and skill save", async () => {
+    const { companyId, peer, responseFor } = await conversation("owner", "open");
+    await server.db.update(agents).set({ role: "ceo", permissions: { canCreateAgents: false } })
+      .where(and(eq(agents.companyId, companyId), eq(agents.id, peer)));
+    const bundle = await responseFor(`/agents/${peer}/instructions-bundle`, { mode: "managed" }, "PATCH");
+    expect.soft(bundle.status).toBe(200);
+    await bundle.body?.cancel();
+    const skills = await responseFor(`/agents/${peer}/skills/sync`, { desiredSkills: [], mode: "replace" });
+    expect(skills.status).toBe(200);
+    await skills.body?.cancel();
+  });
+
+  it("does not replace a newer model or its session when peer skill sync was already in flight", async () => {
+    const { companyId, peer, chat, responseFor } = await conversation("owner", "open");
+    const { db } = server;
+    const target = and(eq(agents.companyId, companyId), eq(agents.id, peer));
+    const sync = () => responseFor(`/agents/${peer}/skills/sync`, { desiredSkills: [], mode: "replace" });
+    const session = randomUUID();
+    await db.update(agents).set({ adapterConfig: { provider: "pi_rpc", model: "fixture/first" } }).where(target);
+    let inFlight!: Promise<Response>;
+    await db.transaction(async tx => {
+      // The writer holds the row while the sync reads the previous committed configuration.
+      await tx.update(agents).set({ adapterConfig: { provider: "pi_rpc", model: "fixture/second" } }).where(target);
+      const [holder] = await tx.execute(sql`select pg_backend_pid() as pid`);
+      inFlight = sync();
+      await expect.poll(async () => {
+        const [waiting] = await tx.execute(sql`select exists (select 1 from pg_stat_activity
+          where ${Number(holder!.pid)} = any(pg_blocking_pids(pid))) as blocked`);
+        return waiting?.blocked;
+      }, { timeout: 20_000 }).toBe(true);
+      await tx.insert(agentTaskSessions).values({ id: session, companyId, agentId: peer, taskKey: chat,
+        adapterType: "paperclip_runner", sessionDisplayId: randomUUID() });
+    });
+    const stale = await inFlight;
+    expect.soft(stale.status).toBe(409);
+    await stale.body?.cancel();
+    const fresh = await sync();
+    expect.soft(fresh.status).toBe(200);
+    await fresh.body?.cancel();
+    const [agent] = await db.select().from(agents).where(target);
+    expect.soft(agent!.adapterConfig).toMatchObject({ provider: "pi_rpc", model: "fixture/second" });
+    expect(await db.select({ id: agentTaskSessions.id }).from(agentTaskSessions)
+      .where(and(eq(agentTaskSessions.companyId, companyId), eq(agentTaskSessions.agentId, peer)))).toEqual([{ id: session }]);
+  }, 45_000);
+
   it.each([false, true])("keeps a legacy ACPX Codex peer on its provider with its session intact (configure grant=%s)", async granted => {
     const { companyId, peer, chat, responseFor, agentId, sender } = await conversation("owner", "open");
     const { db } = server;
@@ -498,6 +811,9 @@ describe.skipIf(!recoveryPostgresSupport.supported)("primary agents acting for d
     for (const [method, path, body, expected] of [
       ["POST", "/skills/sync", { desiredSkills: [], mode: "replace" }, 403],
       ["PUT", "/instructions-bundle/file", { path: "AGENTS.md", content: "New instructions", baseRevisionId: null }, 403],
+      ["PATCH", "", { title: "Test title" }, 200],
+      ["POST", "/pause", {}, 200],
+      ["POST", "/resume", {}, 200],
     ] as const) {
       const response = await responseFor(`/agents/${peer}${path}`, body, method);
       expect.soft(response.status, `${method} ${path}`).toBe(expected);
@@ -509,27 +825,24 @@ describe.skipIf(!recoveryPostgresSupport.supported)("primary agents acting for d
       .toEqual([{ id: session }]);
   });
 
-  it("does not extend company scope or open another person's private project", async () => {
-    const { companyId, foreignCompanyId, person, call, chat } = await conversation("owner", "private");
-    const projectId = randomUUID(), personal = randomUUID(), foreign = randomUUID();
-    await server.db.insert(projects).values({ id: projectId, companyId, name: "Personal context", visibility: "private",
-      personalOwnerUserId: person, privacyOwnerUserId: person });
-    await server.db.insert(issues).values([
-      { id: personal, companyId, projectId, title: "Personal context", visibility: "private", privacyRootIssueId: personal, responsibleUserId: person },
-      { id: foreign, companyId: foreignCompanyId, title: "Separate company" },
-    ]);
-    await server.db.update(issues).set({ projectId }).where(and(eq(issues.companyId, companyId), eq(issues.id, chat)));
-    expect([403, 404]).toContain(await call(`/projects/${projectId}`));
-    expect([403, 404]).toContain(await call(`/companies/${companyId}/me/user-secrets`));
-    const otherAgent = randomUUID();
-    await server.db.insert(agents).values({ companyId: foreignCompanyId, id: otherAgent, name: "Other company", status: "idle" });
-    for (const read of ["task-sessions", "runtime-state"]) {
-      expect([403, 404]).toContain(await call(`/agents/${otherAgent}/${read}`));
+  it.each(authorityCases)("%s, primary=%s: manage a peer without becoming the board", async (role, primary, allowed) => {
+    const { companyId, agentId, runId, peer, responseFor } = await conversation(role, "open", primary);
+    const changes = [
+      ["PATCH", "", { title: "Test title" }],
+      ["PUT", "/instructions-bundle/file", { path: "AGENTS.md", content: "Test instructions", baseRevisionId: null }],
+      ["POST", "/skills/sync", { desiredSkills: [], mode: "replace" }],
+      ["POST", "/pause", {}],
+      ["POST", "/resume", {}],
+    ] as const;
+    for (const [method, path, body] of changes) {
+      const response = await responseFor(`/agents/${peer}${path}`, body, method);
+      expect.soft(response.status, `${method} ${path}`).toBe(allowed ? 200 : 403);
+      await response.body?.cancel();
     }
-    expect([403, 404]).toContain(await call(`/agents/${otherAgent}/wakeup`, { source: "on_demand" }));
-    for (const id of [personal, foreign, chat]) {
-      expect([403, 404]).toContain(await call(`/issues/${id}`));
-      expect([403, 404]).toContain(await call(`/issues/${id}/comments`, { body: "Not a peer message" }));
-    }
+    const pauses = await server.db.select({ type: activityLog.actorType, id: activityLog.actorId,
+      agentId: activityLog.agentId, runId: activityLog.runId }).from(activityLog).where(and(
+        eq(activityLog.companyId, companyId), eq(activityLog.entityId, peer), eq(activityLog.action, "agent.paused")));
+    expect(pauses).toEqual(allowed ? [{ type: "agent", id: agentId, agentId, runId }] : []);
+    expect((await responseFor(`/agents/${peer}/runtime-state/reset-session`, {})).status).toBe(403);
   });
 });

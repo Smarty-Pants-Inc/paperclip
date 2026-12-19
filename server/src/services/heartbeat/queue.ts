@@ -10,6 +10,7 @@ import { QUEUED_MESSAGES_DELIVERED_REASON, TERMINAL_TASK_DEFERRED_WAKE_REASON, W
 import { managedSandboxRequired } from "../managed-sandbox-host-floor.js";
 import { connectionIntentService } from "../connection-intents.js";
 import { verifyBlockerStallWake } from "../recovery/blocker-stall-wakeups.js";
+import { workspaceWaitContext } from "../recovery/run-context-read.js";
 import { verifyIssueMonitorWake } from "../issue-monitors.js";
 import { CONTEXT_COMPACTION_WAKE_REASON, ContextCompactionError, isContextCompactionRun, readContextCompactionRequest } from "../context-compaction.js";
 import {
@@ -206,6 +207,7 @@ import {
   isDependencyResolvedWakePayload,
   dependencyResolvedWakePayloadSql,
 } from "../issue-dependency-wakeups.js";
+import { isLastBlockerRemoval, removalForRun, removalOwnsDependencyWake, removalStillCurrent, settleRemovalReadiness } from "../last-blocker-removal.fork.js";
 import { resumeIfPauseAlreadyReleased } from "../issue-tree-resume.js";
 import {
   ISSUE_PAUSED_ERROR_CODE,
@@ -249,6 +251,7 @@ import type { HeartbeatRecoveryDependencies, createHeartbeatRecovery } from "./r
 import { HEARTBEAT_RUN_TERMINAL_STATUSES } from "./recovery.js";
 import { executeIssuePostCommitActions, type IssuePostCommitAction, type issueService } from "../issues.js";
 import type { issueTreeControlService } from "../issue-tree-control.js";
+import { hasPendingLinkedApproval } from "../issue-approvals.js";
 import { classifyRunAttemptTrigger, type budgetService } from "../budgets.js";
 import { isBoardOwnedBudgetBlock } from "../budget-block-ownership.js";
 import type { instanceSettingsService } from "../instance-settings.js";
@@ -872,7 +875,12 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                 },
                 true,
               );
-        if (proof.kind === "clear") {
+        // This is the final task → receipt → run lock before a queued
+        // automation run starts. An intervening decision revokes the claim.
+        const removal = stage === "claim" && proof.kind === "clear" ? await removalForRun(tx as unknown as Db, current) : null;
+        const ready = removal ? await settleRemovalReadiness(tx as unknown as Db, removal, issueId, "pending") : true;
+        const revoked = ready !== true;
+        if (proof.kind === "clear" && !revoked) {
           if (stage === "claim" || admission === "required")
             await tx
               .update(heartbeatRuns)
@@ -897,10 +905,12 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         if (proof.kind === "unresolved" && stage === "claim") return null;
         const now = new Date();
         const stopped = proof.kind === "stopped";
-        const code = stopped
+        // A superseded unstarted removal is a stale queue decision, not
+        // an unknown interruption that must hold subsequent saved comments.
+        const code = typeof ready !== "boolean" ? "issue_dependencies_blocked" : revoked ? "issue_execution_lock_changed" : stopped
           ? CHAT_CONTROL_RECOVERY_STOP_CODE
           : CHAT_CONTROL_RECOVERY_UNRESOLVED_CODE;
-        const error = stopped
+        const error = revoked ? "The task no longer needs this dependency wake" : stopped
           ? "Automatic continuation stopped by the committed chat conversation close. Send a new request in chat or on the task to start fresh work."
           : "Automatic continuation source could not be verified before provider admission. Review the task and send a fresh request; this attempt will not automatically retry.";
         await notifyChatRunMilestones(tx, { companyId: current.companyId, issueId });
@@ -912,12 +922,13 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         [terminal] = await tx
           .update(heartbeatRuns)
           .set({
-            status: stopped ? "cancelled" : "failed",
+            status: stopped || revoked ? "cancelled" : "failed",
             errorCode: code,
             error,
             finishedAt: now,
             resultJson: {
               ...parseObject(current.resultJson),
+              ...(revoked ? { stopReason: code, timeoutSource: "stale_queued_run_gate", timeoutFired: false } : {}),
               automaticRecovery: {
                 code,
                 providerDispatched: false,
@@ -944,7 +955,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           await tx
             .update(agentWakeupRequests)
             .set({
-              status: stopped ? "skipped" : "failed",
+              status: stopped || revoked ? "skipped" : "failed",
               error,
               finishedAt: now,
               updatedAt: now,
@@ -1636,7 +1647,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           await isVerifiedDependencyInteractionResponse(db, { companyId: run.companyId,
             issueId, agentId: run.agentId, context }),
           monitorWakeVerified,
-        )
+        ) &&
+        // A removal has to restore the new wait, not just drop the run.
+        // Its locked claim below rechecks the entire dependency graph.
+        !await removalForRun(db, run)
       ) {
         await cancelQueuedRunForBlockedDependencies(
           run,
@@ -1717,6 +1731,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           ...(predecessorRunId ? { predecessorRunId } : {}) }, "claimQueuedRun: queued run declined at the issue execution claim");
         return { ownsIssue, blocked: true };
       };
+      // An approval can be linked between the staleness gate and this claim.
+      if (issueId && context.workspaceWaitIssueId === issueId && await hasPendingLinkedApproval(tx, run.companyId, issueId)) {
+        return declined("issue_waiting_for_response");
+      }
       if (ownsIssue && ["native_safe_replacement", "native_provider_overloaded"].includes(run.scheduledRetryReason ?? "") &&
           owner.checkoutRunId && owner.checkoutRunId !== run.id) {
         return declined("issue_checked_out_by_another_run", owner.checkoutRunId);
@@ -3645,7 +3663,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
   }
 
   async function enqueueWakeup(agentId: string, opts: WakeupOptions = {}, executionWaitRequestId?: string, savedInteractionOrigin?: unknown,
-    admission?: { saved?(): void; onCompanyPaused?(): void; onAgentPaused?(): void }) {
+    admission?: { saved?(): void; onCompanyPaused?(): void; onAgentPaused?(): void; removal?: typeof agentWakeupRequests.$inferSelect }) {
     const wakeRequestedAt = new Date();
     const source = opts.source ?? "on_demand";
     const triggerDetail = opts.triggerDetail ?? null;
@@ -4854,6 +4872,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             return { kind: "deferred" as const };
           }
           const issueStateGuard = opts.issueStateGuard;
+          const workspaceWait = issueStateGuard?.workspaceWait;
+          if (workspaceWait && (workspaceWait.issueId !== issue.id || !await workspaceWait.stillNeeded(tx as unknown as Db))) {
+            return { kind: "skipped" as const };
+          }
           const activeMonitorRun = issueStateGuard?.monitorNextCheckAt === undefined ? null
             : await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
               eq(heartbeatRuns.companyId, issue.companyId), eq(heartbeatRuns.nativeIssueId, issue.id),
@@ -5519,6 +5541,12 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             .listDependencyReadiness(issue.companyId, [issue.id], tx)
             .then((rows) => rows.get(issue.id) ?? null);
 
+          if (reason === ISSUE_BLOCKERS_RESOLVED_WAKE_REASON && dependencyReadiness?.blockerIssueIds.length === 0 &&
+              opts.idempotencyKey && !enrichedContextSnapshot.nativeStatusWakeIntentId &&
+              await removalOwnsDependencyWake(tx, issue.companyId, opts.idempotencyKey)) {
+            return { kind: "skipped" as const };
+          }
+
           // Blocked descendants should stay idle until the final blocker resolves.
           // Human comment/mention wakes are the exception: they may run in a
           // bounded interaction mode so the assignee can answer or triage.
@@ -5570,6 +5598,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             !blockedInteractionWake &&
             !monitorWakeVerified
           ) {
+            // A new edge can commit after the outbox read. This is the last
+            // task lock before both receipts are skipped and no run is queued.
+            if (admission?.removal) await settleRemovalReadiness(tx as unknown as Db, admission.removal, issue.id, "pending");
             await recordExecutionWait(tx as unknown as Db, {
               issueId: issue.id,
               coalesce: coalesceExecutionWait,
@@ -5925,6 +5956,25 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             // a second deferred wake that loses its exact receipt-binding authority.
             if (opts.queuedCommentInterruptId || opts.queuedCommentRequestId || opts.taskRetryRequestId) {
               return { kind: "deferred" as const };
+            }
+
+            // A new prerequisite can finish while a removal is waiting to start.
+            // It signals the same readiness, not a second turn. Keep the original
+            // run's provenance intact; comments and child reports still queue separately.
+            if (reason === ISSUE_BLOCKERS_RESOLVED_WAKE_REASON && source === "automation" && triggerDetail === "system" &&
+                payload?.mutation !== "blocker_removed" && !receiptRequest && !executionWaitRequestId && !opts.manualUserWake &&
+                !hasIndependentConversationWakeCause() && !continuationToDeliver &&
+                dependencyReadiness?.isDependencyReady && typeof payload?.resolvedBlockerIssueId === "string" &&
+                dependencyReadiness.blockerIssueIds.includes(payload.resolvedBlockerIssueId) &&
+                activeExecutionRun.agentId === agentId && ["queued", "scheduled_retry"].includes(activeExecutionRun.status)) {
+              const removal = await removalForRun(tx as unknown as Db, activeExecutionRun);
+              if (removal && await removalStillCurrent(tx as unknown as Db, removal, issue.id)) {
+                await tx.insert(agentWakeupRequests).values({ companyId: issue.companyId, agentId, source, triggerDetail,
+                  reason, payload, status: "coalesced", coalescedCount: 1, runId: activeExecutionRun.id, finishedAt: new Date(),
+                  requestedByActorType: opts.requestedByActorType ?? null, requestedByActorId: opts.requestedByActorId ?? null,
+                  idempotencyKey: opts.idempotencyKey ?? null });
+                return { kind: "coalesced" as const, run: activeExecutionRun };
+              }
             }
 
             // Offer the input to the active external agent, but keep a durable queued wake
@@ -6396,7 +6446,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             retryOfRunId: failedChatRetry
               ? durableRequest!.failedRunRetry!.failedRunId
               : opts.failedRunId ?? automaticParentRunId,
-            contextSnapshot: enrichedContextSnapshot,
+            contextSnapshot: workspaceWait ? { ...enrichedContextSnapshot, ...workspaceWaitContext(workspaceWait) } : enrichedContextSnapshot,
             resolveSessionIdBefore: () => resolveSessionBefore(tx),
             continuationAttempt,
             reconciledSourceRunId,
@@ -6940,7 +6990,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         continue;
       }
 
-      let completedOnboardingGuard: WakeupOptions["issueStateGuard"];
+      const removal = isLastBlockerRemoval(candidate);
+      let dispatchGuard: WakeupOptions["issueStateGuard"];
       if (issueId) {
         const targetIssue = await db
           .select({
@@ -6967,9 +7018,16 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           companyId: candidate.companyId, issueId, agentId: candidate.agentId,
           reason: candidate.reason, contextSnapshot: wakeContext,
         });
-        if (onboardingResultReport) completedOnboardingGuard = { assigneeAgentId: candidate.agentId, statuses: ["done"], statusVersion: targetIssue!.statusVersion };
+        if (onboardingResultReport) dispatchGuard = { assigneeAgentId: candidate.agentId, statuses: ["done"], statusVersion: targetIssue!.statusVersion };
+        const staleRemoval = removal && await db.transaction(async tx => {
+          await tx.select({ id: issues.id }).from(issues).where(and(
+            eq(issues.companyId, candidate.companyId), eq(issues.id, issueId),
+          )).for("update");
+          return await settleRemovalReadiness(tx as unknown as Db, candidate, issueId, "pending") !== true;
+        });
+        if (removal) dispatchGuard = { assigneeAgentId: candidate.agentId, statuses: ["todo"] };
         if (
-          !targetIssue ||
+          !targetIssue || staleRemoval ||
           (["done", "cancelled"].includes(targetIssue.status) && !onboardingResultReport) ||
           (targetIssue.assigneeAgentId !== candidate.agentId && !nativeReview) ||
           (candidate.reason === "native_completion_review" && !nativeReview)
@@ -6983,6 +7041,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                 finishedAt: new Date(),
                 error: !targetIssue
                   ? "Native status wake target no longer exists"
+                  : staleRemoval ? "The task no longer has this dependency wait"
                   : ["done", "cancelled"].includes(targetIssue.status)
                     ? `Native status wake target is already ${targetIssue.status}`
                     : "Native status wake target has a different assignee",
@@ -7014,7 +7073,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           idempotencyKey: candidate.idempotencyKey,
           requestedByActorType: "system",
           requestedByActorId: dispatchActorId,
-          ...(completedOnboardingGuard ? { issueStateGuard: completedOnboardingGuard } : {}),
+          ...(dispatchGuard ? { issueStateGuard: dispatchGuard } : {}),
           contextSnapshot: {
             ...wakeContext,
             ...(issueId ? { issueId, taskId: issueId } : {}),
@@ -7025,7 +7084,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           },
         }, undefined, candidate.payload?.interactionOrigin, nativeReviewRepair
           ? { onCompanyPaused: () => { heldForCompanyPause = true; }, onAgentPaused: () => { heldForCompanyPause = true; } }
-          : undefined);
+          : removal ? { removal: candidate } : undefined);
 
         if (heldForCompanyPause) {
           await db.transaction(async tx => {
@@ -7093,7 +7152,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           recovered += 1;
           continue;
         }
-        if (scopeKey) {
+        // A later child report cannot inherit a summary-free removal run.
+        if (scopeKey && !removal) {
           deliveredByIssueScope.set(scopeKey, {
             runId: wakeRun?.id ?? delivered?.runId ?? null,
             status: wakeRun ? "coalesced" : (delivered?.status ?? "queued"),

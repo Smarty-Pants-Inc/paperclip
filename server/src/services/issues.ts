@@ -91,6 +91,7 @@ import {
   openChildBlockerCondition,
   probeBlockedRootsFastPath,
 } from "./issue-blocker-attention-probe.js";
+import { invalidateDependencyBlock, releaseAfterLastBlockerRemoval, removalStillCurrent } from "./last-blocker-removal.fork.js";
 import { parseTaskSearch, taskSearchCtes, taskSearchScore } from "./task-search.js";
 import { resolveActorSourceTrustForIssue } from "./source-trust.js";
 import {
@@ -4269,6 +4270,7 @@ export type PreloadedBlockerAttentionFacts = {
     ownerAgentId: string | null;
     ownerUserId: string | null;
     systemHeld: boolean;
+    makerHeld: boolean;
     providerRunId: string | null;
   }[];
   holdRuns?: BlockerHoldRuns;
@@ -5292,6 +5294,7 @@ async function readIssueBlockerAttentionBatch(
             ownerAgentId: string | null;
             ownerUserId: string | null;
             systemHeld: boolean;
+            makerHeld: boolean;
             providerRunId: string | null;
           }> = [];
           for (const chunk of chunkList(
@@ -8896,9 +8899,11 @@ export function issueService(db: Db) {
   // bundled execution lock cols) when the row's checkoutRunId points at a
   // heartbeat run that is terminal or no longer exists. No assignee/status
   // precondition. Explicit retry claims remain owned by queue-first settlement.
+  // A removal may already own execution while checkout still names the crashed editor.
   async function clearCheckoutRunIfTerminal(
     issueId: string,
     expectedCompanyId?: string,
+    preserveExecutionRunId?: string | null,
   ): Promise<boolean> {
     return db.transaction(async (tx) => {
       await tx.execute(
@@ -8928,10 +8933,9 @@ export function issueService(db: Db) {
       if (isExplicitContinuationRetryClaim(issue, run) || await nativeManualAdmissionHoldsExecution(tx as unknown as Db,
         { companyId: issue.companyId, runId: issue.checkoutRunId, issueId })) return false;
 
-      if (
-        issue.executionRunId &&
-        issue.executionRunId !== issue.checkoutRunId
-      ) {
+      const keepExecution = preserveExecutionRunId != null && issue.executionRunId === preserveExecutionRunId &&
+        issue.executionRunId !== issue.checkoutRunId;
+      if (!keepExecution && issue.executionRunId && issue.executionRunId !== issue.checkoutRunId) {
         await tx.execute(
           sql`select ${heartbeatRuns.id} from ${heartbeatRuns} where ${heartbeatRuns.id} = ${issue.executionRunId} for no key update`,
         );
@@ -8955,9 +8959,7 @@ export function issueService(db: Db) {
         .update(issues)
         .set({
           checkoutRunId: null,
-          executionRunId: null,
-          executionAgentNameKey: null,
-          executionLockedAt: null,
+          ...(keepExecution ? {} : { executionRunId: null, executionAgentNameKey: null, executionLockedAt: null }),
           updatedAt: new Date(),
         })
         .where(
@@ -10709,7 +10711,7 @@ export function issueService(db: Db) {
       return listIssueReviewAttentionMap(dbOrTx, companyId, issueRows, options);
     },
 
-    listWakeableBlockedDependents: async (blockerIssueId: string) => {
+    listWakeableBlockedDependents: async (blockerIssueId: string, options?: { lockEdges: boolean }) => {
       const blockerIssue = await db
         .select({ id: issues.id, companyId: issues.companyId })
         .from(issues)
@@ -10723,7 +10725,7 @@ export function issueService(db: Db) {
         issueId: blockerIssueId,
       });
 
-      const directCandidates = await db
+      const edges = db
         .select({
           id: issues.id,
           assigneeAgentId: issues.assigneeAgentId,
@@ -10740,6 +10742,9 @@ export function issueService(db: Db) {
             isNull(issues.conversationAgentId),
           ),
         );
+      // Native completion already owns the child and then its parent. Serialize
+      // with removal's DELETE on the edge, never by locking the child from the parent.
+      const directCandidates = await (options?.lockEdges ? edges.for("key share", { of: issueRelations }) : edges);
 
       const reqCandidates =
         coordSatisfied.newlySatisfiedRecordRequirementIds.length > 0
@@ -13107,6 +13112,11 @@ export function issueService(db: Db) {
           .for("update")
           .then((rows: Array<typeof issues.$inferSelect>) => rows[0] ?? null);
         if (!receiptExisting) return null;
+        // A descriptor-only PATCH may have validated while a release was
+        // uncommitted. Its action belongs only on a still-blocked task.
+        if (issueData.unblockDescriptor && (issueData.status ?? receiptExisting.status) !== "blocked") {
+          throw unprocessable("unblockDescriptor requires blocked status");
+        }
         if (Object.keys(issueData).length || nextLabelIds !== undefined || blockedByIssueIds !== undefined) await assertAgentInteraction(tx as unknown as Db, {
           companyId: receiptExisting.companyId, actorAgentId, operation: "edit", issueId: id,
           texts: [
@@ -13448,6 +13458,23 @@ export function issueService(db: Db) {
                 ${agentWakeupRequests.payload}->'_paperclipWakeContext'->>'issueId',
                 ${agentWakeupRequests.payload}->'_paperclipWakeContext'->>'taskId') = ${id}`));
         }
+        // Only an implicit final removal can release a dependency wait. Sync
+        // before the update so both the response and the status hooks see todo.
+        // Unlike an explicit status edit, keep the editing run's lease intact.
+        const clearWait = !assigneeChanged && receiptExisting.status === "blocked" && blockedByIssueIds?.length === 0 &&
+          patch.status === undefined && patch.unblockDescriptor == null;
+        if (clearWait) {
+          await syncBlockedByIssueIds(id, receiptExisting.companyId, [], {}, tx);
+          const release = await releaseAfterLastBlockerRemoval(tx, receiptExisting,
+            (previousRelationSummaries.get(id)?.blockedBy ?? []).map(row => row.id));
+          if (release) {
+            assertTransition(receiptExisting.status, release.status);
+            Object.assign(patch, release);
+          }
+        }
+        if (receiptExisting.status === "blocked" && issueData.status === "blocked" && !blockedByIssueIds?.length) {
+          await invalidateDependencyBlock(tx, receiptExisting, { userId: actorUserId, agentId: actorAgentId });
+        }
         // Reasserting Blocked or changing its blockers is a fresh decision even
         // when the status string stays the same. Invalidate recovery's prior
         // status receipt without treating comment recency as blocking intent.
@@ -13760,7 +13787,7 @@ export function issueService(db: Db) {
             tx,
           );
         }
-        if (blockedByIssueIds !== undefined) {
+        if (blockedByIssueIds !== undefined && !clearWait) {
           await syncBlockedByIssueIds(
             updated.id,
             existing.companyId,
@@ -14109,6 +14136,7 @@ export function issueService(db: Db) {
       checkoutRunId: string | null,
       options: {
         blockedState?: { lastStatusDecisionId: string; statusVersion: number };
+        removal?: typeof agentWakeupRequests.$inferSelect;
         actorUserId?: string | null;
         companyId?: string;
       } = {},
@@ -14158,13 +14186,15 @@ export function issueService(db: Db) {
         });
       }
 
-      await clearExecutionRunIfTerminal(id, companyId);
-      await clearCheckoutRunIfTerminal(id, companyId);
+      const clearedTerminalOwner = await clearExecutionRunIfTerminal(id, companyId);
+      await clearCheckoutRunIfTerminal(id, companyId, options.removal ? checkoutRunId : null);
 
       const readiness = dependencyReadiness.get(id);
       const unresolvedBlockerIssueIds =
         readiness?.unresolvedBlockerIssueIds ?? [];
-      if (unresolvedBlockerIssueIds.length > 0) {
+      // Verified removals recheck the full graph under the checkout lock
+      // below. A conflict there settles the wait instead of failing setup.
+      if (!options.removal && unresolvedBlockerIssueIds.length > 0) {
         const unresolvedBlockers = await listUnresolvedBlockerDetails(
           db,
           companyId,
@@ -14200,6 +14230,18 @@ export function issueService(db: Db) {
           companyId, actorAgentId: agentId, operation: "assign",
           issueId: id, targetAgentId: agentId, lock: true,
         });
+        if (options.removal) {
+          // Never adopt another checkout or undo a park between claim and start.
+          const [task] = await tx.select({ owner: issues.executionRunId }).from(issues).where(and(
+            eq(issues.companyId, companyId), eq(issues.id, id),
+          )).for("update");
+          // Only this checkout's terminal-owner cleanup can explain a vacant
+          // slot. Never adopt a different run's live claim or a new wait.
+          const canClaim = task?.owner === checkoutRunId || (clearedTerminalOwner && task?.owner === null);
+          if (!canClaim || !await removalStillCurrent(tx as unknown as Db, options.removal, id)) {
+            throw conflict("Issue checkout conflict");
+          }
+        }
         const checkoutPrevious = options.actorUserId
           ? await tx
               .select({
@@ -14300,6 +14342,7 @@ export function issueService(db: Db) {
         }
         return enriched;
       }
+      if (options.removal) throw conflict("Issue checkout conflict");
 
       const current = await db
         .select({

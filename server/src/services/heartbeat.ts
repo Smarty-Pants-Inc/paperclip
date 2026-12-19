@@ -5,6 +5,8 @@ import { antigravitySwarmQuotaScope } from "./antigravity-swarm.js";
 import { ConfigurationSupersededFailure } from "./heartbeat/execution-configuration-fence.js";
 import { CONFIGURATION_SUPERSEDED_EVENT, parkConfigurationSupersession, requeueConfigurationSupersession, recoverConfigurationSupersessions } from "./heartbeat/configuration-supersession.js";
 import { settlePreDispatchStopRecovery } from "./heartbeat/pre-dispatch-stop-settlement.js";
+import { readRunCancellation } from "./run-cancellation.js";
+import { isGovernancePauseStop } from "./governance-pause-stop.js";
 import { registerCompletedTurnCleanupResumer } from "./native-runtime/completed-turn-cleanup-hold-settlement.js";
 import { endStorageOutageWaitOn, reportStorageOutageWaitsTo, runInOwnStorageScope } from "../storage/storage-unavailable.js";
 import { createStorageWaitNotice } from "./heartbeat/storage-wait-notice.js";
@@ -508,6 +510,7 @@ import {
 } from "./workspace-runtime.js";
 
 import { issueService } from "./issues.js";
+import { removalForRun } from "./last-blocker-removal.fork.js";
 import {
   failRunnerGoalAction,
 } from "./runner-goals.js";
@@ -1111,7 +1114,7 @@ export function heartbeatService(
     startSavedWorkRecovery: source => startOverdueWorkspaceRecovery(db, environmentRuntime, resumeRemoteStopComments, source),
     cancelStalledQueuedRun: createStalledQueuedRunCancel({ setRunStatusFromLive, setWakeupStatus, appendRunEvent, releaseIssueExecutionAndPromote }),
     settleExplicitContinuationRetry: releaseIssueExecutionAndPromote,
-    scheduleRecoveryRetry: async (runId, outcome) => {
+    scheduleRecoveryRetry: async (runId, outcome, workspaceWait) => {
       const [run] = await db
         .select()
         .from(heartbeatRuns)
@@ -1119,13 +1122,16 @@ export function heartbeatService(
       if (!run) return null;
       const agent = await getAgent(run.agentId);
       if (!agent || agent.companyId !== run.companyId) return null;
-      const result = await scheduleBoundedRetryForRun(run, agent);
+      const result = await scheduleBoundedRetryForRun(run, agent, { workspaceWait });
       // The scheduler's own lane verdict, so the sweep reports exhaustion even
       // when its lane (for example interrupted_preparation after cleanup)
       // differs from the synchronous budget check below.
       if (outcome && result.outcome === "retry_exhausted") outcome.retryExhausted = true;
-      if (outcome && result.outcome === "not_scheduled" && "errorCode" in result
-        && result.errorCode === "continuation_user_authorization_missing") outcome.continuationRefused = true;
+      if (outcome && result.outcome === "not_scheduled" && "errorCode" in result) {
+        if (result.errorCode === "continuation_user_authorization_missing") outcome.continuationRefused = true;
+        if (result.errorCode === "person_stopped") outcome.personStopped = true;
+        if (result.errorCode === "workspace_wait_changed") outcome.workspaceWaitChanged = true;
+      }
       return result.outcome === "scheduled" ? result.run : null;
     },
     // Mirrors scheduleBoundedRetryForRun's transient budget check: a failed
@@ -2681,11 +2687,11 @@ export function heartbeatService(
         && context.dependencyBlockedInteraction === true
         && await isVerifiedDependencyInteractionResponse(db, { companyId: agent.companyId,
           issueId, agentId: agent.id, context });
+      const removal = issueId ? await removalForRun(db, run) : null;
       if (
         issueId &&
         issueContext &&
-        !dependencyResponse &&
-        isResolvedInteractionContinuationWakeContext(context)
+        (removal || (!dependencyResponse && isResolvedInteractionContinuationWakeContext(context)))
       ) {
         let checkedOutIssue: Awaited<ReturnType<typeof issuesSvc.checkout>> | null = null;
         try {
@@ -2696,6 +2702,10 @@ export function heartbeatService(
           // that has never started has nothing parked, so it may start here.
           const issueStatus = issueContext.status;
           checkedOutIssue = await timePreparation("issue_checkout", async () => {
+            if (removal) {
+              const status = removal.payload?.removalCheckedOut === true ? "in_progress" : "todo";
+              return issuesSvc.checkout(issueId, agent.id, [status], run.id, { removal, companyId: agent.companyId });
+            }
             const startsUnstartedTask = issueStatus === "todo" &&
               await isUnstartedTaskQuestionAnswer(db, { companyId: agent.companyId, issueId, interactionId: context.interactionId });
             const blockedState = issueStatus === "blocked"
@@ -2731,7 +2741,7 @@ export function heartbeatService(
       if (
         issueId &&
         issueContext &&
-        !isResolvedInteractionContinuationWakeContext(context) &&
+        !removal && !isResolvedInteractionContinuationWakeContext(context) &&
         shouldAutoCheckoutIssueForWake({
           contextSnapshot: context,
           issueStatus: issueContext.status,
@@ -3618,7 +3628,7 @@ export function heartbeatService(
           }
           return { dispatched: false };
         }
-        const enforceContinuationOwnership = Boolean(issueId && (isFailedChatRunRetry || isResolvedInteractionContinuationWakeContext(context) ||
+        const enforceContinuationOwnership = Boolean(issueId && (removal || isFailedChatRunRetry || isResolvedInteractionContinuationWakeContext(context) ||
           typeof context.workspaceReconstructionActionId === "string" ||
           ["native_safe_replacement", "native_provider_overloaded", "native_environment_blocker", "native_agent_blocker_continuation",
             "native_resume_refused_continuation"].includes(run.scheduledRetryReason ?? "")));
@@ -4450,6 +4460,11 @@ export function heartbeatService(
       } catch (err) {
         if (err instanceof ConfigurationSupersededFailure) throw err;
         await persistUsageCaptureFailure?.();
+        if (err instanceof AgentDirectoryPreparationDeferral) {
+          await runOutput.closeDeferredAttempt(runLogStore).catch(() => {
+            logger.warn({ runId }, "failed to finalize run log before deferring preparation");
+          });
+        }
         let agentDirectoryDeferral: Awaited<ReturnType<typeof deferRunForBusyAgentDirectory>>;
         try {
           agentDirectoryDeferral = await deferRunForBusyAgentDirectory(db, {
@@ -4986,9 +5001,14 @@ export function heartbeatService(
           // Only this preparation owner knows the dispatch gate was never
           // entered. Persist that proof before releasing a reused allocation;
           // Stop must return the predecessor's box, not archive its session.
-          if (latestRun?.status === "cancelled" && latestRun.errorCode === "cancelled" &&
-              (latestRun.resultJson?.cancelledByActorType === "user" ||
-                parseObject(parseObject(latestRun.resultJson?.cancellation).initiator).type === "user") &&
+          const userStop = latestRun?.errorCode === "cancelled" &&
+            (latestRun.resultJson?.cancelledByActorType === "user" ||
+              parseObject(parseObject(latestRun.resultJson?.cancellation).initiator).type === "user");
+          const interruptedPreparation = latestRun?.runtimeMode === "legacy" &&
+            (latestRun.errorCode === "agent_paused" || latestRun.errorCode === "operator_interrupted" ||
+              (latestRun.errorCode === "cancelled" && isGovernancePauseStop(latestRun))) &&
+            readRunCancellation(latestRun.resultJson)?.expected === true;
+          if (latestRun?.status === "cancelled" && (userStop || interruptedPreparation) &&
               !legacyAdapterEntered && !nativeDispatchStarted && !nativeOwnershipHeld) {
             const [settled] = await db.update(heartbeatRuns).set({ resultJson:
               sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || ${JSON.stringify({ preDispatchCancellationSettledAt: new Date().toISOString() })}::jsonb`,

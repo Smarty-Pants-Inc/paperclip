@@ -793,7 +793,7 @@ describe.skipIf(!support.supported)("another person's primary agent is read-only
       .where(and(eq(activityLog.entityId, id), eq(activityLog.action, action)));
     // A series the member scheduled into the owner's chat before the rule; the owner then makes the chat private.
     const [made] = await server.db.insert(scheduledBoardPosts).values({ companyId, target: chatId, issueId: chatId, intervalMs: 3_600_000,
-      message: "A series from before", nextRunAt: new Date(Date.now() - 5_000), status: "scheduled", authorUserId: member }).returning();
+      message: "A series from before", nextRunAt: new Date(Date.now() + 3_600_000), status: "scheduled", authorUserId: member }).returning();
     expect(await status(owner, "PATCH", `/issues/${chatId}`, { visibility: "private" }), "the owner makes the chat private").toBe(200);
     const wakes: string[] = [];
     const tick = async () => {
@@ -1366,7 +1366,9 @@ describe.skipIf(!support.supported)("another person's primary agent is read-only
     });
     /** A run of `agentId` on a task `userId` made: a run that person directed. */
     async function directedRun(agentId: string, userId: string) {
-      const task = await call(userId, "POST", `/companies/${companyId}/issues`, { title: "Asked by the person" });
+      // A reused title can return a task another person directed.
+      const task = await call(userId, "POST", `/companies/${companyId}/issues`, { title: `Asked by the person ${randomUUID()}` });
+      expect(task.status).toBe(201);
       const issueId = ((await task.json()) as { id: string }).id;
       const id = randomUUID();
       await server.db.insert(heartbeatRuns).values({ id, companyId, agentId, issueId, status: "running", responsibleUserId: userId,
@@ -1379,6 +1381,50 @@ describe.skipIf(!support.supported)("another person's primary agent is read-only
       return (await response.json()) as { id: string; latestRevisionId: string; responsibleUserId: string | null };
     }
     const runRow = (runId: string) => server.db.select().from(routineRuns).where(eq(routineRuns.id, runId)).then(rows => rows[0]);
+
+    it("keeps trigger edits on an existing peer routine separate from assigning a new target", async () => {
+      const sender = await mainAgent(member);
+      const recipient = await person("member", false);
+      const target = await agent(recipient);
+      const routine = await routineFor(member, target, { status: "paused" });
+      const created = await call(member, "POST", `/routines/${routine.id}/triggers`,
+        { kind: "schedule", cronExpression: "0 9 * * 1", timezone: "UTC" });
+      expect(created.status).toBe(201);
+      const { trigger } = await created.json() as { trigger: { id: string } };
+      // The responsible person already has this routine when its target becomes a primary.
+      await server.db.insert(userCompanyPreferences).values({ companyId, userId: recipient, primaryAgentId: target, primaryAgentInitialized: true });
+      const edit = await asAgent(await agentKey(sender, member), "PATCH", `/routine-triggers/${trigger.id}`,
+        { enabled: false }, await directedRun(sender, member));
+      expect(edit.status).toBe(200);
+      expect(await edit.json()).toMatchObject({ id: trigger.id, enabled: false });
+    });
+
+    it.each(["member", "owner"])("paused routine handoff to a peer primary: %s needs management", async role => {
+      const user = role === "owner" ? owner : member;
+      const sender = await mainAgent(user);
+      const target = await mainAgent(await person("member", false));
+      const token = await agentKey(sender, user);
+      const run = await directedRun(sender, user);
+      const membership = and(eq(companyMemberships.companyId, companyId), eq(companyMemberships.principalId, user));
+      if (role === "owner") await server.db.update(companyMemberships).set({ membershipRole: "owner" }).where(membership);
+      try {
+        const create = (assigneeAgentId: string) => asAgent(token, "POST", `/companies/${companyId}/routines`,
+          { title: `Paused ${randomUUID()}`, assigneeAgentId, status: "paused" }, run);
+        expect((await create(target)).status, "direct creation stays self-only").toBe(403);
+        const own = await create(sender);
+        expect(own.status, "self-assignment").toBe(201);
+        const routine = await own.json() as { id: string; responsibleUserId: string };
+        expect(routine.responsibleUserId).toBe(user);
+        const handoff = await asAgent(token, "PATCH", `/routines/${routine.id}`, { assigneeAgentId: target }, run);
+        expect.soft(handoff.status).toBe(role === "owner" ? 200 : 403);
+        if (role === "member") expect.soft(await handoff.json()).toMatchObject({ details: { reason: "deny_primary_agent_owner" } });
+        const [saved] = await server.db.select({ assignee: routines.assigneeAgentId, status: routines.status })
+          .from(routines).where(eq(routines.id, routine.id));
+        expect(saved).toEqual({ assignee: role === "owner" ? target : sender, status: "paused" });
+      } finally {
+        if (role === "owner") await server.db.update(companyMemberships).set({ membershipRole: "member" }).where(membership);
+      }
+    });
 
     it("(6a) a member granted tasks:assign changes a routine's responsibility", async () => {
       const routine = await routineFor(admin, await agent(admin));
