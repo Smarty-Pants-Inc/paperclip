@@ -14801,8 +14801,8 @@ async function executePaperclipNativeSessionAttempt(
           // before this claim. Never revive a terminal run or a settled startup.
           const stopRecovery = input.restartRecovery?.kind === "reattach_remote_runner"
             && await readClaimedNativeStopRecovery(tx as unknown as Db, { ...boundRun, id: input.execution.binding.runId }, leaseOwner);
-          if ((cleanupOnly && !stopRecovery) || boundRun.status !== "running" || (boundRun.resultJson?.startupCancellation && !stopRecovery) ||
-              coordinator.phase === "terminal_failure") {
+          if (boundRun.status !== "running" || coordinator.phase === "terminal_failure" ||
+              (!stopRecovery && (cleanupOnly || boundRun.resultJson?.startupCancellation || boundRun.resultJson?.executionCancellation))) {
             throw new NativeCancellationPendingRecoveryError();
           }
           const cancellationIntent = record(
@@ -16861,6 +16861,7 @@ async function executePaperclipNativeSessionAttempt(
                   eq(heartbeatRuns.id, binding.runId), eq(heartbeatRuns.companyId, binding.companyId),
                   eq(heartbeatRuns.agentId, binding.agentId), eq(heartbeatRuns.status, "running"),
                   sql`${heartbeatRuns.resultJson}->'startupCancellation' is null`,
+                  sql`${heartbeatRuns.resultJson}->'executionCancellation' is null`,
                   sql`${heartbeatRuns.resultJson}->'personStopHeld' is null`,
                   sql`(${heartbeatRuns.resultJson}->'personStop' is null or ${heartbeatRuns.resultJson}->'firstTurnDispatchCommitted' = 'true'::jsonb)`,
                   sql`not (coalesce(${heartbeatRuns.resultJson}#>>'{nativeCancellation,scope}', '') = 'run'
@@ -17368,7 +17369,7 @@ async function executePaperclipNativeSessionAttempt(
                   throw new NativeCancellationPendingRecoveryError();
                 }
                 if (!currentRun || currentRun.status !== "running" ||
-                    currentRun.resultJson?.startupCancellation ||
+                    currentRun.resultJson?.startupCancellation || currentRun.resultJson?.executionCancellation ||
                     (cancellation.scope === "run" &&
                       ["pending", "acknowledged"].includes(String(cancellation.dispatchState)))) {
                   if (input.restartRecovery?.kind === "reattach_remote_runner") {

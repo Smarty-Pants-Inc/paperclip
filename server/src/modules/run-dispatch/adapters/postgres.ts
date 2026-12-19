@@ -116,6 +116,13 @@ import { runContextWithRedactionHistory } from "../../../services/run-secret-red
 import { saveRefusedPersonMessages } from "./refused-person-messages.js";
 
 type HeartbeatRun = typeof heartbeatRuns.$inferSelect;
+
+// An uncorrelated board Stop commits executionCancellation before its
+// startup fence. Neither budget admission nor handoff may bridge that gap.
+function dispatchStopped(run: HeartbeatRun) {
+  return Boolean(run.resultJson?.cancellation || run.resultJson?.startupCancellation ||
+    (run.runtimeMode === "native" && run.resultJson?.executionCancellation));
+}
 type LoadGateFactsInput = {
   conversationContinuation: boolean;
   responsibleUserId: string | null;
@@ -1536,7 +1543,7 @@ export function createPostgresRunDispatchAdapter(
   ): Promise<DispatchResolvedInteractionOutcome<T>> {
     const dispatchLockedRun = async (tx: Db, run: HeartbeatRun, publications: ActivityPublication[]) => {
       const stopRecovery = await readClaimedNativeStopRecovery(tx, run, input.recoveryLeaseOwner);
-      if (run.status !== input.expectedStatus || ((run.resultJson?.cancellation || run.resultJson?.startupCancellation) && !stopRecovery)) {
+      if (run.status !== input.expectedStatus || (dispatchStopped(run) && !stopRecovery)) {
         return { dispatched: false as const, cancellation: { outcome: "lost_race" as const } };
       }
       if (!stopRecovery && input.enforceContinuationOwnership !== false) {
@@ -1628,7 +1635,7 @@ export function createPostgresRunDispatchAdapter(
       cancellation: { outcome: "lost_race" as const } }), async (tx, run) => {
       const claim = parseObject(parseObject(run.usageJson).budgetDispatch);
       const stopRecovery = await readClaimedNativeStopRecovery(tx, run, input.recoveryLeaseOwner);
-      if (run.status !== input.expectedStatus || run.costAccountedAt || ((run.resultJson?.cancellation || run.resultJson?.startupCancellation) && !stopRecovery)
+      if (run.status !== input.expectedStatus || run.costAccountedAt || (dispatchStopped(run) && !stopRecovery)
         || claim.reservationId !== admission.claim.reservationId || claim.recoveryLeaseOwner !== admission.claim.recoveryLeaseOwner
         || claim.admittedAt !== admission.claim.admittedAt || claim.handedOffAt)
         return { dispatched: false as const, cancellation: { outcome: "lost_race" as const } };
@@ -1706,7 +1713,7 @@ export function createPostgresRunDispatchAdapter(
     return withRunOwnershipLocks<AdmitReplacementRunnerLaunchOutcome>(input,
       () => ({ admitted: false as const, reason: "The run no longer exists" }), async (tx, run) => {
         const claim = parseObject(parseObject(run.usageJson).budgetDispatch);
-        if (run.status !== input.expectedStatus || run.costAccountedAt || !claim.handedOffAt
+        if (run.status !== input.expectedStatus || run.costAccountedAt || dispatchStopped(run) || !claim.handedOffAt
           || (claim.recoveryLeaseOwner ?? null) !== (input.recoveryLeaseOwner ?? null))
           return { admitted: false as const, reason: "Provider dispatch no longer owns this run" };
         if (input.recoveryLeaseOwner) {
