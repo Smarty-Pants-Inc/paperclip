@@ -19,6 +19,7 @@ import { TailscaleConnectorCard } from "./TailscaleConnector";
 import { useTailscaleConnections } from "@/hooks/useTailscaleConnections";
 import type { TailscaleConnection } from "@/api/tailscale";
 import { ManagedAiConnectionRow } from "@/components/ai-connections/ManagedAiConnectionDetails";
+import { AgyAccountSignIn } from "@/components/AgyAccountSignIn";
 import { useAiConnectionDefaults } from "@/components/ai-connections/useAiConnectionDefaults";
 import { AiDefaultCrown, AiDefaultError, AiDefaultMenuItem } from "@/components/ai-connections/AiConnectionDefault";
 import { AI_PROVIDERS } from "@/components/ai-connections/model";
@@ -1304,6 +1305,7 @@ export function Browse({ renderAccountDetails = (connection) => connection.conne
                 connect={connectActionFor(openRow)}
               />
             </div>
+            {openRow.slug === "antigravity" && <AgyAccountSignIn key={selectedCompanyId} companyId={selectedCompanyId} />}
             {openRow.networkConnections ? (
               <div role="list" aria-label="Connector list"><TailscaleConnectorCard onNavigate={navigate} /></div>
             ) : isInstalled(openRow) ? (
