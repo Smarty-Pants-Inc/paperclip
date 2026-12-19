@@ -58,7 +58,6 @@ export type IssueWakeAdmissionOutcome<Run> =
 
 export type IssueWakeAdmissionEffects<Run> = {
   saved?(): void;
-  onDeferredIssueWake?(): void;
   publishIssueActivity(): void;
   /** Tells open task pages that a deferred message was saved; runs only after commit. */
   publishQueuedComments?(): void;
@@ -80,8 +79,6 @@ export async function admitIssueWake<Run extends RunSummary & { status: string }
   if (!outcome) return null;
 
   if (outcome.kind !== "deferred" && outcome.kind !== "skipped") effects.saved?.();
-  // Some deferred decisions save nothing. Only an admitted request is a receipt.
-  if (outcome.kind === "deferred" && outcome.admitted === true) effects.onDeferredIssueWake?.();
   effects.publishIssueActivity();
   if (outcome.kind === "deferred") effects.publishQueuedComments?.();
   await effects.executeIssueActions();
