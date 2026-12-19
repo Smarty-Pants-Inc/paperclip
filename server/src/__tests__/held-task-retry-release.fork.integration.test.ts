@@ -1,6 +1,10 @@
 import { randomUUID } from "node:crypto";
-import { agentTaskSessions, agentWakeupRequests, heartbeatRuns, issues } from "@paperclipai/db";
-import { eq } from "drizzle-orm";
+import { agents, agentTaskSessions, agentWakeupRequests, heartbeatRuns, issues } from "@paperclipai/db";
+import { eq, sql } from "drizzle-orm";
+import express from "express";
+import request from "supertest";
+import { errorHandler } from "../middleware/index.js";
+import { issueTreeControlRoutes } from "../routes/issue-tree-control.js";
 import { describe, expect, it } from "vitest";
 import { buildHeartbeatRunStopMetadata } from "../services/heartbeat-stop-metadata.js";
 import { issueTreeControlService } from "../services/issue-tree-control.js";
@@ -55,6 +59,144 @@ describe("Retry under a board pause", () => {
     await ctx.quiet();
     expect(await runs()).toHaveLength(2);
   }, 90_000);
+
+  function board(actorId: string, companyId: string) {
+    const app = express();
+    app.use(express.json(), (req, _res, next) => {
+      req.actor = { type: "board", userId: actorId, companyIds: [companyId], source: "session", isInstanceAdmin: true };
+      next();
+    });
+    app.use(issueTreeControlRoutes(ctx.db), errorHandler);
+    return request(app);
+  }
+
+  it.each(["pause", "cancel"] as const)("a parent %s respects the child's parked Retry", async mode => {
+    const { db, heartbeat } = ctx;
+    const { companyId, issue, parent, actor, pause, retry } = await pauseChild();
+    const api = board(actor.actorId, companyId);
+    const id = (await retry()).requestId!;
+    await heartbeat.resumeTaskRetry(companyId, id);
+    const receipt = async () => (await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, id)))[0];
+    expect(await receipt()).toMatchObject({ status: "deferred_issue_execution", runId: null });
+    const response = await api.post(`/issues/${parent.id}/tree-holds`).send({ mode }).expect(201);
+    if (mode === "cancel") {
+      expect(await receipt()).toMatchObject({ status: "cancelled", runId: null });
+      return;
+    }
+    await api.post(`/issues/${issue.id}/tree-holds/${pause.hold.id}/release`).send({}).expect(200);
+    await heartbeat.resumeTaskRetry(companyId, id);
+    expect.soft(await receipt()).toMatchObject({ status: "deferred_issue_execution", runId: null });
+    await api.post(`/issues/${parent.id}/tree-holds/${response.body.hold.id}/release`).send({}).expect(200);
+    await heartbeat.resumeTaskRetry(companyId, id);
+    expect((await receipt()).runId).toBeTruthy();
+    await expectOnlyRetry(issue.id, id);
+  });
+
+  async function expectOnlyRetry(issueId: string, id: string) {
+    const { db } = ctx;
+    expect(await db.execute(sql`select id from agent_wakeup_requests where payload->>'issueId' = ${issueId}
+      and reason = 'issue_tree_resumed'`)).toHaveLength(0);
+    await waitForReal(async () => {
+      const runs = await db.select({ status: heartbeatRuns.status, output: heartbeatRuns.stdoutExcerpt,
+        retry: sql`${heartbeatRuns.contextSnapshot}->>'taskRetryRequestId'` }).from(heartbeatRuns)
+        .where(eq(heartbeatRuns.issueId, issueId));
+      expect(runs).toHaveLength(2);
+      expect(runs).toContainEqual({ status: "succeeded", output: expect.stringContaining("receipt-proof"), retry: id });
+    }, { timeout: 10_000 });
+  }
+
+  it.each(["route", "worker", "no Retry"])("Wake agents yields to the saved Retry: %s first", async order => {
+    const { db, heartbeat } = ctx;
+    const { companyId, issue, actor, pause, retry } = await pauseChild();
+    const api = board(actor.actorId, companyId);
+    const id = order === "no Retry" ? null : (await retry()).requestId!;
+    if (id) await heartbeat.resumeTaskRetry(companyId, id);
+    const release = () => api.post(`/issues/${issue.id}/tree-holds/${pause.hold.id}/release`)
+      .send({ metadata: { wakeAgents: true } }).expect(200);
+    if (order === "worker") {
+      // Stop the route just after its Lift commits. Finish the Retry before
+      // the route decides whether the ordinary Wake agents wake is needed.
+      await db.execute(sql`create function hold_lift_log() returns trigger language plpgsql as $$begin
+        perform pg_advisory_xact_lock(1292879); return new; end$$;
+        create trigger hold_lift before insert on activity_log for each row
+          when (new.action = 'issue.tree_hold_released') execute function hold_lift_log()`);
+      let response!: Promise<unknown>;
+      await db.transaction(async tx => {
+        await tx.execute(sql`select pg_advisory_xact_lock(1292879)`);
+        response = release().then(r => r);
+        await waitForGate(1292879);
+        await heartbeat.resumeTaskRetry(companyId, id!);
+        await expectOnlyRetry(issue.id, id!);
+      });
+      await response;
+      await db.execute(sql`drop trigger hold_lift on activity_log`);
+    } else {
+      await release();
+      if (id) await heartbeat.resumeTaskRetry(companyId, id);
+    }
+    if (id) await expectOnlyRetry(issue.id, id);
+    else expect(await db.select({ reason: agentWakeupRequests.reason }).from(agentWakeupRequests))
+      .toEqual([{ reason: "issue_tree_resumed" }]);
+  });
+
+  function waitForGate(key: number) {
+    return waitForReal(async () => expect(await ctx.db.execute(sql`select 1 from pg_locks
+      where locktype = 'advisory' and objid = ${key} and not granted`)).toHaveLength(1), { timeout: 10_000 });
+  }
+
+  it.each(["setup", "missing command", "spawned"])("actual failed process under pause: %s", async mode => {
+    const { db, heartbeat } = ctx;
+    const { companyId, actorId, agent } = await ctx.fixture();
+    const [task] = await db.insert(issues).values({ companyId, title: "First attempt", status: "todo",
+      assigneeAgentId: agent.id, responsibleUserId: actorId }).returning();
+    // No seeded run on this task. Refuse setup before a workspace exists;
+    // pause after the failed write but before automatic recovery starts.
+    if (mode === "setup") await db.execute(sql`create function deny_workspace() returns trigger language plpgsql as $$begin
+      raise exception 'workspace insertion refused before process dispatch'; end$$;
+      create trigger reject_workspace before insert on execution_workspaces for each row execute function deny_workspace();
+      create function gate_failure() returns trigger language plpgsql as $$begin perform pg_advisory_xact_lock(1292881); return new; end$$;
+      create trigger gate_failure before insert on heartbeat_run_events for each row when (new.event_type = 'error') execute function gate_failure()`);
+    else await db.update(agents).set({ adapterConfig: mode === "spawned"
+      ? { command: process.execPath, args: ["-e", "process.exit(1)"] } : {} }).where(eq(agents.id, agent.id));
+    const api = board(actorId, companyId);
+    const pause = () => api.post(`/issues/${task.id}/tree-holds`).send({ mode: "pause" }).expect(201);
+    const holdId = await db.transaction(async tx => {
+      if (mode === "setup") await tx.execute(sql`select pg_advisory_xact_lock(1292881)`);
+      const started = await heartbeat.wakeup(agent.id, { source: "on_demand", triggerDetail: "manual", reason: "issue_assigned",
+        requestedByActorType: "user", requestedByActorId: actorId, payload: { issueId: task.id }, contextSnapshot: { issueId: task.id } });
+      expect(started).toBeTruthy();
+      if (mode !== "setup") return null;
+      await waitForGate(1292881);
+      return (await pause()).body.hold.id as string;
+    });
+    await heartbeat.drainActiveRunExecutions();
+    const runs = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.issueId, task.id)).orderBy(heartbeatRuns.createdAt);
+    const failed = runs.at(-1)!;
+    expect(failed.status).toBe("failed");
+    const retry = () => requestTaskRetry({ db, companyId, issueId: task.id, actorId, observedRunId: failed.id, idempotencyKey: randomUUID() });
+    if (!holdId) {
+      expect(failed.exitCode).toBe(1);
+      expect(Boolean(failed.processStartedAt)).toBe(mode === "spawned");
+      expect(failed.contextSnapshot?.executionWorkspaceId).toBeTruthy();
+      await pause();
+      await expect(retry()).rejects.toMatchObject({ status: 409, details: { code: "task_retry_held" } });
+      expect(await db.execute(sql`select id from agent_wakeup_requests where reason = 'task_retry'`)).toHaveLength(0);
+      return;
+    }
+    await db.execute(sql`drop trigger reject_workspace on execution_workspaces; drop trigger gate_failure on heartbeat_run_events`);
+    expect(runs).toHaveLength(1);
+    expect(failed).toMatchObject({ errorCode: "setup_failed", processStartedAt: null, resultJson: {
+      failureCause: "P0001", executionRecovery: { kind: "bootstrap", providerWorkStarted: false } } });
+    expect(await db.execute(sql`select id from environment_leases where issue_id = ${task.id}
+      union all select id from execution_workspaces where source_issue_id = ${task.id}
+      union all select id from issue_recovery_actions where source_issue_id = ${task.id}`)).toHaveLength(0);
+    const id = (await retry()).requestId!;
+    await heartbeat.resumeTaskRetry(companyId, id);
+    expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.issueId, task.id))).toHaveLength(1);
+    await api.post(`/issues/${task.id}/tree-holds/${holdId}/release`).send({ metadata: { wakeAgents: true } }).expect(200);
+    await heartbeat.resumeTaskRetry(companyId, id);
+    await expectOnlyRetry(task.id, id);
+  });
 
   it("recognizes the process dispatch and stop records without granting an automatic Retry", async () => {
     const { db } = ctx;
