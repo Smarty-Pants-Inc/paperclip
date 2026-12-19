@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import express from "express";
 import request from "supertest";
 import { headlessQueuesEventsRoutes } from "../routes/headless-queues-events.js";
+import { issueRoutes } from "../routes/issues.js";
 import { errorHandler } from "../middleware/index.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import { questionResponseDeliveryService } from "../services/question-response-delivery.js";
@@ -9,7 +10,7 @@ import { materializeNativeInteractionResponses } from "../services/native-runtim
 import { and, eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
-  agents, agentWakeupRequests, agentTaskSessions, authUsers, companies, companyMemberships, createDb, heartbeatRunEvents, heartbeatRuns,
+  activityLog, agents, agentWakeupRequests, agentTaskSessions, authUsers, companies, companyMemberships, createDb, heartbeatRunEvents, heartbeatRuns,
   issueComments, issues, issueThreadInteractions, nativeRunFinalizations,
 } from "@paperclipai/db";
 import { createWakeQueue } from "../modules/wake-queue/index.js";
@@ -137,7 +138,18 @@ const support = await getEmbeddedPostgresTestSupport();
     return { end, release, deliveries, settle, alphaId, kiwiId, runId, companyId, issueId: issue!.id, agentId, userId, wakeId: wake!.id };
   }
 
-  it.each(["opening", "steer only", "anonymous", "no reply", "failed", "refused", "stopped"])("a question before the steer: /approve's run answered %s", async reply => {
+  // The tray shows KIWI first. Stage the boundary controls while ALPHA is behind it, with the
+  // revision and edit record the route saves together. Use the route once ALPHA is at the front.
+  async function reviseOpening(f: { companyId: string; issueId: string; alphaId: string; userId: string }) {
+    await db.transaction(async tx => {
+      await tx.update(issueComments).set({ body: "ALPHA revised", updatedAt: new Date() }).where(eq(issueComments.id, f.alphaId));
+      await tx.insert(activityLog).values({ companyId: f.companyId, actorType: "user", actorId: f.userId,
+        action: "issue.queued_comment_edited", entityType: "issue", entityId: f.issueId, details: { commentId: f.alphaId } });
+    });
+  }
+
+  it.each(["opening", "steer only", "anonymous", "no reply", "failed", "refused", "stopped",
+    "edit before start", "edit during answer", "edit after answer", "unchanged save", "metadata only"])("a question before the steer: /approve's run answered %s", async reply => {
     const f = await ended({ status: "succeeded", duringTool: true, noNote: true });
     const { companyId, issueId, agentId, userId, runId, alphaId, kiwiId } = f;
     await db.insert(authUsers).values({ id: userId, name: "Owner", email: "owner@example.test", createdAt: new Date(), updatedAt: new Date() }).onConflictDoNothing();
@@ -169,6 +181,8 @@ const support = await getEmbeddedPostgresTestSupport();
     await f.end();
     const queued = () => db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.status, "queued")));
     const presented: string[] = [];
+    const openingBodies: string[] = [];
+    if (reply === "edit before start") await reviseOpening(f);
     for (let turn = 0; turn < 3; turn++) {
       const next = await queued();
       if (!next.length) break;
@@ -180,7 +194,20 @@ const support = await getEmbeddedPostgresTestSupport();
       const wake = await buildPaperclipWakePayload({ db, companyId, agentId, runId: run.id, contextSnapshot: { ...run.contextSnapshot, conversationMode: true } });
       if (!wake) throw new Error("missing promoted wake");
       presented.push(...wake.commentIds);
+      openingBodies.push(...wake.comments.filter(c => c.id === alphaId).map(c => c.body));
+      if (turn === 1 && (reply === "edit after answer" || reply === "unchanged save")) {
+        app.use("/api", issueRoutes(db, {} as never, {}), errorHandler);
+        const path = `/api/issues/${issueId}/queued-comments`;
+        const { body: queue } = await request(app).get(path).expect(200);
+        expect(queue.entries[0]).toMatchObject({ comment: { id: alphaId, body: "ALPHA" }, canEdit: true });
+        await request(app).patch(`${path}/${alphaId}`).send({ queueId: queue.queueId, revision: queue.revision,
+          body: reply === "unchanged save" ? "ALPHA" : "ALPHA revised" }).expect(200);
+      }
       if (turn === 0) {
+        if (reply === "edit during answer") await reviseOpening(f);
+        if (reply === "metadata only") await db.update(issueComments).set({
+          chatDeliveryIntent: { mode: "interrupt", state: "pending", runId: run.id, revision: randomUUID() }, updatedAt: new Date(),
+        }).where(eq(issueComments.id, alphaId));
         expect(run.contextSnapshot?.interactionId).toBe(card);
         expect(wake.commentIds).toEqual([]);
         if (reply === "refused" || reply === "stopped") {
@@ -191,10 +218,10 @@ const support = await getEmbeddedPostgresTestSupport();
         } else if (reply !== "no reply" && reply !== "failed") {
           const sourceEventId = `${run.id}:final`;
           const [saved] = await db.insert(issueComments).values({ companyId, issueId, authorType: "agent", authorAgentId: agentId,
-            createdByRunId: run.id, body: reply === "opening" ? "ALPHA: Spring" : "KIWI only" }).returning();
+            createdByRunId: run.id, body: reply === "steer only" ? "KIWI only" : "ALPHA: Spring" }).returning();
           await db.insert(heartbeatRunEvents).values({ companyId, runId: run.id, agentId, seq: 300, eventType: "item.completed", sourceEventId,
             payload: { prpEvent: { turnId: "turn-2", itemId: "turn-2:final", payload: { kind: "agentMessage", channel: "final", text: saved!.body,
-              answers: reply === "anonymous" ? [] : [reply === "opening" ? alphaId : kiwiId] } } } });
+              answers: reply === "opening" ? [alphaId] : reply === "steer only" ? [kiwiId] : [] } } } });
           await db.update(heartbeatRuns).set({ resultJson: { presentationDecision: { chosenSource: "final_agent_message", commentId: saved!.id, sourceEventId } } })
             .where(eq(heartbeatRuns.id, run.id));
         }
@@ -205,11 +232,12 @@ const support = await getEmbeddedPostgresTestSupport();
       await f.release({ companyId, runId: run.id, now: new Date(), suppressImmediateRecovery: true });
     }
     expect(presented.filter(id => id === kiwiId)).toHaveLength(1);
-    expect(presented.filter(id => id === alphaId)).toHaveLength(reply === "opening" || reply === "anonymous" ? 0 : 1);
+    if (reply.startsWith("edit")) expect(openingBodies).toEqual(reply === "edit before start" ? [] : ["ALPHA revised"]);
+    expect(presented.filter(id => id === alphaId)).toHaveLength(["opening", "anonymous", "edit before start", "metadata only", "unchanged save"].includes(reply) ? 0 : 1);
     expect(await queued()).toHaveLength(0);
   }, 60_000);
 
-  it.each(["both", "opening only", "before reset", "anonymous"])("a typed close survives when earlier question replies addressed %s", async paid => {
+  it.each(["both", "opening only", "before reset", "anonymous", "both before edit"])("a typed close survives when earlier question replies addressed %s", async paid => {
     const { companyId, issueId, agentId, userId, runId, alphaId, kiwiId, end, wakeId } = await ended({ status: "succeeded" });
     const generation = paid === "before reset" ? 2 : 1;
     await db.update(issues).set({ conversationSessionGeneration: generation }).where(eq(issues.id, issueId));
@@ -220,7 +248,7 @@ const support = await getEmbeddedPostgresTestSupport();
       const interactionId = randomUUID(), answerId = randomUUID(), sourceEventId = `${answerId}:final`;
       await db.insert(issueThreadInteractions).values({ ...question, id: interactionId, status: "answered", sourceCommentId: id,
         result: { version: 1, answers: [{ questionId: "q", optionIds: ["s"] }] }, resolvedByUserId: userId, resolvedAt: new Date() });
-      await db.insert(heartbeatRuns).values({ id: answerId, companyId, agentId, status: "succeeded", runtimeMode: "native", nativeIssueId: issueId,
+      await db.insert(heartbeatRuns).values({ id: answerId, companyId, agentId, status: "succeeded", runtimeMode: "native", nativeIssueId: issueId, startedAt: new Date(),
         contextSnapshot: { issueId, conversationSessionGeneration: 1, interactionId, interactionKind: "ask_user_questions", interactionStatus: "answered" } });
       const [saved] = await db.insert(issueComments).values({ companyId, issueId, authorType: "agent", authorAgentId: agentId, createdByRunId: answerId, body: "Spring." }).returning();
       await db.insert(heartbeatRunEvents).values({ companyId, agentId, runId: answerId, seq: 300, eventType: "item.completed", sourceEventId,
@@ -228,6 +256,7 @@ const support = await getEmbeddedPostgresTestSupport();
       await db.update(heartbeatRuns).set({ resultJson: { presentationDecision: { chosenSource: "final_agent_message", commentId: saved!.id, sourceEventId } } })
         .where(eq(heartbeatRuns.id, answerId));
     }
+    if (paid === "both before edit") await reviseOpening({ companyId, issueId, alphaId, userId });
     const close = randomUUID();
     await db.insert(issueThreadInteractions).values({ ...question, id: close, status: "cancelled", sourceCommentId: kiwiId, resolvedByUserId: userId,
       result: { version: 1, answers: [], cancelled: true }, resolvedAt: new Date() });
@@ -248,7 +277,9 @@ const support = await getEmbeddedPostgresTestSupport();
     const responses = await materializeNativeInteractionResponses({ db, companyId, agentId, issueId, runId: next.id, interactionIds: [String(promoted.interactionId)] });
     expect(responses.map(r => [r.interactionId, r.response.status])).toEqual([[close, "cancelled"]]);
     const input = await buildPaperclipWakePayload({ db, companyId, agentId, runId: next.id, contextSnapshot: { ...promoted, conversationMode: true } });
-    expect(input?.commentIds).toEqual(paid === "both" ? [] : paid === "opening only" ? [kiwiId] : [alphaId, kiwiId]);
+    if (paid === "both before edit") {
+      expect(input?.comments.map(c => [c.id, c.body])).toEqual([[alphaId, "ALPHA revised"]]);
+    } else expect(input?.commentIds).toEqual(paid === "both" ? [] : paid === "opening only" ? [kiwiId] : [alphaId, kiwiId]);
   });
 
   // A promoted wake is consumed into the run started for it: count the run when there is one, else the live wake.
