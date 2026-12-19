@@ -42,7 +42,13 @@ describeEmbeddedPostgres("private tool input admissions", () => {
     await save(input, "replayed");
     expect([...await rows()]).toEqual([...first]);
     await expect(save({ ...input, inputDigest: "c".repeat(64) }, "conflict")).rejects.toThrow();
+    await expect(save({ ...input, inputEventSha256: "c".repeat(64) }, "conflict")).rejects.toThrow();
     await expect(save({ ...input, sourceEventId: "other", runId: companyId }, "foreign")).rejects.toThrow();
+    await expect(save({ ...input, sourceEventId: "other", inputEventSha256: "" }, "incomplete")).rejects.toThrow();
+    // The owner check can refuse a checkpoint even after its insert. Nothing
+    // from that failed transaction may become authority for a tool output.
+    await db.update(nativeRunFinalizations).set({ leaseExpiresAt: new Date(0) }).where(eq(nativeRunFinalizations.runId, runId));
+    await expect(save({ ...input, sourceEventId: "after-loss" }, "stale")).rejects.toThrow();
     expect(await loadNativeRunnerCheckpointPart(db, owner, "event:1")).toBe("replayed");
     expect([...await rows()]).toEqual([...first]);
   });
