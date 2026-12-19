@@ -68,6 +68,7 @@ import {
   nativeHarnessBackupExpirationService,
 } from "./services/native-runtime/native-harness-backup-expiration.js";
 import { registerNativeRunnerEvidenceRetentionWork } from "./services/native-runtime/native-runner-evidence-retention-work.js";
+import { registerNativeCheckpointMaintenance } from "./services/native-runtime/native-checkpoint-maintenance.fork.js";
 import { gitRestorePointRetentionService, registerGitRestorePointWork } from "./services/git-restore-point-ledger.js";
 import { loadRemoteWorkspaceSnapshotRetention } from "./storage/config.js";
 import { canRegisterSnapshotRetention, remoteWorkspaceSnapshotRetentionService, registerRemoteWorkspaceSnapshotRetentionWork } from "./services/remote-workspace-snapshot-retention.js";
@@ -1583,6 +1584,8 @@ async function startServerWithDatabaseTeardown(
   idleDeadlineOwners.externalObjects = bindIdleDeadlineOwner(externalObjectWork.reconciliationSnapshot,
     (tx, now, owner) => externalObjects.readIdleSchedule(tx, now, owner),
     () => ({ coverage: { kind: "external_objects" } }));
+  registerNativeCheckpointMaintenance(deliveryWork, db as any, config,
+    () => !heartbeatSchedulerStopped && !isIdleTaskDrainActive() && !isWarmStandby());
   if (config.nativeHarnessBackupExpirationEnabled) {
     nativeHarnessBackupExpiration.registerCheckpointExpiration(deliveryWork);
     const backupExpirationWork = registerNativeHarnessBackupExpirationWork(deliveryWork, db as any, {
