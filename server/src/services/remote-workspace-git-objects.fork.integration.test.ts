@@ -422,6 +422,48 @@ describe("registered project repository saves (fork)", () => {
     expect(await retention.tick()).toMatchObject({ checked: 3, pinned: 2, deleted: 0, failed: 0 });
   }, 90_000);
 
+  it("keeps at most two distinct bases, falls back to full, then reuses a slot after actual retention", async () => {
+    const f = await fixture(); await edit(f.repo);
+    const change = async (boundary: string, setting = "on") => {
+      vi.stubEnv(writes, setting);
+      await fs.appendFile(path.join(f.repo, "note"), `${boundary}\n`);
+      return f.snapshot((await f.save(boundary)).snapshotId);
+    };
+    const d1 = await change("delta-one");
+    expect(d1.metadata?.gitObjectBaseId).toBe(f.baseId);
+    // Only this fixture's temporary disk and disposable database. Advance the worker clock,
+    // not snapshot statuses. Pin the first base so its original deadline is remembered.
+    const excludedCompanyIds = (await db.select({ id: companies.id }).from(companies)).map(row => row.id).filter(id => id !== f.companyId);
+    let at = (await f.snapshot(f.baseId)).deleteAfter!;
+    const worker = remoteWorkspaceSnapshotRetentionService(db, { storage: f.storage, mode: "on", excludedCompanyIds, now: () => at });
+    expect(await worker.tick()).toMatchObject({ pinned: 2, deleted: 0, failed: 0 });
+    const b2 = await change("full-two", "off");
+    for (const boundary of ["delta-two", "same-base-again"]) {
+      expect((await change(boundary)).metadata?.gitObjectBaseId).toBe(b2.id);
+    }
+    const b3 = await change("full-three", "off");
+    const fallback = await change("over-budget");
+    expect(fallback.format).toBe("paperclip.remote-workspace-archive.v1");
+    expect(fallback.metadata?.gitObjectBaseId).toBeUndefined();
+    expect(fallback.metadata?.importedWorkspaceChildren).toBeUndefined();
+    expect(await f.timing(fallback.id)).toMatchObject({ gitObjects: { outcome: "renewed", reason: "budget" } });
+    expect((await f.inspect(fallback.id)).gitObjectBase).toBeUndefined();
+    expect((await f.snapshot(b3.id)).status).toBe("superseded");
+    // Release D1 alone. The next sweep reclaims B1 immediately, not after a second grace.
+    at = (await f.snapshot(d1.id)).deleteAfter!;
+    expect(await worker.tick()).toMatchObject({ deleted: 1, failed: 0, truncated: true });
+    expect((await f.snapshot(d1.id)).status).toBe("deleted");
+    expect((await f.snapshot(f.baseId)).status).toBe("superseded");
+    expect(await worker.tick()).toMatchObject({ deleted: 1, failed: 0 });
+    expect((await f.snapshot(f.baseId)).status).toBe("deleted");
+    expect((await f.snapshot(b2.id)).status).toBe("superseded");
+    const next = await change("back-in-budget");
+    expect(next.metadata?.gitObjectBaseId).toBe(fallback.id);
+    const loaded = await createSavedWorkspaceLoader(db, f.storage)(f.scope(next.id));
+    try { expect(await fs.readFile(path.join(loaded.root, f.relativePath, "note"), "utf8")).toContain("over-budget\nback-in-budget\n"); }
+    finally { await loaded.cleanup(); }
+  }, 90_000);
+
   it("honours the dedicated dependency without any compatibility tag", async () => {
     const f = await fixture(); await edit(f.repo);
     const saved = await f.save(), row = await f.snapshot(saved.snapshotId);
