@@ -1,6 +1,6 @@
 import { uiRefresh, uiStyle } from "@/lib/ui-refresh";
 import { brandChipBadge } from "@/lib/status-colors";
-import { ConnectionIntentInteractionBody, ProjectGitAuthorizationRequestCard } from "./DeferredConnectionCards";
+import { ProjectGitAuthorizationRequestCard } from "./ProjectGitAuthorizationRequestCard";
 import { Children, createContext, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import type { Agent } from "@paperclipai/shared";
 import { ResumeReviewAction } from "./ResumeReviewAction";
@@ -56,6 +56,7 @@ import { Badge } from "@/components/ui/badge";
 import { ProposalJustification } from "../pages/secrets/proposal-review";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "./ui/dropdown-menu";
 import { AppLogo } from "@/pages/apps/AppLogo";
+import { ConnectionIntentInteractionBody } from "@/features/connections/ConnectionIntentInteractionBody";
 import { RoutineSuggestionCard } from "@/components/RoutineSuggestionCard";
 import { BarProposalCard } from "@/components/responsibilities/BarProposalCard";
 import { AutomationProposalCard } from "@/components/responsibilities/AutomationProposalCard";
