@@ -36,9 +36,10 @@ export function githubReviewCheckTarget(
 ) {
   const { repositoryId, endpointId, number, headSha, appId } = binding;
   const legacyId = `${endpointId}:${number}:${headSha}`;
-  const externalId = allowBoardMetadata ? legacyId : createHash("sha256")
+  const hashedId = createHash("sha256")
     .update(JSON.stringify(["paperclip.github.review-check.v1", repositoryId, endpointId, number, headSha]))
     .digest("hex");
+  const externalId = allowBoardMetadata ? legacyId : hashedId;
   // Release follows the greatest run ID for each name from this app. Pick
   // that run before matching a binding, even in the all-names rename lookup.
   const latest = new Map<string | undefined, GitHubReviewCheckRun>();
@@ -49,9 +50,11 @@ export function githubReviewCheckTarget(
   }
   const candidates = [...latest.values()].filter(item => !renamedReview ||
     (renamedReview.checkId ? String(item.id) === renamedReview.checkId : item.status !== "completed"));
+  // A visibility change switches the binding's ID form, in either direction.
+  // An unfinished run with the other form is still this binding's newest run.
+  const otherId = allowBoardMetadata ? hashedId : legacyId;
   const check = candidates.find(item => item.external_id === externalId) ??
-    (allowBoardMetadata ? undefined : candidates.find(item =>
-      (item.status === "queued" || item.status === "in_progress") && item.external_id === legacyId));
+    candidates.find(item => (item.status === "queued" || item.status === "in_progress") && item.external_id === otherId);
   return { check, externalId, nonPrivateDetailsUrl: GITHUB_REVIEW_SETUP_GUIDE_URL };
 }
 

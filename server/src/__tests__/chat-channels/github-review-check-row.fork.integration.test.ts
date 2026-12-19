@@ -666,4 +666,12 @@ describeEmbeddedPostgres("GitHub review checks on an unchanged pull request head
     expect(await f.review(f.first)).toMatchObject({ state: "error", runId: run.id, assessment: null });
     expect(await f.action(f.first)).toMatchObject({ status: "processed", result: { state: "error" } });
   });
+
+  it("adopts its unfinished run when the repository turns private mid-review", async () => {
+    const f = await fixture();
+    Object.assign(f.pull.base, { repo: { id: 97531, private: true, visibility: "private" } });
+    await f.start(`pr-event:${f.first}`, "running");
+    await f.pass(f.first);
+    expect(f.writes).toEqual(["POST 1 in_progress Queued for agent", "PATCH 1 in_progress Agent is reviewing this commit"]);
+  });
 });
