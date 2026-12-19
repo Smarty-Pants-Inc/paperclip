@@ -3,7 +3,9 @@ import { copyFile, mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { eq, sql } from "drizzle-orm";
 import { expect } from "vitest";
-import { completionContracts, heartbeatRunEvents, heartbeatRuns, nativeRunFinalizations } from "@paperclipai/db";
+import { completionContracts, environmentLeases, environments, heartbeatRunEvents, heartbeatRuns, nativeRunFinalizations } from "@paperclipai/db";
+import { environmentRuntimeService } from "../environment-runtime.js";
+import { leaseReleaseStatusForRunStatus } from "../heartbeat/run-control.js";
 import type { NativeExecutionInputV1 } from "@paperclipai/paperclip-runner";
 import { createNativeSessionBackend, createRunnerdCodexTransport } from "../../vendor/paperclip-runner/index.js";
 import { describeEmbeddedPostgres, fakeCodexAppServer, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
@@ -54,6 +56,11 @@ describeEmbeddedPostgres("admission during a warm close", () => {
     const runner = createRunnerdCodexTransport({ ...fixture.transportOptions(first, join(root, "session")),
       provider: "pi_rpc", piProxyPath: proxy, piRpcModel: "example/model", lifecyclePolicy: execution.session.lifecyclePolicy });
     const backend = createNativeSessionBackend(execution, { runnerInstanceId: native.runnerInstanceId, codexTransportFactory: () => runner.transport });
+    const environmentId = randomUUID(), providerLeaseId = randomUUID();
+    await db.insert(environments).values({ id: environmentId, name: environmentId, driver: "sandbox" });
+    const runtime = environmentRuntimeService(db);
+    // No provider is installed: the durable stop intent is the boundary before any external RPC.
+    let retryRelease: (() => Promise<void>) | undefined;
     const source = join(root, "working"), saved = join(root, "collected");
     await writeFile(source, "instruction data");
     let notifyStarted!: () => void, release!: () => void;
@@ -64,6 +71,8 @@ describeEmbeddedPostgres("admission during a warm close", () => {
     try {
       const outcome = executePaperclipNativeSession({ db, execution, backend, runnerInstanceId: native.runnerInstanceId,
         postResultWarmReleaseTimeoutMs: 2_000,
+        runnerExecutionTarget: { kind: "remote", transport: "sandbox", environmentId, remoteCwd: root,
+          sandboxLeaseAcquisition: { outcome: "created", providerLeaseId } },
         instructionWorkingCopy: { runId, root, checkpointWarm: async () => true, hasChanges: async () => false,
           collectStopped: async () => { notifyStarted(); await gate; await copyFile(source, saved); collected = true; } },
         onEvent: async event => { if (event.eventType === "native.post_result_failure") refused = true; },
@@ -119,6 +128,29 @@ describeEmbeddedPostgres("admission during a warm close", () => {
             }
             expect(await wait).toBe(controller.signal.reason);
           }
+          if (action === (idle ? "stop" : "deadline")) {
+            const [cancelled] = await db.update(heartbeatRuns).set({ status: "cancelled", finishedAt: new Date(),
+              errorCode: idle ? "cancelled" : "agent_directory_busy", resultJson: idle ? { cancelledByActorType: "user" }
+                : { executionRecovery: { kind: "agent_directory_wait", providerWorkStarted: false } } })
+              .where(eq(heartbeatRuns.id, next)).returning();
+            const [borrowed, unrelated] = await db.insert(environmentLeases).values([providerLeaseId, randomUUID()].map(box => ({
+              companyId, issueId, environmentId, heartbeatRunId: next, provider: "test-only", providerLeaseId: box,
+              leasePolicy: "reuse_by_environment", metadata: { driver: "sandbox", agentId, pluginId: randomUUID(),
+                sandboxLeaseAcquisition: { outcome: "resumed", providerLeaseId: box } },
+            }))).returning();
+            const row = async (id: string) => (await db.select().from(environmentLeases).where(eq(environmentLeases.id, id)))[0]!;
+            const teardown = () => runtime.releaseRunLeases(next, leaseReleaseStatusForRunStatus(cancelled!.status));
+            await teardown();
+            expect((await row(unrelated!.id)).metadata?.sandboxStopAndRetain).toMatchObject({ runId: next });
+            const held = await row(borrowed!.id);
+            expect(held.metadata?.warmCloseOwed).toMatchObject({ leaseId: borrowed!.id });
+            expect(held.status).toBe("active");
+            expect(held.metadata?.sandboxStopAndRetain).toBeUndefined();
+            retryRelease = async () => {
+              await teardown();
+              expect((await row(borrowed!.id)).metadata?.sandboxStopAndRetain).toMatchObject({ runId: next, providerLeaseId });
+            };
+          }
         } finally { unregister(); }
       };
       if (scenario !== "already closed") {
@@ -128,6 +160,7 @@ describeEmbeddedPostgres("admission during a warm close", () => {
       }
       await check("finish");
       expect(await readFile(saved, "utf8")).toBe("instruction data");
+      await retryRelease?.();
     } finally {
       warmSessionReleaseWait.closeTimeoutMs = original;
       release();
