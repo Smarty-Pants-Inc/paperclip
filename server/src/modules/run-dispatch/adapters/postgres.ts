@@ -19,7 +19,7 @@ import { NATIVE_TOOL_CALL_LIMIT_CODE, NATIVE_TOOL_CALL_LIMIT_CONTINUATION_DELAY_
 import { automaticCrashResume, crashDecisionCurrent, crashTurnStillOwned, crashTurnTaskFields } from "../../../services/native-runtime/native-terminal-hold.js";
 import { hasConversationContinuationPolicy } from "../../../services/conversation-continuation.js";
 import { recordedUserStop, requestedRunCancellation, userStopBoundaryAt } from "../../../services/run-cancellation.js";
-import { getExecutionBlocker } from "../../../services/execution-blocker.js";
+import { getExecutionBlocker, hasPendingRunCleanup } from "../../../services/execution-blocker.js";
 import { continueFreshInTransaction, recordFreshContinuationCheck } from "../../../services/fresh-continuation-fallback.js";
 import { validateReconstructedWorkspaceDispatch } from "../../../services/native-runtime/native-workspace-reconstruction.js";
 import { getNativeReviewAssignment } from "../../../services/native-runtime/native-review-participant.js";
@@ -63,7 +63,7 @@ import { collectDispositionRepairSourceState } from "../../../services/recovery/
 import { legacyDispositionEpisode, legacyDispositionFingerprint } from "../../../services/recovery/legacy-continuation.js";
 import { appendHeartbeatRunEvent } from "../../../services/heartbeat-run-events.js";
 import { emitAgentTaskRun } from "../../../services/agent-task-run-telemetry.js";
-import { issueService } from "../../../services/issues.js";
+import { issueService, TERMINAL_HEARTBEAT_RUN_STATUSES } from "../../../services/issues.js";
 import { verifyBlockerStallWake } from "../../../services/recovery/blocker-stall-wakeups.js";
 import { verifyIssueMonitorWake } from "../../../services/issue-monitors.js";
 import { readPredecessorRetirementFallback } from "../../../services/native-runtime/predecessor-retirement.js";
@@ -1018,6 +1018,29 @@ export function createPostgresRunDispatchAdapter(
     return { applied: true, run: row };
   }
 
+  // Comment admission can transfer execution to the scheduled continuation
+  // before the old controller drains checkout. The ordinary sweep needs BOTH
+  // owners terminal, so it cannot release this split. Keep the successor and
+  // its wake; clear only the verified predecessor's checkout before gating.
+  async function recoverSplitCapCheckout(tx: Db, run: HeartbeatRun) {
+    const source = run.retryOfRunId;
+    const issueId = readNonEmptyString(run.contextSnapshot?.issueId);
+    if (run.scheduledRetryReason !== NATIVE_TOOL_CALL_LIMIT_CODE || !source || !issueId ||
+        run.contextSnapshot?.livenessContinuationSourceRunId !== source) return;
+    const [prior] = await tx.select({ status: heartbeatRuns.status }).from(heartbeatRuns)
+      .innerJoin(issues, eq(issues.checkoutRunId, heartbeatRuns.id)).where(and(
+        eq(issues.companyId, run.companyId), eq(issues.id, issueId), eq(issues.status, "in_progress"),
+        eq(issues.assigneeAgentId, run.agentId), eq(issues.executionRunId, run.id),
+        eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.id, source), eq(heartbeatRuns.agentId, run.agentId),
+        eq(heartbeatRuns.runtimeMode, "native"), eq(heartbeatRuns.nativeIssueId, issueId),
+      )).for("no key update", { of: heartbeatRuns, skipLocked: true });
+    if (!prior || !TERMINAL_HEARTBEAT_RUN_STATUSES.has(prior.status)) return;
+    // Match the queued claim: a clean reusable lease kept by a successful
+    // source is not pending cleanup once it no longer owns execution.
+    if (await hasPendingRunCleanup(tx, run.companyId, source, { ignoreHeldReusableLease: prior.status === "succeeded" })) return;
+    await issueService(tx).clearCheckoutRunIfTerminal(issueId, run.companyId, run.id);
+  }
+
   async function promoteOrCancelDueRetry(
     input: PromoteOrCancelDueRetryInput,
   ): Promise<PromoteScheduledRetryOutcome> {
@@ -1034,6 +1057,7 @@ export function createPostgresRunDispatchAdapter(
       ) {
         return { outcome: { outcome: "not_promoted" as const }, telemetryRun: null };
       }
+      await recoverSplitCapCheckout(tx, run);
       const factsResult = await loadGateFacts(
         {
           runId: run.id,
