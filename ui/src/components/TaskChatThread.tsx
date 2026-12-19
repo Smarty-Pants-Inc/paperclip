@@ -1403,14 +1403,23 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       </>
     ) : undefined;
 
+  type LinkedRun = NonNullable<TaskChatThreadProps["linkedRuns"]>[number];
+  const inspectionScope = JSON.stringify([companyId, currentUserId ?? reasoningViewerId, issueId]);
+  const [inspectedHistory, setInspectedHistory] = useState({
+    scope: inspectionScope, previews: new Map<string, LinkedRun["workPreview"]>(),
+  });
+  const inspected = inspectedHistory.scope === inspectionScope ? inspectedHistory.previews : null;
+  const inspectedRunIds = inspected ?? EMPTY_RUN_IDS;
   const linkedRunMetaById = useMemo(() => {
-    const map = new Map<
-      string,
-      NonNullable<TaskChatThreadProps["linkedRuns"]>[number]
-    >();
-    for (const run of linkedRuns ?? []) map.set(run.runId, run);
+    const map = new Map<string, LinkedRun>();
+    for (const run of linkedRuns ?? []) {
+      // More messages omits older previews. Keep the open disclosure's label and boundaries,
+      // but never replace an explicit preview (including an empty one) or restore a missing run.
+      const preview = run.workPreview === undefined ? inspected?.get(run.runId) : undefined;
+      map.set(run.runId, preview ? { ...run, workPreview: preview } : run);
+    }
     return map;
-  }, [linkedRuns]);
+  }, [linkedRuns, inspected]);
   // A saved answer ends where its native answer ended: the runner's emit time of the item.completed
   // that produced it, which the run window projects by saved reply. The live transcript reads the
   // same event, so every view of an answer has one clock.
@@ -1765,13 +1774,14 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   const slowTranscriptsForIssue = slowTranscripts && slowTranscripts.issueId === issueId ? slowTranscripts : null;
   const slowTranscriptRunIds = slowTranscriptsForIssue?.ids ?? EMPTY_RUN_IDS;
   const slowSettledTranscriptRunIds = slowTranscriptsForIssue?.deferred ?? EMPTY_RUN_IDS;
-  const [inspectedHistory, setInspectedHistory] = useState({ issueId, ids: new Set<string>() });
-  const inspectedRunIds = inspectedHistory.issueId === issueId ? inspectedHistory.ids : EMPTY_RUN_IDS;
   const inspectRun = useCallback((id: string) => {
-    setInspectedHistory(previous => previous.issueId === issueId && previous.ids.has(id) ? previous : {
-      issueId, ids: new Set(previous.issueId === issueId ? previous.ids : []).add(id),
+    const preview = linkedRunMetaById.get(id)?.workPreview;
+    setInspectedHistory(previous => {
+      const prior = previous.scope === inspectionScope ? previous.previews : undefined;
+      if (prior?.has(id) && prior.get(id) === preview) return previous;
+      return { scope: inspectionScope, previews: new Map(prior).set(id, preview) };
     });
-  }, [issueId]);
+  }, [inspectionScope, linkedRunMetaById]);
   const compactTranscriptDeferral = Boolean(props.compactHistory && !conversationMode && props.onExpandHistory && !scrollNavigation.hash);
   // Persistent agent chats also open with a bounded comment window whose older
   // completed turns already have saved replies; skip fetching their historical
@@ -1815,7 +1825,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         pendingInteractionRunIds.has(run.id)) continue;
       if (hasIndexedVisibleRunAnswer(visibleAgentCommentIdsByRun, run.id, meta?.resultJson)) deferred.add(run.id);
     }
-    for (const id of inspectedRunIds) deferred.delete(id);
+    for (const id of inspectedRunIds.keys()) deferred.delete(id);
     for (const id of placedWorkRunIds) if (id) deferred.delete(id);
     return deferred;
   }, [inspectedRunIds, placedWorkRunIds, issueId, runs, visibleAgentCommentIdsByRun, linkedRunMetaById, interactions, compactTranscriptDeferral, deferSavedCompletedTranscripts, slowSettledTranscriptRunIds, openedAt]);
@@ -3660,7 +3670,11 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         const hasRetrySuccessor = [...runChainIdsById].some(([id, chain]) => id !== source.id && chain.includes(source.id));
         // Whether the run did work comes from the run (its work preview), not from which of its rows are
         // loaded: a compact read after a reload leaves its tool rows out, and must draw the same ending.
-        const keepFailure = (parsedSource.length > 0 || (meta?.workPreview?.length ?? 0) > 0) && (!historical || hasRetrySuccessor);
+        // A failed full read and an omitted preview are not evidence that the run did no work.
+        const unreadableFailure = !props.compactHistory && source.status === "failed" && meta &&
+          meta.workPreview === undefined && nativeTranscriptErrorsByRun.has(source.id);
+        const keepFailure = (parsedSource.length > 0 || (meta?.workPreview?.length ?? 0) > 0 || unreadableFailure) &&
+          (!historical || hasRetrySuccessor);
         settledRunIds.add(source.id);
         const code =
           meta?.errorCode ??
@@ -4676,6 +4690,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     providerRefusalByRun,
     inspectedRunIds,
     inspectRun,
+    props.compactHistory,
     nativeTranscriptErrorsByRun,
     retryNativeEvents,
     retryLogs,
