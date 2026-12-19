@@ -1,4 +1,5 @@
 import { safeErrorCauseCode } from "./safe-error-cause.js";
+import { hasBoundToolOutputHold, persistToolOutputHold } from "./tool-output-hold.js";
 import { isNativeRunnerCheckpointOwnershipLossCode, nativeRunnerCheckpointError } from "./checkpoint-errors.js";
 import { AGENT_OBSERVABILITY_ENV_KEYS } from "../drivers/agent-observability.js";
 import { CERTIFICATE_ENVIRONMENT_KEYS, configuredEnvironment } from "../configured-environment.js";
@@ -1808,6 +1809,7 @@ function commandEvictionPlan(
 function unsettledSemanticInput(
   event: DurableRecoveryCommittedEvent,
   state: Pick<StoredCoreState, "identity" | "commands">,
+  expected: "completed" | "failed" = "completed",
 ): boolean {
   if (
     event.eventType !== "semantic_tool.input" &&
@@ -1841,9 +1843,9 @@ function unsettledSemanticInput(
     if (
       !command ||
       command.type !== "semantic_tool.result" ||
-      command.status !== "completed" ||
+      command.status !== expected ||
       !isRecord(command.result) ||
-      command.result.status !== "completed" ||
+      command.result.status !== expected ||
       command.result.commandId !== commandId ||
       command.result.controllerSeq !== command.controllerSeq ||
       command.result.commandType !== command.type
@@ -4242,6 +4244,31 @@ export class DurablePrpControlPlane {
     return Math.max(0, now - this.#runnerDisconnectedAt);
   }
 
+  /** Evidence for a cold handoff only. A held failure is never a successful
+   * delivery. The caller must flush the controller checkpoint before reading. */
+  semanticToolResultsHeld(runId: string): boolean {
+    const state = this.#store.state;
+    if (this.#semanticResultPersistenceFailed || this.#checkpointPersistenceFailed || this.#pendingSemanticCalls.size
+      || (this.#persistCheckpoint && this.#persistedRevision !== this.#store.revision)
+      || state.identity.runId !== runId || this.#identity.runId !== runId || state.warmTransition) return false;
+    try {
+      this.#store.assertWritable();
+      const held = new Set<string>();
+      for (const command of state.commands) {
+        if (command.status === "completed") continue;
+        if (!hasBoundToolOutputHold(state.identity, command)) return false;
+        held.add(command.commandId);
+      }
+      if (!held.size) return false;
+      for (const event of state.committedEvents) {
+        if (!unsettledSemanticInput(event, state)) continue;
+        const id = semanticInputCommandId(event, runId);
+        if (!id || !held.delete(id) || unsettledSemanticInput(event, state, "failed")) return false;
+      }
+      return held.size === 0;
+    } catch { return false; }
+  }
+
   /** A reusable close requires every admitted callback's exact durable result. */
   semanticToolResultsSettled(): boolean {
     return (
@@ -5947,7 +5974,7 @@ export class DurablePrpControlPlane {
   #wireCommand(
     command: DurableRecoveryCoreCommand,
   ): Omit<DurableRecoveryCoreCommand, "status" | "result"> {
-    const { status: _status, result: _result, ...wire } = command;
+    const { status: _status, result: _result, toolOutputHold: _hold, ...wire } = command;
     return wire;
   }
 
@@ -6167,6 +6194,14 @@ export class DurablePrpControlPlane {
     if (turnStart) crashPoint("runner.turn_start.after_runner_accept_before_controller_checkpoint");
     command.status = status;
     command.result = structuredClone(result);
+    if (status === "failed" && command.type === "semantic_tool.result") {
+      // Failure stays pinned even if the controller cannot stage the private
+      // copy. Never return a proof then, and never retry the underlying tool.
+      try {
+        const hold = persistToolOutputHold(this.#store.state.identity, command);
+        if (hold) command.toolOutputHold = hold;
+      } catch { process.emitWarning("tool_output_custody_controller_write_failed"); }
+    }
     this.#compactAcknowledgedToolResult(command);
     this.#store.save({ eventsUnchanged: true, headerUnchanged: true });
     if (turnStart) crashPoint("runner.turn_start.after_controller_journal_before_db_checkpoint");
