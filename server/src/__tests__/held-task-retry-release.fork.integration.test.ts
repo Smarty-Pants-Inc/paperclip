@@ -144,36 +144,63 @@ describe("Retry under a board pause", () => {
       where locktype = 'advisory' and objid = ${key} and not granted`)).toHaveLength(1), { timeout: 10_000 });
   }
 
-  it.each(["setup", "missing command", "spawned"])("actual failed process under pause: %s", async mode => {
+  it.each(["setup", "setup during cleanup", "missing command", "spawned"])("actual failed process under pause: %s", async mode => {
+    const setup = mode.startsWith("setup");
     const { db, heartbeat } = ctx;
     const { companyId, actorId, agent } = await ctx.fixture();
     const [task] = await db.insert(issues).values({ companyId, title: "First attempt", status: "todo",
       assigneeAgentId: agent.id, responsibleUserId: actorId }).returning();
     // No seeded run on this task. Refuse setup before a workspace exists;
     // pause after the failed write but before automatic recovery starts.
-    if (mode === "setup") await db.execute(sql`create function deny_workspace() returns trigger language plpgsql as $$begin
+    if (setup) await db.execute(sql`create or replace function deny_workspace() returns trigger language plpgsql as $$begin
       raise exception 'workspace insertion refused before process dispatch'; end$$;
       create trigger reject_workspace before insert on execution_workspaces for each row execute function deny_workspace();
-      create function gate_failure() returns trigger language plpgsql as $$begin perform pg_advisory_xact_lock(1292881); return new; end$$;
-      create trigger gate_failure before insert on heartbeat_run_events for each row when (new.event_type = 'error') execute function gate_failure()`);
+      create or replace function gate_failure() returns trigger language plpgsql as $$begin
+        perform pg_advisory_xact_lock(case when new.event_type = 'error' then 1292881 else 1292882 end);
+        return new; end$$;
+      create trigger gate_failure before insert on heartbeat_run_events for each row
+        when (new.event_type = 'error' or new.message = 'task.run.measured') execute function gate_failure()`);
     else await db.update(agents).set({ adapterConfig: mode === "spawned"
       ? { command: process.execPath, args: ["-e", "process.exit(1)"] } : {} }).where(eq(agents.id, agent.id));
     const api = board(actorId, companyId);
     const pause = () => api.post(`/issues/${task.id}/tree-holds`).send({ mode: "pause" }).expect(201);
-    const holdId = await db.transaction(async tx => {
-      if (mode === "setup") await tx.execute(sql`select pg_advisory_xact_lock(1292881)`);
+    const start = () => db.transaction(async tx => {
+      if (setup) await tx.execute(sql`select pg_advisory_xact_lock(1292881)`);
       const started = await heartbeat.wakeup(agent.id, { source: "on_demand", triggerDetail: "manual", reason: "issue_assigned",
         requestedByActorType: "user", requestedByActorId: actorId, payload: { issueId: task.id }, contextSnapshot: { issueId: task.id } });
       expect(started).toBeTruthy();
-      if (mode !== "setup") return null;
+      if (!setup) return null;
       await waitForGate(1292881);
       return (await pause()).body.hold.id as string;
     });
+    const click = (observedRunId: string) => requestTaskRetry({ db, companyId, issueId: task.id, actorId,
+      observedRunId, idempotencyKey: randomUUID() });
+    // task.run.measured is after releasing the task and publishing the
+    // failure, but before the executor's second deferred-wake drain.
+    const early = mode === "setup during cleanup" ? await db.transaction(async tx => {
+      await tx.execute(sql`select pg_advisory_xact_lock(1292882)`);
+      const holdId = await start();
+      await waitForGate(1292882);
+      const [failed] = await db.select({ id: heartbeatRuns.id, status: heartbeatRuns.status,
+        delivery: heartbeatRuns.executionStatusDeliveryId }).from(heartbeatRuns).where(eq(heartbeatRuns.issueId, task.id));
+      expect(failed.status).toBe("failed");
+      expect(failed.delivery).toBeTruthy();
+      const id = (await click(failed.id)).requestId!;
+      await heartbeat.resumeTaskRetry(companyId, id);
+      expect(await db.select({ status: agentWakeupRequests.status }).from(agentWakeupRequests)
+        .where(eq(agentWakeupRequests.id, id))).toEqual([{ status: "deferred_issue_execution" }]);
+      // Ordinary deferred work must still go through the cleanup drain.
+      const [ordinary] = await db.insert(agentWakeupRequests).values({ companyId, agentId: agent.id,
+        source: "assignment", reason: "issue_assigned", status: "deferred_issue_execution",
+        requestedByActorType: "system", payload: { issueId: task.id } }).returning();
+      return { holdId, id, ordinaryId: ordinary.id };
+    }) : null;
+    const holdId = early ? early.holdId : await start();
     await heartbeat.drainActiveRunExecutions();
     const runs = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.issueId, task.id)).orderBy(heartbeatRuns.createdAt);
     const failed = runs.at(-1)!;
     expect(failed.status).toBe("failed");
-    const retry = () => requestTaskRetry({ db, companyId, issueId: task.id, actorId, observedRunId: failed.id, idempotencyKey: randomUUID() });
+    const retry = () => click(failed.id);
     if (!holdId) {
       expect(failed.exitCode).toBe(1);
       expect(Boolean(failed.processStartedAt)).toBe(mode === "spawned");
@@ -190,8 +217,12 @@ describe("Retry under a board pause", () => {
     expect(await db.execute(sql`select id from environment_leases where issue_id = ${task.id}
       union all select id from execution_workspaces where source_issue_id = ${task.id}
       union all select id from issue_recovery_actions where source_issue_id = ${task.id}`)).toHaveLength(0);
-    const id = (await retry()).requestId!;
-    await heartbeat.resumeTaskRetry(companyId, id);
+    const id = early?.id ?? (await retry()).requestId!;
+    if (!early) await heartbeat.resumeTaskRetry(companyId, id);
+    else expect(await db.select({ status: agentWakeupRequests.status }).from(agentWakeupRequests)
+      .where(eq(agentWakeupRequests.id, early.ordinaryId))).toEqual([{ status: "cancelled" }]);
+    expect(await db.select({ status: agentWakeupRequests.status, error: agentWakeupRequests.error, runId: agentWakeupRequests.runId })
+      .from(agentWakeupRequests).where(eq(agentWakeupRequests.id, id))).toEqual([{ status: "deferred_issue_execution", error: null, runId: null }]);
     expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.issueId, task.id))).toHaveLength(1);
     await api.post(`/issues/${task.id}/tree-holds/${holdId}/release`).send({ metadata: { wakeAgents: true } }).expect(200);
     await heartbeat.resumeTaskRetry(companyId, id);
