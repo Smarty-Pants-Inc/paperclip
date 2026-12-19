@@ -4284,6 +4284,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         messageItemsById.has(segmentFinalResponses[index]?.id ?? "") ||
         segment.entries.some(entry => entry.kind === "assistant" && entry.channel === "final" && !entry.delta));
       const openingMs = openingInputsByRun.get(source.id)?.placementMs || toMs(meta?.createdAt ?? source.createdAt) || segments[0]!.startMs;
+      // The run's first drawn slot is drawn as its opening slot (render identity only).
+      let firstDrawnSlot: number | undefined;
       for (const [segmentIndex, projected] of projectedSegments.entries()) {
         const { segment, parsed } = projected;
         const questionSlot = firstOfSlot(segmentIndex) ? steeringSlotsByRun.get(source.id)?.[slotOf[segmentIndex]! - 1] : undefined;
@@ -4442,10 +4444,17 @@ export function TaskChatThread(props: TaskChatThreadProps) {
             { entries: segment.entries, durationMs: segmentDurationMs, failed, cancelled, personStopped },
           ],
         });
+        // A steer heard before any of the run's output renames that output's segment from
+        // turn:0 to turn:question:<id>. The id (anchors, placement) follows the slot; the
+        // row's draw identity stays the opening one, so the output is not drawn again.
+        firstDrawnSlot ??= slotOf[segmentIndex];
+        const renderKey = sourceIsPaperclipRunner && firstDrawnSlot !== 0 && slotOf[segmentIndex] === firstDrawnSlot
+          ? `${runnerSegmentId(source.id, 0)}${idSuffix[segmentIndex]}` : undefined;
         settledTurns.push({
           sourceRunId: source.id,
           turn: {
             id: turnId,
+            ...(renderKey ? { renderKey } : {}),
             kind: "turn",
             settled: true,
             historical,

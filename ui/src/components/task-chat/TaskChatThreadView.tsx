@@ -563,7 +563,7 @@ export function TaskChatThreadView({
           ? renderedItems.map(({ item, content }, index) => (
               <div
                 key={
-                  item.kind === "message" ? (item.renderKey ?? item.id) : item.id
+                  item.kind === "message" || item.kind === "turn" ? (item.renderKey ?? item.id) : item.id
                 }
                 data-conversation-typography=""
                 data-thread-anchor={
@@ -589,7 +589,7 @@ export function TaskChatThreadView({
           : visibleItems.map((item, index) => (
               <div
                 key={
-                  item.kind === "message" ? (item.renderKey ?? item.id) : item.id
+                  item.kind === "message" || item.kind === "turn" ? (item.renderKey ?? item.id) : item.id
                 }
                 data-conversation-typography=""
                 data-thread-anchor={
