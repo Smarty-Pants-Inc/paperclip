@@ -30,13 +30,15 @@ describe("a chat turn reports a delegated task from its comments before the comp
     ["missing comment", false],
     ["before done", false],
     ["no task link", false],
+    ["linked progress only", false],
+    ["linked progress and final", true],
     ["person", false],
     ["no pending delivery", false],
     ["another chat", false],
     ["another generation", false],
   ] as const)("%s: the completion is delivered by the right reply", async (read, alreadyReported) => {
     const { db } = server;
-    const { companyId, agentId, issueId, runId, blockerId: taskId, responsibleUserId } = await server.fixture({ conversation: true });
+    const { companyId, agentId, issueId, runId, blockerId: taskId, responsibleUserId, authority } = await server.fixture({ conversation: true });
     const [task] = await db.update(issues).set({ status: "in_progress", statusVersion: 1, parentId: issueId, identifier: `TASK${taskId.slice(0, 6).toUpperCase()}-2` })
       .where(eq(issues.id, taskId)).returning();
     const conversationId = read === "another chat" ? (await db.insert(issues).values({ companyId, title: "Other chat",
@@ -74,7 +76,15 @@ describe("a chat turn reports a delegated task from its comments before the comp
       return;
     }
     const service = issueService(db);
-    const body = read === "no task link" ? "I checked the queue." : `The draft is ready: ${task.identifier}.`;
+    const withProgress = read === "linked progress only" || read === "linked progress and final";
+    if (withProgress) {
+      try {
+        expect(await authority.execute({ tool: "report_progress", callId: randomUUID(),
+          arguments: { body: `Checking ${task.identifier}.`, idempotencyKey: randomUUID() } }))
+          .toMatchObject({ commentId: expect.any(String) });
+      } finally { authority.close(); }
+    }
+    const body = read === "no task link" || read === "linked progress only" ? "I checked the queue." : `The draft is ready: ${task.identifier}.`;
     const first = await service.addComment(issueId, body, { agentId, runId }, { completionReply: true });
     await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, runId));
 
@@ -88,14 +98,14 @@ describe("a chat turn reports a delegated task from its comments before the comp
       await service.addComment(issueId, `Completed: ${task.identifier}.`, { agentId, runId: run.id }, { completionReply: true });
     }
     const replies = await db.select().from(issueComments).where(eq(issueComments.issueId, issueId));
-    expect(replies.map(reply => reply.body)).toHaveLength(alreadyReported ? 1 : 2);
+    expect(replies.map(reply => reply.body)).toHaveLength((alreadyReported ? 1 : 2) + Number(withProgress));
     const [settled] = await db.select().from(chatCompletionDeliveries).where(eq(chatCompletionDeliveries.id, deliveryId));
     expect(settled).toMatchObject({ status: "delivered", responseCommentId: alreadyReported ? first.id : replies.find(r => r.createdByRunId === run.id)?.id });
     if (read !== "documents") {
       const events = await db.select().from(heartbeatRunEvents).where(eq(heartbeatRunEvents.runId, runId));
       expect(events.some(e => e.eventType === "child_task.read")).toBe(false);
       expect(events.filter(e => e.eventType === "chat_handoff.completed_read").map(e => e.payload))
-        .toEqual(alreadyReported || read === "no task link" ? [{ taskId, statusVersion: read === "reassigned while done" ? 3 : 2 }] : []);
+        .toEqual(alreadyReported || read === "no task link" || withProgress ? [{ taskId, statusVersion: read === "reassigned while done" ? 3 : 2 }] : []);
     }
   });
 });
