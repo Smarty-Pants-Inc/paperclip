@@ -68,6 +68,7 @@ import {
   dispatchPendingNativeStatusEffects,
 } from "./status-decision-committer.js";
 import { issueRecoveryActionService } from "../issue-recovery-actions.js";
+import { logActivityAfterCommit } from "../activity-log.js";
 import { issueService } from "../issues.js";
 import { emitAgentTaskRun } from "../agent-task-run-telemetry.js";
 import { isNewTerminalRunFailure, reportRunFailure } from "../run-failure-report.js";
@@ -432,11 +433,18 @@ export async function claimNativeSessionResumptions(input: {
         endedRunningRun = Boolean(updatedRun) && row.run.status === "running";
         terminalRunToEmit =
           updatedRun && isNewTerminalRunFailure(row.run, updatedRun) ? updatedRun : null;
-        await issueService(tx as unknown as Db).update(
+        const projected = await issueService(tx as unknown as Db).update(
           row.coordinator.issueId,
           { status: "blocked" },
           tx,
         );
+        if (issue.status !== "blocked" && projected?.status === "blocked") {
+          await logActivityAfterCommit(tx, {
+            companyId: issue.companyId, actorType: "system", actorId: "execution-recovery",
+            action: "issue.updated", entityType: "issue", entityId: issue.id, runId: row.run.id,
+            details: { status: "blocked", previousStatus: issue.status, reason: failureCode, unblockOwner: "board" },
+          });
+        }
         await issueRecoveryActionService(tx as unknown as Db).upsertSourceScoped({
           companyId: row.run.companyId,
           sourceIssueId: row.coordinator.issueId,

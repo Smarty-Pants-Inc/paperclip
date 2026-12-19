@@ -1098,6 +1098,7 @@ Minimum event set:
 - `issue.document.updated`
 - `issue.document.deleted`
 - `issue.relations.updated`
+- `issue.recovery.assigned` — A recovery action was created for or handed to the board or a user. The issue is the event entity. The payload includes `recoveryActionId`, `kind`, `cause`, `ownerType`, and `ownerUserId` for a user. A refresh for the same owner does not emit another event.
 - `issue.checked_out`
 - `issue.released`
 - `issue.assignment_wakeup_requested`

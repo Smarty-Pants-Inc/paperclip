@@ -1,4 +1,5 @@
-import { sql, type SQL } from "drizzle-orm";
+import { and, eq, inArray, sql, type SQL } from "drizzle-orm";
+import { ASSIGNMENT_REFUSALS, REFUSED_ASSIGNMENT_POLICY } from "./project-access-denial.js";
 import { agentWakeupRequests, heartbeatRuns, issueRecoveryActions, issueRelations, issues } from "@paperclipai/db";
 import { systemHeldNativeTerminalHoldCondition } from "./native-runtime/native-terminal-hold.js";
 import type { providerHoldRuns } from "./attention-provider-limits.js";
@@ -22,17 +23,23 @@ export function hasOpenRecovery(companyId: SQL, issueId: SQL) {
 export function blockerHoldFields() {
   return {
     systemHeld: sql<boolean>`coalesce(${systemHeldNativeTerminalHoldCondition()}, false)`,
+    // The correction runs on the maker's originating task, not this blocked one.
+    makerHeld: sql<boolean>`coalesce(${and(
+      eq(issueRecoveryActions.kind, "stranded_assigned_issue"), eq(issueRecoveryActions.status, "active"),
+      eq(issueRecoveryActions.ownerType, "agent"), inArray(issueRecoveryActions.cause, [...ASSIGNMENT_REFUSALS]),
+      sql`${issueRecoveryActions.evidence}->>'routingPolicy' = ${REFUSED_ASSIGNMENT_POLICY}`,
+    )}, false)`,
     providerRunId: sql<string | null>`case when ${issueRecoveryActions.cause} = 'native_provider_usage_limit'
       then ${issueRecoveryActions.evidence}->>'runId' end`,
   };
 }
 
 export function blockerHoldCoverage(row: {
-  sourceIssueId: string; ownerType: string; ownerUserId: string | null; systemHeld: boolean; providerRunId: string | null;
+  sourceIssueId: string; ownerType: string; ownerUserId: string | null; systemHeld: boolean; makerHeld: boolean; providerRunId: string | null;
 }, runs: BlockerHoldRuns) {
   const run = row.providerRunId && runs.get(row.providerRunId);
   if (run && run.taskId === row.sourceIssueId && run.resumed) return "resumed";
-  return row.systemHeld || row.ownerType === "board" || (row.ownerType === "user" && row.ownerUserId)
+  return row.systemHeld || row.makerHeld || row.ownerType === "board" || (row.ownerType === "user" && row.ownerUserId)
     ? "covered" : "other";
 }
 
