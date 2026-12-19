@@ -18,7 +18,8 @@ const ANSWERED_CARD = sql`((card.kind = 'ask_user_questions' and card.status = '
  * own typed records:
  * - the card is this run's, made by this agent through `request_human_input`, and its receipt names the tool call
  *   (`callId`); the run has that call's `dynamicToolCall` `item.started` event;
- * - the input is the run's opening, in the card's chat; or it is a steered message the card is bound to, whose entry into
+ * - the card is in the run's own chat;
+ * - the input is the run's opening; or it is a steered message the card is bound to, whose entry into
  *   the turn (its `userMessage` `item.started`, keyed to its acknowledgement) has a lower seq than that tool call: the
  *   model read it before it asked.
  * A dismissed card takes nothing up. `state` picks cards that still wait (`pending`), answered ones, or both.
@@ -34,8 +35,9 @@ export function ownCardTakingUpSql(input: { companyId: SQL; runId: SQL; commentI
     where card.company_id = ${input.companyId} and own.id = ${input.runId} and card.dismissed_at is null
       and card.kind in ('ask_user_questions', 'request_confirmation', 'request_checkbox_confirmation') and ${state}
       and ${receipt}->>'operationId' = 'request_human_input' and ${receipt}#>>'{result,interaction,id}' = card.id::text
-      and ((${input.commentId} = own.context_snapshot->>'wakeCommentId'
-          and card.issue_id::text = coalesce(own.native_issue_id::text, own.issue_id::text, own.context_snapshot->>'issueId'))
+      -- Only a card in the run's own chat.
+      and card.issue_id::text = coalesce(own.native_issue_id::text, own.issue_id::text, own.context_snapshot->>'issueId')
+      and (${input.commentId} = own.context_snapshot->>'wakeCommentId'
         or (card.source_comment_id::text = ${input.commentId} and exists (select 1 from heartbeat_run_events entered
           where entered.company_id = own.company_id and entered.run_id = own.id and entered.event_type = 'item.started'
             and entered.payload#>>'{prpEvent,payload,kind}' = 'userMessage'
