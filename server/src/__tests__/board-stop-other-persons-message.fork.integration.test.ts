@@ -42,9 +42,10 @@ describe("a board Stop of a run another person's message woke", () => {
     return { companyId, agentId, issueId, busyRunId };
   }
 
-  for (const [stage, stopper] of [["queued", "operator"], ["started before its first turn", "operator"], ["queued", "author"]] as const) {
+  for (const [stage, stopper] of [["queued", "operator"], ["started before its first turn", "operator"], ["queued", "author"],
+    ["started before its first turn", "author"]] as const) {
     const title = stopper === "author"
-      ? "hands the message back to its author's composer on the author's own Stop, and keeps no second copy"
+      ? `hands the message back to its author's composer on the author's own Stop, and keeps no second copy (${stage})`
       : `keeps the message owed to the agent when another user stops its run (${stage})`;
     it(title, async () => {
       const { heartbeatService, extractWakeCommentIds } = await import("../services/heartbeat.js");
@@ -104,6 +105,11 @@ describe("a board Stop of a run another person's message woke", () => {
         // keeps it, so it is never sent twice.
         expect((stopped!.resultJson as Record<string, any>)?.personStop?.returned).toEqual([message.id]);
         expect(await savedFor(message.id)).toEqual([]);
+        if (stage !== "queued") {
+          // The handed-back message is the author's to send again: no reader of unread messages offers it to the agent.
+          const { undeliveredPersonCommentIds } = await import("../services/queued-comment-delivery.js");
+          expect(await undeliveredPersonCommentIds(db, s.companyId, s.issueId, s.agentId, [message.id])).toEqual([]);
+        }
         return;
       }
 
