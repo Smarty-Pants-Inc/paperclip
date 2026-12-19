@@ -31,7 +31,6 @@ import {
   issueDocuments,
   issues,
   issueWorkProducts,
-  scheduledBoardPosts,
   workspaceOperations,
 } from "@paperclipai/db";
 import { hasWorkspaceRestoreFailure, safeWorkspaceRestorePath, ISSUE_CONTINUATION_SUMMARY_DOCUMENT_KEY, normalizeRunFailureCause, RUN_FAILURE_CAUSE_MAX_LENGTH } from "@paperclipai/shared";
@@ -39,6 +38,7 @@ import { logger } from "../middleware/logger.js";
 import { inUuidArray, sqlPositiveIntLiteral, textAsUuid } from "../database-id-filter.js";
 import { retryIdempotentDatabaseOperation } from "../database-retry.js";
 import { visibleIssueCondition } from "./issue-visibility.js";
+import { scheduledActivityVisibility } from "./scheduled-activity-visibility.js";
 import { classifyRunLiveness } from "./run-liveness.js";
 import { missingRunLivenessCandidatesQuery } from "./run-liveness-backfill-query.js";
 import { latestRunSpanAtSql, runSpanCountSql } from "./heartbeat/run-span-index.js";
@@ -722,20 +722,8 @@ export function activityService(db: Db) {
     if (filters.entityType) conditions.push(eq(activityLog.entityType, filters.entityType));
     if (filters.entityId) conditions.push(eq(activityLog.entityId, filters.entityId));
     if (!filters.entityType || filters.entityType === "scheduled_board_post") {
-      // Schedule events identify the schedule, not the task. Apply the task's
-      // current visibility before LIMIT, including on schedule-only requests.
-      conditions.push(sql<boolean>`case when ${activityLog.entityType} = 'scheduled_board_post' then exists (
-        select 1 from ${scheduledBoardPosts}
-        where ${scheduledBoardPosts.companyId} = ${activityLog.companyId}
-          and ${scheduledBoardPosts.id} = ${textAsUuid(activityLog.entityId)}
-          and (${scheduledBoardPosts.issueId} is null or exists (
-            select 1 from ${issues}
-            where ${issues.companyId} = ${scheduledBoardPosts.companyId}
-              and ${issues.id} = ${scheduledBoardPosts.issueId}
-              and ${visibleIssueCondition()}
-              and (${filters.readCondition ?? sql<boolean>`false`})
-          ))
-      ) else true end`);
+      conditions.push(sql<boolean>`case when ${activityLog.entityType} = 'scheduled_board_post'
+        then ${scheduledActivityVisibility(filters.readCondition)} else true end`);
     }
     if (joinsIssues) {
       conditions.push(or(

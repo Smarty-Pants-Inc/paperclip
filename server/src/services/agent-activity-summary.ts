@@ -3,6 +3,7 @@ import { z } from "zod";
 import { activityLog, issues, type Db } from "@paperclipai/db";
 import { sqlPositiveIntLiteral, textAsUuid } from "../database-id-filter.js";
 import { visibleIssueCondition } from "./issue-visibility.js";
+import { scheduledActivityVisibility } from "./scheduled-activity-visibility.js";
 import { dashboardActivityCondition, dashboardAuditConversationCondition } from "./responsibility-privacy.js";
 import { skillAccessService } from "./skill-access.js";
 
@@ -70,6 +71,7 @@ export async function countAgentActivitySince(
   // visible rows are found.
   const entityVisibilityCondition = sql<boolean>`case ${activityLog.entityType}
     when 'issue' then ${issueVisibility}
+    when 'scheduled_board_post' then ${scheduledActivityVisibility(input.readCondition)}
     when 'issue_comment' then ${conversationVisibility}
     when 'issue_document' then ${conversationVisibility}
     when 'responsibility' then ${dashboardActivity}
