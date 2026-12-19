@@ -283,6 +283,41 @@ describeEmbeddedPostgres("provider input excerpts", () => {
     }
   }, 60_000);
 
+  it("drops a refused assignment instruction without losing the masked excerpt when the snapshot copies the wake", async () => {
+    const f = await task();
+    const { db } = ctx;
+    const value = `https://${randomUUID()}`;
+    const tail = "x".repeat(3_978) + "https://example.test/keep";
+    const [comment] = await db.insert(issueComments).values({ companyId: f.companyId, issueId: f.issueId,
+      authorUserId: f.userId, authorType: "user", body: value + tail }).returning();
+    const context: Record<string, unknown> = { issueId: f.issueId, taskId: f.issueId, wakeReason: "issue_commented",
+      source: "issue.comment", wakeCommentId: comment!.id, wakeCommentIds: [comment!.id] };
+    const preparation = createHeartbeatRunPreparation(db);
+    const issue = await preparation.getIssueExecutionContext(f.companyId, f.issueId);
+    const { paperclipWakePayload, safeWakeComments, safeWakeCommentContext, refreshProviderExcerpts } = await prepareHeartbeatTaskContext(db, {
+      run: { id: f.runId }, agent: f.agent, task: { issueRef: issue, issueContext: issue, context, taskSession: null },
+      policy: { trustPreset: { kind: "standard" }, experimentalInstanceSettings: {}, recovering: false },
+      services: { issuesSvc: issueService(db), getPinnedSkillTestContext: preparation.getPinnedSkillTestContext },
+    });
+    await f.register(value);
+    await maskProviderInputAfterEnvironment(db, f.scope, context,
+      { paperclipWakePayload, safeWakeComments, safeWakeCommentContext }, refreshProviderExcerpts);
+    expect(context.executionContinuation).toBeTruthy();
+    const ref = { stalledIssueId: randomUUID(), recoveryAction: { id: randomUUID() } };
+    const instruction = { recoveryAction: { ...ref.recoveryAction, ownerType: "agent", cause: "project_access_denied" } };
+    const live = { ...context, blockerStall: ref, paperclipWake: { ...context.paperclipWake as object, blockerStall: instruction } };
+    const snapshot = await preparedContextSnapshot(db, live, { ...f.scope, providerExcerpts: refreshProviderExcerpts?.sources });
+    const [row] = await db.update(heartbeatRuns).set({ contextSnapshot: runContextWithRedactionHistory(snapshot) })
+      .where(eq(heartbeatRuns.id, f.runId)).returning();
+    const stored = row!.contextSnapshot!;
+    const wake = stored.paperclipWake as NonNullable<typeof paperclipWakePayload>;
+    const full = REDACTED_EVENT_VALUE + tail;
+    expect({ omitted: wake.blockerStall === null, live: live.paperclipWake.blockerStall === instruction,
+      ref: stored.blockerStall, masked: !JSON.stringify(stored).includes(value), clipped: wake.comments[0]?.bodyTruncated,
+      preview: wake.comments[0]?.body === full.slice(0, 4_000), complete: (stored.paperclipWakeComment as { body: string }).body === full })
+      .toEqual({ omitted: true, live: true, ref, masked: true, clipped: true, preview: true, complete: true });
+  });
+
   it("masks both edges of history before inserting the omission marker", async () => {
     const f = await task();
     const value = `Z${randomUUID()}Q`;
