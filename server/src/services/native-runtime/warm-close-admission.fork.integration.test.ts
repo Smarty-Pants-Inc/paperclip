@@ -9,6 +9,7 @@ import { createNativeSessionBackend, createRunnerdCodexTransport } from "../../v
 import { describeEmbeddedPostgres, fakeCodexAppServer, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { abortRunPreparation, registerPreparationAbortController } from "../adapter-execution-control.js";
 import { AgentDirectoryPreparationDeferral, deferRunForBusyAgentDirectory } from "../heartbeat/agent-directory-busy.js";
+import { legacyControllerClaim, LegacyControllerLeaseLostError, watchLegacyControllerLease } from "../legacy-controller-lease.js";
 import { closeIdleWarmNativeSessionsForRestart, executePaperclipNativeSession, readNativeSessionIdleWork,
   reserveWarmNativeInstructionDirectory, warmSessionReleaseWait } from "./native-session-executor.js";
 
@@ -55,21 +56,23 @@ describeEmbeddedPostgres("admission during a warm close", () => {
     const backend = createNativeSessionBackend(execution, { runnerInstanceId: native.runnerInstanceId, codexTransportFactory: () => runner.transport });
     const source = join(root, "working"), saved = join(root, "collected");
     await writeFile(source, "instruction data");
-    const started = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+    let notifyStarted!: () => void, release!: () => void;
+    const started = new Promise<void>(resolve => { notifyStarted = resolve; });
+    const gate = new Promise<void>(resolve => { release = resolve; });
     let collected = false, refused = false;
     const original = warmSessionReleaseWait.closeTimeoutMs;
-    const cleanup = { postResultWarmReleaseTimeoutMs: 1_000 };
     try {
-      const outcome = executePaperclipNativeSession({ db, execution, backend, runnerInstanceId: native.runnerInstanceId, ...cleanup,
+      const outcome = executePaperclipNativeSession({ db, execution, backend, runnerInstanceId: native.runnerInstanceId,
+        postResultWarmReleaseTimeoutMs: 2_000,
         instructionWorkingCopy: { runId, root, checkpointWarm: async () => true, hasChanges: async () => false,
-          collectStopped: async () => { started.resolve(); await release.promise; await copyFile(source, saved); collected = true; } },
+          collectStopped: async () => { notifyStarted(); await gate; await copyFile(source, saved); collected = true; } },
         onEvent: async event => { if (event.eventType === "native.post_result_failure") refused = true; },
       }).then(() => "succeeded", (err: Error) => err.message);
       if (idle) expect(await outcome).toBe("succeeded");
-      else await Promise.race([started.promise, outcome.then(value => { throw new Error(`did not reach close: ${value}`); })]);
-      await started.promise;
+      else await Promise.race([started, outcome.then(value => { throw new Error(`did not reach close: ${value}`); })]);
+      await started;
       expect(refused).toBe(!idle);
-      if (scenario === "already closed") release.resolve();
+      if (scenario === "already closed") release();
       if (!idle) expect(await outcome).toBe("native_session_lease_lost");
       expect(collected).toBe(scenario === "already closed");
       const [accepted] = await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, runId));
@@ -77,13 +80,15 @@ describeEmbeddedPostgres("admission during a warm close", () => {
       expect(accepted!.leaseOwner).toBeNull();
       const check = async (action: "finish" | "deadline" | "stop" | "lease_lost") => {
         const next = randomUUID(), controller = new AbortController();
-        await db.insert(heartbeatRuns).values({ id: next, companyId, agentId, invocationSource: "assignment",
-          status: "running", runtimeMode: "legacy", contextSnapshot: { issueId } });
+        const [successor] = await db.insert(heartbeatRuns).values({ id: next, companyId, agentId, invocationSource: "assignment",
+          status: "running", runtimeMode: "legacy", contextSnapshot: { issueId }, ...legacyControllerClaim("legacy") }).returning();
         const unregister = registerPreparationAbortController(next, controller);
         warmSessionReleaseWait.closeTimeoutMs = action === "deadline" ? 250 : 5_000;
         try {
+          let returned = false;
           const wait = reserveWarmNativeInstructionDirectory({ companyId, agentId, runId: next, previousRunId: runId,
-            canReuse: async () => { throw new Error("admission reused a closing session"); } }).catch((error: Error) => error);
+            canReuse: async () => { throw new Error("admission reused a closing session"); } })
+            .catch((error: Error) => error).finally(() => { returned = true; });
           if (action === "deadline") {
             const error = await wait;
             expect(error).toMatchObject({ code: "predecessor_close_pending" });
@@ -94,16 +99,24 @@ describeEmbeddedPostgres("admission during a warm close", () => {
           if (scenario !== "already closed") {
             await expect.poll(async () => (await db.select().from(heartbeatRunEvents).where(eq(heartbeatRunEvents.runId, next)))
               .map(row => ({ type: row.eventType, payload: row.payload }))).toMatchObject([{ type: "native.predecessor_close_wait",
-              payload: { predecessorRunId: runId, closeKind: idle ? "idle_timer" : "failed_turn", boundMs: warmSessionReleaseWait.closeTimeoutMs } }]);
+              payload: { predecessorRunId: runId, closeKind: idle ? "idle_timer" : "failed_turn",
+                reasonCode: "predecessor_close_pending", boundMs: warmSessionReleaseWait.closeTimeoutMs } }]);
+            expect(returned).toBe(action === "deadline");
             expect(collected).toBe(false);
             expect(readNativeSessionIdleWork()).toBe("present");
           }
           if (action === "finish") {
-            release.resolve();
+            release();
             expect(await wait).toBeNull();
           } else if (action !== "deadline") {
             if (action === "stop") expect(abortRunPreparation(next, "stop")).toBe(true);
-            else controller.abort(new Error("lease_lost"));
+            else {
+              const lease = watchLegacyControllerLease(db, successor!, controller);
+              try {
+                await db.update(heartbeatRuns).set({ controllerBootId: randomUUID() }).where(eq(heartbeatRuns.id, next));
+                await expect(lease.assertOwned()).rejects.toBeInstanceOf(LegacyControllerLeaseLostError);
+              } finally { lease.stop(); }
+            }
             expect(await wait).toBe(controller.signal.reason);
           }
         } finally { unregister(); }
@@ -115,13 +128,12 @@ describeEmbeddedPostgres("admission during a warm close", () => {
       }
       await check("finish");
       expect(await readFile(saved, "utf8")).toBe("instruction data");
-      await expect.poll(readNativeSessionIdleWork).toBe("none");
     } finally {
       warmSessionReleaseWait.closeTimeoutMs = original;
-      release.resolve();
-      await expect.poll(readNativeSessionIdleWork).toBe("none");
+      release();
       await closeIdleWarmNativeSessionsForRestart();
       await runner.transport.close();
+      await expect.poll(readNativeSessionIdleWork).toBe("none");
     }
   });
 });
