@@ -2,18 +2,20 @@ import { randomUUID } from "node:crypto";
 import { and, eq, inArray } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
-  activityLog, agents, companies, createDb, heartbeatRuns, issueRecoveryActions, issues, nativeRunFinalizations,
+  activityLog, agents, companies, completionContracts, createDb, heartbeatRuns, issueRecoveryActions, issues,
+  nativeRunFinalizations, nativeRunResults,
 } from "@paperclipai/db";
 import type { PluginEvent } from "@paperclipai/plugin-sdk";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { setPluginEventBus } from "../services/activity-log.js";
-import { handOffAgedNativeTerminalHolds, settleUnrecoverableExecutions } from "../services/execution-recovery-resolution.js";
+import { handOffAgedNativeTerminalHolds, settleCommittedResultNativeTerminalHolds, settleUnrecoverableExecutions } from "../services/execution-recovery-resolution.js";
 import { recordFreshContinuationCheck } from "../services/fresh-continuation-fallback.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import { NATIVE_TERMINAL_HOLD_HANDOFF_MS } from "../services/native-runtime/native-terminal-hold.js";
 import { issueRecoveryActionService } from "../services/issue-recovery-actions.js";
 import { issueTreeControlService } from "../services/issue-tree-control.js";
 import { subscribeCompanyLiveEvents } from "../services/live-events.js";
+import { NATIVE_COMPLETION_CONTRACT_SCHEMA } from "../services/native-runtime/completion-contracts.js";
 import { claimNativeSessionResumptions } from "../services/native-runtime/native-finalization-reconciler.js";
 import { createPluginEventBus } from "../services/plugin-event-bus.js";
 
@@ -110,6 +112,35 @@ const handedOff = "issue.execution_recovery_handed_off";
     expect(await rows(issueId, handedOff)).toHaveLength(1);
     expect(received(issueId, assigned)).toMatchObject([{ payload: { ownerType: "board", recoveryActionId: hold!.id,
       reason: mode === "timed" ? "recovery_time_bound" : "recovery_refused" } }]);
+  });
+
+  it.each(["failed", "cancelled"])("rechecks a %s result committed between the settlement scan and the timer", async terminal => {
+    const { companyId, issueId, runId } = await nativeRun("observed");
+    const [contract] = await db.insert(completionContracts).values({ companyId, issueId, revision: 1,
+      schemaVersion: NATIVE_COMPLETION_CONTRACT_SCHEMA, policyVersion: "test", risk: "standard",
+      completionAuthority: "server_arbiter", incompleteCriteriaPolicy: "preserve_non_terminal",
+      contractJson: { revision: "test", criteria: [] }, canonicalSha256: randomUUID(), createdByActorType: "system",
+      createdByActorId: "test" }).returning();
+    await db.update(heartbeatRuns).set({ completionContractId: contract!.id }).where(eq(heartbeatRuns.id, runId));
+    const [result] = await db.insert(nativeRunResults).values({ companyId, issueId, runId, completionContractId: contract!.id,
+      serverFingerprint: "timer", schemaStatus: "accepted", canonicalSha256: randomUUID(),
+      resultJson: { terminal: { runTerminalState: terminal, turnTerminalState: terminal } } }).returning();
+    await db.update(nativeRunFinalizations).set({ phase: "workspace_finalizing", resultId: result!.id })
+      .where(eq(nativeRunFinalizations.runId, runId));
+    await heartbeatService(db).cancelRun(runId, "The controller stopped", { errorCode: "cancelled", suppressImmediateRecovery: true });
+    const hold = () => db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, issueId)).then(rows => rows[0]!);
+    const initial = await hold();
+    expect(initial).toMatchObject({ ownerType: "system", status: "active" });
+    const due = new Date(initial.createdAt.getTime() + NATIVE_TERMINAL_HOLD_HANDOFF_MS);
+    await settleCommittedResultNativeTerminalHolds(db, due);
+    // The finalizer commits after the scan. The owner stays the same and neither run lock remains.
+    await db.update(nativeRunFinalizations).set({ phase: "committed", leaseOwner: null }).where(eq(nativeRunFinalizations.runId, runId));
+    await handOffAgedNativeTerminalHolds(db, due);
+    const runOnly = terminal === "cancelled";
+    expect(received(issueId, assigned)).toHaveLength(runOnly ? 1 : 0);
+    expect(await rows(issueId, handedOff)).toHaveLength(runOnly ? 1 : 0);
+    expect(await hold()).toMatchObject(runOnly ? { status: "active", ownerType: "board" }
+      : { status: "resolved", outcome: "false_positive", ownerType: "system" });
   });
 
   it.each(["cancelled", "done", "reassigned"] as const)("retires a backed-off hold when the task is %s just before handoff", async change => {
