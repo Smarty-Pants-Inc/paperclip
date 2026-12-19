@@ -14178,7 +14178,9 @@ export function issueService(db: Db) {
       const readiness = dependencyReadiness.get(id);
       const unresolvedBlockerIssueIds =
         readiness?.unresolvedBlockerIssueIds ?? [];
-      if (unresolvedBlockerIssueIds.length > 0) {
+      // Verified removals recheck the full graph under the checkout lock
+      // below. A conflict there settles the wait instead of failing setup.
+      if (!options.removal && unresolvedBlockerIssueIds.length > 0) {
         const unresolvedBlockers = await listUnresolvedBlockerDetails(
           db,
           companyId,

@@ -1371,10 +1371,10 @@ export function createWakeAdmissionWriter(rawTx: IssueAdmissionDbTransaction, ad
         [current] = await lockRun();
       }
       if (!current || current.status !== input.activeExecutionRunStatus || current.wakeupRequestId !== candidate.wakeupRequestId) return null;
-      // A park can still cancel a queued dependency release or its automatic
-      // retry. Keep incoming work on its own deliverable receipt instead.
-      if (current.status === "queued" && primary?.requestedByActorType === "system" &&
-          primary.payload?.mutation === "blocker_removed") return null;
+      // A park can still cancel a removal before or after retry promotion.
+      // Keep incoming work on its own deliverable receipt instead.
+      if ((current.status === "scheduled_retry" || current.status === "queued") &&
+          primary?.requestedByActorType === "system" && primary.payload?.mutation === "blocker_removed") return null;
       const commentIds = queuedCommentIdsFromRunContext(input.mergedContextSnapshot);
       // A reviewed chat run attests one conversation. Never fold a message
       // into a run that already holds another conversation's messages; the

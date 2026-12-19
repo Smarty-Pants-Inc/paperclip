@@ -142,6 +142,7 @@ type LoadStalenessFactsInput = {
   scheduledRetryReason: string | null;
 };
 type CancelSuppressedRetryInput = {
+  removalWait?: RemovalWait;
   runId: string;
   companyId: string;
   now: Date;
@@ -876,6 +877,15 @@ export function createPostgresRunDispatchAdapter(
     return { applied: true as const, run: row, postCommitEffects: [queuedEffect(row)] };
   }
 
+  // Both retry promotion and dispatch may discover the same new wait. Only
+  // a verified system receipt can restore it on the locked task.
+  async function settleRefusedRemoval(tx: Db, run: HeartbeatRun, issueId: string, phase: "pending" | "dispatch") {
+    const removal = await removalForRun(tx, run);
+    if (!removal) return;
+    const ready = await settleRemovalReadiness(tx, removal, issueId, phase);
+    if (typeof ready !== "boolean") return ready;
+  }
+
   async function cancelSuppressedRetryInTx(
     tx: Db,
     input: CancelSuppressedRetryInput,
@@ -906,8 +916,14 @@ export function createPostgresRunDispatchAdapter(
       .set({
         status: "cancelled",
         finishedAt: input.now,
-        error: input.reason,
+        error: input.removalWait ? null : input.reason,
         errorCode: input.errorCode,
+        ...(input.removalWait ? {
+          resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || ${JSON.stringify({
+            stopReason: input.errorCode, timeoutSource: "stale_queued_run_gate", timeoutFired: false,
+            cancellation: requestedRunCancellation(null, input.reason),
+          })}::jsonb`,
+        } : {}),
         ...(pauseSuppression ? {
           resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || ${JSON.stringify(pauseSuppression)}::jsonb`,
         } : {}),
@@ -1042,7 +1058,10 @@ export function createPostgresRunDispatchAdapter(
         factsResult.facts.retryReasonKind !== "native_safe_replacement";
 
       if (!gate.allowed && !isLegacyMissingIssueException) {
+        const removalWait = gate.issueId && gate.errorCode === "issue_dependencies_blocked"
+          ? await settleRefusedRemoval(tx, run, gate.issueId, "pending") : undefined;
         const cancelled = await cancelSuppressedRetryInTx(tx as unknown as Db, {
+          removalWait,
           runId: input.runId,
           companyId: input.companyId,
           now,
@@ -1253,13 +1272,9 @@ export function createPostgresRunDispatchAdapter(
       // A refused checkout has not acquired checkout ownership yet.
       if (!wait && (decision.errorCode === "issue_dependencies_blocked" || decision.errorCode === "issue_waiting_for_response" ||
           (!providerDispatchNotStarted && decision.errorCode === "issue_execution_lock_changed"))) {
-        const removal = await removalForRun(tx, run);
-        if (removal) {
-          const ready = await settleRemovalReadiness(tx, removal, issueId, providerDispatchNotStarted ? "dispatch" : "pending");
-          if (typeof ready !== "boolean") {
-            wait = ready;
-            decision = { ...decision, errorCode: "issue_dependencies_blocked", reason: `Waiting for ${wait.waitFor} before starting work` };
-          }
+        wait = await settleRefusedRemoval(tx, run, issueId, providerDispatchNotStarted ? "dispatch" : "pending");
+        if (wait) {
+          decision = { ...decision, errorCode: "issue_dependencies_blocked", reason: `Waiting for ${wait.waitFor} before starting work` };
         }
       }
       await notifyExecutionRunWork(tx, { companyId: run.companyId, agentId: run.agentId, runId: run.id });

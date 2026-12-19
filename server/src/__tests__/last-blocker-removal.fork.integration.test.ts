@@ -637,13 +637,13 @@ describeAttentionEmbeddedPostgres("removing the last dependency of a blocked tas
   it.each(["checkout", "retry checkout", "workspace promotion", "preparation promotion", "admission"])(
     "settles a prerequisite introduced before removal %s", async phase => {
     const promotion = phase.endsWith("promotion");
-    const task = phase === "admission" ? await fixture() : await queuedRemoval(
+    const queued = phase === "admission" ? null : await queuedRemoval(
       phase === "checkout" ? "no retry" : phase === "workspace promotion" ? "workspace busy" : "after checkout",
       promotion ? "edge" : undefined);
-    const { companyId, issueId, agentId, blockerId, patch, heartbeat } = task;
+    const { companyId, issueId, agentId, blockerId, patch, heartbeat, wakes } = queued ?? await fixture();
     const add = () => patch({ blockedByIssueIds: [blockerId] });
-    if ("targetId" in task) {
-      const { targetId, busy } = task;
+    if (queued) {
+      const { targetId, busy } = queued;
       const worker = heartbeatService(h.db, { beforeRunAttempt: async id => {
         if (id === targetId && !promotion) await add();
       } });
@@ -673,7 +673,7 @@ describeAttentionEmbeddedPostgres("removing the last dependency of a blocked tas
       });
       await Promise.all([dispatch, edit]);
       await heartbeat.drainActiveRunExecutions();
-      expect.soft((await task.wakes()).map(w => w.status)).toEqual(["skipped"]);
+      expect.soft((await wakes()).map(w => w.status)).toEqual(["skipped"]);
     }
     expect((await issueService(h.db).getRelationSummaries(issueId)).blockedBy.map(b => b.id)).toEqual([blockerId]);
     const [held] = await h.db.select().from(issues).where(eq(issues.id, issueId));
