@@ -302,7 +302,7 @@ function matchingRefs(secretId: string) {
     }],
     secretRef: {
       secretId,
-      versionSelector: "latest",
+      versionSelector: "latest" as const,
       configPath: "credentials.authorization",
       required: true,
       label: "Synthetic MCP token",
