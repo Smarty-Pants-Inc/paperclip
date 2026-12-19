@@ -6,6 +6,8 @@ import { agents, agentWakeupRequests, authUsers, companies, companyMemberships, 
   heartbeatRuns, issueComments, issueRecoveryActions, issueRelations, issues, nativeRunFinalizations, statusDecisions, type Db } from "@paperclipai/db";
 import { CONTROL_PLANE_CONFORMANCE_OPEN, CONTROL_PLANE_CONFORMANCE_RESULT, CONTROL_PLANE_CONFORMANCE_TERMINAL } from "../../vendor/paperclip-runner/testing.js";
 import { providerTraceStore } from "../provider-trace-store.js";
+import { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
+import { registerProviderTraceRetentionWork } from "../provider-trace-retention-work.js";
 import { PaperclipControlPlanePort } from "./paperclip-control-plane-port.js";
 import { finalizeNativeRun } from "./native-run-finalizer.js";
 import { createIsolatedTestHome } from "../../__tests__/helpers/isolated-test-home.js";
@@ -80,7 +82,7 @@ describe("same-run handover for a blocked task's stall notification", () => {
 
   // Only the inherited selection is seeded. The real owner-wait writer and due worker
   // run inside a rollback-only branch of the same admission, not on a second wake.
-  async function withWaiter(check: (tx: Db) => Promise<void>) {
+  async function withWaiter(check: (tx: Db) => Promise<void>, commit = false) {
     const rollback = new Error("end branch");
     try {
       await db.transaction(async branch => {
@@ -102,7 +104,7 @@ describe("same-run handover for a blocked task's stall notification", () => {
         await deferNativeControllerRecovery(tx, { companyId, issueId, agentId, runId, retryAt: new Date(0), waitingForOwner: owner });
         await recordWarmSessionOwnerClosed(tx, { companyId, ...owner });
         await check(tx);
-        throw rollback;
+        if (!commit) throw rollback;
       });
     } catch (error) { if (error !== rollback) throw error; }
   }
@@ -168,19 +170,6 @@ describe("same-run handover for a blocked task's stall notification", () => {
     expect(after.issue).toMatchObject({ status: "blocked", ...block });
     const [decision] = await tx.select().from(statusDecisions).where(eq(statusDecisions.id, after.owner.decisionId!));
     expect(decision).toMatchObject({ toStatus: "blocked", reasonCode: "response_wake_waiting_for_input" });
-  }));
-
-  it("finalizes only the obsolete waiter's open capture without changing the raw bytes", () => withWaiter(async tx => {
-    const traces = providerTraceStore(tx);
-    const capture = await traces.prepare({ companyId, runId, provider: "codex", requestedBy: member });
-    const bytes = Buffer.from('{"kind":"metadata","phase":"preparation"}\n');
-    await appendFile(capture.path, bytes);
-    await tx.update(issueRecoveryActions).set({ status: "cancelled", outcome: "cancelled" }).where(eq(issueRecoveryActions.id, action));
-    await due(tx, new Date(Date.now() + WARM_OWNER_HANDOVER_TIMEOUT_MS + 1_000));
-    expect((await read(tx)).run.status).toBe("cancelled");
-    expect(await traces.getByRun(runId, companyId)).toMatchObject({ status: "incomplete",
-      digest: `sha256:${createHash("sha256").update(bytes).digest("hex")}` });
-    expect(await readFile(capture.path)).toEqual(bytes);
   }));
 
   it.each(["current", "obsolete"])("a board Stop wins before the second cancellation fence: %s", kind => withWaiter(async tx => {
@@ -350,4 +339,40 @@ describe("same-run handover for a blocked task's stall notification", () => {
     expect(after.wake).toEqual(before.wake);
     expect(after.owner).toMatchObject({ phase: "retryable_failure", leaseOwner: null });
   }));
+
+  // Last: this arm commits the waiter's cancellation, so a separate worker can
+  // observe only the committed receipt, including after a failed first pass.
+  it("finalizes only the obsolete waiter's open capture without changing the raw bytes", async () => {
+    const traces = providerTraceStore(db);
+    const capture = await traces.prepare({ companyId, runId, provider: "codex", requestedBy: member });
+    const bytes = Buffer.from('{"kind":"metadata","phase":"preparation"}\n');
+    await appendFile(capture.path, bytes);
+    const failures: unknown[] = [];
+    const start = () => {
+      const coordinator = createDeliveryWorkCoordinator({ owner: db, canRun: () => true, onError: error => failures.push(error) });
+      return registerProviderTraceRetentionWork(db, coordinator, () => true);
+    };
+    const first = start();
+    try {
+      await first.ready;
+      await withWaiter(async tx => {
+        await tx.update(issueRecoveryActions).set({ status: "cancelled", outcome: "cancelled" }).where(eq(issueRecoveryActions.id, action));
+        await tx.execute(sql.raw(`alter table provider_trace_records add constraint interrupt_trace_finish
+          check (run_id <> '${runId}' or status = 'capturing') not valid`));
+        await due(tx, new Date(Date.now() + WARM_OWNER_HANDOVER_TIMEOUT_MS + 1_000));
+        expect((await read(tx)).run.status).toBe("cancelled");
+        expect((await providerTraceStore(tx).getByRun(runId, companyId))?.status).toBe("capturing");
+      }, true);
+      await expect.poll(() => failures.length).toBeGreaterThan(0);
+    } finally { await first.stop(); }
+    expect((await traces.getByRun(runId, companyId))?.status).toBe("capturing");
+    await db.execute(sql`alter table provider_trace_records drop constraint interrupt_trace_finish`);
+    const retry = start();
+    try {
+      await retry.ready;
+      await expect.poll(() => traces.getByRun(runId, companyId)).toMatchObject({ status: "incomplete",
+        digest: `sha256:${createHash("sha256").update(bytes).digest("hex")}` });
+      expect(await readFile(capture.path)).toEqual(bytes);
+    } finally { await retry.stop(); }
+  });
 });
