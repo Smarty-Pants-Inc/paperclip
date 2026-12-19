@@ -6317,8 +6317,8 @@ export function issueRoutes(
    */
   async function filterIssuesForActor<
     T extends Parameters<typeof decideIssueAccess>[1],
-  >(req: Request, rows: T[]) {
-    const decisions = await access.decideReads(req.actor, rows.map((issue) => ({
+  >(req: Request, rows: T[], reader = access) {
+    const decisions = await reader.decideReads(req.actor, rows.map((issue) => ({
       type: "issue" as const,
       companyId: issue.companyId,
       issueId: issue.id,
@@ -8953,29 +8953,16 @@ export function issueRoutes(
       issueReadSqlCondition(db, req.actor),
       actorCanReadCompanyScope(req, companyId),
     ]));
-    const rows = await timing.time("summaries", () =>
-      listIssueSummaries(db, companyId, parsed.data.ids, readCondition),
-    );
-    const visible = canReadCompanyScope
-      ? rows
-      : await timing.time("filter", () => filterIssuesForActor(req, rows));
-    const visibleIds = new Set(visible.map((row) => row.id));
-    // Blocked rows carry glyph-only blocker state so every task view resolves
-    // the same glyph (covered → "in queue") as the task pane. At most ISSUE_SUMMARIES_MAX_IDS IDs.
-    const [navigation, blockerAttention] = await Promise.all([
-      parsed.data.navigation
-        ? timing.time("navigation", () =>
-            listIssueNavigationState(
-              db,
-              companyId,
-              visible.map((row) => row.id),
-              readCondition,
-              getActorInfo(req).actorId,
-            ),
-          )
-        : Promise.resolve(null),
-      timing.time("blocker_attention", () =>
-        listIssueStatusBlockerAttention(db, companyId, visible, async (ids) => {
+    // The summary's open-hold hint and the blocker probe must describe the
+    // same snapshot. Keep authorization on that connection as well.
+    const { visible, blockerAttention } = await db.transaction(async transaction => {
+      const tx = transaction as unknown as Db;
+      const reader = accessService(tx);
+      const rows = await timing.time("summaries", () => listIssueSummaries(tx, companyId, parsed.data.ids, readCondition));
+      const visible = canReadCompanyScope ? rows : await timing.time("filter", () => filterIssuesForActor(req, rows, reader));
+      const visibleIds = new Set(visible.map((row) => row.id));
+      const blockerAttention = await timing.time("blocker_attention", () =>
+        listIssueStatusBlockerAttention(tx, companyId, visible, async (ids) => {
           const readable = new Set<string>();
           const remaining: string[] = [];
           for (const id of ids) {
@@ -8983,18 +8970,24 @@ export function issueRoutes(
             else remaining.push(id);
           }
           if (remaining.length > 0) {
-            const authzRows = await listIssueReadAuthzRows(db, companyId, remaining, readCondition);
+            const authzRows = await listIssueReadAuthzRows(tx, companyId, remaining, readCondition);
             const allowedRows = canReadCompanyScope
               ? authzRows
-              : await filterIssuesForActor(req, authzRows);
+              : await filterIssuesForActor(req, authzRows, reader);
             for (const row of allowedRows) {
               readable.add(row.id);
             }
           }
           return readable;
         }),
-      ),
-    ]);
+      );
+      return { visible, blockerAttention };
+    }, { isolationLevel: "repeatable read", accessMode: "read only" });
+    const navigation = parsed.data.navigation
+      ? await timing.time("navigation", () => listIssueNavigationState(
+          db, companyId, visible.map(row => row.id), readCondition, getActorInfo(req).actorId,
+        ))
+      : null;
     const summaries: IssueSummary[] = visible.map((row) => {
       const attention = blockerAttention.get(row.id);
       return {
