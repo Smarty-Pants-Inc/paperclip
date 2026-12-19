@@ -48,6 +48,8 @@ import { registerLocalRuntimeApiServer } from "../../runtime-api.js";
 import { createReusableLeaseHandoff, lockLeaseAllocation } from "../environment-lease-handoff.js";
 import { environmentService } from "../environments.js";
 import { appendHeartbeatRunEvent } from "../heartbeat-run-events.js";
+import { heartbeatService } from "../heartbeat.js";
+import { renewNativeSessionExecutionLease } from "./native-execution-lease.js";
 import { PROCESS_IDENTITY_RECORDED, PROCESS_START_REQUESTED } from "../native-process-start-events.js";
 import { nativeHarnessBackupManifestSha256, NATIVE_PROVIDER_DURABLE_EVENT_TYPES } from "./native-retired-backup-source.js";
 import {
@@ -80,7 +82,7 @@ type Case = {
    * Instead of the executor, open the run's backend under the receipt migration grants and ask it to replace the
    * session, as the runtime does when a resume fails: the kept session must not be replaced.
    */
-  replace?: boolean | "launchedThenExited";
+  replace?: boolean | "launchedThenExited" | "identityStalls";
   /** One condition of the proof made false after the claim, before the executor runs. */
   breaks?: "stopMark" | "providerWork" | "newerRun" | "staleCurrentBackup" | "sandboxRestartEvidence" | "replacedBox" | "noPiHistory" | "markerConflict";
 };
@@ -105,6 +107,13 @@ type Observation = {
   replacement?: { error: string | null; launches: number; boxSessionKept: boolean; boxArchives: string[]; localArchives: string[];
     canonicalJournal: { owner: string; connections: unknown; committed: unknown; commands: string[] } | null; journalUnchanged: boolean;
     backupKept: boolean };
+  /**
+   * identityStalls: while the controller's read of the launched Runner's identity marker is stalled on the box, a
+   * person's Stop of B and B's execution-lease renewal, each with how long it took and how it ended.
+   */
+  stalled?: { seen: boolean; stop: { ms: number; outcome: string }; renewal: { ms: number; outcome: string };
+    /** Statements waiting on a lock 2 s into those two, as Postgres reports them. */
+    lockWaits: string[] };
   passedMigration: boolean;
   error: string | null;
   errorName: string | null;
@@ -407,6 +416,10 @@ describe.skipIf(!support.supported)("reattach of a proven-exited retired Runner 
         return { operationId: operation.operationId, filesTransferred: operation.files.length, bytesTransferred };
       })),
     });
+    // identityStalls is the launched case with the controller's first read of the Runner's identity marker held on the box.
+    const launched = c.replace === "launchedThenExited" || c.replace === "identityStalls";
+    const deferred = () => { let resolve!: () => void; const promise = new Promise<void>(done => { resolve = done; }); return { promise, resolve }; };
+    const identityStall = { seen: deferred(), release: deferred(), held: false };
     const box = c.replace ? { runner: { execute: async ({ command, args = [], timeoutMs }: { command: string; args?: string[]; timeoutMs?: number }) => {
       // A stand-in for the box's command channel: shell commands run on this host, in the box directory.
       const startedAt = new Date().toISOString();
@@ -417,14 +430,19 @@ describe.skipIf(!support.supported)("reattach of a proven-exited retired Runner 
       // The real launch script and child fence run unchanged; only the Runner binary it finally execs is swapped.
       const launch = args[2] === "paperclip-runner-launch";
       if (launch) launches++;
-      const argv = launch && c.replace === "launchedThenExited" ? args.map((arg, index) => index === 8 ? stoppedRunner : arg) : args;
+      if (c.replace === "identityStalls" && args[2] === "paperclip-runner-process-identity" && !identityStall.held) {
+        identityStall.held = true;
+        identityStall.seen.resolve();
+        await identityStall.release.promise;
+      }
+      const argv = launch && launched ? args.map((arg, index) => index === 8 ? stoppedRunner : arg) : args;
       const result = spawnSync(command, argv, { cwd: remoteCwd, timeout: timeoutMs, encoding: "utf8" });
       return { pid: result.pid, startedAt, exitCode: result.status, signal: result.signal, timedOut: false,
         stdout: result.stdout ?? "", stderr: result.stderr ?? "" };
-    }, ...(c.replace === "launchedThenExited" ? { syncIn: copyFiles, syncOut: copyFiles } : {}) },
+    }, ...(launched ? { syncIn: copyFiles, syncOut: copyFiles } : {}) },
     effectiveCapabilities: { runnerWebSocketIngress: true,
-      ...(c.replace === "launchedThenExited" ? { nativeSyncIn: true, nativeSyncOut: true } : {}) },
-    ...(c.replace === "launchedThenExited" ? { async getRunnerIngressEndpoint({ path }: { path: string }) {
+      ...(launched ? { nativeSyncIn: true, nativeSyncOut: true } : {}) },
+    ...(launched ? { async getRunnerIngressEndpoint({ path }: { path: string }) {
       return { kind: "authenticated_websocket", websocketUrl: `wss://example.invalid${path}`, generation: uuid(),
         secretHeaders: [], refresh: async () => { throw new Error("unexpected connection"); }, close: async () => {} };
     } } : {}) } : {};
@@ -449,7 +467,7 @@ describe.skipIf(!support.supported)("reattach of a proven-exited retired Runner 
         manifest: packManifest, runnerArtifact: artifact, binding: { companyId, agentId, workspaceId: b, sessionId: normalizedSessionId,
           runnerInstanceId, environmentLeaseId: b, remoteCwd, providerDigest: nativeSha256(execution.provider) } }), { mode: 0o600 });
       artifacts = { runnerRemoteBinaryPath: binary, runnerRemoteProviderPackPath: pack, runnerIngressAuthorized: true };
-      if (c.replace === "launchedThenExited") {
+      if (launched) {
         // Host preparation proves this box: the saved files as the backup holds them, and A's suspended state in the one
         // rotation archive under the key A's control identity gives. The launch then runs. A's controller checkpoint is
         // as A's completed run left it (same Runner, session and lease); host preparation reads its identity for the key.
@@ -482,6 +500,7 @@ describe.skipIf(!support.supported)("reattach of a proven-exited retired Runner 
     }
 
     const logs: string[] = [];
+    let stalledObservation: Observation["stalled"];
     let passedMigration = false, error: string | null = null, errorName: string | null = null, witness: string[] = [];
     let proof: Parameters<typeof ex.withRetiredAttachLaunch>[0]["receipt"] | undefined;
     if (c.race || c.stopRace || c.ticketRace) {
@@ -497,13 +516,41 @@ describe.skipIf(!support.supported)("reattach of a proven-exited retired Runner 
       expect(proof).toBeDefined();
       passedMigration = true;
     } else if (claim?.kind === "reattach_remote_runner") {
+      let running: Promise<unknown> | undefined;
       try {
-        await ex.executePaperclipNativeSession({ db, execution, runnerInstanceId, useRunnerd: true, leaseOwner: claim.leaseOwner,
+        running = ex.executePaperclipNativeSession({ db, execution, runnerInstanceId, useRunnerd: true, leaseOwner: claim.leaseOwner,
           restartRecovery: claim as never, ...artifacts,
           runnerExecutionTarget: { kind: "remote", transport: "sandbox", environmentId, leaseId: leaseB, remoteCwd, providerKey: "boat",
             sandboxLeaseAcquisition: { outcome: c.breaks === "replacedBox" ? "replacement" : "resumed", providerLeaseId: boxB }, ...box } as never,
           onLog: async (_stream, chunk) => { if (chunk.includes("[paperclip-runner]")) logs.push(chunk.trim()); },
           onExecutionLeaseAcquired: async () => { passedMigration = true; if (!c.replace) throw new Error(PROBE); } });
+        if (c.replace === "identityStalls") try {
+          // While the identity read is held: a person's Stop of B (run control) and B's lease renewal, each given 5 s.
+          const seen = await Promise.race([identityStall.seen.promise.then(() => true), running.then(() => false, () => false)]);
+          const timed = async (operation: () => Promise<unknown>) => {
+            const started = performance.now();
+            const outcome = await Promise.race([
+              operation().then(() => "ok", (failure: unknown) => `error: ${String((failure as Error)?.message ?? failure).split("\n")[0]!.slice(0, 120)}`),
+              new Promise<string>(resolve => setTimeout(() => resolve("pending after 5000 ms"), 5_000)),
+            ]);
+            return { ms: Math.round(performance.now() - started), outcome };
+          };
+          const [owner] = await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, b));
+          const controllerNow = await currentNativeControllerIdentity();
+          const lockWaits = seen ? new Promise<string[]>(resolve => setTimeout(() => {
+            void db.$client.unsafe(`select left(regexp_replace(query, '\\s+', ' ', 'g'), 90) as query from pg_stat_activity
+              where datname = current_database() and wait_event_type = 'Lock' order by query`)
+              .then(rows => resolve(rows.map(row => String(row.query))), () => resolve([]));
+          }, 2_000)) : Promise.resolve([]);
+          const [stop, renewal] = seen ? await Promise.all([
+            timed(() => heartbeatService(db, { runtimeEnv: {} }).cancelRun(b, "Stopped from the board", { errorCode: "cancelled",
+              expectedStatus: "running", resultJson: { cancelledByActorType: "user", cancelledByUserId: "test-person" } })),
+            timed(() => renewNativeSessionExecutionLease({ db, runId: b, companyId, issueId, leaseOwner: owner!.leaseOwner!,
+              attempt: owner!.attempt, controller: controllerNow })),
+          ]) : [{ ms: 0, outcome: "not reached" }, { ms: 0, outcome: "not reached" }];
+          stalledObservation = { seen, stop, renewal, lockWaits: await lockWaits };
+        } finally { identityStall.release.resolve(); }
+        await running;
       } catch (err) {
         const e = err as Error;
         error = String(e.message).split("\n")[0]!.slice(0, 160);
@@ -667,7 +714,7 @@ describe.skipIf(!support.supported)("reattach of a proven-exited retired Runner 
       historyCommandMatches: history?.retiredRunnerCommandId === commandId,
       ownCheckpointParts: Number(parts[0]?.n ?? 0), productProvesNeverAuthenticated: neverAuthenticated, journal,
       passedMigration, error, errorName, witness, quarantined, logs,
-      dispatch, ...(replacement ? { replacement } : {}),
+      dispatch, ...(replacement ? { replacement } : {}), ...(stalledObservation ? { stalled: stalledObservation } : {}),
       after: { runStatus: runAfter!.status, runErrorCode: runAfter!.errorCode ?? null, phase: coordAfter?.phase ?? null,
         failureCode: coordAfter?.failureCode ?? null },
     };
@@ -848,6 +895,21 @@ describe.skipIf(!support.supported)("reattach of a proven-exited retired Runner 
       canonicalJournal: { owner: "B", connections: 0, committed: 0, commands: ["run.attach:pending"] }, backupKept: true });
     expect(o.error).toMatch(/^native_session_recovery_failed: /);
     expect(o.after).toMatchObject({ runStatus: "failed", phase: "retryable_failure" });
+  }, 240_000);
+
+  it("RED: a person's Stop and the lease renewal do not wait for a stalled identity read of the launched Runner", async () => {
+    const o = await runCase("identitystall", { backupOwner: "A", stopProven: true, personStop: false, replace: "identityStalls" });
+    expect(o.claimKind).toBe("reattach_remote_runner");
+    expect({ quarantined: o.quarantined, passedMigration: o.passedMigration }).toEqual({ quarantined: false, passedMigration: true });
+    // The receipt's launch ran and the controller is waiting on the box for the Runner's identity. That wait holds no
+    // lock a person's Stop or B's own lease renewal needs: both finish well inside B's lease.
+    expect(o.stalled?.seen, "the identity read was reached and held").toBe(true);
+    expect(o.stalled?.stop, "a person's Stop of B").toMatchObject({ outcome: "ok" });
+    expect(o.stalled?.stop.ms).toBeLessThan(5_000);
+    expect(o.stalled?.renewal, "B's execution-lease renewal").toMatchObject({ outcome: "ok" });
+    expect(o.stalled?.renewal.ms).toBeLessThan(5_000);
+    // Released, the run settles without replacing the kept session.
+    expect(o.replacement).toMatchObject({ launches: 1, boxSessionKept: true, boxArchives: [], localArchives: [], backupKept: true });
   }, 240_000);
 
   // Case names give each company a distinct issue prefix.
