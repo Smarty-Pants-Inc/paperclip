@@ -9,6 +9,12 @@ import { Worker } from "node:worker_threads";
  */
 export const REMOTE_WORKSPACE_CAPTURE_POLICY_VERSION = 3;
 
+export type GitObjectFile = { path: string; type: "file"; mode: number; size: number; sha256: string };
+export type GitObjectBase = { snapshotId: string; manifestDigest: string; files: GitObjectFile[] };
+export type GitObjectPlan = GitObjectBase & { parentBytes?: number; repositories: Array<{ relativePath: string; originDigest: string }> };
+export type GitObjectTiming = { outcome: "reused" | "renewed"; reason?: "disabled" | "initial" | "age" | "unavailable" | "repack" | "threshold" | "unsupported";
+  referencedBytes: number; carriedBytes: number };
+
 /**
  * A portable, streaming workspace archive. This function is intentionally
  * self-contained: the same implementation runs locally and in a sandbox.
@@ -28,6 +34,7 @@ export async function workspaceArchive(input: {
   exclude?: string[];
   requireNoGit?: boolean;
   gitSourceRoots?: string[];
+  gitObjectPlan?: GitObjectPlan;
   signal?: AbortSignal;
   /**
    * The whole archive command's budget. Each Git child gets what remains of it instead of its own
@@ -45,7 +52,7 @@ export async function workspaceArchive(input: {
    * afterwards; use this only for a disposable copy of a durably saved archive.
    */
   consumeArchive?: boolean;
-}): Promise<{ schema: "paperclip.remote-workspace-archive.v1"; manifestDigest: string; byteSize: number; sha256: string; entries: number }> {
+}): Promise<{ schema: "paperclip.remote-workspace-archive.v1"; manifestDigest: string; byteSize: number; sha256: string; entries: number; gitObjects?: GitObjectTiming }> {
   const fs = await import("node:fs/promises");
   const { createReadStream } = await import("node:fs");
   const path = await import("node:path");
@@ -672,6 +679,8 @@ export async function workspaceArchive(input: {
       const before = await walk(root, true, true);
       const repositories = repositoryOrder = [...new Set(directories)];
       const gitSignatures = new Map<string, string>();
+      const plan = input.gitObjectPlan;
+      const reusable = new Set<string>();
       const signature = async (repo: string, settings?: Awaited<ReturnType<typeof portableGitSettings>>) => {
         const fence = await assertGitSourceFence(repo);
         const operation = await assertGitOperationComplete(repo);
@@ -754,6 +763,21 @@ export async function workspaceArchive(input: {
         }).join("");
         if (updates) await git(restoredRepo, ["update-ref", "--stdin"], updates);
         const operation = await assertGitOperationComplete(repo);
+        // The normalized Git copy is still built and verified in full. Only standalone, unambiguous project
+        // checkouts can borrow immutable bytes; an inconclusive check costs a full save, never a missing file.
+        const registered = plan?.repositories.find(item => item.relativePath === relative);
+        if (registered && !operation && !singlePass && sourceGit === sourceCommon && sourceGit === path.join(repo, ".git")
+          && settings.some(item => item.key === "remote.origin.url"
+            && crypto.createHash("sha256").update(item.value).digest("hex") === registered.originDigest)) {
+          const eligible = async () => {
+            if ((await git(repo, ["rev-parse", "--is-shallow-repository"])).trim() !== "false"
+              || (await fs.readdir(sourceGit)).some(name => ["worktrees", "modules", "MERGE_HEAD", "REBASE_HEAD"].includes(name))
+              || /(?:^|\0)160000 /.test(await git(repo, ["ls-files", "--stage", "-z"]))) return false;
+            await git(repo, ["diff", "--cached", "--quiet", "--no-ext-diff", "--no-textconv", "HEAD", "--"]);
+            return true;
+          };
+          if (await eligible().catch(() => false)) reusable.add(relative);
+        }
         for (const entry of operation?.metadata ?? []) {
           if (await gitStateHash(restoredRepo, entry.name) !== entry.sha256) failChanged("git_state", "sha256", relative);
         }
@@ -776,9 +800,58 @@ export async function workspaceArchive(input: {
         }
       }
       const originals = new Map(before.map(entry => [entry.path, entry]));
-      const entries = [...before, ...(await walk(tree, false, true)).filter(entry => !originals.has(entry.path))]
+      const all = [...before, ...(await walk(tree, false, true)).filter(entry => !originals.has(entry.path))]
         .sort((a, b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0);
-      const manifest = { schema, exclusionPolicy: "paperclip.remote-workspace-exclusions.v1", excluded: [...excludedPaths].sort(), entries };
+      // Reuse exact normalized files, not ancestry, object names, or the source's remote-tracking refs.
+      // Keep the directory entries in the archive. The verified base bodies are appended in this order on restore.
+      const objectRoot = /^(?:(.+)\/)?\.git\/objects\//;
+      const objects = all.filter(entry => entry.type === "file" && objectRoot.test(entry.path));
+      const objectBytes = objects.reduce((sum, entry) => sum + entry.size!, 0);
+      let gitObjects: GitObjectTiming = { outcome: "renewed", reason: "initial", referencedBytes: 0, carriedBytes: objectBytes };
+      const omitted = new Map<string, GitObjectFile>();
+      if (plan) {
+        const base = new Map(plan.files.map(file => [file.path, file]));
+        let referenced = 0, carried = 0, baseBytes = 0;
+        for (const file of plan.files) baseBytes += file.size;
+        for (const entry of objects) {
+          const directory = objectRoot.exec(entry.path)![1] ?? "";
+          if (!reusable.has(directory)) continue;
+          const prior = base.get(entry.path);
+          if (prior && prior.size === entry.size && !originals.has(entry.path)
+            && (await readStableFile(path.join(tree, entry.path), undefined, true, entry.path)).sha256 === prior.sha256) {
+            entry.sha256 = prior.sha256;
+            omitted.set(entry.path, { ...prior, mode: entry.mode! });
+            referenced += prior.size;
+          } else carried += entry.size!;
+        }
+        const currentPacks = new Set(objects.filter(file => file.path.endsWith(".pack")).map(file => file.path));
+        const repacked = plan.files.some(file => file.path.endsWith(".pack") && !currentPacks.has(file.path));
+        const reason = !reusable.size ? "unsupported" : repacked ? "repack" : carried > baseBytes / 2 ? "threshold" : undefined;
+        if (reason || !omitted.size) {
+          omitted.clear(); gitObjects.reason = reason ?? "unsupported";
+        } else {
+          gitObjects = { outcome: "reused", referencedBytes: referenced, carriedBytes: objectBytes - referenced };
+        }
+      }
+      const full = { schema, exclusionPolicy: "paperclip.remote-workspace-exclusions.v1", excluded: [...excludedPaths].sort(), entries: all };
+      // Don't turn an unchanged full save into a new generation just because it can now be reduced.
+      // Only an exact size candidate needs the extra hashes. Emit the original bytes so the existing
+      // unchanged-save path still checks the archive hash, byte count and manifest independently.
+      if (omitted.size && plan?.parentBytes && 10 + Buffer.byteLength(JSON.stringify(full))
+        + all.reduce((sum, entry) => sum + (entry.size ?? 0), 0) === plan.parentBytes) {
+        for (const entry of all) {
+          if (entry.type !== "file" || omitted.has(entry.path)) continue;
+          const file = path.join(originals.has(entry.path) ? root : tree, entry.path);
+          entry.sha256 = (await readStableFile(file, undefined, true, entry.path)).sha256;
+        }
+        if (manifestHash(full) === plan.manifestDigest) {
+          omitted.clear();
+          gitObjects = { outcome: "reused", referencedBytes: objectBytes, carriedBytes: 0 };
+        }
+      }
+      const entries = omitted.size ? all.filter(entry => !omitted.has(entry.path)) : all;
+      const manifest = { ...full, schema: omitted.size ? "paperclip.remote-workspace-archive.v2" : schema, entries,
+        ...(omitted.size ? { gitObjectBase: { snapshotId: plan!.snapshotId, manifestDigest: plan!.manifestDigest, files: [...omitted.values()] } } : {}) };
       let body = Buffer.from(JSON.stringify(manifest));
       if (body.length > 64 * 1024 * 1024) fail("manifest_too_large");
       const length = Buffer.alloc(4); length.writeUInt32BE(body.length);
@@ -865,7 +938,7 @@ export async function workspaceArchive(input: {
       if (input.manifestPath) await fs.writeFile(input.manifestPath, body, { flag: "wx", mode: 0o600 });
       const content = await hashFile(input.archivePath);
       completed = true;
-      return { schema, manifestDigest: manifestHash(manifest), ...content, entries: entries.length };
+      return { schema, manifestDigest: manifestHash(manifest), ...content, entries: all.length, ...(objectBytes ? { gitObjects } : {}) };
     } finally {
       if (archiveCreated && !completed) await fs.rm(input.archivePath, { force: true });
       await fs.rm(scratch, { recursive: true, force: true });
@@ -886,8 +959,13 @@ export async function workspaceArchive(input: {
     const bytes = Buffer.alloc(manifestSize);
     if ((await archive.read(bytes, 0, manifestSize, prefix.length)).bytesRead !== manifestSize) fail("truncated");
     check();
-    const manifest = JSON.parse(bytes.toString("utf8")) as { schema: string; entries: Entry[] };
-    if (manifest.schema !== schema || !Array.isArray(manifest.entries) || manifestHash(manifest) !== input.expectedManifestDigest) fail("manifest_mismatch");
+    const manifest = JSON.parse(bytes.toString("utf8")) as { schema: string; entries: Entry[]; gitObjectBase?: GitObjectBase };
+    if (!Array.isArray(manifest.entries) || manifestHash(manifest) !== input.expectedManifestDigest) fail("manifest_mismatch");
+    if (manifest.schema === "paperclip.remote-workspace-archive.v2" && Array.isArray(manifest.gitObjectBase?.files) && manifest.gitObjectBase.files.length) {
+      // The controller appended these verified file bodies. The normal path, parent, size and digest checks below
+      // also cover them before publishing. A raw delta alone cannot pass the size check.
+      manifest.entries = manifest.entries.concat(manifest.gitObjectBase.files);
+    } else if (manifest.schema !== schema || manifest.gitObjectBase !== undefined) fail("manifest_mismatch");
     if (input.maxEntries !== undefined && manifest.entries.length > input.maxEntries) fail("entry_limit");
     const kinds = new Map<string, string>(); let bodySize = 0;
     for (const entry of manifest.entries) {
@@ -1064,11 +1142,11 @@ export function remoteWorkspaceGitSettingRefusal(value: unknown): string | null 
   return (value.cause instanceof Error ? allowed(value.cause.message) : null) ?? message;
 }
 
-export function captureRemoteWorkspaceDirectory(input: { cwd: string; archivePath: string; manifestPath?: string; exclude?: string[]; requireNoGit?: boolean; gitSourceRoots?: string[]; signal?: AbortSignal; singlePass?: boolean }) {
+export function captureRemoteWorkspaceDirectory(input: { cwd: string; archivePath: string; manifestPath?: string; exclude?: string[]; requireNoGit?: boolean; gitSourceRoots?: string[]; signal?: AbortSignal; singlePass?: boolean; gitObjectPlan?: GitObjectPlan }) {
   return runArchiveWorker({ ...input, kind: "capture" });
 }
 
-export async function readRemoteWorkspaceArchiveDirectories(archivePath: string, expectedManifestDigest: string) {
+export async function readRemoteWorkspaceArchiveManifest(archivePath: string, expectedManifestDigest: string) {
   const fs = await import("node:fs/promises");
   const crypto = await import("node:crypto");
   const archive = await fs.open(archivePath, "r");
@@ -1084,12 +1162,19 @@ export async function readRemoteWorkspaceArchiveDirectories(archivePath: string,
     if (crypto.createHash("sha256").update(bytes).digest("hex") !== expectedManifestDigest) {
       throw new Error("remote_workspace_archive_manifest_mismatch");
     }
-    const manifest = JSON.parse(bytes.toString()) as { schema: string; entries: Array<{ type: string; path: string }> };
-    if (manifest.schema !== "paperclip.remote-workspace-archive.v1" || !Array.isArray(manifest.entries)) {
+    const manifest = JSON.parse(bytes.toString()) as { schema: string; entries: Array<{ type: string; path: string }>; gitObjectBase?: GitObjectBase };
+    if (!Array.isArray(manifest.entries) || (manifest.gitObjectBase === undefined
+      ? manifest.schema !== "paperclip.remote-workspace-archive.v1"
+      : manifest.schema !== "paperclip.remote-workspace-archive.v2" || !manifest.gitObjectBase?.files?.length)) {
       throw new Error("remote_workspace_archive_manifest_mismatch");
     }
-    return new Set(manifest.entries.filter(entry => entry.type === "directory").map(entry => entry.path));
+    return manifest;
   } finally { await archive.close(); }
+}
+
+export async function readRemoteWorkspaceArchiveDirectories(archivePath: string, expectedManifestDigest: string) {
+  const manifest = await readRemoteWorkspaceArchiveManifest(archivePath, expectedManifestDigest);
+  return new Set(manifest.entries.filter(entry => entry.type === "directory").map(entry => entry.path));
 }
 
 export function restoreRemoteWorkspaceArchive(input: { archivePath: string; targetDir: string; expectedManifestDigest: string; signal?: AbortSignal; maxEntries?: number; maxManifestBytes?: number }) {
@@ -1217,5 +1302,5 @@ export function readRemoteWorkspaceSaveCheck(stdout: string): RemoteWorkspaceSav
 export function remoteWorkspaceArchiveScript(): string {
   // tsx's function-name preservation helper may appear in Function#toString.
   const source = workspaceArchive.toString().replaceAll("__vite_ssr_dynamic_import__", "import");
-  return `const __name = (value) => value;\nconst captureFailure = ${remoteWorkspaceCaptureFailureMessage.toString()};\nconst failureDetail = ${remoteWorkspaceFailureDetail.toString()};\nconst archive = ${source};\nconst [kind, first, second, digest] = process.argv.slice(2), mode = process.argv[6], budget = Number(process.env.PAPERCLIP_WORKSPACE_ARCHIVE_BUDGET_MS), timeoutMs = Number.isSafeInteger(budget) && budget > 0 ? budget : undefined;\narchive(kind === 'capture' ? {kind,cwd:first,archivePath:second,timeoutMs} : {kind,archivePath:first,targetDir:second,expectedManifestDigest:digest,consumeArchive:mode === 'consume',timeoutMs}).then(value=>process.stdout.write(JSON.stringify(value))).catch(error=>{const detail = failureDetail(error);process.stderr.write(kind === 'capture' ? captureFailure(error) ?? ('remote_workspace_archive_failed' + (detail ? ': ' + detail : '')) : error.message);process.exitCode=1;});\n`;
+  return `const __name = (value) => value;\nconst captureFailure = ${remoteWorkspaceCaptureFailureMessage.toString()};\nconst failureDetail = ${remoteWorkspaceFailureDetail.toString()};\nconst archive = ${source};\nconst [kind, first, second, digest] = process.argv.slice(2), mode = process.argv[6], budget = Number(process.env.PAPERCLIP_WORKSPACE_ARCHIVE_BUDGET_MS), timeoutMs = Number.isSafeInteger(budget) && budget > 0 ? budget : undefined;\narchive(kind === 'capture' ? {kind,cwd:first,archivePath:second,timeoutMs,gitObjectPlan:digest?JSON.parse(require('node:fs').readFileSync(digest,'utf8')):undefined} : {kind,archivePath:first,targetDir:second,expectedManifestDigest:digest,consumeArchive:mode === 'consume',timeoutMs}).then(value=>process.stdout.write(JSON.stringify(value))).catch(error=>{const detail = failureDetail(error);process.stderr.write(kind === 'capture' ? captureFailure(error) ?? ('remote_workspace_archive_failed' + (detail ? ': ' + detail : '')) : error.message);process.exitCode=1;});\n`;
 }

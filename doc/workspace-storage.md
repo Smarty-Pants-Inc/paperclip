@@ -502,6 +502,49 @@ object alternates are normalized into standalone Git storage. The versioned
 exclusion policy omits runtime transport material and proven rebuildable
 dependencies; unsupported entries fail the save.
 
+**Rollout:** `PAPERCLIP_REMOTE_WORKSPACE_GIT_OBJECT_DELTAS` defaults to off.
+Only the exact value `on` enables new delta writes. All versions with this
+setting read both formats and pin dependencies even when writes are off. Roll
+out readers and retention with writes off first. Enable writers only after all
+controllers and the API have been upgraded and checked. Keep retention in
+`dry-run` during a mixed rollout unless every retention worker already honors
+base pins. **After the first delta, roll back by turning writes off on the new
+build, not by reinstalling a v1-only image.** The next save of a workspace
+with a delta writes a full v1 again. Retained older deltas still need the new
+readers and pin rule.
+
+A changed save can borrow unchanged Git object files from **one full snapshot
+of the same company and workspace**. This is not a fetch from the Git remote.
+Capture still normalizes and verifies Git locally. For a registered, writable
+network checkout it compares the normalized object path, byte length and
+SHA-256 against the verified full snapshot. This includes the root checkout
+when its origin matches the Git source's `repoUrl`, as well as named repositories.
+The PCWS1 container's v2 manifest lists borrowed bodies under `gitObjectBase`
+and carries the rest, including the
+working tree, index, refs, new objects and local commits. Staged changes,
+linked worktrees, in-progress operations, shallow repositories and submodules
+keep their normal full Git storage. Existing self-contained v1 saves still read
+without a dependency.
+
+The next changed save starts a fresh full base if an old pack disappears,
+new object bytes exceed half the base object bytes, the base reaches seven
+days, or its storage identity cannot be verified. `workspace_operations`
+records the decision, renewal reason and referenced and carried object bytes
+in `metadata.saveTiming.gitObjects`. A replacement or recovery attachment
+resolves the base offline and verifies each referenced body before publishing
+files. A missing or mismatched base fails with
+`remote_workspace_snapshot_git_base_invalid`; it never triggers a fresh clone.
+
+The upload journal records `metadata.gitObjectBaseId` and `gitObjectBytes`
+under a lock on the full snapshot before the delta upload starts. Every such
+row pins that base until the dependent row is deleted, including superseded and
+unfinished uploads. Each dependent also records a `git_object_base` pair in
+`metadata.importedWorkspaceChildren` for the previous retention worker. This
+compatibility pin exists only on `remote_workspace_snapshot` operations, never
+on a migration. It has no worktree path. A renewed full save does not inherit
+it, and the next delta pins only its new base. Both workers disregard deleted
+dependents. Older readers still reject the v2 manifest before extraction.
+
 The current snapshot and active run/restore/recovery/unfinished-operation
 references pin saved data. Unreferenced superseded versions receive a seven-day
 grace. Retention uses committed producer notifications and actual deadlines;

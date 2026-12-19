@@ -75,10 +75,12 @@ const unsafePath = (relative: unknown) => typeof relative !== "string" || !relat
   || relative.startsWith("/") || /[\\\u0000-\u001f\u007f]/u.test(relative)
   || relative.split("/").some(part => !part || part === "." || part === "..");
 
-function buildIndex(manifestBytes: Buffer, archiveBytes: number, maxEntries: number): ArchiveIndex {
-  let manifest: { schema?: unknown; entries?: unknown };
+function buildIndex(manifestBytes: Buffer, archiveBytes: number, maxEntries: number, baseId?: string): ArchiveIndex {
+  let manifest: { schema?: unknown; entries?: unknown; gitObjectBase?: { snapshotId: string } };
   try { manifest = JSON.parse(manifestBytes.toString("utf8")); } catch { invalid("manifest_mismatch"); }
-  if (manifest.schema !== ARCHIVE_SCHEMA || !Array.isArray(manifest.entries)) invalid("manifest_mismatch");
+  // Files denies .git paths. Its range index addresses only carried bodies and never reads a base object.
+  if (manifest.schema !== (baseId ? "paperclip.remote-workspace-archive.v2" : ARCHIVE_SCHEMA)
+    || manifest.gitObjectBase?.snapshotId !== baseId || !Array.isArray(manifest.entries)) invalid("manifest_mismatch");
   if (manifest.entries.length > maxEntries) invalid("entry_limit");
   const entries = new Map<string, SavedArchiveEntry>(), children = new Map<string, SavedArchiveEntry[]>([["", []]]);
   let offset = ARCHIVE_MAGIC.length + 4 + manifestBytes.length;
@@ -170,7 +172,7 @@ export function createSavedWorkspaceArchiveOpener(db: Db, storage: StorageServic
           if (manifest.length !== manifestSize || createHash("sha256").update(manifest).digest("hex") !== saved.manifestDigest) {
             invalid("manifest_mismatch");
           }
-          return buildIndex(manifest, ranges.plaintextBytes, maxEntries);
+          return buildIndex(manifest, ranges.plaintextBytes, maxEntries, saved.gitObjectBaseId);
         }, input.signal);
         building.set(key, build);
         try { index = await build; remember(key, index); }

@@ -31,18 +31,19 @@ import { readRemoteWorkspaceWriterHold, releaseSupersededRemoteWorkspaceWriter, 
 import { persistActivity } from "./activity-log.js";
 import { hasRecoveredCleanupStopReceipt, hasRemoteTerminationReceipt } from "./remote-execution-termination.js";
 import {
-  captureRemoteWorkspaceArchive, cleanupRemoteWorkspaceArchive, prepareRemoteWorkspaceDirectory, prepareRemoteRepository, remoteWorkspaceRepositoryPath,
+  bloblessCloneSource, captureRemoteWorkspaceArchive, cleanupRemoteWorkspaceArchive, prepareRemoteWorkspaceDirectory, prepareRemoteRepository, remoteWorkspaceRepositoryPath,
   RemoteWorkspaceOperationTimeoutError, RemoteWorkspacePreparationTimeoutError, remoteWorkspaceFailureCause, hasRemoteRecoveryAttachment,
   requireRemoteWorkspaceTarget, restoreRemoteWorkspaceDirectory, RemoteWorkspaceRestoreError, isRemoteWorkspaceRestoreDiskFull, type RemoteWorkspaceRestoreStep,
   type RemoteWorkspaceSavePhaseTiming, syncRemoteWorkspaceRecoveryDirectory,
   initialWorkspaceSeedEnabled, materializeInitialWorkspaceSeed, peekStandardInitialSeed, readInitialWorkspaceSeed, type InitialWorkspaceSeed,
 } from "./remote-workspace-transport.js";
 import {
-  beginWorkspaceSnapshot, findUnchangedWorkspaceSnapshot, getWorkspaceSnapshot, loadWorkspaceSnapshotArchive, newWorkspaceSnapshotStorageTiming, uploadWorkspaceSnapshot,
+  beginWorkspaceSnapshot, findUnchangedWorkspaceSnapshot, getWorkspaceSnapshot, newWorkspaceSnapshotStorageTiming, uploadWorkspaceSnapshot,
   type WorkspaceSnapshotStorageTiming,
 } from "./remote-workspace-snapshot-storage.js";
 import { measureRunPhase } from "./execution-preparation-timing.js";
 import { restoreRemoteWorkspaceArchive, readRemoteWorkspaceArchiveDirectories } from "./remote-workspace-snapshot-archive.js";
+import { captureGitObjectDependency, loadRestorableWorkspaceArchive, planWorkspaceGitObjects } from "./remote-workspace-git-objects.js";
 import { removeTaskDirectoryTree } from "./isolated-task-directory-snapshot.js";
 import { attachPreservedWorkspaceSnapshots } from "./workspace-recovery-snapshot.js";
 import { attachPreservedRemoteWorkspaceSnapshots, retainRemoteRecoveryAttachments, retiredRecoveryAttachments } from "./remote-workspace-recovery-attachments.js";
@@ -498,7 +499,7 @@ export async function prepareRemoteWorkspace(input: {
         try {
           const archivePath = path.join(scratch, "workspace.pcws");
           step = "snapshot_download";
-          const downloadPromise = measureRunPhase("workspace.remote.snapshot_download", () => loadWorkspaceSnapshotArchive({ storage: input.storage ?? getStorageService(), reference: snapshot, targetPath: archivePath,
+          const downloadPromise = measureRunPhase("workspace.remote.snapshot_download", () => loadRestorableWorkspaceArchive({ db: input.db, storage: input.storage ?? getStorageService(), reference: snapshot, targetPath: archivePath,
             timing: restoreTiming }));
           const [retiredResult, downloadResult] = await Promise.allSettled([retiredCheckPromise, downloadPromise]);
           if (retiredResult.status === "rejected") {
@@ -522,6 +523,9 @@ export async function prepareRemoteWorkspace(input: {
         // Storage reports a missing saved object as 404. Retrying cannot restore it.
         const objectMissing = error instanceof HttpError && step === "snapshot_download" && error.status === 404;
         if (objectMissing) throw new RemoteWorkspaceRestoreError(step, false, new Error("remote_workspace_snapshot_object_missing"));
+        if (error instanceof Error && error.message === "remote_workspace_snapshot_git_base_invalid") {
+          throw new RemoteWorkspaceRestoreError(step, false, error);
+        }
         // A missing saved version cannot be fixed by retrying. Otherwise a retry
         // is offered only while this run still owns the same unchanged, clean
         // saved version; a failed restore never publishes over existing files.
@@ -969,22 +973,54 @@ export async function saveRemoteWorkspace(input: {
     // An archive identical to the committed parent is not saved again. Decide that from the
     // sandbox's capture receipt, before the archive is downloaded; the same check runs either way.
     // The decision belongs to the receipt it was made for: a capture that returns a different archive is checked again.
-    let unchanged: Awaited<ReturnType<typeof findUnchangedWorkspaceSnapshot>> = null, unchangedFor: string | null = null;
+    const checked: { key?: string; ref?: Awaited<ReturnType<typeof findUnchangedWorkspaceSnapshot>> } = {};
+    const prior = object(input.workspace.metadata?.remoteWorkspaceSnapshotRepositories);
+    const registered = prior.snapshotId === snapshot.parentSnapshotId && Array.isArray(prior.repositories)
+      ? remoteWorkspaceSourceSchema.parse({ kind: "empty", repositories: prior.repositories }).repositories ?? [] : [];
+    const repositories = [...new Map([...registered, ...(expected.source.repositories ?? []), ...(input.repositories ?? [])]
+      .map(repo => [repo.id, repo])).values()].filter(repo => !repo.readOnly && bloblessCloneSource(repo.repoUrl))
+      .map(({ relativePath, repoUrl }) => ({ relativePath, originDigest: createHash("sha256").update(repoUrl).digest("hex") }));
+    // The archive walk names the workspace root "". Only a Git source registers it, never a discovered .git.
+    if (expected.source.kind === "git" && bloblessCloneSource(expected.source.repoUrl)) {
+      repositories.push({ relativePath: "", originDigest: createHash("sha256").update(expected.source.repoUrl).digest("hex") });
+    }
+    const { plan, reason } = await planWorkspaceGitObjects(input.db, storage, snapshot, existingUpload || seed ? [] : repositories);
+    const reusable = readSaveWork(operation.metadata)?.unknown === false && reason !== "age" && reason !== "unavailable";
     const findUnchanged = async (receipt: { manifestDigest: string; sha256: string; byteSize: number }) => {
-      unchangedFor = `${receipt.manifestDigest}:${receipt.sha256}:${receipt.byteSize}`;
-      return unchanged = await findUnchangedWorkspaceSnapshot({ db: input.db, storage, snapshot, manifestDigest: receipt.manifestDigest,
-        archiveSha256: receipt.sha256, archiveBytes: receipt.byteSize, timing: storageTiming });
+      const key = `${receipt.manifestDigest}:${receipt.sha256}:${receipt.byteSize}`;
+      if (checked.key !== key) {
+        const ref = await findUnchangedWorkspaceSnapshot({ db: input.db, storage, snapshot, manifestDigest: receipt.manifestDigest,
+          archiveSha256: receipt.sha256, archiveBytes: receipt.byteSize, timing: storageTiming });
+        // A cached receipt proves the delta, not the continued availability of its dependency.
+        checked.ref = ref?.gitObjectBaseId && ref.gitObjectBaseId !== plan?.snapshotId ? null : ref;
+        checked.key = key;
+      }
+      return checked.ref;
     };
-    const reusable = readSaveWork(operation.metadata)?.unknown === false;
     captured = existingUpload ? null : seed ? await materializeInitialWorkspaceSeed(seed) : await captureRemoteWorkspaceArchive({ remoteCwd: expected.location.remoteCwd,
+      gitObjectPlan: plan,
       // Test-only DF1 hook (sandbox-disk-full-fault.ts): the target itself unless a harness armed this save.
       target: sandboxDiskFullFaultTarget(target, { boundary, issueId: operation.issueId, runId: input.runId }),
       operationId: operation.id, timing, ...(reusable ? { reusesSavedArchive: async receipt => Boolean(await findUnchanged(receipt)) } : {}) });
     await input.assertOwned();
     const uploadStarted = performance.now();
-    if (captured && reusable && unchangedFor !== `${captured.manifestDigest}:${captured.sha256}:${captured.byteSize}`) await findUnchanged(captured);
+    const unchanged = captured && reusable ? await findUnchanged(captured) : null;
     if (captured && "archiveBodySkipped" in captured && !unchanged) throw new Error("remote_workspace_snapshot_publication_changed");
-    const saved = unchanged ?? await uploadWorkspaceSnapshot({ db: input.db, storage, snapshotId: snapshot.id,
+    const gitObjectBase = captured && !unchanged
+      ? await captureGitObjectDependency(captured.archivePath, captured.manifestDigest, plan) : undefined;
+    if (unchanged && (unchanged.gitObjectBaseId || plan)) {
+      timing.gitObjects = { outcome: "reused", carriedBytes: 0,
+        referencedBytes: unchanged.gitObjectBytes ?? plan!.files.reduce((total, file) => total + file.size, 0) };
+    } else if (captured && "gitObjects" in captured && captured.gitObjects) {
+      const { carriedBytes, reason: captureReason } = captured.gitObjects;
+      if (Number.isSafeInteger(carriedBytes) && carriedBytes >= 0) {
+        timing.gitObjects = gitObjectBase
+          ? { outcome: "reused", carriedBytes, referencedBytes: gitObjectBase.bytes }
+          : { outcome: "renewed", carriedBytes, referencedBytes: 0,
+            reason: reason ?? (captureReason === "repack" || captureReason === "threshold" ? captureReason : "unsupported") };
+      }
+    }
+    const saved = unchanged ?? await uploadWorkspaceSnapshot({ db: input.db, storage, snapshotId: snapshot.id, gitObjectBase,
       companyId: input.workspace.companyId, workspaceId: input.workspace.id, archivePath: captured?.archivePath ?? "",
       manifestDigest: existingUpload?.manifestDigest ?? captured!.manifestDigest, timing: storageTiming,
       ...(captured ? { expectedArchive: { sha256: captured.sha256, byteSize: captured.byteSize } } : {}) });
@@ -995,7 +1031,8 @@ export async function saveRemoteWorkspace(input: {
     if (!publicationArchive) {
       publicationScratch = await mkdtemp(path.join(os.tmpdir(), "pc-workspace-publication-"));
       publicationArchive = path.join(publicationScratch, "workspace.pcws");
-      await loadWorkspaceSnapshotArchive({ storage: input.storage ?? getStorageService(), reference: saved, targetPath: publicationArchive });
+      // A replayed upload has no fresh capture proving its base is still readable.
+      await loadRestorableWorkspaceArchive({ db: input.db, storage, reference: saved, targetPath: publicationArchive });
     }
     const capturedDirectories = await readRemoteWorkspaceArchiveDirectories(publicationArchive, saved.manifestDigest);
     const at = new Date();
@@ -1166,10 +1203,11 @@ export function createSavedWorkspaceLoader(db: Db, storage: StorageService = get
     const saved = row ? await getWorkspaceSnapshot(db, input) : null;
     input.signal?.throwIfAborted();
     if (!saved) throw new Error("remote_workspace_snapshot_unavailable");
-    if (saved.byteSize > limits.maxArchiveBytes) throw unprocessable("Saved workspace is too large for Files", { code: "too_large" });
+    const restoredBytes = saved.byteSize + (saved.gitObjectBytes ?? 0);
+    if (restoredBytes > limits.maxArchiveBytes) throw unprocessable("Saved workspace is too large for Files", { code: "too_large" });
     // Decryption can hold ciphertext, plaintext, and its atomic publication at
     // once. Bound filesystem allocation overhead even for many tiny entries.
-    const reservation = 3 * saved.byteSize + limits.maxEntries * 16 * 1024;
+    const reservation = 3 * restoredBytes + limits.maxEntries * 16 * 1024;
     if (savedWorkspaceFileOpen >= limits.maxOpen || reservation > limits.maxScratchBytes - savedWorkspaceFileReservedBytes) {
       throw unprocessable("Saved workspace file extraction capacity is unavailable", { code: "workspace_unavailable" });
     }
@@ -1193,7 +1231,7 @@ export function createSavedWorkspaceLoader(db: Db, storage: StorageService = get
       input.signal?.throwIfAborted();
       scratch = await mkdtemp(path.join(os.tmpdir(), "pc-workspace-files-"));
       const archive = path.join(scratch, "archive.pcws"), root = path.join(scratch, "files");
-      await loadWorkspaceSnapshotArchive({ storage, reference: saved, targetPath: archive, signal: input.signal, temporaryParent: scratch });
+      await loadRestorableWorkspaceArchive({ db, storage, reference: saved, targetPath: archive, signal: input.signal, temporaryParent: scratch });
       await restoreRemoteWorkspaceArchive({ archivePath: archive, targetDir: root, expectedManifestDigest: saved.manifestDigest,
         signal: input.signal, maxEntries: limits.maxEntries, maxManifestBytes: limits.maxManifestBytes });
       return { root, savedAt: row!.updatedAt.toISOString(), cleanup };

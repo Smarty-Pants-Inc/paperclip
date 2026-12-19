@@ -102,6 +102,8 @@ function correlatedPinRow(source: PinSourceColumns): PinRow {
 
 const importPin = (row: PinRow) => and(sql`${pinSource.companyId} = ${row.companyId}`, ne(pinSource.status, "deleted"),
   sql`${pinSource.metadata} ? 'importedWorkspaceChildren'`,
+  // A compatibility tag for an older controller is a childPin here, not a worktree import.
+  sql`(${pinSource.metadata}->>'gitObjectBaseId') is distinct from ${row.id}::text`,
   sql`${pinSource.metadata}->'importedWorkspaceChildren' @> ${row.importedChild}`);
 
 const operationPin = (row: PinRow) => and(sql`${workspaceOperations.companyId} = ${row.companyId}`,
@@ -119,8 +121,10 @@ const operationPin = (row: PinRow) => and(sql`${workspaceOperations.companyId} =
     or ${workspaceOperations.metadata}->>'parentSnapshotId' = ${row.id}::text)`);
 
 const childPin = (row: PinRow) => and(sql`${pinSource.companyId} = ${row.companyId}`,
-  sql`${pinSource.executionWorkspaceId} = ${row.workspaceId}`, sql`${pinSource.parentSnapshotId} = ${row.id}`,
-  inArray(pinSource.status, ["pending", "uploaded"]));
+  sql`${pinSource.executionWorkspaceId} = ${row.workspaceId}`,
+  or(and(sql`${pinSource.parentSnapshotId} = ${row.id}`, inArray(pinSource.status, ["pending", "uploaded"])),
+    // Unlike ordinary lineage, a delta needs its full base until the delta itself is gone.
+    and(ne(pinSource.status, "deleted"), sql`${pinSource.metadata}->>'gitObjectBaseId' = ${row.id}::text`)));
 
 const runPin = (row: PinRow) => and(sql`${heartbeatRuns.companyId} = ${row.companyId}`, inArray(heartbeatRuns.status, ["queued", "running"]),
   sql`${heartbeatRuns.runnerProfileJson}->'remoteWorkspace'->>'workspaceId' = ${row.workspaceId}::text`,
@@ -345,7 +349,7 @@ export function remoteWorkspaceSnapshotRetentionService(db: Db, options: Partial
           .where(and(scope, eq(executionWorkspaceSnapshots.status, "delete_requested")));
         // A parent inspected earlier in this page can now lose its last pin.
         // Revisit it once instead of waiting for an unrelated execution event.
-        if (claimed.parentSnapshotId || Array.isArray(claimed.metadata?.importedWorkspaceChildren)
+        if (claimed.parentSnapshotId || claimed.metadata?.gitObjectBaseId || Array.isArray(claimed.metadata?.importedWorkspaceChildren)
           && claimed.metadata.importedWorkspaceChildren.length > 0) rescanRequested = true;
         result.deleted++;
       } catch (error) {
