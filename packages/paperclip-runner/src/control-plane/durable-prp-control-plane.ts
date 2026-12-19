@@ -92,7 +92,10 @@ const maxJournalCommands = maxCommands + retirementCommandReserve;
 const maxCommandsAtAttach = 32;
 const maxEventsPerAck = 64;
 class CommandJournalLimitError extends Error {
-  constructor(readonly code: "command_payload_too_large" | "command_journal_full") {
+  constructor(
+    readonly code: "command_payload_too_large" | "command_journal_full",
+    readonly originalNotReturned?: { bytes: number; sha256: string },
+  ) {
     super(`Durable PRP command journal bound exceeded: ${code}.`);
   }
 }
@@ -4130,7 +4133,7 @@ export class DurablePrpControlPlane {
       this.queueCommand("semantic_tool.result", { ...metadata, result, isError }, commandId, true);
     } catch (error) {
       if (!(error instanceof CommandJournalLimitError) || error.code !== "command_payload_too_large") throw error;
-      this.queueCommand("semantic_tool.result", { ...metadata, isError: true, result: { error: {
+      this.queueCommand("semantic_tool.result", { ...metadata, originalNotReturned: error.originalNotReturned, isError: true, result: { error: {
         code: "semantic_tool_result_too_large",
         retryable: false,
         message: `${String(metadata.operationId)} completed, but its result is larger than one tool result can carry `
@@ -4803,8 +4806,14 @@ export class DurablePrpControlPlane {
       result: null,
     };
     const commandJson = JSON.stringify(command);
-    if (Buffer.byteLength(commandJson) > maxCommandBytes)
-      throw new CommandJournalLimitError("command_payload_too_large");
+    if (Buffer.byteLength(commandJson) > maxCommandBytes) {
+      // Fingerprint the journal's own copy, in its original JS key order, not the command envelope.
+      // Only the bounded reply goes to the provider; this evidence cannot restore the original.
+      const original = type === "semantic_tool.result" ? JSON.stringify(command.payload.result) : undefined;
+      throw new CommandJournalLimitError("command_payload_too_large", original === undefined ? undefined : {
+        bytes: Buffer.byteLength(original), sha256: createHash("sha256").update(original).digest("hex"),
+      });
+    }
     // The checkpoint record of a command is its JSON: the text just built is that record while its fields stay as they are. Only a plane
     // that persists checkpoints keeps it: it is dropped when a persisted checkpoint holds it, and a plane with none (a local runner target,
     // whose journal is its state file) would hold it for as long as the command.
