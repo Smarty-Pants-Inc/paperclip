@@ -5,6 +5,9 @@ import { LEGACY_LAUNCH_UNPREPARED_FAILURE, RESTART_CLASS_FAILURE_CODES, isLegacy
 import { canonicalExecutionUuid } from "./execution-identity.js";
 import { continueFreshInTransaction, recordFreshContinuationCheck } from "./fresh-continuation-fallback.js";
 import { nativeReplacementPending } from "./native-runtime/native-safe-replacement.js";
+import { isAmbiguousNativeInterruption, NATIVE_TERMINAL_HOLD_HANDOFF_MS, systemHeldNativeTerminalHoldCondition } from "./native-runtime/native-terminal-hold.js";
+import { persistActivity } from "./activity-log.js";
+import { notifyIssueGraphRecovery } from "./issue-recovery-notifications.js";
 
 export function nativeInterruptionHold() {
   return and(
@@ -29,7 +32,30 @@ export async function continueNativeInterruption(tx: Db, input: {
     return false;
   const fresh = await continueFreshInTransaction(tx, { companyId: action.companyId, runId: run.id, trigger: "recovery_refused", now });
   await recordFreshContinuationCheck(tx, { companyId: action.companyId, actionId: action.id }, fresh, now);
+  if (action.ownerType === "system" && isAmbiguousNativeInterruption(action.cause, action.evidence.recoveryMode) &&
+      (fresh.kind === "person_owned" || fresh.kind === "dependency_wait" || fresh.kind === "not_applicable")) {
+    await handOffNativeTerminalHolds(tx, now, action.id);
+  }
   return true;
+}
+
+/** A refusal names just the locked hold. The timed sweep covers all due holds.
+ * Both transfer ownership once, and neither takes a workspace worker's hold. */
+export async function handOffNativeTerminalHolds(tx: Db, now: Date, refusedId?: string) {
+  const handedOff = await tx.update(issueRecoveryActions).set({ ownerType: "board", updatedAt: now })
+    .where(and(systemHeldNativeTerminalHoldCondition(), refusedId ? eq(issueRecoveryActions.id, refusedId)
+      : sql`date_trunc('milliseconds', ${issueRecoveryActions.createdAt})
+          <= ${new Date(now.getTime() - NATIVE_TERMINAL_HOLD_HANDOFF_MS).toISOString()}::timestamptz`))
+    .returning({ id: issueRecoveryActions.id, companyId: issueRecoveryActions.companyId,
+      sourceIssueId: issueRecoveryActions.sourceIssueId });
+  for (const action of handedOff) {
+    await notifyIssueGraphRecovery(tx, { companyId: action.companyId, issueId: action.sourceIssueId });
+    await persistActivity(tx, {
+      companyId: action.companyId, actorType: "system", actorId: "execution-recovery",
+      action: "issue.execution_recovery_handed_off", entityType: "issue", entityId: action.sourceIssueId,
+      details: { recoveryActionId: action.id, ownerType: "board", reason: refusedId ? "recovery_refused" : "recovery_time_bound" },
+    });
+  }
 }
 
 export async function nextNativeInterruptionCheckAt(db: Db): Promise<number | null> {

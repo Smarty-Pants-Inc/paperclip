@@ -1,4 +1,4 @@
-import { and, eq, exists, inArray, ne, notExists, sql } from "drizzle-orm";
+import { and, eq, exists, inArray, ne, notExists, or, sql } from "drizzle-orm";
 import { issueRecoveryActions, nativeRunFinalizations, nativeRunResults, statusDecisions, type Db } from "@paperclipai/db";
 import { nativeCancelledTerminalCondition } from "./native-accepted-outcome.js";
 import { HELD_RECOVERY_BOUND_MS } from "../held-recovery-stop-at.js";
@@ -12,6 +12,13 @@ import { HELD_RECOVERY_BOUND_MS } from "../held-recovery-stop-at.js";
 export const NATIVE_TERMINAL_HOLD_CAUSE = "native_continuation_requires_reconciliation";
 export const UNVERIFIED_PROVIDER_FAILURE = "provider_failure_meaning_unverified";
 export const NATIVE_HANDOFF_CAUSES = [NATIVE_TERMINAL_HOLD_CAUSE, UNVERIFIED_PROVIDER_FAILURE];
+
+// Neither the failure code nor the recovery mode alone implies a system wait.
+const INTERRUPTION = "native_session_interrupted";
+const AMBIGUOUS = "ambiguous_state";
+export function isAmbiguousNativeInterruption(cause: string, recoveryMode: unknown) {
+  return cause === INTERRUPTION && recoveryMode === AMBIGUOUS;
+}
 
 /**
  * The fallback's own longest wait: saved-work recovery that is still advancing keeps this window before the fresh
@@ -28,7 +35,10 @@ export function systemHeldNativeTerminalHoldCondition() {
     eq(issueRecoveryActions.status, "active"),
     eq(issueRecoveryActions.ownerType, "system"),
     eq(issueRecoveryActions.kind, "active_run_watchdog"),
-    inArray(issueRecoveryActions.cause, NATIVE_HANDOFF_CAUSES),
+    or(inArray(issueRecoveryActions.cause, NATIVE_HANDOFF_CAUSES), and(
+      eq(issueRecoveryActions.cause, INTERRUPTION),
+      sql`${issueRecoveryActions.evidence}->>'recoveryMode' = ${AMBIGUOUS}`,
+    )),
     sql`not (${issueRecoveryActions.evidence} ? 'systemRecovery')`,
   )!;
 }
