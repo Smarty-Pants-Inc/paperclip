@@ -403,27 +403,40 @@ describe.skipIf(!recoveryPostgresSupport.supported)("primary agents acting for d
     }
   });
 
-  it.each(["route", "store"])("peer instructions do not authorize file deletion via the %s", async via => {
+  it.each([
+    ["deletion", "route"], ["deletion", "store"], ["rename", "route"], ["rename", "store"],
+  ])("peer instructions do not authorize file %s via the %s", async (operation, via) => {
     const { companyId, agentId, peer, person, runId, sender, responseFor } = await conversation("owner", "open");
     const { db } = server;
     await db.insert(instanceUserRoles).values({ userId: person, role: "instance_admin" });
     const file = `/agents/${peer}/instructions-bundle/file`;
     const path = "notes/kept.md", content = randomUUID();
-    const readNote = () => agentFileStore(db).read(companyId, peer, path, { type: "board", source: "session", userId: person });
+    const renameTo = "notes/moved.md";
+    const readNote = (name = path) => agentFileStore(db).read(companyId, peer, name, { type: "board", source: "session", userId: person });
     // The same peer can still save instructions and write a non-entry file.
     expect((await responseFor(file, { path: "AGENTS.md", content: "Instructions", baseRevisionId: null }, "PUT")).status).toBe(200);
-    expect((await responseFor(file, { path, content, baseHash: null }, "PUT")).status).toBe(200);
+    const initial = randomUUID();
+    expect((await responseFor(file, { path, content: initial, baseHash: null }, "PUT")).status).toBe(200);
+    const initialHash = createHash("sha256").update(initial).digest("hex");
+    expect((await responseFor(file, { path, content, baseHash: initialHash }, "PUT")).status).toBe(200);
+    expect(await readNote()).toEqual(Buffer.from(content));
     const query = `?path=${encodeURIComponent(path)}`;
     const baseHash = createHash("sha256").update(content).digest("hex");
-    const remove = () => responseFor(`${file}${query}&baseHash=${baseHash}`, undefined, "DELETE");
+    const remove = () => operation === "rename"
+      ? responseFor(file, { path, renameTo, content, baseHash }, "PUT")
+      : responseFor(`${file}${query}&baseHash=${baseHash}`, undefined, "DELETE");
     expect((await responseFor(file + query)).status).toBe(200);
     if (via === "route") {
       expect.soft((await remove()).status).toBe(403);
     } else {
-      await expect.soft(agentFileStore(db).write({ companyId, agentId: peer, path, bytes: null, baseHash }, {
-        type: "agent", source: "agent_jwt", companyId, agentId, runId, onBehalfOfUserId: sender,
-      })).rejects.toMatchObject({ status: 403 });
+      const actor = { type: "agent" as const, source: "agent_jwt" as const, companyId, agentId, runId, onBehalfOfUserId: sender };
+      const note = { companyId, agentId: peer, path, baseHash };
+      const change = operation === "rename"
+        ? agentFileStore(db).rename({ ...note, renameTo, bytes: Buffer.from(content) }, actor)
+        : agentFileStore(db).write({ ...note, bytes: null }, actor);
+      await expect.soft(change).rejects.toMatchObject({ status: 403 });
     }
+    expect.soft(await readNote(renameTo)).toBeNull();
     expect(await readNote()).toEqual(Buffer.from(content));
 
     // The target's own person with ordinary configure grants can still remove the file.
@@ -439,6 +452,7 @@ describe.skipIf(!recoveryPostgresSupport.supported)("primary agents acting for d
     }
     expect((await remove()).status).toBe(200);
     expect(await readNote()).toBeNull();
+    if (operation === "rename") expect(await readNote(renameTo)).toEqual(Buffer.from(content));
   });
 
   const authorityCases = [
