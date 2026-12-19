@@ -7,7 +7,7 @@ import { agentWakeupRequests, agents, authUsers, chatCompletionDeliveries, chatT
 import { acknowledgeChatCompletionReply } from "../services/chat-completion-delivery.js";
 import { issueService } from "../services/issues.js";
 import { resolveHeartbeatRunResponse } from "../services/heartbeat-run-summary.js";
-import { deliverConversationComments } from "../services/agent-conversations.js";
+import { deliverConversationComments, settleConversationTurn } from "../services/agent-conversations.js";
 import { filterZombieCoalesceTarget, heartbeatService } from "../services/heartbeat.js";
 import { createHeartbeatRunState } from "../services/heartbeat/run-state.js";
 import { PaperclipRunnerToolAuthority } from "../services/native-runtime/paperclip-runner-tool-authority.js";
@@ -461,6 +461,43 @@ describe.skipIf(!support.supported)("a chat's report run and the person's messag
     await releaseReportRun(f);
     expect(await delivered(f, [id])).toEqual([]);
     expect(await runsTaking(f, id)).toHaveLength(1);
+  }, 60_000);
+
+  it.each([
+    ["codex", "questions"], ["pi_rpc", "questions"], ["codex", "confirmation"], ["pi_rpc", "checkbox"],
+    ["pi_rpc", "suggest_tasks"], ["codex", "ordinary"],
+  ] as const)("a %s card-only response attributes only the joined opening (%s)", async (provider, mode) => {
+    vi.stubEnv("PAPERCLIP_CHAT_PROSE_BESIDE_CARD", "0");
+    const f = await chatWithQueuedReport();
+    await db.update(agents).set({ adapterConfig: { provider } }).where(and(eq(agents.companyId, f.companyId), eq(agents.id, f.agentId)));
+    const message = await send(f, "Export March, please");
+    if (mode === "ordinary") await db.update(heartbeatRuns).set({ contextSnapshot: { issueId: f.issueId,
+      wakeReason: "issue_commented", conversationSessionGeneration: 0, wakeCommentId: message } }).where(reportScope(f));
+    await seal(f);
+    expect(await sealed(f)).toEqual(mode === "ordinary" ? [] : [message]);
+    await appendHeartbeatRunEvent(db, { companyId: f.companyId, runId: f.reportRunId, agentId: f.agentId,
+      eventType: "turn.started", stream: "system", level: "info", payload: { prpEvent: { turnId: "turn-1" } } });
+    await accept(f);
+    const authority = new PaperclipRunnerToolAuthority(db, { ...f, runId: f.reportRunId });
+    const options = [{ id: "csv", label: "CSV" }, { id: "pdf", label: "PDF" }];
+    const answersOpening = mode !== "ordinary" && mode !== "suggest_tasks";
+    try {
+      const result = await authority.execute({ tool: "request_human_input", callId: randomUUID(), arguments: {
+        interactionKind: mode === "ordinary" ? "confirmation" : mode, title: "March export", prompt: "Export March?",
+        continuationPolicy: "wake_assignee", idempotencyKey: randomUUID(), payload: mode === "checkbox" ? { options }
+          : mode === "questions" ? { questions: [{ id: "format", prompt: "Which format?", selectionMode: "single", options }] }
+          : mode === "suggest_tasks" ? { tasks: [{ clientKey: "t1", title: "Check April" }] } : {},
+      } });
+      expect.soft(result).toMatchObject({ interaction: { sourceRunId: f.reportRunId, status: "pending",
+        sourceCommentId: answersOpening ? message : null } });
+    } finally { authority.close(); }
+    if (mode === "ordinary") return;
+    await endReport(f, "succeeded");
+    const [report] = await db.select().from(heartbeatRuns).where(reportScope(f));
+    expect(await settleConversationTurn(db, report!)).toBe(true);
+    await releaseReportRun(f);
+    expect.soft(await delivered(f, [message])).toEqual(answersOpening ? [message] : []);
+    expect(await runsTaking(f, message)).toHaveLength(answersOpening ? 0 : 1);
   }, 60_000);
 
   it.each([true, false])("only a question card bound to the joined input prevents re-promotion (bound=%s)", async bound => {
