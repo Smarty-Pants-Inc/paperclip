@@ -4192,7 +4192,8 @@ export class DurablePrpControlPlane {
       this.queueCommand("semantic_tool.result", { ...metadata, result, isError }, commandId, true);
     } catch (error) {
       if (!(error instanceof CommandJournalLimitError) || error.code !== "command_payload_too_large") throw error;
-      this.queueCommand("semantic_tool.result", { ...metadata, originalNotReturned: error.originalNotReturned, isError: true, result: { error: {
+      const marker = error.originalNotReturned ? { originalNotReturned: error.originalNotReturned } : {};
+      this.queueCommand("semantic_tool.result", { ...metadata, ...marker, isError: true, result: { error: {
         code: "semantic_tool_result_too_large",
         retryable: false,
         message: `${String(metadata.operationId)} completed, but its result is larger than one tool result can carry `
@@ -4906,7 +4907,7 @@ export class DurablePrpControlPlane {
     if (Buffer.byteLength(commandJson) > maxCommandBytes) {
       // Fingerprint the journal's own copy, in its original JS key order, not the command envelope.
       // Only the bounded reply goes to the provider; this evidence cannot restore the original.
-      const original = type === "semantic_tool.result" ? JSON.stringify(command.payload.result) : undefined;
+      const original = this.#toolOutputAdmissions && type === "semantic_tool.result" ? JSON.stringify(command.payload.result) : undefined;
       throw new CommandJournalLimitError("command_payload_too_large", original === undefined ? undefined : {
         bytes: Buffer.byteLength(original), sha256: createHash("sha256").update(original).digest("hex"),
       });
