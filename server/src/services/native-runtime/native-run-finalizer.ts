@@ -40,7 +40,7 @@ import { executionFailureRetryCount, executionRetryAttemptCount } from "../execu
 import { isFailedTurnContinuationRun } from "./native-failed-turn-continuation.js";
 import { readPersistedNativeFailureEvidence } from "./native-provider-failure-evidence.js";
 import { applyNativeAcceptedOutcome, nativeEffectiveTerminal, readNativeAcceptedOutcome } from "./native-accepted-outcome.js";
-import { NATIVE_TOOL_RECEIPT_LIMIT_CODE, cancelStoppedRunContinuation, nativeRunHasStopRequest, readPersistedNativeToolReceiptLimitStop } from "./native-tool-receipt-limit.js";
+import { NATIVE_TOOL_RECEIPT_LIMIT_CODE, cancelStoppedRunContinuation, nativeRunHasStopRequest, readPersistedNativeToolReceiptLimitStop, verifiedTurnSignalSequence } from "./native-tool-receipt-limit.js";
 import { NATIVE_ENVIRONMENT_BLOCKER_CODE, NATIVE_ENVIRONMENT_BLOCKER_EXHAUSTED_CODE, isNativeEnvironmentBlocker } from "./native-environment-blocker.js";
 import { hasQueuedChatRequest } from "./first-turn-queued-input.js";
 import { NATIVE_AGENT_BLOCKER_CONTINUATION_CODE, NATIVE_AGENT_BLOCKER_HANDOFF_CODE } from "./native-agent-blocker.js";
@@ -2187,9 +2187,11 @@ export async function finalizeNativeRun(input: {
     const clearedMonitorWaitCandidate = clearedMonitorWaitBeforeGovernance && !governanceGate;
     unwrapSettled(cancelContinuationSettled);
     const toolReceiptLimitStopped = unwrapSettled(toolReceiptLimitStoppedSettled);
-    // Fork: the Pi driver's per-run tool-call cap, verified from the Runner's diagnostic on this run's turn.
-    const toolCallLimitStopped = ownsProviderFailureDecision && !reviewContext && !stopRequested
-      && await readPersistedNativeToolReceiptLimitStop(input.db, run, resultRow.turnId, NATIVE_TOOL_CALL_LIMIT_NOTICE);
+    const capSequence = ownsProviderFailureDecision && !reviewContext && !stopRequested
+      ? await verifiedTurnSignalSequence(input.db, run, resultRow.turnId, NATIVE_TOOL_CALL_LIMIT_NOTICE) : null;
+    const externalWaitRefusedAfterCap = capSequence !== null && assessment.blocker?.ownerKind === "external" &&
+      await verifiedTurnSignalSequence(input.db, run, resultRow.turnId,
+        { eventType: "harness.diagnostic", field: "code", value: "completion_wait_refused" }, capSequence) !== null;
     const failedTurnContinuationUsed = unwrapSettled(failedTurnContinuationUsedSettled);
     const publishedExternalReview = unwrapSettled(publishedExternalReviewSettled);
     const statusInput: Parameters<typeof resolveNativeFinalizerStatus>[0] = {
@@ -2210,7 +2212,8 @@ export async function finalizeNativeRun(input: {
       providerOverloaded: providerFailure?.errorCode === "native_provider_overloaded" && ownsProviderFailureDecision,
       providerFailureSuperseded: providerFailure?.errorCode === "native_provider_overloaded" && !ownsProviderFailureDecision,
       toolReceiptLimitStopped,
-      toolCallLimitStopped,
+      toolCallLimitStopped: capSequence !== null,
+      externalWaitRefusedAfterCap,
       toolCallLimitContinuationCount: executionRetryAttemptCount(run, NATIVE_TOOL_CALL_LIMIT_CODE),
       // A reason only a person can resolve (credential, permission, policy, budget) is never continued: the same
       // rule as the environment-blocker lane, read from the Runner's own list.

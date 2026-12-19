@@ -3,7 +3,7 @@
 // on the same task session, as it does for the Runner's receipt limit, instead of leaving the agent to block the task
 // on its own limit. A bounded count of consecutive continuations; past it, the board gets a plain reason.
 // Constants only: execution-recovery-attempt.ts imports this module. The Runner's notice is read with
-// readPersistedNativeToolReceiptLimitStop(db, run, turnId, NATIVE_TOOL_CALL_LIMIT_NOTICE).
+// verifiedTurnSignalSequence(db, run, turnId, NATIVE_TOOL_CALL_LIMIT_NOTICE).
 
 export const NATIVE_TOOL_CALL_LIMIT_CODE = "pi_tool_call_limit_reached";
 /** The pack's proxy sends a `warning` with this code on the bound Pi turn; the Runner keeps the code as the category. */

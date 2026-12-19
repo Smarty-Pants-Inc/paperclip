@@ -310,6 +310,8 @@ export function arbitrateNativeStatus(input: {
   toolReceiptLimitStopped?: boolean;
   /** Fork: the run's turn carries the Runner's verified pi_tool_call_limit_reached notice. */
   toolCallLimitStopped?: boolean;
+  /** The same turn tried to wait without a pending wait after hitting the cap. */
+  externalWaitRefusedAfterCap?: boolean;
   /** Fork: consecutive tool-call-limit continuations this run already is (0 for a first run). */
   toolCallLimitContinuationCount?: number;
   /** Fork: the reported blocker's reason is one only a person can resolve (credential, permission, policy, budget). */
@@ -465,8 +467,8 @@ export function arbitrateNativeStatus(input: {
     };
   }
   // Fork: the Pi driver's per-run tool-call cap stopped the run before the task was finished. Paperclip continues
-  // the task on the same session. A blocker the agent reports for its own run (an agent, system or unnamed owner,
-  // not a person and not another agent) is that limit, not a board item; a blocker for a person still binds below.
+  // the task on the same session. An external wait requires a later refused finish on that turn, not just a cap.
+  // A blocker for a person or another agent still binds below.
   const toolCallLimitBlocker = input.assessment.blocker;
   // An agent that obeys the cap's refusal ends its turn with a plain reply. The Runner then synthesizes a done
   // result whose only evidence is that reply (provider:<provider>:agent-message, provider_backend.rs terminal_events);
@@ -478,7 +480,8 @@ export function arbitrateNativeStatus(input: {
   const toolCallLimitUnfinished = runnerFallbackDone || (input.assessment.reportedDisposition === "blocked"
     ? Boolean(toolCallLimitBlocker) && !toolCallLimitBlocker!.ownerUserId && !input.toolCallLimitBlockerNeedsPerson
       && !(toolCallLimitBlocker!.ownerAgentId && toolCallLimitBlocker!.ownerAgentId !== input.agentId)
-      && ["agent", "system", "unspecified", undefined].includes(toolCallLimitBlocker!.ownerKind)
+      && (["agent", "system", "unspecified", undefined].includes(toolCallLimitBlocker!.ownerKind)
+        || (toolCallLimitBlocker!.ownerKind === "external" && input.externalWaitRefusedAfterCap === true))
     : input.assessment.reportedDisposition === "yielded" ? !input.assessment.continuation
       : input.terminalState !== "succeeded" && input.assessment.reportedDisposition !== "done"
         && input.assessment.reportedDisposition !== "needs_review");
