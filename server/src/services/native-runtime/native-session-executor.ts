@@ -12130,6 +12130,43 @@ export const NATIVE_PROVIDER_CRASHES_AFTER_STOP_BEFORE_REPLACEMENT = 2;
 /** Crashes in a row, newest run first, that the runs before this one on the
  * same saved session recorded for this sandbox. Any other ending, or a crash
  * in another sandbox, ends the row. */
+/**
+ * Ours. A provider crash on resume keeps the saved session and stops the sandbox (the executor's
+ * stopSandboxAfterProviderCrash hook). It is a repeat, which lets the runtime replace the session,
+ * only when the runs just before this one on this same session ended with the same crash in this
+ * same sandbox: counted on the session's own run rows (heartbeat_runs_company_native_session_idx),
+ * never on a clock. Null when the recovery is not a provider crash.
+ */
+export async function nativeProviderCrashOnResume(
+  input: { db: Db; execution: NativeExecutionInput; runnerExecutionTarget?: AdapterExecutionTarget | null },
+  snapshot: Pick<PersistedNativeSession, "identity">,
+  result: { recovered: boolean; reason?: string; failureClass?: string; providerFailure?: { providerCode?: string; message?: string } | null;
+    providerFailedStage?: unknown; providerStartFailureKind?: string },
+): Promise<{ repeated: boolean } | null> {
+  if (result.recovered || result.failureClass !== "provider_process_crashed") return null;
+  const providerLeaseId = sandboxProviderLeaseId(input.runnerExecutionTarget);
+  const allowed = providerLeaseId ? NATIVE_PROVIDER_CRASHES_AFTER_STOP_BEFORE_REPLACEMENT : 1;
+  const earlier = await input.db.select({ errorCode: heartbeatRuns.errorCode,
+    providerLeaseId: sql<string | null>`${heartbeatRuns.resultJson}#>>'{providerCrash,providerLeaseId}'`,
+    kind: sql<string | null>`${heartbeatRuns.resultJson}#>>'{providerCrash,kind}'`,
+  }).from(heartbeatRuns).where(and(
+    eq(heartbeatRuns.companyId, input.execution.binding.companyId),
+    eq(heartbeatRuns.nativeSessionId, snapshot.identity.sessionId),
+    sql`${heartbeatRuns.id} <> ${input.execution.binding.runId}`,
+  )).orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(allowed);
+  const crashesBefore = nativeProviderCrashesOnSandbox(earlier, providerLeaseId);
+  const repeated = crashesBefore >= allowed;
+  logger.warn({ runId: input.execution.binding.runId, nativeSessionId: snapshot.identity.sessionId,
+    providerLeaseId, providerFailureCode: result.providerFailure?.providerCode ?? null,
+    providerFailedStage: result.providerFailedStage ?? null,
+    // This failure's kind, and the kinds of the counted ones before it (a row written before kinds existed was a signal).
+    providerStartFailureKind: result.providerStartFailureKind ?? "signal",
+    kindsBefore: earlier.slice(0, crashesBefore).map(run => run.kind ?? "signal"), crashesBefore, repeated },
+    repeated ? "provider failed to start again on this saved session in the same sandbox; replacement allowed"
+      : "provider failed to start on resume; saved session kept, sandbox will be stopped and kept");
+  return { repeated };
+}
+
 export function nativeProviderCrashesOnSandbox(
   earlier: readonly { errorCode: string | null; providerLeaseId: string | null }[],
   providerLeaseId: string | null,
@@ -25899,34 +25936,7 @@ async function createRunnerdBackendWithinSessionClaim(
           : nativeProviderRefusalEvidence(result as { providerFailure?: unknown; providerFailedStage?: unknown });
         if (refusal) logger.warn({ runId: input.execution.binding.runId, nativeSessionId: snapshot.identity.sessionId,
           ...refusal.attributes }, "native session resume refused by provider");
-        // A provider crash keeps the saved session and stops the sandbox (the
-        // hook below). It is a repeat only when the runs just before this one
-        // on this same session ended with the same crash in this same sandbox:
-        // counted on the session's own run rows
-        // (heartbeat_runs_company_native_session_idx), never on a clock.
-        if (!result.recovered && result.failureClass === "provider_process_crashed") {
-          const providerLeaseId = sandboxProviderLeaseId(input.runnerExecutionTarget);
-          const allowed = providerLeaseId ? NATIVE_PROVIDER_CRASHES_AFTER_STOP_BEFORE_REPLACEMENT : 1;
-          const earlier = await input.db.select({ errorCode: heartbeatRuns.errorCode,
-            providerLeaseId: sql<string | null>`${heartbeatRuns.resultJson}#>>'{providerCrash,providerLeaseId}'`,
-            kind: sql<string | null>`${heartbeatRuns.resultJson}#>>'{providerCrash,kind}'`,
-          }).from(heartbeatRuns).where(and(
-            eq(heartbeatRuns.companyId, input.execution.binding.companyId),
-            eq(heartbeatRuns.nativeSessionId, snapshot.identity.sessionId),
-            sql`${heartbeatRuns.id} <> ${input.execution.binding.runId}`,
-          )).orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(allowed);
-          const crashesBefore = nativeProviderCrashesOnSandbox(earlier, providerLeaseId);
-          const repeated = crashesBefore >= allowed;
-          logger.warn({ runId: input.execution.binding.runId, nativeSessionId: snapshot.identity.sessionId,
-            providerLeaseId, providerFailureCode: result.providerFailure?.providerCode ?? null,
-            providerFailedStage: result.providerFailedStage ?? null,
-            // This failure's kind, and the kinds of the counted ones before it (a row written before kinds existed was a signal).
-            providerStartFailureKind: result.providerStartFailureKind ?? "signal",
-            kindsBefore: earlier.slice(0, crashesBefore).map(run => run.kind ?? "signal"), crashesBefore, repeated },
-            repeated ? "provider failed to start again on this saved session in the same sandbox; replacement allowed"
-              : "provider failed to start on resume; saved session kept, sandbox will be stopped and kept");
-          if (repeated) return { ...result, repeatedProviderCrash: true as const };
-        }
+        if ((await nativeProviderCrashOnResume(input, snapshot, result))?.repeated) return { ...result, repeatedProviderCrash: true as const };
         if (!result.recovered && transientResumeProviderStateReadFailure) {
           throw new Error(`native_session_recovery_failed: ${result.reason ?? "unknown"}`, { cause: transientResumeProviderStateReadFailure });
         }
