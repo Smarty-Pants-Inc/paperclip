@@ -1,10 +1,12 @@
 import { randomUUID } from "node:crypto";
 import { copyFile, mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { eq, sql } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
+import { subscribeDatabaseWork } from "@paperclipai/db/work-signals";
+import { DELIVERY_QUEUES } from "../delivery-work-notifications.js";
 import { expect, it, vi } from "vitest";
-import { agents, authUsers, companies, companyMemberships, completionContracts, environmentLeases, environments,
-  heartbeatRunEvents, heartbeatRuns, issues, nativeHarnessBackups, nativeRunFinalizations } from "@paperclipai/db";
+import { agents, agentWakeupRequests, authUsers, companies, companyMemberships, completionContracts, environmentLeases, environments,
+  heartbeatRunEvents, heartbeatRuns, issueRecoveryActions, issues, nativeHarnessBackups, nativeRunFinalizations } from "@paperclipai/db";
 import { getRunLogStore } from "../run-log-store.js";
 import { createMaintenanceS3Boundary } from "../../__tests__/helpers/maintenance/s3-boundary.js";
 import { withMaintenanceProvider } from "../../__tests__/helpers/maintenance/server-harness.js";
@@ -152,6 +154,62 @@ describeEmbeddedPostgres("admission during a warm close", () => {
           const store = getRunLogStore();
           const { content } = await store.read(log);
           await expect(store.read(log, { requireSealedBytes: Buffer.byteLength(content) })).resolves.toMatchObject({ content });
+
+          // Promote that exact retry and press Stop while it is waiting for the real idle collection.
+          const waiter = retries[0]!.id;
+          warmSessionReleaseWait.closeTimeoutMs = 10_000;
+          await heartbeat.retryScheduledRetryNow({ issueId });
+          await heartbeat.resumeQueuedRuns();
+          await expect.poll(async () => (await db.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(
+            eq(heartbeatRunEvents.runId, waiter), eq(heartbeatRunEvents.eventType, "native.predecessor_close_wait")))).length,
+            { timeout: 8_000 }).toBe(1);
+          const [borrowed] = await db.insert(environmentLeases).values({ companyId, issueId, environmentId,
+            heartbeatRunId: waiter, provider: "test-only", providerLeaseId, leasePolicy: "reuse_by_environment",
+            metadata: { driver: "sandbox", agentId, pluginId: randomUUID(), sandboxLeaseAcquisition: { outcome: "resumed", providerLeaseId } },
+          }).returning();
+          await heartbeat.cancelRun(waiter, "Cancelled while preparing", {
+            resultJson: { cancelledByActorType: "user", cancelledByUserId: member },
+          });
+          await heartbeat.drainActiveRunExecutions();
+          const stopped = async () => (await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, waiter)))[0]!;
+          const hold = async () => (await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.fingerprint,
+            `legacy-execution:${waiter}`)))[0];
+          const task = async () => (await db.select().from(issues).where(eq(issues.id, issueId)))[0]!;
+          expect(await stopped()).toMatchObject({ status: "cancelled", executionStage: "settled", runtimeMode: "legacy",
+            resultJson: { preDispatchCancellationSettledAt: expect.any(String) } });
+          expect((await stopped()).resultJson?.executionRecovery).toBeUndefined();
+          expect((await db.select().from(environmentLeases).where(eq(environmentLeases.id, borrowed!.id)))[0])
+            .toMatchObject({ status: "active", metadata: { warmCloseOwed: { leaseId: borrowed!.id } } });
+          expect(collected).toBe(false);
+          const { settleUnrecoverableExecutions } = await import("../execution-recovery-resolution.js");
+          const { settleStopOnlyCleanup } = await import("../sandbox-stop-and-retain.js");
+          await settleUnrecoverableExecutions(db);
+          expect(await hold()).toMatchObject({ status: "resolved", outcome: "blocked" });
+          expect((await task()).status).toBe("blocked");
+          const [savedWake] = await db.insert(agentWakeupRequests).values({ companyId, agentId, source: "issue",
+            reason: "issue_commented", status: "deferred_issue_execution", payload: { issueId } }).returning();
+          release();
+          await expect.poll(() => collected).toBe(true);
+          await heartbeat.sweepOrphanedActiveLeases({ backoffMs: 0, companyId, leaseId: borrowed!.id });
+          const claim = await runtime.claimPredecessorStopOnly({ companyId, leaseId: borrowed!.id, heartbeatRunId: waiter });
+          expect(claim).toBeTruthy();
+          const notices: unknown[] = [];
+          const unsubscribe = subscribeDatabaseWork(db, DELIVERY_QUEUES.deferredExecutionReceipts, (event, hints) => {
+            if (event === "settled") for (const hint of hints ?? []) notices.push(JSON.parse(hint));
+          });
+          try {
+            const receipt = { state: "stopped", providerLeaseId };
+            const settle = (attemptId: string) => settleStopOnlyCleanup(db, claim!.snapshot, { attemptId, receipt });
+            expect(await settle(randomUUID())).toBeNull();
+            expect((await task()).status).toBe("blocked");
+            expect(await settle(claim!.attemptId)).toMatchObject({ status: "released", cleanupStatus: "success" });
+            expect(await settle(claim!.attemptId)).toBeNull();
+            expect((await stopped()).resultJson).toMatchObject({ executionRecovery: { kind: "bootstrap", providerWorkStarted: false },
+              executionCancellation: { state: "acknowledged", proof: "preparation_settled" } });
+            expect((await hold())?.outcome).toBe("false_positive");
+            expect((await task()).status).not.toBe("blocked");
+            expect(notices).toEqual([{ companyId, requestId: savedWake!.id, immediate: true }]);
+          } finally { unsubscribe(); }
         });
         return;
       }
