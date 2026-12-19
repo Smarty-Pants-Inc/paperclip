@@ -2331,7 +2331,10 @@ export function recoveryService(
         }
         if (deps.scheduleRecoveryRetry) {
           const scheduling: StrandedRecoveryOutcome = {};
-          const retry = await deps.scheduleRecoveryRetry(predecessor.id, scheduling, input.workspaceWait);
+          // Only a workspace waiter carries its wait; an ordinary retry keeps the two-argument call.
+          const retry = input.workspaceWait
+            ? await deps.scheduleRecoveryRetry(predecessor.id, scheduling, input.workspaceWait)
+            : await deps.scheduleRecoveryRetry(predecessor.id, scheduling);
           if (retry) return retry;
           if (input.outcome && scheduling.continuationRefused) input.outcome.continuationRefused = true;
           // A spent budget is the one "no retry" the sweeper must not wait
