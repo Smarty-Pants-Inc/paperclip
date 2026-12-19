@@ -337,12 +337,16 @@ export type DiscardQueuedCommentResult = {
 };
 
 /**
- * A wake that carries a card's close (`mutation: "interaction"` with the card in its context, as a close's own wake is marked) besides the
- * messages on it. Its close is not one of the queued messages: discarding them leaves it to reach the agent, on the same wake and run.
+ * The wake that gave a person's held messages back after the card they were held for was cancelled or withdrawn (`restoredFromCard`), and
+ * carries that card's close, marked as a close's own wake (`mutation: "interaction"`, the card in its context or its queued run's). The close
+ * is not one of the queued messages: discarding them leaves it to reach the agent, on the same wake and run. An interaction's own queued entry
+ * (a saved response or notice) is not such a wake.
  */
 function carriesCardClose(wake: QueuedCommentWakeRow, queueRun: QueuedCommentRunRow | null): boolean {
-  const context = wake.payload[DEFERRED_WAKE_CONTEXT_KEY];
-  return isInteractionResolutionWakePayload(wake.payload) && (
+  const { payload } = wake;
+  const context = payload[DEFERRED_WAKE_CONTEXT_KEY];
+  return isInteractionResolutionWakePayload(payload) && typeof payload.restoredFromCard === "string" &&
+    payload.interactionId === payload.restoredFromCard && payload.interactionStatus === "cancelled" && (
     hasInteractionContinuationWakeContext(context && typeof context === "object" ? context as Record<string, unknown> : {}) ||
     hasInteractionContinuationWakeContext(queueRun?.contextSnapshot ?? {}));
 }
