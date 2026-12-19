@@ -98,6 +98,53 @@ describe("a retained-owner wait whose task refuses it", () => {
     }, 30_000);
   }
 
+  // A wait written before starts were recorded (a row from an earlier release) has no start of its own: it is bounded
+  // from the run's start, since a waiter did no provider work before it began waiting.
+  async function legacyWaiter(startedAgoMs: number | null) {
+    const seeded = await retainedOwnerWaiter();
+    const [row] = await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, seeded.runId));
+    const { waitingSince: _dropped, ...detail } = row.failureDetail as Record<string, unknown>;
+    await db.update(nativeRunFinalizations).set({ failureDetail: detail }).where(eq(nativeRunFinalizations.runId, seeded.runId));
+    await db.update(heartbeatRuns).set({ startedAt: startedAgoMs === null ? null : new Date(Date.now() - startedAgoMs) })
+      .where(eq(heartbeatRuns.id, seeded.runId));
+    await db.update(issues).set({ status: "blocked" }).where(eq(issues.id, seeded.issueId));
+    return seeded;
+  }
+
+  it("ends a wait with no recorded start once the bound has passed since its run started", async () => {
+    const seeded = await legacyWaiter(28 * 3_600_000);
+    expect(await recheck(seeded.runId, new Date(Date.now() + 31_000))).toEqual([]);
+    const { run, coordinator, issue } = await read(seeded.runId, seeded.issueId);
+    expect({ runStatus: run.status, errorCode: run.errorCode, phase: coordinator.phase, lock: issue.executionRunId === seeded.runId })
+      .toEqual({ runStatus: "failed", errorCode: "native_warm_owner_handover_timeout", phase: "terminal_failure", lock: false });
+    expect(run.runnerProfileJson?.sessionCheckpoint).toEqual(checkpoint);
+  }, 30_000);
+
+  it("leaves a wait with no recorded start as it is while its run started within the bound", async () => {
+    const seeded = await legacyWaiter(60_000);
+    expect(await recheck(seeded.runId, new Date(Date.now() + 31_000))).toEqual([]);
+    const { run, coordinator, issue } = await read(seeded.runId, seeded.issueId);
+    expect({ runStatus: run.status, phase: coordinator.phase, lock: issue.executionRunId === seeded.runId })
+      .toEqual({ runStatus: "running", phase: "retryable_failure", lock: true });
+  }, 30_000);
+
+  // A wait with no recorded start whose run has no start either is not left unbounded: its first refused re-check
+  // records the start, and the bound runs from there.
+  it("bounds a wait with no recorded start and no run start from its first refused re-check", async () => {
+    const seeded = await legacyWaiter(null);
+    const first = new Date(Date.now() + 31_000);
+    expect(await recheck(seeded.runId, first)).toEqual([]);
+    const { run: waiting, coordinator } = await read(seeded.runId, seeded.issueId);
+    expect({ runStatus: waiting.status, waitingSince: (coordinator.failureDetail as Record<string, unknown>)?.waitingSince })
+      .toEqual({ runStatus: "running", waitingSince: first.toISOString() });
+    expect(await recheck(seeded.runId, new Date(first.getTime() + WARM_OWNER_HANDOVER_TIMEOUT_MS - 1_000))).toEqual([]);
+    expect((await read(seeded.runId, seeded.issueId)).run.status).toBe("running");
+    // The next re-check due after the bound (re-armed 30 s at a time, so it may come up to 30 s past it).
+    expect(await recheck(seeded.runId, new Date(first.getTime() + WARM_OWNER_HANDOVER_TIMEOUT_MS + 30_000))).toEqual([]);
+    const { run, issue } = await read(seeded.runId, seeded.issueId);
+    expect({ runStatus: run.status, lock: issue.executionRunId === seeded.runId }).toEqual({ runStatus: "failed", lock: false });
+  }, 30_000);
+
   it("names the run it waited on when ending, and keeps its start across a later wait", async () => {
     const sourceRunId = randomUUID();
     const seeded = await retainedOwnerWaiter({ sourceRunId });
