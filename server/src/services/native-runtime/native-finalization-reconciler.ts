@@ -89,6 +89,7 @@ import {
 
 import { admitNativeSessionResumptionAgent, restoreNativeSessionExecution } from "./native-session-resumption-admission.js";
 import { retireSupersededNativeRetry } from "./native-superseded-retry.js";
+import { settleObsoleteStallWaiter } from "./native-blocker-stall-resume.fork.js";
 import { legacyWorkspaceRecoveryNotMigrated } from "../legacy-workspace-recovery-migration.js";
 
 function record(value: unknown): Record<string, unknown> {
@@ -221,7 +222,9 @@ export async function claimNativeSessionResumptions(input: {
         }
         return false;
       }
-      if (!(NATIVE_SESSION_RESUMPTION_ISSUE_STATUSES as readonly string[]).includes(issue.status)) {
+      // A blocked task's stall notification needs the original admission check again.
+      const recheckStall = issue.status === "blocked" && isRefusedWarmOwnerWaiter(run, coordinator);
+      if (!recheckStall && !(NATIVE_SESSION_RESUMPTION_ISSUE_STATUSES as readonly string[]).includes(issue.status)) {
         refusedBy = "task_status";
         waiterRefused = isRefusedWarmOwnerWaiter(run, coordinator);
         return false;
@@ -251,8 +254,13 @@ export async function claimNativeSessionResumptions(input: {
       )
         return false;
 
-      const admission = await admitNativeSessionResumptionAgent(tx as unknown as Db, { issue, run, coordinator });
+      const admission = await admitNativeSessionResumptionAgent(tx as unknown as Db, { issue, run, coordinator }, recheckStall);
       if (!("agent" in admission)) {
+        if (admission.obsoleteSince !== undefined && now.getTime() - admission.obsoleteSince >= WARM_OWNER_HANDOVER_TIMEOUT_MS) {
+          await settleObsoleteStallWaiter(tx as unknown as Db, run, issue.id, now);
+          endedRunningRun = true;
+          return false;
+        }
         refusedBy = admission.refused;
         waiterRefused = isRefusedWarmOwnerWaiter(run, coordinator);
         return false;
