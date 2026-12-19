@@ -58,7 +58,7 @@ describe("the Pi driver's per-run tool-call cap continues the task on the same s
 
   /** One finished Pi run of a task, its result and (optionally) the Runner's cap notice, appended through the real port. */
   async function capRun(options: { blocker?: Blocker; notice?: "bound" | "other_turn" | "none"; priorContinuations?: number;
-    refusedWaits?: number;
+    refusedFinishes?: "after" | "before" | "other_turn";
     /** The Runner's synthesized result for a turn that ended with a plain reply (provider_backend.rs terminal_events). */
     plainReply?: boolean;
     /** A low-risk contract whose agent claim completes the task (completionAuthority agent_claim_policy). */
@@ -93,19 +93,23 @@ describe("the Pi driver's per-run tool-call cap continues the task on the same s
     const port = new PaperclipControlPlanePort(db, { companyId, issueId, runId, agentId, sessionId, completionContractId: contractId,
       completionContractSha256: contractSha256, sourceInstanceId: runnerInstanceId, controlPlaneSourceInstanceId: "tool-call-cap-test" });
     await port.openRun({ identity: { companyId, agentId, issueId, runId, sessionId }, backendKind: "mock", sourceInstanceId: runnerInstanceId });
-    if ((options.notice ?? "bound") !== "none") {
+    let sourceSeq = 0;
+    const appendNotice = async () => {
+      if (options.notice === "none") return;
+      sourceSeq++;
       // The Runner's relay of the proxy's warning on a bound Pi turn (runner-core provider_backend.rs).
       const schemaVersion = 1;
       const notice = {
         schema: `paperclip.prp.event.v${schemaVersion}`, schemaVersion,
-        sourceKind: "runner", sourceInstanceId: runnerInstanceId, sourceEventId: `${runnerInstanceId}:1`, sourceSeq: 1,
+        sourceKind: "runner", sourceInstanceId: runnerInstanceId, sourceEventId: `${runnerInstanceId}:${runId}:${sourceSeq}`, sourceSeq,
         runId, normalizedSessionId: sessionId, turnId: options.notice === "other_turn" ? `${turnId}-earlier` : turnId, itemId: "codex-warning",
         eventType: "provider.notice.recorded", priority: 0, emittedAt: new Date().toISOString(),
         payload: { schema: `paperclip.provider.notice.v${schemaVersion}`, noticeId: "codex-warning", severity: "warning", category: CAP, scope: "turn",
           recoverable: true, userActionable: true, summary: "Paperclip tool-call limit for one run reached (450)." },
       } as unknown as PrpEvent;
       expect((await port.appendEvent(notice)).disposition).toBe("committed");
-    }
+    };
+    if (options.refusedFinishes !== "before") await appendNotice();
     const blocked = options.blocker !== undefined;
     const result: PrpStructuredRunResult = blocked
       ? { ...CONTROL_PLANE_CONFORMANCE_RESULT, reportedWorkDisposition: "blocked", summary: "Reached the tool-call limit; release notes half written.",
@@ -120,12 +124,21 @@ describe("the Pi driver's per-run tool-call cap continues the task on the same s
             criteria: [{ criterionId: "objective", status: "satisfied", evidenceRefs: ["provider:pi_rpc:agent-message"] }], remainingWork: [] },
           evidence: [{ ref: "provider:pi_rpc:agent-message" }], verification: [], attentionRequests: [] } as PrpStructuredRunResult
         : { ...CONTROL_PLANE_CONFORMANCE_RESULT, completionClaim: { ...CONTROL_PLANE_CONFORMANCE_RESULT.completionClaim, contractRevision: revision } };
-    for (let n = 0; n < (options.refusedWaits ?? 0); n++) {
+    if (options.refusedFinishes) for (const n of [1, 2]) {
       const report: PrpStructuredRunResult = { ...result, reportedWorkDisposition: "yielded",
         continuation: { kind: "response_wake", idempotencyKey: `${runId}:wait:${n}`, summary: "Wait for a response." } };
       delete report.blocker;
       await expect(nativeCompletionFeedback(db, runId, report)).rejects.toThrow(PRP_RESPONSE_WAKE_WITHOUT_WAIT_REFUSAL);
+      // The Runner's shared app-server handler emits this diagnostic for a refused wait, not a generic tool failure.
+      sourceSeq++;
+      const diagnostic = { schema: "paperclip.prp.event.v1", schemaVersion: 1, sourceKind: "runner", sourceInstanceId: runnerInstanceId,
+        sourceEventId: `${runnerInstanceId}:${runId}:${sourceSeq}`, sourceSeq, runId, normalizedSessionId: sessionId,
+        turnId: options.refusedFinishes === "other_turn" ? `${turnId}-earlier` : turnId, itemId: `finish-${n}`,
+        eventType: "harness.diagnostic", priority: 1, emittedAt: new Date().toISOString(),
+        payload: { code: "completion_wait_refused", tool: "paperclip_finish" } } as PrpEvent;
+      expect((await port.appendEvent(diagnostic)).disposition).toBe("committed");
     }
+    if (options.refusedFinishes === "before") await appendNotice();
     if (options.failed) Object.assign(result, { reportedWorkDisposition: "needs_review", summary: "The provider failed before the run finished.",
       completionClaim: { contractRevision: revision, objectiveSatisfied: false, criteria: [{ criterionId: "objective", status: "unknown", evidenceRefs: [] }],
         remainingWork: [{ description: "Finish the release notes", blocksCompletion: true }] }, evidence: [], verification: [], attentionRequests: [] });
@@ -141,12 +154,14 @@ describe("the Pi driver's per-run tool-call cap continues the task on the same s
     return { decision: decision!, retries, issue: issue!, issueId, runId };
   }
 
-  it.each(["external", "no cap", "other turn", "person", "person reason", "another agent"])(
-    "after two refused finishes preserves the right owner for a task-wide block: %s", async scenario => {
+  it.each(["external", "no refusal", "refusal before cap", "refusal on other turn", "no cap", "other turn", "person", "person reason", "another agent"])(
+    "continues a task-wide external block only after a cap then a refused finish: %s", async scenario => {
       const blocker: Blocker = scenario === "person" ? { ...externalBlocker, owner: { kind: "user", name: reviewer } }
         : scenario === "another agent" ? { ...externalBlocker, owner: { kind: "agent", name: otherAgent } }
         : scenario === "person reason" ? { ...externalBlocker, reasonCode: "credential_missing" } : externalBlocker;
-      const { issue, retries, decision } = await capRun({ blocker, refusedWaits: 2,
+      const { issue, retries, decision } = await capRun({ blocker,
+        refusedFinishes: scenario === "no refusal" ? undefined : scenario === "refusal before cap" ? "before"
+          : scenario === "refusal on other turn" ? "other_turn" : "after",
         notice: scenario === "no cap" ? "none" : scenario === "other turn" ? "other_turn" : "bound" });
       const feed = await attentionService(db).list(companyId, { userId, view: "all" });
       const cards = feed.items.filter(item => item.sourceKind === "blocker_attention" && item.subject.id === issue.id);
