@@ -390,6 +390,70 @@ fn an_interrupted_publication_must_be_repaired_before_duplicate_success() {
 }
 
 #[test]
+fn a_conflicting_scoped_slot_keeps_both_files_and_reports_only_the_code() {
+    if !opted_in() {
+        return;
+    }
+    let mut rig = Rig::start();
+    let reply = rig.reply(json!({"body":"private-output".repeat(1800)}));
+    let id = reply["callId"].as_str().unwrap();
+    let source = reply["sourceEventId"].as_str().unwrap();
+    let scope = format!(
+        "sha256:{:x}",
+        Sha256::digest(format!("{}\0{source}", rig.config.run_id))
+    );
+    let store = rig.dir.join("tool-result-bodies");
+    let mut builder = fs::DirBuilder::new();
+    let mut options = fs::OpenOptions::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+        builder.mode(0o700);
+        options.mode(0o600);
+    }
+    builder.recursive(true).create(&store).unwrap();
+    let first = store.join(format!("{:x}.json", Sha256::digest(id)));
+    let second = store.join(format!(
+        "{:x}.json",
+        Sha256::digest(format!("{id}\0{scope}"))
+    ));
+    for (path, body) in [(&first, "first"), (&second, "second")] {
+        use std::io::Write;
+        options
+            .write(true)
+            .create_new(true)
+            .open(path)
+            .unwrap()
+            .write_all(body.as_bytes())
+            .unwrap();
+    }
+    assert_eq!(
+        rig.send("semantic_tool.result", reply.clone())["status"],
+        "delivered"
+    );
+    assert_eq!(
+        rig.send("semantic_tool.result", reply)["status"],
+        "duplicate"
+    );
+    assert_eq!(fs::read_to_string(first).unwrap(), "first");
+    assert_eq!(fs::read_to_string(second).unwrap(), "second");
+    assert_eq!(fs::read_dir(store).unwrap().count(), 2);
+    let events = rig.executor.retained_events().unwrap();
+    let conflicts = events
+        .iter()
+        .filter(|event| {
+            event.event_type == "harness.diagnostic"
+                && event.payload["code"] == "stored_result_scope_conflict"
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(conflicts.len(), 1);
+    assert_eq!(
+        conflicts[0].payload,
+        json!({"code":"stored_result_scope_conflict","severity":"warning"})
+    );
+}
+
+#[test]
 fn link_without_staged_is_completed_with_the_same_bytes_and_no_new_delivery() {
     if !opted_in() {
         return;
