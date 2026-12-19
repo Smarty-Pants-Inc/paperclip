@@ -97,8 +97,9 @@ import {
 import { findNativeFailedBeforeProviderTurn, NATIVE_FAILED_BEFORE_PROVIDER_TURN_CODE, NativeFailedBeforeProviderTurnError } from "./failed-before-provider-turn.js";
 import { materializeNativeResumeRefusedContinuation } from "./native-provider-capacity-retry.js";
 import { nativeResumeRefusedMessage } from "./native-resume-refused-continuation.js";
-import { findNativeCheckpointResumeRefusal, nativeSaveRefusalText, NATIVE_CHECKPOINT_RESUME_REFUSED, NATIVE_CHECKPOINT_RESUME_REFUSED_ACTION,
-  nativeCheckpointRefusalInRecovery, NativeCheckpointResumeRefusedError } from "./native-checkpoint-resume-stop.js";
+import { findNativeCheckpointResumeRefusal, nativeSaveRefusalText, NATIVE_CHECKPOINT_RESUME_REFUSAL_KEY, NATIVE_CHECKPOINT_RESUME_REFUSED,
+  NATIVE_CHECKPOINT_RESUME_REFUSED_ACTION, NATIVE_CONVERSATION_HOLD_CAUSE, nativeCheckpointRefusalInRecovery, NativeCheckpointResumeRefusedError,
+  persistedNativeCheckpointResumeRefusal } from "./native-checkpoint-resume-stop.js";
 import { findNativePredecessorRetirementUnproven, NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE, NativePredecessorRetirementDirectoryBusyError, NativePredecessorRetirementUnprovenError } from "./predecessor-retirement.js";
 import {
   inspectSandboxSessionRunner, retireSandboxRunnerPortHolders, sandboxSessionRunnerExited, type SandboxSessionRunnerInspection,
@@ -8001,11 +8002,30 @@ async function promoteWarmNativeCheckpoint(input: {
  * carries only its outcome, so the receipt is read from this run's lease row. */
 async function piConversationReplacedAfterUnprovenRetirement(db: Db, execution: NativeExecutionInput,
   target: AdapterExecutionTarget | null | undefined): Promise<boolean> {
-  if (execution.provider.kind !== "pi_rpc" || target?.kind !== "remote" || target.transport !== "sandbox"
-    || target.sandboxLeaseAcquisition?.outcome !== "replacement" || !target.leaseId) return false;
-  const [lease] = await db.select({ metadata: environmentLeases.metadata }).from(environmentLeases).where(and(
-    eq(environmentLeases.id, target.leaseId), eq(environmentLeases.companyId, execution.binding.companyId))).limit(1);
-  return record(record(lease?.metadata).sandboxLeaseAcquisition).cause === NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE;
+  if (execution.provider.kind !== "pi_rpc" || target?.kind !== "remote" || target.transport !== "sandbox" || !target.leaseId) return false;
+  if (target.sandboxLeaseAcquisition?.outcome === "replacement") {
+    const [lease] = await db.select({ metadata: environmentLeases.metadata }).from(environmentLeases).where(and(
+      eq(environmentLeases.id, target.leaseId), eq(environmentLeases.companyId, execution.binding.companyId))).limit(1);
+    if (record(record(lease?.metadata).sandboxLeaseAcquisition).cause === NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE) return true;
+  }
+  return piConversationHeldAfterUnprovenRetirement(db, execution);
+}
+
+/** The next lease on the replaced box (reuse_by_environment) says "resumed", not "replacement": the hold is the
+ * conversation's. It holds while a run of this conversation (same company and native session) was settled with that
+ * hold and no later run of it succeeded. A reset conversation is a new session and is not held. */
+async function piConversationHeldAfterUnprovenRetirement(db: Db, execution: NativeExecutionInput): Promise<boolean> {
+  const sessionId = nativeSessionKey(execution);
+  const [held] = await db.select({ createdAt: heartbeatRuns.createdAt }).from(heartbeatRuns).where(and(
+    eq(heartbeatRuns.companyId, execution.binding.companyId), eq(heartbeatRuns.nativeSessionId, sessionId),
+    sql`${heartbeatRuns.id} <> ${execution.binding.runId}`,
+    sql`${heartbeatRuns.resultJson}#>>${sql.raw(`'{${NATIVE_CHECKPOINT_RESUME_REFUSAL_KEY},conversationHold}'`)} = ${NATIVE_CONVERSATION_HOLD_CAUSE}`,
+  )).orderBy(desc(heartbeatRuns.createdAt)).limit(1);
+  if (!held) return false;
+  const [recovered] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+    eq(heartbeatRuns.companyId, execution.binding.companyId), eq(heartbeatRuns.nativeSessionId, sessionId),
+    eq(heartbeatRuns.status, "succeeded"), gt(heartbeatRuns.createdAt, held.createdAt))).limit(1);
+  return !recovered;
 }
 
 /** On that path the newest save is often an EARLIER run's: the Runner refuses to rotate from it
@@ -8018,7 +8038,7 @@ async function piReplacedBoxSaveRefusal(db: Db, execution: NativeExecutionInput,
   if (!refused || !await piConversationReplacedAfterUnprovenRetirement(db, execution, target)) return null;
   return new NativeCheckpointResumeRefusedError("pi_history_resume_refused", "pi_history_resume_refused: this conversation's box "
     + `was replaced after its previous run could not be retired, and its newest save cannot be taken onto the new box (${refused}); `
-    + "not replaced by a new conversation", { cause: value });
+    + "not replaced by a new conversation", { cause: value, conversationHold: NATIVE_CONVERSATION_HOLD_CAUSE });
 }
 
 async function retireFinishedPerTurnRunnerdOwner(input: Parameters<typeof inspectFinishedPerTurnRunnerdOwner>[0])
@@ -8438,7 +8458,8 @@ async function migrateRunnerdStateRoot(input: {
         if (harnessBackupCandidates(scoped).some(candidate => existsSync(resolve(candidate, "manifest.json")))) return;
         throw new NativeCheckpointResumeRefusedError("pi_history_resume_refused",
           "pi_history_resume_refused: this conversation's box was replaced after its previous run could not be retired, and "
-          + "the store holds no save to restore onto the new box; not replaced by a new conversation");
+          + "the store holds no save to restore onto the new box; not replaced by a new conversation",
+          { conversationHold: NATIVE_CONVERSATION_HOLD_CAUSE });
       }
       // Name the failed retirement proof: the shared error otherwise hides
       // which of several independent fences held the follow-up.
@@ -14774,6 +14795,10 @@ async function executePaperclipNativeSessionAttempt(
       }
     }
   }
+  // A kept Pi conversation's held stop, found by state migration before this attempt's guarded execution exists.
+  // Thrown here it would skip that execution's settlement and its trace's finish; the execution throws it first instead,
+  // before any backend, Runner or move, so it is settled and traced like every other run failure.
+  let heldResumeRefusal: NativeCheckpointResumeRefusedError | undefined;
   if (input.useRunnerd) {
     const migration = await timeController("state_migration", () => migrateRunnerdStateRootForExecution({
       db: input.db,
@@ -14792,7 +14817,11 @@ async function executePaperclipNativeSessionAttempt(
       pluginCheckpointRecoveryAttempted,
       pluginTaskDescribed: pluginTaskDescription !== undefined,
       onPluginTaskDescribed: description => { pluginTaskDescription = description; },
-    }));
+    })).catch((error: unknown) => {
+      if (!(error instanceof NativeCheckpointResumeRefusedError) || error.reason !== "pi_history_resume_refused") throw error;
+      heldResumeRefusal = error;
+      return { binding: undefined, priorOwnerRetired: false };
+    });
     retainedTransition = migration.binding;
     priorOwnerRetired = priorOwnerRetired || migration.priorOwnerRetired;
   }
@@ -16150,6 +16179,7 @@ async function executePaperclipNativeSessionAttempt(
         }
       : input.execution;
   try {
+    if (heldResumeRefusal) throw heldResumeRefusal;
     const usesPluginTask = input.runnerExecutionTarget?.kind === "remote" && input.runnerExecutionTarget.transport === "sandbox" && !!input.runnerExecutionTarget.runnerTask;
     const prepareRunnerEnvironment = async () => {
       if (needsCoreGitHubAccess(input) && input.execution.schema !== "paperclip.native-execution-input.v6" && input.execution.schema !== "paperclip.native-execution-input.v8") {
@@ -17934,6 +17964,9 @@ async function executePaperclipNativeSessionAttempt(
             ? "native_provider_usage_limit"
             : nativeRemoteStartupRejectionCode(classifiedFailureCode, error, input.runnerExecutionTarget?.kind === "remote",
               previousStartupSignature);
+      // The typed refusal of a held stop, kept on the run: a later Retry reads it, never the error's words (a transport
+      // can carry the refusal under "Provider request failed").
+      const heldRefusal = sourceFailureCode === NATIVE_CHECKPOINT_RESUME_REFUSED ? findNativeCheckpointResumeRefusal(error) : null;
       const bootstrap = input.useRunnerd && input.runnerExecutionTarget?.kind === "remote"
           && attemptLaunchesFreshBootstrap(input.restartRecovery) && !retainedTransition && !remoteWarmRecovery
           ? {
@@ -18175,6 +18208,7 @@ async function executePaperclipNativeSessionAttempt(
                 ...(pluginTaskError ? { pluginTaskError } : {}),
               })}::jsonb
               || ${JSON.stringify(providerCrash ? { providerCrash } : {})}::jsonb
+              || ${JSON.stringify(heldRefusal ? { [NATIVE_CHECKPOINT_RESUME_REFUSAL_KEY]: persistedNativeCheckpointResumeRefusal(heldRefusal) } : {})}::jsonb
               || ${providerFailure ? sql`jsonb_build_object('providerFailure', coalesce(${heartbeatRuns.resultJson}->'providerFailure', ${JSON.stringify(providerFailure)}::jsonb))` : sql`'{}'::jsonb`}
               || ${startupProviderLimit && phase === "terminal_failure"
                 // providerFailure keeps an earlier attempt's failure; this names the limit that ended the run.

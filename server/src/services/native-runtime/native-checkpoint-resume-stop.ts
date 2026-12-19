@@ -28,11 +28,47 @@ export type NativeCheckpointResumeRefusalReason =
 /** The refusal keeps its original message, so its existing readers still find its words. */
 export class NativeCheckpointResumeRefusedError extends Error {
   readonly code = NATIVE_CHECKPOINT_RESUME_REFUSED;
-  constructor(readonly reason: NativeCheckpointResumeRefusalReason, message: string, options?: ErrorOptions) {
+  /** Set when the hold belongs to the conversation, not only to this run's lease (see NATIVE_CONVERSATION_HOLD_CAUSE). */
+  readonly conversationHold?: typeof NATIVE_CONVERSATION_HOLD_CAUSE;
+  constructor(readonly reason: NativeCheckpointResumeRefusalReason, message: string,
+    options?: ErrorOptions & { conversationHold?: typeof NATIVE_CONVERSATION_HOLD_CAUSE }) {
     super(message, options);
     this.name = "NativeCheckpointResumeRefusedError";
+    if (options?.conversationHold) this.conversationHold = options.conversationHold;
   }
 }
+
+/**
+ * A held Pi conversation whose box was replaced after its previous run could not be retired. Only that run's lease
+ * names the cause: the next lease on the same box (reuse_by_environment) says "resumed". The hold therefore stays with
+ * the conversation, on its run records, until a run of it succeeds or the conversation is reset (a new session).
+ */
+export const NATIVE_CONVERSATION_HOLD_CAUSE = "native_predecessor_retirement_unproven";
+
+/** Where the run's settlement keeps the typed refusal, so later decisions never rebuild it from the error's words. */
+export const NATIVE_CHECKPOINT_RESUME_REFUSAL_KEY = "nativeCheckpointResumeRefusal";
+
+export type PersistedNativeCheckpointResumeRefusal = {
+  reason: NativeCheckpointResumeRefusalReason; conversationHold?: typeof NATIVE_CONVERSATION_HOLD_CAUSE;
+};
+
+/** The settlement's record of a typed refusal. */
+export function persistedNativeCheckpointResumeRefusal(refusal: NativeCheckpointResumeRefusedError): PersistedNativeCheckpointResumeRefusal {
+  return { reason: refusal.reason, ...(refusal.conversationHold ? { conversationHold: refusal.conversationHold } : {}) };
+}
+
+/** The typed refusal a run's settlement kept, or null. */
+export function readPersistedNativeCheckpointResumeRefusal(resultJson: unknown): PersistedNativeCheckpointResumeRefusal | null {
+  const value = resultJson && typeof resultJson === "object" ? (resultJson as Record<string, unknown>)[NATIVE_CHECKPOINT_RESUME_REFUSAL_KEY] : null;
+  if (!value || typeof value !== "object") return null;
+  const { reason, conversationHold } = value as Record<string, unknown>;
+  if (typeof reason !== "string" || !REFUSAL_REASONS.has(reason as NativeCheckpointResumeRefusalReason)) return null;
+  return { reason: reason as NativeCheckpointResumeRefusalReason,
+    ...(conversationHold === NATIVE_CONVERSATION_HOLD_CAUSE ? { conversationHold } : {}) };
+}
+
+const REFUSAL_REASONS = new Set<NativeCheckpointResumeRefusalReason>(["stale_backup", "pi_history_checkpoint_stale",
+  "pi_history_checkpoint_missing", "pi_history_resume_refused"]);
 
 /** The Pi proxy names the driver's refusal by this providerCode (paperclip-pi-driver, Store 2026-12-14). */
 const PI_REFUSAL_CODES = new Set<NativeCheckpointResumeRefusalReason>(["pi_history_checkpoint_stale", "pi_history_checkpoint_missing",
@@ -53,8 +89,14 @@ const REFUSAL_TEXT: ReadonlyArray<[RegExp, NativeCheckpointResumeRefusalReason]>
 
 export function nativeCheckpointRefusalInText(text: string | null | undefined): NativeCheckpointResumeRefusalReason | null {
   if (typeof text !== "string" || !text) return null;
-  for (const [pattern, reason] of REFUSAL_TEXT) if (pattern.test(text)) return reason;
-  return null;
+  // The refusal named first wins: a held stop quotes the refusal it was made from after its own words
+  // ("pi_history_resume_refused: … (native_event_replay_conflict: …)").
+  let found: { at: number; reason: NativeCheckpointResumeRefusalReason } | null = null;
+  for (const [pattern, reason] of REFUSAL_TEXT) {
+    const at = text.search(pattern);
+    if (at >= 0 && (found === null || at < found.at)) found = { at, reason };
+  }
+  return found?.reason ?? null;
 }
 
 /** A Pi provider failure that names the driver's refusal: its providerCode, or before the proxy set one, its message. */
@@ -74,6 +116,11 @@ export function piCheckpointRefusalInProviderFailure(value: unknown): NativeChec
 export function findNativeCheckpointResumeRefusal(error: unknown, depth = 0): NativeCheckpointResumeRefusedError | null {
   if (!error || typeof error !== "object" || depth > 5) return null;
   if (error instanceof NativeCheckpointResumeRefusedError) return error;
+  // A typed refusal anywhere in the chain decides before any wrapper's words.
+  if (depth === 0) {
+    const typed = typedNativeCheckpointResumeRefusal(error);
+    if (typed) return typed;
+  }
   const value = error as Record<string, unknown>;
   const detail = (value.runnerCommandResult as Record<string, unknown> | undefined)?.result as Record<string, unknown> | undefined;
   const message = typeof value.message === "string" ? value.message : "";
@@ -87,6 +134,15 @@ export function findNativeCheckpointResumeRefusal(error: unknown, depth = 0): Na
   return Array.isArray(value.errors)
     ? value.errors.slice(0, 3).map(item => findNativeCheckpointResumeRefusal(item, depth + 1)).find(Boolean) ?? null
     : null;
+}
+
+function typedNativeCheckpointResumeRefusal(error: unknown, depth = 0): NativeCheckpointResumeRefusedError | null {
+  if (!error || typeof error !== "object" || depth > 5) return null;
+  if (error instanceof NativeCheckpointResumeRefusedError) return error;
+  const value = error as { cause?: unknown; errors?: unknown };
+  return typedNativeCheckpointResumeRefusal(value.cause, depth + 1)
+    ?? (Array.isArray(value.errors) ? value.errors.slice(0, 3).map(item => typedNativeCheckpointResumeRefusal(item, depth + 1)).find(Boolean) ?? null
+      : null);
 }
 
 /** A provider recovery that came back unrecovered because of the refusal (its cause, typed failure or reason). */
