@@ -31,6 +31,7 @@ import {
   issueDocuments,
   issues,
   issueWorkProducts,
+  scheduledBoardPosts,
   workspaceOperations,
 } from "@paperclipai/db";
 import { hasWorkspaceRestoreFailure, safeWorkspaceRestorePath, ISSUE_CONTINUATION_SUMMARY_DOCUMENT_KEY, normalizeRunFailureCause, RUN_FAILURE_CAUSE_MAX_LENGTH } from "@paperclipai/shared";
@@ -720,6 +721,22 @@ export function activityService(db: Db) {
     if (filters.agentId) conditions.push(eq(activityLog.agentId, filters.agentId));
     if (filters.entityType) conditions.push(eq(activityLog.entityType, filters.entityType));
     if (filters.entityId) conditions.push(eq(activityLog.entityId, filters.entityId));
+    if (!filters.entityType || filters.entityType === "scheduled_board_post") {
+      // Schedule events identify the schedule, not the task. Apply the task's
+      // current visibility before LIMIT, including on schedule-only requests.
+      conditions.push(sql<boolean>`case when ${activityLog.entityType} = 'scheduled_board_post' then exists (
+        select 1 from ${scheduledBoardPosts}
+        where ${scheduledBoardPosts.companyId} = ${activityLog.companyId}
+          and ${scheduledBoardPosts.id} = ${textAsUuid(activityLog.entityId)}
+          and (${scheduledBoardPosts.issueId} is null or exists (
+            select 1 from ${issues}
+            where ${issues.companyId} = ${scheduledBoardPosts.companyId}
+              and ${issues.id} = ${scheduledBoardPosts.issueId}
+              and ${visibleIssueCondition()}
+              and (${filters.readCondition ?? sql<boolean>`false`})
+          ))
+      ) else true end`);
+    }
     if (joinsIssues) {
       conditions.push(or(
         sql`${activityLog.entityType} != 'issue'`,
