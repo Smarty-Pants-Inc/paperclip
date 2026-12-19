@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import request from "supertest";
 import { copyFile, mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { and, eq, sql } from "drizzle-orm";
@@ -75,7 +76,8 @@ describeEmbeddedPostgres("admission during a warm close", () => {
   beforeAll(setupObjectLog);
   // The native CI lane promises the binaries. Missing binaries there are a failure, not a skip.
   const runCase = process.env.PAPERCLIP_CI_NATIVE_RUNNER_LANE === "1" ? it : realProcessIt;
-  const stopCases = ["heartbeat retry", "agent pause", "interrupting comment", "reopened dependency", "company pause", "released subtree pause", "concurrent subtree resume"];
+  const stopCases = ["heartbeat retry", "agent pause", "interrupting comment", "reopened dependency", "company pause", "released subtree pause", "concurrent subtree resume",
+    "explicit resume worker first", "explicit resume route first"];
   runCase.each([...stopCases, "already closed", "failed turn", "idle timer"])("keeps the exact owner through collection: %s", async scenario => {
     const stopCase = stopCases.includes(scenario);
     const idle = scenario === "idle timer" || stopCase;
@@ -219,7 +221,14 @@ describeEmbeddedPostgres("admission during a warm close", () => {
         warmSessionReleaseWait.closeTimeoutMs = 250;
         {
           // Invoke the actual reservation while the heartbeat holds its pre-admission run and log writer.
+          let restarted: string | undefined;
+          let holdRestart: Promise<void> | undefined;
           const heartbeat = heartbeatService(db, { beforeNativeRuntimeSelection: async next => {
+            if (holdRestart) {
+              restarted = next;
+              await holdRestart;
+              throw new Error("test ended before provider launch");
+            }
             await reserveWarmNativeInstructionDirectory({ companyId, agentId, runId: next, previousRunId: runId,
               canReuse: async () => { throw new Error("closing owner reused"); } });
             throw new Error("expected preparation to wait");
@@ -261,7 +270,11 @@ describeEmbeddedPostgres("admission during a warm close", () => {
           const actor = { actorType: "user" as const, actorId: member, userId: member };
           const tree = issueTreeControlService(db);
           const concurrent = scenario === "concurrent subtree resume";
-          const pause = scenario === "released subtree pause" || concurrent ? await tree.createHold(companyId, issueId, { mode: "pause", actor }) : null;
+          const explicit = scenario.startsWith("explicit resume");
+          if (explicit) await db.update(issues).set({ conversationAgentId: agentId, conversationUserId: member, conversationState: "active" })
+            .where(eq(issues.id, issueId));
+          const pause = scenario === "released subtree pause" || concurrent || explicit
+            ? await tree.createHold(companyId, issueId, { mode: "pause", actor }) : null;
           if (pause) expect(pause.preview.activeRuns.map(run => run.id)).toEqual([waiter]);
           if (scenario === "company pause") {
             const [pausing] = await db.update(agents).set({ status: "paused", lifecycleState: "pausing", lifecycleHolds: ["company_paused"] })
@@ -316,7 +329,7 @@ describeEmbeddedPostgres("admission during a warm close", () => {
             expect(await restart()).toEqual([]);
             expect((await stopped()).resultJson?.treeHoldResume).toBeUndefined();
           };
-          if (pause && !concurrent) await liftPause();
+          if (pause && !concurrent && !explicit) await liftPause();
           const [savedWake] = await db.insert(agentWakeupRequests).values({ companyId, agentId, source: "issue",
             reason: "issue_commented", status: "deferred_issue_execution", payload: { issueId } }).returning();
           release();
@@ -402,7 +415,56 @@ describeEmbeddedPostgres("admission during a warm close", () => {
             if (prerequisite) expect((await task()).status).toBe("blocked");
             else expect((await task()).status).not.toBe("blocked");
             expect(notices).toEqual([{ companyId, requestId: savedWake!.id, immediate: true }]);
-            if (pause) {
+            if (pause && explicit) {
+              expect((await stopped()).resultJson?.treeHoldResume).toMatchObject({ state: "pending", holdId: pause.hold.id });
+              const { routeApp } = await import("../../__tests__/helpers/route-test-harness.js");
+              const { issueTreeControlRoutes } = await import("../../routes/issue-tree-control.js");
+              const app = routeApp(db, { type: "board", source: "session", userId: member, companyIds: [companyId],
+                memberships: [{ companyId, membershipRole: "owner", status: "active" }], isInstanceAdmin: true }, issueTreeControlRoutes);
+              const resume = () => request(app).post(`/api/issues/${issueId}/tree-holds/${pause.hold.id}/release`)
+                .send({ metadata: { wakeAgents: true } }).then(response => response);
+              let finishRestart!: () => void;
+              holdRestart = new Promise<void>(resolve => { finishRestart = resolve; });
+              closeProcessRunAdmission();
+              try {
+                let response: ReturnType<typeof resume> | undefined;
+                if (scenario === "explicit resume worker first") {
+                  // Pause the HTTP route after the hold's release commits, before its own wake pass.
+                  await db.execute(sql.raw(`create function hold_release_activity() returns trigger language plpgsql as $$
+                    begin perform pg_advisory_xact_lock(hashtext(new.entity_id)); return new; end $$;
+                    create trigger hold_release_activity before insert on activity_log for each row
+                    when (new.action = 'issue.tree_hold_released' and new.entity_id = '${issueId}') execute function hold_release_activity()`));
+                  await db.transaction(async tx => {
+                    const [lock] = await tx.execute(sql`select pg_backend_pid() as pid, pg_advisory_xact_lock(hashtext(${issueId}))`);
+                    response = resume();
+                    await expect.poll(async () => (await db.execute(sql`select exists (select from pg_stat_activity
+                      where ${Number(lock!.pid)} = any(pg_blocking_pids(pid))) as waiting`))[0]?.waiting, { timeout: 8_000 }).toBe(true);
+                    resetProcessRunAdmissionForTests();
+                    await deliverPendingPauseResumes(db, heartbeat.wakeup);
+                    await heartbeat.resumeQueuedRuns();
+                    await expect.poll(() => restarted).toBeTruthy();
+                    expect(await restart()).toMatchObject([{ runId: restarted }]);
+                    closeProcessRunAdmission();
+                  });
+                }
+                const reply = await (response ?? resume());
+                expect(reply.status, reply.body.error).toBe(200);
+                expect(reply.body.wakeFailures).toBeUndefined();
+                await deliverPendingPauseResumes(db, heartbeat.wakeup);
+                // A second wake behind a running conversation is stored under a different reason.
+                const wakes = await db.select({ key: agentWakeupRequests.idempotencyKey, reason: agentWakeupRequests.reason,
+                  payload: agentWakeupRequests.payload }).from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, companyId),
+                    sql`${agentWakeupRequests.reason} in ('issue_tree_resumed', 'issue_execution_deferred')`,
+                    sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`));
+                expect(wakes).toMatchObject([{ key: pauseResumeWakeKey(waiter), payload: { interruptedRunId: waiter, holdId: pause.hold.id } }]);
+                expect((await stopped()).resultJson?.treeHoldResume).toMatchObject({ state: "delivered" });
+              } finally {
+                if (restarted) await heartbeat.cancelRun(restarted, "Stopped after checking the restart");
+                finishRestart();
+                await heartbeat.drainActiveRunExecutions();
+                resetProcessRunAdmissionForTests();
+              }
+            } else if (pause) {
               // A second pause after the receipt must still veto delivery. Only the
               // worker dispatches: stop the local process from executing that new run.
               expect((await stopped()).resultJson?.treeHoldResume).toMatchObject({ state: "pending", holdId: pause.hold.id });
