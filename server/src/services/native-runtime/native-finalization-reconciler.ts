@@ -489,7 +489,9 @@ export async function claimNativeSessionResumptions(input: {
         controllerBootId: stamp.bootId, controllerPid: stamp.pid, controllerHostHash: stamp.hostHash,
         controllerProcessStartedAt: stamp.processStartedAt ? new Date(stamp.processStartedAt) : null,
         ...(controllerGeneration === undefined ? {} : { controllerGeneration }),
-        recoveryHistory: appendBoundedRecoveryHistory(resumeClaim),
+        // Only a successful revalidation can issue this notification-only receipt.
+        recoveryHistory: appendBoundedRecoveryHistory(recheckStall
+          ? { ...resumeClaim, blockerStallWakeId: run.wakeupRequestId } : resumeClaim),
         failureCode: null,
         failureDetail: null,
         nextAttemptAt: null,

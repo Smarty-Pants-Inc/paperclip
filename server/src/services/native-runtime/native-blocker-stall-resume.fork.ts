@@ -113,15 +113,17 @@ export async function settleObsoleteStallWaiter(tx: Db, run: Run, issueId: strin
   const code = "issue_dependencies_blocked";
   await notifyNativeFinalizationWork(tx, scope);
   await notifyExecutionRunWork(tx, scope);
+  await notifyDeliveryWork(tx, DELIVERY_QUEUES.obsoleteStallTraceSeal);
   await notifyDeliveryWork(tx, DELIVERY_QUEUES.accounting, run.companyId);
   await tx.update(nativeRunFinalizations).set({ phase: "terminal_failure", nextAttemptAt: null, recoveryState: null,
     failureCode: code, failureDetail: { message: reason, providerEventsExist: false, providerSessionEstablished: false,
       obsoleteStallWakeId: run.wakeupRequestId },
-    leaseExpiresAt: null, controlDeadlineAt: null, updatedAt: now }).where(eq(nativeRunFinalizations.runId, run.id));
+    leaseExpiresAt: null, controlDeadlineAt: null, updatedAt: now }).where(and(
+      eq(nativeRunFinalizations.companyId, run.companyId), eq(nativeRunFinalizations.issueId, issueId), eq(nativeRunFinalizations.runId, run.id)));
   const [ended] = await tx.update(heartbeatRuns).set({ status: "cancelled", finishedAt: now, updatedAt: now,
     nativePhase: "terminal_failure", nativePhaseUpdatedAt: now, error: reason, errorCode: code,
     resultJson: { ...run.resultJson, stopReason: code, cancellation: requestedRunCancellation({}, reason) },
-  }).where(eq(heartbeatRuns.id, run.id)).returning();
+  }).where(and(eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.nativeIssueId, issueId), eq(heartbeatRuns.id, run.id))).returning();
   await settleNativeTerminalWake(tx, ended!);
   await tx.update(issues).set({ executionRunId: null, executionAgentNameKey: null, executionLockedAt: null, updatedAt: now })
     .where(and(eq(issues.companyId, run.companyId), eq(issues.id, issueId), eq(issues.executionRunId, run.id)));

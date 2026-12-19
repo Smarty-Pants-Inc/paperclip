@@ -343,36 +343,52 @@ describe("same-run handover for a blocked task's stall notification", () => {
   // Last: this arm commits the waiter's cancellation, so a separate worker can
   // observe only the committed receipt, including after a failed first pass.
   it("finalizes only the obsolete waiter's open capture without changing the raw bytes", async () => {
+    const endpoint = process.env.PAPERCLIP_TEST_S3_ENDPOINT;
+    if (endpoint) {
+      if (new URL(endpoint).hostname !== "127.0.0.1" || !process.env.PAPERCLIP_TEST_S3_BUCKET) throw new Error("Isolated bucket required");
+      vi.stubEnv("PAPERCLIP_STORAGE_PROVIDER", "s3");
+      vi.stubEnv("PAPERCLIP_STORAGE_S3_ENDPOINT", endpoint);
+      vi.stubEnv("PAPERCLIP_STORAGE_S3_BUCKET", process.env.PAPERCLIP_TEST_S3_BUCKET);
+      vi.stubEnv("PAPERCLIP_STORAGE_S3_FORCE_PATH_STYLE", "true");
+      vi.stubEnv("PAPERCLIP_STORAGE_S3_REGION", "us-east-1");
+      vi.stubEnv("PAPERCLIP_SECRETS_MASTER_KEY", "a".repeat(64));
+    }
     const traces = providerTraceStore(db);
-    const capture = await traces.prepare({ companyId, runId, provider: "codex", requestedBy: member });
+    const capture = await traces.prepare({ companyId, runId, provider: "codex", requestedBy: member,
+      assertWriterAuthority: async () => { expect((await read(db)).issue.executionRunId).toBe(runId); } });
     const bytes = Buffer.from('{"kind":"metadata","phase":"preparation"}\n');
     await appendFile(capture.path, bytes);
     const failures: unknown[] = [];
-    const start = () => {
-      const coordinator = createDeliveryWorkCoordinator({ owner: db, canRun: () => true, onError: error => failures.push(error) });
-      return registerProviderTraceRetentionWork(db, coordinator, () => true);
+    const start = (connection: Db) => {
+      const coordinator = createDeliveryWorkCoordinator({ owner: connection, canRun: () => true, onError: error => failures.push(error) });
+      return registerProviderTraceRetentionWork(connection, coordinator, () => true);
     };
-    const first = start();
+    // The storage arm starts a peer with no local writer before the owner.
+    let first = endpoint ? undefined : start(db);
     try {
-      await first.ready;
+      await first?.ready;
       await withWaiter(async tx => {
         await tx.update(issueRecoveryActions).set({ status: "cancelled", outcome: "cancelled" }).where(eq(issueRecoveryActions.id, action));
-        await tx.execute(sql.raw(`alter table provider_trace_records add constraint interrupt_trace_finish
+        if (!endpoint) await tx.execute(sql.raw(`alter table provider_trace_records add constraint interrupt_trace_finish
           check (run_id <> '${runId}' or status = 'capturing') not valid`));
         await due(tx, new Date(Date.now() + WARM_OWNER_HANDOVER_TIMEOUT_MS + 1_000));
         expect((await read(tx)).run.status).toBe("cancelled");
         expect((await providerTraceStore(tx).getByRun(runId, companyId))?.status).toBe("capturing");
       }, true);
-      await expect.poll(() => failures.length).toBeGreaterThan(0);
-    } finally { await first.stop(); }
-    expect((await traces.getByRun(runId, companyId))?.status).toBe("capturing");
-    await db.execute(sql`alter table provider_trace_records drop constraint interrupt_trace_finish`);
-    const retry = start();
+      if (endpoint) {
+        first = start(createDb(temporary.connectionString));
+        await first.ready;
+      } else await expect.poll(() => failures.length).toBeGreaterThan(0);
+    } finally { await first?.stop(); }
+    expect.soft(await traces.getByRun(runId, companyId)).toMatchObject({ status: "capturing", digest: null });
+    if (!endpoint) await db.execute(sql`alter table provider_trace_records drop constraint interrupt_trace_finish`);
+    const retry = start(db);
     try {
       await retry.ready;
       await expect.poll(() => traces.getByRun(runId, companyId)).toMatchObject({ status: "incomplete",
         digest: `sha256:${createHash("sha256").update(bytes).digest("hex")}` });
       expect(await readFile(capture.path)).toEqual(bytes);
+      expect(await traces.readExactEntries(runId, companyId)).toEqual([{ kind: "metadata", phase: "preparation" }]);
     } finally { await retry.stop(); }
   });
 });
