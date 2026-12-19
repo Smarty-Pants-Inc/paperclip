@@ -18331,11 +18331,12 @@ async function executePaperclipNativeSessionAttempt(
     } else {
       error = identityRedactor.redact(error);
     }
-    // Listener closure alone does not prove a controller drain. Hand off local
-    // and warm remote runs during shutdown; otherwise keep bootstrap recovery.
+    // Keep the local claim for the drain: a successor can verify the Runner on this host.
+    // Remote startup needs a warm session and closed admission, not listener loss alone.
     if (nativeRunsDetachingForRestart.has(input.execution.binding.runId)
-      || (error instanceof LocalRuntimeApiListenerClosedError && isProcessRunAdmissionClosed()
-        && (input.runnerExecutionTarget?.kind !== "remote" || input.execution.session.lifecyclePolicy.mode === "warm"))) {
+      || (error instanceof LocalRuntimeApiListenerClosedError
+        && (input.runnerExecutionTarget?.kind !== "remote"
+          || (isProcessRunAdmissionClosed() && input.execution.session.lifecyclePolicy.mode === "warm")))) {
       await leaseRenewal.stop().catch(() => undefined);
       liveQuestions.close();
       activeNativeSessions.delete(input.execution.binding.runId);
