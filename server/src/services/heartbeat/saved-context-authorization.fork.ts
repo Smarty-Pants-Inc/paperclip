@@ -1,3 +1,4 @@
+import { selectConnectorSource, type ConnectorCarry } from "../connector-continuity.fork.js";
 import { parseObject } from "../../adapters/utils.js";
 
 /**
@@ -10,6 +11,7 @@ type Authorizations = {
   skillVersionsReplayed: ReadonlyArray<{ key: string; from: string; to: string }>;
 };
 type Session = Partial<Authorizations> & {
+  connectorCarry?: ConnectorCarry;
   authorizeSavedContext?: (digests: { saved: string | null | undefined; current: string | null | undefined; savedRunId: string | null | undefined }) => Promise<Authorizations>;
 };
 
@@ -19,6 +21,7 @@ export async function authorizationsForSelectedSource(
   currentDigest: string | undefined,
 ): Promise<Authorizations> {
   const fallback = { connectionNoticeReplayed: session.connectionNoticeReplayed ?? [], skillVersionsReplayed: session.skillVersionsReplayed ?? [] };
+  if (previousNativeRun) selectConnectorSource(previousNativeRun, session.connectorCarry);
   if (!previousNativeRun || !session.authorizeSavedContext) return fallback;
   const saved = parseObject(parseObject(parseObject(previousNativeRun.runnerProfileJson).nativeExecutionInput).runtimeContext).aggregateDigest as string | undefined;
   if (saved === currentDigest) return fallback;

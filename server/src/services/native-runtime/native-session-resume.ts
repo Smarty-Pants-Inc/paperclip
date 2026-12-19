@@ -1,3 +1,4 @@
+import { matchesPriorConnectorContext, recordConnectorRebind, selectedConnectorCarry } from "../connector-continuity.fork.js";
 import { liveAppContext, usesLiveApps } from "./app-tool-contract.js";
 import { createHash, randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
@@ -1241,6 +1242,11 @@ export function rebindNativeSessionCheckpoint(input: {
     try { warnRefusal("execution_parse", "parseable", "invalid"); } catch { /* measuring only */ }
     return null;
   }
+  const connectorCarry = selectedConnectorCarry(input.previousRun);
+  const contextsMatch = () => connectorCarry
+    ? matchesPriorConnectorContext(previousExecution, current, input.toolRefreshOnResume, connectorCarry)
+    : rebindRuntimeContextsMatch(previousExecution, current, input.toolRefreshOnResume, input.allowPiSkillVersionChange,
+        input.allowPiInstructionChange, input.allowPiConnectionNotice);
   const providerMatches = nativeSessionProvidersMatch(previousExecution.provider, current.provider,
     input.previousRun.id !== current.binding.runId);
   if (
@@ -1259,8 +1265,7 @@ export function rebindNativeSessionCheckpoint(input: {
     !providerMatches ||
     previousExecution.schema !== current.schema ||
     ("homeMode" in previousExecution ? previousExecution.homeMode : "isolated") !== ("homeMode" in current ? current.homeMode : "isolated") ||
-    !rebindRuntimeContextsMatch(previousExecution, current, input.toolRefreshOnResume, input.allowPiSkillVersionChange,
-      input.allowPiInstructionChange, input.allowPiConnectionNotice)
+    !contextsMatch()
   ) {
     // TEST build only (smarty-dev#4605): original predicate order and null return stay intact.
     try {
@@ -1283,8 +1288,7 @@ export function rebindNativeSessionCheckpoint(input: {
         warnRefusal("home_mode", "homeMode" in current ? current.homeMode : "isolated", "homeMode" in previousExecution ? previousExecution.homeMode : "isolated");
       }
       else if ("runtimeContext" in previousExecution && "runtimeContext" in current &&
-          !rebindRuntimeContextsMatch(previousExecution, current, input.toolRefreshOnResume, input.allowPiSkillVersionChange,
-      input.allowPiInstructionChange, input.allowPiConnectionNotice)) {
+          !contextsMatch()) {
         warnRefusal("runtime_context_digest", current.runtimeContext.aggregateDigest, previousExecution.runtimeContext.aggregateDigest);
       }
     } catch { /* measuring only */ }
@@ -1329,6 +1333,7 @@ export function rebindNativeSessionCheckpoint(input: {
       ? ("allow_replacement_after_governed_wait" as const)
       : ("allow_replacement_after_resume_failure" as const);
 
+  if (connectorCarry) recordConnectorRebind(current, connectorCarry);
   return {
     ...(structuredClone(rawCheckpoint) as unknown as PersistedNativeSession),
     identity: {
