@@ -10,6 +10,7 @@ const DEFAULT_BUILD_COMMIT_PATH = fileURLToPath(
 const DEFAULT_BUILD_INFO_PATH = fileURLToPath(new URL("./build-info.json", import.meta.url));
 
 export function parseBuildCommit(value: string | null | undefined): string | null {
+  // Build identifiers use the full commit SHA, not an abbreviated prefix.
   const commit = value?.trim() ?? "";
   return FULL_SHA_RE.test(commit) ? commit.toLowerCase() : null;
 }
