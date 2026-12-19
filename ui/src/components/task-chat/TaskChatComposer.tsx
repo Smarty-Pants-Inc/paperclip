@@ -174,7 +174,13 @@ interface TaskChatComposerProps {
     runSettings: ComposerRunSettings | null;
     onRunSettingsChange: (settings: ComposerRunSettings | null) => void;
   };
-  deliveryRun?: { id: string; canSteer: boolean; waitsForReply: boolean; hasBacklog: boolean; steersByDefault?: boolean };
+  deliveryRun?: { id: string; canSteer: boolean; waitsForReply: boolean; hasBacklog: boolean; steersByDefault?: boolean;
+    /** The agent's own default for a plain Send while it works (Queue or Interrupt); absent keeps Steer as today. */
+    defaultMode?: Exclude<ChatSendMode, "steer">;
+    /** The server would take a Steer into this reply now; absent falls back to canSteer. */
+    offersSteer?: boolean;
+    /** The server would apply a saved default the page holds back: a plain Send and a picked Steer post Steer explicitly. */
+    postSteer?: boolean; };
   confirmedSubmissionIds?: ReadonlySet<string>;
   onRetainedSubmissionChange?: (requestId: string | null) => void;
   onRestoreReady?: () => void;
@@ -1092,7 +1098,8 @@ export function TaskChatComposer({
   const noteOnly = !conversationMode && !creation && !queuedEdit && issueStatus === "cancelled";
   const offerReopen = noteOnly && !showStop && assigneeValue.startsWith("agent:");
   const splitSend = Boolean(offerDelivery || offerReopen);
-  const defaultSendLabel = noteOnly ? "Add note" : offerDelivery?.waitsForReply ? "Send, after this reply" : "Send";
+  const defaultSendLabel = noteOnly ? "Add note" : offerDelivery?.defaultMode === "interrupt" ? "Send now, stop this reply"
+    : offerDelivery?.waitsForReply || offerDelivery?.defaultMode === "queue" ? "Send, after this reply" : "Send";
   const SendControlGroup = splitSend ? "div" : Fragment;
   const sendDisabled = disabled || (Boolean(pause) && !canResetPausedConversation) || submitting || !!uncertainSubmission ||
     uploadPending || uploadFailed || Boolean(creation?.submitDisabled) || (body.trim().length === 0 && attachedRefs.length === 0 && !creation?.canSubmitWithoutBody);
@@ -1349,7 +1356,14 @@ export function TaskChatComposer({
       ];
       // The exact request is stored before it is sent, so a lost response or
       // an outage can resend it with the same ID instead of losing it.
-      const deliveryMode = mode ?? (offerDelivery?.canSteer || offerDelivery?.steersByDefault ? "steer" : undefined);
+      // A person's choice for this message wins; then the agent's default; then Steer where the reply takes it.
+      const deliveryMode = mode ?? offerDelivery?.defaultMode ??
+        (offerDelivery?.canSteer || offerDelivery?.steersByDefault || offerDelivery?.postSteer ? "steer" : undefined);
+      // Only a person's pick goes to the server; a plain Send lets the server apply the agent's default. Steer is
+      // sent only against a Queue or Interrupt default, where leaving it out would let the default win, and always
+      // where the server would apply a saved default the page holds back (postSteer), plain Send included.
+      const posted = offerDelivery?.postSteer && deliveryMode === "steer" ? true
+        : mode !== undefined && (mode !== "steer" || offerDelivery?.defaultMode !== undefined);
       request = {
         body: fullBody,
         ...(reopen === undefined ? {} : { reopen }),
@@ -1357,7 +1371,7 @@ export function TaskChatComposer({
         ...(attachmentIds.length ? { attachmentIds } : {}),
         ...(submittedRunSettings ? { runSettings: submittedRunSettings as unknown as Record<string, unknown> } : {}),
         ...(swarmCommand ? { nativeCommand: "swarm" as const } : {}),
-        ...(offerDelivery && !swarmCommand && deliveryMode ? { chatDelivery: { mode: deliveryMode, runId: offerDelivery.id } } : {}),
+        ...(offerDelivery && !swarmCommand && deliveryMode ? { chatDelivery: { mode: deliveryMode, runId: offerDelivery.id, posted } } : {}),
       };
       if (draftKey) {
         saveDraft(draftKey, submittedBody);
@@ -1524,7 +1538,7 @@ export function TaskChatComposer({
     // Only Interrupt depends on the reply still being live. Keep the saved
     // payload and key; this choice affects delivery only if it hasn't saved yet.
     const chatDelivery: ChatSendDelivery | undefined = request.chatDelivery?.mode === "interrupt"
-      ? deliveryRun ? { mode: "interrupt", runId: deliveryRun.id } : undefined
+      ? deliveryRun ? { ...request.chatDelivery, runId: deliveryRun.id } : undefined
       : request.chatDelivery;
     let savedComment: IssueComment | void;
     try {
@@ -2022,7 +2036,8 @@ export function TaskChatComposer({
                 onAssigneeChange={updatePendingAssignee}
                 allowAssigneeChange={showAssignee && !conversationMode}
                 triggerLayout={phoneRow ? "stacked" : "inline"}
-                replyRunning={showStop}
+                showDeliveryDefault={conversationMode}
+                steerUnavailable={deliveryRun?.waitsForReply === true}
                 renderAssigneeIdentity={(value, label, placement) => (
                   <AssigneeIdentityAvatar
                     assigneeValue={value}
@@ -2178,7 +2193,11 @@ export function TaskChatComposer({
                   <DropdownMenuItem onSelect={() => void submit(undefined, true)}>Reopen and send</DropdownMenuItem>
                 ) : null}
                 {offerDelivery ? [
-                  ...(offerDelivery.canSteer ? [["steer", "Steer", "After the current tool calls", defaultKey]] : []),
+                  // Steer is offered only where the server would take it into this reply (offersSteer); otherwise the
+                  // menu offers Queue ("After this reply finishes") and Interrupt. The send key shows beside Steer only
+                  // when a plain Send steers (no Queue or Interrupt default).
+                  ...((offerDelivery.offersSteer ?? offerDelivery.canSteer)
+                    ? [["steer", "Steer", "Joins this reply at its next step, or the next turn if it can't", offerDelivery.defaultMode ? "" : defaultKey]] : []),
                   ["queue", "Queue", "After this reply finishes", queueKey],
                   ["interrupt", offerDelivery.hasBacklog ? "Interrupt and send waiting messages in order" : "Interrupt", "Stop this reply and send now", interruptKey],
                 ]
