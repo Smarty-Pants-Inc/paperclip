@@ -1,4 +1,7 @@
 import { randomUUID } from "node:crypto";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { eq, sql } from "drizzle-orm";
 import { agents, documentAnnotationComments, documentAnnotationThreads, documents, heartbeatRuns, issueComments,
   issueDocuments, issues, issueThreadInteractions } from "@paperclipai/db";
@@ -10,7 +13,8 @@ import { issueService } from "../services/issues.js";
 import { ensureNativeCompletionContract, nativeCompletionRequestsWithSources } from "../services/native-runtime/completion-contracts.js";
 import { buildNativeSessionHandoff } from "../services/native-runtime/native-session-handoff.js";
 import { maskProviderInputAfterEnvironment } from "../services/provider-input-redaction.js";
-import { createRunOutputSecretStore } from "../services/run-secret-redaction.js";
+import { createDurableRunLogStore } from "../services/run-log-store.js";
+import { createRunOutputSecretStore, runContextWithRedactionHistory } from "../services/run-secret-redaction.js";
 import { preparedContextSnapshot } from "../services/withheld-answers.js";
 import { describeEmbeddedPostgres, seedCompanyWithBoardAccess, useEmbeddedPostgres } from "./helpers/route-test-harness.js";
 
@@ -193,7 +197,10 @@ describeEmbeddedPostgres("provider input excerpts", () => {
       .toEqual({ leaked: false, full: true, local: true, clipped: true, prefix: true });
   });
 
-  it("projects seeded registration orders and cut positions from the original text", async () => {
+  it("projects seeded registration orders and cut positions from the original text", async ({ onTestFinished }) => {
+    const basePath = await mkdtemp(join(tmpdir(), "provider-excerpt-log-"));
+    onTestFinished(() => rm(basePath, { recursive: true, force: true }));
+    const logs = createDurableRunLogStore({ basePath });
     const seed = 0x28261200, count = 34;
     console.info(`Provider excerpt seed=${seed}, cases=${count}`);
     let state = seed;
@@ -243,14 +250,21 @@ describeEmbeddedPostgres("provider input excerpts", () => {
       const { paperclipWakePayload, safeWakeComments, safeWakeCommentContext, refreshProviderExcerpts } = prepared;
       const locals = await maskProviderInputAfterEnvironment(db, f.scope, context,
         { paperclipWakePayload, safeWakeComments, safeWakeCommentContext }, refreshProviderExcerpts);
-      const snapshot = await preparedContextSnapshot(db, context, f.scope);
+      const snapshot = await preparedContextSnapshot(db, context, { ...f.scope, providerExcerpts: refreshProviderExcerpts?.sources });
+      const [saved] = await db.update(heartbeatRuns).set({ contextSnapshot: runContextWithRedactionHistory(snapshot) })
+        .where(eq(heartbeatRuns.id, f.runId)).returning();
       const { requests } = nativeCompletionRequestsWithSources(locals.safeWakeComments);
-      const projections = JSON.stringify([context, locals, snapshot, requests]);
+      const projections = JSON.stringify([context, locals, snapshot, requests, refreshProviderExcerpts]);
+      const log = await logs.begin({ companyId, agentId: f.agent.id, runId: f.runId });
+      await logs.append(log, { stream: "system", chunk: projections, ts: new Date().toISOString() });
+      const summary = await logs.finalize(log);
+      const logged = await logs.read(log, { limitBytes: summary.bytes! });
+      const clear = (text: string) => ![first, last, value].some(part => text.includes(part));
       const preview = (wake: typeof paperclipWakePayload) => chat ? wake?.comments[0]?.body
         : wake?.documentReviewContext?.documents[0]?.threads[0]?.comments[0]?.body;
       const cut = expected.slice(0, limit);
       const full = (context.paperclipWakeComment as { body?: string } | undefined)?.body;
-      expect.soft({ leaks: [first, last, value].some(part => projections.includes(part)),
+      expect.soft({ leaks: !clear(projections) || !clear(JSON.stringify(saved)) || !clear(logged.content),
         local: preview(locals.paperclipWakePayload) === cut, wake: preview(context.paperclipWake as typeof paperclipWakePayload) === cut,
         stored: preview(snapshot.paperclipWake as typeof paperclipWakePayload) === cut,
         complete: !chat || (full === expected && full.startsWith(cut) && requests[0] === cut) }, `${seed} ${name}`)

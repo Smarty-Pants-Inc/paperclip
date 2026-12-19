@@ -15,7 +15,7 @@ import { leaveOutRefusedSelection, withholdUnsendableAnswers } from "../withheld
 import { getIssueContinuationSummaryDocument } from "../issue-continuation-summary.js";
 import type { issueService } from "../issues.js";
 import { createRunSecretRedactionRegistry } from "../run-secret-redaction.js";
-import { maskProviderContext } from "../provider-input-redaction.js";
+import { bindProviderField, maskProviderContext, type ProviderExcerpts } from "../provider-input-redaction.js";
 import { isLowTrustQuarantined, redactQuarantinedBodyForHigherTrust, sanitizeQuarantinedCommentForHigherTrust } from "../source-trust.js";
 import { getTaskPlanContext } from "../task-plan-context.js";
 import { loadResponsibilityBarGuidance } from "../responsibility-bar-guidance.js";
@@ -156,7 +156,7 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
   // Fork: the native continuation read state and the parked-input opening are written to the run's own context.
   delete context.nativeContinuationReadState;
   let parkedWithheld: string[] = [];
-  const providerExcerpts: Array<(mask: <T>(value: T) => T) => void> = [];
+  const providerExcerpts: ProviderExcerpts = new WeakMap();
   const loadContinuationAndWake = async () => {
     const [summaryRead, wakeCommentsRead, pinnedRead] = await Promise.allSettled([
       summaryPromise,
@@ -489,7 +489,7 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
   if (!paperclipWakePayload) delete context[PAPERCLIP_WAKE_PAYLOAD_KEY];
   else context[PAPERCLIP_WAKE_PAYLOAD_KEY] = agent.adapterType === "paperclip_runner" && heldElsewhere !== undefined
     ? { ...paperclipWakePayload, tasksHeldByOtherRuns: heldElsewhere } : paperclipWakePayload;
-  const readWakeComments = () => (paperclipWakePayload?.comments ?? []).flatMap(
+  const safeWakeComments = (paperclipWakePayload?.comments ?? []).flatMap(
     (comment) =>
       typeof comment.id === "string" && typeof comment.body === "string"
         ? [
@@ -531,7 +531,15 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
           ]
         : [],
   );
-  const safeWakeComments = readWakeComments();
+  for (const comment of paperclipWakePayload?.comments ?? []) {
+    const body = providerExcerpts.get(comment)?.get("body");
+    const copy = safeWakeComments.find(row => row.id === comment.id);
+    if (copy && body) bindProviderField(providerExcerpts, copy, "body", body);
+  }
+  if (safeWakeCommentContext) {
+    const source = safeWakeCommentContext.body;
+    bindProviderField(providerExcerpts, safeWakeCommentContext, "body", mask => mask(source));
+  }
   // Always replace caller-supplied context with the immutable, company-scoped
   // conversation snapshot. It belongs only to the endpoint's assigned agent.
   context.paperclipTaskCommunicationGuidance =
@@ -723,7 +731,7 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
     // comment is the copy a Pi chat receives whole when its preview was clipped, so it takes the same mask as the
     // preview; an unreadable registry fails the preparation rather than sending an unmasked copy.
     await maskProviderContext(db, { companyId: agent.companyId, issueId: issueRef.id, runId: input.run.id,
-      extraValues: issueRedactionValues }, context);
+      extraValues: issueRedactionValues, providerExcerpts }, context);
   }
   if (issueRef) {
     const digest = (value: string | null | undefined) =>
@@ -764,22 +772,10 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
     paperclipTaskMarkdownAssignmentCompact: { includeDescription: false, includePlanBody: compactPlanBody, includeWakeComments: false },
   };
   const rendered = Object.entries(variants).map(([key, options]) => ({ key, options, before: context[key] }));
-  const refreshProviderExcerpts = (mask: <T>(value: T) => T, currentWake: unknown) => {
-    if (!providerExcerpts.length || !paperclipWakePayload) return;
-    for (const refresh of providerExcerpts) refresh(mask);
-    // Only the excerpt fields: a withheld answer may already have been removed from executionContinuation.
-    const { comments, issue, continuationSummary, addressedInteraction, annotationDeltas, planReviewContext,
-      documentReviewContext, agentMessage } = paperclipWakePayload;
-    const refreshed = { comments, issue, continuationSummary, addressedInteraction, annotationDeltas, planReviewContext,
-      documentReviewContext, agentMessage };
-    Object.assign(parseObject(context.paperclipWake), refreshed);
-    Object.assign(parseObject(currentWake), refreshed);
-    // The full chat supplement must start with the refreshed preview. Mask the same trust-filtered
-    // source again: a marker from an earlier pass can hide part of a longer, newly registered value.
-    const full = parseObject(context.paperclipWakeComment);
-    if (safeWakeCommentContext && full.id === safeWakeCommentContext.id) full.body = mask(safeWakeCommentContext.body);
-    safeWakeComments.splice(0, safeWakeComments.length, ...readWakeComments());
-    taskMarkdownInput.addressedInteraction = addressedInteraction;
+  const refreshMarkdown = (mask: <T>(value: T) => T) => {
+    if (!paperclipWakePayload || (!safeWakeComments.length && !paperclipWakePayload.addressedInteraction)) return;
+    taskMarkdownInput.wakeComments = mask(safeWakeComments);
+    taskMarkdownInput.addressedInteraction = mask(paperclipWakePayload.addressedInteraction);
     rendered.forEach(({ key, before, options }) => {
       const current = context[key];
       if (typeof before !== "string" || typeof current !== "string") return;
@@ -789,6 +785,7 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
       context[key] = updated.trimEnd() + current.slice(prefix.length);
     });
   };
+  const refreshProviderExcerpts = { sources: providerExcerpts, refreshMarkdown };
   return { continuationSummary, executionContinuation, paperclipWakePayload, safeWakeComments, refreshProviderExcerpts,
     safeWakeCommentContext: parkedWithheld.includes(String(safeWakeCommentContext?.id)) ? null : safeWakeCommentContext, pinnedSkillTest };
 }

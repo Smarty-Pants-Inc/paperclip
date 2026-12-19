@@ -21,6 +21,7 @@ export async function providerInputRedactor(db: Db, input: {
   issueId?: string | null;
   /** Values a caller already read for the same scope (the task context's issue prefetch): masked in the same one pass. */
   extraValues?: readonly string[];
+  providerExcerpts?: ProviderExcerpts;
 }): Promise<(<T>(value: T) => T) & { values: string[] }> {
   // Every read uses this one connection: a caller inside a transaction passes it, so no second pool connection waits
   // on the locks it holds.
@@ -56,7 +57,7 @@ export async function providerInputRedactor(db: Db, input: {
     .sort((left, right) => right.length - left.length);
   // Nothing registered: nothing to mask (the text is returned as it is).
   if (values.length === 0) return Object.assign(<T>(value: T): T => value, { values });
-  return Object.assign(<T>(value: T): T => maskProviderText(value, values), { values });
+  return Object.assign(<T>(value: T): T => maskProviderText(value, values, input.providerExcerpts), { values });
 }
 
 type SourceRange = { start: number; end: number };
@@ -142,19 +143,30 @@ export function providerTextPrefix(text: string, limit: number) {
   return text.slice(0, /[\uD800-\uDBFF]/.test(text.charAt(limit - 1)) ? limit - 1 : limit);
 }
 
+type ProviderMask = <T>(value: T) => T;
+type FieldProjection = (mask: ProviderMask) => string | null | boolean;
+// Scoped to one preparation. Sources live only in this side table, never on a wake, context or record.
+export type ProviderExcerpts = WeakMap<object, Map<string, FieldProjection>>;
 export type ProviderExcerptInput = {
   maskForProvider?: (text: string) => string;
-  providerExcerpts?: Array<(mask: <T>(value: T) => T) => void>;
+  providerExcerpts?: ProviderExcerpts;
 };
 
-/** Project a bounded field. Only provider preparation retains the full source, off the payload, until registration. */
+export function bindProviderField(sources: ProviderExcerpts | undefined, target: object, key: string, project: FieldProjection) {
+  if (!sources) return;
+  let fields = sources.get(target);
+  if (!fields) sources.set(target, fields = new Map());
+  fields.set(key, project);
+}
+
+/** A shorter first mask can fit even when the original did not. Always keep the source for the next projection. */
 export function providerExcerpt(input: ProviderExcerptInput, source: string, limit: number) {
   const full = input.maskForProvider?.(source) ?? source;
   const truncated = full.length > limit;
   return {
     text: providerTextPrefix(full, limit), truncated,
-    refresh(write: (text: string) => void) {
-      if (truncated) input.providerExcerpts?.push(mask => write(providerTextPrefix(mask(source), limit)));
+    bind<T extends object>(target: T, key: keyof T & string) {
+      bindProviderField(input.providerExcerpts, target, key, mask => providerTextPrefix(mask(source), limit));
     },
   };
 }
@@ -199,21 +211,27 @@ const PROTOCOL_KEY = /^(?:id|ids|identifier|kind|type|schema|status|mode|role|so
  * shape are kept exactly (an answer keyed by its question's id keeps that key and its answer). The registry redaction's
  * own object handling (dropped registry keys, a reset credentialAccess) is for stored run data, not for provider input.
  */
-function maskProviderText<T>(value: T, values: string[], key?: string, inMetadata = false): T {
+function maskProviderText<T>(value: T, values: string[], sources?: ProviderExcerpts, key?: string, inMetadata = false): T {
   if (typeof value === "string") {
     if (key === undefined || !PROTOCOL_KEY.test(key)) return maskRegisteredProviderText(value, values) as T;
     // An id is kept as it is, so one that holds a registered value (a free-text question id, say) is refused instead.
     if (ID_KEY.test(key) ? dataHoldsRegisteredValue(value, values) : holdsRegisteredValue(value, values)) throw new Error(PROVIDER_INPUT_ID_HOLDS_VALUE);
     return value;
   }
-  if (Array.isArray(value)) return value.map(item => maskProviderText(item, values,
+  if (Array.isArray(value)) return value.map(item => maskProviderText(item, values, sources,
     key === "options" ? undefined : key, inMetadata)) as T;
   if (value === null || typeof value !== "object" || value instanceof Date) return value;
-  return Object.fromEntries(Object.entries(value).map(([entryKey, entry]) => {
+  const fields = sources?.get(value);
+  const copy = Object.fromEntries(Object.entries(value).map(([entryKey, entry]) => {
     if ((inMetadata || DATA_KEYED.has(key ?? "") || !FIELD_NAME.test(entryKey)) && dataHoldsRegisteredValue(entryKey, values))
       throw new Error(PROVIDER_INPUT_ID_HOLDS_VALUE);
-    return [entryKey, maskProviderText(entry, values, entryKey, inMetadata || entryKey === "metadata")];
-  })) as T;
+    // Never treat a cut edge as the end of the source. Refresh even when this object is already a projection.
+    const project = fields?.get(entryKey);
+    return [entryKey, project ? project(raw => maskProviderText(raw, values))
+      : maskProviderText(entry, values, sources, entryKey, inMetadata || entryKey === "metadata")];
+  }));
+  if (fields) sources!.set(copy, fields);
+  return copy as T;
 }
 
 /**
@@ -227,7 +245,7 @@ export const PROVIDER_CONTEXT_TEXT_KEYS = [
 ] as const;
 
 export async function maskProviderContext(db: Db,
-  scope: { companyId: string; runId?: string | null; issueId?: string | null; extraValues?: readonly string[] },
+  scope: { companyId: string; runId?: string | null; issueId?: string | null; extraValues?: readonly string[]; providerExcerpts?: ProviderExcerpts },
   context: Record<string, unknown>, mask?: <T>(value: T) => T) {
   const fields = Object.fromEntries(PROVIDER_CONTEXT_TEXT_KEYS.filter(key => context[key] !== undefined && context[key] !== null)
     .map(key => [key, context[key]]));
@@ -243,9 +261,9 @@ export async function maskProviderContext(db: Db,
  */
 export async function maskProviderInputAfterEnvironment<Locals extends Record<string, unknown>>(db: Db,
   scope: { companyId: string; runId?: string | null; issueId?: string | null }, context: Record<string, unknown>, locals: Locals,
-  refreshProviderExcerpts: (mask: <T>(value: T) => T, wake: unknown) => void) {
-  const mask = await providerInputRedactor(db, scope);
-  refreshProviderExcerpts(mask, locals.paperclipWakePayload);
+  refreshProviderExcerpts: { sources: ProviderExcerpts; refreshMarkdown: (mask: ProviderMask) => void }) {
+  const mask = await providerInputRedactor(db, { ...scope, providerExcerpts: refreshProviderExcerpts.sources });
+  refreshProviderExcerpts.refreshMarkdown(mask);
   await maskProviderContext(db, scope, context, mask);
   return mask(locals);
 }

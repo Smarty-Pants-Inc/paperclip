@@ -103,7 +103,7 @@ import type { ProviderResourceDisposition } from "../environment-runtime.js";
 import { stageNativeRuntimeSkillAssets, bindStagedNativeRuntimeSkillAssets } from "../native-runtime/runtime-skill-preservation.js";
 import { isPinnedPluginWorkspaceBranch } from "../native-runtime/native-plugin-workspace-finalization.js";
 import { configuredSecretGuidance } from "../native-runtime/configured-secret-guidance.js";
-import { PROVIDER_INPUT_ID_HOLDS_VALUE, PROVIDER_INPUT_NOT_SENT_CODES, providerInputRedactor } from "../provider-input-redaction.js";
+import { PROVIDER_INPUT_ID_HOLDS_VALUE, PROVIDER_INPUT_NOT_SENT_CODES, providerInputRedactor, type ProviderExcerpts } from "../provider-input-redaction.js";
 import { failRefusedWakeAnswers } from "../question-response-delivery.js";
 import { failRefusedCarriedAnswers, sendableInteractionResponses, storedContinuationProjection } from "../withheld-answers.js";
 import { nominateKeptSkillVersions } from "./skill-version-continuity.js";
@@ -225,6 +225,7 @@ export interface HeartbeatRuntimeSelectionInput {
     safeWakeComments: Parameters<typeof nativeCompletionRequestsWithSources>[0];
     safeWakeCommentContext: { id: string; body: string } | null;
     paperclipWakePayload: Awaited<ReturnType<typeof buildPaperclipWakePayload>>;
+    providerExcerpts?: ProviderExcerpts;
     acceptedPlanContinuationWake: boolean;
   };
   session: {
@@ -507,8 +508,9 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
   // answers keep their text, and ids and revision receipts are not text a value can match. Only a native run with a task
   // sends them to a model (every use is in the native branch below, after its eligibility checks), so only that run reads
   // the registries; any other run keeps them as they are and reads nothing here, as before this mask.
+  const providerExcerpts = input.task.providerExcerpts ?? new WeakMap();
   const maskForProvider = nativeRuntimeResolution.kind === "native" && input.task.issueRef
-    ? await providerInputRedactor(db, { companyId: agent.companyId, issueId: input.task.issueRef.id, runId: run.id })
+    ? await providerInputRedactor(db, { companyId: agent.companyId, issueId: input.task.issueRef.id, runId: run.id, providerExcerpts })
     : Object.assign(<T>(value: T): T => value, { values: [] as string[] });
   const { executionContinuation, safeWakeComments, safeWakeCommentContext, paperclipWakePayload } = maskForProvider({
     executionContinuation: input.task.executionContinuation, safeWakeComments: input.task.safeWakeComments,
@@ -879,7 +881,7 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
       executionMode === "plan"
         ? buildPlanReviewContext({
             db,
-            maskForProvider,
+            maskForProvider, providerExcerpts,
             companyId: agent.companyId,
             issueId: issueRef.id,
             issueWorkMode: issueRef.workMode,
@@ -1286,9 +1288,7 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
                         .update(storedPlanMarkdown)
                         .digest("hex"),
                       reviewContext: pinnedReviewContext
-                        ? (maskForProvider(structuredClone(
-                            pinnedReviewContext,
-                          )) as unknown as Record<string, unknown>)
+                        ? (structuredClone(maskForProvider(pinnedReviewContext)) as unknown as Record<string, unknown>)
                         : {},
                     }
                   : null,

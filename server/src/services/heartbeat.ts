@@ -3325,6 +3325,7 @@ export function heartbeatService(
       const { continuationSummary, executionContinuation: preparedContinuation, pinnedSkillTest } = preparedTaskAndEnvironment.taskContext;
       let executionContinuation = preparedContinuation;
       let { paperclipWakePayload, safeWakeComments, safeWakeCommentContext } = preparedTaskAndEnvironment.taskContext;
+      const providerExcerpts = preparedTaskAndEnvironment.taskContext.refreshProviderExcerpts.sources;
       const runLedgerScope = preparedTaskAndEnvironment.ledgerScope;
       let workspaceSelection = preparedTaskAndEnvironment.workspaceSelection;
       // Fork: plugin-worker readiness gate and deferred run-start event, after upstream's parallel preparation.
@@ -3420,7 +3421,7 @@ export function heartbeatService(
           issueRef,
           issueId,
           wasIssueAssignee: issueContext?.assigneeAgentId === agent.id,
-          context,
+          context, providerExcerpts,
           responsibleUserId,
           previousSessionParams: preparedSession.previousSessionParams,
           retryWorkspaceCandidate,
@@ -4008,7 +4009,7 @@ export function heartbeatService(
       } = { current: null };
       try {
         const startedAt = run.startedAt ?? new Date();
-        const startContext = await preparedContextSnapshot(db, context, { companyId: agent.companyId, issueId, runId: run.id });
+        const startContext = await preparedContextSnapshot(db, context, { companyId: agent.companyId, issueId, runId: run.id, providerExcerpts });
         // Overlap run-row start persistence with the Pause Durability conditional agent gate
         // (atomic UPDATE on agents; 0 rows => abort). Settle both before throwing or cancelling
         // so cleanup never races an in-flight write.
@@ -4137,7 +4138,7 @@ export function heartbeatService(
         );
         // Not exactly-once: local workspace services get adapterEnv before the dispatch gate, so a re-prepare can start an ephemeral command twice.
         const runtimeServices = await timePreparation("runtime_services", () => startHeartbeatRuntimeServices(db, {
-          run, agent, issueId, issueRef, executionWorkspace, context, issuesSvc, onLog,
+          run, agent, issueId, issueRef, executionWorkspace, context, providerExcerpts, issuesSvc, onLog,
           persistedExecutionWorkspace, hostExecutionWorkspaceConfig, skipHostProvision, adapterEnv, workspaceOperationRecorder,
         }));
         const adapter = getServerAdapter(agent.adapterType);
@@ -4203,6 +4204,7 @@ export function heartbeatService(
             safeWakeComments,
             safeWakeCommentContext,
             paperclipWakePayload,
+            providerExcerpts,
             acceptedPlanContinuationWake,
           },
           session: {
@@ -4433,7 +4435,7 @@ export function heartbeatService(
           );
         }
         await recordHeartbeatAdapterRuntimeServices(db, {
-          run, agent, issueId, issueRef, executionWorkspace, context, issuesSvc, onLog,
+          run, agent, issueId, issueRef, executionWorkspace, context, providerExcerpts, issuesSvc, onLog,
           adapterResult, runtimeServices,
         });
         await measureRunPhase("completion.run", () => runCompletion.completeRun({

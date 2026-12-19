@@ -285,7 +285,7 @@ export async function buildPlanReviewContext(input: BuildPlanReviewContextInput)
         createdAt: comment.createdAt.toISOString(),
         updatedAt: comment.updatedAt.toISOString(),
       };
-      body.refresh(text => { entry.body = text; });
+      body.bind(entry, "body");
       comments.push(entry);
     }
 
@@ -314,9 +314,9 @@ export async function buildPlanReviewContext(input: BuildPlanReviewContextInput)
       createdAt: thread.createdAt.toISOString(),
       updatedAt: thread.updatedAt.toISOString(),
     };
-    selectedText.refresh(text => { entry.selectedText = text; });
-    prefixText.refresh(text => { entry.prefixText = text; });
-    suffixText.refresh(text => { entry.suffixText = text; });
+    selectedText.bind(entry, "selectedText");
+    prefixText.bind(entry, "prefixText");
+    suffixText.bind(entry, "suffixText");
     return entry;
   });
 
@@ -502,7 +502,7 @@ export async function buildDocumentReviewContext(
           createdAt: comment.createdAt.toISOString(),
           updatedAt: comment.updatedAt.toISOString(),
         };
-        body.refresh(text => { entry.body = text; });
+        body.bind(entry, "body");
         comments.push(entry);
       }
       const commentsTruncated = comments.length < sourceComments.length;
@@ -529,9 +529,9 @@ export async function buildDocumentReviewContext(
         createdAt: thread.createdAt.toISOString(),
         updatedAt: thread.updatedAt.toISOString(),
       };
-      selectedText.refresh(text => { entry.selectedText = text; });
-      prefixText.refresh(text => { entry.prefixText = text; });
-      suffixText.refresh(text => { entry.suffixText = text; });
+      selectedText.bind(entry, "selectedText");
+      prefixText.bind(entry, "prefixText");
+      suffixText.bind(entry, "suffixText");
       return entry;
     });
 
