@@ -974,6 +974,15 @@ export function createPostgresRunDispatchAdapter(
       .returning();
     if (!row) return { applied: false };
 
+    if (row.errorCode === NATIVE_TOOL_CALL_LIMIT_CLEANUP_TIMEOUT) {
+      // Admission saved each caller's own context and attribution. Give each
+      // rider back its own receipt, never the cancelled run's merged context.
+      const riders = await tx.select().from(agentWakeupRequests).where(and(
+        eq(agentWakeupRequests.companyId, row.companyId), eq(agentWakeupRequests.agentId, row.agentId),
+        eq(agentWakeupRequests.runId, row.id), eq(agentWakeupRequests.status, "coalesced"),
+      )).orderBy(agentWakeupRequests.requestedAt, agentWakeupRequests.id).for("update");
+      for (const rider of riders) await deferBoundWake(tx, rider, input.now);
+    }
     if (row.wakeupRequestId) {
       await tx
         .update(agentWakeupRequests)
@@ -1308,7 +1317,6 @@ export function createPostgresRunDispatchAdapter(
     const origin = ownWake.requestedByActorType === "system" ? await unstartedUserTurnOrigin(tx, run, issueId) : null;
     if (ownWake.requestedByActorType !== "user" && !origin) return null;
     const wake = origin?.wake ?? ownWake;
-    const receiptRunId = origin?.run.id ?? run.id;
     const runIds = [run.id, ...(origin?.chainRunIds ?? [])];
     // A retry's context names the retry reason. Save the user's original wake
     // context together with every message the retry carried.
@@ -1356,15 +1364,20 @@ export function createPostgresRunDispatchAdapter(
         recordedCommentId && authors.get(recordedCommentId) === actorId ? [recordedCommentId] : [];
     }));
     if (commentIds.some(id => !recordedCommentIds.has(id))) return null;
-    await notifyDeferredExecutionWork(tx, { companyId: run.companyId, requestId: wake.id });
+    return deferBoundWake(tx, wake, now, withQueuedCommentIdsInWakePayload({ ...payload, _paperclipWakeContext: context,
+      executionWait: { ...parseObject(run.resultJson?.executionWait), reason: "execution_recovery",
+        message: "Waiting for execution recovery. Your message is saved." } }, commentIds));
+  }
+
+  // Both callers have verified and locked the original receipt. Preserve its
+  // owner and idempotency key and compare the exact binding we read.
+  async function deferBoundWake(tx: Db, wake: typeof agentWakeupRequests.$inferSelect, now: Date, payload = wake.payload) {
+    if (!wake.runId) return null;
+    await notifyDeferredExecutionWork(tx, { companyId: wake.companyId, requestId: wake.id });
     const [deferred] = await tx.update(agentWakeupRequests).set({
-      status: "deferred_issue_execution", runId: null, claimedAt: null, finishedAt: null, error: null,
-      payload: withQueuedCommentIdsInWakePayload({ ...payload, _paperclipWakeContext: context,
-        executionWait: { ...parseObject(run.resultJson?.executionWait), reason: "execution_recovery",
-          message: "Waiting for execution recovery. Your message is saved." } }, commentIds), updatedAt: now,
-    }).where(and(eq(agentWakeupRequests.id, wake.id), eq(agentWakeupRequests.companyId, run.companyId),
-      eq(agentWakeupRequests.agentId, run.agentId), eq(agentWakeupRequests.runId, receiptRunId),
-      inArray(agentWakeupRequests.status, origin ? ["cancelled", "skipped"] : ["queued", "claimed"])))
+      status: "deferred_issue_execution", runId: null, claimedAt: null, finishedAt: null, error: null, payload, updatedAt: now,
+    }).where(and(eq(agentWakeupRequests.id, wake.id), eq(agentWakeupRequests.companyId, wake.companyId),
+      eq(agentWakeupRequests.agentId, wake.agentId), eq(agentWakeupRequests.runId, wake.runId), eq(agentWakeupRequests.status, wake.status)))
       .returning({ id: agentWakeupRequests.id });
     return deferred?.id ?? null;
   }

@@ -4,6 +4,9 @@
 // Real PostgreSQL, the real control-plane port (the Runner's notice and the run result are appended through it), the
 // real finalizer, arbiter and committer; nothing is mocked.
 import { randomUUID } from "node:crypto";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { and, eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { agentWakeupRequests, agents, authUsers, companies, companyMemberships, completionContracts, createDb, heartbeatRuns,
@@ -537,7 +540,7 @@ describe("the Pi driver's per-run tool-call cap continues the task on the same s
       await heartbeat.drainActiveRunExecutions();
       const runs = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.issueId, issueId));
       // Count actual wake inputs, not later runs re-reading the thread as history.
-      expect.soft(runs.filter(row => Array.isArray(row.contextSnapshot?.wakeCommentIds) && row.contextSnapshot.wakeCommentIds.length))
+      expect.soft(runs.filter(row => row.startedAt && Array.isArray(row.contextSnapshot?.wakeCommentIds) && row.contextSnapshot.wakeCommentIds.length))
         .toMatchObject([{ status: "succeeded", stdoutExcerpt: expect.stringContaining("continued after handoff"),
           contextSnapshot: { wakeReason: requestId ? "task_retry" : "issue_commented", wakeCommentIds: requested,
             ...(requestId ? { taskRetryRequestId: requestId } : {}) } }]);
@@ -583,7 +586,10 @@ describe("the Pi driver's per-run tool-call cap continues the task on the same s
     }
     const followup = await db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, companyId),
       eq(agentWakeupRequests.requestedByActorId, userId), sql`${agentWakeupRequests.payload}->>'commentId' = ${commentId}`));
-    expect.soft(followup).toMatchObject([{ status: "deferred_issue_execution", runId: null }]);
+    // A relayed comment joins the scheduled attempt. Only a cancellation
+    // must give it back, unlike a manual wake which always waits separately.
+    expect(followup).toMatchObject([relay ? { status: "coalesced", runId: successor.id }
+      : { status: "deferred_issue_execution", runId: null }]);
     expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, runId)))
       .toMatchObject([{ id: successor.id, status: clean ? "queued" : "scheduled_retry", wakeupRequestId: successor.wakeupRequestId }]);
     expect(await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, successor.wakeupRequestId!)))
@@ -652,21 +658,24 @@ describe("the Pi driver's per-run tool-call cap continues the task on the same s
         contextSnapshot: { executionContinuation: { messages: expect.arrayContaining([expect.objectContaining({ id: commentId })]) } } });
       expect(await deliveredQueuedCommentIds(db, { companyId, issueId, agentId, commentIds: [commentId] })).toEqual(new Set([commentId]));
       expect(await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, followup[0]!.id)))
-        .toMatchObject([{ status: "cancelled", error: "Queued messages were already delivered to a completed run", runId: null }]);
-      expect(runs.filter(row => row.contextSnapshot?.wakeCommentId === commentId)).toHaveLength(0);
+        .toMatchObject([relay ? { status: "coalesced", runId: successor.id }
+          : { status: "cancelled", error: "Queued messages were already delivered to a completed run", runId: null }]);
+      expect(runs.filter(row => row.contextSnapshot?.wakeCommentId === commentId).map(row => row.id)).toEqual(relay ? [successor.id] : []);
     } finally {
       await db.update(agents).set({ adapterType: worker!.adapterType, adapterConfig: worker!.adapterConfig }).where(eq(agents.id, agentId));
     }
   });
 
   describe.each(["board", "plugin-user", "plugin-peer", "chat", "email", "agent"])("cap input %s", route => {
-    it.each(["retry", "later", "normal", "release"])("delivery: %s", async order => {
+    const peer = route === "plugin-peer" || route === "agent";
+    it.each(["retry", "later", "normal", "release", ...(peer ? ["failed retry"] : [])])("delivery: %s", async order => {
       const agentId = randomUUID();
       await db.insert(agents).values({ id: agentId, companyId, name: `Worker ${route} ${order}`, status: "active",
         adapterType: "paperclip_runner", adapterConfig: { provider: "pi_rpc", model: "test-model" } });
       const routes = capWakeRoutes(db, companyId, agentId, userId);
       const { heartbeat } = routes;
-      const timeout = order === "retry" || order === "later";
+      const timeout = order.endsWith("retry") || order === "later";
+      const failFirst = order === "failed retry" ? await mkdtemp(join(tmpdir(), "cap-failed-retry-")) : null;
       let first: string | undefined;
       try {
         const { issueId, runId, retries } = await capRun({ blocker: externalBlocker, refusedFinishes: "after", disconnectAfterCommit: timeout,
@@ -674,7 +683,6 @@ describe("the Pi driver's per-run tool-call cap continues the task on the same s
           aroundFinalize: route === "board" ? async (task, commit) => { first = await routes.boardRace(task, commit); } : undefined }, agentId);
         const successor = retries[0]!;
         const inbound = route === "chat" || route === "email" ? await routes.channel(issueId, route === "email") : null;
-        const peer = route === "plugin-peer" || route === "agent";
         if (route === "board") expect(first).toBeDefined();
         const id = first ?? (peer ? await routes.agentComment(issueId, route === "plugin-peer")
           : await routes.relay(issueId, "Please include the checklist."));
@@ -684,7 +692,8 @@ describe("the Pi driver's per-run tool-call cap continues the task on the same s
         await expect.poll(async () => (await receiptFor()).length).toBeGreaterThan(0);
         const [comment] = await db.select().from(issueComments).where(eq(issueComments.id, id));
         const [receipt] = (await receiptFor()).filter(row => row.requestedByActorId === (peer ? comment!.authorAgentId : userId));
-        expect(receipt).toBeDefined();
+        expect(receipt).toMatchObject({ status: "coalesced", runId: successor.id,
+          requestedByActorType: peer ? "agent" : "user", requestedByActorId: peer ? comment!.authorAgentId : userId });
         const readWake = (key: string) => db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, key)).then(rows => rows[0]);
         const checkChannel = async () => {
           if (inbound) expect.soft(await readWake(inbound.receipt.id)).toMatchObject({ status: "deferred_issue_execution", runId: null,
@@ -695,16 +704,20 @@ describe("the Pi driver's per-run tool-call cap continues the task on the same s
         const adapter = createPostgresRunDispatchAdapter(db);
         const due = (ms: number) => adapter.promoteOrCancelDueRetry({ companyId, runId: successor.id,
           now: new Date(successor.scheduledRetryAt!.getTime() + ms) });
+        const command = failFirst ? `const fs = require('node:fs');
+          const marker = ${JSON.stringify(failFirst)} + '/attempt';
+          if (!fs.existsSync(marker)) { fs.writeFileSync(marker, 'failed'); process.exit(1); }
+          console.log('received');` : "console.log('received')";
         await db.update(agents).set({ adapterType: "process", adapterConfig: { command: process.execPath,
-          args: ["-e", "console.log('received')"], cwd: process.cwd() } }).where(eq(agents.id, agentId));
+          args: ["-e", command], cwd: process.cwd() } }).where(eq(agents.id, agentId));
         if (timeout) {
           expect(await due(0)).toMatchObject({ outcome: "not_promoted" });
           expect(await due(HELD_RECOVERY_BOUND_MS)).toMatchObject({ outcome: "gate_suppressed" });
           expect.soft(await readWake(receipt!.id)).toMatchObject({ status: "deferred_issue_execution", runId: null,
-            requestedByActorType: peer ? "agent" : "user", requestedByActorId: peer ? comment!.authorAgentId : userId,
-            payload: { _paperclipWakeContext: { wakeCommentIds: [id] } } });
+            requestedByActorType: receipt!.requestedByActorType, requestedByActorId: receipt!.requestedByActorId,
+            agentId, companyId, source: receipt!.source, idempotencyKey: receipt!.idempotencyKey, payload: receipt!.payload });
           await checkChannel();
-          if (order === "retry") {
+          if (order.endsWith("retry")) {
             const retry = await requestTaskRetry({ db, companyId, issueId, actorId: userId, actorSource: "session",
               idempotencyKey: randomUUID(), observedRunId: successor.id });
             expect(retry.accepted).toBe(true);
@@ -724,6 +737,16 @@ describe("the Pi driver's per-run tool-call cap continues the task on the same s
           await heartbeat.drainActiveRunExecutions();
         }
         const runs = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.issueId, issueId));
+        if (peer && order.endsWith("retry")) {
+          const retry = runs.find(row => row.contextSnapshot?.wakeReason === "task_retry");
+          expect.soft(retry).toMatchObject({ status: failFirst ? "failed" : "succeeded" });
+          const ownRuns = runs.filter(row => row.wakeupRequestId === receipt!.id);
+          expect.soft(ownRuns).toMatchObject([{ status: "succeeded", stdoutExcerpt: expect.stringContaining("received"),
+            contextSnapshot: { wakeCommentIds: [id] } }]);
+          expect.soft(ownRuns[0]?.startedAt?.getTime()).toBeGreaterThanOrEqual(retry!.finishedAt!.getTime());
+          expect.soft(await readWake(receipt!.id)).toMatchObject({ requestedByActorType: "agent",
+            requestedByActorId: comment!.authorAgentId, runId: ownRuns[0]?.id });
+        }
         const consumers = runs.filter(row => row.status === "succeeded").flatMap(row => {
           const ids = row.contextSnapshot?.wakeCommentIds;
           const history = (row.contextSnapshot?.executionContinuation as { messages?: { id: string }[] })?.messages ?? [];
@@ -733,8 +756,35 @@ describe("the Pi driver's per-run tool-call cap continues the task on the same s
         expect(await deliveredQueuedCommentIds(db, { companyId, issueId, agentId, commentIds: wanted })).toEqual(new Set(wanted));
       } finally {
         await routes.close();
+        if (failFirst) await rm(failFirst, { recursive: true, force: true });
       }
     }, 60_000);
+  });
+
+  it("returns two comments joined to one cap run as their own receipts", async () => {
+    const { issueId, retries } = await capRun({ blocker: externalBlocker, refusedFinishes: "after", disconnectAfterCommit: true,
+      beforeFinish: async (task, source) => {
+        await db.update(issues).set({ checkoutRunId: source }).where(eq(issues.id, task));
+      } });
+    const routes = capWakeRoutes(db, companyId, agentId, userId);
+    const peer = await routes.agentComment(issueId, true);
+    const person = await routes.relay(issueId, "Please include the checklist.");
+    const successor = retries[0]!;
+    const joined = await db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.runId, successor.id),
+      eq(agentWakeupRequests.status, "coalesced"))).orderBy(agentWakeupRequests.requestedAt);
+    expect(joined).toMatchObject([{ requestedByActorType: "agent", payload: { commentId: peer } },
+      { requestedByActorType: "user", payload: { commentId: person } }]);
+    const adapter = createPostgresRunDispatchAdapter(db);
+    const due = { companyId, runId: successor.id, now: successor.scheduledRetryAt! };
+    expect(await adapter.promoteOrCancelDueRetry(due)).toMatchObject({ outcome: "not_promoted" });
+    expect(await adapter.promoteOrCancelDueRetry({ ...due, now: new Date(due.now.getTime() + HELD_RECOVERY_BOUND_MS) }))
+      .toMatchObject({ outcome: "gate_suppressed" });
+    for (const wake of joined) {
+      const [returned] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, wake.id));
+      expect(returned).toMatchObject({ requestedByActorId: wake.requestedByActorId, requestedByActorType: wake.requestedByActorType,
+        agentId, companyId, payload: wake.payload, status: "deferred_issue_execution", runId: null, claimedAt: null, finishedAt: null });
+      expect(returned!.payload).toEqual(wake.payload);
+    }
   });
 
   it("bounds the cap wait if the lock sweep beats any board follow-up", async () => {
