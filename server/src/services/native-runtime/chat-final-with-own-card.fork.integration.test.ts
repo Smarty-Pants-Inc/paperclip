@@ -62,7 +62,7 @@ suite("the final text of a chat run that makes its own card or ends yielded", ()
   }
 
   async function chatRun(input: { disposition: "done" | "yielded"; ownCard: boolean; steered?: boolean; setting?: string;
-    parked?: boolean; commentary?: string[]; replay?: boolean; ackedSteer?: "read" | "unread"; delivery?: boolean; cardAnswered?: boolean; cardAsksAbout?: "opening" | "steer"; finalThenSteer?: "before" | "after"; cardClosed?: "cancelled" | "expired" | "dismissed"; steerEnteredAfterCard?: boolean; cardLeftPending?: boolean; cardCallUnrecorded?: boolean; parkedCardRecorded?: boolean; progressNote?: boolean; drain?: boolean;
+    parked?: boolean; commentary?: string[]; replay?: boolean; ackedSteer?: "read" | "unread"; delivery?: boolean; cardAnswered?: boolean; cardAsksAbout?: "opening" | "steer"; finalThenSteer?: "before" | "after"; cardClosed?: "cancelled" | "expired" | "dismissed"; steerEnteredAfterCard?: boolean; cardLeftPending?: boolean; cardCallUnrecorded?: boolean; parkedCardRecorded?: boolean; cardKind?: "request_confirmation"; cardPolicy?: string; cardUnbound?: boolean; progressNote?: boolean; drain?: boolean;
     aroundRelease?: (chat: { cardId: string; issueId: string; companyId: string; userId: string; release: () => Promise<unknown> }) => Promise<void> }) {
     const companyId = randomUUID(), agentId = randomUUID(), issueId = randomUUID(), runId = randomUUID(), turnId = randomUUID(), sessionId = randomUUID(), userId = `user-${randomUUID()}`;
     await db.insert(authUsers).values({ id: userId, name: "Person", email: `${userId}@example.test`, createdAt: new Date(), updatedAt: new Date() });
@@ -78,8 +78,9 @@ suite("the final text of a chat run that makes its own card or ends yielded", ()
     let cardId: string | null = null;
     if (input.ownCard) {
       cardId = randomUUID();
-      await db.insert(issueThreadInteractions).values({ id: cardId, companyId, issueId, sourceRunId: runId, kind: "ask_user_questions", status: "pending", createdByAgentId: agentId,
-        title: "Which project?", payload: { version: 1, questions: [{ id: "q1", prompt: "Move it to billing?", selectionMode: "single",
+      await db.insert(issueThreadInteractions).values({ id: cardId, companyId, issueId, sourceRunId: runId, kind: input.cardKind ?? "ask_user_questions", status: "pending", createdByAgentId: agentId,
+        title: "Which project?", ...(input.cardPolicy ? { continuationPolicy: input.cardPolicy } : {}),
+        payload: input.cardKind === "request_confirmation" ? { version: 1, prompt: "Move it to billing?" } : { version: 1, questions: [{ id: "q1", prompt: "Move it to billing?", selectionMode: "single",
           options: [{ id: "yes", label: "Yes" }, { id: "no", label: "No" }] }] } });
     }
     const FIRST = "I started on the move.";
@@ -197,7 +198,8 @@ suite("the final text of a chat run that makes its own card or ends yielded", ()
         await db.insert(heartbeatRunEvents).values({ companyId, runId, agentId, seq, eventType: "item.started", stream: "system", level: "info",
           sourceEventId: `${runId}:${seq++}`, protocolSchemaVersion: 1,
           payload: { prpEvent: { turnId, normalizedSessionId: sessionId, runId, itemId: `${turnId}:tool:card`, payload: { kind: "dynamicToolCall" } } } });
-        await db.update(issueThreadInteractions).set({ idempotencyKey: "billing-card", sourceCommentId: steerId ?? openingId }).where(eq(issueThreadInteractions.id, cardId));
+        // A confirmation made outside a report run is bound to no message (paperclip-runner-tool-authority.ts): `cardUnbound`.
+        await db.update(issueThreadInteractions).set({ idempotencyKey: "billing-card", sourceCommentId: input.cardUnbound ? null : steerId ?? openingId }).where(eq(issueThreadInteractions.id, cardId));
         const [current] = await db.select({ resultJson: heartbeatRuns.resultJson }).from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
         const receipts = ((current!.resultJson ?? {}) as Record<string, unknown>).semanticToolReceipts as Record<string, unknown> | undefined;
         await db.update(heartbeatRuns).set({ resultJson: { ...(current!.resultJson ?? {}), semanticToolReceipts: { ...receipts, "billing-card": { operationId: "request_human_input",
@@ -688,6 +690,78 @@ suite("the final text of a chat run that makes its own card or ends yielded", ()
     expect(closed.owners).toBe(1);
     expect(closed.steerWakes).toBe(1);
     expect(await releaseUncoveredSteeredWakes(db, { companyId: settled.companyId, runId: settled.runId })).toEqual([]);
+  }, 60_000);
+
+  async function holdsOf(settled: Awaited<ReturnType<typeof chatRun>>) {
+    const [run] = await db.select({ resultJson: heartbeatRuns.resultJson }).from(heartbeatRuns).where(eq(heartbeatRuns.id, settled.runId));
+    return ((run!.resultJson ?? {}) as { cardHolds?: Record<string, { covers?: boolean; settled?: Record<string, unknown> }> }).cardHolds ?? {};
+  }
+
+  // A card retires only the input it is bound to (its source message). The rig's turn: the opening, a progress note, the second message read, and the card
+  // that message asks for (bound to it), left waiting. Read before any reply of the answer's run.
+  it("the rig's turn answered: the answer's run is the one successor, and it carries the opening the card was not bound to, without presenting it again", async () => {
+    const settled = await chatRun({ disposition: "yielded", ownCard: true, parked: true, ackedSteer: "read", progressNote: true, parkedCardRecorded: true, drain: true });
+    expect(settled.otherRuns).toBe(0);
+    const answered = await answerAndDeliver(settled);
+    expect(answered.runs.length + (answered.wake!.status === "deferred_issue_execution" ? 1 : 0)).toBe(1);
+    expect(answered.context.sourceCommentId).toBe(settled.steerId);
+    // The opening is input that run received (the model read it in the same session), not new input again: the rig's card is not asked again.
+    expect(answered.context.carriedQuestionCommentIds).toEqual([settled.openingId]);
+    expect(answered.freshIds).not.toContain(settled.openingId);
+    expect(answered.freshIds).not.toContain(settled.steerId);
+    expect(await wakesFor(settled.agentId, settled.openingId!)).toBe(0);
+    expect((await conversationOwedInputs(db, settled.companyId, [settled.issueId], undefined, settled.openingId!)).has(settled.issueId)).toBe(true);
+    const holds = await holdsOf(settled);
+    expect(holds[settled.openingId!]?.settled?.carried).toBe(`question-response:${settled.cardId}`);
+    expect(holds[settled.steerId!]?.settled?.covered).toBe(`question-response:${settled.cardId}`);
+  }, 60_000);
+
+  it("control: the answer to a card bound to the opening carries nothing besides it", async () => {
+    const settled = await chatRun({ disposition: "yielded", ownCard: true, parked: true, parkedCardRecorded: true, drain: true });
+    const answered = await answerAndDeliver(settled);
+    expect(answered.context.sourceCommentId).toBe(settled.openingId);
+    expect(answered.context.carriedQuestionCommentIds ?? []).toEqual([]);
+  }, 60_000);
+
+  /** The person accepts or rejects the turn's own confirmation over HTTP: the issue route, or the headless API's reject. */
+  async function decideOverHttp(settled: Awaited<ReturnType<typeof chatRun>>, how: "accept" | "reject" | "headless reject") {
+    await db.insert(companyMemberships).values({ companyId: settled.companyId, principalId: settled.userId, principalType: "user", status: "active", membershipRole: "owner" });
+    await db.update(companies).set({ defaultResponsibleUserId: settled.userId }).where(eq(companies.id, settled.companyId));
+    await db.update(agents).set({ runtimeConfig: { heartbeat: { maxConcurrentRuns: 1 } } }).where(eq(agents.id, settled.agentId));
+    await db.insert(heartbeatRuns).values({ companyId: settled.companyId, agentId: settled.agentId, status: "running", invocationSource: "on_demand", startedAt: new Date() });
+    const app = express();
+    app.use(express.json(), (req, _res, next) => {
+      (req as unknown as { actor: unknown }).actor = { type: "board", userId: settled.userId, companyIds: [settled.companyId], source: "session", isInstanceAdmin: true };
+      next();
+    });
+    app.use("/api", how === "headless reject" ? headlessQueuesEventsRoutes(db, { deploymentMode: "authenticated" } as never)
+      : issueRoutes(db, createStorageService(createLocalDiskStorageProvider(`${tmpdir()}/${settled.companyId}`))), errorHandler);
+    const response = how === "headless reject"
+      ? await request(app).post(`/api/issues/${settled.issueId}/reject`).send({ interactionId: settled.cardId })
+      : await request(app).post(`/api/issues/${settled.issueId}/interactions/${settled.cardId}/${how}`).send({});
+    expect(response.status).toBe(200);
+    const all = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.agentId, settled.agentId));
+    return { openingWakes: await wakesFor(settled.agentId, settled.openingId!), steerWakes: await wakesFor(settled.agentId, settled.steerId!),
+      outcomeWakes: all.filter(wake => wake.idempotencyKey?.startsWith("interaction:")).length };
+  }
+
+  // An accept-only confirmation of the turn's own: made by the authority it is bound to no message ("unbound"); a report run's is bound to the last one.
+  it.each([["reject", true], ["reject", false], ["headless reject", true], ["headless reject", false]] as const)(
+    "a rejected accept-only confirmation is no answer (%s, unbound %s): it held both messages while it waited, and each comes back once when it is rejected", async (how, unbound) => {
+    const settled = await chatRun({ disposition: "yielded", ownCard: true, parked: true, ackedSteer: "read", progressNote: true, parkedCardRecorded: true, drain: true,
+      cardKind: "request_confirmation", cardPolicy: "wake_assignee_on_accept", cardUnbound: unbound });
+    expect(settled.otherRuns).toBe(0);
+    expect(Object.keys(settled.holds).sort()).toEqual([settled.openingId, settled.steerId].sort());
+    const decided = await decideOverHttp(settled, how);
+    expect(decided).toEqual({ openingWakes: 1, steerWakes: 1, outcomeWakes: 0 });
+    expect(await restoreHeldOnClosedCards(db, { companyId: settled.companyId, issueId: settled.issueId })).toEqual([]);
+  }, 60_000);
+
+  it("an accepted confirmation retires nothing it held: each message comes back once, beside the acceptance's own wake (two owners, never none)", async () => {
+    const settled = await chatRun({ disposition: "yielded", ownCard: true, parked: true, ackedSteer: "read", progressNote: true, parkedCardRecorded: true, drain: true,
+      cardKind: "request_confirmation", cardPolicy: "wake_assignee_on_accept", cardUnbound: true });
+    const decided = await decideOverHttp(settled, "accept");
+    expect(decided).toEqual({ openingWakes: 1, steerWakes: 1, outcomeWakes: 1 });
   }, 60_000);
 
   it("control: a message that entered the turn only after the waiting card's tool call is not held: it goes back to its wake and the drain starts its run", async () => {
