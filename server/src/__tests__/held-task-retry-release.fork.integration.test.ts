@@ -30,19 +30,20 @@ describe("Retry under a board pause", () => {
   it("parks one ordinary click and executes once on release without a separate wake", async () => {
     const { db, heartbeat, coordinator } = ctx;
     const { companyId, issue, source, actor, tree, pause, retry } = await pauseChild();
-    await heartbeat.registerDeferredReceiptWork(coordinator, () => !ctx.drain).ready;
-    await heartbeat.registerRunDispatchWork(coordinator, () => !ctx.drain).ready;
-    await heartbeat.registerScheduledRetryCancellationWork(coordinator, () => !ctx.drain).ready;
     const first = await retry();
     expect(first.accepted).toBe(true);
     expect(first.requestId).toBeTruthy();
+    // POST /retry submits the saved receipt for admission before answering.
+    // Observe that admission directly, then start the worker on the parked row.
+    await heartbeat.resumeTaskRetry(companyId, first.requestId!);
     expect((await retry()).requestId).toBe(first.requestId);
     const runs = () => db.select().from(heartbeatRuns).where(eq(heartbeatRuns.issueId, issue.id));
-    await waitForReal(async () => {
-      const wakes = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, companyId));
-      expect(wakes).toMatchObject([{ id: first.requestId, status: "deferred_issue_execution", runId: null,
-        requestedByActorId: actor.actorId, payload: { executionWait: { reason: "issue_tree_hold_active" } } }]);
-    });
+    const wakes = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, companyId));
+    expect(wakes).toMatchObject([{ id: first.requestId, status: "deferred_issue_execution", runId: null,
+      requestedByActorId: actor.actorId, payload: { executionWait: { reason: "issue_tree_hold_active" } } }]);
+    await heartbeat.registerDeferredReceiptWork(coordinator, () => !ctx.drain).ready;
+    await heartbeat.registerRunDispatchWork(coordinator, () => !ctx.drain).ready;
+    await heartbeat.registerScheduledRetryCancellationWork(coordinator, () => !ctx.drain).ready;
     expect((await runs()).map(run => run.id)).toEqual([source.id]);
     await tree.releaseHold(companyId, issue.id, pause.hold.id, { actor, metadata: { wakeAgents: false } });
     await waitForReal(async () => {
