@@ -5514,6 +5514,69 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
       });
       return importEnvInputs;
     };
+    // Resolve label names against the target company before creating
+    // issues: reuse existing labels (the target's color wins) and create
+    // the rest from the bundle's definitions. Old bundles carry raw
+    // labelIds instead; those only survive when the id happens to exist
+    // in the target company.
+    const resolveImportLabels = async (targetCompanyId: string) => {
+      const labelColorByName = new Map<string, string>();
+      for (const label of sourceManifest.labels ?? []) {
+        if (!labelColorByName.has(label.name)) labelColorByName.set(label.name, label.color);
+      }
+      const referencedLabelNames = new Set<string>();
+      let hasLegacyLabelIds = false;
+      for (const manifestIssue of sourceManifest.issues) {
+        if (manifestIssue.recurring) continue;
+        for (const name of manifestIssue.labelNames ?? []) referencedLabelNames.add(name);
+        if ((manifestIssue.labelIds ?? []).length > 0) hasLegacyLabelIds = true;
+      }
+      const labelIdByName = new Map<string, string>();
+      const existingTargetLabelIds = new Set<string>();
+      if (referencedLabelNames.size > 0 || hasLegacyLabelIds) {
+        const targetLabels = await issues.listLabels(targetCompanyId);
+        const targetLabelByName = new Map(targetLabels.map((label) => [label.name, label]));
+        // A name that differs only in form ("Needs Review", "needs-review") is the same tag.
+        const targetTagByKey = new Map(targetLabels.filter((label) => !label.labelValue).map((label) => [effectiveLabelCatalogKey(label), label]));
+        for (const label of targetLabels) existingTargetLabelIds.add(label.id);
+        const keptColorNames: string[] = [];
+        for (const name of Array.from(referencedLabelNames).sort((left, right) => left.localeCompare(right))) {
+          let existing = targetLabelByName.get(name) ?? targetTagByKey.get(normalizeLabelNameToKvKey(name));
+          if (!existing) {
+            try {
+              const created = await issues.createLabel(targetCompanyId, {
+                name,
+                color: labelColorByName.get(name) ?? DEFAULT_IMPORTED_LABEL_COLOR,
+              });
+              labelIdByName.set(name, created.id);
+              // A later bundle name in another form of the same tag reuses this label.
+              if (!created.labelValue) targetTagByKey.set(effectiveLabelCatalogKey(created), created);
+              continue;
+            } catch (error) {
+              // Another request created this tag after the list above: reuse it as it is.
+              // Only a plain tag can stand in: a task's join to a key/value label is not shown
+              // as a tag, so reusing one would drop the tag while the import succeeds.
+              if (!(error instanceof HttpError) || error.status !== 409) throw error;
+              const current = await issues.listLabels(targetCompanyId);
+              existing = current.find((label) => !label.labelValue && label.name === name)
+                ?? current.find((label) => !label.labelValue && effectiveLabelCatalogKey(label) === normalizeLabelNameToKvKey(name));
+              if (!existing) throw error;
+              targetTagByKey.set(effectiveLabelCatalogKey(existing), existing);
+            }
+          }
+          labelIdByName.set(name, existing.id);
+          const exportedColor = labelColorByName.get(name);
+          if (exportedColor && exportedColor.toLowerCase() !== existing.color.toLowerCase()) {
+            keptColorNames.push(name);
+          }
+        }
+        if (keptColorNames.length > 0) {
+          warnings.push(`Existing label color${keptColorNames.length === 1 ? " was" : "s were"} kept for ${keptColorNames.join(", ")}; the imported bundle used different colors.`);
+        }
+      }
+      return { labelIdByName, existingTargetLabelIds };
+    };
+    let importLabels: Awaited<ReturnType<typeof resolveImportLabels>> | null = null;
     // The agents of the target company as they were BEFORE this import renamed any (the slug -> id links are built from it).
     let preRenameAgents: Awaited<ReturnType<typeof agents.list>> | null = null;
     let targetCompany: {
@@ -5611,6 +5674,10 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
           );
         }
       }
+      // Labels are resolved before the import's first write in an existing company. A label the import cannot
+      // use (409) then refuses it before its other writes (renames, company, skills, agents, projects), so retrying the
+      // same import cannot duplicate what a refused attempt wrote; the tags it did create are reused by name on retry.
+      if (include.issues) importLabels = await resolveImportLabels(targetCompany.id);
       preRenameAgents = await agents.list(targetCompany.id);
       // A person's primary agent keeps its name. Every rename of this import is applied together, in one transaction
       // under the agents' row locks taken in a stable order, before the import's other writes: if the name lock
@@ -6153,65 +6220,7 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
       if (include.issues) {
         const routines = routineService(db);
 
-        // Resolve label names against the target company before creating
-        // issues: reuse existing labels (the target's color wins) and create
-        // the rest from the bundle's definitions. Old bundles carry raw
-        // labelIds instead; those only survive when the id happens to exist
-        // in the target company.
-        const labelColorByName = new Map<string, string>();
-        for (const label of sourceManifest.labels ?? []) {
-          if (!labelColorByName.has(label.name)) labelColorByName.set(label.name, label.color);
-        }
-        const referencedLabelNames = new Set<string>();
-        let hasLegacyLabelIds = false;
-        for (const manifestIssue of sourceManifest.issues) {
-          if (manifestIssue.recurring) continue;
-          for (const name of manifestIssue.labelNames ?? []) referencedLabelNames.add(name);
-          if ((manifestIssue.labelIds ?? []).length > 0) hasLegacyLabelIds = true;
-        }
-        const labelIdByName = new Map<string, string>();
-        const existingTargetLabelIds = new Set<string>();
-        if (referencedLabelNames.size > 0 || hasLegacyLabelIds) {
-          const targetLabels = await issues.listLabels(targetCompany.id);
-          const targetLabelByName = new Map(targetLabels.map((label) => [label.name, label]));
-          // A name that differs only in form ("Needs Review", "needs-review") is the same tag.
-          const targetTagByKey = new Map(targetLabels.filter((label) => !label.labelValue).map((label) => [effectiveLabelCatalogKey(label), label]));
-          for (const label of targetLabels) existingTargetLabelIds.add(label.id);
-          const keptColorNames: string[] = [];
-          for (const name of Array.from(referencedLabelNames).sort((left, right) => left.localeCompare(right))) {
-            let existing = targetLabelByName.get(name) ?? targetTagByKey.get(normalizeLabelNameToKvKey(name));
-            if (!existing) {
-              try {
-                const created = await issues.createLabel(targetCompany.id, {
-                  name,
-                  color: labelColorByName.get(name) ?? DEFAULT_IMPORTED_LABEL_COLOR,
-                });
-                labelIdByName.set(name, created.id);
-                // A later bundle name in another form of the same tag reuses this label.
-                if (!created.labelValue) targetTagByKey.set(effectiveLabelCatalogKey(created), created);
-                continue;
-              } catch (error) {
-                // Another request created this tag after the list above: reuse it as it is.
-                // Only a plain tag can stand in: a task's join to a key/value label is not shown
-                // as a tag, so reusing one would drop the tag while the import succeeds.
-                if (!(error instanceof HttpError) || error.status !== 409) throw error;
-                const current = await issues.listLabels(targetCompany.id);
-                existing = current.find((label) => !label.labelValue && label.name === name)
-                  ?? current.find((label) => !label.labelValue && effectiveLabelCatalogKey(label) === normalizeLabelNameToKvKey(name));
-                if (!existing) throw error;
-                targetTagByKey.set(effectiveLabelCatalogKey(existing), existing);
-              }
-            }
-            labelIdByName.set(name, existing.id);
-            const exportedColor = labelColorByName.get(name);
-            if (exportedColor && exportedColor.toLowerCase() !== existing.color.toLowerCase()) {
-              keptColorNames.push(name);
-            }
-          }
-          if (keptColorNames.length > 0) {
-            warnings.push(`Existing label color${keptColorNames.length === 1 ? " was" : "s were"} kept for ${keptColorNames.join(", ")}; the imported bundle used different colors.`);
-          }
-        }
+        const { labelIdByName, existingTargetLabelIds } = importLabels ?? await resolveImportLabels(targetCompany.id);
 
         const importedIssueIdBySlug = new Map<string, string>();
         const blockedByBySlug = new Map<string, string[]>();
