@@ -1,0 +1,127 @@
+import { randomUUID } from "node:crypto";
+import { copyFile, mkdir, readFile, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import { eq, sql } from "drizzle-orm";
+import { expect } from "vitest";
+import { completionContracts, heartbeatRunEvents, heartbeatRuns, nativeRunFinalizations } from "@paperclipai/db";
+import type { NativeExecutionInputV1 } from "@paperclipai/paperclip-runner";
+import { createNativeSessionBackend, createRunnerdCodexTransport } from "../../vendor/paperclip-runner/index.js";
+import { describeEmbeddedPostgres, fakeCodexAppServer, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
+import { abortRunPreparation, registerPreparationAbortController } from "../adapter-execution-control.js";
+import { AgentDirectoryPreparationDeferral, deferRunForBusyAgentDirectory } from "../heartbeat/agent-directory-busy.js";
+import { closeIdleWarmNativeSessionsForRestart, executePaperclipNativeSession, readNativeSessionIdleWork,
+  reserveWarmNativeInstructionDirectory, warmSessionReleaseWait } from "./native-session-executor.js";
+
+// Same real Runner, socket, Core, database and deterministic provider as the warm retirement trace fixture.
+describeEmbeddedPostgres("admission during a warm close", () => {
+  const fixture = nativeRestartFixture();
+  realProcessIt.each(["already closed", "failed turn", "idle timer"])("keeps the exact owner through collection: %s", async scenario => {
+    const idle = scenario === "idle timer";
+    const first = await fixture.seedRun(`CLOSE-${randomUUID().slice(0, 8)}`);
+    const { db, issueId, runId, native } = first;
+    const { companyId, agentId, runtimeRoot } = fixture.current;
+    const root = join(runtimeRoot, runId), proxy = join(root, "pi-proxy"), report = join(root, "result.json");
+    await mkdir(root);
+    await writeFile(proxy, `#!/bin/sh\nexec '${fakeCodexAppServer}' --state-file '${root}/state.json' --durable-turn-ids --terminal-result-file '${report}'\n`, { mode: 0o700 });
+    const [contract] = await db.select().from(completionContracts).where(eq(completionContracts.issueId, issueId));
+    const execution: NativeExecutionInputV1 = {
+      schema: "paperclip.native-execution-input.v1",
+      binding: { companyId, agentId, issueId, runId, executionWorkspaceId: runId },
+      provider: { kind: "pi_rpc", model: "example/model" },
+      task: { identifier: issueId, title: "Warm close", description: null, prompt: "Finish the task.", workMode: "standard" },
+      workspace: { cwd: root, repoUrl: null, repoRef: null, branchName: null },
+      session: { normalizedSessionId: native.normalizedSessionId, driverKind: "pi_rpc", protocolVersion: 1,
+        lifecyclePolicy: { mode: "warm", idleTimeoutMs: idle ? 100 : 60_000 } },
+      completionContract: { id: contract!.id, sha256: contract!.canonicalSha256, schemaVersion: "paperclip.completion-contract.v1",
+        contract: { ...contract!.contractJson, revision: String(contract!.revision) } } as NativeExecutionInputV1["completionContract"],
+      interactionResponses: [], credentialBindings: [],
+    };
+    await writeFile(report, JSON.stringify({ schema: "paperclip.run_result.v1", reportedWorkDisposition: "done", summary: "Completed.",
+      completionClaim: { contractRevision: execution.completionContract.contract.revision, objectiveSatisfied: true,
+        criteria: execution.completionContract.contract.criteria.map(c => ({ criterionId: c.id, status: "satisfied", evidenceRefs: [] })), remainingWork: [] },
+      evidence: [], verification: [], artifacts: [], attentionRequests: [] }));
+    await db.update(heartbeatRuns).set({ runnerProfileJson: { ...first.preparedProfile, nativeExecutionInput: execution } })
+      .where(eq(heartbeatRuns.id, runId));
+    // A real accepted result and an invalidated wake binding, not a thrown exception in a substitute session.
+    if (!idle) await db.execute(sql.raw(`create or replace function change_wake_after_accept() returns trigger language plpgsql as $$
+      begin update heartbeat_runs set context_snapshot = context_snapshot || jsonb_build_object('paperclipWake',
+        jsonb_build_object('externalChatProvider','slack','fallbackFetchNeeded',true,'checkedOutByHarness',true,
+        'commentIds',jsonb_build_array(new.id),'latestCommentId',new.id,'commentWindow',jsonb_build_object('requestedCount',1)))
+        where id=new.run_id; return new; end $$;
+      create or replace trigger change_wake_after_accept after insert on native_run_results for each row
+      when (new.run_id = '${runId}'::uuid) execute function change_wake_after_accept()`));
+    const runner = createRunnerdCodexTransport({ ...fixture.transportOptions(first, join(root, "session")),
+      provider: "pi_rpc", piProxyPath: proxy, piRpcModel: "example/model", lifecyclePolicy: execution.session.lifecyclePolicy });
+    const backend = createNativeSessionBackend(execution, { runnerInstanceId: native.runnerInstanceId, codexTransportFactory: () => runner.transport });
+    const source = join(root, "working"), saved = join(root, "collected");
+    await writeFile(source, "instruction data");
+    const started = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+    let collected = false, refused = false;
+    const original = warmSessionReleaseWait.closeTimeoutMs;
+    const cleanup = { postResultWarmReleaseTimeoutMs: 1_000 };
+    try {
+      const outcome = executePaperclipNativeSession({ db, execution, backend, runnerInstanceId: native.runnerInstanceId, ...cleanup,
+        instructionWorkingCopy: { runId, root, checkpointWarm: async () => true, hasChanges: async () => false,
+          collectStopped: async () => { started.resolve(); await release.promise; await copyFile(source, saved); collected = true; } },
+        onEvent: async event => { if (event.eventType === "native.post_result_failure") refused = true; },
+      }).then(() => "succeeded", (err: Error) => err.message);
+      if (idle) expect(await outcome).toBe("succeeded");
+      else await Promise.race([started.promise, outcome.then(value => { throw new Error(`did not reach close: ${value}`); })]);
+      await started.promise;
+      expect(refused).toBe(!idle);
+      if (scenario === "already closed") release.resolve();
+      if (!idle) expect(await outcome).toBe("native_session_lease_lost");
+      expect(collected).toBe(scenario === "already closed");
+      const [accepted] = await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, runId));
+      expect(accepted!.resultId).toBeTruthy();
+      expect(accepted!.leaseOwner).toBeNull();
+      const check = async (action: "finish" | "deadline" | "stop" | "lease_lost") => {
+        const next = randomUUID(), controller = new AbortController();
+        await db.insert(heartbeatRuns).values({ id: next, companyId, agentId, invocationSource: "assignment",
+          status: "running", runtimeMode: "legacy", contextSnapshot: { issueId } });
+        const unregister = registerPreparationAbortController(next, controller);
+        warmSessionReleaseWait.closeTimeoutMs = action === "deadline" ? 250 : 5_000;
+        try {
+          const wait = reserveWarmNativeInstructionDirectory({ companyId, agentId, runId: next, previousRunId: runId,
+            canReuse: async () => { throw new Error("admission reused a closing session"); } }).catch((error: Error) => error);
+          if (action === "deadline") {
+            const error = await wait;
+            expect(error).toMatchObject({ code: "predecessor_close_pending" });
+            expect(error).toBeInstanceOf(AgentDirectoryPreparationDeferral);
+            expect(await deferRunForBusyAgentDirectory(db, { run: { companyId, id: next }, error,
+              schedule: () => { throw new Error("not admitted"); }, record: async () => {} })).toBe("pre_admission");
+          }
+          if (scenario !== "already closed") {
+            await expect.poll(async () => (await db.select().from(heartbeatRunEvents).where(eq(heartbeatRunEvents.runId, next)))
+              .map(row => ({ type: row.eventType, payload: row.payload }))).toMatchObject([{ type: "native.predecessor_close_wait",
+              payload: { predecessorRunId: runId, closeKind: idle ? "idle_timer" : "failed_turn", boundMs: warmSessionReleaseWait.closeTimeoutMs } }]);
+            expect(collected).toBe(false);
+            expect(readNativeSessionIdleWork()).toBe("present");
+          }
+          if (action === "finish") {
+            release.resolve();
+            expect(await wait).toBeNull();
+          } else if (action !== "deadline") {
+            if (action === "stop") expect(abortRunPreparation(next, "stop")).toBe(true);
+            else controller.abort(new Error("lease_lost"));
+            expect(await wait).toBe(controller.signal.reason);
+          }
+        } finally { unregister(); }
+      };
+      if (scenario !== "already closed") {
+        await check("deadline");
+        await check("stop");
+        await check("lease_lost");
+      }
+      await check("finish");
+      expect(await readFile(saved, "utf8")).toBe("instruction data");
+      await expect.poll(readNativeSessionIdleWork).toBe("none");
+    } finally {
+      warmSessionReleaseWait.closeTimeoutMs = original;
+      release.resolve();
+      await expect.poll(readNativeSessionIdleWork).toBe("none");
+      await closeIdleWarmNativeSessionsForRestart();
+      await runner.transport.close();
+    }
+  });
+});
