@@ -69,6 +69,10 @@ async function undeliveredCommentIds(
       and ${heartbeatRuns.agentId} = ${agentId}::uuid
       and ${heartbeatRuns.contextSnapshot}->>'issueId' = ${issueId}
       and not (${heartbeatRuns.status} = 'cancelled' and ${heartbeatRuns.startedAt} is null)
+      -- A run a person's Stop ended before its first turn (settleStartupStop's startupCancellation) took nothing.
+      and not (${heartbeatRuns.status} = 'cancelled' and ${heartbeatRuns.resultJson}->'startupCancellation' is not null
+        and ${heartbeatRuns.resultJson}->>'cancelledByActorType' = 'user'
+        and coalesce(${heartbeatRuns.resultJson}->>'firstTurnDispatchCommitted', 'false') <> 'true')
       and not coalesce(${heartbeatRuns.status} = 'cancelled' and ${heartbeatRuns.errorCode} = 'workspace_busy'
         and ${heartbeatRuns.resultJson}#>>'{executionRecovery,kind}' = 'workspace_wait'
         and ${heartbeatRuns.resultJson}#>'{executionRecovery,providerWorkStarted}' = 'false'::jsonb, false)
