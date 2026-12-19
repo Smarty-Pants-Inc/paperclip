@@ -51,7 +51,7 @@ import { wakeBecameFreshContinuation } from "./wake-became-fresh-continuation.js
 import { continueSweepTaskFromSavedWork } from "./sweep-saved-work-continuation.js";
 import { personStopOutcome } from "../person-stop-result.js";
 import { runStopPresentationJson } from "../run-cancellation.js";
-import { readWorkspaceWait } from "./workspace-wait.js";
+import { originalWorkspaceWaiter, readWorkspaceWait, staleWorkspaceHolderId } from "./workspace-wait.js";
 import type { WakeupOptions } from "../heartbeat/run-preparation.js";
 import { isSetupFailureBeforeProviderWork, setupFailureBeforeProviderWorkSql } from "../continuation-cause.js";
 import { STRANDED_CONTINUATION_MAX_AGE_MS, STRANDED_KIND, STRANDED_PRE_PROVIDER_SETUP_MAX_AGE_MS, strandedHoldContinuesAutomatically,
@@ -118,7 +118,7 @@ function chatFailedBeforeProviderWork(latest: RunRow | null, issue: Pick<IssueRo
 }
 
 type RunRow = Pick<typeof heartbeatRuns.$inferSelect, "id" | "status" | "agentId" | "runtimeMode" | "errorCode" | "error" | "finishedAt"
-  | "scheduledRetryAt" | "controllerBootId" | "controllerLeaseExpiresAt" | "controllerProcess" | "resultJson"> & { issueId: string; workspaceHolderId?: string | null };
+  | "scheduledRetryAt" | "controllerBootId" | "controllerLeaseExpiresAt" | "controllerProcess" | "resultJson"> & { issueId: string; workspaceHolderId?: string | null; workspaceWaiterId?: string | null };
 
 function responseWaitCandidate(run: RunRow) {
   if (run.status === "succeeded") return run.id;
@@ -287,6 +287,9 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
             r.error, r.finished_at as "finishedAt", r.scheduled_retry_at as "scheduledRetryAt",
             r.controller_boot_id as "controllerBootId", r.controller_lease_expires_at as "controllerLeaseExpiresAt",
             r.controller_process as "controllerProcess",
+            case when r.status = 'cancelled' and r.runtime_mode = 'legacy' and r.error_code = 'issue_waiting_for_response'
+              and r.context_snapshot->>'workspaceWaitIssueId' = requested.id
+              then r.context_snapshot->>'workspaceWaiterId' end as "workspaceWaiterId",
             case when r.status = 'failed' and r.error_code = 'configuration_incomplete'
               and r.result_json#>>'{configurationIncomplete,reason}' = 'shared_realization_unsupported'
               and r.result_json#>'{configurationIncomplete,holderStale}' = 'true'::jsonb
@@ -493,7 +496,15 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
     // A later-created workspace waiter cannot supersede the holder's input
     // wait. Both the initial read and the locked claim verify the receipt on
     // their own connection, including its company, task, agent and newer input.
-    const candidates = rowsOf<RunRow>(latestRuns).map(responseWaitCandidate).filter((id): id is string => id !== null);
+    const waiters = new Map<string, NonNullable<Awaited<ReturnType<typeof originalWorkspaceWaiter>>>>();
+    for (const run of latestByIssue.values()) {
+      if (!run.workspaceWaiterId) continue;
+      const waiter = await originalWorkspaceWaiter(database, companyId, run.issueId, run.agentId, run.workspaceWaiterId);
+      if (!waiter) continue;
+      run.workspaceHolderId = staleWorkspaceHolderId(waiter.resultJson?.configurationIncomplete);
+      waiters.set(run.id, waiter);
+    }
+    const candidates = [...latestByIssue.values()].map(responseWaitCandidate).filter((id): id is string => id !== null);
     const boardWaitRunIds = new Set((candidates.length ? await database.select({ runId: nativeRunFinalizations.runId })
       .from(nativeRunFinalizations).innerJoin(statusDecisions, and(
         eq(statusDecisions.id, nativeRunFinalizations.decisionId),
@@ -530,7 +541,7 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
       const ownedRuns = ownedRunsByIssue.get(issue.id)!;
       const latest = latestByIssue.get(issue.id) ?? null;
       const workspace = latest?.workspaceHolderId && latest.agentId === issue.assigneeAgentId
-        ? await readWorkspaceWait(database, issue, latest, latest.workspaceHolderId) : null;
+        ? await readWorkspaceWait(database, issue, waiters.get(latest.id) ?? latest, latest.workspaceHolderId) : null;
       const waitRunId = latest?.status === "succeeded" ? latest.id : workspace && !workspace.owed ? workspace.holder.id : null;
       const latestFinishedAt = latest?.finishedAt ? new Date(latest.finishedAt) : null;
       const leaseUntil = latest?.controllerLeaseExpiresAt ? new Date(latest.controllerLeaseExpiresAt) : null;
@@ -554,7 +565,7 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
         activeRuns: ownedRuns,
         latestRun: latest ? {
           id: latest.id, status: latest.status, runtimeMode: latest.runtimeMode, errorCode: latest.errorCode, finishedAt: latestFinishedAt,
-          ...(workspace ? { workspaceWait: true } : {}),
+          ...(workspace || (latest.workspaceWaiterId && latest.agentId === issue.assigneeAgentId) ? { workspaceWait: true } : {}),
           boardResponseWaiting: waitRunId !== null && boardWaitRunIds.has(waitRunId) && issue.status === "in_progress"
             && latest.agentId === issue.assigneeAgentId && (await hasCommittedNativeBoardResponseWait(database, {
               companyId, issueId: issue.id, runId: waitRunId, agentId: latest.agentId,
@@ -828,7 +839,7 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
       const heldUntil = facts.latestRun
         ? await automaticRunCreationHeldUntil(db, issue.companyId, { issueId: issue.id, sourceRunId: facts.latestRun.id }) : null;
       if (heldUntil) return { verdict, outcome: "deferred_rate_limit", retryAt: heldUntil };
-      claimed = await claimContinuation(issue, at);
+      claimed = await claimContinuation(issue, at, facts.latestRun);
     } finally {
       if (claimed?.kind !== "claimed") pace?.release();
     }
@@ -841,7 +852,10 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
       await settleContinuationActivity(claimed, claimed.reason, "restored_to_review");
       return { verdict: claimed.verdict, outcome: "repaired", retryAt: null };
     }
-    const fresh = await continueFromSavedWork(issue, facts, at, claimed);
+    // A withheld workspace wake never started provider work. Its backstop
+    // must pass the same locked wait check, not record a fresh turn first.
+    const fresh = facts.latestRun?.workspaceWait && facts.latestRun.status === "cancelled"
+      ? null : await continueFromSavedWork(issue, facts, at, claimed);
     if (fresh?.kind === "continued") {
       await settleContinuationActivity(claimed, claimed.reason, "queued", { continuedFromSavedWork: "true" });
       return { verdict: claimed.verdict, outcome: "repaired", retryAt: claimed.nextCheckAt };
@@ -1008,7 +1022,7 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
    * same time waits on the lock and then sees the claim, so one violation
    * produces one continuation.
    */
-  async function claimContinuation(issue: IssueRow, at: Date):
+  async function claimContinuation(issue: IssueRow, at: Date, observed: AssignedWorkFacts["latestRun"]):
     Promise<Claimed | { kind: "capped" | "spaced"; retryAt: Date } | { kind: "changed" }> {
     const publications: ActivityPublication[] = [];
     return db.transaction(async tx => {
@@ -1022,6 +1036,8 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
         from heartbeat_runs r where r.company_id = ${issue.companyId} and r.status = 'queued'
           and (r.context_snapshot->>'issueId') = ${issue.id}`));
       const fresh = (await loadFacts(issue.companyId, [current], { database: tx as unknown as Db, proveOwners: false })).get(current.id)!;
+      if ((observed?.workspaceWait || fresh.latestRun?.workspaceWait) &&
+        (observed?.id !== fresh.latestRun?.id || observed?.workspaceWait !== fresh.latestRun?.workspaceWait)) return { kind: "changed" as const };
       const verdict = evaluateAssignedWork(fresh, at);
       let stalledFence: Claimed["stalledFence"] = null;
       if (verdict.kind !== "violation" || verdict.stale || verdict.reason === "run_owner_gone" || verdict.reason === "native_run_stalled"

@@ -44,7 +44,7 @@ import { hasCommittedNativePlanWait } from "../native-runtime/native-plan-wait.j
 import { ensureNativePlanReviewCard } from "../native-runtime/native-plan-review-card.js";
 import { hasCommittedNativeConversationTurnWait, hasCommittedNativeResponseWakeWait } from "../native-runtime/native-response-wake-wait.js";
 import { listExternalReviewWaits } from "../native-runtime/external-review-wait.js";
-import { isNativeWorkspaceExportRepairCause, isUuidLike } from "@paperclipai/shared";
+import { isNativeWorkspaceExportRepairCause } from "@paperclipai/shared";
 import { pendingExternalConversationSettlement, settleSlackConversation } from "../slack-conversation-lifecycle.js";
 import { externalConversationStateSql } from "../slack-conversation-state.js";
 import { isIssueReviewPathRecoveryRun } from "./review-path-recovery.js";
@@ -163,7 +163,8 @@ import { appendHeartbeatRunEvent } from "../heartbeat-run-events.js";
 import type { StagedRunEvent } from "../heartbeat/run-lifecycle.js";
 import { emitAgentTaskRun } from "../agent-task-run-telemetry.js";
 import { budgetService, budgetServiceInTransaction } from "../budgets.js";
-import { issueRunColumns, readWorkspaceWait, verifiedNativeReviewWait } from "./workspace-wait.js";
+import { issueRunColumns, originalWorkspaceWaiter, readWorkspaceWait, staleWorkspaceHolderId,
+  verifiedLegacyWorkspaceWait, verifiedNativeReviewWait } from "./workspace-wait.js";
 import { hasPendingLinkedApproval } from "../issue-approvals.js";
 import { pendingParkedInputCondition } from "../native-runtime/native-predispatch-input.js";
 import { isBoardOwnedBudgetBlock } from "../budget-block-ownership.js";
@@ -2330,7 +2331,7 @@ export function recoveryService(
         }
         if (deps.scheduleRecoveryRetry) {
           const scheduling: StrandedRecoveryOutcome = {};
-          const retry = await deps.scheduleRecoveryRetry(predecessor.id, scheduling);
+          const retry = await deps.scheduleRecoveryRetry(predecessor.id, scheduling, input.workspaceWait);
           if (retry) return retry;
           if (input.outcome && scheduling.continuationRefused) input.outcome.continuationRefused = true;
           // A spent budget is the one "no retry" the sweeper must not wait
@@ -4992,11 +4993,9 @@ export function recoveryService(
   async function strandedWorkspaceRun(issue: RecoveryIssue, run: LatestIssueRun, participantId?: string) {
     const ordinary = { latest: run, holder: null, workspaceWait: undefined, stopped: false, owed: false };
     if (run?.status !== "failed" || run.errorCode !== "configuration_incomplete") return ordinary;
-    const gap = readConfigurationIncompletePayload(run);
     // The actual failure takes precedence: a missing secret on a workspace
     // retry still needs the secret step, regardless of the earlier wait.
-    if (gap?.reason !== "shared_realization_unsupported" || gap.holderStale !== true) return ordinary;
-    const holderId = readNonEmptyString(gap.holderRunId);
+    const holderId = staleWorkspaceHolderId(readConfigurationIncompletePayload(run));
     const pair = holderId && await readWorkspaceWait(db, issue, run, holderId);
     if (!pair) return ordinary;
     const { holder, stopped, owed } = pair;
@@ -5037,6 +5036,30 @@ export function recoveryService(
       return { latest: holder, holder: null, workspaceWait, stopped, owed };
     }
     return { latest: run, holder, workspaceWait, stopped, owed };
+  }
+
+  // Approval can cancel a workspace successor before or after runtime selection.
+  // Keep that successor as the budget source, but recover the original wait for
+  // the locked check. A missing binding never falls through to ordinary retry.
+  async function workspaceRecoverySource(issue: RecoveryIssue, run: LatestIssueRun, participantId?: string) {
+    if (run?.status !== "cancelled" || run.errorCode !== "issue_waiting_for_response" ||
+      run.contextSnapshot?.workspaceWaitIssueId !== issue.id || (issue.status === "in_review" && !participantId) ||
+      (run.runtimeMode === "native" && (!participantId || run.scheduledRetryReason !== "transient_failure"))) {
+      return strandedWorkspaceRun(issue, run, participantId);
+    }
+    const { id: runId, rowVersion: version, agentId, contextSnapshot } = run;
+    const stage = participantId ? parseIssueExecutionState(issue.executionState)?.currentStageId : null;
+    const skip = { latest: run, holder: null, workspaceWait: undefined, stopped: true, owed: false };
+    if (!version || agentId !== (participantId ?? issue.assigneeAgentId) || (participantId && !stage) ||
+      stage !== (contextSnapshot?.workspaceReviewStageId ?? null)) return skip;
+    const waiter = await originalWorkspaceWaiter(db, issue.companyId, issue.id, agentId, contextSnapshot?.workspaceWaiterId);
+    const original = await strandedWorkspaceRun(issue, waiter, participantId);
+    const guard = original.workspaceWait;
+    if (!guard || original.stopped) return skip;
+    const verify = run.runtimeMode === "native" ? verifiedNativeReviewWait : verifiedLegacyWorkspaceWait;
+    const workspaceWait: StrandedWorkspaceRetry = { ...guard, stillNeeded: async tx =>
+      await guard.stillNeeded(tx) && await verify(tx, { companyId: issue.companyId, issueId: issue.id, agentId, runId, version }) };
+    return { latest: run, holder: null, workspaceWait, stopped: false, owed: original.owed };
   }
 
   async function reconcileStrandedAssignedIssues(opts?: {
@@ -5207,7 +5230,7 @@ export function recoveryService(
         continue;
       }
 
-      const stranded = await strandedWorkspaceRun(issue, await getLatestIssueRun(issue.companyId, issue.id));
+      const stranded = await workspaceRecoverySource(issue, await getLatestIssueRun(issue.companyId, issue.id));
       if (stranded.stopped) { result.skipped += 1; continue; }
       let latestRun = stranded.latest;
       await deps.afterStrandedLatestRunRead?.({ issueId: issue.id, runId: latestRun?.id ?? null });
@@ -5449,7 +5472,7 @@ export function recoveryService(
       }
 
       const participant = issue.status === "in_review" && participantAgentId
-        ? await strandedWorkspaceRun(issue, await getLatestIssueRunForAgent(issue.companyId, issue.id, participantAgentId), participantAgentId)
+        ? await workspaceRecoverySource(issue, await getLatestIssueRunForAgent(issue.companyId, issue.id, participantAgentId), participantAgentId)
         : null;
       if (participant?.stopped) { result.skipped += 1; continue; }
       const participantLatestRunForRecovery = participant?.latest ?? null;
@@ -5643,10 +5666,10 @@ export function recoveryService(
       // otherwise use the same bounded scheduler and predecessor claim.
       const { holder, workspaceWait, owed } = participant ?? stranded;
       const refusals: StagedRunEvent[] = [];
-      const withheldReview = issue.status === "in_review" && executionRecoverySource?.runtimeMode === "native" &&
-        executionRecoverySource.status === "cancelled" && executionRecoverySource.errorCode === "issue_waiting_for_response" &&
-        executionRecoverySource.scheduledRetryReason === "transient_failure" && executionRecoverySource.contextSnapshot?.workspaceWaitIssueId === issue.id;
-      await using skipped = holder || withheldReview ? new AsyncDisposableStack() : null;
+      const withheld: StrandedWorkspaceRetry | undefined = workspaceWait && executionRecoverySource?.status === "cancelled"
+        ? { ...workspaceWait, stageRefusal: write => refusals.push(write) } : undefined;
+      if (withheld && !owed && issue.monitorNextCheckAt) { result.skipped += 1; continue; }
+      await using skipped = holder || withheld ? new AsyncDisposableStack() : null;
       // A skipped handoff (e.g. a late Stop) still records the scheduler's verdict.
       skipped?.defer(async () => {
         for (const write of refusals) {
@@ -5865,6 +5888,7 @@ export function recoveryService(
             reason: "issue_continuation_needed",
             retryReason: "issue_continuation_needed",
             source: "issue.interaction_continuation_recovery",
+            workspaceWait: withheld,
             retryOfRunId:
               latestPostResolutionRun?.id ??
               acceptedContinuationInteraction.sourceRunId ??
@@ -6035,30 +6059,6 @@ export function recoveryService(
         }
 
         const reviewOutcome: StrandedRecoveryOutcome = {};
-        // A transient workspace retry can be withheld *after* native selection.
-        // Keep ordinary native failures out of automatic replay. Only the same
-        // pending reviewer may continue a verified, unstarted retry, under
-        // both its predecessor claim and the original workspace pair's guard.
-        let withheld: StrandedWorkspaceRetry | undefined;
-        if (withheldReview) {
-          const { id: runId, rowVersion: version, contextSnapshot } = participantLatestRun;
-          const waiterId = readNonEmptyString(contextSnapshot?.workspaceReviewWaiterId);
-          const stage = pendingExecutionState.currentStageId;
-          if (!stage || stage !== contextSnapshot?.workspaceReviewStageId || !waiterId || !isUuidLike(waiterId) || !version) {
-            result.skipped += 1;
-            continue;
-          }
-          const [waiter] = await db.select(issueRunColumns).from(heartbeatRuns).where(and(
-            eq(heartbeatRuns.companyId, issue.companyId), eq(heartbeatRuns.id, waiterId),
-            eq(heartbeatRuns.issueId, issue.id), eq(heartbeatRuns.agentId, participantAgentId),
-          ));
-          const original = await strandedWorkspaceRun(issue, waiter, participantAgentId);
-          const guard = original.workspaceWait;
-          if (!guard || original.stopped) { result.skipped += 1; continue; }
-          withheld = { ...guard, stageRefusal: write => refusals.push(write),
-            stillNeeded: async tx => await guard.stillNeeded(tx) &&
-              await verifiedNativeReviewWait(tx, { companyId: issue.companyId, issueId: issue.id, agentId: participantAgentId, runId, version }) };
-        }
         const queued = withheld ? await deps.scheduleRecoveryRetry?.(participantLatestRun.id, reviewOutcome, withheld)
           : await enqueueStrandedIssueRecovery({
           issueId: issue.id,
@@ -6194,6 +6194,7 @@ export function recoveryService(
           reason: "issue_assignment_recovery",
           retryReason: "assignment_recovery",
           source: "issue.assignment_recovery",
+          workspaceWait: withheld,
           retryOfRunId: latestRun.id,
           outcome: dispatchOutcome,
         });
@@ -6212,6 +6213,7 @@ export function recoveryService(
           // loop's check.
           const updated = await escalateStrandedAssignedIssue({
             issue,
+            workspaceWait: withheld, refusals,
             previousStatus: "todo",
             latestRun,
             notice: buildNoRunningExecutionNoticeSeed({
@@ -6688,6 +6690,7 @@ export function recoveryService(
         reason: "issue_continuation_needed",
         retryReason: "issue_continuation_needed",
         source: "issue.continuation_recovery",
+        workspaceWait: withheld,
         retryOfRunId: latestRun?.id ?? issue.checkoutRunId ?? null,
         outcome: recoveryOutcome,
       });
@@ -6709,6 +6712,7 @@ export function recoveryService(
           issue,
           previousStatus: "in_progress",
           latestRun,
+          workspaceWait: withheld, refusals,
           notice: recoveryOutcome.retryExhausted
             ? buildNoRunningExecutionNoticeSeed({
                 status: "in_progress",
@@ -7686,8 +7690,8 @@ export function recoveryService(
       if (!issue || issue.assigneeAgentId !== agentId) return null;
       const waiter = await getLatestIssueRun(guard.companyId, issue.id);
       if (waiter?.id !== guard.withoutSuccessorOfRunId) return null;
-      const { workspaceWait } = await strandedWorkspaceRun(issue, waiter);
-      if (!workspaceWait) return null;
+      const { workspaceWait, stopped } = await workspaceRecoverySource(issue, waiter);
+      if (!workspaceWait || stopped) return null;
       return deps.enqueueWakeup(agentId, { ...opts, issueStateGuard: { ...guard, workspaceWait } });
     },
     liveRunExecutions: deps.liveRunExecutions,

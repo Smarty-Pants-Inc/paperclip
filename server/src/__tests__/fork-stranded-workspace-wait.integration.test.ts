@@ -338,7 +338,7 @@ describe("a stranded task waiting for a shared workspace", () => {
       expect(await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, f.issueId))).toHaveLength(0);
     });
 
-  it.each(["scheduler", "productive", "assigned", "late check", "holder Stop", "clear"] as const)(
+  it.each(["scheduler", "productive", "assigned", "late check", "late execution", "holder Stop", "clear backstop", "clear"] as const)(
     "retains the cancelled assignee's workspace evidence at readmission: %s", async scenario => {
       const f = await seed("retry");
       const heartbeat = heartbeatService(db);
@@ -364,19 +364,29 @@ describe("a stranded task waiting for a shared workspace", () => {
       const check = () => db.update(issues).set({ monitorNextCheckAt: new Date(Date.now() + 86_400_000) }).where(eq(issues.id, f.issueId));
       if (scenario === "holder Stop") await db.update(heartbeatRuns).set({ resultJson: { personStop: { userId: "board" } } })
         .where(eq(heartbeatRuns.id, f.holderId));
-      else if (scenario !== "late check" && scenario !== "clear") await check();
-      if (scenario === "late check" || scenario === "holder Stop") {
+      else if (scenario === "scheduler" || scenario === "productive" || scenario === "assigned") await check();
+      if (scenario === "late check" || scenario === "late execution" || scenario === "holder Stop" || scenario === "clear backstop") {
         const recovery = recoveryService(db, { enqueueWakeup: async (agentId, opts) => {
           if (scenario === "late check") await check();
+          if (scenario === "late execution") await db.insert(heartbeatRunEvents).values({ companyId: f.companyId,
+            runId: run.id, agentId: f.agentId, eventType: "turn.started", seq: 9999 });
           return heartbeat.wakeup(agentId, opts);
         } });
         const backstop = await recovery.assignedWork.checkIssue(f);
-        if (scenario === "late check") expect.soft(backstop?.outcome).toBe("enqueue_refused");
-        else expect.soft(backstop?.verdict).toMatchObject({ kind: "ok", reason: "user_stop" });
+        if (scenario === "holder Stop") expect(backstop?.verdict).toMatchObject({ kind: "ok", reason: "user_stop" });
+        else if (scenario === "clear backstop") {
+          expect(backstop?.outcome).toBe("repaired");
+          expect(await work()).toMatchObject([{ status: "queued", contextSnapshot: { previousRunId: run.id, workspaceWaitIssueId: f.issueId } }]);
+        } else expect(backstop?.outcome).toBe("enqueue_refused");
+        if (scenario === "late execution") {
+          expect(await work()).toHaveLength(0);
+          return; // The retained turn now requires reconciliation, not Retry.
+        }
       }
       await sweep();
       await sweep();
-      expect((await work()).map(r => [r.status, r.retryOfRunId])).toEqual(scenario === "clear" ? [["scheduled_retry", run.id]] : []);
+      expect((await work()).map(r => [r.status, r.retryOfRunId])).toEqual(scenario === "clear" ? [["scheduled_retry", run.id]]
+        : scenario === "clear backstop" ? [["queued", null]] : []);
       expect(await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, f.issueId))).toHaveLength(0);
     });
 

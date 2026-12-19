@@ -75,6 +75,7 @@ import { parseObject } from "../../adapters/utils.js";
 import { logActivity } from "../activity-log.js";
 import { readContinuationAttempt } from "../recovery/index.js";
 import type { StrandedWorkspaceRetry } from "../recovery/service.js";
+import { workspaceWaitContext } from "../recovery/run-context-read.js";
 import { transientRetryWithinTaskCap } from "../recovery/task-automatic-attempts.js";
 import { withRecoveryContext } from "../recovery/status-only-context.js";
 import {
@@ -865,10 +866,7 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
         executionRetryAccounting: accountingForScheduledRetry(run, retryReason, schedule.attempt, now),
         retryOfRunId: run.id,
         // The normal transient backoff must not outlive a newly linked approval.
-        ...(opts?.workspaceWait ? { workspaceWaitIssueId: opts.workspaceWait.issueId,
-          // Keep the original failed waiter across successive pre-dispatch refusals.
-          workspaceReviewStageId: opts.workspaceWait.reviewStageId,
-          workspaceReviewWaiterId: opts.workspaceWait.reviewStageId ? opts.workspaceWait.waiterId : undefined } : {}),
+        ...(opts?.workspaceWait ? workspaceWaitContext(opts.workspaceWait) : {}),
         ...(opts?.preserveWakeContext
           ? { preparationWait: { kind: retryReason, attempt: schedule.attempt, nextAttemptAt: schedule.dueAt.toISOString() } }
           : { wakeReason, retryReason }),

@@ -1,6 +1,7 @@
 import { agentWakeupRequests, heartbeatRuns, type Db, type issues } from "@paperclipai/db";
 import { pendingParkedInputCondition } from "../native-runtime/native-predispatch-input.js";
 import { isCancelledNativeStartup } from "../cancelled-native-startup.js";
+import { isPreDispatchReviewWaitVerified } from "../pre-dispatch-review-wait.js";
 import { nativeRunHasNoProviderWork } from "../native-runtime/native-session-resume.js";
 import { lockSourceCoordinator } from "../source-coordinator-lock.js";
 import { hasRequiredWorkspaceRecovery } from "../workspace-restore-recovery-state.js";
@@ -20,6 +21,35 @@ export const issueRunColumns = {
   retryOfRunId: heartbeatRuns.retryOfRunId, scheduledRetryReason: heartbeatRuns.scheduledRetryReason,
   runnerProfileJson: heartbeatRuns.runnerProfileJson, runtimeMode: heartbeatRuns.runtimeMode, controllerBootId: heartbeatRuns.controllerBootId,
 };
+
+export function staleWorkspaceHolderId(gap: unknown) {
+  const failure = gap as { reason?: unknown; holderStale?: unknown; holderRunId?: unknown } | null;
+  return failure?.reason === "shared_realization_unsupported" && failure.holderStale === true && typeof failure.holderRunId === "string"
+    ? failure.holderRunId.trim() : null;
+}
+
+export async function originalWorkspaceWaiter(db: Db, companyId: string, issueId: string, agentId: string, id: unknown) {
+  if (typeof id !== "string" || !isUuidLike(id)) return null;
+  const { runnerProfileJson: _unused, ...columns } = issueRunColumns;
+  const [waiter] = await db.select(columns).from(heartbeatRuns).where(and(
+    eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, id), eq(heartbeatRuns.issueId, issueId),
+    eq(heartbeatRuns.agentId, agentId), eq(heartbeatRuns.status, "failed"), eq(heartbeatRuns.errorCode, "configuration_incomplete"),
+  ));
+  return waiter ?? null;
+}
+
+// A scheduled row is legacy until runtime selection. Recheck the cancellation
+// and retained execution evidence while admission owns the task and run.
+export async function verifiedLegacyWorkspaceWait(tx: Db, scope: {
+  companyId: string; issueId: string; agentId: string; runId: string; version: string;
+}) {
+  const [run] = await tx.select().from(heartbeatRuns).where(and(
+    eq(heartbeatRuns.companyId, scope.companyId), eq(heartbeatRuns.agentId, scope.agentId), eq(heartbeatRuns.id, scope.runId),
+    eq(heartbeatRuns.issueId, scope.issueId), eq(recoveryRunVersionColumn, scope.version),
+  )).for("update");
+  return Boolean(run && !recordedUserStop(run) && !personStopOutcome(run.resultJson) && !hasRequiredWorkspaceRecovery(run.resultJson)
+    && await isPreDispatchReviewWaitVerified(tx, run));
+}
 
 /** Called with the issue locked. Selection persisted native state, not a
  * provider turn. Require both the dispatch refusal and settled preparation;
