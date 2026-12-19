@@ -1096,9 +1096,10 @@ suite("the final text of a chat run that makes its own card or ends yielded", ()
     expect(decided).toEqual({ successors: 2, opening: 1, steer: 1, inOrder: true, outcomeWakes: 1, outcomeInputs: 0, freshSession: false });
   }, 60_000);
 
-  // A person cancels or withdraws the card over HTTP. The serving release woke the agent with the card's own close (its id, kind and 'cancelled'
-  // status, bound to its message), which the native run presents as the typed close. The held messages come back on one wake: that wake carries the
-  // same close, so the agent still gets it, once, with the messages.
+  // A person cancels or withdraws the card over HTTP while a later run of the chat is live. The serving release woke the agent with the card's own
+  // close (its id, kind and 'cancelled' status, bound to its message), which the native run presents as the typed close. The held messages come back
+  // on one wake, waiting behind the live run: that wake carries the same close, and so does the run it becomes when the live run ends, so the agent
+  // still gets it, once, with the messages.
   it.each([["cancel", "the person"], ["withdraw", "the person"], ["withdraw", "another member"]] as const)(
     "the held messages come back with the card's typed close when it is closed over HTTP (%s by %s)", async (how, by) => {
     const settled = await chatRun({ disposition: "yielded", ownCard: true, parked: true, ackedSteer: "read", progressNote: true, parkedCardRecorded: true, drain: true });
@@ -1110,7 +1111,11 @@ suite("the final text of a chat run that makes its own card or ends yielded", ()
     }
     await db.update(companies).set({ defaultResponsibleUserId: settled.userId }).where(eq(companies.id, settled.companyId));
     await db.update(agents).set({ runtimeConfig: { heartbeat: { maxConcurrentRuns: 1 } } }).where(eq(agents.id, settled.agentId));
-    await db.insert(heartbeatRuns).values({ companyId: settled.companyId, agentId: settled.agentId, status: "running", invocationSource: "on_demand", startedAt: new Date() });
+    // A later live run of the chat holds the chat's execution.
+    const [live] = await db.insert(heartbeatRuns).values({ companyId: settled.companyId, agentId: settled.agentId, nativeIssueId: settled.issueId,
+      runtimeMode: "native", status: "running", startedAt: new Date(), responsibleUserId: settled.userId,
+      contextSnapshot: { issueId: settled.issueId, conversationSessionGeneration: 1 } }).returning();
+    await db.update(issues).set({ executionRunId: live!.id, executionLockedAt: new Date() }).where(eq(issues.id, settled.issueId));
     const app = express();
     app.use(express.json(), (req, _res, next) => {
       (req as unknown as { actor: unknown }).actor = { type: "board", userId: actorUserId, companyIds: [settled.companyId], source: "session", isInstanceAdmin: true };
@@ -1127,9 +1132,17 @@ suite("the final text of a chat run that makes its own card or ends yielded", ()
       .toEqual({ interactionId: settled.cardId, interactionKind: "ask_user_questions", interactionStatus: "cancelled", sourceCommentId: settled.steerId });
     // No second wake beside it for the close.
     expect(all.filter(wake => wake.idempotencyKey?.startsWith("interaction:")).length).toBe(0);
-    // The run that takes this wake is given the close as the serving release gave it: the card, cancelled.
-    const responses = await materializeNativeInteractionResponses({ db, companyId: settled.companyId, issueId: settled.issueId, runId: randomUUID(),
-      agentId: settled.agentId, interactionIds: [String(context.interactionId)] });
+    // The live run ends and its execution is released: the wake becomes the next run, with the messages and the close.
+    await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, live!.id));
+    await wakeQueue(settled.userId).releaseIssueExecution({ companyId: settled.companyId, runId: live!.id, now: new Date(), suppressImmediateRecovery: true } as never);
+    const [promoted] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.wakeupRequestId, restored[0]!.id));
+    const ran = (promoted?.contextSnapshot ?? {}) as Record<string, unknown>;
+    expect({ interactionId: ran.interactionId, interactionKind: ran.interactionKind, interactionStatus: ran.interactionStatus, sourceCommentId: ran.sourceCommentId })
+      .toEqual({ interactionId: settled.cardId, interactionKind: "ask_user_questions", interactionStatus: "cancelled", sourceCommentId: settled.steerId });
+    expect(ran.wakeCommentIds).toEqual(expect.arrayContaining([settled.openingId, settled.steerId]));
+    // That run is given the close as the serving release gave it: the card, cancelled.
+    const responses = await materializeNativeInteractionResponses({ db, companyId: settled.companyId, issueId: settled.issueId, runId: promoted!.id,
+      agentId: settled.agentId, interactionIds: [String(ran.interactionId)] });
     expect(responses.map(item => [item.interactionId, item.response.status])).toEqual([[settled.cardId, "cancelled"]]);
   }, 60_000);
 
