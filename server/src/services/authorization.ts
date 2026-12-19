@@ -1503,7 +1503,8 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
     const owners = await primaryAgentOwners(db, input.companyId, input.agentId);
     // Keep the existing right to direct one's own primary agent, including through a worker.
     if (owners.length === 0 || owners.some((owner) => owner.userId === person)) return null;
-    if (input.actor.type === "agent") {
+    // Managing a peer agent never grants edits to a person's conversation with it.
+    if (input.actor.type === "agent" && input.action !== "issue:mutate") {
       const contact = input.action === "agent:wake" || input.action === "tasks:assign" || input.action === "issue:comment";
       if (await agentPeerAccess(db, input.actor, input.companyId, contact ? "contact" : "manage")) return null;
     }
