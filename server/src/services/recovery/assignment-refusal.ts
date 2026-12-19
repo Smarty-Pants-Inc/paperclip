@@ -17,9 +17,17 @@ type Task = Omit<typeof issues.$inferSelect, "description">;
 async function assignmentMaker(db: Db, task: Task, receivingRunId?: string) {
   const { companyId } = task;
   const history = and(eq(activityLog.companyId, companyId), eq(activityLog.entityType, "issue"), eq(activityLog.entityId, task.id));
+  // PATCH logs submitted fields alongside the committed delta. Only a change
+  // of ownership counts. JSONB <> distinguishes an explicit null (unassigned)
+  // from a missing side of a legacy receipt, which proves no transition.
+  const details = activityLog.details;
+  const changedAssignee = sql`case when ${details} ? 'changes' then
+      ${details}#>'{changes,assigneeAgentId,from}' <> ${details}#>'{changes,assigneeAgentId,to}'
+    else coalesce(${details}#>'{_previous,assigneeAgentId}', ${details}->'previousAssigneeAgentId') <> ${details}->'assigneeAgentId'
+    end`;
   const [assignment] = await db.select({ action: activityLog.action, actorType: activityLog.actorType, agentId: activityLog.agentId,
-    runId: activityLog.runId, assignee: sql<string | null>`coalesce(${activityLog.details}#>>'{changes,assigneeAgentId,to}',
-      ${activityLog.details}->>'assigneeAgentId')` }).from(activityLog).where(and(
+    runId: activityLog.runId, assignee: sql<string | null>`case when ${activityLog.action} = 'issue.updated' and ${details} ? 'changes'
+      then ${details}#>>'{changes,assigneeAgentId,to}' else ${details}->>'assigneeAgentId' end` }).from(activityLog).where(and(
     history,
     or(inArray(activityLog.action, ["issue.created", "issue.assigned", "issue.unassigned", "issue.handed_off"]),
       // Checkout can claim an unassigned task or keep its assignee. A release
@@ -28,8 +36,9 @@ async function assignmentMaker(db: Db, task: Task, receivingRunId?: string) {
       and(eq(activityLog.action, "issue.admin_force_release"), sql`${activityLog.details}->>'clearAssignee' = 'true'`),
       and(eq(activityLog.action, "issue.checked_out"), sql`${activityLog.details}->>'agentId' is distinct from ${task.assigneeAgentId}`),
       and(eq(activityLog.action, "issue.reassigned"), sql`${activityLog.details}->>'changed' is distinct from 'false'`),
-      and(eq(activityLog.action, "issue.updated"), sql`(${activityLog.details} ? 'assigneeAgentId' or
-        ${activityLog.details}->'changes' ? 'assigneeAgentId')`)),
+      and(eq(activityLog.action, "issue.updated"), or(changedAssignee,
+        // The system assigns an orphan from null, without a previous-value field.
+        and(eq(activityLog.actorType, "system"), sql`${details}->>'source' = 'recovery.reconcile_unassigned_blocking_issue'`)))),
   )).orderBy(desc(activityLog.createdAt), desc(activityLog.id)).limit(1);
   // Without an earlier assignment receipt a checkout cannot prove continuity.
   if (!assignment && (await db.select({ id: activityLog.id }).from(activityLog)

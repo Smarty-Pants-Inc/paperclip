@@ -3799,6 +3799,7 @@ export function recoveryService(
   }
 
   type ActiveRecoveryRowDisposition =
+    | { kind: "assignment_refusal" }
     | { kind: "skip" }
     | { kind: "ignore" }
     | { kind: "terminal" }
@@ -3814,6 +3815,8 @@ export function recoveryService(
   ): ActiveRecoveryRowDisposition {
     if (action.cause === OWNER_UNPROVABLE_CAUSE) return { kind: "skip" };
     if (issueStatus === "done" || issueStatus === "cancelled") return { kind: "terminal" };
+    if (isAssignmentRefusal(action.cause) && action.evidence.routingPolicy === REFUSED_ASSIGNMENT_POLICY)
+      return { kind: "assignment_refusal" };
     const wakePolicy = parseObject(action.wakePolicy);
     const wakePolicyType = readNonEmptyString(wakePolicy.type);
     if (
@@ -3916,10 +3919,13 @@ export function recoveryService(
         }
         continue;
       }
-      if (isAssignmentRefusal(action.cause) && action.evidence.routingPolicy === REFUSED_ASSIGNMENT_POLICY &&
-          await recheckRefusedAssignment(db, action)) {
-        result.resolved += 1;
-        result.issueIds.push(issue.id);
+      if (disposition.kind === "assignment_refusal") {
+        // An unrelated approval, child or execution path cannot repair the
+        // assignment. Leave a still-valid hold for the maker wake below.
+        if (await recheckRefusedAssignment(db, action)) {
+          result.resolved += 1;
+          result.issueIds.push(issue.id);
+        }
         continue;
       }
       if (disposition.kind === "ignore") {
