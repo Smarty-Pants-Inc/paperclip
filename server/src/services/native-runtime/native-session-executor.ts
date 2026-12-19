@@ -397,7 +397,7 @@ import {
   NATIVE_PROVIDER_PROCESS_CRASHED, NATIVE_PROVIDER_SIDE_EFFECT_PENDING, NATIVE_PROVIDER_STATE_INCOMPATIBLE,
   matchesNativeSessionProviderLevelVariant, nativeRuntimeContextsMatch, nativeRuntimeContractForProvider, piSkillVersionsOnlyChanged, piConnectionNoticeMoved,
   piInstructionsOnlyChanged, piSkillVersionsAndInstructionsChanged,
-  nativeSessionProvidersMatchAcrossPiSelections, nativeToolContractFingerprintForTarget, piRuntimePromptOnlyChanged,
+  nativeSessionProvidersMatchAcrossPiSelections, nativeToolContractFingerprintForTarget, piRuntimePromptRefreshMatches,
   resolveValidLockedToolContractFingerprint,
   type NativeToolExecutionTargetKind,
 } from "./native-session-resume.js";
@@ -9550,14 +9550,16 @@ type NativeSessionContinuationMatchOptions = {
   recordedCurrentToolContractFingerprint?: string;
   /** The checkpoint selection's own authorization (runtime-selection allowPiConnectionNotice): this run's verified omissions. */
   allowPiConnectionNotice?: ReadonlyArray<ConnectionInstructionOmission>;
-  /** The checkpoint selection's own authorization for an edited instructions entry. */
+  /** The checkpoint selection's own authorizations for replay at the next launch. */
   allowPiInstructionChange?: boolean;
+  allowPiSkillVersionChange?: boolean;
 };
 
 function matchesNativeSessionContinuation(
   previous: NativeExecutionInput,
   current: NativeExecutionInput,
   options: NativeSessionContinuationMatchOptions,
+  originalContext = true,
 ): boolean {
   if (nativeSessionScopeKey(previous) !== nativeSessionScopeKey(current)) return false;
   const { executionTargetKind, toolRefreshOnResume, allowPiConnectionNotice } = options;
@@ -9596,10 +9598,10 @@ function matchesNativeSessionContinuation(
     (piInstructionsOnlyChanged(saved.runtimeContext, current.runtimeContext, toolRefreshOnResume) ||
       piSkillVersionsAndInstructionsChanged(saved.runtimeContext, current.runtimeContext, toolRefreshOnResume)) &&
     nativeSessionConfigDigest({ ...saved, runtimeContext: current.runtimeContext } as NativeExecutionInput, previousOptions) === currentDigest) return true;
-  // Fork (pi_rpc): the checkpoint selection's own strict exception (only the runtime prompt changed, the same provider, everything else
-  // exactly equal), so a warm recovery accepts the predecessor the selection accepted. The process is still not reused: its digest differs.
+  // Match the checkpoint selector against the original provider, not the model-normalized
+  // variant. Replaying a release prompt never makes the old process reusable.
   if (previous.binding.runId !== current.binding.runId && previous.binding.issueId === current.binding.issueId &&
-    piRuntimePromptOnlyChanged(previous, current) && "runtimeContext" in current &&
+    piRuntimePromptRefreshMatches(previous, current, originalContext ? options : undefined) && "runtimeContext" in current &&
     nativeSessionConfigDigest({ ...previous, runtimeContext: current.runtimeContext } as NativeExecutionInput, previousOptions) === currentDigest) return true;
   // Fork (pi_rpc): the checkpoint selection's connection-notice rule, under the selection's own authorization only (this run's
   // verified omissions, carried here): the saved block is exactly this run's standing block plus this run's notice. Every other
@@ -9609,7 +9611,7 @@ function matchesNativeSessionContinuation(
     previous.binding.issueId === current.binding.issueId) {
     const moved = piConnectionNoticeMoved(saved.runtimeContext, current.runtimeContext, allowPiConnectionNotice);
     if (moved && matchesNativeSessionContinuation({ ...saved, runtimeContext: moved } as NativeExecutionInput, current,
-      { ...options, allowPiConnectionNotice: undefined })) return true;
+      { ...options, allowPiConnectionNotice: undefined }, false)) return true;
   }
   return toolRefreshOnResume === true && "runtimeContext" in saved && "runtimeContext" in current &&
     nativeRuntimeContextsMatch(saved.runtimeContext, current.runtimeContext, toolRefreshOnResume) &&
@@ -13471,6 +13473,7 @@ export async function executePaperclipNativeSession({ clippedChatWakeComment, ..
   /** The checkpoint selection's authorization for a session saved with this run's availability notice (verified omissions). */
   allowPiConnectionNotice?: ReadonlyArray<ConnectionInstructionOmission>;
   allowPiInstructionChange?: boolean;
+  allowPiSkillVersionChange?: boolean;
   db: Db;
   execution: NativeExecutionInput;
   /** Private server preparation proof; never persisted or accepted from a tool. */
@@ -14638,6 +14641,7 @@ async function executePaperclipNativeSessionAttempt(
             recordedPreviousToolContractFingerprint: recordedToolContractFingerprintFromProfile(previousProfile),
             allowPiConnectionNotice: input.allowPiConnectionNotice,
             allowPiInstructionChange: input.allowPiInstructionChange,
+            allowPiSkillVersionChange: input.allowPiSkillVersionChange,
           },
         ),
         loadCheckpoint: (previous, previousProfile) => loadWarmNativeCheckpoint(
@@ -21814,6 +21818,7 @@ export async function createRunnerdBackend(input: {
   /** The checkpoint selection's authorization for a session saved with this run's availability notice (verified omissions). */
   allowPiConnectionNotice?: ReadonlyArray<ConnectionInstructionOmission>;
   allowPiInstructionChange?: boolean;
+  allowPiSkillVersionChange?: boolean;
   db: Db;
   providerPackAdmissionSource?: NativeProviderPackAdmissionSource;
   controllerPersistence?: { bootId: string; runnerArtifact?: { version: string; digest: string };
@@ -22427,6 +22432,7 @@ async function createRunnerdBackendWithinSessionClaim(
                   recordedPreviousToolContractFingerprint,
                   allowPiConnectionNotice: input.allowPiConnectionNotice,
                   allowPiInstructionChange: input.allowPiInstructionChange,
+                  allowPiSkillVersionChange: input.allowPiSkillVersionChange,
                 })
               : matchesNativeSessionContinuation(previous, input.execution, {
                   executionTargetKind: target.kind,
@@ -22434,6 +22440,7 @@ async function createRunnerdBackendWithinSessionClaim(
                   recordedPreviousToolContractFingerprint,
                   allowPiConnectionNotice: input.allowPiConnectionNotice,
                   allowPiInstructionChange: input.allowPiInstructionChange,
+                  allowPiSkillVersionChange: input.allowPiSkillVersionChange,
                 });
         },
       })
