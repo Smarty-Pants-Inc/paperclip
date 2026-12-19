@@ -114,6 +114,8 @@ describeEmbeddedPostgres("admission during a warm close", () => {
       const wakes = await db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, companyId),
         eq(agentWakeupRequests.reason, "issue_tree_resumed"), sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`));
       expect(wakes).toMatchObject([{ idempotencyKey: pauseResumeWakeKey(child!.id), payload: { interruptedRunId: child!.id } }]);
+      expect(wakes[0]!.runId).toBeTruthy();
+      await heartbeat.cancelRun(wakes[0]!.runId!, "End of the moved-child fixture");
     } finally { resetProcessRunAdmissionForTests(); }
   });
   runCase.each([...stopCases, "already closed", "failed turn", "idle timer"])("keeps the exact owner through collection: %s", async scenario => {
@@ -434,28 +436,28 @@ describeEmbeddedPostgres("admission during a warm close", () => {
             expect((await task()).status).toBe("blocked");
             const blockedPreflight = scenario.includes("blocked preflight");
             const settleAndCheck = async () => {
-            const result = concurrent ? await db.transaction(async tx => {
-              // The receipt transaction sees the active hold, then the release
-              // commits on another connection while the task still reads blocked.
-              const pending = await settleStopOnlyCleanup(tx as unknown as Db, claim!.snapshot, { attemptId: claim!.attemptId, receipt });
-              const [restored] = await tx.select().from(issues).where(eq(issues.id, issueId));
-              expect(restored!.status).not.toBe("blocked");
-              await liftPause();
-              return pending;
-            }) : await settle(claim!.attemptId).catch(error => error);
-            const [released] = await db.select().from(environmentLeases).where(eq(environmentLeases.id, borrowed!.id));
-            expect(released).toMatchObject({ status: "released", cleanupStatus: "success",
-              metadata: { sandboxStopAndRetainReceipt: { runId: waiter, leaseId: borrowed!.id, providerLeaseId } } });
-            expect(result).toMatchObject({ status: "released", cleanupStatus: "success" });
-            expect(await settle(claim!.attemptId)).toBeNull();
-            expect((await stopped()).resultJson?.executionRecovery).toMatchObject({ kind: "bootstrap", providerWorkStarted: false });
-            if (scenario !== "agent pause" && scenario !== "company pause") expect((await stopped()).resultJson?.executionCancellation)
-              .toMatchObject({ state: "acknowledged", proof: "preparation_settled" });
-            expect((await hold())?.outcome).toBe("false_positive");
-            if (prerequisite) expect((await task()).status).toBe("blocked");
-            else expect((await task()).status).not.toBe("blocked");
-            expect(notices).toEqual([{ companyId, requestId: savedWake!.id, immediate: true }]);
-            if (pause && explicit) expect((await stopped()).resultJson?.treeHoldResume).toMatchObject({ state: "pending", holdId: pause.hold.id });
+              const result = concurrent ? await db.transaction(async tx => {
+                // The receipt transaction sees the active hold, then the release
+                // commits on another connection while the task still reads blocked.
+                const pending = await settleStopOnlyCleanup(tx as unknown as Db, claim!.snapshot, { attemptId: claim!.attemptId, receipt });
+                const [restored] = await tx.select().from(issues).where(eq(issues.id, issueId));
+                expect(restored!.status).not.toBe("blocked");
+                await liftPause();
+                return pending;
+              }) : await settle(claim!.attemptId).catch(error => error);
+              const [released] = await db.select().from(environmentLeases).where(eq(environmentLeases.id, borrowed!.id));
+              expect(released).toMatchObject({ status: "released", cleanupStatus: "success",
+                metadata: { sandboxStopAndRetainReceipt: { runId: waiter, leaseId: borrowed!.id, providerLeaseId } } });
+              expect(result).toMatchObject({ status: "released", cleanupStatus: "success" });
+              expect(await settle(claim!.attemptId)).toBeNull();
+              expect((await stopped()).resultJson?.executionRecovery).toMatchObject({ kind: "bootstrap", providerWorkStarted: false });
+              if (scenario !== "agent pause" && scenario !== "company pause") expect((await stopped()).resultJson?.executionCancellation)
+                .toMatchObject({ state: "acknowledged", proof: "preparation_settled" });
+              expect((await hold())?.outcome).toBe("false_positive");
+              if (prerequisite) expect((await task()).status).toBe("blocked");
+              else expect((await task()).status).not.toBe("blocked");
+              expect(notices).toEqual([{ companyId, requestId: savedWake!.id, immediate: true }]);
+              if (pause && explicit) expect((await stopped()).resultJson?.treeHoldResume).toMatchObject({ state: "pending", holdId: pause.hold.id });
             };
             if (!blockedPreflight) await settleAndCheck();
             if (pause && explicit) {

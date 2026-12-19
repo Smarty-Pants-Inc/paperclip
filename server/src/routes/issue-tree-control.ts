@@ -119,7 +119,8 @@ export function issueTreeControlRoutes(
     const currentTree = await treeControlSvc.listTreeIssues(root.companyId, hold.rootIssueId);
     return resumeInterruptedWork(db, {
       companyId: root.companyId,
-      issueIds: [...(options.skipMembers ? [] : (hold.members ?? []).map((member) => member.issueId)),
+      // A member may have left the subtree after the pause interrupted it.
+      issueIds: [...(options.skipMembers ? options.owedMembers ?? [] : (hold.members ?? []).map((member) => member.issueId)),
         ...currentTree.map((issue) => issue.id)],
       // Gates also refused work for this hold on tasks moved out of the tree since.
       suppressedByHoldId: hold.id,
@@ -495,23 +496,27 @@ export function issueTreeControlRoutes(
             ? (activeHold.members ?? []).map((member) => member.issueId)
             : [];
         if (issueIds.length > 0) {
-          // A second pause can cover a restart with no active snapshot run.
-          // Once released, its worker can make a newer run the latest one.
-          const candidates = await db.select({ id: issueRows.id, identifier: issueRows.identifier,
-            pendingRun: sql<string | null>`(select case when r.status = 'cancelled'
-              and r.result_json #>> '{treeHoldResume,state}' = 'pending' then r.id end
-              from ${heartbeatRuns} r where r.company_id = ${root.companyId}
-                and (r.issue_id = ${issueRows}.id or (r.issue_id is null and r.context_snapshot->>'issueId' = ${issueRows}.id::text))
-              order by r.created_at desc limit 1)` })
+          const candidates = await db.select({ id: issueRows.id, identifier: issueRows.identifier })
             .from(issueRows).where(and(
               eq(issueRows.companyId, root.companyId), inArray(issueRows.id, issueIds),
               inArray(issueRows.status, ISSUE_TREE_RESUME_EXECUTABLE_STATUSES), isNotNull(issueRows.assigneeAgentId),
             ));
           for (const task of candidates) {
-            if (task.pendingRun) pendingAtRelease.set(task.id, task.pendingRun);
             const blocked = await getExecutionBlocker(db, root.companyId, task.id);
             if (blocked) throw conflict(`Cannot wake ${task.identifier ?? "this task"}: ${blocked.nextAction}`);
           }
+          // Identity only, never eligibility. A second pause can cover a task
+          // still blocked on its delayed Stop receipt, with no live snapshot
+          // run. After release the worker can already have started a newer run.
+          const interrupted = await db.select({ id: issueRows.id,
+            runId: sql<string | null>`(select case when r.status = 'cancelled' and
+              (r.result_json #>> '{treeHoldResume,state}' = 'pending' or
+               (${issueRows}.status = 'blocked' and r.result_json->'treeHoldResume' is null)) then r.id end
+              from ${heartbeatRuns} r where r.company_id = ${root.companyId}
+                and (r.issue_id = ${issueRows}.id or (r.issue_id is null and r.context_snapshot->>'issueId' = ${issueRows}.id::text))
+              order by r.created_at desc limit 1)` })
+            .from(issueRows).where(and(eq(issueRows.companyId, root.companyId), inArray(issueRows.id, issueIds)));
+          for (const task of interrupted) if (task.runId) pendingAtRelease.set(task.id, task.runId);
         }
       }
       const actor = getActorInfo(req);
