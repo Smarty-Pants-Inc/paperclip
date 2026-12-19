@@ -164,7 +164,9 @@ export async function restoreHeldOnClosedCards(tx: Tx, scope: { companyId: strin
   mergeIntoWakeId?: string | null; answeredWithoutSuccessor?: boolean }): Promise<string[]> {
   if (!scope.issueId && !scope.cardId) return [];
   const now = scope.now ?? new Date();
-  const closed = await tx.execute(sql`select card.id::text as card_id, card.source_run_id::text as run_id from issue_thread_interactions card
+  const closed = await tx.execute(sql`select card.id::text as card_id, card.source_run_id::text as run_id, card.kind, card.status,
+      card.result->>'outcome' as outcome, card.resolved_by_user_id is not null as by_user, card.source_comment_id::text as source_comment_id
+    from issue_thread_interactions card
     where card.company_id = ${scope.companyId}::uuid
       and ${scope.cardId ? sql`card.id = ${scope.cardId}::uuid` : sql`card.issue_id = ${scope.issueId!}::uuid`}
       and card.source_run_id is not null
@@ -176,7 +178,8 @@ export async function restoreHeldOnClosedCards(tx: Tx, scope: { companyId: strin
           then own.result_json->'cardHolds' else '{}'::jsonb end) hold
         where own.company_id = card.company_id and own.id = card.source_run_id
           and hold.value->>'cardId' = card.id::text and hold.value->'settled' is null
-          and not coalesce(own.result_json->'cardHoldSettlements' ? hold.key, false))`) as unknown as Array<{ card_id: string; run_id: string }>;
+          and not coalesce(own.result_json->'cardHoldSettlements' ? hold.key, false))`) as unknown as Array<{ card_id: string; run_id: string;
+    kind: string; status: string; outcome: string | null; by_user: boolean; source_comment_id: string | null }>;
   const restored: string[] = [];
   const cardWake = new Map<string, string>();
   for (const runId of [...new Set(closed.map(row => row.run_id))]) {
@@ -237,6 +240,21 @@ export async function restoreHeldOnClosedCards(tx: Tx, scope: { companyId: strin
       await tx.update(heartbeatRuns).set({ resultJson: { ...result, cardHoldSettlements: settlements, steeredWakeReleases: released }, updatedAt: now })
         .where(and(eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, scope.companyId)));
     }
+  }
+  // A person's cancel or withdrawal woke the agent with the card's own close, which the native run presents as the typed close (its id, kind and
+  // status, bound to its message). The held messages' wake is the agent's one wake for that close, so it carries the same close.
+  for (const [cardId, wakeId] of cardWake) {
+    const card = closed.find(row => row.card_id === cardId);
+    if (!card || card.status !== "cancelled" || card.outcome === "skipped" || !card.by_user) continue;
+    const [wake] = await tx.select({ payload: agentWakeupRequests.payload }).from(agentWakeupRequests)
+      .where(and(eq(agentWakeupRequests.id, wakeId), eq(agentWakeupRequests.companyId, scope.companyId))).for("update");
+    if (!wake) continue;
+    const close = { interactionId: cardId, interactionKind: card.kind, interactionStatus: card.status, sourceCommentId: card.source_comment_id,
+      sourceRunId: card.run_id };
+    const payload = record(wake.payload);
+    await tx.update(agentWakeupRequests).set({ updatedAt: now, payload: { ...payload, ...close,
+      _paperclipWakeContext: { ...record(payload._paperclipWakeContext), ...close } } })
+      .where(and(eq(agentWakeupRequests.id, wakeId), eq(agentWakeupRequests.companyId, scope.companyId)));
   }
   return restored;
 }
