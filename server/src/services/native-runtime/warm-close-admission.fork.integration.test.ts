@@ -6,10 +6,18 @@ import { subscribeDatabaseWork } from "@paperclipai/db/work-signals";
 import { DELIVERY_QUEUES } from "../delivery-work-notifications.js";
 import { beforeAll, expect, it, vi } from "vitest";
 import { agents, agentWakeupRequests, authUsers, companies, companyMemberships, completionContracts, environmentLeases, environments,
-  heartbeatRunEvents, heartbeatRuns, issueRecoveryActions, issueRelations, issues, nativeHarnessBackups, nativeRunFinalizations, type Db } from "@paperclipai/db";
+  heartbeatRunEvents, heartbeatRuns, issueRecoveryActions, issueRelations, issues, nativeHarnessBackups, nativeRunFinalizations,
+  principalPermissionGrants, type Db } from "@paperclipai/db";
 import { getRunLogStore } from "../run-log-store.js";
 import { createMaintenanceS3Boundary } from "../../__tests__/helpers/maintenance/s3-boundary.js";
 import { heartbeatService } from "../heartbeat.js";
+import { agentInstructionWorkingCopyService } from "../agent-instruction-working-copies.js";
+import { agentInstructionRevisionService } from "../agent-instruction-revisions.js";
+import { resolveManagedInstructionsRoot } from "../agent-instructions.js";
+import { createHeartbeatInstructionWorkingCopy } from "../heartbeat/instruction-working-copy.js";
+import { buildEffectiveRunSessionConfigMetadata } from "../heartbeat/workspaces.js";
+import { appendHeartbeatRunEvent } from "../heartbeat-run-events.js";
+import { resolveHeartbeatNativeRuntimeMode } from "./runtime-mode.js";
 import { createLifecycleDriver } from "../agent-lifecycle-driver.js";
 import { issueTreeControlService } from "../issue-tree-control.js";
 import { closeProcessRunAdmission, resetProcessRunAdmissionForTests } from "../heartbeat/run-admission.js";
@@ -112,25 +120,88 @@ describeEmbeddedPostgres("admission during a warm close", () => {
     const runtime = environmentRuntimeService(db);
     // No provider is installed: the durable stop intent is the boundary before any external RPC.
     let retryRelease: (() => Promise<void>) | undefined;
-    const source = join(root, "working"), saved = join(root, "collected");
+    const source = join(root, "working");
+    let saved = join(root, "collected");
     await writeFile(source, "instruction data");
     let notifyStarted!: () => void, release!: () => void;
     const started = new Promise<void>(resolve => { notifyStarted = resolve; });
     const gate = new Promise<void>(resolve => { release = resolve; });
     let collected = false, refused = false;
     const original = warmSessionReleaseWait.closeTimeoutMs;
+    let holder: Promise<void> | undefined;
+    const member = randomUUID();
     try {
+      if (stopCase) {
+        await db.insert(authUsers).values({ id: member, name: "Member", email: `${member}@example.invalid`, createdAt: new Date(), updatedAt: new Date() });
+        await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: member, membershipRole: "owner", status: "active" });
+        await db.update(companies).set({ defaultResponsibleUserId: member }).where(eq(companies.id, companyId));
+      }
+      let production: ReturnType<typeof createHeartbeatInstructionWorkingCopy> | undefined;
+      let holderPid = 0;
+      if (scenario === "heartbeat retry") {
+        // Use the real warm checkpoint, stopped collector and canonical store. Only
+        // the final receipt write waits, on a separate PostgreSQL connection.
+        const canonical = resolveManagedInstructionsRoot({ companyId, id: agentId, name: "Owner", adapterConfig: {} });
+        expect(canonical.startsWith(`${fixture.current.paperclipHome}/`)).toBe(true);
+        await mkdir(canonical, { recursive: true });
+        saved = join(canonical, "AGENTS.md");
+        await writeFile(saved, "Initial instructions");
+        const config = { provider: "pi_rpc", model: "example/model", instructionsBundleMode: "managed",
+          instructionsRootPath: canonical, instructionsEntryFile: "AGENTS.md" };
+        const [agent] = await db.update(agents).set({ adapterConfig: config, status: "running" }).where(eq(agents.id, agentId)).returning();
+        const [owner] = await db.update(heartbeatRuns).set({ responsibleUserId: member }).where(eq(heartbeatRuns.id, runId)).returning();
+        await db.insert(companyMemberships).values({ companyId, principalType: "agent", principalId: agentId, membershipRole: "member", status: "active" });
+        await db.insert(principalPermissionGrants).values({ companyId, principalType: "user", principalId: member,
+          permissionKey: "agents:configure", scope: { agentIds: [agentId] } });
+        const sessionConfigMetadata = await buildEffectiveRunSessionConfigMetadata({ adapterType: agent!.adapterType,
+          effectiveAdapterConfig: config, agentRuntimeConfig: {}, issueOverrides: null, workspaceConfig: null,
+          environment: null, environmentEnv: null, projectEnv: null, routineEnv: null, runtimeSkills: [] });
+        const instructionCopies = agentInstructionWorkingCopyService(db);
+        production = createHeartbeatInstructionWorkingCopy({ db, agent: agent!, readRun: () => owner!, instructionCopies, context: {},
+          session: { taskSession: null, taskSessionForRun: null, sessionConfigMetadata },
+          workspace: { executionTarget: null, executionWorkspace: execution.workspace, persistedExecutionWorkspace: null },
+          appendRunEvent: async (_, event) => {
+            await appendHeartbeatRunEvent(db, { companyId, agentId, runId, eventType: event.eventType, payload: event.payload });
+            if (event.eventType !== "instruction_save") return;
+            const row = await instructionCopies.get(companyId, runId);
+            if (row?.state === "warm_saved") {
+              // A last edit after the warm checkpoint must arrive via stopped collection.
+              expect(await readFile(saved, "utf8")).toBe("Initial instructions");
+              await writeFile(join(row.executionRoot, row.entryFile), "instruction data");
+            } else if (row?.state === "saved" && row.processStoppedAt) collected = true;
+          },
+        });
+        await production.prepare({ runtimeConfig: config, hasInstructionFilesystem: true, nativeLifecyclePolicy: execution.session.lifecyclePolicy!,
+          nativeRuntimeResolution: resolveHeartbeatNativeRuntimeMode({ persisted: owner!, enabled: true, runtimeConfig: config,
+            adapterConfig: config, agent: agent!, issue: { id: issueId, workMode: "standard" }, target: null, workspaceId: null }) });
+        expect(production.instructionCopy?.receipt?.warm).toBe(true);
+        await db.execute(sql.raw(`create function hold_stopped_save() returns trigger language plpgsql as $$
+          begin perform pg_advisory_xact_lock(hashtext(new.run_id::text)); return new; end $$;
+          create trigger hold_stopped_save before update on agent_instruction_working_copies for each row
+          when (new.run_id = '${runId}'::uuid and new.process_stopped_at is not null) execute function hold_stopped_save()`));
+        holder = db.transaction(async tx => {
+          const [row] = await tx.execute(sql`select pg_backend_pid() as pid, pg_advisory_xact_lock(hashtext(${runId}))`);
+          holderPid = Number(row!.pid);
+          await gate;
+        });
+        await expect.poll(() => holderPid).toBeGreaterThan(0);
+      }
       const outcome = executePaperclipNativeSession({ db, execution, backend, runnerInstanceId: native.runnerInstanceId,
         postResultWarmReleaseTimeoutMs: 2_000,
         runnerExecutionTarget: { kind: "remote", transport: "sandbox", environmentId, remoteCwd: root,
           sandboxLeaseAcquisition: { outcome: "created", providerLeaseId } },
-        instructionWorkingCopy: { runId, root, checkpointWarm: async () => true, hasChanges: async () => false,
+        instructionWorkingCopy: production ? production.nativeInstructionWorkingCopy() : { runId, root, checkpointWarm: async () => true, hasChanges: async () => false,
           collectStopped: async () => { notifyStarted(); await gate; await copyFile(source, saved); collected = true; } },
         onEvent: async event => { if (event.eventType === "native.post_result_failure") refused = true; },
       }).then(() => "succeeded", (err: Error) => err.message);
       if (idle) expect(await outcome).toBe("succeeded");
       else await Promise.race([started, outcome.then(value => { throw new Error(`did not reach close: ${value}`); })]);
-      await started;
+      if (production) {
+        await expect.poll(async () => {
+          const [row] = await db.execute(sql`select exists (select from pg_stat_activity where ${holderPid} = any(pg_blocking_pids(pid))) as waiting`);
+          return row?.waiting;
+        }, { timeout: 10_000 }).toBe(true);
+      } else await started;
       expect(refused).toBe(!idle);
       if (scenario === "already closed") release();
       if (!idle) expect(await outcome).toBe("native_session_lease_lost");
@@ -139,10 +210,6 @@ describeEmbeddedPostgres("admission during a warm close", () => {
       expect(accepted!.resultId).toBeTruthy();
       expect(accepted!.leaseOwner).toBeNull();
       if (stopCase) {
-        const member = randomUUID();
-        await db.insert(authUsers).values({ id: member, name: "Member", email: `${member}@example.invalid`, createdAt: new Date(), updatedAt: new Date() });
-        await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: member, membershipRole: "owner", status: "active" });
-        await db.update(companies).set({ defaultResponsibleUserId: member }).where(eq(companies.id, companyId));
         await db.update(agents).set({ status: "idle", lifecycleState: "ready", lifecycleHolds: [],
           adapterConfig: { provider: "codex", model: "test-model", cwd: root,
           lifecycleMode: "warm", idleTimeoutMs: 120_000 } }).where(eq(agents.id, agentId));
@@ -255,6 +322,10 @@ describeEmbeddedPostgres("admission during a warm close", () => {
           release();
           await expect.poll(() => collected).toBe(true);
           expect(await readFile(saved, "utf8")).toBe("instruction data");
+          if (production) {
+            expect(production.getInstructionSave()).toMatchObject({ state: "saved", contract: "agent_files" });
+            expect((await agentInstructionRevisionService(db).readCommittedForRuntime({ companyId, agentId }))?.content).toBe("instruction data");
+          }
           await heartbeat.sweepOrphanedActiveLeases({ backoffMs: 0, companyId, leaseId: borrowed!.id });
           const claim = await runtime.claimPredecessorStopOnly({ companyId, leaseId: borrowed!.id, heartbeatRunId: waiter });
           expect(claim).toBeTruthy();
@@ -463,6 +534,7 @@ describeEmbeddedPostgres("admission during a warm close", () => {
     } finally {
       warmSessionReleaseWait.closeTimeoutMs = original;
       release();
+      await holder;
       await closeIdleWarmNativeSessionsForRestart();
       await runner.transport.close();
       await expect.poll(readNativeSessionIdleWork).toBe("none");
