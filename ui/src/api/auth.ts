@@ -6,6 +6,8 @@ import {
   type CurrentUserProfile,
   type UpdateCurrentUserProfile,
 } from "@paperclipai/shared";
+import { BROWSER_DATA_OWNER_KEY } from "@/lib/account-browser-data";
+import { earlyAgentChat } from "@/lib/issue-detail-preload-events";
 import { redactUrlSecrets } from "@/lib/redact-url-secrets";
 import { tenantSessionRecovery } from "@/lib/tenant-session-recovery";
 import { apiFetch } from "./client";
@@ -124,6 +126,7 @@ function logAuthHttpError(method: string, path: string, status: number, statusTe
 }
 
 async function authPost(path: string, body: Record<string, unknown>): Promise<unknown> {
+  earlyAgentChat()?.discard();
   let res: Response;
   try {
     res = await fetch(`/api/auth${path}`, {
@@ -162,8 +165,36 @@ async function authPatch<T>(path: string, body: Record<string, unknown>, parse: 
   return parse(payload);
 }
 
+function matchesBrowserOwner(userId: string) {
+  try {
+    return [window.localStorage, window.sessionStorage].every((storage) => {
+      const owner = storage.getItem(BROWSER_DATA_OWNER_KEY);
+      return owner === null || owner === userId;
+    });
+  } catch {
+    return false;
+  }
+}
+
 export const authApi = {
   getSession: async (): Promise<BoardBootstrapSession | null> => {
+    const load = earlyAgentChat();
+    if (load) {
+      // This is the first network session read, moved earlier, not a session cache.
+      // A new read or an account transition revokes all of its dependent answers.
+      const pending = load.session;
+      delete load.session;
+      if (pending) {
+        const raw = await pending;
+        const session = toSession(raw);
+        if (session && session.session.userId === session.user.id && (!raw?.boardBootstrap || session.boardBootstrap)
+          && load.current() && matchesBrowserOwner(session.user.id)) {
+          load.account = session.session;
+          return session;
+        }
+      }
+      load.discard();
+    }
     const res = await apiFetch("/api/auth/get-session", {
       credentials: "include",
       headers: { Accept: "application/json" },

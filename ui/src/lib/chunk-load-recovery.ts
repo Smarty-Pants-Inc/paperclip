@@ -24,6 +24,23 @@ export function isChunkLoadError(error: unknown): boolean {
   return CHUNK_LOAD_ERROR_PATTERNS.some((pattern) => pattern.test(error.message));
 }
 
+// Vite emits preloadError synchronously, before it rejects the import with
+// the same error. Only the exact failure handled by a local fallback is exempt.
+const optionalFailures = new WeakSet<Error>();
+let optionalImports = 0;
+
+export async function loadOptionalChunk<T>(load: () => Promise<T>): Promise<T> {
+  optionalImports++;
+  try {
+    return await load();
+  } catch (error) {
+    if (error instanceof Error) optionalFailures.add(error);
+    throw error;
+  } finally {
+    optionalImports--;
+  }
+}
+
 type ReloadStorage = Pick<Storage, "getItem" | "setItem">;
 type ReloadEventSource = Pick<EventTarget, "addEventListener" | "removeEventListener">;
 
@@ -259,7 +276,16 @@ export function createChunkLoadRecovery(options: ChunkLoadRecoveryOptions = {}) 
 
   function startChunkLoadRecovery(target: Pick<Window, "addEventListener" | "removeEventListener"> = window) {
     const onPreloadError = (event: Event) => {
-      reloadForChunkLoadError((event as Event & { payload?: unknown }).payload);
+      const error = (event as Event & { payload?: unknown }).payload;
+      if (optionalImports && error instanceof Error) {
+        // Run after the import rejection handlers, including any shared
+        // dependency failure. An unrelated page failure must still recover.
+        setTimeout(() => {
+          if (!optionalFailures.has(error)) reloadForChunkLoadError(error);
+        });
+      } else {
+        reloadForChunkLoadError(error);
+      }
     };
     target.addEventListener("vite:preloadError", onPreloadError);
     return () => target.removeEventListener("vite:preloadError", onPreloadError);
