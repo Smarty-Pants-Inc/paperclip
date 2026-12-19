@@ -461,7 +461,7 @@ export function taskHistoryHandlingGuidance(commentIds: readonly string[]) {
  * A chat's report run (chat_task_completed) can take the person's waiting
  * message into its first turn (first-turn-queued-input.ts). Unlike a task
  * run's, its turn delivers that message only while the run lives or once the
- * run's answer was saved: a question card bound to that exact input, or the reply its completion delivery recorded
+ * run's answer was saved: a handoff card bound to that exact input, or the reply its completion delivery recorded
  * (chat-completion-delivery.ts acknowledgeChatCompletionReply), posted by the
  * run in the same chat and session after it took the message. That reply
  * answers the run's opening, and nothing is steered into a report run that
@@ -483,6 +483,9 @@ function firstTurnJoinAnsweredSql(run: { id: SQL; companyId: SQL; agentId: SQL; 
         and card.created_by_agent_id = ${run.agentId} and card.source_comment_id = ${commentId}
         and card.issue_id::text = coalesce(${run.nativeIssueId}::text, ${run.contextSnapshot}->>'issueId')
         and chat.conversation_session_generation::text = ${run.contextSnapshot}->>'conversationSessionGeneration'
+        -- A live provider question has policy 'none': the person's answer resumes this
+        -- same turn, which still owes its reply. Only a handoff can stand in for that reply.
+        and card.continuation_policy in ('wake_assignee', 'wake_assignee_on_accept')
         and ((card.kind = 'ask_user_questions' and card.status in ('pending', 'answered'))
           or (card.kind in ('request_confirmation', 'request_checkbox_confirmation')
             and card.status in ('pending', 'accepted', 'rejected')))
