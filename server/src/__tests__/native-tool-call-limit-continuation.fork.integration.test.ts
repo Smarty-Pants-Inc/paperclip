@@ -841,6 +841,47 @@ describe("the Pi driver's per-run tool-call cap continues the task on the same s
     await release(runId);
   }
 
+  describe.each(["chat", "email"])("mixed native Done: %s", kind => {
+    it.each(["user first", "channel first"])("%s, timeout then Retry", async order => {
+      const { worker, issueId, cap, routes, due, wakes, runs, processWorker } = await pendingCap(`${kind} ${order}`, true);
+      try {
+        const send = () => routes.relay(issueId, "Please include the checklist.");
+        const first = order === "user first" ? await send() : null;
+        const channel = await routes.channel(issueId, kind === "email");
+        const person = first ?? await send();
+        const saved = (await wakes()).filter(row => row.status === "deferred_issue_execution");
+        expect.soft(saved).toHaveLength(2);
+        expect.soft(saved.find(row => row.payload?.commentId === person)).toMatchObject({ runId: null,
+          requestedByActorType: "user", requestedByActorId: userId });
+        expect.soft(saved.find(row => row.id === channel.receipt.id)).toMatchObject({ runId: null,
+          payload: { _paperclipWakeContext: { wakeCommentIds: [channel.commentId] } } });
+        await due();
+        expect(await due(HELD_RECOVERY_BOUND_MS)).toMatchObject({ outcome: "gate_suppressed" });
+        const [slot] = await db.insert(heartbeatRuns).values({ companyId, agentId: worker, status: "running",
+          startedAt: new Date(), contextSnapshot: {} }).returning();
+        const retry = await requestTaskRetry({ db, companyId, issueId, actorId: userId, actorSource: "session",
+          idempotencyKey: randomUUID(), observedRunId: cap.id });
+        await routes.heartbeat.resumeTaskRetry(companyId, retry.requestId!);
+        const next = (await runs()).find(r => r.status === "queued")!;
+        expect(next).toMatchObject({ contextSnapshot: { wakeReason: "task_retry", wakeCommentIds: [person] } });
+        await finishAdmitted(issueId, worker, next.id);
+        await processWorker();
+        await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, slot!.id));
+        await routes.heartbeat.resumeDeferredExecutionReceipts({ companyId, requestId: channel.receipt.id });
+        await routes.heartbeat.resumeQueuedRunsForAgent(companyId, worker);
+        await routes.heartbeat.drainActiveRunExecutions();
+        // Only a person's chat request has authority to reopen on Done.
+        if (kind === "email") expect((await wakes()).find(row => row.id === channel.receipt.id)).toMatchObject({
+          status: "cancelled", error: "Deferred execution wake no longer applies to a terminal task" });
+        const expected = kind === "email" ? [person] : [person, channel.commentId];
+        const delivered = (await runs()).filter(r => r.status === "succeeded").flatMap(r => r.contextSnapshot?.wakeCommentIds ?? []);
+        expect.soft(delivered.sort()).toEqual(expected.sort());
+        expect(await deliveredQueuedCommentIds(db, { companyId, issueId, agentId: worker,
+          commentIds: [person, channel.commentId] })).toEqual(new Set(expected));
+      } finally { await routes.close(); }
+    });
+  });
+
   describe.each(["peer", "email"])("terminal policy: %s", origin => {
     it.each(["Retry", "comment"])("timeout then %s then native Done", async action => {
       const { worker, issueId, cap, routes, due, wakes, runs } = await pendingCap(`${origin} ${action}`, true);
