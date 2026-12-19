@@ -2,6 +2,7 @@ import { ConfigurationIncompleteFailure } from "../configuration-incomplete.js";
 import { isUniqueViolation } from "../../db-errors.js";
 import { skillPackageStore, skillVersionMetadataColumns } from "../skill-package-store.js";
 import { skillAccessService } from "../skill-access.js";
+import { currentBlockerStall } from "../recovery/blocker-stall-wakeups.js";
 import { buildReviewPathRecoveryDisposition } from "../recovery/review-path-recovery.js";
 import { readByEarlierTurnCommentIds } from "../queued-comment-delivery.js";
 import type { AuthorizationActor } from "../authorization.js";
@@ -3121,7 +3122,7 @@ export async function buildPaperclipWakePayload(input: {
       : [],
     childIssueSummaryTruncated:
       input.contextSnapshot.childIssueSummaryTruncated === true,
-    blockerStall: input.contextSnapshot.blockerStall ?? null,
+    blockerStall: await currentBlockerStall(input.db, input.companyId, issueId, input.agentId, input.contextSnapshot.blockerStall, input.runId),
     dispositionRepair:
       buildReviewPathRecoveryDisposition(input.contextSnapshot) ??
       (input.contextSnapshot.legacyDispositionEpisode ? {

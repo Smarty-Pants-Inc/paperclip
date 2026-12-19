@@ -57,6 +57,7 @@ import {
 import {
   LOW_TRUST_ISSUE_ANCESTRY_MAX_DEPTH,
   isIssueWithinLowTrustBoundary,
+  isProjectWithinLowTrustBoundary,
   resolveCoreTrustPreset,
   type TrustPresetResolution,
 } from "./trust-preset-resolver.js";
@@ -1993,10 +1994,9 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
     projectId: string | null | undefined,
   ) {
     if (!projectId) return false;
-    if (boundary.projectIds?.includes(projectId)) return true;
+    if (isProjectWithinLowTrustBoundary(boundary, projectId)) return true;
     if (!boundary.rootIssueId) return false;
-    const rootIssue = await loadIssue(boundary.rootIssueId);
-    return rootIssue?.companyId === boundary.companyId && rootIssue.projectId === projectId;
+    return isProjectWithinLowTrustBoundary(boundary, projectId, await loadIssue(boundary.rootIssueId));
   }
 
   function agentWithinLowTrustBoundary(

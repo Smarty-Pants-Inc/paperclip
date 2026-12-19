@@ -4269,6 +4269,7 @@ export type PreloadedBlockerAttentionFacts = {
     ownerAgentId: string | null;
     ownerUserId: string | null;
     systemHeld: boolean;
+    makerHeld: boolean;
     providerRunId: string | null;
   }[];
   holdRuns?: BlockerHoldRuns;
@@ -5292,6 +5293,7 @@ async function readIssueBlockerAttentionBatch(
             ownerAgentId: string | null;
             ownerUserId: string | null;
             systemHeld: boolean;
+            makerHeld: boolean;
             providerRunId: string | null;
           }> = [];
           for (const chunk of chunkList(

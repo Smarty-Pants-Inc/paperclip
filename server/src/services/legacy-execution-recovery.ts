@@ -26,6 +26,7 @@ import { legacyControllerBootId, proveLegacyController } from "./legacy-controll
 import { isClaudeCodeVersionFailure } from "./claude-code-version-failure.js";
 import { canonicalExecutionUuid } from "./execution-identity.js";
 import { randomUUID } from "node:crypto";
+import { isAssignmentRefusal } from "./project-access-denial.js";
 import { and, desc, eq, getTableColumns, inArray, isNull, notInArray, or, sql, type SQL } from "drizzle-orm";
 import { environmentLeases, heartbeatRunEvents, heartbeatRuns, issueRecoveryActions, issues, nativeRunFinalizations, type Db } from "@paperclipai/db";
 import { executionStartedEventPredicate, isPreDispatchResourceWait } from "./pre-dispatch-execution-evidence.js";
@@ -105,6 +106,9 @@ export function legacyExecutionNeedsReconciliation(
     return false;
   // A fresh model turn cannot repair or verify unrestored files.
   if (run.resultJson?.workspaceRestoreFailure === "restore_unsafe_archive" || hasRequiredWorkspaceRecovery(run.resultJson)) return true;
+  // Older preflight refusals have no bootstrap receipt. They need a different assignee,
+  // not reconciliation of provider work. Never override retained execution evidence.
+  if (run.status === "failed" && isAssignmentRefusal(run.errorCode) && !run.resultJson?.executionRecovery) return false;
   // Both Claude engines return this from preflight, before any provider actions.
   if (isClaudeCodeVersionFailure(run)) return false;
   // A fresh conversation turn lets the agent decide what remains. The retry

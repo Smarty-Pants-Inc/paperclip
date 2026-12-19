@@ -6,7 +6,7 @@ import { accessService } from "./access.js";
 import { authorizationService, executionWorkspaceReadSqlCondition, type AuthorizationActor, type AuthorizationDecision } from "./authorization.js";
 import { canonicalExecutionUuid } from "./execution-identity.js";
 import { assertSelectedWorkspaceTrust, runRetainsIssueIdentity, taskRepositoryRunColumns, taskRepositoryResponsibleUserMatches } from "./task-repository-acquisition.js";
-import { resolveCoreTrustPreset } from "./trust-preset-resolver.js";
+import { isProjectWithinLowTrustBoundary, resolveCoreTrustPreset, type TrustPresetResolution } from "./trust-preset-resolver.js";
 import { isDeepStrictEqual } from "node:util";
 import { ProjectAccessDeniedError } from "./project-access-denial.js";
 import { taskWorkspaceSelectionSchema, type TaskWorkspaceSelection } from "@paperclipai/shared";
@@ -16,15 +16,16 @@ type DbTransaction = Parameters<Parameters<Db["transaction"]>[0]>[0];
 
 /** Read the project requirements of the next selected workspace, without
  * admitting execution or moving files. Batch only the tasks needing a denial
- * presentation; this adds at most three bounded reads, not queries per task. */
+ * presentation; policies and boundary roots are also batched, never read per task. */
 export async function taskWorkspaceProjectRequirements(db: Db, companyId: string, issueIds: string[]) {
-  const result = new Map<string, { projectIds: string[]; available: boolean }>();
+  const result = new Map<string, { projectIds: string[]; available: boolean; trust: TrustPresetResolution; outsideBoundary: string[] }>();
   if (!issueIds.length) return result;
-  const tasks = await db.select({ id: issues.id, projectId: issues.projectId,
+  const tasks = await db.select({ id: issues.id, projectId: issues.projectId, executionPolicy: issues.executionPolicy, permissions: agents.permissions,
     executionWorkspaceId: issues.executionWorkspaceId, projectWorkspaceId: issues.projectWorkspaceId,
     workspaceSelection: issues.workspaceSelection, workspacePendingSelection: issues.workspacePendingSelection,
     workspaceBindingRevision: issues.workspaceBindingRevision,
-  }).from(issues).where(and(eq(issues.companyId, companyId), inArray(issues.id, issueIds)));
+  }).from(issues).leftJoin(agents, and(eq(agents.id, issues.assigneeAgentId), eq(agents.companyId, companyId)))
+    .where(and(eq(issues.companyId, companyId), inArray(issues.id, issueIds)));
   const selections = tasks.map(task => {
     const pending = task.workspacePendingSelection;
     const intent = pending?.intent ?? (!task.executionWorkspaceId ? task.workspaceSelection : null);
@@ -52,13 +53,35 @@ export async function taskWorkspaceProjectRequirements(db: Db, companyId: string
   const sourceRows = sourceIds.length ? await db.select({ id: projectWorkspaces.id, projectId: projectWorkspaces.projectId })
     .from(projectWorkspaces).where(and(eq(projectWorkspaces.companyId, companyId), inArray(projectWorkspaces.id, sourceIds))) : [];
   const sourceMap = new Map(sourceRows.map(source => [source.id, source]));
+  // Match dispatch's agent + task + project + selected source, not the failed
+  // run's old policy or the standalone agent's (potentially broader) grants.
+  const ids = [...new Set([...tasks, ...workspaces, ...sourceRows].flatMap(row => row.projectId ? [row.projectId] : []))];
+  const policies = ids.length ? await db.select({ id: projects.id, companyId: projects.companyId, executionWorkspacePolicy: projects.executionWorkspacePolicy })
+    .from(projects).where(and(eq(projects.companyId, companyId), inArray(projects.id, ids))) : [];
+  const byProject = new Map(policies.map(p => [p.id, p]));
+  const rootIds = new Set<string>();
   for (const row of sources) {
     const source = row.sourceId ? sourceMap.get(row.sourceId) : undefined;
+    const sourceId = source?.projectId ?? row.workspace?.projectId;
+    const trust = resolveCoreTrustPreset({ companyId, agent: row.task, issue: row.task,
+      project: row.task.projectId ? byProject.get(row.task.projectId) : null,
+      workspaceSourceProject: sourceId && sourceId !== row.task.projectId ? byProject.get(sourceId) : null });
+    if (trust.kind === "low_trust_review" && trust.boundary.rootIssueId) rootIds.add(trust.boundary.rootIssueId);
     result.set(row.task.id, {
       projectIds: [...new Set([row.task.projectId, row.workspace?.projectId, source?.projectId].filter((id): id is string => Boolean(id)))],
+      trust, outsideBoundary: [],
       available: row.available && (!row.workspaceId || Boolean(row.workspace)) && (!row.sourceId || Boolean(source))
         && (row.selection?.kind !== "existing" || row.workspace?.selectable === true),
     });
+  }
+  const roots = rootIds.size ? await db.select({ id: issues.id, projectId: issues.projectId, companyId: issues.companyId })
+    .from(issues).where(and(eq(issues.companyId, companyId), inArray(issues.id, [...rootIds]))) : [];
+  const byRoot = new Map(roots.map(root => [root.id, root]));
+  for (const requirement of result.values()) {
+    if (requirement.trust.kind !== "low_trust_review") continue;
+    const { boundary } = requirement.trust;
+    const root = boundary.rootIssueId ? byRoot.get(boundary.rootIssueId) : null;
+    requirement.outsideBoundary = requirement.projectIds.filter(id => !isProjectWithinLowTrustBoundary(boundary, id, root));
   }
   return result;
 }
