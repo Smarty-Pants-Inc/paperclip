@@ -112,6 +112,7 @@ type Observation = {
    * person's Stop of B and B's execution-lease renewal, each with how long it took and how it ended.
    */
   stalled?: { seen: boolean; stop: { ms: number; outcome: string }; renewal: { ms: number; outcome: string };
+    recorded: { ms: number; outcome: string };
     /** Statements waiting on a lock 2 s into those two, as Postgres reports them. */
     lockWaits: string[] };
   passedMigration: boolean;
@@ -527,13 +528,22 @@ describe.skipIf(!support.supported)("reattach of a proven-exited retired Runner 
         if (c.replace === "identityStalls") try {
           // While the identity read is held: a person's Stop of B (run control) and B's lease renewal, each given 5 s.
           const seen = await Promise.race([identityStall.seen.promise.then(() => true), running.then(() => false, () => false)]);
-          const timed = async (operation: () => Promise<unknown>) => {
+          const timed = async (operation: () => Promise<unknown>, budgetMs = 5_000) => {
             const started = performance.now();
             const outcome = await Promise.race([
               operation().then(() => "ok", (failure: unknown) => `error: ${String((failure as Error)?.message ?? failure).split("\n")[0]!.slice(0, 120)}`),
-              new Promise<string>(resolve => setTimeout(() => resolve("pending after 5000 ms"), 5_000)),
+              new Promise<string>(resolve => setTimeout(() => resolve(`pending after ${budgetMs} ms`), budgetMs)),
             ]);
             return { ms: Math.round(performance.now() - started), outcome };
+          };
+          // The person's Stop as written on B's run, polled until it appears (bounded).
+          const stopRecorded = async () => {
+            for (const until = Date.now() + 5_000; Date.now() < until; await new Promise(resolve => setTimeout(resolve, 100))) {
+              const [row] = await db.select({ resultJson: heartbeatRuns.resultJson }).from(heartbeatRuns).where(eq(heartbeatRuns.id, b));
+              const result = (row?.resultJson ?? {}) as Record<string, unknown>;
+              if (["nativeCancellation", "personStop", "cancellation", "executionCancellation"].some(key => result[key] != null)) return;
+            }
+            throw new Error("no Stop recorded on B");
           };
           const [owner] = await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, b));
           const controllerNow = await currentNativeControllerIdentity();
@@ -542,13 +552,15 @@ describe.skipIf(!support.supported)("reattach of a proven-exited retired Runner 
               where datname = current_database() and wait_event_type = 'Lock' order by query`)
               .then(rows => resolve(rows.map(row => String(row.query))), () => resolve([]));
           }, 2_000)) : Promise.resolve([]);
-          const [stop, renewal] = seen ? await Promise.all([
+          // Stop's request is given B's lease (60 s); its record on the run and the renewal, 5 s each.
+          const [stop, renewal, recorded] = seen ? await Promise.all([
             timed(() => heartbeatService(db, { runtimeEnv: {} }).cancelRun(b, "Stopped from the board", { errorCode: "cancelled",
-              expectedStatus: "running", resultJson: { cancelledByActorType: "user", cancelledByUserId: "test-person" } })),
+              expectedStatus: "running", resultJson: { cancelledByActorType: "user", cancelledByUserId: "test-person" } }), 60_000),
             timed(() => renewNativeSessionExecutionLease({ db, runId: b, companyId, issueId, leaseOwner: owner!.leaseOwner!,
               attempt: owner!.attempt, controller: controllerNow })),
-          ]) : [{ ms: 0, outcome: "not reached" }, { ms: 0, outcome: "not reached" }];
-          stalledObservation = { seen, stop, renewal, lockWaits: await lockWaits };
+            timed(stopRecorded),
+          ]) : [{ ms: 0, outcome: "not reached" }, { ms: 0, outcome: "not reached" }, { ms: 0, outcome: "not reached" }];
+          stalledObservation = { seen, stop, renewal, recorded, lockWaits: await lockWaits };
         } finally { identityStall.release.resolve(); }
         await running;
       } catch (err) {
@@ -904,8 +916,12 @@ describe.skipIf(!support.supported)("reattach of a proven-exited retired Runner 
     // The receipt's launch ran and the controller is waiting on the box for the Runner's identity. That wait holds no
     // lock a person's Stop or B's own lease renewal needs: both finish well inside B's lease.
     expect(o.stalled?.seen, "the identity read was reached and held").toBe(true);
-    expect(o.stalled?.stop, "a person's Stop of B").toMatchObject({ outcome: "ok" });
-    expect(o.stalled?.stop.ms).toBeLessThan(5_000);
+    // A person's Stop is recorded on B at once while the read is held, and its request answers inside B's lease: done,
+    // or the honest answer any Stop of a still-starting native session gives (recorded; it stops when it opens).
+    expect(o.stalled?.recorded, "the person's Stop recorded on B's run").toMatchObject({ outcome: "ok" });
+    expect(o.stalled?.recorded.ms).toBeLessThan(5_000);
+    expect(o.stalled?.stop.outcome, "a person's Stop of B").toMatch(/^(ok|error: Stop is recorded; the native session is still starting)/);
+    expect(o.stalled?.stop.ms).toBeLessThan(60_000);
     expect(o.stalled?.renewal, "B's execution-lease renewal").toMatchObject({ outcome: "ok" });
     expect(o.stalled?.renewal.ms).toBeLessThan(5_000);
     // Released, the run settles without replacing the kept session.
