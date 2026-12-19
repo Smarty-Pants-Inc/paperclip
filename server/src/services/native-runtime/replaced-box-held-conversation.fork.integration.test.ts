@@ -16,11 +16,14 @@ import {
   PROVIDER_PACK_COMPATIBILITY, readRunnerdArtifactBinding, type PersistedNativeSession,
 } from "../../vendor/paperclip-runner/index.js";
 import { currentControllerProcess } from "../controller-process-identity.js";
+import { canonicalNativeJson } from "./canonical.js";
 import { createNativeControllerRecovery } from "./native-controller-recovery.js";
+import { createNativeHarnessBackupStamp } from "./native-harness-backup-stamp.js";
 import { currentNativeControllerIdentity } from "./native-restart-recovery.js";
 import { insertMigratedNativeRunnerCheckpoint } from "./native-runner-checkpoint.js";
 import {
-  executePaperclipNativeSession, nativeControllerMigrationDescriptor, sha256DirectoryTree,
+  executePaperclipNativeSession, nativeControllerMigrationDescriptor, nativeSessionWorkspaceScope,
+  providerSessionIdentityFromDurableProviderState, sha256DirectoryTree, stageWarmCustodyBackup,
 } from "./native-session-executor.js";
 import { canonicalProviderPackJson } from "./remote-provider-pack-verification.js";
 import { nativeToolContractFingerprintForTarget } from "./native-session-resume.js";
@@ -44,7 +47,13 @@ const suite = process.platform === "linux" && existsSync(defaultCapabilityRunner
 suite("a held Pi conversation on a replaced box, through the executor and two Retries", () => {
   const environment = nativeRestartFixture();
 
-  it("settles each held stop, finishes its trace, keeps the conversation on a resumed box, and keeps it for the next Retry", async () => {
+  /**
+   * The kept conversation P on box A, box A replaced by an empty box B after P's retire stayed unproven, and wake(), which
+   * runs one wake of the conversation on box B through the real executor. save: what the store holds of the
+   * conversation: nothing, P's verified save, or an earlier run's save behind P's journal cursor. runModel: the model the
+   * later runs are admitted with (P's is example/model).
+   */
+  async function scenario(save: "none" | "verified" | "stale-behind", runModel = "example/model") {
     const { companyId, agentId, runtimeRoot } = environment.current;
     const { db, issueId, runId: priorId, native } = await environment.seedRun(randomUUID());
     const { normalizedSessionId, runnerInstanceId, environmentLeaseId, turnId, itemId } = native;
@@ -53,9 +62,9 @@ suite("a held Pi conversation on a replaced box, through the executor and two Re
     const priorLeaseId = randomUUID(), thread = randomUUID();
     const remoteCwd = join(runtimeRoot, `box-${priorId}`), runtime = join(remoteCwd, ".paperclip-runtime", "paperclip-runner");
     const [contract] = await db.select().from(completionContracts).where(eq(completionContracts.issueId, issueId));
-    const executionFor = (runId: string, prompt: string): NativeExecutionInputV1 => ({
+    const executionFor = (runId: string, prompt: string, model = "example/model"): NativeExecutionInputV1 => ({
       schema: "paperclip.native-execution-input.v1", binding: { companyId, agentId, issueId, runId, executionWorkspaceId: runId },
-      provider: { kind: "pi_rpc", model: "example/model" },
+      provider: { kind: "pi_rpc", model },
       workspace: { cwd: remoteCwd, repoUrl: null, repoRef: null, branchName: null },
       session: { normalizedSessionId, driverKind: "pi_rpc", protocolVersion: 1, lifecyclePolicy: { mode: "warm", idleTimeoutMs: 300_000 } },
       task: { identifier: issueId, title: "Kept conversation", prompt, description: null, workMode: "standard" },
@@ -91,7 +100,8 @@ suite("a held Pi conversation on a replaced box, through the executor and two Re
       expectedRunnerVersion: artifact.version, expectedRunnerDigest: artifact.digest });
     plane.queueCommand("run.prepare", { provider: { kind: "pi_rpc" } });
     plane.queueCommand("turn.start", {});
-    const control = { ...plane.store.state, ackedSourceSeq: 1,
+    const behind = save === "stale-behind";
+    const control = { ...plane.store.state, ackedSourceSeq: behind ? 3 : 1,
       commands: plane.store.state.commands.map(command => ({ ...command, status: "completed" })),
       committedEvents: [{ eventType: "run.terminal", sourceSeq: 1, sourceEventId: randomUUID(),
         priority: 0, deliveryCount: 1, logicalEffectCount: 1, envelope: identity }] };
@@ -99,13 +109,35 @@ suite("a held Pi conversation on a replaced box, through the executor and two Re
     await db.transaction(tx => insertMigratedNativeRunnerCheckpoint(tx, { companyId, issueId, runId: priorId }, durable));
     durable.restoreSessionDirectory(root);
 
-    // Box A held the kept conversation (P's idle Runner state and Pi's history identity); the store has NO save of it.
+    // Box A held the kept conversation: P's idle Runner state, its provider state and Pi's history identity.
     const stateDir = join(runtime, "sessions", hash(normalizedSessionId), "runner");
-    await put(join(stateDir, "runner-state.json"), { ...identity, schema: "paperclip.runner.durable.state.v1", lifecycle: "ready",
-      reconnectCount: 0, diagnostics: [], nextSourceSeq: 2, ackedSourceSeq: 1, outbox: [],
-      processedCommands: {}, pendingTerminalDelivery: null, pendingProviderCleanup: null });
+    const idle = { ...identity, schema: "paperclip.runner.durable.state.v1", lifecycle: "ready",
+      reconnectCount: 0, diagnostics: [], nextSourceSeq: behind ? 4 : 2, ackedSourceSeq: behind ? 3 : 1, outbox: [],
+      processedCommands: {}, pendingTerminalDelivery: null, pendingProviderCleanup: null };
+    await put(join(stateDir, "runner-state.json"), idle);
+    const providerState = { schema: "paperclip.runner.codex-provider-state.v1", config: { provider: "pi_rpc", driver: "pi_rpc" },
+      threadId: thread, lifecycle: "session_open", pendingEvents: [], queuedEvents: [], activeProviderTurnId: null,
+      completedProviderTurnId: randomUUID(), toolBridge: { pending: {}, turnClosed: true } };
+    await put(join(stateDir, "codex-provider-state.json"), providerState);
     await put(join(stateDir, "pi-sessions", hash(normalizedSessionId), "identity.json"),
       { sessionId: thread, cwd: remoteCwd, layout: "pi_history_v1", model: "example/model" });
+    // The store's save of the conversation, stamped for box A: none, P's own, or an earlier run's behind P's cursor.
+    let stamp: ReturnType<typeof createNativeHarnessBackupStamp> | undefined;
+    if (save !== "none") {
+      const backupRoot = join(root, "failover-backups", "current"), captureRoot = join(root, "failover-backups", "warm", "current");
+      await cp(stateDir, join(captureRoot, "runner"), { recursive: true });
+      if (behind) {
+        await put(join(captureRoot, "runner", "runner-state.json"), { ...idle, runId: randomUUID(), nextSourceSeq: 2, ackedSourceSeq: 1 });
+        await put(join(captureRoot, "runner", "codex-provider-state.json"), { ...providerState, completedProviderTurnId: randomUUID() });
+      }
+      const manifest = await stageWarmCustodyBackup({ captureRoot, backupRoot, execution: prior, runnerInstanceId,
+        providerSessionIdentity: providerSessionIdentityFromDurableProviderState({ execution: prior, providerState }),
+        sourceProviderLeaseId: boxA, completedAt: new Date(+finishedAt + 100).toISOString() });
+      stamp = createNativeHarnessBackupStamp({ manifestPath: join(backupRoot, "manifest.json"),
+        sessionScopeId: canonicalNativeJson({ schema: "paperclip.native-session-scope.v2", companyId, agentId,
+          workspace: nativeSessionWorkspaceScope(prior), provider: { driverKind: "pi_rpc", identity: { kind: "pi_rpc" } }, normalizedSessionId }),
+        authorizedProviderLeaseId: boxA, normalizedSessionId, runnerInstanceId, completedAt: manifest.completedAt });
+    }
     // Box replaced (environment-runtime.ts, replace-before-reuse): box A is set aside and kept; box B starts empty at
     // the same path.
     const keptBoxA = `${remoteCwd}.kept-box-a`;
@@ -114,7 +146,7 @@ suite("a held Pi conversation on a replaced box, through the executor and two Re
     await db.insert(environments).values({ id: environmentId, name: `Box ${environmentId}`, driver: "sandbox" });
     await db.insert(environmentLeases).values({ id: priorLeaseId, companyId, issueId, environmentId, heartbeatRunId: priorId,
       status: "released", releasedAt: new Date(), cleanupStatus: "success", provider: "boat", providerLeaseId: boxA,
-      leasePolicy: "reuse_by_environment", metadata: { remoteCwd } });
+      leasePolicy: "reuse_by_environment", metadata: { remoteCwd, ...(stamp ? { nativeHarnessBackup: stamp } : {}) } });
 
     // A pi_rpc-only provider pack the controller would upload to a new box; it never runs.
     const packSource = join(runtimeRoot, `pi-pack-${priorId}`);
@@ -179,21 +211,21 @@ suite("a held Pi conversation on a replaced box, through the executor and two Re
     const wake = async (label: string, acquisition: { outcome: "replacement"; reason: "resume_failed"; cause: string }
       | { outcome: "resumed" }, retryOf?: string) => {
       const runId = randomUUID(), leaseId = randomUUID();
-      const execution = executionFor(runId, label);
+      const execution = executionFor(runId, label, runModel);
       // Admission's resume checkpoint (native-session-resume.ts): the kept session rebound to this run, with an ordinary
       // follow-up's recovery policy.
       const resume = { ...checkpoint, identity: { ...checkpoint.identity, runId },
         providerRecoveryPolicy: "allow_replacement_after_resume_failure" };
       await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, nativeIssueId: issueId, status: "running",
         runtimeMode: "native", nativeSessionId: normalizedSessionId, runnerInstanceId, driverKind: "pi_rpc", sessionIdBefore: thread,
-        invocationSource: "assignment", contextSnapshot: { issueId, ...(retryOf ? { taskRetryRequestId: randomUUID() } : {}) },
+        completionContractId: contract.id, completionContractSha256: contract.canonicalSha256, invocationSource: "assignment", contextSnapshot: { issueId, ...(retryOf ? { taskRetryRequestId: randomUUID() } : {}) },
         ...(retryOf ? { retryOfRunId: retryOf } : {}),
         runnerProfileJson: { nativeExecutionInput: execution, sessionCheckpoint: resume } });
       await db.update(issues).set({ executionRunId: runId }).where(eq(issues.id, issueId));
       await db.insert(nativeRunFinalizations).values({ runId, companyId, issueId, phase: "observed" });
       await db.insert(environmentLeases).values({ id: leaseId, companyId, issueId, environmentId, heartbeatRunId: runId, status: "active",
         provider: "boat", providerLeaseId: boxB, leasePolicy: "reuse_by_environment",
-        metadata: { remoteCwd, sandboxLeaseAcquisition: acquisition } });
+        metadata: { remoteCwd, ...(stamp ? { nativeHarnessBackup: stamp } : {}), sandboxLeaseAcquisition: acquisition } });
       const target: AdapterSandboxExecutionTarget = { kind: "remote", transport: "sandbox", remoteCwd, environmentId, leaseId,
         providerKey: "boat", sandboxLeaseAcquisition: { ...acquisition, providerLeaseId: boxB } as never,
         effectiveCapabilities: { reusableLeases: true, nativeSyncIn: true, nativeSyncOut: true, persistentProcessSessions: false,
@@ -230,6 +262,7 @@ suite("a held Pi conversation on a replaced box, through the executor and two Re
         persistedRefusal: (run?.resultJson as Record<string, unknown> | null)?.nativeCheckpointResumeRefusal ?? null,
         launches: launches.length - launchesBefore,
         movedAside: existsSync(join(root, "continuity-breaks")) ? readdirSync(join(root, "continuity-breaks")).length : 0,
+        saveKept: save === "none" ? null : existsSync(join(root, "failover-backups", "current", "manifest.json")),
         newConversation: logs.some(line => line.includes("starting a new runner for this conversation")),
         journalOwner: (() => { try { return JSON.parse(spawnSync("cat", [join(root, "control-plane", "control-plane-state.json")],
           { encoding: "utf8" }).stdout).identity?.runId === priorId ? "P" : "other"; } catch { return "absent"; } })(),
@@ -238,8 +271,27 @@ suite("a held Pi conversation on a replaced box, through the executor and two Re
       return observed;
     };
 
+    return { db, companyId, agentId, issueId, normalizedSessionId, wake };
+  }
+
+  const replaced = { outcome: "replacement", reason: "resume_failed", cause: "native_predecessor_retirement_unproven" } as const;
+  /** What a held stop leaves: typed, settled, traced, and nothing of the kept conversation moved or replaced. */
+  const expectHeld = (step: Awaited<ReturnType<Awaited<ReturnType<typeof scenario>>["wake"]>>) => {
+    expect(step.thrown?.reason, `${step.label}: the held stop (${step.thrown?.message})`).toBe("pi_history_resume_refused");
+    expect(step.launches, `${step.label}: no Runner launch`).toBe(0);
+    expect(step.movedAside, `${step.label}: nothing of the kept conversation moved aside`).toBe(0);
+    expect(step.newConversation, `${step.label}: no new conversation`).toBe(false);
+    expect(step.journalOwner, `${step.label}: the kept journal stays in place`).toBe("P");
+    if (step.saveKept !== null) expect(step.saveKept, `${step.label}: the save stays in the store`).toBe(true);
+    expect(step.settled, `${step.label}: settled as the held stop`).toMatchObject({ failureCode: "native_checkpoint_resume_refused" });
+    expect(step.traceFinished, `${step.label}: its trace is finished`).toEqual({ outcome: "failed" });
+    expect(step.persistedRefusal, `${step.label}: the typed reason is kept on the run`).toMatchObject({ reason: "pi_history_resume_refused" });
+  };
+
+  it("settles each held stop, finishes its trace, keeps the conversation on a resumed box, and keeps it for the next Retry", async () => {
+    const { db, companyId, agentId, issueId, normalizedSessionId, wake } = await scenario("none");
     // 1. The next wake lands on the replacement box: held, settled as a held stop, trace finished, nothing moved.
-    const first = await wake("replaced", { outcome: "replacement", reason: "resume_failed", cause: "native_predecessor_retirement_unproven" });
+    const first = await wake("replaced", replaced);
     // The task's saved session pointer names the held run, as run completion writes it for a held stop.
     await db.insert(agentTaskSessions).values({ companyId, agentId, adapterType: "paperclip_runner", taskKey: issueId,
       sessionParamsJson: { sessionId: normalizedSessionId }, lastRunId: first.runId });
@@ -255,16 +307,23 @@ suite("a held Pi conversation on a replaced box, through the executor and two Re
       adapterType: "paperclip_runner", sourceRunId: second.runId }));
     console.log(`[held-conversation] second Retry keeps the session: ${keepsOnSecondRetry}`);
 
-    for (const step of [first, second]) {
-      expect(step.thrown?.reason, `${step.label}: the held stop`).toBe("pi_history_resume_refused");
-      expect(step.launches, `${step.label}: no Runner launch`).toBe(0);
-      expect(step.movedAside, `${step.label}: nothing of the kept conversation moved aside`).toBe(0);
-      expect(step.newConversation, `${step.label}: no new conversation`).toBe(false);
-      expect(step.journalOwner, `${step.label}: the kept journal stays in place`).toBe("P");
-      expect(step.settled, `${step.label}: settled as the held stop`).toMatchObject({ failureCode: "native_checkpoint_resume_refused" });
-      expect(step.traceFinished, `${step.label}: its trace is finished`).toEqual({ outcome: "failed" });
-      expect(step.persistedRefusal, `${step.label}: the typed reason is kept on the run`).toMatchObject({ reason: "pi_history_resume_refused" });
-    }
+    for (const step of [first, second]) expectHeld(step);
     expect(keepsOnSecondRetry, "the second Retry keeps the held conversation").toBe(true);
+  }, 120_000);
+
+  it("holds when the save exists but this run cannot use it: a Pi model change since the save", async () => {
+    // The save is P's and verified for P's model; this wake is admitted with another model, so the save's environment
+    // fingerprint no longer matches and staging finds no usable save (runner_harness_backup_unavailable).
+    const { wake } = await scenario("verified", "example/other-model");
+    expectHeld(await wake("replaced-model-change", replaced));
+  }, 120_000);
+
+  it("holds through a person's Retry on the resumed box after a save behind the journal's cursor", async () => {
+    // The newest save is an earlier run's, behind P's journal: the replacement wake stops before anything is copied to
+    // box B, so the Retry's resumed box B is empty (runner_harness_state_mismatch: resumed_unavailable).
+    const { wake } = await scenario("stale-behind");
+    const first = await wake("replaced-stale", replaced);
+    const second = await wake("retry-stale", { outcome: "resumed" }, first.runId);
+    for (const step of [first, second]) expectHeld(step);
   }, 120_000);
 });
