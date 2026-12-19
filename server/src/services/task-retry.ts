@@ -321,12 +321,11 @@ function isTaskRetryContention(error: unknown) {
   return error instanceof NativeChatReviewPresentationContentionError || isExternalChatWaitAuthorizationContention(error);
 }
 
-/** A task under a board hold (a paused subtree on it or an ancestor, such as a custody hold)
- * refuses every Retry by code, a click or an automatic one, and names the hold: Retry never
- * touches work the hold keeps stopped. The page shows the same words (task-interruption-presentation). */
-export async function assertTaskNotHeld(db: Db, issue: { id: string; companyId: string }) {
+/** Refuse protected work before even creating a recovery generation. Only an
+ * ordinary manual click can leave a receipt for the existing release drain. */
+export async function assertTaskNotHeld(db: Db, issue: { id: string; companyId: string }, personRetry = false) {
   const { readTaskRetryHold, taskRetryHoldMessage, TASK_RETRY_HELD_CODE, visibleTaskRetryHold } = await import("./task-retry-hold.js");
-  const hold = await readTaskRetryHold(db, issue);
+  const hold = await readTaskRetryHold(db, issue, personRetry);
   if (hold) throw conflict(taskRetryHoldMessage(hold), { code: TASK_RETRY_HELD_CODE, hold: visibleTaskRetryHold(hold) });
 }
 
@@ -354,7 +353,9 @@ function admitTaskRetry(input: TaskRetryRequest) {
     const [issue] = await tx.select().from(issues).where(and(eq(issues.companyId, input.companyId),
       eq(issues.id, input.issueId))).for("update");
     if (!issue) throw notFound("Task not found");
-    await assertTaskNotHeld(db, issue);
+    // Delegated agent Retry also uses board_key; it is not a person's click.
+    await assertTaskNotHeld(db, issue, !input.initiatedBy && !input.retryAction && !input.modelCorrection &&
+      ["session", "local_implicit", "cloud_tenant"].includes(input.actorSource ?? "session") && !!input.observedRunId);
     // R53: a refused Git-state Retry already restored the last saved files; a turn
     // with no new message would repeat the last request. The person's message continues.
     const [restored] = await tx.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions).where(and(

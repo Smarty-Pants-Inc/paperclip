@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { agentTaskSessions, agentWakeupRequests, heartbeatRuns, issues } from "@paperclipai/db";
 import { eq } from "drizzle-orm";
 import { describe, expect, it } from "vitest";
+import { buildHeartbeatRunStopMetadata } from "../services/heartbeat-stop-metadata.js";
 import { issueTreeControlService } from "../services/issue-tree-control.js";
 import { taskInterruptionPresentation } from "../services/task-interruption-presentation.js";
 import { requestTaskRetry } from "../services/task-retry.js";
@@ -23,7 +24,7 @@ describe("Retry under a board pause", () => {
       actor, mode: "pause", reason: "Custody hold for the review", releasePolicy: { strategy: "manual", note: "leaf_pause" },
     });
     const input = { db, companyId, issueId: issue.id, actorId, observedRunId: source.id, idempotencyKey: randomUUID() };
-    return { companyId, issue, source, parent, actor, tree, pause, retry: () => requestTaskRetry(input) };
+    return { companyId, issue, source, parent, actor, tree, pause, input, retry: () => requestTaskRetry(input) };
   }
 
   it("parks one ordinary click and executes once on release without a separate wake", async () => {
@@ -54,23 +55,44 @@ describe("Retry under a board pause", () => {
     expect(await runs()).toHaveLength(2);
   }, 90_000);
 
-  it.each(["unknown parent policy", "workspace recovery", "native session", "prior provider work", "retained session"])(
-    "keeps %s closed without a receipt", async kind => {
+  it("recognizes the process dispatch and stop records without granting an automatic Retry", async () => {
+    const { db } = ctx;
+    const { issue, source, input, retry } = await pauseChild();
+    const stop = buildHeartbeatRunStopMetadata({ adapterType: "process", outcome: "failed", errorCode: "setup_failed" });
+    await db.update(heartbeatRuns).set({ errorCode: "setup_failed", runnerProfileJson: { adapterDispatch: { adapterType: "process" } },
+      resultJson: { ...source.resultJson, ...stop } }).where(eq(heartbeatRuns.id, source.id));
+    await expect(requestTaskRetry({ ...input, initiatedBy: "restart_recovery" })).rejects.toMatchObject({
+      status: 409, details: { code: "task_retry_held" },
+    });
+    await expect(requestTaskRetry({ ...input, actorSource: "board_key" })).rejects.toMatchObject({
+      status: 409, details: { code: "task_retry_held" },
+    });
+    expect(await taskInterruptionPresentation(db, issue)).toMatchObject({ canRetry: true, userAction: "resume" });
+    expect((await retry()).accepted).toBe(true);
+  });
+
+  const protectedCases = ["unknown parent policy", "workspace recovery", "native session", "prior provider work",
+    "retained session", "malformed bootstrap", "second pause", "provider started"];
+  it.each(protectedCases)("keeps %s closed without a receipt", async kind => {
     const { db } = ctx;
     const { companyId, issue, source, parent, actor, tree, retry } = await pauseChild();
     if (kind === "unknown parent policy") {
       await tree.createHold(companyId, parent.id, { mode: "pause", actor,
         releasePolicy: { strategy: "manual", note: "unrecognized" } });
+    } else if (kind === "second pause") {
+      await tree.createHold(companyId, issue.id, { mode: "pause", actor });
     } else if (kind === "prior provider work") {
       await db.insert(heartbeatRuns).values({ companyId, issueId: issue.id, agentId: source.agentId,
         createdAt: new Date(source.createdAt.getTime() - 1_000), status: "succeeded", finishedAt: source.createdAt });
     } else if (kind === "retained session") {
       await db.insert(agentTaskSessions).values({ companyId, agentId: source.agentId, taskKey: issue.id, adapterType: "process" });
     } else {
-      await db.update(heartbeatRuns).set(kind === "native session"
-        ? { runtimeMode: "native", nativeSessionId: randomUUID() }
-        : { resultJson: { ...source.resultJson, workspaceRestoreFailure: "restore_failed", workspaceRestoreRecovery: { schema: "paperclip.workspace-restore-recovery.v1" } } })
-        .where(eq(heartbeatRuns.id, source.id));
+      const patch = kind === "native session" ? { runtimeMode: "native", nativeSessionId: randomUUID() }
+        : kind === "provider started" ? { resultJson: { executionRecovery: { kind: "bootstrap", providerWorkStarted: true } } }
+        : kind === "malformed bootstrap" ? { resultJson: { executionRecovery: "bootstrap" } }
+        : { resultJson: { ...source.resultJson, workspaceRestoreFailure: "restore_failed",
+          workspaceRestoreRecovery: { schema: "paperclip.workspace-restore-recovery.v1" } } };
+      await db.update(heartbeatRuns).set(patch).where(eq(heartbeatRuns.id, source.id));
     }
     expect((await taskInterruptionPresentation(db, issue))?.retryRefusal?.code).toBe("task_retry_held");
     await expect(retry()).rejects.toMatchObject({ status: 409, details: { code: "task_retry_held" } });

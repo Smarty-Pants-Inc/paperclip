@@ -8,8 +8,17 @@ assignment, budget and deliberate pause remain separate user decisions.
 
 `POST /api/issues/:id/retry` accepts `{ idempotencyKey, observedRunId }`.
 It requires authenticated board task-mutation authority. It records an
-`agent_wakeup_requests` receipt before physical work. Company/key uniqueness
-covers completed and failed receipts as well as pending ones. Concurrent clicks
+`agent_wakeup_requests` receipt before physical work.
+
+During a single manual pause on the task itself, a person can save a plain
+Retry if the task has only failed local process preparations that started no
+provider work and has no session, workspace, chat or recovery state to protect.
+The receipt waits for release. Release rechecks admission even when the person
+chooses not to wake agents. A pause on an ancestor, overlapping pauses, other
+policies and missing proof still refuse the click with `409 task_retry_held`
+before saving a receipt. The text of a pause reason never decides this.
+
+Company/key uniqueness covers completed and failed receipts as well as pending ones. Concurrent clicks
 attach to accepted work. A new deliberate click after exhaustion can create a
 new generation; a repeated HTTP request cannot. A click does not renew an
 exhausted generation that already requires an alternative strategy and has no

@@ -6,7 +6,7 @@ import { STORAGE_UNAVAILABLE_WAIT_RETRY_REASON } from "../storage/storage-unavai
 import { AGENT_DIRECTORY_WAIT_RETRY_REASON, INTERRUPTED_PREPARATION_RETRY_REASON } from "./execution-recovery-attempt.js";
 import { boundSetupCommandFailure, readSetupCommandFailure } from "./workspace-setup-command-failure.js";
 import { and, desc, eq, gte, inArray, isNull, not, notInArray, or, sql, type SQL } from "drizzle-orm";
-import { TASK_RETRY_HELD_CODE, taskRetryHoldMessage, treeHoldPlacers, visibleTaskRetryHold, type TaskRetryHold } from "./task-retry-hold.js";
+import { TASK_RETRY_HELD_CODE, personRetryHolds, taskRetryHoldMessage, treeHoldPlacers, visibleTaskRetryHold, type TaskRetryHold } from "./task-retry-hold.js";
 import { GIT_STATE_RESTORED_KEY, GIT_STATE_RESTORED_TEXT } from "./git-state-restore.js";
 import { unidentifiedLocalLaunchRefusals } from "./native-local-process-stop.js";
 import { nativeSessionCleanupBlock } from "../vendor/paperclip-runner/index.js";
@@ -393,7 +393,7 @@ export function projectTaskInterruption(issue: ProjectionIssue, input: Projectio
     if (failed) presentation = { ...presentation, failure: classifiedRunFailure(failed),
       ...(failed.errorCode === NATIVE_TURN_PROMPT_EXCEEDS_COMMAND_BOUND ? { canRetry: false } : {}) };
   }
-  // A board hold refuses Retry by code (task-retry): never offer it, and say why in the 409's words.
+  // Only holds that refuse a person's Retry suppress the offer. Use the 409's words.
   const hold: TaskRetryHold | null = input.treeHold ?? null;
   if (hold && presentation && presentation.state !== "resolved")
     presentation = { ...presentation, canRetry: false, retryRefusal: { code: TASK_RETRY_HELD_CODE, message: taskRetryHoldMessage(hold) } };
@@ -1259,11 +1259,9 @@ export async function taskInterruptionPresentations(
   // one the API's 409 names (a task created under a held parent is held too, though not a member).
   // Done and cancelled tasks present as resolved and never show a hold, and wave 1 already read
   // whether the company has any active pause hold, so the ancestor walk runs only when one can apply.
-  const holdGates = activeContext.anyActivePauseHold && activeIds.length
-    ? [...(await (await import("./issue-tree-control.js")).issueTreeControlService(db)
-        .listActivePauseHoldGates(companyId, activeIds, { anyActivePauseHold: true })).entries()]
-        .map(([issueId, gate]) => ({ issueId, ...gate }))
-    : [];
+  const retryHolds = activeContext.anyActivePauseHold && activeIds.length
+    ? await personRetryHolds(db, companyId, activeIds, true) : null;
+  const holdGates = retryHolds ? [...retryHolds.holds.values()] : [];
   const holdPlacers = await treeHoldPlacers(db, companyId, [...new Set(holdGates.map(row => row.holdId))]);
   const holdRootIds = [...new Set(holdGates.map(row => row.rootIssueId))];
   const holdRoots = holdRootIds.length ? new Map((await db.select({ id: issues.id, identifier: issues.identifier }).from(issues)
@@ -1367,7 +1365,14 @@ export async function taskInterruptionPresentations(
         ),
     };
     projectionInputs.set(issue.id, projectionInput);
-    result.set(issue.id, finishPresentation(issue, projectTaskInterruption(issue, projectionInput, now)));
+    const presentation = finishPresentation(issue, projectTaskInterruption(issue, projectionInput, now));
+    // Keep Resume visible. Offer only a Retry that would otherwise be available,
+    // never a second click for an already saved wait or a bypass of another pause.
+    if (presentation?.userAction === "resume" && retryHolds?.parkable.has(issue.id) && !facts.wait && !facts.retryWait) {
+      const ordinary = projectTaskInterruption(issue, { ...projectionInput, paused: false }, now);
+      if (ordinary?.state === "failed" && ordinary.canRetry) presentation.canRetry = true;
+    }
+    result.set(issue.id, presentation);
   }
   const offered = [...result].flatMap(([issueId, presentation]) =>
     (presentation?.canRetry || presentation?.canRetryWithModel)

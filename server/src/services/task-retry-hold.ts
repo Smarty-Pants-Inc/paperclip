@@ -1,4 +1,4 @@
-import { and, eq, inArray } from "drizzle-orm";
+import { and, eq, inArray, sql } from "drizzle-orm";
 import { agents, authUsers, issues, issueTreeHolds, type Db } from "@paperclipai/db";
 
 /** Why Retry is refused on a held task. The API's 409 and the page carry the same words. */
@@ -49,10 +49,67 @@ export async function treeHoldPlacers(db: Db, companyId: string, holdIds: readon
     : hold.actorType === "system" ? "Paperclip" : null]));
 }
 
-/** The board hold that refuses Retry on this task now, if any: on the task or any ancestor. */
-export async function readTaskRetryHold(db: Db, issue: { id: string; companyId: string }): Promise<TaskRetryHold | null> {
+/** A person's plain Retry may park under a single manual pause only when there is
+ * nothing to recover. Check the entire history, not just the last failed attempt.
+ * Unknown evidence (including a missing bootstrap proof) keeps the refusal. The
+ * pause itself remains in force in the wake queue. Never classify reason text. */
+export async function personRetryHolds(db: Db, companyId: string, issueIds: string[], anyActivePauseHold?: boolean) {
   const { issueTreeControlService } = await import("./issue-tree-control.js");
-  const gate = await issueTreeControlService(db).getActivePauseHoldGate(issue.companyId, issue.id);
+  const holds = await issueTreeControlService(db).listActivePauseHoldGates(companyId, issueIds, { anyActivePauseHold });
+  const candidates = [...holds.values()].filter(gate => gate.singleBoardPause).map(gate => gate.issueId);
+  const parkable = new Set<string>();
+  if (!candidates.length) return { holds, parkable };
+  const safe = await db.execute<{ id: string }>(sql`
+    select i.id from issues i
+    join agents a on a.company_id = i.company_id and a.id = i.assignee_agent_id
+    join heartbeat_runs r on r.company_id = i.company_id and
+      (r.issue_id = i.id or r.native_issue_id = i.id or r.context_snapshot->>'issueId' = i.id::text)
+    where i.company_id = ${companyId} and i.id = any(${sql.param(candidates)}::uuid[])
+      and a.adapter_type = 'process' and i.conversation_agent_id is null and i.origin_kind <> 'chat_channel'
+      and i.execution_workspace_id is null and i.project_workspace_id is null
+      and i.execution_run_id is null and i.checkout_run_id is null
+      and not exists (select 1 from issue_recovery_actions x where x.company_id = i.company_id
+        and (x.source_issue_id = i.id or x.recovery_issue_id = i.id))
+      and not exists (select 1 from native_run_finalizations f where f.company_id = i.company_id and f.issue_id = i.id)
+      and not exists (select 1 from agent_task_sessions s where s.company_id = i.company_id and s.task_key = i.id::text)
+      and not exists (select 1 from native_harness_backups b where b.company_id = i.company_id and b.issue_id = i.id)
+      and not exists (select 1 from execution_workspaces w where w.company_id = i.company_id and w.source_issue_id = i.id)
+      and not exists (select 1 from environment_leases l where l.company_id = i.company_id and l.issue_id = i.id)
+      and not exists (select 1 from chat_conversations c where c.company_id = i.company_id and c.issue_id = i.id)
+    group by i.id
+    having bool_and((r.issue_id = i.id and r.agent_id = i.assignee_agent_id and r.runtime_mode = 'legacy'
+      and r.status = 'failed' and r.finished_at is not null and r.error_code in ('process_failed','setup_failed')
+      and r.native_issue_id is null and r.native_session_id is null
+      and r.session_id_before is null and r.session_id_after is null and r.runner_instance_id is null
+      and r.completion_contract_id is null and r.process_started_at is null and r.process_pid is null
+      and r.driver_kind is null and r.native_phase is null and r.retry_of_run_id is null
+      and r.external_run_id is null and r.process_group_id is null and r.last_output_seq = 0
+      and r.stdout_excerpt is null and r.stderr_excerpt is null and r.last_output_at is null
+      and r.exit_code is null and r.signal is null and (r.usage_json is null or r.usage_json = '{}'::jsonb)
+      and (r.runner_profile_json is null or r.runner_profile_json = '{"adapterDispatch":{"adapterType":"process"}}'::jsonb)
+      and case when jsonb_typeof(r.result_json->'executionRecovery') = 'object' then
+        (r.result_json->'executionRecovery') - 'preparationSettledAt' = '{"kind":"bootstrap","providerWorkStarted":false}'::jsonb
+        and (not (r.result_json ? 'stopReason') or r.result_json->>'stopReason' = 'adapter_failed')
+        and r.result_json - array['executionRecovery','effectiveTimeoutSec','stopReason','timeoutConfigured',
+          'timeoutFired','timeoutSource'] = '{}'::jsonb
+      else false end
+      and r.context_snapshot->>'issueId' = i.id::text
+      and not (r.context_snapshot ?| array['executionWorkspaceId','executionWorkspace','workspaceId','sessionId',
+        'conversationSessionGeneration','chatActionId','taskRetryRequestId'])
+      and not exists (select 1 from environment_leases l where l.company_id = i.company_id and l.heartbeat_run_id = r.id)
+    ) is true)`);
+  for (const row of safe) {
+    holds.delete(row.id);
+    parkable.add(row.id);
+  }
+  return { holds, parkable };
+}
+
+/** Automatic callers, including quota fallback, always respect the full hold. */
+export async function readTaskRetryHold(db: Db, issue: { id: string; companyId: string }, personRetry = false): Promise<TaskRetryHold | null> {
+  const { issueTreeControlService } = await import("./issue-tree-control.js");
+  const gate = personRetry ? (await personRetryHolds(db, issue.companyId, [issue.id])).holds.get(issue.id)
+    : await issueTreeControlService(db).getActivePauseHoldGate(issue.companyId, issue.id);
   if (!gate) return null;
   const [root] = await db.select({ identifier: issues.identifier }).from(issues)
     .where(and(eq(issues.companyId, issue.companyId), eq(issues.id, gate.rootIssueId)));
