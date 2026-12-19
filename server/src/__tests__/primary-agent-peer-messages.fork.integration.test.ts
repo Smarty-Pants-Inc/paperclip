@@ -425,6 +425,42 @@ describe.skipIf(!recoveryPostgresSupport.supported)("primary agents acting for d
     }
   });
 
+  it.each(["target owner", "unattended", "different person"])("keeps ordinary configure grants separate from peer authority: %s", async origin => {
+    const { companyId, agentId, sender, peer, person, responseFor } = await conversation(
+      origin === "unattended" ? "unattended" : "member", "open", false);
+    const { db } = server;
+    // The acting agent is an owner's primary regardless of whose task it runs.
+    const owner = randomUUID();
+    await db.insert(authUsers).values({ id: owner, name: "Owner", email: `${owner}@example.invalid`,
+      emailVerified: true, createdAt: new Date(), updatedAt: new Date() });
+    await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: owner,
+      status: "active", membershipRole: "owner" });
+    await db.insert(userCompanyPreferences).values({ companyId, userId: owner, primaryAgentId: agentId, primaryAgentInitialized: true });
+    if (origin === "target owner") await db.update(userCompanyPreferences).set({ userId: sender }).where(and(
+      eq(userCompanyPreferences.companyId, companyId), eq(userCompanyPreferences.userId, person)));
+    await db.insert(companyMemberships).values({ companyId, principalType: "agent", principalId: agentId,
+      status: "active", membershipRole: "member" }).onConflictDoNothing();
+    const grant = (principalType: "agent" | "user", principalId: string) => db.insert(principalPermissionGrants)
+      .values({ companyId, principalType, principalId, permissionKey: "agents:configure" }).onConflictDoNothing();
+    const path = `/agents/${peer}`;
+    const patch = () => responseFor(path, { runtimeConfig: { heartbeat: { enabled: false, wakeOnDemand: false, intervalSec: 300 } } }, "PATCH");
+    expect((await patch()).status, "no grants").toBe(403);
+    await grant("agent", agentId);
+    if (sender) {
+      expect((await patch()).status, "no responsible user grant").toBe(403);
+      await grant("user", sender);
+    }
+    const allowed = origin !== "different person";
+    // A stale environment and a missing revision exercise authorization without a provider call or rollback.
+    expect.soft((await responseFor(`${path}/qualify-runner`, { expectedEnvironmentId: randomUUID() })).status).toBe(allowed ? 409 : 403);
+    expect.soft((await responseFor(`${path}/config-revisions/${randomUUID()}/rollback`, {})).status).toBe(allowed ? 404 : 403);
+    expect.soft((await patch()).status).toBe(allowed ? 200 : 403);
+    const [saved] = await db.select({ config: agents.runtimeConfig }).from(agents).where(and(
+      eq(agents.companyId, companyId), eq(agents.id, peer)));
+    expect.soft((saved?.config?.heartbeat as { intervalSec?: number })?.intervalSec).toBe(allowed ? 300 : undefined);
+    expect.soft((await responseFor(path, { adapterConfig: { model: "gpt-5.4" } }, "PATCH")).status).toBe(allowed ? 200 : 403);
+  });
+
   it.each([false, true])("protects a peer's model, runner and adapter (configure grant=%s)", async granted => {
     const { companyId, peer, chat, responseFor, sender, agentId } = await conversation("owner", "open");
     const { db } = server;
