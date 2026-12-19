@@ -3,7 +3,7 @@ import { heartbeatRuns, issueComments, type Db } from "@paperclipai/db";
 import { REDACTED_EVENT_VALUE } from "../redaction.js";
 import { isSecretProviderClientError } from "../secrets/types.js";
 import { logActivity, type ActivityPublication } from "./activity-log.js";
-import { redactionForms, redactRegisteredSecretValues, registeredSecretValuesForRuns } from "./run-secret-redaction.js";
+import { redactionForms, redactRegisteredSecretValues, registeredSecretEdges, registeredSecretValuesForRuns } from "./run-secret-redaction.js";
 
 /**
  * Ours: the masker for a person's input on its way to a provider: a wake's own comments, the messages a run's first turn
@@ -59,6 +59,37 @@ export async function providerInputRedactor(db: Db, input: {
   return Object.assign(<T>(value: T): T => maskProviderText(value, values), { values });
 }
 
+type SourceRange = { start: number; end: number };
+
+function renderMaskedRanges(source: string, ranges: SourceRange[]) {
+  if (!ranges.length) return source;
+  let result = "", cursor = 0;
+  for (const { start, end } of ranges.sort((a, b) => a.start - b.start)) {
+    if (start >= cursor) result += source.slice(cursor, start) + REDACTED_EVENT_VALUE;
+    cursor = Math.max(cursor, end);
+  }
+  return result + source.slice(cursor);
+}
+
+// A partial match at an edge must not remove the end of a complete credential before it can
+// be recognized. Find both on the unchanged text, including overlaps between complete forms.
+function maskRegisteredProviderText(source: string, values: string[]) {
+  if (!source) return source;
+  const forms = redactionForms(values);
+  const { head, tail } = registeredSecretEdges(source, forms);
+  if (head >= tail) return REDACTED_EVENT_VALUE;
+  const ranges: SourceRange[] = [];
+  if (head) ranges.push({ start: 0, end: head });
+  if (tail < source.length) ranges.push({ start: tail, end: source.length });
+  for (const form of forms) {
+    if (!form) continue;
+    for (let start = source.indexOf(form); start >= 0; start = source.indexOf(form, start + 1)) {
+      ranges.push({ start, end: start + form.length });
+    }
+  }
+  return renderMaskedRanges(source, ranges);
+}
+
 // Each detector substitutes a marker for a source range. Keep an intervening literal only if it
 // has the same position scanning from both ends. An ambiguous match (including a literal marker
 // in the input) cannot prove a gap is safe, but does not erase other, independently located gaps.
@@ -102,14 +133,7 @@ export function maskProviderCredentials(source: string, mask: (text: string) => 
   const combined = mask(shaped);
   if (combined === redact(registered)) return combined;
 
-  const ranges = [...maskedSourceRanges(source, registered), ...maskedSourceRanges(source, shaped)]
-    .sort((a, b) => a.start - b.start);
-  let result = "", cursor = 0;
-  for (const { start, end } of ranges) {
-    if (start >= cursor) result += source.slice(cursor, start) + REDACTED_EVENT_VALUE;
-    cursor = Math.max(cursor, end);
-  }
-  return result + source.slice(cursor);
+  return renderMaskedRanges(source, [...maskedSourceRanges(source, registered), ...maskedSourceRanges(source, shaped)]);
 }
 
 /** The budget is in UTF-16 units. Never send half a character to the JSONB writer. */
@@ -177,7 +201,7 @@ const PROTOCOL_KEY = /^(?:id|ids|identifier|kind|type|schema|status|mode|role|so
  */
 function maskProviderText<T>(value: T, values: string[], key?: string, inMetadata = false): T {
   if (typeof value === "string") {
-    if (key === undefined || !PROTOCOL_KEY.test(key)) return redactRegisteredSecretValues(value, values);
+    if (key === undefined || !PROTOCOL_KEY.test(key)) return maskRegisteredProviderText(value, values) as T;
     // An id is kept as it is, so one that holds a registered value (a free-text question id, say) is refused instead.
     if (ID_KEY.test(key) ? dataHoldsRegisteredValue(value, values) : holdsRegisteredValue(value, values)) throw new Error(PROVIDER_INPUT_ID_HOLDS_VALUE);
     return value;
