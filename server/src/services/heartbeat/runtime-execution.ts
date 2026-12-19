@@ -162,7 +162,7 @@ export interface HeartbeatRuntimeExecutionInput {
     issueId: string | null;
     taskKey: string | null;
   };
-  runtime: Pick<Selected, "nativeExecution" | "nativeRunnerInstanceId" | "pluginTaskDescription" | "toolRefreshOnResume" | "getNativeFreshSessionHandoff"> & {
+  runtime: Pick<Selected, "nativeExecution" | "nativeRunnerInstanceId" | "pluginTaskDescription" | "toolRefreshOnResume" | "piPromptReplay" | "getNativeFreshSessionHandoff"> & {
     /** The checkpoint selection's authorization for a session saved with this run's availability notice (warm recovery reuses it). */
     allowPiConnectionNotice?: ReadonlyArray<{ id: string; name: string; reason: string }>;
     nativeRuntimeResolution: Selection["nativeRuntimeResolution"];
@@ -749,6 +749,7 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
               getFreshSessionHandoff: getNativeFreshSessionHandoff,
               refreshTools: context.refreshTools === true,
               toolRefreshOnResume: input.runtime.toolRefreshOnResume,
+              piPromptReplay: input.runtime.piPromptReplay,
               allowPiConnectionNotice: input.runtime.allowPiConnectionNotice,
               conversationMode: isConversation(issueContext),
               turnTimeoutMs: Math.max(0, asNumber(runtimeConfig.timeoutSec, 0)) * 1_000,
