@@ -37,7 +37,9 @@ describe("environment row and allocation lock order", () => {
 
     // Dispatch holds only the allocation. Queue the insert first, then a writer that locks the environment.
     // With reversed locks, releasing dispatch leaves the insert waiting for the second writer at the FK
-    // check and that writer waiting for the insert on allocation (40P01).
+    // check and that writer waiting for the insert on allocation (40P01). Neither writer holds the
+    // environment row while dispatch holds the allocation: each waits on the allocation alone, then
+    // writes taking the environment first.
     const waits = (pid: number, writer = pid) => db.execute<{ pid: number; event: string }>(sql`
       select pid, wait_event as event from pg_stat_activity where datname = current_database()
       and (${pid} = any(pg_blocking_pids(pid)) or ${writer} = any(pg_blocking_pids(pid)))`);
@@ -55,7 +57,7 @@ describe("environment row and allocation lock order", () => {
     });
     const results = await Promise.allSettled([first, second]);
     for (const result of results) if (result.status === "rejected") throw result.reason;
-    expect(event).toBe("transactionid"); // Even a same-run update must take the environment row first.
+    expect(event).toBe("advisory"); // The second writer waits on the allocation, not behind the first writer's row lock.
     expect(await first).toMatchObject({ environmentId, status: "active" });
     expect(await second).toMatchObject({ environmentId, status: peer === "cleanup" ? "pending_cleanup" : "active" });
   }, 20_000);

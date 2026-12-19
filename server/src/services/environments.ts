@@ -1,4 +1,4 @@
-import { createReusableLeaseHandoff, lockLeaseAllocation, preserveReusableLeaseHandoff, SUPERSEDED_REUSABLE_SANDBOX_KEY, withoutReusableLeaseHandoff } from "./environment-lease-handoff.js";
+import { createReusableLeaseHandoff, preserveReusableLeaseHandoff, SUPERSEDED_REUSABLE_SANDBOX_KEY, withLeaseAllocation, withoutReusableLeaseHandoff } from "./environment-lease-handoff.js";
 import { promoteDeferredWorkIntents } from "./work-intent-outbox.js";
 import { clearRemoteWorkspaceLocationForReleasedLease } from "./remote-workspace-snapshot-retention.js";
 import { notifyNativeEnvironmentSettlement } from "./native-environment-settlement-notifications.js";
@@ -1631,7 +1631,7 @@ export function environmentService(db: Db) {
           "A reusable lease cannot be replaced and reacquired in the same operation.",
         );
       }
-      const prepareLeaseWrite = async (tx: DbTransaction) => {
+      const prepareLeaseWrite = async (tx: DbTransaction, lockAllocation: (tx: DbTransaction) => Promise<void>) => {
         if (input.heartbeatRunId) await notifyNativeEnvironmentSettlement(tx, {
           companyId: input.companyId, runId: input.heartbeatRunId,
         });
@@ -1643,12 +1643,12 @@ export function environmentService(db: Db) {
           await tx.select({ id: environments.id }).from(environments)
             .where(eq(environments.id, input.environmentId)).for("key share");
         }
-        await lockLeaseAllocation(tx, values);
+        await lockAllocation(tx);
       };
-      const row =
+      const row = await withLeaseAllocation(db, values, lockAllocation =>
         input.replacesReusableLeaseId || input.reusesReusableLeaseId
-          ? await db.transaction(async (tx) => {
-              await prepareLeaseWrite(tx);
+          ? db.transaction(async (tx) => {
+              await prepareLeaseWrite(tx, lockAllocation);
               if (input.replacesReusableLeaseId) {
                 await notifyChatInboundWakeNotices(tx, { companyId: input.companyId });
                 const retired = await tx
@@ -1760,10 +1760,10 @@ export function environmentService(db: Db) {
                 .returning()
                 .then((rows) => rows[0] ?? null);
             })
-          : await db.transaction(async tx => {
-              await prepareLeaseWrite(tx);
+          : db.transaction(async tx => {
+              await prepareLeaseWrite(tx, lockAllocation);
               return tx.insert(environmentLeases).values(values).returning().then(rows => rows[0] ?? null);
-            });
+            }));
       if (!row) {
         throw new Error("Failed to acquire environment lease");
       }
@@ -1894,7 +1894,7 @@ export function environmentService(db: Db) {
       failureReason: string;
     }): Promise<EnvironmentLease> => {
       const now = new Date();
-      const row = await db.transaction(async (tx) => {
+      const row = await withLeaseAllocation(db, input, lockAllocation => db.transaction(async (tx) => {
         // Lock the environment row so a concurrent delete cannot commit between
         // this read and the insert. An absent row means a delete already removed
         // the environment, so record the orphan with a null reference.
@@ -1904,7 +1904,7 @@ export function environmentService(db: Db) {
           .where(eq(environments.id, input.environmentId))
           .for("update");
         const environmentIdForRow = environmentRows[0]?.id ?? null;
-        await lockLeaseAllocation(tx, input);
+        await lockAllocation(tx);
         await notifyEnvironmentCleanup(tx, { companyId: input.companyId, runId: input.heartbeatRunId ?? undefined });
         return tx
           .insert(environmentLeases)
@@ -1930,7 +1930,7 @@ export function environmentService(db: Db) {
           })
           .returning()
           .then((rows) => rows[0] ?? null);
-      });
+      }));
       if (!row) {
         throw new Error("Failed to record pending sandbox cleanup lease");
       }
