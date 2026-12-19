@@ -134,6 +134,9 @@ import { connectionIntentDeliveryService } from "./services/connection-intent-de
 import { existsSync, readFileSync, rmSync } from "node:fs";
 import type { Server, RequestListener } from "node:http";
 import { createPaperclipHttpServer } from "./http/server.js";
+import { setLiveRunDurableOwnership } from "./http/live-run-call-admission.js";
+import { nativeExecutionLeaseHeldByThisController } from "./services/native-runtime/native-execution-lease.js";
+import { legacyControllerLeaseHeldByThisController } from "./services/legacy-controller-lease.js";
 import { resolve } from "node:path";
 import { createInterface } from "node:readline/promises";
 import { stdin, stdout } from "node:process";
@@ -601,7 +604,7 @@ async function startServerWithDatabaseTeardown(
     const migrationUrl = startupConfig.databaseMigrationUrl ?? startupConfig.databaseUrl;
     migrationSummary = await ensureMigrations(migrationUrl, "PostgreSQL");
 
-    db = createDb(startupConfig.databaseUrl, serverDatabaseClientOptions());
+    db = createDb(startupConfig.databaseUrl, { ...serverDatabaseClientOptions(), requestPool: !mayOwnRuns });
     pluginMigrationDb = startupConfig.databaseMigrationUrl ? createDb(startupConfig.databaseMigrationUrl) : db;
     shareCrossProcessWorkSignals(pluginMigrationDb, db);
     logger.info("Using external PostgreSQL via DATABASE_URL/config");
@@ -809,7 +812,7 @@ async function startServerWithDatabaseTeardown(
       autoApply: shouldAutoApplyFirstRunMigrations,
     });
   
-    db = createDb(embeddedConnectionString, serverDatabaseClientOptions());
+    db = createDb(embeddedConnectionString, { ...serverDatabaseClientOptions(), requestPool: !mayOwnRuns });
     pluginMigrationDb = db;
     logger.info("Embedded PostgreSQL ready");
     activeDatabaseConnectionString = embeddedConnectionString;
@@ -1146,6 +1149,10 @@ async function startServerWithDatabaseTeardown(
     apiUrl: configuredApiUrl,
     httpOptions: cloudWarmStandbyServerOptions(() => isWarmStandby() || isIdleTaskDrainActive()),
   });
+  // During a shutdown drain a live run's calls are admitted only while this controller still holds its lease.
+  setLiveRunDurableOwnership((run, lease) => lease
+    ? nativeExecutionLeaseHeldByThisController(db as any, lease)
+    : legacyControllerLeaseHeldByThisController(db as any, run));
   // Outlive reverse-proxy idle timeouts to avoid intermittent resets.
   server.keepAliveTimeout = 185000;
   server.headersTimeout = 186000;
@@ -2488,10 +2495,14 @@ async function startServerWithDatabaseTeardown(
     // An older server still serving (rollback, failed deploy) starts runs again at once:
     // the release starts when run admission closes, and shutdown waits for it below.
     let runStartRelease: Promise<void> | undefined;
+    // The runs this server still owns keep calling it through this listener (the local runtime API, and their
+    // Runners' tunnels) until the run drain below ends: it stays open for their calls only, and closes in the
+    // final teardown. Every other request is refused at the signal as new work.
     await closeHttpListenerForShutdown({ server, signal, timeoutMs: 30_000, log: logger, closeRunAdmission: () => {
       closeProcessRunAdmission();
       runStartRelease = runStartHandover?.release();
     },
+      servesLiveRunsUntilRunDrain: true,
       drainRequests: abort => drainHttpRequestWork(app, abort) });
     const preDrain = createPreDrainShutdownBudget({ signal, log: logger });
     // Every step before the session close shares only preDrain.stops; the rest

@@ -7,7 +7,7 @@ import type { HeartbeatRunEvent } from "@paperclipai/shared";
 import type { TranscriptEntry } from "@/adapters";
 import { errorCodes } from "@/api/errors";
 import { heartbeatsApi } from "@/api/heartbeats";
-import { nativeRunActivityLabel, nativeRunEventsToTranscript } from "./native-run-events";
+import { nativeEnvironmentStartup, nativeEnvironmentStartupReceipt, nativeRunActivityLabel, nativeRunEventsToTranscript } from "./native-run-events";
 import { piStopReturnedCommentIds } from "./run-log-only-events";
 import { readTranscriptRequest } from "./read-transcript-request";
 
@@ -85,7 +85,7 @@ export function useNativeRunTranscripts(runs: readonly NativeRunTranscriptSource
   const [hydratedStatusByRun, setHydratedStatusByRun] = useState(new Map<string, { status: string; full: boolean }>());
   const [retryGeneration, setRetryGeneration] = useState(0);
   const retry = useCallback(() => setRetryGeneration((value) => value + 1), []);
-  const projectionCacheRef = useRef(new Map<string, { events: HeartbeatRunEvent[]; transcript: TranscriptEntry[]; activityLabel?: string; stopReturned?: string[] }>());
+  const projectionCacheRef = useRef(new Map<string, { events: HeartbeatRunEvent[]; transcript: TranscriptEntry[]; activityLabel?: string; stopReturned?: string[]; environment?: "reused" | "fresh" }>());
   const cursorByRunRef = useRef(new Map<string, number>());
   const conversationOnlyByRunRef = useRef(new Map<string, boolean>());
 
@@ -97,6 +97,9 @@ export function useNativeRunTranscripts(runs: readonly NativeRunTranscriptSource
   };
   const gapPendingRef = useRef(new Set<string>());
   const [catchingUpRunIds, setCatchingUpRunIds] = useState<ReadonlySet<string>>(new Set());
+  // An environment receipt seen on the live stream, in any history mode: compact history never stores it, and a
+  // full read may land after the startup step it answers. Either source tells the page the computer was reused.
+  const [liveEnvironmentByRun, setLiveEnvironmentByRun] = useState<ReadonlyMap<string, "reused" | "fresh">>(new Map());
   const historyReadsRef = useRef(new Map<string, AbortSignal>());
   const interruptedReadsRef = useRef(new Set<string>());
   // Runs whose terminal status the socket delivered before the run list caught up.
@@ -120,6 +123,7 @@ export function useNativeRunTranscripts(runs: readonly NativeRunTranscriptSource
     setEventsByRun(new Map()); setErrorsByRun(new Map()); setHydratedRunIds(new Set()); setHydratedStatusByRun(new Map());
     projectionCacheRef.current.clear(); cursorByRunRef.current.clear(); conversationOnlyByRunRef.current.clear();
     persistedEventsByRunRef.current.clear(); pendingEventsByRunRef.current.clear();
+    setLiveEnvironmentByRun(new Map());
     sequencesRef.current.clear(); gapPendingRef.current.clear(); setCatchingUpRunIds(new Set()); interruptedReadsRef.current.clear(); endedRunsRef.current.clear(); readThroughRef.current.clear();
   }, [options.companyId]);
   const stream = useTranscriptLiveStream(nativeRuns.filter(run => isLive(run.status)).map(run => run.id), options, event => {
@@ -134,6 +138,8 @@ export function useNativeRunTranscripts(runs: readonly NativeRunTranscriptSource
     }
     const row = liveRunEvent(event);
     if (!row) return;
+    const environment = nativeEnvironmentStartupReceipt(row);
+    if (environment) setLiveEnvironmentByRun(previous => previous.get(runId) === environment ? previous : new Map(previous).set(runId, environment));
     const cursor = sequence(runId);
     const envelope = row.payload?.prpEvent;
     const runnerConnection = row.eventType === "native.runner_connection";
@@ -408,9 +414,11 @@ export function useNativeRunTranscripts(runs: readonly NativeRunTranscriptSource
     }
   }, [nativeRuns, retryGeneration, options.enabled, options.companyId, stream.healthy, stream.epoch, queryClient, savedHistory]);
 
-  const { transcriptByRun, activityLabelByRun, stopReturnedByRun } = useMemo(() => {
+  const { transcriptByRun, activityLabelByRun, stopReturnedByRun, environmentStartupByRun } = useMemo(() => {
     const transcripts = new Map<string, TranscriptEntry[]>();
     const labels = new Map<string, string>();
+    // What each run's startup receipt says of its computer (reused or fresh), from its history or the live stream.
+    const environments = new Map<string, "reused" | "fresh">();
     // Pi's Stop receipt (the comments it handed back) is not drawn, but it is on
     // the page as soon as it is recorded, long before the stopped run ends.
     const stopReturned = new Map<string, string[]>();
@@ -427,18 +435,23 @@ export function useNativeRunTranscripts(runs: readonly NativeRunTranscriptSource
             ? piStopReturnedCommentIds(event.eventType, payload as Record<string, unknown>) ?? [] : [];
         });
         cached = { events, transcript: nativeRunEventsToTranscript(events), activityLabel: nativeRunActivityLabel(events),
-          stopReturned: returned.length ? [...new Set(returned)] : undefined };
+          stopReturned: returned.length ? [...new Set(returned)] : undefined, environment: nativeEnvironmentStartup(events) };
         projectionCacheRef.current.set(run.id, cached);
       }
       transcripts.set(run.id, cached.transcript);
       if (cached.activityLabel) labels.set(run.id, cached.activityLabel);
       if (cached.stopReturned) stopReturned.set(run.id, cached.stopReturned);
+      if (cached.environment) environments.set(run.id, cached.environment);
     }
     for (const id of projectionCacheRef.current.keys()) {
       if (!transcripts.has(id)) projectionCacheRef.current.delete(id);
     }
-    return { transcriptByRun: transcripts, activityLabelByRun: labels, stopReturnedByRun: stopReturned };
-  }, [eventsByRun, nativeRuns, savedHistory]);
+    for (const run of nativeRuns) {
+      const live = liveEnvironmentByRun.get(run.id);
+      if (live && environments.get(run.id) !== "reused") environments.set(run.id, live);
+    }
+    return { transcriptByRun: transcripts, activityLabelByRun: labels, stopReturnedByRun: stopReturned, environmentStartupByRun: environments as ReadonlyMap<string, "reused" | "fresh"> };
+  }, [eventsByRun, nativeRuns, savedHistory, liveEnvironmentByRun]);
 
   const terminalHydratedRunIds = useMemo(() => new Set(nativeRuns
     .filter((run) => !isLive(run.status) && hydratedStatusByRun.get(run.id)?.status === run.status)
@@ -454,7 +467,7 @@ export function useNativeRunTranscripts(runs: readonly NativeRunTranscriptSource
   ).map(run => run.id)), [nativeRuns, savedHistory, hydratedStatusByRun]);
   return {
     terminalFullRunIds,
-    transcriptByRun, activityLabelByRun, stopReturnedByRun, errorsByRun, catchingUpRunIds, hydratedRunIds: availableRunIds, terminalHydratedRunIds: availableTerminalRunIds, retry,
+    transcriptByRun, activityLabelByRun, stopReturnedByRun, environmentStartupByRun, errorsByRun, catchingUpRunIds, hydratedRunIds: availableRunIds, terminalHydratedRunIds: availableTerminalRunIds, retry,
     isInitialHydrating: nativeRuns.some((run) => !availableRunIds.has(run.id)),
   };
 }

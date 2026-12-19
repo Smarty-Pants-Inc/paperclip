@@ -150,3 +150,9 @@ export const runWorkPreview = sql<WorkMark[]>`
       and c.payload #>> '{prpEvent,payload,schema}' = ${PROVIDER_ACTIVITY_PRESENTATIONS["context.compacted"].schema}
   ) else '[]'::jsonb end
 `.mapWith(compactMarks);
+
+// Match the chat bootstrap. Rank only the task's own runs, in the list's exact order.
+export const ISSUE_RUN_PREVIEW_LIMIT = 2;
+export const recentRunWorkPreview = sql`case when row_number() over (
+  order by ${heartbeatRuns.createdAt} desc, ${heartbeatRuns.id} desc
+) <= ${ISSUE_RUN_PREVIEW_LIMIT} then ${runWorkPreview} else '[]'::jsonb end`.mapWith(compactMarks);

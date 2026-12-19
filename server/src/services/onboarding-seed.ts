@@ -1,6 +1,6 @@
-import { and, eq, ne, sql } from "drizzle-orm";
+import { and, eq, inArray, ne, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
-import { afterTransactionCommit, agents, companyOnboardingSeeds, goals, toolConnections } from "@paperclipai/db";
+import { afterTransactionCommit, agents, companyOnboardingSeeds, goals, issues, toolConnections } from "@paperclipai/db";
 import { resolveCloudTrialModel, type ApplyOnboardingSeed } from "@paperclipai/shared";
 import { getDefaultCloudTrialInferenceController } from "./cloud-trial-inference.js";
 import { trackAgentCreated, trackGoalCreated } from "@paperclipai/shared/telemetry";
@@ -12,6 +12,7 @@ import { withDedicatedDbConnection } from "@paperclipai/db";
 import { PAPERCLIP_CORE_SKILL_KEYS } from "./company-skills.js";
 import { goalService } from "./goals.js";
 import { readBuiltInAgentMarker } from "../lib/built-in-agent-metadata.js";
+import { requestIsPerson, runWithNameAuthority } from "../lib/request-attribution.js";
 import { getTelemetryClient, trackCloudPostHogEvent, trackCloudTrialExposure } from "../telemetry.js";
 import { resolveTelemetryPerson, withTelemetryActor } from "../telemetry-company-scope.js";
 import { logger } from "../middleware/logger.js";
@@ -143,6 +144,24 @@ export function onboardingSeedService(db: Db) {
     return candidates.find((row) => !readBuiltInAgentMarker(row.metadata))?.id ?? null;
   }
 
+  /**
+   * The first agent keeps being named by the person who hired it until their onboarding is finished: the agent
+   * is the one this seed created, the seed comes from that same verified person, and the company's onboarding
+   * first task has not been closed. Afterwards the agent's name is fixed like any other main agent's. The write also
+   * runs only while nobody else holds the agent as their primary (checked under the agent's row lock).
+   */
+  async function mayNameFirstAgent(dbx: Db, companyId: string, agentId: string, recordedAgentId: string | null, audit?: OnboardingSeedAuditActor) {
+    // A verified person: a board API key's request is never taken for them.
+    if (audit?.actorType !== "user" || recordedAgentId !== agentId || !requestIsPerson(audit.actorId)) return false;
+    const [agent] = await dbx.select({ createdByUserId: agents.createdByUserId }).from(agents)
+      .where(and(eq(agents.id, agentId), eq(agents.companyId, companyId)));
+    if (!agent || agent.createdByUserId !== audit.actorId) return false;
+    const [finished] = await dbx.select({ id: issues.id }).from(issues)
+      .where(and(eq(issues.companyId, companyId), eq(issues.originKind, "onboarding_first_task"), inArray(issues.status, ["done", "cancelled"])))
+      .limit(1);
+    return !finished;
+  }
+
   async function prepareAgent(dbx: Db, companyId: string, seed: ApplyOnboardingSeed, audit?: OnboardingSeedAuditActor) {
     const existing = await readRecord(dbx, companyId);
     if (existing?.revision === seed.revision) return existing.agentId;
@@ -153,7 +172,10 @@ export function onboardingSeedService(db: Db) {
     let agentId = await resolveTargetAgentId(dbx, companyId, existing?.agentId ?? null);
     if (agentName) {
       if (agentId) {
-        await agentSvc.update(agentId, { name: agentName, title: agentRole });
+        const update = () => agentSvc.update(agentId!, { name: agentName, title: agentRole });
+        // While the same person's onboarding is unfinished, a revised seed is still naming the first agent.
+        await (await mayNameFirstAgent(dbx, companyId, agentId, existing?.agentId ?? null, audit)
+          ? runWithNameAuthority(audit!.actorId, update) : update());
       } else {
         const effectiveOnboarding = await getDefaultCloudTrialInferenceController().resolveOnboardingConfig(dbx);
         const actorUserId = audit?.actorType === "user" ? audit.actorId : null;

@@ -692,7 +692,10 @@ jobs:
     needs: [gate, test_selection]
     if: ${{ always() && !cancelled() && needs.gate.result == 'success' && needs.gate.outputs.full_ci == 'true' && ((needs.test_selection.outputs.plan || needs.gate.outputs.plan) == '' || fromJSON((needs.test_selection.outputs.plan || needs.gate.outputs.plan)).jobs.general_tests.run) }}
     runs-on: ${{ needs.gate.outputs.runner }}
-    timeout-minutes: 20
+    # Hosted server shards average about 800 s and reach about 1,140 s on a loaded pool, so a
+    # limit of 20 cancelled the slowest ones with their files unread. The stalled-file reporter
+    # still stops a file that makes no progress, so this limit only bounds a slow healthy shard.
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       max-parallel: ${{ needs.gate.outputs.runner == 'ubuntu-latest' && 4 || 256 }}
@@ -1358,6 +1361,23 @@ jobs:
           args: '[]'
           partition: ${{ strategy.job-index || 0 }}
           force: ${{ needs.gate.outputs.profile_ci == 'true' || needs.gate.outputs.plan == '' || fromJSON(needs.gate.outputs.plan).mode != 'enabled' || fromJSON(needs.gate.outputs.plan).forceReason != null }}
+
+      # Fork: the native server group's beforeAll hooks each run their own release
+      # cargo build of the Runner: dot-runner.test.ts builds paperclip-runnerd under a
+      # 300 s timeout, plugin-runner-probe and native-codex-runner build
+      # paperclip-runnerd and fake-codex-app-server, and native-usage-delivery builds
+      # the recovery-fixture example under CI. On a cold release cache they start in
+      # parallel and queue on cargo's build-directory lock, so dot-runner's budget
+      # pays for the others' compiles and its beforeAll fails with spawnSync cargo
+      # ETIMEDOUT. Build those units once here, with the hooks' own arguments, so
+      # each hook finds them fresh. The upstream lane script and its plan guard stay
+      # unchanged.
+      - name: Prebuild the native group's release Runner units
+        if: contains(matrix.command, '--native-server')
+        working-directory: packages/paperclip-runner
+        run: |
+          cargo build --release --locked --manifest-path runner/Cargo.toml -p paperclip-runner-core --bin paperclip-runnerd --bin fake-codex-app-server
+          cargo build --release --locked --manifest-path runner/Cargo.toml -p paperclip-runner-core --example recovery-fixture
 
       - name: Verify Paperclip Runner
         if: matrix.command != 'check:runner' || hashFiles('turbo.json') == ''

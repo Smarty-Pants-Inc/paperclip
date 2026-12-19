@@ -661,9 +661,10 @@ export function createNativeRunTrace(input: {
     runtimeParentScope = state;
   };
 
-  const run = <T>(scope: NativeRunSpanScope, fn: () => T): T => {
-    const state = scopeState(scope);
-    const dynamicContext = new Proxy<Record<PropertyKey, unknown>>(
+  // A pooled socket can keep this proxy as its async parent after the run ends.
+  // Build the handler outside run so it cannot share a closure context with fn.
+  const makeDynamicContext = (state: NativeRunSpanScopeState) =>
+    new Proxy<Record<PropertyKey, unknown>>(
       {},
       {
         get(_target, property) {
@@ -685,6 +686,10 @@ export function createNativeRunTrace(input: {
         },
       },
     );
+
+  const run = <T>(scope: NativeRunSpanScope, fn: () => T): T => {
+    const state = scopeState(scope);
+    const dynamicContext = makeDynamicContext(state);
     return scopeStorage.run(state, () =>
       runWithRuntimeParent(dynamicContext, fn),
     );
@@ -806,7 +811,10 @@ export function createNativeRunTrace(input: {
 
   const finish = async (outcome: NativeRunSpanOutcome): Promise<void> => {
     if (ended) return;
-    try { input.onFinish?.(); } catch { /* Diagnostics cannot change runner control flow. */ }
+    // Long-lived handles can retain the trace. Detach the executor callback before calling it, including on reentry.
+    const onFinish = input.onFinish;
+    input = { ...input, onFinish: undefined };
+    try { onFinish?.(); } catch { /* Diagnostics cannot change runner control flow. */ }
     drainRunLogSpans();
     while (pendingDiagnostics.size > 0) {
       await Promise.all([...pendingDiagnostics]);
@@ -902,6 +910,8 @@ export function createNativeRunTrace(input: {
     measure,
     defer,
     finish,
+    /** Deferred timing rows are closed. Finishing open spans can still use the regular sinks. */
+    get finished(): boolean { return ended; },
   };
 }
 

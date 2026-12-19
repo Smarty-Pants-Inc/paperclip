@@ -1,11 +1,40 @@
-import { sql } from "drizzle-orm";
-import { agentWakeupRequests, heartbeatRuns, issueRelations, issues } from "@paperclipai/db";
+import { sql, type SQL } from "drizzle-orm";
+import { agentWakeupRequests, heartbeatRuns, issueRecoveryActions, issueRelations, issues } from "@paperclipai/db";
+import { systemHeldNativeTerminalHoldCondition } from "./native-runtime/native-terminal-hold.js";
+import type { providerHoldRuns } from "./attention-provider-limits.js";
 
 export type BlockedRootProbeRow = {
   id: string;
   has_blocker_edge: boolean;
   has_active_work: boolean;
+  has_open_recovery: boolean;
 };
+
+export type BlockerHoldRuns = Awaited<ReturnType<typeof providerHoldRuns>>;
+
+// The summary projection and the direct probe need only existence. The graph
+// reads the actual owner and checks provider resumption before counting a hold.
+export function hasOpenRecovery(companyId: SQL, issueId: SQL) {
+  return sql<boolean>`exists (select 1 from ${issueRecoveryActions} h where h.company_id = ${companyId}
+    and h.source_issue_id = ${issueId} and h.status in ('active', 'escalated'))`;
+}
+
+export function blockerHoldFields() {
+  return {
+    systemHeld: sql<boolean>`coalesce(${systemHeldNativeTerminalHoldCondition()}, false)`,
+    providerRunId: sql<string | null>`case when ${issueRecoveryActions.cause} = 'native_provider_usage_limit'
+      then ${issueRecoveryActions.evidence}->>'runId' end`,
+  };
+}
+
+export function blockerHoldCoverage(row: {
+  sourceIssueId: string; ownerType: string; ownerUserId: string | null; systemHeld: boolean; providerRunId: string | null;
+}, runs: BlockerHoldRuns) {
+  const run = row.providerRunId && runs.get(row.providerRunId);
+  if (run && run.taskId === row.sourceIssueId && run.resumed) return "resumed";
+  return row.systemHeld || row.ownerType === "board" || (row.ownerType === "user" && row.ownerUserId)
+    ? "covered" : "other";
+}
 
 /** Canonical explicit-blocker candidate predicate shared between the probe and BFS. */
 export function explicitBlockerCandidateCondition(tableAlias?: "bi") {
@@ -33,23 +62,39 @@ export function blockerAttentionActiveWakeStatusCondition() {
   return sql`${agentWakeupRequests.status} in ('queued', 'deferred_issue_execution')`;
 }
 
+/** A deferred receipt without a run saves input; the task's own dependency
+ * may still prevent it from dispatching. Linked wakes need a live run. */
+export function liveBlockerWakeCondition() {
+  return sql`${blockerAttentionActiveWakeStatusCondition()} and (
+    (${agentWakeupRequests.runId} is null and ${agentWakeupRequests.status} = 'queued')
+    or ${activeBlockerRunStatusCondition()})`;
+}
+
+/** In-memory form of liveBlockerWakeCondition for the preloaded attention lane. */
+export function liveBlockerWake(row: { status: string; runId: string | null }, liveRunIds: ReadonlySet<string>) {
+  return row.runId === null ? row.status === "queued"
+    : (row.status === "queued" || row.status === "deferred_issue_execution") && liveRunIds.has(row.runId);
+}
+
 /**
- * Single-query pre-probe for blocked roots when `listBlockerAttention` is
+ * Pre-probe for blocked roots when `listBlockerAttention` is
  * called without preloaded company-wide run/wake facts. Identifies which
  * blocked roots actually have an unresolved explicit `blocks` relation (or a
  * `done` blocker with an execution workspace that may still be pending
- * finalize) or an open non-hidden child task. Roots with no edges only depend
- * on whether the root itself has a live run or active wake, avoiding extra BFS
- * and evidence round-trips.
+ * finalize) or an open non-hidden child task. Bare roots with an open hold
+ * use the same coverage decision as the graph, without walking any edges.
  */
 export async function probeBlockedRootsFastPath(
   dbOrTx: { execute: <T>(query: ReturnType<typeof sql>) => Promise<T[]> },
   companyId: string,
-  roots: ReadonlyArray<{ id: string; executionRunId?: string | null }>,
+  roots: ReadonlyArray<{ id: string; executionRunId?: string | null; hasOpenRecovery?: boolean }>,
 ): Promise<Map<string, BlockedRootProbeRow>> {
   if (roots.length === 0) return new Map();
   const rootIds = roots.map((root) => root.id);
   const executionRunIds = roots.map((root) => root.executionRunId ?? "");
+  const openRecovery = roots.every(root => root.hasOpenRecovery !== undefined)
+    ? sql`p.id = any(${sql.param(roots.filter(root => root.hasOpenRecovery).map(root => root.id))}::uuid[])`
+    : hasOpenRecovery(sql`${companyId}`, sql`p.id`);
   const rows = await dbOrTx.execute<BlockedRootProbeRow>(sql`
     with blocked_roots as (
       select
@@ -107,13 +152,13 @@ export async function probeBlockedRootsFastPath(
               on ${heartbeatRuns.id} = ${agentWakeupRequests.runId}
               and ${heartbeatRuns.companyId} = ${companyId}
             where ${agentWakeupRequests.companyId} = ${companyId}
-              and ${blockerAttentionActiveWakeStatusCondition()}
-              and (${agentWakeupRequests.runId} is null or ${activeBlockerRunStatusCondition()})
+              and ${liveBlockerWakeCondition()}
               and (${agentWakeupRequests.payload} ->> 'issueId') = p.id::text
           )
         )
-      end as has_active_work
+      end as has_active_work,
+      case when p.has_blocker_edge then false else ${openRecovery} end as has_open_recovery
     from probed p
   `);
-  return new Map(rows.map((row) => [row.id, row]));
+  return new Map(rows.map(row => [row.id, row]));
 }

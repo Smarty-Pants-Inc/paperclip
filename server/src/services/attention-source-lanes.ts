@@ -50,6 +50,7 @@ import { loadSharedAttentionLivenessFacts, type InteractionFact } from "./issue-
 import { canonicalizeStoredResolverPolicy } from "./issue-thread-interaction-resolution.js";
 import { addresseeRefusedCardIds } from "./addressed-interaction-card.js";
 import { BLOCKER_ATTENTION_MAX_NODES, issueService, type PreloadedBlockerAttentionFacts } from "./issues.js";
+import { blockerHoldFields } from "./issue-blocker-attention-probe.js";
 
 const EXCLUDED_FEED_INTERACTION_KINDS: ReadonlySet<string> = new Set([
   "suggest_routine",
@@ -158,7 +159,12 @@ async function loadApprovalLane(
   );
 }
 
-async function loadInteractionLane(options: AttentionSourceLaneOptions) {
+export async function loadInteractionLane(
+  options: Pick<
+    AttentionSourceLaneOptions,
+    "readDb" | "companyId" | "summaryOnly" | "includeQueues" | "dismissals" | "questionIssueIds" | "timing"
+  >,
+) {
   const { readDb, companyId, summaryOnly, includeQueues, dismissals, questionIssueIds, timing } = options;
   const interactionPayloadSelect = !summaryOnly
     ? issueThreadInteractions.payload
@@ -176,7 +182,9 @@ async function loadInteractionLane(options: AttentionSourceLaneOptions) {
           'secretProposal', ${jsonbTruthy(sql`${issueThreadInteractions.payload}->'secretProposal'`)},
           'connectionAuthorization', ${jsonbTruthy(sql`${issueThreadInteractions.payload}->'connectionAuthorization'`)}
         )`;
-  const rows = await timing.time("lane_interactions", () =>
+  const rows = questionIssueIds && questionIssueIds.length === 0
+    ? []
+    : await timing.time("lane_interactions", () =>
     readDb
       .select({
         id: issueThreadInteractions.id,
@@ -242,6 +250,8 @@ async function loadInteractionLane(options: AttentionSourceLaneOptions) {
   return { feedInteractionRows, pendingInteractionFacts };
 }
 
+export type InteractionLaneRow = Awaited<ReturnType<typeof loadInteractionLane>>["feedInteractionRows"][number];
+
 type RecoveryLaneRow = {
   id: string; sourceIssueId: string; recoveryIssueId: string | null; kind: string; status: string;
   ownerType: string; ownerAgentId: string | null; ownerUserId: string | null; cause: string;
@@ -250,6 +260,8 @@ type RecoveryLaneRow = {
 type ActiveRecoveryActionFact = {
   id: string; companyId: string; issueId: string; sourceIssueId: string; status: string;
   ownerType: string; ownerAgentId: string | null; ownerUserId: string | null; createdAt: Date;
+  systemHeld: boolean;
+  providerRunId: string | null;
 };
 
 async function loadRecoveryLane(options: AttentionSourceLaneOptions) {
@@ -277,6 +289,7 @@ async function loadRecoveryLane(options: AttentionSourceLaneOptions) {
       ownerType: issueRecoveryActions.ownerType,
       ownerAgentId: issueRecoveryActions.ownerAgentId,
       ownerUserId: issueRecoveryActions.ownerUserId,
+      ...blockerHoldFields(),
       cause: issueRecoveryActions.cause,
       fingerprint: issueRecoveryActions.fingerprint,
       evidence: summaryOnly
@@ -306,6 +319,7 @@ async function loadRecoveryLane(options: AttentionSourceLaneOptions) {
     activeRecoveryActionFacts.push({
       id: row.id, companyId, issueId: row.sourceIssueId, sourceIssueId: row.sourceIssueId, status: row.status,
       ownerType: row.ownerType, ownerAgentId: row.ownerAgentId, ownerUserId: row.ownerUserId, createdAt: row.createdAt,
+      systemHeld: row.systemHeld, providerRunId: row.providerRunId,
     });
     if (HUMAN_RECOVERY_OWNER_SET.has(row.ownerType)) recoveryRows.push(row);
   }
@@ -589,7 +603,7 @@ function loadErroredAgentLane(options: AttentionSourceLaneOptions) {
   );
 }
 
-async function loadCompanyAgents(readDb: Db, companyId: string) {
+export async function loadCompanyAgents(readDb: Db, companyId: string) {
   return readDb.select({
     id: agents.id, companyId: agents.companyId, name: agents.name,
     role: agents.role, reportsTo: agents.reportsTo, status: agents.status,
@@ -637,7 +651,8 @@ async function loadReviewAndInteractionPreLane(
   void companyPendingOrRevisionApprovalsPromise.catch(() => undefined);
   const interactionNeedsAgents = (rows: Awaited<ReturnType<typeof loadInteractionLane>>["feedInteractionRows"]) =>
     rows.some((row) => row.addresseeAgentId !== null
-      || (!summaryOnly && canonicalizeStoredResolverPolicy(row.effectiveResolverPolicy, row.resolverPolicyProvenance) === "not_creator"));
+      || (!summaryOnly && (row.createdByAgentId !== null
+        || canonicalizeStoredResolverPolicy(row.effectiveResolverPolicy, row.resolverPolicyProvenance) === "not_creator")));
 
   void interactionsPromise.then(({ feedInteractionRows }) => {
     if (interactionNeedsAgents(feedInteractionRows)) ensureCompanyAgents();
@@ -650,13 +665,17 @@ async function loadReviewAndInteractionPreLane(
     const ids = feedInteractionRows.filter((row) => row.kind === "request_confirmation").map((row) => row.issueId);
     return ids.length > 0 ? loadNewestSettledConfirmationAt(readDb, companyId, ids) : new Map<string, Date>();
   });
-  const holdRunsPromise = recoveryPromise.then(({ recoveryRows }) => {
-    const ids = recoveryRows.flatMap((row) =>
-      row.cause === "native_provider_usage_limit" && typeof row.evidence?.runId === "string" && UUID_RE.test(row.evidence.runId)
-        ? [row.evidence.runId] : []);
-    return ids.length > 0
-      ? providerHoldRuns(readDb, companyId, ids)
-      : new Map<string, Awaited<ReturnType<typeof providerHoldRuns>> extends Map<string, infer V> ? V : never>();
+  const holdRunsPromise = recoveryPromise.then(async ({ activeRecoveryActionFacts }) => {
+    // The blocker graph sees all owners. Only human recovery cards replace a failed-run card.
+    const humanIds = new Set<string>();
+    const ids = activeRecoveryActionFacts.flatMap(row => {
+      if (!row.providerRunId || !UUID_RE.test(row.providerRunId)) return [];
+      if (HUMAN_RECOVERY_OWNER_SET.has(row.ownerType)) humanIds.add(row.providerRunId);
+      return [row.providerRunId];
+    });
+    const blockerHoldRuns = await providerHoldRuns(readDb, companyId, ids);
+    const holdRuns = new Map([...blockerHoldRuns].filter(([id]) => humanIds.has(id)));
+    return { holdRuns, blockerHoldRuns };
   });
   void newestSettledConfirmationAtPromise.catch(() => undefined);
   void holdRunsPromise.catch(() => undefined);
@@ -676,7 +695,7 @@ async function loadReviewAndInteractionPreLane(
       return participant?.type === "agent" && typeof participant.agentId === "string" && participant.agentId.length > 0;
     });
     const needsCompanyAgents = hasReviewsOrBlockedRoots || interactionNeedsAgents(interactionRows) || hasAgentParticipantReview;
-    const [companyAgentRows, newestSettledConfirmationAt, companyPendingOrRevisionApprovals, holdRuns] = await Promise.all([
+    const [companyAgentRows, newestSettledConfirmationAt, companyPendingOrRevisionApprovals, { holdRuns, blockerHoldRuns }] = await Promise.all([
       needsCompanyAgents ? ensureCompanyAgents() : Promise.resolve([]),
       newestSettledConfirmationAtPromise,
       companyPendingOrRevisionApprovalsPromise,
@@ -749,6 +768,7 @@ async function loadReviewAndInteractionPreLane(
         createdAt: row.createdAt,
       })),
       holdRuns,
+      blockerHoldRuns,
       suspectReviewRows,
     };
   });
@@ -810,6 +830,7 @@ export async function loadAttentionSourceLanes(options: AttentionSourceLaneOptio
         activeRuns: shared?.activeRuns ?? [], activeWakes: shared?.activeWakes ?? [],
         pendingInteractions: pre.pendingInteractionFacts, pendingOrRevisionApprovals: pre.pendingOrRevisionApprovalFacts,
         livenessEscalationIssues: shared?.livenessEscalationIssues ?? [], activeRecoveryActions: pre.activeRecoveryActionFacts,
+        holdRuns: pre.blockerHoldRuns,
         agents: pre.preloadedAgents ?? [],
       });
     });
