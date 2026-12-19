@@ -3883,9 +3883,13 @@ export function TaskChatThread(props: TaskChatThreadProps) {
             ? savedReplyEndMs(source.id, source.status, commentsById.get(sourcePresentationCommentId)) : undefined;
           const useFinalRunClock = sourceIsPaperclipRunner && source.status === "succeeded" && !personStopped && !sourceWaitLabel;
           const finalRunClock = useFinalRunClock ? runClocksById.get(source.id) : undefined;
-          const startedAtMs = toMs(sourceIsPaperclipRunner ? meta?.startedAt : meta?.startedAt ?? meta?.createdAt);
-          const finishedAtMs = toMs(!sourcePresentationIsStopMarker && source.status === "succeeded" && sourcePresentationItem?.createdAtIso
-            ? sourcePresentationItem.createdAtIso : meta?.finishedAt);
+          // A saved Stop with no activity loaded yet uses the same opening and press as the full turn.
+          const savedStop = sourceIsPaperclipRunner && sourcePresentationIsStopMarker;
+          const stoppedAtMs = savedStop ? personStopPressedAtMs(meta) : NaN;
+          const startedAtMs = savedStop ? answerClocksByRun.get(source.id)?.[0]?.startedAtMs ?? 0
+            : toMs(sourceIsPaperclipRunner ? meta?.startedAt : meta?.startedAt ?? meta?.createdAt);
+          const finishedAtMs = Number.isFinite(stoppedAtMs) ? stoppedAtMs
+            : toMs(savedReplyCanSeal && sourcePresentationItem?.createdAtIso ? sourcePresentationItem.createdAtIso : meta?.finishedAt);
           // The saved reply's native completion once the run has recorded it; no number before then.
           const replyEndMs = savedReplyCanSeal && sourceHasPresentationComment
             ? sourcePresentationCommentId ? nativeAnswerEnds.byComment.get(sourcePresentationCommentId) : undefined : finishedAtMs;
@@ -3903,9 +3907,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                 : startedAtMs > 0 ? Math.max(0, replyEndMs - startedAtMs) : undefined
             : undefined;
           const turnId = sourceIsPaperclipRunner ? runnerSegmentId(source.id, 0) : `${source.id}:turn`;
-          // Keep the response shell and its MCP views even when activity is
-          // unavailable. The run's own clocks, not the marker, end the footer.
-          if (sourceIsPaperclipRunner && sourcePresentationIsStopMarker) runnerSegmentsById.set(turnId, {
+          // Keep the response shell and its MCP views even when activity is unavailable.
+          if (savedStop) runnerSegmentsById.set(turnId, {
             runId: source.id, turnId, items: [], finalResponse: sourcePresentationItem, savedFinalIsStopMarker: true,
             status: source.status, startedAtMs: startedAtMs > 0 ? startedAtMs : null,
             finishedAtMs: finishedAtMs > 0 ? finishedAtMs : null,
