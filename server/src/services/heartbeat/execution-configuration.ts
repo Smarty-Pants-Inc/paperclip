@@ -498,9 +498,18 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
     }
     return agentIdentityPreparation;
   };
-  // Every value registered for the issue's runs (both registries) and this run's resolved secrets and identity.
+  // The managed AI connection's resolved values (its credential among them). Only their key names reach the run's
+  // secret keys, so the opening masks the values themselves; masking a model name in GitHub text as well costs nothing.
+  const managedAiOpeningMask = () => {
+    const values = managedAiRuntime ? secretEnvironmentValues(resolvedConfig.env, AI_AUTH_ENV_KEYS).filter((value) => value.length >= 8) : [];
+    const redactor = values.length ? createAgentIdentityRedactor(undefined, values) : null;
+    return <T>(value: T): T => (redactor ? redactor.redact(value) : value);
+  };
+  // Every value registered for the issue's runs (both registries) and this run's resolved secrets, managed AI
+  // credential and identity.
   const githubReviewOpeningMasks = async (): Promise<Array<<T>(value: T) => T>> => [
     await providerInputRedactor(db, { companyId: agent.companyId, runId: run.id, issueId: githubReviewOpeningScope.issueId }),
+    managedAiOpeningMask(),
     (value) => identityRedactor.redact(value),
   ];
   const githubReviewOpeningReads = typeof context.issueId === "string" &&

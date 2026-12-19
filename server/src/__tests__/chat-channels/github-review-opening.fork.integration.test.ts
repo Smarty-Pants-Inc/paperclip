@@ -36,6 +36,17 @@ vi.mock("../../adapters/index.js", async () => {
   return { ...actual, getServerAdapter: vi.fn((type: string) => type === "codex_local" ? capture : actual.getServerAdapter(type)) };
 });
 
+/** A managed AI connection for the fixture binding only: its resolved credential lands in the run's environment. */
+const MANAGED_AI_CREDENTIAL = `managedopaque${"R4".repeat(16)}`;
+vi.mock("../../services/ai-connection-runtime.js", async () => {
+  const actual = await vi.importActual<typeof import("../../services/ai-connection-runtime.js")>("../../services/ai-connection-runtime.js");
+  return { ...actual, prepareManagedAiRuntime: vi.fn(async (db: unknown, input: { binding: { fixture?: boolean }; config: Record<string, unknown> }) =>
+    input.binding?.fixture ? {
+      config: { ...input.config, env: { ...(input.config.env as Record<string, unknown> ?? {}), OPENAI_API_KEY: MANAGED_AI_CREDENTIAL } },
+      attribution: { provider: "openai" }, accountName: "Fixture account", identity: null, sessionIdentity: null, cleanup: async () => {},
+    } : actual.prepareManagedAiRuntime(db as never, input as never)) };
+});
+
 const HEAD = "b".repeat(40);
 const BASE = "a".repeat(40);
 const PATCH_MARK = "PATCH-TEXT-NEVER-IN-THE-PROMPT";
@@ -112,11 +123,13 @@ describeEmbeddedPostgres("chat channels: a GitHub review's first prompt carries 
   }
 
   /** The run's real configuration step, as the heartbeat runs it before dispatch; returns the wake it leaves. */
-  async function prepareRun(f: Awaited<ReturnType<typeof reviewRun>>, options: { env?: Record<string, unknown> } = {}) {
+  async function prepareRun(f: Awaited<ReturnType<typeof reviewRun>>, options: { env?: Record<string, unknown>; aiBinding?: unknown } = {}) {
     const { companyId, agentId, issueId, runId } = f.session;
     await initializeRunIdentity(db, { companyId, runId, issueId, responsibleUserId: "owner-user",
       messageIds: ["41801"], cause: "chat_message" }).catch(() => undefined);
-    const [agent] = await db.update(agents).set({ adapterConfig: { provider: "acpx", acpxAgent: "pi", model: "synthetic", homeMode: "preconfigured",
+    const [agent] = await db.update(agents).set({ adapterConfig: { provider: "acpx", acpxAgent: "pi", model: "synthetic",
+      // A preconfigured home uses the host's own sign-in; a managed AI connection needs a run home.
+      ...(options.aiBinding ? {} : { homeMode: "preconfigured" }),
       ...(options.env ? { env: options.env } : {}) } })
       .where(eq(agents.id, agentId)).returning();
     const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
@@ -133,7 +146,7 @@ describeEmbeddedPostgres("chat channels: a GitHub review's first prompt carries 
       task: { issueId, context, responsibleUserId: "owner-user",
         acceptedPlanContinuationWake: false, acceptedPlanWakeRoutingDecision: null, taskProjectContext: null,
         routineEnvContext: { routineId: null, env: null, responsibleUserId: null } },
-      config: { sourceWorkspaceConfig: agent!.adapterConfig, aiBinding: undefined },
+      config: { sourceWorkspaceConfig: agent!.adapterConfig, aiBinding: options.aiBinding },
       policy: { trustPreset: { kind: "standard", preset: "standard", boundary: null, sourcePresets: {} },
         useIsolatedTaskDirectory: false, explicitTaskDirectory: false, requestedExecutionWorkspaceMode: "shared_workspace" },
       environment: { selectedEnvironmentId: (await environmentService(db).ensureLocalEnvironment(companyId)).id, selectedEnvironmentForConfig: null,
@@ -382,6 +395,14 @@ describeEmbeddedPostgres("chat channels: a GitHub review's first prompt carries 
       expect(f.requests.some((request) => request.path.includes("/files") || request.path.includes("/comments"))).toBe(false);
     });
 
+    it("masks the run's managed AI credential in GitHub text before the gateway stores anything", async () => {
+      const f = await reviewRun({ comments: [commentJson(1, `Someone pasted ${MANAGED_AI_CREDENTIAL} in prose.`)] });
+      const { opening, wake } = await prepareRun(f, { aiBinding: { fixture: true } });
+      expect(opening).toContain("Someone pasted");
+      expect(JSON.stringify(wake)).not.toContain(MANAGED_AI_CREDENTIAL);
+      expect(await storedForRun(f.session.runId)).not.toContain(MANAGED_AI_CREDENTIAL);
+    });
+
     it("reads nothing, and records no call, on an issue's conversation", async () => {
       const f = await reviewRun({ thread: "github:paperclipai/paperclip:issue:418" });
       const { opening, prompt } = await prepareRun(f);
@@ -549,6 +570,51 @@ describeEmbeddedPostgres("chat channels: a GitHub review's first prompt carries 
         expect((await readCalls(run.id)).filter((call) => call.status === "succeeded")).toHaveLength(3);
       }
       if (rule) expect(f.requests).toEqual([]);
+    }, 60_000);
+    it.each([
+      ["allowed", null],
+      ["a rule requiring approval for its comments read", "require_approval"],
+      ["a rule refusing the read tool", "block"],
+    ] as const)("on the native runner's path, with the read tool %s: the turn input the heartbeat stores for the runner agrees with the saved wake", async (_label, rule) => {
+      const value = `registered-${"n".repeat(30)}`;
+      const f = await reviewRun({ comments: [commentJson(1, `A note with ${value} in it.`), commentJson(2, QUOTED)] });
+      await createRunOutputSecretStore(db).registerAll(f.session.companyId, f.session.runId, [value]);
+      if (rule) await db.insert(toolPolicies).values({ companyId: f.session.companyId, name: "Review read rule", policyType: rule, priority: 0,
+        selectors: { catalogEntryId: (await readTool(f)).catalogEntryId! },
+        ...(rule === "require_approval" ? { conditions: { arguments: { fieldEquals: { section: "comments" } } } } : {}) });
+      // The harness's agent is a native runner agent; no runner is attached here, so the run stops at dispatch, after
+      // the heartbeat has stored the turn's input for the runner.
+      await db.update(agents).set({ adapterConfig: { provider: "acpx", acpxAgent: "pi", model: "synthetic" },
+        runtimeConfig: { heartbeat: { wakeOnDemand: true, maxConcurrentRuns: 1 } } }).where(eq(agents.id, f.session.agentId));
+      await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, f.session.runId));
+      vi.stubEnv("PAPERCLIP_API_URL", "http://127.0.0.1:3100");
+      onTestFinished(() => { vi.unstubAllEnvs(); });
+      const heartbeat = heartbeatService(db);
+      const context = structuredClone(f.run.contextSnapshot as Record<string, unknown>);
+      const wake = await heartbeat.wakeup(f.session.agentId, { source: "automation", triggerDetail: "system", reason: "issue_commented",
+        payload: context, contextSnapshot: context, requestedByActorType: "user", requestedByActorId: "owner-user" });
+      expect(wake).not.toBeNull();
+      await heartbeat.drainActiveRunExecutions();
+      const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, wake!.id));
+      expect(run.runtimeMode).toBe("native");
+      const input = (run.runnerProfileJson as Record<string, unknown>).nativeExecutionInput as { task: { prompt: string } };
+      expect(typeof input?.task?.prompt).toBe("string");
+      const saved = (run.contextSnapshot as Record<string, unknown>).paperclipWake as Record<string, unknown>;
+      expect(await approvalRequests({ ...f, session: { ...f.session, runId: run.id } })).toEqual([]);
+      for (const text of [JSON.stringify(run.contextSnapshot), JSON.stringify(input), await storedForRun(run.id)]) expect(text).not.toContain(value);
+      if (rule) {
+        expect(saved.githubReviewOpening ?? null).toBeNull();
+        expect(input.task.prompt).not.toContain(SECTION);
+        expect(await readCalls(run.id)).toEqual([]);
+        expect(f.requests).toEqual([]);
+        return;
+      }
+      // The runner's first prompt carries the saved section itself, fenced as untrusted data.
+      expect(input.task.prompt).toContain(saved.githubReviewOpening as string);
+      const { data } = openingJson(input.task.prompt);
+      expect(data.pullRequest).toMatchObject({ number: 418, head: { sha: HEAD } });
+      expect(data.comments.rows.at(-1)).toMatchObject({ body: QUOTED });
+      expect((await readCalls(run.id)).filter((call) => call.status === "succeeded")).toHaveLength(3);
     }, 60_000);
   });
 });
