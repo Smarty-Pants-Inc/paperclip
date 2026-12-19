@@ -10,10 +10,11 @@ import { eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
   agents, agentApiKeys, authUsers, boardApiKeys, companies, companyMemberships, createDb, heartbeatRunEvents, heartbeatRuns,
-  executionWorkspaces, inboxDismissals, issues, projects, projectWorkspaces, workspaceRuntimeServices, type Db,
+  approvalComments, approvals, executionWorkspaces, inboxDismissals, issues, projects, projectWorkspaces, workspaceRuntimeServices, type Db,
 } from "@paperclipai/db";
 import { actorMiddleware } from "../middleware/auth.js";
 import { errorHandler } from "../middleware/error-handler.js";
+import { approvalRoutes } from "../routes/approvals.js";
 import { companyRoutes } from "../routes/companies.js";
 import { issueRoutes } from "../routes/issues.js";
 import { createLocalDiskStorageProvider } from "../storage/local-disk-provider.js";
@@ -34,6 +35,7 @@ const support = await getEmbeddedPostgresTestSupport();
     app.use(express.json());
     app.use(actorMiddleware(db, { deploymentMode: "authenticated" }));
     app.use("/api/companies", companyRoutes(db));
+    app.use("/api", approvalRoutes(db));
     app.use("/api", issueRoutes(db,createStorageService(createLocalDiskStorageProvider(join(home,"assets")))));
     app.use(errorHandler);
   }, 120_000);
@@ -53,7 +55,9 @@ const support = await getEmbeddedPostgresTestSupport();
     const remove = () => request(app).delete(`/api/companies/${companyId}`).set("authorization",`Bearer ${key}`);
     const postNote = (issueId:string) => request(app).post(`/api/issues/${issueId}/comments`)
       .set("authorization",`Bearer ${key}`).send({body:"Keep this original board note."});
-    return {companyId, agentId, userId, remove, postNote};
+    const postApprovalNote = (approvalId:string) => request(app).post(`/api/approvals/${approvalId}/comments`)
+      .set("authorization",`Bearer ${key}`).send({body:"Keep this original approval comment."});
+    return {companyId, agentId, userId, remove, postNote, postApprovalNote};
   }
 
   // Compare every scoped row, not only the count of runs. Only digests enter failures.
@@ -105,6 +109,26 @@ const support = await getEmbeddedPostgresTestSupport();
     const res = await remove();
     expect.soft(await snapshot(companyId)).toEqual(before);
     expect([res.status,res.body.code]).toEqual([409,"company_records_retained"]);
+  });
+
+  it("keeps a person's approval comment on a company that never ran", async () => {
+    const {companyId,userId,remove,postApprovalNote} = await fixture();
+    const approvalId = randomUUID();
+    await db.insert(approvals).values({ companyId, id:approvalId, type:"request_board_approval", requestedByUserId:userId, payload:{} });
+    expect((await postApprovalNote(approvalId)).status).toBe(201);
+    expect(await db.select({ author:approvalComments.authorUserId }).from(approvalComments)
+      .where(eq(approvalComments.approvalId,approvalId))).toEqual([{author:userId}]);
+    const before = await snapshot(companyId);
+    const response = await remove();
+    expect.soft(await snapshot(companyId)).toEqual(before);
+    expect([response.status,response.body.code]).toEqual([409,"company_records_retained"]);
+  });
+
+  it("still removes a never-run company with an uncommented approval", async () => {
+    const {companyId,userId,remove} = await fixture();
+    await db.insert(approvals).values({ companyId, type:"request_board_approval", requestedByUserId:userId, payload:{} });
+    expect((await remove()).status).toBe(200);
+    expect(await snapshot(companyId)).toEqual([]);
   });
 
   it("does not orphan a manual workspace service when there is no run", async () => {
