@@ -108,7 +108,8 @@ async function undeliveredCommentIds(
  *
  * A run that took the message into its first provider turn
  * (`firstTurnQueuedInput`, sealed by that run before `turn.start`) consumed
- * it once the provider accepted that turn, whatever the run's later outcome.
+ * it once the provider accepted that turn. A chat completion report must also
+ * publish its final reply before it can retire the message when the run ends.
  * Before acceptance the receipt proves nothing and the message stays queued.
  */
 export async function deliveredQueuedCommentIds(tx: Pick<Db, "select">, input: {
@@ -211,7 +212,7 @@ export async function steeredInputDeliveryRecords(tx: Pick<Db, "select">, input:
     )).where(and(
       eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.agentId, input.agentId),
       sql`((${heartbeatRuns.nativeIssueId} = ${input.issueId}) or ${heartbeatRuns.contextSnapshot}->>'issueId' = ${input.issueId})`,
-      eq(heartbeatRuns.status, "succeeded"), deliversSteeredInputSql(sql`${heartbeatRuns.contextSnapshot}`),
+      eq(heartbeatRuns.status, "succeeded"), canDeliverOutsideOpeningSql(sql`${heartbeatRuns.contextSnapshot}`),
       // A message the run's end released back to its wake was not delivered by this run.
       sql`not coalesce(${heartbeatRuns.resultJson}->'steeredWakeReleases' ? ${issueComments.id}::text, false)`,
       sql`${heartbeatRuns.finishedAt} >= date_trunc('milliseconds', ${issueComments.updatedAt})`,
@@ -224,10 +225,9 @@ export async function steeredInputDeliveryRecords(tx: Pick<Db, "select">, input:
     )).orderBy(issueComments.id, heartbeatRunEvents.createdAt, heartbeatRuns.id);
 }
 
-/** A chat report run (chat_task_completed) publishes one final reply, for its opening, and none per message steered
- * into it (native-steered-chat-replies.ts): a message steered into one is not delivered by its success. Automatic and
- * manual steering hold every message from a report run (queued-comment-board-postgres.ts waitsForCarriedOpening). */
-function deliversSteeredInputSql(contextSnapshot: SQL) {
+/** A completion report has one reply, for its opening. Neither a steer nor a history citation
+ * can take the place of that reply if the task reopens and publication is refused. */
+function canDeliverOutsideOpeningSql(contextSnapshot: SQL) {
   return sql`(${contextSnapshot}->>'wakeReason' is distinct from 'chat_task_completed')`;
 }
 
@@ -236,7 +236,7 @@ function steeredInputDeliveredSql(companyId: string, issueId: string, agentId: s
     join ${heartbeatRunEvents} entered on entered.company_id = steered_run.company_id and entered.run_id = steered_run.id
     where steered_run.company_id = ${companyId} and steered_run.agent_id = ${agentId}
       and (steered_run.native_issue_id = ${issueId} or steered_run.context_snapshot->>'issueId' = ${issueId})
-      and steered_run.status = 'succeeded' and ${deliversSteeredInputSql(sql`steered_run.context_snapshot`)}
+      and steered_run.status = 'succeeded' and ${canDeliverOutsideOpeningSql(sql`steered_run.context_snapshot`)}
       /* A message the run entered but never answered keeps a REPLY obligation distinct from delivery: its wake was released at the run's end (steered-wake-release.ts), so the run's
          receipt of it is not a delivery, and the released wake must survive every delivered filter. */
       and not coalesce(steered_run.result_json->'steeredWakeReleases' ? ${issueComments.id}::text, false)
@@ -335,6 +335,7 @@ function acceptedResultCitesCommentSql(companyId: string | SQLWrapper, runId: SQ
           and handled.event_type = 'run.result.accepted'
           and exists (select 1 from ${heartbeatRuns} citing_run where citing_run.company_id = ${companyId}
             and citing_run.id = ${runId} and citing_run.started_at is not null
+            and ${canDeliverOutsideOpeningSql(sql`citing_run.context_snapshot`)}
             and ${arrivedAfterSql(companyId, sql`citing_run.started_at`)})
           and (jsonb_path_exists(handled.payload, '$.prpEvent.payload.result.evidence[*].ref ? (@ starts with $ref)',
               jsonb_build_object('ref', ${COMMENT_EVIDENCE_REF_PREFIX} || ${issueComments.id}::text))

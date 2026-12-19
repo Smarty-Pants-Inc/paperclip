@@ -14,7 +14,7 @@ function committedDeliveryOwner() {
         and w.payload->>'issueId' = issues.id::text
         and w.status in ('queued', 'deferred_issue_execution')
         and coalesce(w.payload->'preDispatchInputOnly', 'false'::jsonb) <> 'true'::jsonb
-        -- A completion report carries no person input and its reply answers none (chat-completion-delivery.ts).
+        -- The report wake itself owns no person input. Any joined message keeps its own wake.
         and not (w.requested_by_actor_type = 'system' and coalesce(w.payload ? 'chatCompletionDeliveryIds', false)))
     or exists (select 1 from heartbeat_runs r
       where r.company_id = issues.company_id and r.agent_id = issues.assignee_agent_id
@@ -114,6 +114,12 @@ export async function conversationOwedInputs(db: Pick<Db, "select">, companyId: 
             and reply.author_type = 'agent' and reply.deleted_at is null and btrim(reply.body) <> ''
             and reply.body <> 'Run completed. Agent did not post a summary comment this run (transcript withheld — see run log).'
             and reply.created_at > person.created_at
+            -- A report can also post progress and prepare files. Only the comment acknowledged
+            -- by its completion delivery can answer the person who joined the opening.
+            and (answer_run.context_snapshot->>'wakeReason' is distinct from 'chat_task_completed' or exists (
+              select 1 from chat_completion_deliveries answered
+              where answered.company_id = person.company_id and answered.target_run_id = answer_run.id
+                and answered.status = 'delivered' and answered.response_comment_id = reply.id))
             and (answer_run.id is null or answer_run.context_snapshot->>'conversationSessionGeneration' is null
               or answer_run.context_snapshot->>'conversationSessionGeneration' = issues.conversation_session_generation::text)
             and coalesce(answer_run.native_issue_id::text, answer_run.issue_id::text, answer_run.context_snapshot->>'issueId',
