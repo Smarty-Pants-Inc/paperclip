@@ -4505,6 +4505,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       let incomingRequestedAt = receiptRequest?.requestedAt ?? wakeRequestedAt;
       let oldestPersonWake: typeof agentWakeupRequests.$inferSelect | undefined;
       let newlyQueuedRun: typeof heartbeatRuns.$inferSelect | null = null;
+      const reportDeferred = opts.onDeferredIssueWake;
+      const onReceiptSaved = reportDeferred ? () => afterTransactionCommit(reportDeferred) : undefined;
 
       return recheckUsageWaitOnReply(await wakeQueue.admitIssueWake(
         {
@@ -5078,6 +5080,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           ) => {
             opts.issueStateGuard?.onExecutionDeferred?.(executionBlocker.cause, executionBlocker.recoveryActionId ?? null);
             const deferred = await recovery.defer({
+              onReceiptSaved,
               existingRequestId: executionWaitRequestId,
               commentId: wakeCommentId,
               contextSnapshot: enrichedContextSnapshot,
@@ -6052,6 +6055,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             }
             if (admission.kind === "deferred") {
               if (replyUser) await recheckDeferredQuota();
+              onReceiptSaved?.();
               return { kind: "deferred" as const, admitted: true };
             }
             // admission.kind === "proceed": no active run absorbed this wake,
