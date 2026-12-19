@@ -1,7 +1,7 @@
 import { and, eq, sql } from "drizzle-orm";
 import { agentTaskSessions, agentWakeupRequests, chatConversations, heartbeatRunEvents, heartbeatRuns, nativeHarnessBackups,
   statusDecisionEffects, statusDecisions, type Db } from "@paperclipai/db";
-import { NATIVE_CHECKPOINT_RESUME_REFUSED, nativeCheckpointRefusalInText } from "./native-checkpoint-resume-stop.js";
+import { NATIVE_CHECKPOINT_RESUME_REFUSED, nativeCheckpointRefusalInText, readPersistedNativeCheckpointResumeRefusal } from "./native-checkpoint-resume-stop.js";
 import { currentRunFailureText } from "./native-exact-resume-failure.js";
 import { isFailedTurnContinuationRun } from "./native-failed-turn-continuation.js";
 import { isPiChatStartupModelRejection, readPiChatTerminalAttempt } from "./pi-chat-model-retry.js";
@@ -23,8 +23,12 @@ const PI_KILLED_ON_SIGNAL = "^Pi exited unexpectedly \\(SIG[A-Z0-9]+\\)$";
  * one-resume-per-chain rule and an earlier refused exact resume do not make the next Retry fresh. Only an explicit new
  * conversation (the agent's session reset) starts over. */
 function heldPiRestore(run: typeof heartbeatRuns.$inferSelect): boolean {
-  return run.errorCode === NATIVE_CHECKPOINT_RESUME_REFUSED
-    && nativeCheckpointRefusalInText(currentRunFailureText(run)) === "pi_history_resume_refused";
+  if (run.errorCode !== NATIVE_CHECKPOINT_RESUME_REFUSED) return false;
+  // The settlement keeps the typed reason; the words are only for runs settled before it did (a transport can carry the
+  // refusal under "Provider request failed").
+  const persisted = readPersistedNativeCheckpointResumeRefusal(run.resultJson);
+  return persisted ? persisted.reason === "pi_history_resume_refused"
+    : nativeCheckpointRefusalInText(currentRunFailureText(run)) === "pi_history_resume_refused";
 }
 
 function keptSessionOnRetry(context: Record<string, unknown> | null) {
