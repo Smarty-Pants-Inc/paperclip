@@ -12,11 +12,17 @@ const incomingKey = "reusableLeasePredecessor";
  * Row locks alone cannot exclude a new lease id, even in another environment. */
 export async function lockLeaseAllocation(tx: Pick<Db, "execute">, key: {
   companyId: string; provider?: string | null; providerLeaseId?: string | null;
-}) {
-  if (!key.provider || !key.providerLeaseId) return;
-  await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(jsonb_build_array(
+}, mode: "wait" | "try" = "wait") {
+  if (!key.provider || !key.providerLeaseId) return false;
+  const allocation = sql`hashtextextended(jsonb_build_array(
     'environment-allocation'::text, ${key.companyId}::uuid, ${key.provider}::text, ${key.providerLeaseId}::text
-  )::text, 0))`);
+  )::text, 0)`;
+  if (mode === "try") {
+    const [row] = await tx.execute<{ acquired: boolean }>(sql`select pg_try_advisory_xact_lock(${allocation}) as acquired`);
+    return row?.acquired === true;
+  }
+  await tx.execute(sql`select pg_advisory_xact_lock(${allocation})`);
+  return true;
 }
 
 export function withoutReusableLeaseHandoff(metadata: Record<string, unknown> | null | undefined) {

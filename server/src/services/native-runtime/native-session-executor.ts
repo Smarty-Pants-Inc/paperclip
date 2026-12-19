@@ -8335,8 +8335,10 @@ export function withRetiredAttachLaunch<T>(input: {
 }, start: () => Promise<T>): Promise<T> {
   const { companyId, issueId, runId } = input.execution.binding;
   const { root, receipt } = input;
-  return input.db.transaction(async tx => {
-    const changed = () => new Error("runner_harness_state_mismatch: retired_attachment_source_changed");
+  const allocation = { companyId, provider: receipt.provider, providerLeaseId: receipt.providerLeaseId };
+  const changed = () => new Error("runner_harness_state_mismatch: retired_attachment_source_changed");
+  const busy = changed();
+  const launch = () => input.db.transaction(async tx => {
     const holdOwner = async () => {
       const row = await lockNativeRunnerCheckpointOwner(tx, { companyId, issueId, runId, authorityRunId: runId,
         bootId: receipt.owner.bootId, generation: receipt.owner.controllerGeneration, leaseOwner: receipt.owner.leaseOwner });
@@ -8348,11 +8350,11 @@ export function withRetiredAttachLaunch<T>(input: {
     await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`${companyId}:${receipt.scopeDigest}`}, 0))`);
     await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(eq(heartbeatRuns.id, runId),
       eq(heartbeatRuns.companyId, companyId))).for("share");
-    // Match the lease writers before taking any lease row locks. A writer that
-    // got here first must be visible to the fresh holder scan below.
+    // Never wait here: Stop can hold the task and need this run, while the allocation writer needs
+    // the task's FK lock. Roll back the claim locks before waiting for that writer.
     if (receipt.leasePolicy === "reuse_by_environment") {
       if (!receipt.provider || !receipt.providerLeaseId) throw changed();
-      await lockLeaseAllocation(tx, { companyId, provider: receipt.provider, providerLeaseId: receipt.providerLeaseId });
+      if (!await lockLeaseAllocation(tx, allocation, "try")) throw busy;
     }
     const now = await readUnsentAttachReceipt(tx, { execution: input.execution, root, identity: receipt.identity,
       claim: { leaseOwner: receipt.owner.leaseOwner, controllerGeneration: receipt.owner.controllerGeneration,
@@ -8365,6 +8367,12 @@ export function withRetiredAttachLaunch<T>(input: {
       || !unsentAttachLiveJournalHolds(live, receipt.identity, attach)) throw changed();
     await holdOwner();
     return start();
+  });
+  return launch().catch(async error => {
+    // Only our pre-dispatch contention signal gets one fresh check. Never replay start or a database error.
+    if (error !== busy) throw error;
+    await input.db.transaction(tx => lockLeaseAllocation(tx, allocation));
+    return launch();
   });
 }
 
