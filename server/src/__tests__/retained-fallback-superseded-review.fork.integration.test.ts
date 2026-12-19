@@ -7,6 +7,7 @@ import {
   agentWakeupRequests, agents, authUsers, companies, companyMemberships, createDb, heartbeatRunEvents, issueComments, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, environmentLeases, environments,
   executionWorkspaces, executionWorkspaceSnapshots, heartbeatRuns, issueRecoveryActions, issues, nativeRunFinalizations, workspaceOperations,
 } from "@paperclipai/db";
+import type { AttentionFeed } from "@paperclipai/shared";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { environmentRuntimeService } from "../services/environment-runtime.js";
 import { createSystemRecovery, readSystemRecovery } from "../services/system-recovery-state.js";
@@ -167,8 +168,8 @@ describe.skipIf(!support.supported)("the retained-hold fallback for a superseded
       sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${f.issueId}`));
   };
 
-  // The person's Inbox (the attention read behind it), in both views: every item about the task.
-  const inboxItemsAbout = async (f: Awaited<ReturnType<typeof seed>>) => {
+  // The Inbox folds the terminal blocker into the owner's card only when its lead is present.
+  const expectOneMessageRequest = async (f: Awaited<ReturnType<typeof seed>>) => {
     const app = express();
     app.use(express.json());
     app.use((req, _res, next) => {
@@ -177,15 +178,21 @@ describe.skipIf(!support.supported)("the retained-hold fallback for a superseded
     });
     app.use("/api", attentionRoutes(db));
     app.use(errorHandler);
-    const found: Array<{ view: string; kind: string; says: string }> = [];
-    for (const view of ["mine", "company"]) {
-      const res = await request(app).get(`/api/companies/${f.companyId}/attention?view=${view}&all=true`);
-      expect(res.status).toBe(200);
-      for (const item of res.body.items as Array<Record<string, unknown>>) {
-        if (JSON.stringify(item).includes(f.issueId)) found.push({ view, kind: String(item.sourceKind), says: String(item.whyNow) });
-      }
-    }
-    return found;
+    const feed = async (view: string): Promise<AttentionFeed> =>
+      (await request(app).get(`/api/companies/${f.companyId}/attention?view=${view}&all=true`).expect(200)).body;
+    const mine = await feed("mine");
+    expect(mine.deskBadgeCount).toBe(1);
+    expect(mine.viewCounts.mine).toBe(1);
+    expect((await feed("company")).items).toEqual([]);
+    expect(mine.items).toHaveLength(2);
+    const [owner, evidence] = mine.items;
+    expect(owner!.id).toEqual(expect.any(String));
+    expect(evidence!.id).not.toBe(owner!.id);
+    const obligation = { sourceKind: "blocker_attention", subject: { id: f.issueId },
+      obligationKey: `blocked:${f.issueId}`, obligationLeadId: owner!.id };
+    expect(owner).toMatchObject({ ...obligation, whyNow: expect.stringMatching(/send a message/i) });
+    expect(owner!.dedupKey.startsWith(`blocked-owner:${f.issueId}:`)).toBe(true);
+    expect(evidence).toMatchObject({ ...obligation, dedupKey: `blocker:${f.issueId}`, detail: { blockedTaskCount: 0 } });
   };
   const boardFacing = async (f: Awaited<ReturnType<typeof seed>>) => {
     const [hold] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, f.actionId));
@@ -209,8 +216,7 @@ describe.skipIf(!support.supported)("the retained-hold fallback for a superseded
     const [hold] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, f.actionId));
     expect(hold!.evidence.continuationDelivery, "the stopped review is not continued").toBe("not_requested");
     expect(await boardFacing(f)).toEqual({ holdOwner: "system", taskStatus: "blocked", route: "board" });
-    expect(await inboxItemsAbout(f), "the person's Inbox holds only the blocked task's message route, no board hold")
-      .toEqual([{ view: "mine", kind: "blocker_attention", says: expect.stringMatching(/send a message/i) }]);
+    await expectOneMessageRequest(f);
     expect(await runsAfter(f), "nothing runs by itself").toEqual([]);
   }, 60_000);
 
@@ -260,8 +266,7 @@ describe.skipIf(!support.supported)("the retained-hold fallback for a superseded
       blockKept: (hold!.evidence.supersededReviewSettlement as { blockKept?: boolean } | undefined)?.blockKept },
       "the hold keeps its fence while the block stays").toEqual({ fence: "blocked", blockKept: true });
     expect(await boardFacing(f)).toEqual({ holdOwner: "system", taskStatus: "blocked", route: "board" });
-    expect(await inboxItemsAbout(f), "the person's Inbox holds only the blocked task's message route, no board hold")
-      .toEqual([{ view: "mine", kind: "blocker_attention", says: expect.stringMatching(/send a message/i) }]);
+    await expectOneMessageRequest(f);
   }, 60_000);
 
   // The same settlement, read again by later recovery passes: it stays the system's, with no attempt.
@@ -276,8 +281,7 @@ describe.skipIf(!support.supported)("the retained-hold fallback for a superseded
       attempts: (hold!.evidence.systemRecovery as { attempts?: number }).attempts })
       .toEqual({ status: "resolved", outcome: "cancelled", owner: "system", note: "superseded_review_nothing_to_recover", attempts: 0 });
     expect(await boardFacing(f)).toEqual({ holdOwner: "system", taskStatus: "blocked", route: "board" });
-    expect(await inboxItemsAbout(f), "the person's Inbox holds only the blocked task's message route, no board hold")
-      .toEqual([{ view: "mine", kind: "blocker_attention", says: expect.stringMatching(/send a message/i) }]);
+    await expectOneMessageRequest(f);
   }, 60_000);
 
   // A first review's workspace has its 'initial' seed save; that is not the review saving its work.
