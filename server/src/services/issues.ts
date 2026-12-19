@@ -7839,6 +7839,18 @@ export function issueStalledDependenciesQuery(companyId: string, issueId: string
   `;
 }
 
+/** A peer message can leave its originating task only while that task is public. */
+export async function assertPublicPeerCommentSource(tx: Db | DbTransaction, companyId: string, taskId: unknown) {
+  await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`issue-privacy-tree:${companyId}`}, 0))`);
+  const [source] = typeof taskId === "string" && isUuidLike(taskId)
+    ? await tx.select().from(issues).where(and(eq(issues.id, taskId), eq(issues.companyId, companyId)))
+    : [];
+  if (!source) throw forbidden("An agent can post in another agent's chat only from a task-bound run");
+  if (!(await canActorReadIssuePrivacy(tx, { type: "none" }, source))) {
+    throw forbidden("Restricted task content cannot be sent to a company-visible chat");
+  }
+}
+
 export function issueService(db: Db) {
   const instanceSettings = instanceSettingsService(db);
   const treeControlSvc = issueTreeControlService(db);
@@ -15456,14 +15468,7 @@ export function issueService(db: Db) {
           if (!samePerson && !await agentPeerAccess(dbOrTx, { type: "agent", companyId: run.companyId, agentId: run.agentId }, issue.companyId, "contact")) {
             throw forbidden("An agent can post in another agent's chat only while it acts for the person who owns that chat");
           }
-          await dbOrTx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`issue-privacy-tree:${issue.companyId}`}, 0))`);
-          const [source] = typeof runTaskId === "string" && isUuidLike(runTaskId)
-            ? await dbOrTx.select().from(issues).where(and(eq(issues.id, runTaskId), eq(issues.companyId, issue.companyId)))
-            : [];
-          if (!source) throw forbidden("An agent can post in another agent's chat only from a task-bound run");
-          if (!(await canActorReadIssuePrivacy(dbOrTx, { type: "none" }, source))) {
-            throw forbidden("Restricted task content cannot be sent to a company-visible chat");
-          }
+          await assertPublicPeerCommentSource(dbOrTx, issue.companyId, runTaskId);
         } else if (options?.proactiveChatMessage) {
           if (run?.status !== "running" || run.agentId !== actor.agentId || run.companyId !== issue.companyId
             || runTaskId !== options.proactiveChatMessage.sourceTaskId || runTaskId === issueId
