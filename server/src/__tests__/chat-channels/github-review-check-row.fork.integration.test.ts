@@ -3,7 +3,7 @@ import { and, asc, eq } from "drizzle-orm";
 import { expect, it } from "vitest";
 import {
   agentWakeupRequests, chatActions, chatEndpointLeases, chatEndpointResources, chatEndpoints, chatGitHubReleaseEdges,
-  chatGitHubReleases, chatGitHubReviews, chatMessageLinks, heartbeatRuns,
+  chatGitHubReleases, chatGitHubReviews, chatIdentityLinks, chatMessageLinks, heartbeatRuns,
 } from "@paperclipai/db";
 import { githubReviewCheckService } from "../../services/chat-github-checks.js";
 import { githubChatReviewService } from "../../services/chat-github-reviews.js";
@@ -18,6 +18,12 @@ describeEmbeddedPostgres("GitHub review checks on an unchanged pull request head
   const h = createChatChannelHarness();
   const gh = createGitHubHarness(h);
   const rev = createGitHubReviewHarness(h, gh);
+
+  // Inbound processing can still hold the publication lease after linking the comment.
+  const waitForIdle = (companyId: string, endpointId: string) => expect.poll(async () =>
+    (await h.db.select({ id: chatEndpointLeases.id }).from(chatEndpointLeases).where(and(
+      eq(chatEndpointLeases.companyId, companyId), eq(chatEndpointLeases.endpointId, endpointId)))).length,
+  { timeout: 10_000 }).toBe(0);
 
   async function fixture() {
     const db = h.db;
@@ -67,10 +73,7 @@ describeEmbeddedPostgres("GitHub review checks on an unchanged pull request head
         action, installation: { id: 2468 }, sender, pull_request: pull,
         repository: { id: 97531, full_name: repository, name, owner: { id: 1357, login: owner } },
       } }));
-    const idle = async () => {
-      await expect.poll(async () => (await db.select().from(chatEndpointLeases)
-        .where(eq(chatEndpointLeases.endpointId, endpointId))).length, { timeout: 10_000 }).toBe(0);
-    };
+    const idle = () => waitForIdle(f.companyId, endpointId);
     const action = async (delivery: string) => (await db.select().from(chatActions).where(and(
       eq(chatActions.endpointId, endpointId), eq(chatActions.providerActionId, `github-check:${delivery}`))))[0];
     const reviews = () => db.select().from(chatGitHubReviews).where(eq(chatGitHubReviews.endpointId, endpointId));
@@ -271,17 +274,19 @@ describeEmbeddedPostgres("GitHub review checks on an unchanged pull request head
     /** Each PCR edge's kind and the last part of its source key. */
     const edges = async () => (await pcrEdges()).map(edge => `${edge.kind} ${edge.sourceKey.split(":").at(-1)}`);
     /** The owner's audited resolution of the write whose outcome was unknown, as the release service takes it. */
-    const resolveUnknown = async () => {
+    const resolveUnknown = async (companyId = f.companyId) => {
       const unknown = (await pcrEdges()).find(edge => edge.kind === "pcr_unknown")!;
       const attemptKey = unknown.sourceKey.replace(/:outcome$/, "");
-      return { attemptKey, resolved: await releases.resolvePcrWrite({ companyId: f.companyId, endpointId: f.endpoint.id,
+      return { attemptKey, resolved: await releases.resolvePcrWrite({ companyId, endpointId: f.endpoint.id,
         repositoryId: "97531", pullNumber: 418, attemptKey, landed: true, actorUserId: "owner-user",
         note: "the check run shows the write" }) };
     };
     const live = async () => (await db.select().from(chatGitHubReleases).where(eq(chatGitHubReleases.endpointId, f.endpoint.id)))
       .map(row => row.state);
+    const idle = () => waitForIdle(f.companyId, endpoint.id);
     // Advance only the check worker's durable deadlines, not its clock.
     const dispatchChecks = async () => {
+      await idle();
       for (const row of await db.select().from(chatActions).where(and(eq(chatActions.endpointId, f.endpoint.id),
         eq(chatActions.kind, "github_review_check"))))
         await db.update(chatActions).set({ result: { ...row.result, retryAt: new Date(0).toISOString() } })
@@ -290,10 +295,63 @@ describeEmbeddedPostgres("GitHub review checks on an unchanged pull request head
     };
     const endRun = () => db.update(heartbeatRuns).set({ status: "failed" }).where(eq(heartbeatRuns.id, f.session.runId));
     const begin = () => reviews.execute(f.session, "begin_review", { reviewedCommit: head });
-    const submit = () => reviews.execute(f.session, "submit_review", { reviewedCommit: head, score: 5, complete: true,
-      summary: "Reviewed the change", rationale: "The change is small and covered",
-      coverage: { reviewedPaths: ["src/math.ts"], omittedPaths: [], limitations: [] }, findings: [] }, "pass");
+    const submit = (score = 5, session = f.session) => reviews.execute(session, "submit_review", {
+      reviewedCommit: head, score, complete: true, summary: "Reviewed the change", rationale: "The change is small and covered",
+      coverage: { reviewedPaths: ["src/math.ts"], omittedPaths: [], limitations: [] }, findings: [] }, score === 5 ? "pass" : "fail");
+    const publishLowScore = async () => {
+      await begin();
+      await expect(submit(2)).resolves.toMatchObject({ status: "processed", score: 2 });
+      await db.update(heartbeatRuns).set({ status: "succeeded" }).where(eq(heartbeatRuns.id, f.run.id));
+      await dispatchChecks();
+      await drain();
+    };
+    const reopen = (delivery: string) => f.service.handleWebhook(endpoint.publicId, "github",
+      gh.signedGitHubWebhookRequest({ event: "pull_request", delivery, webhookSecret: f.webhookSecret, payload: {
+        action: "reopened", installation: { id: 2468 }, sender: pullJson().user, pull_request: pullJson(),
+        repository: { id: 97531, full_name: "paperclipai/paperclip", name: "paperclip", owner: { id: 1357, login: "paperclipai" } },
+      } }));
+    const newRun = async (providerMessageId: string) => {
+      const [run] = await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.assignedAgentId,
+        status: "running", runtimeMode: "native", contextSnapshot: await h.chatWakeContext({ endpointId: endpoint.id,
+          issueId: f.session.issueId, provider: "github", providerMessageId }) }).returning();
+      return { ...f.session, runId: run.id };
+    };
+    const queueReopen = async (delivery: string) => {
+      expect((await reopen(delivery)).status).toBe(202);
+      const providerMessageId = `pr-event:${delivery}`;
+      await expect.poll(async () => (await db.select().from(chatMessageLinks).where(and(
+        eq(chatMessageLinks.companyId, f.companyId), eq(chatMessageLinks.endpointId, endpoint.id),
+        eq(chatMessageLinks.providerMessageId, providerMessageId)))).some(link => link.commentId),
+      { timeout: 10_000 }).toBe(true);
+      await idle();
+      return providerMessageId;
+    };
+    const failReopen = async () => {
+      const providerMessageId = await queueReopen(randomUUID());
+      await dispatchChecks();
+      expect(writes.at(-1)).toBe("POST 5002 in_progress");
+      const run = await newRun(providerMessageId);
+      await db.update(heartbeatRuns).set({ status: "failed" }).where(eq(heartbeatRuns.id, run.runId));
+      await dispatchChecks();
+      expect(runs.at(-1)).toMatchObject({ id: 5002, status: "completed", conclusion: "action_required" });
+    };
+    const correct = async () => {
+      const thread = makeThread({ channelId: "paperclipai/paperclip", id: "github:paperclipai/paperclip:418" }).thread;
+      await h.deliverMessage({ callbacks: f.callbacks, endpointId: endpoint.id, provider: "github", thread, trigger: "mention",
+        message: makeMessage({ id: "41802", text: `@${endpoint.botUsername} please correct the score`,
+          userId: "42", userName: "octocat", mentioned: true }) });
+      await idle();
+      const session = await newRun("41802");
+      await expect(submit(5, session)).resolves.toMatchObject({ status: "processed", score: 5 });
+      await drain();
+      await wake();
+      await drain();
+      const [row] = await db.select().from(chatGitHubReviews).where(and(eq(chatGitHubReviews.companyId, f.companyId),
+        eq(chatGitHubReviews.runId, session.runId)));
+      return row;
+    };
     return { begin, submit, dispatchChecks, endRun, drain, wake, edges, live, runs, writes, resolveUnknown,
+      companyId: f.companyId, endpointId: endpoint.id, pull, publishLowScore, reopen, queueReopen, failReopen, correct,
       failNext: (method: "POST" | "PATCH", reply: "lost" | "502") => { fault = { method, reply }; } };
   }
 
@@ -325,6 +383,71 @@ describeEmbeddedPostgres("GitHub review checks on an unchanged pull request head
     const { attemptKey, resolved } = await f.resolveUnknown();
     expect(resolved).toBe(scenario.reply === "lost" ? null : attemptKey);
   });
+
+  it.each(["received", "lost"])("releases a manual correction after a failed same-head reopen (reply %s)", async reply => {
+    const f = await releaseFixture();
+    await f.publishLowScore();
+    await f.failReopen();
+    if (reply === "lost") f.failNext("POST", "lost");
+    const corrected = await f.correct();
+    expect({
+      writes: f.writes, corrected: corrected.checkId, conclusions: f.runs.map(run => run.conclusion),
+      released: f.runs.at(-1)?.name,
+      lastEdge: (await f.edges()).at(-1), live: await f.live(),
+    }).toEqual({
+      writes: ["POST 5001 completed", "POST 5002 in_progress", "PATCH 5002 completed", "POST 5003 completed"],
+      corrected: "5003", conclusions: ["failure", "action_required", "success", "success"], released: "review/released",
+      lastEdge: reply === "lost" ? "pcr_pass resolved" : "pcr_pass outcome", live: ["standing"],
+    });
+  }, 90_000);
+
+  it("isolates corrections, refused reopens and lost replies for the same repository and head in two companies", async () => {
+    const other = await releaseFixture();
+    other.failNext("POST", "502");
+    await other.publishLowScore();
+    // The same delivery is admitted here. Keep its check pending but not due
+    // while the other endpoint processes a refusal and repairs projections.
+    const delivery = randomUUID();
+    await other.queueReopen(delivery);
+    await h.db.update(chatActions).set({ result: { retryAt: new Date(Date.now() + 3600_000).toISOString() } })
+      .where(and(eq(chatActions.companyId, other.companyId), eq(chatActions.providerActionId, `github-check:${delivery}`)));
+    await other.drain();
+    const f = await releaseFixture();
+    expect(f.companyId).not.toBe(other.companyId);
+    const control = async () => ({
+      reviews: await h.db.select().from(chatGitHubReviews).where(eq(chatGitHubReviews.companyId, other.companyId))
+        .orderBy(asc(chatGitHubReviews.id)),
+      actions: await h.db.select().from(chatActions).where(and(eq(chatActions.companyId, other.companyId),
+        eq(chatActions.providerActionId, `github-check:${delivery}`))),
+      edges: await other.edges(), live: await other.live(), writes: [...other.writes],
+    });
+    const before = await control();
+    expect(before.edges).toContain("pcr_unknown outcome");
+    expect(before.actions).toMatchObject([{ status: "received", payload: { admitted: true } }]);
+    expect(before.reviews.find(row => row.event.deliveryId === delivery)?.state).toBe("queued");
+    expect((await other.resolveUnknown(f.companyId)).resolved).toBeNull();
+
+    await f.publishLowScore();
+    f.failNext("PATCH", "lost");
+    const corrected = await f.correct();
+    expect(corrected.checkId).toBe("5001");
+    expect(await f.live()).toEqual(["standing"]);
+    expect((await f.edges()).at(-1)).toBe("pcr_pass resolved");
+    await h.db.update(chatIdentityLinks).set({ status: "revoked", revokedAt: new Date() })
+      .where(and(eq(chatIdentityLinks.companyId, f.companyId), eq(chatIdentityLinks.endpointId, f.endpointId)));
+    // Refused drafts do not enqueue a check.
+    f.pull.draft = false;
+    expect((await f.reopen(delivery)).status).toBe(200);
+    await f.dispatchChecks();
+    const [action] = await h.db.select().from(chatActions).where(and(eq(chatActions.companyId, f.companyId),
+      eq(chatActions.providerActionId, `github-check:${delivery}`)));
+    expect(action).toMatchObject({ status: "processed", payload: { admitted: false },
+      result: { code: "assessment_owns_check", reviewId: corrected.id } });
+    expect(f.writes).toEqual(["POST 5001 completed", "PATCH 5001 completed"]);
+    expect(await control()).toEqual(before);
+    const { attemptKey, resolved } = await other.resolveUnknown();
+    expect(resolved).toBe(attemptKey);
+  }, 90_000);
 
   it("records the outcome of the check worker's completed write once its lost reply is read back", async () => {
     const f = await releaseFixture();
