@@ -196,7 +196,30 @@ export function instructionGitExcludeFailureReason(result: {
 const REMOTE_GIT_EXCLUDE_ATTEMPTS = 3;
 const REMOTE_GIT_EXCLUDE_TIMEOUT_SEC = 30;
 
+// Runs whose sandbox lease already got this exact exclusion in an earlier command of the
+// same preparation (the one-command GitHub launcher staging). Consumed once; bounded.
+const excludedRemoteRuntimes = new Set<string>();
+const MAX_EXCLUDED_REMOTE_RUNTIMES = 512;
+function excludedRemoteRuntimeKey(runId: string, target: AdapterExecutionTarget | null | undefined): string | null {
+  return target?.kind === "remote" && target.transport === "sandbox" && target.leaseId
+    ? JSON.stringify([runId, target.leaseId, target.remoteCwd]) : null;
+}
+
+/** Record that this run's sandbox lease already has the runtime Git exclusion at this cwd. */
+export function noteRuntimeExcludedFromRemoteGit(runId: string, target: AdapterExecutionTarget | null | undefined) {
+  const key = excludedRemoteRuntimeKey(runId, target);
+  if (key === null) return;
+  excludedRemoteRuntimes.delete(key);
+  excludedRemoteRuntimes.add(key);
+  for (const stale of excludedRemoteRuntimes) {
+    if (excludedRemoteRuntimes.size <= MAX_EXCLUDED_REMOTE_RUNTIMES) break;
+    excludedRemoteRuntimes.delete(stale);
+  }
+}
+
 export async function excludeRuntimeFromRemoteGit(runId: string, target: Exclude<AdapterExecutionTarget, { kind: "local" }>, failure: string) {
+  const noted = excludedRemoteRuntimeKey(runId, target);
+  if (noted !== null && excludedRemoteRuntimes.delete(noted)) return;
   const quote = (value: string) => `'${value.replaceAll("'", `'"'"'`)}'`;
   for (let attempt = 1; ; attempt++) {
     const result = await runAdapterExecutionTargetShellCommand(runId, target,

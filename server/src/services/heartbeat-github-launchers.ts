@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { githubBrokerEnvironment } from "@paperclipai/adapter-utils/github-launcher";
 import { cleanupGitHubOperationLaunchers, prepareGitHubOperationLaunchers } from "@paperclipai/adapter-utils/execution-target";
+import { noteRuntimeExcludedFromRemoteGit } from "./agent-instruction-files.js";
 
 type LauncherInput = Parameters<typeof prepareGitHubOperationLaunchers>[0];
 
@@ -11,6 +12,8 @@ export async function prepareHeartbeatGitHubLaunchers(
     agentId: string;
     brokerUrl: string;
     createBrokerToken: () => string;
+    /** The run's agent-file step will exclude the runtime tree from Git on this target. */
+    excludeRuntimeFromGit?: boolean;
   },
   prepareLaunchers = prepareGitHubOperationLaunchers,
   cleanupLaunchers = cleanupGitHubOperationLaunchers,
@@ -46,7 +49,9 @@ export async function prepareHeartbeatGitHubLaunchers(
   });
   try {
     return {
-      env: await prepareLaunchers({ ...location, cwd: input.cwd, env, ...(anonymous ? { anonymous: true, warmProcess: input.warmProcess } : {}) }),
+      env: await prepareLaunchers({ ...location, cwd: input.cwd, env, ...(anonymous ? { anonymous: true, warmProcess: input.warmProcess } : {}),
+        // One command can carry that exclusion too; the agent-file step then skips its own.
+        ...(anonymous && input.excludeRuntimeFromGit ? { onRuntimeGitExcluded: () => noteRuntimeExcludedFromRemoteGit(input.runId, input.target) } : {}) }),
       cleanupLocation: anonymous ? null : location,
     };
   } catch (error) {
