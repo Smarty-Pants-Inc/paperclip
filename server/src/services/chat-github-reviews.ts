@@ -1371,7 +1371,7 @@ export function githubChatReviewService(
               configurationRevision: meta.configurationRevision,
               policySnapshot: meta.policySnapshot,
               event: meta.event,
-              // A correction revises the published assessment, not a new attempt.
+              // A correction can revise this run only while it is still current.
               checkId: correctionCheckId,
               assessment,
               conclusion,
@@ -1672,10 +1672,8 @@ export function githubChatReviewService(
       },
       traceGitHubPublicationFetch(fetchImpl),
       async (lease) => {
-        const [fresh] = await db
-          .select()
-          .from(chatActions)
-          .where(eq(chatActions.id, actionId));
+        const actionScope = and(eq(chatActions.companyId, action.companyId), eq(chatActions.id, action.id));
+        const [fresh] = await db.select().from(chatActions).where(actionScope);
         if (!fresh || !publicationIsDue(fresh)) return;
         const session = action.payload.session as Session;
         let releaseEdges: ReturnType<typeof githubReleasePcrEdges> | null = null;
@@ -1697,7 +1695,7 @@ export function githubChatReviewService(
               // authority after a write cannot prove the comment never arrived.
               await lease.commit(async tx => {
                 await tx.update(chatActions).set({ result: sql`coalesce(${chatActions.result}, '{}'::jsonb) || '{"replyWriteStarted":true}'::jsonb`, updatedAt: new Date() })
-                  .where(eq(chatActions.id, action.id));
+                  .where(actionScope);
               });
             }
             return providerApi.request(path, options);
@@ -2105,8 +2103,7 @@ export function githubChatReviewService(
               const allChecks = await api.request<{ check_runs: GitHubReviewCheckRun[] }>(
                 `/commits/${review.headSha}/check-runs?per_page=100`,
               );
-              listed = githubReviewCheckTarget(checkBinding, allowBoardMetadata, allChecks.check_runs.filter(item =>
-                review.checkId ? String(item.id) === review.checkId : item.status !== "completed")).check;
+              listed = githubReviewCheckTarget(checkBinding, allowBoardMetadata, allChecks.check_runs, review).check;
             }
             const detailsUrl = allowBoardMetadata ? (board ? `${board}/issues/${source.issue.id}` : null) : nonPrivateDetailsUrl;
             const body = {
@@ -2130,26 +2127,25 @@ export function githubChatReviewService(
               // Check the current summary policy before a write is recorded or
               // sent. A run that already shows this output was written under it.
               assertSummaryFindingPolicy((await currentHead(review.headSha)).policy);
-              const existingCheckId = check?.id ??
-                (review.checkId && /^[1-9][0-9]*$/.test(review.checkId) ? Number(review.checkId) : null);
-              const sending = existingCheckId ? { ...write, method: "PATCH", check: String(existingCheckId) } : write;
-              // Pin an adopted run before PATCH. Keep on the action what is
-              // sent, the newest run before a POST, and its ledger attempt.
+              // The selected attempt is authoritative. A correction may have
+              // inherited an older ID superseded by a failed reopen. Record
+              // the actual target or pre-POST boundary for lost replies.
               await lease.commit(async tx => {
                 if (check && !review.checkId) {
                   await tx.update(chatGitHubReviews)
                     .set({ checkId: String(check.id), updatedAt: new Date() })
-                    .where(and(eq(chatGitHubReviews.id, review.id), isNull(chatGitHubReviews.checkId)));
+                    .where(and(eq(chatGitHubReviews.companyId, action.companyId),
+                      eq(chatGitHubReviews.id, review.id), isNull(chatGitHubReviews.checkId)));
                 }
                 await tx.update(chatActions).set({
                   result: sql`coalesce(${chatActions.result}, '{}'::jsonb) || ${JSON.stringify({
-                    unconfirmedWrite: { ...sending, attempt: releaseAttempt } })}::jsonb`,
-                }).where(eq(chatActions.id, action.id));
+                    unconfirmedWrite: { ...write, attempt: releaseAttempt } })}::jsonb`,
+                }).where(actionScope);
               });
               await releaseEdges!.intent(lease.commit);
               postedCheck = await api.request<{ id: number; html_url: string }>(
-                existingCheckId ? `/check-runs/${existingCheckId}` : "/check-runs",
-                { method: existingCheckId ? "PATCH" : "POST", body: { ...body, name: check?.name ?? checkName } },
+                check ? `/check-runs/${check.id}` : "/check-runs",
+                { method: write.method, body: { ...body, name: check?.name ?? checkName } },
               );
               await releaseEdges!.outcome(lease.commit, conclusion);
             }
@@ -2167,7 +2163,7 @@ export function githubChatReviewService(
                   publicationReceipts: receipts,
                   updatedAt: new Date(),
                 })
-                .where(eq(chatGitHubReviews.id, review.id));
+                .where(and(eq(chatGitHubReviews.companyId, action.companyId), eq(chatGitHubReviews.id, review.id)));
             });
             receipt = {
               reviewId: review.id,
@@ -2189,7 +2185,7 @@ export function githubChatReviewService(
                 result: receipt,
                 updatedAt: new Date(),
               })
-              .where(eq(chatActions.id, action.id));
+              .where(actionScope);
             if (emitProcessedActionMessage) {
               emitChatChannelMessageAfterCommit({
                 endpoint: source.endpoint,
@@ -2285,7 +2281,7 @@ export function githubChatReviewService(
                 })}::jsonb`,
                 updatedAt: new Date(),
               })
-              .where(eq(chatActions.id, action.id));
+              .where(actionScope);
           });
         }
       },

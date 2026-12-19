@@ -124,7 +124,7 @@ export function githubReleaseService(db: Db, fetchImpl: typeof fetch = fetch) {
   }
 
   async function reconcilePull(scope: ReleaseScope, lease: Lease, predecessor: string): Promise<Step> {
-    const release = await githubRepositoryRelease(db, scope.endpointId, scope.repositoryId);
+    const release = await githubRepositoryRelease(db, scope);
     const [endpoint] = await db.select().from(chatEndpoints).where(and(eq(chatEndpoints.id, scope.endpointId),
       eq(chatEndpoints.companyId, scope.companyId)));
     const pullFilter = and(eq(chatGitHubReleases.endpointId, scope.endpointId),
@@ -441,6 +441,7 @@ export function githubReleaseService(db: Db, fetchImpl: typeof fetch = fetch) {
   /** The review result is unknown while the latest Paperclip Review edge on the head is an intent or an unknown outcome. */
   async function unresolvedPcrIntent(scope: ReleaseScope, head: string) {
     const [latest] = await db.select({ kind: chatGitHubReleaseEdges.kind }).from(chatGitHubReleaseEdges).where(and(
+      eq(chatGitHubReleaseEdges.companyId, scope.companyId),
       eq(chatGitHubReleaseEdges.endpointId, scope.endpointId), eq(chatGitHubReleaseEdges.repositoryId, scope.repositoryId),
       eq(chatGitHubReleaseEdges.headSha, head), eq(chatGitHubReleaseEdges.source, "pcr")))
       .orderBy(desc(chatGitHubReleaseEdges.position)).limit(1);
@@ -970,7 +971,7 @@ export function githubReleaseService(db: Db, fetchImpl: typeof fetch = fetch) {
       inArray(chatGitHubReleasePolicyApplications.state, ["pending", "applied"]))).limit(1);
     // The acknowledgment of the earlier application queues this one again.
     if (earlier) return { kind: "done", code: "application_waits_for_earlier" };
-    const release = await githubRepositoryRelease(db, scope.endpointId, scope.repositoryId);
+    const release = await githubRepositoryRelease(db, scope);
     // Only `release` applies or acknowledges; the next reconcile in `release` drives this application again.
     if (release?.mode !== "release") return { kind: "done", code: "application_paused" };
     const client = await githubReleaseEffectClient(db, scope.companyId, scope.endpointId, scope.repositoryId, lease.fetch);
@@ -1110,10 +1111,10 @@ export function githubReleaseService(db: Db, fetchImpl: typeof fetch = fetch) {
   }
 
   /** The repository's full name, as the release work for it recorded it. */
-  async function repositoryName(tx: Transaction, endpointId: string, repositoryId: string) {
+  async function repositoryName(tx: Transaction, scope: Pick<ReleaseScope, "companyId" | "endpointId" | "repositoryId">) {
     const [row] = await tx.select({ payload: chatActions.payload }).from(chatActions).where(and(
-      eq(chatActions.endpointId, endpointId), eq(chatActions.kind, RELEASE_WORK_KIND),
-      sql`${chatActions.payload}->>'repositoryId' = ${repositoryId}`)).orderBy(desc(chatActions.createdAt)).limit(1);
+      eq(chatActions.companyId, scope.companyId), eq(chatActions.endpointId, scope.endpointId),
+      eq(chatActions.kind, RELEASE_WORK_KIND), sql`${chatActions.payload}->>'repositoryId' = ${scope.repositoryId}`)).orderBy(desc(chatActions.createdAt)).limit(1);
     return typeof row?.payload.repository === "string" ? row.payload.repository : null;
   }
 
@@ -1135,7 +1136,7 @@ export function githubReleaseService(db: Db, fetchImpl: typeof fetch = fetch) {
       await logActivity(tx as unknown as Db, { companyId: intent.companyId, actorType: "user", actorId: input.actorUserId,
         action: "chat_github.release_intent_resolved", entityType: "chat_github_release_intent", entityId: intent.id,
         details: { landed: input.landed, kind: intent.kind, note: input.note } });
-      const repository = await repositoryName(tx, intent.endpointId, intent.repositoryId);
+      const repository = await repositoryName(tx, intent);
       const base = { companyId: intent.companyId, endpointId: intent.endpointId, repositoryId: intent.repositoryId };
       if (repository && intent.kind === "policy_ack")
         await stageGitHubReleaseWork(tx, { ...base, repository, pullNumber: null,
@@ -1159,15 +1160,16 @@ export function githubReleaseService(db: Db, fetchImpl: typeof fetch = fetch) {
       const write = writes.find(item => item.attemptKey === input.attemptKey);
       const [endpoint] = await tx.select({ id: chatEndpoints.id }).from(chatEndpoints)
         .where(and(eq(chatEndpoints.id, input.endpointId), eq(chatEndpoints.companyId, input.companyId)));
-      const repository = await repositoryName(tx, input.endpointId, input.repositoryId);
-      if (!write || !endpoint || !repository) return null;
+      if (!write || !endpoint) return null;
+      const repository = await repositoryName(tx, input);
+      if (!repository) return null;
       const scope = { companyId: input.companyId, endpointId: input.endpointId, repositoryId: input.repositoryId,
         repository, pullNumber: input.pullNumber };
       await appendGitHubReleaseEdge(tx, scope, { headSha: write.headSha, source: "pcr", kind: "pcr_resolved",
         sourceKey: `${input.attemptKey}:resolved`, actorId: null,
         detail: { landed: input.landed, resolvedBy: input.actorUserId, note: input.note } });
       await tx.update(chatGitHubReleaseAlarms).set({ resolvedAt: new Date() }).where(and(
-        eq(chatGitHubReleaseAlarms.endpointId, input.endpointId),
+        eq(chatGitHubReleaseAlarms.companyId, input.companyId), eq(chatGitHubReleaseAlarms.endpointId, input.endpointId),
         eq(chatGitHubReleaseAlarms.alarmKey, `pcr:${input.pullNumber}:${input.attemptKey}`),
         isNull(chatGitHubReleaseAlarms.resolvedAt)));
       await logActivity(tx as unknown as Db, { companyId: input.companyId, actorType: "user", actorId: input.actorUserId,

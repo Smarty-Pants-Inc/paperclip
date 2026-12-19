@@ -94,11 +94,11 @@ export async function githubReviewCheckState(db: Db, action: typeof chatActions.
     .innerJoin(companies, eq(companies.id, chatEndpoints.companyId))
     .innerJoin(
       chatGitHubConfigurations,
-      eq(chatGitHubConfigurations.endpointId, chatEndpoints.id),
+      and(eq(chatGitHubConfigurations.companyId, action.companyId), eq(chatGitHubConfigurations.endpointId, chatEndpoints.id)),
     )
     .innerJoin(
       chatEndpointResources,
-      eq(chatEndpointResources.endpointId, chatEndpoints.id),
+      and(eq(chatEndpointResources.companyId, action.companyId), eq(chatEndpointResources.endpointId, chatEndpoints.id)),
     )
     .where(
       and(
@@ -155,7 +155,9 @@ export async function githubReviewCheckState(db: Db, action: typeof chatActions.
   const admissionEnded =
     !review &&
     (delivery?.state === "filtered" || delivery?.state === "failed");
-  // A refused event has no row and must not overwrite a real review.
+  // A refusal has no review of its own. The head above is scoped to this
+  // action's company and endpoint. Protect any such owner, including one
+  // whose wake closed before a run, without looking up another wake.
   if (!review && head && (!action.payload.admitted || admissionEnded)) {
     return head.latest.assessment
       ? { disposition: "assessment_owns_check" as const, reviewId: head.latest.id }
@@ -184,7 +186,7 @@ export async function githubReviewCheckState(db: Db, action: typeof chatActions.
         await db
           .select({ id: heartbeatRuns.id, status: heartbeatRuns.status })
           .from(heartbeatRuns)
-          .where(eq(heartbeatRuns.id, review.runId))
+          .where(and(eq(heartbeatRuns.companyId, action.companyId), eq(heartbeatRuns.id, review.runId)))
       )[0]
     : undefined;
   if (!run && (review || wakeOnly)) {
@@ -196,7 +198,7 @@ export async function githubReviewCheckState(db: Db, action: typeof chatActions.
       .from(chatDeliveries)
       .innerJoin(
         chatMessageLinks,
-        eq(chatMessageLinks.deliveryId, chatDeliveries.id),
+        and(eq(chatMessageLinks.companyId, action.companyId), eq(chatMessageLinks.deliveryId, chatDeliveries.id)),
       )
       .where(
         and(

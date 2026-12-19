@@ -52,7 +52,7 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
     const [config] = await db
       .select()
       .from(chatGitHubConfigurations)
-      .where(eq(chatGitHubConfigurations.endpointId, endpoint.id));
+      .where(and(eq(chatGitHubConfigurations.companyId, endpoint.companyId), eq(chatGitHubConfigurations.endpointId, endpoint.id)));
     if (!config?.configuration.toolsEnabled) return;
     const policy = {
       ...config.configuration.defaults,
@@ -117,10 +117,11 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
       },
       guardedFetch,
       async (lease) => {
+        const actionScope = and(eq(chatActions.companyId, action.companyId), eq(chatActions.id, id));
         const [fresh] = await db
           .select()
           .from(chatActions)
-          .where(eq(chatActions.id, id));
+          .where(actionScope);
         if (!fresh || ["processed", "cancelled"].includes(fresh.status)) return;
         let attempts = Number(fresh.result?.attempts ?? 0);
         // Kept through failed dispatches until a later write is confirmed.
@@ -132,7 +133,7 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
           await lease.commit(async tx => {
             await tx.update(chatActions).set({ status: "processed",
               result: { code: "head_owned_by_other_pr", owner: guard.owner }, updatedAt: new Date() })
-              .where(eq(chatActions.id, id));
+              .where(actionScope);
           });
           return;
         }
@@ -149,7 +150,7 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
                 result: { code: currentState.disposition,
                   ...(currentState.disposition === "assessment_owns_check" ? { reviewId: currentState.reviewId } : {}) },
                 updatedAt: new Date(),
-              }).where(eq(chatActions.id, id));
+              }).where(actionScope);
             });
             return;
           }
@@ -202,7 +203,7 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
                   .set({ state: "superseded", updatedAt: new Date() })
                   .where(
                     and(
-                      eq(chatGitHubReviews.id, review.id),
+                      eq(chatGitHubReviews.companyId, action.companyId), eq(chatGitHubReviews.id, review.id),
                       isNull(chatGitHubReviews.assessment),
                     ),
                   );
@@ -216,7 +217,7 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
                   result: { code: "stale_head" },
                   updatedAt: new Date(),
                 })
-                .where(eq(chatActions.id, id));
+                .where(actionScope);
             });
             return;
           }
@@ -268,7 +269,7 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
                 const recorded = { ...write, attempt: releaseAttempt };
                 await lease.commit(async (tx) => {
                   await tx.update(chatActions).set({ result: { ...fresh.result, unconfirmedWrite: recorded } })
-                    .where(eq(chatActions.id, id));
+                    .where(actionScope);
                 });
                 unconfirmed = recorded;
               }
@@ -297,7 +298,7 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
                   })
                   .where(
                     and(
-                      eq(chatGitHubReviews.id, review.id),
+                      eq(chatGitHubReviews.companyId, action.companyId), eq(chatGitHubReviews.id, review.id),
                       isNull(chatGitHubReviews.assessment),
                     ),
                   );
@@ -309,7 +310,7 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
                 .set({ checkId: postedCheckId, updatedAt: new Date() })
                 .where(
                   and(
-                    eq(chatGitHubReviews.id, review.id),
+                    eq(chatGitHubReviews.companyId, action.companyId), eq(chatGitHubReviews.id, review.id),
                     isNull(chatGitHubReviews.checkId),
                     isNull(chatGitHubReviews.assessment),
                   ),
@@ -337,7 +338,7 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
                 },
                 updatedAt: new Date(),
               })
-              .where(eq(chatActions.id, id));
+              .where(actionScope);
           });
         } catch (error) {
           // A check write that may have landed leaves its intent unresolved.
@@ -347,7 +348,7 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
             await lease.commit(async tx => {
               await tx.update(chatActions).set({ status: "processed",
                 result: { code: "head_owned_by_other_pr", owner: error.owner }, updatedAt: new Date() })
-                .where(eq(chatActions.id, id));
+                .where(actionScope);
             });
             return;
           }
@@ -368,7 +369,7 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
                 },
                 updatedAt: new Date(),
               })
-              .where(eq(chatActions.id, id));
+              .where(actionScope);
           });
         }
       },

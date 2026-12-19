@@ -32,17 +32,26 @@ export function githubReviewCheckTarget(
   binding: { repositoryId: string; endpointId: string; number: number; headSha: string; appId: string | null },
   allowBoardMetadata: boolean,
   checks: readonly GitHubReviewCheckRun[],
+  renamedReview?: { checkId: string | null },
 ) {
   const { repositoryId, endpointId, number, headSha, appId } = binding;
   const legacyId = `${endpointId}:${number}:${headSha}`;
   const externalId = allowBoardMetadata ? legacyId : createHash("sha256")
     .update(JSON.stringify(["paperclip.github.review-check.v1", repositoryId, endpointId, number, headSha]))
     .digest("hex");
-  const matches = (check: GitHubReviewCheckRun, key: string) =>
-    check.external_id === key && String(check.app?.id) === appId;
-  const check = checks.find(item => matches(item, externalId)) ??
-    (allowBoardMetadata ? undefined : checks.find(item =>
-      (item.status === "queued" || item.status === "in_progress") && matches(item, legacyId)));
+  // Release follows the greatest run ID for each name from this app. Pick
+  // that run before matching a binding, even in the all-names rename lookup.
+  const latest = new Map<string | undefined, GitHubReviewCheckRun>();
+  for (const item of checks) {
+    if (String(item.app?.id) !== appId) continue;
+    const prior = latest.get(item.name);
+    if (!prior || item.id > prior.id) latest.set(item.name, item);
+  }
+  const candidates = [...latest.values()].filter(item => !renamedReview ||
+    (renamedReview.checkId ? String(item.id) === renamedReview.checkId : item.status !== "completed"));
+  const check = candidates.find(item => item.external_id === externalId) ??
+    (allowBoardMetadata ? undefined : candidates.find(item =>
+      (item.status === "queued" || item.status === "in_progress") && item.external_id === legacyId));
   return { check, externalId, nonPrivateDetailsUrl: GITHUB_REVIEW_SETUP_GUIDE_URL };
 }
 
@@ -79,26 +88,28 @@ export function githubReviewCheckAttempt(
 ) {
   const pending = unconfirmedCheckWrite(unconfirmedWrite);
   const listedId = listed ? String(listed.id) : null;
-  // A refused event has no review and keeps the head's run. GitHub retains
-  // the conclusion on a PATCH back to in_progress, so always POST then.
-  const own = !review || review.checkId === listedId ||
-    (pending?.method === "PATCH" && pending.check === listedId) ||
-    (pending?.method === "POST" && pending.check !== listedId);
-  const check = listed?.status === "completed" && (desired.status !== "completed" || !own)
-    ? undefined : listed;
   const sent = createHash("sha256").update(JSON.stringify([desired.status, desired.conclusion ?? null,
     desired.external_id, desired.details_url ?? null, desired.output.title, desired.output.summary])).digest("hex");
-  const write: UnconfirmedCheckWrite = { method: check ? "PATCH" : "POST", check: listedId, sent };
   // Queued and running share a status, but not their output.
-  const receipt = check?.html_url && check.external_id === desired.external_id && check.status === desired.status &&
-    (check.conclusion ?? null) === (desired.conclusion ?? null) &&
-    (!desired.details_url || check.details_url === desired.details_url) &&
-    check.output?.title === desired.output.title && check.output.summary === desired.output.summary
-    ? { id: check.id, html_url: check.html_url } : undefined;
-  // The recorded write's own run reads back as exactly what that write sent:
-  // it landed though its reply was lost. Its ledger attempt now has an outcome.
-  const landed = receipt && pending?.attempt && pending.sent === sent &&
-    (pending.method === "PATCH" ? pending.check === listedId : pending.check !== listedId)
-    ? { attempt: pending.attempt, conclusion: check!.conclusion ?? null } : undefined;
+  const matches = listed?.html_url && listed.external_id === desired.external_id && listed.status === desired.status &&
+    (listed.conclusion ?? null) === (desired.conclusion ?? null) &&
+    (!desired.details_url || listed.details_url === desired.details_url) &&
+    listed.output?.title === desired.output.title && listed.output.summary === desired.output.summary;
+  // A POST with a lost reply can claim only a newer run showing what it
+  // sent. A different run alone is not permission to PATCH another attempt.
+  const readBack = matches && pending?.sent === sent && (pending.method === "PATCH"
+    ? pending.check === listedId : pending.check === null || listed.id > Number(pending.check));
+  // A refusal has no review. An unbound review can adopt an unfinished
+  // run, but a correction cannot take over a newer attempt.
+  const own = !review || review.checkId === listedId || readBack ||
+    (pending?.method === "PATCH" && pending.check === listedId);
+  const canAdopt = !review?.checkId && listed?.status !== "completed";
+  // GitHub retains the conclusion on a PATCH back to in_progress.
+  const restarting = listed?.status === "completed" && desired.status !== "completed";
+  const check = !restarting && (own || canAdopt) ? listed : undefined;
+  const write: UnconfirmedCheckWrite = { method: check ? "PATCH" : "POST", check: listedId, sent };
+  const receipt = matches && check?.html_url ? { id: check.id, html_url: check.html_url } : undefined;
+  const landed = readBack && pending.attempt
+    ? { attempt: pending.attempt, conclusion: listed.conclusion ?? null } : undefined;
   return { check, write, receipt, landed };
 }
