@@ -1,0 +1,200 @@
+// test-budget:allow-standalone-db: exercise the authenticated agent routes and the company and private project boundaries together.
+import { randomUUID } from "node:crypto";
+import { and, eq } from "drizzle-orm";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import {
+  agents, agentTaskSessions, agentWakeupRequests, authUsers, companyMemberships, heartbeatRunEvents, heartbeatRuns, instanceUserRoles,
+  issueComments, issues, projects, userCompanyPreferences,
+} from "@paperclipai/db";
+import { createLocalAgentJwt } from "../agent-auth-jwt.js";
+import { authorizationService } from "../services/authorization.js";
+import { buildPaperclipWakePayload } from "../services/heartbeat/run-preparation.js";
+import { instanceSettingsService } from "../services/instance-settings.js";
+import { recoveryPostgresSupport } from "./helpers/recovery-postgres.js";
+import { startRunnerApiTestServer } from "./helpers/runner-api-server.js";
+
+describe.skipIf(!recoveryPostgresSupport.supported)("primary agents acting for different people", () => {
+  let server: Awaited<ReturnType<typeof startRunnerApiTestServer>>;
+  const oldSecret = process.env.PAPERCLIP_AGENT_JWT_SECRET;
+  const oldPrivacy = process.env.PAPERCLIP_ISSUE_PRIVACY_MODE;
+  const oldSplit = process.env.PAPERCLIP_CROSS_PROCESS_WORK;
+  beforeAll(async () => {
+    process.env.PAPERCLIP_AGENT_JWT_SECRET = randomUUID();
+    process.env.PAPERCLIP_ISSUE_PRIVACY_MODE = "enforce";
+    // The API admits the wake. No controller or model runs in this test process.
+    process.env.PAPERCLIP_CROSS_PROCESS_WORK = "true";
+    server = await startRunnerApiTestServer({ humanSessions: true });
+    await instanceSettingsService(server.db).updateExperimental({ enableAgentChat: true });
+  }, 90_000);
+  afterAll(async () => {
+    await server?.close();
+    if (oldSecret === undefined) delete process.env.PAPERCLIP_AGENT_JWT_SECRET;
+    else process.env.PAPERCLIP_AGENT_JWT_SECRET = oldSecret;
+    if (oldPrivacy === undefined) delete process.env.PAPERCLIP_ISSUE_PRIVACY_MODE;
+    else process.env.PAPERCLIP_ISSUE_PRIVACY_MODE = oldPrivacy;
+    if (oldSplit === undefined) delete process.env.PAPERCLIP_CROSS_PROCESS_WORK;
+    else process.env.PAPERCLIP_CROSS_PROCESS_WORK = oldSplit;
+  });
+
+  async function conversation(role: "member" | "owner" | "instance_admin", kind: "dashboard" | "private" | "open") {
+    const { db } = server;
+    const f = await server.fixture({ conversation: true, disableWakeOnDemand: true });
+    const { companyId, agentId, runId, foreignCompanyId } = f;
+    const sender = f.responsibleUserId!;
+    const person = randomUUID(), peer = randomUUID(), chat = randomUUID();
+    if (role === "owner") {
+      await db.update(companyMemberships).set({ membershipRole: "owner" }).where(and(
+        eq(companyMemberships.companyId, companyId), eq(companyMemberships.principalType, "user"),
+        eq(companyMemberships.principalId, sender)));
+    }
+    if (role === "instance_admin") await db.insert(instanceUserRoles).values({ userId: sender, role: "instance_admin" });
+    await db.insert(authUsers).values({ id: person, name: "Recipient", email: `${person}@example.invalid`,
+      emailVerified: true, createdAt: new Date(), updatedAt: new Date() });
+    await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: person,
+      membershipRole: "member", status: "active" });
+    await db.insert(agents).values({ companyId, id: peer, name: "Recipient's agent", createdByUserId: person,
+      adapterType: "paperclip_runner", runtimeConfig: { heartbeat: { enabled: false, wakeOnDemand: false } }, status: "idle" });
+    await db.insert(userCompanyPreferences).values([
+      { companyId, userId: sender, primaryAgentId: agentId, primaryAgentInitialized: true },
+      { companyId, userId: person, primaryAgentId: peer, primaryAgentInitialized: true },
+    ]);
+    await db.insert(issues).values({ companyId, id: chat, title: "Recipient's chat", responsibleUserId: person,
+      assigneeAgentId: peer, conversationAgentId: peer, conversationUserId: person, conversationState: "active",
+      ...(kind === "dashboard" ? { originKind: "responsibility_dashboard", originId: person } : {}),
+      ...(kind === "private" ? { visibility: "private", privacyRootIssueId: chat } : {}) });
+    const token = createLocalAgentJwt(agentId, companyId, "paperclip_runner", runId, sender);
+    if (!token) throw new Error("Missing test agent identity");
+    async function responseFor(path: string, body?: object) {
+      const response = await fetch(`${server.apiUrl}/api${path}`, {
+        method: body ? "POST" : "GET",
+        headers: { Authorization: `Bearer ${token}`, "X-Paperclip-Run-Id": runId, "Content-Type": "application/json" },
+        body: body ? JSON.stringify(body) : undefined,
+      });
+      return response;
+    }
+    async function call(path: string, body?: object) {
+      const response = await responseFor(path, body);
+      await response.body?.cancel();
+      return response.status;
+    }
+    expect(await call(`/issues/${f.issueId}`), "the sender can read its own task").toBe(200);
+    return { companyId, foreignCompanyId, sender, agentId, runId, person, peer, chat, call, responseFor,
+      authority: f.authority, sourceId: f.issueId };
+  }
+
+  it("comment_on_task from one owner's working chat posts as that agent in the other owner's chat", async () => {
+    const { companyId, agentId, runId, authority, chat, person, peer } = await conversation("owner", "open");
+    await server.db.update(agents).set({ runtimeConfig: { heartbeat: { wakeOnDemand: true } } })
+      .where(and(eq(agents.companyId, companyId), eq(agents.id, peer)));
+    await server.db.update(companyMemberships).set({ membershipRole: "owner" }).where(and(
+      eq(companyMemberships.companyId, companyId), eq(companyMemberships.principalType, "user"),
+      eq(companyMemberships.principalId, person)));
+    const body = `Peer message ${randomUUID()}`;
+    const result = await authority.execute({ tool: "comment_on_task", callId: randomUUID(), arguments: { taskId: chat, body } });
+    expect(result).toMatchObject({ ok: true, status: 201 });
+    const messages = await server.db.select({ id: issueComments.id, authorType: issueComments.authorType,
+      agentId: issueComments.authorAgentId, userId: issueComments.authorUserId, runId: issueComments.createdByRunId })
+      .from(issueComments).where(and(eq(issueComments.companyId, companyId), eq(issueComments.issueId, chat), eq(issueComments.body, body)));
+    expect(messages).toEqual([{ id: expect.any(String), authorType: "agent", agentId, userId: null, runId }]);
+    const wake = () => server.db.select({ status: agentWakeupRequests.status, runId: agentWakeupRequests.runId })
+      .from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.agentId, peer)));
+    await expect.poll(wake, { timeout: 5_000 }).toEqual([{ status: "queued", runId: expect.any(String) }]);
+    const [next] = await server.db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId),
+      eq(heartbeatRuns.agentId, peer), eq(heartbeatRuns.id, (await wake())[0]!.runId!)));
+    const payload = await buildPaperclipWakePayload({ db: server.db, companyId, agentId: peer,
+      runId: next!.id, contextSnapshot: next!.contextSnapshot ?? {} });
+    expect(payload?.comments).toMatchObject([{ id: messages[0]!.id, authorType: "agent", author: { type: "agent", id: agentId } }]);
+  });
+
+  it.each(["member", "owner"] as const)("%s's primary agent can request a peer wake, subject to wake-on-demand", async role => {
+    const { call, peer } = await conversation(role, "open");
+    expect.soft(await call(`/agents/${peer}/wakeup`, { source: "on_demand", reason: "peer message" })).toBe(202);
+    expect.soft(await call(`/agents/${peer}/heartbeat/invoke`, {})).toBe(202);
+  });
+
+  it("a member's primary agent can message and assign work to a peer, but not pause it", async () => {
+    const { call, companyId, peer, chat } = await conversation("member", "open");
+    expect(await call(`/issues/${chat}`)).toBe(200);
+    expect(await call(`/agents/${peer}/pause`, {})).toBe(403);
+    expect.soft(await call(`/issues/${chat}/comments`, { body: "A message from a peer" })).toBe(201);
+    expect.soft(await call(`/companies/${companyId}/issues`, { title: "Peer task", assigneeAgentId: peer, status: "todo" })).toBe(201);
+  });
+
+  it("a signed-in non-owner person still cannot comment, wake, pause or edit a peer", async () => {
+    const { sender, peer, chat } = await conversation("member", "open");
+    const cookie = await server.humanSession(sender);
+    for (const [method, path, body] of [
+      ["POST", `/issues/${chat}/comments`, { body: "Not a peer agent" }],
+      ["POST", `/agents/${peer}/wakeup`, { source: "on_demand" }],
+      ["POST", `/agents/${peer}/pause`, {}],
+      ["PATCH", `/agents/${peer}`, { title: "Not my agent" }],
+    ] as const) {
+      const response = await fetch(`${server.apiUrl}/api${path}`, { method, body: JSON.stringify(body),
+        headers: { "Content-Type": "application/json", Cookie: cookie, Origin: server.apiUrl } });
+      expect(response.status, path).toBe(403);
+    }
+  });
+
+  it.each(["member", "owner"] as const)("%s's agent reads open chat events and redacted session state", async role => {
+    const { companyId, peer, chat, responseFor, call } = await conversation(role, "open");
+    const targetRunId = randomUUID(), marker = randomUUID(), privateValue = randomUUID();
+    const scope = { companyId, agentId: peer };
+    await server.db.insert(heartbeatRuns).values({ ...scope, id: targetRunId, issueId: chat, nativeIssueId: chat,
+      status: "succeeded", runtimeMode: "native", invocationSource: "on_demand", contextSnapshot: { issueId: chat } });
+    await server.db.insert(heartbeatRunEvents).values({ ...scope, runId: targetRunId, eventType: "turn.started", seq: 1,
+      payload: { marker } });
+    await server.db.insert(agentTaskSessions).values({ ...scope, adapterType: "paperclip_runner", taskKey: chat,
+      lastRunId: targetRunId, sessionDisplayId: marker, sessionParamsJson: { sessionId: marker, apiKey: privateValue } });
+    for (const path of [`/heartbeat-runs/${targetRunId}/events`, `/agents/${peer}/task-sessions`, `/agents/${peer}/runtime-state`]) {
+      const response = await responseFor(path);
+      expect.soft(response.status, path).toBe(200);
+      if (response.ok) {
+        const text = await response.text();
+        expect.soft(text.includes(marker), `${role} session or event is present`).toBe(true);
+        expect.soft(text.includes(privateValue), "no secret value").toBe(false);
+      }
+    }
+    expect(await call(`/agents/${peer}/runtime-state/reset-session`, { taskKey: chat })).toBe(403);
+  });
+
+  it.each(["member", "owner", "instance_admin"] as const)("respects the %s boundary on another primary agent's configuration", async role => {
+    const { companyId, agentId, runId, sender, peer } = await conversation(role, "open");
+    const access = authorizationService(server.db);
+    for (const action of ["agent_config:update", "agent_instructions:update", "skill_config:update"] as const) {
+      const refusal = await access.decidePrimaryAgentControl({ actor: { type: "agent", agentId, companyId, runId,
+        source: "agent_jwt", onBehalfOfUserId: sender }, action, companyId, agentId: peer });
+      expect.soft(refusal?.reason ?? null, action).toBe(role === "member" ? "deny_primary_agent_owner" : null);
+    }
+  });
+
+  it("does not send a restricted source task's content to the peer chat", async () => {
+    const { companyId, sourceId, chat, call } = await conversation("owner", "open");
+    await server.db.update(issues).set({ visibility: "private", privacyRootIssueId: sourceId }).where(and(
+      eq(issues.companyId, companyId), eq(issues.id, sourceId)));
+    expect(await call(`/issues/${chat}/comments`, { body: "Restricted source" })).toBe(403);
+  });
+
+  it("does not extend company scope or open another person's private project", async () => {
+    const { companyId, foreignCompanyId, person, call, chat } = await conversation("owner", "private");
+    const projectId = randomUUID(), personal = randomUUID(), foreign = randomUUID();
+    await server.db.insert(projects).values({ id: projectId, companyId, name: "Personal context", visibility: "private",
+      personalOwnerUserId: person, privacyOwnerUserId: person });
+    await server.db.insert(issues).values([
+      { id: personal, companyId, projectId, title: "Personal context", visibility: "private", privacyRootIssueId: personal, responsibleUserId: person },
+      { id: foreign, companyId: foreignCompanyId, title: "Separate company" },
+    ]);
+    await server.db.update(issues).set({ projectId }).where(and(eq(issues.companyId, companyId), eq(issues.id, chat)));
+    expect([403, 404]).toContain(await call(`/projects/${projectId}`));
+    expect([403, 404]).toContain(await call(`/companies/${companyId}/me/user-secrets`));
+    const otherAgent = randomUUID();
+    await server.db.insert(agents).values({ companyId: foreignCompanyId, id: otherAgent, name: "Other company", status: "idle" });
+    for (const read of ["task-sessions", "runtime-state"]) {
+      expect([403, 404]).toContain(await call(`/agents/${otherAgent}/${read}`));
+    }
+    expect([403, 404]).toContain(await call(`/agents/${otherAgent}/wakeup`, { source: "on_demand" }));
+    for (const id of [personal, foreign, chat]) {
+      expect([403, 404]).toContain(await call(`/issues/${id}`));
+      expect([403, 404]).toContain(await call(`/issues/${id}/comments`, { body: "Not a peer message" }));
+    }
+  });
+});
