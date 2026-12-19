@@ -4,6 +4,8 @@ import { PI_MODEL_PROVIDER_REQUIRED } from "../adapters/pi-model-selection.js";
 import { RESPONSIBILITIES_OFF_GUIDANCE } from "./responsibilities-disabled.js";
 import { chatExplicitSteerPayload } from "./agent-chat-delivery.js";
 import { isContextCompactionRun } from "./context-compaction.js";
+import { automaticCrashResume, crashDecisionCurrent } from "./native-runtime/native-terminal-hold.js";
+import { StaleExecutionContinuationError } from "./execution-continuation.js";
 import { notifyStatusCardIssueChange } from "./status-card-notifications.js";
 import { notifyIssueRecovery } from "./issue-recovery-notifications.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
@@ -182,6 +184,13 @@ export async function prepareConversationTurn(
     }
     if (!isConversation(issue))
       return { context, reset: false, conversation: false };
+    // Chat prepares before checkout. Check the automatic decision under this
+    // same lock, before activating the chat or taking any of its saved input.
+    if (automaticCrashResume(context) && (!crashDecisionCurrent(issue, context) || issue.assigneeAgentId !== run.agentId ||
+        issue.conversationAgentId !== run.agentId || issue.executionRunId !== run.id ||
+        (issue.checkoutRunId !== null && issue.checkoutRunId !== run.id))) {
+      throw new StaleExecutionContinuationError("continuation_task_ownership_changed");
+    }
     let generation = issue.conversationSessionGeneration;
     if (
       typeof context.conversationSessionGeneration === "number" &&

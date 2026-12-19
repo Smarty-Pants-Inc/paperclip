@@ -9,7 +9,7 @@ import type { QueuedRunStalenessErrorCode } from "../modules/run-dispatch/index.
 type Run = typeof heartbeatRuns.$inferSelect;
 type DispatchFields = "startedAt" | "runtimeModeResolvedAt" | "processPid" | "processGroupId" |
   "processStartedAt" | "nativeIssueId" | "nativeSessionId" | "sessionIdAfter" |
-  "controllerBootId" | "controllerLeaseExpiresAt" | "executionStage" | "contextSnapshot";
+  "controllerBootId" | "controllerLeaseExpiresAt" | "executionStage" | "contextSnapshot" | "issueId";
 
 const staleDispatchReconciliationExemptions = {
   issue_not_found: true,
@@ -50,8 +50,10 @@ export function isPreDispatchReviewWait(
   const finalResponseWait = run.errorCode === "issue_waiting_for_response" &&
     (run.resultJson?.preDispatchResponseWait as { version?: number; providerWorkStarted?: boolean } | undefined)?.version === 1 &&
     (run.resultJson?.preDispatchResponseWait as { providerWorkStarted?: boolean } | undefined)?.providerWorkStarted === false;
+  const workspaceApprovalWait = finalResponseWait && typeof run.issueId === "string" &&
+    run.contextSnapshot?.issueId === run.issueId && run.contextSnapshot.workspaceWaitIssueId === run.issueId;
   return run.runtimeMode === "legacy" && run.status === "cancelled" &&
-    (run.errorCode === "issue_continuation_waiting_on_review" ||
+    (workspaceApprovalWait || run.errorCode === "issue_continuation_waiting_on_review" ||
       (run.errorCode === "issue_waiting_for_response" &&
         run.contextSnapshot?.connectionIntentResolution === "existing_connection" &&
         run.contextSnapshot?.source === "connection_intent.resolved" &&

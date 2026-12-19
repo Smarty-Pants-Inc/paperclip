@@ -20,7 +20,7 @@ export const NATIVE_CHECKPOINT_RESUME_REFUSED_ACTION =
   "Paperclip stopped instead of starting a new conversation: the saved conversation could not be resumed exactly, because its checkpoint is older than (or missing beside) what was already saved. Nothing was re-sent and the conversation was not replaced. Repair the saved checkpoint before you retry: a Retry that cannot resume it may start a new conversation.";
 
 export type NativeCheckpointResumeRefusalReason =
-  | "stale_backup" | "pi_history_checkpoint_stale" | "pi_history_checkpoint_missing"
+  | "stale_backup" | "pi_history_checkpoint_stale" | "pi_history_checkpoint_missing" | "pi_crash_resume_refused"
   // the Pi driver could not restore the conversation's history onto this box (a refused, unanswered
   // or unusable restore). Held like the others, never replaced; not terminal on the Pi side, so a Retry reruns the resume.
   | "pi_history_resume_refused";
@@ -68,7 +68,7 @@ export function readPersistedNativeCheckpointResumeRefusal(resultJson: unknown):
 }
 
 const REFUSAL_REASONS = new Set<NativeCheckpointResumeRefusalReason>(["stale_backup", "pi_history_checkpoint_stale",
-  "pi_history_checkpoint_missing", "pi_history_resume_refused"]);
+  "pi_history_checkpoint_missing", "pi_crash_resume_refused", "pi_history_resume_refused"]);
 
 /** The Pi proxy names the driver's refusal by this providerCode (paperclip-pi-driver, Store 2026-12-14). */
 const PI_REFUSAL_CODES = new Set<NativeCheckpointResumeRefusalReason>(["pi_history_checkpoint_stale", "pi_history_checkpoint_missing",

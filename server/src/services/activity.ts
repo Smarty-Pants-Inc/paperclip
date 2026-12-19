@@ -38,6 +38,7 @@ import { logger } from "../middleware/logger.js";
 import { inUuidArray, sqlPositiveIntLiteral, textAsUuid } from "../database-id-filter.js";
 import { retryIdempotentDatabaseOperation } from "../database-retry.js";
 import { visibleIssueCondition } from "./issue-visibility.js";
+import { scheduledActivityVisibility } from "./scheduled-activity-visibility.js";
 import { classifyRunLiveness } from "./run-liveness.js";
 import { missingRunLivenessCandidatesQuery } from "./run-liveness-backfill-query.js";
 import { latestRunSpanAtSql, runSpanCountSql } from "./heartbeat/run-span-index.js";
@@ -720,6 +721,10 @@ export function activityService(db: Db) {
     if (filters.agentId) conditions.push(eq(activityLog.agentId, filters.agentId));
     if (filters.entityType) conditions.push(eq(activityLog.entityType, filters.entityType));
     if (filters.entityId) conditions.push(eq(activityLog.entityId, filters.entityId));
+    if (!filters.entityType || filters.entityType === "scheduled_board_post") {
+      conditions.push(sql<boolean>`case when ${activityLog.entityType} = 'scheduled_board_post'
+        then ${scheduledActivityVisibility(filters.readCondition)} else true end`);
+    }
     if (joinsIssues) {
       conditions.push(or(
         sql`${activityLog.entityType} != 'issue'`,

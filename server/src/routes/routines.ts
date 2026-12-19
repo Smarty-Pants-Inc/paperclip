@@ -231,7 +231,7 @@ export function routineRoutes(
     const companyId = req.params.companyId as string;
     await assertBoardCanAssignTasks(req, companyId);
     assertCanManageCompanyRoutine(req, companyId, req.body.assigneeAgentId);
-    await options.primaryPolicy?.checkRoutineTargets(req, companyId, req.body.assigneeAgentId);
+    await options.primaryPolicy?.checkRoutineAssignment(req, companyId, req.body.assigneeAgentId);
     const created = await svc.create(companyId, req.body, {
       agentId: req.actor.type === "agent" ? req.actor.agentId : null,
       userId: req.actor.type === "board" ? req.actor.userId ?? "board" : null,
@@ -534,7 +534,8 @@ export function routineRoutes(
       await assertBoardCanAssignTasks(req, routine.companyId);
       await assertAgentCanAssign(req, routine, routine.assigneeAgentId === req.actor.agentId && !assigneeWillChange);
     }
-    await options.primaryPolicy?.checkRoutineTargets(req, routine.companyId, routine.assigneeAgentId, assigneeWillChange ? req.body.assigneeAgentId : null);
+    await options.primaryPolicy?.checkRoutineTargets(req, routine.companyId, routine.assigneeAgentId);
+    if (assigneeWillChange) await options.primaryPolicy?.checkRoutineAssignment(req, routine.companyId, req.body.assigneeAgentId);
     const actsFor = req.actor.type === "agent" ? await agentActsForRoutinePerson(req, routine) : null;
     const updated = await svc.update(routine.id, req.body, {
       agentId: req.actor.type === "agent" ? req.actor.agentId : null,
