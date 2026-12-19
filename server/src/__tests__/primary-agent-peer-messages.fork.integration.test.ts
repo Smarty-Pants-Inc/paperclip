@@ -407,15 +407,12 @@ describe.skipIf(!recoveryPostgresSupport.supported)("primary agents acting for d
     const { companyId, agentId, peer, person, runId, sender, responseFor } = await conversation("owner", "open");
     const { db } = server;
     await db.insert(instanceUserRoles).values({ userId: person, role: "instance_admin" });
-    const cookie = await server.humanSession(person);
     const file = `/agents/${peer}/instructions-bundle/file`;
-    const board = (suffix: string, body?: object) => fetch(`${server.apiUrl}/api${file}${suffix}`, {
-      method: body ? "PUT" : "GET", body: body ? JSON.stringify(body) : undefined,
-      headers: { "Content-Type": "application/json", Cookie: cookie, Origin: server.apiUrl },
-    });
     const path = "notes/kept.md", content = randomUUID();
-    expect((await board("", { path: "AGENTS.md", content: "Instructions", baseRevisionId: null })).status).toBe(200);
-    expect((await board("", { path, content, baseHash: null })).status).toBe(200);
+    const readNote = () => agentFileStore(db).read(companyId, peer, path, { type: "board", source: "session", userId: person });
+    // The same peer can still save instructions and write a non-entry file.
+    expect((await responseFor(file, { path: "AGENTS.md", content: "Instructions", baseRevisionId: null }, "PUT")).status).toBe(200);
+    expect((await responseFor(file, { path, content, baseHash: null }, "PUT")).status).toBe(200);
     const query = `?path=${encodeURIComponent(path)}`;
     const baseHash = createHash("sha256").update(content).digest("hex");
     const remove = () => responseFor(`${file}${query}&baseHash=${baseHash}`, undefined, "DELETE");
@@ -427,7 +424,7 @@ describe.skipIf(!recoveryPostgresSupport.supported)("primary agents acting for d
         type: "agent", source: "agent_jwt", companyId, agentId, runId, onBehalfOfUserId: sender,
       })).rejects.toMatchObject({ status: 403 });
     }
-    expect(await (await board(query)).text()).toContain(content);
+    expect(await readNote()).toEqual(Buffer.from(content));
 
     // The target's own person with ordinary configure grants can still remove the file.
     await db.update(userCompanyPreferences).set({ primaryAgentId: null }).where(and(
@@ -441,7 +438,7 @@ describe.skipIf(!recoveryPostgresSupport.supported)("primary agents acting for d
         permissionKey: "agents:configure" }).onConflictDoNothing();
     }
     expect((await remove()).status).toBe(200);
-    expect((await board(query)).status).toBe(404);
+    expect(await readNote()).toBeNull();
   });
 
   const authorityCases = [
