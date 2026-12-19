@@ -165,6 +165,9 @@ const queuedCommentsIssueContextColumns = {
   responsibleUserId: issues.responsibleUserId,
   executionWorkspaceId: issues.executionWorkspaceId,
   conversationAgentId: issues.conversationAgentId,
+  // Fork: the chat dispatch group is built from the chat's person and session generation.
+  conversationUserId: issues.conversationUserId,
+  conversationSessionGeneration: issues.conversationSessionGeneration,
   executionRunId: issues.executionRunId,
 };
 

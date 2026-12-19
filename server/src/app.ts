@@ -6,6 +6,7 @@ import { startMcpRevocationIndexSync } from "./services/public-mcp/revocation-in
 import { startMcpIngressHandoffExpiry } from "./services/public-mcp/ingress-handoff-expiry.js";
 import { runnerAttachmentDownloadRoutes } from "./services/native-runtime/runner-attachment-download.js";
 import { nativeRunMcpRoutes } from "./routes/native-run-mcp.js";
+import { primaryAgentPolicy, primaryConversationWriteGate } from "./routes/primary-agent-gates.js";
 import { connectionEventWakeRoutes } from "./routes/connection-event-wake.js";
 import { registerGitHubReviewProjectionWork } from "./services/chat-channels/github/review-projection-work.js";
 import { finishServiceShutdown } from "./shutdown.js";
@@ -89,7 +90,9 @@ import { skillAccessRequestContext } from "./services/skill-access.js";
 import { actorMiddleware } from "./middleware/auth.js";
 import { supportSessionAnswers } from "./middleware/support-session-answers.js";
 import { localOperatorCredential } from "./middleware/local-operator-credential.js";
+import { liveRunCallLastBoundary } from "./http/live-run-call-admission.js";
 import { boardMutationGuard } from "./middleware/board-mutation-guard.js";
+import { requestAttribution } from "./lib/request-attribution.js";
 import {
   privateHostnameGuard,
   resolvePrivateHostnameAllowSet,
@@ -264,9 +267,11 @@ import {
   resolveBundledPluginInstalls,
   resolveManagedBundledPluginKeys,
 } from "./services/bundled-plugins.js";
+import { managedPluginAutoApproval } from "./services/managed-plugin-auto-approve.js";
 import { resolveManagedPluginUninstallKeys, uninstallManagedPlugins } from "./services/managed-plugin-uninstall.js";
 import { createBundledPluginPackageResolver } from "./services/bundled-plugin-package.js";
 import { readDistributionPluginCatalog, distributionPluginActivationGuard } from "./services/distribution-plugin-catalog.js";
+import { getHiddenSettings } from "./services/settings-visibility.js";
 import {
   createPluginWorkerManager,
   type PluginWorkerManager,
@@ -763,9 +768,15 @@ export async function createApp(
   // REPLACES whatever actor the request otherwise resolved to, and only on
   // the one endpoint it authorizes (see the middleware for the contract).
   app.use(cloudControlMiddleware());
+  // What the actor is (a signed-in person, an instance admin) for the writers deep in a service: a primary agent
+  // is made only on a signed-in person's hire, and only an instance admin renames one.
+  app.use(requestAttribution());
   app.use(authorizationReadScope);
   app.use(supportSessionAnswers(db));
   app.use(runnerCallOutcomeMiddleware(db));
+  // A live run's call admitted during a shutdown drain is served only while its run is still owned here: checked again
+  // after the awaiting middleware above, and once more just before the API routes.
+  app.use(liveRunCallLastBoundary);
   app.use(connectionEventWakeRoutes(db));
   app.use(skillAccessRequestContext);
   app.use("/api/auth", passwordAuthGuard({ disabled: opts.passwordAuthDisabled ?? isPasswordAuthDisabled() }));
@@ -852,6 +863,9 @@ export async function createApp(
   const api = Router();
   api.use(apiDefaultSecurityHeadersMiddleware());
   api.use(boardMutationGuard());
+  // Before every router that serves an /issues/:id path: a person's conversation with their primary agent.
+  api.use(primaryConversationWriteGate(db));
+  const primaryPolicy = primaryAgentPolicy(db);
   api.use("/health", health);
   api.use(openApiRoutes({ deploymentMode: opts.deploymentMode }));
   api.use("/cloud", cloudRoutes());
@@ -983,7 +997,7 @@ export async function createApp(
     loadSavedWorkspace: createSavedWorkspaceLoader(db, opts.storageService),
     openSavedWorkspaceArchive: createSavedWorkspaceArchiveOpener(db, opts.storageService),
   }) }));
-  api.use(routineRoutes(db, { pluginWorkerManager: workerManager }));
+  api.use(routineRoutes(db, { pluginWorkerManager: workerManager, primaryPolicy }));
   api.use(tailscaleConnectionRoutes(db));
   api.use(workloadIdentityRoutes(db));
   api.use(agentSetupProgressBoardRoutes(db));
@@ -1048,7 +1062,7 @@ export async function createApp(
   api.use(recentTaskRoutes(db));
   api.use(announcementRoutes(db, { ...opts.announcements, version: opts.hostVersion ?? serverVersion }));
   api.use(resourceMembershipRoutes(db));
-  api.use(primaryAgentRoutes(db));
+  api.use(primaryAgentRoutes(db, primaryPolicy));
   api.use(workspacePreferenceRoutes(db));
   api.use(inboxDismissalRoutes(db));
   api.use(instanceSettingsRoutes(db, workerManager, opts.prepareIdleDatabaseBackup, opts.idleDeadlineOwners,
@@ -1275,6 +1289,7 @@ export async function createApp(
   api.use(museBoardRoutes(db, liveAuthPublicBaseUrl));
   api.use(museQualificationRoutes(db));
   if (serverMetrics) app.use("/api", serverMetricsAgentPreHandler(serverMetrics));
+  app.use("/api", liveRunCallLastBoundary);
   app.use("/api", api);
   app.use("/api", (_req, res) => {
     res.status(404).json({ error: "API route not found" });
@@ -1560,7 +1575,7 @@ export async function createApp(
     resolveDefaultImportTransferSpoolRoot(), () => !isWarmStandby() && !isIdleTaskDrainActive());
   registerBrowserUseCleanup(deliveryWork, browserUse, () => !isIdleTaskDrainActive());
   deliveryWork.register(DELIVERY_QUEUES.claimLeaseExpiry, createClaimLeaseExpiryWorker(db).deliveryTask);
-  deliveryWork.register(DELIVERY_QUEUES.scheduledBoardPosts, createScheduledBoardPostsWorker(db).deliveryTask);
+  deliveryWork.register(DELIVERY_QUEUES.scheduledBoardPosts, createScheduledBoardPostsWorker(db, { deploymentMode: opts.deploymentMode }).deliveryTask);
   deliveryWork.register(
     DELIVERY_QUEUES.managedChannelPools,
     createManagedChannelPoolWorker(db, heartbeatService(db)).deliveryTask,
@@ -1624,16 +1639,18 @@ export async function createApp(
   // runs — can sequence on it. It never rejects.
   const managedUninstall = resolveManagedPluginUninstallKeys(managedAutoInstallKeys === null ? [] : opts.managedPluginUninstall ?? [], distributionPlugins);
   if (managedUninstall.unknownKeys.length > 0) logger.warn({ keys: managedUninstall.unknownKeys }, "managed plugin uninstall keys are not in the bundled catalog");
+  const operatorManagedPlugins =
+    managedAutoInstallKeys !== null && getHiddenSettings().has("instance.plugins");
   const bundledPluginManifestsReady = uninstallManagedPlugins(managedUninstall.pluginKeys, {
     registry: pluginRegistry, lifecycle, logger, retireConnections: (pluginKey) => retirePluginAppConnections(db, pluginKey),
   }).then(() => ensureBundledPlugins(
     bundledPluginInstalls,
     { registry: pluginRegistry, loader, lifecycle, logger },
-    // Managed mode reinstalls soft-uninstalled bundles (the control plane
-    // owns provisioning); self-hosted leaves an operator's uninstall alone.
-    // Disabled plugins never start automatically. Added distribution permissions
-    // still enter upgrade_pending so enabling them requires an operator decision.
-    { reinstallUninstalled: managedAutoInstallKeys !== null, preservePackagePath: managedAutoInstallKeys !== null },
+    {
+      preservePackagePath: managedAutoInstallKeys !== null,
+      // Fork: reinstall and capability auto-approval only on the operator's explicit opt-in (managed-plugin-auto-approve.ts).
+      ...managedPluginAutoApproval({ managed: managedAutoInstallKeys !== null, operatorManagedPlugins }),
+    },
   ));
   app.locals.bundledPluginManifestsReady = trackIdleWork(bundledPluginManifestsReady);
   const bundledPluginsStartup = bundledPluginManifestsReady

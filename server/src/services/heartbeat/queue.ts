@@ -18,7 +18,7 @@ import {
   reattachHoldScope as configuredReattachHoldScope,
   type ReattachHoldScope,
 } from "./run-admission.js";
-import { continueFreshInTransaction, hasPendingFreshContinuation, isFreshIsolatedContinuationWake, settleCoalescedFreshContinuationHolds } from "../fresh-continuation-fallback.js";
+import { continueFreshInTransaction, freshContinuationKeepsSession, hasPendingFreshContinuation, isFreshIsolatedContinuationWake, nativeSessionUntouchedBySourceRun, settleCoalescedFreshContinuationHolds } from "../fresh-continuation-fallback.js";
 import { continueBackedOffTaskForPersonInput, savedInputContinuationSource } from "../fresh-continuation-fallback.js";
 import { deliverContinuationAsRun, foldWaitingRetriesIntoContinuation, foldWaitingRetriesIntoRecordedContinuation, undeliveredContinuation,
   undeliveredContinuationContext } from "../fresh-continuation-retry-fold.js";
@@ -90,8 +90,11 @@ import { crossProcessWorkEnabled } from "../cross-process-work.js";
 import { deferRunStartPluginEvent, takeDeferredRunStart } from "./run-lifecycle.js";
 import { canRetryStoppedRun } from "../cancelled-native-startup.js";
 import { getExecutionBlocker, hasPendingRunCleanup } from "../execution-blocker.js";
+import { quotaInputHasOtherAuthor } from "../native-runtime/first-turn-queued-input.js";
 import { nativeManualAdmissionHoldsExecution, nativePendingResumeHoldsExecution } from "../native-runtime/native-runner-ownership.js";
 import { taskChatRetrySourceCleanupPending } from "../chat-channels/task-retry-authority.js";
+import { githubBoardRetryOrigin } from "../chat-channels/github/task-retry-authorization.js";
+import { GITHUB_REVIEW_REQUESTER_MISMATCH, GITHUB_REVIEW_SOURCE_UNAVAILABLE } from "../task-retry-eligibility.js";
 import { validateNativeWorkspaceReconstruction } from "../native-runtime/native-workspace-reconstruction.js";
 import { isConversationAdapter } from "../conversation-continuation.js";
 import { recordExecutionWait } from "../execution-wait.js";
@@ -124,6 +127,7 @@ import {
   asc,
   desc,
   eq,
+  getTableColumns,
   gt,
   gte,
   inArray,
@@ -3734,7 +3738,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           opts.requestedByActorType !== "user" || retry.actorId !== opts.requestedByActorId) return null;
       taskRetryActorId = retry.actorId;
       personRetryQuestionSource = { sourceRunId: retry.sourceRunId, userId: retry.actorId, automatic: Boolean(retry.initiatedBy) };
-      enrichedContextSnapshot.forceFreshSession = true;
+      // An automatic Retry of a run that ended on a controller interruption before any provider turn resumes the
+      // task's session: nothing ran in it. A person's own Retry, and every other source, starts a fresh session.
+      if (!retry.initiatedBy || !await nativeSessionUntouchedBySourceRun(db, { companyId: receipt.companyId, runId: retry.sourceRunId }))
+        enrichedContextSnapshot.forceFreshSession = true;
       enrichedContextSnapshot.previousRunId = retry.sourceRunId;
       enrichedContextSnapshot.taskRetryRequestId = receipt.id;
       if (retry.boardMessageOrigin) enrichedContextSnapshot.boardMessageRetry = true;
@@ -4494,6 +4501,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       let incomingRequestedAt = receiptRequest?.requestedAt ?? wakeRequestedAt;
       let oldestPersonWake: typeof agentWakeupRequests.$inferSelect | undefined;
       let newlyQueuedRun: typeof heartbeatRuns.$inferSelect | null = null;
+      const reportDeferred = opts.onDeferredIssueWake;
+      const onReceiptSaved = reportDeferred ? () => afterTransactionCommit(reportDeferred) : undefined;
 
       return recheckUsageWaitOnReply(await wakeQueue.admitIssueWake(
         { companyId: agent.companyId, issueId, durableChatRequest: durableRequest },
@@ -4547,6 +4556,14 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               if (!await taskRetryMutationAllowed(tx as unknown as Db, { companyId: agent.companyId, issueId,
                 actorId: retry.actorId, actorSource: retry.actorSource }))
                 return declineRetry("retry_authority_denied", "The user who requested Retry can no longer change this task.");
+              if (lockedIssue?.originKind === "chat_channel" && !retry.initiatedBy && !retry.boardMessageOrigin && !retry.acceptedConfirmationOrigin) {
+                const origin = await githubBoardRetryOrigin(tx as unknown as Db, { companyId: agent.companyId,
+                  issueId, agentId, sourceRunId: retry.sourceRunId, actorId: retry.actorId });
+                if (origin?.kind === "requester_mismatch") return declineRetry("github_review_requester_mismatch", GITHUB_REVIEW_REQUESTER_MISMATCH);
+                if (origin?.kind === "unavailable") return declineRetry("github_review_source_unavailable", GITHUB_REVIEW_SOURCE_UNAVAILABLE);
+                // Carry provenance, not a second delivery or an exact-run retry.
+                if (origin) enrichedContextSnapshot.originIdentityContextId = origin.identityContextId;
+              }
               modelCorrection = retry.modelCorrection;
               if (retry.initiatedBy === "restart_recovery") restartCommentIds = retry.wakeCommentIds ?? [];
               if (retry.boardMessageOrigin) {
@@ -4913,7 +4930,6 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               opts.requestedByActorId !== "execution-recovery" ||
               opts.idempotencyKey !== `execution-reconciliation:${actionId}` ||
               enrichedContextSnapshot.source !== "execution.reconciled" ||
-              enrichedContextSnapshot.forceFreshSession !== true ||
               payload?.issueId !== issue.id ||
               payload?.recoveryActionId !== actionId ||
               issue.assigneeAgentId !== agentId ||
@@ -4953,6 +4969,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               !readNonEmptyString(decision.outcomeEvidence) ||
               enrichedContextSnapshot.previousRunId !== sourceRunId ||
               enrichedContextSnapshot.retryOfRunId !== sourceRunId ||
+              // Fresh unless the recorded continuation resumes the task's session.
+              (enrichedContextSnapshot.forceFreshSession === true) === freshContinuationKeepsSession(action.evidence) ||
               !["pending", "delivered"].includes(
                 String(action.evidence.continuationDelivery),
               )
@@ -5049,6 +5067,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           ) => {
             opts.issueStateGuard?.onExecutionDeferred?.(executionBlocker.cause, executionBlocker.recoveryActionId ?? null);
             const deferred = await recovery.defer({
+              onReceiptSaved,
               existingRequestId: executionWaitRequestId,
               commentId: wakeCommentId,
               contextSnapshot: enrichedContextSnapshot,
@@ -5291,9 +5310,16 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             return true;
           };
 
+          // A quota retry's wake is system-owned. Compare the people behind
+          // the actual comments, not the wake actor or the responsible user.
+          const replyUser = opts.requestedByActorType === "user" && wakeCommentId ? opts.requestedByActorId : null;
+          const holderFields = {
+            ...getTableColumns(heartbeatRuns),
+            ...(replyUser ? { otherQuotaAuthor: quotaInputHasOtherAuthor(issue.companyId, issue.id, replyUser) } : {}),
+          };
           let activeExecutionRun = issue.executionRunId
             ? await tx
-                .select()
+                .select(holderFields)
                 .from(heartbeatRuns)
                 .where(eq(heartbeatRuns.id, issue.executionRunId))
                 .then((rows) => rows[0] ?? null)
@@ -5411,7 +5437,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
 
           if (!activeExecutionRun) {
             const legacyRun = await tx
-              .select()
+              .select(holderFields)
               .from(heartbeatRuns)
               .where(
                 and(
@@ -5946,15 +5972,29 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               return { kind: "coalesced" as const, run: activeExecutionRun };
             }
 
+            // Separate receipts return no run from admission, so the usual
+            // post-commit reply hook cannot see the holder. Make that exact
+            // retry due in the transaction that saves the deferred input.
+            const holder = activeExecutionRun;
+            const recheckDeferredQuota = async () => {
+              if (holder.status !== "scheduled_retry" || holder.scheduledRetryReason !== PROVIDER_LIMIT_WAIT_RETRY_REASON ||
+                  holder.resultJson?.quotaInputHeld !== true || holder.agentId !== agentId || issue.assigneeAgentId !== agentId ||
+                  opts.requestedByActorType !== "user" || !opts.requestedByActorId) return;
+              await releaseProviderLimitWaits(tx as unknown as Db, {
+                companyId: issue.companyId, agentId, runId: holder.id, reason: "user_reply",
+                actor: { actorType: "user", actorId: opts.requestedByActorId }, publications: issueActivityPublications,
+              });
+            };
             if (executionWaitRequestId && isHumanAnnotationQuestionWake()) {
-              await tx.update(agentWakeupRequests).set({
+              const [saved] = await tx.update(agentWakeupRequests).set({
                 payload: sql`coalesce(${agentWakeupRequests.payload}, '{}'::jsonb) - 'executionWait'`,
                 updatedAt: new Date(),
               }).where(and(
                 eq(agentWakeupRequests.id, executionWaitRequestId),
                 eq(agentWakeupRequests.companyId, agent.companyId),
                 eq(agentWakeupRequests.status, "deferred_issue_execution"),
-              ));
+              )).returning({ id: agentWakeupRequests.id });
+              if (saved) await recheckDeferredQuota();
               return { kind: "deferred" as const };
             }
 
@@ -5972,7 +6012,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                 wakeupRequestId: activeExecutionRun.wakeupRequestId,
               },
               // The waiting run takes no new input: the wake is saved, never merged into it.
-              allowRunCoalescing: isConversation(issue) || pendingResumeHold ? false : opts.allowRunCoalescing,
+              allowRunCoalescing: isConversation(issue) || pendingResumeHold || holder.otherQuotaAuthor ? false : opts.allowRunCoalescing,
               durableReceipt: receiptRequest
                 ? {
                     id: receiptRequest.id,
@@ -6001,6 +6041,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               };
             }
             if (admission.kind === "deferred") {
+              if (replyUser) await recheckDeferredQuota();
+              onReceiptSaved?.();
               return { kind: "deferred" as const, admitted: true };
             }
             // admission.kind === "proceed": no active run absorbed this wake,

@@ -1,4 +1,4 @@
-import { sql, type SQL, type AnyColumn } from "drizzle-orm";
+import { and, eq, sql, type SQL, type AnyColumn } from "drizzle-orm";
 import type { PrpTerminalState } from "../../vendor/paperclip-runner/index.js";
 import type { ProviderFailure } from "@paperclipai/shared";
 import { nativeAcceptedResultOutlivesProviderFailure } from "./native-provider-failure.js";
@@ -79,6 +79,14 @@ function acceptedOutcomeCondition(resultJson: AnyColumn | SQL) {
 export function nativeEffectiveRunTerminalStateSql(resultJson: AnyColumn | SQL, field: TerminalField = "runTerminalState"): SQL<string> {
   return sql<string>`(case when ${acceptedOutcomeCondition(resultJson)}
     then ${SETTLED[field]} else ${resultJson}->'terminal'->>${field} end)`;
+}
+
+/** An interrupted turn also ends its run as cancelled, but keeps ordinary queue recovery. */
+export function nativeCancelledTerminalCondition(resultJson: AnyColumn | SQL) {
+  return and(
+    eq(nativeEffectiveRunTerminalStateSql(resultJson), "cancelled"),
+    eq(nativeEffectiveRunTerminalStateSql(resultJson, "turnTerminalState"), "cancelled"),
+  )!;
 }
 
 export function nativeSuccessfulTerminalCondition(resultJson: AnyColumn | SQL) {

@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
-import { and, eq, inArray, sql } from "drizzle-orm";
+import { and, eq, inArray, sql, type SQL } from "drizzle-orm";
 import { agentWakeupRequests, heartbeatRunEvents, heartbeatRuns, issueComments, issues, issueThreadInteractions, runIdentityContexts, type Db } from "@paperclipai/db";
 import { appendHeartbeatRunEvent } from "./heartbeat-run-events.js";
 import { queuedCommentIdsFromWakePayload } from "../lib/queued-comment-context.js";
@@ -10,6 +10,7 @@ import { projectHumanInteractionResponse } from "./execution-continuation.js";
 import { nativeSha256 } from "./native-runtime/canonical.js";
 import { firstTurnClaimedCommentIds } from "./native-runtime/first-turn-queued-input.js";
 import type { IssueComment, IssueQueuedCommentEntry } from "@paperclipai/shared";
+import { PROSE_BESIDE_CARD_REPLY_KEY_PREFIX } from "./chat-prose-beside-card.js";
 
 function record(value: unknown): Record<string, unknown> {
   return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
@@ -21,7 +22,7 @@ export const INTERACTION_RESPONSE_READ_EVENT = "interaction.response_read";
 export async function recordInteractionResponseRead(db: Db, input: {
   companyId: string; agentId: string; runId: string;
   issue: { id: string; companyId: string; assigneeAgentId: string | null };
-  interactions: Array<{ id: string; status: string; result?: unknown; resolvedAt?: Date | string | null }>;
+  interactions: Array<{ id: string; status: string; resultSha256: string; resolvedAt?: Date | string | null }>;
 }) {
   if (input.issue.companyId !== input.companyId || input.issue.assigneeAgentId !== input.agentId) return;
   const resolved = input.interactions.filter(row => ["accepted", "answered", "rejected"].includes(row.status) && row.resolvedAt);
@@ -46,12 +47,17 @@ export async function recordInteractionResponseRead(db: Db, input: {
     }
     for (const row of resolved) {
       const payload = { issueId: input.issue.id, interactionId: row.id, status: row.status,
-        resolvedAt: new Date(row.resolvedAt!).toISOString(), result: row.result ?? null };
+        resolvedAt: new Date(row.resolvedAt!).toISOString(), resultSha256: row.resultSha256 };
       if (seen.get(row.id)?.some(previous => isDeepStrictEqual(previous, payload))) continue;
       await appendHeartbeatRunEvent(tx, { companyId: input.companyId, agentId: input.agentId, runId: input.runId,
         eventType: INTERACTION_RESPONSE_READ_EVENT, stream: "system", level: "info", payload });
     }
   });
+}
+
+/** Ours: the digest a read receipt names an answer's stored revision by (its result, as Postgres writes the JSON). */
+export function resultRevisionSql(result: SQL) {
+  return sql<string>`encode(sha256(convert_to(coalesce(${result}, 'null'::jsonb)::text, 'UTF8')), 'hex')`;
 }
 
 /** Interaction receipts keep their typed payload; they never become editable comments. */
@@ -120,7 +126,8 @@ function consumedInteractionResponseExists(companyId: string, issueId: string, r
       AND response_read.payload->>'interactionId' = issue_thread_interactions.id::text
       AND response_read.payload->>'status' = issue_thread_interactions.status
       AND (response_read.payload->>'resolvedAt')::timestamptz = issue_thread_interactions.resolved_at
-      AND response_read.payload->'result' = COALESCE(issue_thread_interactions.result, 'null'::jsonb)
+      AND (response_read.payload->>'resultSha256' = ${resultRevisionSql(sql`issue_thread_interactions.result`)}
+        OR response_read.payload->'result' = COALESCE(issue_thread_interactions.result, 'null'::jsonb))
       AND consuming_run.context_snapshot->>'issueId' = ${issueId}
       AND consuming_run.status = 'succeeded' AND consuming_run.started_at IS NOT NULL
       AND consuming_run.agent_id = consumed_task.assignee_agent_id
@@ -133,7 +140,9 @@ function consumedInteractionResponseExists(companyId: string, issueId: string, r
           AND response_reply.author_user_id IS NULL
           AND response_reply.author_type IS DISTINCT FROM 'user'
           AND response_reply.deleted_at IS NULL AND length(btrim(response_reply.body)) > 0
-          AND response_reply.created_at >= response_read.created_at)
+          AND response_reply.created_at >= response_read.created_at
+          -- Prose shown beside a card is display only: it is no reply to the answer.
+          AND coalesce(response_reply.client_request_id, '') NOT LIKE ${PROSE_BESIDE_CARD_REPLY_KEY_PREFIX + '%'})
       ${runId ? sql`AND consuming_run.id = ${runId}` : sql``}
       ${agentId ? sql`AND consuming_run.agent_id = ${agentId}` : sql``})`;
 }
@@ -263,6 +272,8 @@ export async function hasConsumedInteractionResponse(db: Pick<Db, "select">, inp
     eq(issueComments.companyId, companyId), eq(issueComments.issueId, issueId),
     eq(issueComments.createdByRunId, runId), eq(issueComments.authorAgentId, agentId),
     sql`${issueComments.authorUserId} is null and ${issueComments.authorType} is distinct from 'user' and length(btrim(${issueComments.body})) > 0`,
+    // Prose shown beside a card is display only: it is no reply to the answer.
+    sql`coalesce(${issueComments.clientRequestId}, '') not like ${PROSE_BESIDE_CARD_REPLY_KEY_PREFIX + '%'}`,
   )).orderBy(issueComments.createdAt).limit(1);
   if (!reply || reply.deletedAt || !run.runnerInstanceId || !run.nativeSessionId) return false;
   const field = (path: string) => sql<string | null>`${heartbeatRunEvents.payload} #>> ${`{prpEvent,${path}}`}::text[]`;

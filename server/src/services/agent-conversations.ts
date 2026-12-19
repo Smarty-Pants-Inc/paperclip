@@ -1,5 +1,8 @@
+import { steeredReplyCoversSql } from "./steered-reply-coverage.js";
+import { unansweredSteeredOpening } from "./conversation-owed-input.js";
 import { PI_MODEL_PROVIDER_REQUIRED } from "../adapters/pi-model-selection.js";
 import { RESPONSIBILITIES_OFF_GUIDANCE } from "./responsibilities-disabled.js";
+import { chatExplicitSteerPayload } from "./agent-chat-delivery.js";
 import { isContextCompactionRun } from "./context-compaction.js";
 import { notifyStatusCardIssueChange } from "./status-card-notifications.js";
 import { notifyIssueRecovery } from "./issue-recovery-notifications.js";
@@ -32,6 +35,7 @@ import { createHeartbeatTimerPolicy, parseHeartbeatPolicy } from "./heartbeat/ti
 import { isAgentAwaitingSetup } from "../modules/agent-lifecycle/index.js";
 import { HttpError } from "../errors.js";
 import { logger } from "../middleware/logger.js";
+import { ensureChatCardWaitNotice } from "./chat-card-wait-notice.js";
 import { ONBOARDING_CHAT_GREETING_REASON } from "./onboarding-chat-prompt.js";
 import { ensureOnboardingWelcomeChoice } from "./onboarding-chat.js";
 
@@ -66,7 +70,7 @@ export function isConversationReset(body: string): boolean {
   return body.trim() === "/new";
 }
 
-export const AGENT_CHAT_DIRECTIVE = `You are in an ongoing conversation with the user. Help them clarify the outcome they want. Ask focused questions when missing information materially affects the task; when the request is already clear, do not require a ritual confirmation. When a request to change one record matches several records you can access and nothing in the conversation selects one, ask which one before changing any of them: link each candidate, name what distinguishes them (such as project or status), and restate the requested change. Do not pick the first match, change every match, or keep searching for a hidden answer; asking in your reply is enough, and you finish the change when the person answers. If you ask with a question card instead, put the candidate links in the card's description: its option labels show as plain text, without links. When the person asks you to build or hand off something that must carry a name, such as the product or brand name shown on a landing page, use the name their request, this conversation or the work's saved brief gives; a project the person names in the request counts, so "Start a Launch project and build its landing page" carries the name Launch and needs no question. Only when none of these gives a name, ask for it before starting: use request_human_input with interactionKind: "questions" and one required free-text question, then end your turn. Do not take the name from unrelated records such as other existing projects or the company name. Do not build, delegate or brief the work with an invented or placeholder name; when the answer arrives, put it in the brief of the work you create. This name rule is for work you create yourself. It never comes before a board-only boundary: creating a new company (organization) is a person's action that no agent credential can take, so do not ask for its name or other details first. Reply now: tell the person where they create it and repeat the business details they gave so they can enter them there. Where depends on the deployment, which GET /api/health shows: when its response has a cloud field, this is a Paperclip Cloud stack, organizations are created in the person's Paperclip Cloud portfolio rather than in this app, so say that and do not link /onboarding. Otherwise link [Create organization](/onboarding), which opens the new-organization wizard (also Create organization in the company switcher). /onboarding takes no company prefix; /<prefix>/onboarding only adds an agent to this company.
+export const AGENT_CHAT_DIRECTIVE = `You are in an ongoing conversation with the user. Help them clarify the outcome they want. Ask focused questions when missing information materially affects the task; when the request is already clear, do not require a ritual confirmation. When a request to change one record matches several records you can access and nothing in the conversation selects one, ask which one before changing any of them: link each candidate, name what distinguishes them (such as project or status), and restate the requested change. Do not pick the first match, change every match, or keep searching for a hidden answer; asking in your reply is enough, and you finish the change when the person answers. If you ask with a question card instead, put the candidate links in the card's description: its option labels show as plain text, without links. When the person asks you to build or hand off something that must carry a name, such as the product or brand name shown on a landing page, use the name their request, this conversation or the work's saved brief gives; a project the person names in the request counts, so "Start a Launch project and build its landing page" carries the name Launch and needs no question. Only when none of these gives a name, ask for it before starting: use request_human_input with interactionKind: "questions" and one required free-text question, then end your turn. Do not take the name from unrelated records such as other existing projects or the company name. Do not build, delegate or brief the work with an invented or placeholder name; when the answer arrives, put it in the brief of the work you create. This name rule is for work you create yourself. It never comes before a board-only boundary: creating a new company (organization) is a person's action that no agent credential can take, so do not ask for its name or other details first. Reply now: tell the person where they create it and repeat the business details they gave so they can enter them there. Where depends on the deployment, which GET /api/health shows: when its response has a cloud field, this is a Paperclip Cloud stack, organizations are created in the person's Paperclip Cloud portfolio rather than in this app, so say that and do not link /onboarding. Otherwise link [Create organization](/onboarding), which opens the new-organization wizard. /onboarding takes no company prefix; /<prefix>/onboarding only adds an agent to this company.
 
 When the person declined an approval card for an action and then asks for that same action again in a later message, the new message is an explicit retry, not an ambiguous request: make the same call again so Paperclip posts a fresh approval card for them to decide. Do not ask them to confirm the retry, tell them to resubmit, or treat the earlier decline as final.
 
@@ -344,6 +348,8 @@ export async function prepareConversationTurn(
 export async function settleConversationTurn(
   db: Db,
   run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId" | "status" | "contextSnapshot"> & { errorCode?: string | null },
+  /** Ours: a run-end caller asks for the fixed chat line when the turn parks on its own card (chat-card-wait-notice.ts). */
+  options: { cardWaitNotice?: boolean } = {},
 ) {
   const modelSelectionFailed = run.status === "failed" && run.errorCode === PI_MODEL_PROVIDER_REQUIRED;
   if (run.status !== "succeeded" && !modelSelectionFailed) return false;
@@ -352,6 +358,8 @@ export async function settleConversationTurn(
   if (!issueId) return false;
   let publication: ActivityPublication | null = null;
   let onboardingWelcomeCommentId: string | undefined;
+  // Ours: the turn parks on its own pending card with no reply; the chat gets one fixed line (chat-card-wait-notice.ts).
+  let cardWait: { issueId: string; agentId: string; ownerUserId: string | null } | null = null;
   const settled = await db.transaction(async (tx) => {
     const [issue] = await tx
       .select({
@@ -422,7 +430,7 @@ export async function settleConversationTurn(
         : [];
     // The welcome has no synthetic human anchor. Every real user message
     // arriving during that first reply is still owed a response.
-    const [pending] = wake || context.wakeReason === ONBOARDING_CHAT_GREETING_REASON
+    const [pendingFollowup] = wake || context.wakeReason === ONBOARDING_CHAT_GREETING_REASON
       ? await tx
           .select({ id: issueComments.id })
           .from(issueComments)
@@ -443,13 +451,26 @@ export async function settleConversationTurn(
                   and reply.deleted_at is null
                 where answering_run.id = ${run.id} and answering_run.company_id = ${run.companyId}
                   and receipt.value->'questionCommentIds' ? ${issueComments.id}::text)`,
+              // A presented final covers a steer only when its answers list names it.
+              sql`not exists (select 1 from ${heartbeatRuns} acked_run
+                cross join lateral jsonb_each(case when jsonb_typeof(acked_run.result_json->'queuedSteeringAcknowledgements') = 'object'
+                  then acked_run.result_json->'queuedSteeringAcknowledgements' else '{}'::jsonb end) ack
+                where acked_run.id = ${run.id} and acked_run.company_id = ${run.companyId}
+                  and ack.key = ${issueComments.id}::text and ack.value->>'status' = 'acknowledged'
+                  and ${steeredReplyCoversSql({ companyId: sql`acked_run.company_id`, issueId: sql`${issueId}::uuid`, runId: sql`acked_run.id`,
+                    agentId: sql`${issue.conversationAgentId}::uuid`, commentId: sql`${issueComments.id}::text`, ackAt: sql`(ack.value->>'acknowledgedAt')::timestamptz` })})`,
             ),
           )
           .limit(1)
       : [];
+    const pending = pendingFollowup ?? (wake && await unansweredSteeredOpening(tx, run.companyId, run.id));
     if (!pending && response && issue.originKind === ONBOARDING_CHAT_ORIGIN_KIND
       && issue.conversationSessionGeneration === 0 && context.wakeReason === ONBOARDING_CHAT_GREETING_REASON) {
       onboardingWelcomeCommentId = response.id;
+    }
+    // Only a turn that succeeded: the model-selection failure path also parks the chat, on a system notice of its own.
+    if (run.status === "succeeded" && !pending && !response && interaction) {
+      cardWait = { issueId: issue.id, agentId: issue.conversationAgentId!, ownerUserId: issue.conversationUserId ?? null };
     }
     const status = pending ? "in_progress" : "in_review";
     const conversationState = pending ? "active" : "waiting";
@@ -497,6 +518,11 @@ export async function settleConversationTurn(
     return true;
   });
   if (publication) publishActivity(publication);
+  if (settled && cardWait && options.cardWaitNotice) {
+    const wait: { issueId: string; agentId: string; ownerUserId: string | null } = cardWait;
+    await ensureChatCardWaitNotice(db, { companyId: run.companyId, runId: run.id, ...wait })
+      .catch((err) => logger.warn({ err, issueId: wait.issueId, runId: run.id }, "Could not post the chat card-wait line"));
+  }
   if (onboardingWelcomeCommentId) {
     try {
       await ensureOnboardingWelcomeChoice(db, { id: issueId, companyId: run.companyId }, onboardingWelcomeCommentId);
@@ -511,6 +537,7 @@ export async function settleConversationTurnForRun(
   db: Db,
   companyId: string,
   runId: string,
+  options: { cardWaitNotice?: boolean } = {},
 ) {
   const [run] = await db.select({
     id: heartbeatRuns.id, companyId: heartbeatRuns.companyId, status: heartbeatRuns.status, errorCode: heartbeatRuns.errorCode,
@@ -525,7 +552,7 @@ export async function settleConversationTurnForRun(
         'commentId', ${heartbeatRuns.contextSnapshot}->'commentId'
       ) else null end`,
   }).from(heartbeatRuns).where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.companyId, companyId)));
-  return run ? settleConversationTurn(db, run) : false;
+  return run ? settleConversationTurn(db, run, options) : false;
 }
 
 /** Fresh provider context uses only messages in this session, up to this turn. */
@@ -716,6 +743,52 @@ export async function heldConversationComments(
   return { hold, comments };
 }
 
+/**
+ * What holds a chat message from its agent now, or null when it can be delivered: the agent cannot be invoked (paused,
+ * an invalid reporting chain, ...) or its daily limit is reached. The one check both the Send's delivery
+ * (deliverConversationComments) and the queue read's sendWouldSteer make.
+ */
+export async function conversationDeliveryBlock(
+  connection: Db,
+  issue: { companyId: string; conversationAgentId?: string | null },
+  prefetchedAgent?: typeof agents.$inferSelect,
+): Promise<{ reason: string; retryAt?: number } | null> {
+  if (!issue.conversationAgentId) return { reason: "no_chat_agent" };
+  const agent = prefetchedAgent ?? (await connection.select().from(agents).where(and(
+    eq(agents.id, issue.conversationAgentId), eq(agents.companyId, issue.companyId),
+  )))[0];
+  // Match queue admission: setup may retain accepted work, but a pause or
+  // invalid reporting chain must leave the durable comment outbox untouched.
+  const [invokability, hold] = await Promise.all([
+    evaluateAgentInvokabilityFromDb(connection, agent && isAgentAwaitingSetup(agent) ? { ...agent, status: "idle" } : agent),
+    agent ? conversationDeliveryHold(connection, agent) : null,
+  ]);
+  if (!invokability.invokable) return { reason: invokability.reason };
+  if (!agent) return { reason: "agent_not_found" };
+  return hold ? { reason: hold.reason, retryAt: hold.retryAt } : null;
+}
+
+/** The person's explicit Steer of a message that a delivery hold deferred, saved on the message (see rememberExplicitSteer). */
+function savedExplicitSteerRunId(comment: typeof issueComments.$inferSelect): string | null {
+  const runId = comment.metadata?.chatExplicitSteer?.runId;
+  return typeof runId === "string" ? runId : null;
+}
+
+/**
+ * Ours: a hold (a pause, the daily limit) defers a message before its wake exists, and the explicit Steer chosen at
+ * Send travels only on that wake. Save it on the still-owed message, so the later delivery (the recovery retry) carries
+ * it for the run it was sent into, not the agent's default. It still names only that run.
+ */
+async function rememberExplicitSteer(tx: Db, issue: { id: string; companyId: string }, steer?: { commentId: string; runId: string }) {
+  if (!steer) return;
+  await tx.update(issueComments).set({
+    metadata: sql`coalesce(${issueComments.metadata}, '{"version":1}'::jsonb) || ${JSON.stringify({ chatExplicitSteer: { runId: steer.runId } })}::jsonb`,
+  }).where(and(eq(issueComments.id, steer.commentId), eq(issueComments.companyId, issue.companyId),
+    eq(issueComments.issueId, issue.id),
+    sql`not exists (select 1 from ${agentWakeupRequests} where ${agentWakeupRequests.companyId} = ${issue.companyId}
+      and ${agentWakeupRequests.idempotencyKey} = 'conversation-comment:' || ${issueComments.id}::text)`));
+}
+
 /** Serialize durable outbox delivery across API servers; the normal wake queue owns execution. */
 export async function deliverConversationComments(
   db: Db,
@@ -733,35 +806,21 @@ export async function deliverConversationComments(
       contextSnapshot: Record<string, unknown>;
     },
   ) => Promise<unknown>,
-  options: { onDeferredDeadline?: (at: number) => void } = {},
+  options: {
+    onDeferredDeadline?: (at: number) => void;
+    /** A person's explicit Steer of one message at Send, for the run it was sent into: carried on that message's own wake. */
+    explicitSteer?: { commentId: string; runId: string };
+  } = {},
 ) {
   if (!issue.conversationAgentId) return;
   const canDeliver = async (
     connection: Db,
     prefetchedAgent?: typeof agents.$inferSelect,
   ): Promise<{ invokable: true } | { invokable: false; reason: string }> => {
-    const agent = prefetchedAgent ?? (await connection.select().from(agents).where(and(
-      eq(agents.id, issue.conversationAgentId!), eq(agents.companyId, issue.companyId),
-    )))[0];
-    if (!agent) {
-      return evaluateAgentInvokabilityFromDb(connection, agent);
-    }
-    // Match queue admission: setup may retain accepted work, but a pause or
-    // invalid reporting chain must leave the durable comment outbox untouched.
-    // Overlap invokability and daily-cap hold reads; check invokability first.
-    const [invokability, hold] = await Promise.all([
-      evaluateAgentInvokabilityFromDb(
-        connection,
-        isAgentAwaitingSetup(agent) ? { ...agent, status: "idle" } : agent,
-      ),
-      conversationDeliveryHold(connection, agent),
-    ]);
-    if (!invokability.invokable) return invokability;
-    // A reached daily limit is a temporary hold, not a reason to consume the
-    // message: admission would record it as a terminal skip.
-    if (!hold) return invokability;
-    options.onDeferredDeadline?.(hold.retryAt);
-    return { invokable: false, reason: hold.reason };
+    const block = await conversationDeliveryBlock(connection, issue, prefetchedAgent);
+    if (!block) return { invokable: true };
+    if (block.retryAt !== undefined) options.onDeferredDeadline?.(block.retryAt);
+    return { invokable: false, reason: block.reason };
   };
   for (;;) {
     const delivered = await db.transaction(async (tx) => {
@@ -780,8 +839,10 @@ export async function deliverConversationComments(
       for (let i = 0; i < undelivered.length; i += 1) {
         const comment = undelivered[i]!;
         if (!(await canDeliver(tx as unknown as Db, i === 0 ? prefetchedAgent : undefined)).invokable) {
+          await rememberExplicitSteer(tx as unknown as Db, issue, options.explicitSteer);
           return "deferred" as const;
         }
+        const steerRunId = options.explicitSteer?.commentId === comment.id ? options.explicitSteer.runId : savedExplicitSteerRunId(comment);
         await resumeConversationForReset(db, comment);
         try {
           await enqueue(issue.conversationAgentId!, {
@@ -791,7 +852,8 @@ export async function deliverConversationComments(
             idempotencyKey: `conversation-comment:${comment.id}`,
             requestedByActorType: "user",
             requestedByActorId: comment.authorUserId,
-            payload: { issueId: issue.id, commentId: comment.id },
+            payload: { issueId: issue.id, commentId: comment.id,
+              ...(steerRunId ? chatExplicitSteerPayload(steerRunId) : {}) },
             contextSnapshot: {
               issueId: issue.id,
               ...(issue.projectId ? { projectId: issue.projectId } : {}),
@@ -810,7 +872,10 @@ export async function deliverConversationComments(
             ? await canDeliver(tx as unknown as Db) : null;
           const reason = error instanceof HttpError && error.details && typeof error.details === "object"
             ? (error.details as Record<string, unknown>).reason : null;
-          if (current && !current.invokable && reason === current.reason) return "deferred" as const;
+          if (current && !current.invokable && reason === current.reason) {
+            await rememberExplicitSteer(tx as unknown as Db, issue, options.explicitSteer);
+            return "deferred" as const;
+          }
           throw error;
         }
       }

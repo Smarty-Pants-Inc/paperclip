@@ -1,0 +1,34 @@
+{
+  "name": "@paperclipai/trace-search",
+  "version": "0.1.0",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "description": "Fork-only: index session-trace passages into Amazon S3 Vectors (ENHANCED, BM25 + vector + hybrid) and search them.",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "bin": {
+    "paperclip-trace-search": "./src/cli.ts"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "cli": "tsx src/cli.ts"
+  },
+  "dependencies": {
+    "@aws-sdk/client-s3vectors": "3.1171.0",
+    "@aws-sdk/client-sts": "3.1171.0",
+    "@huggingface/transformers": "4.3.2",
+    "@paperclipai/adapter-utils": "workspace:*"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "typescript": "^7.0.2",
+    "vitest": "^5.0.3",
+    "tsx": "^4.23.15"
+  },
+  "engines": {
+    "node": ">=24.11.0"
+  }
+}

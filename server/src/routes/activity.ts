@@ -4,6 +4,7 @@ import type { Db } from "@paperclipai/db";
 import { normalizeIssueIdentifier } from "@paperclipai/shared";
 import { validate } from "../middleware/validate.js";
 import { activityService, normalizeActivityLimit } from "../services/activity.js";
+import { ISSUE_RUN_PREVIEW_LIMIT } from "../services/heartbeat/run-work-preview.js";
 import { assertAuthenticated, assertBoard, assertCompanyAccess, getAccessibleResource, getActorInfo, hasCompanyAccess } from "./authz.js";
 import {
   accessService,
@@ -384,6 +385,11 @@ export function activityRoutes(db: Db) {
     assertBoard(req);
     const companyId = req.params.companyId as string;
     assertCompanyAccess(req, companyId);
+    const normalizedEntityType = typeof req.body.entityType === "string" ? req.body.entityType.trim().toLowerCase() : "";
+    const normalizedAction = typeof req.body.action === "string" ? req.body.action.trim().toLowerCase() : "";
+    if (normalizedEntityType === "plugin" || normalizedAction.startsWith("plugin.")) {
+      throw forbidden("Plugin lifecycle activity events cannot be submitted directly");
+    }
     const event = await svc.create({
       companyId,
       ...req.body,
@@ -459,9 +465,11 @@ export function activityRoutes(db: Db) {
       return;
     }
     const result = await (req.query.view === "recent"
-      ? svc.runsForIssue(issue.companyId, issue.id, viewerUserId, 2, undefined, { skipLivenessBackfill: true })
+      ? svc.runsForIssue(issue.companyId, issue.id, viewerUserId, ISSUE_RUN_PREVIEW_LIMIT, undefined, { skipLivenessBackfill: true })
       : svc.runsForIssue(issue.companyId, issue.id, viewerUserId));
-    res.json(await withoutGoogleRunContentForSupportSession(db, req.actor, issue.companyId, result, run => run.runId));
+    const visible = await withoutGoogleRunContentForSupportSession(db, req.actor, issue.companyId, result, run => run.runId);
+    // An omitted preview was not read. An empty preview means the run had no work marks.
+    res.json(visible.map((run, index) => index < ISSUE_RUN_PREVIEW_LIMIT ? run : { ...run, workPreview: undefined }));
   });
 
   router.get("/issues/:id/context-usage", async (req, res) => {
