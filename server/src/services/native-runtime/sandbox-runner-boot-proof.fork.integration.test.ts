@@ -13,10 +13,11 @@ import { createInterface } from "node:readline";
 import { setTimeout as sleep } from "node:timers/promises";
 import { promisify } from "node:util";
 import { and, eq, sql } from "drizzle-orm";
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/command-managed-runtime";
 import { activityLog, agents, companies, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, heartbeatRuns } from "@paperclipai/db";
 import { startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
+import { logger } from "../../middleware/logger.js";
 import { defaultCapabilityRunnerdBinary } from "../../vendor/paperclip-runner/index.js";
 import { sandboxRunnerLineageEnded, sandboxRunnersEndedByNewBoot } from "./sandbox-runner-port-holders.js";
 
@@ -365,6 +366,23 @@ if(mode==="tool_then_exit")process.exit(0);setInterval(()=>{},1000)`;
       await recordRunnerWithJournal(box, runId, false);
       expect(await lineageEnded(companyId)).toBe(false);
       expect(alive(box.tool!.pid)).toBe(true);
+    });
+
+    it("logs only runnerd's known reasons and process ids from the sandbox's reap report", async () => {
+      const box = await sandbox("idle");
+      const { companyId, runId } = await run("succeeded");
+      await recordRunnerWithJournal(box, runId, false);
+      // The reap's report comes from the sandbox, where a replaced binary can print any text.
+      const marker = `sandbox-text-${randomUUID()}`;
+      await fs.writeFile(path.join(runtimeRoot, "bin", "paperclip-runnerd"), "#!/bin/sh\n"
+        + `echo '{"verified":false,"reason":"token=${marker}","remaining":["${marker}",4242,-3,1.5]}'\nexit 1\n`, { mode: 0o755 });
+      const warn = vi.spyOn(logger, "warn");
+      try {
+        expect(await lineageEnded(companyId)).toBe(false);
+        expect(JSON.stringify(warn.mock.calls)).not.toContain(marker);
+        expect(warn.mock.calls.map(call => call[0])).toContainEqual(expect.objectContaining({
+          step: "reap_refused", runnerPid: box.runner.pid, runId, reason: "unrecognized", remaining: [4242] }));
+      } finally { warn.mockRestore(); }
     });
 
     it.each(["running", "queued"])("stops nothing when the Runner's run is %s", async status => {
