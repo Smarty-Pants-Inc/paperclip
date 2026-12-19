@@ -847,11 +847,15 @@ export async function handOffAgedNativeTerminalHolds(db: Db, now: Date) {
     await db.transaction(async tx => {
       // Match the disposition pass's lock order. A competing settlement or adoption wins before the last read.
       const [task] = await tx.select().from(issues).where(and(eq(issues.companyId, companyId), eq(issues.id, sourceIssueId))).for("update");
-      // A finalizer can commit after the settlement scan but before this issue lock.
+      // The committer locks the coordinator before the issue. Never wait for it here.
+      // runId is the primary key. A plain read distinguishes a skipped row (defer)
+      // from a run that never had a coordinator (the ordinary handoff still applies).
+      const coordinatorKey = and(eq(nativeRunFinalizations.companyId, companyId), eq(nativeRunFinalizations.runId, runId));
       const [coordinator] = await tx.select({ phase: nativeRunFinalizations.phase, leaseOwner: nativeRunFinalizations.leaseOwner,
-        runOnly: runOnlyCancellationCondition(tx as unknown as Db) }).from(nativeRunFinalizations).where(and(
-        eq(nativeRunFinalizations.companyId, companyId), eq(nativeRunFinalizations.issueId, sourceIssueId),
-        eq(nativeRunFinalizations.runId, runId))).for("update");
+        runOnly: runOnlyCancellationCondition(tx as unknown as Db) }).from(nativeRunFinalizations)
+        .where(coordinatorKey).for("update", { skipLocked: true });
+      if (!coordinator && (await tx.select({ id: nativeRunFinalizations.runId }).from(nativeRunFinalizations)
+        .where(coordinatorKey)).length) return;
       const [run] = await tx.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId))).for("update");
       const [action] = await tx.select().from(issueRecoveryActions).where(and(due, eq(issueRecoveryActions.id, id),
         eq(issueRecoveryActions.companyId, companyId), eq(issueRecoveryActions.sourceIssueId, sourceIssueId),
