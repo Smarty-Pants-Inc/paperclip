@@ -40,7 +40,8 @@ type PreparationPhase = "environment_selection" | "execution_configuration" | "s
   | "assigned_mcp" | "tool_authority" | "companion_selection" | "runner_binary"
   | "github_stop" | "coordinator_release" | "instruction_checkpoint"
   | "instruction_changes" | "warm_release" | "instruction_collection"
-  | "attachment_staging" | "warm_restore" | "span_persistence" | "state_migration";
+  | "attachment_staging" | "warm_restore" | "span_persistence" | "state_migration"
+  | "warm_predecessor_retire" | "warm_predecessor_close" | "warm_predecessor_instruction_collection";
 
 export type ExecutionPhase =
   | "skills.inventory" | "skills.inventory.wait" | "skills.inventory.bundled" | "skills.inventory.releases"
@@ -122,9 +123,14 @@ export type ExecutionPhase =
   | "workspace.remote.snapshot_download" | "workspace.remote.directory_prepare" | "workspace.remote.repositories"
   | "workspace.remote.recovery_attachments" | "workspace.remote.commit" | "workspace.remote.provision"
   | "workspace.remote.initial_save"
+  | "environment.acquire.settle_wait" | "environment.acquire.fingerprint" | "environment.acquire.pass_over"
+  | "environment.acquire.candidates" | "environment.acquire.guards" | "environment.acquire.last_run"
+  | "environment.acquire.snapshot_qualification" | "environment.acquire.guard_export_pending" | "environment.acquire.guard_legacy_shutdown"
+  | "environment.acquire.guard_never_launched"
   | "execution.runtime" | "execution.workspace_ownership" | "execution.workspace_finalize" | "execution.workspace_restore" | "execution.workspace_commit"
   | "execution.workspace_ownership_wait" | "execution.realtime"
   | "execution.usage" | "execution.native_finalize"
+  | "execution.warm_predecessor_retire"
   | "execution.plugin_dispatch" | "execution.plugin_prepare" | "execution.plugin_project_auth" | "execution.plugin_submit" | "execution.plugin_connection"
   | "environment.acquire.resolve_environment" | "environment.acquire.reusable_lease_probe" | "environment.acquire.lease" | "environment.acquire.activity_log" | "environment.acquire.resolve_transport"
   | "environment.acquire.config" | "environment.acquire.resume_rpc" | "environment.acquire.create_rpc" | "environment.acquire.db_record"
@@ -200,7 +206,14 @@ export function isRunPhaseActive(phase: ExecutionPhase): boolean {
  * dispatch is visible without an OTLP endpoint. Bounded: phases under 50 ms are
  * left out, at most 200 per run, and at most 256 runs are held until drained.
  */
-export type RecordedPreparationPhase = { name: string; startedAtMs: number; endedAtMs: number; outcome: "ok" | "failed" };
+/** What a step may say about itself beyond its timing: sizes, and for a retirement the reason it was taken. */
+export type PhaseDetails = { fileCount?: number; bytes?: number; reason?: string };
+export type RecordedPreparationPhase = { name: string; startedAtMs: number; endedAtMs: number; outcome: "ok" | "failed";
+  attributes?: { reason: string } };
+function reasonAttributes(details: PhaseDetails | undefined): RecordedPreparationPhase["attributes"] {
+  const reason = details?.reason;
+  return typeof reason === "string" && /^[\x20-\x7e]{1,120}$/.test(reason) ? { reason } : undefined;
+}
 const recordedPreparationPhases = new Map<string, RecordedPreparationPhase[]>();
 const MIN_RECORDED_PHASE_MS = 50;
 const MAX_RECORDED_PHASES_PER_RUN = 200;
@@ -262,7 +275,7 @@ export function drainRunControllerPhases(runId: string): RecordedPreparationPhas
   return phases;
 }
 
-function measure<T>(runId: string, name: string, work: () => T | Promise<T>, independent = false, counts: { fileCount?: number; bytes?: number } = {}, activeParent?: Context, recordRunId?: string): Promise<T> {
+function measure<T>(runId: string, name: string, work: () => T | Promise<T>, independent = false, counts: PhaseDetails = {}, activeParent?: Context, recordRunId?: string): Promise<T> {
   const startedAtMs = Date.now();
   // The board's startup status follows the same timed steps (run-startup-stage).
   try { noteRunStartupStep(runId, name); } catch { /* Status display never fails the work. */ }
@@ -284,7 +297,7 @@ function measure<T>(runId: string, name: string, work: () => T | Promise<T>, ind
   return operation;
 }
 
-function measureTraced<T>(runId: string, name: string, work: () => T | Promise<T>, independent = false, counts: { fileCount?: number; bytes?: number } = {}, activeParent?: Context, recordRunId?: string): Promise<T> {
+function measureTraced<T>(runId: string, name: string, work: () => T | Promise<T>, independent = false, counts: PhaseDetails = {}, activeParent?: Context, recordRunId?: string): Promise<T> {
   let operation: Promise<T> | undefined;
   const run = (span?: Span, parent?: Context) => {
     if (operation) return operation;
@@ -321,12 +334,14 @@ function measureTraced<T>(runId: string, name: string, work: () => T | Promise<T
   try {
     const parent = independent ? undefined : activeParent ?? getRunExecutionTraceContext(runId);
     const trigger = parent ? undefined : trace.getActiveSpan()?.spanContext();
+    const reason = reasonAttributes(counts)?.reason;
     const traced = trace.getTracer(name.startsWith("heartbeat.prepare.") ? "paperclip.heartbeat-preparation"
       : name.startsWith("native.controller.") ? "paperclip.native-controller" : "paperclip.execution").startActiveSpan(name, {
       attributes: { [EXECUTION_PREPARATION_SPAN_ATTRS.runId]: createHash("sha256").update(runId).digest("hex").slice(0, 12),
         ...Object.fromEntries((["fileCount", "bytes"] as const).flatMap(key =>
           typeof counts[key] === "number" && Number.isSafeInteger(counts[key]) && counts[key]! >= 0
             ? [[EXECUTION_PREPARATION_SPAN_ATTRS[key], counts[key]!]] : [])),
+        ...(reason ? { "paperclip.execution.reason": reason } : {}),
       },
       ...(trigger && isSpanContextValid(trigger) ? { links: [{ context: trigger }] } : {}),
     }, parent ?? ROOT_CONTEXT, span => {
@@ -355,7 +370,7 @@ export function withRunResponsePresentationTiming<T>(runId: string, work: () => 
   return measure(runId, "task.response_presentation", work, true);
 }
 
-export function measureRunPhase<T>(phase: ExecutionPhase, work: () => T | Promise<T>, counts?: { fileCount?: number; bytes?: number }): Promise<T> {
+export function measureRunPhase<T>(phase: ExecutionPhase, work: () => T | Promise<T>, counts?: PhaseDetails): Promise<T> {
   return withDatabaseOperation(phase, async () => {
     const owned = ownership.getStore();
     if (!owned || owned.ended) return work();
@@ -378,7 +393,10 @@ export function measureRunPhase<T>(phase: ExecutionPhase, work: () => T | Promis
       outcome = "ok";
       return value;
     } finally {
-      if (recordedRunId) recordPreparationPhase(recordedRunId, { name: phase, startedAtMs, endedAtMs: Date.now(), outcome });
+      if (recordedRunId) {
+        const attributes = reasonAttributes(counts);
+        recordPreparationPhase(recordedRunId, { name: phase, startedAtMs, endedAtMs: Date.now(), outcome, ...(attributes ? { attributes } : {}) });
+      }
     }
   });
 }

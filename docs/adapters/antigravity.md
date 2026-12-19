@@ -70,6 +70,24 @@ Under the hood, Paperclip stores a Google Antigravity agent as `adapterType: "pa
 }
 ```
 
+### Continue on another agent when quota runs out
+
+Set `runtimeConfig.quotaFallbackAgentId` on the Antigravity agent to the UUID of an active, assignable agent in the same company with on-demand wakes enabled. The fallback agent cannot use Antigravity. For example, to continue on Opus, choose a Pi agent configured for Opus. Add the field to the existing `runtimeConfig`, not `adapterConfig`, and keep the other runtime settings:
+
+```json
+{
+  "runtimeConfig": {
+    "quotaFallbackAgentId": "c6a3e73a-ef9a-4c11-bf05-a4c9392aafc2"
+  }
+}
+```
+
+Paperclip checks the agent when you save and again before reassignment. If Gemini quota is exhausted before dispatch or Google ends a turn with a quota refusal, Paperclip comments on the task, names the new agent and its configured model, and reports Google's reset time if available. The new agent starts a fresh session from the task thread. Paperclip does not switch accounts mid-turn or transfer the previous agent's session or model overrides.
+
+Omit the field or set it to `null` to skip the pre-dispatch usage probe and keep the normal quota hold. If the configured agent is no longer eligible, a task comment explains why the task is waiting. Chats, disabled quota windows, `/swarm` limits, and temporary rate limits do not trigger reassignment. If a person's message or annotation question is still awaiting delivery, or a Retry is pending, Paperclip keeps that request with the original agent.
+
+If Google reports no reset time and the task cannot transfer, Paperclip rechecks the quota once. If the account is still empty, the original agent keeps the task and its pending input without another automatic retry. Use **Retry** or reply to the task to recheck. Changing the account also triggers a recheck.
+
 ### Model IDs and thinking levels
 
 Antigravity model IDs combine a model family and a thinking level (`<family>-<level>`). Thinking level labels map to `Minimal`, `Low`, `Medium`, `High`, `Extra high` (`extra_high` on the ACP server; `xhigh` in Google account catalogs), and `Max` (Google account catalogs only).
@@ -90,7 +108,42 @@ You can run Google Antigravity agents in the same company as Claude Code, Codex,
 ![Antigravity runtime settings and multi-harness team view](/images/adapters/antigravity/runtime-team.png)
 *Google Antigravity configured in `/agents/:id/runtime` alongside Claude Code and Codex teammates.*
 
+### Operator-managed host: let `agy` own Google sign-in
+
+This opt-in subscription mode is for an ordinary ACP turn on a dedicated local or SSH account. The runner must already run as that OS user. It does not switch users, borrow the controller's home, support disposable sandbox targets or enable `/swarm`. The SSH provider pack supplies runner code; the account supplies its own unmodified `agy`.
+
+1. As that account, install Google's CLI by hand and keep `AGY_CLI_DISABLE_AUTO_UPDATE=true` in the account profile. Use the literal `true`, not `1` ([Google troubleshooting](https://antigravity.google/docs/cli/troubleshooting#resolve-self-updater-locks-and-failures), [CLI issue #1046](https://github.com/google-antigravity/antigravity-cli/issues/1046), read 2026-12-19). `agy --version` must report at least 1.5.31. The default executable is `~/.local/bin/agy`; to select another, put the **same absolute** `agyPath` in both objects below.
+2. Use the same keyring/session as the runner. Paperclip does not force file-backed token storage. Disable telemetry in `/config` and check the account's setting there. For local accounts, sign in directly with `agy login` and verify `agy login --status` exits zero.
+3. Set the company's billing policy to `subscription_only`. Set `"useG1Credits": false` in `~/.gemini/antigravity-cli/settings.json` and `"useAiCredits": false` inside `userSettings` in `~/.gemini/config/config.json`. Google can remove the first key at startup. The runner permits that omission only for a command with the session override below. The shared setting must always be explicitly false. Missing or unreadable files, invalid JSON, `true` and non-boolean values refuse the turn with `AGY_CREDITS_NOT_OFF`.
+4. Create the agent **without** this grant first. The controller's `PAPERCLIP_AGY_SIGN_INS` is a JSON array of operator approvals, for example `[{"companyId":"<company UUID>","agentId":"<agent UUID>","agyOsUser":"agy-seat","agyHome":"/home/agy-seat","agyEnvironmentId":null}]`. Use the target OS user's absolute, canonical home. Use `null` for local, or the company's SSH environment UUID in both objects. Each user name and home must occur only once, even across companies, environment IDs and executable paths. Leave the setting unset to disable this mode.
+5. For SSH, the operator can add `signInCommand` to the assignment. Use one plain Terminal line, for example `ssh -t operator@host.example 'sudo -iu agy-seat bash -lc "agy login --no-browser"'` for an operator who already has that access. Do not put credentials, passwords or keys in this field. Paperclip displays the line verbatim. It never runs it. Without this field the board shows a direct SSH command using the assigned OS user, environment address and approved CLI path. This requires your own SSH access as that user.
+6. Open **Plugins → Antigravity → Gemini accounts** as a connection manager. Choose **Add Gemini account** on the assigned host user and agent, enter the Google email label and choose **Add account**. Review the command, choose **Copy command** and run it in Terminal. Complete sign-in directly in Google's CLI. Enter the code only there. Choose **Check sign-in** on the board. Use the same steps to renew. **Credits off at launch** describes the agent launch requirement, not a live session or a value read from a file. Paid credits are off by default in Google's CLI. It can drop that default from its settings at startup. **Set credits off** writes both preferences and checks them again. The status and credit controls need a verified SSH provider pack containing `dist/cli/agy-login.js`.
+7. For local assignments or API setup, `POST /api/companies/<company UUID>/ai-connections` with a new shared grant. `agentIds` must contain only the approved agent. You cannot install this grant during hiring or extend it to another agent or the whole company. You can remove it even after the operator revokes approval. Recreate grants saved before agent binding. The email is an operator-supplied attribution label, not an identity obtained from Google.
+
+```json
+{
+  "provider": "google", "method": "subscription", "ownership": "shared",
+  "name": "Host subscription", "agentIds": ["<agent UUID>"],
+  "agyOsUser": "agy-seat", "agyEnvironmentId": null,
+  "agyAccountEmail": "account@example.org"
+}
+```
+
+**Operator note: session bus.** On Linux, a user session bus can make `agy` look in a different session store. A failed status check does not prove the account signed out. If the assigned user's bus socket is present, the board reports unknown instead of probing a different store. Confirm the runner and the interactive CLI use the same account environment before trying again. The board does not change the bus, the keyring or the token store. It reports the agent launch policy, not the account-level telemetry setting.
+
+The grant contains no credential reference. Only `agy` handles sign-in and renewal. The runner checks the status command's exit code, discards its output, and runs ACP with `HOME` and `GEMINI_HOME` set to the target user's OS home, `--gemini-dir` set to its `.gemini` directory. It checks the installed executable and credits before prompting. A changed binary invalidates the saved session; start fresh without deleting the old account store. Renew sign-in on the target, not through the browser callback in Paperclip. Model suggestions are static; the target confirms the requested model.
+
+The runner saves the conversation ID in `antigravity-session.json` in runner state, separate from the account's `.gemini` store. Stop and process exit do not erase these files. If the runner cannot replace the pointer, `AGY_SESSION_POINTER_WRITE_FAILED` stops admission before the prompt. Check the runner state directory and keep the old files.
+
+Every operator-managed local and SSH launch starts with `agy --settings '{"useG1Credits":false}' acp`. The runner checks the command's fixed arguments and both files at launch and before each prompt. A standalone file check still requires both values. ACP launch does not edit either file. Only the explicit **Set credits off** action writes both preferences. If Google changes the default, the command still requests `false`; there is no retry without the override.
+
+Google documents [startup normalization](https://antigravity.google/docs/settings#how-the-cli-reads-and-saves-settingsjson) and [command-line overrides](https://antigravity.google/docs/settings#command-line-overrides) for the current session (read 2026-12-19). `--settings` belongs **before** `acp`, not among the [ACP subcommand flags](https://antigravity.google/docs/ide/extensions/acp#flags). Verify the effective setting in Google's `/config` on the target version before use; argument acceptance alone does not verify ACP behavior.
+
+Sources (read 2026-12-18): Google's [installer](https://antigravity.google/cli/install.sh) verifies its download against the platform manifest's SHA-512; [installation and login](https://antigravity.google/docs/install) describes native keyrings and `--status`; [settings](https://antigravity.google/docs/settings) documents sparse preferences, the CLI path and `useG1Credits`. `agy acp --help` (1.6.0) lists `--gemini-dir` (default `.gemini`).
+
 ## 4. Security, credentials, and permissions
+
+The stored-credential and pack-pin behavior below applies to the standard Paperclip-managed routes, not the operator-managed host mode above.
 
 - **Separate runtime credential:** **Antigravity sign-in** stores a dedicated Antigravity runtime credential in Paperclip's encrypted company secret store. Google Drive and other workspace app connections stay separate.
 - **Task-private credential staging:** For each run, Paperclip stages a sanitized credential JSON (client ID, client secret, refresh token, token URI, required scopes, and optional `project_id` — never an access-token cache or raw account email) into a private per-task directory (`0700` directory, `0600` token file) and removes it when the run ends. Rotated refresh tokens write back with account-identity and generation checks so concurrent reconnects cannot mix credentials.

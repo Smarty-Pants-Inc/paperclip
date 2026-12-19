@@ -85,7 +85,7 @@ export type TaskRetryIntent = z.infer<typeof taskRetryIntentSchema>;
  * not the task's shared state, prevents it from starting; a click by a user
  * with access replaces it. An edited saved board message
  * (`retry_source_changed`) is terminal: only new input continues. */
-export const DECLINED_TASK_RETRY_REASONS = ["retry_authority_denied"] as const;
+export const DECLINED_TASK_RETRY_REASONS = ["retry_authority_denied", "github_review_requester_mismatch"] as const;
 export function isDeclinedTaskRetry(payload: Record<string, unknown> | null | undefined) {
   const wait = payload?.executionWait;
   const reason = wait && typeof wait === "object" && !Array.isArray(wait) ? (wait as Record<string, unknown>).reason : null;
@@ -427,7 +427,7 @@ function admitTaskRetry(input: TaskRetryRequest) {
     }])).get(issue.id);
     if (versionBlock) throw conflict(versionBlock, { code: CLAUDE_CODE_VERSION_FAILURE });
     if (input.retryAction === "move_forward" && !["queued", "running"].includes(latest.status) &&
-        !(await undeliveredContinuation(tx, { companyId: issue.companyId, issueId: issue.id })))
+        !(await undeliveredContinuation(tx, { companyId: issue.companyId, issueId: issue.id, agentId: issue.assigneeAgentId })))
       return { requestId: null, accepted: false, stale: false, alreadyMovedOn: true, observedRunId: latest.id, chatActionId: undefined };
     let active = (await tx.select().from(agentWakeupRequests).where(and(
       eq(agentWakeupRequests.companyId, issue.companyId), eq(agentWakeupRequests.agentId, issue.assigneeAgentId),

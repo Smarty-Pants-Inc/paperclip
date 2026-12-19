@@ -12,6 +12,10 @@
       "native": true
     },
     {
+      "config": "playwright-admin-sets-primary.config.ts",
+      "mode": "strict"
+    },
+    {
       "config": "playwright-composer-stop.config.ts",
       "mode": "report",
       "native": true,

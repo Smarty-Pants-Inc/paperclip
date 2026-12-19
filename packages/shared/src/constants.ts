@@ -1954,6 +1954,8 @@ export const PLUGIN_EVENT_TYPES = [
   "issue.document.updated",
   "issue.document.deleted",
   "issue.relations.updated",
+  // A recovery action was created for, or handed to, the board or a specific person.
+  "issue.recovery.assigned",
   "issue.checked_out",
   "issue.released",
   "issue.assignment_wakeup_requested",
@@ -1988,5 +1990,7 @@ export const PLUGIN_BRIDGE_ERROR_CODES = [
   "WORKER_ERROR",
   "TIMEOUT",
   "UNKNOWN",
+  /** The person may not do this: Core refused a host call the action or data handler made for them. */
+  "ACCESS_DENIED",
 ] as const;
 export type PluginBridgeErrorCode = (typeof PLUGIN_BRIDGE_ERROR_CODES)[number];

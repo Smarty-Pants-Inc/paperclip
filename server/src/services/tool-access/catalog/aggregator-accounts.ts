@@ -97,9 +97,12 @@ export function createAggregatorAccounts(db: Db, { options, secrets, audit, cred
       checkedAt: row.checkedAt.toISOString(), errorAt: row.errorAt?.toISOString() ?? null }));
   }
 
+  type SyncState = Pick<typeof toolConnectionAppSyncs.$inferSelect,
+    "status" | "checked" | "total" | "failed" | "lastCompletedAt" | "updatedAt">;
+
   function buildComposioAppsResponse(
     apps: ComposioAppSnapshot[],
-    sync: typeof toolConnectionAppSyncs.$inferSelect | null | undefined,
+    sync: SyncState | null | undefined,
   ): ComposioAppsResponse {
     const interrupted = sync?.status === "syncing" && sync.updatedAt.getTime() < Date.now() - composioSyncLeaseMs;
     return { apps, sync: {
@@ -112,7 +115,7 @@ export function createAggregatorAccounts(db: Db, { options, secrets, audit, cred
   }
 
   function isSyncLeaseActiveOrFresh(
-    sync: typeof toolConnectionAppSyncs.$inferSelect | null | undefined,
+    sync: SyncState | null | undefined,
     force: boolean,
     nowMs = Date.now(),
   ): boolean {
@@ -131,13 +134,36 @@ export function createAggregatorAccounts(db: Db, { options, secrets, audit, cred
     actor: ActorInfo,
   ) {
     const { credentialKey, grant } = await composioCredentialKeyWithGrant(connection, actor);
-    const [[sync], apps] = await Promise.all([
-      db.select().from(toolConnectionAppSyncs).where(and(
-        eq(toolConnectionAppSyncs.companyId, connection.companyId), eq(toolConnectionAppSyncs.connectionId, connection.id),
-        eq(toolConnectionAppSyncs.userId, aggregatorUserId(actor)), eq(toolConnectionAppSyncs.credentialKey, credentialKey),
-      )),
-      cachedComposioApps(connection, actor, credentialKey),
-    ]);
+    // The writer commits the sync and its observations together. Read both from
+    // one statement snapshot, even when only one side has rows for this viewer.
+    const userId = aggregatorUserId(actor);
+    const [row] = await db.execute<{
+      sync: (Omit<SyncState, "lastCompletedAt" | "updatedAt"> & { lastCompletedAt: string | null; updatedAt: string }) | null;
+      apps: ComposioAppSnapshot[] | null;
+    }>(sql`
+      select (
+        select json_build_object('status', status, 'checked', checked, 'total', total, 'failed', failed,
+          'lastCompletedAt', last_completed_at, 'updatedAt', updated_at)
+        from ${toolConnectionAppSyncs}
+        where company_id = ${connection.companyId} and connection_id = ${connection.id}
+          and user_id = ${userId} and credential_key = ${credentialKey}
+      ) as sync, (
+        select json_agg(json_build_object('connectionId', connection_id, 'toolkit', toolkit, 'status', status,
+          'accounts', accounts, 'checkedAt', checked_at, 'errorAt', error_at))
+        from ${toolConnectionAppSnapshots}
+        where company_id = ${connection.companyId} and connection_id = ${connection.id}
+          and user_id = ${userId} and credential_key = ${credentialKey}
+      ) as apps`);
+    const sync = row?.sync && {
+      ...row.sync,
+      updatedAt: new Date(row.sync.updatedAt),
+      lastCompletedAt: row.sync.lastCompletedAt ? new Date(row.sync.lastCompletedAt) : null,
+    };
+    const apps = (row?.apps ?? []).map(app => ({
+      ...app,
+      checkedAt: new Date(app.checkedAt).toISOString(),
+      errorAt: app.errorAt ? new Date(app.errorAt).toISOString() : null,
+    }));
     const response = buildComposioAppsResponse(apps, sync);
     return {
       response,

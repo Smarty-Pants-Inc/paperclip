@@ -1,5 +1,5 @@
 import { uiStyle } from "@/lib/ui-refresh";
-import { connectionRemovalToast, GOOGLE_CONTENT_DELETION_NOTICE } from "@/features/connections/googleAccessRemoval";
+import { connectionRemovalToast, googleContentDeletionNotice } from "@/features/connections/googleAccessRemoval";
 import { AGGREGATOR_NAMES, aggregatorManagementUrl, isAppAggregator, type AggregatorAppSnapshot, type AggregatorAppsResponse } from "@paperclipai/shared/aggregator-apps";
 import type { CatalogSource } from "./CatalogSourceFilters";
 import { ConnectorsToolbar } from "./ConnectorsToolbar";
@@ -19,6 +19,7 @@ import { TailscaleConnectorCard } from "./TailscaleConnector";
 import { useTailscaleConnections } from "@/hooks/useTailscaleConnections";
 import type { TailscaleConnection } from "@/api/tailscale";
 import { ManagedAiConnectionRow } from "@/components/ai-connections/ManagedAiConnectionDetails";
+import { AgyAccountSignIn } from "@/components/AgyAccountSignIn";
 import { useAiConnectionDefaults } from "@/components/ai-connections/useAiConnectionDefaults";
 import { AiDefaultCrown, AiDefaultError, AiDefaultMenuItem } from "@/components/ai-connections/AiConnectionDefault";
 import { AI_PROVIDERS } from "@/components/ai-connections/model";
@@ -70,8 +71,8 @@ import { useCompany } from "@/context/CompanyContext";
 import { useBreadcrumbs } from "@/context/BreadcrumbContext";
 import { useToast } from "@/context/ToastContext";
 import { queryKeys } from "@/lib/queryKeys";
-import { retryTransientOnly } from "@/lib/query-client";
 import { useConnectivity } from "@/lib/connectivity";
+import { usePageContentReady } from "@/hooks/usePageContentReady";
 import { describeError } from "@/api/errors";
 import { aiConnectionPoolsApi } from "@/api/ai-connection-pools";
 import { toolsApi } from "@/api/tools";
@@ -136,10 +137,10 @@ import {
   type ConnectionOwnerProfile,
 } from "./connection-owner";
 import {
-  AGGREGATOR_WARM_SYNC_INTERVAL_MS,
   aggregatorAppsQueryOptions,
+  aggregatorAppsSyncQueryOptions,
   aggregatorLastCompletedAtMs,
-  isAggregatorSyncFresh,
+  seedAggregatorAppsCache,
 } from "./aggregator-apps-query";
 import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
 import { cn } from "@/lib/utils";
@@ -178,7 +179,6 @@ function createChatPluginRow(slug: string, definition?: AppGalleryDisplayEntry):
 
 export const CATALOG_PAGE_SIZE = 50;
 const BROWSE_QUERY_STALE_TIME_MS = 30_000;
-const aggregatorSyncRetry = retryTransientOnly(0);
 
 const AGGREGATOR_PROVIDERS_BY_IDENTITY: Map<string, Set<AppCatalogAggregator>> = (() => {
   const map = new Map<string, Set<AppCatalogAggregator>>();
@@ -275,6 +275,7 @@ type ConnectionRemovalTarget = {
   pool?: boolean;
   poolRevision?: number;
   googleWorkspace?: boolean;
+  contentDeletionDisabled?: boolean;
 } & ({ kind: "chat"; provider: ChatProvider } | { kind?: undefined });
 
 // Offer the unified connector for new Google accounts. Existing per-service
@@ -545,7 +546,7 @@ export function Browse({ renderAccountDetails = (connection) => connection.conne
   const { selectedCompanyId } = useCompany();
   const assistantConnections = useAssistantConnections();
   const tailscaleConnections = useTailscaleConnections(selectedCompanyId);
-  const { userId: viewingUserId, settled: identitySettled } = useAccountIdentity();
+  const { userId: viewingUserId, settled: identitySettled, current: identityCurrent } = useAccountIdentity();
   const { enabled: chatConnectorsEnabled } = useChatConnectorsEnabled();
   const { enabled: memoryConnectorsEnabled } = useMemoryConnectorsEnabled();
   const connectorAvailability = useConnectorAvailability();
@@ -658,38 +659,12 @@ export function Browse({ renderAccountDetails = (connection) => connection.conne
       return enabled ? (aggregatorLastCompletedAtMs(data) ?? 0) : -1;
     }),
   );
-  const aggregatorSyncQueryConfigs = useMemo(() => aggregatorGateways.map((connection, index) => {
-    const completedAtMs = aggregatorSyncReadyMeta[index] ?? -1;
-    const enabled = completedAtMs >= 0;
-    const nowMs = Date.now();
-    const freshCompletedAtMs = completedAtMs > 0 && isAggregatorSyncFresh(completedAtMs, nowMs)
-      ? Math.min(completedAtMs, nowMs)
-      : undefined;
-    const accountsKey = queryKeys.tools.aggregatorApps(connection.id, viewingUserId);
-    return {
-      queryKey: [...accountsKey, "sync"],
-      queryFn: async () => {
-        const cachedAccounts = queryClient.getQueryData<AggregatorAppsResponse>(accountsKey);
-        const latestCompletedAtMs = aggregatorLastCompletedAtMs(cachedAccounts);
-        if (cachedAccounts && isAggregatorSyncFresh(latestCompletedAtMs)) {
-          return cachedAccounts;
-        }
-        const result = await toolsApi.syncAggregatorApps(connection.id);
-        queryClient.setQueryData(accountsKey, result);
-        return result;
-      },
-      enabled,
-      initialData: freshCompletedAtMs !== undefined
-        ? () => queryClient.getQueryData<AggregatorAppsResponse>(accountsKey)
-        : undefined,
-      initialDataUpdatedAt: freshCompletedAtMs,
-      staleTime: AGGREGATOR_WARM_SYNC_INTERVAL_MS,
-      refetchInterval: AGGREGATOR_WARM_SYNC_INTERVAL_MS,
-      refetchOnWindowFocus: false as const,
-      // Every attempt starts an upstream account sync; the 5-minute poll already repeats it, so a backoff retry would only pile syncs on a struggling gateway.
-      retry: aggregatorSyncRetry,
-    };
-  }), [aggregatorGateways, viewingUserId, queryClient, aggregatorSyncReadyMeta]);
+  const aggregatorSyncQueryConfigs = useMemo(() => aggregatorGateways.map((connection, index) =>
+    aggregatorAppsSyncQueryOptions(connection.id, viewingUserId, {
+      completedAtMs: aggregatorSyncReadyMeta[index] ?? -1,
+      queryClient,
+    }),
+  ), [aggregatorGateways, viewingUserId, queryClient, aggregatorSyncReadyMeta]);
   const aggregatorSyncQueries = useQueries({ queries: aggregatorSyncQueryConfigs });
   // `useQueryView` cannot run inside a loop, so the per-gateway state comes from the pure
   // classifier. Only a real failure counts as a load error: a transient blip keeps the
@@ -761,7 +736,9 @@ export function Browse({ renderAccountDetails = (connection) => connection.conne
             ? `${target.providerName} still has ${target.remainingConnectionCount} active ${target.remainingConnectionCount === 1 ? "connection" : "connections"} available to agents.`
             : `${target.providerName} is no longer available to agents through this connection. Its saved credentials were deleted.`;
       pushToast(connectionRemovalToast({
-        title: (deleteStoredContent || target.googleWorkspace) && !target.pool && target.kind !== "chat" ? "Connection removed. Deleting its saved data." : "Connection removed",
+        title: (deleteStoredContent || target.googleWorkspace) && !target.pool && target.kind !== "chat"
+          ? removed?.contentDeletionDisabled ? "Connection removed. Saved data is waiting for deletion." : "Connection removed. Deleting its saved data."
+          : "Connection removed",
         body,
         providerAccess: removed?.removal?.providerAccess,
       }));
@@ -1119,8 +1096,7 @@ export function Browse({ renderAccountDetails = (connection) => connection.conne
   const refreshAggregator = useMutation({ mutationFn: async (connectionId: string) => {
     await toolsApi.refreshCatalog(connectionId);
     const result = await toolsApi.syncAggregatorApps(connectionId, true);
-    queryClient.setQueryData(queryKeys.tools.aggregatorApps(connectionId, viewingUserId), result);
-    queryClient.setQueryData([...queryKeys.tools.aggregatorApps(connectionId, viewingUserId), "sync"], result);
+    seedAggregatorAppsCache(queryClient, connectionId, viewingUserId, result);
   } });
   const aggregatorRefreshState = new Map(aggregatorGateways.map((connection, index) => [connection.id,
     aggregatorAccountsQueries[index]?.data?.sync?.status === "syncing" || (refreshAggregator.isPending && refreshAggregator.variables === connection.id),
@@ -1236,24 +1212,11 @@ export function Browse({ renderAccountDetails = (connection) => connection.conne
     );
   };
 
-  if (!selectedCompanyId) {
-    return (
-      <div className="p-6 text-sm text-muted-foreground">
-        Select an organization to manage connectors.
-      </div>
-    );
-  }
-
   const catalogViews = [galleryView, applicationsView, connectionsView, chatEndpointsView];
   const galleryLoading = galleryQuery.isLoading || galleryView.kind === "reconnecting";
   const accountQueriesLoading =
-    applicationsQuery.isLoading ||
-    connectionsQuery.isLoading ||
-    chatEndpointsQuery.isLoading ||
-    applicationsView.kind === "reconnecting" ||
-    connectionsView.kind === "reconnecting" ||
-    chatEndpointsView.kind === "reconnecting";
-  // Only a real failure shows the notice; loaded connectors stay through a transient refetch failure.
+    applicationsQuery.isLoading || connectionsQuery.isLoading || chatEndpointsQuery.isLoading ||
+    applicationsView.kind === "reconnecting" || connectionsView.kind === "reconnecting" || chatEndpointsView.kind === "reconnecting";
   const loadFailure = catalogViews.find((view) => view.kind === "error");
   const loadFailed = loadFailure !== undefined;
   const nothingMatches = visibleRows.length === 0 && !showAssistantConnection;
@@ -1264,6 +1227,11 @@ export function Browse({ renderAccountDetails = (connection) => connection.conne
       (Boolean(pluginKey) && !openRow) ||
       (!pluginKey && nothingMatches)
     ));
+  usePageContentReady(!selectedCompanyId || (!galleryLoading && (!loading || galleryView.kind === "error")), null, { enabled: Boolean(selectedCompanyId) });
+
+  if (!selectedCompanyId) {
+    return <div className="p-6 text-sm text-muted-foreground">Select an organization to manage connectors.</div>;
+  }
 
   return (
     <div ref={catalogTop} className="mx-auto w-full max-w-6xl space-y-8 pb-12">
@@ -1337,6 +1305,9 @@ export function Browse({ renderAccountDetails = (connection) => connection.conne
                 connect={connectActionFor(openRow)}
               />
             </div>
+            {openRow.slug === "antigravity" && identityCurrent && viewingUserId && (
+              <AgyAccountSignIn key={`${selectedCompanyId}:${viewingUserId}`} companyId={selectedCompanyId} userId={viewingUserId} />
+            )}
             {openRow.networkConnections ? (
               <div role="list" aria-label="Connector list"><TailscaleConnectorCard onNavigate={navigate} /></div>
             ) : isInstalled(openRow) ? (
@@ -1430,8 +1401,8 @@ export function Browse({ renderAccountDetails = (connection) => connection.conne
             </AlertDialogDescription>
           </AlertDialogHeader>
           {connectionToRemove?.googleWorkspace ? (
-            <p className="text-sm text-muted-foreground">{GOOGLE_CONTENT_DELETION_NOTICE}</p>
-          ) : connectionToRemove && !connectionToRemove.pool && connectionToRemove.kind !== "chat" ? (
+            <p className="text-sm text-muted-foreground">{googleContentDeletionNotice(connectionToRemove.contentDeletionDisabled)}</p>
+          ) : connectionToRemove && !connectionToRemove.pool && connectionToRemove.kind !== "chat" && !connectionToRemove.contentDeletionDisabled ? (
             <label className="flex items-start gap-2 text-sm text-foreground">
               <Checkbox
                 className="mt-0.5"
@@ -1645,6 +1616,7 @@ export function ConnectorCard({
                     onRequestRemove({
                       id: connection.id,
                       pool: Boolean(aiConnectionRouterPluginKey(connection)),
+                      contentDeletionDisabled: connection.contentDeletionDisabled,
                       googleWorkspace: isGoogleWorkspaceConnectionConfig(connection.config, connection.transportConfig,
                         row.applications.find((application) => application.id === connection.applicationId)?.metadata),
                       accountName,

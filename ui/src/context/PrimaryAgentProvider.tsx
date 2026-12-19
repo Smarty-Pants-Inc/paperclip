@@ -63,5 +63,6 @@ export function PrimaryAgentProvider({ children }: { children: ReactNode }) {
     onRetry: () => { void preference.retry(); void roster.refetch(); },
     pendingAgentId: mutation.isPending && isCurrentScope(mutation.variables) ? mutation.variables.agentId : null,
     onChange: agentId => mutation.mutate({ companyId, userId: preference.userId, agentId }),
+    userId: preference.userId,
   } : null}>{children}</PrimaryAgentPresentationProvider>;
 }

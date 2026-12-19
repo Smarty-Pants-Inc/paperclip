@@ -1,8 +1,9 @@
 import { settleOwnableKind } from "../recovery/ownership-invariant-report.js";
 import { HEARTBEAT_RUN_TERMINAL_STATUSES } from "./terminal-status.js";
-import { isRunHandedOffForShutdown, markRunHandedOffForShutdown } from "./shutdown-handoff.js";
+import { isRunHandedOffForShutdown, admittedRunCallsSettled, markRunHandedOffForShutdown } from "./shutdown-handoff.js";
 import { ORPHANED_RUN_LEASE_FAILURE_REASON } from "../environment-run-lease-settlement.js";
 import { ENVIRONMENT_LEASE_CONTROLLER_KEY } from "../environment-lease-controller.js";
+import { readWarmCloseOwed, WARM_CLOSE_HOLD_MS } from "../warm-close-owed.js";
 import { leaseReleaseRetryDueAt, readLeaseReleaseDeferral, wakeStoppingAgentLifecycle } from "../environment-lease-release-deferral.js";
 import { readNativeStartupCleanup, readNativeStartupContext } from "../native-runtime/native-startup-cleanup.js";
 import { legacyWorkspaceRecoveryNotMigrated } from "../legacy-workspace-recovery-migration.js";
@@ -680,17 +681,22 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
       });
     }
 
-    const nativeRunIds = activeRuns
+    const nativeOwners = activeRuns
       .filter(
         ({ run, adapterType }) =>
           adapterType === "paperclip_runner" &&
           isNativeSessionId(run.nativeSessionId),
       )
-      .map(({ run }) => run.id);
+      .map(({ run }) => ({ companyId: run.companyId, runId: run.id }));
+    const nativeRunIds = nativeOwners.map(owner => owner.runId);
     abort?.throwIfAborted();
     for (const runId of nativeRunIds) markHandedOffByThisController(runId);
     const detachedNativeSessions =
       await detachNativeSessionsForRestart(nativeRunIds);
+    // Admitted calls of these runs finish (bounded) before their leases are released to the next server.
+    if (!await admittedRunCallsSettled(nativeOwners)) {
+      logger.warn({ runIds: nativeRunIds }, "admitted calls of handed-over native runs did not finish within their bound; releasing the runs");
+    }
 
     logger.info(
       {
@@ -1277,6 +1283,11 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
     markHandedOffByThisController(run.id);
     const detachStartedAt = performance.now();
     await detachNativeSessionsForRestart([run.id]);
+    // A call of this run admitted before the hand-over may still be served here: the lease is released only once
+    // it has finished (bounded), so the next controller never takes the run while this one still serves it.
+    if (!await admittedRunCallsSettled([{ companyId: run.companyId, runId: run.id }])) {
+      logger.warn({ runId: run.id }, "an admitted call of a handed-over native run did not finish within its bound; releasing the run");
+    }
     if (timing) timing.detachMs = Math.round(performance.now() - detachStartedAt);
     const recoveryHistoryEntry = JSON.stringify({
       at: now.toISOString(),
@@ -1788,7 +1799,9 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
       controllerLeaseExpiresAt: heartbeatRuns.controllerLeaseExpiresAt })
       .from(heartbeatRuns).where(and(eq(heartbeatRuns.id, lease.heartbeatRunId), eq(heartbeatRuns.companyId, lease.companyId)));
     if (!run || !HEARTBEAT_RUN_TERMINAL_STATUSES.some(status => status === run.status)) return false;
-    if (!deferral && !(run.runtimeMode === "native" && run.status === "cancelled")) return false;
+    // A cancelled preparation can still be legacy: it never entered native dispatch.
+    const borrowedClose = readWarmCloseOwed(lease)?.borrowedCloseBootId;
+    if (!deferral && !borrowedClose && !(run.runtimeMode === "native" && run.status === "cancelled")) return false;
     const [owner] = await db.select({ leaseOwner: nativeRunFinalizations.leaseOwner, leaseExpiresAt: nativeRunFinalizations.leaseExpiresAt })
       .from(nativeRunFinalizations).where(and(eq(nativeRunFinalizations.runId, run.id), eq(nativeRunFinalizations.companyId, run.companyId)));
     const heldUntil = Math.max(run.controllerLeaseExpiresAt?.getTime() ?? 0,
@@ -1799,12 +1812,16 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
     }
     await releaseEnvironmentLeasesForRun({ runId: run.id, companyId: run.companyId, agentId: run.agentId,
       status: run.status, failureReason: run.error ?? undefined,
-      providerResourceDisposition: deferral ? deferral.providerResourceDisposition ?? undefined : "destroy" });
+      providerResourceDisposition: deferral ? deferral.providerResourceDisposition ?? undefined : borrowedClose ? undefined : "destroy" });
     const [after] = await db.select({ status: environmentLeases.status, metadata: environmentLeases.metadata })
       .from(environmentLeases).where(eq(environmentLeases.id, lease.id));
     if (after?.status !== "active") return true;
     const next = readLeaseReleaseDeferral(after.metadata);
     if (next) onDeferredDeadline?.(Date.parse(next.retryAt));
+    const owed = readWarmCloseOwed({ id: lease.id, metadata: after.metadata });
+    if (owed?.borrowedCloseBootId && Date.parse(owed.since) + WARM_CLOSE_HOLD_MS > Date.now()) {
+      onDeferredDeadline?.(Math.min(Date.now() + 30_000, Date.parse(owed.since) + WARM_CLOSE_HOLD_MS));
+    }
     return false;
   }
 
