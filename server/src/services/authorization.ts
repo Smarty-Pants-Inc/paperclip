@@ -1495,6 +1495,7 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
     action: AuthorizationAction;
     companyId: string;
     agentId: string;
+    recurringAssignment?: true;
   }): Promise<AuthorizationDecision | null> {
     if (input.actor.type === "none") return null;
     if (input.actor.type === "agent" && input.actor.agentId === input.agentId) return null;
@@ -1506,7 +1507,8 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
     if (owners.length === 0 || owners.some((owner) => owner.userId === person)) return null;
     // Managing a peer agent never grants edits to a person's conversation with it.
     if (input.actor.type === "agent" && input.action !== "issue:mutate") {
-      const contact = input.action === "agent:wake" || input.action === "tasks:assign" || input.action === "issue:comment";
+      const contact = input.action === "agent:wake" || input.action === "issue:comment"
+        || (input.action === "tasks:assign" && !input.recurringAssignment);
       if (await agentPeerAccess(db, input.actor, input.companyId, contact ? "contact" : "manage")) return null;
     }
     return deny({
