@@ -6,7 +6,7 @@ import { subscribeDatabaseWork } from "@paperclipai/db/work-signals";
 import { DELIVERY_QUEUES } from "../delivery-work-notifications.js";
 import { expect, it, vi } from "vitest";
 import { agents, agentWakeupRequests, authUsers, companies, companyMemberships, completionContracts, environmentLeases, environments,
-  heartbeatRunEvents, heartbeatRuns, issueRecoveryActions, issues, nativeHarnessBackups, nativeRunFinalizations } from "@paperclipai/db";
+  heartbeatRunEvents, heartbeatRuns, issueRecoveryActions, issues, nativeHarnessBackups, nativeRunFinalizations, type Db } from "@paperclipai/db";
 import { getRunLogStore } from "../run-log-store.js";
 import { createMaintenanceS3Boundary } from "../../__tests__/helpers/maintenance/s3-boundary.js";
 import { withMaintenanceProvider } from "../../__tests__/helpers/maintenance/server-harness.js";
@@ -193,12 +193,39 @@ describeEmbeddedPostgres("admission during a warm close", () => {
           await heartbeat.sweepOrphanedActiveLeases({ backoffMs: 0, companyId, leaseId: borrowed!.id });
           const claim = await runtime.claimPredecessorStopOnly({ companyId, leaseId: borrowed!.id, heartbeatRunId: waiter });
           expect(claim).toBeTruthy();
+          const receipt = { state: "stopped", providerLeaseId };
+          // Reuse the same claimed Stop in rollback-only branches. Neither an absent preparation
+          // receipt nor contradictory dispatch evidence permits a retry to clear the task.
+          for (const veto of ["missing proof", "invalid proof", "dispatched", "other box"]) {
+            const rollback = new Error("control");
+            await expect(db.transaction(async tx => {
+              if (veto === "missing proof") await tx.update(heartbeatRuns).set({
+                resultJson: sql`${heartbeatRuns.resultJson} - 'preDispatchCancellationSettledAt'`,
+              }).where(eq(heartbeatRuns.id, waiter));
+              if (veto === "invalid proof") await tx.update(heartbeatRuns).set({
+                resultJson: sql`jsonb_set(${heartbeatRuns.resultJson}, '{preDispatchCancellationSettledAt}', 'false')`,
+              }).where(eq(heartbeatRuns.id, waiter));
+              if (veto === "dispatched") await tx.update(heartbeatRuns).set({
+                usageJson: { budgetDispatch: { handedOffAt: new Date().toISOString() } },
+              }).where(eq(heartbeatRuns.id, waiter));
+              const result = await settleStopOnlyCleanup(tx as unknown as Db, claim!.snapshot, {
+                attemptId: claim!.attemptId, receipt: veto === "other box" ? { ...receipt, providerLeaseId: randomUUID() } : receipt,
+              });
+              expect(result?.status).toBe(veto === "other box" ? "pending_cleanup" : "released");
+              const [unchanged] = await tx.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, waiter));
+              expect(unchanged!.resultJson?.executionRecovery).toBeUndefined();
+              expect((await tx.select().from(issues).where(eq(issues.id, issueId)))[0]!.status).toBe("blocked");
+              throw rollback;
+            })).rejects.toBe(rollback);
+          }
           const notices: unknown[] = [];
           const unsubscribe = subscribeDatabaseWork(db, DELIVERY_QUEUES.deferredExecutionReceipts, (event, hints) => {
-            if (event === "settled") for (const hint of hints ?? []) notices.push(JSON.parse(hint));
+            if (event === "settled") for (const hint of hints ?? []) {
+              const notice = JSON.parse(hint);
+              if (notice.requestId) notices.push(notice);
+            }
           });
           try {
-            const receipt = { state: "stopped", providerLeaseId };
             const settle = (attemptId: string) => settleStopOnlyCleanup(db, claim!.snapshot, { attemptId, receipt });
             expect(await settle(randomUUID())).toBeNull();
             expect((await task()).status).toBe("blocked");
