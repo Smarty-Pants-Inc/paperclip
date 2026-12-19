@@ -45,25 +45,33 @@ describe("Board answer after interrupted preparation", () => {
     await db.insert(issueComments).values({ id: commentId, companyId, issueId, body: "Is the report ready?",
       authorType: agentWake ? "agent" : "user", authorAgentId: agentWake ? agentId : null, authorUserId: agentWake ? null : userId,
       createdAt: asked, updatedAt: scenario === "edited" ? new Date() : asked, deletedAt: scenario === "deleted" ? new Date() : null });
-    const hops = scenario === "direct" ? 0 : scenario === "two retries" ? 2 : 1;
+    const hops = scenario === "direct" ? 0 : ["two retries", "mixed lane", "gap"].includes(scenario) ? 2 : 1;
+    const otherIssue = scenario === "wrong task" ? (await db.insert(issues).values({ companyId, title: "Other" }).returning())[0] : null;
     let parent: string | null = null;
     for (let index = 0; index <= hops; index++) {
       const id = randomUUID(), wakeId = randomUUID(), last = index === hops;
-      const reason = scenario === "other lane" ? "provider_overloaded" : "interrupted_preparation";
-      await db.insert(heartbeatRuns).values({ id, companyId, agentId, issueId, runtimeMode: "native", nativeIssueId: issueId,
+      const reason = scenario === "other lane" || (scenario === "mixed lane" && !last)
+        ? "provider_overloaded" : "interrupted_preparation";
+      const task = otherIssue && !last ? otherIssue.id : issueId;
+      const attempt = scenario === "gap" && last ? index + 1 : index;
+      await db.insert(heartbeatRuns).values({ id, companyId, agentId, issueId: task, runtimeMode: "native", nativeIssueId: task,
         nativeSessionId: sessionId, responsibleUserId: userId, runnerInstanceId: last ? runnerId : randomUUID(),
         completionContractId: contractId, completionContractSha256: "board-contract", status: last ? "succeeded" : "failed",
         startedAt: new Date(Date.now() - 30_000 + index * 1000), finishedAt: new Date(Date.now() - 29_500 + index * 1000),
         retryOfRunId: scenario === "no parent" ? null : parent, scheduledRetryReason: parent ? reason : null,
-        scheduledRetryAttempt: index, errorCode: last ? null : "adapter_failed",
+        scheduledRetryAttempt: attempt, errorCode: last ? null : "adapter_failed",
         resultJson: last ? null : { executionRecovery: { kind: "bootstrap", providerWorkStarted: scenario === "provider started" },
+          ...(scenario === "revoked" ? { freshContinuationSupersededAt: asked.toISOString() } : {}),
           ...(scenario === "Stop" ? { personStop: { requestedAt: asked.toISOString() } } : {}) },
         contextSnapshot: { issueId, source: "issue.comment.reopen", commentId, wakeCommentId: commentId, wakeCommentIds: [commentId] } });
       await db.insert(agentWakeupRequests).values({ id: wakeId, companyId, agentId, runId: id, source: "automation",
         reason: "issue_reopened_via_comment", triggerDetail: "system", status: last ? "claimed" : "failed",
         requestedByActorType: parent ? "system" : agentWake ? "agent" : "user",
-        requestedByActorId: parent ? null : agentWake ? agentId : scenario === "wrong actor" ? "someone-else" : userId,
-        payload: parent ? { issueId, retryOfRunId: parent, retryReason: reason }
+        requestedByActorId: parent ? (scenario === "system with user" ? userId : null)
+          : agentWake ? agentId : scenario === "wrong actor" ? "someone-else" : userId,
+        payload: parent ? { issueId, retryOfRunId: scenario === "wrong link" ? randomUUID() : parent,
+          retryReason: scenario === "wrong reason" ? "other" : reason,
+          scheduledRetryAttempt: scenario === "wrong attempt" ? attempt + 1 : attempt }
           : scenario === "no comment binding" ? { issueId } : { issueId, commentId } });
       await db.update(heartbeatRuns).set({ wakeupRequestId: wakeId }).where(eq(heartbeatRuns.id, id));
       parent = id;
@@ -80,20 +88,24 @@ describe("Board answer after interrupted preparation", () => {
       controlPlaneSourceInstanceId: "board-control" });
     await port.openRun({ identity: { companyId, issueId, runId, agentId, sessionId }, backendKind: "mock", sourceInstanceId: runnerId });
     const result: PrpStructuredRunResult = { ...CONTROL_PLANE_CONFORMANCE_RESULT, reportedWorkDisposition: "yielded",
-      summary: answer, evidence: [], verification: [], attentionRequests: [],
+      summary: hops ? "Wait for a response." : answer, evidence: [], verification: [], attentionRequests: [],
       continuation: { kind: "response_wake", summary: "Await a reply", idempotencyKey: `wait-${runId}` } };
     const event = (seq: number, eventType: PrpEvent["eventType"], payload: Record<string, unknown>): PrpEvent => ({
       schema: "paperclip.prp.event.v1", schemaVersion: 1, sourceKind: "runner", sourceInstanceId: runnerId,
       sourceSeq: seq, sourceEventId: `${runId}:${seq}`, runId, normalizedSessionId: sessionId, turnId: "turn-1",
       priority: 0, emittedAt: new Date().toISOString(), eventType, payload });
     await port.appendEvent(event(1, "run.result.proposed", { ...result }));
-    if (scenario !== "no final") await port.appendEvent(event(2, "item.completed", { kind: "agentMessage", channel: "final", text: answer }));
-    await port.completeRun({ result, terminal: { ...CONTROL_PLANE_CONFORMANCE_TERMINAL, reportedWorkDisposition: "yielded" }, callerResultId: `${runId}:result` });
+    if (scenario !== "no final") await port.appendEvent({ ...event(2, "item.completed", { kind: "agentMessage", channel: "final",
+      text: scenario === "structured only" ? JSON.stringify(result) : answer }),
+      ...(scenario === "wrong turn" ? { turnId: "other-turn" } : {}) });
+    await port.completeRun({ turnId: "turn-1", result, terminal: { ...CONTROL_PLANE_CONFORMANCE_TERMINAL, reportedWorkDisposition: "yielded" }, callerResultId: `${runId}:result` });
     return { runId, issueId, commentId };
   }
 
   it.each(["direct", "retry", "two retries", "agent", "no parent", "wrong actor", "no comment binding", "other lane",
-    "provider started", "edited", "deleted", "new input", "Stop", "card", "no final"])("publishes only an authorized answer: %s", async scenario => {
+    "provider started", "edited", "deleted", "new input", "Stop", "revoked", "card", "no final", "structured only",
+    "wrong turn", "mixed lane", "gap", "wrong link", "wrong reason", "wrong attempt", "wrong task", "system with user",
+  ])("publishes only an authorized answer: %s", async scenario => {
     const { runId, issueId, commentId } = await attempt(scenario);
     const publish = ["direct", "retry", "two retries"].includes(scenario);
     for (let pass = 0; pass < 2; pass++) {
@@ -104,7 +116,7 @@ describe("Board answer after interrupted preparation", () => {
       const replies = await db.select({ body: issueComments.body }).from(issueComments).where(and(
         eq(issueComments.issueId, issueId), eq(issueComments.createdByRunId, runId), eq(issueComments.authorAgentId, agentId)));
       expect(replies, `${scenario}: ${decision.reasonCode}`).toEqual(publish ? [{ body: answer }] : []);
-      if (publish) expect(decision).toMatchObject({ reasonCode: "board_response_waiting", decisionJson: {
+      if (scenario === "direct") expect(decision).toMatchObject({ reasonCode: "board_response_waiting", decisionJson: {
         boardResponseWait: { runId, sourceCommentId: commentId, sourceUserId: userId } } });
       else if (scenario !== "card") expect(decision.reasonCode).toBe("response_wake_waiting_for_input");
     }
