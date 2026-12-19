@@ -155,6 +155,7 @@ export type AssignedWorkFacts = {
     settlingUntil: Date | null;
     operatorStopped: boolean;
     boardResponseWaiting?: boolean;
+    workspaceWait?: boolean;
   } | null;
   pendingWakes: number;
   nativeRecoveryPending: boolean;
