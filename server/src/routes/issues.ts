@@ -60,7 +60,7 @@ import { listIssueStatusBlockerAttention } from "../services/issue-status-presen
 import { assertHandedOffRunTaskOwnership } from "../run-task-ownership.js";
 import { recordNativeHumanSelfHandoff } from "../services/native-runtime/native-human-self-handoff.js";
 import { recordChildTaskRead, recordChildTaskReads } from "../services/native-runtime/native-child-completion-delivery.js";
-import { recordCompletedHandoffRead, recordCompletedHandoffReads } from "../services/chat-completion-delivery.js";
+import { recordCompletedHandoffRead, recordCompletedHandoffReads, recordHandoffCommentRead } from "../services/chat-completion-delivery.js";
 import { recordDeclinedInteractionRead } from "../services/chat-interaction-outcome-report.js";
 import { recordInteractionResponseRead } from "../services/queued-interaction-response.js";
 import { runRetainsIssueIdentity } from "../services/task-repository-acquisition.js";
@@ -471,6 +471,8 @@ import { authorizeAgentInboxRead, recordAgentInboxRead } from "./agent-inbox-rea
 import {
   authorizationDeniedDetails,
   authorizationService,
+  ownerPrimaryAccess,
+  issueListReadAccess,
   issueReadSqlCondition,
   readInstanceAdmin,
   projectReadSqlCondition,
@@ -3597,6 +3599,7 @@ function safeRefererPath(req: Request): string | null {
 function issueListRequestKey(input: {
   req: Request;
   companyId: string;
+  ownerGeneration: string | null;
   normalizedQuery: Record<string, unknown>;
   route?: string;
 }) {
@@ -3610,6 +3613,7 @@ function issueListRequestKey(input: {
   const key = stableJson({
     actor: actor.key,
     companyId: input.companyId,
+    ownerGeneration: input.ownerGeneration,
     query: normalizedQuery,
     route,
     // Version the cached projection as well as its query/actor scope. The body
@@ -5733,7 +5737,7 @@ export function issueRoutes(
     action: "issue:comment" | "issue:read" | "issue:mutate",
   ) {
     return access.decide({
-      actor: req.actor,
+      actor: req.method === "DELETE" ? { ...req.actor, ignoreOwnerPrimary: true } : req.actor,
       action,
       resource: {
         type: "issue",
@@ -5986,10 +5990,11 @@ export function issueRoutes(
       responsibleUserId: string | null;
       createdByUserId: string | null;
     },
-    privacyActor = req.actor,
   ) {
     if (!(await assertIssueReadAllowed(req, res, issue))) return null;
-    if (!(await assertCanManageIssuePrivacy({ actor: privacyActor }, res, issue))) return null;
+    // Owner primaries may manage explicit grants, not change the task's visibility.
+    if (!await ownerPrimaryAccess(db, req.actor, issue.companyId)
+      && !await assertCanManageIssuePrivacy(req, res, issue)) return null;
     // Management is scoped to this exact task; an ancestor privacy root is
     // inheritance provenance, never authority to mutate its grants.
     return issue;
@@ -9713,8 +9718,8 @@ export function issueRoutes(
     const readerReq: Request = viewAs ? Object.create(req, { actor: { value: viewAs.actor } }) : req;
     const userId = viewAs ? viewAs.userId : req.actor.userId;
     if (!userId) throw new HttpError(401, "A signed-in user is required");
-    const [readCondition, canReadCompanyScope] = await timing.time("access", () => Promise.all([
-      issueReadSqlCondition(db, readerReq.actor),
+    const [{ readCondition, generation }, canReadCompanyScope] = await timing.time("access", () => Promise.all([
+      issueListReadAccess(db, readerReq.actor),
       actorCanReadCompanyScope(readerReq, companyId),
     ]));
     const listFilters: IssueFilters = {
@@ -9734,7 +9739,7 @@ export function issueRoutes(
       if (prepared.kind !== "compact") throw new Error("Expected compact inbox rows");
       return prepared.body;
     };
-    const requestKey = issueListRequestKey({ req, companyId, normalizedQuery: viewAs ? { view: "mine-snapshot", viewAsUserId: userId } : { view: "mine-snapshot" }, route: viewAs ? "GET /api/agents/me/inboxes/:userId" : "GET /api/companies/:companyId/inbox/mine" });
+    const requestKey = issueListRequestKey({ req, companyId, ownerGeneration: generation, normalizedQuery: viewAs ? { view: "mine-snapshot", viewAsUserId: userId } : { view: "mine-snapshot" }, route: viewAs ? "GET /api/agents/me/inboxes/:userId" : "GET /api/companies/:companyId/inbox/mine" });
     const coordinated = await coordinateIssueListGet({
       req, companyId, requestKey, allowTtlCache: false, retireOnCompanyChange: true, diagnostics: opts.issueListDiagnostics,
       compute: async () => {
@@ -10150,8 +10155,8 @@ export function issueRoutes(
       view: viewDimension,
       hasIds: Boolean(issueIds?.length),
     });
-    const [readCondition, canReadCompanyScope] = await timing.time("access", () => Promise.all([
-      issueReadSqlCondition(db, req.actor),
+    const [{ readCondition, generation }, canReadCompanyScope] = await timing.time("access", () => Promise.all([
+      issueListReadAccess(db, req.actor),
       actorCanReadCompanyScope(req, companyId),
     ]));
 
@@ -10216,12 +10221,12 @@ export function issueRoutes(
       updatedBefore: rawUpdatedBefore,
     };
     // readCondition is a Drizzle SQL object with cyclic internal references;
-    // actor identity already scopes the coordinator key, so only serializable
-    // request filters belong in its normalized query.
+    // use its matching owner generation in the response and in-flight key instead.
     const { readCondition: _readCondition, ...requestKeyFilters } = listFilters;
     const requestKey = issueListRequestKey({
       req,
       companyId,
+      ownerGeneration: generation,
       normalizedQuery: {
         ...requestKeyFilters,
         view,
@@ -16400,7 +16405,7 @@ export function issueRoutes(
       const privacyActor = req.body.visibility === "private"
         ? await privateRequestActor(db, req.actor, existing.companyId, "task") : req.actor;
       if (req.body.visibility !== undefined
-        && !(await resolveManagedIssueForPrivacy(req, res, existing, privacyActor))) return;
+        && !(await assertCanManageIssuePrivacy({ actor: privacyActor }, res, existing))) return;
       assertActorMayWriteIssueScope(req, req.body.scope, existing.scope);
       // MCP task changes cannot stop a run or implicitly decide a pending review.
       const mcpParticipationChange = req.actor.source === "mcp_oauth" &&
@@ -19732,10 +19737,24 @@ export function issueRoutes(
     return redactForIssue(issue.id, payload);
   }
 
+  async function recordCommentRead(
+    req: Request,
+    task: Pick<IssueRouteSnapshot, "companyId" | "id" | "status" | "statusVersion">,
+    comments: readonly Pick<IssueComment, "deletedAt">[],
+  ) {
+    if (req.actor.type !== "agent" || !req.actor.agentId || !req.actor.runId || !isUuidLike(req.actor.runId)) return;
+    // A page of deleted placeholders carries no report to read.
+    if (!comments.some(comment => !comment.deletedAt)) return;
+    await recordHandoffCommentRead(db, { companyId: task.companyId, agentId: req.actor.agentId, runId: req.actor.runId, task })
+      .catch(error => logger.warn({ err: error, runId: req.actor.runId }, "could not record the completed handoff a run read through comments"));
+  }
+
   router.get("/issues/:id/recent-comments", async (req, res) => {
     const issue = await getAccessibleResource(req, res, getIssueById(req, req.params.id as string), "Issue not found");
     if (!issue || !(await assertIssueReadAllowed(req, res, issue))) return;
-    res.json(await readRecentComments(issue));
+    const recent = await readRecentComments(issue);
+    await recordCommentRead(req, issue, recent.comments);
+    res.json(recent);
   });
 
   router.get("/issues/:id/comments", async (req, res) => {
@@ -19777,13 +19796,13 @@ export function issueRoutes(
       }),
       loadAntigravitySwarmCommentMarkers(db, issue.companyId, issue.id),
     ]);
-    res.json(
-      await runRedactions.redactForIssue(
-        issue.companyId,
-        issue.id,
-        applyAntigravitySwarmMarkers(comments, swarmMarkers),
-      ),
+    const result = await runRedactions.redactForIssue(
+      issue.companyId,
+      issue.id,
+      applyAntigravitySwarmMarkers(comments, swarmMarkers),
     );
+    await recordCommentRead(req, issue, result);
+    res.json(result);
   });
 
   /** Maps a wake-queue queued-comment mutation error onto the same HTTP error the route threw before this mutation moved into the module. */
@@ -21819,7 +21838,9 @@ export function issueRoutes(
       return;
     }
     const [marked] = await withAntigravitySwarmMarkers(db, issue.companyId, issue.id, [comment]);
-    res.json(await runRedactions.redactForIssue(issue.companyId, issue.id, marked));
+    const result = await runRedactions.redactForIssue(issue.companyId, issue.id, marked);
+    await recordCommentRead(req, issue, [result]);
+    res.json(result);
   });
 
   router.delete("/issues/:id/comments/:commentId", async (req, res) => {

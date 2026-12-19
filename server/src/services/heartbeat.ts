@@ -375,6 +375,8 @@ import {
 import { buildHeartbeatRunStatusLiveEventPayload } from "./heartbeat-run-status-payload.js";
 export { buildHeartbeatRunStatusLiveEventPayload } from "./heartbeat-run-status-payload.js";
 import { StaleExecutionContinuationError } from "./execution-continuation.js";
+import { automaticCrashResume } from "./native-runtime/native-terminal-hold.js";
+import { handOffChangedCrashProvider } from "./native-interruption-continuation.js";
 import { deferUndeliveredCommentsOfStaleRun } from "./heartbeat/stale-comment-continuation.js";
 import { renderPaperclipWakePrompt } from "@paperclipai/adapter-utils/server-utils";
 
@@ -411,6 +413,7 @@ import {
 import type { Db } from "@paperclipai/db";
 import {
   CHAT_PROVIDERS,
+  ISSUE_BLOCKER_STALLED_WAKE_REASON,
   ISSUE_DISPOSITION_REPAIR_RETRY_REASON,
   isEnvironmentDriverSupportedForAdapter,
 } from "@paperclipai/shared";
@@ -830,6 +833,8 @@ export function shouldAutoCheckoutIssueForWake(input: {
   if (isContextCompactionRun(input.contextSnapshot)) return false;
   const wakeReason = readNonEmptyString(input.contextSnapshot?.wakeReason);
   if (!wakeReason) return false;
+  // Losing the last explicit blocker during handover does not turn a child stall notice into a checkout.
+  if (wakeReason === ISSUE_BLOCKER_STALLED_WAKE_REASON && input.contextSnapshot?.dependencyBlockedInteraction === true) return false;
   if (wakeReason === "issue_comment_mentioned") return false;
   if (wakeReason === "source_scoped_recovery_action") return false;
   if (wakeReason.startsWith("execution_")) return false;
@@ -2504,6 +2509,13 @@ export function heartbeatService(
       // The claimed adapter identity is immutable recovery evidence. Do not
       // execute a newly selected adapter under a previous adapter's claim.
       const selectedAdapter = claimedAdapterType(run);
+      // A direct adapter never enters native selection. Reject a changed provider
+      // before either path can prepare work or publish a different session.
+      if (dispatchIssueId && run.contextSnapshot?.requireSameSession === true && run.runtimeMode !== "native" &&
+        (agent.adapterType !== "paperclip_runner" || agent.adapterConfig?.provider !== "pi_rpc" ||
+          (selectedAdapter && selectedAdapter !== agent.adapterType) || run.runtimeModeResolvedAt)) {
+        throw new StaleExecutionContinuationError("continuation_provider_changed");
+      }
       if (selectedAdapter && selectedAdapter !== agent.adapterType) {
         throw new Error("Agent adapter changed during startup; start a new turn with the updated agent.");
       }
@@ -2688,11 +2700,12 @@ export function heartbeatService(
         && context.dependencyBlockedInteraction === true
         && await isVerifiedDependencyInteractionResponse(db, { companyId: agent.companyId,
           issueId, agentId: agent.id, context });
+      const automaticCrash = automaticCrashResume(context);
       const removal = issueId ? await removalForRun(db, run) : null;
       if (
         issueId &&
         issueContext &&
-        (removal || (!dependencyResponse && isResolvedInteractionContinuationWakeContext(context)))
+        (removal || (!dependencyResponse && (automaticCrash || isResolvedInteractionContinuationWakeContext(context))))
       ) {
         let checkedOutIssue: Awaited<ReturnType<typeof issuesSvc.checkout>> | null = null;
         try {
@@ -2703,6 +2716,13 @@ export function heartbeatService(
           // that has never started has nothing parked, so it may start here.
           const issueStatus = issueContext.status;
           checkedOutIssue = await timePreparation("issue_checkout", async () => {
+            if (automaticCrash) {
+              if (removal || typeof context.crashStatusVersion !== "number" ||
+                  !(context.crashStatusDecisionId === null || typeof context.crashStatusDecisionId === "string"))
+                throw new StaleExecutionContinuationError("continuation_task_ownership_changed");
+              return issuesSvc.checkout(issueId, agent.id, ["in_progress"], run.id, { companyId: agent.companyId,
+                continuationState: { statusVersion: context.crashStatusVersion, lastStatusDecisionId: context.crashStatusDecisionId } });
+            }
             if (removal) {
               const status = removal.payload?.removalCheckedOut === true ? "in_progress" : "todo";
               return issuesSvc.checkout(issueId, agent.id, [status], run.id, { removal, companyId: agent.companyId });
@@ -2742,7 +2762,7 @@ export function heartbeatService(
       if (
         issueId &&
         issueContext &&
-        !removal && !isResolvedInteractionContinuationWakeContext(context) &&
+        !automaticCrash && !removal && !isResolvedInteractionContinuationWakeContext(context) &&
         shouldAutoCheckoutIssueForWake({
           contextSnapshot: context,
           issueStatus: issueContext.status,
@@ -3336,6 +3356,7 @@ export function heartbeatService(
       const { continuationSummary, executionContinuation: preparedContinuation, pinnedSkillTest } = preparedTaskAndEnvironment.taskContext;
       let executionContinuation = preparedContinuation;
       let { paperclipWakePayload, safeWakeComments, safeWakeCommentContext } = preparedTaskAndEnvironment.taskContext;
+      const providerExcerpts = preparedTaskAndEnvironment.taskContext.refreshProviderExcerpts.sources;
       const runLedgerScope = preparedTaskAndEnvironment.ledgerScope;
       let workspaceSelection = preparedTaskAndEnvironment.workspaceSelection;
       // Fork: plugin-worker readiness gate and deferred run-start event, after upstream's parallel preparation.
@@ -3394,7 +3415,7 @@ export function heartbeatService(
           { continuation: executionContinuation, context, wakePayload: paperclipWakePayload }));
         ({ paperclipWakePayload, safeWakeComments, safeWakeCommentContext } = await maskProviderInputAfterEnvironment(db,
           { companyId: agent.companyId, issueId: issueRef.id, runId: run.id }, context,
-          { paperclipWakePayload, safeWakeComments, safeWakeCommentContext }));
+          { paperclipWakePayload, safeWakeComments, safeWakeCommentContext }, preparedTaskAndEnvironment.taskContext.refreshProviderExcerpts));
       }
       let { mergedConfig, configSnapshot } = executionConfiguration;
       const { runScopedMentionedSkillKeys, githubSelection, useHostGitHub,
@@ -3431,7 +3452,7 @@ export function heartbeatService(
           issueRef,
           issueId,
           wasIssueAssignee: issueContext?.assigneeAgentId === agent.id,
-          context,
+          context, providerExcerpts,
           responsibleUserId,
           previousSessionParams: preparedSession.previousSessionParams,
           retryWorkspaceCandidate,
@@ -3629,7 +3650,7 @@ export function heartbeatService(
           }
           return { dispatched: false };
         }
-        const enforceContinuationOwnership = Boolean(issueId && (removal || isFailedChatRunRetry || isResolvedInteractionContinuationWakeContext(context) ||
+        const enforceContinuationOwnership = Boolean(issueId && (automaticCrash || removal || isFailedChatRunRetry || isResolvedInteractionContinuationWakeContext(context) ||
           typeof context.workspaceReconstructionActionId === "string" ||
           ["native_safe_replacement", "native_provider_overloaded", "native_environment_blocker", "native_agent_blocker_continuation",
             "native_resume_refused_continuation", "pi_tool_call_limit_reached"].includes(run.scheduledRetryReason ?? "")
@@ -3669,7 +3690,7 @@ export function heartbeatService(
       const admitReplacementRunnerLaunch = async () => {
         const admission = await runDispatch.admitReplacementRunnerLaunch({
           runId: run.id, companyId: run.companyId, expectedStatus: "running",
-          enforceContinuationOwnership: false,
+          enforceContinuationOwnership: automaticCrash,
           configurationFence: executionConfiguration.assertReplacementLaunchCurrent,
           ...(runOptions.nativeLeaseOwner ? { recoveryLeaseOwner: runOptions.nativeLeaseOwner } : {}),
         });
@@ -4020,7 +4041,7 @@ export function heartbeatService(
       } = { current: null };
       try {
         const startedAt = run.startedAt ?? new Date();
-        const startContext = await preparedContextSnapshot(db, context, { companyId: agent.companyId, issueId, runId: run.id });
+        const startContext = await preparedContextSnapshot(db, context, { companyId: agent.companyId, issueId, runId: run.id, providerExcerpts });
         // Overlap run-row start persistence with the Pause Durability conditional agent gate
         // (atomic UPDATE on agents; 0 rows => abort). Settle both before throwing or cancelling
         // so cleanup never races an in-flight write.
@@ -4149,7 +4170,7 @@ export function heartbeatService(
         );
         // Not exactly-once: local workspace services get adapterEnv before the dispatch gate, so a re-prepare can start an ephemeral command twice.
         const runtimeServices = await timePreparation("runtime_services", () => startHeartbeatRuntimeServices(db, {
-          run, agent, issueId, issueRef, executionWorkspace, context, issuesSvc, onLog,
+          run, agent, issueId, issueRef, executionWorkspace, context, providerExcerpts, issuesSvc, onLog,
           persistedExecutionWorkspace, hostExecutionWorkspaceConfig, skipHostProvision, adapterEnv, workspaceOperationRecorder,
         }));
         const adapter = getServerAdapter(agent.adapterType);
@@ -4200,6 +4221,11 @@ export function heartbeatService(
           target: executionTarget,
           workspaceId: persistedExecutionWorkspace?.id ?? null,
         });
+        // Routing may also replace the configured provider during preparation.
+        if (context.requireSameSession === true && (nativeRuntimeResolution.kind !== "native" ||
+            nativeRuntimeResolution.profile.backend !== "pi_rpc")) {
+          throw new StaleExecutionContinuationError("continuation_provider_changed");
+        }
         const hasInstructionFilesystem = nativeRuntimeResolution.kind !== "native"
           ? adapter.supportsInstructionsBundle === true
           : nativeRuntimeHasInstructionFilesystem(nativeRuntimeResolution.profile.backend);
@@ -4215,6 +4241,7 @@ export function heartbeatService(
             safeWakeComments,
             safeWakeCommentContext,
             paperclipWakePayload,
+            providerExcerpts,
             acceptedPlanContinuationWake,
           },
           session: {
@@ -4445,7 +4472,7 @@ export function heartbeatService(
           );
         }
         await recordHeartbeatAdapterRuntimeServices(db, {
-          run, agent, issueId, issueRef, executionWorkspace, context, issuesSvc, onLog,
+          run, agent, issueId, issueRef, executionWorkspace, context, providerExcerpts, issuesSvc, onLog,
           adapterResult, runtimeServices,
         });
         await measureRunPhase("completion.run", () => runCompletion.completeRun({
@@ -4460,7 +4487,8 @@ export function heartbeatService(
           issueContext, onLog,
         }));
       } catch (err) {
-        if (err instanceof ConfigurationSupersededFailure) throw err;
+        if (err instanceof ConfigurationSupersededFailure ||
+            (err instanceof StaleExecutionContinuationError && err.code === "continuation_provider_changed")) throw err;
         await persistUsageCaptureFailure?.();
         if (err instanceof AgentDirectoryPreparationDeferral) {
           await runOutput.closeDeferredAttempt(runLogStore).catch(() => {
@@ -4801,10 +4829,18 @@ export function heartbeatService(
         // release reopens the finished task for it (work-intent outbox). If
         // this fast path fails or the closing run has not settled yet, the
         // ownership reconciler saves it once that run settles.
+        if (outerErr.code === "continuation_provider_changed" && typeof run.contextSnapshot?.issueId === "string") {
+          await handOffChangedCrashProvider(db, run, run.contextSnapshot.issueId);
+        }
         await deferUndeliveredCommentsOfStaleRun(db, run).catch(err =>
           logger.warn({ err, runId: run.id }, "could not save the messages of a stale continuation"));
         await cancelRunInternal(run.id, outerErr.code, {
           errorCode: outerErr.code,
+          // The adapter never started. Without the bootstrap receipt, legacy
+          // reconciliation would replace the board's watchdog during release.
+          ...(outerErr.code === "continuation_provider_changed" ? {
+            resultJson: { executionRecovery: { kind: "bootstrap", providerWorkStarted: false } },
+          } : {}),
           eventMessage: "stale execution continuation cancelled before dispatch",
           suppressImmediateRecovery: true,
         });

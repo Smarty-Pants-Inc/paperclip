@@ -141,7 +141,7 @@ function continuationApiResult(operationId: string, result: unknown, companyId: 
 }
 
 export class StaleExecutionContinuationError extends Error {
-  constructor(readonly code: "continuation_task_ownership_changed") {
+  constructor(readonly code: "continuation_task_ownership_changed" | "continuation_provider_changed") {
     super(code);
     this.name = "StaleExecutionContinuationError";
   }

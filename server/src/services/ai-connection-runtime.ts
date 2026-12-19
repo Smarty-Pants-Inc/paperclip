@@ -17,7 +17,6 @@ import {
   type AiConnectionBinding,
 } from "@paperclipai/shared";
 import { managedProviderRouting } from "./ai-provider-routing.js";
-import { assertAgySignInAllowed } from "./agy-sign-in.js";
 import { aiConnectionService } from "./ai-connections.js";
 import { subscriptionService } from "./subscriptions.js";
 import { refreshSubscriptionConnection } from "./subscription-refresh.js";
@@ -301,13 +300,12 @@ export async function prepareManagedAiRuntime(
   if (projectAuthResult.status === "rejected") throw projectAuthResult.reason;
   if (selectionResult.status === "rejected") throw selectionResult.reason;
   const selection = selectionResult.value;
-  const { routing, agyOsUser, agyEnvironmentId, agyPath } = aiConnectionMetadataSchema.parse(selection.connection.config.ai);
-  const agySignIn = agyOsUser && agyEnvironmentId !== undefined ? { agyOsUser, agyEnvironmentId, agyPath } : undefined;
+  const { routing } = aiConnectionMetadataSchema.parse(selection.connection.config.ai);
+  const { agySignIn } = selection;
   if (agySignIn) {
     if (harness !== "antigravity_runtime" || selection.grant.kind !== "organization" || selection.grant.credentialSecretRefs.length) {
       throw unprocessable("An agy-managed subscription cannot use stored credentials or another harness.");
     }
-    assertAgySignInAllowed(input.companyId, agySignIn);
   }
   const retainedCleanupScope = { companyId: input.companyId, accountKey: selection.grant.id };
   if (!agySignIn) void reconcileRetainedAiCleanup(retainedCleanupScope).catch(() => undefined);

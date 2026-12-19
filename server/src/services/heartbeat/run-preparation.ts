@@ -118,7 +118,7 @@ import {
   sanitizeQuarantinedCommentForHigherTrust,
 } from "../source-trust.js";
 import { redactSensitiveText } from "../../redaction.js";
-import { providerInputRedactor } from "../provider-input-redaction.js";
+import { bindProviderField, maskProviderCredentials, providerExcerpt, providerInputRedactor, providerTextPrefix, type ProviderExcerptInput } from "../provider-input-redaction.js";
 import {
   readPaperclipSkillSyncPreference,
   writePaperclipSkillSyncPreference,
@@ -856,11 +856,11 @@ export interface WakeupOptions {
   executionWaitRequestId?: string;
 }
 
-function sanitizeAgentSessionMessageText(value: unknown): string | null {
+function sanitizeAgentSessionMessageText(value: unknown, mask: (text: string) => string): string | null {
   const text = readNonEmptyString(value);
   if (!text) return null;
-  const redacted = redactSensitiveText(text).slice(
-    0,
+  const redacted = providerTextPrefix(
+    maskProviderCredentials(text, mask, redactSensitiveText),
     readLimitFromEnv("PAPERCLIP_WAKE_INPUT_MAX_SESSION_MESSAGE_CHARS", 12_000),
   );
   return redacted.trim().length > 0 ? redacted : null;
@@ -2444,7 +2444,7 @@ function addressedInteractionPrompt(row: {
  * 409 from the owner's checkout, and never answer. Returns null for every other
  * wake, including when the agent owns the issue or the interaction is resolved.
  */
-export async function readAddressedInteractionWake(input: {
+export async function readAddressedInteractionWake(input: ProviderExcerptInput & {
   db: Db;
   companyId: string;
   agentId?: string | null;
@@ -2481,16 +2481,19 @@ export async function readAddressedInteractionWake(input: {
   if (!row || row.assigneeAgentId === input.agentId) return null;
   const routes = ADDRESSED_INTERACTION_ANSWER_ROUTES[row.kind];
   if (!routes) return null;
-  const prompt = addressedInteractionPrompt(row);
+  const source = addressedInteractionPrompt(row);
+  const prompt = source ? providerExcerpt(input, source, MAX_ADDRESSED_INTERACTION_PROMPT_CHARS) : null;
   const base = `/api/issues/${input.issueId}/interactions`;
-  return {
+  const addressed = {
     id: row.id,
     kind: row.kind,
-    prompt: prompt ? prompt.slice(0, MAX_ADDRESSED_INTERACTION_PROMPT_CHARS) : null,
-    promptTruncated: prompt !== null && prompt.length > MAX_ADDRESSED_INTERACTION_PROMPT_CHARS,
+    prompt: prompt?.text ?? null,
+    promptTruncated: prompt?.truncated ?? false,
     readPath: base,
     answerPaths: routes.map((route) => `${base}/${row.id}/${route}`),
   };
+  prompt?.bind(addressed, "prompt");
+  return addressed;
 }
 
 export async function buildPaperclipWakePayload(input: {
@@ -2501,6 +2504,8 @@ export async function buildPaperclipWakePayload(input: {
   contextSnapshot: Record<string, unknown>;
   executionContinuationPromise?: Promise<unknown>;
   wakeCommentRows?: Awaited<ReturnType<typeof readHeartbeatWakeComments>>;
+  /** Keep full sources off the wire. The task re-applies these cuts once its environment is known. */
+  providerExcerpts?: ProviderExcerptInput["providerExcerpts"];
   onParkedInputOpening?: (opening: { commentIds: string[]; withheldCommentIds: string[]; bodySha256: Record<string, string> }) => void;
   continuationSummary?: {
     key: string;
@@ -2549,16 +2554,53 @@ export async function buildPaperclipWakePayload(input: {
   // Ours: the union of both registries of the issue's runs and this run (provider-input-redaction.ts), read strictly. Full
   // texts are masked BEFORE they are clipped, so a value cut by a preview's edge leaves none of its characters, and a
   // clipped preview stays a prefix of the masked full copy (runtime-execution.ts readClippedChatWakeComment).
+  const providerExcerpts = input.providerExcerpts ?? new WeakMap();
   const maskForProvider = issueId || input.runId
-    ? await providerInputRedactor(input.db, { companyId: input.companyId, issueId, runId: input.runId ?? null })
+    ? await providerInputRedactor(input.db, { companyId: input.companyId, issueId, runId: input.runId ?? null, providerExcerpts })
     : <T>(value: T): T => value;
+  const excerpts = { maskForProvider, providerExcerpts };
   const conversationMode = input.contextSnapshot.conversationMode === true;
   const boardChat = conversationMode && input.contextSnapshot.source === "issue.comment";
   const continuationSummary = conversationMode ? null : input.continuationSummary ?? null;
   const agentMessage = parseObject(
     input.contextSnapshot[PAPERCLIP_AGENT_MESSAGE_KEY],
   );
-  const agentMessageText = sanitizeAgentSessionMessageText(agentMessage.text);
+  // Session messages have their own, larger cut. Rebuild them from the original fields, not the bounded strings.
+  const sessionMessage = () => {
+    const sanitize = (value: unknown) => sanitizeAgentSessionMessageText(value, maskForProvider);
+    const text = sanitize(agentMessage.text);
+    if (!text) return null;
+    const message = {
+      text,
+      source: readNonEmptyString(agentMessage.source),
+      pluginKey: readNonEmptyString(agentMessage.pluginKey),
+      sessionId: readNonEmptyString(agentMessage.sessionId),
+      ...(Array.isArray(agentMessage.untrustedToolResults) ? {
+        untrustedToolResults: agentMessage.untrustedToolResults.slice(0, 8).map(value => {
+          const result = parseObject(value);
+          const actionId = (mask: <T>(value: T) => T) => sanitizeAgentSessionMessageText(
+            mask({ actionRequestId: readNonEmptyString(result.actionRequestId) }).actionRequestId, mask) ?? "";
+          const entry = {
+            actionRequestId: actionId(maskForProvider),
+            toolName: sanitize(result.toolName) ?? "",
+            resultSummary: sanitize(result.resultSummary) ?? "",
+            error: sanitize(result.error),
+            declineReason: sanitize(result.declineReason),
+          };
+          bindProviderField(providerExcerpts, entry, "actionRequestId", actionId);
+          for (const key of ["toolName", "resultSummary", "error", "declineReason"] as const) {
+            const source = result[key];
+            bindProviderField(providerExcerpts, entry, key, mask => sanitizeAgentSessionMessageText(source, mask)
+              ?? (key === "toolName" || key === "resultSummary" ? "" : null));
+          }
+          return entry;
+        }),
+      } : {}),
+    };
+    bindProviderField(providerExcerpts, message, "text", mask => sanitizeAgentSessionMessageText(agentMessage.text, mask));
+    return message;
+  };
+  const session = sessionMessage();
   const issueSummary =
     input.issueSummary ??
     (issueId
@@ -2583,7 +2625,7 @@ export async function buildPaperclipWakePayload(input: {
     commentIds.length === 0 &&
     Object.keys(executionStage).length === 0 &&
     !issueSummary &&
-    !agentMessageText
+    !session
   )
     return null;
 
@@ -2599,13 +2641,10 @@ export async function buildPaperclipWakePayload(input: {
       commentIds: commentRows.filter(row => !row.deletedAt).map(row => row.id), currentRunId: input.runId ?? null })
       .catch(() => new Set<string>())
     : Promise.resolve(new Set<string>());
-  const issueDescription = conversationMode ? null : maskForProvider(issueSummary?.description ?? null);
-  const issueDescriptionTruncated =
-    issueDescription !== null &&
-    issueDescription.length > maxDescriptionChars;
-  const inlineIssueDescription = issueDescriptionTruncated
-    ? issueDescription.slice(0, maxDescriptionChars)
-    : issueDescription;
+  const description = !conversationMode && issueSummary?.description != null
+    ? providerExcerpt(excerpts, issueSummary.description, maxDescriptionChars) : null;
+  const issueDescriptionTruncated = description?.truncated ?? false;
+  const inlineIssueDescription = description?.text ?? null;
   const selectedComments: Array<Record<string, unknown>> = [];
   let remainingBodyChars = maxTotalCommentChars;
   let truncated = false;
@@ -2619,11 +2658,10 @@ export async function buildPaperclipWakePayload(input: {
   const wakeOrder = [...commentIds], wakePlace = (id: unknown) => wakeOrder.indexOf(String(id));
   const budgetRank = (id: string) => id === wakeOrder.at(-1) ? 2 : Number(carriedFirst.has(id));
   if (carriedFirst.size) commentIds.sort((a, b) => budgetRank(a) - budgetRank(b));
-  const inlineBody = (row: (typeof commentRows)[number]) => {
+  const inlineSource = (row: (typeof commentRows)[number]) => {
     if (row.deletedAt) return "";
     const safeBody = input.exposeLowTrustRaw ? row.body : sanitizeQuarantinedCommentForHigherTrust(row).body;
-    // Masked BEFORE any clip below, so a preview never keeps part of a value.
-    return maskForProvider(row.origin === "fast_response" ? `[Paperclip acknowledgement; not agent work] ${safeBody}` : safeBody);
+    return row.origin === "fast_response" ? `[Paperclip acknowledgement; not agent work] ${safeBody}` : safeBody;
   };
   // A carried message is still owed an answer. The newest board chat message
   // may take the rest of the budget, but not the room each carried message
@@ -2631,7 +2669,7 @@ export async function buildPaperclipWakePayload(input: {
   const carriedRoom = boardChat
     ? commentIds.reduce((room, id) => {
         const row = id !== wakeOrder.at(-1) && carriedFirst.has(id) ? commentsById.get(id) : undefined;
-        return row ? room + Math.max(1, Math.min(maxCommentChars, inlineBody(row).length)) : room;
+        return row ? room + Math.max(1, Math.min(maxCommentChars, maskForProvider(inlineSource(row)).length)) : room;
       }, 0)
     : 0;
 
@@ -2659,24 +2697,18 @@ export async function buildPaperclipWakePayload(input: {
       deletedAt || input.exposeLowTrustRaw
         ? row
         : sanitizeQuarantinedCommentForHigherTrust(row);
-    const fullBody = inlineBody(row);
-    const cutAt = /[\uD800-\uDBFF]/.test(fullBody.charAt(allowedBodyChars - 1)) ? allowedBodyChars - 1 : allowedBodyChars;
-    const body =
-      fullBody.length > allowedBodyChars
-        ? fullBody.slice(0, cutAt)
-        : fullBody;
-    const bodyTruncated = body.length < fullBody.length;
-    if (bodyTruncated) truncated = true;
-    remainingBodyChars -= body.length;
+    const excerpt = providerExcerpt(excerpts, inlineSource(row), allowedBodyChars);
+    if (excerpt.truncated) truncated = true;
+    remainingBodyChars -= excerpt.text.length;
 
-    selectedComments.push({
+    const selected = {
       id: row.id,
       issueId: row.issueId,
       authorType:
         row.authorType ??
         (row.authorAgentId ? "agent" : row.authorUserId ? "user" : "system"),
-      body,
-      bodyTruncated,
+      body: excerpt.text,
+      bodyTruncated: excerpt.truncated,
       presentation: deletedAt ? null : (safeRow.presentation ?? null),
       metadata: deletedAt ? null : (safeRow.metadata ?? null),
       deletedAt: deletedAt ? deletedAt.toISOString() : null,
@@ -2691,7 +2723,9 @@ export async function buildPaperclipWakePayload(input: {
         : row.authorUserId
           ? { type: "user", id: row.authorUserId }
           : { type: "system", id: null },
-    });
+    };
+    excerpt.bind(selected, "body");
+    selectedComments.push(selected);
   }
   if (carriedFirst.size) {
     commentIds.splice(0, commentIds.length, ...wakeOrder);
@@ -2781,34 +2815,35 @@ export async function buildPaperclipWakePayload(input: {
             ),
           )
           .then((rows) =>
-            rows.map((row) => ({
-              id: row.id,
-              issueId: row.issueId,
-              threadId: row.threadId,
-              documentKey: row.documentKey,
-              revisionNumber: row.currentRevisionNumber,
-              quote: row.selectedText,
-              prefix: row.prefixText,
-              suffix: row.suffixText,
-              threadStatus: row.status,
-              anchorState: row.anchorState,
-              anchorConfidence: row.anchorConfidence,
-              body:
-                row.body.length > maxCommentChars
-                  ? row.body.slice(0, maxCommentChars)
-                  : row.body,
-              bodyTruncated:
-                row.body.length > maxCommentChars,
-              createdAt: row.createdAt.toISOString(),
-              author: row.authorAgentId
-                ? { type: "agent", id: row.authorAgentId }
-                : row.authorUserId
-                  ? { type: "user", id: row.authorUserId }
-                  : { type: row.authorType, id: null },
-              reaction: annotationReaction
-                ? { name: annotationReaction, author: annotationReactionAuthor }
-                : null,
-            })),
+            rows.map((row) => {
+              const body = providerExcerpt(excerpts, row.body, maxCommentChars);
+              const entry = {
+                id: row.id,
+                issueId: row.issueId,
+                threadId: row.threadId,
+                documentKey: row.documentKey,
+                revisionNumber: row.currentRevisionNumber,
+                quote: row.selectedText,
+                prefix: row.prefixText,
+                suffix: row.suffixText,
+                threadStatus: row.status,
+                anchorState: row.anchorState,
+                anchorConfidence: row.anchorConfidence,
+                body: body.text,
+                bodyTruncated: body.truncated,
+                createdAt: row.createdAt.toISOString(),
+                author: row.authorAgentId
+                  ? { type: "agent", id: row.authorAgentId }
+                  : row.authorUserId
+                    ? { type: "user", id: row.authorUserId }
+                    : { type: row.authorType, id: null },
+                reaction: annotationReaction
+                  ? { name: annotationReaction, author: annotationReactionAuthor }
+                  : null,
+              };
+              body.bind(entry, "body");
+              return entry;
+            }),
           )
       : Promise.resolve([]),
   ]);
@@ -2887,14 +2922,19 @@ export async function buildPaperclipWakePayload(input: {
   for (const comment of comments) {
     const row = parkedHeld.includes(String(comment.id)) && !parkedWithheld.includes(String(comment.id)) ? commentsById.get(String(comment.id)) : undefined;
     if (!row) continue;
-    const full = maskForProvider((input.exposeLowTrustRaw ? row : sanitizeQuarantinedCommentForHigherTrust(row)).body);
+    const source = (input.exposeLowTrustRaw ? row : sanitizeQuarantinedCommentForHigherTrust(row)).body;
+    const full = maskForProvider(source);
     const limit = Math.min(16_000, parkedRoom);
     if (full.length > limit && limit < 16_000) {
       parkedWithheld.push(row.id);
       continue;
     }
-    const cut = limit > 0 && /[\uD800-\uDBFF]/.test(full.charAt(limit - 1)) ? limit - 1 : limit;
-    comment.body = full.length > limit ? `${full.slice(0, cut)}\n(Truncated here. Read comment ${row.id} on the task for the rest.)` : full;
+    const excerpt = (text: string) => {
+      return text.length > limit ? `${providerTextPrefix(text, limit)}\n(Truncated here. Read comment ${row.id} on the task for the rest.)` : text;
+    };
+    comment.body = excerpt(full);
+    bindProviderField(providerExcerpts, comment, "body", mask => excerpt(mask(source)));
+    bindProviderField(providerExcerpts, comment, "bodyTruncated", mask => mask(source).length > limit);
     comment.bodyTruncated = full.length > limit;
     parkedRoom -= Math.min(full.length, limit);
   }
@@ -2933,6 +2973,7 @@ export async function buildPaperclipWakePayload(input: {
   const [planReviewContext, documentReviewContext] = await Promise.all([
     issueId && (!conversationMode || resolvedPlanInteraction)
       ? buildPlanReviewContext({
+          ...excerpts,
           db: input.db,
           companyId: input.companyId,
           issueId,
@@ -2944,6 +2985,7 @@ export async function buildPaperclipWakePayload(input: {
       : Promise.resolve(null),
     issueId && !conversationMode
       ? buildDocumentReviewContext({
+          ...excerpts,
           db: input.db,
           companyId: input.companyId,
           issueId,
@@ -3016,6 +3058,7 @@ export async function buildPaperclipWakePayload(input: {
         }))
     : [];
   const addressedInteraction = await readAddressedInteractionWake({
+    ...excerpts,
     db: input.db,
     companyId: input.companyId,
     agentId: input.agentId,
@@ -3043,6 +3086,7 @@ export async function buildPaperclipWakePayload(input: {
       eq(issueAttachments.companyId, input.companyId), eq(issueAttachments.issueId, issueId),
       inArray(issueAttachments.issueCommentId, retryPersonIds),
     )).limit(1) : [];
+  const summary = safeContinuationSummary ? providerExcerpt(excerpts, safeContinuationSummary.body, 4_000) : null;
   const payload = {
     reason: readNonEmptyString(input.contextSnapshot.wakeReason),
     addressedInteraction,
@@ -3085,38 +3129,7 @@ export async function buildPaperclipWakePayload(input: {
           workMode: issueSummary.workMode,
         }
       : null,
-    agentMessage: agentMessageText
-      ? {
-          text: agentMessageText,
-          source: readNonEmptyString(agentMessage.source),
-          pluginKey: readNonEmptyString(agentMessage.pluginKey),
-          sessionId: readNonEmptyString(agentMessage.sessionId),
-          ...(Array.isArray(agentMessage.untrustedToolResults)
-            ? {
-                untrustedToolResults: agentMessage.untrustedToolResults
-                  .slice(0, 8)
-                  .map((value) => {
-                    const result = parseObject(value);
-                    return {
-                      actionRequestId:
-                        sanitizeAgentSessionMessageText(
-                          result.actionRequestId,
-                        ) ?? "",
-                      toolName:
-                        sanitizeAgentSessionMessageText(result.toolName) ?? "",
-                      resultSummary:
-                        sanitizeAgentSessionMessageText(result.resultSummary) ??
-                        "",
-                      error: sanitizeAgentSessionMessageText(result.error),
-                      declineReason: sanitizeAgentSessionMessageText(
-                        result.declineReason,
-                      ),
-                    };
-                  }),
-              }
-            : {}),
-        }
-      : null,
+    agentMessage: session,
     childIssueSummaries: Array.isArray(
       input.contextSnapshot.childIssueSummaries,
     )
@@ -3196,15 +3209,12 @@ export async function buildPaperclipWakePayload(input: {
       Object.keys(executionStage).length > 0 ? executionStage : null,
     taskWatchdog: (input.contextSnapshot.taskWatchdog ?? null) as unknown,
     skillTest: (input.contextSnapshot.paperclipSkillTest ?? null) as unknown,
-    continuationSummary: safeContinuationSummary
+    continuationSummary: safeContinuationSummary && summary
       ? {
           key: safeContinuationSummary.key,
           title: safeContinuationSummary.title,
-          body:
-            safeContinuationSummary.body.length > 4_000
-              ? safeContinuationSummary.body.slice(0, 4_000)
-              : safeContinuationSummary.body,
-          bodyTruncated: safeContinuationSummary.body.length > 4_000,
+          body: summary.text,
+          bodyTruncated: summary.truncated,
           sourceTrust: safeContinuationSummary.sourceTrust ?? null,
           updatedAt: safeContinuationSummary.updatedAt.toISOString(),
         }
@@ -3230,7 +3240,8 @@ export async function buildPaperclipWakePayload(input: {
     truncated: payloadTruncated,
     fallbackFetchNeeded: payloadTruncated || missingCommentCount > 0,
   };
-  // The whole payload once more (annotations and anything not clipped above), with the same values.
+  if (payload.issue) description?.bind(payload.issue, "description");
+  if (payload.continuationSummary) summary?.bind(payload.continuationSummary, "body");
   return maskForProvider(payload);
 }
 

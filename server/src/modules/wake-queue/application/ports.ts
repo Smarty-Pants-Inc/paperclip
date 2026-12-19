@@ -91,6 +91,8 @@ export type DeferredWakeCandidate = {
   wakeReason: string | null;
   /** Exact failed-chat retry authority revalidated by the transaction-bound adapter. */
   authorizedFailedChatRetry?: boolean;
+  /** A deferred run-detail click: undefined if absent, null if no longer authorized. */
+  authorizedRunRetryId?: string | null;
 };
 
 export type PromoteDeferredWakeInput = {
@@ -106,8 +108,9 @@ export type PromoteDeferredWakeInput = {
   payload: Record<string, unknown>;
   responsibleUserId: string;
   sessionBefore: string | null;
-  /** Only a proven failed-chat retry may retain its original retry lineage. */
+  /** Only the transaction's verified chat or run-detail source carries retry lineage. */
   authorizedFailedChatRetry?: boolean;
+  authorizedRunRetryId?: string | null;
   now: Date;
 };
 
