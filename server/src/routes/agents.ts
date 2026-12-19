@@ -2963,7 +2963,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
     req: Request,
     targetAgent: { id: string; companyId: string },
     targetKeys: string[],
-    primaryPeerOperation: "instructions" | "profile",
+    primaryPeerOperation?: "instructions" | "profile",
   ) {
     if (!hasCompanyAccess(req, targetAgent.companyId)) {
       throw notFound("Agent not found");
@@ -3015,7 +3015,8 @@ function inlineAgentFileMimeType(filename: string): string | null {
       req,
       targetAgent,
       [agentInstructionsChangeTargetKey(targetAgent.id)],
-      "instructions",
+      // Peer editing does not authorize deletion. Keep the ordinary grants and consent checks.
+      req.method === "DELETE" ? undefined : "instructions",
     );
   }
 

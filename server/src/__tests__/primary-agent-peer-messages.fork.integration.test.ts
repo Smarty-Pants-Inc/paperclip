@@ -1,5 +1,5 @@
 // test-budget:allow-standalone-db: exercise the authenticated agent routes and the company and private project boundaries together.
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
@@ -10,6 +10,7 @@ import {
 import type { Request } from "express";
 import { createLocalAgentJwt } from "../agent-auth-jwt.js";
 import { assertMayWriteConversation, gatedIssueById } from "../routes/primary-agent-gates.js";
+import { agentFileStore } from "../services/agent-file-store.js";
 import {
   authorizationService, canActorReadIssuePrivacy, canActorReadProjectPrivacy, issueReadSqlCondition, projectReadSqlCondition,
 } from "../services/authorization.js";
@@ -400,6 +401,47 @@ describe.skipIf(!recoveryPostgresSupport.supported)("primary agents acting for d
       expect((await responseFor(path)).status, `read ${path}`).toBe(200);
       expect.soft((await responseFor(path, undefined, "DELETE")).status, `delete ${path}`).toBe(404);
     }
+  });
+
+  it.each(["route", "store"])("peer instructions do not authorize file deletion via the %s", async via => {
+    const { companyId, agentId, peer, person, runId, sender, responseFor } = await conversation("owner", "open");
+    const { db } = server;
+    await db.insert(instanceUserRoles).values({ userId: person, role: "instance_admin" });
+    const cookie = await server.humanSession(person);
+    const file = `/agents/${peer}/instructions-bundle/file`;
+    const board = (suffix: string, body?: object) => fetch(`${server.apiUrl}/api${file}${suffix}`, {
+      method: body ? "PUT" : "GET", body: body ? JSON.stringify(body) : undefined,
+      headers: { "Content-Type": "application/json", Cookie: cookie, Origin: server.apiUrl },
+    });
+    const path = "notes/kept.md", content = randomUUID();
+    expect((await board("", { path: "AGENTS.md", content: "Instructions", baseRevisionId: null })).status).toBe(200);
+    expect((await board("", { path, content, baseHash: null })).status).toBe(200);
+    const query = `?path=${encodeURIComponent(path)}`;
+    const baseHash = createHash("sha256").update(content).digest("hex");
+    const remove = () => responseFor(`${file}${query}&baseHash=${baseHash}`, undefined, "DELETE");
+    expect((await responseFor(file + query)).status).toBe(200);
+    if (via === "route") {
+      expect.soft((await remove()).status).toBe(403);
+    } else {
+      await expect.soft(agentFileStore(db).write({ companyId, agentId: peer, path, bytes: null, baseHash }, {
+        type: "agent", source: "agent_jwt", companyId, agentId, runId, onBehalfOfUserId: sender,
+      })).rejects.toMatchObject({ status: 403 });
+    }
+    expect(await (await board(query)).text()).toContain(content);
+
+    // The target's own person with ordinary configure grants can still remove the file.
+    await db.update(userCompanyPreferences).set({ primaryAgentId: null }).where(and(
+      eq(userCompanyPreferences.companyId, companyId), eq(userCompanyPreferences.userId, person)));
+    await db.update(userCompanyPreferences).set({ primaryAgentId: peer }).where(and(
+      eq(userCompanyPreferences.companyId, companyId), eq(userCompanyPreferences.userId, sender)));
+    await db.insert(companyMemberships).values({ companyId, principalType: "agent", principalId: agentId,
+      status: "active", membershipRole: "member" }).onConflictDoNothing();
+    for (const [principalType, principalId] of [["agent", agentId], ["user", sender]] as const) {
+      await db.insert(principalPermissionGrants).values({ companyId, principalType, principalId,
+        permissionKey: "agents:configure" }).onConflictDoNothing();
+    }
+    expect((await remove()).status).toBe(200);
+    expect((await board(query)).status).toBe(404);
   });
 
   const authorityCases = [
