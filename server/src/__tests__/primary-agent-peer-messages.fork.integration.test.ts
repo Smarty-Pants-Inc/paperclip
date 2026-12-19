@@ -511,6 +511,15 @@ describe.skipIf(!recoveryPostgresSupport.supported)("primary agents acting for d
       expect((await responseFor(`/issues/${task}/access-grants/${saved.id}/revoke`, {})).status).toBe(200);
     }
     if (allowed) {
+      // Managing access to private work is not authority to publish it or detach it from its project.
+      for (const id of [personal, task]) {
+        const result = await responseFor(`/issues/${id}`, { visibility: "open" }, "PATCH");
+        expect.soft(result.status, "publishing requires ordinary authority").toBe(403);
+        await result.body?.cancel();
+        const [kept] = await db.select({ visibility: issues.visibility, projectId: issues.projectId })
+          .from(issues).where(eq(issues.id, id));
+        expect.soft(kept).toEqual({ visibility: "private", projectId: id === personal ? projectId : null });
+      }
       // Losing the primary selection revokes the new reach on the very next request, even in this same run.
       await db.update(userCompanyPreferences).set({ primaryAgentId: null }).where(and(
         eq(userCompanyPreferences.companyId, companyId), eq(userCompanyPreferences.userId, sender)));
