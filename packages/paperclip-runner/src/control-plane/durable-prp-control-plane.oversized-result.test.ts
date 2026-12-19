@@ -26,7 +26,7 @@ const expectedRunnerDigest = `sha256:${"a".repeat(64)}`;
 
 // Over one PRP command (maxCommandBytes, 522,240 bytes with its envelope).
 const marker = "PRIVATE-OVERSIZED-RESULT-";
-const oversizedResult = () => ({ privateContent: marker.repeat(Math.ceil(600_000 / marker.length)) });
+const oversizedResult = () => ({ z: "λ", privateContent: marker.repeat(Math.ceil(600_000 / marker.length)), a: 1 });
 
 type Frame = Record<string, unknown>;
 
@@ -196,6 +196,10 @@ function expectBoundedErrorResult(command: Frame | null): void {
   expect(Object.keys(result.error).sort()).toEqual(["code", "message", "retryable"]);
   expect(result.error.message).toMatch(/^list_agents completed, but its result is larger than one tool result can carry/);
   expect(Buffer.byteLength(JSON.stringify(command))).toBeLessThan(4_096);
+  const bytes = Buffer.from(JSON.stringify(oversizedResult()));
+  expect(((command!.payload as Frame).payload as Frame).originalNotReturned).toEqual({
+    bytes: bytes.length, sha256: createHash("sha256").update(bytes).digest("hex"),
+  });
 }
 
 function expectNoContent(core: DurablePrpControlPlane, runner: Runner): void {
