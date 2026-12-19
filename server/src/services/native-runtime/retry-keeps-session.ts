@@ -65,9 +65,14 @@ async function canResumeLostContinuation(tx: Db, run: typeof heartbeatRuns.$infe
  * older pointer, or a session already refused as unusable, leaves Retry stock.
  * It only withdraws the Retry's own fresh request: stock preparation (workspace, configuration, credential identity,
  * deleted content), checkpoint selection, the sandbox and the provider still decide whether the session resumes. */
-export async function retryKeepsSession(tx: Db, input: {
-  companyId: string; issueId: string; agentId: string; adapterType: string; sourceRunId: string;
-}): Promise<boolean> {
+export async function retryKeepsSession(tx: Db, input: RetrySource): Promise<boolean> {
+  return await retrySessionDecision(tx, input) === true;
+}
+
+type RetrySource = { companyId: string; issueId: string; agentId: string; adapterType: string; sourceRunId: string };
+
+/** Only the crash disposition worker waits for publication. An ordinary Retry still needs a positive proof now. */
+export async function retrySessionDecision(tx: Db, input: RetrySource): Promise<boolean | "awaiting_publication"> {
   if (input.adapterType !== "paperclip_runner") return false;
   const [source] = await tx.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, input.companyId),
     eq(heartbeatRuns.id, input.sourceRunId), eq(heartbeatRuns.agentId, input.agentId))).limit(1);
@@ -101,5 +106,6 @@ export async function retryKeepsSession(tx: Db, input: {
     .from(agentTaskSessions).where(and(eq(agentTaskSessions.companyId, input.companyId),
       eq(agentTaskSessions.agentId, input.agentId), eq(agentTaskSessions.adapterType, input.adapterType),
       eq(agentTaskSessions.taskKey, input.issueId))).limit(1);
-  return saved?.lastRunId === source.id && record(saved.params).sessionId === sessionId;
+  if (!saved || record(saved.params).sessionId !== sessionId) return false;
+  return saved.lastRunId === source.id ? true : "awaiting_publication";
 }

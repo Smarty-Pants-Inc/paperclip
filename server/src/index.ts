@@ -601,7 +601,7 @@ async function startServerWithDatabaseTeardown(
     const migrationUrl = startupConfig.databaseMigrationUrl ?? startupConfig.databaseUrl;
     migrationSummary = await ensureMigrations(migrationUrl, "PostgreSQL");
 
-    db = createDb(startupConfig.databaseUrl, serverDatabaseClientOptions());
+    db = createDb(startupConfig.databaseUrl, { ...serverDatabaseClientOptions(), requestPool: !mayOwnRuns });
     pluginMigrationDb = startupConfig.databaseMigrationUrl ? createDb(startupConfig.databaseMigrationUrl) : db;
     shareCrossProcessWorkSignals(pluginMigrationDb, db);
     logger.info("Using external PostgreSQL via DATABASE_URL/config");
@@ -809,7 +809,7 @@ async function startServerWithDatabaseTeardown(
       autoApply: shouldAutoApplyFirstRunMigrations,
     });
   
-    db = createDb(embeddedConnectionString, serverDatabaseClientOptions());
+    db = createDb(embeddedConnectionString, { ...serverDatabaseClientOptions(), requestPool: !mayOwnRuns });
     pluginMigrationDb = db;
     logger.info("Embedded PostgreSQL ready");
     activeDatabaseConnectionString = embeddedConnectionString;

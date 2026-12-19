@@ -58,7 +58,9 @@ import { isRunnerRevisionMismatch, RUNNER_REVISION_MISMATCH_CODE, RUNNER_REVISIO
 import { readPluginTaskError } from "../environment-task-runtime.js";
 import { isStorageUnavailableError, STORAGE_CREDENTIALS_REJECTED_MESSAGE, STORAGE_UNAVAILABLE_CODE, STORAGE_UNAVAILABLE_EXHAUSTED_MESSAGE, STORAGE_UNAVAILABLE_MESSAGE, STORAGE_UNAVAILABLE_RETRY, storageUnavailableHeldMessage, storageUnavailableMessage } from "../../storage/storage-unavailable.js";
 import { type RunSessionOutcome, resolveNextSessionState, normalizeUsageTotals, resolveCacheAdjustedCostUsd, resolveLedgerBiller, resolveLedgerCostStatus, normalizeLedgerBillingType, shouldResetTaskSessionForWake } from "./run-state.js";
-import { nativeSessionUntouchedByRun } from "../fresh-continuation-fallback.js";
+import { expediteFreshContinuationChecks, nativeSessionUntouchedByRun } from "../fresh-continuation-fallback.js";
+import { NATIVE_PROVIDER_CRASH_HOLD_CAUSE } from "../native-runtime/native-terminal-hold.js";
+import { NATIVE_CHECKPOINT_RESUME_REFUSED } from "../native-runtime/native-checkpoint-resume-stop.js";
 import { readGitConnectionFailure } from "../git-connection-failure.js";
 import { CONFIGURATION_INCOMPLETE_FAILURE_CODE, ConfigurationIncompleteFailure } from "./run-preparation.js";
 import { isWorkspaceValidationFailedRun, isWorkspaceValidationFailure, attachPaperclipSessionMetadataToSessionParams, sessionConfigMetadataOwingNotice } from "./workspaces.js";
@@ -71,6 +73,7 @@ import { reportRunFailure } from "../run-failure-report.js";
 import { accountRunCost } from "../run-cost-accounting.js";
 import { forgetSessionsOfDeletedRun, RUN_CONTENT_DELETED_MARKER } from "../tool-access/connections/run-session-reset.js";
 import { forgetHandoffAfterDeletedRuns } from "../tool-access/connections/run-copies.js";
+import { chatProseBesideCardEnabled, COMMENTARY_BEFORE_OWN_CARD, displayOnlyDecision, findCommentaryBeforeOwnCard } from "../chat-prose-beside-card.js";
 import { isConversation, settleConversationTurn } from "../agent-conversations.js";
 import { legacyExecutionNeedsReconciliationWithEvidence } from "../legacy-execution-recovery.js";
 import { findTemporaryRepositoryError } from "../repository-busy-error.js";
@@ -1074,20 +1077,11 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       let resolvedPresentationDecision: RunPresentationDecision | null =
         null;
       try {
-        const finalAgentMessage =
+        let finalAgentMessage =
           await measureRunPhase("response.resolve", () => findLatestCompletedFinalAgentMessage(
             livenessRun.id,
             livenessRun.companyId,
           ));
-        const existingRunComment = issueId
-          ? await measureRunPhase("response.resolve", () => findRunIssueComment(
-              livenessRun.id,
-              livenessRun.companyId,
-              issueId,
-              persistedResultJson,
-              finalAgentMessage?.replyKey,
-            ))
-          : null;
         const externalChatPresentationCandidate = isChatOriginPublicationCandidate(livenessRun.contextSnapshot);
         const externalChatPresentationAuthorization =
           issueId && externalChatPresentationCandidate
@@ -1104,6 +1098,21 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
         const responseResultJson = livenessRun.runtimeMode === "native"
           ? await measureRunPhase("response.resolve", () => withAcceptedNativeResult(db, livenessRun, persistedResultJson))
           : persistedResultJson;
+        // A parked turn has no final. Use the same display text and request key as recovery.
+        const sessionId = livenessRun.nativeSessionId;
+        if (!finalAgentMessage && issueId && sessionId && !skipRunIssueComment && !externalChatPresentationContext &&
+            livenessRun.runtimeMode === "native" && livenessRun.status === "succeeded" && isConversation(issueContext) &&
+            chatProseBesideCardEnabled() && parseObject(responseResultJson?.nativeResult).reportedWorkDisposition === "yielded" &&
+            await hasChatRunOwnedProviderInteraction(db, { companyId: livenessRun.companyId, issueId, runId: livenessRun.id })) {
+          finalAgentMessage = await measureRunPhase("response.resolve", () => findCommentaryBeforeOwnCard(db, {
+            companyId: livenessRun.companyId, runId: livenessRun.id, agentId: livenessRun.agentId, sessionId, resultJson: livenessRun.resultJson,
+          }));
+        }
+        const existingRunComment = issueId
+          ? await measureRunPhase("response.resolve", () => findRunIssueComment(
+              livenessRun.id, livenessRun.companyId, issueId, persistedResultJson, finalAgentMessage?.replyKey,
+            ))
+          : null;
         const resolved = resolveHeartbeatRunResponse({
           resultJson: responseResultJson,
           interactionOwnsResponse: Boolean(issueId && readAcceptedTaskContinuationSummary(persistedResultJson) &&
@@ -1122,6 +1131,8 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
               finalizationReasonCode: persistedResultJson?.finalizationReasonCode,
             })),
           nativeConversationFinalResponse: livenessRun.runtimeMode === "native" && isConversation(issueContext),
+          chatProseBesideCard: livenessRun.runtimeMode === "native" && isConversation(issueContext)
+            && chatProseBesideCardEnabled(),
           nativeFinalAnswer: livenessRun.runtimeMode === "native",
           runComments: issueId && existingRunComment && finalAgentMessage && livenessRun.runtimeMode === "native"
             ? await db.select({ id: issueComments.id, body: issueComments.body, presentation: issueComments.presentation,
@@ -1144,6 +1155,8 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
               CHAT_RUN_PRESENTATION_AUTHORIZATION_REASON,
         });
         let presentationDecision = resolved.decision;
+        // Prose written before the card is shown beside it and is no reply: no completion report, no decision comment.
+        const displayOnly = finalAgentMessage?.reasonCode === COMMENTARY_BEFORE_OWN_CARD;
         const candidate = finalAgentMessage?.stopMarker;
         const stopMarker = candidate && presentationDecision.chosenSource === "final_agent_message" &&
           presentationDecision.sourceEventId === candidate.sourceEventId &&
@@ -1177,6 +1190,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
           : null;
         if (sameRunAnswer) presentationDecision = { ...presentationDecision, commentAction: "reuse", commentId: sameRunAnswer.id,
           reasonCodes: [...presentationDecision.reasonCodes, "same_run_comment_is_final_answer"] };
+        if (displayOnly && presentationDecision.commentAction === "reuse") presentationDecision = displayOnlyDecision(presentationDecision);
         if (stopMarker && presentationDecision.commentAction === "reuse") {
           const prior = runPresentationDecisionSchema.safeParse(livenessRun.resultJson?.presentationDecision);
           if (prior.success && prior.data.commentAction === "create" && prior.data.chosenSource === "final_agent_message" &&
@@ -1226,11 +1240,13 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
             }));
           const scope = { companyId: livenessRun.companyId, runId: livenessRun.id, issueId };
           const actor = { agentId: agent.id, runId: livenessRun.id };
-          const options = { authorizationReason: presentationAuthorizationReason, completionReply: true };
+          // Display text must not acknowledge a queued completion report.
+          const options = displayOnly && finalAgentMessage?.replyKey
+            ? { authorizationReason: presentationAuthorizationReason, clientRequestId: finalAgentMessage.replyKey }
+            : { authorizationReason: presentationAuthorizationReason, completionReply: true };
           const body = resolved.text;
           const materialized = (commentId: string): RunPresentationDecision => ({
-            ...presentationDecision,
-            commentId,
+            ...(displayOnly ? displayOnlyDecision(presentationDecision) : { ...presentationDecision, commentId }),
             reasonCodes: [...presentationDecision.reasonCodes, "resolved_response_materialized"],
           });
           const comment = await measureRunPhase("response.add_comment", async () => {
@@ -1282,7 +1298,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
               logger.warn({ err, runId: livenessRun.id }, "run presentation decision not saved before the reply was announced");
             }
           }
-          if (presentationDecision.commentAction === "create") await measureRunPhase("response.activity", () => logActivity(db, {
+          if (presentationDecision.commentAction === "create" || displayOnly) await measureRunPhase("response.activity", () => logActivity(db, {
             companyId: livenessRun.companyId,
             actorType: "agent",
             actorId: agent.id,
@@ -2068,9 +2084,12 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
         // A native run that failed only on a controller's lease or hand-over, before any provider turn, ran nothing in
         // the task's session. The session the task names stays as it is, whatever this attempt prepared, unless the
         // run's own wake asked for a fresh session.
-        const sessionUntouched = taskKey && !goalCheckpointSession.current
+        // A refused crash resume never opened a turn. Re-publishing the pointer
+        // from preparation would undo a concurrent Reset Sessions or a new writer.
+        const sessionUntouched = (livenessRun.contextSnapshot?.requireSameSession === true &&
+          nativeTerminalFailureCode === NATIVE_CHECKPOINT_RESUME_REFUSED) || (taskKey && !goalCheckpointSession.current
           && !shouldResetTaskSessionForWake(livenessRun.contextSnapshot)
-          && await nativeSessionUntouchedByRun(db, { ...livenessRun, errorCode: failureErrorCode }).catch(() => false);
+          && await nativeSessionUntouchedByRun(db, { ...livenessRun, errorCode: failureErrorCode }).catch(() => false));
         if (
           taskKey && !sessionUntouched &&
           (goalCheckpointSession.current ||
@@ -2083,6 +2102,8 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
             agentId: agent.id,
             adapterType: agent.adapterType,
             taskKey,
+            ...(nativeTerminalFailureCode === NATIVE_PROVIDER_CRASH_HOLD_CAUSE && livenessRun.driverKind === "pi_rpc" && taskSession
+              ? { expectedSession: { id: taskSession.id, lastRunId: taskSession.lastRunId } } : {}),
             // A goal checkpoint's record was taken mid-run; the run's record is taken now, over all of its people.
             sessionParamsJson: attachPaperclipSessionMetadataToSessionParams(
               goalCheckpointSession.current?.params ?? previousSessionParams,
@@ -2100,6 +2121,12 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
             lastRunId: failedRun.id,
             lastError: message,
           });
+          // Disposition may have locked the task before the failure wrote its session link.
+          // Recheck after the upsert commits, never on the prior run's pointer.
+          if (nativeTerminalFailureCode === NATIVE_PROVIDER_CRASH_HOLD_CAUSE && livenessRun.driverKind === "pi_rpc" && issueId) {
+            await db.transaction(tx => expediteFreshContinuationChecks(tx as unknown as Db,
+              { companyId: agent.companyId, issueId, runId: failedRun.id }));
+          }
         }
       }
     } finally {

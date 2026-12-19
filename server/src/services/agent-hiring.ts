@@ -7,8 +7,8 @@ import { notifyAttentionRetentionWork } from "./retention-work-notifications.js"
 import { notifySkillVersionRetention, notifySkillVersionPinChange } from "./skill-version-retention-notifications.js";
 import { agentAppearanceSchema, randomAgentAppearance } from "@paperclipai/shared";
 import { normalizePaperclipRunnerAdapterConfig } from "@paperclipai/adapter-utils/server-utils";
-import { agents, toolConnectionInstalls, principalPermissionGrants, type Db } from "@paperclipai/db";
-import { eq } from "drizzle-orm";
+import { agents, toolConnections, toolConnectionInstalls, principalPermissionGrants, type Db } from "@paperclipai/db";
+import { and, eq, inArray, sql } from "drizzle-orm";
 import { unprocessable } from "../errors.js";
 import { agentRecordQueries, isPlainRecord, configPatchFromApprovalPayload, normalizeRuntimeConfigForNewAgent,
   deduplicateAgentName, type CreateAgentData, type CreateAgentOptions, type AgentConfigurationPatch, type AgentHireRecord } from "../lib/agent-records.js";
@@ -18,6 +18,7 @@ import { readBuiltInAgentMarker } from "../lib/built-in-agent-metadata.js";
 import { secretService, assertClaudeOAuthBindingInvariant } from "./secrets.js";
 import { agentCredentialService } from "./agent-credentials.js";
 import { agentIdentityService } from "./agent-identity.js";
+import { hireMaySetPrimary } from "../lib/request-attribution.js";
 import { initializePrimaryAgent } from "./primary-agent.js";
 import { resolveAgentRunnerTaskDriverForCompany, resolveNewAgentRunnerForCompany } from "./agent-runner-selection.js";
 import { instanceSettingsService } from "./instance-settings.js";
@@ -113,6 +114,11 @@ export async function initializeAgentHire(txDb: Db, created: AgentHireRecord, op
   if (options?.aiConnectionInstall) {
     const install = options.aiConnectionInstall;
     const connectionIds = [...new Set([install.connectionId, ...(install.memberConnectionIds ?? [])])];
+    const [assigned] = await tx.select({ id: toolConnections.id }).from(toolConnections).where(and(
+      eq(toolConnections.companyId, companyId), inArray(toolConnections.id, connectionIds),
+      eq(toolConnections.connectionPurpose, "ai"), sql`${toolConnections.config}->'ai'->>'agyOsUser' IS NOT NULL`,
+    )).limit(1);
+    if (assigned) throw unprocessable("An agy sign-in cannot be installed during hiring.");
     await tx.insert(toolConnectionInstalls).values(connectionIds.map(connectionId => ({
       companyId, connectionId,
       targetType: "agent" as const, targetId: created.id,
@@ -120,7 +126,7 @@ export async function initializeAgentHire(txDb: Db, created: AgentHireRecord, op
     }))).onConflictDoNothing();
   }
   await agentCredentialService(txDb).syncAgentSecretBindings(created, txDb);
-  if (!options?.setupOnly && options?.createdByUserId && !readBuiltInAgentMarker(created.metadata)) {
+  if (!options?.setupOnly && options?.createdByUserId && hireMaySetPrimary(options.createdByUserId) && !readBuiltInAgentMarker(created.metadata)) {
     await initializePrimaryAgent(txDb, companyId, options.createdByUserId, created.id);
   }
 }

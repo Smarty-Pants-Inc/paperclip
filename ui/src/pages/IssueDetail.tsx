@@ -40,7 +40,7 @@ import { isPreviousServerStopCause, WorkspaceExportRecovery } from "../component
 import { DispositionRecoveryProvider } from "../components/DispositionRecoveryNotice";
 import { AgentAvatar } from "@/components/AgentAvatar";
 import { mergeComposerRunSettings, type ComposerRunSettings } from "@/components/task-chat/composer-run-settings";
-import { loadDraftSubmission, type ChatSendDelivery } from "@/lib/composer-draft";
+import { loadDraftSubmission, postedChatDelivery, type ChatSendDelivery } from "@/lib/composer-draft";
 import { AgentIdentity } from "@/components/AgentIdentity";
 import { clearLegacyChatMessageRequests } from "@/lib/chat-message-request";
 import { isOnboardingWelcomeChoice, OnboardingWelcomeContext, type WelcomeAnimation } from "@/lib/onboarding-chat";
@@ -545,7 +545,8 @@ type ActionableIssueThreadInteraction =
   | RequestCheckboxConfirmationInteraction;
 type ResolveRecoveryActionOutcome =
   "restored" | "false_positive" | "blocked" | "cancelled";
-type OptimisticChatComment = OptimisticIssueComment & { chatDeliveryPreview?: "steer" | "interrupt" };
+/** chatDeliveryPreview: the delivery the send asked for (Steer, Queue or Interrupt), until the server answers. */
+type OptimisticChatComment = OptimisticIssueComment & { chatDeliveryPreview?: "steer" | "queue" | "interrupt" };
 type IssueDetailComment = (IssueComment | OptimisticChatComment) & {
   serverCreatedAt?: Date | string;
   questionReceipt?: AskUserQuestionsInteraction;
@@ -3293,6 +3294,8 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
             onInterruptQueued={interruptQueuedComments}
             queuedCommentQueue={visibleQueuedCommentQueue}
             chatSteeringDisposition={authoritativeQueuedCommentQueue?.steeringDisposition}
+            chatDeliveryHeld={Boolean(authoritativeQueuedCommentQueue?.queueId || authoritativeQueuedCommentQueue?.executionWait ||
+              authoritativeQueuedCommentQueue?.entries.some(entry => entry.automaticHold))}
             sentCommentIds={sentCommentIds}
             hiddenThreadCommentIds={hiddenThreadCommentIds}
             hiddenQueuedCommentIds={hiddenQueuedCommentIds}
@@ -6017,9 +6020,8 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
         assertCurrentAccount();
         queryClient.setQueryData(queryKeys.issues.detail(writableIssueId), updated);
       }
-      const explicitDelivery = chatDelivery && chatDelivery.mode !== "steer"
-        ? { mode: chatDelivery.mode, runId: chatDelivery.runId }
-        : undefined;
+      // Only a person's pick is posted; with none, the server applies the agent's own default.
+      const explicitDelivery = postedChatDelivery(chatDelivery);
       // The composer sends the person's exact text; the server must not decode a
       // literal `\n` in it (a single-line command or a Windows path).
       return issuesApi.addComment(writableIssueId, body, reopen, interrupt, attachmentIds, clientRequestId ?? createUuid(), nativeCommand, explicitDelivery, true, resubmitted);
@@ -6056,8 +6058,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
 
       if (optimisticComment) {
         commentSubmissionTimes.current.set(optimisticComment.clientId, optimisticComment.createdAt);
-        const preview = chatDelivery?.mode === "queue" ? undefined : chatDelivery?.mode;
-        setOptimisticComments((current) => [...current, { ...optimisticComment, clientRequestId, chatDeliveryPreview: preview }]);
+        setOptimisticComments((current) => [...current, { ...optimisticComment, clientRequestId, chatDeliveryPreview: chatDelivery?.mode }]);
       }
       if (previousIssue) {
         queryClient.setQueryData(

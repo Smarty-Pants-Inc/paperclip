@@ -19,7 +19,7 @@ import {
   statusDecisions,
   type Db,
 } from "@paperclipai/db";
-import { readRemoteWorkspaceAuthority, type TaskInterruptionPresentation } from "@paperclipai/shared";
+import { isUuidLike, readRemoteWorkspaceAuthority, type TaskInterruptionPresentation } from "@paperclipai/shared";
 import { logger } from "../../middleware/logger.js";
 import { hasCommittedNativeBoardResponseWait } from "../native-runtime/native-board-response-wait.js";
 import { hasCommittedNativeResponseWakeWait } from "../native-runtime/native-response-wake-wait.js";
@@ -48,8 +48,11 @@ import { ASSIGNED_WORK_CONTINUED_ACTION, PAUSED_FOR_AUTOMATIC_WORK, taskAutomati
 import { automaticRunCreationHeldUntil, readAutomaticWorkStatus, reserveAutomaticRunCreation } from "./automatic-run-brake.js";
 import { isReattachPhaseActive, reattachPhaseRecheckAt } from "../heartbeat/run-admission.js";
 import { wakeBecameFreshContinuation } from "./wake-became-fresh-continuation.js";
-import { continueSweepTaskFromSavedWork } from "./sweep-saved-work-continuation.js";
+import { continueSweepTaskFromSavedWork, listContinuableRefusedChatIssueIds } from "./sweep-saved-work-continuation.js";
 import { personStopOutcome } from "../person-stop-result.js";
+import { runStopPresentationJson } from "../run-cancellation.js";
+import { originalWorkspaceWaiter, readWorkspaceWait, staleWorkspaceHolderId } from "./workspace-wait.js";
+import type { WakeupOptions } from "../heartbeat/run-preparation.js";
 import { isSetupFailureBeforeProviderWork, setupFailureBeforeProviderWorkSql } from "../continuation-cause.js";
 import { STRANDED_CONTINUATION_MAX_AGE_MS, STRANDED_KIND, STRANDED_PRE_PROVIDER_SETUP_MAX_AGE_MS, strandedHoldContinuesAutomatically,
   type StrandedHoldRun } from "./stranded-hold-continuation.js";
@@ -104,7 +107,7 @@ const NATIVE_PENDING_RECOVERY_STATES = ["awaiting_evidence", "awaiting_runner_re
 const PROVIDER_LIMIT_CAUSES = ["provider_quota", "native_provider_usage_limit"];
 
 type IssueRow = Pick<typeof issues.$inferSelect, "id" | "companyId" | "status" | "assigneeAgentId" | "assigneeUserId" | "hiddenAt"
-  | "blockedTransitionAt" | "updatedAt" | "unblockDescriptor" | "monitorNextCheckAt" | "conversationAgentId" | "originKind"
+  | "blockedTransitionAt" | "updatedAt" | "unblockDescriptor" | "monitorNextCheckAt" | "conversationAgentId" | "conversationSessionGeneration" | "originKind"
   | "projectId" | "statusVersion" | "executionState" | "identifier" | "createdAt" | "blockedOwnerNotifiedAt">;
 
 /** TS twin of `latestRunFailedBeforeProviderWork` for the loaded facts. */
@@ -114,8 +117,25 @@ function chatFailedBeforeProviderWork(latest: RunRow | null, issue: Pick<IssueRo
   return isSetupFailureBeforeProviderWork({ errorCode: latest.errorCode, resultJson: latest.resultJson });
 }
 
+/** TS twin of `latestRunRefusedAtDispatch` for the loaded facts. */
+function chatRefusedAtDispatch(latest: RunRow | null, issue: Pick<IssueRow, "assigneeAgentId">, at: Date): boolean {
+  if (!latest || latest.status !== "cancelled" || latest.startedAt != null || latest.agentId !== issue.assigneeAgentId
+    || latest.errorCode !== "execution_reconciliation_required" || !latest.finishedAt) return false;
+  return at.getTime() - new Date(latest.finishedAt).getTime() < STRANDED_CONTINUATION_MAX_AGE_MS;
+}
+
 type RunRow = Pick<typeof heartbeatRuns.$inferSelect, "id" | "status" | "agentId" | "runtimeMode" | "errorCode" | "error" | "finishedAt"
-  | "scheduledRetryAt" | "controllerBootId" | "controllerLeaseExpiresAt" | "controllerProcess" | "resultJson"> & { issueId: string };
+  | "scheduledRetryAt" | "controllerBootId" | "controllerLeaseExpiresAt" | "controllerProcess" | "resultJson"> & {
+  issueId: string;
+  workspaceHolderId?: string | null;
+  workspaceWaiterId?: string | null;
+  startedAt?: Date | null;
+};
+
+function responseWaitCandidate(run: RunRow) {
+  if (run.status === "succeeded") return run.id;
+  return run.workspaceHolderId && isUuidLike(run.workspaceHolderId) ? run.workspaceHolderId : null;
+}
 
 export type AssignedWorkDeps = {
   pacing?: AutomaticFollowUpPacing;
@@ -123,6 +143,7 @@ export type AssignedWorkDeps = {
     source: "automation" | "assignment"; triggerDetail: "system"; reason: string;
     payload: Record<string, unknown>; requestedByActorType: "system"; requestedByActorId: null;
     contextSnapshot: Record<string, unknown>;
+    issueStateGuard?: NonNullable<WakeupOptions["issueStateGuard"]> & { companyId: string };
   }) => Promise<{ id: string } | null>;
   /** Runs this process executes now. */
   liveRunExecutions?: Readonly<{ has(id: string): boolean }>;
@@ -223,7 +244,7 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
   const reportedStalledRuns = new Set<string>();
   const sweepTreeControl = issueTreeControlService(db);
 
-  async function runOwner(run: RunRow, at: Date, proveOwners = true): Promise<RunOwnerVerdict> {
+  async function runOwner(run: RunRow, at: Date, proveOwners = true, goneOwners?: Map<string, string>): Promise<RunOwnerVerdict> {
     if (run.status !== "running") return "alive";
     if (deps.liveRunExecutions?.has(run.id)) return "alive";
     // Native runs are owned through the native coordinator's fenced claims,
@@ -232,8 +253,12 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
     // A held lease is a live owner, including another server during a deploy overlap.
     if (run.controllerLeaseExpiresAt && run.controllerLeaseExpiresAt.getTime() > at.getTime()) return "alive";
     const stamp = legacyControllerOwnerStamp(run);
-    if (!stamp || !proveOwners) return "unprovable";
+    if (!stamp) return "unprovable";
+    // Reuse a proof of exit only for the same run and exact controller identity in this check.
+    // A new owner or renewed lease must keep the lock, even if the prior owner was gone.
+    if (!proveOwners) return goneOwners?.get(run.id) === JSON.stringify(stamp) ? "gone" : "unprovable";
     const proof = await proveOwner(stamp);
+    if (proof.verdict === "gone") goneOwners?.set(run.id, JSON.stringify(stamp));
     return proof.verdict;
   }
 
@@ -241,9 +266,9 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
    * transaction, so the re-check holds no second pool connection while the
    * task row is locked and sees exactly what the lock protects. Owner proofs
    * that reach other connections are skipped there (`proveOwners: false`):
-   * a lapsed-lease run is then treated as live, which only stops the repair. */
+   * a lapsed lease still counts as live unless this check already proved its owner gone. */
   async function loadFacts(companyId: string, issueRows: IssueRow[],
-    options: { database?: Db; proveOwners?: boolean } = {}): Promise<Map<string, AssignedWorkFacts>> {
+    options: { database?: Db; proveOwners?: boolean; goneOwners?: Map<string, string> } = {}): Promise<Map<string, AssignedWorkFacts>> {
     const database = options.database ?? db;
     const proveOwners = options.proveOwners ?? true;
     const treeControl = database === db ? sweepTreeControl : issueTreeControlService(database);
@@ -275,14 +300,22 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
         from unnest(${idParam}) as requested(id)
         cross join lateral (
           select r.id, r.status, r.agent_id as "agentId", r.runtime_mode as "runtimeMode", r.error_code as "errorCode",
-            r.error, r.finished_at as "finishedAt", r.scheduled_retry_at as "scheduledRetryAt",
+            r.error, r.started_at as "startedAt", r.finished_at as "finishedAt", r.scheduled_retry_at as "scheduledRetryAt",
             r.controller_boot_id as "controllerBootId", r.controller_lease_expires_at as "controllerLeaseExpiresAt",
             r.controller_process as "controllerProcess",
+            case when r.status = 'cancelled' and r.runtime_mode = 'legacy' and r.error_code = 'issue_waiting_for_response'
+              and r.context_snapshot->>'workspaceWaitIssueId' = requested.id
+              then r.context_snapshot->>'workspaceWaiterId' end as "workspaceWaiterId",
+            case when r.status = 'failed' and r.error_code = 'configuration_incomplete'
+              and r.result_json#>>'{configurationIncomplete,reason}' = 'shared_realization_unsupported'
+              and r.result_json#>'{configurationIncomplete,holderStale}' = 'true'::jsonb
+              then r.result_json#>>'{configurationIncomplete,holderRunId}' end as "workspaceHolderId",
             jsonb_build_object('cancelledByActorType', r.result_json->'cancelledByActorType', 'personStop', r.result_json->'personStop',
-              'executionRecovery', r.result_json->'executionRecovery') as "resultJson"
+              'executionRecovery', r.result_json->'executionRecovery') || case when r.result_json ? 'cancellation'
+                then ${runStopPresentationJson(sql`r.result_json`)} else '{}'::jsonb end as "resultJson"
           from heartbeat_runs r
           where r.company_id = ${companyId} and (r.context_snapshot->>'issueId') = requested.id
-          order by r.created_at desc limit 1
+          order by r.created_at desc, r.id desc limit 1
         ) latest`),
       database.select({ issueId: sql<string>`${agentWakeupRequests.payload}->>'issueId'`, count: sql<number>`count(*)::int` })
         .from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, companyId),
@@ -476,9 +509,19 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
     const childCounts = counts(childRows.map(row => ({ issueId: row.parentId, count: row.count })));
     const onboardingIds = new Set(onboardingRows.map(row => row.id));
     const latestByIssue = new Map(rowsOf<RunRow>(latestRuns).map(row => [row.issueId, row]));
-    const succeededRunIds = rowsOf<RunRow>(latestRuns).filter(run => run.status === "succeeded").map(run => run.id);
-    // Batch only the cheap candidate check; the exact receipt helper remains authoritative.
-    const boardWaitRunIds = new Set((succeededRunIds.length ? await database.select({ runId: nativeRunFinalizations.runId })
+    // A later-created workspace waiter cannot supersede the holder's input
+    // wait. Both the initial read and the locked claim verify the receipt on
+    // their own connection, including its company, task, agent and newer input.
+    const waiters = new Map<string, NonNullable<Awaited<ReturnType<typeof originalWorkspaceWaiter>>>>();
+    for (const run of latestByIssue.values()) {
+      if (!run.workspaceWaiterId) continue;
+      const waiter = await originalWorkspaceWaiter(database, companyId, run.issueId, run.agentId, run.workspaceWaiterId);
+      if (!waiter) continue;
+      run.workspaceHolderId = staleWorkspaceHolderId(waiter.resultJson?.configurationIncomplete);
+      waiters.set(run.id, waiter);
+    }
+    const candidates = [...latestByIssue.values()].map(responseWaitCandidate).filter((id): id is string => id !== null);
+    const boardWaitRunIds = new Set((candidates.length ? await database.select({ runId: nativeRunFinalizations.runId })
       .from(nativeRunFinalizations).innerJoin(statusDecisions, and(
         eq(statusDecisions.id, nativeRunFinalizations.decisionId),
         eq(statusDecisions.assessmentId, nativeRunFinalizations.assessmentId),
@@ -487,7 +530,7 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
         eq(statusDecisions.runId, nativeRunFinalizations.runId),
         eq(statusDecisions.applicationState, "applied"),
         inArray(statusDecisions.reasonCode, ["board_response_waiting", "board_response_wait_superseded", "response_wake_waiting_for_input"])))
-      .where(and(eq(nativeRunFinalizations.companyId, companyId), inArray(nativeRunFinalizations.runId, succeededRunIds),
+      .where(and(eq(nativeRunFinalizations.companyId, companyId), inArray(nativeRunFinalizations.runId, candidates),
         eq(nativeRunFinalizations.phase, "committed"))) : []).map(row => row.runId));
     const blockActivityByIssue = new Map(rowsOf<{ issueId: string; actorType: string; actorId: string; agentId: string | null; details: unknown }>(blockActivity)
       .map(row => [row.issueId, row]));
@@ -499,7 +542,7 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
       const ownedRuns: AssignedWorkFacts["activeRuns"] = [];
       for (const run of activeRuns.filter(row => row.issueId === issue.id)) {
         ownedRuns.push({ id: run.id, status: run.status, scheduledRetryAt: run.scheduledRetryAt,
-          owner: stalledRunIds.has(run.id) && run.status === "running" ? "stalled" : await runOwner(run as RunRow, at, proveOwners),
+          owner: stalledRunIds.has(run.id) && run.status === "running" ? "stalled" : await runOwner(run as RunRow, at, proveOwners, options.goneOwners),
           queuedStall: run.stalledQueued ? { personWork: personQueuedIds.has(run.id) || Boolean(run.explicitUserContinuation),
             replacement: Boolean(run.replacesStalledRunId), queuedSince: new Date(run.createdAt) } : null });
       }
@@ -508,11 +551,24 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
     const pauseCheckIds = issueRows.filter(issue => !ownedRunsByIssue.get(issue.id)!.some(run => run.owner !== "gone")
       && !(wakeCounts.get(issue.id) ?? 0)).map(issue => issue.id);
     const pauseHeldIds = await treeControl.listActivePauseHeldIssueIds(companyId, pauseCheckIds);
+    const refusedChatCandidates = issueRows.filter(issue =>
+      !issue.conversationAgentId
+      && issue.originKind === "chat_channel"
+      && (issue.status === "in_progress" || issue.status === "blocked")
+      && chatRefusedAtDispatch(latestByIssue.get(issue.id) ?? null, issue, at));
+    const continuableRefusedChatIds = await listContinuableRefusedChatIssueIds(
+      database,
+      companyId,
+      refusedChatCandidates.map(issue => ({ issueId: issue.id, assigneeAgentId: issue.assigneeAgentId })),
+    );
 
     for (const issue of issueRows) {
       const agent = issue.assigneeAgentId ? agentsById.get(issue.assigneeAgentId) ?? null : null;
       const ownedRuns = ownedRunsByIssue.get(issue.id)!;
       const latest = latestByIssue.get(issue.id) ?? null;
+      const workspace = latest?.workspaceHolderId && latest.agentId === issue.assigneeAgentId
+        ? await readWorkspaceWait(database, issue, waiters.get(latest.id) ?? latest, latest.workspaceHolderId) : null;
+      const waitRunId = latest?.status === "succeeded" ? latest.id : workspace && !workspace.owed ? workspace.holder.id : null;
       const latestFinishedAt = latest?.finishedAt ? new Date(latest.finishedAt) : null;
       const leaseUntil = latest?.controllerLeaseExpiresAt ? new Date(latest.controllerLeaseExpiresAt) : null;
       const goal = goals.find(row => row.taskKey === issue.id && row.agentId === issue.assigneeAgentId);
@@ -527,29 +583,32 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
           hidden: Boolean(issue.hiddenAt), blockedTransitionAt: issue.blockedTransitionAt, updatedAt: issue.updatedAt,
           createdAt: issue.createdAt,
           unblockOwner: (issue.unblockDescriptor?.owner ?? null) as AssignedWorkFacts["issue"]["unblockOwner"],
-          monitorNextCheckAt: issue.monitorNextCheckAt,
+          monitorNextCheckAt: workspace?.owed ? null : issue.monitorNextCheckAt,
           isConversation: Boolean(issue.conversationAgentId)
-            || (issue.originKind === "chat_channel" && !(issue.status === "blocked" && chatFailedBeforeProviderWork(latest, issue, at))),
+            || (issue.originKind === "chat_channel"
+              && !(issue.status === "blocked" && chatFailedBeforeProviderWork(latest, issue, at))
+              && !continuableRefusedChatIds.has(issue.id)),
           awaitingFirstMessage: onboardingIds.has(issue.id),
         },
         activeRuns: ownedRuns,
         latestRun: latest ? {
           id: latest.id, status: latest.status, runtimeMode: latest.runtimeMode, errorCode: latest.errorCode, finishedAt: latestFinishedAt,
-          boardResponseWaiting: boardWaitRunIds.has(latest.id) && issue.status === "in_progress" && latest.status === "succeeded"
+          ...(workspace || (latest.workspaceWaiterId && latest.agentId === issue.assigneeAgentId) ? { workspaceWait: true } : {}),
+          boardResponseWaiting: waitRunId !== null && boardWaitRunIds.has(waitRunId) && issue.status === "in_progress"
             && latest.agentId === issue.assigneeAgentId && (await hasCommittedNativeBoardResponseWait(database, {
-              companyId, issueId: issue.id, runId: latest.id, agentId: latest.agentId,
+              companyId, issueId: issue.id, runId: waitRunId, agentId: latest.agentId,
             }) || await hasCommittedNativeResponseWakeWait(database, {
-              companyId, issueId: issue.id, runId: latest.id, agentId: latest.agentId,
+              companyId, issueId: issue.id, runId: waitRunId, agentId: latest.agentId,
             })),
           settlingUntil: latest.runtimeMode === "legacy" && latest.controllerBootId && leaseUntil
             && !NON_TERMINAL_RUN_STATUSES.includes(latest.status) ? leaseUntil
             // Seam 0260: a person's Stop still settling (0233) defers this pass, up to the invariant's settling bound.
             : latest.status === "succeeded" && personStopOutcome(latest.resultJson) === "pending" ? new Date(8.64e15) : null,
-          operatorStopped: latest.agentId === issue.assigneeAgentId && (
+          operatorStopped: workspace?.stopped || (latest.agentId === issue.assigneeAgentId && (
             [CHAT_CONTROL_RECOVERY_STOP_CODE, CHAT_CONTROL_RECOVERY_UNRESOLVED_CODE, "operator_interrupted"].includes(latest.errorCode ?? "")
             || (latest.status === "cancelled" && ["user", "board"].includes(String(json(latest.resultJson).cancelledByActorType)))
             // Seam 0260: a person's Stop that ended the turn (0233, run succeeded) is the person's move too.
-            || (latest.status === "succeeded" && personStopOutcome(latest.resultJson) === "confirmed")),
+            || (latest.status === "succeeded" && personStopOutcome(latest.resultJson) === "confirmed"))),
         } : null,
         pendingWakes: (wakeCounts.get(issue.id) ?? 0) + (chatWakeIds.has(issue.id) ? 1 : 0),
         nativeRecoveryPending: nativeIds.has(issue.id),
@@ -584,7 +643,8 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
     id: issues.id, companyId: issues.companyId, status: issues.status, assigneeAgentId: issues.assigneeAgentId,
     assigneeUserId: issues.assigneeUserId, hiddenAt: issues.hiddenAt, blockedTransitionAt: issues.blockedTransitionAt,
     updatedAt: issues.updatedAt, unblockDescriptor: issues.unblockDescriptor, monitorNextCheckAt: issues.monitorNextCheckAt,
-    conversationAgentId: issues.conversationAgentId, originKind: issues.originKind, projectId: issues.projectId,
+    conversationAgentId: issues.conversationAgentId, conversationSessionGeneration: issues.conversationSessionGeneration,
+    originKind: issues.originKind, projectId: issues.projectId,
     statusVersion: issues.statusVersion, executionState: issues.executionState, identifier: issues.identifier,
     createdAt: issues.createdAt, blockedOwnerNotifiedAt: issues.blockedOwnerNotifiedAt,
   };
@@ -611,14 +671,15 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
         and lr.finished_at > ${new Date(at.getTime() - STRANDED_PRE_PROVIDER_SETUP_MAX_AGE_MS).toISOString()}::timestamptz
         and ${setupFailureBeforeProviderWorkSql("lr")}
       from heartbeat_runs lr where lr.company_id = ${issues.companyId} and (lr.context_snapshot->>'issueId') = ${issues.id}::text
-      order by lr.created_at desc limit 1), false)`;
+      order by lr.created_at desc, lr.id desc limit 1), false)`;
   }
 
   function latestRunRefusedAtDispatch(at: Date) {
-    return sql`coalesce((select lr.status = 'cancelled' and lr.started_at is null and lr.error_code = 'execution_reconciliation_required'
+    return sql`coalesce((select lr.status = 'cancelled' and lr.started_at is null and lr.agent_id = ${issues.assigneeAgentId}
+        and lr.error_code = 'execution_reconciliation_required'
         and lr.finished_at > ${new Date(at.getTime() - STRANDED_CONTINUATION_MAX_AGE_MS).toISOString()}::timestamptz
       from heartbeat_runs lr where lr.company_id = ${issues.companyId} and (lr.context_snapshot->>'issueId') = ${issues.id}::text
-      order by lr.created_at desc limit 1), false)`;
+      order by lr.created_at desc, lr.id desc limit 1), false)`;
   }
 
   /**
@@ -661,7 +722,8 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
       isNull(issues.hiddenAt),
       isNull(issues.conversationAgentId),
       sql`(coalesce(${issues.originKind}, '') <> 'chat_channel'
-        or (${issues.status} = 'blocked' and ${latestRunFailedBeforeProviderWork(at)}))`,
+        or (${issues.status} = 'blocked' and ${latestRunFailedBeforeProviderWork(at)})
+        or (${issues.status} in ('in_progress', 'blocked') and ${latestRunRefusedAtDispatch(at)}))`,
       sql`(${issues.status} <> 'blocked' or coalesce(${issues.blockedTransitionAt}, ${issues.updatedAt}) > ${new Date(at.getTime() - STALE_BLOCK_MS).toISOString()}::timestamptz)`,
       sql`(${issues.monitorNextCheckAt} is null or ${issues.monitorNextCheckAt} <= ${at.toISOString()}::timestamptz)`,
       // A legacy run whose controller lease lapsed may have lost its owner;
@@ -719,10 +781,11 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
     onDeferredDeadline?: (at: number, detail?: { unchanged: boolean }) => void }): Promise<AssignedWorkCheck | null> {
     const [issue] = await loadIssues(scope.companyId, scope.issueId, 1);
     if (!issue) return null;
-    const facts = (await loadFacts(scope.companyId, [issue])).get(issue.id)!;
+    const goneOwners = new Map<string, string>();
+    const facts = (await loadFacts(scope.companyId, [issue], { goneOwners })).get(issue.id)!;
     const at = now();
     const verdict = evaluateAssignedWork(facts, at);
-    const check = await act(issue, facts, verdict, at);
+    const check = await act(issue, facts, verdict, at, goneOwners);
     if (check.retryAt) scope.onDeferredDeadline?.(check.retryAt.getTime(), {
       unchanged: check.outcome === "waiting_unchanged" || check.outcome === "enqueue_refused",
     });
@@ -733,7 +796,8 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
   const personInputWaits = async (issue: IssueRow) => Boolean(issue.assigneeAgentId)
     && personInputAwaitsContinuation(db, { companyId: issue.companyId, issueId: issue.id, agentId: issue.assigneeAgentId! });
 
-  async function act(issue: IssueRow, facts: AssignedWorkFacts, verdict: AssignedWorkVerdict, at: Date): Promise<AssignedWorkCheck> {
+  async function act(issue: IssueRow, facts: AssignedWorkFacts, verdict: AssignedWorkVerdict, at: Date,
+    goneOwners: Map<string, string>): Promise<AssignedWorkCheck> {
     // A queued saved-work recovery is pending only for its bound: look again
     // when the bound ends, so an overdue recovery is started even if nothing
     // else wakes this task.
@@ -745,7 +809,7 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
     if (verdict.reason === "saved_work_recovery_overdue") return startSavedWorkRecovery(issue, facts, verdict, at);
     if (isReattachPhaseActive()) return { verdict, outcome: "deferred_reattach_phase", retryAt: reattachPhaseRecheckAt(at.getTime()) };
     if (verdict.reason === "blocked_with_live_run") {
-      return { verdict, outcome: await liftBlockBehindLiveRun(issue, at) ? "repaired" : "changed", retryAt: null };
+      return { verdict, outcome: await liftBlockBehindLiveRun(issue, at, goneOwners) ? "repaired" : "changed", retryAt: null };
     }
     // A task blocked under an active recovery hold is re-continued by the
     // hold's owner (the fresh-continuation fallback, same per-task cap). The
@@ -807,7 +871,7 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
       const heldUntil = facts.latestRun
         ? await automaticRunCreationHeldUntil(db, issue.companyId, { issueId: issue.id, sourceRunId: facts.latestRun.id }) : null;
       if (heldUntil) return { verdict, outcome: "deferred_rate_limit", retryAt: heldUntil };
-      claimed = await claimContinuation(issue, at);
+      claimed = await claimContinuation(issue, at, facts.latestRun);
     } finally {
       if (claimed?.kind !== "claimed") pace?.release();
     }
@@ -820,7 +884,10 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
       await settleContinuationActivity(claimed, claimed.reason, "restored_to_review");
       return { verdict: claimed.verdict, outcome: "repaired", retryAt: null };
     }
-    const fresh = await continueFromSavedWork(issue, facts, at, claimed);
+    // A withheld workspace wake never started provider work. Its backstop
+    // must pass the same locked wait check, not record a fresh turn first.
+    const fresh = facts.latestRun?.workspaceWait && facts.latestRun.status === "cancelled"
+      ? null : await continueFromSavedWork(issue, facts, at, claimed);
     if (fresh?.kind === "continued") {
       await settleContinuationActivity(claimed, claimed.reason, "queued", { continuedFromSavedWork: "true" });
       return { verdict: claimed.verdict, outcome: "repaired", retryAt: claimed.nextCheckAt };
@@ -829,6 +896,14 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
       if (claimed.restoredTo && fresh.kind === "exact_recovery_pending") await revertRestoredBlock(issue, claimed);
       await settleContinuationActivity(claimed, claimed.reason, "not_started", { waitingUntil: fresh.retryAt.toISOString() });
       return { verdict: claimed.verdict, outcome: fresh.kind === "backoff" ? "deferred_cap" : "waiting_on_recovery", retryAt: fresh.retryAt };
+    }
+    if (fresh?.kind === "person_owned" && issue.originKind === "chat_channel" && fresh.reason !== "operator_decision_recorded") {
+      pace?.release();
+      if (claimed.restoredTo) await revertRestoredBlock(issue, claimed);
+      await settleContinuationActivity(claimed, claimed.reason, "not_started", { waitingFor: fresh.reason, ...refusal });
+      const nextRefusalRetryAt = at.getTime() + Math.min(UNCHANGED_REFUSAL_MAX_WAIT_MS, CONTINUATION_BASE_BACKOFF_MS * 2 ** refusals.count);
+      return { verdict: claimed.verdict, outcome: "enqueue_refused",
+        retryAt: new Date(Math.max(claimed.nextCheckAt.getTime(), nextRefusalRetryAt)) };
     }
     const slot = facts.latestRun
       ? await reserveAutomaticRunCreation(db, issue.companyId, { issueId: issue.id, sourceRunId: facts.latestRun.id }) : null;
@@ -844,6 +919,11 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
       source: facts.latestRun ? "automation" : "assignment", triggerDetail: "system",
       reason: facts.latestRun ? "issue_continuation_needed" : "issue_assigned",
       payload: { issueId: issue.id, mutation: "assigned_work_invariant" },
+      // A scheduled retry may win between the claim and wake admission.
+      ...(facts.latestRun?.workspaceWait ? { issueStateGuard: {
+        companyId: issue.companyId, statuses: [claimed.restoredTo ?? issue.status], assigneeAgentId: issue.assigneeAgentId!,
+        withoutSuccessorOfRunId: facts.latestRun.id,
+      } } : {}),
       requestedByActorType: "system", requestedByActorId: null,
       contextSnapshot: { issueId: issue.id, taskId: issue.id, wakeReason: facts.latestRun ? "issue_continuation_needed" : "issue_assigned",
         source: ASSIGNED_WORK_CONTINUATION_SOURCE, assignedWorkViolation: claimed.reason,
@@ -982,7 +1062,7 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
    * same time waits on the lock and then sees the claim, so one violation
    * produces one continuation.
    */
-  async function claimContinuation(issue: IssueRow, at: Date):
+  async function claimContinuation(issue: IssueRow, at: Date, observed: AssignedWorkFacts["latestRun"]):
     Promise<Claimed | { kind: "capped" | "spaced"; retryAt: Date } | { kind: "changed" }> {
     const publications: ActivityPublication[] = [];
     return db.transaction(async tx => {
@@ -996,6 +1076,8 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
         from heartbeat_runs r where r.company_id = ${issue.companyId} and r.status = 'queued'
           and (r.context_snapshot->>'issueId') = ${issue.id}`));
       const fresh = (await loadFacts(issue.companyId, [current], { database: tx as unknown as Db, proveOwners: false })).get(current.id)!;
+      if ((observed?.workspaceWait || fresh.latestRun?.workspaceWait) &&
+        (observed?.id !== fresh.latestRun?.id || observed?.workspaceWait !== fresh.latestRun?.workspaceWait)) return { kind: "changed" as const };
       const verdict = evaluateAssignedWork(fresh, at);
       let stalledFence: Claimed["stalledFence"] = null;
       if (verdict.kind !== "violation" || verdict.stale || verdict.reason === "run_owner_gone" || verdict.reason === "native_run_stalled"
@@ -1064,16 +1146,17 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
     });
   }
 
-  async function liftBlockBehindLiveRun(issue: IssueRow, at: Date): Promise<boolean> {
+  async function liftBlockBehindLiveRun(issue: IssueRow, at: Date, goneOwners: Map<string, string>): Promise<boolean> {
     const publications: ActivityPublication[] = [];
     const lifted = await db.transaction(async tx => {
       const [current] = await tx.select(issueColumns).from(issues)
         .where(and(eq(issues.companyId, issue.companyId), eq(issues.id, issue.id))).for("update");
       if (!current || current.status !== "blocked" || current.statusVersion !== issue.statusVersion) return false;
-      const fresh = (await loadFacts(issue.companyId, [current], { database: tx as unknown as Db, proveOwners: false })).get(current.id)!;
+      const fresh = (await loadFacts(issue.companyId, [current], { database: tx as unknown as Db, proveOwners: false, goneOwners })).get(current.id)!;
       const verdict = evaluateAssignedWork(fresh, at);
       if (verdict.kind !== "violation" || verdict.reason !== "blocked_with_live_run") return false;
-      const running = fresh.activeRuns.some(run => run.id === verdict.runId && run.status === "running");
+      // The first live row may be queued. A todo write would clear the running owner's execution lock.
+      const running = fresh.activeRuns.some(run => run.status === "running" && run.owner !== "gone" && run.owner !== "stalled");
       const status = running ? "in_progress" : "todo";
       await issueService(tx as unknown as Db).update(issue.id, { status }, tx);
       await logActivity(tx as unknown as Db, {

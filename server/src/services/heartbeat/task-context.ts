@@ -11,10 +11,11 @@ import { isConversation } from "../agent-conversations.js";
 import { chatCompletionInstruction } from "../chat-completion-delivery.js";
 import { getConversationConfirmationContext } from "../conversation-confirmation-context.js";
 import { buildExecutionContinuation } from "../execution-continuation.js";
+import { leaveOutRefusedSelection, withholdUnsendableAnswers } from "../withheld-answers.js";
 import { getIssueContinuationSummaryDocument } from "../issue-continuation-summary.js";
 import type { issueService } from "../issues.js";
 import { createRunSecretRedactionRegistry } from "../run-secret-redaction.js";
-import { maskProviderContext } from "../provider-input-redaction.js";
+import { bindProviderField, maskProviderContext, type ProviderExcerpts } from "../provider-input-redaction.js";
 import { isLowTrustQuarantined, redactQuarantinedBodyForHigherTrust, sanitizeQuarantinedCommentForHigherTrust } from "../source-trust.js";
 import { getTaskPlanContext } from "../task-plan-context.js";
 import { loadResponsibilityBarGuidance } from "../responsibility-bar-guidance.js";
@@ -70,10 +71,9 @@ function readNonEmptyString(value: unknown): string | null {
   return typeof value === "string" && value.trim().length > 0 ? value : null;
 }
 
-/** Tasks that another live run of the same agent holds while this run starts.
- * That run may change them meanwhile, so this run re-reads before reporting. */
+/** Name the tasks to re-read, not the internal runs holding them. */
 async function tasksHeldByOtherRuns(db: Db, input: { companyId: string; agentId: string; runId: string; issueId: string | null }) {
-  const rows = await db.select({ identifier: issuesTable.identifier, id: issuesTable.id, runId: heartbeatRunsTable.id })
+  const rows = await db.select({ identifier: issuesTable.identifier, id: issuesTable.id })
     .from(issuesTable)
     .innerJoin(heartbeatRunsTable, or(eq(heartbeatRunsTable.id, issuesTable.executionRunId), eq(heartbeatRunsTable.id, issuesTable.checkoutRunId)))
     .where(and(eq(issuesTable.companyId, input.companyId), eq(heartbeatRunsTable.companyId, input.companyId),
@@ -84,7 +84,7 @@ async function tasksHeldByOtherRuns(db: Db, input: { companyId: string; agentId:
   if (!rows.length) return null;
   return [
     "Tasks another run of yours holds (server-generated):",
-    ...rows.map(row => `- ${row.identifier ?? row.id}: run ${row.runId} holds it and may change it while you work.`),
+    ...rows.map(row => `- ${row.identifier ?? row.id}: another run may change it while you work.`),
     "Your own change to such a task can be refused, and that run may take the same step itself. Before you tell anyone what was or was not done on one of these tasks, read the task again and report what it shows now.",
   ].join("\n");
 }
@@ -156,6 +156,7 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
   // Fork: the native continuation read state and the parked-input opening are written to the run's own context.
   delete context.nativeContinuationReadState;
   let parkedWithheld: string[] = [];
+  const providerExcerpts: ProviderExcerpts = new WeakMap();
   const loadContinuationAndWake = async () => {
     const [summaryRead, wakeCommentsRead, pinnedRead] = await Promise.allSettled([
       summaryPromise,
@@ -173,6 +174,9 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
       continuationSummaryValue && !exposeLowTrustRaw
         ? redactQuarantinedBodyForHigherTrust(continuationSummaryValue)
         : continuationSummaryValue;
+    // A checkbox confirmation's selection whose option ids hold a registered value is left out, as its card is, before any
+    // copy of the context is built or masked.
+    if (issueRef) await leaveOutRefusedSelection(db, { companyId: agent.companyId, issueId: issueRef.id, runId: run.id }, context);
     const continuationContext: Record<string, unknown> = { ...context };
     if (continuationSummaryValue) {
       continuationContext.paperclipContinuationSummary = {
@@ -209,12 +213,15 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
             summary: safeContinuationSummaryValue?.body ?? null,
             exposeLowTrustRaw,
             ...(agent.adapterType === "paperclip_runner" ? { onNativeReadState: state => { context.nativeContinuationReadState = state; } } : {}),
-          })
+          // Ours: an answer whose question or choice id holds a registered value is left out, with an id-free marker, so
+          // the task keeps running (withheld-answers.ts). The wake payload awaits this same promise.
+          }).then(built => withholdUnsendableAnswers(db, built, { companyId: agent.companyId, issueId: issueRef.id, runId: run.id }))
         : Promise.resolve(null);
     const [executionContinuationRes, paperclipWakePayloadRes] = await Promise.allSettled([
       executionContinuationPromise,
       buildPaperclipWakePayload({
         db,
+        providerExcerpts,
         companyId: agent.companyId,
         agentId: agent.id,
         runId: run.id,
@@ -475,17 +482,13 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
   const conversationConfirmations = unwrapSettled(conversationConfirmationsResult);
   const taskPlan = unwrapSettled(taskPlanResult);
   const standingChecks = unwrapSettled(standingChecksResult);
-  // Ours: the tasks another run of this agent holds are advice, read in the same wave. A failed read leaves the advice
-  // out of this run's prompt (and out of its prompt sections) rather than failing the run's preparation.
-  let heldElsewhere: string | null = null;
-  if (heldElsewhereResult.status === "fulfilled") heldElsewhere = heldElsewhereResult.value;
-  else logger.warn({ runId: run.id, err: heldElsewhereResult.reason }, "The tasks other runs hold could not be read; the prompt leaves them out");
+  // Only a successful empty read (null) clears prior advice. Omit a failed read from both openings.
+  const heldElsewhere = heldElsewhereResult.status === "fulfilled" ? heldElsewhereResult.value : undefined;
+  if (heldElsewhereResult.status === "rejected") logger.warn({ runId: run.id, err: heldElsewhereResult.reason }, "The tasks other runs hold could not be read; the prompt leaves them out");
   const issueRedactionValues = unwrapSettled(issueRedactionValuesResult);
-  if (paperclipWakePayload) {
-    context[PAPERCLIP_WAKE_PAYLOAD_KEY] = paperclipWakePayload;
-  } else {
-    delete context[PAPERCLIP_WAKE_PAYLOAD_KEY];
-  }
+  if (!paperclipWakePayload) delete context[PAPERCLIP_WAKE_PAYLOAD_KEY];
+  else context[PAPERCLIP_WAKE_PAYLOAD_KEY] = agent.adapterType === "paperclip_runner" && heldElsewhere !== undefined
+    ? { ...paperclipWakePayload, tasksHeldByOtherRuns: heldElsewhere } : paperclipWakePayload;
   const safeWakeComments = (paperclipWakePayload?.comments ?? []).flatMap(
     (comment) =>
       typeof comment.id === "string" && typeof comment.body === "string"
@@ -528,6 +531,15 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
           ]
         : [],
   );
+  for (const comment of paperclipWakePayload?.comments ?? []) {
+    const body = providerExcerpts.get(comment)?.get("body");
+    const copy = safeWakeComments.find(row => row.id === comment.id);
+    if (copy && body) bindProviderField(providerExcerpts, copy, "body", body);
+  }
+  if (safeWakeCommentContext) {
+    const source = safeWakeCommentContext.body;
+    bindProviderField(providerExcerpts, safeWakeCommentContext, "body", mask => mask(source));
+  }
   // Always replace caller-supplied context with the immutable, company-scoped
   // conversation snapshot. It belongs only to the endpoint's assigned agent.
   context.paperclipTaskCommunicationGuidance =
@@ -652,23 +664,27 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
   const assignmentPrefix = liveVoiceTaskPrefix;
   // Experimental standing checks (enableResponsibilities): a timer wake with
   // no task carries the agent's active standing checks, rebuilt each wake.
-  // Ours (a shared AI connection): the task prompt's sections beyond the run's own task, named as the prompt is assembled
-  // (managed-ai-session-personal-use.ts TASK_OWN_PROMPT_SECTIONS, default-deny: a section added later counts too). Runtime selection marks the
-  // run with them before the prompt is built (recordPromptSourcesBeyondTask).
+  // Keep other tasks in the shared-connection read record even when their notice travels in compact events.
   const sectionsBeyondTask = promptSectionsBeyondTask({ ...taskMarkdownInput, taskPlan, tasksHeldByOtherRuns: heldElsewhere, standingChecks,
     liveVoiceGuidance });
   if (sectionsBeyondTask.length > 0) context[PROMPT_SECTIONS_BEYOND_TASK_KEY] = sectionsBeyondTask;
   else delete context[PROMPT_SECTIONS_BEYOND_TASK_KEY];
   // A wake with no task builds no task markdown; never let that read as "null".
   const compactPlanBody = !exposeLowTrustRaw && isLowTrustQuarantined(taskPlan?.sourceTrust);
-  const markdown = (options: { includeDescription?: boolean; includeWakeComments?: boolean; includePlanBody?: boolean }) =>
+  const markdown = (options: { includeDescription?: boolean; includeWakeComments?: boolean; includePlanBody?: boolean }
+    & Partial<Pick<Parameters<typeof buildPaperclipTaskMarkdown>[0], "wakeComment" | "wakeComments" | "attachmentOmissions">>,
+    otherTasks = heldElsewhere) =>
     assignmentPrefix
-      + [buildPaperclipTaskMarkdown({ ...taskMarkdownInput, taskPlan, ...options }), heldElsewhere, standingChecks].filter(Boolean).join("\n\n")
+      + [buildPaperclipTaskMarkdown({ ...taskMarkdownInput, taskPlan, ...options }), otherTasks, standingChecks].filter(Boolean).join("\n\n")
       + chatCompletionInstruction(context);
   let taskMarkdown = markdown({});
   let taskMarkdownAssignment = markdown({ includeWakeComments: false });
   const taskMarkdownCompact = markdown({ includeDescription: false, includePlanBody: compactPlanBody });
   const taskMarkdownAssignmentCompact = markdown({ includeDescription: false, includePlanBody: compactPlanBody, includeWakeComments: false });
+  // Comments and other live runs are per-wake events, not changes to the assignment. Keep both in the full opening.
+  const taskBriefSha256 = taskMarkdownAssignment
+    ? createHash("sha256").update(markdown({ includeWakeComments: false, wakeComment: null, wakeComments: [], attachmentOmissions: [] }, null)).digest("hex")
+    : null;
   if (issueRef) {
     context.paperclipIssue = {
       id: issueRef.id,
@@ -696,6 +712,8 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
   } else {
     delete context.paperclipTaskMarkdownAssignment;
   }
+  if (taskBriefSha256) context.paperclipTaskBriefSha256 = taskBriefSha256;
+  else delete context.paperclipTaskBriefSha256;
   if (taskMarkdownCompact && taskMarkdownCompact !== taskMarkdown) {
     context.paperclipTaskMarkdownCompact = taskMarkdownCompact;
   } else {
@@ -713,7 +731,7 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
     // comment is the copy a Pi chat receives whole when its preview was clipped, so it takes the same mask as the
     // preview; an unreadable registry fails the preparation rather than sending an unmasked copy.
     await maskProviderContext(db, { companyId: agent.companyId, issueId: issueRef.id, runId: input.run.id,
-      extraValues: issueRedactionValues }, context);
+      extraValues: issueRedactionValues, providerExcerpts }, context);
   }
   if (issueRef) {
     const digest = (value: string | null | undefined) =>
@@ -745,7 +763,51 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
   }
   const pinnedSkillTest = pinnedSkillTestContext
     ? { key: pinnedSkillTestContext.skillKey, versionId: pinnedSkillTestContext.skillVersionId } : null;
-  if (parkedWithheld.includes(String(safeWakeCommentContext?.id)))
-    return { continuationSummary, executionContinuation, paperclipWakePayload, safeWakeComments, safeWakeCommentContext: null, pinnedSkillTest };
-  return { continuationSummary, executionContinuation, paperclipWakePayload, safeWakeComments, safeWakeCommentContext, pinnedSkillTest };
+  // A comment preview is also embedded inside fenced markdown, not just at a string edge. Rebuild from the
+  // same rows, without fetching a later edit or losing a workspace note appended during environment selection.
+  const variants = {
+    paperclipTaskMarkdown: {},
+    paperclipTaskMarkdownCompact: { includeDescription: false, includePlanBody: compactPlanBody },
+    paperclipTaskMarkdownAssignment: { includeWakeComments: false },
+    paperclipTaskMarkdownAssignmentCompact: { includeDescription: false, includePlanBody: compactPlanBody, includeWakeComments: false },
+  };
+  const rendered = Object.entries(variants).map(([key, options]) => ({ key, options, before: context[key] }));
+  const refreshMarkdown = (mask: <T>(value: T) => T) => {
+    if (!paperclipWakePayload || (!safeWakeComments.length && !paperclipWakePayload.addressedInteraction)) return;
+    taskMarkdownInput.wakeComments = mask(safeWakeComments);
+    taskMarkdownInput.addressedInteraction = mask(paperclipWakePayload.addressedInteraction);
+    rendered.forEach(({ key, before, options }) => {
+      const current = context[key];
+      if (typeof before !== "string" || typeof current !== "string") return;
+      const prefix = before.trimEnd();
+      if (!current.startsWith(prefix)) throw new Error("provider_input_markdown_changed");
+      const updated = markdown(options);
+      context[key] = updated.trimEnd() + current.slice(prefix.length);
+    });
+  };
+  // A replacement can grow as well as shrink. Derive completeness from the projected fields,
+  // preserving omissions caused by row and attachment budgets rather than by text limits.
+  const refreshCompleteness = (value: unknown) => {
+    const wake = value as typeof paperclipWakePayload;
+    if (!wake) return;
+    const updateReview = (review: Pick<NonNullable<typeof wake.planReviewContext>, "totals" | "threads" | "truncated">) => {
+      review.truncated = review.totals.omittedThreadCount > 0 || review.totals.omittedCommentCount > 0 || review.threads.some(thread =>
+        thread.selectedTextTruncated || thread.prefixTextTruncated || thread.suffixTextTruncated || thread.commentsTruncated ||
+        thread.comments.some(comment => comment.bodyTruncated));
+    };
+    if (wake.planReviewContext) updateReview(wake.planReviewContext);
+    const review = wake.documentReviewContext;
+    if (review) {
+      review.documents.forEach(updateReview);
+      review.truncated = review.documents.some(document => document.truncated);
+    }
+    const window = wake.commentWindow;
+    wake.truncated = window.missingCount > 0 || window.cutCount > 0 || window.cutAttachmentCount > 0 ||
+      wake.comments.some(comment => comment.bodyTruncated === true) || wake.issue?.descriptionTruncated === true ||
+      wake.planReviewContext?.truncated === true || review?.truncated === true;
+    wake.fallbackFetchNeeded = wake.truncated;
+  };
+  const refreshProviderExcerpts = { sources: providerExcerpts, refreshMarkdown, refreshCompleteness };
+  return { continuationSummary, executionContinuation, paperclipWakePayload, safeWakeComments, refreshProviderExcerpts,
+    safeWakeCommentContext: parkedWithheld.includes(String(safeWakeCommentContext?.id)) ? null : safeWakeCommentContext, pinnedSkillTest };
 }

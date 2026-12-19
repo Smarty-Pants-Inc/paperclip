@@ -277,6 +277,7 @@ impl AcpxSidecarTransport {
                 "GEMINI_API_KEY",
                 "PAPERCLIP_ACPX_ANTIGRAVITY_AUTH_JSON_SECRET",
                 "PAPERCLIP_ACPX_ANTIGRAVITY_OS_USER",
+                "PAPERCLIP_ACPX_ANTIGRAVITY_OS_HOME",
                 "PAPERCLIP_ACPX_ANTIGRAVITY_CLI_PATH",
             ],
             _ => {

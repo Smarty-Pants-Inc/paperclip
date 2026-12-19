@@ -45,7 +45,7 @@ import {
 } from "@paperclipai/shared";
 import { conflict, forbidden, notFound, unprocessable } from "../errors.js";
 import { aiConnectionConfigurationFailure, aiConnectionCredentialNotSharedFailure } from "./ai-connection-configuration-failure.js";
-import { assertAgySignInAllowed } from "./agy-sign-in.js";
+import { requireAgySignIn, resolveAgySignIn } from "./agy-sign-in.js";
 import { assertCompanyAiBillingPolicyAllowsConnection, getCompanyAiBillingPolicy } from "./ai-billing-policy.js";
 import { quotaCredentialRecovery, quotaCredentialHash } from "./quota-credential-recovery.js";
 import { prepareAntigravityCredentialRecovery } from "./native-runtime/antigravity-runner-credentials.js";
@@ -411,6 +411,16 @@ export function aiConnectionService(db: Db) {
       if (userId) throw aiConnectionCredentialNotSharedFailure({ connectionName: connection.name, grantId: grant.id });
       throw forbidden("This credential is not shared with the responsible user");
     }
+    const agySignIn = metadata.data.agyOsUser ? resolveAgySignIn(companyId, metadata.data, agentId) : undefined;
+    if (agySignIn) {
+      // A hire's permission to install shared connections is not an agy assignment.
+      const installs = await db.select({ type: toolConnectionInstalls.targetType, id: toolConnectionInstalls.targetId })
+        .from(toolConnectionInstalls).where(and(eq(toolConnectionInstalls.companyId, companyId),
+          eq(toolConnectionInstalls.connectionId, connection.id))).limit(2);
+      if (installs.length !== 1 || installs[0]!.type !== "agent" || installs[0]!.id !== agentId) {
+        throw forbidden("Install this agy connection only on the assigned agent before using it.");
+      }
+    }
     if (
       !selection.installed &&
       !(
@@ -423,6 +433,7 @@ export function aiConnectionService(db: Db) {
     return {
       connection,
       grant,
+      agySignIn,
       attribution: {
         connectionId: connection.id,
         grantId: grant.id,
@@ -692,7 +703,8 @@ export function aiConnectionService(db: Db) {
     if (agy) {
       if (!isGoogleSubscription || agy.ownership !== "shared" || !agy.agyAccountEmail || agy.agyEnvironmentId === undefined
         || verifiedCredential || loginSession || input.connectionId) throw unprocessable("Invalid agy sign-in connection.");
-      assertAgySignInAllowed(companyId, { agyOsUser: agy.agyOsUser!, agyEnvironmentId: agy.agyEnvironmentId, agyPath: agy.agyPath });
+      if (agy.allAgents || agy.agentIds.length !== 1) throw unprocessable("Assign this agy sign-in to exactly one existing agent.");
+      requireAgySignIn(companyId, agy.agentIds[0]!, { agyOsUser: agy.agyOsUser!, agyEnvironmentId: agy.agyEnvironmentId, agyPath: agy.agyPath });
     }
     if (reconnect && (reconnect.connection.config.ai as AiConnectionMetadata).agyOsUser) {
       throw unprocessable("Renew this sign-in directly with agy on its execution host.");
@@ -964,7 +976,7 @@ export function aiConnectionService(db: Db) {
                 provider: input.provider,
                 method: input.method,
                 ...(routing ? { routing } : {}),
-                ...(agy ? { agyOsUser: agy.agyOsUser, agyEnvironmentId: agy.agyEnvironmentId, agyPath: agy.agyPath } : {}),
+                ...(agy ? { agyOsUser: agy.agyOsUser, agyEnvironmentId: agy.agyEnvironmentId, agyPath: agy.agyPath, agyAgentId: agy.agentIds[0] } : {}),
                 ...(isGoogleSubscription && effectiveUsePaidCredits !== undefined
                   ? { usePaidCredits: effectiveUsePaidCredits }
                   : {}),

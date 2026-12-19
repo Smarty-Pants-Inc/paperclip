@@ -4,7 +4,9 @@ import {
   resolvePluginAvailabilityRecipient,
   savePluginAvailabilityNotification,
 } from "../services/plugin-availability-subscriptions.js";
+import { boundedErrorFields } from "../lib/bounded-log.js";
 import { providerInputRedactor } from "../services/provider-input-redaction.js";
+import { agentVisibleInteractions, agentVisibleQueue } from "../services/withheld-answers.js";
 import { assertAgentInteraction } from "../services/agent-interaction-policy.js";
 import { issueAttentionVisibilityService } from "../services/issue-attention-visibility.js";
 import {
@@ -113,6 +115,8 @@ import { deferredWakeJoinsFirstTurn, firstTurnTakesAllQueuedComments, runAccepts
 import { reconstructNativeWorkspace, unreconciledNativeExportPredicate } from "../services/native-runtime/native-workspace-reconstruction.js";
 import { reconstructWorkspaceSchema } from "@paperclipai/shared";
 import { hasQueuedInteractionResponse } from "../services/queued-interaction-response.js";
+import { chatPinnedMessageBeaconHandler, type ChatPinnedMessageBeaconRouteOptions } from "./chat-pinned-message-beacon.js";
+import { chatDeliveryForSend, chatManualSteeringAllowed, readAgentChatDelivery } from "../services/agent-chat-delivery.js";
 import { deliverConversationComments, heldConversationComments, isConversation, isConversationReset } from "../services/agent-conversations.js";
 import { assertOnboardingFirstTaskDependenciesAllowed } from "../services/onboarding-first-task-admission.js";
 import { resolveChatTaskAssignment } from "../services/chat-task-assignment.js";
@@ -342,6 +346,7 @@ import { emitAgentTaskRunById, telemetryAdapterType } from "../services/agent-ta
 import {
   createAutomaticGoalCommentSteering,
   createQueuedCommentQueue,
+  reconsiderQueuedCommentSteering,
   requireQueuedCommentMutationTarget,
   wakeDispatchesBefore,
   wakeDispatchOrder,
@@ -411,6 +416,7 @@ import {
   SVG_CONTENT_TYPE,
 } from "../attachment-types.js";
 import { sanitizeSvgBuffer } from "./assets.js";
+import { streamStoredContent } from "./stream-stored-content.js";
 import { retainBacklogHumanAssignment } from "../services/human-directed-work.js";
 import { queueIssueAssignmentWakeup } from "../services/issue-assignment-wakeup.js";
 import { resolveResponsibleUserIdForAssignmentUpdate } from "../services/issue-responsible-user.js";
@@ -465,6 +471,8 @@ import { authorizeAgentInboxRead, recordAgentInboxRead } from "./agent-inbox-rea
 import {
   authorizationDeniedDetails,
   authorizationService,
+  ownerPrimaryAccess,
+  issueListReadAccess,
   issueReadSqlCondition,
   readInstanceAdmin,
   projectReadSqlCondition,
@@ -3591,6 +3599,7 @@ function safeRefererPath(req: Request): string | null {
 function issueListRequestKey(input: {
   req: Request;
   companyId: string;
+  ownerGeneration: string | null;
   normalizedQuery: Record<string, unknown>;
   route?: string;
 }) {
@@ -3604,6 +3613,7 @@ function issueListRequestKey(input: {
   const key = stableJson({
     actor: actor.key,
     companyId: input.companyId,
+    ownerGeneration: input.ownerGeneration,
     query: normalizedQuery,
     route,
     // Version the cached projection as well as its query/actor scope. The body
@@ -3964,6 +3974,7 @@ export function issueRoutes(
       options: Parameters<ReturnType<typeof heartbeatService>["wakeup"]>[1],
     ) => ReturnType<ReturnType<typeof heartbeatService>["wakeup"]>;
     issueListDiagnostics?: IssueListDiagnostics;
+    pinnedMessageBeacon?: ChatPinnedMessageBeaconRouteOptions;
     declineToolActionRequest?: (input: {
       companyId: string;
       issueId?: string;
@@ -5726,7 +5737,7 @@ export function issueRoutes(
     action: "issue:comment" | "issue:read" | "issue:mutate",
   ) {
     return access.decide({
-      actor: req.actor,
+      actor: req.method === "DELETE" ? { ...req.actor, ignoreOwnerPrimary: true } : req.actor,
       action,
       resource: {
         type: "issue",
@@ -5979,10 +5990,11 @@ export function issueRoutes(
       responsibleUserId: string | null;
       createdByUserId: string | null;
     },
-    privacyActor = req.actor,
   ) {
     if (!(await assertIssueReadAllowed(req, res, issue))) return null;
-    if (!(await assertCanManageIssuePrivacy({ actor: privacyActor }, res, issue))) return null;
+    // Owner primaries may manage explicit grants, not change the task's visibility.
+    if (!await ownerPrimaryAccess(db, req.actor, issue.companyId)
+      && !await assertCanManageIssuePrivacy(req, res, issue)) return null;
     // Management is scoped to this exact task; an ancestor privacy root is
     // inheritance provenance, never authority to mutate its grants.
     return issue;
@@ -6311,8 +6323,8 @@ export function issueRoutes(
    */
   async function filterIssuesForActor<
     T extends Parameters<typeof decideIssueAccess>[1],
-  >(req: Request, rows: T[]) {
-    const decisions = await access.decideReads(req.actor, rows.map((issue) => ({
+  >(req: Request, rows: T[], reader = access) {
+    const decisions = await reader.decideReads(req.actor, rows.map((issue) => ({
       type: "issue" as const,
       companyId: issue.companyId,
       issueId: issue.id,
@@ -8817,6 +8829,11 @@ export function issueRoutes(
     }
   });
 
+  router.post(
+    "/companies/:companyId/issues/:issueId/pinned-message-beacon",
+    chatPinnedMessageBeaconHandler(db, opts.pinnedMessageBeacon),
+  );
+
   // Common malformed path when companyId is empty in "/api/companies/{companyId}/issues".
   router.get("/issues", (_req, res) => {
     res.status(400).json({
@@ -8942,29 +8959,16 @@ export function issueRoutes(
       issueReadSqlCondition(db, req.actor),
       actorCanReadCompanyScope(req, companyId),
     ]));
-    const rows = await timing.time("summaries", () =>
-      listIssueSummaries(db, companyId, parsed.data.ids, readCondition),
-    );
-    const visible = canReadCompanyScope
-      ? rows
-      : await timing.time("filter", () => filterIssuesForActor(req, rows));
-    const visibleIds = new Set(visible.map((row) => row.id));
-    // Blocked rows carry glyph-only blocker state so every task view resolves
-    // the same glyph (covered → "in queue") as the task pane. At most ISSUE_SUMMARIES_MAX_IDS IDs.
-    const [navigation, blockerAttention] = await Promise.all([
-      parsed.data.navigation
-        ? timing.time("navigation", () =>
-            listIssueNavigationState(
-              db,
-              companyId,
-              visible.map((row) => row.id),
-              readCondition,
-              getActorInfo(req).actorId,
-            ),
-          )
-        : Promise.resolve(null),
-      timing.time("blocker_attention", () =>
-        listIssueStatusBlockerAttention(db, companyId, visible, async (ids) => {
+    // The summary's open-hold hint and the blocker probe must describe the
+    // same snapshot. Keep authorization on that connection as well.
+    const { visible, blockerAttention } = await db.transaction(async transaction => {
+      const tx = transaction as unknown as Db;
+      const reader = accessService(tx);
+      const rows = await timing.time("summaries", () => listIssueSummaries(tx, companyId, parsed.data.ids, readCondition));
+      const visible = canReadCompanyScope ? rows : await timing.time("filter", () => filterIssuesForActor(req, rows, reader));
+      const visibleIds = new Set(visible.map((row) => row.id));
+      const blockerAttention = await timing.time("blocker_attention", () =>
+        listIssueStatusBlockerAttention(tx, companyId, visible, async (ids) => {
           const readable = new Set<string>();
           const remaining: string[] = [];
           for (const id of ids) {
@@ -8972,18 +8976,24 @@ export function issueRoutes(
             else remaining.push(id);
           }
           if (remaining.length > 0) {
-            const authzRows = await listIssueReadAuthzRows(db, companyId, remaining, readCondition);
+            const authzRows = await listIssueReadAuthzRows(tx, companyId, remaining, readCondition);
             const allowedRows = canReadCompanyScope
               ? authzRows
-              : await filterIssuesForActor(req, authzRows);
+              : await filterIssuesForActor(req, authzRows, reader);
             for (const row of allowedRows) {
               readable.add(row.id);
             }
           }
           return readable;
         }),
-      ),
-    ]);
+      );
+      return { visible, blockerAttention };
+    }, { isolationLevel: "repeatable read", accessMode: "read only" });
+    const navigation = parsed.data.navigation
+      ? await timing.time("navigation", () => listIssueNavigationState(
+          db, companyId, visible.map(row => row.id), readCondition, getActorInfo(req).actorId,
+        ))
+      : null;
     const summaries: IssueSummary[] = visible.map((row) => {
       const attention = blockerAttention.get(row.id);
       return {
@@ -9378,6 +9388,14 @@ export function issueRoutes(
    * routes. Each field is the payload of the named single endpoint; the caller
    * has already resolved the task and authorized the read.
    */
+  /** Ours: the card a mutation returns, as an agent may read it (withheld-answers.ts): masked, or only its id and status
+   * when its ids hold a registered value. A board user gets it as stored. */
+  async function agentVisibleCard<T extends { id: string; companyId: string; issueId: string; status: string } | null>(req: Request, card: T) {
+    if (!card || req.actor.type !== "agent") return card;
+    const [visible] = await agentVisibleInteractions(db, [card], { companyId: card.companyId, issueId: card.issueId, runId: req.actor.runId ?? null });
+    return visible ?? { id: card.id, status: card.status };
+  }
+
   async function readChatBootstrapPayload(
     req: Request,
     issue: NonNullable<Awaited<ReturnType<typeof svc.getById>>>,
@@ -9700,8 +9718,8 @@ export function issueRoutes(
     const readerReq: Request = viewAs ? Object.create(req, { actor: { value: viewAs.actor } }) : req;
     const userId = viewAs ? viewAs.userId : req.actor.userId;
     if (!userId) throw new HttpError(401, "A signed-in user is required");
-    const [readCondition, canReadCompanyScope] = await timing.time("access", () => Promise.all([
-      issueReadSqlCondition(db, readerReq.actor),
+    const [{ readCondition, generation }, canReadCompanyScope] = await timing.time("access", () => Promise.all([
+      issueListReadAccess(db, readerReq.actor),
       actorCanReadCompanyScope(readerReq, companyId),
     ]));
     const listFilters: IssueFilters = {
@@ -9721,7 +9739,7 @@ export function issueRoutes(
       if (prepared.kind !== "compact") throw new Error("Expected compact inbox rows");
       return prepared.body;
     };
-    const requestKey = issueListRequestKey({ req, companyId, normalizedQuery: viewAs ? { view: "mine-snapshot", viewAsUserId: userId } : { view: "mine-snapshot" }, route: viewAs ? "GET /api/agents/me/inboxes/:userId" : "GET /api/companies/:companyId/inbox/mine" });
+    const requestKey = issueListRequestKey({ req, companyId, ownerGeneration: generation, normalizedQuery: viewAs ? { view: "mine-snapshot", viewAsUserId: userId } : { view: "mine-snapshot" }, route: viewAs ? "GET /api/agents/me/inboxes/:userId" : "GET /api/companies/:companyId/inbox/mine" });
     const coordinated = await coordinateIssueListGet({
       req, companyId, requestKey, allowTtlCache: false, retireOnCompanyChange: true, diagnostics: opts.issueListDiagnostics,
       compute: async () => {
@@ -10137,8 +10155,8 @@ export function issueRoutes(
       view: viewDimension,
       hasIds: Boolean(issueIds?.length),
     });
-    const [readCondition, canReadCompanyScope] = await timing.time("access", () => Promise.all([
-      issueReadSqlCondition(db, req.actor),
+    const [{ readCondition, generation }, canReadCompanyScope] = await timing.time("access", () => Promise.all([
+      issueListReadAccess(db, req.actor),
       actorCanReadCompanyScope(req, companyId),
     ]));
 
@@ -10203,12 +10221,12 @@ export function issueRoutes(
       updatedBefore: rawUpdatedBefore,
     };
     // readCondition is a Drizzle SQL object with cyclic internal references;
-    // actor identity already scopes the coordinator key, so only serializable
-    // request filters belong in its normalized query.
+    // use its matching owner generation in the response and in-flight key instead.
     const { readCondition: _readCondition, ...requestKeyFilters } = listFilters;
     const requestKey = issueListRequestKey({
       req,
       companyId,
+      ownerGeneration: generation,
       normalizedQuery: {
         ...requestKeyFilters,
         view,
@@ -10847,7 +10865,7 @@ export function issueRoutes(
       documentReviewContext,
       taskQuestionContext: await readTaskQuestionContext(db, {
         companyId: issue.companyId, issueId: issue.id,
-        runId: req.actor.type === "agent" ? req.actor.runId : undefined,
+        runId: req.actor.type === "agent" ? req.actor.runId ?? null : undefined,
         conversationMode: isConversation(issue),
       }),
       currentExecutionWorkspace: compactIssueExecutionWorkspace(
@@ -11460,12 +11478,13 @@ export function issueRoutes(
       const { inspectSourceRunId: runId, inspectSourceActionId: actionId } = selected.data;
       const rows = await db.select().from(issueRecoveryActions).where(and(
         eq(issueRecoveryActions.companyId, issue.companyId), eq(issueRecoveryActions.sourceIssueId, issue.id),
-        sql`${issueRecoveryActions.evidence}->>'runId' = ${runId}`,
+        // Stranded actions record the latest execution, not a file source.
+        sql`coalesce(${issueRecoveryActions.evidence}->>'runId', ${issueRecoveryActions.evidence}->>'latestRunId') = ${runId}`,
         actionId ? eq(issueRecoveryActions.id, actionId) : undefined,
       )).orderBy(desc(issueRecoveryActions.createdAt)).limit(actionId ? 1 : 20);
       if (actionId && !rows[0]) throw notFound("Recovery source not found.");
       const actions = rows.map((row) => withoutRecoveryTextForSupportSession(req.actor, issueRecoveryActionReadModel(row)));
-      const sourceInspection = actionId ? await inspectWorkspaceSource(db, {
+      const sourceInspection = actionId && rows[0]?.evidence.runId === runId ? await inspectWorkspaceSource(db, {
         companyId: issue.companyId, issueId: issue.id, runId, actionId,
       }) : undefined;
       res.json({ active: actions.find(action => ["active", "escalated"].includes(action.status)) ?? null,
@@ -16386,7 +16405,7 @@ export function issueRoutes(
       const privacyActor = req.body.visibility === "private"
         ? await privateRequestActor(db, req.actor, existing.companyId, "task") : req.actor;
       if (req.body.visibility !== undefined
-        && !(await resolveManagedIssueForPrivacy(req, res, existing, privacyActor))) return;
+        && !(await assertCanManageIssuePrivacy({ actor: privacyActor }, res, existing))) return;
       assertActorMayWriteIssueScope(req, req.body.scope, existing.scope);
       // MCP task changes cannot stop a run or implicitly decide a pending review.
       const mcpParticipationChange = req.actor.source === "mcp_oauth" &&
@@ -17393,8 +17412,11 @@ export function issueRoutes(
       });
       const enteringReviewRequested =
         existing.status !== "in_review" && updateFields.status === "in_review";
-      const persistReviewActivityTransactionally =
-        enteringReviewRequested || Boolean(reviewInteractionId);
+      // A dependency block's issue.updated is its release authority. Make it
+      // visible with the block so a later board decision can retire it.
+      const persistTransitionActivityTransactionally =
+        enteringReviewRequested || Boolean(reviewInteractionId) ||
+        (updateFields.status === "blocked" && Array.isArray(updateFields.blockedByIssueIds) && updateFields.blockedByIssueIds.length > 0);
 
       const nextAssigneeAgentId =
         updateFields.assigneeAgentId === undefined
@@ -17886,11 +17908,11 @@ export function issueRoutes(
         }
         return true;
       };
-      const persistReviewTransitionActivity = async (
+      const persistTransitionActivity = async (
         tx: Parameters<typeof svc.update>[2],
         updated: NonNullable<Awaited<ReturnType<typeof svc.update>>>,
       ) => {
-        if (!persistReviewActivityTransactionally) return;
+        if (!persistTransitionActivityTransactionally) return;
         const changes = updated.changes ?? {};
         const previous = Object.fromEntries(
           Object.entries(changes).map(([key, change]) => [key, change.from]),
@@ -18001,7 +18023,7 @@ export function issueRoutes(
         Boolean(decision) ||
         Boolean(expectedExecutionStageId) ||
         shouldRelayStop ||
-        persistReviewActivityTransactionally ||
+        persistTransitionActivityTransactionally ||
         reviewPolicySensitiveMutationRequested;
       try {
         if (shouldUseTransactionalIssueUpdate) {
@@ -18084,7 +18106,7 @@ export function issueRoutes(
               );
             }
 
-            await persistReviewTransitionActivity(tx, updated);
+            await persistTransitionActivity(tx, updated);
 
             return updated;
           });
@@ -18358,7 +18380,7 @@ export function issueRoutes(
           activeRecoveryAction: null,
         };
       }
-      if (!persistReviewActivityTransactionally)
+      if (!persistTransitionActivityTransactionally)
         await logActivity(db, {
           companyId: issue.companyId,
           actorType: actor.actorType,
@@ -20084,11 +20106,15 @@ export function issueRoutes(
       // The outbox owns delivery; there is no queue to edit, send or discard.
       queue = { ...snapshot, entries: snapshot.entries.map(entry => ({ ...entry, canEdit: false, canDiscard: false })) };
     }
-    res.json(
-      queue.entries.length === 0 && !queue.executionWait
-        ? queue
-        : await runRedactions.redactForIssue(issue.companyId, issue.id, queue),
-    );
+    // Ours: whether a text-only Send with Steer chosen now would be steered, so the page offers Steer only then.
+    if (issue.conversationAgentId) queue = { ...queue, sendWouldSteer: await queuedCommentQueue.sendWouldSteer(db, issue) };
+    const redactedQueue = queue.entries.length === 0 && !queue.executionWait
+      ? queue
+      : await runRedactions.redactForIssue(issue.companyId, issue.id, queue);
+    // Ours: an agent reads the queue as its provider input carries it (withheld-answers.ts).
+    res.json(req.actor.type === "agent"
+      ? await agentVisibleQueue(db, redactedQueue, { companyId: issue.companyId, issueId: issue.id, runId: req.actor.runId ?? null })
+      : redactedQueue);
   });
 
   router.patch(
@@ -20249,7 +20275,10 @@ export function issueRoutes(
         "Issue not found",
       );
       if (!issue) return;
-      if (issue.conversationAgentId && process.env.PAPERCLIP_AGENT_CHAT_STEERING === "false") throw conflict("Conversation messages are processed in order at turn boundaries");
+      // The chat agent's own delivery default allows a person's Steer; with none, the instance setting decides (agent-chat-delivery.ts).
+      if (issue.conversationAgentId && !chatManualSteeringAllowed({ inChat: true, agent: (await db.select({ adapterType: agents.adapterType,
+        runtimeConfig: agents.runtimeConfig }).from(agents).where(and(eq(agents.id, issue.conversationAgentId), eq(agents.companyId, issue.companyId))).limit(1))[0] }))
+        throw conflict("Conversation messages are processed in order at turn boundaries");
       const decision = await decideIssueAccess(req, issue, "issue:comment");
       if (!decision.allowed) throw forbidden(decision.explanation, authorizationDeniedDetails(decision));
       // Seam 0251: a run a person is stopping takes no new steer (the 0233 mark is set before its interrupt).
@@ -20437,11 +20466,26 @@ export function issueRoutes(
     return target?.type === "custom" && target.key === "native_completion_review";
   }
 
+  // Ours: the one projection of a task's cards for an agent (GET .../interactions and both chat-bootstrap forms): each
+  // masked with the values registered for the task's runs and the reading run, both registries; a card whose ids hold
+  // one of them, pending or answered, is left out (withheld-answers.ts). Board users get the cards as stored.
+  async function interactionsVisibleToActor(
+    req: Request,
+    issue: { id: string; companyId: string },
+    stored: Awaited<ReturnType<ReturnType<typeof issueThreadInteractionService>["listForIssue"]>>,
+  ) {
+    return req.actor.type === "agent"
+      ? await agentVisibleInteractions(db, stored, { companyId: issue.companyId, issueId: issue.id, runId: req.actor.runId ?? null })
+      : stored;
+  }
+
   async function projectResumeReviewActions(
     req: Request,
     issue: NonNullable<Awaited<ReturnType<typeof svc.getById>>>,
-    interactions: Awaited<ReturnType<ReturnType<typeof issueThreadInteractionService>["listForIssue"]>>,
+    stored: Awaited<ReturnType<ReturnType<typeof issueThreadInteractionService>["listForIssue"]>>,
+    visible?: Awaited<ReturnType<typeof interactionsVisibleToActor>>,
   ) {
+    const interactions = visible ?? await interactionsVisibleToActor(req, issue, stored);
     return Promise.all(interactions.map(async interaction => {
       if (interaction.kind !== "request_confirmation") return interaction;
       const target = interaction.payload.target;
@@ -20489,10 +20533,23 @@ export function issueRoutes(
     );
     if (!issue) return;
     if (!(await assertIssueReadAllowed(req, res, issue))) return;
-    const interactions =
-      await issueThreadInteractionService(db).listForIssue(issue.id, issue);
+    const resultRevisions = req.actor.type === "agent" && req.actor.agentId && req.actor.runId
+      ? new Map<string, string>() : undefined;
+    const stored = resultRevisions
+      ? await issueThreadInteractionsSvc.listForIssue(issue.id, issue, resultRevisions)
+      : await issueThreadInteractionsSvc.listForIssue(issue.id, issue);
+    // Ours: projected once. A run's read receipts name only the cards it is given, each in its stored revision (the
+    // consumption check compares that): a card left out stays owed, so a later run withholds it and tells the person.
+    const visible = await interactionsVisibleToActor(req, issue, stored);
+    const returned = new Set(visible.map(interaction => interaction.id));
+    const interactions = stored.filter(interaction => returned.has(interaction.id));
     if (req.actor.type === "agent" && req.actor.agentId && req.actor.runId) {
       const { agentId, runId } = req.actor;
+      // Keep only revision evidence for finish. No answer text, and no later lookup that could credit an unseen edit.
+      const receipts = interactions.flatMap(({ id, status, resolvedAt }) => {
+        const resultSha256 = resultRevisions?.get(id);
+        return resultSha256 ? [{ id, status, resolvedAt, resultSha256 }] : [];
+      });
       // A close without finish must not retire an answer the response never delivered.
       // Receipt failures leave the answer owed, never fail an already-sent response.
       res.once("finish", () => {
@@ -20501,15 +20558,15 @@ export function issueRoutes(
           agentId,
           runId,
           issue,
-          interactions,
+          interactions: receipts,
         }).catch(error => logger.warn(
-          { err: error, runId },
+          { ...boundedErrorFields(error), runId },
           "could not record the interaction responses a run read",
         ));
       });
       await recordDeclinedInteractionRead(db, { companyId: issue.companyId, agentId: req.actor.agentId, runId: req.actor.runId,
         issue, interactions: interactions as Parameters<typeof recordDeclinedInteractionRead>[1]["interactions"] })
-        .catch(error => logger.warn({ err: error, runId: req.actor.runId }, "could not record the declined actions a run read"));
+        .catch(error => logger.warn({ ...boundedErrorFields(error), runId: req.actor.runId }, "could not record the declined actions a run read"));
     }
     // The access check reads only the narrow access-context row (upstream); the resume-review
     // projection needs the full row (review policy, creator, conversation owner), so read it
@@ -20517,8 +20574,10 @@ export function issueRoutes(
     const reviewIssue = interactions.some(isNativeCompletionReviewInteraction)
       ? await getIssueById(req, issue.id)
       : null;
+    // Ours: an agent gets the one projection above, with or without a review listed.
     const projectReviewActions = async (items: typeof interactions) =>
-      reviewIssue ? projectResumeReviewActions(req, reviewIssue, items) : items;
+      reviewIssue ? projectResumeReviewActions(req, reviewIssue, items, req.actor.type === "agent" ? visible : undefined)
+        : req.actor.type === "agent" ? visible : items;
     if (isCloudSupportSession(req.actor)) {
       res.json(await projectReviewActions(
         (await withoutGoogleReviewsForSupportSession(req, issue.companyId, interactions)).map(presentReviewQuestion)));
@@ -20735,7 +20794,7 @@ export function issueRoutes(
       });
       // The authenticated responding run already owns this turn. Do not enqueue
       // another self-wake or restart its session after it records the answer.
-      res.json(result);
+      res.json({ ...result, interaction: await agentVisibleCard(req, result.interaction) });
     },
   );
 
@@ -20798,7 +20857,7 @@ export function issueRoutes(
             ...(isCloudSupportSession(req.actor) ? { supportSession: true } : {}),
           },
         });
-        res.json(await interactionSvc.getById(current.id));
+        res.json(await agentVisibleCard(req, await interactionSvc.getById(current.id)));
         return;
       }
       if (req.body.rememberAction)
@@ -21083,7 +21142,8 @@ export function issueRoutes(
           : null,
       });
 
-      res.json(continuationInteraction);
+      // Ours: an agent is returned the card as it may read it (agentVisibleCard), never a registered value.
+      res.json(await agentVisibleCard(req, continuationInteraction));
     },
   );
 
@@ -21137,7 +21197,7 @@ export function issueRoutes(
             userId: actor.actorType === "user" ? actor.actorId : null,
           },
         });
-        res.json(await interactionSvc.getById(current.id));
+        res.json(await agentVisibleCard(req, await interactionSvc.getById(current.id)));
         return;
       }
       // Who the card was for, read before the answer (PAP-749 plan §6).
@@ -21205,7 +21265,7 @@ export function issueRoutes(
         source: "issue.interaction.reject",
       });
 
-      res.json(interaction);
+      res.json(await agentVisibleCard(req, interaction));
     },
   );
 
@@ -21298,7 +21358,7 @@ export function issueRoutes(
         );
       });
 
-      res.json(interaction);
+      res.json(await agentVisibleCard(req, interaction));
     },
   );
 
@@ -21401,7 +21461,7 @@ export function issueRoutes(
         });
       }
 
-      res.json(interaction);
+      res.json(await agentVisibleCard(req, interaction));
     },
   );
 
@@ -21530,7 +21590,7 @@ export function issueRoutes(
         body: req.body,
         actor: getActorInfo(req),
       });
-      res.json(interaction);
+      res.json(await agentVisibleCard(req, interaction));
     },
   );
 
@@ -22238,6 +22298,7 @@ export function issueRoutes(
           const [lockedSelection] = await tx.select({
             assigneeAdapterOverrides: issueRows.assigneeAdapterOverrides,
             executionWorkspaceSettings: issueRows.executionWorkspaceSettings,
+            executionRunId: issueRows.executionRunId,
           }).from(issueRows).where(and(
             eq(issueRows.id, issue.id), eq(issueRows.companyId, issue.companyId),
           )).for("update");
@@ -22268,9 +22329,17 @@ export function issueRoutes(
               send: true,
             });
           }
-          const chatDeliveryIntent = !existing && req.body.chatDelivery ? {
-            ...req.body.chatDelivery, revision: randomUUID(), state: "pending" as const,
-            ...(req.body.chatDelivery.mode === "interrupt" ? { submission: { status: "unresolved" as const } } : {}),
+          // The person's choice for this message wins; with none, the agent's own default applies while a reply runs.
+          const agentChatDelivery = !existing && !req.body.chatDelivery ? readAgentChatDelivery(sendState?.agent?.runtimeConfig) : null;
+          const [liveRun] = agentChatDelivery && agentChatDelivery !== "steer" && lockedSelection?.executionRunId
+            ? await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+              eq(heartbeatRuns.id, lockedSelection.executionRunId), eq(heartbeatRuns.companyId, issue.companyId),
+              eq(heartbeatRuns.agentId, issue.conversationAgentId!), eq(heartbeatRuns.status, "running"))) : [];
+          const delivery = existing ? undefined : chatDeliveryForSend({
+            requested: req.body.chatDelivery, agentDefault: agentChatDelivery, liveRunId: liveRun?.id ?? null });
+          const chatDeliveryIntent = delivery ? {
+            ...delivery, revision: randomUUID(), state: "pending" as const,
+            ...(delivery.mode === "interrupt" ? { submission: { status: "unresolved" as const } } : {}),
           } : undefined;
           const resubmittedCommentIds = req.body.resubmittedCommentIds;
           const saved = await svc.addComment(issue.id, req.body.body, { userId }, {
@@ -22309,16 +22378,30 @@ export function issueRoutes(
         // A paused chat returns an accepted receipt only; the message stays owed in the outbox.
         if (!sendHold && intent?.submission?.status !== "stale_run" && intent?.submission?.status !== "handled") {
           let deliveryRefused = false;
+          // Carry a person's explicit Steer on this message's wake even under a Queue default.
+          const steerRunId = req.body.chatDelivery?.mode === "steer" ? req.body.chatDelivery.runId
+            ?? (await db.select({ runId: issueRows.executionRunId }).from(issueRows).where(and(eq(issueRows.id, issue.id),
+              eq(issueRows.companyId, issue.companyId))))[0]?.runId ?? null : null;
           // Both post-commit steps run at once (upstream); a refusal is reported, any other failure still fails the request.
           const chatPostCommitResults = await Promise.allSettled([
             issueReferencesSvc.syncComment(comment.id),
-            deliverConversationComments(db, issue, heartbeat.wakeup),
+            deliverConversationComments(db, issue, heartbeat.wakeup,
+              steerRunId ? { explicitSteer: { commentId: comment.id, runId: steerRunId } } : {}),
           ]);
           for (const result of chatPostCommitResults) {
             if (result.status === "rejected") {
               reportRefusal(result.reason, "delivery");
               deliveryRefused = true;
             }
+          }
+          // A chat comment's wake skips the post-admission steering attempt (heartbeat/queue.ts, the
+          // 'conversation-comment:' key), and a long turn raises no run event that retries it. Try once here, after
+          // the commit and outside every lock: a message saved while the run works is steered into its live turn
+          // now, not at the next turn event (steer by default in chat). The worker's own
+          // fences still decide, and a run with no active turn leaves the message queued for the tool-boundary retry.
+          if (!deliveryRefused && issue.conversationAgentId) {
+            void reconsiderQueuedCommentSteering(db, { companyId: issue.companyId, issueId: issue.id,
+              agentId: issue.conversationAgentId }).catch(() => undefined);
           }
           if (intent?.mode === "interrupt" && intent.submission?.status === "unresolved" && intent.state === "pending") {
             const input = { issue, actor, fromSavedIntent: true as const, deliveryRefused,
@@ -23789,6 +23872,7 @@ export function issueRoutes(
     }
     if (!(await assertIssueReadAllowed(req, res, issue))) return;
 
+    if (res.destroyed || res.writableEnded) return;
     const parsedThumbnailSize = parseAttachmentThumbnailSizeQuery(req.query.size);
     if (!parsedThumbnailSize.ok) {
       res.status(400).json({ error: "Invalid size query parameter" });
@@ -23825,64 +23909,42 @@ export function issueRoutes(
       return;
     }
 
-    const object = await storage.getObject(
-      attachment.companyId,
-      attachment.objectKey,
-      range.kind === "range"
-        ? { range: { start: range.start, end: range.end } }
-        : undefined,
-    );
-    const responseContentType = resolveAttachmentResponseContentType({
-      storedContentType: attachment.contentType,
-      objectContentType: object.contentType,
-      originalFilename: attachment.originalFilename,
-    });
-    // Markdown bodies are stored as UTF-8; declare the charset so inline
-    // (raw) views do not mojibake. SVG/inline checks below stay on the bare type.
-    const isMarkdownResponse = isMarkdownAttachmentContent({
-      contentType: responseContentType,
-      originalFilename: attachment.originalFilename,
-    });
-    // Express formats filenames with an encoded Unicode parameter when needed.
-    res.attachment(attachment.originalFilename ?? "attachment");
-    res.setHeader(
-      "Content-Type",
-      isMarkdownResponse
-        ? `${responseContentType}; charset=utf-8`
-        : responseContentType,
-    );
-    res.setHeader("Cache-Control", "private, max-age=60");
-    res.setHeader("X-Content-Type-Options", "nosniff");
-    const inlineSafe = isInlineAttachmentContentType(responseContentType);
-    if (!inlineSafe) {
-      res.setHeader("Content-Security-Policy", "sandbox; default-src 'none'");
-    }
-    const disposition = forceDownload || !inlineSafe ? "attachment" : "inline";
-    res.setHeader(
-      "Content-Disposition",
-      String(res.getHeader("Content-Disposition")).replace(/^attachment;/, `${disposition};`),
-    );
-
-    object.stream.on("error", (err) => {
-      next(err);
-    });
-    if (range.kind === "range") {
-      const rangeLength = range.end - range.start + 1;
-      res.status(206);
-      res.setHeader("Content-Length", String(rangeLength));
+    await streamStoredContent(res, signal => storage.getObject(attachment.companyId, attachment.objectKey, {
+      signal,
+      range: range.kind === "range" ? { start: range.start, end: range.end } : undefined,
+    }), object => {
+      const responseContentType = resolveAttachmentResponseContentType({
+        storedContentType: attachment.contentType,
+        objectContentType: object.contentType,
+        originalFilename: attachment.originalFilename,
+      });
+      // Declare UTF-8 for Markdown; keep the bare type for inline checks.
+      const isMarkdownResponse = isMarkdownAttachmentContent({
+        contentType: responseContentType,
+        originalFilename: attachment.originalFilename,
+      });
+      // Express formats filenames with an encoded Unicode parameter when needed.
+      res.attachment(attachment.originalFilename ?? "attachment");
+      res.setHeader("Content-Type", isMarkdownResponse ? `${responseContentType}; charset=utf-8` : responseContentType);
+      res.setHeader("Cache-Control", "private, max-age=60");
+      res.setHeader("X-Content-Type-Options", "nosniff");
+      const inlineSafe = isInlineAttachmentContentType(responseContentType);
+      if (!inlineSafe) {
+        res.setHeader("Content-Security-Policy", "sandbox; default-src 'none'");
+      }
+      const disposition = forceDownload || !inlineSafe ? "attachment" : "inline";
       res.setHeader(
-        "Content-Range",
-        `bytes ${range.start}-${range.end}/${contentLength}`,
+        "Content-Disposition",
+        String(res.getHeader("Content-Disposition")).replace(/^attachment;/, `${disposition};`),
       );
-      object.stream.pipe(res);
-      return;
-    }
-
-    res.setHeader(
-      "Content-Length",
-      String(contentLength || object.contentLength || 0),
-    );
-    object.stream.pipe(res);
+      if (range.kind === "range") {
+        res.status(206);
+        res.setHeader("Content-Length", String(range.end - range.start + 1));
+        res.setHeader("Content-Range", `bytes ${range.start}-${range.end}/${contentLength}`);
+      } else {
+        res.setHeader("Content-Length", String(contentLength || object.contentLength || 0));
+      }
+    });
   });
 
   router.delete("/attachments/:attachmentId", async (req, res) => {

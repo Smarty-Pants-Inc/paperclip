@@ -175,6 +175,8 @@ export interface DatabaseClientOptions {
   prepare?: boolean;
   /** postgres.js `max` — connection pool size (driver default: 10). */
   maxConnections?: number;
+  /** On the API's main pool, queue work for the next free connection instead of behind a busy one. */
+  requestPool?: boolean;
   /** postgres.js `idle_timeout` in seconds (driver default: disabled). */
   idleTimeoutSeconds?: number;
   /** postgres.js `connect_timeout` in seconds (driver default: 30). */
@@ -679,7 +681,10 @@ export function createDb(url: string, options?: DatabaseClientOptions) {
 }
 
 function createDbClient(url: string, resolved: DatabaseClientOptions, owner?: object, dedicatedSet?: DedicatedConnectionSet) {
-  const sql = postgres(url, postgresJsOptions(resolved));
+  const sql = postgres(url, {
+    ...postgresJsOptions(resolved),
+    ...(!owner && resolved.requestPool && { max_pipeline: 0 }),
+  });
   const preparedState = resolved.prepare === true
     ? (owner && preparedQueryStates.get(owner)) || createPreparedQueryState()
     : undefined;
@@ -1050,6 +1055,7 @@ const MIGRATIONS_WITH_TOP_LEVEL_STATEMENTS = new Set([
   "0561_repair_fork_run_indexes.sql",
   "0570_github_review_return_indexes.sql",
   "0573_run_compaction_index.sql",
+  "0582_task_redaction_indexes.sql",
 ]);
 
 async function applyPendingMigrationsManually(

@@ -1,24 +1,57 @@
+import { posix } from "node:path";
+import { z } from "zod";
 import type { AdapterExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
+import { aiConnectionMetadataSchema, type AiConnectionMetadata } from "@paperclipai/shared";
 import { forbidden, unprocessable } from "../errors.js";
 
-export interface AgySignIn {
-  agyOsUser: string;
-  agyPath?: string;
-  /** null means the local runner; an id names one company SSH environment. */
-  agyEnvironmentId: string | null;
-}
+const assignments = z.array(z.object({
+  companyId: z.string().uuid(),
+  agentId: z.string().uuid(),
+  agyOsUser: z.string().min(1),
+  agyHome: z.string().max(4096).regex(/^\/[^\x00\r\n]+$/).refine(home => posix.resolve(home) === home),
+  agyEnvironmentId: z.string().uuid().nullable(),
+  agyPath: z.string().optional(),
+}).strict());
 
-/** A connection manager cannot opt the server's own OS account into service. */
-export function assertAgySignInAllowed(companyId: string, selection: AgySignIn): void {
+export type AgySignIn = Omit<z.infer<typeof assignments>[number], "companyId" | "agentId">;
+
+/** Neither a second SSH environment nor a different executable makes a new account. */
+export function requireAgySignIn(companyId: string, agentId: string, selection: Omit<AgySignIn, "agyHome">): AgySignIn {
   const configured = process.env.PAPERCLIP_AGY_SIGN_INS;
   if (configured) {
-    let seats: unknown;
-    try { seats = JSON.parse(configured); } catch { throw unprocessable("Invalid PAPERCLIP_AGY_SIGN_INS configuration."); }
-    if (Array.isArray(seats) && seats.some(seat => seat?.companyId === companyId
-      && seat.agyOsUser === selection.agyOsUser && seat.agyEnvironmentId === selection.agyEnvironmentId
-      && seat.agyPath === selection.agyPath)) return;
+    let seats: z.infer<typeof assignments>;
+    try { seats = assignments.parse(JSON.parse(configured)); }
+    catch { throw unprocessable("Invalid PAPERCLIP_AGY_SIGN_INS configuration."); }
+    const seat = seats.find(s => s.companyId === companyId && s.agentId === agentId
+      && s.agyOsUser === selection.agyOsUser && s.agyEnvironmentId === selection.agyEnvironmentId
+      && s.agyPath === selection.agyPath);
+    if (seat && !seats.some(s => s !== seat && (s.agyOsUser === seat.agyOsUser || s.agyHome === seat.agyHome))) {
+      return { ...selection, agyHome: seat.agyHome };
+    }
   }
-  throw forbidden("This agy sign-in is not assigned to this company and execution target.");
+  throw forbidden("This agy account and home must be assigned to this company, agent and execution target only.");
+}
+
+export function resolveAgySignIn(companyId: string, metadata: AiConnectionMetadata, agentId: string | undefined): AgySignIn {
+  const { agyOsUser, agyEnvironmentId, agyPath } = metadata;
+  if (!agyOsUser || agyEnvironmentId === undefined || !agentId || metadata.agyAgentId !== agentId) {
+    throw forbidden("This agy sign-in is restricted to its assigned agent.");
+  }
+  return requireAgySignIn(companyId, agentId, { agyOsUser, agyEnvironmentId, agyPath });
+}
+
+/** Revocation must still work after an operator removes or changes an assignment. */
+export function assertAgyInstalls(connection: { companyId: string; connectionPurpose: string; config: Record<string, unknown> },
+  installs: readonly { targetType: string; targetId: string }[]) {
+  if (connection.connectionPurpose !== "ai" || !installs.length) return;
+  const ai = connection.config.ai;
+  if (!ai || typeof ai !== "object" || !("agyOsUser" in ai)) return;
+  const metadata = aiConnectionMetadataSchema.safeParse(ai).data;
+  if (!metadata) throw unprocessable("Invalid agy connection. Create a new assignment.");
+  if (installs.length !== 1 || installs[0]!.targetType !== "agent") {
+    throw unprocessable("An agy sign-in can only be installed on its assigned agent.");
+  }
+  resolveAgySignIn(connection.companyId, metadata, installs[0]!.targetId);
 }
 
 export function assertAgyTarget(selection: AgySignIn, target: AdapterExecutionTarget | null | undefined): void {

@@ -23,6 +23,7 @@ import { MUSE_ASSET_VERSION, museStopBoundarySchema, museDetectorCleanupAttestat
 import { slackTestMessageSchema, slackTestMessageResultSchema, slackManagerAuthorizationSchema, slackSetupOptionsSchema, slackManagedProvisionSchema, slackManagedResultSchema, slackRegistrationSchema, slackSetupActionSchema, slackInstallAuthorizationSchema, slackRegistrationStateSchema, slackAppConfigurationSchema, slackAvatarStateSchema, slackAccountStateSchema } from "@paperclipai/shared";
 import { experimentalApiMetadata } from "./experimental-api-metadata.js";
 import { pullRequestWorkProductsQuerySchema } from "./pull-request-work-product-query.js";
+import { chatPinnedMessageBeaconSchema } from "./chat-pinned-message-beacon-schema.js";
 import { LINK_PREVIEW_BATCH_LIMIT, ATTENTION_SOURCE_KINDS } from "@paperclipai/shared";
 import {
   experimentalApiDocs,
@@ -1714,6 +1715,7 @@ const INSTANCE_ADMIN_OPERATIONS = new Set([
   "POST /api/admin/users/{userId}/promote-instance-admin",
   "POST /api/admin/users/{userId}/demote-instance-admin",
   "PUT /api/admin/users/{userId}/company-access",
+  "PUT /api/companies/{companyId}/primary-agents/{userId}",
 ]);
 
 const CREATED_OPERATIONS = new Set([
@@ -4928,6 +4930,19 @@ registry.registerPath({
 });
 
 registry.registerPath({
+  method: "post",
+  path: "/api/companies/{companyId}/issues/{issueId}/pinned-message-beacon",
+  tags: ["issues"],
+  summary: "Record a content-free diagnostic for a chat message that stays pinned",
+  description: "Board only, with access to companyId. Ids and flags only; the server writes one log line and stores nothing. At most 20 per person per minute.",
+  request: {
+    params: z.object({ companyId: z.string().uuid(), issueId: z.string().uuid() }),
+    body: jsonBody(chatPinnedMessageBeaconSchema),
+  },
+  responses: { 204: { description: "Recorded" }, 400: r.badRequest, 403: r.forbidden, 404: r.notFound, 429: r.tooManyRequests },
+});
+
+registry.registerPath({
   method: "get",
   path: "/api/issues/{id}",
   tags: ["issues"],
@@ -7853,6 +7868,27 @@ registry.registerPath({
     }))),
     401: r.unauthorized,
     403: r.forbidden,
+  },
+});
+
+registry.registerPath({
+  method: "put",
+  path: "/api/companies/{companyId}/primary-agents/{userId}",
+  tags: ["agents"],
+  summary: "Set another person's primary agent",
+  description: "Instance admins (and the local board) only, and only for a company they have access to. Sets the primary agent of the named person, who must be an active member of the company. The agent must be an approved, non-terminated agent of the company that is not held in setup, and not another active member's primary agent (one agent belongs to one person). The write is refused with 409 when the person's primary agent changed since it was read. The person follows the agent, and the activity names the admin and the person, not the agent. A person's own choice (PUT /api/companies/{companyId}/primary-agent/me) is limited to an agent they created, and only while they have none.",
+  request: {
+    params: z.object({ companyId: z.string().uuid(), userId: z.string() }),
+    body: jsonBody(updatePrimaryAgentSchema),
+  },
+  responses: {
+    200: r.ok(primaryAgentPreferenceResponse),
+    400: r.badRequest,
+    401: r.unauthorized,
+    403: r.forbidden,
+    404: r.notFound,
+    409: r.conflict,
+    422: r.unprocessable,
   },
 });
 
