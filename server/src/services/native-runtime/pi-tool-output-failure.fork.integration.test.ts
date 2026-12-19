@@ -7,6 +7,7 @@ import { agents, agentWakeupRequests, completionContracts, heartbeatRunEvents, h
 import type { NativeExecutionInputV1 } from "@paperclipai/paperclip-runner";
 import { describeEmbeddedPostgres, fakeCodexAppServer, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { createNativeSessionBackend, createRunnerdCodexTransport } from "../../vendor/paperclip-runner/index.js";
+import { continuationCauseIsSystemOwned } from "../continuation-cause.js";
 import { nativeReplacementPending } from "./native-safe-replacement.js";
 import { finalizeNativeRun } from "./native-run-finalizer.js";
 import { executePaperclipNativeSession } from "./native-session-executor.js";
@@ -101,8 +102,11 @@ child.on("exit", value => { process.exitCode = value ?? 1; });
       eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.idempotencyKey, `native-status:${owner!.decisionId}:retry`)));
     expect.soft(retries).toHaveLength(typed ? 0 : 1);
     expect.soft(failed!.resultJson?.finalizationReasonCode).toBe(typed ? code : "run_failed_partial_evidence_preserved");
+    expect.soft(continuationCauseIsSystemOwned(failed!)).toBe(!typed);
     if (!typed) return;
     expect.soft(successors).toHaveLength(0);
+    const [task] = await db.select().from(issues).where(eq(issues.id, issueId));
+    expect.soft(task).toMatchObject({ status: "blocked", unblockDescriptor: { owner: "board" } });
     const successorId = randomUUID();
     const [newRun] = await db.insert(heartbeatRuns).values({ id: successorId, companyId, agentId, status: "running", runtimeMode: "native",
       nativeIssueId: issueId, nativeSessionId: native.normalizedSessionId, runnerInstanceId: native.runnerInstanceId,
