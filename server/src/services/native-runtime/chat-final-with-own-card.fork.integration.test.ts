@@ -32,6 +32,7 @@ import { errorHandler } from "../../middleware/index.js";
 import express from "express";
 import request from "supertest";
 import { conversationOwedInputs } from "../conversation-owed-input.js";
+import { personRetryOwedQuestionIds } from "../fresh-continuation-retry-fold.js";
 import { settleReportedChatCompletions } from "../chat-completion-delivery.js";
 import { readBoardQueuedComments } from "../../modules/wake-queue/index.js";
 import { queuedCommentIdsFromRunContext, queuedCommentIdsFromWakePayload } from "../../lib/queued-comment-context.js";
@@ -1018,6 +1019,20 @@ suite("the final text of a chat run that makes its own card or ends yielded", ()
 
   it("control: the answer's run that carries the opening replies with no other message: the reply answers the opening", async () => {
     expect(await answerRunReplies(false)).toBe(false);
+  }, 60_000);
+
+  // The answer's run fails before its first turn (the model refuses it), and the person presses Retry. The Retry offers and carries what that run owed:
+  // the message its card was bound to, and the opening it carried, each only while still owed.
+  it.each([["the person's Retry", false], ["the model Retry's eligibility", true]] as const)("%s of a failed answer run owes the message its card took up and the opening it carried", async (_how, unstopped) => {
+    const settled = await chatRun({ disposition: "yielded", ownCard: true, parked: true, ackedSteer: "read", progressNote: true, parkedCardRecorded: true, drain: true });
+    const answered = await answerAndDeliver(settled);
+    expect(answered.context.carriedQuestionCommentIds).toEqual([settled.openingId]);
+    const [failed] = await db.insert(heartbeatRuns).values({ companyId: settled.companyId, agentId: settled.agentId, nativeIssueId: settled.issueId, runtimeMode: "native",
+      status: "failed", errorCode: "native_provider_model_rejected", responsibleUserId: settled.userId, finishedAt: new Date(),
+      contextSnapshot: { ...answered.context, issueId: settled.issueId, conversationSessionGeneration: 1 } }).returning();
+    const owed = await personRetryOwedQuestionIds(db, { companyId: settled.companyId, issueId: settled.issueId, agentId: settled.agentId, sourceRunId: failed!.id,
+      userId: settled.userId, ...(unstopped ? { unstopped: true } : {}) });
+    expect(owed).toEqual([settled.openingId, settled.steerId]);
   }, 60_000);
 
   it("control: the answer to a card bound to the opening carries nothing besides it", async () => {
