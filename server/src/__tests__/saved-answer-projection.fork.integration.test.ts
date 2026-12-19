@@ -112,7 +112,7 @@ describeEmbeddedPostgres("a person's saved answers reach a reader only as the pr
     await createRunOutputSecretStore(ctx.db).registerAll(f.companyId, f.runId, [late]);
     const { wakePayload, continuation } = await withholdAfterEnvironment(ctx.db, f,
       { context, continuation: prepared.executionContinuation, wakePayload: prepared.paperclipWakePayload });
-    await maskProviderInputAfterEnvironment(ctx.db, f, context, { paperclipWakePayload: wakePayload });
+    await maskProviderInputAfterEnvironment(ctx.db, f, context, { paperclipWakePayload: wakePayload }, () => {});
     // The execution-start write can commit even if the agent gate aborts before selection.
     const startContext = await preparedContextSnapshot(ctx.db, context, f);
     const [saved] = await ctx.db.update(heartbeatRuns).set({ contextSnapshot: runContextWithRedactionHistory(startContext) })

@@ -156,6 +156,7 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
   // Fork: the native continuation read state and the parked-input opening are written to the run's own context.
   delete context.nativeContinuationReadState;
   let parkedWithheld: string[] = [];
+  const providerExcerpts: Array<(mask: <T>(value: T) => T) => void> = [];
   const loadContinuationAndWake = async () => {
     const [summaryRead, wakeCommentsRead, pinnedRead] = await Promise.allSettled([
       summaryPromise,
@@ -220,6 +221,7 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
       executionContinuationPromise,
       buildPaperclipWakePayload({
         db,
+        providerExcerpts,
         companyId: agent.companyId,
         agentId: agent.id,
         runId: run.id,
@@ -487,7 +489,7 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
   if (!paperclipWakePayload) delete context[PAPERCLIP_WAKE_PAYLOAD_KEY];
   else context[PAPERCLIP_WAKE_PAYLOAD_KEY] = agent.adapterType === "paperclip_runner" && heldElsewhere !== undefined
     ? { ...paperclipWakePayload, tasksHeldByOtherRuns: heldElsewhere } : paperclipWakePayload;
-  const safeWakeComments = (paperclipWakePayload?.comments ?? []).flatMap(
+  const readWakeComments = () => (paperclipWakePayload?.comments ?? []).flatMap(
     (comment) =>
       typeof comment.id === "string" && typeof comment.body === "string"
         ? [
@@ -529,6 +531,7 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
           ]
         : [],
   );
+  const safeWakeComments = readWakeComments();
   // Always replace caller-supplied context with the immutable, company-scoped
   // conversation snapshot. It belongs only to the endpoint's assigned agent.
   context.paperclipTaskCommunicationGuidance =
@@ -752,7 +755,36 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
   }
   const pinnedSkillTest = pinnedSkillTestContext
     ? { key: pinnedSkillTestContext.skillKey, versionId: pinnedSkillTestContext.skillVersionId } : null;
-  if (parkedWithheld.includes(String(safeWakeCommentContext?.id)))
-    return { continuationSummary, executionContinuation, paperclipWakePayload, safeWakeComments, safeWakeCommentContext: null, pinnedSkillTest };
-  return { continuationSummary, executionContinuation, paperclipWakePayload, safeWakeComments, safeWakeCommentContext, pinnedSkillTest };
+  // A comment preview is also embedded inside fenced markdown, not just at a string edge. Rebuild from the
+  // same rows, without fetching a later edit or losing a workspace note appended during environment selection.
+  const variants = {
+    paperclipTaskMarkdown: {},
+    paperclipTaskMarkdownCompact: { includeDescription: false, includePlanBody: compactPlanBody },
+    paperclipTaskMarkdownAssignment: { includeWakeComments: false },
+    paperclipTaskMarkdownAssignmentCompact: { includeDescription: false, includePlanBody: compactPlanBody, includeWakeComments: false },
+  };
+  const rendered = Object.entries(variants).map(([key, options]) => ({ key, options, before: context[key] }));
+  const refreshProviderExcerpts = (mask: <T>(value: T) => T, currentWake: unknown) => {
+    if (!providerExcerpts.length || !paperclipWakePayload) return;
+    for (const refresh of providerExcerpts) refresh(mask);
+    // Only the excerpt fields: a withheld answer may already have been removed from executionContinuation.
+    const { comments, issue, continuationSummary, addressedInteraction, annotationDeltas, planReviewContext,
+      documentReviewContext, agentMessage } = paperclipWakePayload;
+    const refreshed = { comments, issue, continuationSummary, addressedInteraction, annotationDeltas, planReviewContext,
+      documentReviewContext, agentMessage };
+    Object.assign(parseObject(context.paperclipWake), refreshed);
+    Object.assign(parseObject(currentWake), refreshed);
+    safeWakeComments.splice(0, safeWakeComments.length, ...readWakeComments());
+    taskMarkdownInput.addressedInteraction = addressedInteraction;
+    rendered.forEach(({ key, before, options }) => {
+      const current = context[key];
+      if (typeof before !== "string" || typeof current !== "string") return;
+      const prefix = before.trimEnd();
+      if (!current.startsWith(prefix)) throw new Error("provider_input_markdown_changed");
+      const updated = markdown(options);
+      context[key] = updated.trimEnd() + current.slice(prefix.length);
+    });
+  };
+  return { continuationSummary, executionContinuation, paperclipWakePayload, safeWakeComments, refreshProviderExcerpts,
+    safeWakeCommentContext: parkedWithheld.includes(String(safeWakeCommentContext?.id)) ? null : safeWakeCommentContext, pinnedSkillTest };
 }
