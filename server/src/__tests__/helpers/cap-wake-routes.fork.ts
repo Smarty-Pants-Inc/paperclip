@@ -29,7 +29,7 @@ export function capWakeRoutes(db: Db, companyId: string, agentId: string, userId
     const [run] = await db.insert(heartbeatRuns).values({ companyId, agentId: author!.id, status: "running", contextSnapshot: {} }).returning();
     return { companyId, agentId: author!.id, runId: run!.id };
   };
-  const post = async (issueId: string, body: string, origin?: Awaited<ReturnType<typeof peer>>) => {
+  const client = (origin?: Awaited<ReturnType<typeof peer>>) => {
     const app = express();
     app.use(express.json());
     app.use((req, _res, next) => {
@@ -39,7 +39,18 @@ export function capWakeRoutes(db: Db, companyId: string, agentId: string, userId
     });
     app.use("/api", issueRoutes(db, createStorageService(createLocalDiskStorageProvider(join(tmpdir(), companyId)))));
     app.use(errorHandler);
-    const response = await request(app).post(`/api/issues/${issueId}/comments`).send({ body });
+    return request(app);
+  };
+  const boardInput = async (issueId: string, method: string) => {
+    const body = `Continue with the ${method} request.`;
+    if (method === "POST") return post(issueId, body);
+    const response = await client().patch(`/api/issues/${issueId}`).send({ comment: body });
+    expect(response.status, JSON.stringify(response.body)).toBe(200);
+    const [comment] = await db.select().from(issueComments).where(and(eq(issueComments.issueId, issueId), eq(issueComments.body, body)));
+    return comment!.id;
+  };
+  const post = async (issueId: string, body: string, origin?: Awaited<ReturnType<typeof peer>>) => {
+    const response = await client(origin).post(`/api/issues/${issueId}/comments`).send({ body });
     expect(response.status, JSON.stringify(response.body)).toBe(201);
     return response.body.id as string;
   };
@@ -134,9 +145,10 @@ export function capWakeRoutes(db: Db, companyId: string, agentId: string, userId
       await chat.processPendingDeliveries(1, deliveryId, false);
     }
     const [receipt] = await db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, companyId),
-      eq(agentWakeupRequests.agentId, agentId), eq(agentWakeupRequests.status, "deferred_issue_execution")));
+      eq(agentWakeupRequests.agentId, agentId), eq(agentWakeupRequests.status, "deferred_issue_execution"),
+      sql`${agentWakeupRequests.idempotencyKey} like ${mail ? "email:%" : "chat-inbound:%"}`));
     expect(receipt).toMatchObject({ idempotencyKey: expect.stringMatching(mail ? /^email:/ : /^chat-inbound:/) });
     return { commentId, receipt: receipt! };
   }
-  return { heartbeat, boardRace, agentComment, relay, channel, close: async () => chat?.shutdown() };
+  return { heartbeat, boardRace, boardInput, agentComment, relay, channel, close: async () => chat?.shutdown() };
 }
