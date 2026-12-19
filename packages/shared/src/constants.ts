@@ -1955,6 +1955,8 @@ export const PLUGIN_EVENT_TYPES = [
   "issue.document.updated",
   "issue.document.deleted",
   "issue.relations.updated",
+  // A recovery action was created for, or handed to, the board or a specific person.
+  "issue.recovery.assigned",
   "issue.checked_out",
   "issue.released",
   "issue.assignment_wakeup_requested",

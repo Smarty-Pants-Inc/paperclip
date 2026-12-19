@@ -1511,6 +1511,21 @@ const mcpSkillsBoardOperations = [
   ["post", "/api/companies/{companyId}/mcp-skills/{skillId}/decline", "Decline or turn off a connected app skill", undefined],
 ] as const;
 
+// These operations require a board connection manager, not delegated agent access.
+const agyAccountStatus = z.object({ signedIn: z.boolean().nullable(), creditsOff: z.boolean() }).strict();
+const agyBoardOperations = [
+  ["get", "/api/companies/{companyId}/ai-connections/agy", "List available Gemini assignments and accounts you manage",
+    z.array(z.object({
+      agentId: z.string().uuid(), agentName: z.string(), osUser: z.string(), environmentName: z.string(),
+      connectionId: z.string().uuid().nullable(), environmentId: z.string().uuid().optional(),
+      account: z.string().optional(), terminalCommand: z.string().nullable().optional(), needsDirectAccess: z.boolean().optional(),
+    }))],
+  ["get", "/api/companies/{companyId}/ai-connections/{connectionId}/agy/status",
+    "Check your assigned Gemini account's sign-in and saved credit preferences", agyAccountStatus],
+  ["post", "/api/companies/{companyId}/ai-connections/{connectionId}/agy/credits-off",
+    "Turn off both credit preferences for your assigned Gemini account and check status", agyAccountStatus],
+] as const;
+
 const BOARD_ONLY_OPERATIONS = new Set([
   // Workload identity status and key rotation are board-only (assertBoard in routes/workload-identity.ts).
   "GET /api/companies/{companyId}/workload-identity",
@@ -1573,6 +1588,7 @@ const BOARD_ONLY_OPERATIONS = new Set([
   ...browserUseOperations.map(([method, path]) => `${method.toUpperCase()} ${path}`),
   ...mcpAppsOperations.map(([method, path]) => `${method.toUpperCase()} ${path}`),
   ...mcpSkillsBoardOperations.map(([method, path]) => `${method.toUpperCase()} ${path}`),
+  ...agyBoardOperations.map(([method, path]) => operationKey(method, path)),
   "POST /api/companies/{companyId}/ai-connections/local/attempts/{sessionId}/code",
 
   "GET /api/companies/{companyId}/project-repositories",
@@ -12791,6 +12807,14 @@ registerCurrentRoute({
   summary: "Inspect authorized pool members and fresh cached usage without probing",
   responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
 });
+
+for (const [method, path, summary, response] of agyBoardOperations) {
+  registerCurrentRoute({
+    method, path, summary, tags: ["ai-connections"],
+    body: method === "post" ? z.object({}).strict() : undefined,
+    responses: { 200: r.ok(response), 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 422: r.unprocessable },
+  });
+}
 
 registerCurrentRoute({
   "x-paperclip-transport": "rest",

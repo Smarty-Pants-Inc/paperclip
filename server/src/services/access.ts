@@ -30,7 +30,7 @@ import type { PermissionKey, PrincipalType } from "@paperclipai/shared";
 import { conflict } from "../errors.js";
 import { assertInboxReadGrantScopes, assertNoInboxReadWidening, dropInboxReadOnReactivation } from "./inbox-read-grant-scope.js";
 import { assertAssignableAgent } from "./agent-assignability.js";
-import { authorizationService, type AuthorizationActor, type AuthorizationResource } from "./authorization.js";
+import { authorizationService } from "./authorization.js";
 import { ensureHumanRoleDefaultGrants } from "./principal-access-compatibility.js";
 import { deleteGoogleContentWhenAccessEnds } from "./tool-access/connections/google-content-retention.js";
 import { queueMemberGoogleRevocations } from "./tool-access/connections/google-pending-revocation.js";
@@ -486,12 +486,7 @@ export function accessService(db: Db) {
     }).then((decision) => decision.allowed);
   }
 
-  async function decide(input: {
-    actor: AuthorizationActor;
-    action: Parameters<typeof authorization.decide>[0]["action"];
-    resource: AuthorizationResource;
-    scope?: Record<string, unknown> | null;
-  }) {
+  async function decide(input: Parameters<typeof authorization.decide>[0]) {
     return authorization.decide(input);
   }
 

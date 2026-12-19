@@ -1968,6 +1968,7 @@ export function createHeartbeatRunState(db: Db) {
     sessionDisplayId: string | null;
     lastRunId: string | null;
     lastError: string | null;
+    expectedSession?: Pick<typeof agentTaskSessions.$inferSelect, "id" | "lastRunId">;
   }) {
     return db.transaction(async (tx) => {
       const [issue] = await tx.select().from(issues).where(and(sql`${issues.id}::text = ${input.taskKey}`, eq(issues.companyId, input.companyId))).for("update");
@@ -1976,6 +1977,11 @@ export function createHeartbeatRunState(db: Db) {
         if (run?.status === "cancelled" || run?.contextSnapshot?.conversationSessionGeneration !== issue.conversationSessionGeneration) return null;
       }
     const existing = await tx.select().from(agentTaskSessions).where(and(eq(agentTaskSessions.companyId, input.companyId), eq(agentTaskSessions.agentId, input.agentId), eq(agentTaskSessions.adapterType, input.adapterType), eq(agentTaskSessions.taskKey, input.taskKey))).then((rows) => rows[0] ?? null);
+    // Failure completion may advance the session it read, not recreate it after
+    // Reset Sessions or take it back from a different run. Updates below target
+    // the original row id, so a concurrent delete also wins.
+    if (input.expectedSession && (existing?.id !== input.expectedSession.id ||
+        existing.lastRunId !== input.expectedSession.lastRunId)) return null;
     // Only `agentSessions.create` opens a plugin session row, and
     // `agentSessions.close` deletes it. A run that finalizes after the plugin
     // closed its session must not re-create the row.
