@@ -14,20 +14,22 @@ import type { createDeliveryWorkCoordinator } from "./delivery-work-coordinator.
 import { conflict, forbidden, HttpError } from "../errors.js";
 import { githubChatPrincipalAccess } from "./chat-github-access.js";
 import { githubAutomaticAdmission } from "./chat-github-events.js";
-import { githubBotRepositoryClient } from "./chat-github-client.js";
+import { githubBotRepositoryClient, type GitHubBotRepositoryRequest } from "./chat-github-client.js";
 import { withGitHubPublicationLease } from "./chat-github-publication-lease.js";
 import { projectSafeChatPublicationText } from "./chat-publication-projection.js";
 import type { GitHubAutomaticPolicyContext } from "./chat-github-review-policy.js";
 import { githubResponseAuthorityFields } from "./chat-channels/github/response-authority-read.js";
 import { githubRunPublishedReviewCheck, githubRunReplyState } from "./chat-run-publications.js";
+import { stageGitHubDeliveryReceiptRemoval } from "./chat-receipt-reactions.js";
 import { logActivity } from "./activity-log.js";
 import { boundRunIssueId } from "./run-task-binding.js";
 import { chatRunSourceMessageId } from "./chat-channels/run-origin.js";
 import { isMainPullResponse, legacyPullResponseMarkers, pullResponseMarker, requestResponseMarker,
-  retireLegacyResponsePlaceholder, stagePullResponse, type GitHubResponseSource } from "./chat-channels/github/response-target.js";
+  automaticResponseHead, mutateResponse, retireLegacyResponsePlaceholder, stagePullResponse,
+  type GitHubResponseSource, type ResponseGuard } from "./chat-channels/github/response-target.js";
 
 type Transaction = Parameters<Parameters<Db["transaction"]>[0]>[0];
-type Api = { request<T>(path: string, options?: { method?: string; body?: unknown }): Promise<T> };
+type Api = { request: GitHubBotRepositoryRequest };
 type Lease = { commit<T>(write: (tx: Transaction) => Promise<T>): Promise<T> };
 type Source = GitHubResponseSource;
 type Comment = { id: number; body?: string; html_url: string; user?: { login?: string } };
@@ -108,7 +110,7 @@ export async function writeGitHubResponseComment(
   input: { body: string; final: boolean; versionAt?: Date; acknowledgement?: boolean; preserveFinal?: boolean; pausedVersion?: string;
     /** A Paperclip status notice (paused, stopped, no reply), not the agent's own words. */
     status?: boolean },
-  assertCurrent: () => Promise<void>,
+  assertCurrent: ResponseGuard,
 ) {
   await assertCurrent();
   const response = await stageResponse(db, source);
@@ -192,10 +194,10 @@ export async function writeGitHubResponseComment(
   const body = `${projectSafeChatPublicationText(input.body)}\n\n${marker}${shared ? `\n${requestResponseMarker(source)}` : ""}\n<!-- paperclip-response-version:${versionAt.toISOString()} -->${input.status ? `\n${statusMarker}` : ""}${input.final ? "\n<!-- paperclip-response-state:final -->" : ""}`;
   const preserved = previous && (previous.body === body || (input.acknowledgement && (sameRequest || (shared && previous.body?.includes("<!-- paperclip-response-state:final -->")))) || (alreadyFinal && !input.final) ||
     (input.preserveFinal && holdsPublishedResponse(previous.body)) || (input.status && holdsPublishedResponse(previous.body))) ? previous : null;
-  const posted = preserved && (!shared || preserved.body?.includes(marker)) ? preserved : await api.request<Comment>(
-    previous ? `${item}/${previous.id}` : source.replyId
+  const posted = preserved && (!shared || preserved.body?.includes(marker)) ? preserved : await mutateResponse<Comment>(
+    api, previous ? `${item}/${previous.id}` : source.replyId
       ? `/pulls/${source.number}/comments/${source.replyId}/replies` : list,
-    { method: previous ? "PATCH" : "POST", body: { body: preserved ? `${preserved.body}\n${marker}` : body } },
+    previous ? "PATCH" : "POST", preserved ? `${preserved.body}\n${marker}` : body, assertCurrent,
   );
   if (!posted || !Number.isSafeInteger(posted.id) || posted.id <= 0 || !posted.html_url)
     throw conflict("GitHub response delivery was not confirmed");
@@ -219,6 +221,43 @@ export async function writeGitHubResponseComment(
       details: { deliveryId: source.delivery.id, final: input.final, ...receipt } });
   });
   return receipt;
+}
+
+// Maintenance and coalesced requests have their own delivery binding. When the
+// primary guard has just checked this pull, reuse that SHA for the sibling.
+const staleResponse = Symbol("stale GitHub response");
+async function assertResponseHead(source: Source, api: Api, checkedHead?: string) {
+  const expected = automaticResponseHead(source);
+  if (expected === undefined) return;
+  const current = checkedHead ?? (await api.request<{ head: { sha: string } }>(`/pulls/${source.number}`)).head.sha;
+  if (current !== expected) throw staleResponse;
+}
+
+async function cancelStaleResponse(lease: Lease, source: Source) {
+  await lease.commit(async tx => {
+    await notifyChatResponseAvailability(tx, { companyId: source.endpoint.companyId, deliveryId: source.delivery.id });
+    await tx.update(chatActions).set({
+      status: "cancelled", updatedAt: new Date(),
+      result: sql`coalesce(${chatActions.result}, '{}'::jsonb) || '{"final":true,"retryable":false,"code":"stale_head"}'::jsonb`,
+    }).where(and(eq(chatActions.companyId, source.endpoint.companyId), eq(chatActions.endpointId, source.endpoint.id),
+      eq(chatActions.deliveryId, source.delivery.id), eq(chatActions.kind, "github_response_comment")));
+    // A push can strand published progress without a terminal edit. Settle
+    // only this delivery's receipt, never a newer request's shared comment.
+    if (isMainPullResponse(source)) {
+      await tx.update(chatActions).set({
+        result: sql`${chatActions.result} || '{"final":true}'::jsonb`, updatedAt: new Date(),
+      }).where(and(
+        eq(chatActions.companyId, source.endpoint.companyId), eq(chatActions.endpointId, source.endpoint.id),
+        eq(chatActions.conversationId, source.conversation.id), eq(chatActions.kind, "github_pr_response_comment"),
+        eq(chatActions.status, "processed"), sql`${chatActions.result}->>'deliveryId' = ${source.delivery.id}`,
+        sql`${chatActions.result}->>'final' = 'false'`,
+      ));
+    }
+    await stageGitHubDeliveryReceiptRemoval(tx as unknown as Db, {
+      companyId: source.endpoint.companyId, endpointId: source.endpoint.id,
+      conversationId: source.conversation.id, deliveryId: source.delivery.id,
+    });
+  });
 }
 
 export function githubResponseCommentService(db: Db, fetchImpl = fetch) {
@@ -362,10 +401,19 @@ export function githubResponseCommentService(db: Db, fetchImpl = fetch) {
         await lease.commit(async tx => { await tx.update(chatActions).set({ status: "cancelled", result: { final: true, code: "run_already_answered" }, updatedAt: new Date() }).where(eq(chatActions.id, existing.id)); });
         return;
       }
-      return writeGitHubResponseComment(db, source, api, lease,
-        { body: finalBody ?? (isMainPullResponse(source) && !requestRunning ? "Review queued…" : "Working on this…"), final: finalBody !== undefined && !requestPaused,
-          acknowledgement: finalBody === undefined, status: finalBody !== undefined, preserveFinal, pausedVersion,
-          ...(finalBody !== undefined ? { versionAt: finalVersionAt ?? new Date() } : {}) }, assertCurrent);
+      try {
+        return await writeGitHubResponseComment(db, source, api, lease,
+          { body: finalBody ?? (isMainPullResponse(source) && !requestRunning ? "Review queued…" : "Working on this…"),
+            final: finalBody !== undefined && !requestPaused, acknowledgement: finalBody === undefined,
+            status: finalBody !== undefined, preserveFinal, pausedVersion,
+            ...(finalBody !== undefined ? { versionAt: finalVersionAt ?? new Date() } : {}) }, async phase => {
+            await assertCurrent();
+            if (phase === "write") await assertResponseHead(source, api);
+          });
+      } catch (error) {
+        if (error !== staleResponse) throw error;
+        await cancelStaleResponse(lease, source);
+      }
     });
   }
   async function requestsForRun(input: { companyId: string; endpointId: string; issueId: string; runId: string }) {
@@ -383,7 +431,7 @@ export function githubResponseCommentService(db: Db, fetchImpl = fetch) {
     return { run, links };
   }
   async function finishRun(input: { companyId: string; endpointId: string; issueId: string; runId: string; closePrimary?: boolean },
-    primary: Source, receipt: { id: string; url: string }, api: Api, lease: Lease, assertCurrent: () => Promise<void>) {
+    primary: Source, receipt: { id: string; url: string }, api: Api, lease: Lease, assertCurrent: ResponseGuard) {
     const { run, links } = await requestsForRun(input);
     if (run.agentId !== primary.endpoint.assignedAgentId) throw forbidden("GitHub response authority changed");
     for (const link of links) {
@@ -393,29 +441,37 @@ export function githubResponseCommentService(db: Db, fetchImpl = fetch) {
         throw forbidden("Coalesced GitHub response belongs to another conversation");
       const [response] = await db.select().from(chatActions).where(and(eq(chatActions.deliveryId, link.deliveryId), eq(chatActions.kind, "github_response_comment")));
       if (!response || response.result?.final === true) continue;
-      if (isMainPullResponse(primary) && !input.closePrimary) {
-        // Every coalesced request shares the published main comment. Settle
-        // receipts without replacing the assessment with a link to itself.
-        await retireLegacyResponsePlaceholder(sibling, response.result, receipt, api,
-          async () => { await assertCurrent(); await context(link.deliveryId!); });
-        await lease.commit(async tx => { await tx.update(chatActions).set({ status: "processed",
-          result: { ...response.result, ...receipt, final: true }, updatedAt: new Date(),
-        }).where(eq(chatActions.id, response.id)); });
-        continue;
-      }
+      const assertSibling: ResponseGuard = async phase => {
+        await context(sibling.delivery.id);
+        await assertCurrent(phase);
+        if (phase === "write") await assertResponseHead(sibling, api, automaticResponseHead(primary));
+      };
+      const shared = isMainPullResponse(primary) && !input.closePrimary;
       // Never create a sibling placeholder just to close it. Mark a failed
       // acknowledgement settled so its maintenance retry cannot post later.
-      if (!response.result?.id && !(await findResponseComment(sibling, api))) {
+      if (!shared && !response.result?.id && !(await findResponseComment(sibling, api))) {
         await lease.commit(async tx => { await tx.update(chatActions).set({ status: "cancelled", result: { final: true, code: "run_already_answered" }, updatedAt: new Date() }).where(eq(chatActions.id, response.id)); });
         continue;
       }
       try {
+        if (shared) {
+          // Settle against the main comment without replacing it with a link to itself.
+          await retireLegacyResponsePlaceholder(sibling, response.result, receipt, api, assertSibling);
+          await lease.commit(async tx => { await tx.update(chatActions).set({ status: "processed",
+            result: { ...response.result, ...receipt, final: true }, updatedAt: new Date(),
+          }).where(eq(chatActions.id, response.id)); });
+          continue;
+        }
         await writeGitHubResponseComment(db, sibling, api, lease, {
           body: link.deliveryId === primary.delivery.id
             ? `Review complete. See the [review finding](${receipt.url}).`
             : `Handled with the [response to this request](${receipt.url}).`, final: true, versionAt: new Date(),
-        }, async () => { await assertCurrent(); await context(link.deliveryId!); });
+        }, assertSibling);
       } catch (error) {
+        if (error === staleResponse) {
+          await cancelStaleResponse(lease, sibling);
+          continue;
+        }
         const details = error instanceof HttpError ? error.details as { code?: string; providerStatus?: number } | undefined : undefined;
         const deleted = responseCommentDeleted(error) || (details?.code === "github_bot_operation_failed" && details.providerStatus === 404);
         if (!response.result?.id || !deleted) throw error;

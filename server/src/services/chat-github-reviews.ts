@@ -22,6 +22,7 @@ import { emitChatChannelMessageAfterCommit } from "./chat-channels/telemetry.js"
 import { githubReviewSummary } from "./chat-channels/github/review-heading.js";
 import { githubPublicationRetry, GITHUB_INLINE_RETRY_WINDOW_MS, GITHUB_INLINE_MAX_ATTEMPTS } from "./chat-channels/github/retry.js";
 import { createHash } from "node:crypto";
+import { automaticResponseHead, type ResponseGuard } from "./chat-channels/github/response-target.js";
 import { githubResponseCommentService, writeGitHubResponseComment } from "./chat-github-response-comments.js";
 import { and, desc, eq, gt, inArray, isNull, or, sql } from "drizzle-orm";
 import { z } from "zod";
@@ -51,7 +52,7 @@ import {
 import { HttpError, conflict, forbidden, notFound } from "../errors.js";
 import {
   githubBotRepositoryClient,
-  githubBotRequest,
+  type GitHubBotRepositoryRequest,
 } from "./chat-github-client.js";
 import { githubChatPrincipalAccess } from "./chat-github-access.js";
 import {
@@ -349,7 +350,7 @@ export function githubChatReviewService(
       prefix,
       request: <T>(
         path: string,
-        options?: Parameters<typeof githubBotRequest>[3],
+        options?: Parameters<GitHubBotRepositoryRequest>[1],
       ) =>
         github<T>(`${prefix}${path}`, options),
     };
@@ -708,6 +709,11 @@ export function githubChatReviewService(
     const api = await client(source);
     if (name === "comment" || name === "update_comment") {
       const parsed = commentSchema.parse(input);
+      const expected = automaticResponseHead(source);
+      if (expected !== undefined) {
+        const pull = await api.request<Pull>(`/pulls/${source.number}`);
+        if (pull.head.sha !== expected) throw await supersededAutomaticReview(source, expected, pull);
+      }
       const actionId = await stage(
         source,
         name,
@@ -1194,6 +1200,7 @@ export function githubChatReviewService(
             throw forbidden("GitHub publication context changed");
           await assertPublicationAuthority(source, action);
           const providerApi = await client(source, lease.fetch);
+          let replyWriteStarted = fresh.result?.replyWriteStarted === true;
           const api: typeof providerApi = { ...providerApi, request: async (path, options) => {
             if (options?.method && ["POST", "PATCH"].includes(options.method) && /\/(?:comments|reviews)(?:\/|$)/.test(path)) {
               // Persist uncertainty before transport. A stale head or lost
@@ -1202,6 +1209,23 @@ export function githubChatReviewService(
                 await tx.update(chatActions).set({ result: sql`coalesce(${chatActions.result}, '{}'::jsonb) || '{"replyWriteStarted":true}'::jsonb`, updatedAt: new Date() })
                   .where(eq(chatActions.id, action.id));
               });
+              const recheck = options.recheckResponse;
+              if (recheck && !replyWriteStarted) {
+                // A cached 401 proves this attempt did not land. If the guard
+                // refuses the resend, clear only this first attempt's marker.
+                options = { ...options, recheckResponse: async () => {
+                  try {
+                    await recheck();
+                  } catch (error) {
+                    await lease.commit(async tx => {
+                      await tx.update(chatActions).set({ result: sql`${chatActions.result} - 'replyWriteStarted'`, updatedAt: new Date() })
+                        .where(eq(chatActions.id, action.id));
+                    });
+                    throw error;
+                  }
+                } };
+              }
+              replyWriteStarted = true;
             }
             return providerApi.request(path, options);
           } };
@@ -1266,11 +1290,16 @@ export function githubChatReviewService(
           let receipt: Record<string, unknown>;
           let emitProcessedActionMessage = false;
           if (operation === "comment" || operation === "update_comment") {
+            const expected = automaticResponseHead(source);
+            const assertCurrent: ResponseGuard = async phase => {
+              if (phase === "write" && expected !== undefined) await currentHead(expected);
+              else await assertPublicationAuthority(await scope(session, true), action);
+            };
             receipt = await writeGitHubResponseComment(db, source, api, lease, {
               body: String(action.payload.body), final: operation === "comment", versionAt: action.createdAt,
-            }, async () => assertPublicationAuthority(await scope(session, true), action));
+            }, assertCurrent);
             if (operation === "comment") await githubResponseCommentService(db, fetchImpl).finishRun({ companyId: session.companyId, issueId: source.issue.id, runId: source.run.id, endpointId: source.endpoint.id }, source,
-              receipt as { id: string; url: string }, api, lease, async () => assertPublicationAuthority(await scope(session, true), action));
+              receipt as { id: string; url: string }, api, lease, assertCurrent);
             emitProcessedActionMessage = true;
           } else if (operation === "formal_review") {
             const parsed = formalSchema.parse({
