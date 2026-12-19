@@ -6,6 +6,7 @@ import { agentWakeupRequests, agents, authUsers, chatCompletionDeliveries, chatT
   heartbeatRunEvents, heartbeatRuns, issueComments, issues } from "@paperclipai/db";
 import { acknowledgeChatCompletionReply } from "../services/chat-completion-delivery.js";
 import { issueService } from "../services/issues.js";
+import { resolveHeartbeatRunResponse } from "../services/heartbeat-run-summary.js";
 import { deliverConversationComments } from "../services/agent-conversations.js";
 import { filterZombieCoalesceTarget, heartbeatService } from "../services/heartbeat.js";
 import { createHeartbeatRunState } from "../services/heartbeat/run-state.js";
@@ -14,7 +15,7 @@ import { issueThreadInteractionService } from "../services/issue-thread-interact
 import { nativeQuestionSourceCommentId } from "../services/native-runtime/native-question-source.js";
 import { appendHeartbeatRunEvent } from "../services/heartbeat-run-events.js";
 import { claimFirstTurnQueuedInput, readFirstTurnQueuedInputReceipt } from "../services/native-runtime/first-turn-queued-input.js";
-import { deliveredQueuedCommentIds, recordTaskHistoryRead } from "../services/queued-comment-delivery.js";
+import { deliveredQueuedCommentIds, firstTurnDeliveredCommentIds, recordTaskHistoryRead } from "../services/queued-comment-delivery.js";
 import { conversationOwedInputs } from "../services/conversation-owed-input.js";
 import { createWakeQueue } from "../modules/wake-queue/index.js";
 import { findAutomaticSteeringHead } from "../modules/wake-queue/adapters/queued-comment-board-postgres.js";
@@ -102,9 +103,7 @@ describe.skipIf(!support.supported)("a chat's report run and the person's messag
     // The provider accepts the turn and the report run answers in the chat.
     await appendHeartbeatRunEvent(db as never, { companyId: f.companyId, runId: f.reportRunId, agentId: f.agentId,
       eventType: "turn.accepted", stream: "system", level: "info", message: "turn accepted" });
-    const [answer] = await db.insert(issueComments).values({ companyId: f.companyId, issueId: f.issueId, authorType: "agent",
-      authorAgentId: f.agentId, body: "The task is done. And the invoices are next.", createdByRunId: f.reportRunId }).returning();
-    await acknowledgeChatCompletionReply(db as never, f.reportRunId, answer!.id);
+    await reply(f, "The task is done. And the invoices are next.");
     // Counted delivered and answered: promotion drops a delivered comment (wake-queue adapters/postgres.ts), so the
     // deferred receipt makes no second run, and the chat owes the person nothing.
     expect([...await deliveredQueuedCommentIds(db as never, { companyId: f.companyId, issueId: f.issueId, agentId: f.agentId,
@@ -148,8 +147,12 @@ describe.skipIf(!support.supported)("a chat's report run and the person's messag
   const endReport = (f: Awaited<ReturnType<typeof chatWithQueuedReport>>, status: "failed" | "succeeded") => db.update(heartbeatRuns)
     .set({ status, finishedAt: new Date(), ...(status === "failed" ? { errorCode: "adapter_failed", error: "provider failed" } : {}) })
     .where(reportScope(f));
+  const assistantMessage = (f: Chat, text: string) => appendHeartbeatRunEvent(db, { companyId: f.companyId,
+    runId: f.reportRunId, agentId: f.agentId, eventType: "item.completed", stream: "system", level: "info",
+    payload: { prpEvent: { runId: f.reportRunId, payload: { kind: "agentMessage", channel: "final", text } } } });
   // The report run's final reply, saved and acknowledged on its completion delivery as the run finalizer does.
-  const reply = async (f: Awaited<ReturnType<typeof chatWithQueuedReport>>, body = "The task is done, and about your question: yes.") => {
+  const reply = async (f: Chat, body = "The task is done, and about your question: yes.") => {
+    await assistantMessage(f, body);
     const [answer] = await db.insert(issueComments).values({ companyId: f.companyId, issueId: f.issueId, authorType: "agent",
       authorAgentId: f.agentId, body, createdByRunId: f.reportRunId }).returning();
     await acknowledgeChatCompletionReply(db as never, f.reportRunId, answer!.id);
@@ -316,6 +319,52 @@ describe.skipIf(!support.supported)("a chat's report run and the person's messag
     expect(await runsTaking(f, message)).toHaveLength(1);
     expect((await conversationOwedInputs(db as never, f.companyId, [f.issueId])).get(f.issueId)?.commentId).toBe(message);
   }, 120_000);
+
+  it.each(["silent", "assistant", "semantic"] as const)("requires authored evidence for a delivered report summary (%s)", async source => {
+    const f = await chatWithQueuedReport();
+    const message = await send(f, "Did the export include March?");
+    await seal(f);
+    expect(await sealed(f)).toEqual([message]);
+    await accept(f);
+    // Same text in all three cases. Runner's default proposal cites an agent message even
+    // when the provider ended without one. A real item or an authored result must still count.
+    const summary = "Codex completed the requested work.";
+    if (source === "assistant") await assistantMessage(f, summary);
+    const nativeResult = { schema: "paperclip.run_result.v1", reportedWorkDisposition: "done", summary,
+      evidence: source === "semantic" ? [] : [{ ref: "provider:codex:agent-message" }] };
+    await appendHeartbeatRunEvent(db, { companyId: f.companyId, runId: f.reportRunId, agentId: f.agentId,
+      eventType: "run.result.accepted", stream: "system", level: "info", payload: { prpEvent: { payload: { result: nativeResult } } } });
+    const response = resolveHeartbeatRunResponse({ nativeConversationFinalResponse: true, resultJson: { nativeResult } });
+    expect(response.decision.chosenSource).toBe("semantic_result_summary");
+    const comment = await issueService(db).addComment(f.issueId, response.text!, { agentId: f.agentId, runId: f.reportRunId },
+      { authorizationReason: "paperclip_runner_protocol", completionReply: true });
+    await db.update(heartbeatRuns).set({ resultJson: { nativeResult, presentationDecision: { ...response.decision, commentId: comment.id } } })
+      .where(reportScope(f));
+    await endReport(f, "succeeded");
+    const answered = source !== "silent";
+    expect.soft([...await firstTurnDeliveredCommentIds(db, { ...f, commentIds: [message] })]).toEqual(answered ? [message] : []);
+    expect.soft((await conversationOwedInputs(db, f.companyId, [f.issueId])).has(f.issueId)).toBe(!answered);
+    await releaseReportRun(f);
+    expect.soft(await delivered(f, [message])).toEqual(answered ? [message] : []);
+    expect(await runsTaking(f, message)).toHaveLength(answered ? 0 : 1);
+  }, 60_000);
+
+  it.each([true, false])("retry history alone cannot answer an opening in a report (report=%s)", async report => {
+    const f = await chatWithQueuedReport();
+    const message = await send(f, "Did the export include March?");
+    await seal(f);
+    await accept(f);
+    await supersede(f);
+    await endReport(f, "succeeded");
+    await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, invocationSource: "automation",
+      nativeIssueId: f.issueId, runtimeMode: "native", status: "succeeded", startedAt: new Date(), finishedAt: new Date(),
+      retryOfRunId: f.reportRunId, contextSnapshot: { issueId: f.issueId, wakeReason: report ? "chat_task_completed" : "issue_commented",
+        conversationSessionGeneration: 0, executionContinuation: { messages: [{ id: message }] } } });
+    expect.soft(await delivered(f, [message])).toEqual(report ? [] : [message]);
+    await releaseReportRun(f);
+    expect(await runsTaking(f, message).then(runs => runs.filter(run => run.contextSnapshot?.wakeCommentId === message)))
+      .toHaveLength(report ? 1 : 0);
+  }, 60_000);
 
   it("a joined message the report run answered gets no second run, and a released message is not released again", async () => {
     vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", "true");
