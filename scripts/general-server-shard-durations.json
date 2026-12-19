@@ -445,6 +445,7 @@
     "server/src/__tests__/github-repository-token-cache.test.ts": 7158,
     "server/src/__tests__/github-review-check-state.test.ts": 2764,
     "server/src/__tests__/github-review-wait.test.ts": 4850,
+    "server/src/__tests__/github-terminal-sweep-cost.fork.integration.test.ts": 5000,
     "server/src/__tests__/github-skill-source.test.ts": 28979,
     "server/src/__tests__/github-workspace-delivery.test.ts": 6722,
     "server/src/__tests__/goal-parent-company-validation.test.ts": 10607,

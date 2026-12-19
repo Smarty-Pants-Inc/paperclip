@@ -40,11 +40,16 @@ export function registerGitHubTerminalResponseWork(
         and r.agent_id = ${chatEndpoints.assignedAgentId}
       order by r.created_at desc, r.id desc limit 1)
     union all
-    (select r.status, r.created_at, r.id, r.updated_at from ${heartbeatRuns} r
-      where r.company_id = ${chatActions.companyId} and r.native_issue_id is null
-        and r.context_snapshot->>'issueId' = ${chatConversations.issueId}::text
-        and r.agent_id = ${chatEndpoints.assignedAgentId}
-      order by r.created_at desc, r.id desc limit 1)) latest`)
+    (with issue_runs as materialized (
+       -- Keep the ordered agent index out of this lookup: a miss would unpack
+       -- every context in the agent's history for each request in the sweep.
+       select r.status, r.created_at, r.id, r.updated_at, r.agent_id from ${heartbeatRuns} r
+       where r.company_id = ${chatActions.companyId} and r.native_issue_id is null
+         and r.context_snapshot->>'issueId' = ${chatConversations.issueId}::text
+     )
+     select status, created_at, id, updated_at from issue_runs
+     where agent_id = ${chatEndpoints.assignedAgentId}
+     order by created_at desc, id desc limit 1)) latest`)
     .orderBy(sql`latest.created_at desc, latest.id desc`).limit(1).as("latest_issue_run");
   // A request whose latest run does not own it (or whose pause is already
   // shown) can progress only once the task's latest run, the task's status or
