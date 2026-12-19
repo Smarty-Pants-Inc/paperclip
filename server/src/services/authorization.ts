@@ -2774,7 +2774,11 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
       }
       const primaryAgentId = primaryAgentControlTarget(input.action, input.resource);
       if (primaryAgentId) {
-        const denial = await decidePrimaryAgentControl({ actor: primaryRuleActor, action: input.action, companyId, agentId: primaryAgentId });
+        // An agent's self permission is not its responsible person's permission to edit that
+        // person's peer. Keep the board check for self changes, not for peer communication.
+        const actor = primaryRuleActor.type === "agent" && primaryRuleActor.agentId === primaryAgentId
+          && input.action !== "agent:wake" && input.action !== "tasks:assign" ? input.actor : primaryRuleActor;
+        const denial = await decidePrimaryAgentControl({ actor, action: input.action, companyId, agentId: primaryAgentId });
         if (denial) return denial;
       }
       if (input.action === "attention:route") {

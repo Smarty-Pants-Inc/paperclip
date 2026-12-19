@@ -4,7 +4,7 @@ import { and, eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
   agents, agentTaskSessions, agentWakeupRequests, authUsers, companyMemberships, heartbeatRunEvents, heartbeatRuns, instanceUserRoles,
-  issueComments, issues, projects, userCompanyPreferences,
+  issueComments, issues, principalPermissionGrants, projects, userCompanyPreferences,
 } from "@paperclipai/db";
 import { createLocalAgentJwt } from "../agent-auth-jwt.js";
 import { authorizationService } from "../services/authorization.js";
@@ -65,9 +65,9 @@ describe.skipIf(!recoveryPostgresSupport.supported)("primary agents acting for d
       ...(kind === "private" ? { visibility: "private", privacyRootIssueId: chat } : {}) });
     const token = createLocalAgentJwt(agentId, companyId, "paperclip_runner", runId, sender);
     if (!token) throw new Error("Missing test agent identity");
-    async function responseFor(path: string, body?: object) {
+    async function responseFor(path: string, body?: object, method = body ? "POST" : "GET") {
       const response = await fetch(`${server.apiUrl}/api${path}`, {
-        method: body ? "POST" : "GET",
+        method,
         headers: { Authorization: `Bearer ${token}`, "X-Paperclip-Run-Id": runId, "Content-Type": "application/json" },
         body: body ? JSON.stringify(body) : undefined,
       });
@@ -229,6 +229,34 @@ describe.skipIf(!recoveryPostgresSupport.supported)("primary agents acting for d
         source: "agent_jwt", onBehalfOfUserId: sender }, action, companyId, agentId: peer });
       expect.soft(refusal?.reason ?? null, action).toBe(role === "member" ? "deny_primary_agent_owner" : null);
     }
+  });
+
+  it.each([true, false])("self changes keep the person's primary check and existing explicit skill grant (owner=%s)", async owns => {
+    const { companyId, agentId, runId, sender, person, responseFor } = await conversation("member", "open", owns);
+    const { db } = server;
+    // Same agent, same run's bound person and permissions. Only the primary binding differs.
+    if (!owns) await db.update(userCompanyPreferences).set({ primaryAgentId: agentId }).where(and(
+      eq(userCompanyPreferences.companyId, companyId), eq(userCompanyPreferences.userId, person)));
+    await db.insert(companyMemberships).values({ companyId, principalType: "agent", principalId: agentId,
+      status: "active", membershipRole: "member" }).onConflictDoNothing();
+    for (const [principalType, principalId] of [["agent", agentId], ["user", sender]] as const) {
+      await db.insert(principalPermissionGrants).values(["agents:configure", "skills:create"].map(permissionKey =>
+        ({ companyId, principalType, principalId, permissionKey }))).onConflictDoNothing();
+    }
+    for (const action of ["agent_config:update", "agent_instructions:update", "skill_config:update"] as const) {
+      const decision = await authorizationService(db).decide({
+        actor: { type: "agent", companyId, agentId, runId, source: "agent_jwt", onBehalfOfUserId: sender },
+        action, resource: { type: "agent", companyId, agentId },
+      });
+      // A separate explicit agent skill grant does not require a duplicate person grant.
+      const permitted = owns || action === "skill_config:update";
+      expect.soft(decision.allowed, action).toBe(permitted);
+      if (!permitted) expect.soft(decision.reason, action).toBe("deny_primary_agent_owner");
+    }
+    const response = await responseFor(`/agents/${agentId}`, {
+      runtimeConfig: { heartbeat: { enabled: false, wakeOnDemand: false, intervalSec: 600 } },
+    }, "PATCH");
+    expect(response.status, "self runtime settings").toBe(owns ? 200 : 403);
   });
 
   it("does not send a restricted source task's content to the peer chat", async () => {
