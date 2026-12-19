@@ -19,7 +19,8 @@ import { authorizationsForSelectedSource } from "../services/heartbeat/saved-con
 import { attachPaperclipSessionMetadataToSessionParams } from "../services/heartbeat/workspaces.js";
 import { resolveAssignedConnectionInstructionsForRun } from "../services/native-runtime/assigned-mcp-tools.js";
 import { buildNativeExecutionInput } from "../services/native-runtime/native-execution-input.js";
-import { nativeToolContractFingerprintForTarget, rebindNativeSessionCheckpoint } from "../services/native-runtime/native-session-resume.js";
+import { matchesRemoteWarmExecution } from "../services/native-runtime/native-session-executor.js";
+import { nativeSessionProvidersMatch, nativeToolContractFingerprintForTarget, rebindNativeSessionCheckpoint } from "../services/native-runtime/native-session-resume.js";
 import { buildNativeRuntimeContext } from "../services/native-runtime/runtime-context.js";
 
 // Stable IDs let each arm recreate the same assignment without sharing a database.
@@ -79,14 +80,15 @@ it("#28243 keeps both Pi admission gates across the connector delivery upgrade o
 
     const runScope = { companyId, agentId, scopeKind: "issue", issueId, nativeIssueId: issueId,
       runtimeMode: "native", invocationSource: "on_demand", contextSnapshot: { issueId } } as const;
-    async function prepare(inbox: number, taskSession: typeof agentTaskSessions.$inferSelect | null) {
+    async function prepare(inbox: number, taskSession: typeof agentTaskSessions.$inferSelect | null, high = false) {
+      const selection = high ? { piRpcThinkingLevel: "high" as const } : {};
       const [run] = await db.insert(heartbeatRuns).values({ ...runScope, status: "running" }).returning();
       const binding = { companyId, agentId, issueId, runId: run!.id };
       const assignments = await connectors.resolveConnectorAssignments(db, binding);
       expect(assignments.map(a => [a.key, a.resources.map(r => r.id)])).toEqual(inbox ? [["agentmail", [id(20 + inbox)]]] : []);
       const standing = await resolveAssignedConnectionInstructionsForRun(db, binding);
       const snapshot = hasResourceBlock ? connectors.withConnectorResources(standing, assignments) : standing;
-      const skills = await connectors.applyConnectorSkills(adapterConfig, [], assignments);
+      const skills = await connectors.applyConnectorSkills({ ...adapterConfig, ...selection }, [], assignments);
       const delivery = await connectors.prepareConnectorSkillDelivery(skills, adapterType);
       const context = { issueId, taskKey: issueId };
       const runtimeConfig = await prepareConnectionInstructionDelivery({ resolve: async () => snapshot,
@@ -108,7 +110,7 @@ it("#28243 keeps both Pi admission gates across the connector delivery upgrade o
       });
       const runtimeContext = await buildNativeRuntimeContext({ db, runId: run!.id, agent: agent!, runtimeConfig, runtimeSkillEntries, appTools: "live" });
       expect(runtimeContext.skills.map(skill => skill.runtimeName)).toEqual(inbox ? ["agentmail"] : []);
-      const execution = buildNativeExecutionInput({ ...binding, normalizedSessionId: sessionId, provider: "pi_rpc", model,
+      const execution = buildNativeExecutionInput({ ...binding, normalizedSessionId: sessionId, provider: "pi_rpc", model, ...selection,
         conversationMode: true, taskPrompt: "Continue the conversation", runtimeContext,
         issue: { id: issueId, identifier: "CFR-1", title: issue!.title, description: null, workMode: "standard", conversationAgentId: agentId },
         workspace: { id: issueId, cwd: root, repoUrl: null, repoRef: null, branchName: null },
@@ -125,7 +127,7 @@ it("#28243 keeps both Pi admission gates across the connector delivery upgrade o
       return { runId: run.id, params, execution, toolContract };
     }
     type Saved = Awaited<ReturnType<typeof save>>;
-    async function check(label: string, saved: Saved, inbox: number, keep: boolean, checkpointKept = keep) {
+    async function check(label: string, saved: Saved, inbox: number, keep: boolean, checkpointKept = keep, high = false) {
       expect(saved.toolContract).toBe(toolContract);
       const source = { id: saved.runId, companyId, agentId, nativeSessionId: sessionId,
         runnerProfileJson: { nativeExecutionInput: saved.execution, nativeToolContractFingerprint: saved.toolContract,
@@ -139,18 +141,25 @@ it("#28243 keeps both Pi admission gates across the connector delivery upgrade o
         lastRunId: saved.runId, sessionParamsJson: saved.params, sessionDisplayId: providerThread })
         .onConflictDoUpdate({ target: [agentTaskSessions.companyId, agentTaskSessions.agentId, agentTaskSessions.adapterType, agentTaskSessions.taskKey],
           set: { lastRunId: saved.runId, sessionParamsJson: saved.params } }).returning();
-      const { prepared, execution } = await prepare(inbox, row!);
+      const { prepared, execution } = await prepare(inbox, row!, high);
+      const priorExecution = parseNativeExecutionInput(saved.execution);
+      if (high) {
+        expect(execution.provider).toMatchObject({ kind: "pi_rpc", piRpcThinkingLevel: "high" });
+        expect(nativeSessionProvidersMatch(priorExecution.provider, execution.provider)).toBe(false);
+        expect(nativeSessionProvidersMatch(priorExecution.provider, execution.provider, true)).toBe(checkpointKept);
+      }
       const authorized = await authorizationsForSelectedSource(prepared, prior!, execution.runtimeContext.aggregateDigest);
       // Exercise the native gate independently, even if the session row already refused continuation.
       const rebound = rebindNativeSessionCheckpoint({ previousRun: prior!, currentExecution: execution, toolRefreshOnResume: true,
         allowPiConnectionNotice: authorized.connectionNoticeReplayed, allowPiSkillVersionChange: authorized.skillVersionsReplayed.length > 0 });
       const outcome = { reset: prepared.resetTaskSession, taskKept: prepared.taskResumeSessionId === sessionId,
-        checkpointKept: rebound?.sessionId === providerThread };
+        checkpointKept: rebound?.sessionId === providerThread,
+        warm: matchesRemoteWarmExecution(priorExecution, execution, { toolRefreshOnResume: true, codeModeEnabled: false }) };
       console.info("connector-freshness", JSON.stringify({ phase, label, ...outcome,
         categories: prepared.sessionConfigFreshness.changedCategories,
         savedConfig: prepared.sessionConfigFreshness.storedFingerprint, nextConfig: prepared.sessionConfigFreshness.nextFingerprint,
         savedContext: saved.execution.runtimeContext.aggregateDigest, nextContext: execution.runtimeContext.aggregateDigest }));
-      expect(outcome, label).toEqual({ reset: !keep, taskKept: keep, checkpointKept });
+      expect(outcome, label).toEqual({ reset: !keep, taskKept: keep, checkpointKept, warm: checkpointKept });
     }
 
     const baseline = phase === "compare" ? JSON.parse(await readFile(state, "utf8")) as { empty: Saved; assigned: Saved } : null;
@@ -182,6 +191,14 @@ it("#28243 keeps both Pi admission gates across the connector delivery upgrade o
       parseNativeExecutionInput(changed.execution);
       await check("upgrade, changed saved guidance only", changed, 1, true, false);
       await check("upgrade, restored assignment and guidance", baseline.assigned, 1, true);
+      await check("same build, legal level change", assigned, 1, true, true, true);
+      // A parseable Pi provider that differs outside the two cross-turn choices.
+      const different = structuredClone(baseline.assigned);
+      const provider = different.execution.provider;
+      if (provider.kind !== "pi_rpc" || provider.sessionContinuity !== "paperclip") throw new Error("Expected managed Pi continuity");
+      delete provider.sessionContinuity;
+      await check("upgrade, level plus incompatible provider change", different, 1, true, false, true);
+      await check("upgrade, legal level change only", baseline.assigned, 1, true, true, true);
     } else {
       await writeFile(state, JSON.stringify({ empty, assigned }), { flag: "wx", mode: 0o600 });
     }
