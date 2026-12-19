@@ -48,6 +48,23 @@ retain bottom-follow, while an upward gesture and Back reading anchors still win
 Mounted rows survive query-cache eviction. Expanding a cached preview restores
 the full projection before catch-up, including older rows and late events.
 
+### Check the production hard load
+
+Serve the built UI, not the Vite dev server, on the disposable instance above.
+Run both Playwright projects with `PAPERCLIP_CHAT_PERF_MESSAGES=144` and the
+filter `agent-chat-first-frame.fork.spec.ts`. Use a fresh seed file for that
+message count. The test holds the entry script until the real chat bootstrap
+contains the newest comment. It then checks that the reply is visible and the
+composer is editable. Account changes, navigation, expiry and local operator
+sign-in must still permit the ordinary reads. A failed or stalled speculative
+health or settings request must not prevent the shell from opening.
+
+Count a live refresh after the first WebSocket subscription separately from the
+opening lookup. The subscription rechecks a chat that could have changed after
+the first read. For latency comparisons, keep live events enabled, measure the
+first API request and the newest visible reply from navigation, and repeat the
+alternating runs with 100 and 200 ms of emulated latency and no throughput cap.
+
 ### Local comparison, 2026-11-06
 
 Compared baseline `523818ea9bf81f96abf4e6b73e81c2ce87518c07` with the
