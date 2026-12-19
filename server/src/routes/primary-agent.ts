@@ -101,6 +101,28 @@ export function primaryAgentRoutes(db: Db) {
     }
     res.json(visible);
   });
+  // The agents the operator marks as principals' agents (experimental.principalAgentIds), limited to this company's
+  // agents the actor may read, or null while the mark is unset. Same audience as the list above, so a member who is
+  // not an instance admin gets it: the sidebar leaves chats with every other agent out of its pins and Recents.
+  router.get("/companies/:companyId/principal-agents", async (req, res) => {
+    assertBoard(req);
+    const companyId = req.params.companyId as string;
+    assertCompanyAccess(req, companyId);
+    const listed = (await instanceSettingsService(db).getExperimental()).principalAgentIds;
+    if (!listed) {
+      res.json({ agentIds: null });
+      return;
+    }
+    const rows = await db.select({ id: agents.id }).from(agents)
+      .where(and(eq(agents.companyId, companyId), inArray(agents.id, listed)));
+    const agentIds: string[] = [];
+    for (const row of rows) {
+      const decision = await access.decide({ actor: req.actor, action: "agent:read",
+        resource: { type: "agent", companyId, agentId: row.id } });
+      if (decision.allowed) agentIds.push(row.id);
+    }
+    res.json({ agentIds });
+  });
   router.put("/companies/:companyId/primary-agent/me", validate(updatePrimaryAgentSchema), async (req, res) => {
     const companyId = req.params.companyId as string;
     const agentId = req.body.primaryAgentId as string;
