@@ -8410,6 +8410,38 @@ export function withRetiredAttachLaunch<T>(input: {
 }
 
 /**
+ * After a launch under withRetiredAttachLaunch, once the identity wait (outside its fence) has ended: the claim still
+ * owns the run, no Stop or cancellation is recorded on it, and the scope's current publication is still the one the
+ * receipt verified. One short transaction, in the launch's lock order: the coordinator, the scope lock, the run row.
+ */
+export async function revalidateRetiredAttachLaunch(input: {
+  db: Db; execution: NativeExecutionInput; receipt: UnsentAttachProof;
+}): Promise<void> {
+  const { companyId, issueId, runId } = input.execution.binding;
+  const { receipt } = input;
+  const changed = () => new Error("runner_harness_state_mismatch: retired_attachment_source_changed");
+  await input.db.transaction(async tx => {
+    const row = await lockNativeRunnerCheckpointOwner(tx, { companyId, issueId, runId, authorityRunId: runId,
+      bootId: receipt.owner.bootId, generation: receipt.owner.controllerGeneration, leaseOwner: receipt.owner.leaseOwner });
+    if (row.phase !== "observed" || row.leaseOwner !== receipt.owner.leaseOwner || row.resultId || !row.leaseExpiresAt
+      || row.leaseExpiresAt <= new Date(row.now)) throw changed();
+    await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`${companyId}:${receipt.scopeDigest}`}, 0))`);
+    const [run] = await tx.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.id, runId),
+      eq(heartbeatRuns.companyId, companyId))).for("share");
+    // Any recorded Stop or cancellation, pending or settled, refuses, as for the receipt itself.
+    if (!run || run.status !== "running" || hasPendingNativeRunStop(run)
+      || NATIVE_RUN_STOP_RESULT_KEYS.some(key => record(run.resultJson)[key] != null)) throw changed();
+    const current = await tx.select({ runId: nativeHarnessBackups.runId, manifestSha256: nativeHarnessBackups.manifestSha256 })
+      .from(nativeHarnessBackups).where(and(eq(nativeHarnessBackups.companyId, companyId),
+        eq(nativeHarnessBackups.scopeDigest, receipt.scopeDigest), eq(nativeHarnessBackups.status, "current"))).limit(2);
+    const expected = receipt.publication, published = current[0];
+    if (current.length > 1 || (expected
+      ? published?.runId !== expected.runId || published?.manifestSha256 !== expected.manifestSha256
+      : published !== undefined)) throw changed();
+  });
+}
+
+/**
  * A per-turn Pi follow-up B whose Runner never authenticated, re-driven on its own resumed sandbox after its previous
  * owner retired that Runner and its process exit was recorded: leaveRetiredRunner turned the reattach claim into a
  * dead-Runner resume. B's first attempt had already rotated authority from the settled predecessor A, so B's journal
@@ -21817,6 +21849,8 @@ export function createRemoteRunnerProcessLauncher(input: {
   idleTurnFence?: () => IdleTurnLaunchFence | undefined;
   /** A follow-up's unsent attachment after its retired Runner's exit: rechecked under the claim at dispatch. */
   retiredAttachFence?: () => RetiredAttachLaunchFence | undefined;
+  /** For that fence: rechecked again in a short transaction after the identity wait, which runs outside the fence. */
+  retiredAttachRevalidate?: () => (() => Promise<void>) | undefined;
   requireProcessStartFingerprint?: boolean;
   onSpawn?: (meta: {
     pid: number;
@@ -21987,10 +22021,13 @@ export function createRemoteRunnerProcessLauncher(input: {
       // durable PRP state remain the authorities, and the controller monitors
       // the exact persisted process identity below.
       await injectRunnerBindConflictForTest(runner, input.runnerInstanceId, remoteArgs, input.onLog);
-      const launch = async (cut?: IdleTurnCut | RetiredAttachCut) => {
-        if (pendingSignal) return null;
+      // The launch RPC, then the wait for the child's identity receipt. An unsent attachment's fence covers only the
+      // RPC: plugin timeouts can stretch the identity wait to the stall budget, past the controller lease, and the
+      // fence holds the claim's coordinator, publication and run locks that Stop and lease renewal need.
+      const dispatchRunner = async (cut?: IdleTurnCut | RetiredAttachCut) => {
+        if (pendingSignal) return false;
         if (cut) input.onRunnerProcessSpawned?.();
-        if (pendingSignal) return null;
+        if (pendingSignal) return false;
         launchDispatched = true;
         const launchResult = await runner.execute({
           command: "sh",
@@ -22022,7 +22059,9 @@ export function createRemoteRunnerProcessLauncher(input: {
               : "runner_remote_process_launch_failed",
           );
         }
-        return waitForRemoteRunnerProcessIdentity({
+        return true;
+      };
+      const waitIdentity = () => waitForRemoteRunnerProcessIdentity({
           runner,
           identityPath: input.processIdentityPath,
           nonce: identityNonce,
@@ -22035,10 +22074,25 @@ export function createRemoteRunnerProcessLauncher(input: {
             ? REMOTE_RUNNER_SSH_PROCESS_IDENTITY_READ_TIMEOUT_MS
             : REMOTE_RUNNER_PROCESS_IDENTITY_READ_TIMEOUT_MS,
         }).catch(() => null);
+      const launch = async (cut?: IdleTurnCut | RetiredAttachCut) => await dispatchRunner(cut) ? waitIdentity() : null;
+      const attachedLaunch = async (fenced: RetiredAttachLaunchFence) => {
+        if (!await fenced(dispatchRunner, ticketDeadline)) return null;
+        const found = await waitIdentity();
+        if (!found) return null;
+        // The authority is rechecked after the unlocked wait. A refusal stops the Runner just launched; the receipt
+        // still holds the unsent attachment, so the session is kept.
+        try {
+          await input.retiredAttachRevalidate?.()?.();
+        } catch (error) {
+          await cleanupRemoteRunnerAfterIdentityFailure({ runner, identityPath: input.processIdentityPath,
+            nonce: identityNonce, runnerInstanceId: input.runnerInstanceId });
+          throw error;
+        }
+        return found;
       };
       // Preparation can finish before ticket refresh, tracing and the actual launch. Fence every
       // such dispatch through the child's post-check identity receipt, not only the first preparation.
-      const identity = fence ? await fence(launch) : attachFence ? await attachFence(launch, ticketDeadline) : await launch();
+      const identity = fence ? await fence(launch) : attachFence ? await attachedLaunch(attachFence) : await launch();
       if (!identity) {
         if (!launchDispatched) return cancelledBeforeDispatch();
         const cleanupStartedAtMs = Date.now();
@@ -24559,7 +24613,7 @@ async function createRunnerdBackendWithinSessionClaim(
   // receipt admits this read. It moves and writes nothing: it refuses any live Runner state, a second archive, or any
   // file that differs from the verified backup, so a missing or changed provider state or Pi history keeps the refusal.
   // On success the launch is fenced by the same receipt (retiredAttachLaunch).
-  let retiredAttachLaunch: { dispatch: RetiredAttachLaunchFence } | undefined;
+  let retiredAttachLaunch: { dispatch: RetiredAttachLaunchFence; revalidate: () => Promise<void> } | undefined;
   // The receipt protects the kept session until B's one pending run.attach has left 'pending' in the live journal: the
   // Runner took it and the control plane saved its answer. A start that returned a process identity is not enough: the
   // Runner can exit before it authenticates, and the attachment is then still unsent. Until then no failure may replace
@@ -24629,7 +24683,7 @@ async function createRunnerdBackendWithinSessionClaim(
         currentJournal: () => runnerControlPlane ? record(runnerControlPlane.store.state) : null }, async () => {
         retiredAttachStartCalled = true;
         return start(cut);
-      }) };
+      }), revalidate: () => revalidateRetiredAttachLaunch({ db: input.db, execution: input.execution, receipt }) };
       await input.onLog?.("stdout", "[paperclip-runner] Resuming the unsent attachment from the predecessor state this run's "
         + "first attempt archived on this box; it matches the verified backup.\n").catch(() => undefined);
       return archive;
@@ -25483,6 +25537,7 @@ async function createRunnerdBackendWithinSessionClaim(
             ? retiredAttachLaunch?.dispatch ?? (async () => {
               throw new Error("runner_harness_state_mismatch: retired_attachment_source_unproven");
             }) : undefined,
+          retiredAttachRevalidate: () => unsentAttachPending() ? retiredAttachLaunch?.revalidate : undefined,
           ensureArtifact: spec => {
             const sourceRun = spec.nativeRunner && spec.nativeRunner.identity.runId !== input.execution.binding.runId;
             const isolatedCodex = input.execution.provider.kind === "codex"
