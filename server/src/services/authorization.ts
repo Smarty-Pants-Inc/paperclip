@@ -951,19 +951,35 @@ const authorizationPrincipalGrantStatement = preparedStatement((db: Authorizatio
     .prepare("authorization_principal_grant"),
 );
 
+const agentFields = {
+  id: agents.id,
+  companyId: agents.companyId,
+  role: agents.role,
+  status: agents.status,
+  reportsTo: agents.reportsTo,
+  permissions: agents.permissions,
+};
+
+// A boolean lookup needs neither the owners' names nor one result per binding.
+// Correlate to the agent row being authorized, never to the person running it.
+const ownerPrimary = sql<boolean>`exists (
+  select 1 from ${userCompanyPreferences} p
+  join ${companyMemberships} m on m.company_id = p.company_id and m.principal_type = 'user'
+    and m.principal_id = p.user_id and m.status = 'active'
+  where p.company_id = ${agents}.company_id and p.primary_agent_id = ${agents}.id
+    and (m.membership_role = 'owner' or exists (
+      select 1 from ${instanceUserRoles} r where r.user_id = p.user_id and r.role = 'instance_admin'
+    ))
+)`;
+
 const authorizationLoadAgentStatement = preparedStatement((db: AuthorizationDb) =>
-  db
-    .select({
-      id: agents.id,
-      companyId: agents.companyId,
-      role: agents.role,
-      status: agents.status,
-      reportsTo: agents.reportsTo,
-      permissions: agents.permissions,
-    })
-    .from(agents)
-    .where(eq(agents.id, sql.placeholder("agentId")))
+  db.select(agentFields).from(agents).where(eq(agents.id, sql.placeholder("agentId")))
     .prepare("authorization_load_agent"),
+);
+
+const authorizationLoadReadActorStatement = preparedStatement((db: AuthorizationDb) =>
+  db.select({ ...agentFields, ownerPrimary }).from(agents).where(eq(agents.id, sql.placeholder("agentId")))
+    .prepare("authorization_load_read_actor"),
 );
 
 const authorizationLoadProjectStatement = preparedStatement((db: AuthorizationDb) =>
@@ -1147,16 +1163,14 @@ export async function readInstanceAdmin(db: Db | DbTransaction, userId: string):
 }
 
 /** The active company members whose primary agent this is (`user_company_preferences.primary_agent_id`). */
-export async function primaryAgentOwners(db: Db | DbTransaction, companyId: string, agentId: string, ownersOnly = false) {
+export async function primaryAgentOwners(db: Db | DbTransaction, companyId: string, agentId: string) {
   return db.select({ userId: userCompanyPreferences.userId, name: authUsers.name })
     .from(userCompanyPreferences)
     .innerJoin(companyMemberships, and(eq(companyMemberships.companyId, userCompanyPreferences.companyId),
       eq(companyMemberships.principalType, "user"), eq(companyMemberships.principalId, userCompanyPreferences.userId),
       eq(companyMemberships.status, "active")))
     .leftJoin(authUsers, eq(authUsers.id, userCompanyPreferences.userId))
-    .where(and(eq(userCompanyPreferences.companyId, companyId), eq(userCompanyPreferences.primaryAgentId, agentId),
-      ownersOnly ? or(eq(companyMemberships.membershipRole, "owner"), sql`exists (select 1 from ${instanceUserRoles}
-        where ${instanceUserRoles.userId} = ${userCompanyPreferences.userId} and ${instanceUserRoles.role} = 'instance_admin')`) : undefined));
+    .where(and(eq(userCompanyPreferences.companyId, companyId), eq(userCompanyPreferences.primaryAgentId, agentId)));
 }
 
 /** Resolve the agent's current primary binding, never the person who happened to start its run.
@@ -1164,14 +1178,21 @@ export async function primaryAgentOwners(db: Db | DbTransaction, companyId: stri
 export async function agentPeerAccess(db: Db | DbTransaction, actor: AuthorizationActor, companyId: string,
   operation: "contact" | "session_read" | "manage") {
   if (actor.type !== "agent" || !actor.agentId || actor.companyId !== companyId) return false;
-  return (await primaryAgentOwners(db, companyId, actor.agentId, operation !== "contact")).length > 0;
+  if (operation === "contact") return (await primaryAgentOwners(db, companyId, actor.agentId)).length > 0;
+  const [row] = await db.select({ ownerPrimary }).from(agents)
+    .where(and(eq(agents.companyId, companyId), eq(agents.id, actor.agentId)));
+  return row?.ownerPrimary === true;
+}
+
+function ownerPrimaryCandidate(actor: AuthorizationActor, companyId: string) {
+  return actor.type === "agent" && actor.agentId && actor.companyId === companyId && !actor.authorizingUserId
+    && !actor.ignoreOwnerPrimary && (!actor.keyScope || actor.keyScope.kind === "standard") ? actor.agentId : null;
 }
 
 /** Company-scoped authority of an owner's actual primary agent. Never infer it from a run's
  * responsible person, and never extend it to a narrower tool scope or external authorizer. */
 export async function ownerPrimaryAccess(db: Db | DbTransaction, actor: AuthorizationActor, companyId: string) {
-  if (actor.type !== "agent" || !actor.agentId || actor.companyId !== companyId || actor.authorizingUserId
-    || actor.ignoreOwnerPrimary || (actor.keyScope && actor.keyScope.kind !== "standard")) return false;
+  if (!ownerPrimaryCandidate(actor, companyId)) return false;
   return readOncePerRequest(`owner-primary:${companyId}:${actor.agentId}`, () => agentPeerAccess(db, actor, companyId, "manage"));
 }
 
@@ -1779,17 +1800,7 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
     return batchRead(`agent:${agentId}`, async () => {
       return (supportsPreparedStatements(db)
         ? authorizationLoadAgentStatement(db).execute({ agentId })
-        : db
-          .select({
-            id: agents.id,
-            companyId: agents.companyId,
-            role: agents.role,
-            status: agents.status,
-            reportsTo: agents.reportsTo,
-            permissions: agents.permissions,
-          })
-          .from(agents)
-          .where(eq(agents.id, agentId))
+        : db.select(agentFields).from(agents).where(eq(agents.id, agentId))
       ).then((rows) => rows[0] ?? null);
     });
   }
@@ -2541,7 +2552,7 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
     action: AuthorizationAction;
     resource: AuthorizationResource;
     scope?: Record<string, unknown> | null;
-  }, primaryRuleActor = input.actor): Promise<AuthorizationDecision> {
+  }, primaryRuleActor = input.actor, readActor?: AgentAuthorizationRow | null): Promise<AuthorizationDecision> {
     const permissionKey = permissionForAction(input.action);
     const companyId = companyIdForResource(input.resource);
     if (input.action === "project:write_workspace" && (input.resource.type !== "issue" || !input.resource.projectId)) {
@@ -3071,7 +3082,7 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
       });
     }
 
-    const actorAgent = await loadAgent(actorAgentId);
+    const actorAgent = readActor === undefined ? await loadAgent(actorAgentId) : readActor;
     if (!actorAgent || actorAgent.companyId !== companyId) {
       return deny({
         action: input.action,
@@ -3772,7 +3783,19 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
     resource: AuthorizationResource;
     scope?: Record<string, unknown> | null;
   }, options?: { interactionPolicy: "defer_to_mutation" }): Promise<AuthorizationDecision> {
-    const agentDecision = await measureWorkspaceAuthorization("authorization.base", () => decideBase(input));
+    // Read the current primary binding in the same statement as the actor. Share the
+    // result only within this batch, not across requests or with a delegated user.
+    const readActorId = input.action === "issue:read" || input.action === "project:read"
+      ? ownerPrimaryCandidate(input.actor, input.resource.companyId) : null;
+    const { agentDecision, readActor } = await measureWorkspaceAuthorization("authorization.base", async () => {
+      const readActor = readActorId ? await batchRead(`read-actor:${readActorId}`, async () => {
+        const rows = supportsPreparedStatements(db)
+          ? await authorizationLoadReadActorStatement(db).execute({ agentId: readActorId })
+          : await db.select({ ...agentFields, ownerPrimary }).from(agents).where(eq(agents.id, readActorId));
+        return rows[0] ?? null;
+      }) : undefined;
+      return { agentDecision: await decideBase(input, input.actor, readActor), readActor };
+    });
     const responsibleDecision = await measureWorkspaceAuthorization("authorization.responsible_user", () => applyResponsibleUserIntersection(input, agentDecision));
     const intersectedDecision = await measureWorkspaceAuthorization("authorization.authorizing_user", () => applyAuthorizingUserIntersection(input, responsibleDecision));
     const interactionActorId = currentPluginInteractionOrigin()?.agentId
@@ -3799,10 +3822,7 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
       }
     }
     // The privacy layer is last: keep all earlier authorization and interaction decisions.
-    if (intersectedDecision.allowed && input.actor.type === "agent" && input.actor.agentId && !input.actor.ignoreOwnerPrimary
-        && (input.action === "issue:read" || input.action === "project:read")
-        && await batchRead(`owner-primary:${input.resource.companyId}:${input.actor.agentId}:${input.actor.keyScope?.kind}:${Boolean(input.actor.authorizingUserId)}`,
-          () => ownerPrimaryAccess(db, input.actor, input.resource.companyId))) return intersectedDecision;
+    if (intersectedDecision.allowed && readActor?.ownerPrimary === true) return intersectedDecision;
     if (
       input.action === "project:read"
       && input.resource.type === "project"
