@@ -501,7 +501,7 @@ import {
   type NativeControllerIdentity,
   type NativeRestartRecoveryClaim,
   carriesSettledPredecessorSession,
-  recordWarmSessionOwnerClosed,
+  recordWarmSessionOwnerEnd,
 } from "./native-restart-recovery.js";
 
 import { observeHeldNativeConfiguration, readHeldNativeTurnWork, recordHeldNativeTurnClose } from "./held-native-turn.js";
@@ -1307,7 +1307,14 @@ export function canFastPathWarmSessionAttach(input: Parameters<typeof explainFas
   return explainFastPathWarmSessionAttach(input) === null;
 }
 
+// A remote transport can resolve close after a refused stop by detaching. A resolved
+// promise alone is not proof that this Runner exited or that its own turn was saved.
+type RemoteWarmCloseProof = { exited: boolean; savedRunId?: string };
+const remoteWarmCloseProofs = new WeakMap<NativeSession, RemoteWarmCloseProof>();
+
 type WarmNativeSession = {
+  controllerGeneration: number;
+  withoutSavedClose?: boolean;
   ingressOwner?: NativeWarmIngressOwner;
   onReleased: () => void;
   sessionCheckpointPersisted?: (snapshot: PersistedNativeSession) => void;
@@ -1469,6 +1476,9 @@ async function closeWarmNativeSession(entry: WarmNativeSession, reason: string, 
   onClosed?: (timings: Readonly<Record<string, number>>) => void;
 }) {
   if (entry.controllerDetachedForRestart) return detachReleasedWarmNativeSession(entry);
+  const { ownerToken, runId, controllerGeneration } = entry;
+  // Keep the original disposition even if an idle retry eventually finishes this close.
+  if (origin === "failed_turn" || options?.discardUnsettledSession) entry.withoutSavedClose = true;
   // Revoke before awaiting process retirement/checkpoint IO.
   const stopping = entry.githubAccess?.stop();
   try {
@@ -1519,6 +1529,8 @@ async function closeWarmNativeSession(entry: WarmNativeSession, reason: string, 
     }
   }
   finally { await stopping; }
+  if (entry.ownerToken === ownerToken && entry.runId === runId && entry.controllerGeneration === controllerGeneration)
+    await recordProvenWarmOwnerClose(entry);
 }
 
 /** Report a failed close on the owner run, whose log is already sealed. Idle retries share one
@@ -1615,15 +1627,15 @@ function isDifferentSandboxTarget(entry: WarmNativeSession, target?: AdapterExec
   return Boolean(entry.providerLeaseId && next && next !== entry.providerLeaseId);
 }
 
-/**
- * Record on the run's coordinator that this controller closed the run's warm session. A run that waits on the
- * session on another controller resumes it once it reads this: this process is still alive, so its liveness alone
- * would keep that run waiting until the bound. Written after every proven close (idle, hand-over, retirement).
- */
+/** A live controller can outlast its Runner. Release only the peer's liveness wait. */
 async function recordProvenWarmOwnerClose(entry: WarmNativeSession) {
-  if (!entry.sandboxLeaseDb) return;
-  await recordWarmSessionOwnerClosed(entry.sandboxLeaseDb, { companyId: entry.companyId, runId: entry.runId,
-    controllerBootId: currentControllerBootId() }).catch(error => {
+  if (!entry.sandboxLeaseDb || entry.controllerDetachedForRestart || entry.released || nativeRunsDetachingForRestart.has(entry.runId)) return;
+  const remote = remoteWarmCloseProofs.get(entry.session);
+  const task = pluginTaskSessionOwners.get(entry.session);
+  if ((remote && !remote.exited) || (task && !task.isRetired())) return;
+  const saved = !entry.withoutSavedClose && (!remote || remote.savedRunId === entry.runId);
+  await recordWarmSessionOwnerEnd(entry.sandboxLeaseDb, { companyId: entry.companyId, runId: entry.runId,
+    controllerBootId: currentControllerBootId(), controllerGeneration: entry.controllerGeneration, saved }).catch(error => {
     logger.warn({ ...boundedErrorFields(error), runId: entry.runId }, "could not record that the warm native session closed");
   });
 }
@@ -1668,7 +1680,6 @@ async function retireWarmPredecessorSteps(
   for (;;) {
     try {
       await closeWarmNativeSession(entry, reason, "predecessor_retirement", closeArg);
-      await recordProvenWarmOwnerClose(entry);
       return "retired";
     } catch (error) {
       if (error instanceof AgentDirectoryOperationBusyError) {
@@ -11467,6 +11478,9 @@ async function releaseWarmNativeSession(
       await closeWarmNativeSession(entry, entry.closeOnReleaseReason, failed ? "failed_turn" : "turn_release");
       forgetWarmNativeSession(sessionId, entry);
     } catch (error) {
+      // A failed turn has no armed idle timer. Keep this exact owner reachable for
+      // hand-over and bounded close retries, not an apparent owner that can never close.
+      if (failed && !nativeRunsDetachingForRestart.has(entry.runId)) armWarmIdleCloseRetry(sessionId, entry);
       if (requireCleanClose) throw error;
     } finally { entry.busy = false; }
     return;
@@ -11504,7 +11518,6 @@ function armWarmNativeSessionIdleTimer(
         forgetWarmNativeSession(sessionId, current);
         if (released) return;
         runAfterIdleClose(current);
-        await recordProvenWarmOwnerClose(current);
       })
       .catch(error => {
         if (released) current.closeOnReleaseReason = "released Runner local detach is unconfirmed";
@@ -17221,10 +17234,13 @@ async function executePaperclipNativeSessionAttempt(
                   existing.sandboxRunner = warmSandboxRunner(input.runnerExecutionTarget);
                   existing.closeFailureEvidenceLogged = false;
                   existing.runId = input.execution.binding.runId;
+                  existing.controllerGeneration = controllerGeneration;
+                  existing.withoutSavedClose = false;
                   existing.inRunAttempt = inRunAttempt;
                   existing.issueId = input.execution.binding.issueId;
                 } else
                   warmNativeSessions.set(warmSessionId, {
+                    controllerGeneration,
                     ingressOwner: (() => {
                       const ingress = input.useRunnerd ? nativeWarmIngressIdentity(input.execution, input.runnerExecutionTarget) : undefined;
                       return ingress ? { ...input.execution.binding, ingress, controllerBootId: controller.bootId, controllerGeneration } : undefined;
@@ -22132,6 +22148,8 @@ async function createRunnerdBackendWithinSessionClaim(
       ...(input.executionContext?.active && startupOperation ? { executionContext: input.executionContext } : {}) });
   } : rawPluginTask;
   let runnerControlPlane: DurablePrpControlPlane | undefined;
+  const closeProof: RemoteWarmCloseProof = { exited: false };
+  let checkpointProof = closeProof;
   if (pluginTask && input.runnerIngressAuthorized !== true) throw new Error("runner_ingress_unavailable");
   if (pluginTask && (input.execution.schema === "paperclip.native-execution-input.v6" || input.execution.schema === "paperclip.native-execution-input.v8")) {
     throw new Error("Plugin Runner tasks require a workspace session");
@@ -24512,6 +24530,7 @@ async function createRunnerdBackendWithinSessionClaim(
         }
         throw error;
       }
+      if (saved && settlement === "settled") checkpointProof.savedRunId = runCtx.execution.binding.runId;
       // A later save of this run's state restores the resume path. If clearing
       // fails, the next run still starts fresh, which is safe.
       if (saved && providerStateUnsavedMarked) {
@@ -25497,6 +25516,7 @@ async function createRunnerdBackendWithinSessionClaim(
         ),
         onRunnerReplaced: exit => diagnostics.runnerReplaced(exit),
         onCloseTimings: timings => diagnostics.closeTimings(timings),
+        onEvidence: evidence => { closeProof.exited = evidence.runnerExited; },
         lifecyclePolicy: input.execution.session.lifecyclePolicy,
         runtimeContext:
           "runtimeContext" in input.execution
@@ -25790,6 +25810,12 @@ async function createRunnerdBackendWithinSessionClaim(
     } : undefined,
     bindDiagnosticSession: session => {
       if (replacementBackend) return replacementBackend.bindDiagnosticSession?.(session);
+      if (remoteTarget) {
+        // A warm turn can build a new checkpoint callback but keep the original transport. Record
+        // its save on that session's proof; only the process that launched can report its exit.
+        checkpointProof = remoteWarmCloseProofs.get(session) ?? closeProof;
+        if (runnerControlPlane) remoteWarmCloseProofs.set(session, checkpointProof);
+      }
       const retained = nativeSessionDiagnostics(session);
       if (retained && retained !== diagnostics) {
         const lease = retained.activate(diagnosticOwner, input.onLog);
