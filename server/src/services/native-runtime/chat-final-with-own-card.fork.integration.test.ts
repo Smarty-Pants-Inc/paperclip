@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { asc, eq } from "drizzle-orm";
+import { asc, eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { agents, agentWakeupRequests, agentTaskSessions, authUsers, chatCompletionDeliveries, chatTaskHandoffs, companies, completionContracts, createDb, heartbeatRunEvents, heartbeatRuns, issueComments, issueThreadInteractions, issues,
   nativeRunFinalizations, nativeRunResults } from "@paperclipai/db";
@@ -51,7 +51,8 @@ suite("the final text of a chat run that makes its own card or ends yielded", ()
   }
 
   async function chatRun(input: { disposition: "done" | "yielded"; ownCard: boolean; steered?: boolean; setting?: string;
-    parked?: boolean; commentary?: string[]; replay?: boolean; ackedSteer?: "read" | "unread"; delivery?: boolean; cardAnswered?: boolean; cardAsksAbout?: "opening" | "steer"; finalThenSteer?: "before" | "after"; cardClosed?: "cancelled" | "expired" | "dismissed"; steerEnteredAfterCard?: boolean; cardLeftPending?: boolean; cardCallUnrecorded?: boolean; parkedCardRecorded?: boolean; drain?: boolean }) {
+    parked?: boolean; commentary?: string[]; replay?: boolean; ackedSteer?: "read" | "unread"; delivery?: boolean; cardAnswered?: boolean; cardAsksAbout?: "opening" | "steer"; finalThenSteer?: "before" | "after"; cardClosed?: "cancelled" | "expired" | "dismissed"; steerEnteredAfterCard?: boolean; cardLeftPending?: boolean; cardCallUnrecorded?: boolean; parkedCardRecorded?: boolean; drain?: boolean;
+    aroundRelease?: (chat: { cardId: string; issueId: string; companyId: string; userId: string; release: () => Promise<unknown> }) => Promise<void> }) {
     const companyId = randomUUID(), agentId = randomUUID(), issueId = randomUUID(), runId = randomUUID(), turnId = randomUUID(), sessionId = randomUUID(), userId = `user-${randomUUID()}`;
     await db.insert(authUsers).values({ id: userId, name: "Person", email: `${userId}@example.test`, createdAt: new Date(), updatedAt: new Date() });
     await db.insert(companies).values({ id: companyId, name: "Chat", issuePrefix: `C${companyId.slice(0, 7)}` });
@@ -241,7 +242,9 @@ suite("the final text of a chat run that makes its own card or ends yielded", ()
     // The run's end: the release the wake queue runs (real). With `drain`, the wake queue's whole run-end release: the steered-message release, then the
     // issue's release and the promotion of what waits into the chat's next run.
     const released = input.drain ? await (async () => {
-      await wakeQueue(userId).releaseIssueExecution({ companyId, runId, now: new Date(), suppressImmediateRecovery: true } as never);
+      const release = () => wakeQueue(userId).releaseIssueExecution({ companyId, runId, now: new Date(), suppressImmediateRecovery: true } as never);
+      if (input.aroundRelease) await input.aroundRelease({ cardId: cardId!, issueId, companyId, userId, release });
+      else await release();
       const [ended] = await db.select({ resultJson: heartbeatRuns.resultJson }).from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
       return Object.keys((((ended!.resultJson ?? {}) as Record<string, unknown>).steeredWakeReleases ?? {}) as Record<string, unknown>);
     })() : await releaseUncoveredSteeredWakes(db, { companyId, runId });
@@ -502,6 +505,37 @@ suite("the final text of a chat run that makes its own card or ends yielded", ()
     expect(await wakesFor(settled.agentId, settled.steerId!)).toBe(0);
     const [run] = await db.select({ resultJson: heartbeatRuns.resultJson }).from(heartbeatRuns).where(eq(heartbeatRuns.id, settled.runId));
     expect((run!.resultJson as Record<string, Record<string, { settled?: { skipped?: string } }>>).cardHolds![settled.steerId!]!.settled?.skipped).toBe("not_owed");
+  }, 60_000);
+
+  it("a person who dismisses the card while the run's end decides: the end waits for the dismissal, finds the card closed, and gives the message back once", async () => {
+    let racedEnd: Promise<unknown> | null = null;
+    const settled = await chatRun({ disposition: "yielded", ownCard: true, finalThenSteer: "before", cardLeftPending: true, drain: true,
+      aroundRelease: async chat => {
+        // The dismissal has written the card's row and is still open; the run's end starts and must wait for it.
+        let resume!: () => void;
+        const paused = new Promise<void>(done => { resume = done; });
+        let written!: () => void;
+        const cardWritten = new Promise<void>(done => { written = done; });
+        const dismissal = issueThreadInteractionService(db).dismissInteraction({ id: chat.issueId, companyId: chat.companyId }, chat.cardId, { userId: chat.userId },
+          async () => { written(); await paused; return null; });
+        await cardWritten;
+        racedEnd = chat.release();
+        // Wait until the run's end is blocked on the card's row lock (a condition, not a fixed delay).
+        for (;;) {
+          const [waiting] = await db.execute(sql`select count(*)::int as n from pg_stat_activity where wait_event_type = 'Lock' and datname = current_database()`) as unknown as Array<{ n: number }>;
+          if (waiting!.n > 0) break;
+          await new Promise(done => setImmediate(done));
+        }
+        resume();
+        await dismissal;
+        await racedEnd;
+      } });
+    expect(racedEnd).not.toBeNull();
+    expect(settled.released).toEqual([settled.steerId]);
+    expect(settled.holds).toEqual({});
+    // One delivery: the message's own wake, which the drain started as the chat's next run.
+    expect(settled.otherRuns).toBe(1);
+    expect(await wakesFor(settled.agentId, settled.steerId!)).toBe(0);
   }, 60_000);
 
   it("control: a message that entered the turn only after the waiting card's tool call is not held: it goes back to its wake and the drain starts its run", async () => {

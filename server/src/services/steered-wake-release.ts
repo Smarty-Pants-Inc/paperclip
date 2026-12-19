@@ -45,11 +45,16 @@ export function ownCardTakingUpSql(input: { companyId: SQL; runId: SQL; commentI
             and entered.seq < asked.seq)))`;
 }
 
-/** The run's own card that took the input up, an answered one first; null when none did. */
+/**
+ * The run's own card that took the input up, an answered one first; null when none did. The card's row is locked: every
+ * close of a card writes that row, so a close and the run's end that would hold input on the card are ordered. A close
+ * that commits first leaves the card closed here (the input is released as before); a hold that commits first is seen by
+ * the close, which gives the input back (restoreHeldOnClosedCards).
+ */
 async function ownCardTakingUp(tx: Tx, companyId: string, runId: string, commentId: string, state: "pending" | "either" = "either") {
   const rows = await tx.execute(sql`select card.id::text as id, card.status = 'pending' as pending
     ${ownCardTakingUpSql({ companyId: sql`${companyId}::uuid`, runId: sql`${runId}::uuid`, commentId: sql`${commentId}::text`, state })}
-    order by (card.status = 'pending'), card.created_at, card.id limit 1`);
+    order by (card.status = 'pending'), card.created_at, card.id limit 1 for update of card`);
   const row = rows[0] as { id: string; pending: boolean } | undefined;
   return row ? { id: row.id, pending: row.pending === true } : null;
 }
@@ -113,7 +118,7 @@ export function cardMayReturnHeldInput(card: { kind: string; status: string; sou
  * dismissed, cancelled, skipped, withdrawn or expired. Call it in the transaction that closes the card, and at every run end
  * of the chat. An answered card covers what it held: the answer's own wake carries it. A held input is not given back in a
  * chat that is gone or archived, in a new session (/new), or when the message is no longer owed (deleted, answered by a later
- * reply, or returned by a person's Stop). The source run's row lock makes the restore once.
+ * reply, or returned by a person's Stop). The source run's row lock, read again once taken, makes the restore once.
  * `mergeIntoWakeId` names a wake the same close already made for this chat: the held messages ride on it, not on a second wake.
  * Returns the comment ids given back.
  */
@@ -127,11 +132,12 @@ export async function restoreHeldOnClosedCards(tx: Tx, scope: { companyId: strin
       and card.source_run_id is not null
       and card.kind in ('ask_user_questions', 'request_confirmation', 'request_checkbox_confirmation')
       and not ${ANSWERED_CARD} and (card.status <> 'pending' or card.dismissed_at is not null)
-      -- The closing transaction reads the hold only under the source run's lock below: the run's end may be writing it now.
-      and ${scope.cardId ? sql`true` : sql`exists (select 1 from heartbeat_runs own cross join lateral jsonb_each(case when jsonb_typeof(own.result_json->'cardHolds') = 'object'
+      -- A hold is written with the card's row locked (ownCardTakingUp), and every close writes that row first: a hold the
+      -- close cannot see yet is never written (the run's end then finds the card closed and releases the input).
+      and exists (select 1 from heartbeat_runs own cross join lateral jsonb_each(case when jsonb_typeof(own.result_json->'cardHolds') = 'object'
           then own.result_json->'cardHolds' else '{}'::jsonb end) hold
         where own.company_id = card.company_id and own.id = card.source_run_id
-          and hold.value->>'cardId' = card.id::text and hold.value->'settled' is null)`}`) as unknown as Array<{ card_id: string; run_id: string }>;
+          and hold.value->>'cardId' = card.id::text and hold.value->'settled' is null)`) as unknown as Array<{ card_id: string; run_id: string }>;
   const restored: string[] = [];
   for (const runId of [...new Set(closed.map(row => row.run_id))]) {
     const cardIds = new Set(closed.filter(row => row.run_id === runId).map(row => row.card_id));
