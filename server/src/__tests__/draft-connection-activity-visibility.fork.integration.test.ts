@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import { authUsers, connectionGrants, toolApplications, toolConnections } from "@paperclipai/db";
+import { authUsers, connectionGrants, principalPermissionGrants, toolApplications, toolConnections } from "@paperclipai/db";
 import { startRunnerApiTestServer } from "./helpers/runner-api-server.js";
 import { accessService } from "../services/access.js";
 
@@ -32,7 +32,7 @@ describe("activity of a draft connection, read by a member who cannot see it", (
     return { status: response.status, text: await response.text() };
   }
 
-  it("leaves a revoked grant's row out of the feed for a viewer, and keeps it for a manager", async () => {
+  it("leaves a revoked grant's row out of the feed and the all-actors audit read for a viewer, and keeps it for a manager", async () => {
     const { companyId } = await server.fixture();
     const owner = await member(companyId, "owner");
     const viewer = await member(companyId, "viewer");
@@ -64,5 +64,38 @@ describe("activity of a draft connection, read by a member who cannot see it", (
     expect(ownerFeed.status, ownerFeed.text).toBe(200);
     const rows = JSON.parse(ownerFeed.text) as Array<{ action: string; entityId: string; details: { connectionId?: string } | null }>;
     expect(rows.find((row) => row.action === "tool_connection.grant_revoked" && row.entityId === grantId)?.details?.connectionId).toBe(connectionId);
+
+    // The all-actors audit read (the Activity page's feed) and its export follow the same rule. The owner's reads are
+    // the positive control: the grant row is there, with the connection's id.
+    // The owner role holds no audit permission by default; given it, the owner reads the full tier, with details.
+    await server.db.insert(principalPermissionGrants).values({ companyId, principalType: "user", principalId: owner.id,
+      permissionKey: "audit:view_agent_actions", grantedByUserId: owner.id });
+    const all = `/companies/${companyId}/audit/agent-actions?actorScope=all`;
+    const allCsv = `/companies/${companyId}/audit/agent-actions.csv?actorScope=all`;
+    const ownerAudit = await read(owner.cookie, all);
+    expect(ownerAudit.status, ownerAudit.text).toBe(200);
+    expect(ownerAudit.text).toContain(grantId);
+    expect(ownerAudit.text).toContain(connectionId);
+    const ownerCsv = await read(owner.cookie, allCsv);
+    expect(ownerCsv.status, ownerCsv.text).toBe(200);
+    // The export has no details column: the row is there by its grant id.
+    expect(ownerCsv.text).toContain(grantId);
+    // A viewer without audit permission reads the basic tier of the list, which carries no details.
+    const viewerAudit = await read(viewer.cookie, all);
+    expect(viewerAudit.status, viewerAudit.text).toBe(200);
+    expect(viewerAudit.text).not.toContain(connectionId);
+    // A viewer given audit permission alone reads the full tier and the export, still without managing connections.
+    const auditor = await member(companyId, "viewer");
+    await server.db.insert(principalPermissionGrants).values({ companyId, principalType: "user", principalId: auditor.id,
+      permissionKey: "audit:view_agent_actions", grantedByUserId: owner.id });
+    const auditorList = await read(auditor.cookie, `/companies/${companyId}/tools/connections`);
+    expect(auditorList.status, auditorList.text).toBe(200);
+    expect(auditorList.text).not.toContain(connectionId);
+    const auditorAudit = await read(auditor.cookie, all);
+    expect(auditorAudit.status, auditorAudit.text).toBe(200);
+    expect(auditorAudit.text).not.toContain(connectionId);
+    const auditorCsv = await read(auditor.cookie, allCsv);
+    expect(auditorCsv.status, auditorCsv.text).toBe(200);
+    expect(auditorCsv.text).not.toContain(connectionId);
   }, 90_000);
 });
