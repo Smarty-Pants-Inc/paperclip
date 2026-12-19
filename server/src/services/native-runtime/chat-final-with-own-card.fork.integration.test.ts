@@ -807,6 +807,38 @@ suite("the final text of a chat run that makes its own card or ends yielded", ()
     expect(Object.keys(await settlementsOf(settled)).sort()).toEqual([settled.openingId, settled.steerId].sort());
   }, 60_000);
 
+  /**
+   * The answer's run, carrying the opening (the rig's turn answered), replies. With `thirdMessage`, the person's third message is steered into that
+   * run first and the run's final answers only it. Returns whether the opening is still owed after the reply.
+   */
+  async function answerRunReplies(thirdMessage: boolean) {
+    const settled = await chatRun({ disposition: "yielded", ownCard: true, parked: true, ackedSteer: "read", progressNote: true, parkedCardRecorded: true, drain: true });
+    const answered = await answerAndDeliver(settled);
+    expect(answered.context.carriedQuestionCommentIds).toEqual([settled.openingId]);
+    const owedOpening = async () => (await conversationOwedInputs(db, settled.companyId, [settled.issueId], undefined, settled.openingId!)).has(settled.issueId);
+    expect(await owedOpening()).toBe(true);
+    const turnId = randomUUID();
+    const [third] = thirdMessage ? await db.insert(issueComments).values({ companyId: settled.companyId, issueId: settled.issueId, authorUserId: settled.userId,
+      authorType: "user", body: "Also, what about the shed?", createdAt: new Date(Date.now() + 1_000) }).returning() : [];
+    const [run] = await db.insert(heartbeatRuns).values({ companyId: settled.companyId, agentId: settled.agentId, nativeIssueId: settled.issueId, runtimeMode: "native",
+      status: "succeeded", responsibleUserId: settled.userId, wakeupRequestId: answered.wake!.id, contextSnapshot: answered.context,
+      resultJson: third ? { queuedSteeringAcknowledgements: { [third.id]: { status: "acknowledged", turnId, acknowledgedAt: new Date(Date.now() + 2_000).toISOString() } } } : {} })
+      .returning();
+    const [reply] = await db.insert(issueComments).values({ companyId: settled.companyId, issueId: settled.issueId, authorAgentId: settled.agentId, authorType: "agent",
+      createdByRunId: run!.id, body: third ? "The shed can wait until May." : "Billing it is.", createdAt: new Date(Date.now() + 3_000) }).returning();
+    await db.update(heartbeatRuns).set({ resultJson: { ...(run!.resultJson ?? {}), presentationDecision: { commentId: reply!.id, chosenSource: "final_agent_message" } } })
+      .where(eq(heartbeatRuns.id, run!.id));
+    return owedOpening();
+  }
+
+  it("the answer's run that carries the opening answers only a third message steered into it: the opening is still owed", async () => {
+    expect(await answerRunReplies(true)).toBe(true);
+  }, 60_000);
+
+  it("control: the answer's run that carries the opening replies with no other message: the reply answers the opening", async () => {
+    expect(await answerRunReplies(false)).toBe(false);
+  }, 60_000);
+
   it("control: the answer to a card bound to the opening carries nothing besides it", async () => {
     const settled = await chatRun({ disposition: "yielded", ownCard: true, parked: true, parkedCardRecorded: true, drain: true });
     const answered = await answerAndDeliver(settled);
