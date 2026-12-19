@@ -97,6 +97,7 @@ import { deferRunStartPluginEvent, takeDeferredRunStart } from "./run-lifecycle.
 import { canRetryStoppedRun } from "../cancelled-native-startup.js";
 import { getExecutionBlocker, hasPendingRunCleanup } from "../execution-blocker.js";
 import { quotaInputHasOtherAuthor } from "../native-runtime/first-turn-queued-input.js";
+import { NATIVE_TOOL_CALL_LIMIT_CODE } from "../native-runtime/native-tool-call-limit.js";
 import { nativeManualAdmissionHoldsExecution, nativePendingResumeHoldsExecution } from "../native-runtime/native-runner-ownership.js";
 import { taskChatRetrySourceCleanupPending } from "../chat-channels/task-retry-authority.js";
 import { githubBoardRetryOrigin } from "../chat-channels/github/task-retry-authorization.js";
@@ -6106,6 +6107,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             // post-commit reply hook cannot see the holder. Make that exact
             // retry due in the transaction that saves the deferred input.
             const holder = activeExecutionRun;
+            // A cap successor can be cancelled before its first turn. Keep each
+            // arrival off both that run and unrelated deferred receipts.
+            const capContinuation = holder.contextSnapshot?.livenessContinuationReason === NATIVE_TOOL_CALL_LIMIT_CODE;
             const recheckDeferredQuota = async () => {
               if (holder.status !== "scheduled_retry" || holder.scheduledRetryReason !== PROVIDER_LIMIT_WAIT_RETRY_REASON ||
                   holder.resultJson?.quotaInputHeld !== true || holder.agentId !== agentId || issue.assigneeAgentId !== agentId ||
@@ -6142,7 +6146,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                 wakeupRequestId: activeExecutionRun.wakeupRequestId,
               },
               // The waiting run takes no new input: the wake is saved, never merged into it.
-              allowRunCoalescing: isConversation(issue) || pendingResumeHold || holder.otherQuotaAuthor ||
+              allowRunCoalescing: capContinuation || isConversation(issue) || pendingResumeHold || holder.otherQuotaAuthor ||
                 (exactResume && (opts.failedRunId || maintenance || enrichedContextSnapshot.forceFreshSession === true)) ? false : opts.allowRunCoalescing,
               durableReceipt: receiptRequest
                 ? {
