@@ -5533,13 +5533,13 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
       }
       const labelIdByName = new Map<string, string>();
       const existingTargetLabelIds = new Set<string>();
+      const keptColorNames: string[] = [];
       if (referencedLabelNames.size > 0 || hasLegacyLabelIds) {
         const targetLabels = await issues.listLabels(targetCompanyId);
         const targetLabelByName = new Map(targetLabels.map((label) => [label.name, label]));
         // A name that differs only in form ("Needs Review", "needs-review") is the same tag.
         const targetTagByKey = new Map(targetLabels.filter((label) => !label.labelValue).map((label) => [effectiveLabelCatalogKey(label), label]));
         for (const label of targetLabels) existingTargetLabelIds.add(label.id);
-        const keptColorNames: string[] = [];
         for (const name of Array.from(referencedLabelNames).sort((left, right) => left.localeCompare(right))) {
           let existing = targetLabelByName.get(name) ?? targetTagByKey.get(normalizeLabelNameToKvKey(name));
           if (!existing) {
@@ -5570,11 +5570,8 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
             keptColorNames.push(name);
           }
         }
-        if (keptColorNames.length > 0) {
-          warnings.push(`Existing label color${keptColorNames.length === 1 ? " was" : "s were"} kept for ${keptColorNames.join(", ")}; the imported bundle used different colors.`);
-        }
       }
-      return { labelIdByName, existingTargetLabelIds };
+      return { labelIdByName, existingTargetLabelIds, keptColorNames };
     };
     let importLabels: Awaited<ReturnType<typeof resolveImportLabels>> | null = null;
     // The agents of the target company as they were BEFORE this import renamed any (the slug -> id links are built from it).
@@ -6220,7 +6217,19 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
       if (include.issues) {
         const routines = routineService(db);
 
-        const { labelIdByName, existingTargetLabelIds } = importLabels ?? await resolveImportLabels(targetCompany.id);
+        // Labels resolved before the import's other writes may have been deleted while those were written (company,
+        // skills, agents, projects). The task writes would then fail on a missing label after them, so a deleted
+        // label is resolved again by name here, as an import that resolves its labels at this point does.
+        let resolvedLabels = importLabels;
+        if (resolvedLabels && (include.company || include.skills || include.agents || include.projects)) {
+          const currentLabelIds = new Set((await issues.listLabels(targetCompany.id)).map((label) => label.id));
+          const resolvedIds = [...resolvedLabels.labelIdByName.values(), ...resolvedLabels.existingTargetLabelIds];
+          if (resolvedIds.some((labelId) => !currentLabelIds.has(labelId))) resolvedLabels = null;
+        }
+        const { labelIdByName, existingTargetLabelIds, keptColorNames } = resolvedLabels ?? await resolveImportLabels(targetCompany.id);
+        if (keptColorNames.length > 0) {
+          warnings.push(`Existing label color${keptColorNames.length === 1 ? " was" : "s were"} kept for ${keptColorNames.join(", ")}; the imported bundle used different colors.`);
+        }
 
         const importedIssueIdBySlug = new Map<string, string>();
         const blockedByBySlug = new Map<string, string[]>();
