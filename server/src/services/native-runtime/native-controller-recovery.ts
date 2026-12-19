@@ -257,16 +257,26 @@ export async function endRefusedOwnerWaitAtBound(tx: Parameters<Parameters<Db["t
   const wait = record(detail.waitingForOwner);
   const owner = typeof wait.runId === "string" && typeof wait.controllerBootId === "string"
     ? { runId: wait.runId, controllerBootId: wait.controllerBootId } : null;
-  // The wait's own start: the named owner's, or the one recorded for any owner wait.
-  const waitingSince = typeof wait.since === "string" ? wait.since
-    : typeof detail.waitingSince === "string" ? detail.waitingSince : null;
-  const since = waitingSince ? Date.parse(waitingSince) : Number.NaN;
   if (run.status !== "running" || coordinator.phase !== "retryable_failure" || coordinator.resultId
-    || coordinator.failureCode !== NATIVE_RETAINED_OWNER_WAIT || !waitingSince || !Number.isFinite(since)) return null;
+    || coordinator.failureCode !== NATIVE_RETAINED_OWNER_WAIT) return null;
   // A Stop or cancellation recorded on the locked run, pending or settled, is left to settle its own way: run control
   // commits a person's Stop fence before it dispatches the cancellation, and an end here in that gap would take the
   // run from the Stop and release the task's saved wakes.
   if (hasPendingNativeRunStop(run) || RECORDED_STOP_RESULT_KEYS.some(key => record(run.resultJson)[key] != null)) return null;
+  // The wait's own start: the named owner's, or the one recorded for any owner wait.
+  const recordedSince = typeof wait.since === "string" ? wait.since
+    : typeof detail.waitingSince === "string" ? detail.waitingSince : null;
+  // A wait written before starts were recorded is measured from its run's start. A waiter did no provider work, so its
+  // run started at most its preparation time before the wait began: the bound is reached that much earlier, never
+  // later. With no run start either, this first refused re-check records the start, and the bound runs from there.
+  if (!recordedSince && !run.startedAt) {
+    await tx.update(nativeRunFinalizations).set({ failureDetail: sql`coalesce(${nativeRunFinalizations.failureDetail}, '{}'::jsonb)
+      || jsonb_build_object('waitingSince', ${now.toISOString()}::text)` }).where(eq(nativeRunFinalizations.runId, run.id));
+    return null;
+  }
+  const waitingSince = recordedSince ?? run.startedAt!.toISOString();
+  const since = Date.parse(waitingSince);
+  if (!Number.isFinite(since)) return null;
   const waitedMs = now.getTime() - since;
   if (waitedMs < WARM_OWNER_HANDOVER_TIMEOUT_MS) return null;
   // Only a waiter that holds no session of its own ends here: no provider work and no checkpoint authority of its own.
