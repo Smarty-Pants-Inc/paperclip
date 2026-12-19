@@ -7,11 +7,14 @@ import {
   heartbeatRunEvents, heartbeatRuns, instanceUserRoles,
   issueComments, issues, principalPermissionGrants, projects, userCompanyPreferences,
 } from "@paperclipai/db";
+import type { Request } from "express";
 import { createLocalAgentJwt } from "../agent-auth-jwt.js";
+import { assertMayWriteConversation, gatedIssueById } from "../routes/primary-agent-gates.js";
 import {
   authorizationService, canActorReadIssuePrivacy, canActorReadProjectPrivacy, issueReadSqlCondition, projectReadSqlCondition,
 } from "../services/authorization.js";
 import { getRunLogStore } from "../services/run-log-store.js";
+import { shouldResetTaskSessionForWake } from "../services/heartbeat/run-state.js";
 import { buildPaperclipWakePayload } from "../services/heartbeat/run-preparation.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
 import { recoveryPostgresSupport } from "./helpers/recovery-postgres.js";
@@ -109,6 +112,41 @@ describe.skipIf(!recoveryPostgresSupport.supported)("primary agents acting for d
     const payload = await buildPaperclipWakePayload({ db: server.db, companyId, agentId: peer,
       runId: next!.id, contextSnapshot: next!.contextSnapshot ?? {} });
     expect(payload?.comments).toMatchObject([{ id: messages[0]!.id, authorType: "agent", author: { type: "agent", id: agentId } }]);
+  });
+
+  it("records the same authenticated author and run for ordinary and headless peer messages", async () => {
+    const { chat, agentId, runId, sender, companyId, responseFor } = await conversation("member", "open");
+    const path = `/issues/${chat}/comments`;
+    const key = randomUUID();
+    const message = { text: "Progress report", internal: true, idempotencyKey: key };
+    const post = async (body: object, status: number) => {
+      const response = await responseFor(path, body);
+      expect(response.status).toBe(status);
+      return await response.json() as { id: string; internal?: boolean };
+    };
+    const ordinary = await post({ body: "Starting the task" }, 201);
+    const plain = await post({ text: "Working on it" }, 201);
+    const receipt = await post({ ...message, afterCommentId: plain.id }, 201);
+    expect(receipt.internal).toBe(true);
+    expect((await post(message, 200)).id).toBe(receipt.id);
+    const second = await post({ ...message, idempotencyKey: randomUUID() }, 201);
+    const stored = await server.db.select().from(issueComments).where(and(
+      eq(issueComments.companyId, companyId), eq(issueComments.issueId, chat)));
+    expect(stored.map(row => row.id).sort()).toEqual([ordinary.id, plain.id, receipt.id, second.id].sort());
+    for (const row of stored) expect(row).toMatchObject({ authorType: "agent", authorAgentId: agentId,
+      authorUserId: null, createdByRunId: runId, onBehalfOfUserId: sender });
+  });
+
+  it("distinguishes contact from management when a conversation agent now belongs to another person", async () => {
+    const { companyId, agentId, runId, sender, chat } = await conversation("member", "open");
+    // The chat predates the agent's current primary binding. Its original person still owns the chat.
+    await server.db.update(issues).set({ conversationUserId: sender, responsibleUserId: sender })
+      .where(and(eq(issues.companyId, companyId), eq(issues.id, chat)));
+    const earlierConversation = await gatedIssueById(server.db, chat);
+    expect(earlierConversation?.conversationUserId).toBe(sender);
+    const request = { actor: { type: "agent", agentId, companyId, runId, source: "agent_jwt", onBehalfOfUserId: sender } } as Request;
+    await expect(assertMayWriteConversation(server.db, request, earlierConversation, true)).resolves.toBeUndefined();
+    await expect(assertMayWriteConversation(server.db, request, earlierConversation)).rejects.toMatchObject({ status: 403 });
   });
 
   it.each(["member", "owner"] as const)("%s's primary agent can request a peer wake, subject to wake-on-demand", async role => {
@@ -288,6 +326,10 @@ describe.skipIf(!recoveryPostgresSupport.supported)("primary agents acting for d
     const [run] = await server.db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId),
       eq(heartbeatRuns.agentId, peer), eq(heartbeatRuns.id, receipt.id)));
     expect(run?.contextSnapshot?.resumeSessionParams).toMatchObject({ sessionId: saved });
+    expect(shouldResetTaskSessionForWake(run?.contextSnapshot)).toBe(false);
+    expect(await server.db.select({ lastRunId: agentTaskSessions.lastRunId, session: agentTaskSessions.sessionDisplayId })
+      .from(agentTaskSessions).where(and(eq(agentTaskSessions.companyId, companyId), eq(agentTaskSessions.agentId, peer),
+        eq(agentTaskSessions.taskKey, chat)))).toEqual([{ lastRunId: prior, session: saved }]);
     expect(receipt.status).toBe("queued");
     expect(Object.keys(receipt).sort()).toEqual(["id", "status"]);
   });
