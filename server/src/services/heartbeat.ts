@@ -4252,6 +4252,7 @@ export function heartbeatService(
             skillVersionsReplayed: preparedSession.skillVersionsReplayed,
             instructionsReplayed: preparedSession.instructionsReplayed,
             connectionNoticeReplayed: preparedSession.connectionNoticeReplayed,
+            connectorCarry: preparedSession.connectorCarry,
             authorizeSavedContext: preparedSession.authorizeSavedContext,
             isFailedChatRunRetry,
             getFreshSessionHandoff,
