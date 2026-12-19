@@ -5588,12 +5588,21 @@ impl CodexCommandExecutor {
                     .as_mut()
                     .expect("Codex state remains available while accepting a tool call");
                 let sequence = state.next_provider_event_seq;
-                state.push_event(semantic_input_event(&identity, &call)?)?;
-                if tool_output::enabled(&state.config.provider) {
-                    state.tool_bridge.output_admissions.insert(
-                        call.call_id.clone(),
-                        tool_output::Admission::new(&identity, sequence, &call),
-                    );
+                let event = semantic_input_event(&identity, &call)?;
+                let admission = tool_output::enabled(&state.config.provider).then(|| {
+                    tool_output::Admission::new(
+                        &identity,
+                        sequence,
+                        &call,
+                        &event.payload["semantic_tool"],
+                    )
+                });
+                state.push_event(event)?;
+                if let Some(admission) = admission {
+                    state
+                        .tool_bridge
+                        .output_admissions
+                        .insert(call.call_id.clone(), admission);
                 }
                 self.save_state()?;
             }

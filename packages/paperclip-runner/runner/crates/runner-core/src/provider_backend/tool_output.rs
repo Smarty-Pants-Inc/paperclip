@@ -87,6 +87,10 @@ pub(crate) struct Admission {
     identity: ProviderEventIdentity,
     source_event_id: String,
     input_digest: String,
+    // Public API log redaction retains the digest of the entire emitted
+    // semantic object, not the input alone. It is not an admission-key field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    input_event_sha256: Option<String>,
     operation_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) failed_command: Option<String>,
@@ -97,11 +101,13 @@ impl Admission {
         identity: &ProviderEventIdentity,
         sequence: u64,
         call: &PendingToolCall,
+        semantic: &Value,
     ) -> Self {
         Self {
             identity: identity.clone(),
             source_event_id: identity.source_event_id(&provider_event_id(sequence)),
             input_digest: semantic_value_digest(&call.input)["sha256:".len()..].to_owned(),
+            input_event_sha256: Some(semantic_value_digest(semantic)["sha256:".len()..].to_owned()),
             operation_id: call.operation_id.clone(),
             failed_command: None,
         }
@@ -138,6 +144,7 @@ impl Admission {
             "sourceEventId":self.source_event_id, "sourceEventType":"semantic_tool.input",
             "callId":result.call_id, "operationId":self.operation_id,
             "inputDigest":self.input_digest, "callEpoch":self.source_event_id,
+            "inputEventSha256":self.input_event_sha256,
             "kind":kind, "disposition":"unresolved", "isError":result.is_error,
             "recordedAt":crate::provider_rate_limits::now_iso(),
         })
@@ -243,6 +250,7 @@ impl Admission {
         manifest(
             &run_dir,
             json!({"intentId":seq,"state":"staging","fileName":name,"identity":identity,
+            "inputEventSha256":self.input_event_sha256,
             "bodyBytes":record["bytes"],"bodySha256":record["sha256"]}),
         )?;
         let dir = pending.map_err(|_| failure())?;
@@ -365,6 +373,11 @@ impl Staged {
         fs::hard_link(&temporary, &destination)
             .and_then(|_| sync_dir(parent))
             .map_err(|_| failure())?;
+        // The receiver requires one link. Retire the redundant temporary
+        // name before announcing the immutable file to concurrent readers.
+        fs::remove_file(temporary)
+            .and_then(|_| sync_dir(parent))
+            .map_err(|_| failure())?;
         manifest(
             parent.parent().unwrap(),
             json!({"intentId":seq,"state":"staged",
@@ -372,9 +385,7 @@ impl Staged {
         )?;
         // Retire only redundant staging names after the immutable publication
         // is durable. No pending .json record is removed, even on replay.
-        fs::remove_file(temporary)
-            .and_then(|_| fs::remove_file(unresolved))
-            .map_err(|_| failure())?;
+        fs::remove_file(unresolved).map_err(|_| failure())?;
         Ok(())
     }
 }
