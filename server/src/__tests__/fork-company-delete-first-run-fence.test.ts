@@ -154,7 +154,7 @@ const support = await getEmbeddedPostgresTestSupport();
     const issueId = randomUUID(), wakeId = randomUUID();
     await db.insert(issues).values({ id: issueId, companyId, title: "Deferred work", assigneeAgentId: agentId });
     await db.insert(agentWakeupRequests).values({ id:wakeId, companyId, agentId, source:"automation", status:"deferred_issue_execution", payload:{issueId} });
-    const promote = () => createPostgresIssueWakeAdmission(db)({ companyId, issueId }, async (_, { fresh }) => {
+    const promote = (wakeId: string) => createPostgresIssueWakeAdmission(db)({ companyId, issueId }, async (_, { fresh }) => {
       const wake = await fresh.saveReceipt({ kind:"promote", wakeId, agentId, payload:{issueId} });
       if (!wake) return { kind:"skipped" };
       const run = await fresh.insertQueuedRun({ agentId, scopeKind:"issue", issueId, invocationSource:"automation",
@@ -165,7 +165,7 @@ const support = await getEmbeddedPostgresTestSupport();
     let wake!: ReturnType<typeof promote>;
     const claim = db.transaction(async tx => {
       await tx.select({id:companies.id}).from(companies).where(eq(companies.id,companyId)).for("update");
-      wake = promote();
+      wake = promote(wakeId);
       void wake.catch(() => undefined); // joined below, including the deadlock victim
       await waitForLockWaiter();
       return claimCompanyForDeletion(tx,companyId);
@@ -176,6 +176,14 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(await runCount(companyId)).toBe(0);
     const [saved] = await db.select({status:agentWakeupRequests.status}).from(agentWakeupRequests).where(eq(agentWakeupRequests.id,wakeId));
     expect(saved?.status).toBe("cancelled");
+
+    // No blanket refusal: a new deferred receipt can still be promoted
+    // under the same locks after the owner reactivates this company.
+    await companyService(db).update(companyId, { status: "active" });
+    const next = randomUUID();
+    await db.insert(agentWakeupRequests).values({ id:next, companyId, agentId, source:"automation", status:"deferred_issue_execution", payload:{issueId} });
+    expect(await promote(next)).toMatchObject({ kind:"queued", run:{wakeupRequestId:next} });
+    expect(await runCount(companyId)).toBe(1);
   });
 
   // A credential lease that does not free: the first endpoint answers 409 before anything was retired. The company is archived,

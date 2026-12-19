@@ -68,7 +68,7 @@ import {
 } from "../../../services/durable-chat-wakeup.js";
 import { isExternalChatWaitAuthorizationContention } from "../../../services/native-runtime/chat-attachment-reuse.js";
 import { isRetiredExternalChatQuestionSource } from "../../../services/question-response-delivery.js";
-import { HttpError, conflict } from "../../../errors.js";
+import { HttpError } from "../../../errors.js";
 import { evaluateAgentInvokabilityFromDb } from "../../../services/agent-invokability.js";
 import { issueTreeControlService, isVerifiedIssueTreeControlInteractionWake } from "../../../services/issue-tree-control.js";
 import { isAutomaticRecoverySuppressedByPauseHold } from "../../../services/recovery/pause-hold-guard.js";
@@ -1585,6 +1585,9 @@ export function createPostgresIssueWakeAdmission(db: Db) {
   ): Promise<IssueWakeAdmissionOutcome<HeartbeatRunRow> | null> {
     try {
       return await db.transaction(withDurableChatAdmission(durableChatRequest, async (tx) => {
+        // Archive locks the company before cancelling deferred receipts. Take
+        // the same order here: promotion updates a receipt before run insertion.
+        if (!(await companyAdmitsRuns(tx, companyId))) return { kind: "skipped" as const };
         // Mentions may target another agent, but every admission must share the issue lock.
         let lockedIssue: IssueAdmissionRow | null = null;
         const lockIssue = async () => {
@@ -2025,9 +2028,6 @@ export function createFreshIssueRunStore(
       return notifyChatRunMilestones(tx, { companyId, issueId });
     },
     async insertQueuedRun(seed) {
-      // A company that is not active admits no run, and a deletion archives its company first (see deleteCompany); the whole
-      // transaction rolls back.
-      if (!(await companyAdmitsRuns(tx, companyId))) throw conflict("Company is not active");
       await notifyQueuedRunCommitted(tx, { companyId, agentId: seed.agentId });
       const [run] = await tx.insert(heartbeatRuns).values({
         ...seed, companyId, status: "queued",
