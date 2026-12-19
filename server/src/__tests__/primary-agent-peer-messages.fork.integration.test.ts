@@ -3,7 +3,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
-  activityLog, agentConfigRevisions, agents, agentTaskSessions, agentWakeupRequests, authUsers, companyMemberships,
+  activityLog, agentApiKeys, agentConfigRevisions, agents, agentTaskSessions, agentWakeupRequests, authUsers, companyMemberships,
   heartbeatRunEvents, heartbeatRuns, instanceUserRoles,
   issueComments, issues, principalPermissionGrants, projects, scheduledBoardPosts, userCompanyPreferences,
 } from "@paperclipai/db";
@@ -393,6 +393,42 @@ describe.skipIf(!recoveryPostgresSupport.supported)("primary agents acting for d
     const comments = await db.select().from(issueComments).where(and(eq(issueComments.issueId, chat), eq(issueComments.body, message)));
     expect(comments).toMatchObject([{ authorType: "agent", authorAgentId: agentId, authorUserId: null }]);
   });
+
+  it.each(["active", "different person", "no run", "restricted", "terminated after creation"])(
+    "worker reminder into its person's primary chat: %s", async state => {
+      const { companyId, agentId, peer, chat, person, sender, sourceId, runId, responseFor } = await conversation("member", "open", false);
+      const { db } = server;
+      if (state !== "different person") {
+        await db.update(userCompanyPreferences).set({ userId: sender }).where(and(
+          eq(userCompanyPreferences.companyId, companyId), eq(userCompanyPreferences.userId, person)));
+        await db.update(issues).set({ conversationUserId: sender, responsibleUserId: sender }).where(eq(issues.id, chat));
+      }
+      if (state === "restricted") await db.update(issues).set({ visibility: "private", privacyRootIssueId: sourceId }).where(eq(issues.id, sourceId));
+      const path = `/companies/${companyId}/schedules`;
+      const input = { target: chat, message: "Requested reminder", in: "1h" };
+      let response: Response;
+      if (state === "no run") {
+        const key = `pcp_${randomUUID()}`;
+        await db.insert(agentApiKeys).values({ companyId, agentId, name: "Worker", responsibleUserId: sender,
+          scopeConfig: { kind: "standard" }, keyHash: createHash("sha256").update(key).digest("hex") });
+        response = await fetch(`${server.apiUrl}/api${path}`, { method: "POST", body: JSON.stringify(input),
+          headers: { "Content-Type": "application/json", Authorization: `Bearer ${key}` } });
+      } else response = await responseFor(path, input);
+      const [saved] = await db.select().from(scheduledBoardPosts).where(eq(scheduledBoardPosts.issueId, chat));
+      if (state !== "active" && state !== "terminated after creation") {
+        expect(response.status).toBe(403);
+        expect(saved).toBeUndefined();
+        return;
+      }
+      expect(response.status).toBe(201);
+      expect(saved).toMatchObject({ authorAgentId: agentId, authorUserId: null });
+      await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, runId));
+      if (state === "terminated after creation") await db.update(agents).set({ status: "terminated" }).where(eq(agents.id, agentId));
+      await deliverSchedule(saved!.id);
+      const comments = await db.select().from(issueComments).where(and(eq(issueComments.issueId, chat), eq(issueComments.body, input.message)));
+      if (state === "active") expect(comments).toMatchObject([{ authorType: "agent", authorAgentId: agentId, authorUserId: null }]);
+      else expect(comments).toHaveLength(0);
+    });
 
   async function deliverSchedule(id: string) {
     const { db } = server;
