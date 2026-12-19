@@ -1,6 +1,7 @@
 import { preparePhotonCompanyDeletion } from "./chat-channels/imessage-photon/company-retirement.js";
 import { mcpCompanyDeletion } from "./public-mcp/company-deletion.js";
 import { conflict } from "../errors.js";
+import { unconfirmedCompanyLease } from "./company-emergency-stop.js";
 import { notifyStatusCardEvaluation } from "./status-card-notifications.js";
 import { notifyExternalObjectRefresh } from "./external-object-refresh-notifications.js";
 import { notifyIssueRecovery } from "./issue-recovery-notifications.js";
@@ -39,6 +40,7 @@ import {
   managedAgentProfiles,
   secretAccessEvents,
   workspaceRuntimeServices,
+  environmentLeases,
   companyLogos,
   assets,
   agentApiKeys,
@@ -137,6 +139,13 @@ async function refuseWhileRetained(tx: DeletionTx, companyId: string) {
     eq(heartbeatRunEvents.companyId, companyId), inArray(heartbeatRunEvents.agentId, ownedAgents),
   )).limit(1);
   if (event) throw runHistoryRetained();
+
+  // Archiving hides Stop. Do not strand a live Test sandbox if teardown stalls.
+  const [lease] = await tx.select({ id: environmentLeases.id }).from(environmentLeases)
+    .where(unconfirmedCompanyLease(companyId)).limit(1);
+  if (lease) throw conflict("Stop this company's sandboxes and confirm cleanup before deleting it.", {
+    code: "company_records_retained",
+  });
 
   // Preserve the records that blocked deletion in the catalog exercise.
   // Removing a service's row, for example, does not stop its process.
