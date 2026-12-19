@@ -84,6 +84,8 @@ export type AuthorizationActor =
     onBehalfOfMemberships?: Array<{ companyId: string; membershipRole?: string | null; status?: string }>;
     isInstanceAdmin?: boolean;
     ignoreInstanceAdmin?: boolean;
+    /** A destructive request must pass the original privacy checks without owner-primary reach. */
+    ignoreOwnerPrimary?: boolean;
     agentId?: string | null;
     companyId?: string | null;
     keyId?: string | null;
@@ -1168,7 +1170,7 @@ export async function agentPeerAccess(db: Db | DbTransaction, actor: Authorizati
  * responsible person, and never extend it to a narrower tool scope or external authorizer. */
 export async function ownerPrimaryAccess(db: Db | DbTransaction, actor: AuthorizationActor, companyId: string) {
   if (actor.type !== "agent" || !actor.agentId || actor.companyId !== companyId || actor.authorizingUserId
-    || (actor.keyScope && actor.keyScope.kind !== "standard")) return false;
+    || actor.ignoreOwnerPrimary || (actor.keyScope && actor.keyScope.kind !== "standard")) return false;
   return readOncePerRequest(`owner-primary:${companyId}:${actor.agentId}`, () => agentPeerAccess(db, actor, companyId, "manage"));
 }
 
@@ -3781,7 +3783,7 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
       }
     }
     // The privacy layer is last: keep all earlier authorization and interaction decisions.
-    if (intersectedDecision.allowed && input.actor.type === "agent" && input.actor.agentId
+    if (intersectedDecision.allowed && input.actor.type === "agent" && input.actor.agentId && !input.actor.ignoreOwnerPrimary
         && (input.action === "issue:read" || input.action === "project:read")
         && await batchRead(`owner-primary:${input.resource.companyId}:${input.actor.agentId}:${input.actor.keyScope?.kind}:${Boolean(input.actor.authorizingUserId)}`,
           () => ownerPrimaryAccess(db, input.actor, input.resource.companyId))) return intersectedDecision;

@@ -1,6 +1,6 @@
 // test-budget:allow-standalone-db: exercise the authenticated agent routes and the company and private project boundaries together.
 import { randomUUID } from "node:crypto";
-import { and, eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
   agents, agentTaskSessions, agentWakeupRequests, authUsers, companyMemberships, heartbeatRunEvents, heartbeatRuns, instanceUserRoles,
@@ -340,6 +340,23 @@ describe.skipIf(!recoveryPostgresSupport.supported)("primary agents acting for d
     expect([403, 404]).toContain(await call(`/issues/${foreign}`));
     expect([403, 404]).toContain(await call(`/issues/${foreign}/comments`, { body: "Not a peer message" }));
     expect([403, 404]).toContain(await call(`/issues/${foreign}/access-grants`));
+  });
+
+  it("does not use owner-primary visibility to delete another person's private task or project", async () => {
+    const { companyId, person, responseFor } = await conversation("owner", "open");
+    const { db } = server;
+    const project = randomUUID(), task = randomUUID();
+    await db.insert(projects).values({ id: project, companyId, name: "Private project", visibility: "private", privacyOwnerUserId: person });
+    await db.insert(issues).values({ id: task, companyId, title: "Private task", visibility: "private",
+      privacyRootIssueId: task, responsibleUserId: person });
+    // Roll back even on a regression: reaching either foreign key is not an authorization refusal.
+    await db.execute(sql`create table test_keep_private_rows (
+      task uuid references issues(id) on delete restrict, project uuid references projects(id) on delete restrict)`);
+    await db.execute(sql`insert into test_keep_private_rows values (${task}, ${project})`);
+    for (const path of [`/issues/${task}`, `/projects/${project}`]) {
+      expect((await responseFor(path)).status, `read ${path}`).toBe(200);
+      expect.soft((await responseFor(path, undefined, "DELETE")).status, `delete ${path}`).toBe(404);
+    }
   });
 
   const authorityCases = [
