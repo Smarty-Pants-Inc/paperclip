@@ -87,10 +87,14 @@ const latestRunId = (of: Of) => sql`(select latest.id from (
       where r.company_id = ${of.companyId}::uuid and r.native_issue_id = ${of.issueId}::uuid and r.agent_id = ${of.agentId}::uuid
       order by r.created_at desc, r.id desc limit 1)
     union all
-    (select r.id, r.created_at from ${heartbeatRuns} r
-      where r.company_id = ${of.companyId}::uuid and r.native_issue_id is null
-        and r.context_snapshot->>'issueId' = ${of.issueId}::text and r.agent_id = ${of.agentId}::uuid
-      order by r.created_at desc, r.id desc limit 1)
+    (with issue_runs as materialized (
+       -- As in the terminal sweep, look up the issue before testing the agent.
+       select r.id, r.created_at, r.agent_id from ${heartbeatRuns} r
+       where r.company_id = ${of.companyId}::uuid and r.native_issue_id is null
+         and r.context_snapshot->>'issueId' = ${of.issueId}::text
+     )
+     select id, created_at from issue_runs where agent_id = ${of.agentId}::uuid
+     order by created_at desc, id desc limit 1)
   ) latest order by latest.created_at desc, latest.id desc limit 1)`;
 /** Whether one of the request's inbound comments matches `match`. */
 const requestLink = (of: Of, match: (commentId: SQL) => SQL) => sql<boolean>`exists (select 1 from ${chatMessageLinks} l
