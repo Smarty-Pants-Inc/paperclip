@@ -372,7 +372,7 @@ describe.skipIf(!recoveryPostgresSupport.supported)("primary agents acting for d
   });
 
   it("keeps scheduled chat activity within the current target audience", async () => {
-    const { companyId, chat, responseFor } = await conversation("owner", "private");
+    const { companyId, agentId, chat, responseFor } = await conversation("owner", "private");
     const { db } = server;
     const reader = randomUUID();
     await db.insert(authUsers).values({ id: reader, name: "Reader", email: `${reader}@example.invalid`,
@@ -381,10 +381,22 @@ describe.skipIf(!recoveryPostgresSupport.supported)("primary agents acting for d
       membershipRole: "member", status: "active" });
     const cookie = await server.humanSession(reader);
     const read = (path: string) => fetch(`${server.apiUrl}/api${path}`, { headers: { Cookie: cookie, Origin: server.apiUrl } });
+    const feed = `/companies/${companyId}/activity`;
+    const visibleCount = async () => {
+      const list = await read(`${feed}?agentId=${agentId}`);
+      const summary = await read(`/agents/${agentId}/activity-summary?since=2000-01-01T00:00:00Z`);
+      expect(list.status).toBe(200);
+      expect(summary.status).toBe(200);
+      const { count, capped } = await summary.json() as { count: number; capped: boolean };
+      expect(capped).toBe(false);
+      expect.soft(count).toBe((await list.json() as unknown[]).length);
+      return count;
+    };
+    const before = await visibleCount();
     const made = await responseFor(`/companies/${companyId}/schedules`, { target: chat, message: "Private reminder", in: "1h" });
     expect(made.status).toBe(201);
     const { id } = await made.json() as { id: string };
-    const feed = `/companies/${companyId}/activity`;
+    expect.soft(await visibleCount()).toBe(before);
     const includesSchedule = async (response: globalThis.Response) => {
       expect(response.status).toBe(200);
       const rows = await response.json() as Array<{ entityId: string }>;
@@ -398,6 +410,7 @@ describe.skipIf(!recoveryPostgresSupport.supported)("primary agents acting for d
     // The feed follows the target's live audience, not a snapshot of who could read it at creation.
     await db.update(issues).set({ visibility: "open", privacyRootIssueId: null }).where(eq(issues.id, chat));
     expect(await includesSchedule(await read(feed))).toBe(true);
+    expect(await visibleCount()).toBe(before + 1);
   });
 
   it.each(["active", "worker", "terminated", "restricted"])("scheduled peer post from a %s author", async state => {
