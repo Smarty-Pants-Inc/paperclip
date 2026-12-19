@@ -1546,11 +1546,20 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   // A saved answer to a question card waits in the queue as a receipt until a run reads it, while its answered bubble
   // already shows in the thread. The status line does not call it a message on its way, and its queue row says what
   // it is rather than reading like another sent message.
-  const waitingAnswerIds = useMemo(() => {
+  const { waitingAnswerIds, waitingAnswerCommentIds } = useMemo(() => {
     const bubbles = new Set(projectedComments.map(comment => comment.id));
-    return new Set([...(queuedMessageQueue?.entries ?? []), ...(queuedMessageQueue?.pendingQueue?.entries ?? [])]
-      .flatMap(({ source }) => source?.kind === "interaction" && source.interactionKind === "ask_user_questions" &&
-        bubbles.has(`interaction-response:${source.interactionId}`) ? [source.interactionId] : []));
+    const waitingAnswerIds = new Set<string>();
+    const waitingAnswerCommentIds = new Set<string>();
+    for (const { source, comment } of [...(queuedMessageQueue?.entries ?? []), ...(queuedMessageQueue?.pendingQueue?.entries ?? [])]) {
+      if (source?.kind !== "interaction" || source.interactionKind !== "ask_user_questions") continue;
+      // IssueDetail reconciles the queue comment into the thread even when only the answer bubble is visible.
+      // Neither copy is a new send. Only relabel the row when its bubble is present.
+      const bubbleId = `interaction-response:${source.interactionId}`;
+      waitingAnswerCommentIds.add(comment.id);
+      waitingAnswerCommentIds.add(bubbleId);
+      if (bubbles.has(bubbleId)) waitingAnswerIds.add(source.interactionId);
+    }
+    return { waitingAnswerIds, waitingAnswerCommentIds };
   }, [projectedComments, queuedMessageQueue]);
   const answerReaderName = (issueAssigneeAgentId ? agentMap?.get(issueAssigneeAgentId)?.name : null) ?? "the agent";
   const commentItems = useMemo(
@@ -5184,13 +5193,12 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     .filter(comment => !comment.deletedAt && comment.authorUserId && !comment.authorAgentId && !comment.createdByRunId)
     .reduce<(typeof comments)[number] | null>((latest, comment) =>
       !latest || toMs(comment.createdAt) >= toMs(latest.createdAt) ? comment : latest, null), [comments]);
-  // The run's status line follows the person's latest message, but a saved card answer waiting for the agent's next
-  // turn is not a message on its way into this reply: its queue row says when it is read. Skip it here.
-  const statusUserComment = useMemo(() => waitingAnswerIds.size === 0 ? latestUserComment : comments
+  // Only the live reply's activity line skips the waiting answer. Other readers still need the latest user comment.
+  const statusUserComment = useMemo(() => waitingAnswerCommentIds.size === 0 ? latestUserComment : comments
     .filter(comment => !comment.deletedAt && comment.authorUserId && !comment.authorAgentId && !comment.createdByRunId &&
-      !(comment.id.startsWith("interaction-response:") && waitingAnswerIds.has(comment.id.slice("interaction-response:".length))))
+      !waitingAnswerCommentIds.has(comment.id))
     .reduce<(typeof comments)[number] | null>((latest, comment) =>
-      !latest || toMs(comment.createdAt) >= toMs(latest.createdAt) ? comment : latest, null), [comments, latestUserComment, waitingAnswerIds]);
+      !latest || toMs(comment.createdAt) >= toMs(latest.createdAt) ? comment : latest, null), [comments, latestUserComment, waitingAnswerCommentIds]);
   // Submission may settle as soon as the comment is saved, while the preceding
   // run is still closing. Keep the send's identity independently of that run.
   const [statusSend, setStatusSend] = useState<{
@@ -5368,7 +5376,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       activityLabel: statusLineFreshTurn ? (statusLineRun.status === "running" && statusLineInputAt != null &&
         statusLineInputAt > toMs(statusLineRun.createdAt)
         ? statusLineFollowup?.steeredIntoRunId === statusLineRun.id ? "Sent into this reply"
-          : statusLineFollowup?.deliveryPreview === "steer" || (latestUserComment && steersIntoLiveReply(latestUserComment.id))
+          : statusLineFollowup?.deliveryPreview === "steer" || (statusUserComment && steersIntoLiveReply(statusUserComment.id))
             ? "Sending into this reply…" : "Message on its way"
         : undefined) : (selectedNativeRunIds.has(statusLineRun.id) && !nativeTranscriptErrorsByRun.has(statusLineRun.id)
         ? nativeActivityLabelByRun?.get(statusLineRun.id) : undefined) ?? taskChatActivityLabel(statusLineItems) ?? tailPreparationLabel,
