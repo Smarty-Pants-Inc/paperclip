@@ -11,7 +11,7 @@ import { applyNativeAcceptedOutcome, nativeRetainsWarmSession, readNativeAccepte
 import { settleReattachRun } from "../heartbeat/run-admission.js";
 import { remoteRecoveryLeaseMismatch } from "./remote-recovery-lease-mismatch.js";
 import { isGovernancePauseStop } from "../governance-pause-stop.js";
-import { retryTransientLockContention } from "../transient-lock-contention.js";
+import { postgresErrorCode, retryTransientLockContention } from "../transient-lock-contention.js";
 import { HEARTBEAT_RUN_TERMINAL_STATUSES } from "../heartbeat/run-terminal-statuses.js";
 import { nativeLeaseHolder, notifyNativeTokenLeaseClaimed } from "./native-token-lease-settlement.js";
 import { captureRemoteNativeProviderArtifacts, shareNativeProviderArtifactCapture } from "./native-provider-artifact-capture.js";
@@ -8331,14 +8331,23 @@ async function readUnsentAttachReceipt(db: Pick<Db, "select">, input: {
 /** Revalidate the receipt and hold the launch authority until the transport starts. */
 export function withRetiredAttachLaunch<T>(input: {
   db: Db; execution: NativeExecutionInput; root: string; receipt: UnsentAttachProof;
-  currentJournal: () => Record<string, unknown> | null;
+  ticketDeadline: number | null; currentJournal: () => Record<string, unknown> | null;
 }, start: () => Promise<T>): Promise<T> {
   const { companyId, issueId, runId } = input.execution.binding;
   const { root, receipt } = input;
   const allocation = { companyId, provider: receipt.provider, providerLeaseId: receipt.providerLeaseId };
   const changed = () => new Error("runner_harness_state_mismatch: retired_attachment_source_changed");
   const busy = changed();
+  const remaining = () => {
+    if (input.ticketDeadline == null || !Number.isSafeInteger(input.ticketDeadline)) {
+      throw new Error("runner_harness_state_mismatch: retired_attachment_ticket_missing");
+    }
+    const ms = input.ticketDeadline - Date.now();
+    if (ms <= 0) throw new Error("runner_harness_state_mismatch: retired_attachment_ticket_expired");
+    return ms;
+  };
   const launch = () => input.db.transaction(async tx => {
+    remaining();
     const holdOwner = async () => {
       const row = await lockNativeRunnerCheckpointOwner(tx, { companyId, issueId, runId, authorityRunId: runId,
         bootId: receipt.owner.bootId, generation: receipt.owner.controllerGeneration, leaseOwner: receipt.owner.leaseOwner });
@@ -8366,12 +8375,22 @@ export function withRetiredAttachLaunch<T>(input: {
     if (!now || canonicalNativeJson(now) !== canonicalNativeJson(pinned) || !live
       || !unsentAttachLiveJournalHolds(live, receipt.identity, attach)) throw changed();
     await holdOwner();
+    remaining(); // The claim can be renewed while the captured ticket ages during verification.
     return start();
   });
   return launch().catch(async error => {
     // Only our pre-dispatch contention signal gets one fresh check. Never replay start or a database error.
     if (error !== busy) throw error;
-    await input.db.transaction(tx => lockLeaseAllocation(tx, allocation));
+    await input.db.transaction(async tx => {
+      // A zero lock_timeout disables it. Never extend a tighter timeout set by the operator.
+      const budget = Math.min(5_000, remaining());
+      await tx.execute(sql`select set_config('lock_timeout', least(${budget}::int,
+        (select nullif(setting::int, 0) from pg_settings where name = 'lock_timeout'))::text, true)`);
+      await lockLeaseAllocation(tx, allocation);
+    }).catch(cause => {
+      if (postgresErrorCode(cause) !== "55P03") throw cause;
+      throw new Error("runner_harness_state_mismatch: retired_attachment_allocation_timeout");
+    });
     return launch();
   });
 }
@@ -21007,7 +21026,7 @@ const REMOTE_RUNNER_STALE_STATE_FENCE_SCRIPT =
 
 /** The box a follow-up's unsent attachment needs, as digests and fixed names only (see ownRotationArchiveOfPredecessor). */
 type RetiredAttachCut = { archiveKey: string; archive: string; providerFile: string; provider: string; sessionHash: string; history: string; markerSha256?: string };
-type RetiredAttachLaunchFence = <T>(start: (cut: RetiredAttachCut) => Promise<T>) => Promise<T>;
+type RetiredAttachLaunchFence = <T>(start: (cut: RetiredAttachCut) => Promise<T>, ticketDeadline: number | null) => Promise<T>;
 
 async function retiredAttachSha256(path: string) {
   const hash = createHash("sha256");
@@ -21889,7 +21908,11 @@ export function createRemoteRunnerProcessLauncher(input: {
         }
       }
       if (pendingSignal) return cancelledBeforeDispatch();
+      // runnerd-codex-transport issues a 60s bootstrap ticket. Count from before refresh, including
+      // its checkpoint flush, and reserve the remote launch RPC's 20s budget for startup.
+      const refreshStartedAt = Date.now();
       const bootstrapTicket = spec.refreshBootstrapTicket ? await spec.refreshBootstrapTicket() : null;
+      const ticketDeadline = bootstrapTicket ? refreshStartedAt + 60_000 - 20_000 : null;
       if (pendingSignal) return cancelledBeforeDispatch();
       const launchEnvironment = bootstrapTicket
         ? { ...spec.environment, PAPERCLIP_RUNNER_BOOTSTRAP_TICKET: bootstrapTicket }
@@ -21982,7 +22005,7 @@ export function createRemoteRunnerProcessLauncher(input: {
       };
       // Preparation can finish before ticket refresh, tracing and the actual launch. Fence every
       // such dispatch through the child's post-check identity receipt, not only the first preparation.
-      const identity = fence ? await fence(launch) : attachFence ? await attachFence(launch) : await launch();
+      const identity = fence ? await fence(launch) : attachFence ? await attachFence(launch, ticketDeadline) : await launch();
       if (!identity) {
         if (!launchDispatched) return cancelledBeforeDispatch();
         const cleanupStartedAtMs = Date.now();
@@ -24553,7 +24576,7 @@ async function createRunnerdBackendWithinSessionClaim(
       }
       // At launch: one transaction holds the claim's coordinator row, then the scope's publication lock, recomputes the
       // receipt and requires it unchanged; the detached child then rechecks the box just before it starts the Runner.
-      retiredAttachLaunch = { dispatch: start => withRetiredAttachLaunch({ db: input.db, execution: input.execution, root, receipt,
+      retiredAttachLaunch = { dispatch: (start, ticketDeadline) => withRetiredAttachLaunch({ db: input.db, execution: input.execution, root, receipt, ticketDeadline,
         currentJournal: () => runnerControlPlane ? record(runnerControlPlane.store.state) : null }, async () => {
         retiredAttachStartCalled = true;
         const started = await start(cut);
