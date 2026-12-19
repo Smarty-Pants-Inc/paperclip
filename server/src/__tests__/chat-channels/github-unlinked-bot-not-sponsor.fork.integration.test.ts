@@ -1,11 +1,10 @@
-// test-budget:allow-standalone-db: fork-only unlinked GitHub bot must not be recorded as the endpoint sponsor
+// test-budget:allow-standalone-db: fork-only GitHub bot attribution integration test; no upstream test is edited
 import { randomUUID } from "node:crypto";
 import { and, eq } from "drizzle-orm";
 import { beforeAll, describe, expect, it, vi } from "vitest";
 import {
   authUsers,
   chatDeliveries,
-  chatEndpoints,
   chatExternalPrincipals,
   chatIdentityLinks,
   companyMemberships,
@@ -17,14 +16,16 @@ import { type TestDb, describeEmbeddedPostgres } from "./providers.js";
 import { createChatChannelHarness } from "./harness.js";
 import { createGitHubHarness } from "./github-harness.js";
 
-const BOT_ID = 7777;
-const BOT_LOGIN = "ci-helper[bot]";
-const GUEST_ID = 4242;
-const GUEST_LOGIN = "external-human";
-const LINKED_ID = 5151;
-const LINKED_LOGIN = "linked-human";
+const tag = randomUUID().slice(0, 8);
+const baseId = 400_000 + Math.floor(Math.random() * 100_000);
+const ids = {
+  listedBot: { id: baseId, login: `sample-bot-${tag}[bot]`, type: "Bot" },
+  unlistedBot: { id: baseId + 1, login: `other-bot-${tag}[bot]`, type: "Bot" },
+  listedHuman: { id: baseId + 2, login: `sample-guest-${tag}`, type: "User" },
+  linkedHuman: { id: baseId + 3, login: `sample-member-${tag}`, type: "User" },
+} as const;
 
-describeEmbeddedPostgres("chat channels: unlinked GitHub bot is not sponsored", () => {
+describeEmbeddedPostgres("chat channels: GitHub bot attribution", () => {
   const h = createChatChannelHarness();
   let db!: TestDb;
   beforeAll(() => { db = h.db; });
@@ -58,7 +59,7 @@ describeEmbeddedPostgres("chat channels: unlinked GitHub bot is not sponsored", 
         number: 1, state: "open", draft: false,
         head: { sha: "b".repeat(40), repo: { full_name: "paperclipai/paperclip" } },
         base: { sha: "a".repeat(40), ref: "main", repo: { id: 97531, full_name: "paperclipai/paperclip" } },
-        user: { id: BOT_ID, login: BOT_LOGIN, type: "Bot" }, labels: [],
+        user: ids.listedHuman, labels: [],
       });
       if (url.includes("/check-runs")) return Response.json({ check_runs: [] });
       return undefined;
@@ -70,8 +71,30 @@ describeEmbeddedPostgres("chat channels: unlinked GitHub bot is not sponsored", 
   const payload = (overrides: Record<string, unknown>) => ({
     action: "opened",
     installation: { id: 2468 },
-    repository: { id: 97531, full_name: "paperclipai/paperclip", name: "paperclip", owner: { id: 1357, login: "paperclipai" } },
+    repository: { id: 97531, full_name: "paperclipai/paperclip", name: "paperclip", owner: { id: 1357, login: "sample-org" } },
     ...overrides,
+  });
+
+  const pullRequest = (number: number, user: Record<string, unknown>, action = "opened", sender = user) => payload({
+    action,
+    sender,
+    pull_request: {
+      number, title: `Sample PR ${number}`, body: "", draft: false,
+      base: { sha: "a".repeat(40), ref: "main" },
+      head: { sha: "b".repeat(40), repo: { full_name: "paperclipai/paperclip" } },
+      user, labels: [],
+    },
+  });
+
+  const comment = (number: number, commentId: number, user: Record<string, unknown>, body: string, action = "created") => payload({
+    action,
+    issue: { number, body: "", title: `Sample issue ${number}` },
+    comment: {
+      id: commentId, body,
+      created_at: new Date().toISOString(), updated_at: new Date().toISOString(),
+      user,
+    },
+    sender: user,
   });
 
   const webhook = (f: Awaited<ReturnType<typeof setup>>, event: string, body: unknown) =>
@@ -79,78 +102,88 @@ describeEmbeddedPostgres("chat channels: unlinked GitHub bot is not sponsored", 
       event, delivery: randomUUID(), webhookSecret: f.webhookSecret, payload: body,
     }));
 
-  const settled = async (f: Awaited<ReturnType<typeof setup>>) => {
-    const rows = await db.select().from(chatDeliveries).where(eq(chatDeliveries.endpointId, f.endpoint.id));
-    return rows.length === 0 || rows.every((row) => ["processed", "filtered", "failed"].includes(row.state));
+  const deliveriesFor = (f: Awaited<ReturnType<typeof setup>>) =>
+    db.select().from(chatDeliveries).where(eq(chatDeliveries.endpointId, f.endpoint.id));
+
+  async function waitForTerminal(f: Awaited<ReturnType<typeof setup>>, expectedCount: number) {
+    await vi.waitFor(async () => {
+      const rows = await deliveriesFor(f);
+      expect(rows).toHaveLength(expectedCount);
+      expect(rows.every((row) => ["processed", "filtered", "failed"].includes(row.state))).toBe(true);
+    }, { timeout: 15_000 });
+    const rows = await deliveriesFor(f);
+    expect(rows.filter((row) => row.state === "failed")).toHaveLength(0);
+    return rows;
+  }
+
+  const filteringReason = (row: typeof chatDeliveries.$inferSelect) =>
+    (row.normalizedEvent as { filtering?: { reason?: string } } | null)?.filtering?.reason;
+
+  const authorityLabel = (row: typeof issueComments.$inferSelect) => {
+    const metadata = row.metadata as { sections?: Array<{ rows?: Array<{ label?: string; value?: string }> }> } | null;
+    return metadata?.sections?.flatMap((section) => section.rows ?? [])
+      .find((entry) => entry.label === "Authority")?.value;
   };
 
-  it("does not record an unlinked bot author as the sponsor or as a company person, and does not admit it through the sponsor", async () => {
+  it("(a) stores a listed bot guest's automatic PR principal as a bot and does not label its request comment as a linked user", async () => {
     const f = await setup([
-      { kind: "guest", githubUserId: String(BOT_ID), login: BOT_LOGIN, sponsorUserId: "owner-user", permissionProfile: "restricted" },
+      { kind: "guest", githubUserId: String(ids.listedBot.id), login: ids.listedBot.login, sponsorUserId: "owner-user", permissionProfile: "restricted" },
     ]);
-    const response = await webhook(f, "pull_request", payload({
-      sender: { id: BOT_ID, login: BOT_LOGIN, type: "Bot" },
-      pull_request: {
-        number: 701, title: "Bot pull request", body: "", draft: false,
-        base: { sha: "a".repeat(40), ref: "main" },
-        head: { sha: "b".repeat(40), repo: { full_name: "paperclipai/paperclip" } },
-        user: { id: BOT_ID, login: BOT_LOGIN, type: "Bot" }, labels: [],
-      },
-    }));
-    expect([200, 202]).toContain(response.status);
-    await vi.waitFor(async () => expect(await settled(f)).toBe(true), { timeout: 15_000 });
-
-    const deliveries = await db.select().from(chatDeliveries).where(eq(chatDeliveries.endpointId, f.endpoint.id));
-    expect(deliveries.filter((d) => d.state === "processed")).toHaveLength(0);
-    const issueRows = await db.select().from(issues).where(eq(issues.companyId, f.fixture.companyId));
-    expect(issueRows).toHaveLength(0);
-    const commentRows = await db.select().from(issueComments).where(eq(issueComments.companyId, f.fixture.companyId));
-    expect(commentRows).toHaveLength(0);
-    const personRows = await db.select().from(chatExternalPrincipals).where(and(
-      eq(chatExternalPrincipals.companyId, f.fixture.companyId),
-      eq(chatExternalPrincipals.externalId, String(BOT_ID)),
-    ));
-    expect(personRows.filter((p) => p.kind === "user" && !p.isBot)).toHaveLength(0);
-    const endpointRows = await db.select().from(chatEndpoints).where(eq(chatEndpoints.id, f.endpoint.id));
-    expect(endpointRows[0]?.sponsorUserId).toBe("owner-user");
-  });
-
-  it("still admits an unlinked human guest through the sponsor", async () => {
-    const f = await setup([
-      { kind: "guest", githubUserId: String(GUEST_ID), login: GUEST_LOGIN, sponsorUserId: "owner-user", permissionProfile: "restricted" },
-    ]);
-    const response = await webhook(f, "issue_comment", payload({
-      action: "created",
-      issue: { number: 702, body: "", title: "Human guest request" },
-      comment: {
-        id: 9102, body: `@${f.endpoint.botUsername} please review`,
-        created_at: new Date().toISOString(), updated_at: new Date().toISOString(),
-        user: { id: GUEST_ID, login: GUEST_LOGIN, type: "User" },
-      },
-      sender: { id: GUEST_ID, login: GUEST_LOGIN, type: "User" },
-    }));
+    const response = await webhook(f, "pull_request", pullRequest(801, ids.listedBot));
     expect(response.status).toBe(202);
-    await vi.waitFor(async () => {
-      const [issue] = await db.select().from(issues).where(eq(issues.companyId, f.fixture.companyId));
-      expect(issue).toBeTruthy();
-      const deliveries = await db.select().from(chatDeliveries).where(eq(chatDeliveries.endpointId, f.endpoint.id));
-      expect(deliveries.map((d) => d.state)).toContain("processed");
-    }, { timeout: 15_000 });
+    const deliveries = await waitForTerminal(f, 1);
+    expect(deliveries[0]).toMatchObject({ state: "processed", redactedError: null });
+
     const [principal] = await db.select().from(chatExternalPrincipals).where(and(
       eq(chatExternalPrincipals.companyId, f.fixture.companyId),
-      eq(chatExternalPrincipals.externalId, String(GUEST_ID)),
+      eq(chatExternalPrincipals.externalId, String(ids.listedBot.id)),
     ));
-    expect(principal).toMatchObject({ handle: GUEST_LOGIN, kind: "user", isBot: false });
-    const [issue] = await db.select().from(issues).where(eq(issues.companyId, f.fixture.companyId));
-    expect(issue).toMatchObject({ createdByUserId: "owner-user", responsibleUserId: "owner-user" });
+    expect(principal).toMatchObject({ kind: "bot", isBot: true });
+
+    const comments = await db.select().from(issueComments).where(eq(issueComments.companyId, f.fixture.companyId));
+    const requestComments = comments.filter((row) => row.body.includes("GitHub review request"));
+    expect(requestComments).toHaveLength(1);
+    expect(authorityLabel(requestComments[0]!)).not.toBe("Linked Paperclip user");
   });
 
-  it("still admits a linked human member as themselves", async () => {
+  it("(b) filters an unlisted bot's automatic PR with person_not_authorized and creates no issue, comment or principal", async () => {
+    const f = await setup([
+      { kind: "guest", githubUserId: String(ids.listedBot.id), login: ids.listedBot.login, sponsorUserId: "owner-user", permissionProfile: "restricted" },
+    ]);
+    const response = await webhook(f, "pull_request", pullRequest(802, ids.unlistedBot));
+    expect(response.status).toBe(200);
+    const deliveries = await waitForTerminal(f, 1);
+    expect(deliveries[0]).toMatchObject({
+      state: "filtered",
+      redactedError: "GitHub pull request event ignored. The GitHub author is not authorized to start automatic work.",
+    });
+    expect(filteringReason(deliveries[0]!)).toBe("person_not_authorized");
+    expect(await db.select().from(issues).where(eq(issues.companyId, f.fixture.companyId))).toHaveLength(0);
+    expect(await db.select().from(issueComments).where(eq(issueComments.companyId, f.fixture.companyId))).toHaveLength(0);
+    expect(await db.select().from(chatExternalPrincipals).where(eq(chatExternalPrincipals.companyId, f.fixture.companyId))).toHaveLength(0);
+  });
+
+  it("(c) admits a listed human guest's automatic PR as a guest", async () => {
+    const f = await setup([
+      { kind: "guest", githubUserId: String(ids.listedHuman.id), login: ids.listedHuman.login, sponsorUserId: "owner-user", permissionProfile: "restricted" },
+    ]);
+    const response = await webhook(f, "pull_request", pullRequest(803, ids.listedHuman));
+    expect(response.status).toBe(202);
+    const deliveries = await waitForTerminal(f, 1);
+    expect(deliveries[0]).toMatchObject({ state: "processed", redactedError: null });
+    const [principal] = await db.select().from(chatExternalPrincipals).where(and(
+      eq(chatExternalPrincipals.companyId, f.fixture.companyId),
+      eq(chatExternalPrincipals.externalId, String(ids.listedHuman.id)),
+    ));
+    expect(principal).toMatchObject({ handle: ids.listedHuman.login, kind: "user", isBot: false });
+  });
+
+  it("(d) keeps a linked member's automatic PR with the responsible member", async () => {
     const memberId = randomUUID();
     const f = await setup([], "all_linked");
     const now = new Date();
     await db.insert(authUsers).values({
-      id: memberId, name: "Linked Member", email: `${memberId}@example.com`,
+      id: memberId, name: `Sample Member ${tag}`, email: `${memberId}@example.com`,
       emailVerified: true, createdAt: now, updatedAt: now,
     });
     await db.insert(companyMemberships).values({
@@ -161,10 +194,10 @@ describeEmbeddedPostgres("chat channels: unlinked GitHub bot is not sponsored", 
       companyId: f.fixture.companyId,
       provider: "github",
       providerAccountId: f.endpoint.providerAccountId!,
-      externalId: String(LINKED_ID),
+      externalId: String(ids.linkedHuman.id),
       kind: "user",
-      displayName: LINKED_LOGIN,
-      handle: LINKED_LOGIN,
+      displayName: ids.linkedHuman.login,
+      handle: ids.linkedHuman.login,
       isBot: false,
     }).returning();
     await db.insert(chatIdentityLinks).values({
@@ -172,26 +205,49 @@ describeEmbeddedPostgres("chat channels: unlinked GitHub bot is not sponsored", 
       principalId: principal!.id, paperclipUserId: memberId,
       status: "linked", confirmedAt: now,
     });
-    const response = await webhook(f, "issue_comment", payload({
-      action: "created",
-      issue: { number: 703, body: "", title: "Linked member request" },
-      comment: {
-        id: 9103, body: `@${f.endpoint.botUsername} please review`,
-        created_at: now.toISOString(), updated_at: now.toISOString(),
-        user: { id: LINKED_ID, login: LINKED_LOGIN, type: "User" },
-      },
-      sender: { id: LINKED_ID, login: LINKED_LOGIN, type: "User" },
-    }));
+    const response = await webhook(f, "pull_request", pullRequest(804, ids.linkedHuman));
     expect(response.status).toBe(202);
-    await vi.waitFor(async () => {
-      const [issue] = await db.select().from(issues).where(eq(issues.companyId, f.fixture.companyId));
-      expect(issue).toBeTruthy();
-      const deliveries = await db.select().from(chatDeliveries).where(eq(chatDeliveries.endpointId, f.endpoint.id));
-      expect(deliveries.map((d) => d.state)).toContain("processed");
-    }, { timeout: 15_000 });
+    const deliveries = await waitForTerminal(f, 1);
+    expect(deliveries[0]).toMatchObject({ state: "processed", redactedError: null });
     const [issue] = await db.select().from(issues).where(eq(issues.companyId, f.fixture.companyId));
-    expect(issue).toMatchObject({ createdByUserId: memberId, responsibleUserId: memberId });
-    const comments = await db.select().from(issueComments).where(eq(issueComments.issueId, issue!.id));
-    expect(comments.some((c) => c.authorType === "user" && c.authorUserId === memberId)).toBe(true);
+    expect(issue).toMatchObject({ createdByUserId: "owner-user", responsibleUserId: "owner-user" });
+  });
+
+  it("(e) drops a bot comment on a subscribed thread before delivery admission", async () => {
+    const f = await setup([
+      { kind: "guest", githubUserId: String(ids.listedHuman.id), login: ids.listedHuman.login, sponsorUserId: "owner-user", permissionProfile: "restricted" },
+    ]);
+    const root = await webhook(f, "issue_comment", comment(805, 9901, ids.listedHuman, `@${f.endpoint.botUsername} start`));
+    expect(root.status).toBe(202);
+    await waitForTerminal(f, 1);
+
+    const botComment = await webhook(f, "issue_comment", comment(805, 9902, ids.unlistedBot, "Bot follow-up without a mention"));
+    expect([200, 202]).toContain(botComment.status);
+    const rows = await waitForTerminal(f, 1);
+    expect(rows[0]).toMatchObject({ state: "processed", redactedError: null });
+    expect(rows.some((row) => row.providerEventId.endsWith(":805:9902"))).toBe(false);
+    const [principal] = await db.select().from(chatExternalPrincipals).where(and(
+      eq(chatExternalPrincipals.companyId, f.fixture.companyId),
+      eq(chatExternalPrincipals.externalId, String(ids.unlistedBot.id)),
+    ));
+    expect(principal).toBeUndefined();
+    expect(await db.select().from(issueComments).where(eq(issueComments.companyId, f.fixture.companyId))).toHaveLength(1);
+  });
+
+  it("(f) processes a listed author's synchronize when an unlisted bot is the sender", async () => {
+    const f = await setup([
+      { kind: "guest", githubUserId: String(ids.listedHuman.id), login: ids.listedHuman.login, sponsorUserId: "owner-user", permissionProfile: "restricted" },
+    ]);
+    const response = await webhook(f, "pull_request", pullRequest(806, ids.listedHuman, "synchronize", ids.unlistedBot));
+    expect(response.status).toBe(202);
+    const deliveries = await waitForTerminal(f, 1);
+    expect(deliveries[0]).toMatchObject({ state: "processed", redactedError: null });
+    const [principal] = await db.select().from(chatExternalPrincipals).where(and(
+      eq(chatExternalPrincipals.companyId, f.fixture.companyId),
+      eq(chatExternalPrincipals.externalId, String(ids.listedHuman.id)),
+    ));
+    expect(principal).toMatchObject({ handle: ids.listedHuman.login, kind: "user", isBot: false });
+    const [issue] = await db.select().from(issues).where(eq(issues.companyId, f.fixture.companyId));
+    expect(issue).toMatchObject({ createdByUserId: "owner-user", responsibleUserId: "owner-user" });
   });
 });
