@@ -103,8 +103,6 @@ export function buildNativeContinuationPrompt(input: {
     // Server-rendered "App context (untrusted)" from the task's MCP Apps widgets:
     // a resumed turn sees the current selection as well as the new comment.
     ...(typeof rawWake.mcpAppContext === "string" && rawWake.mcpAppContext.trim() ? { appContext: rawWake.mcpAppContext.trim() } : {}),
-    // Server-rendered and bounded: this review's first reads, read when the run started (untrusted provider data).
-    ...(typeof rawWake.githubReviewOpening === "string" && rawWake.githubReviewOpening.trim() ? { pullRequest: rawWake.githubReviewOpening.trim() } : {}),
   };
   const earlierRead = wake.comments.filter((comment) => comment.readByEarlierTurn && comment.id
     && events.messages.some((message) => message.id === comment.id)).map((comment) => comment.id!);

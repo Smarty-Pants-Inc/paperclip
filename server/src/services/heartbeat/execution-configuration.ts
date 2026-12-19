@@ -45,7 +45,6 @@ import type { createHeartbeatRetries } from "./retries.js";
 import type { createHeartbeatLifecycle } from "./run-lifecycle.js";
 import { createHeartbeatPreparationTiming } from "./preparation-timing.js";
 import { mcpAppViewsService, renderMcpAppRunContext } from "../mcp-app-views.js";
-import { prepareGitHubReviewOpening } from "../chat-channels/github/review-opening-context.js";
 import {
   ConfigurationIncompleteFailure, applyRunScopedMentionedSkillKeys, connectionsLeftOutForHealth, resolveExecutionRunAdapterConfig,
   resolveRunScopedMentionedSkillKeys, type createHeartbeatRunPreparation, type resolveAcceptedPlanWakeRoutingDecision,
@@ -475,13 +474,6 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
         return null;
       })
     : Promise.resolve(null);
-  // A GitHub review run's first reads (the PR's metadata, changed files with line counts, newest comments), read
-  // beside the other preparation with the run's own review scope. Bounded; it never fails or holds up the run.
-  const githubReviewOpeningPreparation = typeof context.issueId === "string" &&
-    parseObject(context.paperclipWake).externalChatProvider === "github"
-    ? time("configuration_github_review_opening", () => prepareGitHubReviewOpening(db,
-      { companyId: agent.companyId, agentId: agent.id, issueId: context.issueId as string, runId: run.id }))
-    : Promise.resolve(null);
   // Approved skills from connected apps load beside company skills. A skill
   // that cannot load now is left out with a warning; it never fails the run.
   const mcpSkillsPreparation = preconfiguredHome ? Promise.resolve(null)
@@ -540,7 +532,6 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
     ...parseObject(context.paperclipWake),
     connectorSkillInstructions: connectorDelivery.instructions,
     mcpAppContext: await mcpAppContextPreparation,
-    githubReviewOpening: await githubReviewOpeningPreparation,
   };
   let runtimeConfig = await prepareConnectionInstructionDelivery({
     resolve: async () => preparedInstructions.value.snapshot,
