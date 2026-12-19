@@ -10,6 +10,9 @@ import { agents, agentWakeupRequests, authUsers, companies, companyMemberships, 
 import { getRunLogStore } from "../run-log-store.js";
 import { createMaintenanceS3Boundary } from "../../__tests__/helpers/maintenance/s3-boundary.js";
 import { heartbeatService } from "../heartbeat.js";
+import { createLifecycleDriver } from "../agent-lifecycle-driver.js";
+import { issueTreeControlService } from "../issue-tree-control.js";
+import { deliverPendingPauseResumes, pauseResumeWakeKey, resumePauseInterruptedWork } from "../issue-tree-resume.js";
 import { environmentRuntimeService } from "../environment-runtime.js";
 import { leaseReleaseStatusForRunStatus } from "../heartbeat/run-control.js";
 import { WARM_CLOSE_HOLD_MS } from "../warm-close-owed.js";
@@ -63,7 +66,7 @@ describeEmbeddedPostgres("admission during a warm close", () => {
   beforeAll(setupObjectLog);
   // The native CI lane promises the binaries. Missing binaries there are a failure, not a skip.
   const runCase = process.env.PAPERCLIP_CI_NATIVE_RUNNER_LANE === "1" ? it : realProcessIt;
-  const stopCases = ["heartbeat retry", "agent pause", "interrupting comment", "reopened dependency"];
+  const stopCases = ["heartbeat retry", "agent pause", "interrupting comment", "reopened dependency", "company pause", "released subtree pause"];
   runCase.each([...stopCases, "already closed", "failed turn", "idle timer"])("keeps the exact owner through collection: %s", async scenario => {
     const stopCase = stopCases.includes(scenario);
     const idle = scenario === "idle timer" || stopCase;
@@ -139,7 +142,8 @@ describeEmbeddedPostgres("admission during a warm close", () => {
         await db.insert(authUsers).values({ id: member, name: "Member", email: `${member}@example.invalid`, createdAt: new Date(), updatedAt: new Date() });
         await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: member, membershipRole: "owner", status: "active" });
         await db.update(companies).set({ defaultResponsibleUserId: member }).where(eq(companies.id, companyId));
-        await db.update(agents).set({ status: "idle", adapterConfig: { provider: "codex", model: "test-model", cwd: root,
+        await db.update(agents).set({ status: "idle", lifecycleState: "ready", lifecycleHolds: [],
+          adapterConfig: { provider: "codex", model: "test-model", cwd: root,
           lifecycleMode: "warm", idleTimeoutMs: 120_000 } }).where(eq(agents.id, agentId));
         await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, runId));
         await db.update(issues).set({ status: "todo", executionRunId: null, checkoutRunId: null, responsibleUserId: member,
@@ -186,7 +190,16 @@ describeEmbeddedPostgres("admission during a warm close", () => {
             await db.insert(issues).values({ id: prerequisite, companyId, title: "Prerequisite", status: "done" });
             await db.insert(issueRelations).values({ companyId, issueId: prerequisite, relatedIssueId: issueId, type: "blocks" });
           }
-          if (scenario === "agent pause") {
+          const actor = { actorType: "user" as const, actorId: member, userId: member };
+          const tree = issueTreeControlService(db);
+          const pause = scenario === "released subtree pause" ? await tree.createHold(companyId, issueId, { mode: "pause", actor }) : null;
+          if (pause) expect(pause.preview.activeRuns.map(run => run.id)).toEqual([waiter]);
+          if (scenario === "company pause") {
+            const [pausing] = await db.update(agents).set({ status: "paused", lifecycleState: "pausing", lifecycleHolds: ["company_paused"] })
+              .where(eq(agents.id, agentId)).returning();
+            // No lifecycle plug-ins installed; exercise the host's actual pause stamp and stop sweep.
+            await createLifecycleDriver(db, {} as never).runHost(pausing as never);
+          } else if (scenario === "agent pause") {
             await db.update(agents).set({ status: "paused" }).where(eq(agents.id, agentId));
             await heartbeat.cancelActiveForAgent(agentId);
           } else if (scenario === "interrupting comment") {
@@ -197,7 +210,7 @@ describeEmbeddedPostgres("admission during a warm close", () => {
                 cancelledByActorType: "user", cancelledByUserId: member },
             });
           } else {
-            await heartbeat.cancelRun(waiter, "Cancelled while preparing", {
+            await heartbeat.cancelRun(waiter, pause ? "Cancelled by a user's subtree pause" : "Cancelled while preparing", {
               resultJson: { cancelledByActorType: "user", cancelledByUserId: member },
             });
           }
@@ -209,7 +222,8 @@ describeEmbeddedPostgres("admission during a warm close", () => {
           expect(await stopped()).toMatchObject({ status: "cancelled", executionStage: "settled", runtimeMode: "legacy",
             errorCode: scenario === "agent pause" ? "agent_paused" : scenario === "interrupting comment" ? "operator_interrupted" : "cancelled" });
           expect.soft((await stopped()).resultJson?.preDispatchCancellationSettledAt).toEqual(expect.any(String));
-          if (scenario === "agent pause") expect((await stopped()).resultJson?.cancellation)
+          if (scenario === "company pause") expect((await stopped()).resultJson?.pauseStop).toMatchObject({ holds: ["company_paused"] });
+          if (scenario === "agent pause" || scenario === "company pause") expect((await stopped()).resultJson?.cancellation)
             .toMatchObject({ expected: true, source: "control_plane" });
           expect((await stopped()).resultJson?.executionRecovery).toBeUndefined();
           expect((await db.select().from(environmentLeases).where(eq(environmentLeases.id, borrowed!.id)))[0])
@@ -223,6 +237,14 @@ describeEmbeddedPostgres("admission during a warm close", () => {
           if (prerequisite) {
             expect((await hold())?.evidence.legacyCancellationBlock).toMatchObject({ previousStatus: "in_progress" });
             await db.update(issues).set({ status: "todo" }).where(eq(issues.id, prerequisite));
+          }
+          const restart = () => db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, companyId),
+            eq(agentWakeupRequests.idempotencyKey, pauseResumeWakeKey(waiter))));
+          if (pause) {
+            await tree.releaseHold(companyId, issueId, pause.hold.id, { actor });
+            expect(await resumePauseInterruptedWork(db, { companyId, issueIds: [issueId], actor, wakeup: heartbeat.wakeup })).toEqual([]);
+            expect(await restart()).toEqual([]);
+            expect((await stopped()).resultJson?.treeHoldResume).toBeUndefined();
           }
           const [savedWake] = await db.insert(agentWakeupRequests).values({ companyId, agentId, source: "issue",
             reason: "issue_commented", status: "deferred_issue_execution", payload: { issueId } }).returning();
@@ -291,12 +313,20 @@ describeEmbeddedPostgres("admission during a warm close", () => {
             expect(result).toMatchObject({ status: "released", cleanupStatus: "success" });
             expect(await settle(claim!.attemptId)).toBeNull();
             expect((await stopped()).resultJson?.executionRecovery).toMatchObject({ kind: "bootstrap", providerWorkStarted: false });
-            if (scenario !== "agent pause") expect((await stopped()).resultJson?.executionCancellation)
+            if (scenario !== "agent pause" && scenario !== "company pause") expect((await stopped()).resultJson?.executionCancellation)
               .toMatchObject({ state: "acknowledged", proof: "preparation_settled" });
             expect((await hold())?.outcome).toBe("false_positive");
             if (prerequisite) expect((await task()).status).toBe("blocked");
             else expect((await task()).status).not.toBe("blocked");
             expect(notices).toEqual([{ companyId, requestId: savedWake!.id, immediate: true }]);
+            if (pause) {
+              // The normal continuation worker must find this restart without a second board action.
+              await deliverPendingPauseResumes(db, heartbeat.wakeup);
+              await deliverPendingPauseResumes(db, heartbeat.wakeup);
+              expect(await restart()).toMatchObject([{ reason: "issue_tree_resumed", agentId,
+                payload: { holdId: pause.hold.id, issueId, interruptedRunId: waiter } }]);
+              expect((await stopped()).resultJson?.treeHoldResume).toMatchObject({ state: "delivered", holdId: pause.hold.id });
+            } else expect(await restart()).toEqual([]);
           } finally { unsubscribe(); }
         }
         return;
