@@ -1,4 +1,7 @@
-import { agentWakeupRequests, heartbeatRuns, issues, type Db } from "@paperclipai/db";
+import { agentWakeupRequests, heartbeatRuns, issues, nativeRunFinalizations, type Db } from "@paperclipai/db";
+import { notifyExecutionRunWork } from "../execution-control-notifications.js";
+import { notifyNativeFinalizationWork } from "../native-finalization-notifications.js";
+import { DELIVERY_QUEUES, notifyDeliveryWork } from "../delivery-work-notifications.js";
 import { hasPendingLinkedApproval } from "../issue-approvals.js";
 import { pendingParkedInputCondition } from "../native-runtime/native-predispatch-input.js";
 import { isCancelledNativeStartup } from "../cancelled-native-startup.js";
@@ -75,22 +78,55 @@ export async function verifiedLegacyWorkspaceWait(tx: Db, scope: {
 export async function verifiedNativeWorkspaceWait(tx: Db, scope: {
   companyId: string; issueId: string; agentId: string; runId: string; version: string;
 }) {
+  const { busy, coordinator } = await lockSourceCoordinator(tx, scope.companyId, scope.runId);
+  return !busy && !!coordinator && coordinator.issueId === scope.issueId && unstartedWorkspaceWait(tx, scope, coordinator);
+}
+
+async function unstartedWorkspaceWait(tx: Db, scope: {
+  companyId: string; issueId: string; agentId: string; runId: string; version?: string;
+}, coordinator: typeof nativeRunFinalizations.$inferSelect) {
   const { companyId, issueId, agentId, runId } = scope;
-  const { busy, coordinator } = await lockSourceCoordinator(tx, companyId, runId);
-  if (busy || !coordinator || coordinator.issueId !== issueId) return false;
   const [run] = await tx.select().from(heartbeatRuns).where(and(
     eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, agentId), eq(heartbeatRuns.id, runId),
     eq(heartbeatRuns.issueId, issueId), eq(heartbeatRuns.nativeIssueId, issueId),
     eq(heartbeatRuns.runtimeMode, "native"), eq(heartbeatRuns.status, "cancelled"),
-    eq(heartbeatRuns.errorCode, "issue_waiting_for_response"), eq(recoveryRunVersionColumn, scope.version),
+    eq(heartbeatRuns.errorCode, "issue_waiting_for_response"), scope.version ? eq(recoveryRunVersionColumn, scope.version) : undefined,
   )).for("update");
   const result = run?.resultJson;
   const receipt = result?.preDispatchResponseWait as { version?: unknown; providerWorkStarted?: unknown } | undefined;
-  if (!run || result?.stopReason !== run.errorCode || result?.timeoutSource !== "stale_queued_run_gate" ||
+  if (!run || run.contextSnapshot?.workspaceWaitIssueId !== issueId || result?.stopReason !== run.errorCode || result?.timeoutSource !== "stale_queued_run_gate" ||
     receipt?.version !== 1 || receipt.providerWorkStarted !== false || typeof result.startupPreparationSettledAt !== "string" ||
     recordedUserStop(run) || personStopOutcome(result) || result.workspaceRestoreFailure || hasRequiredWorkspaceRecovery(result) ||
     run.runnerProfileJson?.nativeWorkspaceFinalizationOwner) return false;
   return await isCancelledNativeStartup(tx, run, coordinator) && await nativeRunHasNoProviderWork(tx, scope, runId);
+}
+
+/** A selected but never claimed startup otherwise blocks even Check now.
+ * Close the coordinator, not the task or its check. The worker takes the
+ * normal issue → coordinator → run locks, independent of retry admission. */
+export async function settleNativeWorkspaceWait(db: Db, scope: {
+  companyId: string; issueId: string; agentId: string; runId: string;
+}) {
+  const { companyId, issueId, runId } = scope;
+  await db.transaction(async transaction => {
+    const tx = transaction as unknown as Db;
+    const [task] = await tx.select({ id: issues.id }).from(issues).where(and(
+      eq(issues.companyId, companyId), eq(issues.id, issueId))).for("update");
+    if (!task) return;
+    const binding = and(eq(nativeRunFinalizations.companyId, companyId), eq(nativeRunFinalizations.runId, runId),
+      eq(nativeRunFinalizations.issueId, issueId), eq(nativeRunFinalizations.phase, "observed"));
+    const [coordinator] = await tx.select().from(nativeRunFinalizations).where(binding).for("update");
+    if (!coordinator || coordinator.recoveryState || coordinator.nextAttemptAt || coordinator.failureCode ||
+      !await unstartedWorkspaceWait(tx, scope, coordinator)) return;
+    await notifyExecutionRunWork(tx, scope);
+    await notifyNativeFinalizationWork(tx, scope);
+    await notifyDeliveryWork(tx, DELIVERY_QUEUES.accounting, companyId);
+    const now = new Date();
+    await tx.update(nativeRunFinalizations).set({ phase: "terminal_failure", failureCode: "native_startup_cancelled",
+      controlDeadlineAt: null, updatedAt: now }).where(binding);
+    await tx.update(heartbeatRuns).set({ nativePhase: "terminal_failure", nativePhaseUpdatedAt: now, executionControlDeadlineAt: null })
+      .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId)));
+  });
 }
 
 export async function readWorkspaceWait(db: Db,

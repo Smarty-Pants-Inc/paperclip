@@ -33,6 +33,7 @@ import { createProviderLimitWait } from "./heartbeat/provider-limit-wait.js";
 import { externalConversationSettlementWork } from "./external-conversation-settlement-work.js";
 import { nativeRecoveryNoticeWork } from "./native-runtime/native-recovery-notice-work.js";
 import { nativeRunProjectionWork } from "./native-runtime/native-run-projection-work.js";
+import { notifyNativeEnvironmentSettlement } from "./native-environment-settlement-notifications.js";
 import { nativeResultCommitWork } from "./native-runtime/native-result-commit-work.js";
 import { nativeStatusReassessmentWork } from "./native-runtime/native-status-reassessment-work.js";
 import { publishStoppedNativeSession } from "./native-runtime/native-stopped-session-publication.js";
@@ -5180,10 +5181,17 @@ export function heartbeatService(
           // This executor has finished preparation and lease cleanup without
           // handing off to native execution. Keep a durable receipt for admission
           // after a restart; cleanup receipts are independently rechecked there.
-          await db.update(heartbeatRuns).set({
+          const recordSettlement = (tx: Pick<Db, "update">) => tx.update(heartbeatRuns).set({
             resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) ||
               ${JSON.stringify({ startupPreparationSettledAt: new Date().toISOString() })}::jsonb`,
-          }).where(and(eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.status, "cancelled")));
+          }).where(and(eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.status, "cancelled")));
+          if (latestRun.runtimeMode === "native" && latestRun.errorCode === "issue_waiting_for_response" &&
+              latestRun.nativeIssueId && latestRun.contextSnapshot?.workspaceWaitIssueId === latestRun.nativeIssueId) {
+            await db.transaction(async tx => {
+              await notifyNativeEnvironmentSettlement(tx, { companyId: run.companyId, runId: run.id });
+              await recordSettlement(tx);
+            });
+          } else await recordSettlement(db);
         }
         if (latestRun?.runtimeMode === "native" && isHeartbeatRunTerminalStatus(latestRun.status) &&
             !nativeSessionResumeScheduled && !nativeWorkspaceFinalizeScheduled && !nativeOwnershipHeld && !nativeStartupCleanupScheduled && !nativeStartupCleanupError) {

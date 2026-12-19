@@ -10,6 +10,7 @@ import { readNativeWorkspaceSyncReference } from "./native-workspace-sync.js";
 import { hasRemoteTerminationReceipt } from "../remote-execution-termination.js";
 import { hasConfirmedSandboxStopAndRetain } from "../sandbox-stop-and-retain.js";
 import { settleStoppedObservedWorkspace } from "./native-observed-workspace-preservation.js";
+import { settleNativeWorkspaceWait } from "../recovery/workspace-wait.js";
 
 type Run = Pick<typeof heartbeatRuns.$inferSelect, "runnerProfileJson" | "resultJson">;
 export function nativeEnvironmentSettlementDisposition(run: Run, succeeded: boolean): ProviderResourceDisposition {
@@ -32,7 +33,7 @@ export function nativeEnvironmentSettlementWork(db: Db, settle: (input: Settleme
     && (!scope.issueId || item.issueId === scope.issueId) && (!scope.runId || item.id === scope.runId);
   function candidates(scope?: NativeEnvironmentSettlementScope, after?: string) {
     return db.select({ id: heartbeatRuns.id, companyId: heartbeatRuns.companyId, agentId: heartbeatRuns.agentId,
-      issueId: nativeRunFinalizations.issueId, phase: nativeRunFinalizations.phase,
+      issueId: nativeRunFinalizations.issueId, phase: nativeRunFinalizations.phase, status: heartbeatRuns.status,
       runnerProfileJson: sql<Run["runnerProfileJson"]>`case when ${heartbeatRuns.runnerProfileJson} is null then null
         else jsonb_build_object('nativeWorkspaceSync', ${heartbeatRuns.runnerProfileJson}->'nativeWorkspaceSync',
           'nativeResourceDisposition', ${heartbeatRuns.runnerProfileJson}->'nativeResourceDisposition') end`,
@@ -53,6 +54,11 @@ export function nativeEnvironmentSettlementWork(db: Db, settle: (input: Settleme
           exists(db.select({ id: environmentLeases.id }).from(environmentLeases).where(and(
             eq(environmentLeases.companyId, heartbeatRuns.companyId), eq(environmentLeases.heartbeatRunId, heartbeatRuns.id),
             pendingRunLeaseReleaseCondition(true))))),
+          and(eq(heartbeatRuns.status, "cancelled"), eq(heartbeatRuns.errorCode, "issue_waiting_for_response"),
+            eq(nativeRunFinalizations.phase, "observed"), eq(nativeRunFinalizations.attempt, 0),
+            isNull(nativeRunFinalizations.resultId), isNull(nativeRunFinalizations.leaseOwner),
+            sql`${heartbeatRuns.contextSnapshot}->>'workspaceWaitIssueId' = ${nativeRunFinalizations.issueId}::text`,
+            sql`${heartbeatRuns.resultJson} ? 'startupPreparationSettledAt'`),
           and(eq(heartbeatRuns.status, "failed"), eq(nativeRunFinalizations.phase, "observed"),
             isNull(nativeRunFinalizations.resultId), isNotNull(nativeRunFinalizations.leaseOwner),
             lte(nativeRunFinalizations.leaseExpiresAt, new Date()),
@@ -66,6 +72,7 @@ export function nativeEnvironmentSettlementWork(db: Db, settle: (input: Settleme
   }
   async function entry(row: Awaited<ReturnType<typeof candidates>>[number]): Promise<Entry | null> {
     if (row.phase === "observed") {
+      if (row.status === "cancelled") return { id: row.id, companyId: row.companyId, issueId: row.issueId, dueAt: 0 };
       const leases = await db.select().from(environmentLeases).where(and(
         eq(environmentLeases.companyId, row.companyId), eq(environmentLeases.heartbeatRunId, row.id)));
       return leases.length === 1 && leases.every(lease => hasRemoteTerminationReceipt(lease) && hasConfirmedSandboxStopAndRetain(lease))
@@ -102,7 +109,8 @@ export function nativeEnvironmentSettlementWork(db: Db, settle: (input: Settleme
     const [row] = await candidates(scope);
     if (!row) { retryFloors.delete(current.id); return null; }
     if (row.phase === "observed") {
-      await settleStoppedObservedWorkspace(db, current.companyId, current.id);
+      if (row.status === "cancelled") await settleNativeWorkspaceWait(db, { ...scope, agentId: row.agentId });
+      else await settleStoppedObservedWorkspace(db, current.companyId, current.id);
       return null;
     }
     const pending = await entry(row);
