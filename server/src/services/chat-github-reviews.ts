@@ -1,6 +1,6 @@
 import { notifyGitHubReviewProjection } from "./chat-channels/github/review-projection-work.js";
 import { notifyGitHubReviewChecks } from "./chat-channels/github/review-check-work.js";
-import { githubPublicationActionKey, publishedGitHubAssessmentForHead } from "./chat-channels/github/review-check-state.js";
+import { githubPublicationActionKey, githubReviewCheckStanding, publishedGitHubAssessmentForHead } from "./chat-channels/github/review-check-state.js";
 import { notifyChatResponseAvailability } from "./chat-response-availability.js";
 import { githubRunReplyState } from "./chat-run-publications.js";
 import { stageReceiptReactionRemovals } from "./chat-receipt-reactions.js";
@@ -2096,14 +2096,14 @@ export function githubChatReviewService(
             const { allowBoardMetadata } = await currentHead(review.headSha);
             const target = githubReviewCheckTarget(checkBinding, allowBoardMetadata, checks.check_runs);
             const { externalId, nonPrivateDetailsUrl } = target;
-            let listed = target.check;
+            let { check: listed, runs } = target;
             // A renamed check may still be unfinished, or it may already
             // have completed on a PATCH whose response we lost.
             if (!listed) {
               const allChecks = await api.request<{ check_runs: GitHubReviewCheckRun[] }>(
                 `/commits/${review.headSha}/check-runs?per_page=100`,
               );
-              listed = githubReviewCheckTarget(checkBinding, allowBoardMetadata, allChecks.check_runs, review).check;
+              ({ check: listed, runs } = githubReviewCheckTarget(checkBinding, allowBoardMetadata, allChecks.check_runs, review));
             }
             const detailsUrl = allowBoardMetadata ? (board ? `${board}/issues/${source.issue.id}` : null) : nonPrivateDetailsUrl;
             const body = {
@@ -2117,25 +2117,28 @@ export function githubChatReviewService(
                 summary: renderSummary(allowBoardMetadata, !allowBoardMetadata),
               },
             };
-            const { check, write, receipt: recovered, landed } = githubReviewCheckAttempt(
-              listed, review, fresh.result?.unconfirmedWrite, body,
+            // The check worker's rule, from where this review stands among its head's reviews.
+            const { check, write, receipt: recovered, landed, superseded } = githubReviewCheckAttempt(
+              runs, listed, review, fresh.result?.unconfirmedWrite, body, await githubReviewCheckStanding(db, review),
             );
             // An earlier attempt's write is read back, not sent again.
             if (landed) await releaseEdges!.readBack(lease.commit, landed.attempt, landed.conclusion);
+            // A newer review owns the head's check run.
+            if (superseded) throw conflict("github_review_superseded");
             let postedCheck = recovered;
             if (!postedCheck) {
               // Check the current summary policy before a write is recorded or
               // sent. A run that already shows this output was written under it.
               assertSummaryFindingPolicy((await currentHead(review.headSha)).policy);
               // The selected attempt is authoritative. A correction may have
-              // inherited an older ID superseded by a failed reopen. Record
-              // the actual target or pre-POST boundary for lost replies.
+              // inherited an older ID superseded by a failed reopen, or adopt
+              // the newest unfinished run. Claim the run before it is PATCHed,
+              // and record the actual target or pre-POST boundary for lost replies.
               await lease.commit(async tx => {
-                if (check && !review.checkId) {
+                if (check && review.checkId !== String(check.id)) {
                   await tx.update(chatGitHubReviews)
                     .set({ checkId: String(check.id), updatedAt: new Date() })
-                    .where(and(eq(chatGitHubReviews.companyId, action.companyId),
-                      eq(chatGitHubReviews.id, review.id), isNull(chatGitHubReviews.checkId)));
+                    .where(and(eq(chatGitHubReviews.companyId, action.companyId), eq(chatGitHubReviews.id, review.id)));
                 }
                 await tx.update(chatActions).set({
                   result: sql`coalesce(${chatActions.result}, '{}'::jsonb) || ${JSON.stringify({

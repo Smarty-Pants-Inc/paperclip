@@ -229,7 +229,7 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
               `/commits/${event.headSha}/check-runs?check_name=${encodeURIComponent(checkName)}&per_page=100`,
             );
             const allowBoardMetadata = githubReviewAllowsBoardMetadata(current, event.repositoryId);
-            const { check: listed, externalId, nonPrivateDetailsUrl } = githubReviewCheckTarget({
+            const { check: listed, externalId, nonPrivateDetailsUrl, runs } = githubReviewCheckTarget({
               repositoryId: event.repositoryId,
               endpointId: action.endpointId,
               number: event.pullNumber,
@@ -259,14 +259,20 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
               ...(status === "completed" ? { conclusion } : {}),
               output,
             };
-            const { check, write, receipt, landed } = githubReviewCheckAttempt(listed, review, unconfirmed, body);
+            // This action writes only for the head's newest review, or for a refusal while no review exists.
+            const { check, write, receipt, landed } = githubReviewCheckAttempt(runs, listed, review, unconfirmed, body);
             // An earlier attempt's write is read back, not sent again.
             if (landed) await releaseEdges.readBack(lease.commit, landed.attempt, landed.conclusion);
             let posted = receipt;
             if (!posted) {
               // Keep every write's binding, and its ledger attempt, even if the reply never arrives.
+              // A review claims the run before it PATCHes it, so an older review leaves that run alone.
               const recorded = { ...write, attempt: releaseAttempt };
               await lease.commit(async (tx) => {
+                if (review && check && review.checkId !== String(check.id))
+                  await tx.update(chatGitHubReviews).set({ checkId: String(check.id), updatedAt: new Date() })
+                    .where(and(eq(chatGitHubReviews.companyId, action.companyId), eq(chatGitHubReviews.id, review.id),
+                      isNull(chatGitHubReviews.assessment)));
                 await tx.update(chatActions).set({ result: { ...fresh.result, unconfirmedWrite: recorded } })
                   .where(actionScope);
               });

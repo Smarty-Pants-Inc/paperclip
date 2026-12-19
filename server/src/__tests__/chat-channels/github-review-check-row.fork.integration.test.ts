@@ -189,7 +189,9 @@ describeEmbeddedPostgres("GitHub review checks on an unchanged pull request head
     type Run = { id: number; name: string; head_sha: string; status: string; [field: string]: unknown };
     const runs: Run[] = [];
     const writes: string[] = [];
-    let fault: { method: string; reply: "lost" | "502" } | null = null;
+    // A lost reply and a 503 with Retry-After can follow a write that landed; a 502 or a plain 503 one that did not.
+    let fault: { method: string; reply: "lost" | "502" | "503" | "landed 503" } | null = null;
+    const busy = () => Response.json({ message: "Service unavailable" }, { status: 503, headers: { "retry-after": "60" } });
     let clock = Date.parse("2026-01-01T00:00:00Z");
     f.setSupplementalProviderFetch(async (input, init) => {
       const url = String(input);
@@ -217,6 +219,10 @@ describeEmbeddedPostgres("GitHub review checks on an unchanged pull request head
           fault = null;
           return Response.json({ message: "Bad gateway" }, { status: 502 });
         }
+        if (fault?.reply === "503" && fault.method === method && body.name === "Paperclip Review") {
+          fault = null;
+          return busy();
+        }
         clock += 1000;
         const run: Run = method === "POST"
           ? { id: 5001 + runs.length, name: body.name, head_sha: body.head_sha, status: body.status, app: { id: appId },
@@ -231,6 +237,10 @@ describeEmbeddedPostgres("GitHub review checks on an unchanged pull request head
         if (fault?.reply === "lost" && fault.method === method) {
           fault = null;
           throw new TypeError("fetch failed");
+        }
+        if (fault?.reply === "landed 503" && fault.method === method) {
+          fault = null;
+          return busy();
         }
         return Response.json(run, { status: method === "POST" ? 201 : 200 });
       }
@@ -293,11 +303,25 @@ describeEmbeddedPostgres("GitHub review checks on an unchanged pull request head
           .where(eq(chatActions.id, row.id));
       await checks.processPending();
     };
-    const endRun = () => db.update(heartbeatRuns).set({ status: "failed" }).where(eq(heartbeatRuns.id, f.session.runId));
-    const begin = () => reviews.execute(f.session, "begin_review", { reviewedCommit: head });
-    const submit = (score = 5, session = f.session) => reviews.execute(session, "submit_review", {
-      reviewedCommit: head, score, complete: true, summary: "Reviewed the change", rationale: "The change is small and covered",
-      coverage: { reviewedPaths: ["src/math.ts"], omittedPaths: [], limitations: [] }, findings: [] }, score === 5 ? "pass" : "fail");
+    const endRun = (session = f.session) => db.update(heartbeatRuns).set({ status: "failed" })
+      .where(eq(heartbeatRuns.id, session.runId));
+    const begin = (session = f.session) => reviews.execute(session, "begin_review", { reviewedCommit: head });
+    // A publication that GitHub asked to retry later becomes due, as the outbox finds it then.
+    const retryPublications = async () => {
+      for (const row of await db.select().from(chatActions).where(and(eq(chatActions.endpointId, f.endpoint.id),
+        eq(chatActions.kind, "github_review_publication"), eq(chatActions.status, "failed"))))
+        await db.update(chatActions).set({ result: { ...row.result, retryAt: new Date(0).toISOString() } })
+          .where(eq(chatActions.id, row.id));
+      await reviews.processPending();
+    };
+    /** The status of each assessment publication, oldest first. */
+    const publications = async () => (await db.select().from(chatActions).where(and(eq(chatActions.endpointId, f.endpoint.id),
+      eq(chatActions.kind, "github_review_publication"))).orderBy(asc(chatActions.createdAt)))
+      .filter(row => row.payload.operation === "assessment").map(row => row.status);
+    const submit = (score = 5, session = f.session, invocation = score === 5 ? "pass" : "fail") => reviews.execute(session,
+      "submit_review", { reviewedCommit: head, score, complete: true, summary: "Reviewed the change",
+        rationale: "The change is small and covered", coverage: { reviewedPaths: ["src/math.ts"], omittedPaths: [], limitations: [] },
+        findings: [] }, invocation);
     const publishLowScore = async () => {
       await begin();
       await expect(submit(2)).resolves.toMatchObject({ status: "processed", score: 2 });
@@ -335,13 +359,17 @@ describeEmbeddedPostgres("GitHub review checks on an unchanged pull request head
       await dispatchChecks();
       expect(runs.at(-1)).toMatchObject({ id: 5002, status: "completed", conclusion: "action_required" });
     };
-    const correct = async () => {
+    /** A person asks the bot, on the PR, to correct the published score. */
+    const mention = async () => {
       const thread = makeThread({ channelId: "paperclipai/paperclip", id: "github:paperclipai/paperclip:418" }).thread;
       await h.deliverMessage({ callbacks: f.callbacks, endpointId: endpoint.id, provider: "github", thread, trigger: "mention",
         message: makeMessage({ id: "41802", text: `@${endpoint.botUsername} please correct the score`,
           userId: "42", userName: "octocat", mentioned: true }) });
       await idle();
-      const session = await newRun("41802");
+      return newRun("41802");
+    };
+    const correct = async () => {
+      const session = await mention();
       await expect(submit(5, session)).resolves.toMatchObject({ status: "processed", score: 5 });
       await drain();
       await wake();
@@ -352,7 +380,10 @@ describeEmbeddedPostgres("GitHub review checks on an unchanged pull request head
     };
     return { begin, submit, dispatchChecks, endRun, drain, wake, edges, live, runs, writes, resolveUnknown,
       companyId: f.companyId, endpointId: endpoint.id, pull, publishLowScore, reopen, queueReopen, failReopen, correct,
-      failNext: (method: "POST" | "PATCH", reply: "lost" | "502") => { fault = { method, reply }; } };
+      mention, newRun, retryPublications, publications,
+      /** Each run as GitHub shows it: id, status and conclusion. */
+      shown: () => runs.filter(run => run.name === "Paperclip Review").map(run => `${run.id} ${run.status} ${run.conclusion}`),
+      failNext: (method: "POST" | "PATCH", reply: "lost" | "502" | "503" | "landed 503") => { fault = { method, reply }; } };
   }
 
   it.each([
@@ -665,6 +696,106 @@ describeEmbeddedPostgres("GitHub review checks on an unchanged pull request head
     await f.pass(f.first);
     expect(await f.review(f.first)).toMatchObject({ state: "error", runId: run.id, assessment: null });
     expect(await f.action(f.first)).toMatchObject({ status: "processed", result: { state: "error" } });
+  });
+
+  // The release reads every run of the check and follows only the newest. A run left unfinished below a newer one
+  // holds the release for ever; a completed run carries one review's verdict.
+  it.each(["its completing write failed", "its run is still live"])(
+    "lets a correction finish the newest reopen's unfinished run when %s", async scenario => {
+      const f = await releaseFixture();
+      await f.publishLowScore();
+      const providerMessageId = await f.queueReopen(randomUUID());
+      await f.dispatchChecks();
+      const reopen = await f.newRun(providerMessageId);
+      if (scenario === "its completing write failed") {
+        await f.endRun(reopen);
+        f.failNext("PATCH", "502");
+      }
+      await f.dispatchChecks();
+      expect(f.shown().at(-1)).toBe("5002 in_progress null");
+      const corrected = await f.correct();
+      await f.dispatchChecks();
+      expect({ shown: f.shown(), corrected: corrected.checkId, live: await f.live() }).toEqual({
+        shown: ["5001 completed failure", "5002 completed success"], corrected: "5002", live: ["standing"],
+      });
+    }, 90_000);
+
+  it("lets a correction finish a reopen's run while the reopen's own publication waits to retry", async () => {
+    const f = await releaseFixture();
+    await f.publishLowScore();
+    const reopen = await f.newRun(await f.queueReopen(randomUUID()));
+    await f.dispatchChecks();
+    await f.begin(reopen);
+    f.failNext("PATCH", "503");
+    await expect(f.submit(5, reopen, "reopen")).resolves.toMatchObject({ status: "failed" });
+    const corrected = await f.correct();
+    // The reopen's publication retries after the newer assessment and steps aside.
+    await f.retryPublications();
+    expect({ shown: f.shown(), corrected: corrected.checkId, publications: await f.publications(),
+      live: await f.live() }).toEqual({
+      shown: ["5001 completed failure", "5002 completed success"], corrected: "5002",
+      publications: ["processed", "cancelled", "processed"], live: ["standing"],
+    });
+  }, 90_000);
+
+  it("leaves a newer reopen's run to it when a correction retries after its first write landed", async () => {
+    const f = await releaseFixture();
+    await f.publishLowScore();
+    await f.failReopen();
+    const correction = await f.mention();
+    f.failNext("POST", "landed 503");
+    await expect(f.submit(5, correction)).resolves.toMatchObject({ status: "failed" });
+    await f.queueReopen(randomUUID());
+    await f.dispatchChecks();
+    await f.retryPublications();
+    // The landed write is read back, and the reopen keeps its run.
+    expect({ shown: f.shown(), edges: (await f.edges()).slice(-3), publications: await f.publications() }).toEqual({
+      shown: ["5001 completed failure", "5002 completed action_required", "5003 completed success", "5004 in_progress null"],
+      edges: ["pcr_intent intent", "pcr_non_pass outcome", "pcr_pass resolved"],
+      publications: ["processed", "cancelled"],
+    });
+  }, 90_000);
+
+  it.each(["POST", "PATCH"] as const)(
+    "leaves a newer reopen's run to it when an assessment retries after its %s landed", async method => {
+      const f = await releaseFixture();
+      await f.begin();
+      // PATCH: the review's own check run is in progress when its assessment arrives.
+      if (method === "PATCH") await f.dispatchChecks();
+      f.failNext(method, "landed 503");
+      await expect(f.submit()).resolves.toMatchObject({ status: "failed" });
+      await f.queueReopen(randomUUID());
+      await f.dispatchChecks();
+      await f.retryPublications();
+      expect({ shown: f.shown(), edges: (await f.edges()).slice(-5), publications: await f.publications() }).toEqual({
+        shown: ["5001 completed success", "5002 in_progress null"],
+        edges: ["pcr_intent intent", "pcr_unknown outcome", "pcr_intent intent", "pcr_non_pass outcome", "pcr_pass resolved"],
+        publications: ["cancelled"],
+      });
+    });
+
+  it.each(["adopted", "failed to complete"])("keeps a run a newer reopen %s from an older review's assessment", async scenario => {
+    const f = await releaseFixture();
+    await f.begin();
+    await f.dispatchChecks();
+    const providerMessageId = await f.queueReopen(randomUUID());
+    // The reopen's run ends before its check action first runs, and that completing write fails.
+    if (scenario === "failed to complete") {
+      await f.endRun(await f.newRun(providerMessageId));
+      f.failNext("PATCH", "502");
+    }
+    await f.dispatchChecks();
+    const submitted = await f.submit();
+    if (scenario === "adopted") await f.endRun(await f.newRun(providerMessageId));
+    await f.dispatchChecks();
+    // The older review's publication steps aside; the reopen finishes the run it claimed.
+    expect({ publication: submitted.status, writes: f.writes, shown: f.shown() }).toEqual({
+      publication: "cancelled",
+      writes: scenario === "adopted"
+        ? ["POST 5001 in_progress", "PATCH 5001 in_progress", "PATCH 5001 completed"]
+        : ["POST 5001 in_progress", "PATCH 5001 completed"],
+      shown: ["5001 completed action_required"],
+    });
   });
 
   it.each(["refusal's completed", "review's in-progress"])(

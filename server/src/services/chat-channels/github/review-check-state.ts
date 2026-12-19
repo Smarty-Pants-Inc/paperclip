@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { and, desc, eq, inArray, isNotNull, sql } from "drizzle-orm";
+import { alias } from "drizzle-orm/pg-core";
 import { chatActions, chatDeliveries, chatEndpoints, chatEndpointResources,
   chatGitHubConfigurations, chatGitHubReviews, chatMessageLinks, companies,
   heartbeatRuns, type Db } from "@paperclipai/db";
@@ -79,6 +80,27 @@ export function githubReviewRequestOrder(alias: "chat_github_reviews" | "newer")
       and a.provider_action_id = 'github-check:' || (${row}.event->>'deliveryId')
       and a.kind = 'github_review_check'
   ), ${row}.created_at), ${row}.created_at, ${row}.id)`;
+}
+
+/**
+ * Where a review stands among the reviews of its head, in the order above:
+ * whether it is the newest, and the check runs newer reviews have claimed.
+ */
+export async function githubReviewCheckStanding(db: Pick<Db, "select">, review: { companyId: string; id: string }) {
+  const newer = alias(chatGitHubReviews, "newer");
+  const rows = await db
+    .select({ checkId: newer.checkId })
+    .from(chatGitHubReviews)
+    .innerJoin(newer, and(
+      eq(newer.companyId, chatGitHubReviews.companyId),
+      eq(newer.endpointId, chatGitHubReviews.endpointId),
+      eq(newer.repositoryId, chatGitHubReviews.repositoryId),
+      eq(newer.pullNumber, chatGitHubReviews.pullNumber),
+      eq(newer.headSha, chatGitHubReviews.headSha),
+      sql`${githubReviewRequestOrder("newer")} > ${githubReviewRequestOrder("chat_github_reviews")}`,
+    ))
+    .where(and(eq(chatGitHubReviews.companyId, review.companyId), eq(chatGitHubReviews.id, review.id)));
+  return { newest: rows.length === 0, claimed: rows.flatMap(row => row.checkId ? [row.checkId] : []) };
 }
 
 export async function githubReviewCheckState(db: Db, action: typeof chatActions.$inferSelect) {
