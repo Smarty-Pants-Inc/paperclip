@@ -29,6 +29,8 @@ import { notifyCancelledWorkspacePreservation } from "./cancelled-workspace-pres
 import { assertExecutionWorkspaceRecordAccess, assertTaskWorkspaceExecutionAccess } from "./task-workspace-access.js";
 import { readRemoteWorkspaceWriterHold, releaseSupersededRemoteWorkspaceWriter, REMOTE_WORKSPACE_WRITER_PENDING_MESSAGE, type RemoteWorkspaceWriter } from "./remote-workspace-writer-hold.js";
 import { persistActivity } from "./activity-log.js";
+import { appendHeartbeatRunEvent } from "./heartbeat-run-events.js";
+import { initialWorkspaceSaveEvent } from "./initial-workspace-save-event.js";
 import { hasRecoveredCleanupStopReceipt, hasRemoteTerminationReceipt } from "./remote-execution-termination.js";
 import {
   captureRemoteWorkspaceArchive, cleanupRemoteWorkspaceArchive, prepareRemoteWorkspaceDirectory, prepareRemoteRepository, remoteWorkspaceRepositoryPath,
@@ -194,11 +196,11 @@ export async function lockWorkspaceRunParents(tx: Transaction, companyId: string
       eq(issues.companyId, companyId), eq(issues.id, issueId))).for("update");
     if (!issue) throw new Error("remote_workspace_run_binding_changed");
   }
-  const [current] = await tx.select(fields).from(heartbeatRuns).where(and(
+  const [current] = await tx.select({ ...fields, agentId: heartbeatRuns.agentId }).from(heartbeatRuns).where(and(
     eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId))).for("update");
   const currentIssueId = current?.nativeIssueId ?? current?.issueId ?? (typeof current?.contextIssueId === "string" ? current.contextIssueId : null);
   if (!current || currentIssueId !== issueId) throw new Error("remote_workspace_run_binding_changed");
-  return issueId;
+  return { issueId, agentId: current.agentId };
 }
 
 // An archived workspace, or one whose cleanup failed, is retired. A run never
@@ -855,7 +857,7 @@ export async function saveRemoteWorkspace(input: {
   const owner = { [invocationId]: currentControllerProcessStamp() };
   liveSaveInvocationIds.add(invocationId);
   const reserved = await input.db.transaction(async tx => {
-    const issueId = await lockWorkspaceRunParents(tx, input.workspace.companyId, input.runId);
+    const { issueId, agentId } = await lockWorkspaceRunParents(tx, input.workspace.companyId, input.runId);
     const workspace = await currentWorkspace(tx, input.workspace.companyId, input.workspace.id);
     const current = readRemoteWorkspaceAuthority(workspace.metadata);
     if (!current || current.epoch !== expected.epoch || (current.writerRunId !== input.runId && current.dirty)) throw new Error("remote_workspace_authority_changed");
@@ -921,6 +923,10 @@ export async function saveRemoteWorkspace(input: {
         exportCleanup: { ...current.location, state: elect ? "cleaned" : "pending" },
         ...(elect ? { initialSeed: input.initialSeed } : {}) },
     }).returning();
+    // Commit the stage with the operation, before capture. A join or retry reopens the same operation above.
+    if (boundary === "initial") await appendHeartbeatRunEvent(tx as unknown as Db, {
+      companyId: workspace.companyId, runId: input.runId, agentId, ...initialWorkspaceSaveEvent(created!.id),
+    });
     return { kind: "registered" as const, operation: created! };
   }).catch(error => { liveSaveInvocationIds.delete(invocationId); throw error; });
   if (reserved.kind === "unchanged") { liveSaveInvocationIds.delete(invocationId); return reserved.saved; }
@@ -1286,7 +1292,7 @@ export async function provisionRemoteWorkspace(input: {
     await input.assertOwned?.();
     const digest = createHash("sha256").update(command).digest("hex");
     const operation = await input.db.transaction(async tx => {
-      const issueId = await lockWorkspaceRunParents(tx, input.companyId, input.runId);
+      const { issueId } = await lockWorkspaceRunParents(tx, input.companyId, input.runId);
       const [workspace] = await tx.select().from(executionWorkspaces).where(and(eq(executionWorkspaces.companyId, input.companyId), eq(executionWorkspaces.id, input.workspaceId))).for("update");
       const authority = readRemoteWorkspaceAuthority(workspace?.metadata);
       const [run] = await tx.select({ status: heartbeatRuns.status }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.id, input.runId)));

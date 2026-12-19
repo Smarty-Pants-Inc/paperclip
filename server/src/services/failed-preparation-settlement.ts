@@ -1,6 +1,8 @@
+import { isDeepStrictEqual } from "node:util";
 import { and, asc, eq, sql } from "drizzle-orm";
-import { heartbeatRunEvents, heartbeatRuns, issueRecoveryActions, type Db } from "@paperclipai/db";
+import { heartbeatRunEvents, heartbeatRuns, issueRecoveryActions, workspaceOperations, type Db } from "@paperclipai/db";
 import { isUuidLike } from "@paperclipai/shared";
+import { initialWorkspaceSaveEvent } from "./initial-workspace-save-event.js";
 
 type Source = Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId" | "agentId" | "error">;
 
@@ -10,7 +12,7 @@ export async function readFailedPreparationSettlement(db: Db, source: Source, al
   if (typeof source.error !== "string" || !source.error.length) return null;
   const events = await db.select().from(heartbeatRunEvents).where(and(
     eq(heartbeatRunEvents.companyId, source.companyId), eq(heartbeatRunEvents.runId, source.id),
-  )).orderBy(asc(heartbeatRunEvents.seq)).limit(allowRunStarted ? 7 : 6);
+  )).orderBy(asc(heartbeatRunEvents.seq)).limit(allowRunStarted ? 8 : 7);
   const hostEvent = (event: typeof heartbeatRunEvents.$inferSelect) => event.agentId === source.agentId
     && event.stream === "system" && event.sourceInstanceId === null && event.sourceEventId === null
     && event.sourceSeq === null && event.sourcePayloadSha256 === null && event.protocolSchemaVersion === null;
@@ -28,6 +30,20 @@ export async function readFailedPreparationSettlement(db: Db, source: Source, al
       || warning.payload?.reason !== "unsupported_harness" || typeof warning.payload.revision !== "string" || !isUuidLike(warning.payload.revision)
       || Object.keys(warning.payload).some(key => !["reason", "revision"].includes(key))) return null;
     unsupportedHarnessWarning = { message: warning.message, revision: warning.payload.revision };
+    offset++;
+  }
+  // Only the exact host stage for this run's initial save can precede dispatch. Keep the extra-row veto.
+  const save = events[offset];
+  const operationId = save?.payload?.operationId;
+  if (save && typeof operationId === "string" && isUuidLike(operationId)) {
+    const expected = initialWorkspaceSaveEvent(operationId);
+    if (!hostEvent(save) || save.seq !== 1 + offset || save.eventType !== expected.eventType || save.level !== expected.level
+      || save.message !== expected.message || !isDeepStrictEqual(save.payload, expected.payload)) return null;
+    const [operation] = await db.select({ id: workspaceOperations.id }).from(workspaceOperations).where(and(
+      eq(workspaceOperations.id, operationId), eq(workspaceOperations.companyId, source.companyId),
+      eq(workspaceOperations.heartbeatRunId, source.id), eq(workspaceOperations.phase, "remote_workspace_snapshot"),
+      sql`${workspaceOperations.metadata}->>'boundary' = 'initial'`));
+    if (!operation) return null;
     offset++;
   }
   const started = events[offset];
