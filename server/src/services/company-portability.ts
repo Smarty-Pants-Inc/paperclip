@@ -5536,7 +5536,10 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
       const keptColorNames: string[] = [];
       if (referencedLabelNames.size > 0 || hasLegacyLabelIds) {
         const targetLabels = await issues.listLabels(targetCompanyId);
-        const targetLabelByName = new Map(targetLabels.map((label) => [label.name, label]));
+        // Only a plain tag is reused by name: a task's join to a key/value label is not shown as a tag. A key/value
+        // label with a bundle tag's exact name makes the tag's create answer 409, which refuses the import, rather
+        // than import the task without its tag. Legacy label ids still match every label (below).
+        const targetLabelByName = new Map(targetLabels.filter((label) => !label.labelValue).map((label) => [label.name, label]));
         // A name that differs only in form ("Needs Review", "needs-review") is the same tag.
         const targetTagByKey = new Map(targetLabels.filter((label) => !label.labelValue).map((label) => [effectiveLabelCatalogKey(label), label]));
         for (const label of targetLabels) existingTargetLabelIds.add(label.id);
