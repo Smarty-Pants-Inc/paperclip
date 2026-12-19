@@ -34,6 +34,14 @@ const hasRegisteredSecretRedactions = sql<boolean>`case
   else false
 end`;
 
+// PostgreSQL can't infer the partial indexes' predicate from the CASE above,
+// or push it through the UNION. Match it literally at each issue lookup so
+// a run with no registered values never needs its prompt read for filtering.
+function registeredIssueRun(snapshot: SQL | typeof heartbeatRuns.contextSnapshot) {
+  return sql<boolean>`jsonb_typeof(${snapshot} -> 'paperclipSecretRedactions') = 'array'
+    and ${snapshot} -> 'paperclipSecretRedactions' <> '[]'::jsonb`;
+}
+
 // A task notification's bounded registry read (see notificationValuesForIssue).
 const NOTIFICATION_MAX_RUNS = 128;
 const NOTIFICATION_MAX_VALUES = 64;
@@ -57,6 +65,7 @@ export function chatPreviewRegistryLateral(db: Db, companyId: string, issueIdCol
       eq(heartbeatRuns.companyId, companyId),
       sql`(${heartbeatRuns.contextSnapshot}->>'issueId' = ${issueIdColumn}::text
         or ${heartbeatRuns.contextSnapshot}->'paperclipIssue'->>'id' = ${issueIdColumn}::text)`,
+      registeredIssueRun(heartbeatRuns.contextSnapshot),
       hasRegisteredSecretRedactions,
     ))
     .limit(NOTIFICATION_MAX_RUNS + 1)
@@ -540,11 +549,13 @@ export function createRunSecretRedactionRegistry(db: Db) {
           from ${heartbeatRuns} hr_ctx
           where hr_ctx.company_id = ${companyId}::uuid
             and (hr_ctx.context_snapshot ->> 'issueId') = ${issueId}
+            and ${registeredIssueRun(sql`hr_ctx.context_snapshot`)}
           union
           select hr_legacy.id
           from ${heartbeatRuns} hr_legacy
           where hr_legacy.company_id = ${companyId}::uuid
             and (hr_legacy.context_snapshot -> 'paperclipIssue' ->> 'id') = ${issueId}
+            and ${registeredIssueRun(sql`hr_legacy.context_snapshot`)}
         )`,
       ));
     return valuesForRuns(rows);
@@ -572,11 +583,13 @@ export function createRunSecretRedactionRegistry(db: Db) {
             from ${heartbeatRuns} hr_ctx
             where hr_ctx.company_id = ${companyId}::uuid
               and (hr_ctx.context_snapshot ->> 'issueId') = any(${sql.param(uniqueIds)}::text[])
+              and ${registeredIssueRun(sql`hr_ctx.context_snapshot`)}
             union
             select hr_legacy.id
             from ${heartbeatRuns} hr_legacy
             where hr_legacy.company_id = ${companyId}::uuid
               and (hr_legacy.context_snapshot -> 'paperclipIssue' ->> 'id') = any(${sql.param(uniqueIds)}::text[])
+              and ${registeredIssueRun(sql`hr_legacy.context_snapshot`)}
           )`,
         ),
       );
@@ -634,7 +647,11 @@ export function createRunSecretRedactionRegistry(db: Db) {
       [sql`${heartbeatRuns.contextSnapshot}->'paperclipIssue'->>'id' = ${issueId}`, sql`${heartbeatRuns.createdAt} desc nulls last`],
     ]) {
       const rows = await db.select({ id: heartbeatRuns.id, contextSnapshot: boundedSnapshot }).from(heartbeatRuns)
-        .where(and(eq(heartbeatRuns.companyId, companyId), binding, registeredOnly ? hasRegisteredSecretRedactions : undefined))
+        .where(and(
+          eq(heartbeatRuns.companyId, companyId), binding,
+          registeredOnly ? registeredIssueRun(heartbeatRuns.contextSnapshot) : undefined,
+          registeredOnly ? hasRegisteredSecretRedactions : undefined,
+        ))
         .orderBy(order).limit(maxRuns + 1);
       if (rows.length > maxRuns || rows.some(row => row.contextSnapshot === null)) throw new Error("Task notification redaction budget exceeded");
       for (const row of rows) rowsById.set(row.id, row);
