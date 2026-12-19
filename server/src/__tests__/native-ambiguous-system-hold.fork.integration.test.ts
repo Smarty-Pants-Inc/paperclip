@@ -13,6 +13,7 @@ import { executionControlSchedule } from "../services/execution-control-work.js"
 import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../services/execution-recovery-resolution.js";
 import { expediteFreshContinuationChecks } from "../services/fresh-continuation-fallback.js";
 import { heartbeatService } from "../services/heartbeat.js";
+import { subscribeCompanyLiveEvents } from "../services/live-events.js";
 import { buildNativeCompletionContract } from "../services/native-runtime/completion-contracts.js";
 import { claimNativeSessionResumptions } from "../services/native-runtime/native-finalization-reconciler.js";
 import { executePaperclipNativeSession } from "../services/native-runtime/native-session-executor.js";
@@ -109,7 +110,7 @@ describeAttentionEmbeddedPostgres("interrupted native sessions with ambiguous st
       eq(activityLog.action, "issue.updated")));
     expect.soft(blocked).toMatchObject([{ details: { status: "blocked", reason: cause, unblockOwner: owner } }]);
     expect.soft((await cards()).map(item => item.subject.id)).toEqual(owner === "board" ? [(await hold()).id] : []);
-    return { companyId, issueId, runId, agentId, leaseId, hold, holds, cards, transfers };
+    return { companyId, issueId, runId, agentId, userId, leaseId, hold, holds, cards, transfers };
   }
 
   it("keeps the Company view quiet while saved work recovers and continues once", async () => {
@@ -155,12 +156,31 @@ describeAttentionEmbeddedPostgres("interrupted native sessions with ambiguous st
     const f = await fail("interrupted", prior);
     const [approval] = await h.db.insert(approvals).values({ companyId: f.companyId, type: "request_board_approval", status: "pending", payload: {} }).returning();
     await h.db.insert(issueApprovals).values({ companyId: f.companyId, issueId: f.issueId, approvalId: approval!.id });
-    await settleUnrecoverableExecutions(h.db);
-    await settleUnrecoverableExecutions(h.db);
+    const published: unknown[] = [];
+    const off = subscribeCompanyLiveEvents(f.companyId, event => {
+      if (event.type === "activity.logged" && event.payload.entityId === f.issueId &&
+          event.payload.action === "issue.execution_recovery_handed_off") published.push(event.payload);
+    });
+    try {
+      await settleUnrecoverableExecutions(h.db);
+      await settleUnrecoverableExecutions(h.db);
+    } finally { off(); }
+    expect.soft(published).toHaveLength(1);
     const held = await f.hold();
     expect.soft(held).toMatchObject({ ownerType: "board", evidence: { freshContinuationCheck: { kind: "person_owned" } } });
     expect.soft(await f.transfers()).toMatchObject([{ details: { recoveryActionId: held.id, reason: "recovery_refused" } }]);
     expect((await f.cards()).map(card => card.subject.id)).toEqual([held.id]);
+  });
+
+  it("does not hand a reassigned interruption to the board at refusal or at the deadline", async () => {
+    const f = await fail("interrupted");
+    const held = await f.hold();
+    await h.db.update(issues).set({ assigneeAgentId: null, assigneeUserId: f.userId }).where(eq(issues.id, f.issueId));
+    await settleUnrecoverableExecutions(h.db);
+    expect.soft(await f.cards()).toHaveLength(0);
+    await settleUnrecoverableExecutions(h.db, new Date(held.createdAt.getTime() + NATIVE_TERMINAL_HOLD_HANDOFF_MS));
+    expect.soft(await f.hold()).toMatchObject({ id: held.id, ownerType: "system", status: "resolved", outcome: "cancelled" });
+    expect(await f.transfers()).toHaveLength(0);
   });
 
   it.each([0, 2])("hands off an unsettled interruption exactly once at the deadline after %i bootstrap failures", async prior => {

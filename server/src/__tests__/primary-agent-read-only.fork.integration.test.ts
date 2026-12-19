@@ -487,6 +487,14 @@ describe.skipIf(!support.supported)("another person's primary agent is read-only
     expect(await status(owner, "POST", `/approvals/${pending.id}/approve`, {}), "control: the owner approves").toBe(200);
   });
 
+  // The server's worker can own both rows while the explicit worker skips them (SKIP LOCKED).
+  // Wait for that transaction, not for a particular outcome. Do not retry delivery.
+  async function readCommittedOccurrences(ids: string[]) {
+    const rows = await server.db.select().from(scheduledBoardPosts).where(inArray(scheduledBoardPosts.id, ids)).for("share");
+    expect(rows).toHaveLength(ids.length);
+    return rows;
+  }
+
   it("(3i) refuses scheduling a post into the owner's chat, and skips one at delivery, recording only a reason code; the owner's is delivered", async () => {
     const agentId = await mainAgent(owner);
     const chatId = await chatWith(owner, agentId);
@@ -508,10 +516,11 @@ describe.skipIf(!support.supported)("another person's primary agent is read-only
       .where(inArray(scheduledBoardPosts.id, [scheduleId, ownScheduleId]));
     const wakes: string[] = [];
     await createScheduledBoardPostsWorker(server.db, { onWakeAssignee: async (wake) => { wakes.push(wake.scheduleId); } }).runDueScheduledPosts();
-    const row = (id: string) => server.db.select().from(scheduledBoardPosts).where(eq(scheduledBoardPosts.id, id)).then(rows => rows[0]!);
+    const committed = await readCommittedOccurrences([scheduleId, ownScheduleId]);
+    const row = (id: string) => committed.find(post => post.id === id)!;
     const commentsIn = (issueId: string, body: string) => server.db.select({ id: issueComments.id }).from(issueComments)
       .where(and(eq(issueComments.issueId, issueId), eq(issueComments.body, body))).then(rows => rows.length);
-    expect.soft((await row(scheduleId)).status, "the member's one-time schedule has had its one occurrence").toBe("completed");
+    expect.soft(row(scheduleId).status, "the member's one-time schedule has had its one occurrence").toBe("completed");
     expect.soft(await commentsIn(memberChat, "A reminder"), "nothing posted").toBe(0);
     expect.soft(wakes, "nothing woken for it").not.toContain(scheduleId);
     // The company's activity records only that the occurrence was refused: no chat, no person, no explanation; and no failure.
@@ -521,7 +530,7 @@ describe.skipIf(!support.supported)("another person's primary agent is read-only
     expect.soft(await server.db.select({ id: activityLog.id }).from(activityLog)
       .where(and(eq(activityLog.entityId, scheduleId), eq(activityLog.action, "schedule.failed"))), "no failure for the schedule").toHaveLength(0);
     // control: the owner's post is delivered
-    expect((await row(ownScheduleId)).status).toBe("completed");
+    expect(row(ownScheduleId).status).toBe("completed");
     expect(await commentsIn(ownerChat, "The owner's reminder")).toBe(1);
   });
 
@@ -737,9 +746,12 @@ describe.skipIf(!support.supported)("another person's primary agent is read-only
       .where(and(eq(issueComments.issueId, issueId), eq(issueComments.body, body))).then(rows => rows.length);
     const records = (id: string, action: string) => server.db.select({ details: activityLog.details }).from(activityLog)
       .where(and(eq(activityLog.entityId, id), eq(activityLog.action, action)));
-    const runDue = (...ids: string[]) => server.db.update(scheduledBoardPosts).set({ nextRunAt: new Date(Date.now() - 5_000) })
-      .where(inArray(scheduledBoardPosts.id, ids))
-      .then(() => createScheduledBoardPostsWorker(server.db, { onWakeAssignee: async () => undefined }).runDueScheduledPosts());
+    const runDue = async (...ids: string[]) => {
+      await server.db.update(scheduledBoardPosts).set({ nextRunAt: new Date(Date.now() - 5_000) })
+        .where(inArray(scheduledBoardPosts.id, ids));
+      await createScheduledBoardPostsWorker(server.db, { onWakeAssignee: async () => undefined }).runDueScheduledPosts();
+      await readCommittedOccurrences(ids);
+    };
     // A series by another agent with no creation record, into a chat that is nobody's protected conversation.
     const author = await agent(admin);
     const [legacy] = await server.db.insert(scheduledBoardPosts).values({ companyId, target: memberChat, issueId: memberChat, intervalMs: 3_600_000,
@@ -981,11 +993,14 @@ describe.skipIf(!support.supported)("another person's primary agent is read-only
     const createdBy = (id: string) => server.db.select({ id: issues.id }).from(issues)
       .where(and(eq(issues.companyId, companyId), eq(issues.originId, id))).then(rows => rows.length);
     const wakes: string[] = [];
-    await server.db.update(scheduledBoardPosts).set({ nextRunAt: new Date(Date.now() - 5_000) }).where(inArray(scheduledBoardPosts.id, [closedId, openId]));
+    const ids = [closedId, openId];
+    await server.db.update(scheduledBoardPosts).set({ nextRunAt: new Date(Date.now() - 5_000) }).where(inArray(scheduledBoardPosts.id, ids));
     await createScheduledBoardPostsWorker(server.db, { onWakeAssignee: async (wake) => { wakes.push(wake.scheduleId); } }).runDueScheduledPosts();
+    const committed = await readCommittedOccurrences(ids);
+    for (const row of committed) expect(row.nextRunAt.getTime()).toBeGreaterThan(Date.now());
     expect.soft(await createdBy(closedId), "no thread or task in the private channel").toBe(0);
     expect.soft(wakes, "nothing woken").toHaveLength(0);
-    expect.soft((await server.db.select().from(scheduledBoardPosts).where(eq(scheduledBoardPosts.id, closedId)))[0]?.status, "the series is kept").toBe("scheduled");
+    expect.soft(committed.find(post => post.id === closedId)?.status, "the series is kept").toBe("scheduled");
     expect.soft((await server.db.select({ details: activityLog.details }).from(activityLog)
       .where(and(eq(activityLog.entityId, closedId), eq(activityLog.action, "schedule.occurrence_refused")))).map(r => r.details), "one refusal, a reason code only")
       .toEqual([{ reason: "author_missing" }]);
