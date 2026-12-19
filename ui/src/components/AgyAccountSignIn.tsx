@@ -3,10 +3,12 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { aiConnectionsApi } from "@/api/ai-connections";
 import { api, ApiError } from "@/api/client";
 import { describeError } from "@/api/errors";
+import { OnboardingLoginCard } from "@/components/AdapterLoginChrome";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { ANALYTICS_NO_CAPTURE_CLASS } from "@/lib/analytics/privacy";
+import { useCopyAction } from "@/lib/use-copy-action";
 
 interface Assignment {
   agentId: string;
@@ -15,8 +17,8 @@ interface Assignment {
   environmentName: string;
 }
 type Available = Assignment & { connectionId: null; environmentId: string };
-type Connected = Assignment & { connectionId: string; account: string };
-type AccountStatus = { signedIn: boolean; creditsOff: boolean };
+type Connected = Assignment & { connectionId: string; account: string; terminalCommand: string | null; needsDirectAccess: boolean };
+type AccountStatus = { signedIn: boolean | null; creditsOff: boolean };
 
 function accountsPath(companyId: string) {
   return `/companies/${companyId}/ai-connections`;
@@ -96,6 +98,8 @@ function AddAccount({ companyId, seat }: { companyId: string; seat: Available })
 
 function Account({ companyId, userId, seat }: { companyId: string; userId: string; seat: Connected }) {
   const client = useQueryClient();
+  const clipboard = useCopyAction();
+  const command = seat.terminalCommand;
   const path = `${accountsPath(companyId)}/${seat.connectionId}/agy`;
   const queryKey = ["agy-status", companyId, userId, seat.connectionId];
   const status = useQuery({
@@ -113,19 +117,43 @@ function Account({ companyId, userId, seat }: { companyId: string; userId: strin
         <p role="alert" className="text-destructive">{describeError(status.error).body}</p>
       ) : (
         <div role="status" className="flex flex-wrap gap-2">
-          <Badge variant="secondary">{status.data.signedIn ? "Signed in" : "Sign-in required"}</Badge>
+          <Badge variant="secondary" className="max-w-full shrink whitespace-normal">
+            {status.data.signedIn === null ? "Sign-in unknown: this host user has a session bus"
+              : status.data.signedIn ? "Signed in" : "Not signed in, or this host user has a session bus"}
+          </Badge>
           <Badge variant="secondary">{status.data.creditsOff ? "Credits off" : "Credits not confirmed off"}</Badge>
           <Badge variant="secondary">Telemetry off at launch</Badge>
         </div>
       )}
+      {status.data && !status.data.signedIn && (
+        <a className="self-start text-xs underline underline-offset-4" target="_blank" rel="noopener noreferrer"
+          href="https://github.com/Smarty-Pants-Inc/paperclip/blob/fix-line/docs/adapters/antigravity.md#operator-managed-host-let-agy-own-google-sign-in">
+          Operator note: session bus
+        </a>
+      )}
+      <OnboardingLoginCard revealTogether instruction={command ? (
+        <span className="grid gap-1">
+          {status.data?.signedIn === null ? <span>Check the account environment before signing in again.</span> : (
+            <span>{status.data?.signedIn ? "Renew sign-in" : "Sign in with Google"}: run this line in Terminal. Enter the code only in agy.</span>
+          )}
+          {seat.needsDirectAccess && <span>Needs SSH access as <code className="break-all font-mono">{seat.osUser}</code>.</span>}
+        </span>
+      ) : "Ask the operator to check the assigned SSH host before signing in."}>
+        {command && <code dir="ltr" className="select-all whitespace-pre-wrap wrap-anywhere font-mono text-xs">{command}</code>}
+        {clipboard.failed && <p role="alert">Couldn’t copy the command. Select and copy it above.</p>}
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          {command && <Button variant="outline" onClick={() => void clipboard.copy(command)}>
+            {clipboard.copied ? "Copied" : "Copy command"}
+          </Button>}
+          <Button disabled={busy} onClick={() => { credits.reset(); void status.refetch(); }}>
+            {status.isFetching ? "Checking…" : "Check sign-in"}
+          </Button>
+        </div>
+      </OnboardingLoginCard>
       {credits.error && <p role="alert" className="text-destructive">{describeError(credits.error).body}</p>}
-      {status.data && !status.data.signedIn && <p>Run <code className="font-mono">agy login --no-browser</code> as <code className="font-mono">{seat.osUser}</code> on {seat.environmentName}, then check the status again.</p>}
-      <div className="flex flex-wrap items-center gap-2">
-        <Button variant="outline" disabled={busy} onClick={() => { credits.reset(); void status.refetch(); }}>Check status</Button>
-        {status.data && !status.data.creditsOff && (
-          <Button variant="outline" disabled={busy} onClick={() => credits.mutate()}>{credits.isPending ? "Setting credits off…" : "Set credits off"}</Button>
-        )}
-      </div>
+      {status.data && !status.data.creditsOff && (
+        <Button className="self-start" variant="outline" disabled={busy} onClick={() => credits.mutate()}>{credits.isPending ? "Setting credits off…" : "Set credits off"}</Button>
+      )}
     </>
   );
 }

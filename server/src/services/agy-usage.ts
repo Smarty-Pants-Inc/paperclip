@@ -76,5 +76,5 @@ export async function prepareAgySsh(db: Db, companyId: string, { agyEnvironmentI
     },
   });
   if (!root) throw new Error("No matching Antigravity provider pack on SSH target");
-  return { runner, spec, root, command: posix.join(root, manifest.payload.artifacts.nodeCommand.path) };
+  return { runner, root, command: posix.join(root, manifest.payload.artifacts.nodeCommand.path) };
 }

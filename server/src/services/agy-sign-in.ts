@@ -11,9 +11,10 @@ const assignments = z.array(z.object({
   agyHome: z.string().max(4096).regex(/^\/[^\x00\r\n]+$/).refine(home => posix.resolve(home) === home),
   agyEnvironmentId: z.string().uuid().nullable(),
   agyPath: z.string().optional(),
+  signInCommand: z.string().max(4096).regex(/^[\x20-\x7e]+$/).refine(line => line.trim().length > 0).optional(),
 }).strict());
 
-export type AgySignIn = Omit<z.infer<typeof assignments>[number], "companyId" | "agentId">;
+export type AgySignIn = Omit<z.infer<typeof assignments>[number], "companyId" | "agentId" | "signInCommand">;
 
 export function agyAssignments(): z.infer<typeof assignments> {
   const configured = process.env.PAPERCLIP_AGY_SIGN_INS;
