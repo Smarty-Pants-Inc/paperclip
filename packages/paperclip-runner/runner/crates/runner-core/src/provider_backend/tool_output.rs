@@ -190,32 +190,7 @@ impl Admission {
         let base = root(state, &self.identity.normalized_session_id)?;
         let run_dir = private_child(&base, run).map_err(|_| failure())?;
         let pending = private_child(&run_dir, "pending");
-        let stem = format!(
-            "{:x}.{kind}",
-            Sha256::digest(self.source_event_id.as_bytes())
-        );
-        // Pick the immutable name before writing the intent. Another delivery
-        // of the same call never replaces a different body or consumes its key.
-        let mut name = format!("{stem}.json");
-        if let Ok(dir) = &pending {
-            if dir.join(&name).try_exists().map_err(|_| failure())? {
-                if same_record(&dir.join(&name), &record)? {
-                    return Ok(Staged::Existing);
-                }
-                let digest = record["sha256"].as_str().ok_or_else(failure)?;
-                name = format!("{stem}.conflict-{digest}.json");
-                if dir.join(&name).try_exists().map_err(|_| failure())? {
-                    return if same_record(&dir.join(&name), &record)? {
-                        Ok(Staged::Existing)
-                    } else {
-                        Err(failure())
-                    };
-                }
-            }
-        }
-        let seq = uuid::Uuid::new_v4().to_string();
-        let mut identity = serde_json::Map::new();
-        for field in [
+        let identity: std::collections::BTreeMap<_, _> = [
             "runId",
             "normalizedSessionId",
             "runnerInstanceId",
@@ -228,12 +203,35 @@ impl Admission {
             "inputDigest",
             "callEpoch",
             "kind",
-        ] {
-            identity.insert(field.to_owned(), record[field].clone());
+        ]
+        .into_iter()
+        .map(|key| (key, &record[key]))
+        .collect();
+        let canonical = serde_json::to_vec(&identity).map_err(|_| failure())?;
+        let stem = format!("{:x}.{kind}", Sha256::digest(canonical));
+        // Pick the immutable name before writing the intent. Another delivery
+        // of the same call never replaces a different body or consumes its key.
+        let mut name = format!("{stem}.json");
+        if let Ok(dir) = &pending {
+            if dir.join(&name).try_exists().map_err(|_| failure())? {
+                if same_record(&dir.join(&name), &record)? {
+                    return Ok(Staged::Existing);
+                }
+                let digest = record["sha256"].as_str().ok_or_else(failure)?;
+                name = format!("{stem}.json.conflict-{digest}.json");
+                if dir.join(&name).try_exists().map_err(|_| failure())? {
+                    return if same_record(&dir.join(&name), &record)? {
+                        Ok(Staged::Existing)
+                    } else {
+                        Err(failure())
+                    };
+                }
+            }
         }
+        let seq = uuid::Uuid::new_v4().to_string();
         manifest(
             &run_dir,
-            json!({"seq":seq,"state":"staging","fileName":name,"identity":identity,
+            json!({"intentId":seq,"state":"staging","fileName":name,"identity":identity,
             "bodyBytes":record["bytes"],"bodySha256":record["sha256"]}),
         )?;
         let dir = pending.map_err(|_| failure())?;
@@ -283,7 +281,7 @@ fn manifest(dir: &Path, line: Value) -> Result<(), DurableRunnerError> {
     let mut file = options
         .create(true)
         .append(true)
-        .open(dir.join("manifest.jsonl"))
+        .open(dir.join("manifest-runner.jsonl"))
         .map_err(|_| failure())?;
     let meta = file.metadata().map_err(|_| failure())?;
     if !meta.is_file() {
@@ -358,7 +356,7 @@ impl Staged {
             .map_err(|_| failure())?;
         manifest(
             parent.parent().unwrap(),
-            json!({"seq":seq,"state":"staged",
+            json!({"intentId":seq,"state":"staged",
             "archivedJsonBytes":bytes.len(),"archivedJsonSha256":format!("{:x}",Sha256::digest(&bytes))}),
         )?;
         // Retire only redundant staging names after the immutable publication

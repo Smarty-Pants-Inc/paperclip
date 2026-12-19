@@ -50,7 +50,8 @@ impl Rig {
             .canonicalize()
             .unwrap()
             .join(format!("output-{}", uuid::Uuid::new_v4()));
-        let session_id = uuid::Uuid::new_v4().to_string();
+        // Shared synthetic admission vector with the private receiver; each rig still has a unique directory.
+        let session_id = "4452b353-8cb3-4072-95d2-5834009996a8".to_owned();
         let dir = cwd
             .join(".paperclip-runtime/paperclip-runner/sessions")
             .join(format!("{:x}", Sha256::digest(&session_id)))
@@ -62,7 +63,7 @@ impl Rig {
             state_dir: dir.clone(),
             runner_instance_id: "runner-1".into(),
             environment_lease_id: "lease-1".into(),
-            run_id: uuid::Uuid::new_v4().to_string(),
+            run_id: "e5305a40-730a-4531-9691-eb5b9d4fac25".to_owned(),
             normalized_session_id: session_id,
             turn_id: "turn-1".into(),
             item_id: "item-1".into(),
@@ -174,7 +175,7 @@ impl Rig {
     }
 
     fn manifest(&self) -> Vec<Value> {
-        fs::read_to_string(self.output_dir().join("manifest.jsonl"))
+        fs::read_to_string(self.output_dir().join("manifest-runner.jsonl"))
             .unwrap_or_default()
             .lines()
             .map(|line| serde_json::from_str(line).unwrap())
@@ -233,9 +234,14 @@ fn preserves_a_late_large_result_once_across_restart_and_lost_ack() {
     );
     assert_eq!(ledger[0]["state"], "staging");
     assert_eq!(ledger[1]["state"], "staged");
-    assert_eq!(ledger[0]["seq"], ledger[1]["seq"]);
+    assert!(uuid::Uuid::parse_str(ledger[0]["intentId"].as_str().unwrap()).is_ok());
+    assert_eq!(ledger[0]["intentId"], ledger[1]["intentId"]);
     assert_eq!(ledger[0]["bodySha256"], record["sha256"]);
     assert_eq!(ledger[0]["bodyBytes"], record["bytes"]);
+    assert_eq!(
+        ledger[0]["fileName"],
+        "f7d594c338891f1c1a2b0a6fb29a2a9cc0b3b89f5f6a1a1c113c1f5fd77269a7.bridge_result.json"
+    );
     assert_eq!(
         ledger[0]["identity"]["sourceEventId"],
         reply["sourceEventId"]
