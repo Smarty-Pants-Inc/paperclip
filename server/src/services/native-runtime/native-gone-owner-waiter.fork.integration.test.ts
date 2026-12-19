@@ -208,6 +208,20 @@ describe("a waiter whose owner's boot is gone, past the bound", () => {
     expect(readRunCancellation(run.resultJson)).toMatchObject({ source: "operator", initiator: { type: "user", id: "test-board" } });
   }, 60_000);
 
+  // The run's own claimed wake is settled with the run, as a run's end settles it, so nothing reads it as still live.
+  it("settles the run's own wake when it ends at the bound", async () => {
+    const seeded = await waiter({ status: "blocked", namesOwner: true });
+    const [wake] = await db.insert(agentWakeupRequests).values({ companyId: seeded.companyId, agentId: seeded.agentId,
+      runId: seeded.runId, source: "automation", reason: "issue_commented", status: "claimed",
+      payload: { issueId: seeded.issueId } }).returning();
+    await db.update(heartbeatRuns).set({ wakeupRequestId: wake.id }).where(eq(heartbeatRuns.id, seeded.runId));
+    expect(await recheck(seeded.runId)).toEqual([]);
+    expect((await read(seeded.runId, seeded.issueId)).run.status).toBe("failed");
+    const [settled] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, wake.id));
+    expect({ status: settled.status, finished: settled.finishedAt !== null, runId: settled.runId })
+      .toEqual({ status: "failed", finished: true, runId: seeded.runId });
+  }, 30_000);
+
   it("ends on a person's Stop and frees the task's execution lock", async () => {
     const { heartbeatService } = await import("../heartbeat.js");
     const seeded = await waiter({ status: "blocked", namesOwner: true });

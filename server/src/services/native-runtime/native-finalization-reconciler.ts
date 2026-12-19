@@ -92,6 +92,7 @@ import {
 
 import { admitNativeSessionResumptionAgent, restoreNativeSessionExecution } from "./native-session-resumption-admission.js";
 import { retireSupersededNativeRetry } from "./native-superseded-retry.js";
+import { carriedStallWait, settleObsoleteStallWaiter } from "./native-blocker-stall-resume.fork.js";
 import { legacyWorkspaceRecoveryNotMigrated } from "../legacy-workspace-recovery-migration.js";
 
 function record(value: unknown): Record<string, unknown> {
@@ -203,6 +204,7 @@ export async function claimNativeSessionResumptions(input: {
     let restartOnlyRouted = false;
     let ownerWaitDeferred = false;
     let waiterRefused = false;
+    let recheckAt = now.getTime() + 30_000;
     // The check that left the candidate unclaimed, named when the candidate is deferred.
     let refusedBy = "claim_failed";
     const claimed = await input.db.transaction(async (tx) => {
@@ -254,7 +256,9 @@ export async function claimNativeSessionResumptions(input: {
         terminalRunToEmit = isNewTerminalRunFailure(run, ended) ? ended : null;
         return true;
       };
-      if (!(NATIVE_SESSION_RESUMPTION_ISSUE_STATUSES as readonly string[]).includes(issue.status)) {
+      // A blocked task's stall notification needs the original admission check again.
+      const recheckStall = issue.status === "blocked" && (isRefusedWarmOwnerWaiter(run, coordinator) || carriedStallWait(run, coordinator));
+      if (!recheckStall && !(NATIVE_SESSION_RESUMPTION_ISSUE_STATUSES as readonly string[]).includes(issue.status)) {
         refusedBy = "task_status";
         if (await endRefusedWaiterAtBound()) return false;
         waiterRefused = isRefusedWarmOwnerWaiter(run, coordinator);
@@ -285,12 +289,24 @@ export async function claimNativeSessionResumptions(input: {
       )
         return false;
 
-      const admission = await admitNativeSessionResumptionAgent(tx as unknown as Db, { issue, run, coordinator });
+      const admission = await admitNativeSessionResumptionAgent(tx as unknown as Db, { issue, run, coordinator }, recheckStall);
       if (!("agent" in admission)) {
+        if (admission.obsoleteSince !== undefined) {
+          const bound = admission.obsoleteSince + WARM_OWNER_HANDOVER_TIMEOUT_MS;
+          if (now.getTime() >= bound) {
+            await settleObsoleteStallWaiter(tx as unknown as Db, run, issue.id, now);
+            endedRunningRun = true;
+            return false;
+          }
+          recheckAt = Math.min(recheckAt, bound);
+        }
         refusedBy = admission.refused;
-        // A recorded Stop settles the run its own way.
-        if (admission.refused !== "stopped" && await endRefusedWaiterAtBound()) return false;
-        waiterRefused = isRefusedWarmOwnerWaiter(run, coordinator);
+        // A recorded Stop settles the run its own way. A blocked task's waiter re-checked as a stall notification is
+        // refused for its task status only when it is not one (readStallWaiter found none); a real stall notification
+        // keeps its own revalidation and its own end when obsolete.
+        if (admission.refused !== "stopped" && (!recheckStall || admission.refused === "task_status")
+          && await endRefusedWaiterAtBound()) return false;
+        waiterRefused = recheckStall || isRefusedWarmOwnerWaiter(run, coordinator);
         return false;
       }
       const { agent } = admission;
@@ -519,7 +535,9 @@ export async function claimNativeSessionResumptions(input: {
         controllerBootId: stamp.bootId, controllerPid: stamp.pid, controllerHostHash: stamp.hostHash,
         controllerProcessStartedAt: stamp.processStartedAt ? new Date(stamp.processStartedAt) : null,
         ...(controllerGeneration === undefined ? {} : { controllerGeneration }),
-        recoveryHistory: appendBoundedRecoveryHistory(resumeClaim),
+        // Only a successful revalidation can issue this notification-only receipt.
+        recoveryHistory: appendBoundedRecoveryHistory(recheckStall
+          ? { ...resumeClaim, blockerStallWakeId: run.wakeupRequestId } : resumeClaim),
         failureCode: null,
         failureDetail: null,
         nextAttemptAt: null,
@@ -574,7 +592,7 @@ export async function claimNativeSessionResumptions(input: {
     else if (!leaseLiveByDatabaseClock && !restartOnlyRouted && !ownerWaitDeferred && (claimFailed || input.deferIneligible !== false || waiterRefused)) await input.db.transaction(async tx => {
       await tx.execute(sql`select set_config('statement_timeout', '10000', true), set_config('lock_timeout', '2000', true)`);
       await notifyLiveRunRecovery(tx, { companyId: candidate.companyId, runId: candidate.runId });
-      const deferredUntil = new Date(now.getTime() + 30_000);
+      const deferredUntil = new Date(recheckAt);
       const deferred = await tx.update(nativeRunFinalizations).set({
         nextAttemptAt: deferredUntil,
         updatedAt: now,
@@ -592,7 +610,7 @@ export async function claimNativeSessionResumptions(input: {
       if (deferred.length) input.onDeferred?.(candidate.runId);
       if (deferred.length && input.runIds?.length) {
         logger.warn({ runId: candidate.runId, check: refusedBy, deferredUntil: deferredUntil.toISOString() },
-          "a due native session resumption was not claimable; it is deferred 30 s");
+          "a due native session resumption was not claimable; it is deferred up to 30 s");
       }
     }).catch((error: unknown) => {
       input.onError?.(error);

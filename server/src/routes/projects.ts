@@ -169,12 +169,13 @@ export function projectRoutes(db: Db) {
   }
 
   async function assertProjectReadAllowed(req: Request, res: Response, project: { id: string; companyId: string }) {
-    const verified = verifiedReadableProjectByRequest.get(req);
+    // A short name may have resolved through owner visibility. Deletion needs ordinary access.
+    const verified = req.method === "DELETE" ? undefined : verifiedReadableProjectByRequest.get(req);
     if (verified && verified.id === project.id && verified.companyId === project.companyId) {
       return true;
     }
     const decision = await access.decide({
-      actor: req.actor,
+      actor: req.method === "DELETE" ? { ...req.actor, ignoreOwnerPrimary: true } : req.actor,
       action: "project:read",
       resource: { type: "project", companyId: project.companyId, projectId: project.id },
     });

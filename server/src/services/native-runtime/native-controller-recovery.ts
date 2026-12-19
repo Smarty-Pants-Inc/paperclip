@@ -1,11 +1,14 @@
 import { posix } from "node:path";
 import { and, eq, gte, inArray, isNull, ne, or, sql } from "drizzle-orm";
-import { environmentLeases, heartbeatRunEvents, heartbeatRuns, issues, nativeRunFinalizations, nativeRunnerCheckpoints, type Db } from "@paperclipai/db";
+import { environmentLeases, heartbeatRunEvents, heartbeatRuns, issues, nativeRunFinalizations, nativeRunnerCheckpoints, nativeRunResults, type Db } from "@paperclipai/db";
 import type { AdapterExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
 import { captureLegacyDurablePrpCheckpoint, parseNativeExecutionInput, type DurablePrpCheckpoint, type PersistedNativeSession } from "../../vendor/paperclip-runner/index.js";
 import { notifyNativeFinalizationWork } from "../native-finalization-notifications.js";
 import { readRunCancellation } from "../run-cancellation.js";
 import { hasPendingNativeRunStop } from "./native-cancellation-request.js";
+import { settleNativeTerminalWake } from "./native-run-projection.js";
+import { notifyDeferredWakesForIssue } from "../deferred-execution-notifications.js";
+import { REFUSED_WAITER_ENDED_AT_BOUND } from "./refused-waiter-end-receipt.js";
 import { crossProcessWorkEnabled } from "../cross-process-work.js";
 import { currentSameRunResumeClaim, dueWithinOwnerWaitBound, FROM_SAME_RUN_CLAIM_KEY, sameRunClaimOwnerWait } from "./same-run-resume-disposition.js";
 import { OWN_PROCESS_START_EVENT_TYPES } from "../native-process-start-events.js";
@@ -279,10 +282,16 @@ export async function endRefusedOwnerWaitAtBound(tx: Parameters<Parameters<Db["t
   if (!Number.isFinite(since)) return null;
   const waitedMs = now.getTime() - since;
   if (waitedMs < WARM_OWNER_HANDOVER_TIMEOUT_MS) return null;
-  // Only a waiter that holds no session of its own ends here: no provider work and no checkpoint authority of its own.
+  // Only a waiter that holds no session of its own ends here: no provider work, no turn the provider accepted or
+  // completed, no result and no checkpoint authority of its own.
   const [authority] = await tx.select({ runId: nativeRunnerCheckpoints.runId }).from(nativeRunnerCheckpoints)
     .where(and(eq(nativeRunnerCheckpoints.companyId, run.companyId), eq(nativeRunnerCheckpoints.runId, run.id))).limit(1);
-  if (authority || (await nativeSessionProviderEvidence(tx as unknown as Db, [run.id])).size) return null;
+  const [result] = await tx.select({ id: nativeRunResults.id }).from(nativeRunResults)
+    .where(and(eq(nativeRunResults.companyId, run.companyId), eq(nativeRunResults.runId, run.id))).limit(1);
+  const [turn] = await tx.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(
+    eq(heartbeatRunEvents.companyId, run.companyId), eq(heartbeatRunEvents.runId, run.id),
+    inArray(heartbeatRunEvents.eventType, ["turn.accepted", "turn.completed"]))).limit(1);
+  if (authority || result || turn || (await nativeSessionProviderEvidence(tx as unknown as Db, [run.id])).size) return null;
   const timeout = await endOwnerWaitAtBound(tx, { companyId: run.companyId, agentId: run.agentId, issueId: coordinator.issueId,
     runId: run.id, waitingForOwner: owner, waitingOnRunId: typeof detail.waitingOnRunId === "string" ? detail.waitingOnRunId : null,
     run, waitingSince, waitedMs, now });
@@ -291,10 +300,19 @@ export async function endRefusedOwnerWaitAtBound(tx: Parameters<Parameters<Db["t
     .where(and(eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.status, "running")))
     .returning();
   if (!ended) throw new Error("native_refused_owner_wait_run_changed");
+  // It decided nothing for the task: the saved-receipt worker reads this mark and hands on what waited behind it.
+  await tx.update(nativeRunFinalizations).set({
+    failureDetail: sql`coalesce(${nativeRunFinalizations.failureDetail}, '{}'::jsonb) || ${JSON.stringify({ [REFUSED_WAITER_ENDED_AT_BOUND]: true })}::jsonb`,
+  }).where(and(eq(nativeRunFinalizations.runId, run.id), eq(nativeRunFinalizations.companyId, run.companyId)));
+  // Its own claimed wake ends with it, as a run's end settles it.
+  await settleNativeTerminalWake(tx as unknown as Db, ended);
   await tx.update(issues).set({ executionRunId: null, executionAgentNameKey: null, executionLockedAt: null, updatedAt: now })
     .where(and(eq(issues.id, coordinator.issueId), eq(issues.companyId, run.companyId), eq(issues.executionRunId, run.id)));
   await tx.update(issues).set({ checkoutRunId: null, updatedAt: now })
     .where(and(eq(issues.id, coordinator.issueId), eq(issues.companyId, run.companyId), eq(issues.checkoutRunId, run.id)));
+  // What waited behind it (a person's saved message) is the task's next turn: hint each saved wake, as an obsolete
+  // stall notification's end does, so none waits for a status change that may never wake the assignee.
+  await notifyDeferredWakesForIssue(tx, { companyId: run.companyId, issueId: coordinator.issueId });
   return ended;
 }
 
