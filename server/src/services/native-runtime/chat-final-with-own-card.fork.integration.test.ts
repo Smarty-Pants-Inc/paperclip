@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { asc, eq, sql } from "drizzle-orm";
+import { asc, eq } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { agents, agentWakeupRequests, authUsers, chatCompletionDeliveries, chatTaskHandoffs, companies, completionContracts, createDb, heartbeatRunEvents, heartbeatRuns, issueComments, issueThreadInteractions, issues,
   nativeRunFinalizations, nativeRunResults } from "@paperclipai/db";
@@ -91,7 +91,11 @@ suite("the final text of a chat run that makes its own card or ends yielded", ()
       queueId = wake!.id;
       await db.update(heartbeatRuns).set({ contextSnapshot: { issueId, conversationSessionGeneration: 1, wakeCommentId: openingId },
         resultJson: { queuedSteeringAcknowledgements: { [steerId]: { status: "acknowledged", queueId, turnId, afterEventSeq: 3,
-          acknowledgedAt: new Date(Date.now() - 59_000).toISOString(), combinedOpeningId: openingId } } } }).where(eq(heartbeatRuns.id, runId));
+          acknowledgedAt: new Date(Date.now() - 59_000).toISOString(), combinedOpeningId: openingId } },
+          // The card's receipt, as request_human_input saves it: it names the model's tool call that made the card.
+          ...(cardId ? { semanticToolReceipts: { "garden-color-card": { operationId: "request_human_input", input: { idempotencyKey: "garden-color-card" },
+            result: { disposition: "applied", interaction: { id: cardId } }, callId: `pi-${turnId}-card` } } } : {}) } }).where(eq(heartbeatRuns.id, runId));
+      if (cardId) await db.update(issueThreadInteractions).set({ idempotencyKey: "garden-color-card" }).where(eq(issueThreadInteractions.id, cardId));
       const started = (seq: number, itemId: string) => db.insert(heartbeatRunEvents).values({ companyId, runId, agentId, seq, eventType: "item.started", stream: "system", level: "info",
         sourceEventId: `${runId}:${seq}`, protocolSchemaVersion: 1, payload: { prpEvent: { turnId, normalizedSessionId: sessionId, runId, itemId, payload: { kind: "userMessage" } } } });
       await db.insert(heartbeatRunEvents).values({ companyId, runId, agentId, seq: 1, eventType: "turn.started", stream: "system", level: "info", sourceEventId: `${runId}:turn`,
@@ -101,13 +105,16 @@ suite("the final text of a chat run that makes its own card or ends yielded", ()
       if (input.finalThenSteer === "before") await answer();
       await started(5, `${turnId}:input:${steerId}`);
       if (input.finalThenSteer === "after") await answer();
-      await event(7, `${turnId}:tool:card`, { kind: "dynamicToolCall", text: "" });
-      await event(8, `${turnId}:interrupt:1`, { kind: "interrupt_acknowledgement" });
-      // When the second message entered the turn: before the card was made (the model read it, then made the card), or only after it (it was
-      // acknowledged while the model was making the card, so the card was bound to it unread).
-      await db.update(heartbeatRunEvents).set({ createdAt: new Date(Date.now() - (input.steerEnteredAfterCard ? 20_000 : 40_000)) })
-        .where(sql`${heartbeatRunEvents.runId} = ${runId} and ${heartbeatRunEvents.payload}->'prpEvent'->>'itemId' = ${`${turnId}:input:${steerId}`}`);
-      if (cardId) await db.update(issueThreadInteractions).set({ createdAt: new Date(Date.now() - 30_000) }).where(eq(issueThreadInteractions.id, cardId));
+      // The model's tool call that made the card: after the second message entered (the model read it, then asked), or before it (the
+      // message was acknowledged while the model made the card, and entered the turn only after it).
+      await db.insert(heartbeatRunEvents).values({ companyId, runId, agentId, seq: input.steerEnteredAfterCard ? 3 : 9, eventType: "item.started", stream: "system", level: "info",
+        sourceEventId: `${runId}:call`, protocolSchemaVersion: 1,
+        payload: { prpEvent: { turnId, normalizedSessionId: sessionId, runId, itemId: `pi-${turnId}-card`, payload: { kind: "dynamicToolCall" } } } });
+      await event(10, `pi-${turnId}-card`, { kind: "dynamicToolCall", text: "" });
+      await event(11, `${turnId}:interrupt:1`, { kind: "interrupt_acknowledgement" });
+      // The server saves the card when it runs the call, after the model decided: a message that entered in between has an older row than
+      // the card, though the model never read it before asking.
+      if (cardId && input.steerEnteredAfterCard) await db.update(issueThreadInteractions).set({ createdAt: new Date(Date.now() + 1_000) }).where(eq(issueThreadInteractions.id, cardId));
     } else if (input.parked) {
       // turn.started, the person's message entering the turn, the model's commentary prose, then the tool call that made the card. The turn is cut there: no final item follows.
       const [asked] = await db.insert(issueComments).values({ companyId, issueId, authorUserId: userId, authorType: "user", body: "Should this move to billing?", createdAt: new Date(Date.now() - 90_000) }).returning();
