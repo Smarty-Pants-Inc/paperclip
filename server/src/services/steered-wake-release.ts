@@ -1,7 +1,7 @@
 import { and, eq, inArray, isNull, sql, type SQL } from "drizzle-orm";
 import { queuedCommentIdsFromWakePayload, withQueuedCommentIdsInWakePayload } from "../lib/queued-comment-context.js";
 import { agentWakeupRequests, heartbeatRuns, issueComments, issues, type Db } from "@paperclipai/db";
-import { unansweredHandedInputs, unansweredSteeredOpening } from "./conversation-owed-input.js";
+import { inSavedOrder, unansweredHandedInputs, unansweredSteeredOpening } from "./conversation-owed-input.js";
 import { notifyDeferredExecutionWork } from "./deferred-execution-notifications.js";
 import { steeredReplyCoversSql } from "./steered-reply-coverage.js";
 
@@ -209,7 +209,8 @@ export async function restoreHeldOnClosedCards(tx: Tx, scope: { companyId: strin
         const [message] = into ? await tx.select({ id: issueComments.id }).from(issueComments).where(and(eq(issueComments.id, commentId),
           eq(issueComments.companyId, scope.companyId), isNull(issueComments.deletedAt))) : [];
         if (into && message) {
-          const ids = [...new Set([...queuedCommentIdsFromWakePayload(into.payload), commentId])];
+          // In the order the person sent them: the run's record of held input is a JSON object, whose keys are not in that order.
+          const ids = await inSavedOrder(tx, scope.companyId, issueId!, [...queuedCommentIdsFromWakePayload(into.payload), commentId]);
           await tx.update(agentWakeupRequests).set({ payload: withQueuedCommentIdsInWakePayload(record(into.payload), ids), updatedAt: now })
             .where(eq(agentWakeupRequests.id, into.id));
           wakeId = into.id;
