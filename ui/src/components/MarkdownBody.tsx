@@ -22,7 +22,7 @@ import { recognizeLinkPreview, type LinkPreviewState } from "@paperclipai/shared
 import { Link, useCaseHref } from "@/lib/router";
 import { useTheme } from "../context/ThemeContext";
 import { useOptionalCompany } from "../context/CompanyContext";
-import { mentionChipInlineStyle, parseMentionChipHref } from "../lib/mention-chips";
+import { mentionChipInlineStyle, parseMentionChipHref, type ParsedMentionChip } from "../lib/mention-chips";
 import { issuesApi } from "../api/issues";
 import { ApiError } from "../api/client";
 import { LockedIssueChip } from "./LockedIssueChip";
@@ -85,6 +85,42 @@ function MarkdownAgentMention({ agentId, children, style }: {
       className="paperclip-mention-chip paperclip-mention-chip--agent"
       data-mention-kind="agent"
       style={{ ...mergeWrapStyle(style), ...mentionChipInlineStyle({ kind: "agent", agentId, icon: null, appearance }) }}
+    >
+      {children}
+    </a>
+  );
+}
+
+/** A mention chip, as Markdown and plain message bodies draw `[label](mention href)`. */
+export function MentionChipLink({ mention, sourceHref, children, style }: {
+  mention: ParsedMentionChip;
+  /** The identifier alone loses the company path and document or comment anchor. */
+  sourceHref?: string;
+  children: ReactNode;
+  style?: React.CSSProperties;
+}) {
+  if (mention.kind === "agent") {
+    return <MarkdownAgentMention agentId={mention.agentId} style={style}>{children}</MarkdownAgentMention>;
+  }
+  const targetHref = mention.kind === "project"
+    ? `/projects/${mention.projectId}`
+    : mention.kind === "issue"
+      ? parseIssueReferenceFromHref(sourceHref)?.href ?? `/issues/${mention.identifier}`
+      : mention.kind === "skill"
+        ? `/skills/${mention.skillId}`
+        : mention.kind === "routine"
+          ? `/routines/${mention.routineId}`
+          : "/company/settings/access";
+  return (
+    <a
+      href={targetHref}
+      className={cn(
+        "paperclip-mention-chip",
+        `paperclip-mention-chip--${mention.kind}`,
+        mention.kind === "project" && "paperclip-project-mention-chip",
+      )}
+      data-mention-kind={mention.kind}
+      style={{ ...mergeWrapStyle(style), ...mentionChipInlineStyle(mention) }}
     >
       {children}
     </a>
@@ -1048,36 +1084,7 @@ function MarkdownBodyImpl({
 
       const parsed = href ? parseMentionChipHref(href) : null;
       if (parsed) {
-        if (parsed.kind === "agent") {
-          return (
-            <MarkdownAgentMention agentId={parsed.agentId} style={linkStyle as React.CSSProperties | undefined}>
-              {linkChildren}
-            </MarkdownAgentMention>
-          );
-        }
-        const targetHref = parsed.kind === "project"
-          ? `/projects/${parsed.projectId}`
-          : parsed.kind === "issue"
-            ? `/issues/${parsed.identifier}`
-            : parsed.kind === "skill"
-              ? `/skills/${parsed.skillId}`
-              : parsed.kind === "routine"
-                ? `/routines/${parsed.routineId}`
-                : "/company/settings/access";
-        return (
-          <a
-            href={targetHref}
-            className={cn(
-              "paperclip-mention-chip",
-              `paperclip-mention-chip--${parsed.kind}`,
-              parsed.kind === "project" && "paperclip-project-mention-chip",
-            )}
-            data-mention-kind={parsed.kind}
-            style={{ ...mergeWrapStyle(linkStyle as React.CSSProperties | undefined), ...mentionChipInlineStyle(parsed) }}
-          >
-            {linkChildren}
-          </a>
-        );
+        return <MentionChipLink mention={parsed} style={linkStyle as React.CSSProperties | undefined}>{linkChildren}</MentionChipLink>;
       }
       const externalReference = href && externalReferenceLookup
         ? externalReferenceLookup[normalizeExternalObjectHref(href) ?? ""] ?? null

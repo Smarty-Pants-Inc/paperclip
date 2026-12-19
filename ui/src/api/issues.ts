@@ -789,11 +789,13 @@ export const issuesApi = {
     chatDelivery?: ChatDelivery,
     literalBody?: boolean,
     resubmittedCommentIds?: readonly string[],
+    bodyFormat?: "plain",
   ) =>
     confirmedCommentResponse(
       api.post<IssueComment | { comment: IssueComment }>(`/issues/${id}/comments`, {
         body,
         ...(literalBody ? { literalBody: true } : {}),
+        ...(bodyFormat ? { bodyFormat } : {}),
         ...(nativeCommand ? { nativeCommand } : {}),
         ...(chatDelivery ? { chatDelivery } : {}),
         ...(resubmittedCommentIds?.length ? { resubmittedCommentIds } : {}),

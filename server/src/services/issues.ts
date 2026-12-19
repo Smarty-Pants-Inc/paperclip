@@ -14263,6 +14263,8 @@ export function issueService(db: Db) {
         authorType?: IssueCommentAuthorType | null;
         presentation?: IssueCommentPresentation | null;
         metadata?: IssueCommentMetadata | null;
+        /** "plain": a person's literal text from the plain chat composer, stored as `metadata.bodyFormat`. Ignored for agent comments. */
+        bodyFormat?: "plain";
         attachmentIds?: string[];
         kvLabels?: Record<string, string>;
         schemaBlocks?: SchemaBlock[];
@@ -14556,7 +14558,9 @@ export function issueService(db: Db) {
                 options?.metadata ?? null,
                 options?.authorizationReason,
               )
-            : (options?.metadata ?? null),
+            : options?.bodyFormat === "plain"
+              ? { sections: [], ...options.metadata, version: 1, bodyFormat: "plain" }
+              : (options?.metadata ?? null),
         );
       let comment: typeof issueComments.$inferSelect | null = null;
       if (createdByRunId && !options?.proactiveChatMessage && !(actor.userId && options?.clientRequestId)) {

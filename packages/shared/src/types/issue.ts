@@ -1336,6 +1336,8 @@ export interface IssueCommentMetadata {
   version: 1;
   resubmittedCommentIds?: string[];
   onboardingWelcomeAgentId?: string;
+  /** "plain": the body is a person's literal text from the plain chat composer, shown exactly as typed. Absent: Markdown. */
+  bodyFormat?: "plain";
   chatMessage?: {
     sourceTaskId: string;
     sourceTaskIdentifier: string;
